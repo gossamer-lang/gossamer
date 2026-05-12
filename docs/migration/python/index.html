@@ -117,6 +117,8 @@
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#translation-examples">Translation examples</a>
     </li>
+    <li class="toctree-l2"><a class="reference internal" href="#list-comprehensions-become-chains">List comprehensions become |&gt; chains</a>
+    </li>
     </ul>
                   </li>
               </ul>
@@ -258,6 +260,29 @@ except ValueError as e:
     Err(e) =&gt; { log(&amp;e); default },
 }
 </code></pre>
+<h2 id="list-comprehensions-become-chains">List comprehensions become <code>|&gt;</code> chains<a class="headerlink" href="#list-comprehensions-become-chains" title="Permanent link">&para;</a></h2>
+<p>Python:</p>
+<pre><code class="language-python">total = sum(n * n for n in range(1, 11) if n % 2 == 0)
+</code></pre>
+<p>Gossamer:</p>
+<pre><code class="language-gos">let total = iter::range_inclusive(1, 10)
+    |&gt; iter::filter(|n: i64| n % 2 == 0)
+    |&gt; iter::sum_by(|n: i64| n * n)
+</code></pre>
+<p>Python:</p>
+<pre><code class="language-python">names = sorted({name.lower() for name in users if name})
+</code></pre>
+<p>Gossamer (rough mirror — <code>|&gt;</code> threads each stage):</p>
+<pre><code class="language-gos">let names = users
+    |&gt; iter::filter(|n: String| n.len() &gt; 0)
+    |&gt; iter::map(|n: String| n.to_lowercase())
+    |&gt; iter::sort_by_key(|n: String| n.len())
+</code></pre>
+<p>The <code>iter::*</code> module is small and uniform: combinators take the
+data value as the last positional parameter so <code>xs |&gt; iter::map(f)</code>
+desugars to <code>iter::map(f, xs)</code> (SPEC §4.6). For the optional /
+fallible cases there are matching <code>std::option</code> and <code>std::result</code>
+modules.</p>
               
             </div>
           </div><footer>
