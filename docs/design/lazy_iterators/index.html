@@ -2298,8 +2298,7 @@
 applied to those iterator values remain lazy. The lazy
 <code>std::iter</code> constructor and Vec adapter surface is enabled in edition 2027;
 projects using edition 2026 otherwise keep the historical eager <code>std::iter</code>
-behavior. The <code>iter::eager_*</code> aliases remain available as explicit eager
-compatibility helpers.</p>
+behavior.</p>
 <h2 id="goals">Goals<a class="headerlink" href="#goals" title="Permanent link">&para;</a></h2>
 <p>The public protocol supports lazy <code>map</code>, <code>filter</code>, <code>take</code>, <code>skip</code>,
 <code>enumerate</code>, <code>chain</code>, and <code>zip</code> without allocating an intermediate <code>Vec</code>.
@@ -2380,14 +2379,13 @@ order. Promotion requires identical output and no intermediate Vec allocation
 for <code>range.map.filter.take.collect</code>.</p>
 <p>The runnable <code>examples/projects/lazy_iterators</code> project shows the normal
 materialization boundary. <code>benchmarks/lazy_iterators</code> compares it with the
-permanently eager compatibility surface and pins equal output.</p>
+eager collection surface and pins equal output.</p>
 <h2 id="migration">Migration<a class="headerlink" href="#migration" title="Permanent link">&para;</a></h2>
 <p>The existing eager signatures remain the edition-2026 default. Projects that
 select <code>edition = "2027"</code> receive iterator-returning signatures. Code that
-depends on eager materialization can either insert <code>iter::collect</code> at the
-materialization boundary or rename the operation to its <code>iter::eager_*</code>
-compatibility spelling. Those aliases are permanently eager in both editions
-and share the canonical eager lowering paths on every execution tier.</p>
+depends on eager materialization inserts <code>iter::collect</code> at the materialization
+boundary, or traverses the collection through its own methods (<code>xs.map(f)</code>,
+<code>xs.sum()</code>), which answer eagerly in every edition.</p>
 
 
 
