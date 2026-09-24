@@ -2384,13 +2384,11 @@ according to the synchronization primitive's contract.</p>
 <li><code>Barrier::wait</code> is a rendezvous for its participants. Code after a
   released barrier round runs after every participant reached that same
   round.</li>
-<li><code>Once::call_once</code> publishes the completed initialization body to every
+<li><code>Once::call</code> publishes the completed initialization body to every
   caller that returns from the same <code>Once</code>.</li>
 <li>Atomic operations follow their documented ordering. The default
-  <code>load</code>, <code>store</code>, <code>fetch_add</code>, and compare-and-swap APIs are
-  sequentially consistent. Ordered APIs expose <code>Relaxed</code>, <code>Acquire</code>,
-  <code>Release</code>, <code>AcqRel</code>, and <code>SeqCst</code>; relaxed operations are atomic but
-  do not publish non-atomic memory by themselves.</li>
+  <code>load</code>, <code>store</code>, <code>fetch_add</code>, <code>fetch_sub</code>, and <code>compare_exchange</code>
+  methods are sequentially consistent.</li>
 </ul>
 <p>These edges compose transitively. For example, if goroutine A writes a
 value, sends on a channel, goroutine B receives that send and then
