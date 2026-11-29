@@ -197,7 +197,7 @@ use std::sync::Mutex
 
 fn main() {
     let m = Mutex::new()
-    let total = sync::Shared::new(0)
+    let total = sync::MutexCell::new(0)
     let _ = cohort {
         for _ in 0..4 {
             spawn(|| {

@@ -632,7 +632,7 @@ impl<'a> Builder<'a> {
             }
             "gos_rt_atomic_bool_store" => self.tcx.unit(),
             "gos_rt_rwlock_get"
-            | "gos_rt_shared_get"
+            | "gos_rt_mutex_cell_get"
             | "gos_rt_metrics_counter_value"
             | "gos_rt_metrics_histogram_count" => self.tcx.int_ty(gossamer_types::IntTy::I64),
             "gos_rt_metrics_gauge_value" | "gos_rt_metrics_histogram_sum" => {
@@ -641,7 +641,7 @@ impl<'a> Builder<'a> {
             "gos_rt_vec_reserve_at_least"
             | "gos_rt_vec_reserve_exact"
             | "gos_rt_rwlock_set"
-            | "gos_rt_shared_set"
+            | "gos_rt_mutex_cell_set"
             | "gos_rt_ctx_cancel"
             | "gos_rt_metrics_counter_inc"
             | "gos_rt_metrics_gauge_set"
@@ -1127,8 +1127,8 @@ impl<'a> Builder<'a> {
             (Some("math::rand::Rng"), "next_f64") => Some("gos_rt_math_rng_next_f64"),
             (Some("sync::RwLock"), "read") => Some("gos_rt_rwlock_get"),
             (Some("sync::RwLock"), "write") => Some("gos_rt_rwlock_set"),
-            (Some("sync::Shared"), "get") => Some("gos_rt_shared_get"),
-            (Some("sync::Shared"), "set") => Some("gos_rt_shared_set"),
+            (Some("sync::MutexCell"), "get") => Some("gos_rt_mutex_cell_get"),
+            (Some("sync::MutexCell"), "set") => Some("gos_rt_mutex_cell_set"),
             (Some("sync::AtomicBool"), "load") => Some("gos_rt_atomic_bool_load"),
             (Some("sync::AtomicBool"), "store") => Some("gos_rt_atomic_bool_store"),
             (Some("sync::AtomicBool"), "compare_exchange") => Some("gos_rt_atomic_bool_cas"),

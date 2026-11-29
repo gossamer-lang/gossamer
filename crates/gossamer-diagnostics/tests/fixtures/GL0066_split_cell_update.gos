@@ -1,13 +1,13 @@
 // ERROR: GL0066
 
-use std::sync::Shared
+use std::sync::MutexCell
 
-fn bump(counter: Shared<i64>) {
+fn bump(counter: MutexCell<i64>) {
     counter.set(counter.get() + 1)
 }
 
 fn main() {
-    let counter = Shared::new(0)
+    let counter = MutexCell::new(0)
     bump(counter)
     println(counter.get())
 }

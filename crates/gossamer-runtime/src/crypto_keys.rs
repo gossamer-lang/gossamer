@@ -733,6 +733,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // calls ring's C and assembly code, which Miri cannot run
     fn legacy_private_keys_import_as_pkcs8_that_signs() {
         let rsa = private_key_pem(&key_fixture("rsa_pkcs1.pem")).unwrap();
         assert!(rsa.starts_with("-----BEGIN PRIVATE KEY-----"));
@@ -766,6 +767,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // scrypt's memory-hard derivation runs for hours under Miri
     fn pbes2_keys_open_with_their_password_and_pbes1_is_refused_by_name() {
         let expected = private_key_pem(&key_fixture("ec_p256_sec1.pem")).unwrap();
         for file in ["p256_pbes2_pbkdf2.pem", "p256_pbes2_scrypt.pem"] {
@@ -817,6 +819,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // calls ring's C and assembly code, which Miri cannot run
     fn custom_extensions_are_checked_and_written() {
         use crate::crypto_interop::{CertUse, parse_extensions, self_signed};
         let ok =

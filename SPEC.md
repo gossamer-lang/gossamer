@@ -902,8 +902,8 @@ goroutine, so it takes a snapshot of each binding it captures where the
 other. A write inside a spawned closure to a binding it captured would
 change only the goroutine's snapshot, so it is rejected with `GT0114`:
 answer the value through `join()`, send it on a channel, or share an integer
-through a `sync::Shared`. A synchronisation handle (a `Mutex`, a channel end, a
-`sync::Shared`, an atomic) names the same object in every snapshot, so
+through a `sync::MutexCell`. A synchronisation handle (a `Mutex`, a channel end, a
+`sync::MutexCell`, an atomic) names the same object in every snapshot, so
 calling one is not a write to the snapshot.
 
 #### 3.5.1 Keyword arguments and parameter defaults
@@ -3057,7 +3057,7 @@ strings, `Vec`, `Map`, `Set`, and the other collections, and structs, enums,
 tuples, and fixed arrays holding any of them, nested to any depth. Every
 managed child reachable from the value is marked shared before the goroutine
 is published, and the spawning code's later writes never reach it. Runtime
-synchronization handles (`Sender`, `Receiver`, `Shared`, `Mutex`, ...) keep
+synchronization handles (`Sender`, `Receiver`, `MutexCell`, `Mutex`, ...) keep
 their documented shared-handle semantics.
 
 A spawned call may not capture or pass a `&T` or `&mut T`. The tracked
@@ -3068,7 +3068,7 @@ reference, or `Copy`) instead.
 A spawned closure's captures are snapshots (§3.5), so a container it
 captures is the goroutine's own value and the spawning code's later writes
 do not reach it. Goroutines share mutable state only through a handle the
-program names: a channel, a `sync::Shared`, a `sync::Map`, or an atomic.
+program names: a channel, a `sync::MutexCell`, a `sync::Map`, or an atomic.
 Memory reached through an `ffi::Ptr` can still race; detect such races at
 runtime with `gos test --race` (§7.4).
 
@@ -3704,8 +3704,19 @@ transformation when the chain doesn't return from the enclosing fn.
 
 ### 10.8 `std::sync`
 
+- `MutexCell<T>`, a value of any type that goroutines share and that must
+  change together, every access taken under one exclusive lock:
+  `MutexCell::new(v)`, `get()`, which answers a copy, `set(v)`, `with(f)`,
+  which calls `f` with the value under the lock and answers what `f`
+  answers, and `update(f)`, which calls `f` on a copy, stores what `f`
+  answers, answers it, and holds the lock across the read and the write; a
+  panic in `f` stores nothing and releases the lock without poisoning it, so
+  the value is the one the update began with. `x.set(x.get() + 1)` takes
+  the lock twice, so a write another goroutine makes in between is lost
+  (`GL0066`), and a `Mutex` held around a cell's calls adds a second lock
+  the cell does not need (`GL0070`).
 - `Mutex`: `Mutex::new()`, `lock()`, `unlock()`. It guards code, not a
-  value. `let guard = m.lock()` holds it to the end of the block that binds
+  value; state that must change together belongs in a `MutexCell`. `let guard = m.lock()` holds it to the end of the block that binds
   `guard` and releases it at every exit of that block - its end, `return`,
   `break`, `?`, and a panic unwinding through it; `guard.unlock()`
   releases it sooner, and a release of a hold already given up does
@@ -3713,8 +3724,9 @@ transformation when the chain doesn't return from the enclosing fn.
   `m.lock()` statement holds the lock until `m.unlock()`, which panics in
   a goroutine that does not hold it. A lock released while a panic unwinds
   is poisoned: every later `lock()` panics with `Mutex poisoned: a
-  goroutine panicked while holding it: <message>`, since what it guards
-  may be half written. A goroutine that finds the lock held parks until it
+  goroutine panicked while holding it: <message>; keep values that change
+  together in a sync::MutexCell, whose update never poisons`, since what it
+  guards may be half written. A goroutine that finds the lock held parks until it
   is released, and a lock nothing left in the program can release is
   reported as a deadlock (`GX0005`).
 - `RwLock`, guarding an `i64`: `RwLock::new(v)`, `read()`, `write(v)`,
@@ -3723,14 +3735,6 @@ transformation when the chain doesn't return from the enclosing fn.
 - `WaitGroup`: `WaitGroup::new()`, `add(n)`, `done()`, `wait()`,
   `wait_ctx(ctx) -> bool`.
 - `Barrier`: `Barrier::new(n)`, `wait()`.
-- `Shared<T>`, guarding a value of any type: `Shared::new(v)`, `get()`,
-  which answers a copy, `set(v)`, `with(f)`, which calls `f` with the value
-  under the lock and answers what `f` answers, and `update(f)`, which calls
-  `f` on a copy, stores what `f` answers, answers it, and holds the lock
-  across the read and the write; a panic in `f` stores nothing and releases
-  the lock, so the value is the one the update began with.
-  `x.set(x.get() + 1)` takes the lock twice, so a write another goroutine
-  makes in between is lost (`GL0066`).
 - `AtomicI64`, `AtomicI32`, `AtomicU64`, and `AtomicBool`, each holding a
   value of its own type: `new(v)`, `load()`, `store(v)`,
   `compare_exchange(current, new) -> bool`, and on the integer atomics

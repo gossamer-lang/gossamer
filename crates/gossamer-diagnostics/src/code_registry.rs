@@ -372,7 +372,7 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ),
     (
         "GL0066",
-        "A `sync::Shared` written with a value read from it under a separate\n\
+        "A `sync::MutexCell` written with a value read from it under a separate\n\
             lock: `counter.set(counter.get() + 1)`. The read and the write each\n\
             take the lock, so a write another goroutine makes between them is\n\
             lost. `counter.update(|n| n + 1)` holds the lock across both.",
@@ -401,6 +401,16 @@ pub const REGISTRY: &[(&str, &str)] = &[
             elapsed time, so across a daylight-saving change the wall clock\n\
             lands an hour off the time of day. `t.add_date(0, 0, 1)?` moves the\n\
             calendar date and keeps the time of day.",
+    ),
+    (
+        "GL0070",
+        "A `sync::Mutex` held around nothing but a `sync::MutexCell`'s calls:\n\
+            `let guard = m.lock()` and then only `counter.get()` and\n\
+            `counter.set(..)`. The cell takes its own lock on every call, so the\n\
+            `Mutex` adds a second lock that every goroutine must take, in the same\n\
+            order, to stay clear of a deadlock. Do the whole change in one\n\
+            `counter.update(|value| ..)` and drop the `Mutex`. A section that\n\
+            also does other work, such as writing a file, is not reported.",
     ),
     (
         "GM0001",
@@ -1901,7 +1911,7 @@ pub const REGISTRY: &[(&str, &str)] = &[
             runs on another goroutine, so it takes a snapshot of each capture\n\
             where the `spawn` is written, and the write changes only the\n\
             goroutine's snapshot. Answer the value through `join()`, send it on a\n\
-            channel, or keep it in a `sync::Shared`.",
+            channel, or keep it in a `sync::MutexCell`.",
     ),
     (
         "GT0115",
@@ -1933,7 +1943,7 @@ pub const REGISTRY: &[(&str, &str)] = &[
             A closure written at the `spawn` snapshots what it captures; any other\n\
             callable carries the bindings themselves. Spawn a named function or a\n\
             closure written at the `spawn`, and answer values through `join()`, a\n\
-            channel, or a `sync::Shared`.",
+            channel, or a `sync::MutexCell`.",
     ),
     (
         "GT0119",
@@ -2065,7 +2075,7 @@ pub const REGISTRY: &[(&str, &str)] = &[
             site vouching that nothing else touches the static at the same\n\
             time: `unsafe { COUNT += 1 }`. Keep state goroutines share in a\n\
             synchronized `static` instead: `static COUNT: sync::AtomicI64 =\n\
-            sync::AtomicI64::new(0)` or `sync::Shared`.",
+            sync::AtomicI64::new(0)` or `sync::MutexCell`.",
     ),
     (
         "GT0133",

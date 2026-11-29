@@ -197,7 +197,7 @@ pub(crate) fn install(globals: &mut Vec<(&'static str, Value)>) {
     install_deque(globals);
     install_url_escape(globals);
     install_rwlock(globals);
-    install_shared(globals);
+    install_mutex_cell(globals);
     install_guard(globals);
     install_context(globals);
     install_cohort(globals);
@@ -308,6 +308,7 @@ pub mod math_rand;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod metrics;
 pub mod mime;
+pub mod mutex_cell;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod net;
 pub mod net_ip;
@@ -320,7 +321,6 @@ pub mod path;
 pub mod result;
 pub mod rwlock;
 pub mod set;
-pub mod shared;
 pub mod sort;
 pub mod strconv;
 pub mod strings;
@@ -446,6 +446,7 @@ pub(crate) use metrics::install_metrics;
 pub use metrics::*;
 pub(crate) use mime::install_mime;
 pub use mime::*;
+pub(crate) use mutex_cell::install_mutex_cell;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use net::install_net;
 #[cfg(not(target_arch = "wasm32"))]
@@ -468,7 +469,6 @@ pub(crate) use rwlock::install_rwlock;
 pub use rwlock::*;
 pub(crate) use set::install_set;
 pub use set::*;
-pub(crate) use shared::install_shared;
 pub(crate) use sort::install_sort;
 pub(crate) use strconv::install_strconv;
 pub use strconv::*;

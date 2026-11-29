@@ -2019,7 +2019,7 @@ impl TyCtxt {
     /// the sockets `net::TcpStream` through `net::UnixListener` (12 to 16),
     /// `bytes::Builder` (27), `sync::Map` (34),
     /// `sync::RwLock` (35), `rand::Rng` (42), `fs::File` (44),
-    /// `fs::OpenOptions` (45), `sync::Shared` (46), `runtime::Guard` (49),
+    /// `fs::OpenOptions` (45), `sync::MutexCell` (46), `runtime::Guard` (49),
     /// `regex::Pattern` (26), the band from
     /// `sync::Mutex` (50) through `sync::AtomicBool` (57), and
     /// `http::websocket::Conn` (62), `bytes::Buffer` (63), and

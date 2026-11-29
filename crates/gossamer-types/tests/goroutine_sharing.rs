@@ -3,7 +3,7 @@
 //! These are soundness tests, not diagnostic snapshots. A spawned closure
 //! takes a snapshot of each capture, so an aggregate holding growable storage
 //! crosses as a value of its own; what stays rejected is a write that would
-//! reach the spawning goroutine's storage, and a `sync::Shared` payload the
+//! reach the spawning goroutine's storage, and a `sync::MutexCell` payload the
 //! guarded slot cannot carry.
 
 use gossamer_lex::SourceMap;
@@ -160,19 +160,19 @@ fn main() {
     );
 }
 
-/// `sync::Shared` is the sanctioned way to reach one value from several
+/// `sync::MutexCell` is the sanctioned way to reach one value from several
 /// goroutines, so capturing one is not the hazard the check is about.
 #[test]
 fn a_shared_value_is_capturable() {
     let source = r"
 use std::sync
 
-fn bump(counter: sync::Shared) -> i64 {
+fn bump(counter: sync::MutexCell) -> i64 {
     counter.update(|v| v + 1)
 }
 
 fn main() {
-    let counter = sync::Shared::new(0)
+    let counter = sync::MutexCell::new(0)
     let _ = cohort {
         spawn(|| bump(counter))
         spawn(|| bump(counter))
@@ -186,7 +186,7 @@ fn main() {
     );
 }
 
-/// A `Shared` guards a value of any type: a payload wider than the integer
+/// A `MutexCell` guards a value of any type: a payload wider than the integer
 /// word, or an annotation naming one, checks without a diagnostic.
 #[test]
 fn a_shared_payload_of_any_type_is_accepted() {
@@ -204,7 +204,7 @@ fn a_shared_payload_of_any_type_is_accepted() {
 use std::sync
 
 fn main() {{
-    let guarded = sync::Shared::new({payload})
+    let guarded = sync::MutexCell::new({payload})
     let _ = guarded.get()
 }}
 "
@@ -217,15 +217,15 @@ fn main() {{
     }
 }
 
-/// A `Shared<T>` annotation types its uses with `T`: a read answers the
+/// A `MutexCell<T>` annotation types its uses with `T`: a read answers the
 /// guarded type, and an update's callback takes it.
 #[test]
 fn a_shared_annotation_types_its_value() {
     let source = r#"
-use std::sync::Shared
+use std::sync::MutexCell
 
 fn main() {
-    let m: Shared<Map<i64, String>> = Shared::new(Map::new())
+    let m: MutexCell<Map<i64, String>> = MutexCell::new(Map::new())
     let _ = m.update(|mut copy| {
         copy[1] = "a"
         copy
@@ -243,7 +243,7 @@ fn an_integer_payload_is_accepted() {
 use std::sync
 
 fn main() {
-    let guarded = sync::Shared::new(0)
+    let guarded = sync::MutexCell::new(0)
     guarded.set(7)
     let _ = guarded.update(|v| v + 1)
     let _ = guarded.with(|v| v * 2)

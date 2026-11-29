@@ -1,4 +1,4 @@
-// `sync::Shared` is the value several goroutines reach, with every read and
+// `sync::MutexCell` is the value several goroutines reach, with every read and
 // every write taken under one lock.
 //
 // The counter is the load-bearing case: eight goroutines each bump it a
@@ -10,7 +10,7 @@ use std::{errors, sync}
 
 // A scalar signature over a loop, so the body is one the JIT compiles: the
 // lock has to hold up in native code, not only in the bytecode VM.
-fn bump_times(counter: sync::Shared, times: i64) -> i64 {
+fn bump_times(counter: sync::MutexCell, times: i64) -> i64 {
     let mut last = 0
     for _ in 0..times {
         last = counter.update(|v| v + 1)
@@ -18,13 +18,13 @@ fn bump_times(counter: sync::Shared, times: i64) -> i64 {
     last
 }
 
-fn bump(counter: sync::Shared, times: i64) -> Result<(), errors::Error> {
+fn bump(counter: sync::MutexCell, times: i64) -> Result<(), errors::Error> {
     let _ = bump_times(counter, times)
     Ok(())
 }
 
 fn main() -> Result<(), errors::Error> {
-    let counter = sync::Shared::new(0)
+    let counter = sync::MutexCell::new(0)
     println("initial: {}", counter.get())
 
     counter.set(41)

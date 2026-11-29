@@ -215,7 +215,7 @@ pub fn typed_lints(
     ));
     out.extend(signed_remainders(sf, resolutions, table, tcx, &registry));
     out.extend(float_and_task_lints(sf, resolutions, table, tcx, &registry));
-    let split_updates = crate::find_split_shared_updates(sf, resolutions, table, tcx)
+    let split_updates = crate::find_split_cell_updates(sf, resolutions, table, tcx)
         .into_iter()
         .map(|found| {
             let (handle, read) = (found.handle, found.read);
@@ -231,11 +231,12 @@ pub fn typed_lints(
         })
         .collect();
     out.extend(gossamer_lint::leveled(
-        crate::SPLIT_SHARED_UPDATE_LINT,
+        crate::SPLIT_CELL_UPDATE_LINT,
         sf,
         &registry,
         split_updates,
     ));
+    out.extend(mutex_around_cells(sf, resolutions, table, tcx, &registry));
     let day_durations = crate::find_day_durations(sf, table, tcx)
         .into_iter()
         .map(|found| {
@@ -273,6 +274,32 @@ pub fn typed_lints(
         })
     });
     out
+}
+
+/// `GL0070`: a `Mutex` held around nothing but a `MutexCell`'s calls.
+fn mutex_around_cells(
+    sf: &SourceFile,
+    resolutions: &Resolutions,
+    table: &TypeTable,
+    tcx: &TyCtxt,
+    registry: &gossamer_lint::Registry,
+) -> Vec<Diagnostic> {
+    let sections = crate::find_mutex_around_cells(sf, resolutions, table, tcx)
+        .into_iter()
+        .map(|found| {
+            let (mutex, cell) = (found.mutex, found.cell);
+            (
+                found.span,
+                format!(
+                    "`{mutex}` guards nothing but `{cell}`'s calls, and `{cell}` takes its own lock on each one"
+                ),
+                Some(format!(
+                    "do the change in one `{cell}.update(|value| ..)` and drop the `Mutex`"
+                )),
+            )
+        })
+        .collect();
+    gossamer_lint::leveled(crate::MUTEX_AROUND_CELL_LINT, sf, registry, sections)
 }
 
 /// The checker's own advisory findings, at the levels `registry` gives

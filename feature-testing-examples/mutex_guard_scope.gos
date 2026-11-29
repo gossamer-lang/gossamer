@@ -2,9 +2,9 @@
 // it, released on every exit: the block's end, `return`, `break`, `?`, and a
 // panic unwinding through it.
 use std::errors
-use std::sync::{Mutex, Shared}
+use std::sync::{Mutex, MutexCell}
 
-fn withdraw(lock: Mutex, balance: Shared<i64>, amount: i64) -> bool {
+fn withdraw(lock: Mutex, balance: MutexCell<i64>, amount: i64) -> bool {
     let guard = lock.lock()
     if amount > balance.get() {
         return false
@@ -32,7 +32,7 @@ fn parse_locked(lock: Mutex, text: String) -> Result<i64, errors::Error> {
     }
 }
 
-fn early(lock: Mutex, balance: Shared<i64>) {
+fn early(lock: Mutex, balance: MutexCell<i64>) {
     let guard = lock.lock()
     balance.update(|b| b + 1)
     guard.unlock()
@@ -43,7 +43,7 @@ fn early(lock: Mutex, balance: Shared<i64>) {
 
 fn main() {
     let lock = Mutex::new()
-    let balance = Shared::new(100)
+    let balance = MutexCell::new(100)
     println(withdraw(lock, balance, 500))
     println(withdraw(lock, balance, 30))
     println(balance.get())

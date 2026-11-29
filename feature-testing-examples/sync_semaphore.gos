@@ -1,12 +1,12 @@
 // sync::Semaphore caps concurrent holders; a Permit gives its weight back
 // when the last reference to it goes.
 use std::{sync, time}
-use std::sync::Shared
+use std::sync::MutexCell
 
 fn main() {
     let sem = sync::Semaphore::new(2)
-    let active = Shared::new(0)
-    let peak = Shared::new(0)
+    let active = MutexCell::new(0)
+    let peak = MutexCell::new(0)
     let _ = cohort {
         for i in 0..6 {
             spawn(|| {

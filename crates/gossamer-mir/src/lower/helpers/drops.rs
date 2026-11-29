@@ -5728,7 +5728,7 @@ fn mints_owned_node(name: &str) -> bool {
             | "gos_rt_ctx_with_timeout"
             | "gos_rt_rwlock_new"
             | "gos_rt_sync_map_new"
-            | "gos_rt_shared_new"
+            | "gos_rt_mutex_cell_new"
             | "gos_rt_runtime_guard_new"
             | "gos_rt_mutex_new"
             | "gos_rt_once_new"

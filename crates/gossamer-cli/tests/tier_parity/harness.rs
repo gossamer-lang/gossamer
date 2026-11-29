@@ -555,8 +555,8 @@ const SPECS: &[Spec] = &[
     // A lock stays alive for every holder - a closure, a field, a `Vec`, a
     // goroutine, one that panics - and is freed with the last.
     spec("feature-testing-examples/sync_rwlock_lifetimes.gos"),
-    // A `Shared` of any type keeps its value when an update panics.
-    spec("feature-testing-examples/sync_shared_values.gos"),
+    // A `MutexCell` of any type keeps its value when an update panics.
+    spec("feature-testing-examples/mutex_cell_values.gos"),
     // Each byte buffer reads back its own bytes on the VM's fast path.
     spec("feature-testing-examples/u8vec_two_buffers.gos"),
     // Reflection over a struct, a tuple struct, an enum, and a generic type
@@ -1946,7 +1946,7 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/vec_elem_option_accessors.gos"),
     spec("feature-testing-examples/module_impl_ordering.gos"),
     spec("feature-testing-examples/derive_ord_option_field.gos"),
-    spec("feature-testing-examples/shared_across_goroutines.gos"),
+    spec("feature-testing-examples/mutex_cell_across_goroutines.gos"),
     spec("feature-testing-examples/stdlib_path_glob.gos"),
     spec("feature-testing-examples/stdlib_sort_module.gos"),
     spec("feature-testing-examples/stdlib_errors_chain.gos"),

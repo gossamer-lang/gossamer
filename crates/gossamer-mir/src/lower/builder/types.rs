@@ -1674,13 +1674,13 @@ impl<'a> Builder<'a> {
             // its `is_cancelled` / `cancel` / `done` / `done_chan` calls
             // route through the type here.
             "Context" => Some("context::Context"),
-            // `sync::Once` / `sync::RwLock` / `sync::Shared` reaching a
+            // `sync::Once` / `sync::RwLock` / `sync::MutexCell` reaching a
             // method call recover their handle kind from the named type;
             // their closure-taking methods route to the free lowering,
             // which is the only path that can build the env thunk.
             "Once" => Some("sync::Once"),
             "RwLock" => Some("sync::RwLock"),
-            "Shared" => Some("sync::Shared"),
+            "MutexCell" => Some("sync::MutexCell"),
             // `net::TcpStream` / `TcpListener` / `UdpSocket` / `UnixStream`
             // / `UnixListener` flowing through a struct field or parameter
             // (no local construction tag) recover their handle kind from
