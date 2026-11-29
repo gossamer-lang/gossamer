@@ -928,6 +928,41 @@ fn cross_file_chained_sibling_module_calls() {
 }
 
 #[test]
+fn a_root_function_named_like_a_module_leaves_generated_paths_to_the_module() {
+    // `time::after` is implemented by generated source at the file root,
+    // which names `time::`; a root `fn time` is a value and must not stop
+    // that source reaching the module.
+    let src = r#"
+mod clock {
+    use std::time
+
+    pub fn tick() -> i64 {
+        let rx = time::after(time::Duration::from_millis(1))
+        let _ = rx.recv()
+        1
+    }
+}
+
+fn time(n: i64) -> i64 { n + 1 }
+
+fn main() {
+    println(f"{clock::tick()} {time(1)}")
+}
+"#;
+    let dir = fresh_dir("root-fn-named-module");
+    let path = write_source(&dir, "root_fn", src);
+    let vm = run_vm(&path);
+    assert_eq!(vm.2, Some(0), "vm stderr: {}", vm.1);
+    assert_eq!(vm.0, "1 2\n", "vm stdout");
+    let out = dir.join("native");
+    fs::create_dir_all(&out).unwrap();
+    let native = run_native(&build_native(&path, &out));
+    assert_eq!(native.2, Some(0), "native stderr: {}", native.1);
+    assert_eq!(native.0, "1 2\n", "native stdout");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn named_module_body_resolves_qualified_calls() {
     let src = r#"
 mod util {
