@@ -57,7 +57,7 @@ impl SigningKey {
     #[must_use]
     pub fn generate() -> Self {
         Self {
-            inner: DalekSigningKey::generate(&mut rand_core::OsRng),
+            inner: DalekSigningKey::generate(&mut rand_core::UnwrapErr(getrandom::SysRng)),
         }
     }
 
@@ -328,12 +328,11 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_core::OsRng;
 
     #[test]
     fn sign_and_verify_roundtrip() {
         let mut secret = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut secret);
+        getrandom::fill(&mut secret).unwrap();
         let key = SigningKey::from_bytes(secret);
         let vk = key.verifying_key();
         let msg = b"the rain in spain";
@@ -346,7 +345,7 @@ mod tests {
     #[test]
     fn stream_verifier_accepts_chunked_standard_ed25519_message() {
         let mut secret = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut OsRng, &mut secret);
+        getrandom::fill(&mut secret).unwrap();
         let key = SigningKey::from_bytes(secret);
         let verifying = key.verifying_key();
         let message = vec![0x5au8; 32 * 1024 + 17];

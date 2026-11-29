@@ -166,12 +166,12 @@ zstd = "0.14"
 # line) fails with undefined `_BZ2_*` symbols. Bundling keeps
 # `libgossamer_runtime.a` self-contained on every platform.
 bzip2 = { version = "0.5", features = ["static"] }
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast", "pkcs8", "pem"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "pkcs8", "pem"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh", "std", "pem", "pkcs8"] }
 # P-384 signatures (RFC 6979 nonces) and key agreement, mirroring P-256.
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh", "std", "pem", "pkcs8"] }
 # Static and ephemeral X25519 key agreement.
-x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "zeroize"] }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 # ML-KEM-768 / ML-KEM-1024 (FIPS 203), pinned: its API is pre-1.0.
 ml-kem = { version = "=0.3.4", features = ["getrandom"] }
 # Key containers: PKCS#8 (PBES2 encryption), SEC1, and PKCS#1 imports.
