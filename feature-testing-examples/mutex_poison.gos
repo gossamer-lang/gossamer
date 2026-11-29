@@ -1,16 +1,16 @@
 // A Mutex released while a panic unwinds is poisoned: every later `lock()`
 // panics naming the earlier panic, whether the release was a deferred
 // `unlock()` or a guard's scope.
-use std::sync::{Mutex, Shared}
+use std::sync::{Mutex, MutexCell}
 
-fn post(lock: Mutex, debits: Shared<i64>) {
+fn post(lock: Mutex, debits: MutexCell<i64>) {
     lock.lock()
     defer lock.unlock()
     debits.update(|d| d + 50)
     panic("crash mid-update")
 }
 
-fn post_guarded(lock: Mutex, debits: Shared<i64>) {
+fn post_guarded(lock: Mutex, debits: MutexCell<i64>) {
     let guard = lock.lock()
     debits.update(|d| d + 50)
     panic("guarded crash")
@@ -30,7 +30,7 @@ fn report(outcome: Result<String, String>) {
 
 fn main() {
     let lock = Mutex::new()
-    let debits = Shared::new(0)
+    let debits = MutexCell::new(0)
     let worker = spawn(|| post(lock, debits))
     println(worker.join().is_err())
     let attempt = spawn(|| take(lock))

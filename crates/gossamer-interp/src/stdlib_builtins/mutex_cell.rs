@@ -4,7 +4,7 @@
     clippy::needless_pass_by_value,
     clippy::missing_errors_doc
 )]
-//! `std::sync::Shared` builtins for the bytecode VM - a value one
+//! `std::sync::MutexCell` builtins for the bytecode VM - a value one
 //! goroutine publishes and any number reach under a lock.
 //!
 //! The handle is a struct carrying an `id`; the real
@@ -12,7 +12,7 @@
 //! by that id (the shape `sync::Map`, `sync::Once`, and `sync::RwLock`
 //! use), so a handle minted on one goroutine worker thread resolves on
 //! another. This is the bit-identical VM mirror of the compiled
-//! `gos_rt_shared_*` shims; the difference is only in what a slot holds -
+//! `gos_rt_mutex_cell_*` shims; the difference is only in what a slot holds -
 //! a `Value` here, the word carrying it there.
 //!
 //! `with` / `update` run a closure, so they are `native` builtins: a
@@ -32,32 +32,32 @@ type NativeBuiltin = fn(&mut dyn NativeDispatch, &[Value]) -> RuntimeResult<Valu
 
 type Cell = parking_lot::Mutex<Value>;
 
-pub(crate) fn install_shared(globals: &mut Vec<(&'static str, Value)>) {
+pub(crate) fn install_mutex_cell(globals: &mut Vec<(&'static str, Value)>) {
     let plain: &[(&str, BuiltinFnPub)] = &[
-        ("Shared::new", builtin_shared_new),
-        ("sync::Shared::new", builtin_shared_new),
-        ("Shared::get", builtin_shared_get),
-        ("sync::Shared::get", builtin_shared_get),
-        ("Shared::set", builtin_shared_set),
-        ("sync::Shared::set", builtin_shared_set),
-        ("__gos_shared_box_new", builtin_shared_box_new),
-        ("__gos_shared_box_get", builtin_shared_box_get),
-        ("__gos_shared_box_set", builtin_shared_box_set),
-        ("__gos_shared_box_lock", builtin_shared_box_lock),
+        ("MutexCell::new", builtin_mutex_cell_new),
+        ("sync::MutexCell::new", builtin_mutex_cell_new),
+        ("MutexCell::get", builtin_mutex_cell_get),
+        ("sync::MutexCell::get", builtin_mutex_cell_get),
+        ("MutexCell::set", builtin_mutex_cell_set),
+        ("sync::MutexCell::set", builtin_mutex_cell_set),
+        ("__gos_mutex_cell_box_new", builtin_mutex_cell_box_new),
+        ("__gos_mutex_cell_box_get", builtin_mutex_cell_box_get),
+        ("__gos_mutex_cell_box_set", builtin_mutex_cell_box_set),
+        ("__gos_mutex_cell_box_lock", builtin_mutex_cell_box_lock),
         (
-            "__gos_shared_box_store_unlock",
-            builtin_shared_box_store_unlock,
+            "__gos_mutex_cell_box_store_unlock",
+            builtin_mutex_cell_box_store_unlock,
         ),
-        ("__gos_shared_box_unlock", builtin_shared_box_unlock),
+        ("__gos_mutex_cell_box_unlock", builtin_mutex_cell_box_unlock),
     ];
     for (name, call) in plain {
         globals.push((*name, crate::builtins::builtin_pub(name, *call)));
     }
     let native: &[(&str, NativeBuiltin)] = &[
-        ("Shared::with", native_shared_with),
-        ("sync::Shared::with", native_shared_with),
-        ("Shared::update", native_shared_update),
-        ("sync::Shared::update", native_shared_update),
+        ("MutexCell::with", native_mutex_cell_with),
+        ("sync::MutexCell::with", native_mutex_cell_with),
+        ("MutexCell::update", native_mutex_cell_update),
+        ("sync::MutexCell::update", native_mutex_cell_update),
     ];
     for (name, call) in native {
         globals.push((*name, Value::native(name, *call)));
@@ -65,26 +65,26 @@ pub(crate) fn install_shared(globals: &mut Vec<(&'static str, Value)>) {
 }
 
 fn cell_of(value: &Value) -> Option<Arc<Cell>> {
-    crate::value::handle_state(value, "sync::Shared", "__shared")
+    crate::value::handle_state(value, "sync::MutexCell", "__mutex_cell")
 }
 
-pub(crate) fn builtin_shared_new(args: &[Value]) -> RuntimeResult<Value> {
+pub(crate) fn builtin_mutex_cell_new(args: &[Value]) -> RuntimeResult<Value> {
     let initial = args.first().cloned().unwrap_or(Value::Unit);
     Ok(crate::value::state_handle(
-        "sync::Shared",
-        "__shared",
+        "sync::MutexCell",
+        "__mutex_cell",
         Arc::new(Cell::new(initial)),
     ))
 }
 
-pub(crate) fn builtin_shared_get(args: &[Value]) -> RuntimeResult<Value> {
+pub(crate) fn builtin_mutex_cell_get(args: &[Value]) -> RuntimeResult<Value> {
     Ok(args
         .first()
         .and_then(cell_of)
         .map_or(Value::Unit, |cell| cell.lock().clone()))
 }
 
-pub(crate) fn builtin_shared_set(args: &[Value]) -> RuntimeResult<Value> {
+pub(crate) fn builtin_mutex_cell_set(args: &[Value]) -> RuntimeResult<Value> {
     let next = args.get(1).cloned().unwrap_or(Value::Unit);
     if let Some(cell) = args.first().and_then(cell_of) {
         *cell.lock() = next;
@@ -92,7 +92,7 @@ pub(crate) fn builtin_shared_set(args: &[Value]) -> RuntimeResult<Value> {
     Ok(Value::Unit)
 }
 
-pub(crate) fn native_shared_with(
+pub(crate) fn native_mutex_cell_with(
     dispatch: &mut dyn NativeDispatch,
     args: &[Value],
 ) -> RuntimeResult<Value> {
@@ -111,7 +111,7 @@ pub(crate) fn native_shared_with(
     result
 }
 
-pub(crate) fn native_shared_update(
+pub(crate) fn native_mutex_cell_update(
     dispatch: &mut dyn NativeDispatch,
     args: &[Value],
 ) -> RuntimeResult<Value> {
@@ -131,8 +131,8 @@ pub(crate) fn native_shared_update(
     Ok(next)
 }
 
-/// A `Shared` whose value is wider than a word, the VM mirror of the
-/// compiled `gos_rt_shared_box_*` shims: the guarded value is the
+/// A `MutexCell` whose value is wider than a word, the VM mirror of the
+/// compiled `gos_rt_mutex_cell_box_*` shims: the guarded value is the
 /// one-element vector the value is boxed in. An update takes the lock in one
 /// call and gives it back in another, with the program's own code between,
 /// so the lock is a flag waited on rather than a guard one call holds.
@@ -169,14 +169,14 @@ impl BoxCell {
 }
 
 fn box_cell_of(value: &Value) -> Option<Arc<BoxCell>> {
-    crate::value::handle_state(value, "sync::Shared", "__shared_box")
+    crate::value::handle_state(value, "sync::MutexCell", "__mutex_cell_box")
 }
 
-fn builtin_shared_box_new(args: &[Value]) -> RuntimeResult<Value> {
+fn builtin_mutex_cell_box_new(args: &[Value]) -> RuntimeResult<Value> {
     let initial = args.first().cloned().unwrap_or(Value::Unit);
     Ok(crate::value::state_handle(
-        "sync::Shared",
-        "__shared_box",
+        "sync::MutexCell",
+        "__mutex_cell_box",
         Arc::new(BoxCell {
             state: parking_lot::Mutex::new(BoxState {
                 value: initial,
@@ -187,21 +187,21 @@ fn builtin_shared_box_new(args: &[Value]) -> RuntimeResult<Value> {
     ))
 }
 
-fn builtin_shared_box_get(args: &[Value]) -> RuntimeResult<Value> {
+fn builtin_mutex_cell_box_get(args: &[Value]) -> RuntimeResult<Value> {
     Ok(args
         .first()
         .and_then(box_cell_of)
         .map_or(Value::Unit, |cell| cell.acquire().value.clone()))
 }
 
-fn builtin_shared_box_set(args: &[Value]) -> RuntimeResult<Value> {
+fn builtin_mutex_cell_box_set(args: &[Value]) -> RuntimeResult<Value> {
     if let (Some(cell), Some(next)) = (args.first().and_then(box_cell_of), args.get(1)) {
         cell.acquire().value = next.clone();
     }
     Ok(Value::Unit)
 }
 
-fn builtin_shared_box_lock(args: &[Value]) -> RuntimeResult<Value> {
+fn builtin_mutex_cell_box_lock(args: &[Value]) -> RuntimeResult<Value> {
     let Some(cell) = args.first().and_then(box_cell_of) else {
         return Ok(Value::Unit);
     };
@@ -210,14 +210,14 @@ fn builtin_shared_box_lock(args: &[Value]) -> RuntimeResult<Value> {
     Ok(state.value.clone())
 }
 
-fn builtin_shared_box_store_unlock(args: &[Value]) -> RuntimeResult<Value> {
+fn builtin_mutex_cell_box_store_unlock(args: &[Value]) -> RuntimeResult<Value> {
     if let Some(cell) = args.first().and_then(box_cell_of) {
         cell.release(args.get(1).cloned());
     }
     Ok(Value::Unit)
 }
 
-fn builtin_shared_box_unlock(args: &[Value]) -> RuntimeResult<Value> {
+fn builtin_mutex_cell_box_unlock(args: &[Value]) -> RuntimeResult<Value> {
     if let Some(cell) = args.first().and_then(box_cell_of) {
         cell.release(None);
     }

@@ -98,7 +98,7 @@ pub const THREAD: StdModule = StdModule {
 
 pub const SYNC: StdModule = StdModule {
     path: "std::sync",
-    summary: "Synchronisation primitives beyond channels.",
+    summary: "Synchronisation primitives beyond channels. State goroutines share and change together lives in a `MutexCell`; `Mutex` guards code. See https://gossamer-lang.org/docs/stdlib/mutex_cell/.",
     items: &[
         StdItem {
             name: "Semaphore",
@@ -128,7 +128,7 @@ pub const SYNC: StdModule = StdModule {
         StdItem {
             name: "Mutex",
             kind: StdItemKind::Type,
-            doc: "Mutual-exclusion lock: `lock()` / `unlock()` around the code it guards.",
+            doc: "Mutual-exclusion lock: `lock()` / `unlock()` around the code it guards. It owns no value; state that goroutines change together belongs in a `MutexCell` (https://gossamer-lang.org/docs/stdlib/mutex_cell/).",
         },
         StdItem {
             name: "RwLock",
@@ -136,9 +136,9 @@ pub const SYNC: StdModule = StdModule {
             doc: "Reader-writer lock guarding an `i64`: `read`, `write`, `with_read` (calls back with the value read under the shared lock, released first), `with_write` (calls back holding the exclusive lock and stores the answer).",
         },
         StdItem {
-            name: "Shared",
+            name: "MutexCell",
             kind: StdItemKind::Type,
-            doc: "A value of any type several goroutines reach, every read and write taken under one lock: the place for state that must change together. Build with `Shared::new(v)`; read a copy with `get` or read under the lock with `with`, replace with `set`, and read-modify-write with `update(|mut v| { ..; v })`, which runs the callback on a copy under the lock and stores what it answers only when it returns, so a panic inside leaves the old value and the lock free. `x.set(x.get() + 1)` takes the lock twice and loses a write made in between (`GL0066`).",
+            doc: "A value of any type several goroutines reach, every read and write taken under one lock: the place for state that must change together. Build with `MutexCell::new(v)`; read a copy with `get` or read under the lock with `with`, replace with `set`, and read-modify-write with `update(|mut v| { ..; v })`, which runs the callback on a copy under the lock and stores what it answers only when it returns, so a panic inside leaves the old value and the lock free. `x.set(x.get() + 1)` takes the lock twice and loses a write made in between (`GL0066`). When to use it over `Mutex` and `RwLock`: https://gossamer-lang.org/docs/stdlib/mutex_cell/.",
         },
         StdItem {
             name: "Once",

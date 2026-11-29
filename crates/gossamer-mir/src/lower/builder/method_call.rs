@@ -986,14 +986,14 @@ impl<'a> Builder<'a> {
         // symbol row cannot carry.
         if matches!(method.name.as_str(), "with" | "update")
             && args.len() == 1
-            && (self.local_runtime_kind.get(&receiver_local).copied() == Some("sync::Shared")
+            && (self.local_runtime_kind.get(&receiver_local).copied() == Some("sync::MutexCell")
                 || self.ty_is_shared_handle(receiver_ty)
                 || self.ty_is_shared_handle(self.locals[receiver_local.0 as usize].ty))
         {
             let symbol = if method.name.as_str() == "with" {
-                "gos_rt_shared_with"
+                "gos_rt_mutex_cell_with"
             } else {
-                "gos_rt_shared_update"
+                "gos_rt_mutex_cell_update"
             };
             // The callback sees the guarded value, so its parameter carries
             // that type: a hardcoded `i64` would leave a method on a

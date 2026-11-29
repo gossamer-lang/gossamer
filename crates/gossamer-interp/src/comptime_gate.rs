@@ -194,7 +194,7 @@ const MODULE_CAPABILITIES: &[(&str, Option<Capability>)] = &[
     ("sha384", None),
     ("ecdh", None),
     ("mlkem", None),
-    ("Shared", None),
+    ("MutexCell", None),
     ("slog", None),
     ("sort", None),
     ("stack", None),
@@ -556,7 +556,7 @@ mod comptime_gate_tests {
         // leaves read is compiled in, a parallel adapter's leaf is a
         // callback GT0090 has already proven pure, a window check compares
         // the bounds it is handed, a serde step reads or writes the
-        // document text it is handed, and a `Shared`'s boxed leaves hold the
+        // document text it is handed, and a `MutexCell`'s boxed leaves hold the
         // value they are handed, as the rest of `sync` does.
         let pure_prefixes: &[&str] = &[
             "__gos_codegen",
@@ -578,7 +578,7 @@ mod comptime_gate_tests {
             "__gos_release_scrutinee",
             "__gos_run_cleanups",
             "__gos_serde_",
-            "__gos_shared_box_",
+            "__gos_mutex_cell_box_",
             "__gos_strconv_",
             "__gos_tar_",
             "__gos_template_",

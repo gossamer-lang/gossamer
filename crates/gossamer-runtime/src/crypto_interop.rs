@@ -552,6 +552,7 @@ mod tests {
     const RSA_TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCJhixYImDP8Nh6\nzRUWsj5wpWwm5xiMBzwe+zI/5gGHFkJL9Slav2V58njLZbdAiCl66pzfjKsHjzM9\nUITQjLGughDnaK6nsUCH3sJewySTkysyxCBkStUE08c+QWcDfUtJW20lJpKPdWSa\n/uLQc74A7aWzsgeDXWgyGfOiQNwWgONlAHipP/n+P+Yv1O0P1JY8fTQH+JbGhpfp\nv/Uv/ajmxbzpRlLlSoO18J27ew4ZLDl9Fsi1kfCoNffQu++0EmEocx16ppTsafg0\n1FW0XgMkJCx3KCoUKXncfEmJHnLVdcOmO045SKPjXhPDRievXuoworMpXZ/764gp\nFZKUk/NzAgMBAAECggEAF7YKBEIdJg0VDgs5BRpDWMG0xXpXyaDftUnDLrA1+DgW\nwyjoceyJDv8G467MazRuznIQDR0gSePfRkWROLHhWsCzMGrkniYaBbMbGSKVNlqL\n+qtFGHWsh7IJ6sp0++2I4wN/7IVbhJ+Nconaym0CR/+xb6uUzwn2UpkV4BZFvB1J\nHwEO4xledzmWDnnHOEh6TsdmrGs+gIZlAAmY/weJfakIVGxTYIPHMHpJhS4vCQ+f\n2w7jAkFh0N9HAw71qGEzck1Tn/3msZejI9k9RnhnHDGmaISpL0vSzAjZNc/0g8zy\n6MKiVwChKyrRHrPUMht09KWe6DU24Y4wpejAIKwaGQKBgQDAOwEQQxXKIzVqlvhE\nJacBKSP7BTR4jl6yqDsuaQDMSTs3zDP3/0EN76FxwI01yE+AXlj9GK4VAHHBoPmO\nlm2TtIV0XYtjZe5iZNtfJP5zXjByNiXXnMZvtSG5ya1JgMrus0+hUdvMhq0yUY2K\nTVLBV1PtX//AseTuCygrcS7myQKBgQC3JUf9BJ04fEJKBlDyrk4xgjAJEFDv+P5d\n436dAiFQin+Q6xP32cm2kIwjh8DbW4eM3nj3HsdVKhHPhnPfMwi67n2Mt/stL9bW\nePoJVkbGNo6iftXa+vMG5P3NhtgLsOlYkD3yq27gXG5EEJXUORUM8iAfeUaDEttt\nONhGg/uaWwKBgFdLNCtvW3jEzmAOGMXRl2pWhWlbrr1EYcqdzOpBcsRSSRsIl1z6\nRE+Qz265syaGRVwU/DJLP9p3rjDw6gMPWsllg+kZBdBonH2AMYKeaRJ45mUnI74r\nCo314k/dPt0PKJiHQxUN+FODoSklkbIJdRgpkQpNuvWFk2FqHZ7EsjjJAoGAYHhh\n0BQTIMLLRCTJlNtd0tRJqyyOBam5iwkfE2Mg20To5xP8o6xzhRfkyX5jhuhSoVA6\nlaj/xItxcEfZVzORoK2pMmtjAi1V1AlLY4mvpA7u2QdIbJ2NUA9k5VLnEFlywLTR\n/LZyo/nsFyxJT811mikb5JhEHRzcuk6cFaDF8ksCgYBO1Irod6Y7U2lvX+jxvkDG\n6chnVhCI/UwzZHADu3i/OO2po0vD9rhvMkMNWfwBRTG/URJNzz0PA83Ttn6V2N1W\nTsLgNc89CTSbCXlZ1EutSfCRRQ7Ub/sBwmRWN7u3yGl3G4xdeMOLtELv3zSXBcxI\nFFrxzZfeDTW7095brPmPoA==\n-----END PRIVATE KEY-----\n";
 
     #[test]
+    #[cfg_attr(miri, ignore)] // calls ring's C and assembly code, which Miri cannot run
     fn oaep_ciphertext_decrypts_to_its_plaintext_and_differs_each_time() {
         let secret = RSA_TEST_KEY;
         let public = rsa_public_key_pem(secret).unwrap();
@@ -569,6 +570,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // calls ring's C and assembly code, which Miri cannot run
     fn hkdf_sha256_matches_rfc_5869_case_1() {
         let ikm = [0x0b; 22];
         let salt: Vec<u8> = (0x00..=0x0c).collect();
@@ -580,6 +582,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // calls ring's C and assembly code, which Miri cannot run
     fn an_issued_certificate_chains_to_its_ca() {
         let ca_use = CertUse {
             is_ca: true,

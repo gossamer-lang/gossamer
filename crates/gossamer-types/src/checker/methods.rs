@@ -287,10 +287,10 @@ impl TypeChecker<'_> {
         // body is checked against an unconstrained parameter, so a projection
         // out of the payload never resolves and the mapped payload stays a
         // free variable.
-        // A `Shared<T>` hands its value to the closure an update or a read
+        // A `MutexCell<T>` hands its value to the closure an update or a read
         // under its lock runs.
         if let Some(TyKind::Adt { def, substs }) = self.tcx.kind(resolved)
-            && self.tcx.def_name(*def) == Some("sync::Shared")
+            && self.tcx.def_name(*def) == Some("sync::MutexCell")
             && matches!(method, "update" | "with")
             && let Some(&guarded) = substs.types().first()
         {
@@ -861,7 +861,7 @@ impl TypeChecker<'_> {
         if let Some(ty) = self.flag_set_method_ret(method, resolved) {
             return ty;
         }
-        if let Some(ty) = self.shared_method_ret(method, resolved, args, receiver.span) {
+        if let Some(ty) = self.mutex_cell_method_ret(method, resolved, args, receiver.span) {
             return ty;
         }
         if let Some(ty) = self.http_client_method_ret(method, resolved) {

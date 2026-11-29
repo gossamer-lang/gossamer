@@ -520,7 +520,7 @@ fn parse_cohort_header(p: &mut Parser) -> Vec<i64> {
         if name == "policy" {
             h[0] = parse_cohort_enum_arg(p, "Policy", #["FailFast", "CollectAll", "Race"])
         } else if name == "isolation" {
-            h[2] = parse_cohort_enum_arg(p, "Isolation", #["Shared", "Thread"])
+            h[2] = parse_cohort_enum_arg(p, "Isolation", #["MutexCell", "Thread"])
         } else if name == "on_error" {
             h[3] = parse_cohort_enum_arg(p, "OnError", #["Propagate", "Log", "Ignore"])
         } else if name == "cancellable" {

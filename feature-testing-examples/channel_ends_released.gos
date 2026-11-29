@@ -4,7 +4,7 @@
 // going closes the channel, so a receive drains what was sent and then
 // answers `None`.
 use std::errors
-use std::sync::{channel, Shared}
+use std::sync::{channel, MutexCell}
 
 fn produce(tx: Sender<i64>, from: i64) {
     for i in from..from + 3 {
@@ -12,7 +12,7 @@ fn produce(tx: Sender<i64>, from: i64) {
     }
 }
 
-fn round(i: i64, done: Shared<i64>) -> Result<(), errors::Error> {
+fn round(i: i64, done: MutexCell<i64>) -> Result<(), errors::Error> {
     cohort {
         {
             let tx, rx = channel()
@@ -31,7 +31,7 @@ fn round(i: i64, done: Shared<i64>) -> Result<(), errors::Error> {
 }
 
 fn main() {
-    let done = Shared::new(0)
+    let done = MutexCell::new(0)
     let mut failed = 0
     for i in 0..3 {
         if round(i, done).is_err() {

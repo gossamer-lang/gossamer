@@ -441,10 +441,10 @@ pub const BUILTIN_TRAITS: &[BuiltinTrait] = &[
     automatic(
         "Sync",
         &[],
-        "Shared access is the runtime's business, not a marker's: reach for \
-         `sync::Mutex` or a channel when goroutines share state.",
+        "Shared access is the runtime's business, not a marker's: keep state \
+         goroutines share in a `sync::MutexCell`, or pass it on a channel.",
         "Remove the block.",
-        "let guard = sync::Mutex::new()",
+        "let cell = sync::MutexCell::new(0)",
     ),
     automatic(
         "Into",
