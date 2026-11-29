@@ -1073,31 +1073,6 @@ impl TypeChecker<'_> {
         }
     }
 
-    /// Rejects a goroutine body that reads an outer binding whose type has
-    /// no representation crossing the boundary.
-    ///
-    /// The spawning goroutine keeps its own handle on the value, so both
-    /// sides would reach one piece of nested growable storage with nothing
-    /// serialising them - the shape whose compiled ABI has no ownership
-    /// descriptor, and which faults rather than racing. Checked here so the
-    /// answer is the same on every tier, rather than at run time on one.
-    /// Reports a `sync::Shared` payload the guarded slot cannot carry.
-    ///
-    /// Run after inference so a numeric literal has landed on its type:
-    /// an integer is read back identically by every tier, and nothing else
-    /// is, so nothing else may be guarded.
-    pub(super) fn check_deferred_shared_payloads(&mut self) {
-        let pending = std::mem::take(&mut self.deferred_shared_payloads);
-        for (ty, span) in pending {
-            let elem = self.infer.resolve(self.tcx, ty);
-            if matches!(self.tcx.kind_of(elem), TyKind::Int(_) | TyKind::Error) {
-                continue;
-            }
-            let rendered = self.render_public_ty(elem);
-            self.emit(TypeError::SharedPayloadUnsupported { ty: rendered }, span);
-        }
-    }
-
     pub(super) fn check_closure(
         &mut self,
         params: &[ClosureParam],

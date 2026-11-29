@@ -44,7 +44,7 @@ jobs:
           - os: xcode-27
             target: aarch64-apple-darwin
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-04-14
@@ -110,7 +110,7 @@ jobs:
     name: TSan (Linux nightly)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-04-14

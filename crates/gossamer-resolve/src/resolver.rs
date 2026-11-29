@@ -133,6 +133,8 @@ struct Resolver {
     /// The `use` declaration behind each `(module, name)` entry of
     /// `module_imports`.
     module_import_ids: std::collections::HashMap<(String, String), NodeId>,
+    /// The module each `use` of `module_imports` is written in, by its id.
+    import_modules: std::collections::HashMap<NodeId, Vec<String>>,
     /// alias -> inlined dependency module name, for `use "id" as
     /// alias` bindings that resolved to a bundled module. Qualified
     /// item paths are registered under the module's real name, so
@@ -227,6 +229,7 @@ impl Resolver {
             imported_targets: std::collections::HashMap::new(),
             module_imports: std::collections::HashMap::new(),
             module_import_ids: std::collections::HashMap::new(),
+            import_modules: std::collections::HashMap::new(),
             project_alias_modules: std::collections::HashMap::new(),
             module_scopes: std::collections::HashMap::new(),
             collect_mod_stack: Vec::new(),
@@ -872,6 +875,44 @@ impl Resolver {
         }
     }
 
+    /// Each entry of a grouped import rooted outside `std`, held to the rule a
+    /// single import is: its path names a module of this unit or an item of
+    /// one, or an external item, so `use util::{a, b}` with no module `util`
+    /// is refused as `use util::a` is.
+    fn reject_unknown_use_list_entries(
+        &mut self,
+        use_decl: &UseDecl,
+        path: &gossamer_ast::ModulePath,
+        list: &[UseListEntry],
+    ) {
+        let base: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
+        let base = self.respell_alias_head(&base.join("::"));
+        for entry in list {
+            let mut joined = base.clone();
+            for segment in entry
+                .prefix
+                .iter()
+                .chain((entry.name.name != "self").then_some(&entry.name))
+            {
+                joined.push_str("::");
+                joined.push_str(&segment.name);
+            }
+            let segments: Vec<&str> = joined.split("::").collect();
+            if self.names_local_module(&segments)
+                || crate::external::lookup_external_item(&joined).is_some()
+                || crate::external::all_external_module_paths()
+                    .iter()
+                    .any(|module| *module == joined || joined.starts_with(&format!("{module}::")))
+            {
+                continue;
+            }
+            self.emit(
+                ResolveError::UnknownModulePath { path: joined },
+                use_decl.span,
+            );
+        }
+    }
+
     fn reject_invalid_use_list_path(&mut self, use_decl: &UseDecl, list: &[UseListEntry]) {
         let gossamer_ast::UseTarget::Module(path) = &use_decl.target else {
             return;
@@ -884,6 +925,7 @@ impl Resolver {
             return;
         }
         if head.name != "std" {
+            self.reject_unknown_use_list_entries(use_decl, path, list);
             return;
         }
         let base_rest: Vec<&str> = path.segments[1..]
@@ -1246,7 +1288,7 @@ impl Resolver {
     /// `binding`, found for `name` in scope layer `layer`, unless that layer
     /// holds an enclosing module's own items and a module nested inside it
     /// imports `name`: the nearer module's import names what it means there.
-    fn nearer_import_or(&self, name: &str, layer: usize, binding: Binding) -> Binding {
+    fn nearer_import_or(&self, name: &str, layer: usize, binding: Binding) -> Option<Binding> {
         let owner = self
             .module_layers
             .iter()
@@ -1256,21 +1298,32 @@ impl Resolver {
             && depth < self.current_module.len()
             && let Some(own) = self.module_import_within(name, depth)
         {
-            return Binding {
+            return Some(Binding {
                 resolution: Resolution::Import { use_id: own },
-            };
+            });
         }
         self.localized(name, binding)
     }
 
-    fn localized(&self, name: &str, binding: Binding) -> Binding {
+    /// `binding` as the module being resolved sees it: the module's own
+    /// import of `name` or its nearest enclosing module's, and none when the
+    /// shared scope holds only an import written in a module outside that
+    /// chain, which binds the name there alone.
+    fn localized(&self, name: &str, binding: Binding) -> Option<Binding> {
         match binding.resolution {
             Resolution::Import { use_id } if use_id != crate::scope::PRELUDE_SENTINEL => {
-                self.import_use_id(name).map_or(binding, |own| Binding {
-                    resolution: Resolution::Import { use_id: own },
-                })
+                if let Some(own) = self.import_use_id(name) {
+                    return Some(Binding {
+                        resolution: Resolution::Import { use_id: own },
+                    });
+                }
+                let written_elsewhere = self
+                    .import_modules
+                    .get(&use_id)
+                    .is_some_and(|module| !self.current_module.starts_with(module));
+                (!written_elsewhere).then_some(binding)
             }
-            _ => binding,
+            _ => Some(binding),
         }
     }
 
@@ -1300,7 +1353,7 @@ impl Resolver {
     /// which stands in front of anything the root declares under that name.
     fn lookup_type_here(&self, name: &str) -> Option<Binding> {
         if let Some((layer, binding)) = self.scopes.lookup_type_inner_at(name) {
-            return Some(self.nearer_import_or(name, layer, binding));
+            return self.nearer_import_or(name, layer, binding);
         }
         if let Some(own) = self.module_import_here(name) {
             return Some(Binding {
@@ -1309,13 +1362,13 @@ impl Resolver {
         }
         self.scopes
             .lookup_type(name)
-            .map(|binding| self.localized(name, binding))
+            .and_then(|binding| self.localized(name, binding))
     }
 
     /// [`ScopeStack::lookup_value`] as the module being resolved sees it.
     fn lookup_value_here(&self, name: &str) -> Option<Binding> {
         if let Some((layer, binding)) = self.scopes.lookup_value_inner_at(name) {
-            return Some(self.nearer_import_or(name, layer, binding));
+            return self.nearer_import_or(name, layer, binding);
         }
         if let Some(own) = self.module_import_here(name) {
             return Some(Binding {
@@ -1324,7 +1377,7 @@ impl Resolver {
         }
         self.scopes
             .lookup_value(name)
-            .map(|binding| self.localized(name, binding))
+            .and_then(|binding| self.localized(name, binding))
     }
 
     fn define_import(
@@ -1352,6 +1405,7 @@ impl Resolver {
         }
         self.module_import_ids.insert(key.clone(), use_id);
         self.module_imports.insert(key, target.to_string());
+        self.import_modules.insert(use_id, written_in.to_vec());
         let module = self.scopes.module_mut();
         // Allow imports to shadow prelude entries (Gossamer's
         // `use std::collections::{HashMap, ...}` style imports

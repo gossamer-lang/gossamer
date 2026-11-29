@@ -861,6 +861,19 @@ impl<'a> Builder<'a> {
             )
     }
 
+    /// The runtime symbol a `sync::Shared` boxed-value leaf calls.
+    fn shared_box_symbol(joined: &str) -> Option<&'static str> {
+        Some(match joined {
+            "__gos_shared_box_new" => "gos_rt_shared_box_new",
+            "__gos_shared_box_get" => "gos_rt_shared_box_get",
+            "__gos_shared_box_set" => "gos_rt_shared_box_set",
+            "__gos_shared_box_lock" => "gos_rt_shared_box_lock",
+            "__gos_shared_box_store_unlock" => "gos_rt_shared_box_store_unlock",
+            "__gos_shared_box_unlock" => "gos_rt_shared_box_unlock",
+            _ => return None,
+        })
+    }
+
     pub(crate) fn lower_stdlib_free_call(
         &mut self,
         callee: &HirExpr,
@@ -904,6 +917,33 @@ impl<'a> Builder<'a> {
             self.set_current(next);
             self.fresh_results.insert(guard);
             return Some(guard);
+        }
+        // A `Shared` of a value wider than a word, which HIR lowering spells
+        // through these leaves with the value boxed in a one-element `Vec`.
+        // Each answers the type the call has, and a handle or a boxed value
+        // it answers is a share the caller owns.
+        if let Some(symbol) = Self::shared_box_symbol(joined.as_str()) {
+            let mut operands = Vec::with_capacity(args.len());
+            for arg in args {
+                let local = self.lower_expr(arg)?;
+                operands.push(Operand::Copy(Place::local(local)));
+            }
+            let dest = self.fresh(result_ty);
+            let next = self.new_block(span);
+            self.terminate(Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(symbol.to_string())),
+                args: operands,
+                destination: Place::local(dest),
+                target: Some(next),
+            });
+            self.set_current(next);
+            if matches!(
+                symbol,
+                "gos_rt_shared_box_new" | "gos_rt_shared_box_get" | "gos_rt_shared_box_lock"
+            ) {
+                self.fresh_results.insert(dest);
+            }
+            return Some(dest);
         }
         // An arm's release of the temporary `Option` / `Result` its `match`
         // reads, once the arm's bindings hold their own shares of the payload.

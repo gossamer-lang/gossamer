@@ -640,9 +640,9 @@ let zeros = #[0; 4]
 fn count(xs: [String]) -> i64 { xs.len() }
 let names: [String; 2] = ["m", "n"]
 count(names)
-let map = {"ada": 36, "grace": 37}
-let set = #{"compiler", "runtime"}
-let ordered: BTreeSet<String> = #{"compiler", "runtime"}
+let map = { "ada": 36, "grace": 37 }
+let set = #{ "compiler", "runtime" }
+let ordered: BTreeSet<String> = #{ "compiler", "runtime" }
 ```
 
 Different array lengths are different types and do not silently join to Vec.
@@ -3723,11 +3723,12 @@ transformation when the chain doesn't return from the enclosing fn.
 - `WaitGroup`: `WaitGroup::new()`, `add(n)`, `done()`, `wait()`,
   `wait_ctx(ctx) -> bool`.
 - `Barrier`: `Barrier::new(n)`, `wait()`.
-- `Shared<T>`, guarding one integer (`T` an integer type; any other type is
-  `GT0077`): `Shared::new(v)`, `get()`, `set(v)`, `with(f)`, which calls `f`
-  with the value under the lock and answers what `f` answers, and
-  `update(f)`, which stores what `f` answers and holds the lock across the
-  read and the write; a panic in `f` stores nothing and releases the lock.
+- `Shared<T>`, guarding a value of any type: `Shared::new(v)`, `get()`,
+  which answers a copy, `set(v)`, `with(f)`, which calls `f` with the value
+  under the lock and answers what `f` answers, and `update(f)`, which calls
+  `f` on a copy, stores what `f` answers, answers it, and holds the lock
+  across the read and the write; a panic in `f` stores nothing and releases
+  the lock, so the value is the one the update began with.
   `x.set(x.get() + 1)` takes the lock twice, so a write another goroutine
   makes in between is lost (`GL0066`).
 - `AtomicI64`, `AtomicI32`, `AtomicU64`, and `AtomicBool`, each holding a

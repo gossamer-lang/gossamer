@@ -799,6 +799,18 @@ impl TypeChecker<'_> {
         let err = self.tcx.dyn_error_ty();
         Some(self.result_adt_ty(vec, err))
     }
+    /// `sync::Shared<T>` guarding `guarded`, or the integer a `Shared` written
+    /// without its type argument guards.
+    pub(super) fn shared_ty(&mut self, guarded: Option<Ty>) -> Ty {
+        let def = gossamer_resolve::DefId::local(u32::MAX - 46);
+        self.tcx.register_def_name(def, "sync::Shared");
+        let guarded = guarded.unwrap_or_else(|| self.tcx.int_ty(IntTy::I64));
+        self.tcx.intern(TyKind::Adt {
+            def,
+            substs: crate::Substs::from_types([guarded]),
+        })
+    }
+
     pub(super) fn stdlib_handle_ty(&mut self, offset: u32, name: &str) -> Ty {
         let def = gossamer_resolve::DefId::local(u32::MAX - offset);
         self.tcx.register_def_name(def, name);
@@ -1570,6 +1582,15 @@ impl TypeChecker<'_> {
         arg_tys: &[Ty],
         span: Span,
     ) -> Option<Ty> {
+        if last == "new"
+            && matches!(
+                module.strip_prefix(&["std"]).unwrap_or(module),
+                ["sync", "Shared"] | ["Shared"]
+            )
+            && let [value] = arg_tys
+        {
+            return Some(self.shared_ty(Some(*value)));
+        }
         let (offset, owner) = Self::sync_handle_of_path(module)?;
         let handle = self.stdlib_handle_ty(offset, owner);
         if last != "new" {
@@ -1931,10 +1952,8 @@ impl TypeChecker<'_> {
         }
     }
 
-    /// Return type of a method on a `sync::Shared`.
-    ///
-    /// The guarded slot is one word that every tier reads back as an
-    /// integer, so that is what a read answers and what an update stores.
+    /// Return type of a method on a `sync::Shared<T>`: a read answers a `T`,
+    /// and an update stores the `T` its callback answers.
     pub(super) fn shared_method_ret(
         &mut self,
         method: &str,
@@ -1948,18 +1967,14 @@ impl TypeChecker<'_> {
         if self.tcx.def_name(def) != Some("sync::Shared") {
             return None;
         }
-        // A guarded type that is settled and not an integer is reported where
-        // the `Shared` is built (GT0077); its methods answer the error type so
-        // nothing downstream reports a second, misleading mismatch.
+        // The guarded type, once known; one not yet settled reads as the
+        // integer a `Shared` most often guards.
         let declared = substs
             .types()
             .first()
             .map(|t| self.infer.resolve(self.tcx, *t))
             .filter(|t| self.is_concrete(*t));
-        let elem = match declared {
-            Some(t) if !matches!(self.tcx.kind_of(t), TyKind::Int(_)) => self.tcx.error_ty(),
-            _ => self.tcx.int_ty(IntTy::I64),
-        };
+        let elem = declared.unwrap_or_else(|| self.tcx.int_ty(IntTy::I64));
         match method {
             "get" => Some(elem),
             "set" => {

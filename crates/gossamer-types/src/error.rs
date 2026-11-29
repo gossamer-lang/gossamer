@@ -1474,13 +1474,6 @@ pub enum TypeError {
         /// Aggregate referent type.
         ty: String,
     },
-    /// `sync::Shared::new` was handed a value whose type the guarded slot
-    /// cannot carry on every tier.
-    #[error("`sync::Shared` cannot guard a `{ty}`")]
-    SharedPayloadUnsupported {
-        /// The type offered to `Shared::new`.
-        ty: String,
-    },
     /// A call omitted `&mut` for a parameter that may modify its argument.
     /// Mutable access must be visible at the call site as `&mut place`.
     #[error(
@@ -1713,7 +1706,6 @@ impl TypeError {
             Self::ReferencePatternAggregateUnsupported { .. } => {
                 "reference-pattern-aggregate-unsupported"
             }
-            Self::SharedPayloadUnsupported { .. } => "shared-payload-unsupported",
             Self::MutableArgumentRequiresReference { .. } => "mutable-argument-requires-reference",
             Self::MutReferenceToValueParameter { .. } => "mut-reference-to-value-parameter",
             Self::BindingStructUndeclared { .. } => "binding-struct-undeclared",
@@ -1844,7 +1836,6 @@ impl TypeError {
             Self::ReferenceEscapeUnsupported { .. } => "GT0052",
             Self::BorrowedPlaceConflict { .. } => "GT0053",
             Self::ReferencePatternAggregateUnsupported { .. } => "GT0054",
-            Self::SharedPayloadUnsupported { .. } => "GT0077",
             Self::MutableArgumentRequiresReference { .. } => "GT0046",
             Self::MutReferenceToValueParameter { .. } => "GT0121",
             Self::BindingStructUndeclared { .. } => "GT0122",
@@ -2971,15 +2962,6 @@ impl TypeDiagnostic {
                     .with_help("bind the reference itself, then access its elements or fields")
                     .with_note(
                         "reference-pattern destructuring is limited to scalar referents in Gossamer",
-                    );
-            }
-            TypeError::SharedPayloadUnsupported { .. } => {
-                out = out
-                    .with_help(
-                        "keep one `Shared` per integer field; hand a goroutine any other value as a spawned closure's capture, or send it on a channel",
-                    )
-                    .with_note(
-                        "the guarded slot is one word on every tier, and only an integer has the same reading in the bytecode VM and in compiled code",
                     );
             }
             TypeError::MutableArgumentRequiresReference { argument } => {

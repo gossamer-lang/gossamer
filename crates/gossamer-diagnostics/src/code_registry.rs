@@ -889,6 +889,14 @@ pub const REGISTRY: &[(&str, &str)] = &[
             names that mean different things spellings that read differently.",
     ),
     (
+        "GP0072",
+        "A function was declared without a body outside a trait and an\n\
+            `extern` block. A trait's required method states a signature each\n\
+            impl fills in, and an `extern` function's body lives in the\n\
+            foreign library; any other function needs its body in braces,\n\
+            since a call to it has nothing to run.",
+    ),
+    (
         "GR0001",
         "A name used in source could not be resolved to a declaration.\n\
                      Check the spelling, whether a `use` brings the name into scope,\n\
@@ -1569,14 +1577,6 @@ pub const REGISTRY: &[(&str, &str)] = &[
             `&mut seq[a..b]` to a `&mut [T]` parameter to write through it.",
     ),
     (
-        "GT0077",
-        "`sync::Shared` guards one word, and only an integer is read the\n\
-            same way from that word by the bytecode VM and by compiled code.\n\
-            Keep one `Shared` per integer field, hand a goroutine any other\n\
-            value as a spawned closure's capture, and send values back and\n\
-            forth on a channel.",
-    ),
-    (
         "GT0078",
         "An assignment targets an expression that names no place. Only a\n\
             binding, a field, an index, or a dereference is writable - a\n\
@@ -1901,7 +1901,7 @@ pub const REGISTRY: &[(&str, &str)] = &[
             runs on another goroutine, so it takes a snapshot of each capture\n\
             where the `spawn` is written, and the write changes only the\n\
             goroutine's snapshot. Answer the value through `join()`, send it on a\n\
-            channel, or share an integer through a `sync::Shared`.",
+            channel, or keep it in a `sync::Shared`.",
     ),
     (
         "GT0115",

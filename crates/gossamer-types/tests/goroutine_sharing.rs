@@ -186,12 +186,19 @@ fn main() {
     );
 }
 
-/// The guarded slot is one word every tier reads back as an integer, so a
-/// payload without that agreement is refused rather than compiling on one
-/// tier and failing to lower on another.
+/// A `Shared` guards a value of any type: a payload wider than the integer
+/// word, or an annotation naming one, checks without a diagnostic.
 #[test]
-fn a_shared_payload_the_slot_cannot_carry_is_rejected() {
-    for payload in ["#[1, 2]", "\"text\"", "true", "'c'", "1.5"] {
+fn a_shared_payload_of_any_type_is_accepted() {
+    for payload in [
+        "#[1, 2]",
+        "\"text\"",
+        "true",
+        "'c'",
+        "1.5",
+        "(1, \"a\")",
+        "Some(3)",
+    ] {
         let source = format!(
             r"
 use std::sync
@@ -204,33 +211,30 @@ fn main() {{
         );
         let codes = codes(&source);
         assert!(
-            codes.iter().any(|c| c == "GT0077"),
-            "expected GT0077 for {payload}, got {codes:?}"
+            codes.is_empty(),
+            "expected no diagnostics for {payload}, got {codes:?}"
         );
     }
 }
 
-/// A `Shared<T>` annotation naming a type the slot cannot carry is refused
-/// where it is written, and its uses report nothing further.
+/// A `Shared<T>` annotation types its uses with `T`: a read answers the
+/// guarded type, and an update's callback takes it.
 #[test]
-fn a_shared_annotation_the_slot_cannot_carry_is_its_only_error() {
+fn a_shared_annotation_types_its_value() {
     let source = r#"
 use std::sync::Shared
 
 fn main() {
     let m: Shared<Map<i64, String>> = Shared::new(Map::new())
-    let mut copy = m.get()
-    copy[1] = "a"
-    m.set(copy)
+    let _ = m.update(|mut copy| {
+        copy[1] = "a"
+        copy
+    })
     println(f"{m.get().get(1)}")
 }
 "#;
     let codes = codes(source);
-    assert!(!codes.is_empty(), "expected GT0077");
-    assert!(
-        codes.iter().all(|c| c == "GT0077"),
-        "only GT0077, got {codes:?}"
-    );
+    assert!(codes.is_empty(), "expected no diagnostics, got {codes:?}");
 }
 
 #[test]

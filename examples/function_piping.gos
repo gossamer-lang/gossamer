@@ -30,7 +30,7 @@ fn double(x: i64) -> i64 { x * 2 }
 
 fn add(a: i64, b: i64) -> i64 { a + b }
 
-fn clamp(lo: i64, hi: i64, x: i64) -> i64 {
+fn bound(lo: i64, hi: i64, x: i64) -> i64 {
     if x < lo { lo } else if x > hi { hi } else { x }
 }
 
@@ -38,12 +38,12 @@ fn split_words(s: String) -> Vec<String> {
     s.trim().to_lowercase().split(" ")
 }
 
-// Arithmetic chain: 3 -> double -> add 10 -> clamp to [0, 100].
-let n = 3 |> double |> |v| add(10, v) |> |v| clamp(0, 100, v)
+// Arithmetic chain: 3 -> double -> add 10 -> bound to [0, 100].
+let n = 3 |> double |> |v| add(10, v) |> |v| bound(0, 100, v)
 println(f"arithmetic: {n}")
 
 // Equivalent nested form - what the pipe saves the reader.
-let same = clamp(0, 100, add(10, double(3)))
+let same = bound(0, 100, add(10, double(3)))
 println(f"nested: {same}")
 
 // Methods chain on their own; the pipe is not involved.

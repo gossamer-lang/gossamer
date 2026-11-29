@@ -555,8 +555,9 @@ mod comptime_gate_tests {
         // parsing included), the zone database the `time`
         // leaves read is compiled in, a parallel adapter's leaf is a
         // callback GT0090 has already proven pure, a window check compares
-        // the bounds it is handed, and a serde step reads or writes the
-        // document text it is handed.
+        // the bounds it is handed, a serde step reads or writes the
+        // document text it is handed, and a `Shared`'s boxed leaves hold the
+        // value they are handed, as the rest of `sync` does.
         let pure_prefixes: &[&str] = &[
             "__gos_codegen",
             "__gos_debug_quote",
@@ -577,6 +578,7 @@ mod comptime_gate_tests {
             "__gos_release_scrutinee",
             "__gos_run_cleanups",
             "__gos_serde_",
+            "__gos_shared_box_",
             "__gos_strconv_",
             "__gos_tar_",
             "__gos_template_",
