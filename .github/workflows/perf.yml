@@ -23,7 +23,7 @@ jobs:
       # invocation, eliminating the rust-src download race.
       RUSTUP_TOOLCHAIN: 1.95.0
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@1.95.0
 
@@ -265,7 +265,7 @@ jobs:
       CARGO_TERM_COLOR: always
       RUSTUP_TOOLCHAIN: 1.95.0
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install LLVM (Linux)
         if: runner.os == 'Linux'

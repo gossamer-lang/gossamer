@@ -3,7 +3,7 @@
 //! 2000-line hard limit defined in `GUIDELINES.md`.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 
@@ -180,6 +180,80 @@ fn stdlib_pages() -> Vec<(String, String)> {
         .collect()
 }
 
+/// A page under `dir` that `--emit-stdlib` once wrote and no longer
+/// produces: it opens with the generated `heading` (`` # `std:: `` or
+/// `` # `lang:: ``) and its slug is not among `live`, the pages this
+/// command writes and the pages `gos feature-status` expects for its
+/// entries.
+struct StalePage {
+    path: PathBuf,
+    /// Prose below [`HANDWRITTEN_MARKER`], which is never removed for the
+    /// author: the page is reported instead.
+    handwritten: bool,
+}
+
+/// The slugs of `pages` and of the pages `gos feature-status` expects for its
+/// entries under `prefix`.
+fn live_slugs(prefix: &str, pages: &[(String, String)]) -> Vec<String> {
+    pages
+        .iter()
+        .map(|(slug, _)| slug.clone())
+        .chain(
+            gossamer_std::manifest::FEATURE_STATUS
+                .iter()
+                .filter_map(|feature| feature.path.strip_prefix(prefix))
+                .map(|rest| rest.replace("::", "_")),
+        )
+        .collect()
+}
+
+/// Removes each stale page that holds no hand-maintained prose, and names
+/// the ones that do.
+fn remove_stale_pages(stale: &[StalePage]) -> Result<()> {
+    for page in stale {
+        if page.handwritten {
+            outln!(
+                "doc: {} is no longer generated and keeps hand-maintained prose; \
+                 remove it or move the prose",
+                page.path.display()
+            );
+        } else {
+            fs::remove_file(&page.path)
+                .with_context(|| format!("removing {}", page.path.display()))?;
+            outln!(
+                "doc: removed {}, which nothing generates any more",
+                page.path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn stale_pages(dir: &Path, heading: &str, live: &[String]) -> Vec<StalePage> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut stale: Vec<StalePage> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .filter(|path| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| !live.iter().any(|slug| slug == stem))
+        })
+        .filter_map(|path| {
+            let page = fs::read_to_string(&path).ok()?;
+            page.starts_with(heading).then(|| StalePage {
+                handwritten: page.contains(HANDWRITTEN_MARKER),
+                path,
+            })
+        })
+        .collect();
+    stale.sort_by(|a, b| a.path.cmp(&b.path));
+    stale
+}
+
 /// Emits one Markdown page per stdlib module under `out_dir`, plus
 /// one page per documented language feature under a sibling
 /// `language/` directory derived from `out_dir`'s parent. Both
@@ -189,7 +263,9 @@ fn stdlib_pages() -> Vec<(String, String)> {
 /// committed pages are compared against the would-be output
 /// and a mismatch returns an error (non-zero exit suitable
 /// for CI). The check covers both the stdlib and language
-/// directories.
+/// directories, and a generated page no module or feature produces
+/// any more is drift too. Emitting removes such a page unless it holds
+/// hand-maintained prose, which it names instead.
 pub(crate) fn cmd_emit_stdlib(out_dir: &Path, check: bool) -> Result<()> {
     let stdlib_pages = stdlib_pages();
     let mut language_pages = gossamer_std::manifest::render_all_language_docs();
@@ -204,6 +280,12 @@ pub(crate) fn cmd_emit_stdlib(out_dir: &Path, check: bool) -> Result<()> {
         || Path::new("language").to_path_buf(),
         |p| p.join("language"),
     );
+    let mut stale = stale_pages(out_dir, "# `std::", &live_slugs("std::", &stdlib_pages));
+    stale.extend(stale_pages(
+        &language_dir,
+        "# `lang::",
+        &live_slugs("lang::", &language_pages),
+    ));
     if check {
         let mut drift: Vec<String> = unresolved_doc_paths()
             .into_iter()
@@ -223,6 +305,11 @@ pub(crate) fn cmd_emit_stdlib(out_dir: &Path, check: bool) -> Result<()> {
                 drift.push(format!("{}", path.display()));
             }
         }
+        drift.extend(
+            stale
+                .iter()
+                .map(|page| format!("{} (nothing generates it any more)", page.path.display())),
+        );
         let total = stdlib_pages.len() + language_pages.len();
         if drift.is_empty() {
             outln!("doc: stdlib + language docs in sync ({total} pages)");
@@ -250,6 +337,7 @@ pub(crate) fn cmd_emit_stdlib(out_dir: &Path, check: bool) -> Result<()> {
             fs::write(&path, merge_handwritten(body, &on_disk))
                 .with_context(|| format!("writing {}", path.display()))?;
         }
+        remove_stale_pages(&stale)?;
         outln!(
             "doc: wrote {} stdlib pages to {}, {} language pages to {}",
             stdlib_pages.len(),

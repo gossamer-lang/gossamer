@@ -699,27 +699,6 @@ impl TypeChecker<'_> {
             ExprKind::Path(path) => self.check_path_expr(expr.id, path, expr.span, expected),
             ExprKind::Call { callee, args } => {
                 let ty = self.check_call(callee, args, expected);
-                if let ExprKind::Path(path) = &callee.kind
-                    && let Some(last) = path.segments.last()
-                {
-                    // The guarded slot is one word that every tier reads
-                    // back as an integer. A payload without that agreement
-                    // is refused here rather than compiling on one tier and
-                    // failing to lower on another.
-                    if last.name.name == "new"
-                        && path
-                            .segments
-                            .iter()
-                            .any(|segment| segment.name.name == "Shared")
-                        && let Some(arg) = args.first()
-                        && let Some(arg_ty) = self.table.get(arg.id)
-                    {
-                        // Judged once inference has settled: a numeric
-                        // literal is still an open variable here, and
-                        // whether it lands on an integer decides the answer.
-                        self.deferred_shared_payloads.push((arg_ty, arg.span));
-                    }
-                }
                 // A non-generic tuple-variant constructor call is its
                 // enum: unify so bindings (`let p = Sign::Pos(7)`) carry
                 // the nominal type operator dispatch resolves against.
@@ -1009,11 +988,7 @@ impl TypeChecker<'_> {
                     if matches!(self.tcx.kind_of(resolved_probe), TyKind::Var(_))
                         && path_tail == Some("Response")
                     {
-                        let def = gossamer_resolve::DefId::local(u32::MAX - 5);
-                        let response_ty = self.tcx.intern(TyKind::Adt {
-                            def,
-                            substs: crate::Substs::new(),
-                        });
+                        let response_ty = self.http_response_ty();
                         let s = self.tcx.string_ty();
                         let pair = self.tcx.intern(TyKind::Tuple(vec![s, s]));
                         let headers_ty = self.tcx.intern(TyKind::Vec(pair));

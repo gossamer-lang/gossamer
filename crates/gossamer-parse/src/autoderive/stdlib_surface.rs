@@ -2060,7 +2060,10 @@ fn already_imports(uses: &[UseDecl], segs: &[&str]) -> bool {
     // -import diagnostic on perfectly valid user code. Compare the
     // bound name, not the full path.
     let bound = segs.last().copied().unwrap_or_default();
-    uses.iter().any(|u| {
+    // The injected import sits at the unit root, where the generated code
+    // that needs it is reached from; one hoisted out of a `mod` body binds
+    // the name inside that module only.
+    uses.iter().filter(|u| u.module.is_empty()).any(|u| {
         if let Some(alias) = &u.alias {
             return alias.name == bound;
         }

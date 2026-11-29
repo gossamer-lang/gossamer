@@ -1040,6 +1040,23 @@ pub(super) fn lower_intrinsic_call_collections(
             let cap = builder.ins().iconst(types::I64, count);
             let call = builder.ins().call(fref, &[k, v, cap]);
             let map_ptr = builder.inst_results(call)[0];
+            // A `BTreeMap` takes its ordered storage while it is still empty,
+            // so the entries below land in the ordered tree.
+            if name.ends_with("BTreeMap::from") {
+                let unsigned = i64::from(matches!(
+                    tcx.kind_of(*key_ty),
+                    TyKind::Int(gossamer_types::IntTy::U64 | gossamer_types::IntTy::Usize)
+                ));
+                let order_fn = intrinsics.extern_fn(
+                    module,
+                    "gos_rt_map_set_ordered",
+                    &[ptr_ty, types::I64],
+                    &[],
+                )?;
+                let order_ref = module.declare_func_in_func(order_fn, builder.func);
+                let flag = builder.ins().iconst(types::I64, unsigned);
+                builder.ins().call(order_ref, &[map_ptr, flag]);
+            }
 
             let base =
                 lower_place_address(module, builder, locals, body, tcx, arg_place, intrinsics)?;

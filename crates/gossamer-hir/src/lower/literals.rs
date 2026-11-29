@@ -313,6 +313,16 @@ impl Lowerer<'_> {
         )
     }
 
+    /// The type a map literal of `map_ty` is built as: `BTreeMap` for an
+    /// ordered map, `Map` otherwise.
+    fn map_literal_owner(&self, map_ty: Ty) -> &'static str {
+        use gossamer_types::TyKind;
+        match self.tcx.kind(map_ty) {
+            Some(TyKind::HashMap { ordered: true, .. }) => "BTreeMap",
+            _ => "Map",
+        }
+    }
+
     /// Builds `{ let mut m = Map::new(); m.insert(k, v); ...; m }` for a map
     /// whose values are aggregates.
     fn lower_map_literal_by_insert(
@@ -332,7 +342,10 @@ impl Lowerer<'_> {
                     span,
                     ty: self.error_ty(),
                     kind: HirExprKind::Path {
-                        segments: vec![Ident::new("Map"), Ident::new("new")],
+                        segments: vec![
+                            Ident::new(self.map_literal_owner(map_ty)),
+                            Ident::new("new"),
+                        ],
                         def: None,
                     },
                 }),
@@ -526,7 +539,10 @@ impl Lowerer<'_> {
             span,
             ty: self.error_ty(),
             kind: HirExprKind::Path {
-                segments: vec![Ident::new("Map"), Ident::new("from")],
+                segments: vec![
+                    Ident::new(self.map_literal_owner(map_ty)),
+                    Ident::new("from"),
+                ],
                 def: None,
             },
         };

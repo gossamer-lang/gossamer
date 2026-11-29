@@ -26,7 +26,7 @@ jobs:
     runs-on: ${{ inputs.os }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/rust-test-setup
         with:
           cache-key: debug
@@ -62,7 +62,7 @@ jobs:
       matrix:
         suite: [general-0, general-1, general-2, parity-0-1, parity-2-3, parity-4-5]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       # The shards compile nothing of the workspace, but the binding fixtures
       # build their crates with Cargo and `gos build` drives opt / llc.
       - uses: ./.github/actions/rust-test-setup

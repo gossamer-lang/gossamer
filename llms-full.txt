@@ -59,8 +59,8 @@ enum Shape {
 impl Area for Shape {
     fn area(&self) -> f64 {
         match self {
-            Shape::Circle(r) => PI * r * r,
-            Shape::Rect { w, h } => w * h,
+            Shape::Circle(r) => PI * r * r
+            Shape::Rect { w, h } => w * h
         }
     }
 }
@@ -100,7 +100,7 @@ about values.
   writes reach them, whatever the type (`xs.for_each(|x| count += x)`). No
   `move`. A spawned closure is the exception: it takes a snapshot of each
   capture at the spawn, and writing one inside it is GT0114 - answer the
-  value through `join()`, a channel, or a `sync::Shared` (one integer). A closure stored
+  value through `join()`, a channel, or a `sync::Shared`. A closure stored
   in the value it captures (`o.callback = Some(|| o.x)`) is a cycle never
   freed (GL0063): capture it weakly, `[weak o] || ..`, where `o` in the body
   is an `Option` (`None` once the value is gone).
@@ -376,7 +376,7 @@ parameter is the slot the value fills: `x |> |v| f(a, v)` is `f(a, x)`.
 There is no `$`.
 
 ```gossamer
-let n = 3 |> double |> |v| add(10, v) |> |v| clamp(0, 100, v)
+let n = 3 |> double |> |v| add(10, v) |> |v| bound(0, 100, v)
 let shout = "  Hi  ".trim().to_lowercase() |> exclaim
 ```
 
@@ -463,22 +463,43 @@ fn main() {
   while a panic unwinds is poisoned: every later `lock()` panics naming
   that panic.
 
-```gossamer
-use std::sync::{Mutex, Shared}
+- State that goroutines share and that must change together lives in one
+  `sync::Shared<T>`, of any type. `update` runs its closure on a copy under
+  the lock and stores the copy only when the closure returns, so a panic
+  inside leaves the old value and the lock free for the next goroutine: a
+  half-done change never lands. `get()` answers a copy, `set(v)` replaces
+  the value, `with(f)` reads it under the lock. Read-modify-write through
+  `update`, never `x.set(x.get() + 1)`, which loses concurrent writes
+  (GL0066).
 
-fn withdraw(lock: Mutex, balance: Shared<i64>, amount: i64) -> bool {
-    let guard = lock.lock()
-    if amount > balance.get() { return false }
-    balance.update(|b| b - amount)
-    true
+```gossamer
+use std::sync::Shared
+
+struct Ledger {
+    debits: i64
+    credits: i64
+}
+
+fn post(ledger: Shared<Ledger>, amount: i64) -> Ledger {
+    ledger.update(|mut l| {
+        l.debits += amount
+        l.credits += amount
+        l
+    })
+}
+
+fn main() {
+    let ledger = Shared::new(Ledger { debits: 0, credits: 0 })
+    let worker = spawn(|| post(ledger, 50))
+    let _ = worker.join()
+    let l = ledger.get()
+    println(f"{l.debits} {l.credits}")
 }
 ```
 
-- `std::sync` has `Mutex`, `RwLock`, atomics, `WaitGroup`, `Once`, and
-  `Shared<i64>`, one integer under a lock: read-modify-write it with
-  `x.update(|n| n + 1)`, never `x.set(x.get() + 1)`, which loses concurrent
-  writes (GL0066); `sync::with_timeout(f, ms)`, `sync::shield(f)`. There is
-  no OS-thread spawn API.
+- `std::sync` also has `Mutex` (a lock around code, not a value), `RwLock`,
+  atomics, `WaitGroup`, and `Once`; `sync::with_timeout(f, ms)`,
+  `sync::shield(f)`. There is no OS-thread spawn API.
 - Worker threads start as goroutines call for them, up to one per core
   (`runtime::set_max_procs(n)` sets the cap, as Go's `GOMAXPROCS`), and an
   idle program's threads sleep, so a daemon costs no CPU between events.
@@ -544,12 +565,9 @@ Discover signatures with `hover` / `gos doc std::<module>`. Areas:
   tls::ServerConfig::new(cert, key, client_ca: Some(ca))?, handler)`), `http::websocket`, `mime`, and
   `text::template` / `html::template` (`Template::parse(src)?` then
   `t.render(value)?`, Go template syntax; a missing field is an `Err`;
-  `html::template` escapes by context). HTML parsing into a browser-shaped
-  tree is the `html-parsing-gos` package (`html_parsing::parse(text)?`,
-  `html_parsing::select(text, "a[href]")?`), not std.
-  Sessions, CSRF checks, JWTs, field validation, and HTTP/3 are the
-  `web-gos` package (`use web::{session, csrf, jwt, validate, h3}`), and
-  tracing is `trace-gos` (`use trace`), not std.
+  `html::template` escapes by context). HTML parsing into a tree,
+  sessions, CSRF checks, JWTs, field validation, HTTP/3, and tracing are
+  not in std.
 - Terminal: `term` (`is_terminal(fd)` tests the descriptor it is given;
   `size`, `enter_raw`, `read_input`, and `resized` take one optionally,
   `STDOUT` for `size` / `resized` and `STDIN` otherwise). A descriptor is an

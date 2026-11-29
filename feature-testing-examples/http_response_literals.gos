@@ -1,0 +1,28 @@
+// An `http::Response` literal builds the std handle wherever it is written,
+// with or without an annotation, and its fields read the same off a binding,
+// a call's result, or an unwrapped `Result`. Identical on every tier.
+use std::http
+
+fn made(status: i64) -> http::Response {
+    http::Response { status: status, body: "made", content_type: "text/plain" }
+}
+
+fn wrapped() -> Result<http::Response, String> {
+    Ok(http::Response { status: 201, body: [65, 66], content_type: "application/octet-stream" })
+}
+
+fn main() {
+    let plain = http::Response { status: 200, body: "hello", content_type: "text/plain" }
+    println(f"{plain.status} {plain.body} {plain.content_type}")
+
+    http::Response { status: 204, body: "", content_type: "text/plain" }
+
+    println(f"{made(202).status} {made(203).body}")
+
+    let r = wrapped()
+    println(f"{r.unwrap().status} {wrapped().unwrap().content_type}")
+
+    let annotated: http::Response = http::Response { status: 404, body: "gone", content_type: "text/plain" }
+    let header = annotated.with_header("x-kind", "missing")
+    println(f"{header.status} {header.headers.len()}")
+}

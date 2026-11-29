@@ -178,3 +178,153 @@ pub unsafe extern "C-unwind" fn gos_rt_shared_update(
         next
     })
 }
+
+// A `Shared<T>` whose value is wider than a word guards the one-element
+// `Vec<T>` the value is boxed in, holding a share of it: a read answers a
+// share of its own, and a write releases the share of the vector it
+// replaces. An update takes the lock in one call and gives it back in
+// another, with the program's own code between, so a panic there leaves the
+// guarded vector as it was and the release that runs while it unwinds frees
+// the lock without storing anything.
+
+/// `Shared::new(value)` for a value boxed in the one-element vector `boxed`.
+///
+/// # Safety
+///
+/// `boxed` is a live `Vec` handle the caller keeps its own share of.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_shared_box_new(boxed: *mut super::vec::GosVec) -> *mut GosShared {
+    ffi_entry!({
+        // SAFETY: `boxed` is a live vector (caller); the slot takes a share.
+        unsafe { super::vec::gos_rt_vec_retain(boxed) };
+        super::rc::alloc_managed(GosShared {
+            inner: parking_lot::Mutex::new(boxed as i64),
+            last_release_gid: AtomicI64::new(-1),
+        })
+    })
+}
+
+/// The boxed value a `Shared` guards, as a share of its own.
+///
+/// # Safety
+///
+/// `shared` is null or a handle `gos_rt_shared_box_new` answered.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_shared_box_get(shared: *mut GosShared) -> *mut super::vec::GosVec {
+    ffi_entry!({
+        if shared.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: `shared` is a live handle (caller).
+        let shared = unsafe { &*shared };
+        let guard = shared.inner.lock();
+        let boxed = *guard as *mut super::vec::GosVec;
+        // SAFETY: the slot holds a live vector, shared with the caller here.
+        unsafe { super::vec::gos_rt_vec_retain(boxed) };
+        drop(guard);
+        shared.record_acquire();
+        boxed
+    })
+}
+
+/// Replaces the boxed value a `Shared` guards with `boxed`.
+///
+/// # Safety
+///
+/// `shared` is null or a handle `gos_rt_shared_box_new` answered, and
+/// `boxed` a live `Vec` the caller keeps its own share of.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_shared_box_set(
+    shared: *mut GosShared,
+    boxed: *mut super::vec::GosVec,
+) {
+    ffi_entry!({
+        if shared.is_null() {
+            return;
+        }
+        // SAFETY: `shared` is a live handle (caller).
+        let shared = unsafe { &*shared };
+        // SAFETY: `boxed` is a live vector (caller); the slot takes a share.
+        unsafe { super::vec::gos_rt_vec_retain(boxed) };
+        let old = std::mem::replace(&mut *shared.inner.lock(), boxed as i64);
+        shared.record_release();
+        // SAFETY: `old` is the share the slot held, given up here.
+        unsafe { super::map::gos_rt_vec_free(old as *mut super::vec::GosVec) };
+    });
+}
+
+/// Takes the lock of a `Shared` and answers a share of the boxed value it
+/// guards. The lock stays held until `gos_rt_shared_box_store_unlock` or
+/// `gos_rt_shared_box_unlock`.
+///
+/// # Safety
+///
+/// `shared` is null or a handle `gos_rt_shared_box_new` answered.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_shared_box_lock(shared: *mut GosShared) -> *mut super::vec::GosVec {
+    ffi_entry!({
+        if shared.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: `shared` is a live handle (caller).
+        let shared = unsafe { &*shared };
+        let guard = shared.inner.lock();
+        let boxed = *guard as *mut super::vec::GosVec;
+        // The hold outlives this call; one of the two releases below ends it.
+        std::mem::forget(guard);
+        // SAFETY: the slot holds a live vector, shared with the caller here.
+        unsafe { super::vec::gos_rt_vec_retain(boxed) };
+        shared.record_acquire();
+        boxed
+    })
+}
+
+/// Stores `boxed` as the value a `Shared` guards and gives back the lock
+/// `gos_rt_shared_box_lock` took.
+///
+/// # Safety
+///
+/// `shared` is null or a handle whose lock the caller holds through
+/// `gos_rt_shared_box_lock`, and `boxed` a live `Vec` the caller keeps its
+/// own share of.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_shared_box_store_unlock(
+    shared: *mut GosShared,
+    boxed: *mut super::vec::GosVec,
+) {
+    ffi_entry!({
+        if shared.is_null() {
+            return;
+        }
+        // SAFETY: `shared` is a live handle (caller).
+        let shared = unsafe { &*shared };
+        // SAFETY: `boxed` is a live vector (caller); the slot takes a share.
+        unsafe { super::vec::gos_rt_vec_retain(boxed) };
+        // SAFETY: the caller holds the lock, so nothing else reaches the slot.
+        let old = unsafe { std::ptr::replace(shared.inner.data_ptr(), boxed as i64) };
+        shared.record_release();
+        // SAFETY: the caller's hold is the one `gos_rt_shared_box_lock` took.
+        unsafe { shared.inner.force_unlock() };
+        // SAFETY: `old` is the share the slot held, given up here.
+        unsafe { super::map::gos_rt_vec_free(old as *mut super::vec::GosVec) };
+    });
+}
+
+/// Gives back the lock `gos_rt_shared_box_lock` took, storing nothing.
+///
+/// # Safety
+///
+/// `shared` is null or a handle whose lock the caller holds through
+/// `gos_rt_shared_box_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_shared_box_unlock(shared: *mut GosShared) {
+    ffi_entry!({
+        if shared.is_null() {
+            return;
+        }
+        // SAFETY: `shared` is a live handle (caller).
+        let shared = unsafe { &*shared };
+        // SAFETY: the caller's hold is the one `gos_rt_shared_box_lock` took.
+        unsafe { shared.inner.force_unlock() };
+    });
+}

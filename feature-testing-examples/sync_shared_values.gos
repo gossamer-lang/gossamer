@@ -1,0 +1,107 @@
+// `sync::Shared<T>` guards a value of any type, not only an integer: every
+// read and write is taken under one lock, and `update` stores what its
+// callback answers only when the callback returns, so a panic inside it
+// leaves the value as it was and the lock free for the next goroutine.
+// Bit-identical on the VM, Cranelift, and LLVM tiers.
+use std::sync::Shared
+
+struct Ledger {
+    debits: i64
+    credits: i64
+}
+
+enum Phase {
+    Idle
+    Running(String)
+}
+
+fn post(ledger: Shared<Ledger>, amount: i64) -> Ledger {
+    ledger.update(|mut l| {
+        l.debits += amount
+        if amount > 100 {
+            panic("refused")
+        }
+        l.credits += amount
+        l
+    })
+}
+
+fn balanced(l: Ledger) -> String {
+    if l.debits == l.credits { "balanced" } else { "unbalanced" }
+}
+
+fn main() {
+    let ledger = Shared::new(Ledger { debits: 0, credits: 0 })
+    let after = post(ledger, 50)
+    println(f"update answers the stored value: {after.debits} {after.credits}")
+    let worker = spawn(|| post(ledger, 500))
+    println(f"worker failed: {worker.join().is_err()}")
+    let l = ledger.get()
+    println(f"after the panic: {l.debits} {l.credits} {balanced(l)}")
+    let again = post(ledger, 25)
+    println(f"the lock is free again: {again.debits} {again.credits}")
+
+    let counter = Shared::new(Ledger { debits: 0, credits: 0 })
+    let mut workers = #[]
+    for _ in 0..8 {
+        workers.push(spawn(|| {
+            for _ in 0..500 {
+                let _ = counter.update(|mut c| {
+                    c.debits += 1
+                    c.credits += 1
+                    c
+                })
+            }
+        }))
+    }
+    for w in workers {
+        let _ = w.join()
+    }
+    let total = counter.get()
+    println(f"8 goroutines x 500 updates: {total.debits} {total.credits}")
+
+    let names = Shared::new(#["a"])
+    let _ = names.update(|mut v| {
+        v.push("b")
+        v
+    })
+    let longest = names.with(|v| v.len())
+    println(f"vec: {names.get()} len {longest}")
+
+    let text = Shared::new("start")
+    text.set("replaced")
+    let _ = text.update(|s| s + "!")
+    println(f"string: {text.get()}")
+
+    let scores = Shared::new({ "ada": 1 })
+    let _ = scores.update(|mut m| {
+        m["bob"] = 2
+        m
+    })
+    let bob = scores.with(|m| m["bob"])
+    println(f"map: {scores.get().len()} entries, bob {bob}")
+
+    let pair = Shared::new((1, "one"))
+    let _ = pair.update(|p| (p.0 + 1, "two"))
+    println(f"tuple: {pair.get()}")
+
+    let maybe: Shared<Option<String>> = Shared::new(None)
+    maybe.set(Some("here"))
+    println(f"option: {maybe.get():?}")
+
+    let wide = Shared::new(i128::MAX)
+    let _ = wide.update(|n| n - 1)
+    println(f"i128: {wide.get()}")
+
+    let phase = Shared::new(Phase::Idle)
+    phase.set(Phase::Running("job"))
+    let label = phase.with(|p| match p {
+        Phase::Idle => "idle"
+        Phase::Running(name) => name
+    })
+    println(f"enum: {label}")
+
+    let hits = Shared::new(0)
+    let _ = hits.update(|n| n + 1)
+    println(f"i64 as before: {hits.get()}")
+}

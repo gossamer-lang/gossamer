@@ -729,44 +729,13 @@ impl<'a> Builder<'a> {
             return Some(field_local);
         }
 
-        // A struct recorded through a `local_struct` tag: resolve the field
-        // name to a positional `Field(idx)` against the registered shape BEFORE
-        // the JsonValue fallback fires - otherwise a typechecker-opaque ADT
-        // routes through `gos_rt_json_get`.
-        if let Some(struct_name) = self.local_struct.get(&receiver_local).cloned() {
-            if let Some(order) = self.structs.get(&struct_name).cloned() {
-                if let Some(idx) = order.iter().position(|f| f == name.name.as_str()) {
-                    let dest = self.fresh(ty);
-                    self.emit_assign(
-                        Place::local(dest),
-                        Rvalue::Use(Operand::Copy(Place {
-                            local: receiver_local,
-                            projection: vec![crate::ir::Projection::Field(
-                                u32::try_from(idx).unwrap_or(0),
-                            )],
-                        })),
-                        span,
-                    );
-                    return Some(dest);
-                }
-            }
-        }
-
-        // `value.field` on a `json::Value` receiver - rewrite to a
-        // runtime `gos_rt_json_get(value, "field")` call. The
-        // result is itself a `json::Value` that downstream code
-        // chains further field access / cast through.
-        if self.is_json_value_ty(receiver.ty)
-            || self.is_json_value_ty(self.locals[receiver_local.0 as usize].ty)
-        {
-            return Some(self.emit_json_get(receiver_local, &name.name, span));
-        }
-
         // Runtime-kind-aware field access: stdlib types
         // (`http::Response`, `errors::Error`, …) expose
         // `.status`, `.body`, `.message`, `.cause` as
         // field-style access in source even though they're
-        // runtime-helper calls under the hood.
+        // runtime-helper calls under the hood. A handle's fields are never
+        // positional, so this comes before any struct-shape tag the
+        // receiver carries, as it does for a place receiver.
         let runtime_kind = self
             .receiver_local_from_path(receiver)
             .and_then(|l| self.local_runtime_kind.get(&l).copied())
@@ -861,6 +830,39 @@ impl<'a> Builder<'a> {
                 self.set_current(next);
                 return Some(dest);
             }
+        }
+
+        // A struct recorded through a `local_struct` tag: resolve the field
+        // name to a positional `Field(idx)` against the registered shape BEFORE
+        // the JsonValue fallback fires - otherwise a typechecker-opaque ADT
+        // routes through `gos_rt_json_get`.
+        if let Some(struct_name) = self.local_struct.get(&receiver_local).cloned() {
+            if let Some(order) = self.structs.get(&struct_name).cloned() {
+                if let Some(idx) = order.iter().position(|f| f == name.name.as_str()) {
+                    let dest = self.fresh(ty);
+                    self.emit_assign(
+                        Place::local(dest),
+                        Rvalue::Use(Operand::Copy(Place {
+                            local: receiver_local,
+                            projection: vec![crate::ir::Projection::Field(
+                                u32::try_from(idx).unwrap_or(0),
+                            )],
+                        })),
+                        span,
+                    );
+                    return Some(dest);
+                }
+            }
+        }
+
+        // `value.field` on a `json::Value` receiver - rewrite to a
+        // runtime `gos_rt_json_get(value, "field")` call. The
+        // result is itself a `json::Value` that downstream code
+        // chains further field access / cast through.
+        if self.is_json_value_ty(receiver.ty)
+            || self.is_json_value_ty(self.locals[receiver_local.0 as usize].ty)
+        {
+            return Some(self.emit_json_get(receiver_local, &name.name, span));
         }
 
         let struct_name = self
