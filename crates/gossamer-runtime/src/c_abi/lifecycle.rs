@@ -36,9 +36,11 @@ static READY: AtomicBool = AtomicBool::new(false);
 /// Held while the shutdown flag is tested and while a request for shutdown
 /// wakes the waiters, so a waiter that saw the flag clear is parked on
 /// [`SHUTDOWN_BEGUN`] before the wake can run.
+#[cfg(not(target_arch = "wasm32"))]
 static SHUTDOWN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Wakes [`await_shutdown`] when shutdown is requested.
+#[cfg(not(target_arch = "wasm32"))]
 static SHUTDOWN_BEGUN: parking_lot::Condvar = parking_lot::Condvar::new();
 
 /// Writes `payload` to `$NOTIFY_SOCKET` when the process runs under a
@@ -136,6 +138,7 @@ fn wake_shutdown_watchers() {
 
 /// Wakes every [`await_shutdown`] once shutdown has been requested; the
 /// scheduler calls it from each request.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn wake_shutdown_awaiters() {
     let _held = SHUTDOWN_LOCK.lock();
     SHUTDOWN_BEGUN.notify_all();

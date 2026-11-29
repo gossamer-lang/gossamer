@@ -150,13 +150,16 @@ fn signal_relay() -> Option<&'static signal_hook::iterator::Handle> {
 
 /// Runtime reactions to a signal, such as an HTTP server's graceful
 /// shutdown, run after the program's notifiers are woken.
+#[cfg(any(unix, windows))]
 static INTERNAL_ACTIONS: parking_lot::Mutex<Vec<InternalAction>> =
     parking_lot::Mutex::new(Vec::new());
 
 /// A signal number and what the runtime does when it arrives.
+#[cfg(any(unix, windows))]
 type InternalAction = (i32, fn());
 
 /// The runtime's reactions to `sig`.
+#[cfg(any(unix, windows))]
 fn internal_actions_for(sig: i32) -> Vec<fn()> {
     INTERNAL_ACTIONS
         .lock()
