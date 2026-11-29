@@ -69,10 +69,15 @@ fn sd_notify(payload: &str) {
 #[cfg(not(unix))]
 fn sd_notify(_payload: &str) {}
 
-/// Declares the process ready and tells the service manager.
+/// Declares the process ready and tells the service manager. From then on
+/// SIGINT and SIGTERM begin the shutdown sequence instead of ending the
+/// process, since a service manager may send them as soon as it hears of the
+/// readiness.
 pub fn set_ready(ready: bool) {
     READY.store(ready, Ordering::Release);
     if ready {
+        #[cfg(not(target_arch = "wasm32"))]
+        begin_shutdown_on_termination_signals();
         sd_notify("READY=1\n");
     }
 }
@@ -144,8 +149,8 @@ pub(crate) fn wake_shutdown_awaiters() {
     SHUTDOWN_BEGUN.notify_all();
 }
 
-/// Begins shutdown when SIGINT or SIGTERM arrives, from the first wait on
-/// it for the rest of the process.
+/// Begins shutdown when SIGINT or SIGTERM arrives, from the first readiness
+/// or wait on it for the rest of the process.
 #[cfg(not(target_arch = "wasm32"))]
 fn begin_shutdown_on_termination_signals() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();

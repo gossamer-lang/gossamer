@@ -1253,7 +1253,7 @@ pub const LIFECYCLE: StdModule = StdModule {
         StdItem {
             name: "ready",
             kind: StdItemKind::Function,
-            doc: "`ready()` - declare the process ready to serve traffic; emits `sd_notify(READY=1)` under a service manager.",
+            doc: "`ready()` - declare the process ready to serve traffic; emits `sd_notify(READY=1)` under a service manager. From then on SIGTERM and SIGINT begin the shutdown sequence instead of ending the process.",
         },
         StdItem {
             name: "set_ready",

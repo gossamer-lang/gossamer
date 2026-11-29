@@ -8,7 +8,7 @@
 - A `BTreeMap` built from a `{k: v}` literal or `BTreeMap::from([..])` keeps its keys ordered in native code, where its first and last entries, ranges, and pops answered nothing.
 - An `http::Response` literal without a type annotation builds in native code, where it failed with an undefined `__struct` symbol, and a field read off a call's result (`made().status`, `r.unwrap().status`) answers the field there instead of a pointer.
 - A method an `http::Response` literal does not have is `GT0002` when checked, where it failed only at run time.
-- `lifecycle::await_shutdown()` returns on SIGTERM and SIGINT on every tier, with or without an HTTP server running, so the drain after it runs; the VM hung there beside a server, and a program without one ended with the signal. On Windows, Ctrl-C and Ctrl-Break end the wait and stop a native HTTP server gracefully.
+- `lifecycle::await_shutdown()` returns on SIGTERM and SIGINT on every tier, with or without an HTTP server running, so the drain after it runs; the VM hung there beside a server, and a program without one ended with the signal. From `lifecycle::ready()` on, either signal begins the shutdown sequence, so one that arrives before the wait drains too. On Windows, Ctrl-C and Ctrl-Break end the wait and stop a native HTTP server gracefully.
 - A grouped import from a module that does not exist (`use util::{a, b}`) is `GR0005` when checked, as `use util::a` is, where it checked and failed only at run time.
 - A function declared with no body outside a trait or an `extern` block is `GP0072`, where it checked and then failed as the VM loaded it.
 - `gos run` and `gos run --native` on a unit with no `fn main` say so in one message, where the native run switched to the VM and reported `main` as unbound.
