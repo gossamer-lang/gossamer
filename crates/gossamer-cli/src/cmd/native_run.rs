@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 
 use crate::cmd::build::{BACKGROUND_BUILD_KEY, BACKGROUND_BUILD_LOCK, failed_build_record};
 
@@ -53,7 +53,7 @@ pub(crate) fn run(
     // a current build skips.
     let reports = crate::cmd::build::compile_reports_requested();
     if release.current && !reports {
-        return Ok(start(&release.path, label, forwarded));
+        return Err(start(&release.path, label, forwarded));
     }
     let debug_dir = dir.join("debug");
     let Some(debug) = crate::cmd::build::run_artifact(entry, source, &debug_dir, false)? else {
@@ -65,8 +65,12 @@ pub(crate) fn run(
         }
         build_before_run(entry, &debug_dir)?;
     }
+    // A unit without `main` builds as a library, which links no executable.
+    if !debug.path.exists() {
+        return Ok(NotNative::Library);
+    }
     build_in_background(entry, &dir, &release.key);
-    Ok(start(&debug.path, label, forwarded))
+    Err(start(&debug.path, label, forwarded))
 }
 
 /// Builds the debug executable of `entry` into `dir` with a `gos build` of
@@ -139,15 +143,16 @@ fn toolchain_problem() -> Option<String> {
 }
 
 /// Starts `executable` as the program; answers only when it cannot be
-/// started, which names the reason.
-fn start(executable: &Path, label: &str, forwarded: &[String]) -> NotNative {
+/// started, with the reason. A program that built and does not start is an
+/// error of its own: the run never moves to another tier.
+fn start(executable: &Path, label: &str, forwarded: &[String]) -> anyhow::Error {
     let mut command = Command::new(executable);
     command.args(forwarded);
-    NotNative::Unavailable(format!(
+    anyhow!(
         "starting {}: {}",
         executable.display(),
         exec(command, label)
-    ))
+    )
 }
 
 /// Replaces this process with the program, so it keeps the process's

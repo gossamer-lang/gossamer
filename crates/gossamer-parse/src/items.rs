@@ -498,7 +498,9 @@ impl Parser<'_> {
         }
         if self.at_keyword(Keyword::Fn) || self.at_keyword(Keyword::Unsafe) || self.at_comptime_fn()
         {
-            return ItemKind::Fn(self.parse_fn_decl(visibility));
+            let decl = self.parse_fn_decl(visibility);
+            self.require_fn_body(&decl);
+            return ItemKind::Fn(decl);
         }
         if self.at_keyword(Keyword::Struct) {
             return ItemKind::Struct(self.parse_struct_decl());
@@ -1318,8 +1320,22 @@ impl Parser<'_> {
             };
         }
         let mut decl = self.parse_fn_decl(visibility);
+        self.require_fn_body(&decl);
         decl.attrs = attrs;
         ImplItem::Fn(decl)
+    }
+
+    /// Reports a free function or a method declared with no body; only a
+    /// trait's required method and an `extern` function have none.
+    fn require_fn_body(&mut self, decl: &FnDecl) {
+        if decl.body.is_none() {
+            self.record(
+                ParseError::FnWithoutBody {
+                    name: decl.name.name.clone(),
+                },
+                decl.span,
+            );
+        }
     }
 
     /// Drops the `&` of a shared reference in parameter position, which

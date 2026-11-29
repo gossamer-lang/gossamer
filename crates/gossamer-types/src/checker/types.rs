@@ -343,7 +343,7 @@ impl TypeChecker<'_> {
             if let Some((offset, name)) = stdlib_handle_by_path(&written)
                 && name.split("::").next() == written.iter().rev().nth(1).copied()
             {
-                return self.handle_annotation_ty(offset, name, path, span);
+                return self.handle_annotation_ty(offset, name, path);
             }
         }
         let head_name = builtin_type_head(path).unwrap_or(head_name);
@@ -720,7 +720,7 @@ impl TypeChecker<'_> {
             .map(|seg| seg.name.name.as_str())
             .collect();
         if let Some((offset, name)) = stdlib_handle_by_path(&written) {
-            return self.handle_annotation_ty(offset, name, path, span);
+            return self.handle_annotation_ty(offset, name, path);
         }
         self.fresh()
     }
@@ -757,28 +757,16 @@ impl TypeChecker<'_> {
         Some(TypePath { segments })
     }
 
-    /// The handle type an annotation names. The guarded slot of a `Shared<T>`
-    /// carries an integer on every tier, so one naming anything else is
-    /// refused where it is written, and the binding it types reports nothing
-    /// further.
+    /// The handle type an annotation names.
     fn handle_annotation_ty(
         &mut self,
         offset: u32,
         name: &'static str,
         path: &gossamer_ast::TypePath,
-        span: Span,
     ) -> Ty {
-        if name == "sync::Shared"
-            && let Some(guarded) = self.substs_from_ast(path).types().first().copied()
-        {
-            let guarded = self.infer.resolve(self.tcx, guarded);
-            if self.is_concrete(guarded)
-                && !matches!(self.tcx.kind_of(guarded), TyKind::Int(_) | TyKind::Error)
-            {
-                let ty = self.render_public_ty(guarded);
-                self.emit(TypeError::SharedPayloadUnsupported { ty }, span);
-                return self.tcx.error_ty();
-            }
+        if name == "sync::Shared" {
+            let guarded = self.substs_from_ast(path).types().first().copied();
+            return self.shared_ty(guarded);
         }
         self.stdlib_handle_ty(offset, name)
     }

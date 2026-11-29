@@ -372,6 +372,13 @@ pub enum ParseError {
         /// The character's scalar value.
         codepoint: u32,
     },
+    /// A function outside a trait and an `extern` block was declared with no
+    /// body, so there is no code to run when it is called.
+    #[error("function `{name}` has no body")]
+    FnWithoutBody {
+        /// The function's name.
+        name: String,
+    },
     /// An identifier mixes letters of more than one script.
     #[error("identifier `{name}` mixes letters of more than one script")]
     MixedScriptIdent {
@@ -1220,6 +1227,15 @@ impl ParseError {
     /// Split out of [`Self::code_title_help`] to keep each match small.
     fn code_title_help_entry(&self) -> (&'static str, String, Option<String>) {
         match self {
+            ParseError::FnWithoutBody { name } => (
+                "GP0072",
+                format!("function `{name}` has no body"),
+                Some(
+                    "give it a body in braces; only a trait's required method and a \
+                     function of an `extern` block are declared without one"
+                        .to_string(),
+                ),
+            ),
             ParseError::StatementOutsideEntry => (
                 "GP0019",
                 "statements are only allowed at the top level of the entry file".to_string(),

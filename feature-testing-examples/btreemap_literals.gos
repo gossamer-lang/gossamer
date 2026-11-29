@@ -1,0 +1,42 @@
+// A `BTreeMap` built from a `{k: v}` literal or `BTreeMap::from([..])` is
+// ordered from its first entry: its first and last entries, its ranges, and
+// its pops read the key order, with unsigned keys in unsigned order.
+// Identical on every tier.
+
+fn main() {
+    let mut scores: BTreeMap<String, i64> = { "cy": 3, "ana": 9, "bo": 5 }
+    let first, first_v = scores.first_key_value().unwrap()
+    let last, last_v = scores.last_key_value().unwrap()
+    println(f"first {first} {first_v} last {last} {last_v}")
+    let middle: Vec<(String, i64)> = scores.range("b".."d").collect()
+    println(f"range {middle.len()} from {middle[0].0}")
+    scores.insert("al", 1)
+    let popped, _ = scores.pop_first().unwrap()
+    let topped, _ = scores.pop_last().unwrap()
+    println(f"popped {popped} {topped} left {scores.len()}")
+
+    let from: BTreeMap<String, i64> = BTreeMap::from([("cy", 3), ("ana", 9)])
+    let key, value = from.first_key_value().unwrap()
+    println(f"from first {key} {value}")
+
+    let ints: BTreeMap<i64, i64> = { 3: 30, -1: -10, 2: 20 }
+    let low, low_v = ints.first_key_value().unwrap()
+    println(f"ints first {low} {low_v}")
+
+    let wide: BTreeMap<u64, i64> = { 18446744073709551615: 1, 1: 2 }
+    let small, _ = wide.first_key_value().unwrap()
+    let big, _ = wide.last_key_value().unwrap()
+    let mut total = 0
+    for (_, v) in wide {
+        total += v
+    }
+    println(f"wide {small} {big} {total}")
+
+    let mut chars: BTreeMap<char, String> = { 'z': "last", 'a': "first" }
+    let c, word = chars.pop_first().unwrap()
+    println(f"chars {c} {word} {chars.len()}")
+
+    let pairs: BTreeMap<String, (i64, i64)> = { "b": (2, 20), "a": (1, 10) }
+    let name, pair = pairs.first_key_value().unwrap()
+    println(f"pairs {name} {pair.0} {pair.1}")
+}

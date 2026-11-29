@@ -225,6 +225,7 @@ pub fn request_shutdown() {
     // exit path of every program and booting a worker pool there just
     // to flag it down cost ~150 ms per short-lived process.
     SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    crate::c_abi::lifecycle::wake_shutdown_awaiters();
     // Only an already-booted runtime has a poller to wake.
     let Some(g) = GLOBALS.get() else { return };
     g.poller_shutdown.store(true, Ordering::Release);

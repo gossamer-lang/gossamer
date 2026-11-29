@@ -12,10 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 
 use crate::cmd::native_run::NotNative;
-use crate::loaders::{load_and_check, profile_rss_stage};
+use crate::loaders::{load_and_check_with_sf, profile_rss_stage};
 use crate::paths::resolve_entry_arg;
 
 static REPORT_TIMINGS: AtomicBool = AtomicBool::new(false);
@@ -63,6 +63,18 @@ fn run_file(file: &Path, forwarded: &[String], native: bool) -> Result<()> {
         forwarded,
         Some((unit.entry.as_path(), unit.origins.as_slice())),
     )
+}
+
+/// Refuses a unit without `main`: a library checks, and `gos build` compiles
+/// it, but a run has nowhere to start.
+fn require_main(sf: &gossamer_ast::SourceFile, file_label: &str) -> Result<()> {
+    let declares_main = sf.items.iter().any(
+        |item| matches!(&item.kind, gossamer_ast::ItemKind::Fn(decl) if decl.name.name == "main"),
+    );
+    if !declares_main {
+        bail!("{file_label} declares no `fn main` to run; `gos build` compiles it as a library");
+    }
+    Ok(())
 }
 
 /// Executes inline source passed through `gos -e` or `gos --eval`.
@@ -142,8 +154,10 @@ fn run_source_on_vm(
     // type errors has no business reaching the VM - execution would
     // either crash or produce unsound output.
     let check_started = Instant::now();
-    let (program, tcx) = load_and_check(map.source(file_id), file_id, &map, program)?;
+    let (program, sf, tcx) = load_and_check_with_sf(map.source(file_id), file_id, &map, program)?;
     let check_time = check_started.elapsed();
+    require_main(&sf, file_label)?;
+    drop(sf);
     gossamer_interp::set_program_name(file_label);
     gossamer_interp::set_program_args(forwarded);
     gossamer_interp::reset_lazy_iterator_state();

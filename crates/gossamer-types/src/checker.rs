@@ -154,7 +154,6 @@ impl TypeChecker<'_> {
         self.check_deferred_private_fields();
         self.check_deferred_field_receivers();
         self.check_deferred_structural();
-        self.check_deferred_shared_payloads();
         self.check_deferred_fn_item_type_args();
         self.resolve_table();
         let diagnostics = Self::dedupe_diagnostics(self.diagnostics);
@@ -1220,9 +1219,6 @@ struct TypeChecker<'a> {
     /// `pub` is nameable only from that module, matching the resolver's
     /// rule for a free function.
     method_homes: HashMap<(String, String), (Vec<String>, Visibility)>,
-    /// `sync::Shared` payloads awaiting the end of inference, with the
-    /// span of the value each was built from.
-    deferred_shared_payloads: Vec<(Ty, Span)>,
     /// Module path of the item currently being checked, so a call site
     /// can be tested against a method's declaring module.
     current_module: Vec<String>,
@@ -1502,7 +1498,6 @@ impl<'a> TypeChecker<'a> {
             user_method_owners: HashMap::new(),
             defs_by_path: None,
             user_fn_names: std::collections::HashSet::new(),
-            deferred_shared_payloads: Vec::new(),
             method_homes: HashMap::new(),
             current_module: Vec::new(),
             trait_own_methods: HashMap::new(),

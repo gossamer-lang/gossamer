@@ -732,13 +732,13 @@ pub(crate) fn wake_http_acceptors() {
     }
 }
 
-#[cfg(unix)]
 fn install_http_shutdown_signal_handler() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| {
         // The shared signal relay runs the shutdown, so a server needs no
-        // thread of its own for it.
-        for sig in [libc::SIGINT, libc::SIGTERM] {
+        // thread of its own for it. SIGINT and SIGTERM; a Windows console
+        // event is mapped onto them.
+        for sig in [2, 15] {
             let _ = crate::c_abi::signal::on_signal_internal(sig, request_http_shutdown);
         }
     });
@@ -746,14 +746,10 @@ fn install_http_shutdown_signal_handler() {
 
 /// Begins a graceful shutdown on SIGINT or SIGTERM: stops accepting and
 /// wakes every acceptor to see it.
-#[cfg(unix)]
 fn request_http_shutdown() {
     crate::sched_global::request_shutdown();
     wake_http_acceptors();
 }
-
-#[cfg(not(unix))]
-fn install_http_shutdown_signal_handler() {}
 
 /// TLS-terminating HTTP/1.1 server:
 /// `serve_tls(addr, cert_pem, key_pem, handler)`. Mirror of

@@ -138,7 +138,7 @@ pub const SYNC: StdModule = StdModule {
         StdItem {
             name: "Shared",
             kind: StdItemKind::Type,
-            doc: "An integer several goroutines reach, every read and write taken under one lock; it guards one integer word, and any other type is `GT0077`. Build with `Shared::new(n)`; read with `get` or `with`, write with `set`, and read-modify-write with `update`, which holds the lock across the callback. `x.set(x.get() + 1)` takes the lock twice and loses a write made in between (`GL0066`).",
+            doc: "A value of any type several goroutines reach, every read and write taken under one lock: the place for state that must change together. Build with `Shared::new(v)`; read a copy with `get` or read under the lock with `with`, replace with `set`, and read-modify-write with `update(|mut v| { ..; v })`, which runs the callback on a copy under the lock and stores what it answers only when it returns, so a panic inside leaves the old value and the lock free. `x.set(x.get() + 1)` takes the lock twice and loses a write made in between (`GL0066`).",
         },
         StdItem {
             name: "Once",

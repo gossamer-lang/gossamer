@@ -26,7 +26,6 @@
 
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 /// Whether the process has declared itself ready to serve traffic. False
 /// until `lifecycle::ready()`, and false again once shutdown begins, so a
@@ -34,10 +33,15 @@ use std::time::Duration;
 /// sending new work.
 static READY: AtomicBool = AtomicBool::new(false);
 
-/// How long a waiter sleeps between shutdown checks. The wait ends on the
-/// flag, not on the tick, so this only bounds how stale the observation
-/// can be.
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Held while the shutdown flag is tested and while a request for shutdown
+/// wakes the waiters, so a waiter that saw the flag clear is parked on
+/// [`SHUTDOWN_BEGUN`] before the wake can run.
+#[cfg(not(target_arch = "wasm32"))]
+static SHUTDOWN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Wakes [`await_shutdown`] when shutdown is requested.
+#[cfg(not(target_arch = "wasm32"))]
+static SHUTDOWN_BEGUN: parking_lot::Condvar = parking_lot::Condvar::new();
 
 /// Writes `payload` to `$NOTIFY_SOCKET` when the process runs under a
 /// service manager that set one. No-op otherwise and on every platform
@@ -132,12 +136,45 @@ fn wake_shutdown_watchers() {
     }
 }
 
-/// Blocks until shutdown begins.
+/// Wakes every [`await_shutdown`] once shutdown has been requested; the
+/// scheduler calls it from each request.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn wake_shutdown_awaiters() {
+    let _held = SHUTDOWN_LOCK.lock();
+    SHUTDOWN_BEGUN.notify_all();
+}
+
+/// Begins shutdown when SIGINT or SIGTERM arrives, from the first wait on
+/// it for the rest of the process.
+#[cfg(not(target_arch = "wasm32"))]
+fn begin_shutdown_on_termination_signals() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        // SIGINT and SIGTERM; a Windows console event is mapped onto them.
+        for sig in [2, 15] {
+            let _ = crate::c_abi::signal::on_signal_internal(sig, begin_shutdown);
+        }
+    });
+}
+
+/// Blocks until shutdown begins: from SIGINT or SIGTERM, which this wait
+/// turns into the shutdown sequence, or from `lifecycle::shutdown()`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn await_shutdown() {
+    begin_shutdown_on_termination_signals();
+    let mut held = SHUTDOWN_LOCK.lock();
     while !is_shutting_down() {
-        crate::platform::sleep(POLL_INTERVAL);
+        SHUTDOWN_BEGUN.wait(&mut held);
     }
+    drop(held);
     // A registered flag may have been added after `begin_shutdown` ran.
+    wake_shutdown_watchers();
+}
+
+/// Returns at once: a wasm module has no signals and cannot block its one
+/// thread, so no shutdown could reach a waiter.
+#[cfg(target_arch = "wasm32")]
+pub fn await_shutdown() {
     wake_shutdown_watchers();
 }
 

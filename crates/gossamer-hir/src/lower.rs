@@ -777,6 +777,7 @@ pub use literals::is_map_literal_block;
 mod map_index;
 mod mutex_guard;
 mod patterns;
+mod shared_payload;
 mod simd;
 mod template_render;
 mod try_op;
@@ -1260,6 +1261,9 @@ impl Lowerer<'_> {
         }
         if let Some(rendered) = self.lower_template_render(expr) {
             return rendered;
+        }
+        if let Some(shared) = self.lower_shared_payload(expr) {
+            return shared;
         }
         let lowered = self.lower_expr_plain(expr);
         if matches!(

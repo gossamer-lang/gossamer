@@ -29,7 +29,7 @@ jobs:
     name: Linux x86_64
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Read workspace version
         shell: bash
@@ -144,7 +144,7 @@ jobs:
     name: Linux aarch64
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Read workspace version
         shell: bash
@@ -305,7 +305,7 @@ jobs:
             cpu: x86-64-v2
             asset: macos12
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Read workspace version
         shell: bash
@@ -373,7 +373,7 @@ jobs:
     name: Windows x86_64
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Read workspace version
         shell: bash
@@ -438,7 +438,7 @@ jobs:
     name: FreeBSD x86_64
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Read workspace version
         shell: bash
@@ -490,7 +490,7 @@ jobs:
       packages: write
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions/download-artifact@v8
         with:
@@ -512,7 +512,7 @@ jobs:
           output-file: release/gossamer-sbom.cdx.json
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@v4
 
       # Mint the GitHub Actions OIDC token explicitly and feed it to
       # cosign via COSIGN_IDENTITY_TOKEN. Cosign's "ambient" OIDC
@@ -539,9 +539,12 @@ jobs:
           : > SHA256SUMS
           for art in *.tar.gz *.zip *.deb *.rpm *.exe gossamer-sbom.cdx.json; do
             [ -f "$art" ] || continue
-            cosign sign-blob --yes \
-              --output-signature "$art.sig" \
-              --output-certificate "$art.pem" "$art"
+            cosign sign-blob --yes --bundle "$art.sigstore.json" "$art"
+            # The bundle must verify as this workflow's own signature before
+            # anything is published.
+            cosign verify-blob --bundle "$art.sigstore.json" \
+              --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$art"
             sha256sum "$art" >> SHA256SUMS
           done
 
@@ -565,8 +568,7 @@ jobs:
             release/*.deb
             release/*.rpm
             release/*.exe
-            release/*.sig
-            release/*.pem
+            release/*.sigstore.json
             release/SHA256SUMS
             release/gossamer-sbom.cdx.json
 

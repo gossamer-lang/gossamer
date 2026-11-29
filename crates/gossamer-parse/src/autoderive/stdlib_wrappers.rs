@@ -252,7 +252,8 @@ fn wrapper_module_paths(generated: &str, parsed: &SourceFile) -> Vec<&'static st
         .collect()
 }
 
-/// Whether a `use` or a top-level item of `parsed` binds `name`.
+/// Whether a `use` or a top-level item of `parsed` binds `name` as the head
+/// of a path, which is what the generated source spells it as.
 fn program_binds(parsed: &SourceFile, name: &str) -> bool {
     use gossamer_ast::{ItemKind, UseTarget};
 
@@ -273,16 +274,19 @@ fn program_binds(parsed: &SourceFile, name: &str) -> bool {
     });
     imported
         || parsed.items.iter().any(|item| {
+            // A function, constant, or static is a value: `time::sleep` still
+            // names the module beside a `fn time`.
             let declared = match &item.kind {
-                ItemKind::Fn(decl) => &decl.name,
                 ItemKind::Struct(decl) => &decl.name,
                 ItemKind::Enum(decl) => &decl.name,
                 ItemKind::Trait(decl) => &decl.name,
                 ItemKind::TypeAlias(decl) => &decl.name,
-                ItemKind::Const(decl) => &decl.name,
-                ItemKind::Static(decl) => &decl.name,
                 ItemKind::Mod(decl) => &decl.name,
-                ItemKind::Impl(_) | ItemKind::AttrItem(_) => return false,
+                ItemKind::Fn(_)
+                | ItemKind::Const(_)
+                | ItemKind::Static(_)
+                | ItemKind::Impl(_)
+                | ItemKind::AttrItem(_) => return false,
             };
             declared.name == name
         })

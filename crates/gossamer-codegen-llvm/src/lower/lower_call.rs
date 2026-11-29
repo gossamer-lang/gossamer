@@ -1362,7 +1362,8 @@ impl<'a> Lowerer<'a> {
                 | "std::collections::BTreeMap::from"
         ) && args.len() == 1
         {
-            self.lower_hashmap_from_array(&args[0], destination, target)?;
+            let ordered = name.ends_with("BTreeMap::from");
+            self.lower_hashmap_from_array(&args[0], ordered, destination, target)?;
             return Ok(());
         }
         let mapped = map_prelude_symbol(&name);
@@ -1383,6 +1384,7 @@ impl<'a> Lowerer<'a> {
     fn lower_hashmap_from_array(
         &mut self,
         arg: &Operand,
+        ordered: bool,
         destination: &Place,
         target: Option<&gossamer_mir::BlockId>,
     ) -> Result<(), BuildError> {
@@ -1415,6 +1417,22 @@ impl<'a> Lowerer<'a> {
             "  {map} = call ptr @gos_rt_map_new_with_capacity_typed(i32 {key_kind}, i32 {val_kind}, i64 {count})"
         )
         .unwrap();
+        // A `BTreeMap` takes its ordered storage while it is still empty, so
+        // the entries below land in the ordered tree.
+        if ordered {
+            let unsigned = i64::from(matches!(
+                self.tcx.kind(*key_ty),
+                Some(TyKind::Int(
+                    gossamer_types::IntTy::U64 | gossamer_types::IntTy::Usize
+                ))
+            ));
+            declare_rt(&mut self.runtime_refs, "gos_rt_map_set_ordered");
+            writeln!(
+                self.out,
+                "  call void @gos_rt_map_set_ordered(ptr {map}, i64 {unsigned})"
+            )
+            .unwrap();
+        }
         // The ownership tag goes on before the entries do, so each insert
         // takes the share (or, for a table, the copy) the tag says it keeps.
         if let Some(marker) = gossamer_mir::map_value_owner_marker(self.tcx, *val_ty) {
