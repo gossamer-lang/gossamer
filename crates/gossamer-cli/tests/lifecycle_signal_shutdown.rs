@@ -1,6 +1,8 @@
 //! `lifecycle::await_shutdown()` returns on SIGTERM and SIGINT, so the
 //! statements after it - the drain - run and the program exits normally, on
-//! the VM and natively, with or without an HTTP server serving beside it.
+//! the VM and natively, with or without an HTTP server serving beside it. A
+//! signal is handled from `lifecycle::ready()` on, so one that arrives while
+//! the program is still on its way to the wait drains as well.
 
 #![cfg(unix)]
 #![allow(missing_docs)]
@@ -12,12 +14,15 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+// The signal is sent once `ready` is printed, so it arrives during the
+// sleep, after readiness and before the wait.
 const WAITER: &str = r#"
-use std::lifecycle
+use std::{lifecycle, time}
 
 fn main() {
     lifecycle::ready()
     println("ready")
+    time::sleep(time::Duration::from_millis(300))
     lifecycle::await_shutdown()
     println("drained")
 }

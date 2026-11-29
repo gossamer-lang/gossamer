@@ -512,7 +512,7 @@ jobs:
           output-file: release/gossamer-sbom.cdx.json
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v4
+        uses: sigstore/cosign-installer@v4.1.4
 
       # Mint the GitHub Actions OIDC token explicitly and feed it to
       # cosign via COSIGN_IDENTITY_TOKEN. Cosign's "ambient" OIDC
