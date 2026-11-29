@@ -42,7 +42,7 @@ jobs:
     name: Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: rustfmt
@@ -53,7 +53,7 @@ jobs:
     name: Type system gate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -70,7 +70,7 @@ jobs:
     name: Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: clippy
@@ -87,7 +87,7 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/rust-test-setup
         with:
           cache-key: debug
@@ -119,31 +119,96 @@ jobs:
     with:
       os: ${{ matrix.os }}
 
-  # FreeBSD has no hosted runner: the same native build and shards run in a
-  # FreeBSD VM on a Linux runner, with LLVM 22 from packages and the pinned
-  # Rust from rustup.
-  test-native-freebsd:
-    name: Test native (freebsd)
+  # FreeBSD has no hosted runner, so its native lanes run in FreeBSD VMs on
+  # Linux runners, with LLVM 22 from packages and the pinned Rust from rustup.
+  # As in native-tests.yml, one job builds every shard's test binaries and
+  # packs them, and each shard job unpacks that pack in a VM of its own, at
+  # the same checkout path, so the shards run side by side.
+  build-native-freebsd:
+    name: Test native (freebsd) / Build
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
-      - name: Build and run the native shards in FreeBSD
+      - uses: actions/checkout@v7
+      - name: Build every shard's native test targets in FreeBSD
         uses: vmactions/freebsd-vm@v1
         with:
           usesh: true
           mem: 14336
-          copyback: false
           envs: CARGO_TERM_COLOR RUSTFLAGS RUSTUP_TOOLCHAIN CARGO_PROFILE_DEV_DEBUG
+          prepare: |
+            pkg install -y bash git llvm22 cmake gmake pkgconf python3 curl jq zstd sqlite3 expat
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN"
+          # The action copies the working directory back out of the VM when
+          # the step ends. The pack holds everything the shards run, so the
+          # build products go before the copy: only the sources and the pack
+          # cross back, not gigabytes of `target/`.
+          run: |
+            . "$HOME/.cargo/env"
+            export CARGO_BIN="$(rustup which cargo)" RUNNER_OS=FreeBSD RUST_BACKTRACE=full
+            rc=0
+            bash .github/scripts/native-tests.sh build || rc=1
+            rm -rf target
+            exit "$rc"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-tests-freebsd
+          path: native-tests.tar.*
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload build logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-build-logs-freebsd
+          path: native-build-artifacts
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # Shards grouped by their FreeBSD run times: the general shard holding
+  # `pprof_compiled` and each of tier parity's three heaviest groups run
+  # alone; the lighter shards share a VM.
+  test-native-freebsd:
+    name: Test native (freebsd) / ${{ matrix.suites }}
+    needs: build-native-freebsd
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        suites:
+          - general-0 general-1
+          - general-2
+          - parity-0-0 parity-4-5
+          - parity-1-1
+          - parity-2-2
+          - parity-3-3
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-tests-freebsd
+      - name: Run ${{ matrix.suites }} in FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        env:
+          SUITES: ${{ matrix.suites }}
+        with:
+          usesh: true
+          mem: 14336
+          copyback: false
+          envs: CARGO_TERM_COLOR RUSTFLAGS RUSTUP_TOOLCHAIN CARGO_PROFILE_DEV_DEBUG SUITES
+          # The shards compile nothing of the workspace, but the binding
+          # fixtures build their crates with Cargo and `gos build` drives
+          # opt / llc, so the VM carries the same toolchain as the build.
           prepare: |
             pkg install -y bash git llvm22 cmake gmake pkgconf python3 curl jq zstd sqlite3 expat
             curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN"
           run: |
             . "$HOME/.cargo/env"
             export CARGO_BIN="$(rustup which cargo)" RUNNER_OS=FreeBSD RUST_BACKTRACE=full
-            bash .github/scripts/native-tests.sh build
             rc=0
-            for suite in general-0 general-1 general-2 parity-0-1 parity-2-3 parity-4-5; do
+            for suite in $SUITES; do
               bash .github/scripts/native-tests.sh run "$suite" || rc=1
             done
             exit "$rc"
@@ -183,7 +248,7 @@ jobs:
               --test coff_pic_reloc --test dispatch_parity --test emit
               --test macho_dead_strip -- --nocapture
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/rust-test-setup
         with:
           cache-key: debug
@@ -228,7 +293,7 @@ jobs:
               --exclude gossamer-runtime --exclude gossamer-interp
               --exclude gossamer-sched --exclude gossamer-coro
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/rust-test-setup
         with:
           cache-key: debug
@@ -245,7 +310,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/rust-test-setup
         with:
           cache-key: release
@@ -264,7 +329,7 @@ jobs:
       matrix:
         os: [xcode-27, windows-latest, ubuntu-24.04-arm]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/rust-test-setup
         with:
           cache-key: debug
@@ -282,7 +347,7 @@ jobs:
     name: Musl build check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: x86_64-unknown-linux-musl
@@ -306,7 +371,7 @@ jobs:
           - wasm32-unknown-unknown
           - wasm32-wasip1
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: ${{ matrix.target }}
@@ -371,14 +436,14 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.85.0
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   cargo-doc:
     name: cargo doc + doctests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -403,7 +468,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95.0
       - run: rustup set profile minimal
       - uses: Swatinem/rust-cache@v2
@@ -430,7 +495,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: wasm32-unknown-unknown
@@ -496,7 +561,7 @@ jobs:
     name: Cross Linux -> aarch64-linux + QEMU
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/rust-test-setup
         with:
           cache-key: cross-from-linux
@@ -594,7 +659,7 @@ jobs:
     name: Cross macOS -> {aarch64,x86_64}-linux-musl
     runs-on: xcode-27
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/rust-test-setup
         with:
           cache-key: cross-from-macos
@@ -645,7 +710,7 @@ jobs:
     name: Cross Windows -> {aarch64,x86_64}-linux-musl
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/rust-test-setup
         with:
           cache-key: cross-from-windows
@@ -697,7 +762,7 @@ jobs:
     needs: [cross-from-macos, cross-from-windows]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/rust-test-setup
         with:
           cache-key: debug

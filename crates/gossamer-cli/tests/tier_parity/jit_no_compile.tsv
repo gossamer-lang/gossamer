@@ -224,6 +224,7 @@ feature-testing-examples/html_template_render.gos	no hot body
 feature-testing-examples/http2_push.gos	no hot body
 feature-testing-examples/http2_trailers.gos	no hot body
 feature-testing-examples/http_request_literal.gos	unsupported-boundary: every body takes or answers an `http::Request`, which has no boundary kind
+feature-testing-examples/http_response_literals.gos	bytecode-only local: every body holds an `http::Response`, which has no boundary kind
 feature-testing-examples/http_router_lookup.gos	no hot body
 feature-testing-examples/http_serve_err_binding.gos	bytecode-only local
 feature-testing-examples/http_surface.gos	bytecode-only local

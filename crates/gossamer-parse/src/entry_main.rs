@@ -125,14 +125,15 @@ pub(crate) fn body_uses_try(stmts: &[Stmt]) -> bool {
     scanner.found
 }
 
-/// Returns `true` when `sf` already imports `errors` from `std` (as
-/// `use std::errors` or `use std::{ errors, ... }`), so synthesis does not
-/// add a duplicate import.
-/// Whether `sf` imports `std::errors`, counting the imports the toolchain
-/// added only when `with_synthetic` is set.
+/// Whether `sf` imports `std::errors` at its root, where the synthesized
+/// `main` is, as `use std::errors` or `use std::{errors, ..}`, counting the
+/// imports the toolchain added only when `with_synthetic` is set. An import
+/// hoisted out of a `mod` body, an inlined dependency's among them, binds
+/// `errors` only inside that module.
 fn has_std_errors_use(sf: &SourceFile, with_synthetic: bool) -> bool {
     sf.uses
         .iter()
+        .filter(|u| u.module.is_empty())
         .filter(|u| with_synthetic || !u.synthetic)
         .any(|u| match &u.target {
             UseTarget::Module(path) => {

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.86.1 - Shared values of any type and fixes
+
+- `sync::Shared<T>` guards a value of any type on every tier, where any type but an integer was refused with `GT0077`: `Shared::new(Ledger { .. })`, then `get()` answers a copy, `set(v)` replaces the value, `with(f)` reads it under the lock, and `update(|mut l| { ..; l })` runs its closure on a copy under the lock and answers what it stores.
+- A panic inside `Shared::update` leaves the value the update began with and frees the lock, so a later `get` reads state no half-done change reached, where a `Mutex` held across the same panic is poisoned.
+- `Shared<i128>` and `Shared<u128>` keep all 128 bits in native code, where the guarded word kept the low 64.
+- A `BTreeMap` built from a `{k: v}` literal or `BTreeMap::from([..])` keeps its keys ordered in native code, where its first and last entries, ranges, and pops answered nothing.
+- An `http::Response` literal without a type annotation builds in native code, where it failed with an undefined `__struct` symbol, and a field read off a call's result (`made().status`, `r.unwrap().status`) answers the field there instead of a pointer.
+- A method an `http::Response` literal does not have is `GT0002` when checked, where it failed only at run time.
+- `lifecycle::await_shutdown()` returns on SIGTERM and SIGINT on every tier, with or without an HTTP server running, so the drain after it runs; the VM hung there beside a server, and a program without one ended with the signal. On Windows, Ctrl-C and Ctrl-Break end the wait and stop a native HTTP server gracefully.
+- A grouped import from a module that does not exist (`use util::{a, b}`) is `GR0005` when checked, as `use util::a` is, where it checked and failed only at run time.
+- A function declared with no body outside a trait or an `extern` block is `GP0072`, where it checked and then failed as the VM loaded it.
+- `gos run` and `gos run --native` on a unit with no `fn main` say so in one message, where the native run switched to the VM and reported `main` as unbound.
+- A `use` written inside a `mod` body binds its name in that module and the modules nested in it only; code elsewhere in the file, a dependency's imports included, no longer reaches a module through it and names it with an import of its own (`GR0001` otherwise).
+- An entry file of top-level statements that uses `?` checks beside a dependency that imports `std::errors` for itself, where it was refused with `GR0001` (cannot find `errors`).
+- `gos doc --emit-stdlib` removes a generated page no module or feature produces any more, and names one that keeps hand-maintained prose; `--check` reports both.
+- Each release asset is signed with one Sigstore bundle, `<asset>.sigstore.json`, checked by `cosign verify-blob --bundle`, in place of separate `.sig` and `.pem` files.
+
 ## 0.86.0 - 128-bit integers, shared-handle cleanup, copy-on-write vectors, and a broader standard library
 
 - `i128` and `u128` are 128-bit integers on every tier, where they were refused with `GT0014`: checked `+ - *`, wrapping `+% -% *%`, division, shifts, comparisons, casts, full-width literals, `min` / `max` / `clamp`, `abs`, `pow`, `checked_*`, `to_string()`, the `{:x}` / `{:b}` / `{:o}` specs, and the strict parses `s.to_i128()` / `s.to_u128()`. They work as struct fields, `Vec` elements, `Option` / `Result` / enum payloads, map and set keys and values (`BTreeMap` in order), and callback arguments and results; JSON and the other serde codecs write a value that fits 64 bits as a number and a wider one as a string of its digits, and read either back. A value that fits a word costs what a word does, and the bytecode VM keeps one up to 120 bits without allocating.
@@ -70,8 +87,8 @@
 - `s.substring(a, b)` and a string slice `s[a..b]` with an offset inside a character panic naming the offset, where they moved the offset to the next character silently, and an open-ended slice `s[a..]` runs to the last byte, where it stopped at the character count.
 - A signed `MIN / -1` panics with `attempt to divide with overflow`, and `MIN % -1` with `attempt to calculate the remainder with overflow`, on every tier and at every integer width, as an overflowing `+` does. `i64::MIN / -1` answered `i64::MIN`, and the VM answered `-128` for `-128i8 / -1` where native code panicked. A constant `MIN / -1` is `GT0134`; `x.checked_div(y)` answers `None` for it.
 - `std::os::exec`, the deprecated facade for child processes, is removed with its `Path` type: `std::process` has every function it had (`run`, `spawn`, `spawn_piped`, `kill`, `signal`, `kill_group`, `wait_timeout`, `pipeline_run`), so `use std::os::exec` becomes `use std::process` and `exec::` becomes `process::`.
-- `std::trace` leaves the standard library for the `trace-gos` package (`github.com/gossamer-lang/trace-gos`, `use trace`), written in Gossamer so it runs the same on every tier: spans record with their `Tracer` from any goroutine, `SpanContext` reads and writes the W3C `traceparent` header, and `EndedSpan::to_otlp_json` reports the span status as OTLP's `Unset`, `Ok`, or `Error` code.
-- `std::jwt`, `std::http::session`, `std::http::csrf`, and `std::validate` leave the standard library for the `web-gos` package (`github.com/gossamer-lang/web-gos`), as `web::jwt`, `web::session`, `web::csrf`, and `web::validate`.
+- `std::trace` leaves the standard library for the `trace-gos` package, written in Gossamer so it runs the same on every tier: spans record with their `Tracer` from any goroutine, `SpanContext` reads and writes the W3C `traceparent` header, and `EndedSpan::to_otlp_json` reports the span status as OTLP's `Unset`, `Ok`, or `Error` code.
+- `std::jwt`, `std::http::session`, `std::http::csrf`, and `std::validate` leave the standard library for the `web-gos` package, as `web::jwt`, `web::session`, `web::csrf`, and `web::validate`.
 - `std::http_h3` leaves the standard library for `web::h3` in `web-gos`, whose servers and clients share one QUIC runtime thread and run each request's handler on a goroutine of the serving program.
 - `std::http::state` is removed: a router built from closures that capture the application's state carries it to every handler.
 - `std::net::smtp` is removed; sending mail belongs to a package.

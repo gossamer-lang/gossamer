@@ -149,14 +149,25 @@ fn signal_relay() -> Option<&'static signal_hook::iterator::Handle> {
 }
 
 /// Runtime reactions to a signal, such as an HTTP server's graceful
-/// shutdown, run by the relay after it wakes the program's notifiers.
-#[cfg(unix)]
+/// shutdown, run after the program's notifiers are woken.
+#[cfg(any(unix, windows))]
 static INTERNAL_ACTIONS: parking_lot::Mutex<Vec<InternalAction>> =
     parking_lot::Mutex::new(Vec::new());
 
 /// A signal number and what the runtime does when it arrives.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 type InternalAction = (i32, fn());
+
+/// The runtime's reactions to `sig`.
+#[cfg(any(unix, windows))]
+fn internal_actions_for(sig: i32) -> Vec<fn()> {
+    INTERNAL_ACTIONS
+        .lock()
+        .iter()
+        .filter(|(on, _)| *on == sig)
+        .map(|(_, action)| *action)
+        .collect()
+}
 
 /// Runs `action` on the relay at every delivery of `sig_raw` for the rest of
 /// the process, which also keeps the signal from its default disposition.
@@ -165,6 +176,16 @@ type InternalAction = (i32, fn());
 pub(crate) fn on_signal_internal(sig_raw: i32, action: fn()) -> bool {
     INTERNAL_ACTIONS.lock().push((sig_raw, action));
     subscribe_signal(sig_raw)
+}
+
+/// Runs `action` from the console-control handler whenever the event
+/// mapped onto `sig_raw` arrives (Ctrl-C onto SIGINT and SIGTERM, Ctrl-Break
+/// onto SIGBREAK and SIGTERM), which also keeps the process from ending.
+#[cfg(windows)]
+pub(crate) fn on_signal_internal(sig_raw: i32, action: fn()) -> bool {
+    INTERNAL_ACTIONS.lock().push((sig_raw, action));
+    install_console_ctrl_handler();
+    true
 }
 
 /// Flags and wakes every notifier subscribed to `sig`, then runs the
@@ -185,13 +206,7 @@ fn deliver(sig: i32) {
     for waiter in waiters {
         waiter.wake_all();
     }
-    let actions: Vec<fn()> = INTERNAL_ACTIONS
-        .lock()
-        .iter()
-        .filter(|(on, _)| *on == sig)
-        .map(|(_, action)| *action)
-        .collect();
-    for action in actions {
+    for action in internal_actions_for(sig) {
         action();
     }
 }
@@ -256,16 +271,30 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
         CTRL_BREAK_EVENT => &[21, 15],
         _ => return 0,
     };
-    let notifiers = signal_registry().notifiers.lock();
     let mut handled = false;
-    for slot in notifiers.iter() {
-        if let Some(n) = slot
-            && want.contains(&n.sig)
-        {
-            n.flag.store(true, Ordering::Release);
-            n.waiter.wake_all();
-            handled = true;
+    {
+        let notifiers = signal_registry().notifiers.lock();
+        for slot in notifiers.iter() {
+            if let Some(n) = slot
+                && want.contains(&n.sig)
+            {
+                n.flag.store(true, Ordering::Release);
+                n.waiter.wake_all();
+                handled = true;
+            }
         }
+    }
+    // Each reaction runs once per event, though the event maps onto two
+    // signals the reaction may watch both of.
+    let mut actions: Vec<fn()> = want
+        .iter()
+        .flat_map(|sig| internal_actions_for(*sig))
+        .collect();
+    actions.sort_unstable_by_key(|action| *action as usize);
+    actions.dedup_by_key(|action| *action as usize);
+    for action in actions {
+        action();
+        handled = true;
     }
     i32::from(handled)
 }

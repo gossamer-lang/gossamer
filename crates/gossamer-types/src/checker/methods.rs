@@ -287,6 +287,15 @@ impl TypeChecker<'_> {
         // body is checked against an unconstrained parameter, so a projection
         // out of the payload never resolves and the mapped payload stays a
         // free variable.
+        // A `Shared<T>` hands its value to the closure an update or a read
+        // under its lock runs.
+        if let Some(TyKind::Adt { def, substs }) = self.tcx.kind(resolved)
+            && self.tcx.def_name(*def) == Some("sync::Shared")
+            && matches!(method, "update" | "with")
+            && let Some(&guarded) = substs.types().first()
+        {
+            return Some(vec![guarded]);
+        }
         if let Some(TyKind::Adt { def, substs }) = self.tcx.kind(resolved) {
             let payload_family = match def.local {
                 d if d == u32::MAX - 1 => Some(0),

@@ -40,6 +40,15 @@ pub(crate) fn install_shared(globals: &mut Vec<(&'static str, Value)>) {
         ("sync::Shared::get", builtin_shared_get),
         ("Shared::set", builtin_shared_set),
         ("sync::Shared::set", builtin_shared_set),
+        ("__gos_shared_box_new", builtin_shared_box_new),
+        ("__gos_shared_box_get", builtin_shared_box_get),
+        ("__gos_shared_box_set", builtin_shared_box_set),
+        ("__gos_shared_box_lock", builtin_shared_box_lock),
+        (
+            "__gos_shared_box_store_unlock",
+            builtin_shared_box_store_unlock,
+        ),
+        ("__gos_shared_box_unlock", builtin_shared_box_unlock),
     ];
     for (name, call) in plain {
         globals.push((*name, crate::builtins::builtin_pub(name, *call)));
@@ -120,4 +129,97 @@ pub(crate) fn native_shared_update(
     *guard = next.clone();
     drop(guard);
     Ok(next)
+}
+
+/// A `Shared` whose value is wider than a word, the VM mirror of the
+/// compiled `gos_rt_shared_box_*` shims: the guarded value is the
+/// one-element vector the value is boxed in. An update takes the lock in one
+/// call and gives it back in another, with the program's own code between,
+/// so the lock is a flag waited on rather than a guard one call holds.
+struct BoxCell {
+    state: parking_lot::Mutex<BoxState>,
+    released: parking_lot::Condvar,
+}
+
+struct BoxState {
+    value: Value,
+    held: bool,
+}
+
+impl BoxCell {
+    /// Waits for the lock and takes it.
+    fn acquire(&self) -> parking_lot::MutexGuard<'_, BoxState> {
+        let mut state = self.state.lock();
+        while state.held {
+            self.released.wait(&mut state);
+        }
+        state
+    }
+
+    /// Gives the lock back, storing `value` when there is one.
+    fn release(&self, value: Option<Value>) {
+        let mut state = self.state.lock();
+        if let Some(value) = value {
+            state.value = value;
+        }
+        state.held = false;
+        drop(state);
+        self.released.notify_one();
+    }
+}
+
+fn box_cell_of(value: &Value) -> Option<Arc<BoxCell>> {
+    crate::value::handle_state(value, "sync::Shared", "__shared_box")
+}
+
+fn builtin_shared_box_new(args: &[Value]) -> RuntimeResult<Value> {
+    let initial = args.first().cloned().unwrap_or(Value::Unit);
+    Ok(crate::value::state_handle(
+        "sync::Shared",
+        "__shared_box",
+        Arc::new(BoxCell {
+            state: parking_lot::Mutex::new(BoxState {
+                value: initial,
+                held: false,
+            }),
+            released: parking_lot::Condvar::new(),
+        }),
+    ))
+}
+
+fn builtin_shared_box_get(args: &[Value]) -> RuntimeResult<Value> {
+    Ok(args
+        .first()
+        .and_then(box_cell_of)
+        .map_or(Value::Unit, |cell| cell.acquire().value.clone()))
+}
+
+fn builtin_shared_box_set(args: &[Value]) -> RuntimeResult<Value> {
+    if let (Some(cell), Some(next)) = (args.first().and_then(box_cell_of), args.get(1)) {
+        cell.acquire().value = next.clone();
+    }
+    Ok(Value::Unit)
+}
+
+fn builtin_shared_box_lock(args: &[Value]) -> RuntimeResult<Value> {
+    let Some(cell) = args.first().and_then(box_cell_of) else {
+        return Ok(Value::Unit);
+    };
+    let mut state = cell.acquire();
+    state.held = true;
+    Ok(state.value.clone())
+}
+
+fn builtin_shared_box_store_unlock(args: &[Value]) -> RuntimeResult<Value> {
+    if let Some(cell) = args.first().and_then(box_cell_of) {
+        cell.release(args.get(1).cloned());
+    }
+    Ok(Value::Unit)
+}
+
+fn builtin_shared_box_unlock(args: &[Value]) -> RuntimeResult<Value> {
+    if let Some(cell) = args.first().and_then(box_cell_of) {
+        cell.release(None);
+    }
+    Ok(Value::Unit)
 }

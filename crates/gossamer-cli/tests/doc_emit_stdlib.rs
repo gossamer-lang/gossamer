@@ -165,6 +165,59 @@ fn emit_stdlib_check_fails_on_drift() {
 }
 
 #[test]
+fn emit_stdlib_removes_a_page_nothing_generates_and_check_reports_it() {
+    let dir = tmp("stale");
+    Command::new(gos_bin())
+        .args(["doc", "--emit-stdlib"])
+        .arg(&dir)
+        .output()
+        .expect("emit");
+    let stale = dir.join("retired.md");
+    std::fs::write(&stale, "# `std::retired`\n\nGone.\n").unwrap();
+    let marker = "<!-- hand-maintained from here: preserved by `gos doc --emit-stdlib` -->";
+    let kept = dir.join("retired_notes.md");
+    std::fs::write(
+        &kept,
+        format!("# `std::retired_notes`\n\n{marker}\n\nProse.\n"),
+    )
+    .unwrap();
+    let handwritten = dir.join("guide.md");
+    std::fs::write(&handwritten, "# A guide\n\nProse.\n").unwrap();
+
+    let check = Command::new(gos_bin())
+        .args(["doc", "--emit-stdlib"])
+        .arg(&dir)
+        .arg("--check")
+        .output()
+        .expect("check");
+    assert!(!check.status.success(), "check must fail on a stale page");
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(
+        stderr.contains("retired.md") && stderr.contains("retired_notes.md"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("guide.md"), "{stderr}");
+
+    let emit = Command::new(gos_bin())
+        .args(["doc", "--emit-stdlib"])
+        .arg(&dir)
+        .output()
+        .expect("emit");
+    assert!(emit.status.success());
+    assert!(
+        !stale.exists(),
+        "a generated page nothing produces is removed"
+    );
+    assert!(kept.exists(), "hand-maintained prose is never removed");
+    assert!(
+        handwritten.exists(),
+        "a page with its own heading is not the generator's"
+    );
+    assert!(String::from_utf8_lossy(&emit.stdout).contains("retired_notes.md"));
+    cleanup(&dir);
+}
+
+#[test]
 fn emit_stdlib_preserves_handwritten_tail_and_check_ignores_it() {
     let dir = tmp("handwritten");
     Command::new(gos_bin())

@@ -555,6 +555,8 @@ const SPECS: &[Spec] = &[
     // A lock stays alive for every holder - a closure, a field, a `Vec`, a
     // goroutine, one that panics - and is freed with the last.
     spec("feature-testing-examples/sync_rwlock_lifetimes.gos"),
+    // A `Shared` of any type keeps its value when an update panics.
+    spec("feature-testing-examples/sync_shared_values.gos"),
     // Each byte buffer reads back its own bytes on the VM's fast path.
     spec("feature-testing-examples/u8vec_two_buffers.gos"),
     // Reflection over a struct, a tuple struct, an enum, and a generic type
@@ -1582,6 +1584,8 @@ const SPECS: &[Spec] = &[
         ..spec("feature-testing-examples/int128_cast_bounds.gos")
     },
     spec("feature-testing-examples/http_request_literal.gos"),
+    // An `http::Response` literal and its fields read the same wherever they are written.
+    spec("feature-testing-examples/http_response_literals.gos"),
     spec("feature-testing-examples/program_types_named_like_std_handles.gos"),
     spec("feature-testing-examples/std_handles_beside_program_types.gos"),
     spec("feature-testing-examples/net_mail_address.gos"),
@@ -1739,6 +1743,8 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/fs_positional_io_goroutines.gos"),
     // A `BTreeMap`'s ranges and first / last entries over every key kind.
     spec("feature-testing-examples/btreemap_range_api.gos"),
+    // A `BTreeMap` built from a literal or `from` is ordered from its first entry.
+    spec("feature-testing-examples/btreemap_literals.gos"),
     spec("feature-testing-examples/btreeset_range_api.gos"),
     // An unsigned integer renders its magnitude wherever it becomes text.
     spec("feature-testing-examples/unsigned_to_string.gos"),

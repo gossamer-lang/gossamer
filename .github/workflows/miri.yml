@@ -62,7 +62,7 @@ jobs:
               string_case strconv_bytes foreign_string_prefix user_ordered_map
               user_ordered_set
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-04-14

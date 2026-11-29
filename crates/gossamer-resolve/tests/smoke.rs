@@ -646,3 +646,57 @@ fn a_member_a_gossamer_written_stdlib_module_does_not_export_is_unresolved() {
         "the members the manifest lists resolve: {diags:?}"
     );
 }
+
+#[test]
+fn an_import_inside_a_module_does_not_bind_at_the_root() {
+    let source = "mod util {\n    use std::errors\n\n    pub fn one() -> i64 { 1 }\n}\n\n\
+                  fn main() {\n    let e = errors::new(\"x\")\n}\n";
+    let sf = parse(source);
+    let (_resolutions, diags) = resolve_source_file(&sf);
+    assert!(
+        diags.iter().any(|d| matches!(
+            &d.error,
+            ResolveError::UnresolvedName { name } if name == "errors"
+        )),
+        "expected `errors` unresolved at the root, got {diags:?}"
+    );
+}
+
+#[test]
+fn a_root_import_reaches_nested_modules_and_a_module_import_its_own_body() {
+    let source = "use std::strings\n\n\
+                  mod outer {\n    use std::errors\n\n\
+                  \x20   pub fn shout() -> String { strings::repeat(\"a\", 2) }\n\n\
+                  \x20   mod inner {\n        pub fn fail() -> errors::Error { errors::new(\"x\") }\n    }\n}\n\n\
+                  fn main() {}\n";
+    let sf = parse(source);
+    let (_resolutions, diags) = resolve_source_file(&sf);
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+}
+
+#[test]
+fn a_grouped_import_from_a_missing_module_is_refused_as_a_single_one_is() {
+    for source in [
+        "use util::{shared, public}\n\nfn main() {}\n",
+        "use util::shared\n\nfn main() {}\n",
+    ] {
+        let sf = parse(source);
+        let (_resolutions, diags) = resolve_source_file(&sf);
+        assert!(
+            diags
+                .iter()
+                .any(|d| matches!(&d.error, ResolveError::UnknownModulePath { .. })),
+            "expected an unknown module for {source:?}, got {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn a_grouped_import_from_a_module_of_the_file_binds_its_items() {
+    let source = "use util::{shared, public}\n\nmod util {\n    pub fn shared() -> i64 { 1 }\n\
+                  \x20   pub fn public() -> i64 { 2 }\n}\n\n\
+                  fn main() {\n    let _ = shared() + public()\n}\n";
+    let sf = parse(source);
+    let (_resolutions, diags) = resolve_source_file(&sf);
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+}

@@ -313,8 +313,8 @@ fn add(a: i64, b: i64) -> i64 { a + b }
 fn main() {
     let h = spawn(|| 40 |> |v| add(2, v))
     match h.join() {
-        Ok(v) => println(f"answer: {v}"),
-        Err(e) => println(f"worker failed: {e}"),
+        Ok(v) => println(f"answer: {v}")
+        Err(e) => println(f"worker failed: {e}")
     }
 }
 ```
@@ -464,6 +464,7 @@ mod bindings {
 <!-- fragment -->
 ```gossamer
 use echo::shout
+
 fn main() { println("{}", shout("hello")) }
 ```
 

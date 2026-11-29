@@ -1,0 +1,7 @@
+// ERROR: GP0072
+
+fn label(text: String, prefix: String = "item") -> String
+
+fn main() {
+    println(label("a"))
+}

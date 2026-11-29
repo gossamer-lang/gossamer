@@ -403,14 +403,14 @@ pub const BUILTIN_TRAITS: &[BuiltinTrait] = &[
          same slot.",
         "Remove the block; to key on part of a value, build the key yourself and \
          store the value beside it.",
-        "let m = {Point { x: 1, y: 2 }: \"origin-ish\"}",
+        "let m = { Point { x: 1, y: 2 }: \"origin-ish\" }",
     ),
     automatic(
         "Hashable",
         &["hash"],
         "An older spelling of `Hash`. Hashing is structural and automatic.",
         "Remove the block.",
-        "let s = #{Point { x: 1, y: 2 }}",
+        "let s = #{ Point { x: 1, y: 2 } }",
     ),
     automatic(
         "Copy",

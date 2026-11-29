@@ -187,6 +187,28 @@ fn a_host_without_llvm_runs_the_program_on_the_vm_and_says_so() {
 }
 
 #[test]
+fn a_unit_without_main_reports_it_on_both_tiers_and_stays_native() {
+    let dir = project("nomain");
+    let entry = dir.join("src/main.gos");
+    std::fs::write(&entry, "fn double(n: i64) -> i64 { n * 2 }\n").expect("write main");
+    let cache = dir.join("cache");
+    let native = run(&entry, &cache, &[]);
+    let vm = Command::new(gos_bin())
+        .args(["run"])
+        .arg(&entry)
+        .env("XDG_CACHE_HOME", &cache)
+        .output()
+        .expect("run gos");
+    for out in [&native, &vm] {
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("declares no `fn main` to run"), "{stderr}");
+        assert!(!stderr.contains("running on the VM"), "{stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_program_that_does_not_check_reports_its_errors_and_does_not_run() {
     let dir = project("broken");
     let entry = dir.join("src/main.gos");
