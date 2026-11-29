@@ -127,51 +127,26 @@ pub mod rand {
 
     pub(crate) struct OsRng;
 
-    impl rand_core::CryptoRng for OsRng {}
+    impl rand_core::TryCryptoRng for OsRng {}
 
-    // P-256 uses rand_core 0.10; Ed25519 still uses 0.6. Keep both on
-    // the same entropy source and preserve the abort-on-failure contract.
-    impl p256::elliptic_curve::rand_core::TryCryptoRng for OsRng {}
-
-    impl p256::elliptic_curve::rand_core::TryRng for OsRng {
+    impl rand_core::TryRng for OsRng {
         type Error = core::convert::Infallible;
 
         fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-            Ok(rand_core::RngCore::next_u32(self))
+            let mut buf = [0u8; 4];
+            fill_or_abort(&mut buf);
+            Ok(u32::from_le_bytes(buf))
         }
 
         fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-            Ok(rand_core::RngCore::next_u64(self))
+            let mut buf = [0u8; 8];
+            fill_or_abort(&mut buf);
+            Ok(u64::from_le_bytes(buf))
         }
 
         fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
             fill_or_abort(dest);
             Ok(())
-        }
-    }
-
-    impl rand_core::RngCore for OsRng {
-        fn next_u32(&mut self) -> u32 {
-            let mut buf = [0u8; 4];
-            fill_or_abort(&mut buf);
-            u32::from_le_bytes(buf)
-        }
-
-        fn next_u64(&mut self) -> u64 {
-            let mut buf = [0u8; 8];
-            fill_or_abort(&mut buf);
-            u64::from_le_bytes(buf)
-        }
-
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
-            fill_or_abort(dest);
-        }
-
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
-            fill(dest).map_err(|_| {
-                let nz = core::num::NonZeroU32::new(rand_core::Error::CUSTOM_START).unwrap();
-                rand_core::Error::from(nz)
-            })
         }
     }
 }
