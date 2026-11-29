@@ -953,10 +953,15 @@ mod tests {
     }
 
     #[test]
-    fn rsa_generates_only_the_supported_sizes() {
+    #[cfg_attr(miri, ignore)] // a random prime search: its running time under Miri has no bound
+    fn rsa_generates_a_supported_size() {
         let (secret, public) = rsa_generate(2048).unwrap();
         assert!(secret.starts_with("-----BEGIN PRIVATE KEY-----"));
         assert!(public.starts_with("-----BEGIN PUBLIC KEY-----"));
+    }
+
+    #[test]
+    fn rsa_refuses_an_unsupported_size_before_generating() {
         assert!(rsa_generate(1024).unwrap_err().contains("not 1024"));
         assert!(rsa_generate(2049).is_err());
     }

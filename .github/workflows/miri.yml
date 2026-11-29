@@ -55,9 +55,9 @@ jobs:
             # from a field pointer, which Stacked Borrows rejects. Tree
             # Borrows supports this pattern while retaining aliasing checks.
             extra-miri-flags: -Zmiri-tree-borrows
-          # The runtime's big-number cryptography interprets for minutes per
-          # test (RSA key generation alone runs about 20), so it runs in
-          # shards of its own and every shard stays well inside the limit.
+          # The runtime's cryptography and exact-ratio tests interpret for
+          # minutes each, so they run in shards of their own and every shard
+          # stays well inside the limit.
           - shard: runtime
             crates: gossamer-runtime gossamer-coro gossamer-sched
             runtime-filters: >-
@@ -68,13 +68,10 @@ jobs:
               user_ordered_set
           - shard: runtime-crypto
             crates: gossamer-runtime
-            runtime-filters: >-
-              crypto_keys:: crypto_interop::
-              --skip crypto_keys::tests::rsa_generates_only_the_supported_sizes
-          - shard: runtime-bignum
+            runtime-filters: crypto_keys crypto_interop
+          - shard: runtime-rational
             crates: gossamer-runtime
-            runtime-filters: >-
-              crypto_keys::tests::rsa_generates_only_the_supported_sizes rational::
+            runtime-filters: rational
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
