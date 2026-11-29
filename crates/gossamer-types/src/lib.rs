@@ -40,7 +40,7 @@ pub mod printer;
 pub mod purity;
 mod shadowed_mut;
 mod signed_remainders;
-mod split_shared_updates;
+mod split_cell_updates;
 pub mod std_fn_eta;
 pub mod std_fn_values;
 pub mod stdlib_signatures;
@@ -118,8 +118,9 @@ pub use normalize::normalize_caller_side_spellings;
 pub use printer::{public_type_name, render_public_ty, render_ty, stable_type_name};
 pub use shadowed_mut::{ShadowedMutDiagnostic, check_shadowed_mut};
 pub use signed_remainders::{SIGNED_REMAINDER_LINT, SignedRemainder, find_signed_remainders};
-pub use split_shared_updates::{
-    SPLIT_SHARED_UPDATE_LINT, SplitSharedUpdate, find_split_shared_updates,
+pub use split_cell_updates::{
+    MUTEX_AROUND_CELL_LINT, MutexAroundCell, SPLIT_CELL_UPDATE_LINT, SplitCellUpdate,
+    find_mutex_around_cells, find_split_cell_updates,
 };
 pub use stdlib_signatures::{
     STD_FUNCTION_SIGNATURES, StdFunctionSignature, function_shape as stdlib_function_shape,

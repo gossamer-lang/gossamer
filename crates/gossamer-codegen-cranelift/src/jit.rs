@@ -607,8 +607,8 @@ fn body_builds_every_iterator_local(body: &Body, tcx: &TyCtxt) -> bool {
 /// `Deque` / `Queue` / `Stack`, `MaxHeap` / `MinHeap` - whose value is the
 /// handle word itself.
 fn is_bare_container_handle(def_local: u32) -> bool {
-    // 46 is `sync::Shared`: a pointer the body only ever hands to a
-    // `gos_rt_shared_*` call, so a local holding one lowers as that pointer.
+    // 46 is `sync::MutexCell`: a pointer the body only ever hands to a
+    // `gos_rt_mutex_cell_*` call, so a local holding one lowers as that pointer.
     // 26 is `regex::Pattern`, which is the same shape: the body only ever
     // hands it to a `gos_rt_regex_*` call. 17 is `signal::Notifier`, an index
     // the body hands to the `gos_rt_signal_*` calls. 27 and 63 are the
@@ -2828,7 +2828,11 @@ fn is_cross_goroutine_rt(name: &str) -> bool {
         "gos_rt_barrier_",
         "gos_rt_sync_",
     ];
-    FAMILIES.iter().any(|prefix| name.starts_with(prefix))
+    // A `MutexCell`'s shims share `Mutex`'s prefix but not its registry:
+    // the cell's handle is the runtime's own, the same to native code and
+    // the VM.
+    !name.starts_with("gos_rt_mutex_cell_")
+        && FAMILIES.iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// Interprocedural fixpoint computing, per JIT-compiled body, whether its

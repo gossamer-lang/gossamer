@@ -6,7 +6,7 @@
 //! takes a snapshot of each capture at the spawn, and a write to one changes
 //! only the goroutine's snapshot. Such a write is refused where it is
 //! written. A synchronisation handle (a `Mutex`, a channel end, a
-//! `sync::Shared`, an atomic) is shared by every snapshot of it, so calling
+//! `sync::MutexCell`, an atomic) is shared by every snapshot of it, so calling
 //! it is not a write to a snapshot.
 //!
 //! A callable that reaches another goroutine any other way - `spawn(f)`, a
@@ -90,7 +90,7 @@ impl CaptureWriteDiagnostic {
                 format!("a spawned closure takes a snapshot of `{name}` at the spawn"),
             )
             .with_help(
-                "return the value and read it with `join()`, send it on a channel, or keep it in a `sync::Shared`",
+                "return the value and read it with `join()`, send it on a channel, or keep it in a `sync::MutexCell`",
             ),
             CaptureWriteKind::SharedCapture { callable, shared } => Diagnostic::error(
                 Code(Self::SHARED_CODE),
@@ -103,7 +103,7 @@ impl CaptureWriteDiagnostic {
                 format!("`{shared}` is written, and {callable} captures it rather than a snapshot"),
             )
             .with_help(
-                "spawn a closure written at the `spawn`, which snapshots what it captures, and answer values through `join()`, a channel, or a `sync::Shared`",
+                "spawn a closure written at the `spawn`, which snapshots what it captures, and answer values through `join()`, a channel, or a `sync::MutexCell`",
             ),
             CaptureWriteKind::OpaqueCallable { callable } => Diagnostic::error(
                 Code(Self::SHARED_CODE),

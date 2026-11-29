@@ -1,9 +1,9 @@
-// `sync::Shared<T>` guards a value of any type, not only an integer: every
+// `sync::MutexCell<T>` guards a value of any type, not only an integer: every
 // read and write is taken under one lock, and `update` stores what its
 // callback answers only when the callback returns, so a panic inside it
 // leaves the value as it was and the lock free for the next goroutine.
 // Bit-identical on the VM, Cranelift, and LLVM tiers.
-use std::sync::Shared
+use std::sync::MutexCell
 
 struct Ledger {
     debits: i64
@@ -15,7 +15,7 @@ enum Phase {
     Running(String)
 }
 
-fn post(ledger: Shared<Ledger>, amount: i64) -> Ledger {
+fn post(ledger: MutexCell<Ledger>, amount: i64) -> Ledger {
     ledger.update(|mut l| {
         l.debits += amount
         if amount > 100 {
@@ -31,7 +31,7 @@ fn balanced(l: Ledger) -> String {
 }
 
 fn main() {
-    let ledger = Shared::new(Ledger { debits: 0, credits: 0 })
+    let ledger = MutexCell::new(Ledger { debits: 0, credits: 0 })
     let after = post(ledger, 50)
     println(f"update answers the stored value: {after.debits} {after.credits}")
     let worker = spawn(|| post(ledger, 500))
@@ -41,7 +41,7 @@ fn main() {
     let again = post(ledger, 25)
     println(f"the lock is free again: {again.debits} {again.credits}")
 
-    let counter = Shared::new(Ledger { debits: 0, credits: 0 })
+    let counter = MutexCell::new(Ledger { debits: 0, credits: 0 })
     let mut workers = #[]
     for _ in 0..8 {
         workers.push(spawn(|| {
@@ -60,7 +60,7 @@ fn main() {
     let total = counter.get()
     println(f"8 goroutines x 500 updates: {total.debits} {total.credits}")
 
-    let names = Shared::new(#["a"])
+    let names = MutexCell::new(#["a"])
     let _ = names.update(|mut v| {
         v.push("b")
         v
@@ -68,12 +68,12 @@ fn main() {
     let longest = names.with(|v| v.len())
     println(f"vec: {names.get()} len {longest}")
 
-    let text = Shared::new("start")
+    let text = MutexCell::new("start")
     text.set("replaced")
     let _ = text.update(|s| s + "!")
     println(f"string: {text.get()}")
 
-    let scores = Shared::new({ "ada": 1 })
+    let scores = MutexCell::new({ "ada": 1 })
     let _ = scores.update(|mut m| {
         m["bob"] = 2
         m
@@ -81,19 +81,19 @@ fn main() {
     let bob = scores.with(|m| m["bob"])
     println(f"map: {scores.get().len()} entries, bob {bob}")
 
-    let pair = Shared::new((1, "one"))
+    let pair = MutexCell::new((1, "one"))
     let _ = pair.update(|p| (p.0 + 1, "two"))
     println(f"tuple: {pair.get()}")
 
-    let maybe: Shared<Option<String>> = Shared::new(None)
+    let maybe: MutexCell<Option<String>> = MutexCell::new(None)
     maybe.set(Some("here"))
     println(f"option: {maybe.get():?}")
 
-    let wide = Shared::new(i128::MAX)
+    let wide = MutexCell::new(i128::MAX)
     let _ = wide.update(|n| n - 1)
     println(f"i128: {wide.get()}")
 
-    let phase = Shared::new(Phase::Idle)
+    let phase = MutexCell::new(Phase::Idle)
     phase.set(Phase::Running("job"))
     let label = phase.with(|p| match p {
         Phase::Idle => "idle"
@@ -101,7 +101,7 @@ fn main() {
     })
     println(f"enum: {label}")
 
-    let hits = Shared::new(0)
+    let hits = MutexCell::new(0)
     let _ = hits.update(|n| n + 1)
     println(f"i64 as before: {hits.get()}")
 }

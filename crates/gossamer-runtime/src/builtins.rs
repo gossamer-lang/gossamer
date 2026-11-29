@@ -529,9 +529,12 @@ mod float_display_tests {
             state ^= state >> 7;
             state ^= state << 17;
             let m = (state >> 11) as f64;
-            for shift in [-12, -8, -4, -3, -2, -1, 1, 4, 8, 20, 60, 100] {
-                check(m * 2f64.powi(shift));
-                check(-(m * 2f64.powi(shift)));
+            for shift in [-12i64, -8, -4, -3, -2, -1, 1, 4, 8, 20, 60, 100] {
+                // An exact power of two keeps the tie a tie; `powi` rounds
+                // as it likes.
+                let scale = f64::from_bits(((1023 + shift) as u64) << 52);
+                check(m * scale);
+                check(-(m * scale));
             }
         }
     }

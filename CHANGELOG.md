@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.86.2 - API correction: `sync::Shared` is now `sync::MutexCell`
+
+This release is a small breaking change that corrects the API 0.86.1 introduced.
+
+- `sync::Shared<T>` is renamed `sync::MutexCell<T>`, with the same methods (`new`, `get`, `set`, `update`, `with`) and the same behavior on every tier. Replace `Shared` with `MutexCell` in imports, types, and calls; no alias for the old name remains.
+- A `sync::Mutex` held around nothing but a `MutexCell`'s calls is `GL0070`: the cell takes its own lock, so the change belongs in one `update`.
+- The panic of a poisoned `Mutex` adds that values which change together belong in a `sync::MutexCell`, whose `update` never poisons.
+
 ## 0.86.1 - Shared values of any type and fixes
 
 - `sync::Shared<T>` guards a value of any type on every tier, where any type but an integer was refused with `GT0077`: `Shared::new(Ledger { .. })`, then `get()` answers a copy, `set(v)` replaces the value, `with(f)` reads it under the lock, and `update(|mut l| { ..; l })` runs its closure on a copy under the lock and answers what it stores.

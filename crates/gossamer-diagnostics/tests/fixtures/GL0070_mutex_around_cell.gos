@@ -1,0 +1,15 @@
+// ERROR: GL0070
+
+use std::sync::{Mutex, MutexCell}
+
+fn bump(lock: Mutex, counter: MutexCell<i64>) {
+    let guard = lock.lock()
+    let n = counter.get()
+    counter.set(n + 1)
+}
+
+fn main() {
+    let counter = MutexCell::new(0)
+    bump(Mutex::new(), counter)
+    println(counter.get())
+}

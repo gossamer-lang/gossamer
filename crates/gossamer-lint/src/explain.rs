@@ -306,13 +306,22 @@ pub fn lint_explanation(id: &str) -> Option<&'static str> {
             `rem_euclid`, a `for` over a range from zero, an `enumerate` index)\n\
             is not reported."
         }
-        "split_shared_update" => {
-            "A `sync::Shared` written with a value read from it under a separate\n\
+        "split_cell_update" => {
+            "A `sync::MutexCell` written with a value read from it under a separate\n\
             lock: `counter.set(counter.get() + 1)`. The `get` takes the lock and\n\
             releases it, and the `set` takes it again, so a write another\n\
             goroutine makes between the two is overwritten and lost.\n\
             `counter.update(|n| n + 1)` holds the lock across the read and the\n\
             write and stores what the callback answers."
+        }
+        "mutex_around_cell" => {
+            "A `sync::Mutex` held around nothing but a `sync::MutexCell`'s calls:\n\
+            `let guard = m.lock()` and then only `counter.get()` and\n\
+            `counter.set(..)`. The cell takes its own lock on every call, so the\n\
+            `Mutex` adds a second lock that every goroutine must take, in the same\n\
+            order, to stay clear of a deadlock. Do the whole change in one\n\
+            `counter.update(|value| ..)` and drop the `Mutex`. A section that\n\
+            also does other work, such as writing a file, is not reported."
         }
         "day_duration" => {
             "A whole number of days, as a `Duration`, added to or taken from a\n\

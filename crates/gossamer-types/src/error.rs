@@ -192,7 +192,7 @@ fn source_rule_help(
                 .with_help(format!(
                     "wrap the access in `unsafe {{ }}` where nothing else can reach \
                      `{name}` at the same time, or keep shared state in a synchronized \
-                     `static`: `sync::AtomicI64`, `sync::Shared`"
+                     `static`: `sync::AtomicI64`, `sync::MutexCell`"
                 ))
                 .with_note(
                     "every goroutine reaches a `static mut` with no lock, so concurrent \

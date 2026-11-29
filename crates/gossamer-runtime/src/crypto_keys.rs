@@ -733,6 +733,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // calls ring's C and assembly code, which Miri cannot run
     fn legacy_private_keys_import_as_pkcs8_that_signs() {
         let rsa = private_key_pem(&key_fixture("rsa_pkcs1.pem")).unwrap();
         assert!(rsa.starts_with("-----BEGIN PRIVATE KEY-----"));
@@ -766,6 +767,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // scrypt's memory-hard derivation runs for hours under Miri
     fn pbes2_keys_open_with_their_password_and_pbes1_is_refused_by_name() {
         let expected = private_key_pem(&key_fixture("ec_p256_sec1.pem")).unwrap();
         for file in ["p256_pbes2_pbkdf2.pem", "p256_pbes2_scrypt.pem"] {
@@ -817,6 +819,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // calls ring's C and assembly code, which Miri cannot run
     fn custom_extensions_are_checked_and_written() {
         use crate::crypto_interop::{CertUse, parse_extensions, self_signed};
         let ok =
@@ -950,10 +953,15 @@ mod tests {
     }
 
     #[test]
-    fn rsa_generates_only_the_supported_sizes() {
+    #[cfg_attr(miri, ignore)] // a random prime search: its running time under Miri has no bound
+    fn rsa_generates_a_supported_size() {
         let (secret, public) = rsa_generate(2048).unwrap();
         assert!(secret.starts_with("-----BEGIN PRIVATE KEY-----"));
         assert!(public.starts_with("-----BEGIN PUBLIC KEY-----"));
+    }
+
+    #[test]
+    fn rsa_refuses_an_unsupported_size_before_generating() {
         assert!(rsa_generate(1024).unwrap_err().contains("not 1024"));
         assert!(rsa_generate(2049).is_err());
     }

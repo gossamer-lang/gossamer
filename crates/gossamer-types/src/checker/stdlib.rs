@@ -799,11 +799,11 @@ impl TypeChecker<'_> {
         let err = self.tcx.dyn_error_ty();
         Some(self.result_adt_ty(vec, err))
     }
-    /// `sync::Shared<T>` guarding `guarded`, or the integer a `Shared` written
+    /// `sync::MutexCell<T>` guarding `guarded`, or the integer a `MutexCell` written
     /// without its type argument guards.
-    pub(super) fn shared_ty(&mut self, guarded: Option<Ty>) -> Ty {
+    pub(super) fn mutex_cell_ty(&mut self, guarded: Option<Ty>) -> Ty {
         let def = gossamer_resolve::DefId::local(u32::MAX - 46);
-        self.tcx.register_def_name(def, "sync::Shared");
+        self.tcx.register_def_name(def, "sync::MutexCell");
         let guarded = guarded.unwrap_or_else(|| self.tcx.int_ty(IntTy::I64));
         self.tcx.intern(TyKind::Adt {
             def,
@@ -1585,11 +1585,11 @@ impl TypeChecker<'_> {
         if last == "new"
             && matches!(
                 module.strip_prefix(&["std"]).unwrap_or(module),
-                ["sync", "Shared"] | ["Shared"]
+                ["sync", "MutexCell"] | ["MutexCell"]
             )
             && let [value] = arg_tys
         {
-            return Some(self.shared_ty(Some(*value)));
+            return Some(self.mutex_cell_ty(Some(*value)));
         }
         let (offset, owner) = Self::sync_handle_of_path(module)?;
         let handle = self.stdlib_handle_ty(offset, owner);
@@ -1952,9 +1952,9 @@ impl TypeChecker<'_> {
         }
     }
 
-    /// Return type of a method on a `sync::Shared<T>`: a read answers a `T`,
+    /// Return type of a method on a `sync::MutexCell<T>`: a read answers a `T`,
     /// and an update stores the `T` its callback answers.
-    pub(super) fn shared_method_ret(
+    pub(super) fn mutex_cell_method_ret(
         &mut self,
         method: &str,
         resolved: Ty,
@@ -1964,11 +1964,11 @@ impl TypeChecker<'_> {
         let TyKind::Adt { def, substs } = self.tcx.kind_of(resolved).clone() else {
             return None;
         };
-        if self.tcx.def_name(def) != Some("sync::Shared") {
+        if self.tcx.def_name(def) != Some("sync::MutexCell") {
             return None;
         }
         // The guarded type, once known; one not yet settled reads as the
-        // integer a `Shared` most often guards.
+        // integer a `MutexCell` most often guards.
         let declared = substs
             .types()
             .first()
@@ -2006,7 +2006,7 @@ impl TypeChecker<'_> {
             "clone" => Some(resolved),
             _ => {
                 let error = self.unresolved_method_call(
-                    "sync::Shared".to_string(),
+                    "sync::MutexCell".to_string(),
                     method,
                     resolved,
                     args.len(),

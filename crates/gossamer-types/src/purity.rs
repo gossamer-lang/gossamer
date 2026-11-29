@@ -1200,7 +1200,7 @@ fn is_sync_handle(name: &str) -> bool {
         name,
         "Mutex"
             | "RwLock"
-            | "Shared"
+            | "MutexCell"
             | "WaitGroup"
             | "Barrier"
             | "Once"

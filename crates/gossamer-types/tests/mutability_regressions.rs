@@ -959,7 +959,7 @@ fn concurrency_takes_aggregates_without_growable_storage() {
         ),
         (
             "struct of runtime handles goroutine argument",
-            "use std::sync::{channel_unbounded, Sender, Shared}\nstruct Post { tx: Sender<String>, n: Shared<i64>, tag: String }\nfn work(p: Post) { p.tx.send(p.tag) }\nfn main() { let tx, rx = channel_unbounded()\n let p = Post { tx: tx, n: Shared::new(0), tag: \"t\" }\n spawn(|| work(p))\n let _ = rx }",
+            "use std::sync::{channel_unbounded, Sender, MutexCell}\nstruct Post { tx: Sender<String>, n: MutexCell<i64>, tag: String }\nfn work(p: Post) { p.tx.send(p.tag) }\nfn main() { let tx, rx = channel_unbounded()\n let p = Post { tx: tx, n: MutexCell::new(0), tag: \"t\" }\n spawn(|| work(p))\n let _ = rx }",
         ),
     ] {
         assert_accepted(name, source);
