@@ -124,7 +124,10 @@ fn acquire(m: &GosMutex) {
 
 /// The panic text a `lock` of a poisoned mutex raises.
 pub fn poisoned_message(cause: &str) -> String {
-    format!("Mutex poisoned: a goroutine panicked while holding it: {cause}")
+    format!(
+        "Mutex poisoned: a goroutine panicked while holding it: {cause}; keep values that \
+         change together in a sync::MutexCell, whose update never poisons"
+    )
 }
 
 /// The panic text an `unlock` of a mutex the caller does not hold raises.

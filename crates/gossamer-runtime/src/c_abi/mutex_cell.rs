@@ -1,11 +1,11 @@
 #![allow(clippy::missing_safety_doc)]
 
-//! Runtime support for `std::sync::Shared` - a value one goroutine
+//! Runtime support for `std::sync::MutexCell` - a value one goroutine
 //! publishes and any number reach under a lock.
 //!
-//! The handle is an opaque heap `Box<GosShared>`; compiled tiers carry
+//! The handle is an opaque heap `Box<GosMutexCell>`; compiled tiers carry
 //! the pointer as an `i64`, and the MIR receiver-kind dispatch tags a
-//! constructor result `sync::Shared` so method calls route here. The
+//! constructor result `sync::MutexCell` so method calls route here. The
 //! handle outlives every goroutine that captured it and is never freed,
 //! matching the other long-lived synchronisation handles (`sync::Map`,
 //! `sync::Once`, `sync::RwLock`).
@@ -50,16 +50,16 @@ unsafe fn env_fn_addr(env: *const u8) -> Option<*const ()> {
 }
 
 /// Opaque heap handle wrapping the guarded payload word.
-pub struct GosShared {
+pub struct GosMutexCell {
     inner: parking_lot::Mutex<i64>,
     /// Goroutine that most recently published an update, so the race
     /// detector records a happens-before edge into the next reader.
     last_release_gid: AtomicI64,
 }
 
-super::rc::managed_handle!(GosShared);
+super::rc::managed_handle!(GosMutexCell);
 
-impl GosShared {
+impl GosMutexCell {
     fn record_acquire(&self) {
         let from = self.last_release_gid.load(Ordering::Acquire);
         if from >= 0 {
@@ -73,11 +73,11 @@ impl GosShared {
     }
 }
 
-/// Allocate a `sync::Shared` holding `value`.
+/// Allocate a `sync::MutexCell` holding `value`.
 #[unsafe(no_mangle)]
-pub extern "C" fn gos_rt_shared_new(value: i64) -> *mut GosShared {
+pub extern "C" fn gos_rt_mutex_cell_new(value: i64) -> *mut GosMutexCell {
     ffi_entry!({
-        super::rc::alloc_managed(GosShared {
+        super::rc::alloc_managed(GosMutexCell {
             inner: parking_lot::Mutex::new(value),
             last_release_gid: AtomicI64::new(-1),
         })
@@ -86,7 +86,7 @@ pub extern "C" fn gos_rt_shared_new(value: i64) -> *mut GosShared {
 
 /// `shared.get()` - the guarded value, read under the lock.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_shared_get(shared: *mut GosShared) -> i64 {
+pub unsafe extern "C" fn gos_rt_mutex_cell_get(shared: *mut GosMutexCell) -> i64 {
     ffi_entry!({
         if shared.is_null() {
             return 0;
@@ -101,7 +101,7 @@ pub unsafe extern "C" fn gos_rt_shared_get(shared: *mut GosShared) -> i64 {
 
 /// `shared.set(value)` - replace the guarded value under the lock.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_shared_set(shared: *mut GosShared, value: i64) {
+pub unsafe extern "C" fn gos_rt_mutex_cell_set(shared: *mut GosMutexCell, value: i64) {
     ffi_entry!({
         if shared.is_null() {
             return;
@@ -116,7 +116,10 @@ pub unsafe extern "C" fn gos_rt_shared_set(shared: *mut GosShared, value: i64) {
 /// `shared.with(f)` - run `f(value)` under the lock and answer its
 /// result. The guarded value is unchanged.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn gos_rt_shared_with(shared: *mut GosShared, env: *const u8) -> i64 {
+pub unsafe extern "C-unwind" fn gos_rt_mutex_cell_with(
+    shared: *mut GosMutexCell,
+    env: *const u8,
+) -> i64 {
     ffi_entry_passthrough!({
         if shared.is_null() {
             return 0;
@@ -147,8 +150,8 @@ pub unsafe extern "C-unwind" fn gos_rt_shared_with(shared: *mut GosShared, env: 
 /// answers, and return that. The lock spans the read and the write, so
 /// two goroutines updating at once cannot lose one another's work.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn gos_rt_shared_update(
-    shared: *mut GosShared,
+pub unsafe extern "C-unwind" fn gos_rt_mutex_cell_update(
+    shared: *mut GosMutexCell,
     env: *const u8,
 ) -> i64 {
     ffi_entry_passthrough!({
@@ -179,7 +182,7 @@ pub unsafe extern "C-unwind" fn gos_rt_shared_update(
     })
 }
 
-// A `Shared<T>` whose value is wider than a word guards the one-element
+// A `MutexCell<T>` whose value is wider than a word guards the one-element
 // `Vec<T>` the value is boxed in, holding a share of it: a read answers a
 // share of its own, and a write releases the share of the vector it
 // replaces. An update takes the lock in one call and gives it back in
@@ -187,30 +190,34 @@ pub unsafe extern "C-unwind" fn gos_rt_shared_update(
 // guarded vector as it was and the release that runs while it unwinds frees
 // the lock without storing anything.
 
-/// `Shared::new(value)` for a value boxed in the one-element vector `boxed`.
+/// `MutexCell::new(value)` for a value boxed in the one-element vector `boxed`.
 ///
 /// # Safety
 ///
 /// `boxed` is a live `Vec` handle the caller keeps its own share of.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_shared_box_new(boxed: *mut super::vec::GosVec) -> *mut GosShared {
+pub unsafe extern "C" fn gos_rt_mutex_cell_box_new(
+    boxed: *mut super::vec::GosVec,
+) -> *mut GosMutexCell {
     ffi_entry!({
         // SAFETY: `boxed` is a live vector (caller); the slot takes a share.
         unsafe { super::vec::gos_rt_vec_retain(boxed) };
-        super::rc::alloc_managed(GosShared {
+        super::rc::alloc_managed(GosMutexCell {
             inner: parking_lot::Mutex::new(boxed as i64),
             last_release_gid: AtomicI64::new(-1),
         })
     })
 }
 
-/// The boxed value a `Shared` guards, as a share of its own.
+/// The boxed value a `MutexCell` guards, as a share of its own.
 ///
 /// # Safety
 ///
-/// `shared` is null or a handle `gos_rt_shared_box_new` answered.
+/// `shared` is null or a handle `gos_rt_mutex_cell_box_new` answered.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_shared_box_get(shared: *mut GosShared) -> *mut super::vec::GosVec {
+pub unsafe extern "C" fn gos_rt_mutex_cell_box_get(
+    shared: *mut GosMutexCell,
+) -> *mut super::vec::GosVec {
     ffi_entry!({
         if shared.is_null() {
             return std::ptr::null_mut();
@@ -227,15 +234,15 @@ pub unsafe extern "C" fn gos_rt_shared_box_get(shared: *mut GosShared) -> *mut s
     })
 }
 
-/// Replaces the boxed value a `Shared` guards with `boxed`.
+/// Replaces the boxed value a `MutexCell` guards with `boxed`.
 ///
 /// # Safety
 ///
-/// `shared` is null or a handle `gos_rt_shared_box_new` answered, and
+/// `shared` is null or a handle `gos_rt_mutex_cell_box_new` answered, and
 /// `boxed` a live `Vec` the caller keeps its own share of.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_shared_box_set(
-    shared: *mut GosShared,
+pub unsafe extern "C" fn gos_rt_mutex_cell_box_set(
+    shared: *mut GosMutexCell,
     boxed: *mut super::vec::GosVec,
 ) {
     ffi_entry!({
@@ -253,15 +260,17 @@ pub unsafe extern "C" fn gos_rt_shared_box_set(
     });
 }
 
-/// Takes the lock of a `Shared` and answers a share of the boxed value it
-/// guards. The lock stays held until `gos_rt_shared_box_store_unlock` or
-/// `gos_rt_shared_box_unlock`.
+/// Takes the lock of a `MutexCell` and answers a share of the boxed value it
+/// guards. The lock stays held until `gos_rt_mutex_cell_box_store_unlock` or
+/// `gos_rt_mutex_cell_box_unlock`.
 ///
 /// # Safety
 ///
-/// `shared` is null or a handle `gos_rt_shared_box_new` answered.
+/// `shared` is null or a handle `gos_rt_mutex_cell_box_new` answered.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_shared_box_lock(shared: *mut GosShared) -> *mut super::vec::GosVec {
+pub unsafe extern "C" fn gos_rt_mutex_cell_box_lock(
+    shared: *mut GosMutexCell,
+) -> *mut super::vec::GosVec {
     ffi_entry!({
         if shared.is_null() {
             return std::ptr::null_mut();
@@ -279,17 +288,17 @@ pub unsafe extern "C" fn gos_rt_shared_box_lock(shared: *mut GosShared) -> *mut 
     })
 }
 
-/// Stores `boxed` as the value a `Shared` guards and gives back the lock
-/// `gos_rt_shared_box_lock` took.
+/// Stores `boxed` as the value a `MutexCell` guards and gives back the lock
+/// `gos_rt_mutex_cell_box_lock` took.
 ///
 /// # Safety
 ///
 /// `shared` is null or a handle whose lock the caller holds through
-/// `gos_rt_shared_box_lock`, and `boxed` a live `Vec` the caller keeps its
+/// `gos_rt_mutex_cell_box_lock`, and `boxed` a live `Vec` the caller keeps its
 /// own share of.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_shared_box_store_unlock(
-    shared: *mut GosShared,
+pub unsafe extern "C" fn gos_rt_mutex_cell_box_store_unlock(
+    shared: *mut GosMutexCell,
     boxed: *mut super::vec::GosVec,
 ) {
     ffi_entry!({
@@ -303,28 +312,28 @@ pub unsafe extern "C" fn gos_rt_shared_box_store_unlock(
         // SAFETY: the caller holds the lock, so nothing else reaches the slot.
         let old = unsafe { std::ptr::replace(shared.inner.data_ptr(), boxed as i64) };
         shared.record_release();
-        // SAFETY: the caller's hold is the one `gos_rt_shared_box_lock` took.
+        // SAFETY: the caller's hold is the one `gos_rt_mutex_cell_box_lock` took.
         unsafe { shared.inner.force_unlock() };
         // SAFETY: `old` is the share the slot held, given up here.
         unsafe { super::map::gos_rt_vec_free(old as *mut super::vec::GosVec) };
     });
 }
 
-/// Gives back the lock `gos_rt_shared_box_lock` took, storing nothing.
+/// Gives back the lock `gos_rt_mutex_cell_box_lock` took, storing nothing.
 ///
 /// # Safety
 ///
 /// `shared` is null or a handle whose lock the caller holds through
-/// `gos_rt_shared_box_lock`.
+/// `gos_rt_mutex_cell_box_lock`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_shared_box_unlock(shared: *mut GosShared) {
+pub unsafe extern "C" fn gos_rt_mutex_cell_box_unlock(shared: *mut GosMutexCell) {
     ffi_entry!({
         if shared.is_null() {
             return;
         }
         // SAFETY: `shared` is a live handle (caller).
         let shared = unsafe { &*shared };
-        // SAFETY: the caller's hold is the one `gos_rt_shared_box_lock` took.
+        // SAFETY: the caller's hold is the one `gos_rt_mutex_cell_box_lock` took.
         unsafe { shared.inner.force_unlock() };
     });
 }

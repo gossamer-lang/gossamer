@@ -861,15 +861,15 @@ impl<'a> Builder<'a> {
             )
     }
 
-    /// The runtime symbol a `sync::Shared` boxed-value leaf calls.
-    fn shared_box_symbol(joined: &str) -> Option<&'static str> {
+    /// The runtime symbol a `sync::MutexCell` boxed-value leaf calls.
+    fn mutex_cell_box_symbol(joined: &str) -> Option<&'static str> {
         Some(match joined {
-            "__gos_shared_box_new" => "gos_rt_shared_box_new",
-            "__gos_shared_box_get" => "gos_rt_shared_box_get",
-            "__gos_shared_box_set" => "gos_rt_shared_box_set",
-            "__gos_shared_box_lock" => "gos_rt_shared_box_lock",
-            "__gos_shared_box_store_unlock" => "gos_rt_shared_box_store_unlock",
-            "__gos_shared_box_unlock" => "gos_rt_shared_box_unlock",
+            "__gos_mutex_cell_box_new" => "gos_rt_mutex_cell_box_new",
+            "__gos_mutex_cell_box_get" => "gos_rt_mutex_cell_box_get",
+            "__gos_mutex_cell_box_set" => "gos_rt_mutex_cell_box_set",
+            "__gos_mutex_cell_box_lock" => "gos_rt_mutex_cell_box_lock",
+            "__gos_mutex_cell_box_store_unlock" => "gos_rt_mutex_cell_box_store_unlock",
+            "__gos_mutex_cell_box_unlock" => "gos_rt_mutex_cell_box_unlock",
             _ => return None,
         })
     }
@@ -918,11 +918,11 @@ impl<'a> Builder<'a> {
             self.fresh_results.insert(guard);
             return Some(guard);
         }
-        // A `Shared` of a value wider than a word, which HIR lowering spells
+        // A `MutexCell` of a value wider than a word, which HIR lowering spells
         // through these leaves with the value boxed in a one-element `Vec`.
         // Each answers the type the call has, and a handle or a boxed value
         // it answers is a share the caller owns.
-        if let Some(symbol) = Self::shared_box_symbol(joined.as_str()) {
+        if let Some(symbol) = Self::mutex_cell_box_symbol(joined.as_str()) {
             let mut operands = Vec::with_capacity(args.len());
             for arg in args {
                 let local = self.lower_expr(arg)?;
@@ -939,7 +939,9 @@ impl<'a> Builder<'a> {
             self.set_current(next);
             if matches!(
                 symbol,
-                "gos_rt_shared_box_new" | "gos_rt_shared_box_get" | "gos_rt_shared_box_lock"
+                "gos_rt_mutex_cell_box_new"
+                    | "gos_rt_mutex_cell_box_get"
+                    | "gos_rt_mutex_cell_box_lock"
             ) {
                 self.fresh_results.insert(dest);
             }
@@ -2272,7 +2274,9 @@ impl<'a> Builder<'a> {
                 ("gos_rt_math_rng_new", self.sync_handle_ty(42))
             }
             "sync::RwLock::new" | "RwLock::new" => ("gos_rt_rwlock_new", self.sync_handle_ty(35)),
-            "sync::Shared::new" | "Shared::new" => ("gos_rt_shared_new", self.sync_handle_ty(46)),
+            "sync::MutexCell::new" | "MutexCell::new" => {
+                ("gos_rt_mutex_cell_new", self.sync_handle_ty(46))
+            }
             "runtime::Guard::new" | "Guard::new" => {
                 ("gos_rt_runtime_guard_new", self.sync_handle_ty(49))
             }
@@ -2988,7 +2992,7 @@ impl<'a> Builder<'a> {
             "gos_rt_math_rng_new" => Some("math::rand::Rng"),
             "gos_rt_once_new" => Some("sync::Once"),
             "gos_rt_rwlock_new" => Some("sync::RwLock"),
-            "gos_rt_shared_new" => Some("sync::Shared"),
+            "gos_rt_mutex_cell_new" => Some("sync::MutexCell"),
             "gos_rt_runtime_guard_new" => Some("runtime::Guard"),
             "gos_rt_atomic_bool_new" => Some("sync::AtomicBool"),
             "gos_rt_ctx_background" | "gos_rt_ctx_with_cancel" | "gos_rt_ctx_with_timeout" => {

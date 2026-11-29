@@ -186,8 +186,8 @@ impl<'a> Builder<'a> {
             (Some("sync::Once"), "call") => Some("sync::Once::call"),
             (Some("sync::RwLock"), "with_read") => Some("sync::RwLock::with_read"),
             (Some("sync::RwLock"), "with_write") => Some("sync::RwLock::with_write"),
-            (Some("sync::Shared"), "with") => Some("sync::Shared::with"),
-            (Some("sync::Shared"), "update") => Some("sync::Shared::update"),
+            (Some("sync::MutexCell"), "with") => Some("sync::MutexCell::with"),
+            (Some("sync::MutexCell"), "update") => Some("sync::MutexCell::update"),
             (Some("regex::Pattern"), "captures") => Some("regex::captures"),
             (Some("regex::Pattern"), "captures_all") => Some("regex::captures_all"),
             _ => None,
@@ -673,7 +673,7 @@ impl<'a> Builder<'a> {
     /// several slots or reached through a pointer, so a slot compare answers
     /// pointer identity rather than value equality. Those element types take
     /// the structural scan instead.
-    /// The type a `sync::Shared` guards, or `None` for another receiver.
+    /// The type a `sync::MutexCell` guards, or `None` for another receiver.
     pub(super) fn shared_elem_ty(&self, ty: Ty) -> Option<Ty> {
         let mut cur = ty;
         while let TyKind::Ref { inner, .. } = self.tcx.kind_of(cur) {
@@ -682,13 +682,13 @@ impl<'a> Builder<'a> {
         let TyKind::Adt { def, substs } = self.tcx.kind_of(cur) else {
             return None;
         };
-        if self.tcx.def_name(*def) != Some("sync::Shared") {
+        if self.tcx.def_name(*def) != Some("sync::MutexCell") {
             return None;
         }
         substs.types().first().copied()
     }
 
-    /// `true` when `ty` is a `sync::Shared` handle, however it was reached.
+    /// `true` when `ty` is a `sync::MutexCell` handle, however it was reached.
     ///
     /// A constructor result is tracked by its runtime kind, but a handle
     /// arriving as a parameter has only its type to go on, and both spellings
@@ -700,7 +700,7 @@ impl<'a> Builder<'a> {
         }
         matches!(
             self.tcx.kind_of(cur),
-            TyKind::Adt { def, .. } if self.tcx.def_name(*def) == Some("sync::Shared")
+            TyKind::Adt { def, .. } if self.tcx.def_name(*def) == Some("sync::MutexCell")
         )
     }
 

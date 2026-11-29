@@ -362,6 +362,10 @@ pub const VM_NATIVE_EXEMPT: &[(&str, &str)] = &[
          acquisition's generation, the call a guard's `let` lowers to",
     ),
     (
+        "gos_rt_mutex_cell_*",
+        "the VM implements `sync::MutexCell` in `stdlib_builtins/mutex_cell.rs`",
+    ),
+    (
         "gos_rt_mutex_release",
         "the VM's `Mutex::__release` builtin frees the lock when the calling \
          goroutine still holds the generation a guard took",
@@ -586,7 +590,7 @@ pub const VM_NATIVE_EXEMPT: &[(&str, &str)] = &[
     (
         "gos_rt_sync_*",
         "the VM implements `sync::Map` and the shared vector handles in \
-         `stdlib_builtins/sync.rs` and `stdlib_builtins/shared.rs`",
+         `stdlib_builtins/sync.rs` and `stdlib_builtins/mutex_cell.rs`",
     ),
     (
         "gos_rt_tcp_*",

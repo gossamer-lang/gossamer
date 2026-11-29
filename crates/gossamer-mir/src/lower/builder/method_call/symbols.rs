@@ -1389,8 +1389,8 @@ impl<'a> Builder<'a> {
             (Some("math::rand::Rng"), "next_f64") => Some("gos_rt_math_rng_next_f64"),
             (Some("sync::RwLock"), "read") => Some("gos_rt_rwlock_get"),
             (Some("sync::RwLock"), "write") => Some("gos_rt_rwlock_set"),
-            (Some("sync::Shared"), "get") => Some("gos_rt_shared_get"),
-            (Some("sync::Shared"), "set") => Some("gos_rt_shared_set"),
+            (Some("sync::MutexCell"), "get") => Some("gos_rt_mutex_cell_get"),
+            (Some("sync::MutexCell"), "set") => Some("gos_rt_mutex_cell_set"),
             // AtomicBool load/store route to the bool-typed shims so
             // the load result renders `true` / `false`; the name-only
             // table below keeps AtomicI64 on the i64 path.

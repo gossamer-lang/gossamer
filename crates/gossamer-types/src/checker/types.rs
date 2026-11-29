@@ -764,9 +764,9 @@ impl TypeChecker<'_> {
         name: &'static str,
         path: &gossamer_ast::TypePath,
     ) -> Ty {
-        if name == "sync::Shared" {
+        if name == "sync::MutexCell" {
             let guarded = self.substs_from_ast(path).types().first().copied();
-            return self.shared_ty(guarded);
+            return self.mutex_cell_ty(guarded);
         }
         self.stdlib_handle_ty(offset, name)
     }

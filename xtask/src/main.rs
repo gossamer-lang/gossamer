@@ -1531,7 +1531,7 @@ const DIAGNOSTIC_CATALOGUE: &[(&str, &str, &str, &str)] = &[
         "GT0132",
         "Types",
         "`static mut` used outside `unsafe`",
-        "A `static mut` is read or written outside an `unsafe { }` block. Every goroutine reaches the one cell with no lock, so two goroutines writing it at once lose updates, and a `Vec`, `Map`, or `String` held there can be torn. The `unsafe` block is the access site vouching that nothing else touches the static at the same time: `unsafe { COUNT += 1 }`. Keep state goroutines share in a synchronized `static` instead: `static COUNT: sync::AtomicI64 = sync::AtomicI64::new(0)` or `sync::Shared`.",
+        "A `static mut` is read or written outside an `unsafe { }` block. Every goroutine reaches the one cell with no lock, so two goroutines writing it at once lose updates, and a `Vec`, `Map`, or `String` held there can be torn. The `unsafe` block is the access site vouching that nothing else touches the static at the same time: `unsafe { COUNT += 1 }`. Keep state goroutines share in a synchronized `static` instead: `static COUNT: sync::AtomicI64 = sync::AtomicI64::new(0)` or `sync::MutexCell`.",
     ),
     (
         "GT0133",

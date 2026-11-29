@@ -56,6 +56,17 @@ pub(crate) enum Top {
     U128Max,
 }
 
+/// 2^127, exact: a power of two converts to `f64` without rounding.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "a power of two is exact in every float type"
+)]
+const TWO_POW_127: f64 = (1u128 << 127) as f64;
+
+/// 2^128, past `u128::MAX`: doubling a power of two is exact. `powi` would
+/// not do: its precision is unspecified, and the bounds must be exact.
+const TWO_POW_128: f64 = TWO_POW_127 * 2.0;
+
 impl Top {
     #[allow(
         clippy::cast_precision_loss,
@@ -76,8 +87,8 @@ impl Top {
     )]
     fn past_as_f64(self) -> f64 {
         match self {
-            Top::Value(v) => v.checked_add(1).map_or(2f64.powi(127), |p| p as f64),
-            Top::U128Max => 2f64.powi(128),
+            Top::Value(v) => v.checked_add(1).map_or(TWO_POW_127, |p| p as f64),
+            Top::U128Max => TWO_POW_128,
         }
     }
 
@@ -581,10 +592,9 @@ mod tests {
         else {
             panic!("a float to integer check");
         };
-        assert_eq!(
-            (least, least_inclusive, past),
-            (-1.0, false, 2f64.powi(128))
-        );
+        // 2^128: biased exponent 1023 + 128, zero mantissa.
+        let two_pow_128 = f64::from_bits((1023 + 128) << 52);
+        assert_eq!((least, least_inclusive, past), (-1.0, false, two_pow_128));
         let CastCheck::Float {
             least,
             least_inclusive,
@@ -593,9 +603,10 @@ mod tests {
         else {
             panic!("a float to integer check");
         };
+        let two_pow_127 = f64::from_bits((1023 + 127) << 52);
         assert_eq!(
             (least, least_inclusive, past),
-            (-(2f64.powi(127)), true, 2f64.powi(127))
+            (-two_pow_127, true, two_pow_127)
         );
     }
 

@@ -458,7 +458,7 @@ fn sync_handle_methods_are_typed() {
             "let m = sync::Map::new()\n let s: i64 = m.get(\"k\")",
             "GT0001",
         ),
-        ("let x = sync::Shared::new(1)\n x.frob()", "GT0002"),
+        ("let x = sync::MutexCell::new(1)\n x.frob()", "GT0002"),
     ] {
         let d = diagnostics_for(&format!(
             "use std::{{context, metrics, sync, trace}}\nuse std::math::rand\nfn main() {{\n {body}\n}}\n"
@@ -5824,11 +5824,11 @@ fn an_imported_standard_type_annotates_as_its_full_path() {
 
 #[test]
 fn split_shared_update_reports_a_set_fed_by_a_read_of_its_own_handle() {
-    let source = r"use std::sync::Shared
+    let source = r"use std::sync::MutexCell
 
-struct Stats { hits: Shared<i64> }
+struct Stats { hits: MutexCell<i64> }
 
-fn bump(counter: Shared<i64>, other: Shared<i64>, stats: Stats) {
+fn bump(counter: MutexCell<i64>, other: MutexCell<i64>, stats: Stats) {
     for _ in 0..100_000 { counter.set(counter.get() + 1) }
     counter.set(counter.with(|n| n * 2))
     stats.hits.set(stats.hits.get() + 1)
@@ -5840,9 +5840,9 @@ fn bump(counter: Shared<i64>, other: Shared<i64>, stats: Stats) {
 }
 
 fn main() {
-    let counter = Shared::new(0)
-    let other = Shared::new(0)
-    bump(counter, other, Stats { hits: Shared::new(0) })
+    let counter = MutexCell::new(0)
+    let other = MutexCell::new(0)
+    bump(counter, other, Stats { hits: MutexCell::new(0) })
     println(counter.get())
 }
 ";
@@ -5855,7 +5855,7 @@ fn main() {
     let mut tcx = TyCtxt::new();
     let (table, _) = typecheck_source_file(&sf, &resolutions, &mut tcx);
     let found: Vec<(usize, String, String)> =
-        gossamer_types::find_split_shared_updates(&sf, &resolutions, &table, &tcx)
+        gossamer_types::find_split_cell_updates(&sf, &resolutions, &table, &tcx)
             .into_iter()
             .map(|found| {
                 let line = source[..found.span.start as usize].lines().count();

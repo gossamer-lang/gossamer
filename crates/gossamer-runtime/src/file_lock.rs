@@ -649,6 +649,7 @@ mod tests {
 
     #[cfg(any(unix, windows))]
     #[test]
+    #[cfg_attr(miri, ignore)] // takes F_OFD_SETLK record locks, which Miri does not model
     fn ranges_exclude_another_open_file_and_survive_a_third_closing() {
         let (path, a, b) = scratch_file("range");
         let (held_a, held_b) = (HeldLocks::default(), HeldLocks::default());

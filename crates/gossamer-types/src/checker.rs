@@ -321,7 +321,7 @@ const PURE_HANDLES: &[HandleRow] = &[
     // handle constructors here.
     (44, "fs::File", &[]),
     (45, "fs::OpenOptions", &[(&["fs", "OpenOptions"], "new")]),
-    (46, "sync::Shared", &[(&["sync", "Shared"], "new")]),
+    (46, "sync::MutexCell", &[(&["sync", "MutexCell"], "new")]),
     (49, "runtime::Guard", &[(&["runtime", "Guard"], "new")]),
     // The byte buffers are typed at their constructors by `bytes_handle_ty`;
     // the rows give a written `bytes::Buffer` parameter the same type.
