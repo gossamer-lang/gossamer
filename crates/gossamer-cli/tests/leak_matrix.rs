@@ -16,6 +16,10 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod common;
+
+use common::par_map_ordered;
+
 fn gos_bin() -> PathBuf {
     PathBuf::from(env::var("CARGO_BIN_EXE_gos").expect("CARGO_BIN_EXE_gos"))
 }
@@ -1521,7 +1525,9 @@ fn gnu_time_ok() -> bool {
         .is_ok_and(|o| String::from_utf8_lossy(&o.stderr).contains("Maximum resident set size"))
 }
 
-fn build_release(dir: &Path, name: &str, source: &str) -> Option<PathBuf> {
+fn build_release(root: &Path, name: &str, source: &str) -> Option<PathBuf> {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join(format!("{name}.gos"));
     std::fs::write(&src, source).unwrap();
     let out = Command::new(gos_bin())
@@ -1622,15 +1628,19 @@ fn leak_matrix_report() {
     let dir = env::temp_dir().join(format!("gos-leak-matrix-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
+    // Each shape builds and runs as its own processes in its own files, and
+    // peak RSS is per process, so shapes measure the same side by side.
+    let residues = par_map_ordered(SHAPES, |(name, source)| {
+        build_release(&dir, name, source).map(|bin| measure(&bin))
+    });
     let mut failures = Vec::new();
     eprintln!("\n  leak matrix (cap {CAP_KB} KB)");
-    for (name, source) in SHAPES {
-        let Some(bin) = build_release(&dir, name, source) else {
+    for ((name, _), residue) in SHAPES.iter().zip(residues) {
+        let Some(residue) = residue else {
             eprintln!("  {name:<28} BUILD FAIL");
             failures.push(format!("{name}: build failed"));
             continue;
         };
-        let residue = measure(&bin);
         let allowed = allowance(name);
         let ok = residue.rss_kb < CAP_KB
             && residue.rc_live == 0

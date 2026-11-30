@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.86.3 - Faster native code under newer LLVM, maps, and CSV
+
+- A loop that branches on an integer `!=` keeps the shape LLVM's idiom recognition matches when built with LLVM 23 (such as the `opt` and `llc` that ship with Rust 1.100): a bit-at-a-time reflected CRC loop compiles to a table lookup again, about three times faster than the loop LLVM 23 otherwise leaves.
+- `m.inc(k)` on a `Map<String, i64>` finds or inserts the key in one hash and one probe, where a new key took two of each.
+- `csv::read` scans for separators sixteen bytes at a time on x86-64 and reads each field of the table it answers without decoding its string's header again, so a parse of a large document runs about 12% faster.
+
 ## 0.86.2 - API correction: `sync::Shared` is now `sync::MutexCell`
 
 This release is a small breaking change that corrects the API 0.86.1 introduced.
