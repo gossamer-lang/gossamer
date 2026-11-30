@@ -222,8 +222,27 @@ impl<'a> Lowerer<'a> {
             self.emit_debug_location(span.start);
             self.emit_stack_frame_line(span.start);
         }
-        self.with_frame_line(|lowerer| lowerer.lower_terminator(&block.terminator))?;
+        if let Some(branch) = integer_ne_branch(self, block) {
+            self.with_frame_line(|lowerer| lowerer.lower_eq_branch(&branch))?;
+        } else {
+            self.with_frame_line(|lowerer| lowerer.lower_terminator(&block.terminator))?;
+        }
         self.current_block = None;
+        Ok(())
+    }
+
+    /// Branches on `lhs == rhs` with the two successors exchanged, the form
+    /// [`integer_ne_branch`] recognises in place of a branch on `lhs != rhs`.
+    fn lower_eq_branch(&mut self, branch: &NeBranch<'_>) -> Result<(), BuildError> {
+        let equal = self.lower_binary(BinOp::Eq, branch.lhs, branch.rhs, branch.flag)?;
+        let flag_ty = render_ty(self.tcx, self.body.local_ty(branch.flag));
+        writeln!(
+            self.out,
+            "  switch {flag_ty} {equal}, label %bb{equal_target} [\n    {flag_ty} 0, label %bb{unequal_target}\n  ]",
+            equal_target = branch.when_equal.as_u32(),
+            unequal_target = branch.when_unequal.as_u32(),
+        )
+        .unwrap();
         Ok(())
     }
 
@@ -845,4 +864,73 @@ pub(crate) fn takes_slot_address(name: &str) -> bool {
             | "gos_rt_bheap_field_release"
             | "gos_rt_bheap_field_clone"
     )
+}
+
+/// A block ending in `flag = lhs != rhs` on integers and a branch on `flag`.
+struct NeBranch<'b> {
+    flag: Local,
+    lhs: &'b Operand,
+    rhs: &'b Operand,
+    when_equal: gossamer_mir::BlockId,
+    when_unequal: gossamer_mir::BlockId,
+}
+
+/// The branch `block` ends with when it tests an integer `!=` it has just
+/// computed, so the backend can branch on `==` with its successors swapped.
+///
+/// LLVM's canonical form for a branch on an integer inequality is an
+/// equality test with exchanged successors; `instcombine` rewrites a branch
+/// on `(x & 1) != 0` into one on `trunc x to i1`, which idiom recognisers
+/// (the reflected-CRC table among them) do not match, while the equality
+/// form keeps its `and`/`icmp eq` shape. The flag's own assignment stays,
+/// so any other reader of it sees the `!=` it was given.
+fn integer_ne_branch<'b>(lowerer: &Lowerer<'_>, block: &'b BasicBlock) -> Option<NeBranch<'b>> {
+    let Terminator::SwitchInt {
+        discriminant,
+        arms,
+        default,
+    } = &block.terminator
+    else {
+        return None;
+    };
+    let Operand::Copy(tested) = discriminant else {
+        return None;
+    };
+    let [(0, when_false)] = arms.as_slice() else {
+        return None;
+    };
+    if !tested.projection.is_empty() || lowerer.is_unwind_probe(discriminant) {
+        return None;
+    }
+    let StatementKind::Assign {
+        place,
+        rvalue:
+            Rvalue::BinaryOp {
+                op: BinOp::Ne,
+                lhs,
+                rhs,
+            },
+    } = &block.stmts.last()?.kind
+    else {
+        return None;
+    };
+    if place.local != tested.local || !place.projection.is_empty() {
+        return None;
+    }
+    let is_int = |o: &Operand| {
+        matches!(
+            numeric_kind(lowerer.tcx, lowerer.operand_ty(o)),
+            NumericKind::Int(_)
+        )
+    };
+    if !is_int(lhs) || !is_int(rhs) {
+        return None;
+    }
+    Some(NeBranch {
+        flag: tested.local,
+        lhs,
+        rhs,
+        when_equal: *when_false,
+        when_unequal: *default,
+    })
 }

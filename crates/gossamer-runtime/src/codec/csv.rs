@@ -103,9 +103,61 @@ impl Tail {
 /// on - a quote, and outside quotes a separator or (when `records` is set) a
 /// line break - or the text's length.
 ///
+/// Sixteen bytes are compared at a time, inline: fields are short, so a call
+/// into a general byte search costs more than the scan it saves.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn next_special(bytes: &[u8], from: usize, in_quotes: bool, records: bool) -> usize {
+    use std::arch::x86_64::{
+        _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+    };
+    let mut i = from;
+    // A record-less split has no line break to find, so its third lane looks
+    // for the quote again.
+    let third = if records { b'\n' } else { b'"' };
+    // SAFETY: SSE2 is part of the x86-64 baseline, and each load reads the
+    // sixteen bytes `bytes[i..i + 16]`, which the loop condition keeps in
+    // bounds.
+    unsafe {
+        let quote = _mm_set1_epi8(b'"' as i8);
+        let comma = _mm_set1_epi8(b',' as i8);
+        let third = _mm_set1_epi8(third as i8);
+        while i + 16 <= bytes.len() {
+            let chunk = _mm_loadu_si128(bytes.as_ptr().add(i).cast());
+            let mut hits = _mm_cmpeq_epi8(chunk, quote);
+            if !in_quotes {
+                hits = _mm_or_si128(
+                    hits,
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, comma), _mm_cmpeq_epi8(chunk, third)),
+                );
+            }
+            let mask = _mm_movemask_epi8(hits).cast_unsigned();
+            if mask != 0 {
+                return i + mask.trailing_zeros() as usize;
+            }
+            i += 16;
+        }
+    }
+    while i < bytes.len() && !is_special(bytes[i], in_quotes, records) {
+        i += 1;
+    }
+    i
+}
+
+/// Whether the field split acts on `byte`.
+#[inline]
+fn is_special(byte: u8, in_quotes: bool, records: bool) -> bool {
+    byte == b'"' || (!in_quotes && (byte == b',' || (records && byte == b'\n')))
+}
+
+/// The index of the first byte at or after `from` that the field split acts
+/// on - a quote, and outside quotes a separator or (when `records` is set) a
+/// line break - or the text's length.
+///
 /// Eight bytes are tested at a time: a byte equal to `b` makes the high bit
 /// of its lane set in `(x ^ b) - 0x01..01 & !(x ^ b)`, and the lowest set
 /// lane is exact, since a borrow only travels toward higher lanes.
+#[cfg(not(target_arch = "x86_64"))]
 #[inline]
 fn next_special(bytes: &[u8], from: usize, in_quotes: bool, records: bool) -> usize {
     const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
@@ -114,8 +166,6 @@ fn next_special(bytes: &[u8], from: usize, in_quotes: bool, records: bool) -> us
         let x = word ^ (ONES * u64::from(byte));
         x.wrapping_sub(ONES) & !x & HIGHS
     };
-    let special =
-        |byte: u8| byte == b'"' || (!in_quotes && (byte == b',' || (records && byte == b'\n')));
     let mut i = from;
     while let Some(chunk) = bytes.get(i..).and_then(<[u8]>::first_chunk::<8>) {
         let word = u64::from_le_bytes(*chunk);
@@ -131,7 +181,7 @@ fn next_special(bytes: &[u8], from: usize, in_quotes: bool, records: bool) -> us
         }
         i += 8;
     }
-    while i < bytes.len() && !special(bytes[i]) {
+    while i < bytes.len() && !is_special(bytes[i], in_quotes, records) {
         i += 1;
     }
     i

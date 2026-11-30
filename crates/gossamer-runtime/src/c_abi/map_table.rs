@@ -6,7 +6,8 @@ use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::hash::Hash;
 
-use rustc_hash::FxHashMap;
+use hashbrown::hash_map::EntryRef;
+use rustc_hash::FxBuildHasher;
 
 use super::map::{ByteKey, ByteKeyRef, KeyOrder, skey_order_cmp};
 use super::slot_key::UserCmp;
@@ -93,7 +94,7 @@ impl TableKey for ByteKey {
 /// than the hash table it holds.
 #[derive(Clone)]
 pub(crate) enum Table<K, V> {
-    Hash(FxHashMap<K, V>),
+    Hash(hashbrown::HashMap<K, V, FxBuildHasher>),
     Tree(Box<OrderedEntries<K, V>>),
 }
 
@@ -103,16 +104,16 @@ pub(crate) struct OrderedEntries<K, V>(pub(crate) OrderedTree<K, V>, pub(crate) 
 
 impl<K, V> Default for Table<K, V> {
     fn default() -> Self {
-        Self::Hash(FxHashMap::default())
+        Self::Hash(hashbrown::HashMap::default())
     }
 }
 
 impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
     /// A hash table with room for `cap` entries.
     pub(crate) fn with_capacity(cap: usize) -> Self {
-        Self::Hash(FxHashMap::with_capacity_and_hasher(
+        Self::Hash(hashbrown::HashMap::with_capacity_and_hasher(
             cap,
-            rustc_hash::FxBuildHasher,
+            FxBuildHasher,
         ))
     }
 
@@ -241,6 +242,36 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
                 }
                 // Invariant: the key was present or has just been inserted.
                 t.get_mut(|k| k.table_cmp(&key, order))
+                    .unwrap_or_else(|| unreachable!("inserted key is missing"))
+            }
+        }
+    }
+
+    /// The value under the borrowed `key`, inserting `make()` under the owned
+    /// key `own()` first when there is none. A hashed table finds the slot
+    /// with one hash and one probe whether or not the key is present.
+    pub(crate) fn get_or_insert_ref_with<Q>(
+        &mut self,
+        key: &Q,
+        own: impl FnOnce() -> K,
+        make: impl FnOnce() -> V,
+    ) -> &mut V
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + TableKey + ?Sized,
+    {
+        match self {
+            Self::Hash(h) => match h.entry_ref(key) {
+                EntryRef::Occupied(entry) => entry.into_mut(),
+                EntryRef::Vacant(entry) => entry.insert_with_key(own(), make()),
+            },
+            Self::Tree(o) => {
+                let OrderedEntries(t, order) = &mut **o;
+                if tree_get_mut(t, order, key).is_none() {
+                    tree_insert(t, order, own(), make());
+                }
+                // Invariant: the key was present or has just been inserted.
+                tree_get_mut(t, order, key)
                     .unwrap_or_else(|| unreachable!("inserted key is missing"))
             }
         }
@@ -402,7 +433,7 @@ impl<'a, K: Hash + Eq + Clone + TableKey, V> IntoIterator for &'a Table<K, V> {
 
 /// [`Table::iter`]'s iterator.
 pub(crate) enum TableIter<'a, K, V> {
-    Hash(std::collections::hash_map::Iter<'a, K, V>),
+    Hash(hashbrown::hash_map::Iter<'a, K, V>),
     Tree(TreeIter<'a, K, V>),
 }
 

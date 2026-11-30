@@ -482,3 +482,77 @@ fn which_llc_missing() -> bool {
         .iter()
         .any(|status| status.tool == "llc" && status.resolved.is_err())
 }
+
+/// The lines of the named function's body in `ir`.
+fn ir_body<'a>(ir: &'a str, fn_name: &str) -> Vec<&'a str> {
+    let needle = format!("@\"{fn_name}\"");
+    ir.lines()
+        .skip_while(|line| !(line.trim_start().starts_with("define ") && line.contains(&needle)))
+        .skip(1)
+        .take_while(|line| !line.starts_with('}'))
+        .collect()
+}
+
+/// A branch on an integer `!=` reaches LLVM as a branch on `==` with its
+/// successors exchanged, LLVM's canonical form for it. The bit test of a
+/// reflected CRC loop keeps the `and` / `icmp eq` shape LLVM's CRC idiom
+/// recognition turns into a table lookup, whatever `instcombine` would make
+/// of an `icmp ne`; the program answers the same either way.
+#[test]
+fn an_integer_inequality_branch_reaches_llvm_as_an_equality_test() {
+    const SOURCE: &str = r#"
+fn crc32(data: [u8]) -> u32 {
+    let mut crc: u32 = 0xFFFFFFFF
+    for byte in data {
+        crc ^= byte as u32
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320
+            } else {
+                crc >>= 1
+            }
+        }
+    }
+    crc ^ 0xFFFFFFFF
+}
+
+fn differs(a: i64, b: i64) -> String {
+    if a != b { "differs" } else { "same" }
+}
+
+fn main() {
+    let check: Vec<u8> = "123456789".as_bytes()
+    println(crc32(check))
+    println(f"{differs(3, 4)} {differs(5, 5)}")
+}
+"#;
+    if which_llc_missing() {
+        eprintln!("skipping: LLVM tooling not on PATH");
+        return;
+    }
+    let (ir, bin) = build_and_capture_ir(SOURCE, "ne_branch");
+    let body = ir_body(&ir, "crc32");
+    let equalities: Vec<&str> = body
+        .iter()
+        .filter_map(|line| {
+            line.trim()
+                .split_once(" = icmp eq i64 ")
+                .map(|(name, _)| name)
+        })
+        .collect();
+    assert!(
+        body.iter().any(|line| {
+            line.trim()
+                .strip_prefix("switch i1 ")
+                .and_then(|rest| rest.split(',').next())
+                .is_some_and(|tested| equalities.contains(&tested))
+        }),
+        "the CRC bit test should branch directly on an `icmp eq`:\n{}",
+        body.join("\n")
+    );
+    let out = Command::new(&bin).output().expect("run the built program");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "3421780262\ndiffers same\n"
+    );
+}
