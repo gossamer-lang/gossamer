@@ -8,6 +8,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod common;
+
+use common::par_map_ordered;
+
 fn gos_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_gos"))
 }
@@ -73,47 +77,28 @@ fn blob(file: &Path, out: &Path, cache: Option<&Path>) -> Option<Vec<u8>> {
 fn every_accepted_unit_writes_one_blob_across_processes_and_cache_restores() {
     let files = corpus();
     let scratch = scratch_dir("units");
-    let workers = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-    let chunk = files.len().div_ceil(workers).max(1);
-    let results: Vec<(usize, Vec<String>)> = std::thread::scope(|scope| {
-        files
-            .chunks(chunk)
-            .enumerate()
-            .map(|(w, part)| {
-                let dir = scratch.join(format!("w{w}"));
-                scope.spawn(move || {
-                    fs::create_dir_all(&dir).expect("worker dir");
-                    let out = dir.join("unit.blob");
-                    let cache = dir.join("cache");
-                    let mut compared = 0;
-                    let mut problems = Vec::new();
-                    for file in part {
-                        let Some(first) = blob(file, &out, None) else {
-                            continue;
-                        };
-                        let runs = [
-                            ("a second process", blob(file, &out, None)),
-                            ("a cold cached pass", blob(file, &out, Some(&cache))),
-                            ("a cache restore", blob(file, &out, Some(&cache))),
-                        ];
-                        compared += 1;
-                        for (what, other) in runs {
-                            if other.as_ref() != Some(&first) {
-                                problems.push(format!("{}: {what} differs", file.display()));
-                            }
-                        }
-                    }
-                    (compared, problems)
-                })
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|h| h.join().expect("worker"))
-            .collect()
+    let units: Vec<(usize, &PathBuf)> = files.iter().enumerate().collect();
+    let results: Vec<Option<Vec<String>>> = par_map_ordered(&units, |&(index, file)| {
+        let dir = scratch.join(index.to_string());
+        fs::create_dir_all(&dir).expect("unit dir");
+        let out = dir.join("unit.blob");
+        let cache = dir.join("cache");
+        let first = blob(file, &out, None)?;
+        let runs = [
+            ("a second process", blob(file, &out, None)),
+            ("a cold cached pass", blob(file, &out, Some(&cache))),
+            ("a cache restore", blob(file, &out, Some(&cache))),
+        ];
+        Some(
+            runs.into_iter()
+                .filter(|(_, other)| other.as_ref() != Some(&first))
+                .map(|(what, _)| format!("{}: {what} differs", file.display()))
+                .collect(),
+        )
     });
     let _ = fs::remove_dir_all(&scratch);
-    let compared: usize = results.iter().map(|(n, _)| n).sum();
-    let problems: Vec<&String> = results.iter().flat_map(|(_, p)| p).collect();
+    let compared = results.iter().flatten().count();
+    let problems: Vec<&String> = results.iter().flatten().flatten().collect();
     assert!(compared > 200, "only {compared} units wrote a blob");
     assert!(
         problems.is_empty(),
