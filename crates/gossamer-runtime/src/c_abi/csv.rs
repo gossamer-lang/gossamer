@@ -127,6 +127,9 @@ pub unsafe extern "C" fn gos_rt_csv_read(input: *const c_char) -> i128 {
 /// reads one as text, and then only for the length of the call reading it.
 pub struct CsvTable {
     text: TableText,
+    /// The document `text` holds, borrowed once at construction: the share
+    /// or the box keeps it live and unchanged for the table's life.
+    doc: *const str,
     unquoted: String,
     /// Each field's span: in the text, or in `unquoted` when it is quoted.
     fields: Vec<FieldSpan>,
@@ -141,7 +144,8 @@ pub struct CsvTable {
 enum TableText {
     /// The string body, whose share the table gives back when it is dropped.
     Shared(*const c_char),
-    Owned(Box<str>),
+    /// A copy of the text, held only to keep `doc` live.
+    Owned { _text: Box<str> },
 }
 
 /// A field's place: its start and, above the low bit, its length; the low bit
@@ -202,15 +206,18 @@ impl CsvTable {
         let shareable = !body.is_null()
             && !crate::c_abi::rc::in_region_arena(body.cast())
             && unsafe { crate::c_abi::string::typed_str_cap(body) }.is_some();
-        let text = if shareable {
+        let (text, doc): (TableText, *const str) = if shareable {
             // SAFETY: `body` is a live typed string body, checked above.
             unsafe { crate::c_abi::string::gos_rt_str_retain_typed(body) };
-            TableText::Shared(body)
+            (TableText::Shared(body), input)
         } else {
-            TableText::Owned(input.into())
+            let owned: Box<str> = input.into();
+            let doc = std::ptr::from_ref::<str>(&owned);
+            (TableText::Owned { _text: owned }, doc)
         };
         let mut table = Self {
             text,
+            doc,
             unquoted: String::new(),
             fields: Vec::with_capacity(field_bound(input)),
             records: vec![0],
@@ -242,12 +249,9 @@ impl CsvTable {
 
     /// The document's text.
     fn text(&self) -> &str {
-        match &self.text {
-            // SAFETY: the table holds a share of the body, which keeps it live
-            // and unchanged, and `read` borrowed it as text.
-            TableText::Shared(body) => unsafe { cstr(*body) },
-            TableText::Owned(text) => text,
-        }
+        // SAFETY: `doc` borrows the text `self.text` keeps live and
+        // unchanged until the table is dropped.
+        unsafe { &*self.doc }
     }
 
     /// The field spans of record `record`, which the caller has checked.
@@ -326,7 +330,10 @@ pub extern "C" fn gos_rt_csv_table_unwrap_or_empty(r: i128) -> i64 {
             return crate::c_abi::result::gos_rt_result_payload(r);
         }
         let empty = CsvTable {
-            text: TableText::Owned(Box::default()),
+            text: TableText::Owned {
+                _text: Box::default(),
+            },
+            doc: "",
             unquoted: String::new(),
             fields: Vec::new(),
             records: vec![0],

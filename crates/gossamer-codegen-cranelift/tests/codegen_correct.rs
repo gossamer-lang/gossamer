@@ -27,50 +27,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn workspace_root() -> PathBuf {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest
-        .ancestors()
-        .find(|p| p.join("Cargo.toml").exists() && p.join("crates").exists())
-        .expect("workspace root not found")
-        .to_path_buf()
-}
+mod common;
+
+use common::gos_bin;
 
 fn correct_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("correct")
-}
-
-fn gos_binary() -> PathBuf {
-    // The release binary is what `gos` / `gos build` reach.
-    // Built once by the workspace, shared across tests.
-    // The test executable sits at `<target>/<profile>/deps/<name>`, so its
-    // ancestors name the target directory cargo is building into, which is
-    // where `ensure_gos_built` places the binary too.
-    let target = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.parent()?.to_path_buf()))
-        .unwrap_or_else(|| workspace_root().join("target"));
-    let mut p = target.join("release").join("gos");
-    if !std::env::consts::EXE_EXTENSION.is_empty() {
-        p.set_extension(std::env::consts::EXE_EXTENSION);
-    }
-    p
-}
-
-fn ensure_gos_built() {
-    let gos = gos_binary();
-    if gos.exists() {
-        return;
-    }
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let status = Command::new(&cargo)
-        .args(["build", "--release", "--bin", "gos"])
-        .current_dir(workspace_root())
-        .status()
-        .expect("spawn cargo build");
-    assert!(status.success(), "failed to build gos");
 }
 
 fn read_expected(expected_path: &Path) -> String {
@@ -90,7 +54,7 @@ struct TierOutcome {
 }
 
 fn run_interp(src: &Path) -> TierOutcome {
-    let out = Command::new(gos_binary())
+    let out = Command::new(gos_bin())
         .arg("run")
         .arg(src)
         .output()
@@ -109,7 +73,7 @@ fn run_compiled(src: &Path, release: bool, scratch: &Path) -> TierOutcome {
     let stem = src.file_stem().unwrap();
     let copied = scratch.join(format!("{}.gos", stem.to_string_lossy()));
     std::fs::copy(src, &copied).expect("copy source to scratch");
-    let mut cmd = Command::new(gos_binary());
+    let mut cmd = Command::new(gos_bin());
     cmd.arg("build");
     if release {
         cmd.arg("--release");
@@ -182,7 +146,6 @@ fn sample_programs(all: Vec<PathBuf>) -> Vec<PathBuf> {
 
 #[test]
 fn every_correct_program_matches_across_tiers() {
-    ensure_gos_built();
     let programs = sample_programs(collect_programs());
     assert!(
         !programs.is_empty(),

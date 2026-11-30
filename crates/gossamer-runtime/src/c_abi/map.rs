@@ -2237,14 +2237,17 @@ pub unsafe extern "C-unwind" fn gos_rt_map_inc_at_str_i64(
         // hashbrown table hash the slice without first allocating an
         // owned key. Only the first occurrence of each unique k-mer
         // pays the `to_vec()` cost.
-        if let Some(v) = inner.get_mut(ByteKeyRef::new(key_slice)) {
-            *v += by;
-            return *v;
-        }
-        crate::c_abi::ledger::map_str_key_copy(key_slice.len());
-        inner.insert(crate::c_abi::string::boxed_bytes(key_slice).into(), by);
-        map.len_cache += 1;
-        by
+        let v = inner.get_or_insert_ref_with(
+            ByteKeyRef::new(key_slice),
+            || {
+                crate::c_abi::ledger::map_str_key_copy(key_slice.len());
+                map.len_cache += 1;
+                crate::c_abi::string::boxed_bytes(key_slice).into()
+            },
+            || 0,
+        );
+        *v += by;
+        *v
     })
 }
 
@@ -2277,15 +2280,17 @@ fn map_inc_str_bytes(map: &mut GosMap, key_bytes: &[u8], by: i64) -> i64 {
     let MapStorage::StrI64(inner) = &mut *storage else {
         return 0;
     };
-    if let Some(v) = inner.get_mut(ByteKeyRef::new(key_bytes)) {
-        *v += by;
-        return *v;
-    }
-    crate::c_abi::ledger::map_str_key_copy(key_bytes.len());
-    inner.insert(crate::c_abi::string::boxed_bytes(key_bytes).into(), by);
-    drop(storage);
-    map.len_cache += 1;
-    by
+    let v = inner.get_or_insert_ref_with(
+        ByteKeyRef::new(key_bytes),
+        || {
+            crate::c_abi::ledger::map_str_key_copy(key_bytes.len());
+            map.len_cache += 1;
+            crate::c_abi::string::boxed_bytes(key_bytes).into()
+        },
+        || 0,
+    );
+    *v += by;
+    *v
 }
 
 /// The key `s.substring(start, end)` names, trimmed when `trim` is set, read

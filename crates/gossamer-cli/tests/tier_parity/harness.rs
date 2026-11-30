@@ -23,8 +23,10 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+
+use common::par_map_ordered;
 
 // Ceiling for a single fixture's tier run, sized to catch a genuine hang
 // (an infinite loop lowers to the same never-returns shape) while tolerating
@@ -57,45 +59,6 @@ fn fresh_dir(tag: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create scratch dir");
     dir
-}
-
-/// Runs `task` over `items` on one worker per available core and answers the
-/// results in `items` order, so a walk reports exactly what a serial one would.
-///
-/// Fixtures run as separate processes with their own scratch directories,
-/// ports, and temp-file names, so two different fixtures never share state;
-/// a crashing fixture takes down only its own child process.
-fn par_map_ordered<T: Sync, R: Send>(items: &[T], task: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let slots: Vec<parking_lot::Mutex<Option<R>>> = items
-        .iter()
-        .map(|_| parking_lot::Mutex::new(None))
-        .collect();
-    let next = AtomicUsize::new(0);
-    let workers = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .min(items.len())
-        .max(1);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(idx) else {
-                        return;
-                    };
-                    let result = task(item);
-                    *slots[idx].lock() = Some(result);
-                }
-            });
-        }
-    });
-    slots
-        .into_iter()
-        .map(|slot| {
-            slot.into_inner()
-                .expect("every worker returned, so every slot was filled")
-        })
-        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
