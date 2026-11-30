@@ -22,9 +22,10 @@ Tier parity: Interpreted or compiled logic behaves the same.
 
 ## Current Status
 
-In heavy development. Core elements of the language may change or break.
+Starting to stabilize. Still not 1.0.0, but changes are more deliberate and precise.
 
-My goal is a language stable enough for 1.0.0 (and beyond).
+Standard library is also stabilizing as something deliberately broad and powerful 
+([Language Comparison](https://gossamer-lang.org/docs/stdlib_comparison/)).
 
 ## Contributing
 
@@ -35,13 +36,19 @@ PRs, and the LLM policy.
 
 Why build Gossamer? Why use it?
 
-I wanted a language that feels as rock solid and expressive as Rust and F#,
+The goal is a language that feels as rock solid and expressive as Rust and F#,
 with a large stdlib, with the option to compile or run via interpreter.
 
-A language that handles memory management but is resource efficient and blazing fast.
+A language that handles memory management but is resource efficient and blazing fast,
+but that still prioritizes correctness and stability.
 
 My goal is for Gossamer to replace Go, Python, F#/C#, Kotlin/Java, and 
 (some) Rust for most of my own projects and use cases.
+
+## Example Project
+
+Check out [Waftty](https://github.com/danpozmanter/waftty) a low resource high
+performance terminal emulator for an example of what Gossamer can achieve.
 
 ## Features inspired by multiple languages:
 
@@ -552,7 +559,7 @@ tier-up) and compile in debug or release mode.
 
 There are bugs and optimizations to find via real world usage.
 
-My main goals are:
+Main goals are:
 
 * Making Gossamer reliable enough to run real production code, and trust.
 
