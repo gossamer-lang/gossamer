@@ -3519,6 +3519,7 @@ impl<'a> Lowerer<'a> {
         args: &[Operand],
         destination: &Place,
         target: Option<&gossamer_mir::BlockId>,
+        take: bool,
     ) -> Result<(), BuildError> {
         let vec_v = self.lower_operand(&args[0])?;
         let vec_ty = self.operand_llvm_ty(&args[0]);
@@ -3569,10 +3570,15 @@ impl<'a> Lowerer<'a> {
             if let Some(bytes) = inline_bytes {
                 self.emit_vec_push_aggregate_inline(&vec_ptr, &val_addr, bytes);
             } else {
-                declare_rt(&mut self.runtime_refs, "gos_rt_vec_push");
+                let push = if take {
+                    "gos_rt_vec_push_take"
+                } else {
+                    "gos_rt_vec_push"
+                };
+                declare_rt(&mut self.runtime_refs, push);
                 writeln!(
                     self.out,
-                    "  call void @gos_rt_vec_push(ptr {vec_ptr}, ptr {val_addr})"
+                    "  call void @{push}(ptr {vec_ptr}, ptr {val_addr})"
                 )
                 .unwrap();
             }

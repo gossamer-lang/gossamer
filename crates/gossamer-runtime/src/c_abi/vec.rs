@@ -4435,7 +4435,7 @@ pub unsafe extern "C" fn gos_rt_vec_push(v: *mut GosVec, elem: *const u8) {
         // SAFETY: `v` is this shim's vector, null or live, which it writes.
         unsafe { crate::c_abi::vec::vec_unshare(v) };
         // SAFETY: forwarded from the caller.
-        unsafe { vec_push_elem(v, elem) };
+        unsafe { vec_push_elem(v, elem, false) };
     });
 }
 
@@ -4449,7 +4449,25 @@ pub unsafe extern "C" fn gos_rt_vec_push(v: *mut GosVec, elem: *const u8) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_vec_push_owned(v: *mut GosVec, elem: *const u8) {
     // SAFETY: forwarded from the caller.
-    ffi_entry!({ unsafe { vec_push_elem(v, elem) } });
+    ffi_entry!({ unsafe { vec_push_elem(v, elem, false) } });
+}
+
+/// [`gos_rt_vec_push`] of an aggregate whose source gives its children up:
+/// the vector's copy keeps the shares the source held rather than taking
+/// shares of its own, and compiled code nulls the source's child fields.
+///
+/// # Safety
+///
+/// As [`gos_rt_vec_push`]; every child `elem` names is a share the caller
+/// hands over and no longer releases.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_vec_push_take(v: *mut GosVec, elem: *const u8) {
+    ffi_entry!({
+        // SAFETY: `v` is this shim's vector, null or live, which it writes.
+        unsafe { crate::c_abi::vec::vec_unshare(v) };
+        // SAFETY: forwarded from the caller.
+        unsafe { vec_push_elem(v, elem, true) };
+    });
 }
 
 /// The push both entries share, once the vector holds its buffer alone.
@@ -4457,14 +4475,15 @@ pub unsafe extern "C" fn gos_rt_vec_push_owned(v: *mut GosVec, elem: *const u8) 
 /// # Safety
 ///
 /// `v` is null or a live `Vec` holding its buffer alone; `elem` is null or
-/// points at one element of its width.
+/// points at one element of its width. With `take`, the children `elem`
+/// names are shares the caller hands to the vector.
 #[allow(
     clippy::inline_always,
     reason = "a push is the commonest runtime call; each entry stays one frame, \
               which LLVM's heuristic leaves out of the checking entry"
 )]
 #[inline(always)]
-unsafe fn vec_push_elem(v: *mut GosVec, elem: *const u8) {
+unsafe fn vec_push_elem(v: *mut GosVec, elem: *const u8, take: bool) {
     if v.is_null() || elem.is_null() {
         return;
     }
@@ -4511,7 +4530,7 @@ unsafe fn vec_push_elem(v: *mut GosVec, elem: *const u8) {
     // A guarded aggregate element shares its copy-blob children with
     // the source slots (which keep their own shares and release them
     // when the source dies); the vec's copy must hold its own.
-    if vec.elem_kind == vec_elem_kind::AGGR_GUARDED {
+    if vec.elem_kind == vec_elem_kind::AGGR_GUARDED && !take {
         // SAFETY: `v` is this shim's argument, as `vec_elem_meta` requires (C-ABI contract).
         let meta = unsafe { vec_elem_meta(v) };
         if !meta.is_null() {
@@ -4522,12 +4541,20 @@ unsafe fn vec_push_elem(v: *mut GosVec, elem: *const u8) {
     // Same sharing contract for owned-slot-children vecs: the source
     // slot keeps its share, the vec's copy holds its own.
     if vec.elem_kind == vec_elem_kind::AGGR_OWNED {
-        // SAFETY: `v` is live, and `dst` the new element laid out as its slot children
-        // describe.
-        unsafe { vec_retain_slot_children(v, dst) };
+        if !take {
+            // SAFETY: `v` is live, and `dst` the new element laid out as its slot children
+            // describe.
+            unsafe { vec_retain_slot_children(v, dst) };
+        }
     } else if vec_is_region(vec) {
         // SAFETY: `v` is a live region vec, and `dst` its new element.
         unsafe { vec_hold_slot_children(v, dst) };
+        // A region's hold is the copy's own share, so the shares handed over
+        // are given back here, unless a guarded copy already kept them.
+        if take && vec.elem_kind != vec_elem_kind::AGGR_GUARDED {
+            // SAFETY: `elem` is the caller's element, laid out as `v`'s slot children describe.
+            unsafe { vec_release_slot_children(v, elem) };
+        }
     }
 }
 

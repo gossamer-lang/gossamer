@@ -687,8 +687,13 @@ impl<'a> Lowerer<'a> {
         // the helper segfaulted dereferencing it (`SEGV_MAPERR`
         // at `si_addr=value`). Mirrors the cranelift-side
         // stack-slot dance in `lower_intrinsic_call`.
-        if matches!(name.as_str(), "gos_rt_vec_push" | "gos_rt_vec_push_owned") && args.len() == 2 {
-            self.lower_vec_push_inline(args, destination, target)?;
+        if matches!(
+            name.as_str(),
+            "gos_rt_vec_push" | "gos_rt_vec_push_owned" | "gos_rt_vec_push_take"
+        ) && args.len() == 2
+        {
+            let take = name == "gos_rt_vec_push_take";
+            self.lower_vec_push_inline(args, destination, target, take)?;
             return Ok(());
         }
         // A slot container's wide push takes the address of the element's

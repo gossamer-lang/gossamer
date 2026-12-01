@@ -2556,6 +2556,7 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/trait_impls_on_containers.gos"),
     // A path to an associated function is that function as a value.
     spec("feature-testing-examples/associated_fn_values.gos"),
+    spec("feature-testing-examples/pushed_aggregate_children.gos"),
     Spec {
         skip_all: Some("rejected at check: stream and child methods answer their declared types"),
         ..spec("feature-testing-examples/stream_method_types_rejected.gos")
