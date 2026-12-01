@@ -1,0 +1,82 @@
+// A `&mut` argument naming an element of a sequence stored narrower than a
+// word (`u8`, `u16`, `i32`, `f32`, `bool`, a fieldless enum) writes that
+// element alone, through a free function, a method, or a slice parameter,
+// and the neighbouring elements keep their values.
+enum Cell {
+    Wall
+    Open
+    Path
+}
+
+struct Tile {
+    kind: Cell
+    height: u8
+}
+
+struct Acc {
+    total: i64
+
+    fn take(&mut self, x: &mut u8) {
+        self.total += *x as i64
+        *x = 0
+    }
+}
+
+fn bump(c: &mut Cell) { *c = Cell::Path }
+
+fn inc32(x: &mut i32) { *x += 10 }
+
+fn add100(x: &mut u16) { *x += 100 }
+
+fn halve(x: &mut f32) { *x /= 2.0 }
+
+fn off(b: &mut bool) { *b = false }
+
+fn walk(xs: &mut [u16]) { add100(&mut xs[1]) }
+
+fn churn() -> i64 {
+    let mut v: Vec<i32> = #[0; 8]
+    let mut bytes: Vec<u8> = #[1; 8]
+    for i in 0..8 {
+        inc32(&mut v[i])
+        if i % 2 == 0 { inc8(&mut bytes[i]) }
+    }
+    let mut total = 0
+    for i in 0..8 { total += v[i] as i64 * 10 + bytes[i] as i64 }
+    total
+}
+
+fn inc8(x: &mut u8) { *x += 1 }
+
+fn main() {
+    let mut c = Cell::Wall
+    bump(&mut c)
+    println(c)
+    let mut cells = #[Cell::Wall, Cell::Open, Cell::Wall, Cell::Open]
+    bump(&mut cells[1])
+    println(cells)
+    let mut t = Tile { kind: Cell::Wall, height: 7 }
+    bump(&mut t.kind)
+    println(t)
+    let mut tiles = #[Tile { kind: Cell::Wall, height: 7 }, Tile { kind: Cell::Open, height: 9 }]
+    bump(&mut tiles[0].kind)
+    println(tiles)
+    let mut n: Vec<i32> = #[1, 2, 3]
+    inc32(&mut n[1])
+    println(n)
+    let mut b: Vec<u8> = #[5, 6, 7]
+    let mut a = Acc { total: 0 }
+    a.take(&mut b[1])
+    println(f"{b} {a.total}")
+    let mut fs: Vec<f32> = #[1.5, 2.5]
+    halve(&mut fs[0])
+    println(fs)
+    let mut bs = #[true, true, true]
+    off(&mut bs[1])
+    println(bs)
+    let mut w: Vec<u16> = #[1, 2, 3, 4]
+    walk(&mut w)
+    walk(&mut w[2..4])
+    println(w)
+    println(churn())
+}

@@ -1957,10 +1957,18 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_map_aggr(
         // SAFETY: `iter` is this shim's lazy iterator argument, whose share this call consumes
         // (C-ABI contract).
         let (upstream, in_tag) = unsafe { take_lazy_word(iter) };
+        let elem_bytes = mapped_stride(out_bytes);
+        // An aggregate one word wide is still addressed, which only its kind
+        // tells a rebuilt vec; a wider one is inline by its width.
+        let elem_kind = if elem_bytes <= 8 {
+            crate::c_abi::vec::vec_elem_kind::AGGR_FLAT
+        } else {
+            crate::c_abi::vec::vec_elem_kind::PRIMITIVE
+        };
         let tag = LazyElemTag {
             class: lazy_elem_class::AGGR,
-            elem_bytes: mapped_stride(out_bytes),
-            elem_kind: 0,
+            elem_bytes,
+            elem_kind,
             source: 0,
         };
         type CallFn = unsafe extern "C-unwind" fn(env: *const u8, x: i64) -> i64;
@@ -2999,6 +3007,30 @@ unsafe fn elems_equal(v: *const GosVec, i: i64, j: i64, tags: Option<*const u8>)
     };
     if a.is_null() || b.is_null() {
         return false;
+    }
+    // SAFETY: `v` is the live vec `a` and `b` index into (caller contract).
+    let width = unsafe { (*v).elem_bytes };
+    if width < 8 {
+        // A narrow element (a fieldless enum's discriminant) compares as the
+        // word it widens to, the value the descriptor describes.
+        // SAFETY: `tags` is a compiler-emitted descriptor with at least one byte.
+        let signed = unsafe { *tags } == 0;
+        // SAFETY: `a` and `b` address one element of `width` bytes each.
+        let (wa, wb) = unsafe {
+            (
+                crate::c_abi::desc_cmp::narrow_scalar(a, width, signed),
+                crate::c_abi::desc_cmp::narrow_scalar(b, width, signed),
+            )
+        };
+        // SAFETY: `wa` and `wb` are words on the stack, laid out as `tags`
+        // describes a word-sized element.
+        return unsafe {
+            crate::c_abi::desc_cmp::gos_rt_desc_cmp(
+                (&raw const wa).cast(),
+                (&raw const wb).cast(),
+                tags,
+            ) == 0
+        };
     }
     // SAFETY: `a` and `b` are non-null elements laid out as `tags` describes.
     unsafe { crate::c_abi::desc_cmp::gos_rt_desc_cmp(a, b, tags) == 0 }

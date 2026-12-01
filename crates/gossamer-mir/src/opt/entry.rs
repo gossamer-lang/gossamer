@@ -79,6 +79,25 @@ pub fn optimise_with_effects(body: &mut Body, tcx: &TyCtxt, effects: &ProgramEff
     optimise_with_bounds_limit(body, tcx, Some(versioning_candidate_limit()), effects);
 }
 
+/// [`optimise_with_effects`] over every body of a program, spread over the
+/// compile threads. A body's result depends on the body, `tcx`, and
+/// `effects` alone, so the order the threads take bodies in changes nothing.
+pub fn optimise_all_with_effects(bodies: &mut [Body], tcx: &TyCtxt, effects: &ProgramEffects) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pool) = crate::compile_threads::pool_for(bodies.len()) {
+        use rayon::prelude::*;
+        pool.install(|| {
+            bodies
+                .par_iter_mut()
+                .for_each(|body| optimise_with_effects(body, tcx, effects));
+        });
+        return;
+    }
+    for body in bodies {
+        optimise_with_effects(body, tcx, effects);
+    }
+}
+
 /// JIT preparation optimises for Cranelift promotion admission and hot-loop
 /// dispatch, where the unchecked clone is often required to make a body
 /// lowerable. Keep the general versioning pass aggressive for this path.

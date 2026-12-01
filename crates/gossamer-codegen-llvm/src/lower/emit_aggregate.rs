@@ -138,7 +138,7 @@ impl<'a> Lowerer<'a> {
         let place_ty = self.place_leaf_ty(place);
         let tbaa = self.aggregate_dest_tbaa(place);
         if let Some(layout) = self.tcx.packed_layout(place_ty) {
-            return self.emit_packed_struct_store(&base, place_ty, &layout, operands, tbaa);
+            return self.emit_packed_struct_store(&base, &layout, operands, tbaa);
         }
         // A value with no fields still occupies the one word its layout
         // floors it at, and that word is what equality, ordering, hashing,
@@ -294,7 +294,6 @@ impl<'a> Lowerer<'a> {
     fn emit_packed_struct_store(
         &mut self,
         base: &str,
-        place_ty: Ty,
         layout: &gossamer_types::PackedLayout,
         operands: &[Operand],
         tbaa: &str,
@@ -308,14 +307,6 @@ impl<'a> Lowerer<'a> {
             .unwrap();
             writeln!(self.out, "  store i64 0, ptr {dst}{tbaa}").unwrap();
         }
-        let field_tys: Vec<Ty> = match self.tcx.kind(place_ty) {
-            Some(TyKind::Adt { def, substs }) => self
-                .tcx
-                .adt_field_tys(*def, substs)
-                .map(<[Ty]>::to_vec)
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
         for (index, operand) in operands.iter().enumerate() {
             let offset = layout.field_offsets.get(index).copied().unwrap_or(0);
             let bytes = layout.field_bytes.get(index).copied().unwrap_or(8);
@@ -342,12 +333,10 @@ impl<'a> Lowerer<'a> {
             if op_llvm == "void" {
                 continue;
             }
-            let narrow = match field_tys.get(index).and_then(|ty| self.tcx.kind(*ty)) {
-                Some(TyKind::Int(IntTy::I8 | IntTy::U8)) => Some("i8"),
-                Some(TyKind::Int(IntTy::I16 | IntTy::U16)) => Some("i16"),
-                Some(TyKind::Int(IntTy::I32 | IntTy::U32)) => Some("i32"),
-                _ => None,
-            };
+            // A word-typed operand bound for a narrower field (an integer,
+            // `bool`, `char`, or fieldless enum read out as a word) is cut to
+            // the field's own width, so the store stays inside the field.
+            let narrow = (bytes < 8).then(|| crate::lower::operand::llvm_int_of_bytes(bytes));
             match narrow {
                 Some(storage) if op_llvm == "i64" => {
                     let cut = self.fresh();

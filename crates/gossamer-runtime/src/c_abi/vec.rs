@@ -598,7 +598,7 @@ fn vec_buffer_shareable(v: &GosVec) -> bool {
         && v.elem_kind != vec_elem_kind::AGGR_GUARDED
 }
 
-/// [`vec_unshare`] for compiled code, which calls it before a write that
+/// `vec_unshare` for compiled code, which calls it before a write that
 /// reaches a vector through another vector's element, and before the element
 /// stores it lowers inline.
 ///
@@ -4793,6 +4793,84 @@ pub unsafe extern "C" fn gos_rt_vec_assign(dst: *mut GosVec, src: *const GosVec)
         // SAFETY: `dst` holds raw copies of `src`'s elements.
         unsafe { vec_adopt_element_shares(src, dst) };
     });
+}
+
+/// Rewrites a vector of tuples a runtime shim built one word per element into
+/// the packed layout `desc` (a [`gossamer_abi::DESC_PACKED`] descriptor of
+/// scalar leaves, in element order) gives the tuple type. The header keeps its
+/// identity. A vector already at the packed width is left alone.
+///
+/// # Safety
+/// `v` is null or a live, unshared `Vec` of the tuple type `desc` describes,
+/// and `desc` addresses a compiler-emitted descriptor.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_vec_pack_tuples(v: *mut GosVec, desc: *const u8) {
+    ffi_entry!({
+        if v.is_null() || desc.is_null() {
+            return;
+        }
+        // SAFETY: `desc` addresses a `DESC_PACKED` descriptor: its tag, word
+        // count, leaf count, then three bytes per leaf (contract).
+        let (words, leaves) = unsafe { (usize::from(*desc.add(1)), usize::from(*desc.add(2))) };
+        let packed = words * 8;
+        let word_layout = leaves * 8;
+        // SAFETY: `v` is non-null (checked above) and live (contract).
+        let src = unsafe { &*v };
+        if src.elem_bytes as usize != word_layout || packed == word_layout {
+            return;
+        }
+        let layout: Vec<(usize, usize)> = (0..leaves)
+            .map(|leaf| {
+                // SAFETY: leaf `leaf`'s three bytes lie inside the descriptor (contract).
+                let (lo, hi, kind) = unsafe {
+                    let at = desc.add(3 + leaf * 3);
+                    (*at, *at.add(1), *at.add(2))
+                };
+                (
+                    usize::from(u16::from_le_bytes([lo, hi])),
+                    packed_leaf_width(kind),
+                )
+            })
+            .collect();
+        let len = src.len.max(0);
+        let kind = if packed <= 8 {
+            vec_elem_kind::AGGR_FLAT
+        } else {
+            vec_elem_kind::PRIMITIVE
+        };
+        let out = alloc_vec_with_capacity(packed as u32, kind, len);
+        let mut elem = vec![0u8; packed];
+        for i in 0..len as usize {
+            elem.fill(0);
+            // SAFETY: `i` is below the vec's length, so its `word_layout` bytes lie inside
+            // the buffer.
+            let base = unsafe { src.ptr.as_ptr().add(i * word_layout) };
+            for (leaf, &(offset, width)) in layout.iter().enumerate() {
+                // SAFETY: leaf `leaf` is word `leaf` of the element at `base`.
+                let word = unsafe { base.add(leaf * 8).cast::<i64>().read_unaligned() };
+                elem[offset..offset + width].copy_from_slice(&word.to_le_bytes()[..width]);
+            }
+            // SAFETY: `out` is the live vec made above, of element width `packed`.
+            unsafe { gos_rt_vec_push(out, elem.as_ptr()) };
+        }
+        // SAFETY: `v` and `out` are live and distinct; `out`'s scalar elements carry no
+        // shares, and nothing else holds `out`.
+        unsafe {
+            gos_rt_vec_assign(v, out);
+            gos_rt_vec_free(out);
+        }
+    });
+}
+
+/// Bytes a [`gossamer_abi::packed_leaf`] kind occupies.
+fn packed_leaf_width(kind: u8) -> usize {
+    use gossamer_abi::packed_leaf;
+    match kind {
+        packed_leaf::I8 | packed_leaf::U8 | packed_leaf::BOOL => 1,
+        packed_leaf::I16 | packed_leaf::U16 => 2,
+        packed_leaf::I32 | packed_leaf::U32 | packed_leaf::CHAR => 4,
+        _ => 8,
+    }
 }
 
 /// `v.extend(xs)` / `v.extend_from_slice(xs)` / `v.append(xs)`.

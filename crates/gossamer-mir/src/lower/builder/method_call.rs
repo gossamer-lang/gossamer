@@ -126,7 +126,11 @@ enum SymbolLookup {
     Found(Option<&'static str>),
 }
 
-type KindDispatchArgs = (Vec<Operand>, &'static str, Vec<(Local, Local)>);
+type KindDispatchArgs = (
+    Vec<Operand>,
+    &'static str,
+    Vec<super::expr_call::ArgWriteback>,
+);
 
 const HASH_SET_DEF_LOCAL: u32 = u32::MAX - 7;
 const BTREE_SET_DEF_LOCAL: u32 = u32::MAX - 18;

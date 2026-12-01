@@ -728,19 +728,69 @@ impl<'a> Builder<'a> {
                 out.push('S');
                 true
             }
-            // A sequence of one-word scalars folds by content. Its elements
-            // must be readable as raw bytes, so a sequence of strings or of
-            // aggregates is not keyable.
+            // A sequence of one-word scalars folds by content as raw bytes
+            // (`V`). A sequence of strings, sequences, or inline aggregates
+            // folds each element under the element's own descriptor (`E`).
             TyKind::Vec(elem) | TyKind::Slice(elem) => {
                 let elem = *elem;
+                // A fieldless enum is its discriminant, held in the vector's
+                // element bytes as a narrow integer is.
                 let scalar = matches!(
                     self.tcx.kind_of(elem),
                     TyKind::Int(_) | TyKind::Bool | TyKind::Char | TyKind::Float(_)
-                );
+                ) || self.tcx.fieldless_enum_bytes(elem).is_some();
                 if scalar {
                     out.push('V');
+                    return true;
                 }
-                scalar
+                let described = matches!(
+                    self.tcx.kind_of(elem),
+                    TyKind::String | TyKind::Vec(_) | TyKind::Slice(_)
+                ) || self.is_inline_slot_block(elem);
+                let Some(inner) = described.then(|| self.key_descriptor(elem)).flatten() else {
+                    return false;
+                };
+                out.push('E');
+                boxed.push(inner);
+                true
+            }
+            // A packed tuple is one `P` slot, then a `p` per further word it
+            // spans; its leaves follow the `|` as `<kind><width>@<offset>;`.
+            TyKind::Tuple(_) if self.tcx.packed_layout(ty).is_some() => {
+                let (Some(layout), Some(leaves)) =
+                    (self.tcx.packed_layout(ty), self.tcx.packed_leaves(ty))
+                else {
+                    return false;
+                };
+                out.push('P');
+                for _ in 1..layout.size / 8 {
+                    out.push('p');
+                }
+                let mut inner = String::new();
+                for (offset, leaf) in leaves {
+                    let width = self.tcx.packed_scalar_bytes(leaf).unwrap_or(8);
+                    let kind = match self.tcx.narrow_int_storage(leaf) {
+                        Some((_, true)) => 'i',
+                        Some((_, false)) => 'u',
+                        None if matches!(self.tcx.kind_of(leaf), TyKind::Int(_)) => {
+                            if matches!(
+                                self.tcx.kind_of(leaf),
+                                TyKind::Int(
+                                    gossamer_types::IntTy::U64 | gossamer_types::IntTy::Usize
+                                )
+                            ) {
+                                'u'
+                            } else {
+                                'i'
+                            }
+                        }
+                        None if matches!(self.tcx.kind_of(leaf), TyKind::Float(_)) => 'f',
+                        None => 'u',
+                    };
+                    inner.push_str(&format!("{kind}{width}@{offset};"));
+                }
+                boxed.push(inner);
+                true
             }
             TyKind::Tuple(elems) => {
                 let elems = elems.clone();
@@ -785,6 +835,11 @@ impl<'a> Builder<'a> {
                 } else {
                     self.append_key_descriptor(payload, out, boxed)
                 }
+            }
+            // A fieldless enum is its discriminant word.
+            TyKind::Adt { .. } if self.tcx.fieldless_enum_bytes(ty).is_some() => {
+                out.push('s');
+                true
             }
             // An enum stored by value is its tag, then its regions. A
             // variant leaves the regions it does not use zeroed, so equal
@@ -995,11 +1050,17 @@ impl<'a> Builder<'a> {
                 // whole (`*o = Some(v)`), so the reference has to name the
                 // caller's slot rather than a copy of the carrier. A payload
                 // enum is the same shape: `*e = Variant(..)` names a new node,
-                // and the caller's binding has to end up holding that node.
+                // and the caller's binding has to end up holding that node. A
+                // fieldless enum is a discriminant word, rebound as an
+                // integer is.
                 TyKind::Adt { def, .. } => {
                     def.local == u32::MAX
                         || def.local == u32::MAX - 1
                         || self.tcx.is_payload_enum(ty)
+                        || self
+                            .tcx
+                            .enum_variant_tys(*def)
+                            .is_some_and(|variants| variants.iter().all(Vec::is_empty))
                 }
                 _ => false,
             }

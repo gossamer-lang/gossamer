@@ -43,6 +43,8 @@ fn children(value: &Value) -> Vec<Value> {
         Value::ByteArray(items) => items.iter().map(|b| Value::Int(i64::from(*b))).collect(),
         Value::InlineByteArray(items) => items.iter().map(|b| Value::Int(i64::from(*b))).collect(),
         Value::FloatVec(items) => items.iter().map(|f| Value::Float(*f)).collect(),
+        Value::CharVec(items) => items.iter().map(|f| Value::Char(*f)).collect(),
+        Value::BoolVec(items) => items.iter().map(|f| Value::Bool(*f)).collect(),
         Value::Map(m) => m.lock().iter().map(|(_, v)| v.clone()).collect(),
         _ => Vec::new(),
     }

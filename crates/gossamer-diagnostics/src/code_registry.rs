@@ -1131,9 +1131,11 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "GT0005",
         "The `as` cast is restricted to a whitelist of conversions:\n\
                      numeric <-> numeric, `bool`/`char` -> integer, `u8` -> `char`,\n\
-                     and same-type no-ops. Struct / enum / String sources are\n\
-                     rejected. Use a conversion method when you need serialisation;\n\
-                     `as` does not run code.",
+                     a fieldless enum -> an integer type holding every variant's\n\
+                     position, and same-type no-ops. Struct, payload-carrying enum,\n\
+                     and String sources are rejected, as is an enum a variant of\n\
+                     which declares a discriminant (`A = 5`). Use a conversion\n\
+                     method when you need serialisation; `as` does not run code.",
     ),
     (
         "GT0006",
@@ -1404,7 +1406,9 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "A reference would escape the lexical storage boundary that keeps its\n\
                      referent valid, such as a return, aggregate field, closure,\n\
                      channel, or goroutine. Keep the reference local or pass an owned\n\
-                     value across that boundary.",
+                     value across that boundary. A closure passed straight to an eager\n\
+                     sequence method (`xs.map(|x| x + self.base)`) runs before the\n\
+                     call returns, so it may read a reference.",
     ),
     (
         "GT0053",
@@ -2223,6 +2227,21 @@ pub const REGISTRY: &[(&str, &str)] = &[
             the first N characters. An `Option`, a collection, a struct, a\n\
             `bool`, or a `char` has no such reading: format the number inside\n\
             it, or drop the precision.",
+    ),
+    (
+        "GT0148",
+        "A negative index the compiler can evaluate (a literal, a `const`,\n\
+            an immutable binding a constant initializes, or arithmetic on them)\n\
+            on a `Vec`, a slice, or a `String`: `xs[-1]`. An index counts from\n\
+            0, so the access would panic every time it runs. Read from the end\n\
+            with `xs[xs.len() - 1]`, or `xs.last()` for an `Option`.",
+    ),
+    (
+        "GT0149",
+        "An index of a `Vec`, a slice, an array, or a `String` that is not\n\
+            an integer: `xs[1.5]`, `xs[true]`, `xs[\"a\"]`. Any integer type\n\
+            indexes (`i64`, `i32`, `u8`, `u64`, ...). Convert the value to an\n\
+            integer, or keep the values in a `Map` to look them up by key.",
     ),
     (
         "GX0001",

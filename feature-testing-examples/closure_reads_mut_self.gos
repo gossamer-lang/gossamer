@@ -1,0 +1,42 @@
+// A closure handed to an eager sequence method runs before the method
+// returns, so inside a `&mut self` method it may read `self`.
+
+struct Pattern {
+    text: String
+
+    fn count(&self, log: String) -> i64 { log.count(self.text) }
+}
+
+struct Scanner {
+    log: String
+    limit: i64
+    patterns: Vec<(String, Pattern)>
+    seen: Vec<i64>
+
+    fn tally(&mut self) -> i64 {
+        let counts = self.patterns.map(|(_, p)| p.count(self.log))
+        self.seen = counts
+        self.seen.iter().sum()
+    }
+
+    fn keep_large(&mut self) {
+        let limit = self.limit
+        self.seen.retain(|n| n >= limit)
+        let over = self.patterns.filter(|(_, p)| p.count(self.log) > self.limit)
+        println(over.len())
+        println(self.patterns.any(|(name, _)| name.len() > self.limit))
+    }
+}
+
+fn main() {
+    let mut s = Scanner {
+        log: "abcabcab"
+        limit: 2
+        patterns: #[("a", Pattern { text: "a" }), ("bc", Pattern { text: "bc" }), ("z", Pattern { text: "z" })]
+        seen: #[]
+    }
+    println(s.tally())
+    println(s.seen)
+    s.keep_large()
+    println(s.seen)
+}

@@ -20,9 +20,9 @@ pub(crate) use settings::{
     DEBUG_LOCATION_MARKER, DEBUG_VARIABLE_MARKER, opt_profile, want_dwarf, want_stack_frames,
 };
 pub use settings::{
-    OptProfile, PgoMode, loop_idiom_disabled, pgo_mode, reproducible_enabled, set_debug_info,
-    set_opt_profile, set_pgo_mode, set_race_instrumentation, set_reproducible,
-    set_static_musl_link, set_strict_lowering, want_race_instrumentation,
+    HostProbe, OptProfile, PgoMode, loop_idiom_disabled, pgo_mode, reproducible_enabled,
+    set_debug_info, set_host_probe, set_opt_profile, set_pgo_mode, set_race_instrumentation,
+    set_reproducible, set_static_musl_link, set_strict_lowering, want_race_instrumentation,
 };
 use settings::{disable_loop_idiom_for_target, static_musl_link_enabled, want_reproducible};
 mod symbol_audit;
@@ -399,35 +399,36 @@ pub fn render_ir_to_string(bodies: &[Body], tcx: &TyCtxt, allow_fallback: bool) 
 // P2 + P3: parallel per-body compilation with incremental object cache
 // ---------------------------------------------------------------------------
 
-/// Maximum number of concurrent `opt`+`llc` worker threads.
-const PARALLEL_MAX_THREADS: usize = 8;
-
 /// A program with fewer bodies than this compiles as one module: below it the
 /// cost of starting a second LLVM child outweighs anything a split saves.
 const MIN_BODIES_PER_CHUNK: usize = 10;
 
-/// Ceiling on concurrent LLVM children. Each one commonly touches 45 to 65 MiB,
-/// so the fan-out buys wall time with resident memory. Eight is where the wall
-/// time stops falling on the build benchmarks, and a 42,000-line project's
-/// process tree stays around 140 MiB there.
-const JOB_CEILING: usize = 8;
+/// Memory set aside for each concurrent LLVM child. A child commonly touches
+/// 45 to 65 MiB; the rest leaves room for `gos` itself and the machine.
+const BYTES_PER_JOB: u64 = 128 << 20;
 
-/// Concurrent LLVM children: one per core up to [`JOB_CEILING`], in both
-/// profiles. A release chunk boundary is not an inlining boundary, because
-/// every chunk carries `available_externally` copies of the callees it reaches
-/// in other chunks (see [`chunk_imports`]). `GOS_LLVM_JOBS` overrides the
-/// default, for a host where the memory or the throughput matters more than
-/// the default trade.
+/// Concurrent LLVM children: one per physical core, as many as the memory
+/// free now holds at [`BYTES_PER_JOB`] each, and at least one. A second
+/// hardware thread on a core shares its execution units, so a job there
+/// slows the job beside it about as much as it adds. A release chunk
+/// boundary is not an inlining boundary, because every chunk carries
+/// `available_externally` copies of the callees it reaches in other chunks
+/// (see [`chunk_imports`]). `GOS_LLVM_JOBS` sets the count outright.
 fn codegen_job_limit() -> usize {
     if let Ok(value) = std::env::var("GOS_LLVM_JOBS")
         && let Ok(jobs) = value.parse::<usize>()
         && jobs > 0
     {
-        return jobs.min(PARALLEL_MAX_THREADS);
+        return jobs;
     }
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .min(JOB_CEILING)
+    let logical = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let cores = settings::physical_cores().map_or(logical, |physical| physical.min(logical));
+    match settings::available_memory() {
+        Some(bytes) => cores
+            .min(usize::try_from(bytes / BYTES_PER_JOB).unwrap_or(usize::MAX))
+            .max(1),
+        None => cores,
+    }
 }
 
 /// FNV-1a 64-bit hash - deterministic, no `std` hasher randomisation,
@@ -923,6 +924,15 @@ fn call_edges(bodies: &[Body]) -> Vec<Vec<usize>> {
 /// generic function and a synthesised helper carry no module prefix and file
 /// under the entry.
 fn body_module(name: &str) -> std::borrow::Cow<'_, str> {
+    // A synthesised serde helper (`__gos_serde_ren.jsonbench::Coordinate`)
+    // belongs with the type it reads or writes.
+    if let Some(ty) = name
+        .strip_prefix("__gos_serde_")
+        .and_then(|rest| rest.split_once('.'))
+        .map(|(_, ty)| ty)
+    {
+        return std::borrow::Cow::Borrowed(module_prefix(ty, "::"));
+    }
     if let Some(owner) = name
         .strip_prefix(gossamer_mir::LIFTED_CLOSURE_PREFIX)
         .and_then(|rest| rest.split_once('.'))
@@ -958,13 +968,90 @@ fn module_prefix<'a>(path: &'a str, separator: &str) -> &'a str {
 /// the cache. Modules joined by a recursive call cycle share one LLVM module,
 /// so the cycle's members stay inlinable into each other. A program below
 /// twice [`MIN_BODIES_PER_CHUNK`] bodies stays one module.
+#[cfg(test)]
 fn codegen_chunks(bodies: &[Body]) -> Vec<Vec<usize>> {
+    let names = bodies.iter().map(|body| body_module(&body.name)).collect();
+    partition_by_module(bodies, names)
+}
+
+/// The partition by source module ([`partition_by_module`]) with every
+/// specialised instance filed under the module of its first type argument the
+/// program declares ([`instance_module`]), so `execute<Words>` is compiled with
+/// `words`, the code it calls, rather than with every other instance in the
+/// entry module's chunk.
+fn codegen_chunks_placed(bodies: &[Body], tcx: &TyCtxt) -> Vec<Vec<usize>> {
+    let type_modules = type_modules(bodies);
+    let names = bodies
+        .iter()
+        .map(|body| {
+            let own = body_module(&body.name);
+            if own.is_empty()
+                && let Some(module) = instance_module(&body.name, tcx, &type_modules)
+            {
+                return std::borrow::Cow::Owned(module);
+            }
+            own
+        })
+        .collect();
+    partition_by_module(bodies, names)
+}
+
+/// The module each program type is declared in, read from the names of its
+/// methods (`words::Words::run` declares `Words` in `words`). A type name two
+/// modules declare maps to the first of them in name order, so the answer
+/// does not depend on the order bodies were lowered in.
+fn type_modules(bodies: &[Body]) -> std::collections::BTreeMap<String, String> {
+    let mut found: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for body in bodies {
+        let module = module_prefix(&body.name, "::");
+        if module.is_empty() {
+            continue;
+        }
+        let Some(ty) = body.name[module.len() + 2..].split("::").next() else {
+            continue;
+        };
+        if !ty.starts_with(|c: char| c.is_ascii_uppercase()) {
+            continue;
+        }
+        found
+            .entry(ty.to_string())
+            .and_modify(|current| {
+                if module < current.as_str() {
+                    *current = module.to_string();
+                }
+            })
+            .or_insert_with(|| module.to_string());
+    }
+    found
+}
+
+/// The module that declares the first type argument a specialised instance's
+/// name spells, when the program declares it.
+fn instance_module(
+    name: &str,
+    tcx: &TyCtxt,
+    type_modules: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    let (_, args) = name.split_once("__mono__")?;
+    args.split('_').find_map(|arg| {
+        let index = arg.strip_prefix('t')?.parse::<u32>().ok()?;
+        let ty = tcx.ty_at_index(index)?;
+        let gossamer_types::TyKind::Adt { def, .. } = tcx.kind(ty)? else {
+            return None;
+        };
+        let declared = tcx.def_name(*def)?;
+        let short = declared.rsplit("::").next().unwrap_or(declared);
+        type_modules.get(short).cloned()
+    })
+}
+
+/// Groups bodies into chunks by the module `names` gives each, joining the
+/// modules a recursive call cycle spans.
+fn partition_by_module(bodies: &[Body], names: Vec<std::borrow::Cow<'_, str>>) -> Vec<Vec<usize>> {
     if bodies.len() < 2 * MIN_BODIES_PER_CHUNK {
         return vec![(0..bodies.len()).collect()];
     }
     let edges = call_edges(bodies);
-    let names: Vec<std::borrow::Cow<'_, str>> =
-        bodies.iter().map(|body| body_module(&body.name)).collect();
     let mut modules: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for name in &names {
         let next = modules.len();
@@ -997,7 +1084,171 @@ fn codegen_chunks(bodies: &[Body]) -> Vec<Vec<usize>> {
         let group = union_find_root(&mut parent, module);
         chunks.entry(group_name[&group]).or_default().push(idx);
     }
-    chunks.into_values().collect()
+    let chunks = split_large_bodies(bodies, &edges, chunks.into_values().collect());
+    split_oversized_chunks(bodies, &edges, chunks)
+}
+
+/// MIR cost of a body: its statements plus one terminator per block.
+fn body_cost(body: &Body) -> usize {
+    body.blocks.iter().map(|b| b.stmts.len() + 1).sum()
+}
+
+/// MIR cost above which a chunk compiles as several parts, and the cost each
+/// part aims for. LLVM's time on a chunk grows with its size, and the largest
+/// chunk bounds the codegen phase however many workers there are, so a
+/// module far above the rest is compiled in parts of about its neighbours'
+/// size.
+const CHUNK_SPLIT_COST: usize = 4000;
+const CHUNK_PART_COST: usize = 3000;
+
+/// Splits each chunk costing more than [`CHUNK_SPLIT_COST`] into parts of
+/// whole call trees. A tree is rooted at a body no other body of the chunk
+/// calls, and holds every body it reaches that no earlier tree took, with a
+/// call cycle kept together, so a body most often shares its part with the
+/// callees only it calls, which `opt` inlines as it would in one module.
+/// Roots are taken in name order and trees fill a part until it reaches its
+/// share, so the parts depend on the chunk's own bodies alone.
+fn split_oversized_chunks(
+    bodies: &[Body],
+    edges: &[Vec<usize>],
+    chunks: Vec<Vec<usize>>,
+) -> Vec<Vec<usize>> {
+    let mut out = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let total: usize = chunk.iter().map(|&idx| body_cost(&bodies[idx])).sum();
+        if total <= CHUNK_SPLIT_COST {
+            out.push(chunk);
+            continue;
+        }
+        let parts = total.div_ceil(CHUNK_PART_COST);
+        let share = total.div_ceil(parts);
+        out.extend(call_tree_parts(bodies, edges, &chunk, share));
+    }
+    out
+}
+
+/// The bodies of `chunk` grouped into parts of whole call trees, each part
+/// closed once it costs `share` or more. Each part lists its bodies in their
+/// program order.
+fn call_tree_parts(
+    bodies: &[Body],
+    edges: &[Vec<usize>],
+    chunk: &[usize],
+    share: usize,
+) -> Vec<Vec<usize>> {
+    let position: std::collections::HashMap<usize, usize> = chunk
+        .iter()
+        .enumerate()
+        .map(|(at, &idx)| (idx, at))
+        .collect();
+    let local_edges: Vec<Vec<usize>> = chunk
+        .iter()
+        .map(|&idx| {
+            let mut callees: Vec<usize> = edges[idx]
+                .iter()
+                .filter_map(|callee| position.get(callee).copied())
+                .collect();
+            callees.sort_by(|&a, &b| bodies[chunk[a]].name.cmp(&bodies[chunk[b]].name));
+            callees.dedup();
+            callees
+        })
+        .collect();
+    let mut component = vec![0; chunk.len()];
+    let components = strongly_connected_components(&local_edges);
+    for (id, members) in components.iter().enumerate() {
+        for &member in members {
+            component[member] = id;
+        }
+    }
+    let mut called = vec![false; components.len()];
+    for (caller, callees) in local_edges.iter().enumerate() {
+        for &callee in callees {
+            if component[callee] != component[caller] {
+                called[component[callee]] = true;
+            }
+        }
+    }
+    let first_name = |id: usize| {
+        components[id]
+            .iter()
+            .map(|&member| bodies[chunk[member]].name.as_str())
+            .min()
+            .unwrap_or("")
+    };
+    let mut roots: Vec<usize> = (0..components.len()).filter(|&id| !called[id]).collect();
+    roots.sort_by(|&a, &b| first_name(a).cmp(first_name(b)));
+    let mut taken = vec![false; components.len()];
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut current_cost = 0;
+    for root in roots {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if std::mem::replace(&mut taken[id], true) {
+                continue;
+            }
+            for &member in &components[id] {
+                current.push(chunk[member]);
+                current_cost += body_cost(&bodies[chunk[member]]);
+                for &callee in local_edges[member].iter().rev() {
+                    if !taken[component[callee]] {
+                        stack.push(component[callee]);
+                    }
+                }
+            }
+        }
+        if current_cost >= share {
+            current.sort_unstable();
+            parts.push(std::mem::take(&mut current));
+            current_cost = 0;
+        }
+    }
+    if !current.is_empty() {
+        current.sort_unstable();
+        parts.push(current);
+    }
+    parts
+}
+
+/// MIR statements at which a body compiles in a chunk of its own.
+const LARGE_BODY_STMTS: usize = 1000;
+
+/// Moves each large body that is not part of a call cycle into a chunk of its
+/// own, after the chunk it came from. Such a body dominates its module's
+/// compile time, so an edit to a neighbour recompiles it for nothing; on its
+/// own it is cached apart. Its callees still reach it as imports, and a body
+/// that large is not inlined into its callers, so the split costs no
+/// inlining.
+fn split_large_bodies(
+    bodies: &[Body],
+    edges: &[Vec<usize>],
+    chunks: Vec<Vec<usize>>,
+) -> Vec<Vec<usize>> {
+    let mut in_cycle = vec![false; bodies.len()];
+    for component in strongly_connected_components(edges) {
+        if component.len() > 1 {
+            for member in component {
+                in_cycle[member] = true;
+            }
+        }
+    }
+    let large = |idx: usize| !in_cycle[idx] && body_cost(&bodies[idx]) >= LARGE_BODY_STMTS;
+    let mut out = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        if chunk.len() < 2 {
+            out.push(chunk);
+            continue;
+        }
+        let (alone, rest): (Vec<usize>, Vec<usize>) =
+            chunk.into_iter().partition(|&idx| large(idx));
+        if rest.is_empty() {
+            out.extend(alone.into_iter().map(|idx| vec![idx]));
+            continue;
+        }
+        out.push(rest);
+        out.extend(alone.into_iter().map(|idx| vec![idx]));
+    }
+    out
 }
 
 /// Bodies each chunk may inline from other chunks, by chunk.
@@ -1024,10 +1275,7 @@ fn chunk_imports(bodies: &[Body], chunks: &[Vec<usize>], profile: OptProfile) ->
                 && !body_has_wide_spawn(body)
         })
         .collect();
-    let cost: Vec<usize> = bodies
-        .iter()
-        .map(|body| body.blocks.iter().map(|b| b.stmts.len() + 1).sum())
-        .collect();
+    let cost: Vec<usize> = bodies.iter().map(body_cost).collect();
     chunks
         .iter()
         .map(|chunk| {
@@ -1547,7 +1795,7 @@ fn linkonce_definition(rest: &str, comdat: Option<&str>) -> Result<String, Build
 /// Core of the parallel, incremental build path.
 ///
 /// **Partition.** Bodies split into LLVM modules by the source module that
-/// declares them ([`codegen_chunks`]), and a release chunk also carries
+/// declares them ([`codegen_chunks_placed`]), and a release chunk also carries
 /// `available_externally` copies of the callees it reaches in other chunks
 /// ([`chunk_imports`]).
 ///
@@ -1604,7 +1852,7 @@ fn compile_bodies_parallel_incremental(
     let mut body_chunks = if want_reproducible() {
         vec![(0..bodies.len()).collect()]
     } else {
-        codegen_chunks(bodies)
+        codegen_chunks_placed(bodies, tcx)
     };
     let instance_by_symbol = if matches!(profile, OptProfile::Debug) && body_chunks.len() > 1 {
         detach_instances(bodies, &exports, &mut body_chunks, &symbols)
@@ -1625,8 +1873,8 @@ fn compile_bodies_parallel_incremental(
     };
     let mut irs = render_chunks_parallel(&body_chunks, &imports, &ctx)?;
 
-    // (chunk_idx, cache_key, ll_path, obj_path)
-    let mut chunks_to_compile: Vec<(usize, String, PathBuf, PathBuf)> = Vec::new();
+    // (chunk_idx, cache_key, ll_path, obj_path, IR bytes)
+    let mut chunks_to_compile: Vec<(usize, String, PathBuf, PathBuf, usize)> = Vec::new();
     let mut result_objects: Vec<(usize, PathBuf)> = Vec::new();
     let body_symbols: std::collections::HashSet<String> = {
         let _scope = crate::lower::ExportScope::with_symbols(exports.clone());
@@ -1677,7 +1925,7 @@ fn compile_bodies_parallel_incremental(
         }
         std::fs::write(&ll_path, ir.as_bytes())
             .with_context(|| format!("writing {}", ll_path.display()))?;
-        chunks_to_compile.push((chunk_idx, key, ll_path, obj_path));
+        chunks_to_compile.push((chunk_idx, key, ll_path, obj_path, ir.len()));
     }
 
     // Stitch chunk files into unit.ll for tools / tests that expect
@@ -1686,7 +1934,7 @@ fn compile_bodies_parallel_incremental(
         let dump_path = obj_dir.join("unit.ll");
         if let Ok(mut f) = std::fs::File::create(&dump_path) {
             use std::io::Write as _;
-            for (chunk_idx, _, ll_path, _) in &chunks_to_compile {
+            for (chunk_idx, _, ll_path, ..) in &chunks_to_compile {
                 if let Ok(text) = std::fs::read_to_string(ll_path) {
                     let _ = write!(f, "; === chunk{chunk_idx} ===\n{text}\n");
                 }
@@ -1698,13 +1946,18 @@ fn compile_bodies_parallel_incremental(
     let err_slot: parking_lot::Mutex<Option<anyhow::Error>> = parking_lot::Mutex::new(None);
     let compiled: parking_lot::Mutex<Vec<(usize, PathBuf)>> = parking_lot::Mutex::new(Vec::new());
     let next = std::sync::atomic::AtomicUsize::new(0);
+    // The longest compile starts first, so it overlaps every shorter one
+    // rather than running alone at the end. The order changes no output: each
+    // chunk's object depends on its own text alone.
+    chunks_to_compile
+        .sort_by_key(|&(chunk_idx, .., ir_bytes)| (std::cmp::Reverse(ir_bytes), chunk_idx));
     let workers = codegen_job_limit().min(chunks_to_compile.len());
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
                 loop {
                     let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((chunk_idx, cache_key, ll_path, obj_path)) =
+                    let Some((chunk_idx, cache_key, ll_path, obj_path, _)) =
                         chunks_to_compile.get(slot)
                     else {
                         return;
@@ -1985,9 +2238,9 @@ pub fn compile_with_fallback(bodies: &[Body], tcx: &TyCtxt) -> Result<CompileOut
 /// program has fewer than two bodies or DWARF emission is requested,
 /// the function uses the serial single-file pipeline for simplicity.
 ///
-/// The parallel path compiles each body in its own mini `.ll` module
-/// and runs `opt` + `llc` concurrently across up to
-/// `PARALLEL_MAX_THREADS` threads. Objects for bodies whose MIR
+/// The parallel path compiles each source module's bodies in their own
+/// `.ll` module and runs `opt` + `llc` concurrently across
+/// `codegen_job_limit` workers. Objects for bodies whose MIR
 /// hash matches a previously cached result are reused directly from
 /// the incremental cache, skipping lowering and compilation entirely.
 pub fn compile_with_fallback_at_path(
@@ -2363,7 +2616,8 @@ fn render_module_to_path(
 #[cfg(test)]
 mod codegen_partition_tests {
     use super::{
-        JOB_CEILING, OptProfile, chunk_cache_key, chunk_imports, codegen_chunks, codegen_job_limit,
+        CHUNK_SPLIT_COST, LARGE_BODY_STMTS, OptProfile, body_cost, body_module, chunk_cache_key,
+        chunk_imports, codegen_chunks, codegen_chunks_placed, codegen_job_limit,
         collect_quoted_symbols,
     };
     use gossamer_lex::{SourceMap, Span};
@@ -2573,11 +2827,167 @@ mod codegen_partition_tests {
     }
 
     #[test]
-    fn default_codegen_jobs_stay_under_the_ceiling() {
+    fn default_codegen_jobs_stay_within_the_cores() {
         if std::env::var_os("GOS_LLVM_JOBS").is_some() {
             return;
         }
         let jobs = codegen_job_limit();
-        assert!((1..=JOB_CEILING).contains(&jobs), "{jobs}");
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        assert!((1..=cores).contains(&jobs), "{jobs}");
+    }
+
+    #[test]
+    fn a_large_body_compiles_in_a_chunk_of_its_own() {
+        let tcx = gossamer_types::TyCtxt::new();
+        let mut bodies = vec![
+            body_with_cost("main", &["dispatch"], 1),
+            body_with_cost("dispatch", &["other::f0"], LARGE_BODY_STMTS),
+            body_with_cost("helper", &[], 1),
+        ];
+        for i in 0..20 {
+            bodies.push(body_with_cost(&format!("other::f{i}"), &[], 1));
+        }
+        let chunks = codegen_chunks_placed(&bodies, &tcx);
+        assert!(chunks.contains(&vec![1]), "{chunks:?}");
+        let main_chunk = chunks.iter().find(|chunk| chunk.contains(&0));
+        assert!(
+            main_chunk.is_some_and(|chunk| chunk.contains(&2)),
+            "{chunks:?}"
+        );
+    }
+
+    /// A module of `trees` call trees, each a root calling one helper only it
+    /// calls, every body costing `cost`.
+    fn module_of_trees(module: &str, trees: usize, cost: usize) -> Vec<Body> {
+        let mut bodies = Vec::new();
+        for i in 0..trees {
+            let helper = format!("{module}::helper{i:02}");
+            bodies.push(body_with_cost(
+                &format!("{module}::root{i:02}"),
+                &[&helper],
+                cost,
+            ));
+            bodies.push(body_with_cost(&helper, &[], cost));
+        }
+        bodies
+    }
+
+    fn chunk_holding(chunks: &[Vec<usize>], bodies: &[Body], name: &str) -> usize {
+        let idx = bodies.iter().position(|b| b.name == name).expect("body");
+        chunks
+            .iter()
+            .position(|chunk| chunk.contains(&idx))
+            .expect("chunk")
+    }
+
+    #[test]
+    fn an_oversized_module_compiles_in_parts_that_keep_each_call_tree_whole() {
+        let tcx = gossamer_types::TyCtxt::new();
+        let mut bodies = vec![body("main", &["big::root00", "small::f"])];
+        bodies.extend(module_of_trees("big", 20, 200));
+        bodies.extend(module_of_trees("small", 4, 10));
+        let chunks = codegen_chunks_placed(&bodies, &tcx);
+        let big_chunks: std::collections::BTreeSet<usize> = (0..20)
+            .map(|i| chunk_holding(&chunks, &bodies, &format!("big::root{i:02}")))
+            .collect();
+        assert!(big_chunks.len() > 1, "{chunks:?}");
+        for chunk in &big_chunks {
+            let cost: usize = chunks[*chunk].iter().map(|&i| body_cost(&bodies[i])).sum();
+            assert!(cost <= CHUNK_SPLIT_COST, "part costs {cost}: {chunks:?}");
+        }
+        for i in 0..20 {
+            assert_eq!(
+                chunk_holding(&chunks, &bodies, &format!("big::root{i:02}")),
+                chunk_holding(&chunks, &bodies, &format!("big::helper{i:02}")),
+                "tree {i}: {chunks:?}"
+            );
+        }
+        let small = chunk_holding(&chunks, &bodies, "small::root00");
+        assert_eq!(small, chunk_holding(&chunks, &bodies, "small::root03"));
+    }
+
+    #[test]
+    fn an_oversized_module_keeps_a_call_cycle_in_one_part() {
+        let tcx = gossamer_types::TyCtxt::new();
+        let mut bodies = vec![body("main", &["big::root00"])];
+        bodies.extend(module_of_trees("big", 20, 200));
+        bodies.push(body_with_cost("big::ping", &["big::pong"], 400));
+        bodies.push(body_with_cost("big::pong", &["big::ping"], 400));
+        let chunks = codegen_chunks_placed(&bodies, &tcx);
+        assert_eq!(
+            chunk_holding(&chunks, &bodies, "big::ping"),
+            chunk_holding(&chunks, &bodies, "big::pong"),
+            "{chunks:?}"
+        );
+    }
+
+    #[test]
+    fn a_large_body_in_a_call_cycle_stays_with_the_cycle() {
+        let tcx = gossamer_types::TyCtxt::new();
+        let mut bodies = vec![
+            body_with_cost("main", &["walk"], 1),
+            body_with_cost("walk", &["step"], LARGE_BODY_STMTS),
+            body_with_cost("step", &["walk"], 1),
+        ];
+        for i in 0..20 {
+            bodies.push(body_with_cost(&format!("other::f{i}"), &[], 1));
+        }
+        let chunks = codegen_chunks_placed(&bodies, &tcx);
+        let walk = chunks.iter().position(|chunk| chunk.contains(&1));
+        let step = chunks.iter().position(|chunk| chunk.contains(&2));
+        assert_eq!(walk, step, "{chunks:?}");
+    }
+
+    #[test]
+    fn a_serde_helper_files_under_the_module_of_its_type() {
+        assert_eq!(
+            body_module("__gos_serde_ren.jsonbench::Coordinate"),
+            "jsonbench"
+        );
+        assert_eq!(body_module("__gos_serde_root_0"), "");
+    }
+
+    #[test]
+    fn an_instance_files_under_the_module_declaring_its_type_argument() {
+        use gossamer_resolve::DefId;
+        use gossamer_types::{Substs, TyCtxt, TyKind};
+        let mut tcx = TyCtxt::new();
+        let words = DefId::local(7);
+        tcx.register_def_name(words, "Words");
+        let ty = tcx.intern(TyKind::Adt {
+            def: words,
+            substs: Substs::new(),
+        });
+        let instance = format!("fn#3__mono__t{}", ty.as_u32());
+        let mut bodies = vec![
+            body_with_cost("main", &[instance.as_str()], 1),
+            body_with_cost(&instance, &["words::Words::run"], 1),
+            body_with_cost("words::Words::run", &[], 1),
+            body_with_cost("words::count", &[], 1),
+        ];
+        for i in 0..20 {
+            bodies.push(body_with_cost(&format!("other::f{i}"), &[], 1));
+        }
+        let chunks = codegen_chunks_placed(&bodies, &tcx);
+        let chunk_of = |name: &str| {
+            let idx = bodies
+                .iter()
+                .position(|b| b.name == name)
+                .unwrap_or(usize::MAX);
+            chunks.iter().position(|chunk| chunk.contains(&idx))
+        };
+        assert_eq!(chunk_of(&instance), chunk_of("words::Words::run"));
+        assert_ne!(chunk_of(&instance), chunk_of("main"));
+        // Without the type's module in the program, the instance stays with
+        // the entry.
+        let unplaced: Vec<Body> = bodies
+            .iter()
+            .filter(|b| !b.name.starts_with("words::"))
+            .cloned()
+            .collect();
+        let chunks = codegen_chunks_placed(&unplaced, &tcx);
+        let main_chunk = chunks.iter().position(|chunk| chunk.contains(&0));
+        let instance_chunk = chunks.iter().position(|chunk| chunk.contains(&1));
+        assert_eq!(main_chunk, instance_chunk);
     }
 }

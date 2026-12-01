@@ -110,6 +110,8 @@ pub struct TyCtxt {
     /// Declared variant names for each user enum.
     #[serde(serialize_with = "gossamer_ast::ordered::map")]
     enum_variant_names: HashMap<gossamer_resolve::DefId, Vec<String>>,
+    /// User enums a variant of which declares a discriminant (`A = 5`).
+    explicit_discriminant_enums: std::collections::HashSet<gossamer_resolve::DefId>,
     /// Bits each enum stores its discriminant in, keyed by definition.
     /// Absent for an enum whose declaration asked for nothing special.
     #[serde(serialize_with = "gossamer_ast::ordered::map")]
@@ -224,6 +226,14 @@ pub struct TyCtxt {
     #[serde(skip)]
     #[serde(serialize_with = "gossamer_ast::ordered::set")]
     word_field_structs: std::collections::HashSet<gossamer_resolve::DefId>,
+    /// Tuple types a program takes a `&mut` to a narrow element of, which
+    /// keep one word per element for the reason `word_field_structs` does.
+    #[serde(skip)]
+    word_field_tuples: std::collections::HashSet<Ty>,
+    /// Set when a narrow-element borrow's owner was left unresolved, so no
+    /// tuple type can be ruled out and every tuple keeps one word per element.
+    #[serde(skip)]
+    all_tuples_word: bool,
     /// Concrete instantiations of generic structs whose fields were recorded
     /// before MIR lowering read any layout, and so may pack. One a lowering
     /// first meets keeps one word per field, at every read.
@@ -729,6 +739,27 @@ impl TyCtxt {
         self.enum_variant_tys.get(&def).map(Vec::as_slice)
     }
 
+    /// Records that a variant of `def` declares its discriminant.
+    pub fn register_explicit_discriminants(&mut self, def: gossamer_resolve::DefId) {
+        self.explicit_discriminant_enums.insert(def);
+    }
+
+    /// The number `variant` of the fieldless enum `ty` converts to with
+    /// `as`: its position in declaration order. `None` when `ty` is not a
+    /// fieldless enum, or when a variant declares a discriminant, whose
+    /// value a conversion does not read.
+    #[must_use]
+    pub fn enum_cast_variants(&self, ty: Ty) -> Option<&[String]> {
+        self.fieldless_enum_bytes(ty)?;
+        let TyKind::Adt { def, .. } = self.kind_of(ty) else {
+            return None;
+        };
+        if self.explicit_discriminant_enums.contains(def) {
+            return None;
+        }
+        self.enum_variant_names(*def)
+    }
+
     /// Records variant names in declaration order for a user enum.
     pub fn register_enum_variant_names(
         &mut self,
@@ -1179,6 +1210,17 @@ impl TyCtxt {
         self.word_field_structs.insert(def);
     }
 
+    /// Records that the tuple type `ty` keeps one word per element, because a
+    /// program borrows one of its narrow elements.
+    pub fn keep_word_tuple(&mut self, ty: Ty) {
+        self.word_field_tuples.insert(ty);
+    }
+
+    /// Records that every tuple keeps one word per element.
+    pub fn keep_word_tuples(&mut self) {
+        self.all_tuples_word = true;
+    }
+
     /// Bytes a scalar field occupies inside a packed struct, or `None` for a
     /// field that is not a scalar and so keeps whole words at a word
     /// boundary. An `f32` is held as a double on every tier, so it keeps a
@@ -1191,6 +1233,27 @@ impl TyCtxt {
             TyKind::Char | TyKind::Int(IntTy::I32 | IntTy::U32) => Some(4),
             TyKind::Int(IntTy::I64 | IntTy::U64 | IntTy::Isize | IntTy::Usize)
             | TyKind::Float(_) => Some(8),
+            TyKind::Adt { .. } => self.fieldless_enum_bytes(ty),
+            _ => None,
+        }
+    }
+
+    /// Bytes and signedness of a value held as a word in registers but stored
+    /// narrower in a packed field: an integer below 64 bits, or a fieldless
+    /// enum's discriminant (unsigned). `None` for anything stored whole.
+    #[must_use]
+    pub fn narrow_int_storage(&self, ty: Ty) -> Option<(u32, bool)> {
+        match self.kind_of(ty) {
+            TyKind::Int(IntTy::I8) => Some((1, true)),
+            TyKind::Int(IntTy::U8) => Some((1, false)),
+            TyKind::Int(IntTy::I16) => Some((2, true)),
+            TyKind::Int(IntTy::U16) => Some((2, false)),
+            TyKind::Int(IntTy::I32) => Some((4, true)),
+            TyKind::Int(IntTy::U32) => Some((4, false)),
+            TyKind::Adt { .. } => self
+                .fieldless_enum_bytes(ty)
+                .filter(|bytes| *bytes < 8)
+                .map(|bytes| (bytes, false)),
             _ => None,
         }
     }
@@ -1200,6 +1263,10 @@ impl TyCtxt {
     fn is_scalar_struct(&self, ty: Ty, depth: u32) -> bool {
         if depth > 16 {
             return false;
+        }
+        if let TyKind::Tuple(elems) = self.kind_of(ty) {
+            return !elems.is_empty()
+                && elems.iter().all(|e| self.packed_scalar_bytes(*e).is_some());
         }
         let TyKind::Adt { def, substs } = self.kind_of(ty) else {
             return false;
@@ -1223,6 +1290,30 @@ impl TyCtxt {
     /// to `on_field` in declaration order, and answers the struct's size, or
     /// `None` when the struct keeps one word per field.
     fn packed_walk(&self, ty: Ty, on_field: impl FnMut(u32, u32)) -> Option<u32> {
+        // A tuple of scalars packs as the struct of the same fields does; a
+        // tuple holding anything else keeps its words.
+        if let TyKind::Tuple(elems) = self.kind_of(ty) {
+            if self.all_tuples_word
+                || self.word_field_tuples.contains(&ty)
+                || elems.is_empty()
+                // A tuple renders from its leaves alone, which name a
+                // primitive's value but not an enum's variant; and an `f32`
+                // is held as a double in a whole word and renders apart from
+                // an `f64`, which a leaf cannot tell either.
+                || !elems.iter().all(|e| {
+                    matches!(
+                        self.kind_of(*e),
+                        TyKind::Int(_)
+                            | TyKind::Bool
+                            | TyKind::Char
+                            | TyKind::Float(FloatTy::F64)
+                    ) && self.packed_scalar_bytes(*e).is_some()
+                })
+            {
+                return None;
+            }
+            return self.packed_walk_fields(elems, false, on_field);
+        }
         let TyKind::Adt { def, substs } = self.kind_of(ty) else {
             return None;
         };
@@ -1452,6 +1543,53 @@ impl TyCtxt {
         })
     }
 
+    /// The [`gossamer_abi::packed_leaf`] kind a scalar leaf of a packed value
+    /// is stored and ordered as.
+    #[must_use]
+    pub fn packed_leaf_kind(&self, leaf: Ty) -> u8 {
+        use gossamer_abi::packed_leaf;
+        match self.kind_of(leaf) {
+            TyKind::Bool => packed_leaf::BOOL,
+            TyKind::Char => packed_leaf::CHAR,
+            TyKind::Float(_) => packed_leaf::FLOAT,
+            TyKind::Int(IntTy::I8) => packed_leaf::I8,
+            TyKind::Int(IntTy::U8) => packed_leaf::U8,
+            TyKind::Int(IntTy::I16) => packed_leaf::I16,
+            TyKind::Int(IntTy::U16) => packed_leaf::U16,
+            TyKind::Int(IntTy::I32) => packed_leaf::I32,
+            TyKind::Int(IntTy::U32) => packed_leaf::U32,
+            TyKind::Int(IntTy::U64 | IntTy::Usize) => packed_leaf::U64,
+            // A fieldless enum is its unsigned discriminant.
+            TyKind::Adt { .. } => match self.fieldless_enum_bytes(leaf) {
+                Some(1) => packed_leaf::U8,
+                Some(2) => packed_leaf::U16,
+                Some(4) => packed_leaf::U32,
+                Some(_) => packed_leaf::U64,
+                None => packed_leaf::I64,
+            },
+            _ => packed_leaf::I64,
+        }
+    }
+
+    /// The [`gossamer_abi::DESC_PACKED`] descriptor of a packed value whose
+    /// leaves are all scalars, which orders, compares, hashes, and (for a
+    /// tuple) renders it; `None` for any other type.
+    #[must_use]
+    pub fn packed_scalar_desc(&self, ty: Ty) -> Option<Vec<u8>> {
+        let layout = self.packed_layout(ty)?;
+        let leaves = self.packed_leaves(ty)?;
+        let mut out = vec![
+            gossamer_abi::DESC_PACKED,
+            u8::try_from(layout.size / 8).ok()?,
+            u8::try_from(leaves.len()).ok()?,
+        ];
+        for (offset, leaf) in leaves {
+            out.extend(u16::try_from(offset).ok()?.to_le_bytes());
+            out.push(self.packed_leaf_kind(leaf));
+        }
+        Some(out)
+    }
+
     /// Every scalar leaf of a packed struct of scalars with its byte offset in
     /// the value, in field order, nested structs flattened; `None` for a
     /// struct that keeps one word per field or holds anything but scalars.
@@ -1471,11 +1609,13 @@ impl TyCtxt {
             out.push((base, ty));
             return;
         }
-        let TyKind::Adt { def, .. } = self.kind_of(ty) else {
-            return;
-        };
-        let Some(fields) = self.struct_field_tys(*def) else {
-            return;
+        let fields: Vec<Ty> = match self.kind_of(ty) {
+            TyKind::Tuple(elems) => elems.clone(),
+            TyKind::Adt { def, .. } => match self.struct_field_tys(*def) {
+                Some(fields) => fields.to_vec(),
+                None => return,
+            },
+            _ => return,
         };
         let offsets: Vec<u32> = match self.packed_layout(ty) {
             Some(layout) => layout.field_offsets,
@@ -1512,6 +1652,9 @@ impl TyCtxt {
     pub fn slot_bytes(&self, ty: Ty) -> u32 {
         match self.kind_of(ty) {
             TyKind::Tuple(elems) => {
+                if let Some(size) = self.packed_walk(ty, |_, _| {}) {
+                    return size;
+                }
                 let total: u32 = elems.iter().map(|t| self.slot_bytes(*t).max(8) / 8).sum();
                 total.max(1) * 8
             }
@@ -1574,6 +1717,9 @@ impl TyCtxt {
     /// the vector's header.
     #[must_use]
     pub fn vec_scalar_elem_bytes(&self, elem: Ty) -> Option<u32> {
+        if let Some(bytes) = self.fieldless_enum_bytes(elem) {
+            return Some(bytes);
+        }
         match self.kind_of(elem) {
             TyKind::Bool | TyKind::Int(IntTy::I8 | IntTy::U8) => Some(1),
             TyKind::Int(IntTy::I16 | IntTy::U16) => Some(2),
@@ -1584,6 +1730,34 @@ impl TyCtxt {
             TyKind::Tuple(_) | TyKind::Array { .. } | TyKind::Adt { .. } => None,
             _ => Some(8),
         }
+    }
+
+    /// The bytes a value of the fieldless enum `ty` takes in storage: its
+    /// declared discriminant width (SPEC 3.4, representation) rounded up to
+    /// a whole power-of-two number of bytes, or `None` for any other type.
+    /// A value is still a word in a register; storage holds its low bytes.
+    #[must_use]
+    pub fn fieldless_enum_bytes(&self, ty: Ty) -> Option<u32> {
+        let TyKind::Adt { def, substs } = self.kind_of(ty) else {
+            return None;
+        };
+        if def.local >= u32::MAX - 16
+            || !substs.as_slice().is_empty()
+            || self.is_inline_enum_ty(ty)
+            || self.flat_enums.contains_key(&def.local)
+            || self.rc_managed_enum_defs.contains(&def.local)
+        {
+            return None;
+        }
+        let variants = self.enum_variant_tys(*def)?;
+        if variants.is_empty() || variants.iter().any(|fields| !fields.is_empty()) {
+            return None;
+        }
+        // A width equal to the natural one is not recorded.
+        let bits = self
+            .enum_repr_bits(*def)
+            .unwrap_or_else(|| gossamer_ast::EnumRepr::natural_bits(false, variants.len()));
+        Some(bits.div_ceil(8).next_power_of_two().min(8))
     }
 
     /// Whether a vector of `elem` packs it as a four-byte `f32`, which a read
@@ -1598,6 +1772,9 @@ impl TyCtxt {
     /// element that is always a whole word or a `bool` or `u8` byte.
     #[must_use]
     pub fn vec_narrow_scalar(&self, elem: Ty) -> Option<(u32, bool)> {
+        if let Some(bytes) = self.fieldless_enum_bytes(elem).filter(|&bytes| bytes < 8) {
+            return Some((bytes, false));
+        }
         match self.kind_of(elem) {
             TyKind::Int(IntTy::I8) => Some((1, true)),
             TyKind::Int(IntTy::I16) => Some((2, true)),

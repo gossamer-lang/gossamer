@@ -500,6 +500,13 @@ and on a float saturates; `v.clamp(0, 255) as u8` saturates an integer;
 `v.try_into()` to an integer type, from an integer or a float, answers
 `Ok(v as T)` or an `errors::Error` exactly where `as` would panic, for a
 caller that handles the miss.
+
+**Enum to integer.** A fieldless enum whose variants declare no
+discriminants converts with `as` to an integer type: the value is the
+variant's position in declaration order, from zero (`Suit::Hearts as u8`).
+The target must hold every position, so the cast never fails; one too
+narrow, or an enum a variant of which declares a discriminant (`A = 5`), is
+GT0005.
 The test is compiled only where the operand's form leaves it undecided: a
 widening cast, a literal in range, a mask (`v & 0xFF`), a remainder or shift
 that bounds it, and a `clamp` with literal bounds need none. Each cast that
@@ -674,6 +681,18 @@ Sequence iteration yields
 managed element values rather than element references; the iterator retains
 its source state and detects structural mutation.
 
+#### Element indexing
+
+`xs[i]` on a `Vec`, a fixed array, a slice, or a `String` takes an index of
+any integer type, signed or unsigned, of any width: `adj[v]` with `v: i32`
+needs no cast. The index is compared with `0..len` as the value it is, and one
+outside panics naming it (`vec index out of bounds: the len is 3 but the
+index is -1`). An index of a type wider than `i64` (`u64`, `usize`, `i128`,
+`u128`) whose value is past the `i64` range panics naming that value, since no
+sequence is that long. A negative index the compiler can evaluate is
+`GT0148`, and an index that is not an integer (`xs[1.5]`, `xs["a"]`) is
+`GT0149`. A `Map` is indexed by its key type, not by these rules.
+
 ### 3.3a Slicing
 
 A range in index position takes a subsequence:
@@ -794,7 +813,12 @@ temporary for the duration of that call. A reference cannot be returned,
 nested in an owned local, field, container, channel, or closure, or sent to a
 goroutine. The only reference return exception is a shared `&str` expression
 proved to consist entirely of static string literals. These rules are checked
-with GT0052.
+with GT0052. A closure written directly as the argument of an eager
+sequence method (`map`, `filter`, `filter_map`, `flat_map`, `for_each`,
+`any`, `all`, `find`, `position`, `fold`, `reduce`, `count`, `partition`,
+`retain`, `sort_by`, `sort_by_key`, `min_by_key`, `max_by_key` on a `Vec`,
+array, or slice) runs before the method returns, so it may read a reference
+such as `&mut self`; it still may not return one.
 
 Shared and mutable named references remain active until their lexical scope
 ends. Any active reference prevents mutation through the source binding, and
@@ -1500,7 +1524,12 @@ never from the receiver. To an integer type from an integer or a float,
 `.try_into()` is built in: it answers `Ok(v as T)` when `v` fits `T` (a
 float truncated toward zero) and an `errors::Error` naming `T` when it does
 not, NaN and the infinities included
-(`let b: Result<u8, errors::Error> = v.try_into()`).
+(`let b: Result<u8, errors::Error> = v.try_into()`). From a `Vec`, slice,
+or array to a fixed array `[T; N]` of its element it answers the array when
+the length is `N` and an `errors::Error` naming both lengths otherwise.
+Because `.try_into()` always answers a `Result`, `.unwrap()` and `?` on it
+take their target from the use site too
+(`let a: [i64; 3] = v.try_into()?`).
 Any other pair with no `impl TryFrom` behind it is GT0066. An annotated binding, a typed parameter, and a
 return position each fix it; a call none of them reach has no target at
 all, which is GT0066 as well.

@@ -1510,6 +1510,7 @@ impl TypeChecker<'_> {
                 }
                 TyKind::Simd { elem, .. } if !range_index => return elem,
                 TyKind::Array { elem, len } if !range_index => {
+                    self.expect_integer_index(index_ty, index.span);
                     if let Some(len) = len.concrete() {
                         self.check_const_index(index, len);
                     }
@@ -1519,12 +1520,16 @@ impl TypeChecker<'_> {
                     if range_index {
                         return self.tcx.intern(TyKind::Vec(elem));
                     }
+                    self.expect_integer_index(index_ty, index.span);
+                    self.check_negative_const_index(index);
                     return elem;
                 }
                 TyKind::String => {
                     if range_index {
                         return self.tcx.string_ty();
                     }
+                    self.expect_integer_index(index_ty, index.span);
+                    self.check_negative_const_index(index);
                     return self.tcx.char_ty();
                 }
                 TyKind::Var(_) => {

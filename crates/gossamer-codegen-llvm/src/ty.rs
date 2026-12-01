@@ -232,6 +232,9 @@ pub(crate) fn slot_count(tcx: &TyCtxt, ty: Ty) -> Option<u32> {
             // overflows the alloca and clobbers adjacent stack
             // memory. Same root cause for the `(array, scalar)` /
             // nested-loop tuple-return regressions.
+            if let Some(layout) = tcx.packed_layout(ty) {
+                return Some(layout.size / 8);
+            }
             let mut total = 0u32;
             for e in elems {
                 total += slot_count(tcx, *e).unwrap_or(1).max(1);

@@ -531,6 +531,33 @@ impl<'a> Lowerer<'a> {
                 return Ok(());
             }
             if let Rvalue::Use(Operand::Copy(src_place)) = rvalue {
+                let src_narrow = self.packed_integer_field(src_place);
+                if src_narrow.is_some() || self.packed_integer_field(place).is_some() {
+                    // A fieldless enum a packed struct holds narrow moves as
+                    // the word it widens to, never as a word-sized copy of
+                    // the field's bytes and its neighbours'.
+                    let src_addr = if src_place.projection.is_empty() {
+                        local_slot(src_place.local)
+                    } else {
+                        self.lower_place_address(src_place)
+                    };
+                    let word = self.fresh();
+                    match src_narrow {
+                        Some((storage, signed)) => {
+                            let stored = self.fresh();
+                            writeln!(self.out, "  {stored} = load {storage}, ptr {src_addr}")
+                                .unwrap();
+                            let widen = if signed { "sext" } else { "zext" };
+                            writeln!(self.out, "  {word} = {widen} {storage} {stored} to i64")
+                                .unwrap();
+                        }
+                        None => {
+                            writeln!(self.out, "  {word} = load i64, ptr {src_addr}").unwrap();
+                        }
+                    }
+                    self.store_value_to_place(place, "i64", &word);
+                    return Ok(());
+                }
                 let src_leaf_ty = self.place_leaf_ty(src_place);
                 if is_aggregate(self.tcx, src_leaf_ty) {
                     let bytes = aggregate_storage_bytes(self.tcx, leaf_ty).unwrap_or_else(|| {

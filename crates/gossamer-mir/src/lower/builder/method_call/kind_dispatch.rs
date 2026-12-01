@@ -1,6 +1,7 @@
 //! Kind-dispatched calls: destination kinds, argument operands, and the fallback call.
 
 use super::*;
+use crate::lower::builder::expr_call::ArgWriteback;
 
 impl<'a> Builder<'a> {
     /// Lower a runtime-kind dispatched call: lower receiver, build args, emit.
@@ -35,16 +36,7 @@ impl<'a> Builder<'a> {
             target: Some(next),
         });
         self.set_current(next);
-        for (place_local, ref_local) in mut_ref_reloads {
-            self.emit_assign(
-                Place::local(place_local),
-                Rvalue::Use(Operand::Copy(Place {
-                    local: ref_local,
-                    projection: vec![crate::ir::Projection::Deref],
-                })),
-                span,
-            );
-        }
+        self.emit_arg_writebacks(mut_ref_reloads, span);
         Some(dest)
     }
 
@@ -181,9 +173,18 @@ impl<'a> Builder<'a> {
             let handler_idx = args.len() - 1;
             for arg in &args[..handler_idx] {
                 let reload_target = self.mut_ref_reload_target(arg);
-                let a = self.lower_expr(arg)?;
+                let a = match self.lower_narrow_element_ref(arg, span) {
+                    Some((reference, writeback)) => {
+                        mut_ref_reloads.push(writeback);
+                        reference
+                    }
+                    None => self.lower_expr(arg)?,
+                };
                 if let Some(place_local) = reload_target {
-                    mut_ref_reloads.push((place_local, a));
+                    mut_ref_reloads.push(ArgWriteback::Rebind {
+                        local: place_local,
+                        reference: a,
+                    });
                 }
                 let a = self.auto_deref_cell(a, span);
                 arg_operands.push(Operand::Copy(Place::local(a)));
@@ -191,7 +192,10 @@ impl<'a> Builder<'a> {
             let reload_target = self.mut_ref_reload_target(&args[handler_idx]);
             let handler_local = self.lower_expr(&args[handler_idx])?;
             if let Some(place_local) = reload_target {
-                mut_ref_reloads.push((place_local, handler_local));
+                mut_ref_reloads.push(ArgWriteback::Rebind {
+                    local: place_local,
+                    reference: handler_local,
+                });
             }
             match self.emit_router_handler_abi(handler_local, span) {
                 RouterHandlerAbi::Bare(fn_addr) => {
@@ -222,9 +226,18 @@ impl<'a> Builder<'a> {
             );
             for arg in args {
                 let reload_target = self.mut_ref_reload_target(arg);
-                let a = self.lower_expr(arg)?;
+                let a = match self.lower_narrow_element_ref(arg, span) {
+                    Some((reference, writeback)) => {
+                        mut_ref_reloads.push(writeback);
+                        reference
+                    }
+                    None => self.lower_expr(arg)?,
+                };
                 if let Some(place_local) = reload_target {
-                    mut_ref_reloads.push((place_local, a));
+                    mut_ref_reloads.push(ArgWriteback::Rebind {
+                        local: place_local,
+                        reference: a,
+                    });
                 }
                 let a = self.auto_deref_cell(a, span);
                 let mut a = if coerce_vec_args {
@@ -1458,7 +1471,7 @@ impl<'a> Builder<'a> {
         {
             self.lent_slots.push(receiver_local);
         }
-        let (receiver_local, mut arg_operands) = self.build_fallback_arg_operands(
+        let (receiver_local, mut arg_operands, writebacks) = self.build_fallback_arg_operands(
             runtime_symbol,
             receiver_local,
             receiver,
@@ -1698,8 +1711,8 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
-        if let Some(sym) = runtime_symbol {
-            return self.dispatch_via_runtime_symbol(
+        let result = match runtime_symbol {
+            Some(sym) => self.dispatch_via_runtime_symbol(
                 sym,
                 receiver,
                 method,
@@ -1708,18 +1721,20 @@ impl<'a> Builder<'a> {
                 span,
                 receiver_local,
                 arg_operands,
-            );
-        }
-        self.emit_fallback_call(
-            receiver,
-            receiver_local,
-            method,
-            ty,
-            span,
-            arg_operands,
-            receiver_ty,
-            owner,
-        )
+            ),
+            None => self.emit_fallback_call(
+                receiver,
+                receiver_local,
+                method,
+                ty,
+                span,
+                arg_operands,
+                receiver_ty,
+                owner,
+            ),
+        };
+        self.emit_arg_writebacks(writebacks, span);
+        result
     }
 
     /// Coerce the receiver and build the operand list for the fallback call.
@@ -1762,7 +1777,7 @@ impl<'a> Builder<'a> {
         expected_args: Option<&[Ty]>,
         callee_effects: Option<&crate::lower::helpers::effects::FnEffects>,
         span: Span,
-    ) -> Option<(Local, Vec<Operand>)> {
+    ) -> Option<(Local, Vec<Operand>, Vec<ArgWriteback>)> {
         // A `&mut` for-loop binds a heap-container element to its slot
         // address; the container the method acts on is the pointer that slot
         // holds, so load it before dispatch.
@@ -1906,12 +1921,19 @@ impl<'a> Builder<'a> {
                     | "gos_rt_str_split"
             )
         );
+        let mut writebacks = Vec::new();
         for (index, arg) in args.iter().enumerate() {
             let a = match self.string_as_bytes_text(arg) {
                 Some(text) if runtime_symbol == Some("gos_rt_vec_extend_str_bytes") => {
                     self.lower_expr(text)?
                 }
-                _ => self.lower_expr(arg)?,
+                _ => match self.lower_narrow_element_ref(arg, span) {
+                    Some((reference, writeback)) => {
+                        writebacks.push(writeback);
+                        reference
+                    }
+                    None => self.lower_expr(arg)?,
+                },
             };
             // 0.7.0 flag::Cell auto-deref at the call boundary -
             // mirrors the bytecode VM's auto-unwrap shape so
@@ -2024,7 +2046,7 @@ impl<'a> Builder<'a> {
             }
             arg_operands.push(Operand::Copy(Place::local(a)));
         }
-        Some((receiver_local, arg_operands))
+        Some((receiver_local, arg_operands, writebacks))
     }
 
     /// Whether a program method's by-value argument crosses as a copy of its

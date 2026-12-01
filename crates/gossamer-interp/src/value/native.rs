@@ -42,6 +42,10 @@ pub(super) enum RegistryEntry {
     ByteVec(Arc<Vec<u8>>),
     /// Flat f64 vector storage.
     FloatVec(Arc<Vec<f64>>),
+    /// A [`Value::CharVec`]'s storage, shared across the boundary.
+    CharVec(Arc<Vec<char>>),
+    /// A [`Value::BoolVec`]'s storage, shared across the boundary.
+    BoolVec(Arc<Vec<bool>>),
     /// Enum variant or tuple-struct constructor payload.
     Variant(Arc<VariantInner>),
     /// Struct-shaped aggregate.

@@ -11,6 +11,8 @@ fn builtin_len(args: &[Value]) -> RuntimeResult<Value> {
         Some(Value::InlineByteArray(data)) => data.len(),
         Some(Value::ByteVec(data)) => data.len(),
         Some(Value::FloatVec(data)) => data.len(),
+        Some(Value::CharVec(data)) => data.len(),
+        Some(Value::BoolVec(data)) => data.len(),
         Some(Value::Map(m)) => m.lock().len(),
         Some(Value::IntMap(m)) => m.lock().len(),
         Some(Value::StrIntMap(m)) => m.lock().len(),
@@ -37,6 +39,8 @@ fn builtin_is_empty(args: &[Value]) -> RuntimeResult<Value> {
         Some(Value::InlineByteArray(data)) => data.is_empty(),
         Some(Value::ByteVec(data)) => data.is_empty(),
         Some(Value::FloatVec(data)) => data.is_empty(),
+        Some(Value::CharVec(data)) => data.is_empty(),
+        Some(Value::BoolVec(data)) => data.is_empty(),
         Some(Value::Map(m)) => m.lock().is_empty(),
         Some(Value::IntMap(m)) => m.lock().is_empty(),
         Some(Value::StrIntMap(m)) => m.lock().is_empty(),
@@ -414,6 +418,8 @@ pub(crate) fn array_as_values(recv: &Value) -> Option<Vec<Value>> {
                 .collect(),
         ),
         Value::FloatVec(items) => Some(items.iter().map(|x| Value::Float(*x)).collect()),
+        Value::CharVec(items) => Some(items.iter().map(|c| Value::Char(*c)).collect()),
+        Value::BoolVec(items) => Some(items.iter().map(|b| Value::Bool(*b)).collect()),
         rx @ Value::FloatArray(_) => match rx.float_array_to_value_array() {
             Value::Array(items) => Some(items.as_ref().clone()),
             _ => None,
@@ -668,6 +674,8 @@ fn builtin_vec_slice(args: &[Value]) -> RuntimeResult<Value> {
         Some(Value::InlineByteArray(arr)) => arr.len() as i64,
         Some(Value::ByteVec(arr)) => arr.len() as i64,
         Some(Value::FloatVec(arr)) => arr.len() as i64,
+        Some(Value::CharVec(arr)) => arr.len() as i64,
+        Some(Value::BoolVec(arr)) => arr.len() as i64,
         Some(rx @ Value::FloatArray(_)) => match rx.float_array_to_value_array() {
             Value::Array(v) => v.len() as i64,
             _ => 0,
@@ -705,6 +713,12 @@ fn builtin_vec_slice(args: &[Value]) -> RuntimeResult<Value> {
         }
         Some(Value::FloatVec(arr)) => {
             Ok(ok_variant(Value::FloatVec(Arc::new(arr[lo..hi].to_vec()))))
+        }
+        Some(Value::CharVec(arr)) => {
+            Ok(ok_variant(Value::CharVec(Arc::new(arr[lo..hi].to_vec()))))
+        }
+        Some(Value::BoolVec(arr)) => {
+            Ok(ok_variant(Value::BoolVec(Arc::new(arr[lo..hi].to_vec()))))
         }
         Some(rx @ Value::FloatArray(_)) => {
             let Value::Array(view) = rx.float_array_to_value_array() else {
@@ -898,6 +912,20 @@ fn builtin_push(args: &[Value]) -> RuntimeResult<Value> {
             }
             Ok(Value::FloatVec(Arc::new(owned)))
         }
+        Some(Value::CharVec(parts)) => {
+            let mut owned = crate::value::copy_with_capacity(parts);
+            if let Some(Value::Char(f)) = args.get(1) {
+                owned.push(*f);
+            }
+            Ok(Value::CharVec(Arc::new(owned)))
+        }
+        Some(Value::BoolVec(parts)) => {
+            let mut owned = crate::value::copy_with_capacity(parts);
+            if let Some(Value::Bool(f)) = args.get(1) {
+                owned.push(*f);
+            }
+            Ok(Value::BoolVec(Arc::new(owned)))
+        }
         _ => Ok(Value::Unit),
     }
 }
@@ -924,6 +952,16 @@ fn builtin_pop(args: &[Value]) -> RuntimeResult<Value> {
             let mut owned = crate::value::copy_with_capacity(data);
             owned.pop();
             Ok(Value::FloatVec(Arc::new(owned)))
+        }
+        Some(Value::CharVec(data)) => {
+            let mut owned = crate::value::copy_with_capacity(data);
+            owned.pop();
+            Ok(Value::CharVec(Arc::new(owned)))
+        }
+        Some(Value::BoolVec(data)) => {
+            let mut owned = crate::value::copy_with_capacity(data);
+            owned.pop();
+            Ok(Value::BoolVec(Arc::new(owned)))
         }
         _ => Ok(Value::empty_array()),
     }

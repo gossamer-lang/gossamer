@@ -19,11 +19,13 @@ use rayon::ThreadPool;
 #[cfg(not(target_arch = "wasm32"))]
 static POOL: Mutex<(usize, Option<Arc<ThreadPool>>)> = Mutex::new((0, None));
 
-/// The bodies one compile thread is given. A thread's start-up and the spin
-/// rayon's idle workers take before sleeping outweigh what it saves on fewer;
-/// a pass over a few thousand bodies is as fast on four threads as on 24.
+/// The bodies one compile thread is given. The passes run over a body are
+/// heavy enough that a thread pays for its start-up on a few dozen bodies:
+/// on a program of about 900 bodies the release optimisation pipeline takes
+/// 90 ms on one thread and 11 ms on a thread per 32 bodies, with the same
+/// output.
 #[cfg(not(target_arch = "wasm32"))]
-const BODIES_PER_THREAD: usize = 512;
+const BODIES_PER_THREAD: usize = 32;
 
 /// Keeps the compile pool alive until dropped.
 #[derive(Debug)]

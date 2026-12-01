@@ -1,0 +1,7 @@
+// ERROR: GT0148
+
+fn main() {
+    let xs = #[10, 20, 30]
+    println(xs[1])
+    println(xs[-1])
+}

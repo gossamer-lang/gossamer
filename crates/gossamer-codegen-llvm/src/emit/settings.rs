@@ -93,6 +93,38 @@ pub(crate) fn want_stack_frames() -> bool {
     matches!(opt_profile(), OptProfile::Debug)
 }
 
+/// How the backend asks the machine what a build can run at once. Each
+/// function is called only when a build sizes its pool of LLVM children.
+#[derive(Clone, Copy, Debug)]
+pub struct HostProbe {
+    /// Bytes of memory free now, or `None` where the platform does not say.
+    pub available_memory: fn() -> Option<u64>,
+    /// Physical cores, each counted once however many hardware threads it
+    /// runs, or `None` where the platform does not say.
+    pub physical_cores: fn() -> Option<usize>,
+}
+
+static HOST_PROBE: std::sync::OnceLock<HostProbe> = std::sync::OnceLock::new();
+
+/// Sets how the backend asks the machine what a build can run at once.
+/// Unset, the job count follows the logical processors alone. No effect once
+/// set.
+pub fn set_host_probe(probe: HostProbe) {
+    let _ = HOST_PROBE.set(probe);
+}
+
+/// The bytes of memory free now, when a probe was set and it answers.
+pub(super) fn available_memory() -> Option<u64> {
+    HOST_PROBE
+        .get()
+        .and_then(|probe| (probe.available_memory)())
+}
+
+/// The physical cores, when a probe was set and it answers.
+pub(super) fn physical_cores() -> Option<usize> {
+    HOST_PROBE.get().and_then(|probe| (probe.physical_cores)())
+}
+
 /// Enables (or disables) reproducible-build mode. Used by
 /// `gos build --reproducible`.
 pub fn set_reproducible(enabled: bool) {

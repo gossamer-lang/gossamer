@@ -485,6 +485,13 @@ pub enum Value {
     /// scratch arrays read every f64 here straight into a typed
     /// register).
     FloatVec(Arc<Vec<f64>>),
+    /// Flat `char` storage for a `Vec<char>`, four bytes per element where a
+    /// boxed `Value` takes sixteen. A vector takes it on its first `char`
+    /// push, as a scalar vector takes [`Self::IntArray`] / [`Self::FloatVec`].
+    CharVec(Arc<Vec<char>>),
+    /// Flat `bool` storage for a `Vec<bool>`, one byte per element, taken on
+    /// the vector's first `bool` push as [`Self::CharVec`] is.
+    BoolVec(Arc<Vec<bool>>),
     /// Opaque VM-only lazy iterator state handle. The concrete state lives in
     /// the stdlib `iter` registry so the `Value` enum does not recursively
     /// carry iterator closures and upstream states. The handle owns that
@@ -705,6 +712,8 @@ impl Value {
                 "Vec<u8>".to_string()
             }
             Self::FloatVec(_) => "Vec<f64>".to_string(),
+            Self::CharVec(_) => "Vec<char>".to_string(),
+            Self::BoolVec(_) => "Vec<bool>".to_string(),
             Self::LazyIter(_) => "iter::Iter".to_string(),
             Self::Variant(inner) => inner.name.to_string(),
             Self::Struct(inner) => inner.name.to_string(),
@@ -1163,6 +1172,27 @@ impl MapKey {
                 rank: 0,
                 name: intern_type_tag("[]"),
                 fields: bytes.iter().map(|n| Self::Int(i64::from(*n))).collect(),
+                shape: AggShape::Array,
+            })),
+            Value::FloatVec(xs) => Self::Agg(Box::new(AggKey {
+                rank: 0,
+                name: intern_type_tag("[]"),
+                fields: xs
+                    .iter()
+                    .map(|f| Self::Float(FloatBits(f.to_bits())))
+                    .collect(),
+                shape: AggShape::Array,
+            })),
+            Value::CharVec(cs) => Self::Agg(Box::new(AggKey {
+                rank: 0,
+                name: intern_type_tag("[]"),
+                fields: cs.iter().map(|c| Self::Char(*c)).collect(),
+                shape: AggShape::Array,
+            })),
+            Value::BoolVec(bs) => Self::Agg(Box::new(AggKey {
+                rank: 0,
+                name: intern_type_tag("[]"),
+                fields: bs.iter().map(|b| Self::Bool(*b)).collect(),
                 shape: AggShape::Array,
             })),
             // A variant with named fields is held as a struct of the
@@ -1962,6 +1992,14 @@ impl Value {
                 let id = register_heap(RegistryEntry::FloatVec(Arc::clone(data)));
                 from_heap_handle(id)
             }
+            Self::CharVec(data) => {
+                let id = register_heap(RegistryEntry::CharVec(Arc::clone(data)));
+                from_heap_handle(id)
+            }
+            Self::BoolVec(data) => {
+                let id = register_heap(RegistryEntry::BoolVec(Arc::clone(data)));
+                from_heap_handle(id)
+            }
             Self::Variant(inner) => {
                 let id = register_heap(RegistryEntry::Variant(Arc::clone(inner)));
                 from_heap_handle(id)
@@ -2041,6 +2079,8 @@ impl Value {
                     Some(RegistryEntry::InlineByteArray(a)) => Self::InlineByteArray(a),
                     Some(RegistryEntry::ByteVec(a)) => Self::ByteVec(a),
                     Some(RegistryEntry::FloatVec(a)) => Self::FloatVec(a),
+                    Some(RegistryEntry::CharVec(a)) => Self::CharVec(a),
+                    Some(RegistryEntry::BoolVec(a)) => Self::BoolVec(a),
                     Some(RegistryEntry::Variant(inner)) => Self::Variant(inner),
                     Some(RegistryEntry::Struct(inner)) => Self::Struct(inner),
                     Some(RegistryEntry::Closure(c)) => Self::Closure(c),

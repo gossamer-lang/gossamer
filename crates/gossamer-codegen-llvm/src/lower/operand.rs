@@ -213,12 +213,17 @@ impl<'a> Lowerer<'a> {
         };
         let tbaa = self.place_payload_tbaa(place);
         if let Some((storage, _)) = self.packed_integer_field(place) {
-            let narrow = self.fresh();
-            writeln!(
-                self.out,
-                "  {narrow} = trunc {llvm_ty} {value} to {storage}"
-            )
-            .unwrap();
+            let narrow = if llvm_ty == storage {
+                value.to_string()
+            } else {
+                let narrow = self.fresh();
+                writeln!(
+                    self.out,
+                    "  {narrow} = trunc {llvm_ty} {value} to {storage}"
+                )
+                .unwrap();
+                narrow
+            };
             writeln!(self.out, "  store {storage} {narrow}, ptr {addr}{tbaa}").unwrap();
         } else {
             writeln!(self.out, "  store {llvm_ty} {value}, ptr {addr}{tbaa}").unwrap();
@@ -614,17 +619,20 @@ impl<'a> Lowerer<'a> {
             Some(TyKind::Adt { def, substs }) => {
                 *self.tcx.adt_field_tys(*def, substs)?.get(*idx as usize)?
             }
+            Some(TyKind::Tuple(elems)) => *elems.get(*idx as usize)?,
             _ => return None,
         };
-        let (storage, signed) = match self.tcx.kind(field)? {
-            TyKind::Int(IntTy::I8) => ("i8", true),
-            TyKind::Int(IntTy::U8) => ("i8", false),
-            TyKind::Int(IntTy::I16) => ("i16", true),
-            TyKind::Int(IntTy::U16) => ("i16", false),
-            TyKind::Int(IntTy::I32) => ("i32", true),
-            TyKind::Int(IntTy::U32) => ("i32", false),
-            _ => return None,
-        };
-        Some((storage, signed))
+        let (bytes, signed) = self.tcx.narrow_int_storage(field)?;
+        Some((llvm_int_of_bytes(bytes), signed))
+    }
+}
+
+/// The LLVM integer type `bytes` wide, for a narrow field's storage.
+pub(crate) fn llvm_int_of_bytes(bytes: u32) -> &'static str {
+    match bytes {
+        1 => "i8",
+        2 => "i16",
+        4 => "i32",
+        _ => "i64",
     }
 }
