@@ -31,6 +31,7 @@ const COW_VEC_WRITERS: &[(&str, usize)] = &[
     ("gos_rt_vec_push", 0),
     ("gos_rt_vec_push_i128", 0),
     ("gos_rt_vec_push_i64", 0),
+    ("gos_rt_vec_push_take", 0),
     ("gos_rt_vec_remove_at", 0),
     ("gos_rt_vec_remove_safe", 0),
     ("gos_rt_vec_reserve_at_least", 0),

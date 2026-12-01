@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.87.0 - Compact data layout and parallel builds
+## 0.87.0 - Compact data layout, parallel builds, syntax standardization, cleanup, fixes
 
 - `.len()` and the other string reads on a `match` or `if` value that is a literal on one arm and a computed string on another answer the computed string's value in native code, where they answered the literal's.
 - An index of a `Vec`, an array, a slice, or a `String` may be of any integer type on every tier, as `adj[v]` with `v: i32` already read: a `u64`, `usize`, `i128`, or `u128` index past the `i64` range now panics naming its value, where a native build of an `i128` index failed to compile, the bytecode VM stopped with an internal type error, and a `u64` reported a wrapped `-1`.
@@ -39,6 +39,7 @@
 - `xs.get(i).unwrap_or(d)` on a `Vec` of vectors or strings answers a value of the caller's own in native code, where the element was freed while the vector still held it.
 - `(0..n).map(f).collect()` builds its `Vec` in one counted loop, with the capacity reserved up front, when `f` answers a struct, a `Vec`, or a `String`, as it already did for numbers; nested, it builds a grid as fast as `Vec::with_capacity` and `push` loops.
 - `#[#[]; n]` builds each empty row directly instead of copying one empty row `n` times.
+- A struct or tuple literal takes a `Map`, `Set`, `Deque`, or heap it is built from without copying it when nothing reads that value again, and a struct or tuple pushed onto a `Vec` as its last use hands the vector its collections and strings, in compiled code, where each step copied every map, set, deque, and heap it held: `rows.push(Row { id, tags: {"k": 1} })` builds one map, not three.
 - `a.max(b)` and `a.min(b)` on integers compile to the comparison an `if` choosing between `a` and `b` makes, on every tier, so they cost what that `if` costs and bound the values that follow the same way.
 - A small helper method called from several places inlines into its callers in native code when the work it does is small, so a helper such as a neighbour count called from a loop costs what the loop written in place costs.
 - A trait method taking `&mut self`, implemented for a `MaxHeap`, `MinHeap`, `Deque`, `Stack`, `Queue`, `Set`, or `BTreeSet`, changes the container in native code and under `gos run`, where it faulted.

@@ -952,7 +952,8 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
                 *report = crate::opt::UniquenessReport {
                     shares_transferred: crate::opt::transfer_last_use_shares(body, tcx, &summaries)
                         + crate::opt::transfer_carrier_payload_shares(body, tcx, &summaries)
-                        + crate::opt::move_boxed_payload_sources(body, tcx, &summaries),
+                        + crate::opt::move_boxed_payload_sources(body, tcx, &summaries)
+                        + crate::opt::move_pushed_aggregate_children(body, tcx, &summaries),
                     clones_moved: crate::opt::move_unique_clones(body, tcx, &summaries),
                 };
             });

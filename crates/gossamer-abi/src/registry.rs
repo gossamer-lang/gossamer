@@ -2521,6 +2521,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_vec_push_i64", (Ptr, I64) -> Void, Both, "Append an i64 to a GosVec."),
     rt!("gos_rt_vec_push_i64_owned", (Ptr, I64) -> Void, Both, "Append an i64 to a GosVec that holds its buffer alone."),
     rt!("gos_rt_vec_push_owned", (Ptr, Ptr) -> Void, Both, "Append a pointer-sized element to a GosVec that holds its buffer alone."),
+    rt!("gos_rt_vec_push_take", (Ptr, Ptr) -> Void, Both, "Append an aggregate whose source hands its children to the GosVec."),
     rt_unwind!("gos_rt_vec_remove_at", (Ptr, I64) -> I64, Cranelift, "In-place Vec::remove: removes and returns the value at idx, shifting the tail down; out-of-range panics."),
     rt!("gos_rt_vec_remove_safe", (Ptr, I64) -> I128, Cranelift, "Result-returning Vec::remove; returns Ok(element) or Err on OOB."),
     rt_vec_unwind!("gos_rt_vec_repeat_primitive", (I32, I64, I64) -> Ptr, Both, "Construct a primitive GosVec containing count copies of a scalar value."),

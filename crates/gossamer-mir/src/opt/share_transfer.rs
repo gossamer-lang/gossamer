@@ -109,6 +109,9 @@ fn retained_source(block: &BasicBlock, i: usize, retained: &Place) -> Option<(Pl
             return None;
         }
     }
+    if let Some(source) = map_clone_field_source(&block.stmts[i], maker, retained) {
+        return Some((source, true));
+    }
     if let Some(Statement {
         kind: StatementKind::Assign { place, rvalue },
         ..
@@ -167,6 +170,53 @@ fn retained_source(block: &BasicBlock, i: usize, retained: &Place) -> Option<(Pl
         return Some((retained.clone(), false));
     }
     None
+}
+
+/// The operand a tuple aggregate filled the field slot `retained` from, when
+/// `clone` is the map clone that rewrites that slot right after `maker` built
+/// it. A map clone names the slot it rewrites rather than the value it copies,
+/// so the operand is the share it pays for.
+fn map_clone_field_source(
+    clone: &Statement,
+    maker: Option<&Statement>,
+    retained: &Place,
+) -> Option<Place> {
+    let StatementKind::Assign {
+        rvalue: Rvalue::CallIntrinsic { name, .. },
+        ..
+    } = &clone.kind
+    else {
+        return None;
+    };
+    let Some(Statement {
+        kind:
+            StatementKind::Assign {
+                place,
+                rvalue:
+                    Rvalue::Aggregate {
+                        kind: crate::ir::AggregateKind::Tuple,
+                        operands,
+                    },
+            },
+        ..
+    }) = maker
+    else {
+        return None;
+    };
+    if *name != "gos_rt_map_field_clone"
+        || retained.local != place.local
+        || retained.projection.len() != place.projection.len() + 1
+        || !retained.projection.starts_with(&place.projection)
+    {
+        return None;
+    }
+    let Some(Projection::Field(k)) = retained.projection.last() else {
+        return None;
+    };
+    match operands.get(*k as usize) {
+        Some(Operand::Copy(operand)) if operand.local != place.local => Some(operand.clone()),
+        _ => None,
+    }
 }
 
 /// Moves the share a local's last use hands on instead of paying for a new
@@ -442,7 +492,7 @@ fn paired_releases(name: &str) -> &'static [&'static str] {
             &["gos_rt_str_free_typed", "gos_rt_str_free"]
         }
         "gos_rt_rc_retain" => &["gos_rt_rc_release"],
-        "gos_rt_map_field_clone" => &["gos_rt_map_field_release"],
+        "gos_rt_map_field_clone" => &["gos_rt_map_field_release", "gos_rt_map_free"],
         _ => &[],
     }
 }
@@ -991,6 +1041,220 @@ pub(crate) fn move_boxed_payload_sources(
         });
         let after = i + 1;
         block.stmts.splice(after..after, zeroes);
+    }
+    count
+}
+
+/// The releases that give back a share of a pushed element's child field of
+/// `kind`, or `None` for a kind a vector's copy cannot take over.
+fn pushed_child_releases(kind: crate::lower::FieldRcKind) -> Option<&'static [&'static str]> {
+    match kind {
+        crate::lower::FieldRcKind::Rc | crate::lower::FieldRcKind::Vec => boxed_child_releases(kind),
+        crate::lower::FieldRcKind::Map => Some(&["gos_rt_map_field_release"]),
+        crate::lower::FieldRcKind::Set => Some(&["gos_rt_set_field_release"]),
+        crate::lower::FieldRcKind::Deque => Some(&["gos_rt_deque_field_release"]),
+        crate::lower::FieldRcKind::Heap => Some(&["gos_rt_bheap_field_release"]),
+        _ => None,
+    }
+}
+
+/// Whether `ty` is a struct or tuple of at least two fields, which a push
+/// hands over by the address of its slots.
+fn pushed_by_address(tcx: &TyCtxt, ty: Ty) -> bool {
+    if !tcx.elem_is_addressed_aggregate(ty) {
+        return false;
+    }
+    match tcx.kind_of(ty) {
+        TyKind::Tuple(elems) => elems.len() >= 2,
+        TyKind::Adt { def, .. } => tcx.struct_field_tys(*def).is_some_and(|f| f.len() >= 2),
+        _ => false,
+    }
+}
+
+/// Whether every heap child of `ty`, reached from `prefix`, is a field the
+/// drop pass releases on its own (one of `listed`), so the fields a push
+/// moves are all the shares the element holds.
+fn children_all_listed(tcx: &TyCtxt, ty: Ty, prefix: &mut Vec<u32>, listed: &[Vec<u32>]) -> bool {
+    if listed.iter().any(|path| path == prefix) || tcx.scalar_leaves_only(ty) {
+        return true;
+    }
+    let fields: Vec<Ty> = match tcx.kind_of(ty) {
+        TyKind::Tuple(elems) => elems.clone(),
+        TyKind::Adt { def, .. } => match tcx.struct_field_tys(*def) {
+            Some(fields) => fields.to_vec(),
+            None => return false,
+        },
+        _ => return false,
+    };
+    fields.into_iter().enumerate().all(|(i, field)| {
+        prefix.push(u32::try_from(i).unwrap_or(u32::MAX));
+        let covered = children_all_listed(tcx, field, prefix, listed);
+        prefix.pop();
+        covered
+    })
+}
+
+/// Whether some release other than a field release in `allowed` names `src`:
+/// a release of the whole aggregate gives back children the push would move.
+fn released_otherwise(body: &Body, src: Local, allowed: &[(Place, &[&str])]) -> bool {
+    body.blocks.iter().flat_map(|b| &b.stmts).any(|stmt| {
+        let StatementKind::Assign {
+            rvalue: Rvalue::CallIntrinsic { name, args },
+            ..
+        } = &stmt.kind
+        else {
+            return false;
+        };
+        if !(is_rc_release_name(name) || crate::uniqueness::is_release_intrinsic(name)) {
+            return false;
+        }
+        args.iter().any(|arg| {
+            matches!(arg, Operand::Copy(p) if p.local == src)
+                && !allowed.iter().any(|(place, names)| {
+                    matches!(arg, Operand::Copy(p) if p == place) && names.contains(name)
+                })
+        })
+    })
+}
+
+/// The paths of a pushed element's child fields, and each field's place with
+/// the releases that give its share back.
+type PushedChildren = (Vec<Vec<u32>>, Vec<(Place, &'static [&'static str])>);
+
+/// The child fields a push of `src` can hand over, or `None` when the element
+/// holds a share no field release accounts for.
+fn pushed_child_fields(body: &Body, tcx: &TyCtxt, src: Local) -> Option<PushedChildren> {
+    let ty = body.locals[src.0 as usize].ty;
+    let fields = crate::lower::aggregate_rc_field_paths(tcx, ty);
+    let listed: Vec<Vec<u32>> = fields.iter().map(|(path, _)| path.clone()).collect();
+    if fields.is_empty() || !children_all_listed(tcx, ty, &mut Vec::new(), &listed) {
+        return None;
+    }
+    let allowed = fields
+        .iter()
+        .map(|(path, kind)| {
+            let place = Place {
+                local: src,
+                projection: path.iter().map(|f| Projection::Field(*f)).collect(),
+            };
+            pushed_child_releases(*kind).map(|names| (place, names))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!released_otherwise(body, src, &allowed)).then_some((listed, allowed))
+}
+
+/// Lets a vector take the children of an aggregate pushed onto it when the
+/// push is the aggregate's last use.
+///
+/// A push copies the element's words into the vector, which then takes
+/// shares of its own of every child: a retain for a counted child and a
+/// whole copy for a map, set, deque, or heap, which carry no count. The
+/// source keeps its own until its fields are released. When nothing reads
+/// the source again, those are the same children changing holders:
+///
+/// ```text
+/// gos_rt_vec_push(v, s)          gos_rt_vec_push_take(v, s)
+/// ...                        ->  s.f = 0
+/// release(s.f)                   ...
+///                                release(s.f)     // a no-op on null
+/// ```
+///
+/// Every child field of the source must be released on every path after the
+/// push, so the shares it gives up are its own.
+pub(crate) fn move_pushed_aggregate_children(
+    body: &mut Body,
+    tcx: &TyCtxt,
+    summaries: &crate::uniqueness::CallSummaries,
+) -> usize {
+    use crate::uniqueness::{Point, Uniqueness};
+
+    let preds = block_predecessor_counts(body);
+    let moves: Vec<(usize, BlockId, Local, Vec<Vec<u32>>)> = {
+        // Most bodies hold no candidate; the analysis runs for the first one.
+        let facts_cell = std::cell::OnceCell::new();
+        let facts = || facts_cell.get_or_init(|| crate::uniqueness::analyze(body, tcx, summaries));
+        let share_cell = std::cell::OnceCell::new();
+        let share = || share_cell.get_or_init(|| crate::ownership::ShareFacts::compute(body));
+        let mut out = Vec::new();
+        for (bi, block) in body.blocks.iter().enumerate() {
+            let Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(name)),
+                args,
+                target: Some(target),
+                ..
+            } = &block.terminator
+            else {
+                continue;
+            };
+            if !matches!(name.as_str(), "gos_rt_vec_push" | "gos_rt_vec_push_owned") {
+                continue;
+            }
+            let [Operand::Copy(vec), Operand::Copy(src)] = args.as_slice() else {
+                continue;
+            };
+            let si = src.local.0 as usize;
+            let ti = target.0 as usize;
+            if !src.projection.is_empty()
+                || vec.local == src.local
+                || si <= body.arity as usize
+                || si >= body.locals.len()
+                || body.locals[si].region
+                || share().is_goroutine_shared(src.local)
+                || ti == bi
+                || preds.get(ti).copied() != Some(1)
+                || !pushed_by_address(tcx, body.locals[si].ty)
+            {
+                continue;
+            }
+            let Some((listed, allowed)) = pushed_child_fields(body, tcx, src.local) else {
+                continue;
+            };
+            let point = Point {
+                block: block.id,
+                stmt: block.stmts.len(),
+            };
+            if facts().at(point, src.local) == Uniqueness::Borrowed
+                || facts().live_on_entry(*target, src.local)
+            {
+                continue;
+            }
+            let owned = allowed
+                .iter()
+                .all(|(place, releases)| released_on_every_path(body, ti, 0, place, releases));
+            if owned {
+                out.push((bi, *target, src.local, listed));
+            }
+        }
+        out
+    };
+    let count = moves.len();
+    for (bi, target, src, paths) in moves {
+        let block = &mut body.blocks[bi];
+        let span = block.terminator_span.unwrap_or(block.span);
+        let inlined = block.terminator_inlined.clone();
+        if let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            ..
+        } = &mut block.terminator
+        {
+            *name = "gos_rt_vec_push_take".to_string();
+        }
+        let zeroes: Vec<Statement> = paths
+            .into_iter()
+            .map(|path| Statement {
+                kind: StatementKind::Assign {
+                    place: Place {
+                        local: src,
+                        projection: path.into_iter().map(Projection::Field).collect(),
+                    },
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::Int(0))),
+                },
+                span,
+                inlined: inlined.clone(),
+            })
+            .collect();
+        let entry = &mut body.blocks[target.0 as usize].stmts;
+        entry.splice(0..0, zeroes);
     }
     count
 }
