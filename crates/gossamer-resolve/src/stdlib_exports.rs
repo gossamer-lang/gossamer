@@ -412,6 +412,7 @@ pub const STDLIB_QUALIFIED: &[&str] = &[
     "collections::Deque::from",
     "collections::Deque::new",
     "collections::IndexMap",
+    "collections::Map::__inc_within",
     "collections::Map::clear",
     "collections::Map::contains_key",
     "collections::Map::from",

@@ -923,11 +923,12 @@ impl<'a> Builder<'a> {
     }
 
     /// Whether a lazy stream of `elem` carries each element as the address of
-    /// its storage: an element wider than one slot, or a struct, whose storage
-    /// is reached through its address whatever its width.
+    /// its storage: an element wider than one slot, or a struct or tuple,
+    /// whose storage is reached through its address whatever its width.
     pub(crate) fn lazy_addressed_elem(&self, elem: Ty) -> bool {
         use gossamer_types::TyKind;
         self.aggr_lazy_elem(elem)
+            || matches!(self.tcx.kind_of(elem), TyKind::Tuple(elems) if !elems.is_empty())
             || matches!(
                 self.tcx.kind_of(elem),
                 TyKind::Adt { def, .. }

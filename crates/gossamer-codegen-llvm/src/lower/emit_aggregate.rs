@@ -138,7 +138,7 @@ impl<'a> Lowerer<'a> {
         let place_ty = self.place_leaf_ty(place);
         let tbaa = self.aggregate_dest_tbaa(place);
         if let Some(layout) = self.tcx.packed_layout(place_ty) {
-            return self.emit_packed_struct_store(&base, place_ty, &layout, operands, tbaa);
+            return self.emit_packed_struct_store(&base, &layout, operands, tbaa);
         }
         // A value with no fields still occupies the one word its layout
         // floors it at, and that word is what equality, ordering, hashing,
@@ -288,53 +288,33 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
-    /// Stores a packed struct literal: every word zeroed, so padding between
-    /// narrow fields is part of an equal value's bytes, then each field at its
-    /// own offset and width, and a nested struct copied as its bytes.
+    /// Stores a packed struct literal one whole word at a time, each word
+    /// assembled from the scalar fields inside it with padding zeroed, so an
+    /// equal value has equal bytes and a later read of the word - the copy a
+    /// push or a move makes - forwards from one store instead of waiting on
+    /// several narrow ones. A nested struct is copied in as its bytes after
+    /// the words, as is a field whose value has no integer form.
     fn emit_packed_struct_store(
         &mut self,
         base: &str,
-        place_ty: Ty,
         layout: &gossamer_types::PackedLayout,
         operands: &[Operand],
         tbaa: &str,
     ) -> Result<(), BuildError> {
-        for word in 0..layout.size / 8 {
-            let dst = self.fresh();
-            writeln!(
-                self.out,
-                "  {dst} = getelementptr i64, ptr {base}, i64 {word}"
-            )
-            .unwrap();
-            writeln!(self.out, "  store i64 0, ptr {dst}{tbaa}").unwrap();
-        }
-        let field_tys: Vec<Ty> = match self.tcx.kind(place_ty) {
-            Some(TyKind::Adt { def, substs }) => self
-                .tcx
-                .adt_field_tys(*def, substs)
-                .map(<[Ty]>::to_vec)
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
+        // Each field's bits as an `i64` already placed at its offset in its
+        // word; targets are little-endian, so a field at byte `k` of a word
+        // is that word's bits from `8 * k`.
+        let mut placed: Vec<(usize, String)> = Vec::new();
+        let mut late: Vec<(u32, LateField)> = Vec::new();
         for (index, operand) in operands.iter().enumerate() {
             let offset = layout.field_offsets.get(index).copied().unwrap_or(0);
             let bytes = layout.field_bytes.get(index).copied().unwrap_or(8);
-            let dst = self.fresh();
-            writeln!(
-                self.out,
-                "  {dst} = getelementptr i8, ptr {base}, i64 {offset}"
-            )
-            .unwrap();
             let op_ty = self.operand_ty(operand);
             if let Operand::Copy(src_place) = operand
                 && is_aggregate(self.tcx, op_ty)
             {
                 let src = self.lower_place_address(src_place);
-                writeln!(
-                    self.out,
-                    "  call void @llvm.memcpy.p0.p0.i64(ptr {dst}, ptr {src}, i64 {bytes}, i1 false)"
-                )
-                .unwrap();
+                late.push((offset, LateField::Bytes { src, bytes }));
                 continue;
             }
             let value = self.lower_operand(operand)?;
@@ -342,24 +322,104 @@ impl<'a> Lowerer<'a> {
             if op_llvm == "void" {
                 continue;
             }
-            let narrow = match field_tys.get(index).and_then(|ty| self.tcx.kind(*ty)) {
-                Some(TyKind::Int(IntTy::I8 | IntTy::U8)) => Some("i8"),
-                Some(TyKind::Int(IntTy::I16 | IntTy::U16)) => Some("i16"),
-                Some(TyKind::Int(IntTy::I32 | IntTy::U32)) => Some("i32"),
-                _ => None,
-            };
-            match narrow {
-                Some(storage) if op_llvm == "i64" => {
-                    let cut = self.fresh();
-                    writeln!(self.out, "  {cut} = trunc i64 {value} to {storage}").unwrap();
-                    writeln!(self.out, "  store {storage} {cut}, ptr {dst}{tbaa}").unwrap();
+            let within_word = offset % 8 + bytes <= 8;
+            match self.field_bits_as_word(&op_llvm, &value, bytes) {
+                Some(word) if within_word => {
+                    let shift = (offset % 8) * 8;
+                    let bits = if shift == 0 {
+                        word
+                    } else {
+                        let shifted = self.fresh();
+                        writeln!(self.out, "  {shifted} = shl i64 {word}, {shift}").unwrap();
+                        shifted
+                    };
+                    placed.push(((offset / 8) as usize, bits));
                 }
-                _ => {
+                _ => late.push((offset, LateField::Value { op_llvm, value })),
+            }
+        }
+        for word in 0..layout.size / 8 {
+            let mut acc = "0".to_string();
+            for (_, bits) in placed.iter().filter(|(w, _)| *w as u32 == word) {
+                if acc == "0" {
+                    acc.clone_from(bits);
+                } else {
+                    let joined = self.fresh();
+                    writeln!(self.out, "  {joined} = or i64 {acc}, {bits}").unwrap();
+                    acc = joined;
+                }
+            }
+            let dst = self.fresh();
+            writeln!(
+                self.out,
+                "  {dst} = getelementptr i64, ptr {base}, i64 {word}"
+            )
+            .unwrap();
+            writeln!(self.out, "  store i64 {acc}, ptr {dst}{tbaa}").unwrap();
+        }
+        for (offset, field) in late {
+            let dst = self.fresh();
+            writeln!(
+                self.out,
+                "  {dst} = getelementptr i8, ptr {base}, i64 {offset}"
+            )
+            .unwrap();
+            match field {
+                LateField::Bytes { src, bytes } => writeln!(
+                    self.out,
+                    "  call void @llvm.memcpy.p0.p0.i64(ptr {dst}, ptr {src}, i64 {bytes}, i1 false)"
+                )
+                .unwrap(),
+                LateField::Value { op_llvm, value } => {
                     writeln!(self.out, "  store {op_llvm} {value}, ptr {dst}{tbaa}").unwrap();
                 }
             }
         }
         Ok(())
+    }
+
+    /// `value`, of LLVM type `op_llvm`, as the `i64` whose low `bytes` bytes
+    /// are the field's stored bits and whose rest is zero, or `None` for a
+    /// type with no integer form. A word-typed operand bound for a narrower
+    /// field (an integer, `bool`, `char`, or fieldless enum read out as a
+    /// word) is cut to the field's width first.
+    fn field_bits_as_word(&mut self, op_llvm: &str, value: &str, bytes: u32) -> Option<String> {
+        let (int_ty, int_value) = match op_llvm {
+            "float" | "double" => {
+                let int_ty = if op_llvm == "float" { "i32" } else { "i64" };
+                let cast = self.fresh();
+                writeln!(self.out, "  {cast} = bitcast {op_llvm} {value} to {int_ty}").unwrap();
+                (int_ty.to_string(), cast)
+            }
+            "ptr" => {
+                let cast = self.fresh();
+                writeln!(self.out, "  {cast} = ptrtoint ptr {value} to i64").unwrap();
+                ("i64".to_string(), cast)
+            }
+            _ => (op_llvm.to_string(), value.to_string()),
+        };
+        let width: u32 = int_ty.strip_prefix('i')?.parse().ok()?;
+        if width > 64 || bytes == 0 || bytes > 8 {
+            return None;
+        }
+        let (int_ty, int_value) = if width > bytes * 8 {
+            let storage = crate::lower::operand::llvm_int_of_bytes(bytes);
+            let cut = self.fresh();
+            writeln!(
+                self.out,
+                "  {cut} = trunc {int_ty} {int_value} to {storage}"
+            )
+            .unwrap();
+            (storage.to_string(), cut)
+        } else {
+            (int_ty, int_value)
+        };
+        if int_ty == "i64" {
+            return Some(int_value);
+        }
+        let word = self.fresh();
+        writeln!(self.out, "  {word} = zext {int_ty} {int_value} to i64").unwrap();
+        Some(word)
     }
 
     /// The whole-word form of a scalar operand narrower than a slot, or
@@ -1134,4 +1194,12 @@ impl<'a> Lowerer<'a> {
         .unwrap();
         Ok(dest)
     }
+}
+
+/// A packed struct field written after the struct's words.
+enum LateField {
+    /// A nested struct copied in from `src`.
+    Bytes { src: String, bytes: u32 },
+    /// A value whose type has no integer form, stored as itself.
+    Value { op_llvm: String, value: String },
 }

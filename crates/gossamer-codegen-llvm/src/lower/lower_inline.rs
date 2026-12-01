@@ -2513,33 +2513,51 @@ impl<'a> Lowerer<'a> {
     }
 
     /// The text of a string operand known here: a constant, or an immutable
-    /// local assigned one constant and nothing else.
+    /// local whose every write is that one constant. A local's slot starts
+    /// null, which is not a value the program reads; any other write (a
+    /// value from another local, a call's answer, a field store) means the
+    /// local can hold something else at the read.
     pub(crate) fn const_string_text<'s>(&'s self, arg: &'s Operand) -> Option<&'s str> {
+        use gossamer_mir::{ConstValue, Rvalue, StatementKind, Terminator};
         match arg {
-            Operand::Const(gossamer_mir::ConstValue::Str(text)) => Some(text.as_str()),
+            Operand::Const(ConstValue::Str(text)) => Some(text.as_str()),
             Operand::Copy(place) if place.projection.is_empty() => {
-                let decl = self.body.locals.get(place.local.0 as usize)?;
+                let local = place.local;
+                let decl = self.body.locals.get(local.0 as usize)?;
                 if decl.mutable {
                     return None;
                 }
                 let mut found = None;
                 for block in &self.body.blocks {
                     for stmt in &block.stmts {
-                        let gossamer_mir::StatementKind::Assign {
+                        let StatementKind::Assign {
                             place: assigned,
-                            rvalue:
-                                gossamer_mir::Rvalue::Use(Operand::Const(
-                                    gossamer_mir::ConstValue::Str(text),
-                                )),
+                            rvalue,
                         } = &stmt.kind
                         else {
                             continue;
                         };
-                        if assigned.local == place.local && assigned.projection.is_empty() {
-                            if found.replace(text.as_str()).is_some() {
-                                return None;
-                            }
+                        if assigned.local != local {
+                            continue;
                         }
+                        if !assigned.projection.is_empty() {
+                            return None;
+                        }
+                        match rvalue {
+                            Rvalue::Use(Operand::Const(ConstValue::Str(text))) => {
+                                if found.is_some_and(|seen: &str| seen != text.as_str()) {
+                                    return None;
+                                }
+                                found = Some(text.as_str());
+                            }
+                            Rvalue::Use(Operand::Const(ConstValue::Int(0))) => {}
+                            _ => return None,
+                        }
+                    }
+                    if let Terminator::Call { destination, .. } = &block.terminator
+                        && destination.local == local
+                    {
+                        return None;
                     }
                 }
                 found
@@ -3501,6 +3519,7 @@ impl<'a> Lowerer<'a> {
         args: &[Operand],
         destination: &Place,
         target: Option<&gossamer_mir::BlockId>,
+        take: bool,
     ) -> Result<(), BuildError> {
         let vec_v = self.lower_operand(&args[0])?;
         let vec_ty = self.operand_llvm_ty(&args[0]);
@@ -3551,10 +3570,15 @@ impl<'a> Lowerer<'a> {
             if let Some(bytes) = inline_bytes {
                 self.emit_vec_push_aggregate_inline(&vec_ptr, &val_addr, bytes);
             } else {
-                declare_rt(&mut self.runtime_refs, "gos_rt_vec_push");
+                let push = if take {
+                    "gos_rt_vec_push_take"
+                } else {
+                    "gos_rt_vec_push"
+                };
+                declare_rt(&mut self.runtime_refs, push);
                 writeln!(
                     self.out,
-                    "  call void @gos_rt_vec_push(ptr {vec_ptr}, ptr {val_addr})"
+                    "  call void @{push}(ptr {vec_ptr}, ptr {val_addr})"
                 )
                 .unwrap();
             }

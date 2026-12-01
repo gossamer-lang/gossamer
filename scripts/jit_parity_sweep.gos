@@ -224,7 +224,7 @@ fn main() {
     }
 
     let files = fixtures(root)
-    let workers = max(1, thread::num_cpus())
+    let workers = 1.max(thread::num_cpus())
     let mut handles = #[]
     let mut divergences = #[]
     let outcome = cohort {

@@ -458,11 +458,18 @@ impl<'a> Builder<'a> {
         // a growable or aggregate type is a handle, so pushing the same local
         // `count` times would leave all N slots naming one object; clone it
         // per iteration to give each slot independent storage.
-        let slot_local = self.fresh(elem_src_ty);
-        if let Some(name) = value_struct.clone() {
-            self.local_struct.insert(slot_local, name);
-        }
-        self.emit_owned_clone_binding(value_local, slot_local, span);
+        // An empty collection literal builds as cheaply as it copies, and
+        // building one per slot leaves nothing to share.
+        let slot_local = if is_empty_list(value) {
+            self.lower_expr(value)?
+        } else {
+            let slot_local = self.fresh(elem_src_ty);
+            if let Some(name) = value_struct.clone() {
+                self.local_struct.insert(slot_local, name);
+            }
+            self.emit_owned_clone_binding(value_local, slot_local, span);
+            slot_local
+        };
         let after_push = self.new_block(span);
         let unit_ty = self.tcx.unit();
         let push_dest = self.fresh(unit_ty);
@@ -505,4 +512,9 @@ impl<'a> Builder<'a> {
         self.set_current(exit);
         Some(vec_local)
     }
+}
+
+/// Whether `expr` is the literal `#[]`.
+fn is_empty_list(expr: &HirExpr) -> bool {
+    matches!(&expr.kind, gossamer_hir::HirExprKind::Array(gossamer_hir::HirArrayExpr::List(items)) if items.is_empty())
 }

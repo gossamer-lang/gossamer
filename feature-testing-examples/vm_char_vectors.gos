@@ -1,0 +1,123 @@
+// A `Vec<char>` built by pushes keeps flat four-byte storage on the VM, and a
+// `Vec<bool>` one byte per element. Every vector operation reads and writes
+// the same elements there as it does on the compiled tiers, and a pushed
+// vector keys a map or set as the literal of the same elements does (a
+// `Vec<f64>` too). A collection rendered in an f-string shows its value where
+// it is read, before a later argument changes it.
+
+use std::encoding::json
+
+fn build(text: String) -> Vec<char> {
+    let mut out: Vec<char> = #[]
+    for c in text { out.push(c) }
+    out
+}
+
+fn main() {
+    let mut v = build("hello, wörld")
+    println(f"{v} {v.len()} {v[1]} {v.first():?} {v.last():?}")
+    v[0] = 'H'
+    v.swap(1, 2)
+    println(v)
+    let mut sorted = v.clone()
+    sorted.sort()
+    println(f"{sorted} {sorted == v} {v.contains('w')} {v.contains('z')}")
+    sorted = sorted.dedup()
+    println(sorted)
+    sorted.reverse()
+    println(sorted)
+    let popped = v.pop()
+    println(f"{popped:?} {v.len()}")
+    let _ = v.insert(0, '>')
+    let removed = v.remove(1)
+    println(f"{removed:?} {v}")
+    v.extend(#['!', '?'])
+    println(v)
+    let s: String = v.iter().collect()
+    println(s)
+    let upper: Vec<char> = v.iter().map(|c| c.to_ascii_uppercase()).collect()
+    println(upper)
+    let letters: Vec<char> = v.iter().filter(|c| c.is_alphabetic()).collect()
+    println(f"{letters} {letters.len()}")
+    println(f"{v.iter().position(|c| c == 'w'):?} {v.iter().max():?} {v.iter().min():?}")
+    v.truncate(3)
+    println(v)
+    v.retain(|c| c != 'e')
+    println(v)
+    v.clear()
+    println(f"{v} {v.is_empty()}")
+    let mut grid: Vec<Vec<char>> = #[]
+    for row in 0..3 {
+        let mut line: Vec<char> = #[]
+        for col in 0..4 { line.push(if (row + col) % 2 == 0 { '#' } else { '.' }) }
+        grid.push(line)
+    }
+    grid[1][1] = '@'
+    for line in grid { println(line.iter().collect::<String>()) }
+    let mut total = 0
+    for c in build("abc") { total += c as i64 }
+    println(total)
+    let mut counts: Map<char, i64> = Map::new()
+    for c in build("banana") { counts.inc(c) }
+    let mut keys: Vec<char> = counts.keys()
+    keys.sort()
+    println(f"{keys} {counts['a']}")
+    mixed_representations()
+    bool_vectors()
+}
+
+fn bool_vectors() {
+    let mut bits: Vec<bool> = #[]
+    for i in 0..10 { bits.push(i % 3 == 0) }
+    bits[1] = true
+    println(f"{bits} {bits.len()} {bits[0]} {bits.contains(false)}")
+    let on = bits.iter().filter(|b| b).count()
+    println(on)
+    let mut sorted = bits.clone()
+    sorted.sort()
+    println(f"{sorted} {sorted == bits}")
+    sorted = sorted.dedup()
+    println(sorted)
+    bits.reverse()
+    let _ = bits.insert(0, false)
+    let removed = bits.remove(2)
+    bits.extend(#[true, true])
+    bits.retain(|b| b)
+    println(f"{removed:?} {bits} {bits.pop():?} {bits}")
+    let pushed: Vec<bool> = (0..2).map(|i| i == 0).collect()
+    let mut seen: Set<Vec<bool>> = #{}
+    seen.insert(pushed)
+    seen.insert(#[true, false])
+    println(f"{seen.len()} {json::encode(#[true, false]).unwrap_or("x")}")
+}
+
+// A literal and a pushed vector of the same characters are one value.
+fn mixed_representations() {
+    let pushed = build("ab")
+    let literal = #['a', 'b']
+    println(f"{pushed == literal} {literal == pushed} {pushed != build("ba")}")
+    let mut seen: Set<Vec<char>> = #{}
+    seen.insert(pushed)
+    seen.insert(literal)
+    println(seen.len())
+    let mut index: Map<Vec<char>, i64> = Map::new()
+    index[build("xy")] = 1
+    index[#['x', 'y']] += 1
+    println(index[build("xy")])
+    let mut words: Vec<Vec<char>> = #[build("pear"), #['a', 'p', 'p', 'l', 'e'], build("fig")]
+    words.sort()
+    for w in words { print(f"{w.iter().collect::<String>()} ") }
+    println("")
+    let joined = build("a-b").iter().map(|c| c.to_string()).collect::<Vec<String>>().join("+")
+    println(joined)
+    let mut floats: Vec<f64> = #[]
+    floats.push(1.5)
+    let mut by_floats: Map<Vec<f64>, i64> = Map::new()
+    by_floats[floats] = 1
+    by_floats[#[2.5]] = 2
+    println(f"{by_floats.len()} {by_floats[#[1.5]]}")
+    let mut a = build("xyz")
+    let b = a.clone()
+    a[0] = 'q'
+    println(f"{a} {b}")
+}

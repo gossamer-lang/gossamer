@@ -97,12 +97,24 @@ impl<'a> Lowerer<'a> {
                 // file) is referred to by the handle itself, which its
                 // methods take, as a collection is.
                 let leaf_ty = self.place_leaf_ty(place);
+                // A `Set` local's MIR type is the opaque word its constructor
+                // answers, so the reference's own type names the container.
+                let referent = match self.tcx.kind(self.body.local_ty(dest_local)) {
+                    Some(TyKind::Ref { inner, .. }) => *inner,
+                    _ => leaf_ty,
+                };
+                let leaf_ty = if self.tcx.is_container_handle(referent) {
+                    referent
+                } else {
+                    leaf_ty
+                };
                 let leaf_is_heap_value = matches!(
                     self.tcx.kind(leaf_ty),
                     Some(
                         TyKind::String | TyKind::Slice(_) | TyKind::Vec(_) | TyKind::HashMap { .. }
                     )
-                ) || self.tcx.is_managed_handle(leaf_ty);
+                ) || self.tcx.is_managed_handle(leaf_ty)
+                    || self.tcx.is_container_handle(leaf_ty);
                 // A `&mut String` names the slot a callee rebinds, a bare
                 // local's or a field's or element's alike: the text is
                 // replaced whole, never edited where it lies.
@@ -129,7 +141,17 @@ impl<'a> Lowerer<'a> {
                         || place.projection.is_empty()
                             && self.tcx.is_payload_enum(self.body.local_ty(place.local)))
                 {
-                    Ok(self.lower_place_read(place))
+                    let value = self.lower_place_read(place);
+                    // A container handle a slot keeps as an integer word is
+                    // still the handle the reference carries.
+                    if self.tcx.is_container_handle(leaf_ty)
+                        && render_ty(self.tcx, self.place_leaf_ty(place)) == "i64"
+                    {
+                        let handle = self.fresh();
+                        writeln!(self.out, "  {handle} = inttoptr i64 {value} to ptr").ok();
+                        return Ok(handle);
+                    }
+                    Ok(value)
                 } else if place.projection.is_empty() {
                     Ok(local_slot(place.local))
                 } else {

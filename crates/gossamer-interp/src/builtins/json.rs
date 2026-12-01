@@ -441,6 +441,14 @@ pub(crate) fn gossamer_to_json_value(value: &Value) -> json_std::Value {
                 data.iter().copied().map(json_std::Value::Number).collect();
             json_std::Value::Array(arr)
         }
+        Value::CharVec(data) => json_std::Value::Array(
+            data.iter()
+                .map(|c| json_std::Value::String(c.to_string()))
+                .collect(),
+        ),
+        Value::BoolVec(data) => {
+            json_std::Value::Array(data.iter().map(|b| json_std::Value::Bool(*b)).collect())
+        }
         Value::IntMap(map) => {
             let mut out = std::collections::BTreeMap::new();
             for (k, v) in map.lock().iter() {

@@ -545,8 +545,8 @@ fn builtin_u8vec_count_kmers(args: &[Value]) -> RuntimeResult<Value> {
 
 /// Scans `buf` with a sliding window of size `k`, packing each
 /// window into a 2-bit-per-byte `i64` key and accumulating the
-/// frequency. Tight C-side loop replacing the `while`-loop +
-/// `Op::IntMapInc` chain user code would emit. Pre-allocates
+/// frequency. Tight C-side loop replacing the `while`-loop of
+/// `m.inc(key)` calls user code would emit. Pre-allocates
 /// the map with a sane capacity (capped well below the worst-
 /// case buffer length so a k=18 call does not reserve a large dense
 /// table up front. The cap keeps steady-state RSS predictable for

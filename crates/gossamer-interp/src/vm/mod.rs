@@ -1312,6 +1312,8 @@ pub(crate) fn index_get(base: &Value, idx: &Value) -> RuntimeResult<Value> {
         Value::InlineByteArray(d) => d.len(),
         Value::ByteVec(d) => d.len(),
         Value::FloatVec(d) => d.len(),
+        Value::CharVec(d) => d.len(),
+        Value::BoolVec(d) => d.len(),
         Value::String(s) => s.len(),
         Value::FloatArray(fa) if fa.stride > 0 => fa.data.len() / fa.stride as usize,
         Value::FloatArray(_) => 0,
@@ -1359,6 +1361,8 @@ pub(crate) fn index_get(base: &Value, idx: &Value) -> RuntimeResult<Value> {
         Value::InlineByteArray(data) => Ok(Value::Int(i64::from(data[i]))),
         Value::ByteVec(data) => Ok(Value::Int(i64::from(data[i]))),
         Value::FloatVec(data) => Ok(Value::Float(data[i])),
+        Value::CharVec(data) => Ok(Value::Char(data[i])),
+        Value::BoolVec(data) => Ok(Value::Bool(data[i])),
         _ => unreachable!("len computed above for this variant"),
     }
 }
@@ -1373,6 +1377,8 @@ pub(crate) fn range_indexable_len(base: &Value) -> Option<usize> {
         Value::InlineByteArray(d) => d.len(),
         Value::ByteVec(d) => d.len(),
         Value::FloatVec(d) => d.len(),
+        Value::CharVec(d) => d.len(),
+        Value::BoolVec(d) => d.len(),
         // A string range takes byte offsets, as `substring` does.
         Value::String(s) => s.byte_len(),
         Value::FloatArray(fa) if fa.stride > 0 => fa.data.len() / fa.stride as usize,
@@ -1433,6 +1439,8 @@ pub(crate) fn index_range_get(
         ))),
         Value::ByteVec(data) => Ok(Value::ByteVec(Arc::new(data[lo..hi].to_vec()))),
         Value::FloatVec(data) => Ok(Value::FloatVec(Arc::new(data[lo..hi].to_vec()))),
+        Value::CharVec(data) => Ok(Value::CharVec(Arc::new(data[lo..hi].to_vec()))),
+        Value::BoolVec(data) => Ok(Value::BoolVec(Arc::new(data[lo..hi].to_vec()))),
         Value::String(s) => Ok(Value::String(crate::builtins::str_substring_checked(
             s, lo as i64, hi as i64,
         )?)),
@@ -1532,6 +1540,8 @@ impl Vm {
             | Value::InlineByteArray(_)
             | Value::ByteVec(_)
             | Value::FloatVec(_)
+            | Value::CharVec(_)
+            | Value::BoolVec(_)
             | Value::FloatArray(_) => Some(self.intern_qualified("Vec", method)),
             Value::LazyIter(_) => Some(self.intern_qualified("Iterator", method)),
             // A parsed document answers the `json::` query surface by
@@ -2523,6 +2533,8 @@ fn seq_elements(v: &Value) -> Option<Vec<Value>> {
         Value::Array(xs) => Some(xs.as_ref().clone()),
         Value::IntArray(xs) => Some(xs.iter().map(|&i| Value::Int(i)).collect()),
         Value::FloatVec(xs) => Some(xs.iter().map(|&f| Value::Float(f)).collect()),
+        Value::CharVec(xs) => Some(xs.iter().map(|&c| Value::Char(c)).collect()),
+        Value::BoolVec(xs) => Some(xs.iter().map(|&b| Value::Bool(b)).collect()),
         // A byte sequence has four packed spellings, and which one a value
         // carries follows how it was built rather than what it means: a
         // literal, a slice borrow, and a runtime read of the same bytes are

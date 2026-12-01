@@ -843,6 +843,10 @@ fn is_rc_release_name(name: &str) -> bool {
             name,
             "gos_rt_rc_weak_release"
                 | "gos_rt_map_field_release"
+                | "gos_rt_set_field_release"
+                | "gos_rt_deque_field_release"
+                | "gos_rt_bheap_field_release"
+                | "gos_rt_json_field_release"
                 | "gos_rt_aggr_release_children"
                 | "gos_rt_option_slot_release"
         )

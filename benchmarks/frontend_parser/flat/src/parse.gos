@@ -7,11 +7,7 @@
 // expression grammar lives in `parse_expr`, the format and interpolation
 // grammar in `parse_format`.
 
-use ast::{FileId, Span}
-use lex
-use parse_expr
-use tree
-use tree::Tree
+use {ast::{FileId, Span}, lex, parse_expr, tree, tree::Tree}
 
 // Keyword token kinds: KEYWORD + the keyword's index in `lex::KEYWORDS`.
 pub const KW_AS: i64 = 32
@@ -183,7 +179,7 @@ pub fn stream_of(text: String, shift: i64) -> Stream {
     for i in 0..t.errors.len() {
         errors.push(Diag { name: "Lex", start: t.error_starts[i] as i64 + shift, end: t.error_ends[i] as i64 + shift })
     }
-    Stream { kinds: kinds, hashes: hashes, starts: starts, ends: ends, errors: errors }
+    Stream { kinds, hashes, starts, ends, errors }
 }
 
 /// A parser over `source`, its byte-order mark dropped.
@@ -191,8 +187,8 @@ pub fn new_parser(source: String, file: u32) -> Parser {
     let src = if source.starts_with("\u{feff}") { source.substring(3, source.byte_len()) } else { source }
     let s = stream_of(src, 0)
     Parser {
-        src: src,
-        file: file,
+        src,
+        file,
         kinds: s.kinds,
         hashes: s.hashes,
         starts: s.starts,
@@ -209,7 +205,7 @@ pub fn new_parser(source: String, file: u32) -> Parser {
         limit_reported: false,
         hoisted: #[],
         mod_stack: #[],
-        named: Map::new(),
+        named: {},
         sep_at: -1,
         impl_trait: None,
         synth: 0,
@@ -234,7 +230,7 @@ pub fn join(p: &mut Parser, lo: Span, hi: Span) -> Span {
 }
 
 pub fn record(p: &mut Parser, name: String, span: Span) {
-    p.diags.push(Diag { name: name, start: span.start as i64, end: span.end as i64 })
+    p.diags.push(Diag { name, start: span.start as i64, end: span.end as i64 })
 }
 
 pub fn last_index(p: &mut Parser) -> i64 {

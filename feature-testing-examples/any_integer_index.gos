@@ -1,0 +1,44 @@
+// Any integer type indexes a `Vec`, an array, or a `String`, and bounds a
+// range. A wide index (`u64`, `usize`, `i128`, `u128`) past the `i64` range
+// panics naming its value, as no sequence is that long.
+fn pick(xs: Vec<i64>, at: i32) -> i64 {
+    xs[at]
+}
+
+fn total(xs: Vec<i64>, upto: u16) -> i64 {
+    let mut sum = 0
+    let mut i: u16 = 0
+    while i < upto {
+        sum += xs[i]
+        i += 1
+    }
+    sum
+}
+
+fn main() {
+    let mut xs = #[10, 20, 30, 40]
+    let a: u8 = 1
+    let b: i16 = 2
+    let c: u32 = 3
+    let d: u64 = 0
+    let e: usize = 1
+    let f: i128 = 2
+    let g: u128 = 3
+    xs[a] += 1
+    xs[f] = 33
+    xs[g] *= 2
+    println(f"{xs[a]} {xs[b]} {xs[c]} {xs[d]} {xs[e]} {xs[f]} {xs[g]}")
+    println(f"{pick(xs, 3)} {total(xs, 4)}")
+
+    let arr = [5, 6, 7]
+    let text = "héllo"
+    println(f"{arr[b]} {text[a]} {text[c]}")
+
+    let lo: u64 = 1
+    let hi: u64 = 3
+    let word = "hello"
+    println(f"{xs[lo..hi]} {word[lo..hi]}")
+
+    let past: u64 = 18446744073709551615
+    println(xs[past])
+}

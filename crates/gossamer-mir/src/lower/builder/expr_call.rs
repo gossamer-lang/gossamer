@@ -1305,7 +1305,7 @@ impl<'a> Builder<'a> {
         // writes into; without the reload the round-trip is lost. On the LLVM
         // tier the local is alloca-backed and the reload re-reads the same
         // alloca (a harmless no-op). Recorded as (place_local, ref_local).
-        let mut mut_ref_reloads: Vec<(Local, Local)> = Vec::new();
+        let mut mut_ref_reloads: Vec<ArgWriteback> = Vec::new();
         for (idx, arg) in args.iter().enumerate() {
             // Detect an explicit `&mut <bare local>` of a writeback type;
             // the matching `Rvalue::Ref` emission lives in `lower_unary`.
@@ -1317,12 +1317,36 @@ impl<'a> Builder<'a> {
                 callee_param_tys.as_deref(),
                 span,
             );
+            // A rendering callee formats a collection when it runs, after
+            // every argument; a later argument that calls something may
+            // change the collection first, so it is rendered where it is
+            // read, through the same dispatch a lone `{}` uses.
+            let eager_render = callee_renders_aggregates
+                && read_window.is_none()
+                && self.renders_by_handle(arg.ty)
+                && args[idx + 1..].iter().any(contains_call);
+            let rendered_arg;
+            let arg = if eager_render {
+                rendered_arg = rendered_now(arg, self.tcx.string_ty());
+                &rendered_arg
+            } else {
+                arg
+            };
             let local = match read_window {
                 Some(window) => window,
-                None => self.lower_expr(arg)?,
+                None => match self.lower_narrow_element_ref(arg, span) {
+                    Some((reference, writeback)) => {
+                        mut_ref_reloads.push(writeback);
+                        reference
+                    }
+                    None => self.lower_expr(arg)?,
+                },
             };
             if let Some(place_local) = reload_target {
-                mut_ref_reloads.push((place_local, local));
+                mut_ref_reloads.push(ArgWriteback::Rebind {
+                    local: place_local,
+                    reference: local,
+                });
             }
             // 0.7.0 flag::Cell auto-deref at the user-fn call
             // boundary - matches the VM tier's behaviour so
@@ -1621,16 +1645,7 @@ impl<'a> Builder<'a> {
             target: Some(next),
         });
         self.set_current(next);
-        for (place_local, ref_local) in mut_ref_reloads {
-            self.emit_assign(
-                Place::local(place_local),
-                Rvalue::Use(Operand::Copy(Place {
-                    local: ref_local,
-                    projection: vec![crate::ir::Projection::Deref],
-                })),
-                span,
-            );
-        }
+        self.emit_arg_writebacks(mut_ref_reloads, span);
         if let Some((elem, len)) = carrier_array {
             return self.array_from_const_generic_carrier(dest, elem, len, ty, callee);
         }
@@ -1862,6 +1877,100 @@ impl<'a> Builder<'a> {
         self.tcx.vec_elem_kind(elem)
     }
 
+    /// Lowers `&mut xs[i]` over a sequence that stores its elements narrower
+    /// than a word to the address of a word holding a copy of the element,
+    /// answering the reference and the writeback that stores the word into
+    /// the element after the call. A callee writes a whole word through a
+    /// `&mut` parameter, which at the element's own address would overwrite
+    /// its neighbours.
+    pub(crate) fn lower_narrow_element_ref(
+        &mut self,
+        arg: &HirExpr,
+        span: Span,
+    ) -> Option<(Local, ArgWriteback)> {
+        use gossamer_types::TyKind;
+        let HirExprKind::Unary {
+            op: HirUnaryOp::RefMut,
+            operand,
+        } = &arg.kind
+        else {
+            return None;
+        };
+        let HirExprKind::Index { base, index } = &operand.kind else {
+            return None;
+        };
+        // `&mut xs[lo..hi]` is a window of the sequence, not an element.
+        if !matches!(self.tcx.kind_of(index.ty), TyKind::Int(_)) {
+            return None;
+        }
+        let (TyKind::Vec(elem) | TyKind::Slice(elem)) =
+            *self.tcx.kind_of(self.peel_ref_ty(base.ty))
+        else {
+            return None;
+        };
+        if !self
+            .tcx
+            .vec_scalar_elem_bytes(elem)
+            .is_some_and(|bytes| bytes < 8)
+        {
+            return None;
+        }
+        let base = self.lower_expr(base)?;
+        let index = self.lower_expr(index)?;
+        let word = self.emit_rt_call("gos_rt_vec_get_i64", vec![base, index], elem, span);
+        let reference = self.fresh(arg.ty);
+        self.emit_assign(
+            Place::local(reference),
+            Rvalue::Ref {
+                mutable: true,
+                place: Place::local(word),
+            },
+            span,
+        );
+        Some((
+            reference,
+            ArgWriteback::Element {
+                base,
+                index,
+                reference,
+            },
+        ))
+    }
+
+    /// Stores what each `&mut` argument's callee left behind the reference
+    /// back into the place the argument named.
+    pub(crate) fn emit_arg_writebacks(&mut self, writebacks: Vec<ArgWriteback>, span: Span) {
+        let deref = |reference: Local| {
+            Rvalue::Use(Operand::Copy(Place {
+                local: reference,
+                projection: vec![crate::ir::Projection::Deref],
+            }))
+        };
+        for writeback in writebacks {
+            match writeback {
+                ArgWriteback::Rebind { local, reference } => {
+                    self.emit_assign(Place::local(local), deref(reference), span);
+                }
+                ArgWriteback::Element {
+                    base,
+                    index,
+                    reference,
+                } => {
+                    let elem = self.peel_ref_ty(self.locals[reference.0 as usize].ty);
+                    let word = self.fresh(elem);
+                    self.emit_assign(Place::local(word), deref(reference), span);
+                    let unit = self.tcx.unit();
+                    let _ = self.emit_rt_call(
+                        "gos_rt_vec_set_i64",
+                        vec![base, index, word],
+                        unit,
+                        span,
+                    );
+                }
+            }
+        }
+    }
+
     pub(crate) fn mut_ref_reload_target(&self, arg: &HirExpr) -> Option<Local> {
         let HirExprKind::Unary {
             op: HirUnaryOp::RefMut,
@@ -1881,6 +1990,65 @@ impl<'a> Builder<'a> {
             self.mut_ref_takes_slot_address(operand.ty, self.locals[local.0 as usize].ty);
         writeback.then_some(local)
     }
+}
+
+/// `__concat(expr)`: `expr` rendered to a `String` where it is evaluated.
+fn rendered_now(expr: &HirExpr, string_ty: Ty) -> HirExpr {
+    let callee = HirExpr {
+        kind: HirExprKind::Path {
+            segments: vec![gossamer_ast::Ident {
+                name: "__concat".to_string(),
+            }],
+            def: None,
+        },
+        ..expr.clone()
+    };
+    HirExpr {
+        kind: HirExprKind::Call {
+            callee: Box::new(callee),
+            args: vec![expr.clone()],
+        },
+        ty: string_ty,
+        ..expr.clone()
+    }
+}
+
+/// Whether `expr` calls a function or method anywhere inside it.
+fn contains_call(expr: &HirExpr) -> bool {
+    let mut found = false;
+    crate::lower::walk_exprs(expr, &mut |e| {
+        found |= matches!(
+            e.kind,
+            HirExprKind::Call { .. } | HirExprKind::MethodCall { .. }
+        );
+    });
+    found
+}
+
+impl Builder<'_> {
+    /// Whether a rendering callee reads a value of `ty` through its handle
+    /// when it runs, rather than receiving the value itself: a sequence or
+    /// map, which a call could change in place.
+    fn renders_by_handle(&self, ty: Ty) -> bool {
+        use gossamer_types::TyKind;
+        matches!(
+            self.tcx.kind_of(self.peel_ref_ty(ty)),
+            TyKind::Vec(_) | TyKind::Slice(_) | TyKind::HashMap { .. }
+        )
+    }
+}
+
+/// What a call stores back after the callee returns, for a `&mut` argument
+/// that named a copy rather than the caller's place itself.
+pub(crate) enum ArgWriteback {
+    /// `local = *reference`: a rebindable local whose slot the callee wrote.
+    Rebind { local: Local, reference: Local },
+    /// `base[index] = *reference`: a narrow sequence element.
+    Element {
+        base: Local,
+        index: Local,
+        reference: Local,
+    },
 }
 
 impl Builder<'_> {

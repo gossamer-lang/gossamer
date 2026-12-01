@@ -464,6 +464,15 @@ impl<'a> Builder<'a> {
                     {
                         value_ty.expect("kind matched above")
                     }
+                    // A payload enum, counted or inline, is read through its
+                    // word, which the value's own type has to describe.
+                    Some(TyKind::Adt { .. })
+                        if value_ty.is_some_and(|v| {
+                            self.tcx.is_rc_managed(v) || self.tcx.is_inline_enum_ty(v)
+                        }) =>
+                    {
+                        value_ty.expect("kind matched above")
+                    }
                     _ => self.tcx.int_ty(gossamer_types::IntTy::I64),
                 }
             }
@@ -1205,7 +1214,94 @@ impl<'a> Builder<'a> {
             target: Some(next),
         });
         self.set_current(next);
+        // A helper answering a map's value word answers it as an `i64`: a
+        // scalar value reads back as the type the map holds.
+        let value_word = matches!(
+            sym,
+            "gos_rt_map_get_or_i64"
+                | "gos_rt_map_get_or_str_i64"
+                | "gos_rt_map_get_or_typed_str_i64"
+                | "gos_rt_map_or_insert_i64_i64"
+                | "gos_rt_map_or_insert_str_i64"
+                | "gos_rt_map_or_insert_typed_str_i64"
+        );
+        if value_word
+            && matches!(
+                self.tcx.kind_of(pinned_ret),
+                TyKind::Int(gossamer_types::IntTy::I64)
+            )
+            && let Some((_, value_ty)) = self.hash_map_kv_tys(receiver_ty)
+        {
+            return Some(self.emit_scalar_from_word(dest, value_ty, span));
+        }
         Some(dest)
+    }
+
+    /// The scalar of type `ty` a map's value `word` holds: a float as the
+    /// bits it was stored as, a `bool` as a nonzero word, any other integer
+    /// or a `char` at its own width. Any other type is the word itself.
+    fn emit_scalar_from_word(&mut self, word: Local, ty: Ty, span: Span) -> Local {
+        use gossamer_types::{IntTy, TyKind};
+        match self.tcx.kind_of(ty) {
+            TyKind::Float(_) => self.emit_float_from_bits(word, ty, span),
+            TyKind::Bool => {
+                let flag = self.fresh(ty);
+                self.emit_assign(
+                    Place::local(flag),
+                    Rvalue::BinaryOp {
+                        op: BinOp::Ne,
+                        lhs: Operand::Copy(Place::local(word)),
+                        rhs: Operand::Const(ConstValue::Int(0)),
+                    },
+                    span,
+                );
+                flag
+            }
+            TyKind::Int(int) if *int != IntTy::I64 => self.emit_word_cast(word, ty, span),
+            TyKind::Char => self.emit_word_cast(word, ty, span),
+            _ => word,
+        }
+    }
+
+    fn emit_word_cast(&mut self, word: Local, ty: Ty, span: Span) -> Local {
+        let narrow = self.fresh(ty);
+        self.emit_assign(
+            Place::local(narrow),
+            Rvalue::Cast {
+                operand: Operand::Copy(Place::local(word)),
+                target: ty,
+            },
+            span,
+        );
+        narrow
+    }
+
+    /// The float `ty` a map's value word `bits` holds: the `f64` those bits
+    /// spell, narrowed for an `f32`, which a map stores widened.
+    fn emit_float_from_bits(&mut self, bits: Local, ty: Ty, span: Span) -> Local {
+        let f64_ty = self.tcx.float_ty(gossamer_types::FloatTy::F64);
+        let wide = self.fresh(f64_ty);
+        let next = self.new_block(span);
+        self.terminate(Terminator::Call {
+            callee: Operand::Const(ConstValue::Str("gos_rt_f64_from_bits".to_string())),
+            args: vec![Operand::Copy(Place::local(bits))],
+            destination: Place::local(wide),
+            target: Some(next),
+        });
+        self.set_current(next);
+        if ty == f64_ty {
+            return wide;
+        }
+        let narrow = self.fresh(ty);
+        self.emit_assign(
+            Place::local(narrow),
+            Rvalue::Cast {
+                operand: Operand::Copy(Place::local(wide)),
+                target: ty,
+            },
+            span,
+        );
+        narrow
     }
 
     /// Rewrites every float argument of a one-word map / set slot into its

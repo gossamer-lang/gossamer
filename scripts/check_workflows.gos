@@ -9,8 +9,7 @@
 // annotation on the step that broke. This gate is the local answer to
 // that: it runs in milliseconds and names the file and the reason.
 
-use std::{env, fs, path, process, sort}
-use std::encoding::{json, yaml}
+use {std::{env, fs, path, process, sort}, std::encoding::{json, yaml}}
 
 /// Where the workflow definitions live.
 const WORKFLOWS: String = ".github/workflows"

@@ -2,14 +2,7 @@
 // same desugarings (condition chains, `let .. else`, `errors::newf`) and
 // the same node-id order.
 
-use ast::Span
-use lex
-use parse
-use parse::Parser
-use parse_format
-use parse_reassign
-use parse_stmt
-use tree
+use {ast::Span, lex, parse, parse::Parser, parse_format, parse_reassign, parse_stmt, tree}
 
 const PREC_BELOW_ASSIGN: i64 = 17
 const RANGE_PREC: i64 = 14
@@ -791,7 +784,7 @@ fn parse_arg_list(p: &mut Parser, allow_labels: bool) -> (Vec<i64>, Vec<tree::Na
             let name = parse::src_ident(p, span)
             parse::bump(p)
             parse::bump(p)
-            labels.push(tree::NamedArg { index: args.len(), name: name, start: span.start as i64, end: span.end as i64 })
+            labels.push(tree::NamedArg { index: args.len(), name, start: span.start as i64, end: span.end as i64 })
         } else if allow_labels && parse::peek(p) == lex::IDENT && parse::kind_at(p, 1) == parse::P_EQ {
             let span = parse::peek_span(p)
             let name = parse::src_ident(p, span)
@@ -799,7 +792,7 @@ fn parse_arg_list(p: &mut Parser, allow_labels: bool) -> (Vec<i64>, Vec<tree::Na
             let separator = parse::peek_span(p)
             parse::record(p, "ArgumentLabelSeparator", separator)
             parse::bump(p)
-            labels.push(tree::NamedArg { index: args.len(), name: name, start: span.start as i64, end: span.end as i64 })
+            labels.push(tree::NamedArg { index: args.len(), name, start: span.start as i64, end: span.end as i64 })
         }
         let amp = parse::peek_span(p)
         let joins_previous = any && last_newline && parse::at(p, parse::P_AMP) && parse::kind_at(p, 1) == parse::P_LPAREN
@@ -1336,7 +1329,7 @@ fn parse_cond_clause(p: &mut Parser) -> CondClause {
         let pattern = parse::parse_pattern(p)
         parse::expect(p, parse::P_EQ)
         let scrutinee = parse_expr_with_prec(p, AND_PREC, false)
-        return CondClause { pattern: pattern, expr: scrutinee }
+        return CondClause { pattern, expr: scrutinee }
     }
     CondClause { pattern: -1, expr: parse_expr_with_prec(p, AND_PREC, false) }
 }

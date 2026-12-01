@@ -504,3 +504,7 @@ feature-testing-examples/static_mut_through_unsafe_block.gos	no hot body
 feature-testing-examples/hash_keys_by_definition.gos	no hot body
 feature-testing-examples/mutex_guard_scope.gos	cross-goroutine
 feature-testing-examples/mutex_poison.gos	cross-goroutine
+feature-testing-examples/any_integer_index_nested.gos	admission gate
+feature-testing-examples/fieldless_enum_vectors.gos	admission gate
+feature-testing-examples/sequence_map_keys.gos	bytecode-only local
+feature-testing-examples/closure_reads_mut_self.gos	no hot body

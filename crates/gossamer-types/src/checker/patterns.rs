@@ -1080,6 +1080,7 @@ impl TypeChecker<'_> {
         body: &Expr,
         expected: Expectation,
     ) -> Ty {
+        let runs_in_place = std::mem::take(&mut self.closure_run) == super::ClosureRun::InPlace;
         let mut outer_references: HashSet<String> = self
             .scopes
             .iter()
@@ -1168,7 +1169,9 @@ impl TypeChecker<'_> {
         self.loop_frames = outer_loops;
         self.current_fn_ret = prev_ret;
         self.unify(output, body_ty, body.span);
-        if expr_mentions_any_name(body, &outer_references) {
+        // A closure run before the call that takes it returns ends while every
+        // reference it reads is still live, so it may read them.
+        if !runs_in_place && expr_mentions_any_name(body, &outer_references) {
             self.emit(
                 TypeError::ReferenceEscapeUnsupported {
                     context: "be captured by a closure".to_string(),

@@ -287,7 +287,7 @@ pub(super) fn lower_intrinsic_call_handles(
             let inc_fn = intrinsics.extern_fn(
                 module,
                 "gos_rt_map_inc_i64",
-                &[ptr_ty, types::I64, types::I64],
+                &[ptr_ty, types::I64, types::I64, types::I64, types::I64],
                 &[types::I64],
             )?;
             let m = match args.first() {
@@ -313,8 +313,10 @@ pub(super) fn lower_intrinsic_call_handles(
             };
             let k64 = coerce_arg_to(builder, k_val, types::I64)?;
             let by64 = coerce_arg_to(builder, by_val, types::I64)?;
+            let (lo, hi) =
+                counter_bounds_args(module, builder, locals, body, tcx, args, 3, intrinsics)?;
             let fref = module.declare_func_in_func(inc_fn, builder.func);
-            let call = builder.ins().call(fref, &[m, k64, by64]);
+            let call = builder.ins().call(fref, &[m, k64, by64, lo, hi]);
             let v = builder.inst_results(call)[0];
             define_var_to(
                 builder,
@@ -326,17 +328,17 @@ pub(super) fn lower_intrinsic_call_handles(
             Ok(true)
         }
         "gos_rt_map_inc_str_i64" | "gos_rt_map_inc_typed_str_i64" => {
-            let symbol = if name == "gos_rt_map_inc_typed_str_i64" {
-                "gos_rt_map_inc_typed_str_i64"
+            // The typed form carries its value type's bounds after `by`.
+            let typed = name == "gos_rt_map_inc_typed_str_i64";
+            let (symbol, params): (_, &[_]) = if typed {
+                (
+                    "gos_rt_map_inc_typed_str_i64",
+                    &[ptr_ty, ptr_ty, types::I64, types::I64, types::I64],
+                )
             } else {
-                "gos_rt_map_inc_str_i64"
+                ("gos_rt_map_inc_str_i64", &[ptr_ty, ptr_ty, types::I64])
             };
-            let inc_fn = intrinsics.extern_fn(
-                module,
-                symbol,
-                &[ptr_ty, ptr_ty, types::I64],
-                &[types::I64],
-            )?;
+            let inc_fn = intrinsics.extern_fn(module, symbol, params, &[types::I64])?;
             let m = match args.first() {
                 Some(a) => lower_operand(
                     module,
@@ -369,8 +371,14 @@ pub(super) fn lower_intrinsic_call_handles(
             };
             let k_ptr = coerce_arg_to(builder, k, ptr_ty)?;
             let by64 = coerce_arg_to(builder, by_val, types::I64)?;
+            let mut call_args = vec![m, k_ptr, by64];
+            if typed {
+                let (lo, hi) =
+                    counter_bounds_args(module, builder, locals, body, tcx, args, 3, intrinsics)?;
+                call_args.extend([lo, hi]);
+            }
             let fref = module.declare_func_in_func(inc_fn, builder.func);
-            let call = builder.ins().call(fref, &[m, k_ptr, by64]);
+            let call = builder.ins().call(fref, &call_args);
             let v = builder.inst_results(call)[0];
             define_var_to(
                 builder,
@@ -1720,6 +1728,35 @@ fn is_map_carrier(tcx: &TyCtxt, ty: gossamer_types::Ty) -> bool {
 /// The word a map `get_or` takes as its default: a two-word carrier travels
 /// as the address of its words, the way a stored value is a box address, and
 /// anything else as itself.
+/// The two bound words a counter shim takes after `by`, at
+/// `args[first]` and `args[first + 1]`: the counter value type's bounds, or
+/// `i64`'s when the call carries none.
+// Each argument is one piece of the lowering state the operand reads.
+#[allow(clippy::too_many_arguments)]
+fn counter_bounds_args(
+    module: &mut dyn Module,
+    builder: &mut FunctionBuilder<'_>,
+    locals: &mut HashMap<Local, Variable>,
+    body: &Body,
+    tcx: &TyCtxt,
+    args: &[Operand],
+    first: usize,
+    intrinsics: &mut IntrinsicContext,
+) -> Result<(ir::Value, ir::Value)> {
+    let mut bound = |index: usize, fallback: i64| -> Result<ir::Value> {
+        match args.get(index) {
+            Some(arg) => {
+                let v = lower_operand(module, builder, locals, body, tcx, arg, None, intrinsics)?;
+                coerce_arg_to(builder, v, types::I64)
+            }
+            None => Ok(builder.ins().iconst(types::I64, fallback)),
+        }
+    };
+    let lo = bound(first, i64::MIN)?;
+    let hi = bound(first + 1, i64::MAX)?;
+    Ok((lo, hi))
+}
+
 pub(super) fn map_default_word(
     module: &mut dyn Module,
     builder: &mut FunctionBuilder<'_>,

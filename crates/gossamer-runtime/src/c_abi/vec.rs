@@ -598,7 +598,7 @@ fn vec_buffer_shareable(v: &GosVec) -> bool {
         && v.elem_kind != vec_elem_kind::AGGR_GUARDED
 }
 
-/// [`vec_unshare`] for compiled code, which calls it before a write that
+/// `vec_unshare` for compiled code, which calls it before a write that
 /// reaches a vector through another vector's element, and before the element
 /// stores it lowers inline.
 ///
@@ -2070,6 +2070,17 @@ pub(crate) unsafe fn vec_share_owned_elements(src: *const GosVec, out: *mut GosV
         }
         return;
     }
+    // A region vec keeps its element kind and records its elements' layout
+    // alone, so a copy of one reads the layout from that record.
+    if s.elem_kind != vec_elem_kind::AGGR_OWNED
+        && vec_is_region(s)
+        && let Some(children) = vec_slot_children(s)
+    {
+        // SAFETY: `src` and `out` are live (this `unsafe fn`'s caller) and `out` holds raw
+        // copies of `src`'s elements, laid out as `children` describe.
+        unsafe { adopt_slot_children(src, out, children) };
+        return;
+    }
     match s.elem_kind {
         vec_elem_kind::STRING
         | vec_elem_kind::VEC
@@ -2144,80 +2155,9 @@ pub(crate) unsafe fn vec_share_owned_elements(src: *const GosVec, out: *mut GosV
                 );
             }
             if let Some(children) = vec_slot_children(s) {
-                // `vec_set_slot_children` takes its own exclusive header
-                // borrow to create the lazy metadata carrier. Do not retain a
-                // prior `&mut GosVec` across that call: doing so violates
-                // Stacked Borrows when the clone path later reads its fields.
-                // A vector taking a buffer of its own already carries the
-                // layout `src` reads it from.
-                // SAFETY: `out` is a live `Vec` (this `unsafe fn`'s caller).
-                let installed =
-                    !s.owner.is_null() && unsafe { (*out).owner.as_ptr() } == s.owner.as_ptr();
-                if !installed {
-                    // SAFETY: this function's contract covers `out`.
-                    unsafe { vec_set_slot_children(out, children) };
-                }
-                // SAFETY: `out` is a live `Vec` (this `unsafe fn`'s caller).
-                let (data, stride, len) = unsafe {
-                    let o = &*out;
-                    (o.ptr.as_ptr(), o.elem_bytes as usize, o.len.max(0) as usize)
-                };
-                if stride == 0 || data.is_null() {
-                    return;
-                }
-                for i in 0..len {
-                    // SAFETY: `i` is below `out`'s length.
-                    let slot = unsafe { data.add(i * stride) };
-                    // The one walk every slot-child kind goes through, so a
-                    // kind added to the layout reaches the copy as well as
-                    // the free. A `GosString` is immutable and a heap node is
-                    // counted, so both are shared; a `GosVec`, a `GosMap`,
-                    // and a `GosSet` are mutable and the copy takes storage
-                    // of its own, written back through the slot word. A JSON
-                    // handle belongs to one holder, so the copy takes a
-                    // handle of its own onto the same document.
-                    // SAFETY: `slot` is an element laid out as `children` describe.
-                    unsafe {
-                        visit_slot_child_words(slot, children, |word, child, kind| match kind {
-                            vec_elem_kind::STRING => {
-                                crate::c_abi::string::gos_rt_str_retain(child.cast());
-                            }
-                            vec_elem_kind::VEC => {
-                                let cloned = crate::c_abi::gos_rt_vec_clone(child.cast());
-                                slot_write_word(word, cloned.cast::<u8>());
-                            }
-                            vec_elem_kind::MAP => {
-                                let cloned = kind_ops::clone(Kind::Map, child.cast());
-                                slot_write_word(word, cloned);
-                            }
-                            vec_elem_kind::SET => {
-                                let cloned = kind_ops::clone(Kind::Set, child.cast());
-                                slot_write_word(word, cloned);
-                            }
-                            vec_elem_kind::DEQUE => {
-                                let cloned = kind_ops::clone(Kind::Deque, child.cast());
-                                slot_write_word(word, cloned);
-                            }
-                            vec_elem_kind::HEAP => {
-                                let cloned = crate::c_abi::gos_rt_vec_clone(child.cast());
-                                slot_write_word(word, cloned.cast::<u8>());
-                            }
-                            vec_elem_kind::JSON => {
-                                let cloned = kind_ops::clone(Kind::Json, child.cast());
-                                slot_write_word(word, cloned);
-                            }
-                            vec_elem_kind::ITER => {
-                                crate::c_abi::rc::lazy_children::retain(child.cast(), false);
-                            }
-                            vec_elem_kind::ITER_PAIR => {
-                                crate::c_abi::rc::lazy_children::retain(child.cast(), true);
-                            }
-                            vec_elem_kind::RC_NODE => crate::c_abi::rc::gos_rt_rc_retain(child),
-                            vec_elem_kind::WEAK => crate::c_abi::rc::gos_rt_rc_weak_retain(child),
-                            _ => {}
-                        });
-                    }
-                }
+                // SAFETY: `src` and `out` are live (this `unsafe fn`'s caller) and `out` holds
+                // raw copies of `src`'s elements, laid out as `children` describe.
+                unsafe { adopt_slot_children(src, out, children) };
             } else {
                 // Layout unknown (cannot happen for live vecs; defensive):
                 // fall back to a shallow copy that never double-frees.
@@ -2228,6 +2168,110 @@ pub(crate) unsafe fn vec_share_owned_elements(src: *const GosVec, out: *mut GosV
             }
         }
         _ => {}
+    }
+}
+
+/// Gives `out`, whose slots are raw copies of `src`'s elements laid out as
+/// `children` describe, its own share of every heap child those elements
+/// hold. A region vec keeps the shares its region gives back at pop, with a
+/// copy of each nested vector, as a value copy needs; any other vec takes
+/// them as an owned vec does.
+///
+/// # Safety
+///
+/// `src` and `out` are live `Vec`s, and `out`'s first `len` slots are raw
+/// copies of `src`'s elements.
+unsafe fn adopt_slot_children(src: *const GosVec, out: *mut GosVec, children: &[VecSlotChild]) {
+    // SAFETY: `src` is live (caller).
+    let s = unsafe { &*src };
+    // SAFETY: `out` is live (caller) and not otherwise borrowed here.
+    if vec_is_region(unsafe { &*out }) {
+        // SAFETY: as above; the record is written before any element is read.
+        let o = unsafe { &mut *out };
+        if vec_slot_children(o).is_none() {
+            record_region_slot_children(o, children.into());
+        }
+        let (data, stride, len) = (o.ptr.as_ptr(), o.elem_bytes as usize, o.len.max(0) as usize);
+        if stride == 0 || data.is_null() {
+            return;
+        }
+        for i in 0..len {
+            // SAFETY: element `i` of `out` lies below its length, laid out as its record says.
+            unsafe { hold_slot_children(out, data.add(i * stride), SlotVecs::Copied) };
+        }
+        return;
+    }
+    // `vec_own_slot_children` takes its own exclusive header borrow to
+    // create the lazy metadata carrier. Do not retain a prior
+    // `&mut GosVec` across that call: doing so violates Stacked Borrows
+    // when the clone path later reads its fields. A vector taking a
+    // buffer of its own already carries the layout `src` reads it from.
+    // SAFETY: `out` is a live `Vec` (this `unsafe fn`'s caller).
+    let installed = !s.owner.is_null() && unsafe { (*out).owner.as_ptr() } == s.owner.as_ptr();
+    if !installed {
+        // SAFETY: this function's contract covers `out`.
+        unsafe { vec_own_slot_children(out, children.into()) };
+    }
+    // SAFETY: `out` is a live `Vec` (this `unsafe fn`'s caller).
+    let (data, stride, len) = unsafe {
+        let o = &*out;
+        (o.ptr.as_ptr(), o.elem_bytes as usize, o.len.max(0) as usize)
+    };
+    if stride == 0 || data.is_null() {
+        return;
+    }
+    for i in 0..len {
+        // SAFETY: `i` is below `out`'s length.
+        let slot = unsafe { data.add(i * stride) };
+        // The one walk every slot-child kind goes through, so a
+        // kind added to the layout reaches the copy as well as
+        // the free. A `GosString` is immutable and a heap node is
+        // counted, so both are shared; a `GosVec`, a `GosMap`,
+        // and a `GosSet` are mutable and the copy takes storage
+        // of its own, written back through the slot word. A JSON
+        // handle belongs to one holder, so the copy takes a
+        // handle of its own onto the same document.
+        // SAFETY: `slot` is an element laid out as `children` describe.
+        unsafe {
+            visit_slot_child_words(slot, children, |word, child, kind| match kind {
+                vec_elem_kind::STRING => {
+                    crate::c_abi::string::gos_rt_str_retain(child.cast());
+                }
+                vec_elem_kind::VEC => {
+                    let cloned = crate::c_abi::gos_rt_vec_clone(child.cast());
+                    slot_write_word(word, cloned.cast::<u8>());
+                }
+                vec_elem_kind::MAP => {
+                    let cloned = kind_ops::clone(Kind::Map, child.cast());
+                    slot_write_word(word, cloned);
+                }
+                vec_elem_kind::SET => {
+                    let cloned = kind_ops::clone(Kind::Set, child.cast());
+                    slot_write_word(word, cloned);
+                }
+                vec_elem_kind::DEQUE => {
+                    let cloned = kind_ops::clone(Kind::Deque, child.cast());
+                    slot_write_word(word, cloned);
+                }
+                vec_elem_kind::HEAP => {
+                    let cloned = crate::c_abi::gos_rt_vec_clone(child.cast());
+                    slot_write_word(word, cloned.cast::<u8>());
+                }
+                vec_elem_kind::JSON => {
+                    let cloned = kind_ops::clone(Kind::Json, child.cast());
+                    slot_write_word(word, cloned);
+                }
+                vec_elem_kind::ITER => {
+                    crate::c_abi::rc::lazy_children::retain(child.cast(), false);
+                }
+                vec_elem_kind::ITER_PAIR => {
+                    crate::c_abi::rc::lazy_children::retain(child.cast(), true);
+                }
+                vec_elem_kind::RC_NODE => crate::c_abi::rc::gos_rt_rc_retain(child),
+                vec_elem_kind::WEAK => crate::c_abi::rc::gos_rt_rc_weak_retain(child),
+                _ => {}
+            });
+        }
     }
 }
 
@@ -2595,6 +2639,25 @@ fn record_region_slot_children(vec: &mut GosVec, children: Box<[VecSlotChild]>) 
 /// # Safety
 /// `v` must be a live region vec and `slot` one of its elements.
 pub(crate) unsafe fn vec_hold_slot_children(v: *const GosVec, slot: *mut u8) {
+    // SAFETY: as this function's contract states.
+    unsafe { hold_slot_children(v, slot, SlotVecs::Held) };
+}
+
+/// What an element of a region vec takes of a nested vector it holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotVecs {
+    /// A share of the vector stored into the element.
+    Held,
+    /// A copy of its own, for an element copied from another one.
+    Copied,
+}
+
+/// [`vec_hold_slot_children`], with nested vectors held or copied as `vecs`
+/// says.
+///
+/// # Safety
+/// `v` must be a live region vec and `slot` one of its elements.
+unsafe fn hold_slot_children(v: *const GosVec, slot: *mut u8, vecs: SlotVecs) {
     use crate::c_abi::rc::{HeldChild, region_hold};
     unsafe fn free_map(m: *mut u8) {
         // SAFETY: `m` is the table a region vec's element took as its own.
@@ -2651,6 +2714,11 @@ pub(crate) unsafe fn vec_hold_slot_children(v: *const GosVec, slot: *mut u8) {
     unsafe {
         visit_slot_child_words(slot, children, |word, child, kind| match kind {
             vec_elem_kind::STRING => region_hold(holder, child, HeldChild::Str),
+            vec_elem_kind::VEC if vecs == SlotVecs::Copied => own(
+                word,
+                copy_of(&|| crate::c_abi::gos_rt_vec_clone(child.cast()).cast()),
+                free_heap,
+            ),
             vec_elem_kind::VEC => region_hold(holder, child, HeldChild::Vec),
             vec_elem_kind::RC_NODE => region_hold(holder, child, HeldChild::Node),
             vec_elem_kind::WEAK => region_hold(holder, child, HeldChild::Weak),
@@ -4367,7 +4435,7 @@ pub unsafe extern "C" fn gos_rt_vec_push(v: *mut GosVec, elem: *const u8) {
         // SAFETY: `v` is this shim's vector, null or live, which it writes.
         unsafe { crate::c_abi::vec::vec_unshare(v) };
         // SAFETY: forwarded from the caller.
-        unsafe { vec_push_elem(v, elem) };
+        unsafe { vec_push_elem(v, elem, false) };
     });
 }
 
@@ -4381,7 +4449,25 @@ pub unsafe extern "C" fn gos_rt_vec_push(v: *mut GosVec, elem: *const u8) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_vec_push_owned(v: *mut GosVec, elem: *const u8) {
     // SAFETY: forwarded from the caller.
-    ffi_entry!({ unsafe { vec_push_elem(v, elem) } });
+    ffi_entry!({ unsafe { vec_push_elem(v, elem, false) } });
+}
+
+/// [`gos_rt_vec_push`] of an aggregate whose source gives its children up:
+/// the vector's copy keeps the shares the source held rather than taking
+/// shares of its own, and compiled code nulls the source's child fields.
+///
+/// # Safety
+///
+/// As [`gos_rt_vec_push`]; every child `elem` names is a share the caller
+/// hands over and no longer releases.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_vec_push_take(v: *mut GosVec, elem: *const u8) {
+    ffi_entry!({
+        // SAFETY: `v` is this shim's vector, null or live, which it writes.
+        unsafe { crate::c_abi::vec::vec_unshare(v) };
+        // SAFETY: forwarded from the caller.
+        unsafe { vec_push_elem(v, elem, true) };
+    });
 }
 
 /// The push both entries share, once the vector holds its buffer alone.
@@ -4389,14 +4475,15 @@ pub unsafe extern "C" fn gos_rt_vec_push_owned(v: *mut GosVec, elem: *const u8) 
 /// # Safety
 ///
 /// `v` is null or a live `Vec` holding its buffer alone; `elem` is null or
-/// points at one element of its width.
+/// points at one element of its width. With `take`, the children `elem`
+/// names are shares the caller hands to the vector.
 #[allow(
     clippy::inline_always,
     reason = "a push is the commonest runtime call; each entry stays one frame, \
               which LLVM's heuristic leaves out of the checking entry"
 )]
 #[inline(always)]
-unsafe fn vec_push_elem(v: *mut GosVec, elem: *const u8) {
+unsafe fn vec_push_elem(v: *mut GosVec, elem: *const u8, take: bool) {
     if v.is_null() || elem.is_null() {
         return;
     }
@@ -4443,7 +4530,7 @@ unsafe fn vec_push_elem(v: *mut GosVec, elem: *const u8) {
     // A guarded aggregate element shares its copy-blob children with
     // the source slots (which keep their own shares and release them
     // when the source dies); the vec's copy must hold its own.
-    if vec.elem_kind == vec_elem_kind::AGGR_GUARDED {
+    if vec.elem_kind == vec_elem_kind::AGGR_GUARDED && !take {
         // SAFETY: `v` is this shim's argument, as `vec_elem_meta` requires (C-ABI contract).
         let meta = unsafe { vec_elem_meta(v) };
         if !meta.is_null() {
@@ -4454,12 +4541,20 @@ unsafe fn vec_push_elem(v: *mut GosVec, elem: *const u8) {
     // Same sharing contract for owned-slot-children vecs: the source
     // slot keeps its share, the vec's copy holds its own.
     if vec.elem_kind == vec_elem_kind::AGGR_OWNED {
-        // SAFETY: `v` is live, and `dst` the new element laid out as its slot children
-        // describe.
-        unsafe { vec_retain_slot_children(v, dst) };
+        if !take {
+            // SAFETY: `v` is live, and `dst` the new element laid out as its slot children
+            // describe.
+            unsafe { vec_retain_slot_children(v, dst) };
+        }
     } else if vec_is_region(vec) {
         // SAFETY: `v` is a live region vec, and `dst` its new element.
         unsafe { vec_hold_slot_children(v, dst) };
+        // A region's hold is the copy's own share, so the shares handed over
+        // are given back here, unless a guarded copy already kept them.
+        if take && vec.elem_kind != vec_elem_kind::AGGR_GUARDED {
+            // SAFETY: `elem` is the caller's element, laid out as `v`'s slot children describe.
+            unsafe { vec_release_slot_children(v, elem) };
+        }
     }
 }
 
@@ -4793,6 +4888,84 @@ pub unsafe extern "C" fn gos_rt_vec_assign(dst: *mut GosVec, src: *const GosVec)
         // SAFETY: `dst` holds raw copies of `src`'s elements.
         unsafe { vec_adopt_element_shares(src, dst) };
     });
+}
+
+/// Rewrites a vector of tuples a runtime shim built one word per element into
+/// the packed layout `desc` (a [`gossamer_abi::DESC_PACKED`] descriptor of
+/// scalar leaves, in element order) gives the tuple type. The header keeps its
+/// identity. A vector already at the packed width is left alone.
+///
+/// # Safety
+/// `v` is null or a live, unshared `Vec` of the tuple type `desc` describes,
+/// and `desc` addresses a compiler-emitted descriptor.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_vec_pack_tuples(v: *mut GosVec, desc: *const u8) {
+    ffi_entry!({
+        if v.is_null() || desc.is_null() {
+            return;
+        }
+        // SAFETY: `desc` addresses a `DESC_PACKED` descriptor: its tag, word
+        // count, leaf count, then three bytes per leaf (contract).
+        let (words, leaves) = unsafe { (usize::from(*desc.add(1)), usize::from(*desc.add(2))) };
+        let packed = words * 8;
+        let word_layout = leaves * 8;
+        // SAFETY: `v` is non-null (checked above) and live (contract).
+        let src = unsafe { &*v };
+        if src.elem_bytes as usize != word_layout || packed == word_layout {
+            return;
+        }
+        let layout: Vec<(usize, usize)> = (0..leaves)
+            .map(|leaf| {
+                // SAFETY: leaf `leaf`'s three bytes lie inside the descriptor (contract).
+                let (lo, hi, kind) = unsafe {
+                    let at = desc.add(3 + leaf * 3);
+                    (*at, *at.add(1), *at.add(2))
+                };
+                (
+                    usize::from(u16::from_le_bytes([lo, hi])),
+                    packed_leaf_width(kind),
+                )
+            })
+            .collect();
+        let len = src.len.max(0);
+        let kind = if packed <= 8 {
+            vec_elem_kind::AGGR_FLAT
+        } else {
+            vec_elem_kind::PRIMITIVE
+        };
+        let out = alloc_vec_with_capacity(packed as u32, kind, len);
+        let mut elem = vec![0u8; packed];
+        for i in 0..len as usize {
+            elem.fill(0);
+            // SAFETY: `i` is below the vec's length, so its `word_layout` bytes lie inside
+            // the buffer.
+            let base = unsafe { src.ptr.as_ptr().add(i * word_layout) };
+            for (leaf, &(offset, width)) in layout.iter().enumerate() {
+                // SAFETY: leaf `leaf` is word `leaf` of the element at `base`.
+                let word = unsafe { base.add(leaf * 8).cast::<i64>().read_unaligned() };
+                elem[offset..offset + width].copy_from_slice(&word.to_le_bytes()[..width]);
+            }
+            // SAFETY: `out` is the live vec made above, of element width `packed`.
+            unsafe { gos_rt_vec_push(out, elem.as_ptr()) };
+        }
+        // SAFETY: `v` and `out` are live and distinct; `out`'s scalar elements carry no
+        // shares, and nothing else holds `out`.
+        unsafe {
+            gos_rt_vec_assign(v, out);
+            gos_rt_vec_free(out);
+        }
+    });
+}
+
+/// Bytes a [`gossamer_abi::packed_leaf`] kind occupies.
+fn packed_leaf_width(kind: u8) -> usize {
+    use gossamer_abi::packed_leaf;
+    match kind {
+        packed_leaf::I8 | packed_leaf::U8 | packed_leaf::BOOL => 1,
+        packed_leaf::I16 | packed_leaf::U16 => 2,
+        packed_leaf::I32 | packed_leaf::U32 | packed_leaf::CHAR => 4,
+        _ => 8,
+    }
 }
 
 /// `v.extend(xs)` / `v.extend_from_slice(xs)` / `v.append(xs)`.

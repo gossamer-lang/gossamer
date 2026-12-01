@@ -12,7 +12,7 @@ use gossamer_hir::{lift_closures, lower_source_file};
 use gossamer_lex::{FileId, SourceMap};
 use gossamer_mir::{
     Body, check_generic_layouts, collect_program_effects, inline_general, inline_small_callees,
-    inline_trivial_wrappers, lower_program, optimise_debug, optimise_with_effects,
+    inline_trivial_wrappers, lower_program, optimise_debug,
 };
 use gossamer_resolve::Resolutions;
 use gossamer_types::{TyCtxt, TypeTable};
@@ -349,6 +349,9 @@ fn lower_to_mir_reporting_prune(
         mut tcx,
     } = checked;
     let mut phases = MirPhaseTimes::default();
+    // One pool serves every parallel pass below, rather than one started for
+    // each pass.
+    let _compile_threads = gossamer_mir::compile_threads::hold();
     let started = Instant::now();
     let hir = lower_source_file(&sf, &resolutions, &table, &mut tcx);
     let hir = lift_closures(hir, &mut tcx);
@@ -418,9 +421,7 @@ fn lower_to_mir_reporting_prune(
             inline_trivial_wrappers(&mut bodies);
             inline_small_callees(&mut bodies, &tcx);
             inline_general(&mut bodies, &tcx);
-            for body in &mut bodies {
-                optimise_with_effects(body, &tcx, &effects);
-            }
+            gossamer_mir::optimise_all_with_effects(&mut bodies, &tcx, &effects);
             gossamer_mir::propagate_entry_bounds(&mut bodies, &tcx, &effects);
             gossamer_mir::report_bounds_sites(&bodies, &effects);
         }

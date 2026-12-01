@@ -66,7 +66,7 @@ fn parse_settings() -> Settings {
         connections: number_from_env("CONNECTIONS", 1000)
         duration_sec: number_from_env("DURATION_SEC", 60)
         port: number_from_env("PORT", SERVICE_PORT)
-        procs: number_from_env("GOMAXPROCS_FOR_SVC", max(1, thread::num_cpus()))
+        procs: number_from_env("GOMAXPROCS_FOR_SVC", 1.max(thread::num_cpus()))
         soak: false
         vegeta: false
         metrics: false

@@ -270,60 +270,6 @@ impl<'tcx> FnBuilder<'tcx> {
                 return Ok(dst);
             }
         }
-        // Super-instruction fast path for the canonical
-        // `m.insert(k, m.get_or(k, 0) + by)` counter-bump.
-        // Detected here (before compiling args) so the inner
-        // `get_or` call is never lowered.
-        if name.name == "insert" && args.len() == 2 {
-            if let Some((key_expr, by_expr)) = match_map_inc_pattern(receiver, &args[0], &args[1]) {
-                // `StrIntMap` has no typed counter-bump op; let it fall
-                // through to the generic `get_or` + `insert` builtins,
-                // which dispatch on its storage. The `Op::MapInc` /
-                // `Op::IntMapInc` super-instructions only cover the boxed
-                // `Map` and the `IntMap`.
-                if matches!(self.tcx.kind(receiver.ty), Some(TyKind::HashMap { .. }))
-                    && !self.is_str_int_map_ty(receiver.ty)
-                {
-                    // Typed `HashMap<i64, i64>` route: use
-                    // `Op::IntMapInc` so the key + delta stay in
-                    // the i64 register file the whole time.
-                    if self.is_int_map_ty(receiver.ty) {
-                        let map_reg = self.compile_expr(receiver)?;
-                        let key_tr = self.compile_expr_ex(key_expr)?;
-                        let key_i = self.as_i64(key_tr);
-                        let by_tr = self.compile_expr_ex(by_expr)?;
-                        let by_i = self.as_i64(by_tr);
-                        let dst_i = self.alloc_int();
-                        self.emit(Op::IntMapInc {
-                            dst_i,
-                            map_reg,
-                            key_i,
-                            by_i,
-                        });
-                        // Caller wants a `Value` register; box the
-                        // post-increment value back so the existing
-                        // statement-context code keeps working.
-                        let dst = self.alloc_reg();
-                        self.emit(Op::BoxI64 {
-                            dst_v: dst,
-                            src_i: dst_i,
-                        });
-                        return Ok(dst);
-                    }
-                    let map_reg = self.compile_expr(receiver)?;
-                    let key_reg = self.compile_expr(key_expr)?;
-                    let by_reg = self.compile_expr(by_expr)?;
-                    let dst = self.alloc_reg();
-                    self.emit(Op::MapInc {
-                        dst,
-                        map_reg,
-                        key_reg,
-                        by_reg,
-                    });
-                    return Ok(dst);
-                }
-            }
-        }
         // `m.inc_at(seq, start, len, by)` super-instruction for a
         // string-keyed integer-valued `HashMap`. Inlines the
         // slice-hash + entry-increment so a sliding-window

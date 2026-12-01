@@ -26,11 +26,7 @@
  *   GET    /notes.html    -> 200 HTML listing
  */
 
-use std::http
-use std::http::router
-use std::os::signal
-use std::process
-use std::slog
+use {std::http, std::http::router, std::os::signal, std::process, std::slog}
 
 // POSIX interrupt signal number. On Windows the console-control
 // bridge in std::os::signal maps Ctrl-C / close / shutdown onto the
@@ -168,7 +164,7 @@ fn list_notes(_r: http::Request) -> Result<http::Response, http::Error> {
 
 fn create_note(r: http::Request) -> Result<http::Response, http::Error> {
     let body = extract_body(r.body)
-    let created = Note { id: seed_notes().len() + 1, body: body }
+    let created = Note { id: seed_notes().len() + 1, body }
     slog::info("POST /notes")
     Ok(http::Response::json(201, render_note_json(created)))
 }

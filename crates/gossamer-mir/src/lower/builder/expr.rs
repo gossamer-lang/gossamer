@@ -56,6 +56,9 @@ struct MapValueCompare {
     desc: Option<String>,
 }
 
+/// The flat ordering tag of an unsigned word.
+const FLAT_TAG_UNSIGNED: u8 = 1;
+
 impl<'a> Builder<'a> {
     /// Coerces a source value to the function's declared return ABI shape.
     /// Both explicit `return value` and an implicit tail expression must pass
@@ -2562,19 +2565,10 @@ impl<'a> Builder<'a> {
         depth: u32,
     ) -> Option<Vec<u8>> {
         let layout = self.tcx.packed_layout(ty)?;
-        let Some(leaves) = self.tcx.packed_leaves(ty) else {
+        if self.tcx.packed_leaves(ty).is_none() {
             return self.packed_ordering_stream_with_nested(ty, &layout, enclosing, at, depth);
-        };
-        let mut out = vec![
-            gossamer_abi::DESC_PACKED,
-            u8::try_from(layout.size / 8).ok()?,
-            u8::try_from(leaves.len()).ok()?,
-        ];
-        for (offset, leaf) in leaves {
-            out.extend(u16::try_from(offset).ok()?.to_le_bytes());
-            out.push(self.packed_leaf_kind(leaf));
         }
-        Some(out)
+        self.tcx.packed_scalar_desc(ty)
     }
 
     /// The [`gossamer_abi::DESC_PACKED`] descriptor of a packed struct that
@@ -2622,21 +2616,7 @@ impl<'a> Builder<'a> {
 
     /// How a scalar leaf of a packed struct is stored and ordered.
     fn packed_leaf_kind(&self, leaf: Ty) -> u8 {
-        use gossamer_abi::packed_leaf;
-        use gossamer_types::{IntTy, TyKind};
-        match self.tcx.kind_of(leaf) {
-            TyKind::Bool => packed_leaf::BOOL,
-            TyKind::Char => packed_leaf::CHAR,
-            TyKind::Float(_) => packed_leaf::FLOAT,
-            TyKind::Int(IntTy::I8) => packed_leaf::I8,
-            TyKind::Int(IntTy::U8) => packed_leaf::U8,
-            TyKind::Int(IntTy::I16) => packed_leaf::I16,
-            TyKind::Int(IntTy::U16) => packed_leaf::U16,
-            TyKind::Int(IntTy::I32) => packed_leaf::I32,
-            TyKind::Int(IntTy::U32) => packed_leaf::U32,
-            TyKind::Int(IntTy::U64 | IntTy::Usize) => packed_leaf::U64,
-            _ => packed_leaf::I64,
-        }
+        self.tcx.packed_leaf_kind(leaf)
     }
 
     pub(crate) fn tuple_stream_tags(&self, ty: Ty) -> Option<Vec<u8>> {
@@ -2772,6 +2752,9 @@ impl<'a> Builder<'a> {
                 Some(out)
             }
             TyKind::Tuple(elems) => {
+                if let Some(stream) = self.packed_ordering_stream_in(peeled, enclosing, at, depth) {
+                    return Some(stream);
+                }
                 let elems = elems.clone();
                 let arity = u8::try_from(elems.len()).ok()?;
                 let mut out = vec![gossamer_abi::TUPLE_TAG_NESTED, arity];
@@ -2849,6 +2832,12 @@ impl<'a> Builder<'a> {
                         )?);
                     }
                     return Some(out);
+                }
+                // A fieldless enum is its discriminant, which orders, compares,
+                // and hashes as an unsigned word: declaration order is
+                // discriminant order.
+                if self.tcx.fieldless_enum_bytes(peeled).is_some() {
+                    return Some(vec![FLAT_TAG_UNSIGNED]);
                 }
                 let variants = self.tcx.enum_variant_tys(def)?.to_vec();
                 let count = u8::try_from(variants.len()).ok()?;
@@ -4448,6 +4437,7 @@ impl<'a> Builder<'a> {
                         self.tcx.kind_of(elem),
                         gossamer_types::TyKind::Tuple(_) | gossamer_types::TyKind::Adt { .. }
                     ) && !self.tcx.is_managed_handle(elem)
+                        && !self.tcx.is_container_handle(elem)
                         && (self.type_slot_bytes(elem) >= 8 || elem_is_user_struct);
                     if elem_aggregate {
                         // Materialise the element address with

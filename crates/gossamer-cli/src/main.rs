@@ -11,6 +11,10 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     gossamer_cli::prepare_main_thread();
+    gossamer_codegen_llvm::set_host_probe(gossamer_codegen_llvm::HostProbe {
+        available_memory: gossamer_runtime::memory_limit::available_memory,
+        physical_cores: gossamer_runtime::platform::physical_cores,
+    });
     // Every subcommand runs on one growable stack, so the compiler and the
     // program it runs share the pages either touches.
     gossamer_coro::on_growable_stack(gossamer_coro::stack_limit_bytes(), || {

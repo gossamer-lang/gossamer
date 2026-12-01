@@ -9,12 +9,7 @@
 // service composes against, so the netpoller is exercised on
 // both sides of the wire.
 
-use std::env
-use std::flag
-use std::http
-use std::runtime
-use std::sync
-use std::time
+use {std::env, std::flag, std::http, std::runtime, std::sync, std::time}
 
 fn worker(
     target: String

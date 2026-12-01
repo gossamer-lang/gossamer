@@ -75,6 +75,8 @@ pub enum JitKind {
     NativeVecStruct(u32),
     /// `Vec<u8>` as a native `GosVec` of one-byte primitive slots.
     NativeVecU8,
+    /// A `Vec` of a [`NarrowElem`] as a native `GosVec` at its own width.
+    NativeVecNarrow(NarrowElem),
     /// `&mut [u8]` as a header lending the caller's bytes in place.
     BytesView,
     /// `Vec<Vec<i64>>` as a native outer `GosVec` of inner `GosVec` pointers.
@@ -99,6 +101,44 @@ pub enum ArrayElem {
     F64,
     /// A Unicode scalar stored as its code point.
     Char,
+}
+
+/// Mirrors `gossamer_codegen_cranelift::NarrowElem` so the shared dispatch
+/// code in `jit_call` type-checks on wasm; no instance is ever constructed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarrowElem {
+    /// `i8`.
+    I8,
+    /// `i16`.
+    I16,
+    /// `u16`.
+    U16,
+    /// `i32`.
+    I32,
+    /// `u32`.
+    U32,
+    /// `bool`.
+    Bool,
+    /// `char`.
+    Char,
+}
+
+impl NarrowElem {
+    /// The bytes one element takes.
+    #[must_use]
+    pub const fn bytes(self) -> u32 {
+        match self {
+            Self::I8 | Self::Bool => 1,
+            Self::I16 | Self::U16 => 2,
+            Self::I32 | Self::U32 | Self::Char => 4,
+        }
+    }
+
+    /// Whether the element widens by sign extension.
+    #[must_use]
+    pub const fn signed(self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32)
+    }
 }
 
 /// Mirrors `gossamer_codegen_cranelift::TupleElem` so the shared dispatch

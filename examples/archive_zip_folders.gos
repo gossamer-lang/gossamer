@@ -15,11 +15,7 @@
  *     gos run examples/archive_zip_folders.gos
  */
 
-use std::archive
-use std::env
-use std::errors
-use std::fs
-use std::path
+use {std::archive, std::env, std::errors, std::fs, std::path}
 
 /// Archive entry name for `entry`: relative to `root`, forward-slashed.
 fn archive_name(root: String, entry: String) -> String {

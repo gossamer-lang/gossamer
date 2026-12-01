@@ -217,8 +217,16 @@ impl<'a> Builder<'a> {
                 } else {
                     declared_val
                 };
-                let pair = self.tcx.intern(TyKind::Tuple(vec![pair_key, pair_val]));
-                (self.elem_bytes_of(pair) == 16).then_some((pair, pair_key, pair_val))
+                // The snapshot holds the runtime's two-word pairs, read at
+                // word offsets below. A pair of scalars that would pack is
+                // typed as the word pair it is, so its storage is sized by
+                // words.
+                let mut pair = self.tcx.intern(TyKind::Tuple(vec![pair_key, pair_val]));
+                if self.tcx.packed_layout(pair).is_some() {
+                    pair = self.tcx.intern(TyKind::Tuple(vec![i64_ty, i64_ty]));
+                }
+                let one_word = |ty: Ty| self.tcx.packed_scalar_bytes(ty).is_some() || ty == str_ty;
+                (one_word(pair_key) && one_word(pair_val)).then_some((pair, pair_key, pair_val))
             }
             _ => None,
         };
@@ -564,8 +572,13 @@ impl<'a> Builder<'a> {
         self.set_current(body_block);
         self.push_scope();
         // A carrier key is a two-word value rather than a run of slots read
-        // in place, so the binding holds the element's words themselves.
-        let by_value = aggregate_keyed && self.tcx.is_two_word_value(key_struct_ty);
+        // in place, so the binding holds the element's words themselves. A
+        // sequence key's slot holds its handle, which is the value bound.
+        let handle_key = matches!(
+            self.tcx.kind_of(key_struct_ty),
+            TyKind::Vec(_) | TyKind::Slice(_)
+        );
+        let by_value = aggregate_keyed && (self.tcx.is_two_word_value(key_struct_ty) || handle_key);
         let key_local = self.push_local(
             key_ref_ty,
             (!by_value)

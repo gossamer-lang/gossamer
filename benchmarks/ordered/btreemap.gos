@@ -78,7 +78,7 @@ fn measure_int(size: i64) {
     while let Some(entry) = tree.pop_first() { drained += 1 }
     report("BTreeMap", "i64", "pop_first", size, ns_per_op(drain, drained))
 
-    let mut hash: Map<i64, i64> = Map::new()
+    let mut hash: Map<i64, i64> = {}
     let hstart = time::monotonic_nanos()
     for i in 0..size { hash.insert(keys[i], i) }
     report("Map", "i64", "insert", size, ns_per_op(hstart, size))
@@ -129,7 +129,7 @@ fn measure_text(size: i64) {
     while let Some(entry) = tree.pop_first() { drained += 1 }
     report("BTreeMap", "String", "pop_first", size, ns_per_op(drain, drained))
 
-    let mut hash: Map<String, i64> = Map::new()
+    let mut hash: Map<String, i64> = {}
     let hstart = time::monotonic_nanos()
     for i in 0..size { hash.insert(keys[i], i) }
     report("Map", "String", "insert", size, ns_per_op(hstart, size))

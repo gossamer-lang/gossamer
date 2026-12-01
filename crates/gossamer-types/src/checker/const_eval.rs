@@ -385,6 +385,46 @@ impl TypeChecker<'_> {
 
     /// GT0133 for a constant index past either end of a fixed array of
     /// `len` elements.
+    /// Rejects a negative constant index of a `Vec`, a slice, or a `String`,
+    /// which names no element whatever the length.
+    pub(super) fn check_negative_const_index(&mut self, index: &Expr) {
+        if let Ok(Some(value)) = self.const_int_eval(index, IntTy::I64)
+            && value < 0
+        {
+            self.emit(
+                TypeError::NegativeConstIndex {
+                    index: value.to_string(),
+                },
+                index.span,
+            );
+        }
+    }
+
+    /// An index of a sequence, an array, or a `String` is an integer of any
+    /// type; an unconstrained integer literal stays `i64`.
+    pub(super) fn expect_integer_index(&mut self, index_ty: crate::Ty, span: Span) {
+        let resolved = self.infer.resolve(self.tcx, index_ty);
+        match self.tcx.kind_of(resolved).clone() {
+            crate::TyKind::Var(_) if self.infer.is_float_literal_var(self.tcx, resolved) => {
+                self.emit(
+                    TypeError::IndexNotInteger {
+                        ty: "f64".to_string(),
+                    },
+                    span,
+                );
+            }
+            crate::TyKind::Int(_) | crate::TyKind::Var(_) => {
+                let integer = self.infer.fresh_int_var(self.tcx);
+                self.unify(integer, index_ty, span);
+            }
+            crate::TyKind::Error | crate::TyKind::Never => {}
+            _ => {
+                let ty = self.render_public_ty(resolved);
+                self.emit(TypeError::IndexNotInteger { ty }, span);
+            }
+        }
+    }
+
     pub(super) fn check_const_index(&mut self, index: &Expr, len: usize) {
         let Ok(Some(value)) = self.const_int_eval(index, IntTy::I64) else {
             return;

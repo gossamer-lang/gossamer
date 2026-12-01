@@ -12,7 +12,7 @@ fn render(i: i64) -> Line {
     text += ":"
     text += "x".repeat(i % 4)
     let width = text.len()
-    Line { text: text, width: width }
+    Line { text, width }
 }
 
 fn page(n: i64) -> Vec<Line> {

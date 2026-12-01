@@ -76,7 +76,7 @@ enum Stage {
     Skip(i64),
     /// `step_by(k)` - keep the first element that reaches it and every `k`-th
     /// one after.
-    StepBy(i64),
+    StepBy(StepCount),
     /// `zip(other)` - pair the element with the next element of `other`,
     /// ending the loop when `other` has none.
     Zip(Source),
@@ -88,6 +88,16 @@ enum Stage {
     SkipWhile(HirExpr),
     /// `filter_map(f)` - pass on the payload of each `Some` that `f` answers.
     FilterMap(HirExpr),
+}
+
+/// The `k` of a `step_by(k)`.
+enum StepCount {
+    /// A literal of at least one.
+    Literal(i64),
+    /// A computed step, evaluated once after the source, and the panic message
+    /// for one below one. Only the first stage over a forward walk takes one:
+    /// the loop's counter then advances by it.
+    Computed(HirExpr, &'static str),
 }
 
 /// A stage with the bindings it keeps across turns of the fused loop.
@@ -148,6 +158,22 @@ struct LoopShape<'s> {
     inclusive: bool,
     /// Down from one past the last element, stepping before each read.
     reversed: bool,
+    /// The binding a forward walk advances its counter by, when a leading
+    /// `step_by` set one; otherwise it advances by one.
+    stride: Option<&'s str>,
+    /// The flag a forward walk that steps before its body runs while, when
+    /// a step could pass `i64::MAX`: an inclusive walk, or a strided one
+    /// whose body may `continue`. A strided walk without one ends at its
+    /// step instead.
+    more: Option<&'s str>,
+}
+
+/// The counter and bound of a counted walk, with its direction.
+struct ForwardWalk<'s> {
+    counter: &'s str,
+    bound: &'s str,
+    inclusive: bool,
+    reversed: bool,
 }
 
 /// The reducing operation that ends a pipeline.
@@ -182,6 +208,45 @@ enum Terminal {
         body: HirExpr,
         label: Option<String>,
     },
+}
+
+impl Terminal {
+    /// Whether the fused loop steps its counter before the body runs: a
+    /// loop body that may `continue` this loop skips the rest of its turn,
+    /// a step written after it included.
+    fn steps_first(&self) -> bool {
+        match self {
+            Terminal::Loop { body, label, .. } => continues_loop(body, label.as_deref(), 0),
+            _ => false,
+        }
+    }
+}
+
+/// Whether `expr` holds a `continue` of the loop whose body it is: an
+/// unlabelled one outside every loop nested in it (`depth` counts those), or
+/// one naming `label`. A closure's body is its own function.
+fn continues_loop(expr: &HirExpr, label: Option<&str>, depth: u32) -> bool {
+    match &expr.kind {
+        HirExprKind::Continue { label: None } => depth == 0,
+        HirExprKind::Continue {
+            label: Some(target),
+        } => label == Some(target.as_str()),
+        HirExprKind::Closure { .. } | HirExprKind::LiftedClosure { .. } => false,
+        HirExprKind::Loop { .. } | HirExprKind::While { .. } => {
+            let mut found = false;
+            crate::tree::for_each_child_expr(expr, &mut |child| {
+                found = found || continues_loop(child, label, depth + 1);
+            });
+            found
+        }
+        _ => {
+            let mut found = false;
+            crate::tree::for_each_child_expr(expr, &mut |child| {
+                found = found || continues_loop(child, label, depth);
+            });
+            found
+        }
+    }
 }
 
 /// Where a fused loop's elements come from.
@@ -538,8 +603,9 @@ impl Fuser<'_> {
                     }
                     if let Some(walk) = self.map_walk(inner, call) {
                         // A `Map` has no reverse walk; `keys` and `values`
-                        // answer a `Vec` its eager stages walk.
-                        if reversed {
+                        // answer a `Vec` its eager stages walk. Its loop has
+                        // no counter a computed step could advance.
+                        if reversed || stages_rev.iter().any(is_computed_step) {
                             return None;
                         }
                         let eager = !matches!(
@@ -561,7 +627,14 @@ impl Fuser<'_> {
                         ("take", 1) => stages_rev.push(Stage::Take(count_literal(&args[0], 0)?)),
                         ("skip", 1) => stages_rev.push(Stage::Skip(count_literal(&args[0], 0)?)),
                         ("step_by", 1) => {
-                            stages_rev.push(Stage::StepBy(count_literal(&args[0], 1)?));
+                            let step = match count_literal(&args[0], 1) {
+                                Some(step) => StepCount::Literal(step),
+                                None if is_i64(self.tcx, args[0].ty) => {
+                                    StepCount::Computed(args[0].clone(), "")
+                                }
+                                None => return None,
+                            };
+                            stages_rev.push(Stage::StepBy(step));
                         }
                         ("zip", 1) => stages_rev.push(Stage::Zip(self.zip_source(&args[0])?)),
                         ("take_while", 1) => {
@@ -612,6 +685,7 @@ impl Fuser<'_> {
             Source::Bytes { base, .. } => Source::Bytes { base, reversed },
         };
         stages_rev.reverse();
+        name_computed_steps(&mut stages_rev, reversed, eager)?;
         Some((Walk::Counted(source), stages_rev, eager))
     }
 
@@ -884,7 +958,13 @@ impl Fuser<'_> {
         }
         let i64_ty = self.tcx.int_ty(IntTy::I64);
         let mut elem_ty = self.walk_elem_ty(&walk);
-        for stage in &stages_rev {
+        // A last `map` feeding `collect` builds each element afresh and hands
+        // it straight to `push`, as the loop written by hand does, so its
+        // element may be any value; every element walked before it stays a
+        // plain value.
+        let collects_mapped = matches!(terminal, Terminal::Collect)
+            && matches!(stages_rev.last(), Some(Stage::Map(_)));
+        for (at, stage) in stages_rev.iter().enumerate() {
             elem_ty = match stage {
                 Stage::Map(f) => {
                     let HirExprKind::Closure { body, .. } = &f.kind else {
@@ -910,11 +990,12 @@ impl Fuser<'_> {
                 | Stage::TakeWhile(_)
                 | Stage::SkipWhile(_) => elem_ty,
             };
-            if !is_walked_elem(self.tcx, elem_ty) {
+            let built_for_collect = collects_mapped && at + 1 == stages_rev.len();
+            if !built_for_collect && !is_walked_elem(self.tcx, elem_ty) {
                 return None;
             }
         }
-        if !is_walked_elem(self.tcx, elem_ty) {
+        if !collects_mapped && !is_walked_elem(self.tcx, elem_ty) {
             return None;
         }
         let result_ty = self.chain_result_ty(&terminal, expr_ty, elem_ty)?;
@@ -1050,6 +1131,19 @@ impl Fuser<'_> {
             let s = self.let_stmt(&end_name, false, i64_ty, end, span);
             stmts.push(s);
         }
+        let mut stages = stages;
+        let walk = ForwardWalk {
+            counter: &counter,
+            bound: &end_name,
+            inclusive,
+            reversed,
+        };
+        let collected = (&terminal, stages.as_slice());
+        stmts.extend(self.collect_reserve(collected, &acc, result_ty, &walk, span));
+        let steps_first = terminal.steps_first();
+        let (stride, more) =
+            self.forward_walk_bindings(&walk, steps_first, &mut stages, &mut stmts, span);
+        let (stride, more) = (stride.as_deref(), more.as_deref());
         self.terminal_bindings(&terminal, &acc, result_ty, &mut stmts, span);
         let steps = self.stage_steps(&stages, &mut stmts, span);
         let shape = LoopShape {
@@ -1057,6 +1151,8 @@ impl Fuser<'_> {
             bound: &end_name,
             inclusive,
             reversed,
+            stride,
+            more,
         };
         let while_expr = self.build_while(&shape, read, &steps, &terminal, &acc, result_ty, span);
         let s = self.expr_stmt(while_expr, span);
@@ -1317,10 +1413,16 @@ impl Fuser<'_> {
                             counter,
                             count: *count,
                         },
-                        Stage::StepBy(step) => Step::Stride {
+                        Stage::StepBy(StepCount::Literal(step)) => Step::Stride {
                             counter,
                             step: *step,
                         },
+                        // `chain_source` admits a computed step only as the
+                        // first stage over a forward walk, and `build` takes
+                        // that stage off as the walk's stride.
+                        Stage::StepBy(StepCount::Computed(..)) => {
+                            unreachable!("a computed step is the walk's stride")
+                        }
                         _ => Step::Enumerate { counter },
                     }
                 }
@@ -1411,9 +1513,10 @@ impl Fuser<'_> {
         // A loop body may `continue`, which skips everything after it in the
         // turn, so the counter steps before the body runs. The element is
         // read into a binding first, since a range's element is the counter.
-        let (step_first, label) = match terminal {
-            Terminal::Loop { label, .. } => (true, label.clone()),
-            _ => (false, None),
+        let step_first = terminal.steps_first();
+        let label = match terminal {
+            Terminal::Loop { label, .. } => label.clone(),
+            _ => None,
         };
         let value = self.elem_value(&read, shape.counter, span);
         let elem_ty = value.ty;
@@ -1426,24 +1529,28 @@ impl Fuser<'_> {
             self.path(&elem_name, elem_ty, span)
         };
         if step_first && !shape.reversed {
-            let up = self.step_stmt(shape.counter, HirBinaryOp::Add, span);
+            let up = self.advance_stmt(shape, span);
             body_stmts.push(up);
         }
         body_stmts.extend(self.build_body(steps, 0, elem, terminal, acc, result_ty, span));
         if !shape.reversed && !step_first {
-            let up = self.step_stmt(shape.counter, HirBinaryOp::Add, span);
+            let up = self.advance_stmt(shape, span);
             body_stmts.push(up);
         }
         let body_block = self.block(body_stmts, None, unit_ty, span);
 
-        let cmp_op = match (shape.reversed, shape.inclusive) {
-            (true, _) => HirBinaryOp::Gt,
-            (false, true) => HirBinaryOp::Le,
-            (false, false) => HirBinaryOp::Lt,
+        let cond = if let Some(more) = shape.more {
+            self.path(more, bool_ty, span)
+        } else {
+            let cmp_op = match (shape.reversed, shape.inclusive) {
+                (true, _) => HirBinaryOp::Gt,
+                (false, true) => HirBinaryOp::Le,
+                (false, false) => HirBinaryOp::Lt,
+            };
+            let lhs = self.path(shape.counter, i64_ty, span);
+            let rhs = self.path(shape.bound, i64_ty, span);
+            self.binary(cmp_op, lhs, rhs, bool_ty, span)
         };
-        let lhs = self.path(shape.counter, i64_ty, span);
-        let rhs = self.path(shape.bound, i64_ty, span);
-        let cond = self.binary(cmp_op, lhs, rhs, bool_ty, span);
         self.expr(
             unit_ty,
             span,
@@ -1769,6 +1876,259 @@ impl Fuser<'_> {
         let value = self.binary(op, read, one, i64_ty, span);
         let place = self.path(name, i64_ty, span);
         self.assign_stmt(place, value, span)
+    }
+
+    /// Binds, ahead of a forward walk, the stride a leading `step_by` sets
+    /// (taking that stage off `stages`) and the `more` flag a walk that could
+    /// step past `i64::MAX` runs while: an inclusive one, or a strided one
+    /// that `steps_first`, before a body that may `continue`. Answers the two
+    /// bindings' names.
+    fn forward_walk_bindings(
+        &mut self,
+        walk: &ForwardWalk<'_>,
+        steps_first: bool,
+        stages: &mut Vec<Stage>,
+        stmts: &mut Vec<HirStmt>,
+        span: Span,
+    ) -> (Option<String>, Option<String>) {
+        if walk.reversed {
+            return (None, None);
+        }
+        let stride = if matches!(stages.first(), Some(Stage::StepBy(_))) {
+            let Stage::StepBy(step) = stages.remove(0) else {
+                unreachable!("the first stage was matched as a `step_by` above")
+            };
+            let name = self.temp_name("stride");
+            self.bind_stride(&name, step, stmts, span);
+            Some(name)
+        } else {
+            None
+        };
+        let flagged = if stride.is_some() {
+            steps_first
+        } else {
+            walk.inclusive
+        };
+        if !flagged {
+            return (stride, None);
+        }
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let bool_ty = self.tcx.bool_ty();
+        let op = if walk.inclusive {
+            HirBinaryOp::Le
+        } else {
+            HirBinaryOp::Lt
+        };
+        let lhs = self.path(walk.counter, i64_ty, span);
+        let rhs = self.path(walk.bound, i64_ty, span);
+        let nonempty = self.binary(op, lhs, rhs, bool_ty, span);
+        let more = self.temp_name("more");
+        let s = self.let_stmt(&more, true, bool_ty, nonempty, span);
+        stmts.push(s);
+        (stride, Some(more))
+    }
+
+    /// Binds a leading `step_by`'s step as `name` ahead of the loop; a
+    /// computed one panics below one, as the runtime adapter does.
+    fn bind_stride(&mut self, name: &str, step: StepCount, stmts: &mut Vec<HirStmt>, span: Span) {
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let (value, message) = match step {
+            StepCount::Literal(step) => (self.int_lit(step, i64_ty, span), None),
+            StepCount::Computed(expr, message) => (expr, Some(message)),
+        };
+        let s = self.let_stmt(name, false, i64_ty, value, span);
+        stmts.push(s);
+        if let Some(message) = message {
+            let bool_ty = self.tcx.bool_ty();
+            let never = self.tcx.never();
+            let string_ty = self.tcx.string_ty();
+            let read = self.path(name, i64_ty, span);
+            let one = self.int_lit(1, i64_ty, span);
+            let below = self.binary(HirBinaryOp::Lt, read, one, bool_ty, span);
+            let text = self.expr(
+                string_ty,
+                span,
+                HirExprKind::Literal(HirLiteral::String(message.to_string())),
+            );
+            let callee = self.path("panic", never, span);
+            let raise = self.expr(
+                never,
+                span,
+                HirExprKind::Call {
+                    callee: Box::new(callee),
+                    args: vec![text],
+                },
+            );
+            let raise = self.expr_stmt(raise, span);
+            let check = self.if_stmt(below, vec![raise], None, span);
+            stmts.push(check);
+        }
+    }
+
+    /// The forward step past the current element. A walk with a `more` flag
+    /// steps only when a next element exists, and clears the flag otherwise,
+    /// so the counter never passes `i64::MAX`:
+    /// `if has_next { counter += 1 } else { more = false }`. A strided walk
+    /// tests the room left to its bound instead, and without a flag ends the
+    /// loop there: `if last { break } else { counter +%= stride }`.
+    fn advance_stmt(&mut self, shape: &LoopShape<'_>, span: Span) -> HirStmt {
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let bool_ty = self.tcx.bool_ty();
+        let counter = shape.counter;
+        let Some(stride) = shape.stride else {
+            let Some(more) = shape.more else {
+                return self.step_stmt(counter, HirBinaryOp::Add, span);
+            };
+            // Below the bound, one more step stays within it.
+            let lhs = self.path(counter, i64_ty, span);
+            let rhs = self.path(shape.bound, i64_ty, span);
+            let has_next = self.binary(HirBinaryOp::Lt, lhs, rhs, bool_ty, span);
+            let advance = self.step_stmt(counter, HirBinaryOp::Add, span);
+            let exhausted = self.clear_flag(more, span);
+            return self.if_stmt(has_next, vec![advance], Some(vec![exhausted]), span);
+        };
+        let last = self.last_strided_element(shape, stride, span);
+        let read = self.path(counter, i64_ty, span);
+        let by = self.path(stride, i64_ty, span);
+        let next = self.wrapping_call("__gos_wrapping_add", read, by, i64_ty, span);
+        let place = self.path(counter, i64_ty, span);
+        let advance = self.assign_stmt(place, next, span);
+        let end = if let Some(more) = shape.more {
+            self.clear_flag(more, span)
+        } else {
+            let unit_ty = self.tcx.unit();
+            let brk = self.expr(
+                unit_ty,
+                span,
+                HirExprKind::Break {
+                    value: None,
+                    label: None,
+                },
+            );
+            self.expr_stmt(brk, span)
+        };
+        self.if_stmt(last, vec![end], Some(vec![advance]), span)
+    }
+
+    /// Whether the counter, inside its bound, is a strided walk's last
+    /// element: the room to the bound, which fits a `u64` exactly however
+    /// far apart the two are, is below the stride (inclusive) or at most it
+    /// (exclusive). One wrapping subtraction and one unsigned compare, which
+    /// leaves the walk a counted loop.
+    fn last_strided_element(&mut self, shape: &LoopShape<'_>, stride: &str, span: Span) -> HirExpr {
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let u64_ty = self.tcx.int_ty(IntTy::U64);
+        let bool_ty = self.tcx.bool_ty();
+        let bound = self.path(shape.bound, i64_ty, span);
+        let counter = self.path(shape.counter, i64_ty, span);
+        let room = self.wrapping_call("__gos_wrapping_sub", bound, counter, i64_ty, span);
+        let room = self.expr(
+            u64_ty,
+            span,
+            HirExprKind::Cast {
+                value: Box::new(room),
+                ty: u64_ty,
+            },
+        );
+        let step = self.path(stride, i64_ty, span);
+        let step = self.expr(
+            u64_ty,
+            span,
+            HirExprKind::Cast {
+                value: Box::new(step),
+                ty: u64_ty,
+            },
+        );
+        let op = if shape.inclusive {
+            HirBinaryOp::Lt
+        } else {
+            HirBinaryOp::Le
+        };
+        self.binary(op, room, step, bool_ty, span)
+    }
+
+    /// `more = false`.
+    fn clear_flag(&mut self, more: &str, span: Span) -> HirStmt {
+        let bool_ty = self.tcx.bool_ty();
+        let flag = self.path(more, bool_ty, span);
+        let done = self.bool_lit(false, span);
+        self.assign_stmt(flag, done, span)
+    }
+
+    /// `let n = high - low (+ 1); if n > 0 { acc.reserve(n) }`: a `collect`
+    /// whose every element comes from one walked element reserves the walk's
+    /// length up front, as `Vec::with_capacity` would. The count wraps, so a
+    /// walk longer than any `Vec` can hold reserves nothing rather than fail.
+    fn collect_reserve(
+        &mut self,
+        (terminal, stages): (&Terminal, &[Stage]),
+        acc: &str,
+        acc_ty: Ty,
+        walk: &ForwardWalk<'_>,
+        span: Span,
+    ) -> Vec<HirStmt> {
+        if !matches!(terminal, Terminal::Collect)
+            || !stages.iter().all(|stage| matches!(stage, Stage::Map(_)))
+        {
+            return Vec::new();
+        }
+        let (low, high) = if walk.reversed {
+            (walk.bound, walk.counter)
+        } else {
+            (walk.counter, walk.bound)
+        };
+        let inclusive = walk.inclusive;
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let bool_ty = self.tcx.bool_ty();
+        let unit_ty = self.tcx.unit();
+        let high = self.path(high, i64_ty, span);
+        let low = self.path(low, i64_ty, span);
+        let mut count = self.wrapping_call("__gos_wrapping_sub", high, low, i64_ty, span);
+        if inclusive {
+            let one = self.int_lit(1, i64_ty, span);
+            count = self.wrapping_call("__gos_wrapping_add", count, one, i64_ty, span);
+        }
+        let n = self.temp_name("n");
+        let bind = self.let_stmt(&n, false, i64_ty, count, span);
+        let read = self.path(&n, i64_ty, span);
+        let zero = self.int_lit(0, i64_ty, span);
+        let positive = self.binary(HirBinaryOp::Gt, read, zero, bool_ty, span);
+        let receiver = self.path(acc, acc_ty, span);
+        let read = self.path(&n, i64_ty, span);
+        let reserve = self.expr(
+            unit_ty,
+            span,
+            HirExprKind::MethodCall {
+                receiver: Box::new(receiver),
+                name: Ident::new("reserve"),
+                args: vec![read],
+                owner: None,
+            },
+        );
+        let reserve = self.expr_stmt(reserve, span);
+        vec![bind, self.if_stmt(positive, vec![reserve], None, span)]
+    }
+
+    /// `lhs.method(rhs)` for one of the wrapping integer operators, which
+    /// every tier lowers at the operands' width.
+    fn wrapping_call(
+        &mut self,
+        method: &str,
+        lhs: HirExpr,
+        rhs: HirExpr,
+        ty: Ty,
+        span: Span,
+    ) -> HirExpr {
+        self.expr(
+            ty,
+            span,
+            HirExprKind::MethodCall {
+                receiver: Box::new(lhs),
+                name: Ident::new(method),
+                args: vec![rhs],
+                owner: None,
+            },
+        )
     }
 
     /// `if cond { break }` on the fused loop.
@@ -2485,6 +2845,31 @@ fn range_source(tcx: &TyCtxt, expr: &HirExpr) -> Option<Source> {
 /// An integer literal count of at least `min`. A computed count keeps the
 /// runtime adapter, which checks it when the chain is built and panics on one
 /// out of range.
+/// Gives each computed `step_by` the panic message of the adapter it stands
+/// for: the eager `Vec::step_by` or the lazy `iter::step_by`. A computed step
+/// advances the counter of a forward walk, so it can only be the first stage
+/// over one; `None` otherwise.
+fn name_computed_steps(stages: &mut [Stage], reversed: bool, eager: bool) -> Option<()> {
+    for (at, stage) in stages.iter_mut().enumerate() {
+        if let Stage::StepBy(StepCount::Computed(_, message)) = stage {
+            if at != 0 || reversed {
+                return None;
+            }
+            *message = if eager {
+                "Vec::step_by: count must be positive"
+            } else {
+                "iter::step_by: step must be positive"
+            };
+        }
+    }
+    Some(())
+}
+
+/// Whether `stage` is a `step_by` whose step is computed.
+fn is_computed_step(stage: &Stage) -> bool {
+    matches!(stage, Stage::StepBy(StepCount::Computed(..)))
+}
+
 fn count_literal(expr: &HirExpr, min: i64) -> Option<i64> {
     let HirExprKind::Literal(HirLiteral::Int(text)) = &expr.kind else {
         return None;

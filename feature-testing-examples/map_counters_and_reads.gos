@@ -1,0 +1,111 @@
+// Map counters and reads keep each value's own type: `inc` adds at the
+// value's width with one probe of the table, a counter written as
+// `insert(k, get_or(k, 0) + by)` and its qualified spelling count the same,
+// and `get_or`, `or_insert`, and `get(k).unwrap_or(d)` answer the value as
+// the type the map holds, whatever that type is.
+
+struct P { x: i64, name: String }
+
+enum K { A, B(i64) }
+
+fn show(k: K) -> i64 {
+    match k {
+        K::B(v) => v
+        K::A => -1
+    }
+}
+
+fn narrow_counts(n: i64) -> Map<u32, i32> {
+    let mut m: Map<u32, i32> = Map::new()
+    for i in 0..n {
+        m.inc((i % 3) as% u32, i as% i32)
+    }
+    m
+}
+
+fn tallied(words: Vec<String>) -> Map<String, i64> {
+    let mut m: Map<String, i64> = Map::new()
+    for w in words {
+        m.insert(w, m.get_or(w, 0) + 1)
+    }
+    m
+}
+
+fn weighted(n: i64) -> Map<i64, f64> {
+    let mut m: Map<i64, f64> = Map::new()
+    for i in 0..n {
+        m.insert(i % 2, m.get_or(i % 2, 0.5) + 0.25)
+    }
+    m
+}
+
+fn main() {
+    let nc = narrow_counts(10)
+    println(f"{nc[0]} {nc[1]} {nc[2]} {nc.len()}")
+    let t = tallied(#["a", "b", "a", "c", "a"])
+    println(f"{t["a"]} {t["b"]} {t["c"]} {t.len()}")
+    let wt = weighted(5)
+    println(f"{wt[0]} {wt[1]}")
+    let mut a: Map<u32, i32> = Map::new()
+    a.insert(1, -5)
+    println(f"{a.inc(1)} {a.inc(1, 10)} {a.inc(2, -3)} {a[1]} {a[2]} {a.len()}")
+    let mut b: Map<String, u8> = Map::new()
+    println(f"{b.inc("x", 250)} {b.inc("x", 5)} {b.len()}")
+    let mut c: Map<char, i8> = Map::new()
+    println(f"{c.inc('q', -128)} {c.inc('r')}")
+
+    let mut q: Map<i64, i64> = Map::new()
+    let d = q.insert(5, q.get_or(5, 0) + 2)
+    let e = q.insert(5, q.get_or(5, 0) + 2)
+    q.insert(6, q.get_or(6, 0) + 3)
+    q.insert(6, q.get_or(6, 0) + 3)
+    q.insert(7, q.get_or(7, 5) + 1)
+    println(f"{d:?} {e:?} {q[5]} {q[6]} {q[7]}")
+    let mut w: Map<String, i16> = Map::new()
+    let k = "z"
+    w.insert(k, w.get_or(k, 0) + 32000)
+    w.insert(k, w.get_or(k, 0) + 700)
+    println(w[k])
+
+    let mut n: Map<u32, i64> = Map::new()
+    Map::insert(n, 1, 5)
+    println(f"{Map::get_or(n, 1, 0)} {Map::len(n)} {Map::contains_key(n, 1)}")
+    println(f"{Map::inc(n, 1)} {Map::inc(n, 1, 4)} {Map::or_insert(n, 2, 9)} {n[1]}")
+    let mut s: Set<i64> = Set::new()
+    Set::insert(s, 3)
+    println(f"{Set::contains(s, 3)} {Set::len(s)}")
+
+    let mut f: Map<i64, f64> = Map::new()
+    f.insert(3, 1.5)
+    f.insert(3, f.get_or(3, 0.0) + 2.25)
+    println(f"{f[3]} {f.get_or(4, 2.5)} {f.or_insert(5, 0.25)} {f.get(3).unwrap_or(0.0)}")
+    let mut g: Map<String, f32> = Map::new()
+    g.insert("a", 1.25)
+    println(f"{g.get_or("a", 0.0) + 1.0} {g.or_insert("b", 0.5) + 1.0}")
+    let mut flags: Map<i64, bool> = Map::new()
+    flags.insert(1, true)
+    println(f"{flags.get_or(1, false)} {flags.get_or(2, false)} {flags.get(1).unwrap_or(false)}")
+    let mut letters: Map<i64, char> = Map::new()
+    letters.insert(1, 'x')
+    println(f"{letters.get_or(1, '-')}{letters.get_or(2, '-')}{letters.get(2).unwrap_or('+')}")
+    let mut big: Map<i64, u64> = Map::new()
+    big.insert(1, 18446744073709551615)
+    println(f"{big.get_or(1, 0)} {big.or_insert(1, 0)} {big.get(2).unwrap_or(1)}")
+
+    let mut kinds: Map<i64, K> = Map::new()
+    kinds.insert(1, K::B(5))
+    let got = kinds.get_or(1, K::A)
+    let missing = kinds.get_or(2, K::B(9))
+    println(f"{show(got)} {show(missing)} {show(kinds.or_insert(3, K::B(4)))} {show(kinds.get(4).unwrap_or(K::A))}")
+    let mut people: Map<String, P> = Map::new()
+    people.insert("a", P { x: 3, name: "pa" })
+    let here = people.get_or("a", P { x: 0, name: "d" })
+    let gone = people.get_or("b", P { x: 1, name: "dd" })
+    println(f"{here.x} {here.name} {gone.x} {gone.name} {people.len()}")
+    let mut opts: Map<i64, Option<i64>> = Map::new()
+    opts.insert(1, Some(4))
+    println(f"{opts.get_or(1, None):?} {opts.get_or(2, Some(6)):?}")
+    let mut names: Map<String, String> = Map::new()
+    names.insert("a", "apple")
+    println(f"{names.get("a").unwrap_or("none")} {names.get("z").unwrap_or("none")}")
+}

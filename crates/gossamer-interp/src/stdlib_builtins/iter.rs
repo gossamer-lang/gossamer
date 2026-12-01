@@ -713,6 +713,8 @@ pub(crate) fn note_vec_structural_mutation(value: &Value) {
         Value::Array(items) => Arc::as_ptr(items) as usize,
         Value::IntArray(items) => Arc::as_ptr(items) as usize,
         Value::FloatVec(items) => Arc::as_ptr(items) as usize,
+        Value::CharVec(items) => Arc::as_ptr(items) as usize,
+        Value::BoolVec(items) => Arc::as_ptr(items) as usize,
         _ => return,
     };
     if !lazy_vec_source_is_borrowed(source_id) {
@@ -1478,6 +1480,19 @@ fn non_negative_count(args: &[Value], index: usize, name: &str) -> RuntimeResult
     usize::try_from(raw).map_err(|_| RuntimeError::Arithmetic(format!("{name}: count too large")))
 }
 
+/// The step of a `step_by`, which panics below one as the compiled tiers'
+/// adapters do: `{name}: {noun} must be positive`.
+fn positive_step(args: &[Value], index: usize, name: &str, noun: &str) -> RuntimeResult<usize> {
+    match args.get(index).and_then(value_to_int) {
+        Some(raw) if raw > 0 => usize::try_from(raw)
+            .map_err(|_| RuntimeError::Arithmetic(format!("{name}: {noun} too large"))),
+        Some(_) => Err(RuntimeError::Panic(format!(
+            "{name}: {noun} must be positive"
+        ))),
+        None => Err(RuntimeError::Type(format!("{name}: {noun} must be i64"))),
+    }
+}
+
 fn positive_count(args: &[Value], index: usize, name: &str) -> RuntimeResult<usize> {
     let raw = non_negative_count(args, index, name)?;
     if raw == 0 {
@@ -1673,7 +1688,7 @@ pub(crate) fn builtin_iterator_chunks_method(args: &[Value]) -> RuntimeResult<Va
 /// a step below 1 is treated as 1 (total, tier-identical).
 pub(crate) fn builtin_vec_step_by_method(args: &[Value]) -> RuntimeResult<Value> {
     let xs = collect_array(args.first().unwrap_or(&Value::Unit));
-    let step = positive_count(args, 1, "Vec::step_by")?;
+    let step = positive_step(args, 1, "Vec::step_by", "count")?;
     let out: Vec<Value> = xs.iter().step_by(step).cloned().collect();
     Ok(Value::Array(Arc::new(out)))
 }
@@ -1692,6 +1707,14 @@ pub(crate) fn builtin_iter_collect(args: &[Value]) -> RuntimeResult<Value> {
             let out = arr.iter().copied().map(Value::Float).collect();
             Value::Array(Arc::new(out))
         }
+        Value::CharVec(arr) => {
+            let out = arr.iter().copied().map(Value::Char).collect();
+            Value::Array(Arc::new(out))
+        }
+        Value::BoolVec(arr) => {
+            let out = arr.iter().copied().map(Value::Bool).collect();
+            Value::Array(Arc::new(out))
+        }
         other => Value::Array(Arc::new(collect_array(other))),
     })
 }
@@ -1707,7 +1730,7 @@ pub(crate) fn builtin_iter_empty(_args: &[Value]) -> RuntimeResult<Value> {
 }
 
 pub(crate) fn builtin_iter_step_by(args: &[Value]) -> RuntimeResult<Value> {
-    let step = positive_count(args, 0, "iter::step_by")?;
+    let step = positive_step(args, 0, "iter::step_by", "step")?;
     if matches!(args.get(1), Some(Value::LazyIter(_))) {
         return Ok(new_lazy_iter(LazyIterState::StepBy {
             upstream: lazy_source(args.get(1).unwrap_or(&Value::Unit)),
@@ -1728,6 +1751,8 @@ pub(crate) fn builtin_iter_count(args: &[Value]) -> RuntimeResult<Value> {
         Some(Value::Array(arr)) => arr.len(),
         Some(Value::IntArray(arr)) => arr.len(),
         Some(Value::FloatVec(arr)) => arr.len(),
+        Some(Value::CharVec(arr)) => arr.len(),
+        Some(Value::BoolVec(arr)) => arr.len(),
         _ => 0,
     };
     Ok(Value::Int(n as i64))

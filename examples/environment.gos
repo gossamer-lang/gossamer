@@ -6,7 +6,7 @@
  * missing.
  */
 
-use std::{env, iter}
+use std::env
 
 fn report_env(name: String) {
     match env::var(name) {
@@ -23,7 +23,7 @@ for i in 0..args.len() {
 
 println("\nenvironment (selected):")
 let env_vars = #["PATH", "HOME", "USER", "GOSSAMER_DEBUG"]
-env_vars |> |v| iter::for_each(v, |name| report_env(name))
+env_vars.for_each(|name| report_env(name))
 
 match env::current_dir() {
     Ok(dir) => println(f"\ncwd: {dir}")

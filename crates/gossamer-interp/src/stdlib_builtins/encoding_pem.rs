@@ -326,6 +326,8 @@ pub(crate) fn collect_array(v: &Value) -> Vec<Value> {
         Value::Array(arr) => arr.as_ref().clone(),
         Value::IntArray(arr) => arr.iter().map(|&n| Value::Int(n)).collect(),
         Value::FloatVec(arr) => arr.iter().map(|&f| Value::Float(f)).collect(),
+        Value::CharVec(arr) => arr.iter().map(|&c| Value::Char(c)).collect(),
+        Value::BoolVec(arr) => arr.iter().map(|&b| Value::Bool(b)).collect(),
         Value::FloatArray(_) => v.float_array_elems(),
         // Byte-packed storage holds a `u8` sequence, whose elements are
         // integers like any other numeric sequence's.

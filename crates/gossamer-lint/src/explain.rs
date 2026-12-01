@@ -323,6 +323,63 @@ pub fn lint_explanation(id: &str) -> Option<&'static str> {
             `counter.update(|value| ..)` and drop the `Mutex`. A section that\n\
             also does other work, such as writing a file, is not reported."
         }
+        "iter_function" => {
+            "A call of a `std::iter` function that is the method of the same name on\n\
+            its first argument: `iter::map(xs, f)` is `xs.map(f)`, and\n\
+            `xs |> |v| iter::filter(v, p)` is `xs.filter(p)`. The language\n\
+            writes these pipelines one way, as method chains, so a reader\n\
+            meets one vocabulary. `iter::range(a, b)` is `(a..b).collect()`.\n\
+            `gos check --fix` rewrites each call. The `iter::` spellings are\n\
+            to be removed in a later release; `iter::once`, `iter::empty`,\n\
+            `iter::repeat`, `iter::sort_by`, and `iter::sort_by_key`, which have\n\
+            no method twin, stay."
+        }
+        "min_max_function" => {
+            "`max`, `min`, or `clamp` written as a free function: `max(a, b)`,\n\
+            `math::max(x, y)`. Each is a method of the value it bounds,\n\
+            `a.max(b)`, `x.clamp(lo, hi)`, which works on every number type,\n\
+            where `math::max` takes only `f64`. `gos check --fix` rewrites each\n\
+            call."
+        }
+        "json_alias" => {
+            "`to_json(v)` or `from_json::<T>(text)` (and the TOML and YAML twins),\n\
+            the prelude names for `json::encode(v)` and `json::decode::<T>(text)`.\n\
+            The language spells serde one way, through the format's module.\n\
+            `gos check --fix` rewrites a call in a file that imports the module."
+        }
+        "empty_collection_new" => {
+            "An empty `Vec`, `Map`, or `Set` built with `Vec::new()`, `Map::new()`,\n\
+            or `Set::new()`. Each has a literal, `#[]`, `{}`, and `#{}`, which is\n\
+            the one spelling of an empty one. `with_capacity` asks for something\n\
+            more and is not reported, nor is `T::new()` of a collection with no\n\
+            literal (`Queue`, `Stack`, `Deque`, the heaps, the `BTree` types)."
+        }
+        "qualified_method_call" => {
+            "A collection's method called through its type: `Map::insert(m, k, v)`,\n\
+            `Vec::len(xs)`. At an ordinary call site that is the method call\n\
+            `m.insert(k, v)`, which is how the language writes it. The qualified\n\
+            form stays for a method passed as a value. `gos check --fix`\n\
+            rewrites each call."
+        }
+        "counter_insert" => {
+            "A count kept with `m.insert(k, m.get_or(k, 0) + by)`. That is a\n\
+            counter, written `m.inc(k)` or `m.inc(k, by)`, which reads and writes\n\
+            the entry once and checks the count against overflow in the map's\n\
+            value type. Only a statement whose answer is unused is reported, as\n\
+            `insert` answers the value it replaced and `inc` the new count."
+        }
+        "field_shorthand" => {
+            "A struct literal field filled from the binding of its own name and\n\
+            written twice: `Point { x: x, y: y }`. The shorthand `Point { x, y }`\n\
+            is the one spelling. `gos check --fix` rewrites each field."
+        }
+        "split_imports" => {
+            "A file whose imports are several `use` declarations side by side.\n\
+            One `use { .. }` holds them all, which is the one layout:\n\
+            `use {std::{env, fs}, util::add}`, one entry per line once it\n\
+            passes 100 columns. Imports separated by a comment, or under a\n\
+            `#[cfg(..)]`, are left as written. `gos check --fix` merges them."
+        }
         "day_duration" => {
             "A whole number of days, as a `Duration`, added to or taken from a\n\
             `time::Time`: `t + Duration::from_secs(86_400)`. A `Duration` is\n\

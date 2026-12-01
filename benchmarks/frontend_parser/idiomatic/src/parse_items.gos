@@ -1,13 +1,15 @@
 // Items, attributes, `use` declarations, and the file entry: what
 // `gossamer_parse`'s `items.rs`, `use_decls.rs`, and `lib.rs` parse.
 
-use ast::{Attribute, Attrs, ConstDecl, EnumDecl, EnumRepr, EnumVariant, Expr, ExprKind, FileId, FnDecl, FnParam, Generics, Ident, ImplDecl, ImplItem, Item, ItemKind, Literal, ModBody, ModDecl, ModulePath, Mutability, NamedArg, NodeId, PathExpr, Receiver, SourceFile, Span, StaticDecl, Stmt, StructBody, StructDecl, StructField, TraitBound, TraitDecl, TraitItem, TupleField, Type, TypeAliasDecl, TypeKind, TypePath, UseDecl, UseListEntry, UseTarget, Visibility}
-use lex
-use parse
-use parse::Parser
-use parse_expr
-use parse_format
-use parse_stmt
+use {
+    ast::{Attribute, Attrs, ConstDecl, EnumDecl, EnumRepr, EnumVariant, Expr, ExprKind, FileId, FnDecl, FnParam, Generics, Ident, ImplDecl, ImplItem, Item, ItemKind, Literal, ModBody, ModDecl, ModulePath, Mutability, NamedArg, NodeId, PathExpr, Receiver, SourceFile, Span, StaticDecl, Stmt, StructBody, StructDecl, StructField, TraitBound, TraitDecl, TraitItem, TupleField, Type, TypeAliasDecl, TypeKind, TypePath, UseDecl, UseListEntry, UseTarget, Visibility}
+    lex
+    parse
+    parse::Parser
+    parse_expr
+    parse_format
+    parse_stmt
+}
 
 /// The raw tree of `source`, before package features are settled.
 pub fn parse_source_file(source: String, file: u32) -> (SourceFile, Vec<parse::Diag>) {
@@ -41,8 +43,8 @@ pub fn parse_source_file(source: String, file: u32) -> (SourceFile, Vec<parse::D
     let sf = SourceFile {
         file: FileId(file),
         attrs: file_attrs,
-        uses: uses,
-        items: items,
+        uses,
+        items,
         top_level_stmts: stmts,
         next_node_id: p.next_id as u32,
         named_args: p.named,
@@ -121,7 +123,7 @@ pub fn parse_attrs(p: &mut Parser) -> Attrs {
         }
         outer.push(attribute)
     }
-    Attrs { outer: outer, inner: #[] }
+    Attrs { outer, inner: #[] }
 }
 
 fn parse_file_attrs(p: &mut Parser) -> Attrs {
@@ -132,7 +134,7 @@ fn parse_file_attrs(p: &mut Parser) -> Attrs {
         }
         inner.push(attribute)
     }
-    Attrs { outer: #[], inner: inner }
+    Attrs { outer: #[], inner }
 }
 
 fn parse_attribute(p: &mut Parser) -> Option<Attribute> {
@@ -165,7 +167,7 @@ fn parse_attribute(p: &mut Parser) -> Option<Attribute> {
         None
     }
     parse::expect(p, parse::P_RBRACKET)
-    Some(Attribute { path: path, tokens: tokens })
+    Some(Attribute { path, tokens })
 }
 
 fn has_word(attrs: Attrs, name: String) -> bool {
@@ -264,7 +266,7 @@ fn parse_extern_block(p: &mut Parser, start_span: Span, block_attrs: Attrs) -> V
         let end = parse::last_span(p)
         let span = parse::join(p, item_start, end)
         let id = parse::alloc(p)
-        items.push(Item { id: id, span: span, attrs: attrs, visibility: visibility, kind: ItemKind::Fn(decl) })
+        items.push(Item { id, span, attrs, visibility, kind: ItemKind::Fn(decl) })
     }
     parse::expect(p, parse::P_RBRACE)
     if items.len() == 0 {
@@ -290,11 +292,11 @@ fn parse_foreign_type(p: &mut Parser, item_start: Span, attrs_in: Attrs, visibil
         }
     }
     attrs.outer.push(Attribute { path: parse::path_single("__gos_foreign_type"), tokens: None })
-    let decl = StructDecl { name: name, generics: parse::empty_generics(), where_clause: parse::empty_where(), body: StructBody::Unit, traits: #[], items: #[] }
+    let decl = StructDecl { name, generics: parse::empty_generics(), where_clause: parse::empty_where(), body: StructBody::Unit, traits: #[], items: #[] }
     let end = parse::last_span(p)
     let span = parse::join(p, item_start, end)
     let id = parse::alloc(p)
-    Item { id: id, span: span, attrs: attrs, visibility: visibility, kind: ItemKind::Struct(decl) }
+    Item { id, span, attrs, visibility, kind: ItemKind::Struct(decl) }
 }
 
 fn parse_foreign_static(p: &mut Parser, item_start: Span, attrs_in: Attrs, visibility: Visibility) -> Item {
@@ -318,9 +320,9 @@ fn parse_foreign_static(p: &mut Parser, item_start: Span, attrs_in: Attrs, visib
     let vid = parse::alloc(p)
     let value = parse::mk_expr(vid, span, placeholder)
     attrs.outer.push(Attribute { path: parse::path_single("__gos_foreign_static"), tokens: None })
-    let decl = StaticDecl { mutability: mutability, name: name, ty: ty, value: value }
+    let decl = StaticDecl { mutability, name, ty, value }
     let id = parse::alloc(p)
-    Item { id: id, span: span, attrs: attrs, visibility: visibility, kind: ItemKind::Static(decl) }
+    Item { id, span, attrs, visibility, kind: ItemKind::Static(decl) }
 }
 
 pub fn parse_item(p: &mut Parser) -> Item {
@@ -350,11 +352,11 @@ fn parse_item_after(p: &mut Parser, start_span: Span, attrs: Attrs, visibility: 
     let end_span = parse::last_span(p)
     let span = parse::join(p, start_span, end_span)
     let id = parse::alloc(p)
-    Item { id: id, span: span, attrs: attrs, visibility: visibility, kind: kind }
+    Item { id, span, attrs, visibility, kind }
 }
 
 fn unit_struct(name: Ident) -> ItemKind {
-    ItemKind::Struct(StructDecl { name: name, generics: parse::empty_generics(), where_clause: parse::empty_where(), body: StructBody::Unit, traits: #[], items: #[] })
+    ItemKind::Struct(StructDecl { name, generics: parse::empty_generics(), where_clause: parse::empty_where(), body: StructBody::Unit, traits: #[], items: #[] })
 }
 
 fn parse_declined_type_item(p: &mut Parser) -> Option<ItemKind> {
@@ -530,15 +532,15 @@ fn parse_fn_decl(p: &mut Parser, visibility: Visibility) -> FnDecl {
     FnDecl {
         attrs: parse::empty_attrs(),
         span: Span { file: start.file, start: start.start.min(end.start), end: start.end.max(end.end) },
-        is_unsafe: is_unsafe,
-        is_comptime: is_comptime,
-        visibility: visibility,
-        name: name,
-        generics: generics,
-        params: params,
-        ret: ret,
-        where_clause: where_clause,
-        body: body,
+        is_unsafe,
+        is_comptime,
+        visibility,
+        name,
+        generics,
+        params,
+        ret,
+        where_clause,
+        body,
         extern_abi: None,
     }
 }
@@ -573,7 +575,7 @@ fn parse_fn_params(p: &mut Parser) -> Vec<FnParam> {
             let _ = parse::parse_type(p)
         }
         let default = if parse::eat(p, parse::P_EQ) { Some(parse_expr::parse_expr_no_assign(p)) } else { None }
-        params.push(FnParam::Typed { pattern: pattern, ty: ty, is_comptime: is_comptime, default: default })
+        params.push(FnParam::Typed { pattern, ty, is_comptime, default })
         if p.pos == before {
             parse::bump(p)
             continue
@@ -627,11 +629,11 @@ fn parse_struct_decl(p: &mut Parser) -> StructDecl {
     if parse::at(p, parse::KW_WHERE) {
         let where_clause = parse::parse_where_clause(p)
         let body = parse_struct_body(p)
-        return StructDecl { name: name, generics: generics, where_clause: where_clause, body: body, traits: #[], items: #[] }
+        return StructDecl { name, generics, where_clause, body, traits: #[], items: #[] }
     }
     let body = parse_struct_body(p)
     let where_clause = parse::parse_where_clause(p)
-    StructDecl { name: name, generics: generics, where_clause: where_clause, body: body, traits: #[], items: #[] }
+    StructDecl { name, generics, where_clause, body, traits: #[], items: #[] }
 }
 
 fn parse_named_fields(p: &mut Parser, stop_at_item: bool) -> Vec<StructField> {
@@ -643,7 +645,7 @@ fn parse_named_fields(p: &mut Parser, stop_at_item: bool) -> Vec<StructField> {
         let name = parse_ident_required(p)
         parse::expect(p, parse::P_COLON)
         let ty = parse::parse_type(p)
-        fields.push(StructField { attrs: attrs, visibility: visibility, name: name, ty: ty, default: None })
+        fields.push(StructField { attrs, visibility, name, ty, default: None })
         if p.pos == before {
             parse::bump(p)
             continue
@@ -663,7 +665,7 @@ fn parse_tuple_fields(p: &mut Parser) -> Vec<TupleField> {
         let attrs = parse_attrs(p)
         let visibility = parse_visibility(p)
         let ty = parse::parse_type(p)
-        fields.push(TupleField { attrs: attrs, visibility: visibility, ty: ty })
+        fields.push(TupleField { attrs, visibility, ty })
         if p.pos == before {
             parse::bump(p)
             continue
@@ -697,10 +699,10 @@ fn parse_enum_decl(p: &mut Parser, packed: bool) -> EnumDecl {
     } else {
         None
     }
-    let repr = EnumRepr { packed: packed, declared_bits: declared_bits }
+    let repr = EnumRepr { packed, declared_bits }
     let where_clause = parse::parse_where_clause(p)
     if !parse::expect(p, parse::P_LBRACE) {
-        return EnumDecl { name: name, generics: generics, where_clause: where_clause, variants: #[], repr: repr, traits: #[], items: #[] }
+        return EnumDecl { name, generics, where_clause, variants: #[], repr, traits: #[], items: #[] }
     }
     let mut variants: Vec<EnumVariant> = #[]
     while !parse::at(p, parse::P_RBRACE) && !parse::at_eof(p) {
@@ -715,7 +717,7 @@ fn parse_enum_decl(p: &mut Parser, packed: bool) -> EnumDecl {
             StructBody::Unit
         }
         let discriminant = if parse::eat(p, parse::P_EQ) { Some(parse_expr::parse_expr_no_assign(p)) } else { None }
-        variants.push(EnumVariant { attrs: attrs, name: variant_name, body: body, discriminant: discriminant })
+        variants.push(EnumVariant { attrs, name: variant_name, body, discriminant })
         if p.pos == before {
             parse::bump(p)
             continue
@@ -725,7 +727,7 @@ fn parse_enum_decl(p: &mut Parser, packed: bool) -> EnumDecl {
         }
     }
     parse::expect(p, parse::P_RBRACE)
-    EnumDecl { name: name, generics: generics, where_clause: where_clause, variants: variants, repr: repr, traits: #[], items: #[] }
+    EnumDecl { name, generics, where_clause, variants, repr, traits: #[], items: #[] }
 }
 
 fn parse_enum_repr_width(p: &mut Parser) -> Option<u32> {
@@ -764,7 +766,7 @@ fn parse_trait_decl(p: &mut Parser) -> TraitDecl {
     let supertraits = if parse::eat(p, parse::P_COLON) { parse::parse_trait_bound_list(p) } else { #[] }
     let where_clause = parse::parse_where_clause(p)
     if !parse::expect(p, parse::P_LBRACE) {
-        return TraitDecl { name: name, generics: generics, supertraits: supertraits, where_clause: where_clause, items: #[] }
+        return TraitDecl { name, generics, supertraits, where_clause, items: #[] }
     }
     let mut items: Vec<TraitItem> = #[]
     while !parse::at(p, parse::P_RBRACE) && !parse::at_eof(p) {
@@ -780,7 +782,7 @@ fn parse_trait_decl(p: &mut Parser) -> TraitDecl {
             let bounds = if parse::eat(p, parse::P_COLON) { parse::parse_trait_bound_list(p) } else { #[] }
             let default = if parse::eat(p, parse::P_EQ) { Some(parse::parse_type(p)) } else { None }
             parse::eat(p, parse::P_SEMI)
-            items.push(TraitItem::TraitItemType { attrs: attrs, name: item_name, bounds: bounds, default: default })
+            items.push(TraitItem::TraitItemType { attrs, name: item_name, bounds, default })
             continue
         }
         if parse::eat(p, parse::KW_CONST) {
@@ -789,7 +791,7 @@ fn parse_trait_decl(p: &mut Parser) -> TraitDecl {
             let ty = parse::parse_type(p)
             let default = if parse::eat(p, parse::P_EQ) { Some(parse_expr::parse_expr(p)) } else { None }
             parse::eat(p, parse::P_SEMI)
-            items.push(TraitItem::Const { attrs: attrs, name: item_name, ty: ty, default: default })
+            items.push(TraitItem::Const { attrs, name: item_name, ty, default })
             continue
         }
         let mut decl = parse_fn_decl(p, Visibility::Public)
@@ -797,7 +799,7 @@ fn parse_trait_decl(p: &mut Parser) -> TraitDecl {
         items.push(TraitItem::Fn(decl))
     }
     parse::expect(p, parse::P_RBRACE)
-    TraitDecl { name: name, generics: generics, supertraits: supertraits, where_clause: where_clause, items: items }
+    TraitDecl { name, generics, supertraits, where_clause, items }
 }
 
 fn parse_impl_decl(p: &mut Parser) -> ImplDecl {
@@ -809,13 +811,13 @@ fn parse_impl_decl(p: &mut Parser) -> ImplDecl {
     if parse::eat(p, parse::KW_FOR) {
         self_ty = parse::parse_type(p)
         trait_ref = Some(match first_type.kind {
-            TypeKind::Path(path) => TraitBound { path: path, bindings: #[] },
+            TypeKind::Path(path) => TraitBound { path, bindings: #[] },
             _ => TraitBound { path: TypePath { segments: #[parse::type_segment("<error>")] }, bindings: #[] },
         })
     }
     let where_clause = parse::parse_where_clause(p)
     if !parse::expect(p, parse::P_LBRACE) {
-        return ImplDecl { generics: generics, trait_ref: trait_ref, self_ty: self_ty, where_clause: where_clause, items: #[] }
+        return ImplDecl { generics, trait_ref, self_ty, where_clause, items: #[] }
     }
     let mut items: Vec<ImplItem> = #[]
     let trait_name = match trait_ref {
@@ -829,7 +831,7 @@ fn parse_impl_decl(p: &mut Parser) -> ImplDecl {
     }
     p.impl_trait = outer_trait
     parse::expect(p, parse::P_RBRACE)
-    ImplDecl { generics: generics, trait_ref: trait_ref, self_ty: self_ty, where_clause: where_clause, items: items }
+    ImplDecl { generics, trait_ref, self_ty, where_clause, items }
 }
 
 fn parse_impl_item(p: &mut Parser) -> ImplItem {
@@ -845,7 +847,7 @@ fn parse_impl_item(p: &mut Parser) -> ImplItem {
         parse::expect(p, parse::P_EQ)
         let ty = parse::parse_type(p)
         parse::eat(p, parse::P_SEMI)
-        return ImplItem::ImplItemType { attrs: attrs, name: name, ty: ty }
+        return ImplItem::ImplItemType { attrs, name, ty }
     }
     if parse::eat(p, parse::KW_CONST) {
         let name = parse_ident_required(p)
@@ -854,7 +856,7 @@ fn parse_impl_item(p: &mut Parser) -> ImplItem {
         parse::expect(p, parse::P_EQ)
         let value = parse_expr::parse_expr(p)
         parse::eat(p, parse::P_SEMI)
-        return ImplItem::Const { attrs: attrs, name: name, ty: ty, value: value }
+        return ImplItem::Const { attrs, name, ty, value }
     }
     let mut decl = parse_fn_decl(p, visibility)
     decl.attrs = attrs
@@ -884,7 +886,7 @@ fn parse_type_alias_decl(p: &mut Parser, newtype: bool) -> TypeAliasDecl {
     }
     let ty = parse::parse_type(p)
     parse::eat(p, parse::P_SEMI)
-    TypeAliasDecl { name: name, generics: generics, ty: ty, nominal: nominal }
+    TypeAliasDecl { name, generics, ty, nominal }
 }
 
 /// `NAME = value` with the type left out: the value parses, the type is
@@ -908,14 +910,14 @@ fn parse_const_decl(p: &mut Parser) -> ConstDecl {
     let name_span = parse::peek_span(p)
     let name = parse_ident_required(p)
     if let Some((ty, value)) = recover_missing_item_type(p, name, name_span) {
-        return ConstDecl { name: name, ty: ty, value: value }
+        return ConstDecl { name, ty, value }
     }
     parse::expect(p, parse::P_COLON)
     let ty = parse::parse_type(p)
     parse::expect(p, parse::P_EQ)
     let value = parse_expr::parse_expr(p)
     parse::eat(p, parse::P_SEMI)
-    ConstDecl { name: name, ty: ty, value: value }
+    ConstDecl { name, ty, value }
 }
 
 fn parse_static_decl(p: &mut Parser) -> StaticDecl {
@@ -924,14 +926,14 @@ fn parse_static_decl(p: &mut Parser) -> StaticDecl {
     let name_span = parse::peek_span(p)
     let name = parse_ident_required(p)
     if let Some((ty, value)) = recover_missing_item_type(p, name, name_span) {
-        return StaticDecl { mutability: mutability, name: name, ty: ty, value: value }
+        return StaticDecl { mutability, name, ty, value }
     }
     parse::expect(p, parse::P_COLON)
     let ty = parse::parse_type(p)
     parse::expect(p, parse::P_EQ)
     let value = parse_expr::parse_expr(p)
     parse::eat(p, parse::P_SEMI)
-    StaticDecl { mutability: mutability, name: name, ty: ty, value: value }
+    StaticDecl { mutability, name, ty, value }
 }
 
 fn parse_mod_decl(p: &mut Parser) -> ModDecl {
@@ -941,10 +943,10 @@ fn parse_mod_decl(p: &mut Parser) -> ModDecl {
         let s = parse::peek_span(p)
         parse::bump(p)
         parse::record(p, "ModDeclSemicolon", s)
-        return ModDecl { name: name, body: ModBody::External }
+        return ModDecl { name, body: ModBody::External }
     }
     if !parse::at(p, parse::P_LBRACE) {
-        return ModDecl { name: name, body: ModBody::External }
+        return ModDecl { name, body: ModBody::External }
     }
     parse::bump(p)
     p.mod_stack.push(name.name)
@@ -975,7 +977,7 @@ fn parse_mod_decl(p: &mut Parser) -> ModDecl {
     }
     parse::expect(p, parse::P_RBRACE)
     p.mod_stack.pop()
-    ModDecl { name: name, body: ModBody::Inline(items) }
+    ModDecl { name, body: ModBody::Inline(items) }
 }
 
 pub fn parse_ident_required(p: &mut Parser) -> Ident {
@@ -1014,7 +1016,7 @@ pub fn parse_use_decl(p: &mut Parser) -> UseDecl {
     let end_span = parse::last_span(p)
     let span = parse::join(p, start_span, end_span)
     let id = parse::alloc(p)
-    UseDecl { id: id, span: span, target: target, alias: alias, list: list, module: p.mod_stack, cfg: None, glob: glob, group: None, synthetic: false }
+    UseDecl { id, span, target, alias, list, module: p.mod_stack, cfg: None, glob, group: None, synthetic: false }
 }
 
 pub fn at_attributed_use(p: &mut Parser) -> bool {
@@ -1070,7 +1072,7 @@ fn parse_project_use_target(p: &mut Parser) -> UseTarget {
     let n = raw.byte_len()
     let id = if n >= 2 && raw.starts_with("\"") && raw.ends_with("\"") { raw.substring(1, n - 1) } else { raw }
     let module = if parse::eat(p, parse::P_COLON_COLON) { Some(parse_module_path(p)) } else { None }
-    UseTarget::Project { id: id, module: module }
+    UseTarget::Project { id, module }
 }
 
 fn reject_hyphenated_use_path(p: &mut Parser) {
@@ -1098,7 +1100,7 @@ fn parse_module_path(p: &mut Parser) -> ModulePath {
         }
         segments.push(parse_use_ident(p))
     }
-    ModulePath { segments: segments }
+    ModulePath { segments }
 }
 
 fn parse_use_ident(p: &mut Parser) -> Ident {
@@ -1159,5 +1161,5 @@ fn parse_use_list_entry(p: &mut Parser, outer: Vec<Ident>, entries: &mut Vec<Use
         name = parse_use_ident(p)
     }
     let alias = if parse::eat(p, parse::KW_AS) { Some(parse_use_ident(p)) } else { None }
-    entries.push(UseListEntry { prefix: prefix, name: name, alias: alias })
+    entries.push(UseListEntry { prefix, name, alias })
 }

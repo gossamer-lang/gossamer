@@ -108,7 +108,7 @@ fn match_field_walk(body: &Body, tcx: &TyCtxt, pre: usize) -> Option<FieldWalk> 
         block(inc_block)?,
         &["gos_rt_map_inc_str_i64", "gos_rt_map_inc_typed_str_i64"],
     )?;
-    let [Operand::Copy(map_place), word_arg, step_arg] = inc_args else {
+    let [Operand::Copy(map_place), word_arg, step_arg] = counter_args_in_i64(inc_args)? else {
         return None;
     };
     let map = map_place.local;
@@ -235,4 +235,20 @@ fn is_null_init_of(stmt: &Statement, local: Local) -> bool {
         place,
         rvalue: Rvalue::Use(Operand::Const(ConstValue::Int(0))),
     } if place.local == local && place.projection.is_empty())
+}
+
+/// The `(map, key, by)` arguments of a counter call that adds within
+/// `i64`'s bounds, which the fused counters add within: the call without
+/// bounds, or one whose bound words are `i64::MIN` and `i64::MAX`. A counter
+/// of a narrower value type answers `None`.
+pub(crate) fn counter_args_in_i64(args: &[Operand]) -> Option<&[Operand]> {
+    match args {
+        [_, _, _] => Some(args),
+        [head @ .., Operand::Const(ConstValue::Int(lo)), Operand::Const(ConstValue::Int(hi))]
+            if head.len() == 3 && *lo == i128::from(i64::MIN) && *hi == i128::from(i64::MAX) =>
+        {
+            Some(head)
+        }
+        _ => None,
+    }
 }

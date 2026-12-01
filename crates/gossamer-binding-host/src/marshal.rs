@@ -168,7 +168,9 @@ impl Encoded {
             | Value::ByteArray(_)
             | Value::InlineByteArray(_)
             | Value::IntArray(_)
-            | Value::FloatVec(_) => self.encode_flat(value, ty)?,
+            | Value::FloatVec(_)
+            | Value::CharVec(_) => self.encode_flat(value, ty)?,
+            Value::BoolVec(_) => self.encode_flat(value, ty)?,
             Value::Map(_) | Value::IntMap(_) | Value::StrIntMap(_) => self.encode_map(value)?,
             Value::Variant(_) | Value::NativeEnum(_) | Value::Struct(_) => {
                 self.encode_named(value, ty)?
@@ -254,6 +256,14 @@ impl Encoded {
             }
             Value::FloatVec(items) => {
                 let items: Vec<Value> = items.iter().map(|f| Value::Float(*f)).collect();
+                self.list(tag::LIST, &items)?
+            }
+            Value::CharVec(items) => {
+                let items: Vec<Value> = items.iter().map(|c| Value::Char(*c)).collect();
+                self.list(tag::LIST, &items)?
+            }
+            Value::BoolVec(items) => {
+                let items: Vec<Value> = items.iter().map(|c| Value::Bool(*c)).collect();
                 self.list(tag::LIST, &items)?
             }
             _ => unreachable!("`encode` routes only the flat sequence shapes here"),

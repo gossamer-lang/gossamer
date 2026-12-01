@@ -484,6 +484,21 @@ pub(super) fn emit_per_arg_print(
                 builder.ins().call(fref, &[s]);
                 free_rendered_string(module, builder, intrinsics, s)?;
             }
+            PrintKind::PackedTuple(stream) => {
+                let s =
+                    emit_packed_tuple_format_value(module, builder, value, &stream, intrinsics)?;
+                let fref = module.declare_func_in_func(print_str, builder.func);
+                builder.ins().call(fref, &[s]);
+                free_rendered_string(module, builder, intrinsics, s)?;
+            }
+            PrintKind::VecPacked(stream) => {
+                let s = emit_vec_packed_format_value(
+                    module, builder, value, &stream, bare, intrinsics,
+                )?;
+                let fref = module.declare_func_in_func(print_str, builder.func);
+                builder.ins().call(fref, &[s]);
+                free_rendered_string(module, builder, intrinsics, s)?;
+            }
             PrintKind::Map => {
                 let s = emit_map_format_value(module, builder, value, intrinsics)?;
                 let fref = module.declare_func_in_func(print_str, builder.func);
@@ -685,6 +700,50 @@ pub(super) fn emit_tuple_format_value(
     let f = intrinsics.extern_fn_by_name(module, "gos_rt_tuple_format")?;
     let fref = module.declare_func_in_func(f, builder.func);
     let call = builder.ins().call(fref, &[value, n_v, tags_ptr]);
+    Ok(builder.inst_results(call)[0])
+}
+
+/// Emits `gos_rt_tuple_format_desc(slots, stream)` for a packed tuple at
+/// `value` and returns the rendered string pointer. `stream` was interned
+/// before the parallel lowering phase.
+pub(super) fn emit_packed_tuple_format_value(
+    module: &mut dyn Module,
+    builder: &mut FunctionBuilder<'_>,
+    value: ir::Value,
+    stream: &[u8],
+    intrinsics: &mut IntrinsicContext,
+) -> Result<ir::Value> {
+    let ptr_ty = module.target_config().pointer_type();
+    let data = intrinsics.intern_tuple_tags(module, stream)?;
+    let global = module.declare_data_in_func(data, builder.func);
+    let stream_ptr = builder.ins().symbol_value(ptr_ty, global);
+    let f = intrinsics.extern_fn_by_name(module, "gos_rt_tuple_format_desc")?;
+    let fref = module.declare_func_in_func(f, builder.func);
+    let call = builder.ins().call(fref, &[value, stream_ptr]);
+    Ok(builder.inst_results(call)[0])
+}
+
+/// Emits `gos_rt_vec_format_desc(vec, stream, 0, bare)` for a `Vec` of packed
+/// tuples and returns the rendered string pointer.
+pub(super) fn emit_vec_packed_format_value(
+    module: &mut dyn Module,
+    builder: &mut FunctionBuilder<'_>,
+    value: ir::Value,
+    stream: &[u8],
+    bare: bool,
+    intrinsics: &mut IntrinsicContext,
+) -> Result<ir::Value> {
+    let ptr_ty = module.target_config().pointer_type();
+    let data = intrinsics.intern_tuple_tags(module, stream)?;
+    let global = module.declare_data_in_func(data, builder.func);
+    let stream_ptr = builder.ins().symbol_value(ptr_ty, global);
+    let f = intrinsics.extern_fn_by_name(module, "gos_rt_vec_format_desc")?;
+    let fref = module.declare_func_in_func(f, builder.func);
+    let start = builder.ins().iconst(types::I64, 0);
+    let spelling = builder.ins().iconst(types::I32, i64::from(bare));
+    let call = builder
+        .ins()
+        .call(fref, &[value, stream_ptr, start, spelling]);
     Ok(builder.inst_results(call)[0])
 }
 
@@ -1051,6 +1110,23 @@ pub(super) fn emit_args_to_concat_string(
             PrintKind::VecTuple(tags, arity) => {
                 let s = emit_vec_tuple_format_value(
                     module, builder, value, &tags, arity, bare, intrinsics,
+                )?;
+                let f = intrinsics.extern_fn_by_name(module, "gos_rt_concat_str")?;
+                let fref = module.declare_func_in_func(f, builder.func);
+                builder.ins().call(fref, &[s]);
+                free_rendered_string(module, builder, intrinsics, s)?;
+            }
+            PrintKind::PackedTuple(stream) => {
+                let s =
+                    emit_packed_tuple_format_value(module, builder, value, &stream, intrinsics)?;
+                let f = intrinsics.extern_fn_by_name(module, "gos_rt_concat_str")?;
+                let fref = module.declare_func_in_func(f, builder.func);
+                builder.ins().call(fref, &[s]);
+                free_rendered_string(module, builder, intrinsics, s)?;
+            }
+            PrintKind::VecPacked(stream) => {
+                let s = emit_vec_packed_format_value(
+                    module, builder, value, &stream, bare, intrinsics,
                 )?;
                 let f = intrinsics.extern_fn_by_name(module, "gos_rt_concat_str")?;
                 let fref = module.declare_func_in_func(f, builder.func);

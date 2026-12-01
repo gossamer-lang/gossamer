@@ -20,6 +20,12 @@ use crate::naming;
 /// Dispatches on the lint id and returns the findings from that
 /// specific pass. Used by [`crate::run`].
 pub(crate) fn run_lint(id: &str, sf: &SourceFile, src: &str) -> Vec<Finding> {
+    if let Some(found) = crate::one_way::find(id, sf, src) {
+        return found
+            .into_iter()
+            .map(|r| (r.span, r.message, Some(r.help)))
+            .collect();
+    }
     match id {
         "unused_variable" => lint_unused_variable(sf),
         "unwrap_used" => lint_unwrap_used(sf),

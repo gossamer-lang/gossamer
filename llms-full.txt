@@ -35,6 +35,9 @@ is settled.
   carry.
 - `gos check` is necessary, not sufficient: `gos run` proves semantics on
   the VM, and `gos run --native` on the native tier.
+- Each job has one spelling. A second one (`iter::map(xs, f)`, `max(a, b)`,
+  `Vec::new()`, `Map::insert(m, k, v)`, `P { x: x }`, several `use` lines)
+  is a `GL0071`-`GL0078` warning, and `gos lint --fix` rewrites it.
 
 ## 3. Cheat sheet
 
@@ -103,7 +106,10 @@ about values.
   value through `join()`, a channel, or a `sync::MutexCell`. A closure stored
   in the value it captures (`o.callback = Some(|| o.x)`) is a cycle never
   freed (GL0063): capture it weakly, `[weak o] || ..`, where `o` in the body
-  is an `Option` (`None` once the value is gone).
+  is an `Option` (`None` once the value is gone). A closure that reads a
+  reference (`&mut self`) is GT0052, except one handed to an eager sequence
+  method (`self.items.map(|x| x + self.base)`), which runs before the call
+  returns.
 
 ```gossamer
 fn tally(mut xs: Vec<i64>) -> i64 { xs.push(1); xs.len() }
@@ -117,7 +123,7 @@ extend(&mut items)     // items is now #[1, 2, 1]
 | Rust habit | Gossamer |
 |---|---|
 | `vec![a, b]` | `#[a, b]` (`[a, b]` is a fixed array) |
-| `HashMap::new()` + `insert` | `{"k": 1}` / `Map::new()` |
+| `HashMap::new()` + `insert` | `{"k": 1}`, or `{}` empty |
 | `HashSet` | `#{a, b}` |
 | `include!` / `#[path]` | a file IS a module - reach it with `use` |
 | `"text".to_string()`, `&str` | a literal already is a `String`; there is one string type |
@@ -238,14 +244,17 @@ extend(&mut items)     // items is now #[1, 2, 1]
 
 **Numbers**
 - Bare literals (`0`, `1.5`); suffix only without context. An integer
-  literal never takes a float type: `#[1, 2.5]` is GT0001, so write `1.0`. `arr[i]` takes an
-  `i64` - no `as usize`. `as` casts numeric to numeric and `bool`/`char`
-  to int, and panics when the value does not fit, as `+` does on overflow:
+  literal never takes a float type: `#[1, 2.5]` is GT0001, so write `1.0`. `arr[i]` takes any
+  integer type (`i64`, `i32`, `u8`, `u64`, ...) - no `as usize`; a negative
+  constant index is GT0148, a non-integer one GT0149. `as` casts numeric to numeric, `bool`/`char`
+  to int, and a fieldless enum to the int of its declaration position
+  (`Suit::Hearts as u8`), and panics when the value does not fit, as `+` does on overflow:
   `300 as u8` and `1e20 as i64` panic (`cast overflow`). Say what a value
   that may not fit becomes: `v as% u8` keeps the low bits (and saturates a
   float), `v.clamp(0, 255) as u8` saturates, `v.try_into()` answers a
   `Result` to an integer type from an integer or a float (`Err` where `as`
-  would panic). GL0062 marks each `as` that can panic.
+  would panic), and to a fixed array `[T; N]` from a sequence of length `N`;
+  `.unwrap()` and `?` read it directly. GL0062 marks each `as` that can panic.
 - `%` keeps the sign of the value it divides, as in Rust: `-3 % 2 == -1`.
   Test oddness with `n % 2 != 0`; `n.rem_euclid(k)` answers `0..k` for
   every sign. `n % 2 == 1` on a value that may be negative is GL0064, an
@@ -348,7 +357,8 @@ extend(&mut items)     // items is now #[1, 2, 1]
   Option<X> }` works in `for` and gains the same adapters and terminals.
 - Maps: any hashable value is a key; `m[k]` reads and writes, and so does a
   place below it (`m[k][i] = v`, `m[k].items.push(x)`, `f(&mut m[k])`);
-  `m.inc(k)` counts; `m.or_insert(k, d)` fills; `m.iter()` walks pairs.
+  `m.inc(k)` / `m.inc(k, by)` counts in the map's integer value type and
+  answers the new count; `m.or_insert(k, d)` fills; `m.iter()` walks pairs.
   `BTreeMap` / `BTreeSet` keep keys ordered and answer `first_key_value`,
   `pop_first`, and `range(lo..hi)`. A `Set`'s own order is unspecified: sort,
   or use `BTreeSet`, when order matters.
@@ -361,8 +371,9 @@ extend(&mut items)     // items is now #[1, 2, 1]
   answers do not depend on the machine. `img.par_chunks_mut(w, |row, px| ..)`
   writes disjoint chunks in place on every core.
 - Callback shorthand: a std function names itself (`xs.map(math::abs)`),
-  and so does a printer (`xs.for_each(println)`); anything else is a
-  closure (`people.map(|p| p.name)`).
+  as do an associated function (`xs.map(Point::origin_at)`,
+  `run(Counter::new)`) and a printer (`xs.for_each(println)`); anything
+  else is a closure (`people.map(|p| p.name)`).
 - `DynValue` holds data whose shape arrives at run time (`kind()`,
   `at(i)`, `as_i64()`...). `Weak<T>` via `x.downgrade()` / `w.upgrade()`;
   the referent stays alive until the function that took the weak returns.
@@ -532,8 +543,7 @@ Discover signatures with `hover` / `gos doc std::<module>`. Areas:
   folder (in the system temp root without `parent`).
 - Text: `strings strconv utf8 unicode regex`.
 - Encoding: `json yaml toml xml csv base64 base32 hex pem binary`. Typed
-  serde: `json::decode::<T>(text)?` / `json::encode(v)` (also `from_json` /
-  `to_json`) for any type with a JSON form: structs and enums (generic ones
+  serde: `json::decode::<T>(text)?` / `json::encode(v)` for any type with a JSON form: structs and enums (generic ones
   too), `Vec<T>`, `Map<String, V>`, `Option`, tuples, `[T; N]`, scalars.
   Declare only the members you read; unknown ones are ignored, so a small
   wrapper (`struct Env { current: Current }`) reaches a nested value, or

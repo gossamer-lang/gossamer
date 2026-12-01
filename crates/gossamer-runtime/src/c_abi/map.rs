@@ -1358,6 +1358,43 @@ unsafe fn encode_skey(key: *const u8, desc: &[u8], out: &mut Vec<u8>) -> Option<
                     out.extend_from_slice(bytes);
                 }
             }
+            // A packed tuple folds each element as the word it widens to, so
+            // keys compare and order element by element.
+            b'P' => {
+                let inner = boxed.next()?;
+                for leaf in packed_key_leaves(inner)? {
+                    // SAFETY: the leaf lies inside the packed value starting at `slot`.
+                    let word = unsafe { leaf.read(slot) };
+                    out.extend_from_slice(&word.to_le_bytes());
+                }
+            }
+            b'p' => {}
+            // A sequence whose elements are not plain bytes (strings,
+            // aggregates) folds its length, then each element's own encoding
+            // under the descriptor that follows the `|`.
+            b'E' => {
+                let inner = boxed.next()?;
+                // SAFETY: `slot` addresses one 8-byte slot of the key.
+                let raw = unsafe { crate::c_abi::vec::slot_read_word(slot) }.expose_provenance();
+                let vec: *const crate::c_abi::GosVec = std::ptr::with_exposed_provenance(raw);
+                if vec.is_null() {
+                    out.extend_from_slice(&0u64.to_le_bytes());
+                } else {
+                    // SAFETY: a non-null `E` slot holds a live `Vec`.
+                    let v = unsafe { &*vec };
+                    let len = v.len.max(0) as usize;
+                    let stride = v.elem_bytes as usize;
+                    if crate::c_abi::slot_key::desc_slots(inner).len() * 8 != stride {
+                        return None;
+                    }
+                    out.extend_from_slice(&(len as u64).to_le_bytes());
+                    for i in 0..len {
+                        // SAFETY: `i` is below the vec's length, so the element lies
+                        // inside its buffer, laid out as `inner` describes.
+                        unsafe { encode_skey(v.ptr.as_ptr().add(i * stride), inner, out) }?;
+                    }
+                }
+            }
             // A sequence field folds by content: its length, then the bytes
             // its elements occupy, so two equal sequences at distinct
             // allocations key one slot exactly as the interpreter's
@@ -1509,7 +1546,7 @@ pub(crate) unsafe fn consume_moved_skey(key: *const u8, desc: *const c_char) {
                     unsafe { crate::c_abi::string::consume_moved_string_typed(text) };
                 }
             }
-            b'V' => {
+            b'V' | b'E' => {
                 let vec: *mut crate::c_abi::GosVec = std::ptr::with_exposed_provenance_mut(raw);
                 // SAFETY: a `V` slot holds null or a moved `Vec` share this call consumes.
                 unsafe { gos_rt_vec_free(vec) };
@@ -1657,32 +1694,85 @@ pub unsafe extern "C" fn gos_rt_map_contains_skey(
     })
 }
 
-/// Fused increment: `m[k] = m.get_or(k, 0) + by`. Single lock,
-/// single hash, single bucket walk. Replaces the
-/// `m.insert(k, m.get_or(k, 0) + 1)` pattern that costs 2× the
-/// hash work on hot counter loops.
+/// `count + by` for a counter whose value type spans `lo..=hi`: the
+/// language's addition, which raises the overflow panic where the sum leaves
+/// that type, before the counter changes.
+#[inline]
+pub(crate) fn counter_sum(count: i64, by: i64, lo: i64, hi: i64) -> i64 {
+    match count.checked_add(by) {
+        Some(next) if (lo..=hi).contains(&next) => next,
+        _ => counter_overflow(),
+    }
+}
+
+/// The overflow panic of [`counter_sum`], kept out of line so the counting
+/// loops that call it stay small.
+#[cold]
+#[inline(never)]
+fn counter_overflow() -> ! {
+    crate::c_abi::panic::panic_text("attempt to add with overflow")
+}
+
+/// Adds `by` to the counter `slot`, which holds `fresh` when the call has
+/// just made it, in a value type spanning `lo..=hi`.
+#[inline]
+fn bump_counter(slot: &mut i64, fresh: bool, by: i64, lo: i64, hi: i64) -> i64 {
+    if !fresh {
+        *slot = counter_sum(*slot, by, lo, hi);
+    }
+    *slot
+}
+
+/// Fused increment: `m[k] = m.get_or(k, 0) + by`, with the sum kept within
+/// `lo..=hi`, the bounds of the map's value type. Single lock, single hash,
+/// single bucket walk.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_map_inc_i64(m: *mut GosMap, key: i64, by: i64) -> i64 {
-    ffi_entry!({
+pub unsafe extern "C-unwind" fn gos_rt_map_inc_i64(
+    m: *mut GosMap,
+    key: i64,
+    by: i64,
+    lo: i64,
+    hi: i64,
+) -> i64 {
+    ffi_entry_passthrough!({
         if m.is_null() {
             return 0;
         }
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &mut *m };
-        let mut storage = map.storage.lock();
-        if matches!(*storage, MapStorage::Empty) {
-            *storage = MapStorage::I64I64(Table::for_order(map.word_order()));
+        if (lo, hi) == (i64::MIN, i64::MAX) {
+            map_inc_i64_by(map, key, by, |count, by| {
+                counter_sum(count, by, i64::MIN, i64::MAX)
+            })
+        } else {
+            map_inc_i64_by(map, key, by, |count, by| counter_sum(count, by, lo, hi))
         }
-        let MapStorage::I64I64(inner) = &mut *storage else {
-            return 0;
-        };
-        let entry = inner.get_or_insert_with(key, || {
-            map.len_cache += 1;
-            0
-        });
-        *entry += by;
-        *entry
     })
+}
+
+/// The one-probe counter at an integer key, adding with `add`. A new key's
+/// first count is checked before its entry joins the table and the length,
+/// so a panic leaves both as they were.
+#[inline]
+fn map_inc_i64_by(map: &mut GosMap, key: i64, by: i64, add: impl Fn(i64, i64) -> i64) -> i64 {
+    let mut storage = map.storage.lock();
+    if matches!(*storage, MapStorage::Empty) {
+        *storage = MapStorage::I64I64(Table::for_order(map.word_order()));
+    }
+    let MapStorage::I64I64(inner) = &mut *storage else {
+        return 0;
+    };
+    let mut fresh = false;
+    let entry = inner.get_or_insert_with(key, || {
+        let first = add(0, by);
+        map.len_cache += 1;
+        fresh = true;
+        first
+    });
+    if !fresh {
+        *entry = add(*entry, by);
+    }
+    *entry
 }
 
 #[unsafe(no_mangle)]
@@ -2237,6 +2327,8 @@ pub unsafe extern "C-unwind" fn gos_rt_map_inc_at_str_i64(
         // hashbrown table hash the slice without first allocating an
         // owned key. Only the first occurrence of each unique k-mer
         // pays the `to_vec()` cost.
+        let first = counter_sum(0, by, i64::MIN, i64::MAX);
+        let mut fresh = false;
         let v = inner.get_or_insert_ref_with(
             ByteKeyRef::new(key_slice),
             || {
@@ -2244,10 +2336,12 @@ pub unsafe extern "C-unwind" fn gos_rt_map_inc_at_str_i64(
                 map.len_cache += 1;
                 crate::c_abi::string::boxed_bytes(key_slice).into()
             },
-            || 0,
+            || {
+                fresh = true;
+                first
+            },
         );
-        *v += by;
-        *v
+        bump_counter(v, fresh, by, i64::MIN, i64::MAX)
     })
 }
 
@@ -2256,22 +2350,51 @@ pub unsafe extern "C-unwind" fn gos_rt_map_inc_at_str_i64(
 /// the entry if absent. Halves the lock + hash work compared to
 /// `m.insert(k, m.get_or(k, 0) + by)` and avoids the
 /// double-borrow that pattern triggers in compiled mode.
-unsafe fn map_inc_str_i64_impl(m: *mut GosMap, key: *const c_char, by: i64) -> i64 {
-    ffi_entry!({
-        if m.is_null() || key.is_null() {
-            return 0;
-        }
-        // SAFETY: this `unsafe fn`'s caller passes `key` live; non-null, checked above.
-        let key_bytes = unsafe { crate::c_abi::gos_str_arg_bytes(key) };
-        // SAFETY: `m` is non-null (checked above), and this `unsafe fn`'s caller passes a live
-        // `Map` not otherwise accessed during the call.
-        map_inc_str_bytes(unsafe { &mut *m }, key_bytes, by)
-    })
+unsafe fn map_inc_str_i64_impl(
+    m: *mut GosMap,
+    key: *const c_char,
+    by: i64,
+    lo: i64,
+    hi: i64,
+) -> i64 {
+    if m.is_null() || key.is_null() {
+        return 0;
+    }
+    // SAFETY: this `unsafe fn`'s caller passes `key` live; non-null, checked above.
+    let key_bytes = unsafe { crate::c_abi::gos_str_arg_bytes(key) };
+    // SAFETY: `m` is non-null (checked above), and this `unsafe fn`'s caller passes a live
+    // `Map` not otherwise accessed during the call.
+    let map = unsafe { &mut *m };
+    if (lo, hi) == (i64::MIN, i64::MAX) {
+        map_inc_str_bytes(map, key_bytes, by)
+    } else {
+        map_inc_str_bytes_within(map, key_bytes, by, lo, hi)
+    }
 }
 
 /// `map.inc(key, by)` on a `Map<String, i64>` whose key arrives as bytes; an
 /// owned key is made only when the key is new.
 fn map_inc_str_bytes(map: &mut GosMap, key_bytes: &[u8], by: i64) -> i64 {
+    map_inc_str_bytes_by(map, key_bytes, by, |count, by| {
+        counter_sum(count, by, i64::MIN, i64::MAX)
+    })
+}
+
+/// [`map_inc_str_bytes`] for counters of a value type spanning `lo..=hi`.
+fn map_inc_str_bytes_within(map: &mut GosMap, key_bytes: &[u8], by: i64, lo: i64, hi: i64) -> i64 {
+    map_inc_str_bytes_by(map, key_bytes, by, |count, by| {
+        counter_sum(count, by, lo, hi)
+    })
+}
+
+/// The one-probe counter both string-keyed forms share, adding with `add`.
+#[inline]
+fn map_inc_str_bytes_by(
+    map: &mut GosMap,
+    key_bytes: &[u8],
+    by: i64,
+    add: impl Fn(i64, i64) -> i64,
+) -> i64 {
     crate::c_abi::ledger::map_str_probe();
     let mut storage = map.storage.lock();
     if matches!(*storage, MapStorage::Empty) {
@@ -2280,16 +2403,25 @@ fn map_inc_str_bytes(map: &mut GosMap, key_bytes: &[u8], by: i64) -> i64 {
     let MapStorage::StrI64(inner) = &mut *storage else {
         return 0;
     };
+    // A new key's first count is checked before its entry joins the table
+    // and the length, so a panic leaves both as they were.
+    let mut fresh = false;
     let v = inner.get_or_insert_ref_with(
         ByteKeyRef::new(key_bytes),
         || {
             crate::c_abi::ledger::map_str_key_copy(key_bytes.len());
-            map.len_cache += 1;
             crate::c_abi::string::boxed_bytes(key_bytes).into()
         },
-        || 0,
+        || {
+            let first = add(0, by);
+            map.len_cache += 1;
+            fresh = true;
+            first
+        },
     );
-    *v += by;
+    if !fresh {
+        *v = add(*v, by);
+    }
     *v
 }
 
@@ -2320,7 +2452,7 @@ unsafe fn substring_key<'a>(s: *const c_char, start: i64, end: i64, trim: bool) 
 /// `m.inc(s.substring(start, end), by)`, or of its `trim()` when `trim` is
 /// nonzero, without building the substring.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_map_inc_substring_str_i64(
+pub unsafe extern "C-unwind" fn gos_rt_map_inc_substring_str_i64(
     m: *mut GosMap,
     s: *const c_char,
     start: i64,
@@ -2328,7 +2460,7 @@ pub unsafe extern "C" fn gos_rt_map_inc_substring_str_i64(
     trim: i64,
     by: i64,
 ) -> i64 {
-    ffi_entry!({
+    ffi_entry_passthrough!({
         if m.is_null() {
             return 0;
         }
@@ -2462,8 +2594,12 @@ pub unsafe extern "C" fn gos_rt_map_or_insert_substring_str_i64(
 /// `for word in s.split_whitespace() { m.inc(word, by) }` without building
 /// the words: each whitespace-separated piece is counted in place.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_map_inc_fields_str_i64(m: *mut GosMap, s: *const c_char, by: i64) {
-    ffi_entry!({
+pub unsafe extern "C-unwind" fn gos_rt_map_inc_fields_str_i64(
+    m: *mut GosMap,
+    s: *const c_char,
+    by: i64,
+) {
+    ffi_entry_passthrough!({
         if m.is_null() || s.is_null() {
             return;
         }
@@ -2480,25 +2616,33 @@ pub unsafe extern "C" fn gos_rt_map_inc_fields_str_i64(m: *mut GosMap, s: *const
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_map_inc_str_i64(
+pub unsafe extern "C-unwind" fn gos_rt_map_inc_str_i64(
     m: *mut GosMap,
     key: *const c_char,
     by: i64,
 ) -> i64 {
-    // SAFETY: `m` and `key` are this shim's arguments, each null or live (C-ABI contract), which
-    // the implementation accepts.
-    unsafe { map_inc_str_i64_impl(m, key, by) }
+    ffi_entry_passthrough!({
+        // SAFETY: `m` and `key` are this shim's arguments, each null or live (C-ABI contract),
+        // which the implementation accepts.
+        unsafe { map_inc_str_i64_impl(m, key, by, i64::MIN, i64::MAX) }
+    })
 }
 
+/// `m.inc(key, by)` on a `Map<String, _>` of integer counters spanning
+/// `lo..=hi`, the bounds of the value type.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_map_inc_typed_str_i64(
+pub unsafe extern "C-unwind" fn gos_rt_map_inc_typed_str_i64(
     m: *mut GosMap,
     key: *const c_char,
     by: i64,
+    lo: i64,
+    hi: i64,
 ) -> i64 {
-    // SAFETY: `m` and `key` are this shim's arguments, each null or live (C-ABI contract), which
-    // the implementation accepts.
-    unsafe { map_inc_str_i64_impl(m, key, by) }
+    ffi_entry_passthrough!({
+        // SAFETY: `m` and `key` are this shim's arguments, each null or live (C-ABI contract),
+        // which the implementation accepts.
+        unsafe { map_inc_str_i64_impl(m, key, by, lo, hi) }
+    })
 }
 
 /// `m.or_insert(key, default)` - inserts `default` for `key` only when
@@ -3127,7 +3271,7 @@ unsafe fn map_aggregate_entries(m: *const GosMap) -> Vec<DescEntry> {
                         key_slots,
                         key_by_word: false,
                         owned_strings: slots_of(b'S'),
-                        owned_vecs: slots_of(b'V'),
+                        owned_vecs: [slots_of(b'V'), slots_of(b'E')].concat(),
                         owned_blobs: [slots_of(b'B'), slots_of(b'N')].concat(),
                         value: entries[k],
                     })
@@ -5281,7 +5425,7 @@ pub unsafe extern "C" fn gos_rt_map_keys_skey(m: *const GosMap) -> *mut GosVec {
             .enumerate()
             .filter_map(|(i, c)| match *c {
                 b'S' => Some([-1, 0, i as i64, i64::from(vec_elem_kind::STRING)]),
-                b'V' => Some([-1, 0, i as i64, i64::from(vec_elem_kind::VEC)]),
+                b'V' | b'E' => Some([-1, 0, i as i64, i64::from(vec_elem_kind::VEC)]),
                 b'B' | b'N' => Some([-1, 0, i as i64, i64::from(vec_elem_kind::RC_NODE)]),
                 _ => None,
             })
@@ -5316,6 +5460,8 @@ enum SkeyField<'a> {
     Seq(Vec<i64>),
     /// A boxed payload's own fields, or `None` for a slot that names none.
     Boxed(Option<Vec<SkeyField<'a>>>),
+    /// The fields of each element of a sequence of strings or aggregates.
+    List(Vec<Vec<SkeyField<'a>>>),
 }
 
 /// Field-wise ordering key for one stored aggregate key.
@@ -5366,6 +5512,16 @@ fn push_order_fields(fields: Vec<SkeyField<'_>>, out: &mut Vec<u8>) {
             SkeyField::Boxed(Some(inner)) => {
                 out.push(4);
                 push_order_fields(inner, out);
+            }
+            // Each element opens with 1 and the list closes with 0, so a
+            // list orders before every longer list it is a prefix of.
+            SkeyField::List(items) => {
+                out.push(5);
+                for item in items {
+                    out.push(1);
+                    push_order_fields(item, out);
+                }
+                out.push(0);
             }
         }
     }
@@ -5448,6 +5604,34 @@ fn skey_order_at<'a>(key: &'a [u8], cursor: &mut usize, desc: &[u8]) -> Vec<Skey
                 *cursor += len * stride;
                 fields.push(SkeyField::Seq(seq_words(bytes, stride)));
             }
+            b'P' => {
+                let Some(leaves) = boxed.next().and_then(packed_key_leaves) else {
+                    break;
+                };
+                for leaf in leaves {
+                    let Some(word) = read_key_word(key, cursor) else {
+                        break;
+                    };
+                    fields.push(if leaf.signed {
+                        SkeyField::Word(word)
+                    } else {
+                        SkeyField::Unsigned(word.cast_unsigned())
+                    });
+                }
+            }
+            b'p' => {}
+            b'E' => {
+                let Some(inner) = boxed.next() else {
+                    break;
+                };
+                let Some(len) = read_len_word(key, cursor) else {
+                    break;
+                };
+                let items = (0..len)
+                    .map(|_| skey_order_at(key, cursor, inner))
+                    .collect();
+                fields.push(SkeyField::List(items));
+            }
             b'B' | b'N' => {
                 let Some(inner) = boxed.next() else {
                     break;
@@ -5497,7 +5681,8 @@ fn decode_skey_into(key: &[u8], desc: &[u8], slots: &mut [i64]) -> bool {
 /// its own, which owns the strings and sequences decoded into it.
 fn decode_skey_at(key: &[u8], cursor: &mut usize, desc: &[u8], slots: &mut [i64]) -> bool {
     let mut boxed = crate::c_abi::slot_key::desc_boxed(desc).into_iter();
-    for (index, &code) in crate::c_abi::slot_key::desc_slots(desc).iter().enumerate() {
+    let slot_codes = crate::c_abi::slot_key::desc_slots(desc);
+    for (index, &code) in slot_codes.iter().enumerate() {
         match code {
             b's' | b'u' | b'w' | b'i' | b'n' => {
                 let Some(word) = key.get(*cursor..*cursor + 8) else {
@@ -5554,6 +5739,41 @@ fn decode_skey_at(key: &[u8], cursor: &mut usize, desc: &[u8], slots: &mut [i64]
                 }
                 slots[index] = vec as usize as i64;
             }
+            b'P' => {
+                let Some(leaves) = boxed.next().and_then(packed_key_leaves) else {
+                    return false;
+                };
+                // The packed value spans this slot and the `p` slots after it.
+                let span = 1 + slot_codes[index + 1..]
+                    .iter()
+                    .take_while(|&&code| code == b'p')
+                    .count();
+                let Some(words) = slots.get_mut(index..index + span) else {
+                    return false;
+                };
+                words.fill(0);
+                for leaf in leaves {
+                    let Some(word) = read_key_word(key, cursor) else {
+                        return false;
+                    };
+                    if !leaf.write(words, word) {
+                        return false;
+                    }
+                }
+            }
+            b'p' => {}
+            b'E' => {
+                let Some(inner) = boxed.next() else {
+                    return false;
+                };
+                let Some(len) = read_len_word(key, cursor) else {
+                    return false;
+                };
+                let Some(vec) = decode_skey_list(key, cursor, inner, len) else {
+                    return false;
+                };
+                slots[index] = vec as usize as i64;
+            }
             b'B' | b'N' => {
                 let Some(inner) = boxed.next() else {
                     return false;
@@ -5588,6 +5808,151 @@ fn decode_skey_at(key: &[u8], cursor: &mut usize, desc: &[u8], slots: &mut [i64]
         }
     }
     true
+}
+
+/// One element of a packed tuple key, as the inner descriptor of a `P` slot
+/// spells it: `i` (signed) or `u` (unsigned, `bool`, `char`, a fieldless
+/// enum) or `f` (a float's bits), the width in bytes, `@`, and the byte
+/// offset, each leaf closed by `;`.
+#[derive(Clone, Copy)]
+struct PackedKeyLeaf {
+    offset: usize,
+    width: usize,
+    signed: bool,
+}
+
+impl PackedKeyLeaf {
+    /// The word the leaf in the packed value at `base` widens to.
+    ///
+    /// # Safety
+    /// `base` addresses a packed value holding this leaf.
+    unsafe fn read(self, base: *const u8) -> i64 {
+        // SAFETY: the leaf lies inside the packed value at `base` (contract).
+        let at = unsafe { base.add(self.offset) };
+        // SAFETY: `at` addresses `width` readable bytes (contract).
+        unsafe {
+            match (self.width, self.signed) {
+                (1, true) => i64::from(at.cast::<i8>().read_unaligned()),
+                (1, false) => i64::from(at.read_unaligned()),
+                (2, true) => i64::from(at.cast::<i16>().read_unaligned()),
+                (2, false) => i64::from(at.cast::<u16>().read_unaligned()),
+                (4, true) => i64::from(at.cast::<i32>().read_unaligned()),
+                (4, false) => i64::from(at.cast::<u32>().read_unaligned()),
+                _ => at.cast::<i64>().read_unaligned(),
+            }
+        }
+    }
+
+    /// Stores `word` narrowed to this leaf into `words`, the packed value's
+    /// slots; false when the leaf lies outside them.
+    fn write(self, words: &mut [i64], word: i64) -> bool {
+        let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        let Some(target) = bytes.get_mut(self.offset..self.offset + self.width) else {
+            return false;
+        };
+        target.copy_from_slice(&word.to_le_bytes()[..self.width]);
+        for (slot, chunk) in words.iter_mut().zip(bytes.chunks_exact(8)) {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(chunk);
+            *slot = i64::from_ne_bytes(raw);
+        }
+        true
+    }
+}
+
+/// The leaves a `P` slot's inner descriptor spells, or `None` for a
+/// malformed one.
+fn packed_key_leaves(inner: &[u8]) -> Option<Vec<PackedKeyLeaf>> {
+    inner
+        .split(|&c| c == b';')
+        .filter(|leaf| !leaf.is_empty())
+        .map(|leaf| {
+            let (&kind, rest) = leaf.split_first()?;
+            let at = rest.iter().position(|&c| c == b'@')?;
+            let width: usize = std::str::from_utf8(&rest[..at]).ok()?.parse().ok()?;
+            let offset: usize = std::str::from_utf8(&rest[at + 1..]).ok()?.parse().ok()?;
+            Some(PackedKeyLeaf {
+                offset,
+                width,
+                signed: kind != b'u',
+            })
+        })
+        .collect()
+}
+
+/// The little-endian word at `cursor` in a stored key, advancing past it.
+fn read_key_word(key: &[u8], cursor: &mut usize) -> Option<i64> {
+    let bytes = key.get(*cursor..*cursor + 8)?;
+    *cursor += 8;
+    <[u8; 8]>::try_from(bytes).ok().map(i64::from_le_bytes)
+}
+
+/// The length word an `E` key slot opens with, advancing `cursor` past it.
+fn read_len_word(key: &[u8], cursor: &mut usize) -> Option<usize> {
+    usize::try_from(read_key_word(key, cursor)?.cast_unsigned()).ok()
+}
+
+/// Rebuilds the `len` elements of an `E` key slot, each laid out as `inner`
+/// describes, as a fresh vec that owns the strings, sequences, and blobs
+/// decoded into it.
+fn decode_skey_list(
+    key: &[u8],
+    cursor: &mut usize,
+    inner: &[u8],
+    len: usize,
+) -> Option<*mut crate::c_abi::GosVec> {
+    use crate::c_abi::vec::vec_elem_kind;
+    let slots = crate::c_abi::slot_key::desc_slots(inner);
+    let width = slots.len().max(1);
+    let vec = crate::c_abi::vec::gos_rt_vec_new_typed((width * 8) as u32, vec_elem_kind::PRIMITIVE);
+    let mut elem = vec![0i64; width];
+    for _ in 0..len {
+        if !decode_skey_at(key, cursor, inner, &mut elem) {
+            // SAFETY: `vec` is the fresh vec built above, which nothing else holds.
+            unsafe { gos_rt_vec_free(vec) };
+            return None;
+        }
+        // SAFETY: `vec` is live and `elem` holds one element of its stride; a
+        // primitive vec takes the bytes without a share of what they name.
+        unsafe { gos_rt_vec_push(vec, elem.as_ptr().cast::<u8>()) };
+    }
+    // The decoded strings, sequences, and blobs are fresh, so the vec takes
+    // them over by naming its element kind only once they are in place.
+    match slots {
+        [b'S'] => {
+            // SAFETY: `vec` is the fresh, non-null vec built above.
+            unsafe { (*vec).elem_kind = vec_elem_kind::STRING };
+        }
+        [b'V' | b'E'] => {
+            // SAFETY: `vec` is the fresh, non-null vec built above.
+            unsafe { (*vec).elem_kind = vec_elem_kind::VEC };
+        }
+        _ => {
+            let children: Vec<i64> = slots
+                .iter()
+                .enumerate()
+                .filter_map(|(word, code)| {
+                    let kind = match code {
+                        b'S' => vec_elem_kind::STRING,
+                        b'V' | b'E' => vec_elem_kind::VEC,
+                        b'B' | b'N' => vec_elem_kind::RC_NODE,
+                        _ => return None,
+                    };
+                    Some([-1, 0, word as i64, i64::from(kind)])
+                })
+                .flatten()
+                .collect();
+            if !children.is_empty() {
+                let mut meta = Vec::with_capacity(children.len() + 1);
+                meta.push((children.len() / 4) as i64);
+                meta.extend_from_slice(&children);
+                // SAFETY: `vec` is live and `meta` is a well-formed slot-children
+                // blob the call copies.
+                unsafe { crate::c_abi::vec::gos_rt_vec_set_slot_children(vec, meta.as_ptr()) };
+            }
+        }
+    }
+    Some(vec)
 }
 
 /// Auto-dispatch `m.keys() -> Vec<K>` based on the live map storage.
@@ -6109,18 +6474,17 @@ pub unsafe extern "C" fn gos_rt_map_or_insert_skey(
 /// Adds `by` to the counter stored under an aggregate key, treating an absent
 /// slot as zero, and returns the new total.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_map_inc_skey(
+pub unsafe extern "C-unwind" fn gos_rt_map_inc_skey(
     m: *mut GosMap,
     key: *const u8,
     desc: *const c_char,
     by: i64,
 ) -> i64 {
-    ffi_entry!({
+    ffi_entry_passthrough!({
         // SAFETY: `m`, `key`, and `desc` are this shim's arguments, each null or live (C-ABI
         // contract).
-        let next = unsafe { skey_lookup(m, key, desc) }
-            .unwrap_or(0)
-            .wrapping_add(by);
+        let count = unsafe { skey_lookup(m, key, desc) }.unwrap_or(0);
+        let next = counter_sum(count, by, i64::MIN, i64::MAX);
         // SAFETY: `m`, `key`, and `desc` are this shim's arguments, each null or live (C-ABI
         // contract).
         unsafe { insert_skey_entry(m, key, desc, next, true) };
@@ -6544,18 +6908,17 @@ pub unsafe extern "C" fn gos_rt_map_or_insert_ekey(
 
 /// `m.inc(k, by)` for an enum-keyed map; an absent slot counts as zero.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_map_inc_ekey(
+pub unsafe extern "C-unwind" fn gos_rt_map_inc_ekey(
     m: *mut GosMap,
     key: *mut u8,
     desc: *const i64,
     by: i64,
 ) -> i64 {
-    ffi_entry!({
+    ffi_entry_passthrough!({
         // SAFETY: `m`, `key`, and `desc` are this shim's arguments, each null or live (C-ABI
         // contract).
-        let next = unsafe { ekey_lookup(m, key, desc) }
-            .unwrap_or(0)
-            .wrapping_add(by);
+        let count = unsafe { ekey_lookup(m, key, desc) }.unwrap_or(0);
+        let next = counter_sum(count, by, i64::MIN, i64::MAX);
         // SAFETY: `m`, `key`, and `desc` are this shim's arguments, each null or live (C-ABI
         // contract).
         unsafe { ekey_insert(m, key, desc, next) };

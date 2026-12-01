@@ -26,6 +26,22 @@ use super::Lowerer;
 /// The binding the converted value is read from.
 const SOURCE: &str = "__try_into_source";
 
+/// The shape of a sequence-to-array `try_into`: the source's type, the
+/// array's element and type, its length, and where it is written.
+struct SeqArray {
+    source_ty: Ty,
+    elem: Ty,
+    array_ty: Ty,
+    n: usize,
+    span: Span,
+}
+
+/// The bindings a sequence-to-array `try_into` reads its source from, builds
+/// its array in, and walks the elements with.
+const SEQ_SOURCE: &str = "__try_into_seq";
+const SEQ_OUT: &str = "__try_into_array";
+const SEQ_INDEX: &str = "__try_into_index";
+
 /// The bit width of an integer type; pointer-sized types are 64 bits on
 /// every target the toolchain builds.
 pub(crate) const fn int_bits(ty: IntTy) -> u32 {
@@ -52,8 +68,52 @@ const fn int_bounds(ty: IntTy) -> (bool, u128, u128) {
 /// The binding a checked cast reads its operand from.
 const CAST_SOURCE: &str = "__cast_source";
 
+/// The binding a wide sequence index is read from.
+const INDEX_SOURCE: &str = "__index_source";
+
 impl Lowerer<'_> {
     /// Lowers `value as T`, with the range test the checker says it needs.
+    /// `e as T` on a fieldless enum: `match e { V0 => 0, V1 => 1, .. }`,
+    /// each arm the variant's position as a `T`. The checker admitted the
+    /// cast only where every position fits `T`.
+    fn enum_position_cast(
+        &mut self,
+        value: &HirExpr,
+        target: Ty,
+        span: Span,
+    ) -> Option<HirExprKind> {
+        if !matches!(self.tcx.kind_of(target), gossamer_types::TyKind::Int(_)) {
+            return None;
+        }
+        let variants = self.tcx.enum_cast_variants(value.ty)?.to_vec();
+        let arms = variants
+            .into_iter()
+            .enumerate()
+            .map(|(position, name)| crate::HirMatchArm {
+                pattern: HirPat {
+                    id: self.fresh(),
+                    span,
+                    ty: value.ty,
+                    kind: HirPatKind::Variant {
+                        name: Ident::new(&name),
+                        fields: Vec::new(),
+                    },
+                },
+                guard: None,
+                body: HirExpr {
+                    id: self.fresh(),
+                    span,
+                    ty: target,
+                    kind: HirExprKind::Literal(HirLiteral::Int(position.to_string())),
+                },
+            })
+            .collect();
+        Some(HirExprKind::Match {
+            scrutinee: Box::new(value.clone()),
+            arms,
+        })
+    }
+
     pub(super) fn lower_cast(
         &mut self,
         cast: &AstExpr,
@@ -62,6 +122,9 @@ impl Lowerer<'_> {
     ) -> HirExprKind {
         let target = self.ty_of(target_node);
         let lowered = self.lower_expr(value);
+        if let Some(kind) = self.enum_position_cast(&lowered, target, cast.span) {
+            return kind;
+        }
         let Some(check) = gossamer_types::cast_check(cast, self.table, self.tcx) else {
             return HirExprKind::Cast {
                 value: Box::new(lowered),
@@ -166,9 +229,20 @@ impl Lowerer<'_> {
         target: Ty,
         span: Span,
     ) -> HirStmt {
+        let string_ty = self.tcx.string_ty();
+        let lead = self.conv_text("cast overflow: ".to_string(), span);
+        let shown = self.conv_path(CAST_SOURCE, source_ty, span);
+        let rendered = self.builtin_call("__debug", vec![shown], string_ty, span);
+        let target_name = gossamer_types::render_ty(self.tcx, target);
+        let tail = self.conv_text(format!(" does not fit {target_name}"), span);
+        let message = self.builtin_call("__concat", vec![lead, rendered, tail], string_ty, span);
+        self.panic_unless(fits, message, span)
+    }
+
+    /// `if !fits { panic(message) }`.
+    fn panic_unless(&mut self, fits: HirExpr, message: HirExpr, span: Span) -> HirStmt {
         let unit = self.tcx.unit();
         let bool_ty = self.tcx.bool_ty();
-        let string_ty = self.tcx.string_ty();
         let never = self.tcx.never();
         let does_not_fit = HirExpr {
             id: self.fresh(),
@@ -179,12 +253,6 @@ impl Lowerer<'_> {
                 operand: Box::new(fits),
             },
         };
-        let lead = self.conv_text("cast overflow: ".to_string(), span);
-        let shown = self.conv_path(CAST_SOURCE, source_ty, span);
-        let rendered = self.builtin_call("__debug", vec![shown], string_ty, span);
-        let target_name = gossamer_types::render_ty(self.tcx, target);
-        let tail = self.conv_text(format!(" does not fit {target_name}"), span);
-        let message = self.builtin_call("__concat", vec![lead, rendered, tail], string_ty, span);
         let panic = self.builtin_call("panic", vec![message], never, span);
         let raise = HirExpr {
             id: self.fresh(),
@@ -222,6 +290,71 @@ impl Lowerer<'_> {
                 },
                 has_semi: true,
             },
+        }
+    }
+
+    /// The index `index` of a sequence, array, slice, or string, as every tier
+    /// reads it.
+    ///
+    /// An index of a type that holds values past `i64` (`u64`, `usize`,
+    /// `i128`, `u128`) is tested against the `i64` range in its own type and
+    /// converted only when it fits: no sequence is that long, so a value past
+    /// the range panics naming the value as written, where a conversion would
+    /// wrap it onto an index in range. An index of any narrower integer type
+    /// reaches every tier as it is.
+    pub(super) fn lower_sequence_index(&mut self, index: &AstExpr) -> HirExpr {
+        let lowered = self.lower_expr(index);
+        let index_ty = lowered.ty;
+        let i64_least = Some(i128::from(i64::MIN));
+        let i64_greatest = Some(i128::from(i64::MAX));
+        let check = match self.tcx.kind(index_ty) {
+            Some(TyKind::Int(IntTy::U64 | IntTy::Usize | IntTy::U128)) => CastCheck::Int {
+                least: None,
+                greatest: i64_greatest,
+            },
+            Some(TyKind::Int(IntTy::I128)) => CastCheck::Int {
+                least: i64_least,
+                greatest: i64_greatest,
+            },
+            _ => return lowered,
+        };
+        let span = index.span;
+        let Some(fits) = self.fits_test(check, INDEX_SOURCE, index_ty, span) else {
+            return lowered;
+        };
+        let string_ty = self.tcx.string_ty();
+        let lead = self.conv_text("index out of bounds: the index is ".to_string(), span);
+        let shown = self.conv_path(INDEX_SOURCE, index_ty, span);
+        let rendered = self.builtin_call("__debug", vec![shown], string_ty, span);
+        let tail = self.conv_text(
+            ", past the greatest length a sequence can have".to_string(),
+            span,
+        );
+        let message = self.builtin_call("__concat", vec![lead, rendered, tail], string_ty, span);
+        let guard = self.panic_unless(fits, message, span);
+        let bind = self.conv_let(INDEX_SOURCE, lowered, span);
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let converted = HirExpr {
+            id: self.fresh(),
+            span,
+            ty: i64_ty,
+            kind: HirExprKind::Cast {
+                value: Box::new(self.conv_path(INDEX_SOURCE, index_ty, span)),
+                ty: i64_ty,
+            },
+        };
+        HirExpr {
+            id: self.fresh(),
+            span,
+            ty: i64_ty,
+            kind: HirExprKind::Block(HirBlock {
+                id: self.fresh(),
+                span,
+                stmts: vec![bind, guard],
+                tail: Some(Box::new(converted)),
+                ty: i64_ty,
+                is_comptime: false,
+            }),
         }
     }
 
@@ -349,6 +482,279 @@ impl Lowerer<'_> {
             tests,
             span,
         ))
+    }
+
+    /// Lowers `seq.try_into()` from a sequence to a fixed array `[T; N]`:
+    ///
+    /// ```text
+    /// { let src = seq;
+    ///   if src.len() == N {
+    ///       let mut out = [src[0]; N]; let mut i = 1;
+    ///       while i < N { out[i] = src[i]; i += 1 }
+    ///       Ok(out)
+    ///   } else { Err(errors::Error::from(..)) } }
+    /// ```
+    ///
+    /// `None` for any other conversion.
+    pub(super) fn lower_sequence_try_into(
+        &mut self,
+        receiver: &AstExpr,
+        call: &AstExpr,
+    ) -> Option<HirExprKind> {
+        let result_ty = self.ty_of(call.id);
+        let TyKind::Adt { substs, .. } = self.tcx.kind(result_ty)?.clone() else {
+            return None;
+        };
+        let [GenericArg::Type(ok_ty), GenericArg::Type(err_ty)] = substs.as_slice() else {
+            return None;
+        };
+        let (ok_ty, err_ty) = (*ok_ty, *err_ty);
+        let Some(TyKind::Array { elem, len }) = self.tcx.kind(ok_ty).cloned() else {
+            return None;
+        };
+        let n = len.concrete()?;
+        let source_value = self.lower_expr(receiver);
+        let source_ty = source_value.ty;
+        let mut seq_ty = source_ty;
+        while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(seq_ty) {
+            seq_ty = *inner;
+        }
+        if !matches!(
+            self.tcx.kind(seq_ty),
+            Some(TyKind::Vec(_) | TyKind::Slice(_) | TyKind::Array { .. })
+        ) {
+            return None;
+        }
+        let span = call.span;
+        let seq = SeqArray {
+            source_ty,
+            elem,
+            array_ty: ok_ty,
+            n,
+            span,
+        };
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let len_call = self.seq_len(&seq);
+        let want = self.conv_int_literal(false, n as u128, i64_ty, span);
+        let fits = self.conv_compare(HirBinaryOp::Eq, len_call, want, span);
+        let (built, out) = self.seq_array_copy(&seq);
+        let ok = self.conv_variant_call("Ok", result_ty, out, span);
+        let then = HirExpr {
+            id: self.fresh(),
+            span,
+            ty: result_ty,
+            kind: HirExprKind::Block(HirBlock {
+                id: self.fresh(),
+                span,
+                stmts: built,
+                tail: Some(Box::new(ok)),
+                ty: result_ty,
+                is_comptime: false,
+            }),
+        };
+        let error = self.seq_length_error(&seq, err_ty);
+        let err = self.conv_variant_call("Err", result_ty, error, span);
+        let answer = HirExpr {
+            id: self.fresh(),
+            span,
+            ty: result_ty,
+            kind: HirExprKind::If {
+                condition: Box::new(fits),
+                then_branch: Box::new(then),
+                else_branch: Some(Box::new(err)),
+            },
+        };
+        let bind = self.conv_let(SEQ_SOURCE, source_value, span);
+        Some(HirExprKind::Block(HirBlock {
+            id: self.fresh(),
+            span,
+            stmts: vec![bind],
+            tail: Some(Box::new(answer)),
+            ty: result_ty,
+            is_comptime: false,
+        }))
+    }
+
+    /// `src.len()` on the bound source of a sequence-to-array conversion.
+    fn seq_len(&mut self, seq: &SeqArray) -> HirExpr {
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        HirExpr {
+            id: self.fresh(),
+            span: seq.span,
+            ty: i64_ty,
+            kind: HirExprKind::MethodCall {
+                receiver: Box::new(self.conv_path(SEQ_SOURCE, seq.source_ty, seq.span)),
+                name: Ident::new("len"),
+                args: Vec::new(),
+                owner: None,
+            },
+        }
+    }
+
+    /// `base[index]` read or written as an element of a sequence-to-array
+    /// conversion.
+    fn seq_elem(&mut self, base: &str, base_ty: Ty, index: HirExpr, seq: &SeqArray) -> HirExpr {
+        HirExpr {
+            id: self.fresh(),
+            span: seq.span,
+            ty: seq.elem,
+            kind: HirExprKind::Index {
+                base: Box::new(self.conv_path(base, base_ty, seq.span)),
+                index: Box::new(index),
+            },
+        }
+    }
+
+    /// The statements that build the array from the bound source, and the
+    /// array they leave: `let mut out = [src[0]; N]; let mut i = 1;
+    /// while i < N { out[i] = src[i]; i += 1 }`, or `[]` for `N == 0`.
+    fn seq_array_copy(&mut self, seq: &SeqArray) -> (Vec<HirStmt>, HirExpr) {
+        let span = seq.span;
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let unit_ty = self.tcx.unit();
+        if seq.n == 0 {
+            let empty = HirExpr {
+                id: self.fresh(),
+                span,
+                ty: seq.array_ty,
+                kind: HirExprKind::Array(crate::tree::HirArrayExpr::List(Vec::new())),
+            };
+            return (Vec::new(), empty);
+        }
+        let n = seq.n as u128;
+        let zero = self.conv_int_literal(false, 0, i64_ty, span);
+        let first = self.seq_elem(SEQ_SOURCE, seq.source_ty, zero, seq);
+        let count = self.conv_int_literal(false, n, i64_ty, span);
+        let repeat = HirExpr {
+            id: self.fresh(),
+            span,
+            ty: seq.array_ty,
+            kind: HirExprKind::Array(crate::tree::HirArrayExpr::Repeat {
+                value: Box::new(first),
+                count: Box::new(count),
+            }),
+        };
+        let mut built = vec![self.conv_let_mut(SEQ_OUT, repeat, span)];
+        let one = self.conv_int_literal(false, 1, i64_ty, span);
+        built.push(self.conv_let_mut(SEQ_INDEX, one, span));
+        let at = self.conv_path(SEQ_INDEX, i64_ty, span);
+        let read = self.seq_elem(SEQ_SOURCE, seq.source_ty, at, seq);
+        let at = self.conv_path(SEQ_INDEX, i64_ty, span);
+        let place = self.seq_elem(SEQ_OUT, seq.array_ty, at, seq);
+        let copy = self.conv_assign(place, read, span);
+        let at = self.conv_path(SEQ_INDEX, i64_ty, span);
+        let one = self.conv_int_literal(false, 1, i64_ty, span);
+        let next = HirExpr {
+            id: self.fresh(),
+            span,
+            ty: i64_ty,
+            kind: HirExprKind::Binary {
+                op: HirBinaryOp::Add,
+                lhs: Box::new(at),
+                rhs: Box::new(one),
+            },
+        };
+        let place = self.conv_path(SEQ_INDEX, i64_ty, span);
+        let advance = self.conv_assign(place, next, span);
+        let at = self.conv_path(SEQ_INDEX, i64_ty, span);
+        let bound = self.conv_int_literal(false, n, i64_ty, span);
+        let more = self.conv_compare(HirBinaryOp::Lt, at, bound, span);
+        let body = HirExpr {
+            id: self.fresh(),
+            span,
+            ty: unit_ty,
+            kind: HirExprKind::Block(HirBlock {
+                id: self.fresh(),
+                span,
+                stmts: vec![copy, advance],
+                tail: None,
+                ty: unit_ty,
+                is_comptime: false,
+            }),
+        };
+        let walk = HirExpr {
+            id: self.fresh(),
+            span,
+            ty: unit_ty,
+            kind: HirExprKind::While {
+                condition: Box::new(more),
+                body: Box::new(body),
+                label: None,
+            },
+        };
+        built.push(HirStmt {
+            id: self.fresh(),
+            span,
+            kind: HirStmtKind::Expr {
+                expr: walk,
+                has_semi: true,
+            },
+        });
+        let out = self.conv_path(SEQ_OUT, seq.array_ty, span);
+        (built, out)
+    }
+
+    /// The error a sequence-to-array conversion answers when the lengths
+    /// differ, naming both.
+    fn seq_length_error(&mut self, seq: &SeqArray, err_ty: Ty) -> HirExpr {
+        let span = seq.span;
+        let string_ty = self.tcx.string_ty();
+        let lead = self.conv_text(format!("expected {} elements, found ", seq.n), span);
+        let len = self.seq_len(seq);
+        let shown = self.builtin_call("__debug", vec![len], string_ty, span);
+        let message = self.builtin_call("__concat", vec![lead, shown], string_ty, span);
+        HirExpr {
+            id: self.fresh(),
+            span,
+            ty: err_ty,
+            kind: HirExprKind::Call {
+                callee: Box::new(self.conv_path_of(&["errors", "Error", "from"], span)),
+                args: vec![message],
+            },
+        }
+    }
+
+    /// `let mut name = value`.
+    fn conv_let_mut(&mut self, name: &str, value: HirExpr, span: Span) -> HirStmt {
+        let ty = value.ty;
+        HirStmt {
+            id: self.fresh(),
+            span,
+            kind: HirStmtKind::Let {
+                pattern: HirPat {
+                    id: self.fresh(),
+                    span,
+                    ty,
+                    kind: HirPatKind::Binding {
+                        name: Ident::new(name),
+                        mutable: true,
+                    },
+                },
+                ty,
+                init: Some(value),
+            },
+        }
+    }
+
+    /// `place = value;`.
+    fn conv_assign(&mut self, place: HirExpr, value: HirExpr, span: Span) -> HirStmt {
+        let unit_ty = self.tcx.unit();
+        HirStmt {
+            id: self.fresh(),
+            span,
+            kind: HirStmtKind::Expr {
+                expr: HirExpr {
+                    id: self.fresh(),
+                    span,
+                    ty: unit_ty,
+                    kind: HirExprKind::Assign {
+                        place: Box::new(place),
+                        value: Box::new(value),
+                    },
+                },
+                has_semi: true,
+            },
+        }
     }
 
     /// `Ok(source as T)` when every one of `tests` holds, and otherwise an

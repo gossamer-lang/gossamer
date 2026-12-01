@@ -69,6 +69,14 @@ impl fmt::Display for Value {
                 let elems: Vec<Value> = data.iter().copied().map(Value::Float).collect();
                 write_array(out, &elems)
             }
+            Self::CharVec(data) => {
+                let elems: Vec<Value> = data.iter().copied().map(Value::Char).collect();
+                write_array(out, &elems)
+            }
+            Self::BoolVec(data) => {
+                let elems: Vec<Value> = data.iter().copied().map(Value::Bool).collect();
+                write_array(out, &elems)
+            }
             Self::LazyIter(id) => match crate::stdlib_builtins::iter::lazy_iter_repr(id.id()) {
                 Some(range) => out.write_str(&range),
                 None => out.write_str("<iterator>"),

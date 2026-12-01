@@ -577,15 +577,6 @@ fn op_label(tag: usize) -> &'static str {
                 },
                 "MapIncMethod",
             ),
-            (
-                O::MapInc {
-                    dst: 0,
-                    map_reg: 0,
-                    key_reg: 0,
-                    by_reg: 0,
-                },
-                "MapInc",
-            ),
             (O::Wide { idx: 0 }, "Wide"),
             (
                 O::BuildIntArray {
@@ -667,15 +658,6 @@ fn op_label(tag: usize) -> &'static str {
                     capacity_i: 0,
                 },
                 "BuildStrIntMapWithCapacity",
-            ),
-            (
-                O::IntMapInc {
-                    dst_i: 0,
-                    map_reg: 0,
-                    key_i: 0,
-                    by_i: 0,
-                },
-                "IntMapInc",
             ),
             (
                 O::IntMapGetOr {

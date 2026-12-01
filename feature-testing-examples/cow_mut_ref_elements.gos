@@ -1,0 +1,39 @@
+// Rows built by `#[row; n]` share one buffer until a write. A `&mut self`
+// method on an element, kept as a call, writes through the element's
+// address, so the row it was read from takes a buffer of its own first.
+
+struct Cell {
+    ns: Vec<i64> = #[]
+
+    fn add(&mut self, v: i64) { self.ns.push(v) }
+}
+
+struct Grid {
+    cells: Vec<Vec<Cell>>
+
+    fn link(&mut self) { for y in 0..2 { self.cells[y][0].add(y) } }
+
+    fn link_field(&mut self) { for y in 0..2 { self.cells[y][0].ns.push(y) } }
+}
+
+fn link_free(g: &mut Grid) {
+    for y in 0..2 { g.cells[y][0].add(y) }
+}
+
+fn main() {
+    let mut g = Grid { cells: #[#[Cell {}; 1]; 2] }
+    g.link()
+    println(f"method {g.cells[0][0].ns} {g.cells[1][0].ns}")
+    let mut h = Grid { cells: #[#[Cell {}; 1]; 2] }
+    h.link_field()
+    println(f"field {h.cells[0][0].ns} {h.cells[1][0].ns}")
+    let mut k = Grid { cells: #[#[Cell {}; 1]; 2] }
+    link_free(&mut k)
+    println(f"free {k.cells[0][0].ns} {k.cells[1][0].ns}")
+    for _ in 0..3 {
+        let mut again = Grid { cells: #[#[Cell {}; 2]; 3] }
+        again.link()
+        link_free(&mut again)
+        println(again.cells.map(|row| row[0].ns.len()))
+    }
+}

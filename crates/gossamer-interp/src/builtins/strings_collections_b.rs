@@ -88,6 +88,8 @@ fn sequence_capacity(value: &Value) -> usize {
         Value::InlineByteArray(data) => data.capacity(),
         Value::ByteVec(data) => data.capacity(),
         Value::FloatVec(data) => data.capacity(),
+        Value::CharVec(data) => data.capacity(),
+        Value::BoolVec(data) => data.capacity(),
         Value::FloatArray(inner) => inner
             .data
             .capacity()
@@ -230,6 +232,28 @@ fn builtin_remove(args: &[Value]) -> RuntimeResult<Value> {
             owned.remove(idx as usize);
             Ok(Value::FloatVec(Arc::new(owned)))
         }
+        Some(Value::CharVec(data)) => {
+            let len = data.len() as i64;
+            if idx < 0 || idx >= len {
+                return Err(RuntimeError::Panic(format!(
+                    "remove: index {idx} out of bounds for length {len}"
+                )));
+            }
+            let mut owned = crate::value::copy_with_capacity(data);
+            owned.remove(idx as usize);
+            Ok(Value::CharVec(Arc::new(owned)))
+        }
+        Some(Value::BoolVec(data)) => {
+            let len = data.len() as i64;
+            if idx < 0 || idx >= len {
+                return Err(RuntimeError::Panic(format!(
+                    "remove: index {idx} out of bounds for length {len}"
+                )));
+            }
+            let mut owned = crate::value::copy_with_capacity(data);
+            owned.remove(idx as usize);
+            Ok(Value::BoolVec(Arc::new(owned)))
+        }
         _ => Ok(args.first().cloned().unwrap_or(Value::Unit)),
     }
 }
@@ -290,6 +314,38 @@ fn builtin_extend(args: &[Value]) -> RuntimeResult<Value> {
             }
             Ok(Value::FloatVec(Arc::new(owned)))
         }
+        Some(Value::CharVec(data)) => {
+            let mut owned = crate::value::copy_with_capacity(data);
+            let extra = args.get(1).and_then(array_as_values).unwrap_or_default();
+            // An element that is not a `char` cannot join the flat storage, so
+            // the vector moves to storage that holds any value.
+            if extra.iter().all(|v| matches!(v, Value::Char(_))) {
+                owned.extend(extra.into_iter().filter_map(|v| match v {
+                    Value::Char(c) => Some(c),
+                    _ => None,
+                }));
+                return Ok(Value::CharVec(Arc::new(owned)));
+            }
+            let mut items: Vec<Value> = owned.into_iter().map(Value::Char).collect();
+            items.extend(extra);
+            Ok(Value::Array(Arc::new(items)))
+        }
+        Some(Value::BoolVec(data)) => {
+            let mut owned = crate::value::copy_with_capacity(data);
+            let extra = args.get(1).and_then(array_as_values).unwrap_or_default();
+            // An element that is not a `char` cannot join the flat storage, so
+            // the vector moves to storage that holds any value.
+            if extra.iter().all(|v| matches!(v, Value::Bool(_))) {
+                owned.extend(extra.into_iter().filter_map(|v| match v {
+                    Value::Bool(c) => Some(c),
+                    _ => None,
+                }));
+                return Ok(Value::BoolVec(Arc::new(owned)));
+            }
+            let mut items: Vec<Value> = owned.into_iter().map(Value::Bool).collect();
+            items.extend(extra);
+            Ok(Value::Array(Arc::new(items)))
+        }
         Some(v) => {
             let Some((mut owned, rebuild)) = packed_bytes_receiver(v) else {
                 return Ok(v.clone());
@@ -333,6 +389,16 @@ fn builtin_truncate(args: &[Value]) -> RuntimeResult<Value> {
             let mut owned = crate::value::copy_with_capacity(data);
             owned.truncate(cap);
             Ok(Value::FloatVec(Arc::new(owned)))
+        }
+        Some(Value::CharVec(data)) => {
+            let mut owned = crate::value::copy_with_capacity(data);
+            owned.truncate(cap);
+            Ok(Value::CharVec(Arc::new(owned)))
+        }
+        Some(Value::BoolVec(data)) => {
+            let mut owned = crate::value::copy_with_capacity(data);
+            owned.truncate(cap);
+            Ok(Value::BoolVec(Arc::new(owned)))
         }
         Some(Value::String(s)) => {
             let end = s
@@ -396,6 +462,16 @@ fn builtin_vec_reserve(args: &[Value]) -> RuntimeResult<Value> {
             owned.reserve(min_capacity.saturating_sub(owned.len()));
             Ok(Value::FloatVec(Arc::new(owned)))
         }
+        Some(Value::CharVec(data)) => {
+            let mut owned = crate::value::copy_with_capacity(data);
+            owned.reserve(min_capacity.saturating_sub(owned.len()));
+            Ok(Value::CharVec(Arc::new(owned)))
+        }
+        Some(Value::BoolVec(data)) => {
+            let mut owned = crate::value::copy_with_capacity(data);
+            owned.reserve(min_capacity.saturating_sub(owned.len()));
+            Ok(Value::BoolVec(Arc::new(owned)))
+        }
         other => Ok(other.cloned().unwrap_or(Value::Unit)),
     }
 }
@@ -441,6 +517,16 @@ fn builtin_vec_reserve_exact(args: &[Value]) -> RuntimeResult<Value> {
             owned.reserve_exact(min_capacity.saturating_sub(owned.len()));
             Ok(Value::FloatVec(Arc::new(owned)))
         }
+        Some(Value::CharVec(data)) => {
+            let mut owned = crate::value::copy_with_capacity(data);
+            owned.reserve_exact(min_capacity.saturating_sub(owned.len()));
+            Ok(Value::CharVec(Arc::new(owned)))
+        }
+        Some(Value::BoolVec(data)) => {
+            let mut owned = crate::value::copy_with_capacity(data);
+            owned.reserve_exact(min_capacity.saturating_sub(owned.len()));
+            Ok(Value::BoolVec(Arc::new(owned)))
+        }
         other => Ok(other.cloned().unwrap_or(Value::Unit)),
     }
 }
@@ -469,6 +555,16 @@ fn builtin_sort(args: &[Value]) -> RuntimeResult<Value> {
             owned.sort_by(|a, b| gossamer_runtime::c_abi::sort::float_order(*a, *b));
             Ok(Value::FloatVec(Arc::new(owned)))
         }
+        Some(Value::CharVec(data)) => {
+            let mut owned = crate::value::copy_with_capacity(data);
+            owned.sort_unstable();
+            Ok(Value::CharVec(Arc::new(owned)))
+        }
+        Some(Value::BoolVec(data)) => {
+            let mut owned = crate::value::copy_with_capacity(data);
+            owned.sort_unstable();
+            Ok(Value::BoolVec(Arc::new(owned)))
+        }
         Some(v) => {
             let Some((mut owned, rebuild)) = packed_bytes_receiver(v) else {
                 return Ok(v.clone());
@@ -496,6 +592,16 @@ fn builtin_reverse(args: &[Value]) -> RuntimeResult<Value> {
             let mut owned = crate::value::copy_with_capacity(data);
             owned.reverse();
             Ok(Value::FloatVec(Arc::new(owned)))
+        }
+        Some(Value::CharVec(data)) => {
+            let mut owned = crate::value::copy_with_capacity(data);
+            owned.reverse();
+            Ok(Value::CharVec(Arc::new(owned)))
+        }
+        Some(Value::BoolVec(data)) => {
+            let mut owned = crate::value::copy_with_capacity(data);
+            owned.reverse();
+            Ok(Value::BoolVec(Arc::new(owned)))
         }
         Some(v) => {
             let Some((mut owned, rebuild)) = packed_bytes_receiver(v) else {
@@ -550,6 +656,18 @@ fn builtin_swap(args: &[Value]) -> RuntimeResult<Value> {
             owned.swap(i, j);
             Ok(Value::FloatVec(Arc::new(owned)))
         }
+        Some(Value::CharVec(parts)) => {
+            let mut owned = crate::value::copy_with_capacity(parts);
+            let (i, j) = swapped(owned.len())?;
+            owned.swap(i, j);
+            Ok(Value::CharVec(Arc::new(owned)))
+        }
+        Some(Value::BoolVec(parts)) => {
+            let mut owned = crate::value::copy_with_capacity(parts);
+            let (i, j) = swapped(owned.len())?;
+            owned.swap(i, j);
+            Ok(Value::BoolVec(Arc::new(owned)))
+        }
         Some(other) => Ok(other.clone()),
         None => Ok(Value::Unit),
     }
@@ -584,6 +702,26 @@ fn builtin_fill(args: &[Value]) -> RuntimeResult<Value> {
             let mut owned = crate::value::copy_with_capacity(parts);
             owned.fill(*value);
             Ok(Value::FloatVec(Arc::new(owned)))
+        }
+        Some(Value::CharVec(parts)) => {
+            let Value::Char(value) = value else {
+                return Err(RuntimeError::Type(
+                    "fill expects a float element".to_string(),
+                ));
+            };
+            let mut owned = crate::value::copy_with_capacity(parts);
+            owned.fill(*value);
+            Ok(Value::CharVec(Arc::new(owned)))
+        }
+        Some(Value::BoolVec(parts)) => {
+            let Value::Bool(value) = value else {
+                return Err(RuntimeError::Type(
+                    "fill expects a float element".to_string(),
+                ));
+            };
+            let mut owned = crate::value::copy_with_capacity(parts);
+            owned.fill(*value);
+            Ok(Value::BoolVec(Arc::new(owned)))
         }
         Some(Value::ByteArray(parts)) => {
             let Value::Int(value) = value else {
@@ -686,6 +824,20 @@ fn builtin_next(args: &[Value]) -> RuntimeResult<Value> {
         Some(Value::FloatVec(items)) => {
             if let Some(first) = items.first() {
                 Ok(some(Value::Float(*first)))
+            } else {
+                Ok(none)
+            }
+        }
+        Some(Value::CharVec(items)) => {
+            if let Some(first) = items.first() {
+                Ok(some(Value::Char(*first)))
+            } else {
+                Ok(none)
+            }
+        }
+        Some(Value::BoolVec(items)) => {
+            if let Some(first) = items.first() {
+                Ok(some(Value::Bool(*first)))
             } else {
                 Ok(none)
             }
@@ -1135,6 +1287,16 @@ fn native_sort_by(dispatch: &mut dyn NativeDispatch, args: &[Value]) -> RuntimeR
             let mut owned = crate::value::copy_with_capacity(data);
             owned.sort_by(|a, b| cmp_with(Value::Float(*a), Value::Float(*b), &mut sort_err));
             Value::FloatVec(Arc::new(owned))
+        }
+        Some(Value::CharVec(data)) => {
+            let mut owned = crate::value::copy_with_capacity(data);
+            owned.sort_by(|a, b| cmp_with(Value::Char(*a), Value::Char(*b), &mut sort_err));
+            Value::CharVec(Arc::new(owned))
+        }
+        Some(Value::BoolVec(data)) => {
+            let mut owned = crate::value::copy_with_capacity(data);
+            owned.sort_by(|a, b| cmp_with(Value::Bool(*a), Value::Bool(*b), &mut sort_err));
+            Value::BoolVec(Arc::new(owned))
         }
         Some(recv) if packed_bytes_receiver(recv).is_some() => {
             let (mut bytes, rebuild) =

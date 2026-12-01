@@ -1107,6 +1107,90 @@ fn only_read(body: &Body, locals: &[Local], reads: &[&str], defs: &[(usize, Loca
     })
 }
 
+/// Repacks each vector of packed tuples a runtime shim answers
+/// (`gos_rt_vec_pack_tuples`). A shim that builds tuples (`zip`, a map's
+/// pairs) writes one word per element; the program reads the tuple type's
+/// packed layout. A vector a shim answers already packed is left alone by the
+/// runtime, so every runtime call answering one is covered.
+pub(crate) fn pack_runtime_built_tuples(
+    body: &mut Body,
+    tcx: &gossamer_types::TyCtxt,
+    user_fn_names: &std::collections::HashSet<String>,
+) {
+    use gossamer_types::TyKind;
+    let packed_elem_desc = |body: &Body, l: Local| -> Option<String> {
+        let mut ty = body.locals.get(l.0 as usize)?.ty;
+        while let TyKind::Ref { inner, .. } = tcx.kind_of(ty) {
+            ty = *inner;
+        }
+        let TyKind::Vec(elem) = tcx.kind_of(ty) else {
+            return None;
+        };
+        if !matches!(tcx.kind_of(*elem), TyKind::Tuple(_)) {
+            return None;
+        }
+        let desc = tcx.packed_scalar_desc(*elem)?;
+        Some(desc.iter().map(|&b| b as char).collect())
+    };
+    let mut sites: Vec<(usize, Local, String)> = Vec::new();
+    for (bi, block) in body.blocks.iter().enumerate() {
+        if let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            destination,
+            target: Some(_),
+            ..
+        } = &block.terminator
+            && destination.projection.is_empty()
+            && name.starts_with("gos_rt_")
+            && !user_fn_names.contains(name.as_str())
+            && let Some(desc) = packed_elem_desc(body, destination.local)
+        {
+            sites.push((bi, destination.local, desc));
+        }
+    }
+    if sites.is_empty() {
+        return;
+    }
+    let unit_ty = tcx.unit_interned().unwrap_or(body.locals[0].ty);
+    for (bi, vec_local, desc) in sites {
+        let Terminator::Call {
+            target: Some(after),
+            ..
+        } = body.blocks[bi].terminator.clone()
+        else {
+            continue;
+        };
+        let dest = Local(u32::try_from(body.locals.len()).expect("local overflow"));
+        body.locals.push(LocalDecl {
+            ty: unit_ty,
+            debug_name: None,
+            mutable: false,
+            region: false,
+        });
+        let id = BlockId(u32::try_from(body.blocks.len()).expect("block overflow"));
+        let span = body.blocks[bi].span;
+        body.blocks.push(BasicBlock {
+            id,
+            stmts: Vec::new(),
+            terminator: Terminator::Call {
+                callee: Operand::Const(ConstValue::Str("gos_rt_vec_pack_tuples".to_string())),
+                args: vec![
+                    Operand::Copy(Place::local(vec_local)),
+                    Operand::Const(ConstValue::Str(desc)),
+                ],
+                destination: Place::local(dest),
+                target: Some(after),
+            },
+            span,
+            terminator_span: None,
+            terminator_inlined: None,
+        });
+        if let Terminator::Call { target, .. } = &mut body.blocks[bi].terminator {
+            *target = Some(id);
+        }
+    }
+}
+
 /// Reads a packed vector element by value rather than through its address.
 ///
 /// A scalar element read lowers as the element's address

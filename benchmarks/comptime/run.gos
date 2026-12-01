@@ -10,8 +10,7 @@
 // `check` is the fold alone, and `build` minus the control is the fold
 // plus whatever the build path adds on top of it.
 
-use std::{env, fs, path, process, time}
-use std::collections::Map
+use {std::{env, fs, path, process, time}, std::collections::Map}
 
 /// Fixtures in the order the report lists them; the control last, since
 /// every other row is read against it.
@@ -73,7 +72,7 @@ fn main() {
     }
 
     let dir = "benchmarks/comptime"
-    let mut results: Map<String, Timing> = Map::new()
+    let mut results: Map<String, Timing> = {}
     for name in FIXTURES {
         let src = path::join(dir, name)
         let want = expected_stdout(name)
@@ -129,7 +128,7 @@ fn main() {
             }
             build_ms = median(builds)
         }
-        results.insert(name, Timing { check_ms: median(checks), build_ms: build_ms })
+        results.insert(name, Timing { check_ms: median(checks), build_ms })
     }
 
     let baseline = read_baseline(baseline_path)
@@ -155,7 +154,7 @@ fn main() {
 /// milliseconds is not gated by scheduler noise.
 fn record_breach(mut breaches: Vec<String>, name: String, column: String, got: i64, base: i64) -> Vec<String> {
     if base < 0 || got < 0 { return breaches }
-    let allowed = max(base + base / 10, base + 20)
+    let allowed = (base + base / 10).max(base + 20)
     if got > allowed {
         breaches.push(format("comptime: {} {} {} ms exceeds baseline {} ms by more than 10%", name, column, got, base))
     }
@@ -166,7 +165,7 @@ fn record_breach(mut breaches: Vec<String>, name: String, column: String, got: i
 /// no baseline column rather than failing, so a first run on a new host
 /// still produces numbers.
 fn read_baseline(p: String) -> Map<String, Timing> {
-    let mut out: Map<String, Timing> = Map::new()
+    let mut out: Map<String, Timing> = {}
     let text = match fs::read_to_string(p) {
         Ok(v) => v
         Err(_) => return out

@@ -433,6 +433,13 @@ impl TypeChecker<'_> {
                     .map(|variant| variant.name.name.clone())
                     .collect(),
             );
+            if decl
+                .variants
+                .iter()
+                .any(|variant| variant.discriminant.is_some())
+            {
+                self.tcx.register_explicit_discriminants(def);
+            }
             // Payload-bearing enums are reference-counted heap
             // values; register the def eagerly so the MIR drop pass
             // sees enum-typed locals as RC-managed in every body,
