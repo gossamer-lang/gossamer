@@ -1,0 +1,77 @@
+// The short spellings of common reads and builds answer what their long
+// forms answer: `xs.get(i).unwrap_or(d)` reads an element or the default,
+// `a.max(b)` / `a.min(b)` bound a range, a collected `map` builds rows of any
+// element type, a repeat of `#[]` gives each slot its own vector, and a
+// helper method reads the same state its caller's loop would.
+
+struct Cell { x: i64, y: i64, tags: Vec<String> = #[] }
+
+struct Grid {
+    cells: Vec<Vec<Cell>>
+
+    fn new(w: i64, h: i64) -> Grid {
+        Grid { cells: (0..h).map(|y| (0..w).map(|x| Cell { x, y }).collect()).collect() }
+    }
+
+    fn neighbours(&self, y: i64, x: i64) -> i64 {
+        let mut count = 0
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if (dy != 0 || dx != 0) && self.cells.get(y + dy).unwrap_or(#[]).get(x + dx).is_some() {
+                    count += 1
+                }
+            }
+        }
+        count
+    }
+
+    fn mark(&mut self) -> i64 {
+        let mut total = 0
+        for y in 0..self.cells.len() {
+            for x in 0..self.cells[y].len() {
+                let n = self.neighbours(y, x)
+                if n < 8 { self.cells[y][x].tags.push(f"edge{n}") }
+                total += n
+            }
+        }
+        total
+    }
+}
+
+fn window(i: i64, d: i64, n: i64) -> i64 {
+    let mut s = 0
+    for j in (i - d).max(0)..=(n - 1).min(i + d) { s += j }
+    s
+}
+
+fn main() {
+    let bytes: Vec<u8> = #[7, 8, 9]
+    let mut pos = 0
+    let mut read = 0
+    while pos < 5 {
+        read = read * 10 + bytes.get(pos).unwrap_or(0) as i64
+        pos += 1
+    }
+    let fixed = [1.5, 2.5]
+    println(f"{read} {bytes.get(-1).unwrap_or(1)} {fixed.get(1).unwrap_or(0.0)} {fixed.get(2).unwrap_or(-1.0)}")
+    let words: Vec<String> = #["a", "b"]
+    println(f"{words.get(1).unwrap_or("none")} {words.get(9).unwrap_or("none")}")
+
+    let mut sums = 0
+    for i in 0..10 { sums += window(i, 3, 10) }
+    println(f"{sums} {(-5).max(0)} {7.min(3)}")
+
+    let mut g = Grid::new(4, 3)
+    println(f"{g.mark()} {g.cells[0][0].tags} {g.cells[1][1].tags} {g.cells[2][3].x},{g.cells[2][3].y}")
+    let names = (0..4).filter(|i| i % 2 == 1).map(|i| f"n{i}").collect()
+    let empty: Vec<Vec<String>> = (0..0).map(|_| #[]).collect()
+    println(f"{names} {empty}")
+
+    let mut adj: Vec<Vec<i64>> = #[#[]; 4]
+    adj[0].push(1)
+    adj[3].push(2)
+    adj[3].push(0)
+    let copy = adj
+    adj[0].push(9)
+    println(f"{adj} {copy}")
+}

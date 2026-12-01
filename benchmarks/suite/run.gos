@@ -11,10 +11,12 @@
 // from `/usr/bin/time -f %M`, which observes the child from outside it.
 // The emitted document follows `schema/v1.json`.
 
-use std::{env, fs, os, path, process, sort, thread, time}
-use std::collections::Map
-use std::crypto::sha256
-use std::encoding::json
+use {
+    std::{env, fs, os, path, process, sort, thread, time}
+    std::collections::Map
+    std::crypto::sha256
+    std::encoding::json
+}
 
 /// The workloads, in the order the report states them.
 const WORKLOADS: [String; 6] = [
@@ -135,9 +137,9 @@ fn host_metadata() -> Host {
         os: "Linux"
         arch: os::arch()
         kernel: fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or("unknown").trim()
-        cpu_count: max(1, thread::num_cpus())
-        cpu_model: cpu_model
-        memory_bytes: memory_bytes
+        cpu_count: 1.max(thread::num_cpus())
+        cpu_model
+        memory_bytes
     }
 }
 
@@ -202,7 +204,7 @@ fn result_for(
         let rss_path = path::join(scratch, format("rss-{}-{}.txt", tier, index))
         let elapsed, rss = measured_run(command, expected, rss_path)
         samples.push(elapsed)
-        peak_rss = max(peak_rss, rss)
+        peak_rss = peak_rss.max(rss)
         index += 1
     }
     let middle = median(samples)
@@ -211,13 +213,13 @@ fn result_for(
         deviations.push((sample - middle).abs())
     }
     Sample {
-        workload: workload
-        tier: tier
+        workload
+        tier
         samples_ns: samples
         median_ns: middle
         mad_ns: median(deviations)
         peak_rss_kib: peak_rss
-        compile_ns: compile_ns
+        compile_ns
         binary_bytes: fs::file_size(binary)
         output_sha256: sha256::hex(expected.as_bytes())
     }
@@ -230,7 +232,7 @@ fn compare(current: Document, baseline_path: String) {
         fail(format("benchmark baseline is missing: {}", baseline_path))
     }
     let text = fs::read_to_string(baseline_path).unwrap_or("")
-    let baseline = match from_json::<Document>(text) {
+    let baseline = match json::decode::<Document>(text) {
         Ok(baseline) => baseline
         Err(e) => {
             fail(format("reading {}: {}", baseline_path, e))
@@ -243,7 +245,7 @@ fn compare(current: Document, baseline_path: String) {
     if baseline.host.arch != current.host.arch {
         fail("benchmark host architectures differ")
     }
-    let mut old: Map<String, Sample> = Map::new()
+    let mut old: Map<String, Sample> = {}
     for row in baseline.results {
         old.insert(format("{}/{}", row.workload, row.tier), row)
     }
@@ -254,8 +256,8 @@ fn compare(current: Document, baseline_path: String) {
             failures.push(format("missing baseline row: {}", key))
             continue
         }
-        let time_ratio = row.median_ns as f64 / max(1, prior.median_ns) as f64
-        let rss_ratio = row.peak_rss_kib as f64 / max(1, prior.peak_rss_kib) as f64
+        let time_ratio = row.median_ns as f64 / 1.max(prior.median_ns) as f64
+        let rss_ratio = row.peak_rss_kib as f64 / 1.max(prior.peak_rss_kib) as f64
         let status = if time_ratio >= 1.10 || rss_ratio >= 1.10 { "warning" } else { "ok" }
         println("{}: time {:.3}x, RSS {:.3}x [{}]", key, time_ratio, rss_ratio, status)
         if time_ratio >= 1.25 || rss_ratio >= 1.25 {
@@ -404,7 +406,7 @@ fn main() {
         }
     }
 
-    let mut toolchains: Map<String, String> = Map::new()
+    let mut toolchains: Map<String, String> = {}
     toolchains.insert("gos", must_run(#[gos, "--version"]).trim())
     toolchains.insert("go", must_run(#[go_binary_path, "version"]).trim())
     toolchains.insert("rustc", must_run(#["rustc", "--version"]).trim())
@@ -414,9 +416,9 @@ fn main() {
         schema_version: 1
         generated_at: time::format_rfc3339(time::now()).unwrap_or("")
         host: host_metadata()
-        toolchains: toolchains
+        toolchains
         runs: options.runs
-        results: results
+        results
     }
     let pretty = match json::encode_pretty(document) {
         Ok(pretty) => pretty

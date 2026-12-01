@@ -1279,6 +1279,7 @@ pub(crate) fn runtime_arg_kept_no_handle(name: &str, index: usize) -> bool {
             | "gos_rt_vec_push_i64"
             | "gos_rt_vec_pop"
             | "gos_rt_vec_reserve"
+            | "gos_rt_vec_reserve_at_least"
             | "gos_rt_vec_get_i64"
             | "gos_rt_vec_get_i64_unchecked"
             | "gos_rt_vec_get_f64"

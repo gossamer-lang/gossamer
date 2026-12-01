@@ -29,6 +29,9 @@ is settled.
   carry.
 - `gos check` is necessary, not sufficient: `gos run` proves semantics on
   the VM, and `gos run --native` on the native tier.
+- Each job has one spelling. A second one (`iter::map(xs, f)`, `max(a, b)`,
+  `Vec::new()`, `Map::insert(m, k, v)`, `P { x: x }`, several `use` lines)
+  is a `GL0071`-`GL0078` warning, and `gos lint --fix` rewrites it.
 
 ## 3. Cheat sheet
 
@@ -114,7 +117,7 @@ extend(&mut items)     // items is now #[1, 2, 1]
 | Rust habit | Gossamer |
 |---|---|
 | `vec![a, b]` | `#[a, b]` (`[a, b]` is a fixed array) |
-| `HashMap::new()` + `insert` | `{"k": 1}` / `Map::new()` |
+| `HashMap::new()` + `insert` | `{"k": 1}`, or `{}` empty |
 | `HashSet` | `#{a, b}` |
 | `include!` / `#[path]` | a file IS a module - reach it with `use` |
 | `"text".to_string()`, `&str` | a literal already is a `String`; there is one string type |
@@ -362,8 +365,9 @@ extend(&mut items)     // items is now #[1, 2, 1]
   answers do not depend on the machine. `img.par_chunks_mut(w, |row, px| ..)`
   writes disjoint chunks in place on every core.
 - Callback shorthand: a std function names itself (`xs.map(math::abs)`),
-  and so does a printer (`xs.for_each(println)`); anything else is a
-  closure (`people.map(|p| p.name)`).
+  as do an associated function (`xs.map(Point::origin_at)`,
+  `run(Counter::new)`) and a printer (`xs.for_each(println)`); anything
+  else is a closure (`people.map(|p| p.name)`).
 - `DynValue` holds data whose shape arrives at run time (`kind()`,
   `at(i)`, `as_i64()`...). `Weak<T>` via `x.downgrade()` / `w.upgrade()`;
   the referent stays alive until the function that took the weak returns.
@@ -533,8 +537,7 @@ Discover signatures with `hover` / `gos doc std::<module>`. Areas:
   folder (in the system temp root without `parent`).
 - Text: `strings strconv utf8 unicode regex`.
 - Encoding: `json yaml toml xml csv base64 base32 hex pem binary`. Typed
-  serde: `json::decode::<T>(text)?` / `json::encode(v)` (also `from_json` /
-  `to_json`) for any type with a JSON form: structs and enums (generic ones
+  serde: `json::decode::<T>(text)?` / `json::encode(v)` for any type with a JSON form: structs and enums (generic ones
   too), `Vec<T>`, `Map<String, V>`, `Option`, tuples, `[T; N]`, scalars.
   Declare only the members you read; unknown ones are ignored, so a small
   wrapper (`struct Env { current: Current }`) reaches a nested value, or

@@ -2543,6 +2543,19 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/vec_to_array_try_into.gos"),
     // A `&mut` element of a shared row writes its own row.
     spec("feature-testing-examples/cow_mut_ref_elements.gos"),
+    // A copy made inside a loop body takes its elements' own nested vectors.
+    spec("feature-testing-examples/loop_body_copies.gos"),
+    // A fused `for` steps after its body unless the body continues the loop.
+    spec("feature-testing-examples/fused_loop_steps.gos"),
+    // Map counters and reads answer each value as the type the map holds.
+    spec("feature-testing-examples/map_counters_and_reads.gos"),
+    // Short spellings of element reads, bounds, and collected builds answer
+    // what their long forms do.
+    spec("feature-testing-examples/concise_reads_and_builds.gos"),
+    // A trait implemented for a standard container reaches the container.
+    spec("feature-testing-examples/trait_impls_on_containers.gos"),
+    // A path to an associated function is that function as a value.
+    spec("feature-testing-examples/associated_fn_values.gos"),
     Spec {
         skip_all: Some("rejected at check: stream and child methods answer their declared types"),
         ..spec("feature-testing-examples/stream_method_types_rejected.gos")

@@ -10,8 +10,7 @@
  *     (terminal 2) gos run examples/http_client.gos
  */
 
-use std::errors
-use std::http
+use {std::errors, std::http}
 
 fn main() -> Result<(), errors::Error> {
     let client = http::Client::new()

@@ -1694,32 +1694,85 @@ pub unsafe extern "C" fn gos_rt_map_contains_skey(
     })
 }
 
-/// Fused increment: `m[k] = m.get_or(k, 0) + by`. Single lock,
-/// single hash, single bucket walk. Replaces the
-/// `m.insert(k, m.get_or(k, 0) + 1)` pattern that costs 2× the
-/// hash work on hot counter loops.
+/// `count + by` for a counter whose value type spans `lo..=hi`: the
+/// language's addition, which raises the overflow panic where the sum leaves
+/// that type, before the counter changes.
+#[inline]
+pub(crate) fn counter_sum(count: i64, by: i64, lo: i64, hi: i64) -> i64 {
+    match count.checked_add(by) {
+        Some(next) if (lo..=hi).contains(&next) => next,
+        _ => counter_overflow(),
+    }
+}
+
+/// The overflow panic of [`counter_sum`], kept out of line so the counting
+/// loops that call it stay small.
+#[cold]
+#[inline(never)]
+fn counter_overflow() -> ! {
+    crate::c_abi::panic::panic_text("attempt to add with overflow")
+}
+
+/// Adds `by` to the counter `slot`, which holds `fresh` when the call has
+/// just made it, in a value type spanning `lo..=hi`.
+#[inline]
+fn bump_counter(slot: &mut i64, fresh: bool, by: i64, lo: i64, hi: i64) -> i64 {
+    if !fresh {
+        *slot = counter_sum(*slot, by, lo, hi);
+    }
+    *slot
+}
+
+/// Fused increment: `m[k] = m.get_or(k, 0) + by`, with the sum kept within
+/// `lo..=hi`, the bounds of the map's value type. Single lock, single hash,
+/// single bucket walk.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_map_inc_i64(m: *mut GosMap, key: i64, by: i64) -> i64 {
-    ffi_entry!({
+pub unsafe extern "C-unwind" fn gos_rt_map_inc_i64(
+    m: *mut GosMap,
+    key: i64,
+    by: i64,
+    lo: i64,
+    hi: i64,
+) -> i64 {
+    ffi_entry_passthrough!({
         if m.is_null() {
             return 0;
         }
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &mut *m };
-        let mut storage = map.storage.lock();
-        if matches!(*storage, MapStorage::Empty) {
-            *storage = MapStorage::I64I64(Table::for_order(map.word_order()));
+        if (lo, hi) == (i64::MIN, i64::MAX) {
+            map_inc_i64_by(map, key, by, |count, by| {
+                counter_sum(count, by, i64::MIN, i64::MAX)
+            })
+        } else {
+            map_inc_i64_by(map, key, by, |count, by| counter_sum(count, by, lo, hi))
         }
-        let MapStorage::I64I64(inner) = &mut *storage else {
-            return 0;
-        };
-        let entry = inner.get_or_insert_with(key, || {
-            map.len_cache += 1;
-            0
-        });
-        *entry += by;
-        *entry
     })
+}
+
+/// The one-probe counter at an integer key, adding with `add`. A new key's
+/// first count is checked before its entry joins the table and the length,
+/// so a panic leaves both as they were.
+#[inline]
+fn map_inc_i64_by(map: &mut GosMap, key: i64, by: i64, add: impl Fn(i64, i64) -> i64) -> i64 {
+    let mut storage = map.storage.lock();
+    if matches!(*storage, MapStorage::Empty) {
+        *storage = MapStorage::I64I64(Table::for_order(map.word_order()));
+    }
+    let MapStorage::I64I64(inner) = &mut *storage else {
+        return 0;
+    };
+    let mut fresh = false;
+    let entry = inner.get_or_insert_with(key, || {
+        let first = add(0, by);
+        map.len_cache += 1;
+        fresh = true;
+        first
+    });
+    if !fresh {
+        *entry = add(*entry, by);
+    }
+    *entry
 }
 
 #[unsafe(no_mangle)]
@@ -2274,6 +2327,8 @@ pub unsafe extern "C-unwind" fn gos_rt_map_inc_at_str_i64(
         // hashbrown table hash the slice without first allocating an
         // owned key. Only the first occurrence of each unique k-mer
         // pays the `to_vec()` cost.
+        let first = counter_sum(0, by, i64::MIN, i64::MAX);
+        let mut fresh = false;
         let v = inner.get_or_insert_ref_with(
             ByteKeyRef::new(key_slice),
             || {
@@ -2281,10 +2336,12 @@ pub unsafe extern "C-unwind" fn gos_rt_map_inc_at_str_i64(
                 map.len_cache += 1;
                 crate::c_abi::string::boxed_bytes(key_slice).into()
             },
-            || 0,
+            || {
+                fresh = true;
+                first
+            },
         );
-        *v += by;
-        *v
+        bump_counter(v, fresh, by, i64::MIN, i64::MAX)
     })
 }
 
@@ -2293,22 +2350,51 @@ pub unsafe extern "C-unwind" fn gos_rt_map_inc_at_str_i64(
 /// the entry if absent. Halves the lock + hash work compared to
 /// `m.insert(k, m.get_or(k, 0) + by)` and avoids the
 /// double-borrow that pattern triggers in compiled mode.
-unsafe fn map_inc_str_i64_impl(m: *mut GosMap, key: *const c_char, by: i64) -> i64 {
-    ffi_entry!({
-        if m.is_null() || key.is_null() {
-            return 0;
-        }
-        // SAFETY: this `unsafe fn`'s caller passes `key` live; non-null, checked above.
-        let key_bytes = unsafe { crate::c_abi::gos_str_arg_bytes(key) };
-        // SAFETY: `m` is non-null (checked above), and this `unsafe fn`'s caller passes a live
-        // `Map` not otherwise accessed during the call.
-        map_inc_str_bytes(unsafe { &mut *m }, key_bytes, by)
-    })
+unsafe fn map_inc_str_i64_impl(
+    m: *mut GosMap,
+    key: *const c_char,
+    by: i64,
+    lo: i64,
+    hi: i64,
+) -> i64 {
+    if m.is_null() || key.is_null() {
+        return 0;
+    }
+    // SAFETY: this `unsafe fn`'s caller passes `key` live; non-null, checked above.
+    let key_bytes = unsafe { crate::c_abi::gos_str_arg_bytes(key) };
+    // SAFETY: `m` is non-null (checked above), and this `unsafe fn`'s caller passes a live
+    // `Map` not otherwise accessed during the call.
+    let map = unsafe { &mut *m };
+    if (lo, hi) == (i64::MIN, i64::MAX) {
+        map_inc_str_bytes(map, key_bytes, by)
+    } else {
+        map_inc_str_bytes_within(map, key_bytes, by, lo, hi)
+    }
 }
 
 /// `map.inc(key, by)` on a `Map<String, i64>` whose key arrives as bytes; an
 /// owned key is made only when the key is new.
 fn map_inc_str_bytes(map: &mut GosMap, key_bytes: &[u8], by: i64) -> i64 {
+    map_inc_str_bytes_by(map, key_bytes, by, |count, by| {
+        counter_sum(count, by, i64::MIN, i64::MAX)
+    })
+}
+
+/// [`map_inc_str_bytes`] for counters of a value type spanning `lo..=hi`.
+fn map_inc_str_bytes_within(map: &mut GosMap, key_bytes: &[u8], by: i64, lo: i64, hi: i64) -> i64 {
+    map_inc_str_bytes_by(map, key_bytes, by, |count, by| {
+        counter_sum(count, by, lo, hi)
+    })
+}
+
+/// The one-probe counter both string-keyed forms share, adding with `add`.
+#[inline]
+fn map_inc_str_bytes_by(
+    map: &mut GosMap,
+    key_bytes: &[u8],
+    by: i64,
+    add: impl Fn(i64, i64) -> i64,
+) -> i64 {
     crate::c_abi::ledger::map_str_probe();
     let mut storage = map.storage.lock();
     if matches!(*storage, MapStorage::Empty) {
@@ -2317,16 +2403,25 @@ fn map_inc_str_bytes(map: &mut GosMap, key_bytes: &[u8], by: i64) -> i64 {
     let MapStorage::StrI64(inner) = &mut *storage else {
         return 0;
     };
+    // A new key's first count is checked before its entry joins the table
+    // and the length, so a panic leaves both as they were.
+    let mut fresh = false;
     let v = inner.get_or_insert_ref_with(
         ByteKeyRef::new(key_bytes),
         || {
             crate::c_abi::ledger::map_str_key_copy(key_bytes.len());
-            map.len_cache += 1;
             crate::c_abi::string::boxed_bytes(key_bytes).into()
         },
-        || 0,
+        || {
+            let first = add(0, by);
+            map.len_cache += 1;
+            fresh = true;
+            first
+        },
     );
-    *v += by;
+    if !fresh {
+        *v = add(*v, by);
+    }
     *v
 }
 
@@ -2357,7 +2452,7 @@ unsafe fn substring_key<'a>(s: *const c_char, start: i64, end: i64, trim: bool) 
 /// `m.inc(s.substring(start, end), by)`, or of its `trim()` when `trim` is
 /// nonzero, without building the substring.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_map_inc_substring_str_i64(
+pub unsafe extern "C-unwind" fn gos_rt_map_inc_substring_str_i64(
     m: *mut GosMap,
     s: *const c_char,
     start: i64,
@@ -2365,7 +2460,7 @@ pub unsafe extern "C" fn gos_rt_map_inc_substring_str_i64(
     trim: i64,
     by: i64,
 ) -> i64 {
-    ffi_entry!({
+    ffi_entry_passthrough!({
         if m.is_null() {
             return 0;
         }
@@ -2499,8 +2594,12 @@ pub unsafe extern "C" fn gos_rt_map_or_insert_substring_str_i64(
 /// `for word in s.split_whitespace() { m.inc(word, by) }` without building
 /// the words: each whitespace-separated piece is counted in place.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_map_inc_fields_str_i64(m: *mut GosMap, s: *const c_char, by: i64) {
-    ffi_entry!({
+pub unsafe extern "C-unwind" fn gos_rt_map_inc_fields_str_i64(
+    m: *mut GosMap,
+    s: *const c_char,
+    by: i64,
+) {
+    ffi_entry_passthrough!({
         if m.is_null() || s.is_null() {
             return;
         }
@@ -2517,25 +2616,33 @@ pub unsafe extern "C" fn gos_rt_map_inc_fields_str_i64(m: *mut GosMap, s: *const
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_map_inc_str_i64(
+pub unsafe extern "C-unwind" fn gos_rt_map_inc_str_i64(
     m: *mut GosMap,
     key: *const c_char,
     by: i64,
 ) -> i64 {
-    // SAFETY: `m` and `key` are this shim's arguments, each null or live (C-ABI contract), which
-    // the implementation accepts.
-    unsafe { map_inc_str_i64_impl(m, key, by) }
+    ffi_entry_passthrough!({
+        // SAFETY: `m` and `key` are this shim's arguments, each null or live (C-ABI contract),
+        // which the implementation accepts.
+        unsafe { map_inc_str_i64_impl(m, key, by, i64::MIN, i64::MAX) }
+    })
 }
 
+/// `m.inc(key, by)` on a `Map<String, _>` of integer counters spanning
+/// `lo..=hi`, the bounds of the value type.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_map_inc_typed_str_i64(
+pub unsafe extern "C-unwind" fn gos_rt_map_inc_typed_str_i64(
     m: *mut GosMap,
     key: *const c_char,
     by: i64,
+    lo: i64,
+    hi: i64,
 ) -> i64 {
-    // SAFETY: `m` and `key` are this shim's arguments, each null or live (C-ABI contract), which
-    // the implementation accepts.
-    unsafe { map_inc_str_i64_impl(m, key, by) }
+    ffi_entry_passthrough!({
+        // SAFETY: `m` and `key` are this shim's arguments, each null or live (C-ABI contract),
+        // which the implementation accepts.
+        unsafe { map_inc_str_i64_impl(m, key, by, lo, hi) }
+    })
 }
 
 /// `m.or_insert(key, default)` - inserts `default` for `key` only when
@@ -6367,18 +6474,17 @@ pub unsafe extern "C" fn gos_rt_map_or_insert_skey(
 /// Adds `by` to the counter stored under an aggregate key, treating an absent
 /// slot as zero, and returns the new total.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_map_inc_skey(
+pub unsafe extern "C-unwind" fn gos_rt_map_inc_skey(
     m: *mut GosMap,
     key: *const u8,
     desc: *const c_char,
     by: i64,
 ) -> i64 {
-    ffi_entry!({
+    ffi_entry_passthrough!({
         // SAFETY: `m`, `key`, and `desc` are this shim's arguments, each null or live (C-ABI
         // contract).
-        let next = unsafe { skey_lookup(m, key, desc) }
-            .unwrap_or(0)
-            .wrapping_add(by);
+        let count = unsafe { skey_lookup(m, key, desc) }.unwrap_or(0);
+        let next = counter_sum(count, by, i64::MIN, i64::MAX);
         // SAFETY: `m`, `key`, and `desc` are this shim's arguments, each null or live (C-ABI
         // contract).
         unsafe { insert_skey_entry(m, key, desc, next, true) };
@@ -6802,18 +6908,17 @@ pub unsafe extern "C" fn gos_rt_map_or_insert_ekey(
 
 /// `m.inc(k, by)` for an enum-keyed map; an absent slot counts as zero.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_map_inc_ekey(
+pub unsafe extern "C-unwind" fn gos_rt_map_inc_ekey(
     m: *mut GosMap,
     key: *mut u8,
     desc: *const i64,
     by: i64,
 ) -> i64 {
-    ffi_entry!({
+    ffi_entry_passthrough!({
         // SAFETY: `m`, `key`, and `desc` are this shim's arguments, each null or live (C-ABI
         // contract).
-        let next = unsafe { ekey_lookup(m, key, desc) }
-            .unwrap_or(0)
-            .wrapping_add(by);
+        let count = unsafe { ekey_lookup(m, key, desc) }.unwrap_or(0);
+        let next = counter_sum(count, by, i64::MIN, i64::MAX);
         // SAFETY: `m`, `key`, and `desc` are this shim's arguments, each null or live (C-ABI
         // contract).
         unsafe { ekey_insert(m, key, desc, next) };

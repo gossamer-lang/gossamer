@@ -1690,6 +1690,11 @@ impl TypeChecker<'_> {
                 vec![*elem]
             }
             Some(TyKind::HashMap { key, value, .. }) => vec![*key, *value],
+            // A standard container's type arguments are its own: `MaxHeap<T>`'s
+            // `T`, `Set<T>`'s `T`.
+            Some(TyKind::Adt { substs, .. }) if self.tcx.is_container_handle(resolved) => {
+                substs.types()
+            }
             _ => Vec::new(),
         }
     }

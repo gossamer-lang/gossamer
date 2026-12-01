@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GL0076]: A count kept with `m.insert(k, m.get_or(k, 0) + by)`. That is a - here
+--- framed ---
+error[GL0076]: A count kept with `m.insert(k, m.get_or(k, 0) + by)`. That is a
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

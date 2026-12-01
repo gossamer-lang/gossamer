@@ -19,8 +19,8 @@ fn parse(text: String) -> Vec<Reading> {
             container: fields[0]
             keys: fields[1]
             op: fields[2]
-            size: size
-            ns: ns
+            size
+            ns
         })
     }
     out

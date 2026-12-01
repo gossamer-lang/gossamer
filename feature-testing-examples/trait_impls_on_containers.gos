@@ -1,0 +1,80 @@
+// A trait implemented for a standard container reaches the container itself
+// through `&mut self`, a generic impl over an ordered element is accepted on a
+// heap, and a trait method spelled like one of the container's own methods
+// leaves the container's method in place.
+
+trait Grow {
+    fn add(&mut self, x: i64) -> ()
+}
+
+impl Grow for MaxHeap<i64> { fn add(&mut self, x: i64) -> () { self.push(x) } }
+impl Grow for MinHeap<i64> { fn add(&mut self, x: i64) -> () { self.push(x) } }
+impl Grow for Deque<i64> { fn add(&mut self, x: i64) -> () { self.push_back(x) } }
+impl Grow for Stack<i64> { fn add(&mut self, x: i64) -> () { self.push(x) } }
+impl Grow for Queue<i64> { fn add(&mut self, x: i64) -> () { self.push(x) } }
+impl Grow for Set<i64> { fn add(&mut self, x: i64) -> () { let _ = self.insert(x) } }
+impl Grow for BTreeSet<i64> { fn add(&mut self, x: i64) -> () { let _ = self.insert(x) } }
+
+fn fill<T: Grow>(c: &mut T) {
+    c.add(3)
+    c.add(5)
+}
+
+trait Heap<T> {
+    fn take(&mut self) -> Option<T>
+}
+
+impl<T: Ord> Heap<T> for MaxHeap<T> {
+    fn take(&mut self) -> Option<T> { self.pop() }
+}
+
+type Entry = (i64, i64)
+
+trait Pushes {
+    fn push(&mut self, x: Entry) -> ()
+}
+
+impl Pushes for MinHeap<Entry> {
+    fn push(&mut self, x: Entry) -> () { MinHeap::push(self, x) }
+}
+
+fn main() {
+    let mut h = MaxHeap::new()
+    for i in 0..3 {
+        h.add(i * 2 - 1)
+    }
+    let mut lo: MinHeap<i64> = MinHeap::new()
+    lo.add(9)
+    lo.add(1)
+    let mut d: Deque<i64> = Deque::new()
+    d.add(1)
+    let mut st: Stack<i64> = Stack::new()
+    fill(&mut st)
+    let mut q: Queue<i64> = Queue::new()
+    q.add(4)
+    let mut s = #{ 0 }
+    for i in 5..8 {
+        s.add(i)
+    }
+    let mut b: BTreeSet<i64> = BTreeSet::new()
+    b.add(2)
+    b.add(1)
+    let mut hs: Vec<MaxHeap<i64>> = #[MaxHeap::new()]
+    hs[0].add(8)
+    println(f"{h.len()} {h.peek().unwrap_or(-1)} {lo.len()} {lo.peek().unwrap_or(-1)} {d.len()} {st.len()} {st.peek().unwrap_or(-1)}")
+    println(f"{q.len()} {s.len()} {s.contains(7)} {b.len()} {hs[0].len()}")
+
+    let mut ordered: MaxHeap<i64> = MaxHeap::new()
+    ordered.push(3)
+    ordered.push(7)
+    let first = ordered.take().unwrap_or(-1)
+    let second = ordered.take().unwrap_or(-1)
+    let none_left = ordered.take().is_none()
+    println(f"{first} {second} {none_left}")
+
+    let mut pairs: MinHeap<Entry> = MinHeap::new()
+    pairs.push((2, 1))
+    pairs.push((1, 9))
+    let top = pairs.peek().unwrap_or((0, 0))
+    println(f"{pairs.len()} {top.0} {top.1}")
+}

@@ -1,5 +1,4 @@
-use std::encoding::json
-use std::errors
+use {std::encoding::json, std::errors}
 
 struct Config { port: i64, host: String, active: bool }
 

@@ -8,8 +8,7 @@
  * that).
  */
 
-use std::crypto
-use std::encoding
+use {std::crypto, std::encoding}
 
 let msg = "The quick brown fox jumps over the lazy dog"
 

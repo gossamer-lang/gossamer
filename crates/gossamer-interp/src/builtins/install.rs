@@ -854,6 +854,7 @@ fn install_module_builtins(globals: &mut Vec<(&'static str, Value)>) {
             ("get", builtin_map_get),
             ("get_or", builtin_map_get_or),
             ("inc", builtin_map_inc),
+            ("__inc_within", builtin_map_inc_within),
             ("or_insert", builtin_map_or_insert),
             ("inc_at", builtin_map_inc_at),
             ("inc_batch", builtin_map_inc_batch),
@@ -878,6 +879,7 @@ fn install_module_builtins(globals: &mut Vec<(&'static str, Value)>) {
             ("get", builtin_map_get),
             ("get_or", builtin_map_get_or),
             ("inc", builtin_map_inc),
+            ("__inc_within", builtin_map_inc_within),
             ("or_insert", builtin_map_or_insert),
             ("inc_at", builtin_map_inc_at),
             ("inc_batch", builtin_map_inc_batch),
@@ -906,6 +908,10 @@ fn install_module_builtins(globals: &mut Vec<(&'static str, Value)>) {
     globals.push(("iter", builtin("iter", builtin_map_iter)));
     globals.push(("get_or", builtin("get_or", builtin_map_get_or)));
     globals.push(("inc", builtin("inc", builtin_map_inc)));
+    globals.push((
+        "__inc_within",
+        builtin("__inc_within", builtin_map_inc_within),
+    ));
     globals.push(("or_insert", builtin("or_insert", builtin_map_or_insert)));
     // Re-register `get` as the receiver router after the qualified
     // module entries. Later stdlib modules also expose bare `get`, so

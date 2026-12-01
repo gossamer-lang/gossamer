@@ -7,9 +7,11 @@
 // expression grammar lives in `parse_expr`, the format and interpolation
 // grammar in `parse_format`.
 
-use ast::{Attribute, Attrs, AssocBinding, Block, BlockKind, ConstDecl, EnumDecl, EnumRepr, EnumVariant, Expr, ExprKind, FieldPattern, FileId, FnDecl, FnParam, FnTypeKind, GenericArg, GenericParam, Generics, Ident, ImplDecl, ImplItem, Item, ItemKind, Literal, ModBody, ModDecl, ModulePath, Mutability, NamedArg, NodeId, PathExpr, PathSegment, Pattern, PatternKind, RangeKind, Receiver, SourceFile, Span, StaticDecl, Stmt, StmtKind, StructBody, StructDecl, StructField, TraitBound, TraitDecl, TraitItem, TupleField, Type, TypeAliasDecl, TypeKind, TypePath, TypePathSegment, UseDecl, UseListEntry, UseTarget, Visibility, WhereClause, WherePredicate}
-use lex
-use parse_expr
+use {
+    ast::{Attribute, Attrs, AssocBinding, Block, BlockKind, ConstDecl, EnumDecl, EnumRepr, EnumVariant, Expr, ExprKind, FieldPattern, FileId, FnDecl, FnParam, FnTypeKind, GenericArg, GenericParam, Generics, Ident, ImplDecl, ImplItem, Item, ItemKind, Literal, ModBody, ModDecl, ModulePath, Mutability, NamedArg, NodeId, PathExpr, PathSegment, Pattern, PatternKind, RangeKind, Receiver, SourceFile, Span, StaticDecl, Stmt, StmtKind, StructBody, StructDecl, StructField, TraitBound, TraitDecl, TraitItem, TupleField, Type, TypeAliasDecl, TypeKind, TypePath, TypePathSegment, UseDecl, UseListEntry, UseTarget, Visibility, WhereClause, WherePredicate}
+    lex
+    parse_expr
+}
 
 // Keyword token kinds: KEYWORD + the keyword's index in `lex::KEYWORDS`.
 pub const KW_AS: i64 = 32
@@ -180,7 +182,7 @@ pub fn stream_of(text: String, shift: i64) -> Stream {
     for i in 0..t.errors.len() {
         errors.push(Diag { name: "Lex", start: t.error_starts[i] as i64 + shift, end: t.error_ends[i] as i64 + shift })
     }
-    Stream { kinds: kinds, hashes: hashes, starts: starts, ends: ends, errors: errors }
+    Stream { kinds, hashes, starts, ends, errors }
 }
 
 /// A parser over `source`, its byte-order mark dropped.
@@ -188,8 +190,8 @@ pub fn new_parser(source: String, file: u32) -> Parser {
     let src = if source.starts_with("\u{feff}") { source.substring(3, source.byte_len()) } else { source }
     let s = stream_of(src, 0)
     Parser {
-        src: src,
-        file: file,
+        src,
+        file,
         kinds: s.kinds,
         hashes: s.hashes,
         starts: s.starts,
@@ -206,7 +208,7 @@ pub fn new_parser(source: String, file: u32) -> Parser {
         limit_reported: false,
         hoisted: #[],
         mod_stack: #[],
-        named: Map::new(),
+        named: {},
         sep_at: -1,
         impl_trait: None,
         synth: 0,
@@ -230,7 +232,7 @@ pub fn join(p: &mut Parser, lo: Span, hi: Span) -> Span {
 }
 
 pub fn record(p: &mut Parser, name: String, span: Span) {
-    p.diags.push(Diag { name: name, start: span.start as i64, end: span.end as i64 })
+    p.diags.push(Diag { name, start: span.start as i64, end: span.end as i64 })
 }
 
 pub fn last_index(p: &mut Parser) -> i64 {
@@ -469,23 +471,23 @@ pub fn report_declined(p: &mut Parser, span: Span) {
 // ---- node constructors ---------------------------------------------------
 
 pub fn mk_expr(id: NodeId, span: Span, kind: ExprKind) -> Expr {
-    Expr { id: id, span: span, kind: kind }
+    Expr { id, span, kind }
 }
 
 pub fn mk_pat(id: NodeId, span: Span, kind: PatternKind) -> Pattern {
-    Pattern { id: id, span: span, kind: kind }
+    Pattern { id, span, kind }
 }
 
 pub fn mk_stmt(id: NodeId, span: Span, kind: StmtKind) -> Stmt {
-    Stmt { id: id, span: span, kind: kind }
+    Stmt { id, span, kind }
 }
 
 pub fn mk_type(id: NodeId, span: Span, kind: TypeKind) -> Type {
-    Type { id: id, span: span, kind: kind }
+    Type { id, span, kind }
 }
 
 pub fn ident(name: String) -> Ident {
-    Ident { name: name }
+    Ident { name }
 }
 
 pub fn path_single(name: String) -> PathExpr {
@@ -497,7 +499,7 @@ pub fn path_of(names: Vec<String>) -> PathExpr {
     for n in names {
         segments.push(PathSegment { name: ident(n), generics: #[] })
     }
-    PathExpr { segments: segments }
+    PathExpr { segments }
 }
 
 pub fn empty_attrs() -> Attrs {
@@ -736,7 +738,7 @@ pub fn parse_generics(p: &mut Parser) -> Generics {
     if !expect_close_angle(p) {
         recover_to_close_angle(p)
     }
-    Generics { params: params }
+    Generics { params }
 }
 
 fn parse_generic_param(p: &mut Parser) -> GenericParam {
@@ -752,7 +754,7 @@ fn parse_generic_param(p: &mut Parser) -> GenericParam {
         expect(p, P_COLON)
         let ty = parse_type(p)
         let default = if eat(p, P_EQ) { Some(parse_expr::parse_expr(p)) } else { None }
-        return GenericParam::Const { name: ident(name), ty: ty, default: default }
+        return GenericParam::Const { name: ident(name), ty, default }
     }
     let name_span = peek_span(p)
     let name = if peek(p) == lex::IDENT {
@@ -767,7 +769,7 @@ fn parse_generic_param(p: &mut Parser) -> GenericParam {
         bounds = parse_trait_bound_list(p)
     }
     let default = if eat(p, P_EQ) { Some(parse_type(p)) } else { None }
-    GenericParam::GenericParamType { name: ident(name), bounds: bounds, default: default }
+    GenericParam::GenericParamType { name: ident(name), bounds, default }
 }
 
 pub fn parse_trait_bound_list(p: &mut Parser) -> Vec<TraitBound> {
@@ -781,7 +783,7 @@ pub fn parse_trait_bound_list(p: &mut Parser) -> Vec<TraitBound> {
 fn parse_trait_bound(p: &mut Parser) -> TraitBound {
     let mut bindings: Vec<AssocBinding> = #[]
     let path = parse_type_path_inner(p, true, &mut bindings)
-    TraitBound { path: path, bindings: bindings }
+    TraitBound { path, bindings }
 }
 
 pub fn parse_where_clause(p: &mut Parser) -> WhereClause {
@@ -796,12 +798,12 @@ pub fn parse_where_clause(p: &mut Parser) -> WhereClause {
         let bounded = parse_type(p)
         expect(p, P_COLON)
         let bounds = parse_trait_bound_list(p)
-        predicates.push(WherePredicate { bounded: bounded, bounds: bounds })
+        predicates.push(WherePredicate { bounded, bounds })
         if !eat(p, P_COMMA) {
             break
         }
     }
-    WhereClause { predicates: predicates }
+    WhereClause { predicates }
 }
 
 pub fn parse_type(p: &mut Parser) -> Type {
@@ -906,7 +908,7 @@ fn parse_ref_type(p: &mut Parser) -> TypeKind {
     }
     let mutability = if eat(p, KW_MUT) { Mutability::Mutable } else { Mutability::Immutable }
     let inner = parse_type(p)
-    TypeKind::Ref { mutability: mutability, inner: inner }
+    TypeKind::Ref { mutability, inner }
 }
 
 fn parse_fn_type_after_keyword(p: &mut Parser, kind: FnTypeKind) -> TypeKind {
@@ -928,7 +930,7 @@ fn parse_fn_type_after_keyword(p: &mut Parser, kind: FnTypeKind) -> TypeKind {
         recover_to_close(p, P_LPAREN, P_RPAREN)
     }
     let ret = if eat(p, P_ARROW) { Some(parse_type(p)) } else { None }
-    TypeKind::Fn { kind: kind, params: params, ret: ret }
+    TypeKind::Fn { kind, params, ret }
 }
 
 fn closes_type_position(p: &mut Parser) -> bool {
@@ -946,7 +948,7 @@ fn parse_fn_type_unparenthesised(p: &mut Parser, kind: FnTypeKind) -> TypeKind {
         }
     }
     let ret = if eat(p, P_ARROW) { Some(parse_type(p)) } else { None }
-    TypeKind::Fn { kind: kind, params: params, ret: ret }
+    TypeKind::Fn { kind, params, ret }
 }
 
 pub fn parse_type_path(p: &mut Parser) -> TypePath {
@@ -960,7 +962,7 @@ fn parse_type_path_inner(p: &mut Parser, accepts: bool, bindings: &mut Vec<Assoc
     while eat(p, P_COLON_COLON) {
         segments.push(parse_type_path_segment(p, accepts, bindings))
     }
-    TypePath { segments: segments }
+    TypePath { segments }
 }
 
 fn is_non_generic_primitive(name: String) -> bool {
@@ -977,7 +979,7 @@ fn parse_type_path_segment(p: &mut Parser, accepts: bool, bindings: &mut Vec<Ass
     } else {
         #[]
     }
-    TypePathSegment { name: ident(name), generics: generics, assoc_bindings: #[] }
+    TypePathSegment { name: ident(name), generics, assoc_bindings: #[] }
 }
 
 fn parse_path_ident_text(p: &mut Parser) -> String {
@@ -1019,7 +1021,7 @@ fn parse_type_generic_args(p: &mut Parser, accepts: bool, bindings: &mut Vec<Ass
             let name = ident(text(p, name_span))
             bump(p)
             let ty = parse_type(p)
-            bindings.push(AssocBinding { name: name, ty: ty })
+            bindings.push(AssocBinding { name, ty })
         } else {
             args.push(parse_generic_arg(p))
         }
@@ -1051,7 +1053,7 @@ pub fn strip_shared_parameter_reference(p: &mut Parser, ty: Type, amp: Span) -> 
                 record(p, "SharedReferenceParameter", amp)
             }
             if matches(inner.kind, TypeKind::Slice(_)) {
-                return mk_type(ty.id, ty.span, TypeKind::Ref { mutability: Mutability::Immutable, inner: inner })
+                return mk_type(ty.id, ty.span, TypeKind::Ref { mutability: Mutability::Immutable, inner })
             }
             return inner
         }
@@ -1109,7 +1111,7 @@ fn parse_pattern_kind(p: &mut Parser) -> PatternKind {
     if eat(p, P_AMP) {
         let mutability = if eat(p, KW_MUT) { Mutability::Mutable } else { Mutability::Immutable }
         let inner = parse_pattern_no_or(p)
-        return PatternKind::Ref { mutability: mutability, inner: inner }
+        return PatternKind::Ref { mutability, inner }
     }
     if eat(p, P_LPAREN) {
         return parse_tuple_pattern(p)
@@ -1141,7 +1143,7 @@ fn parse_range_pattern_or_rest(p: &mut Parser) -> PatternKind {
     bump(p)
     let kind = if inclusive { RangeKind::Inclusive } else { RangeKind::Exclusive }
     if let Some(hi) = try_parse_range_bound(p) {
-        return PatternKind::Range { lo: None, hi: Some(hi), kind: kind }
+        return PatternKind::Range { lo: None, hi: Some(hi), kind }
     }
     if inclusive && is_path_start(p) {
         return reject_path_range_bound(p)
@@ -1216,7 +1218,7 @@ fn parse_slice_pattern(p: &mut Parser) -> PatternKind {
         }
     }
     expect(p, P_RBRACKET)
-    PatternKind::Slice { prefix: prefix, rest: rest, suffix: suffix }
+    PatternKind::Slice { prefix, rest, suffix }
 }
 
 fn parse_ident_pattern(p: &mut Parser, mutability: Mutability) -> PatternKind {
@@ -1228,7 +1230,7 @@ fn parse_ident_pattern(p: &mut Parser, mutability: Mutability) -> PatternKind {
     bump(p)
     let name = ident(text(p, s))
     let subpattern = if eat(p, P_AT) { Some(parse_pattern_no_or(p)) } else { None }
-    PatternKind::PatternIdent { mutability: mutability, name: name, subpattern: subpattern }
+    PatternKind::PatternIdent { mutability, name, subpattern }
 }
 
 fn try_parse_literal_pattern(p: &mut Parser) -> Option<Literal> {
@@ -1295,7 +1297,7 @@ fn maybe_range_pattern(p: &mut Parser, lo: Literal) -> PatternKind {
             record(p, "InclusiveRangeMissingEnd", s)
             return PatternKind::Error
         }
-        return PatternKind::Range { lo: Some(lo), hi: hi, kind: kind }
+        return PatternKind::Range { lo: Some(lo), hi, kind }
     }
     PatternKind::PatternLiteral(lo)
 }
@@ -1384,11 +1386,11 @@ fn parse_path_pattern(p: &mut Parser) -> PatternKind {
             }
         }
         expect(p, P_RPAREN)
-        return PatternKind::TupleStruct { path: path, elems: elements }
+        return PatternKind::TupleStruct { path, elems: elements }
     }
     if eat(p, P_LBRACE) {
         let fields, rest = parse_struct_pattern_fields(p)
-        return PatternKind::Struct { path: path, fields: fields, rest: rest }
+        return PatternKind::Struct { path, fields, rest }
     }
     if is_single_ident {
         let name_text = path.segments[0].name.name
@@ -1421,7 +1423,7 @@ fn parse_struct_pattern_fields(p: &mut Parser) -> (Vec<FieldPattern>, bool) {
         let name = text(p, name_span)
         bump(p)
         let pattern = if eat(p, P_COLON) { Some(parse_pattern(p)) } else { None }
-        fields.push(FieldPattern { name: ident(name), pattern: pattern })
+        fields.push(FieldPattern { name: ident(name), pattern })
         if !eat_list_separator(p) {
             break
         }

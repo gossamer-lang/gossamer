@@ -1667,8 +1667,15 @@ pub(crate) fn lower_fn(
                     | gossamer_types::TyKind::Error
             )
         });
+        // A generic template is lowered only to find the instantiations its
+        // calls need; each instantiation is lowered afresh from concrete
+        // types, so a template whose tail depends on its parameter's type
+        // has nothing to answer until then.
+        let template = builder.ty_mentions_param(ret_ty)
+            || (1..=decl.params.len()).any(|i| builder.ty_mentions_param(builder.locals[i].ty));
         assert!(
             !tail_yields_value
+                || template
                 || matches!(builder.tcx.kind_of(ret_ty), gossamer_types::TyKind::Unit),
             "MIR lower: `{}` returns a value but its tail expression has no \
              lowering; the expression's type did not reach the builder",

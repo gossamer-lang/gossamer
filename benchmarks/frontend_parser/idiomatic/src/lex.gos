@@ -853,7 +853,7 @@ fn next_token(l: &mut Lexer) -> (i64, i64) {
 pub fn tokenize(source: String) -> Tokens {
     let b = source.as_bytes()
     let n = b.len()
-    let mut l = Lexer { b: b, n: n, i: 0, errors: #[], error_starts: #[], error_ends: #[] }
+    let mut l = Lexer { b, n, i: 0, errors: #[], error_starts: #[], error_ends: #[] }
     let mut kinds: Vec<i32> = Vec::with_capacity(n / 3 + 1)
     let mut hashes: Vec<u8> = Vec::with_capacity(n / 3 + 1)
     let mut starts: Vec<i32> = Vec::with_capacity(n / 3 + 1)
@@ -874,10 +874,10 @@ pub fn tokenize(source: String) -> Tokens {
         ends.push(l.i as i32)
     }
     Tokens {
-        kinds: kinds
-        hashes: hashes
-        starts: starts
-        ends: ends
+        kinds
+        hashes
+        starts
+        ends
         errors: l.errors
         error_starts: l.error_starts
         error_ends: l.error_ends

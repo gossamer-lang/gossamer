@@ -457,7 +457,7 @@ pub unsafe extern "C" fn gos_rt_heap_u8_count_kmers(
             }
             // SAFETY: `out` is the fresh map made above, or null, which `gos_rt_map_inc_i64`
             // accepts.
-            unsafe { gos_rt_map_inc_i64(out, key, 1) };
+            unsafe { gos_rt_map_inc_i64(out, key, 1, i64::MIN, i64::MAX) };
         }
         out
     })

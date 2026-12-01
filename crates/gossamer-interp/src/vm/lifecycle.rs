@@ -2401,12 +2401,15 @@ impl Vm {
                     // declares one of those names registers no key for it: the
                     // runtime would otherwise find the block under the very
                     // spelling it builds for the type's own method.
-                    let shadows_core_method = decl.self_name.as_ref().is_some_and(|type_name| {
-                        gossamer_types::core_type_declares_method(
-                            &type_name.name,
-                            &method.name.name,
-                        )
-                    });
+                    // A type the program declares has no core surface, whatever
+                    // it is called.
+                    let shadows_core_method = !tcx.is_program_adt(decl.self_ty)
+                        && decl.self_name.as_ref().is_some_and(|type_name| {
+                            gossamer_types::core_type_declares_method(
+                                &type_name.name,
+                                &method.name.name,
+                            )
+                        });
                     if let Some(type_name) = &decl.self_name
                         && !shadows_core_method
                     {

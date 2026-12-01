@@ -1826,7 +1826,12 @@ impl Vm {
                                         if let Value::String(k) = &registers[key_reg as usize] {
                                             let mut guard = map.lock();
                                             let new_val = if let Some(slot) = guard.get_mut(k) {
-                                                *slot += by;
+                                                *slot = crate::builtins::counter_sum(
+                                                    *slot,
+                                                    by,
+                                                    i64::MIN,
+                                                    i64::MAX,
+                                                )?;
                                                 *slot
                                             } else {
                                                 guard.insert(k.clone(), by);
@@ -1840,7 +1845,12 @@ impl Vm {
                                     Value::IntMap(map) => {
                                         if let Value::Int(k) = &registers[key_reg as usize] {
                                             let mut guard = map.lock();
-                                            let new_val = guard.get(k).copied().unwrap_or(0) + by;
+                                            let new_val = crate::builtins::counter_sum(
+                                                guard.get(k).copied().unwrap_or(0),
+                                                by,
+                                                i64::MIN,
+                                                i64::MAX,
+                                            )?;
                                             guard.insert(*k, new_val);
                                             Some(Value::Int(new_val))
                                         } else {
@@ -1850,10 +1860,16 @@ impl Vm {
                                     Value::Map(map) => {
                                         let key = MapKey::from_value(&registers[key_reg as usize]);
                                         let mut guard = map.lock();
-                                        let new_val = match guard.get(&key) {
-                                            Some(Value::Int(v)) => v + by,
-                                            _ => by,
+                                        let count = match guard.get(&key) {
+                                            Some(Value::Int(v)) => *v,
+                                            _ => 0,
                                         };
+                                        let new_val = crate::builtins::counter_sum(
+                                            count,
+                                            by,
+                                            i64::MIN,
+                                            i64::MAX,
+                                        )?;
                                         guard.insert(key, Value::Int(new_val));
                                         Some(Value::Int(new_val))
                                     }
@@ -2267,48 +2283,6 @@ impl Vm {
                                         );
                                     }
                                 }
-                            }
-                            Op::MapInc {
-                                dst,
-                                map_reg,
-                                key_reg,
-                                by_reg,
-                            } => {
-                                // Fused `m.insert(k, m.get_or(k, 0) + by)`. The
-                                // compiler only emits this op for receivers
-                                // statically typed `HashMap`, so the fast arm
-                                // is the only one that runs in practice. The
-                                // generic arm handles polymorphic-by-promotion
-                                // value shapes (i.e. a slot already holding
-                                // something other than `Value::Int`) by going
-                                // through the normal `bin_arith` path.
-                                let result = if let Value::Map(map) = &registers[map_reg as usize] {
-                                    let key = MapKey::from_value(&registers[key_reg as usize]);
-                                    let by_val = &registers[by_reg as usize];
-                                    let mut guard = map.lock();
-                                    let entry = guard.get_or_insert_with(key, || Value::Int(0));
-                                    if let (Value::Int(cur), Value::Int(b)) = (&*entry, by_val) {
-                                        *entry = Value::Int(*cur + *b);
-                                    } else {
-                                        let cur = entry.clone();
-                                        let sum = bin_arith(
-                                            &cur,
-                                            by_val,
-                                            i64::wrapping_add,
-                                            |a, b| a + b,
-                                            "+",
-                                        )?;
-                                        *entry = sum;
-                                    }
-                                    let cloned = Arc::clone(map);
-                                    drop(guard);
-                                    Value::Map(cloned)
-                                } else {
-                                    // Receiver isn't a Map (shouldn't happen for
-                                    // a HashMap-typed receiver, but stay total).
-                                    registers[map_reg as usize].clone()
-                                };
-                                registers[dst as usize] = result;
                             }
                             Op::IndexGet { dst, base, index } => {
                                 let b = &registers[base as usize];
@@ -5212,27 +5186,6 @@ impl Vm {
                                         crate::value::dense_map_with_capacity(capacity),
                                     )));
                             }
-                            Op::IntMapInc {
-                                dst_i,
-                                map_reg,
-                                key_i,
-                                by_i,
-                            } => unsafe {
-                                let key = *ints.get_unchecked(key_i as usize);
-                                let by = *ints.get_unchecked(by_i as usize);
-                                let m = registers.get_unchecked(map_reg as usize);
-                                let Value::IntMap(map) = m else {
-                                    return Err(RuntimeError::Type(
-                                        "IntMapInc: receiver lost typed invariant".to_string(),
-                                    ));
-                                };
-                                let mut guard = map.lock();
-                                let entry = guard.entry(key).or_insert(0);
-                                *entry += by;
-                                let post = *entry;
-                                drop(guard);
-                                *ints.get_unchecked_mut(dst_i as usize) = post;
-                            },
                             Op::IntMapGetOr {
                                 dst_i,
                                 map_reg,

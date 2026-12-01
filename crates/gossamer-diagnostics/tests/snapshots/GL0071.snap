@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GL0071]: A call of a `std::iter` function that is the method of the same name on - here
+--- framed ---
+error[GL0071]: A call of a `std::iter` function that is the method of the same name on
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

@@ -1,0 +1,61 @@
+// A path to an associated function names that function wherever a callable
+// is taken, as a free function's path does: `run(Counter::new, 4)`,
+// `xs.map(Point::origin_at)`.
+
+trait Tally {
+    fn bump(&mut self, by: i64) -> ()
+    fn total(&self) -> i64
+}
+
+struct Counter {
+    n: i64 = 0
+
+    fn new(start: i64) -> Counter { Counter { n: start } }
+}
+
+impl Tally for Counter {
+    fn bump(&mut self, by: i64) -> () { self.n += by }
+    fn total(&self) -> i64 { self.n }
+}
+
+struct Point { x: i64, y: i64 }
+
+impl Point {
+    fn origin_at(x: i64) -> Point { Point { x, y: 0 } }
+    fn scaled(p: Point, k: i64) -> Point { Point { x: p.x * k, y: p.y * k } }
+}
+
+enum Shape {
+    Square(i64)
+    Line(i64)
+
+    fn unit(side: i64) -> Shape { Shape::Square(side) }
+}
+
+fn run<T: Tally>(make: Fn(i64) -> T, start: i64) -> i64 {
+    let mut t = make(start)
+    for i in 0..3 {
+        t.bump(i)
+    }
+    t.total()
+}
+
+fn apply2(f: Fn(Point, i64) -> Point, p: Point) -> Point { f(p, 3) }
+
+fn main() {
+    println(run(Counter::new, 4))
+    let points = #[1, 2, 3].map(Point::origin_at)
+    let xs = points.map(|p| p.x)
+    println(f"{xs}")
+    let big = apply2(Point::scaled, Point { x: 2, y: 5 })
+    println(f"{big.x} {big.y}")
+    let shapes = #[1, 2].map(Shape::unit)
+    let mut sides = 0
+    for s in shapes {
+        match s {
+            Shape::Square(n) => sides += n
+            Shape::Line(n) => sides -= n
+        }
+    }
+    println(sides)
+}

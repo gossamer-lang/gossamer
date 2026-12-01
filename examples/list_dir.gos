@@ -8,9 +8,7 @@
  *     gos run examples/list_dir.gos examples
  */
 
-use std::env
-use std::errors
-use std::fs
+use {std::env, std::errors, std::fs}
 
 // Renders a non-negative integer with thousands separators.
 fn comma_size(n: i64) -> String {

@@ -15,7 +15,7 @@ struct Shape {
 
 fn point(i: i64) -> Point {
     let tag = "p".repeat(1 + i % 3)
-    Point { x: i, y: i * 2, tag: tag }
+    Point { x: i, y: i * 2, tag }
 }
 
 fn shape(n: i64) -> Shape {
@@ -26,7 +26,7 @@ fn shape(n: i64) -> Shape {
         weights.push(i % 5)
     }
     let name = "shape".repeat(2)
-    Shape { name: name, points: points, weights: weights }
+    Shape { name, points, weights }
 }
 
 fn walk(s: Shape) -> i64 {

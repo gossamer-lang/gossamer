@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GL0077]: A struct literal field filled from the binding of its own name and - here
+--- framed ---
+error[GL0077]: A struct literal field filled from the binding of its own name and
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

@@ -598,7 +598,7 @@ impl<'a> Builder<'a> {
             return r;
         }
         if let MethodLowering::Handled(r) =
-            self.lower_map_idiom_method(receiver, method, args, ty, span)
+            self.lower_map_idiom_method(receiver, method, args, span)
         {
             return r;
         }
@@ -924,6 +924,15 @@ impl<'a> Builder<'a> {
                 let mut receiver_inner = receiver_ty;
                 while let TyKind::Ref { inner, .. } = self.tcx.kind_of(receiver_inner) {
                     receiver_inner = *inner;
+                }
+                // A `Set` local's MIR type is the opaque word its constructor
+                // answers; the reference names the container the receiver is.
+                let mut written = receiver.ty;
+                while let TyKind::Ref { inner, .. } = self.tcx.kind_of(written) {
+                    written = *inner;
+                }
+                if self.tcx.is_container_handle(written) {
+                    receiver_inner = written;
                 }
                 let receiver_ref_ty = self.tcx.intern(TyKind::Ref {
                     mutability: if mutable {

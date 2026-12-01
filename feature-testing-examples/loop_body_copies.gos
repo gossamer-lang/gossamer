@@ -1,0 +1,56 @@
+// A loop body's values live in a region freed when the turn ends. A copy
+// made there of a vector of structs is still a value of its own: each
+// copied element takes its own nested vectors and maps, whether the copy
+// stays in the turn or is kept past it.
+
+struct Cell {
+    ns: Vec<i64> = #[]
+    name: String = "c"
+    seen: Map<String, i64> = {}
+
+    fn add(&mut self, v: i64) {
+        self.seen.inc(f"{v}")
+        self.ns.push(v)
+    }
+}
+
+fn link(mut cells: Vec<Vec<Cell>>) -> i64 {
+    for y in 0..cells.len() {
+        for x in 0..cells[y].len() { cells[y][x].add(y * 10 + x) }
+    }
+    cells[1][1].ns.len()
+}
+
+fn main() {
+    let mut kept: Vec<Cell> = #[]
+    for round in 0..2 {
+        let mut cells = #[#[Cell {}; 2]; 2]
+        for y in 0..2 {
+            for x in 0..2 { cells[y][x].add(y * 10 + x) }
+        }
+        println(f"{cells[0][0].ns} {cells[0][1].ns} {cells[1][0].ns} {cells[1][1].ns}")
+
+        let mut a = #[Cell {}, Cell {}]
+        let mut b = a
+        b[0].add(round + 1)
+        a[1].add(round + 7)
+        println(f"{a[0].ns} {a[1].ns} {b[0].ns} {b[1].ns} {a[1].seen.len()} {b[1].seen.len()}")
+
+        let row = cells[1]
+        cells[1][0].add(99)
+        println(f"{row[0].ns} {cells[1][0].ns}")
+
+        for inner in 0..2 {
+            let mut grid = #[#[Cell {}; 2]; 2]
+            grid[inner][0].add(inner)
+            println(f"{grid[0][0].ns} {grid[1][0].ns}")
+        }
+
+        println(f"{link(cells)} {cells[1][1].ns.len()}")
+        kept = cells[0]
+        kept[0].add(round * 100)
+        println(f"{kept[0].ns} {cells[0][0].ns}")
+    }
+    kept[1].add(5)
+    println(f"{kept[0].ns} {kept[1].ns} {kept[1].seen.len()}")
+}

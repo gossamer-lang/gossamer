@@ -5,7 +5,7 @@
   *     gos run examples/simple_cli_args.gos alpha beta
   */
 
-use std::{env, iter}
+use std::env
 
 println(f"program: {env::program_name()}")
-env::args() |> |v| iter::for_each(v, |a| println(f"arg: {a}"))
+env::args().for_each(|a| println(f"arg: {a}"))

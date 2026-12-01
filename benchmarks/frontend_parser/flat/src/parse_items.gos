@@ -1,14 +1,7 @@
 // Items, attributes, `use` declarations, and the file entry: what
 // `gossamer_parse`'s `items.rs`, `use_decls.rs`, and `lib.rs` parse.
 
-use ast::Span
-use lex
-use parse
-use parse::Parser
-use parse_expr
-use parse_format
-use parse_stmt
-use tree
+use {ast::Span, lex, parse, parse::Parser, parse_expr, parse_format, parse_stmt, tree}
 
 /// A parsed file: its tree, the records of its attributes, uses, items, and
 /// top-level statements, the next node id, and its named arguments.
@@ -54,9 +47,9 @@ pub fn parse_source_file(source: String, file: u32) -> (ParsedFile, Vec<parse::D
     let parsed = ParsedFile {
         t: p.t,
         attrs: file_attrs,
-        uses: uses,
-        items: items,
-        stmts: stmts,
+        uses,
+        items,
+        stmts,
         next_node_id: p.next_id,
         named: p.named,
     }

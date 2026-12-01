@@ -498,41 +498,54 @@ const METHODS: &[Method] = &[
         Some(acc)
     }",
     ),
+    // The saturating and overflowing forms test the wrapped result the way
+    // the checked ones do, without building an `Option` to unwrap.
     method(
         "saturating_add",
         Receivers::Signed,
-        &["checked_add"],
-        "fn saturating_add(&self, rhs: T) -> T { match self.checked_add(rhs) { Some(r) => r, None => if rhs > 0 { T::MAX } else { T::MIN } } }",
+        &[],
+        r"fn saturating_add(&self, rhs: T) -> T {
+        let r = *self +% rhs
+        if rhs > 0 && r < *self { T::MAX } else if rhs < 0 && r > *self { T::MIN } else { r }
+    }",
     ),
     method(
         "saturating_add",
         Receivers::Unsigned,
-        &["checked_add"],
-        "fn saturating_add(&self, rhs: T) -> T { self.checked_add(rhs).unwrap_or(T::MAX) }",
+        &[],
+        "fn saturating_add(&self, rhs: T) -> T { let r = *self +% rhs; if r < *self { T::MAX } else { r } }",
     ),
     method(
         "saturating_sub",
         Receivers::Signed,
-        &["checked_sub"],
-        "fn saturating_sub(&self, rhs: T) -> T { match self.checked_sub(rhs) { Some(r) => r, None => if rhs > 0 { T::MIN } else { T::MAX } } }",
+        &[],
+        r"fn saturating_sub(&self, rhs: T) -> T {
+        let r = *self -% rhs
+        if rhs > 0 && r > *self { T::MIN } else if rhs < 0 && r < *self { T::MAX } else { r }
+    }",
     ),
     method(
         "saturating_sub",
         Receivers::Unsigned,
-        &["checked_sub"],
-        "fn saturating_sub(&self, rhs: T) -> T { self.checked_sub(rhs).unwrap_or(0) }",
+        &[],
+        "fn saturating_sub(&self, rhs: T) -> T { if rhs > *self { 0 } else { *self - rhs } }",
     ),
     method(
         "saturating_mul",
         Receivers::Signed,
-        &["checked_mul"],
-        "fn saturating_mul(&self, rhs: T) -> T { match self.checked_mul(rhs) { Some(r) => r, None => if (*self < 0) != (rhs < 0) { T::MIN } else { T::MAX } } }",
+        &[],
+        r"fn saturating_mul(&self, rhs: T) -> T {
+        let r = *self *% rhs
+        let over = *self != 0 && rhs != 0 &&
+            ((*self == -1 && rhs == T::MIN) || (rhs == -1 && *self == T::MIN) || r / rhs != *self)
+        if !over { r } else if (*self < 0) != (rhs < 0) { T::MIN } else { T::MAX }
+    }",
     ),
     method(
         "saturating_mul",
         Receivers::Unsigned,
-        &["checked_mul"],
-        "fn saturating_mul(&self, rhs: T) -> T { self.checked_mul(rhs).unwrap_or(T::MAX) }",
+        &[],
+        "fn saturating_mul(&self, rhs: T) -> T { let r = *self *% rhs; if *self != 0 && r / *self != rhs { T::MAX } else { r } }",
     ),
     method(
         "saturating_pow",
@@ -548,21 +561,49 @@ const METHODS: &[Method] = &[
     ),
     method(
         "overflowing_add",
-        Receivers::Integers,
-        &["checked_add"],
-        "fn overflowing_add(&self, rhs: T) -> (T, bool) { (*self +% rhs, self.checked_add(rhs).is_none()) }",
+        Receivers::Signed,
+        &[],
+        r"fn overflowing_add(&self, rhs: T) -> (T, bool) {
+        let r = *self +% rhs
+        (r, (rhs > 0 && r < *self) || (rhs < 0 && r > *self))
+    }",
+    ),
+    method(
+        "overflowing_add",
+        Receivers::Unsigned,
+        &[],
+        "fn overflowing_add(&self, rhs: T) -> (T, bool) { let r = *self +% rhs; (r, r < *self) }",
     ),
     method(
         "overflowing_sub",
-        Receivers::Integers,
-        &["checked_sub"],
-        "fn overflowing_sub(&self, rhs: T) -> (T, bool) { (*self -% rhs, self.checked_sub(rhs).is_none()) }",
+        Receivers::Signed,
+        &[],
+        r"fn overflowing_sub(&self, rhs: T) -> (T, bool) {
+        let r = *self -% rhs
+        (r, (rhs > 0 && r > *self) || (rhs < 0 && r < *self))
+    }",
+    ),
+    method(
+        "overflowing_sub",
+        Receivers::Unsigned,
+        &[],
+        "fn overflowing_sub(&self, rhs: T) -> (T, bool) { (*self -% rhs, rhs > *self) }",
     ),
     method(
         "overflowing_mul",
-        Receivers::Integers,
-        &["checked_mul"],
-        "fn overflowing_mul(&self, rhs: T) -> (T, bool) { (*self *% rhs, self.checked_mul(rhs).is_none()) }",
+        Receivers::Signed,
+        &[],
+        r"fn overflowing_mul(&self, rhs: T) -> (T, bool) {
+        let r = *self *% rhs
+        (r, *self != 0 && rhs != 0 &&
+            ((*self == -1 && rhs == T::MIN) || (rhs == -1 && *self == T::MIN) || r / rhs != *self))
+    }",
+    ),
+    method(
+        "overflowing_mul",
+        Receivers::Unsigned,
+        &[],
+        "fn overflowing_mul(&self, rhs: T) -> (T, bool) { let r = *self *% rhs; (r, *self != 0 && r / *self != rhs) }",
     ),
     // Floats: the power spellings a Rust reader expects beside `pow`.
     method(
@@ -1195,10 +1236,10 @@ mod tests {
 
     #[test]
     fn a_named_method_is_declared_with_the_methods_it_calls() {
-        let out = synthesize_primitive_surface("fn main() { let _ = 5.saturating_add(3) }");
+        let out = synthesize_primitive_surface("fn main() { let _ = 5.count_zeros() }");
         assert!(out.contains("impl i64 {"));
-        assert!(out.contains("fn saturating_add(&self, rhs: i64) -> i64"));
-        assert!(out.contains("fn checked_add(&self, rhs: i64) -> Option<i64>"));
+        assert!(out.contains("fn count_zeros(&self) -> i64"));
+        assert!(out.contains("fn count_ones(&self) -> i64"));
         assert!(out.contains("impl u8 {"));
         assert!(!out.contains("fn checked_mul"));
     }
