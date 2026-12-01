@@ -273,6 +273,40 @@ impl TypeChecker<'_> {
     /// `None` when the method is not such a combinator or the receiver is
     /// not a sequence. Comparator-shaped methods take two element
     /// parameters; the rest take one.
+    /// Whether `method` on a sequence `receiver_ty` runs the closure it is
+    /// given before it returns and keeps no hold of it: the eager walks over a
+    /// `Vec`, array, or slice, which answer a value rather than an iterator.
+    fn runs_closure_in_place(&mut self, method: &str, receiver_ty: Ty) -> bool {
+        let mut resolved = self.infer.resolve(self.tcx, receiver_ty);
+        while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(resolved) {
+            resolved = self.infer.resolve(self.tcx, *inner);
+        }
+        matches!(
+            self.tcx.kind(resolved),
+            Some(TyKind::Vec(_) | TyKind::Array { .. } | TyKind::Slice(_))
+        ) && matches!(
+            method,
+            "map"
+                | "filter"
+                | "filter_map"
+                | "flat_map"
+                | "for_each"
+                | "any"
+                | "all"
+                | "find"
+                | "position"
+                | "fold"
+                | "reduce"
+                | "sort_by"
+                | "sort_by_key"
+                | "min_by_key"
+                | "max_by_key"
+                | "retain"
+                | "count"
+                | "partition"
+        )
+    }
+
     pub(super) fn vec_combinator_closure_inputs(
         &mut self,
         method: &str,
@@ -3126,7 +3160,14 @@ impl TypeChecker<'_> {
                     None => Expectation::None,
                 },
             };
+            self.closure_run = if is_closure(arg) && self.runs_closure_in_place(method, receiver_ty)
+            {
+                super::ClosureRun::InPlace
+            } else {
+                super::ClosureRun::Stored
+            };
             arg_tys.push(self.check_expr_expecting(arg, exp));
+            self.closure_run = super::ClosureRun::Stored;
         }
         if let Some(templates) = user_params {
             let slots = templates
@@ -3387,13 +3428,20 @@ impl TypeChecker<'_> {
             ("get" | "remove" | "pop" | "contains" | "contains_key", 1) => {
                 (arg_tys.first().copied(), None)
             }
-            // `inc` is the integer-counter idiom: it pins the value to
-            // i64 so an unannotated `HashMap::new()` grounded only by
-            // `inc` still classifies for the counter lowering.
+            // `inc` is the integer-counter idiom. A map whose value type is
+            // already an integer counts in that type; any other value is
+            // pinned to i64, so an unannotated `Map::new()` grounded only by
+            // `inc` still classifies for the counter lowering. The amount is
+            // of the value's type.
             ("inc", 1 | 2) => {
-                let i = self.tcx.int_ty(IntTy::I64);
-                self.unify(value, i, span);
-                (arg_tys.first().copied(), None)
+                let resolved = self.infer.resolve(self.tcx, value);
+                let integer = matches!(self.tcx.kind(resolved), Some(TyKind::Int(_)))
+                    || self.infer.is_integer_constrained_var(self.tcx, resolved);
+                if !integer {
+                    let i = self.tcx.int_ty(IntTy::I64);
+                    self.unify(value, i, span);
+                }
+                (arg_tys.first().copied(), arg_tys.get(1).copied())
             }
             _ => (None, None),
         };
@@ -3420,7 +3468,7 @@ impl TypeChecker<'_> {
             }
             "values" => Some(self.tcx.intern(TyKind::Vec(value))),
             "get" | "pop" | "insert" | "remove" => Some(self.option_adt_ty(value)),
-            "get_or" | "or_insert" => Some(value),
+            "get_or" | "or_insert" | "inc" => Some(value),
             "contains" | "contains_key" | "is_empty" => Some(self.tcx.bool_ty()),
             "len" => Some(self.tcx.int_ty(IntTy::I64)),
             "clear" => Some(self.tcx.unit()),
@@ -4196,7 +4244,17 @@ impl TypeChecker<'_> {
         receiver_ty: Ty,
         span: Span,
     ) -> Ty {
-        let result = self.fresh();
+        // `try_into` answers a `Result` whatever it converts to, so the
+        // answer's shape is known at the call and `.unwrap()` or `?` on it
+        // type; the target and the error are fixed by the use site and by the
+        // conversion found.
+        let result = if method == "try_into" {
+            let ok = self.fresh();
+            let err = self.fresh();
+            self.result_adt_ty(ok, err)
+        } else {
+            self.fresh()
+        };
         if method == "into" {
             self.deferred_into_conversions
                 .push((receiver_ty, result, span));
@@ -4340,12 +4398,34 @@ impl TypeChecker<'_> {
                 self.unify(built_in, result, span);
                 continue;
             }
+            // A sequence converts to a fixed array of its element, failing
+            // when its length is not the array's.
+            if let (
+                Some(TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. }),
+                Some(TyKind::Array {
+                    elem: target_elem, ..
+                }),
+            ) = (self.tcx.kind(recv).cloned(), self.tcx.kind(ok).cloned())
+            {
+                self.unify(target_elem, elem, span);
+                let error = self.tcx.dyn_error_ty();
+                let built_in = self.result_adt_ty(ok, error);
+                self.unify(built_in, result, span);
+                continue;
+            }
             let target = self.render_public_ty(ok);
             if self
                 .user_method_owners
                 .get("try_from")
                 .is_some_and(|owners| owners.contains(&target))
             {
+                // The error is the one the impl's `try_from` answers.
+                if let Some(&answer) =
+                    self.method_ret_types
+                        .get(&(target, "try_from".to_string(), 1))
+                {
+                    self.unify(answer, result, span);
+                }
                 continue;
             }
             let from = self.render_public_ty(recv);

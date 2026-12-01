@@ -40,6 +40,44 @@ pub enum ArrayElem {
     Char,
 }
 
+/// The element of a `Vec` narrower than a word that crosses the JIT boundary
+/// at its own width, as compiled code stores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarrowElem {
+    /// `i8`.
+    I8,
+    /// `i16`.
+    I16,
+    /// `u16`.
+    U16,
+    /// `i32`.
+    I32,
+    /// `u32`.
+    U32,
+    /// `bool`, one byte.
+    Bool,
+    /// `char`, its four-byte code point.
+    Char,
+}
+
+impl NarrowElem {
+    /// The bytes one element takes.
+    #[must_use]
+    pub const fn bytes(self) -> u32 {
+        match self {
+            Self::I8 | Self::Bool => 1,
+            Self::I16 | Self::U16 => 2,
+            Self::I32 | Self::U32 | Self::Char => 4,
+        }
+    }
+
+    /// Whether the element widens by sign extension.
+    #[must_use]
+    pub const fn signed(self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32)
+    }
+}
+
 /// Cranelift register class for one parameter or return slot of a
 /// JIT-compiled body. Used by the dispatch trampoline to pick the
 /// right marshalling shape per slot.
@@ -151,6 +189,10 @@ pub enum JitKind {
     /// trampoline builds it from the VM's byte storage and reads the bytes
     /// back. Integer register class.
     NativeVecU8,
+    /// A `Vec` of a [`NarrowElem`] crossing as a native `*mut GosVec` of
+    /// elements at their own width, built and read back as
+    /// [`Self::NativeVecU8`] is. Integer register class.
+    NativeVecNarrow(NarrowElem),
     /// A `&mut [u8]` crossing as a `*mut GosVec` header that lends the
     /// caller's bytes for the call: the body reads and writes them in place,
     /// so nothing is copied in or back, which a slice that cannot change
@@ -2176,7 +2218,7 @@ fn entry_copies_a_sequence(body: &Body, tcx: &TyCtxt) -> bool {
         mut_seq
             || matches!(
                 param_kind(body, tcx, pidx, &HashMap::new(), &HashMap::new()),
-                Some(JitKind::NativeVecU8)
+                Some(JitKind::NativeVecU8 | JitKind::NativeVecNarrow(_))
             )
     })
 }
@@ -2372,6 +2414,7 @@ fn body_jit_unsupported(body: &Body, tcx: &TyCtxt) -> bool {
                         | JitKind::NativeVecTupleIF
                         | JitKind::NativeVecStruct(_)
                         | JitKind::NativeVecU8
+                        | JitKind::NativeVecNarrow(_)
                 )
             ),
             TyKind::HashMap { .. } => false,
@@ -2508,6 +2551,9 @@ fn fixed_aggregate_slots(
             len: ArrayLen::Concrete(len),
         } => fixed_aggregate_slots(tcx, *elem, visiting)
             .map(|elem_slots| (*len as u64).saturating_mul(elem_slots)),
+        TyKind::Tuple(_) if let Some(layout) = tcx.packed_layout(ty) => {
+            Some(u64::from(layout.size / 8))
+        }
         TyKind::Tuple(elems) => {
             let mut total = 0u64;
             for elem in elems {
@@ -3359,6 +3405,13 @@ fn sequence_kind(tcx: &TyCtxt, elem: Ty, struct_shapes: &HashMap<Ty, u32>) -> Op
         TyKind::Int(gossamer_types::IntTy::I64) => Some(JitKind::NativeVecI64),
         TyKind::Float(gossamer_types::FloatTy::F64) => Some(JitKind::NativeVecF64),
         TyKind::Int(gossamer_types::IntTy::U8) => Some(JitKind::NativeVecU8),
+        TyKind::Int(gossamer_types::IntTy::I8) => Some(JitKind::NativeVecNarrow(NarrowElem::I8)),
+        TyKind::Int(gossamer_types::IntTy::I16) => Some(JitKind::NativeVecNarrow(NarrowElem::I16)),
+        TyKind::Int(gossamer_types::IntTy::U16) => Some(JitKind::NativeVecNarrow(NarrowElem::U16)),
+        TyKind::Int(gossamer_types::IntTy::I32) => Some(JitKind::NativeVecNarrow(NarrowElem::I32)),
+        TyKind::Int(gossamer_types::IntTy::U32) => Some(JitKind::NativeVecNarrow(NarrowElem::U32)),
+        TyKind::Bool => Some(JitKind::NativeVecNarrow(NarrowElem::Bool)),
+        TyKind::Char => Some(JitKind::NativeVecNarrow(NarrowElem::Char)),
         // `&Vec<String>` / `&[String]`: a `STRING`-kind `GosVec` whose slots
         // hold owned cstrings, which is the layout both compiled tiers build.
         // Borrowed only - the trampoline owns the vec it builds and deep-frees

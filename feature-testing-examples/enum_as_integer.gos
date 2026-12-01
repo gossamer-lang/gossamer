@@ -1,0 +1,20 @@
+// A fieldless enum converts with `as` to the integer of its position in
+// declaration order, into any integer type that holds every position.
+
+enum Suit { Clubs, Diamonds, Hearts, Spades }
+enum Conn { Ready, Busy }
+enum Job { Pending, Ready }
+
+fn main() {
+    let s = Suit::Hearts
+    println(f"{Suit::Clubs as u8} {Suit::Spades as i64} {s as u32}")
+    println(f"{Conn::Ready as i16} {Job::Ready as u16}")
+    let hand = #[Suit::Spades, Suit::Clubs, Suit::Hearts, Suit::Diamonds]
+    println(hand.map(|c| c as i32))
+    let mut sorted = hand.clone()
+    sorted.sort_by_key(|c| c as i64)
+    println(sorted)
+    let mut seen = #[0; 4]
+    for c in hand { seen[c as i64] += 1 }
+    println(seen)
+}

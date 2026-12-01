@@ -207,7 +207,7 @@ impl GosSet {
             .filter_map(|(word, kind)| {
                 let kind = match kind {
                     b'S' => vec_elem_kind::STRING,
-                    b'V' => vec_elem_kind::VEC,
+                    b'V' | b'E' => vec_elem_kind::VEC,
                     b'B' | b'N' => vec_elem_kind::RC_NODE,
                     _ => return None,
                 };

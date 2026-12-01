@@ -114,7 +114,9 @@ run_executable() {
 # tests cannot silently lose native coverage. `codegen_correct` is a
 # platform-independent language corpus and runs once on Linux; the tier-parity
 # shards retain generated-code coverage on every OS. `rc_soundness` is
-# Linux-only because it self-skips elsewhere.
+# Linux-only because it self-skips elsewhere. `llvm_idiom_canary` checks LLVM's
+# mid-end, which is the same on every OS; the `llvm-canary` job runs it again
+# with the newest LLVM a stable Rust ships.
 non_native_cli="
   client_error_display dispatch_consistency doc_emit_stdlib docs_assets
   deque_drain_is_linear ecosystem_bindings feature_status fmt_faithful
@@ -126,7 +128,7 @@ non_native_cranelift="
   coff_pic_reloc dispatch_parity emit macho_dead_strip
 "
 linux_only="
-  codegen_correct rc_soundness
+  codegen_correct llvm_idiom_canary rc_soundness
 "
 
 in_list() {

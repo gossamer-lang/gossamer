@@ -1,0 +1,63 @@
+// A map or set keyed by a sequence of strings, of sequences, or of structs
+// keys by content on every tier: equal keys built apart find one entry, and
+// iterating the map binds each key as the sequence it is.
+struct K {
+    tags: Vec<String>
+    n: i64
+}
+
+struct P {
+    x: i64
+    name: String
+}
+
+fn main() {
+    let mut m: Map<Vec<String>, i64> = Map::new()
+    m[#["a", "b"]] = 1
+    m[#["a", "b"]] += 1
+    m.inc(#["a", "b"])
+    m.inc(#[])
+    println(m)
+    let mut t: Map<(String, Vec<String>), i64> = Map::new()
+    t.inc(("x", #["y"]))
+    t.inc(("x", #["y"]))
+    t.inc(("x", #["z"]))
+    println(t)
+    let mut k: Map<K, i64> = Map::new()
+    k.inc(K { tags: #["a"], n: 1 })
+    k.inc(K { tags: #["a"], n: 1 })
+    k[K { tags: #["b"], n: 1 }] = 5
+    println(f"{k.len()} {k[K { tags: #["a"], n: 1 }]}")
+    let mut nested: Map<Vec<Vec<i64>>, String> = Map::new()
+    nested[#[#[1, 2], #[3]]] = "one"
+    println(nested[#[#[1, 2], #[3]]])
+    let mut ps: Map<Vec<P>, i64> = Map::new()
+    ps.inc(#[P { x: 1, name: "p" }, P { x: 2, name: "q" }])
+    ps.inc(#[P { x: 1, name: "p" }, P { x: 2, name: "q" }])
+    println(ps)
+    let mut s: Set<Vec<String>> = #{}
+    s.insert(#["q"])
+    s.insert(#["q"])
+    s.insert(#["r", "s"])
+    println(f"{s.len()} {s.contains(#["r", "s"])}")
+    let mut ordered: BTreeMap<Vec<String>, i64> = BTreeMap::new()
+    ordered[#["b"]] = 2
+    ordered[#["a", "z"]] = 1
+    ordered[#["a"]] = 0
+    println(ordered)
+    for (key, value) in m {
+        println(f"{key.len()} {key.join("+")} {value}")
+    }
+    walk_vec_keyed()
+}
+
+fn walk_vec_keyed() {
+    let mut m: Map<Vec<i64>, i64> = Map::new()
+    m[#[4, 5]] = 1
+    m[#[6]] = 2
+    for round in 0..2 {
+        for (key, value) in m {
+            println(f"{round} {value} {key} {key.len()}")
+        }
+    }
+}

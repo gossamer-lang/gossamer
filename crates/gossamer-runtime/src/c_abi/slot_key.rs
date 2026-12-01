@@ -24,9 +24,11 @@ pub(crate) enum CountedWord {
 }
 
 /// The per-slot part of a key descriptor, one character per slot of the key:
-/// `s` a scalar word, `S` a `String`, `V` a `Vec`, `B` the word of a payload
-/// boxed in a copy blob. The layouts the `B` slots point at follow a `|`,
-/// one parenthesised descriptor per `B` in slot order.
+/// `s` a scalar word, `S` a `String`, `V` a `Vec` of plain bytes, `E` a `Vec`
+/// of strings or aggregates, `B` the word of a payload boxed in a copy blob.
+/// The layouts the `B` slots point at and the element layouts of the `E`
+/// slots follow a `|`, one parenthesised descriptor per such slot in slot
+/// order.
 pub(crate) fn desc_slots(desc: &[u8]) -> &[u8] {
     desc.split(|&c| c == b'|').next().unwrap_or(desc)
 }
@@ -93,7 +95,7 @@ pub(crate) fn boxed_blob_meta(desc: &[u8]) -> *const i64 {
         .filter_map(|(word, kind)| {
             let child = match kind {
                 b'S' => vec_elem_kind::STRING,
-                b'V' => vec_elem_kind::VEC,
+                b'V' | b'E' => vec_elem_kind::VEC,
                 b'B' | b'N' => vec_elem_kind::RC_NODE,
                 _ => return None,
             };
@@ -145,7 +147,7 @@ pub(crate) fn counted_words(
         .enumerate()
         .filter_map(|(index, kind)| match kind {
             b'S' => Some((word_at(slots, index), CountedWord::Rc)),
-            b'V' => Some((word_at(slots, index), CountedWord::Vec)),
+            b'V' | b'E' => Some((word_at(slots, index), CountedWord::Vec)),
             b'B' | b'N' => Some((word_at(slots, index), CountedWord::Blob)),
             _ => None,
         })

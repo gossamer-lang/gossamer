@@ -1449,16 +1449,38 @@ impl<'a> Lowerer<'a> {
         };
         let stride = slot_count(self.tcx, elem).unwrap_or(2).max(1);
         let value_offset = slot_count(self.tcx, *key_ty).unwrap_or(1).max(1);
+        // A packed pair holds its key and value at their own offsets and
+        // widths inside the element.
+        let packed = self.tcx.packed_layout(elem);
         for index in 0..len.to_usize() {
             let offset = u64::try_from(index)
                 .unwrap_or(u64::MAX)
                 .saturating_mul(u64::from(stride));
-            let key = self.load_hashmap_from_slot(&base, offset, *key_ty)?;
-            let val = self.load_hashmap_from_slot(
-                &base,
-                offset.saturating_add(u64::from(value_offset)),
-                *val_ty,
-            )?;
+            let (key, val) = match &packed {
+                Some(layout) => {
+                    let at = offset.saturating_mul(8);
+                    (
+                        self.load_packed_map_scalar(
+                            &base,
+                            at + u64::from(layout.field_offsets[0]),
+                            *key_ty,
+                        ),
+                        self.load_packed_map_scalar(
+                            &base,
+                            at + u64::from(layout.field_offsets[1]),
+                            *val_ty,
+                        ),
+                    )
+                }
+                None => (
+                    self.load_hashmap_from_slot(&base, offset, *key_ty)?,
+                    self.load_hashmap_from_slot(
+                        &base,
+                        offset.saturating_add(u64::from(value_offset)),
+                        *val_ty,
+                    )?,
+                ),
+            };
             let helper = match (key.llvm_ty, val.llvm_ty) {
                 ("i64", "i64") => "gos_rt_map_insert_i64_i64",
                 ("i64", "ptr") => "gos_rt_map_insert_i64_str",
@@ -1572,6 +1594,43 @@ impl<'a> Lowerer<'a> {
             // one word keyed and stored as an integer is.
             Some(TyKind::Adt { .. }) if self.is_unit_only_enum(ty) => Some(0),
             _ => None,
+        }
+    }
+
+    /// The word a scalar element of a packed pair at byte `offset` from
+    /// `base` widens to: sign-extended for a signed integer, zero-extended
+    /// otherwise.
+    fn load_packed_map_scalar(&mut self, base: &str, offset: u64, ty: Ty) -> LoweredMapSlot {
+        let at = self.fresh();
+        writeln!(
+            self.out,
+            "  {at} = getelementptr i8, ptr {base}, i64 {offset}"
+        )
+        .unwrap();
+        let value = self.fresh();
+        let narrow =
+            self.tcx
+                .narrow_int_storage(ty)
+                .or_else(|| match self.tcx.kind(self.unwrap_ref(ty)) {
+                    Some(TyKind::Bool) => Some((1, false)),
+                    Some(TyKind::Char) => Some((4, false)),
+                    _ => None,
+                });
+        match narrow {
+            Some((bytes, signed)) => {
+                let storage = crate::lower::operand::llvm_int_of_bytes(bytes);
+                let raw = self.fresh();
+                writeln!(self.out, "  {raw} = load {storage}, ptr {at}").unwrap();
+                let widen = if signed { "sext" } else { "zext" };
+                writeln!(self.out, "  {value} = {widen} {storage} {raw} to i64").unwrap();
+            }
+            None => {
+                writeln!(self.out, "  {value} = load i64, ptr {at}").unwrap();
+            }
+        }
+        LoweredMapSlot {
+            llvm_ty: "i64",
+            value,
         }
     }
 

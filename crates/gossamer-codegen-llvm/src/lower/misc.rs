@@ -1137,6 +1137,7 @@ impl<'a> Lowerer<'a> {
                     // aren't a full i64) require richer display planning.
                     Some(TyKind::Tuple(elems)) => {
                         if !elems.is_empty()
+                            && self.tcx.packed_layout(self.unwrap_ref(ty)).is_none()
                             && elems.iter().all(|e| self.tuple_elem_tags(*e).is_some())
                         {
                             ConcatKind::Tuple
@@ -1714,6 +1715,12 @@ impl<'a> Lowerer<'a> {
         method: &str,
     ) -> Option<Vec<u8>> {
         let ty = self.runtime_ty(ty);
+        // A packed tuple renders from its leaves at their own widths.
+        if matches!(self.tcx.kind(ty), Some(TyKind::Tuple(_)))
+            && let Some(desc) = self.tcx.packed_scalar_desc(ty)
+        {
+            return Some(desc);
+        }
         match self.tcx.kind(ty) {
             Some(TyKind::Tuple(elems)) => {
                 let elems: Vec<Ty> = elems.clone();
@@ -1842,6 +1849,11 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(crate) fn tuple_elem_tags(&self, elem: Ty) -> Option<Vec<u8>> {
+        // A packed tuple's elements are not one word each, which a flat tag
+        // stream assumes; it renders through its descriptor instead.
+        if self.tcx.packed_layout(self.runtime_ty(elem)).is_some() {
+            return None;
+        }
         if let Some(TyKind::Tuple(nested)) = self.tcx.kind(self.runtime_ty(elem)) {
             let nested: Vec<Ty> = nested.clone();
             if nested.is_empty() || nested.len() > usize::from(u8::MAX) {

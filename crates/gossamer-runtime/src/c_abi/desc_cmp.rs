@@ -1120,6 +1120,31 @@ unsafe fn compare_vec_in(
             }
             continue;
         }
+        if (wa < 8 || wb < 8) && !matches!(elem_tag, 0 | 1 | 3 | 4) {
+            // A narrow element that is no plain integer is a fieldless enum's
+            // discriminant in its low bytes; widened to a word it is the
+            // value the descriptor describes.
+            // SAFETY: `ea` and `eb` address one element of their vec's width.
+            let (va, vb) = unsafe { (narrow_scalar(ea, wa, false), narrow_scalar(eb, wb, false)) };
+            let mut c = elem_desc;
+            // SAFETY: `va` and `vb` are words on the stack, laid out as `elem_desc`
+            // describes a word-sized element.
+            let ord = unsafe {
+                compare_desc_in(
+                    mode,
+                    (&raw const va).cast(),
+                    (&raw const vb).cast(),
+                    tags,
+                    &mut c,
+                    CmpStorage::Inline,
+                    self_desc,
+                )
+            };
+            if ord != 0 {
+                return ord;
+            }
+            continue;
+        }
         if (wa < 8 || wb < 8) && matches!(elem_tag, 0 | 1 | 3 | 4) {
             let signed = elem_tag == 0;
             // SAFETY: `ea` and `eb` address one element of their vec's width.

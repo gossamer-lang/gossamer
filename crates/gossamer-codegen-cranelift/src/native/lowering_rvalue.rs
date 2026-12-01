@@ -732,28 +732,27 @@ pub(super) fn lower_rvalue_into(
             };
             // A packed struct places each field at its own offset and width.
             // The destination's type names the struct, since a struct literal
-            // is also built under the tuple kind.
-            let packed_def = match kind {
-                gossamer_mir::AggregateKind::Adt { def, .. } => Some(*def),
-                gossamer_mir::AggregateKind::Tuple => {
-                    dest_ty.and_then(|ty| match tcx.kind_of(ty) {
-                        TyKind::Adt { def, .. } => Some(*def),
-                        _ => None,
-                    })
-                }
+            // is also built under the tuple kind; a packed tuple is laid out
+            // by its own type. The layout comes with the field types whose
+            // storage widths it gives.
+            let packed: Option<(Vec<Ty>, gossamer_types::PackedLayout)> = match kind {
                 gossamer_mir::AggregateKind::Array => None,
-            };
-            // An instantiation of a generic struct packs by its own type, so
-            // the destination's type, when known, names the layout.
-            let packed = packed_def.and_then(|def| {
-                dest_ty
-                    .filter(
-                        |ty| matches!(tcx.kind_of(*ty), TyKind::Adt { def: d, .. } if *d == def),
-                    )
+                gossamer_mir::AggregateKind::Adt { def, .. } => dest_ty
+                    .filter(|ty| matches!(tcx.kind_of(*ty), TyKind::Adt { def: d, .. } if d == def))
                     .and_then(|ty| tcx.packed_layout(ty))
-                    .or_else(|| tcx.packed_struct_layout(def))
-                    .map(|layout| (def, layout))
-            });
+                    .or_else(|| tcx.packed_struct_layout(*def))
+                    .zip(tcx.struct_field_tys(*def).map(<[Ty]>::to_vec))
+                    .map(|(layout, fields)| (fields, layout)),
+                gossamer_mir::AggregateKind::Tuple => dest_ty.and_then(|ty| {
+                    let layout = tcx.packed_layout(ty)?;
+                    let fields = match tcx.kind_of(ty) {
+                        TyKind::Adt { def, substs } => tcx.adt_field_tys(*def, substs)?.to_vec(),
+                        TyKind::Tuple(elems) => elems.clone(),
+                        _ => return None,
+                    };
+                    Some((fields, layout))
+                }),
+            };
             let total_slots: u32 = match (&packed, kind) {
                 (Some((_, layout)), _) => layout.size / 8,
                 (None, gossamer_mir::AggregateKind::Array) => (operands.len() as u32) * elem_slots,
@@ -889,10 +888,10 @@ pub(super) fn lower_rvalue_into(
                         module, builder, locals, body, tcx, operand, None, intrinsics,
                     )?;
                     let stored = match &packed {
-                        Some((def, _)) => {
-                            let storage = tcx
-                                .struct_field_tys(*def)
-                                .and_then(|fields| fields.get(i).copied())
+                        Some((fields, _)) => {
+                            let storage = fields
+                                .get(i)
+                                .copied()
                                 .map_or(types::I64, |field| packed_scalar_storage(tcx, field));
                             coerce_store_value(builder, value, storage)?
                         }

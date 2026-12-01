@@ -1517,6 +1517,20 @@ const SPECS: &[Spec] = &[
         allow_nonzero: true,
         ..spec("feature-testing-examples/int_div_overflow_panics.gos")
     },
+    // Any integer type indexes; a wide index past `i64` panics naming it.
+    Spec {
+        allow_nonzero: true,
+        ..spec("feature-testing-examples/any_integer_index.gos")
+    },
+    spec("feature-testing-examples/any_integer_index_nested.gos"),
+    // A fieldless enum's vector stores each element at its declared width.
+    spec("feature-testing-examples/fieldless_enum_vectors.gos"),
+    // A sequence of strings, sequences, or structs keys a map by content.
+    spec("feature-testing-examples/sequence_map_keys.gos"),
+    // `&mut` to a narrow sequence element writes that element alone.
+    spec("feature-testing-examples/narrow_element_mut_refs.gos"),
+    // A tuple of scalars packs as the struct of the same fields does.
+    spec("feature-testing-examples/packed_tuples.gos"),
     // `json::encode` refuses a NaN or an infinity.
     spec("feature-testing-examples/json_non_finite_refused.gos"),
     spec("feature-testing-examples/duplicate_keys.gos"),
@@ -2513,6 +2527,22 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/io_stream_methods_typed.gos"),
     // `DynValue` renders like the value it holds on either channel.
     spec("feature-testing-examples/dyn_value_rendering.gos"),
+    // A pushed `Vec<char>` keeps flat storage on the VM.
+    spec("feature-testing-examples/vm_char_vectors.gos"),
+    // A narrow-element `Vec` crosses the JIT boundary at its own width.
+    spec("feature-testing-examples/jit_narrow_vectors.gos"),
+    // `step_by` advances by its step; inclusive ranges stop at their end.
+    spec("feature-testing-examples/step_by_ranges.gos"),
+    // `Map::inc` counts in the map's own integer value type.
+    spec("feature-testing-examples/map_inc_integer_values.gos"),
+    // A fieldless enum converts to its position with `as`.
+    spec("feature-testing-examples/enum_as_integer.gos"),
+    // An eager sequence closure may read `&mut self`.
+    spec("feature-testing-examples/closure_reads_mut_self.gos"),
+    // A sequence converts to a fixed array with `try_into`.
+    spec("feature-testing-examples/vec_to_array_try_into.gos"),
+    // A `&mut` element of a shared row writes its own row.
+    spec("feature-testing-examples/cow_mut_ref_elements.gos"),
     Spec {
         skip_all: Some("rejected at check: stream and child methods answer their declared types"),
         ..spec("feature-testing-examples/stream_method_types_rejected.gos")

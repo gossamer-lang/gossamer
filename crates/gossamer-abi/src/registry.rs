@@ -2512,6 +2512,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_vec_mark_weak_elems", (Ptr) -> Void, Both, "Tag a vec as holding Weak elements: push moves the frame's weak share in, free gives each back, and storage duplication (clone/slice) takes one per copy."),
     rt_vec!("gos_rt_vec_new", (I32) -> Ptr, Cranelift, "Allocate an empty GosVec with a given element type tag."),
     rt_vec!("gos_rt_vec_new_typed", (I32, I8) -> Ptr, Cranelift, "Allocate an empty GosVec with a given element type tag and elem_kind discriminator (PRIMITIVE/STRING/VEC/MAP/ERROR) for deep-free."),
+    rt!("gos_rt_vec_pack_tuples", (Ptr, Ptr) -> Void, Both, "Rewrite a vec of tuples a runtime shim built one word per element into the packed layout its descriptor gives."),
     rt!("gos_rt_vec_pop", (Ptr, Ptr) -> I32, Cranelift, "Remove and return the last element of a GosVec."),
     rt!("gos_rt_vec_pop_into", (Ptr, Ptr) -> I64, Both, "Move the last element's slots into caller-owned storage; answers the Option discriminant (0 written, 1 empty)."),
     rt!("gos_rt_vec_pop_opt", (Ptr) -> I128, Cranelift, "Remove the last element of a GosVec and return it as a packed Option (honors elem_bytes)."),

@@ -723,6 +723,16 @@ struct SuppressedReadChecks {
     consumed_iterator_read: bool,
 }
 
+/// How a closure being checked is run by what takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ClosureRun {
+    /// It may be stored and run after the call that takes it returns.
+    #[default]
+    Stored,
+    /// An eager sequence method runs it before returning.
+    InPlace,
+}
+
 struct TypeChecker<'a> {
     tcx: &'a mut TyCtxt,
     infer: InferCtxt,
@@ -943,6 +953,11 @@ struct TypeChecker<'a> {
     deferred_field_receivers: Vec<(Ty, String, Span)>,
     /// The type variable each unannotated closure parameter starts as.
     unannotated_closure_params: Vec<Ty>,
+    /// Whether the argument being checked is a closure an eager sequence
+    /// method runs before it returns (`xs.map(|x| ..)`), which therefore
+    /// cannot outlive a reference it reads. Taken by that closure, so a
+    /// closure written inside it does not inherit it.
+    closure_run: ClosureRun,
     /// Set while a stdlib signature is read as a template, where each
     /// catalogue type parameter stands for a `Param` a call binds.
     catalog_params_as_params: bool,
@@ -1434,6 +1449,7 @@ impl<'a> TypeChecker<'a> {
             deferred_private_fields: Vec::new(),
             deferred_field_receivers: Vec::new(),
             unannotated_closure_params: Vec::new(),
+            closure_run: ClosureRun::Stored,
             catalog_params_as_params: false,
             deferred_type_mismatches: Vec::new(),
             deferred_into_conversions: Vec::new(),

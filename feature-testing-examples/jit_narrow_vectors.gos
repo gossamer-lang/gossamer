@@ -1,0 +1,52 @@
+// A function taking or answering a `Vec` of narrow integers, `bool`s, or
+// `char`s crosses the JIT boundary with its elements at their own width.
+
+fn total(xs: Vec<i32>) -> i64 {
+    let mut t: i64 = 0
+    for x in xs { t += x as i64 }
+    t
+}
+
+fn bump(xs: &mut Vec<i16>) {
+    for i in 0..xs.len() { xs[i] -= 3 }
+}
+
+fn letters(cs: Vec<char>) -> i64 {
+    let mut n = 0
+    for c in cs { if c.is_alphabetic() { n += 1 } }
+    n
+}
+
+fn flags(n: i64) -> Vec<bool> {
+    let mut out: Vec<bool> = #[]
+    for i in 0..n { out.push(i % 3 == 0) }
+    out
+}
+
+fn widen(xs: Vec<u32>) -> Vec<u32> {
+    xs.map(|x| x * 2)
+}
+
+fn main() {
+    let lo: i32 = -500
+    let mut xs: Vec<i32> = #[]
+    for i in lo..500 { xs.push(i) }
+    let mut s: i64 = 0
+    for _ in 0..200 { s += total(xs) }
+    println(s)
+    let mut ys: Vec<i16> = #[1, -2, 300]
+    for _ in 0..100 { bump(&mut ys) }
+    println(ys)
+    let mut cs: Vec<char> = #[]
+    for c in "ab1 cD" { cs.push(c) }
+    let mut n = 0
+    for _ in 0..200 { n += letters(cs) }
+    println(n)
+    let mut f = 0
+    for _ in 0..200 { f += flags(10).len() }
+    println(f"{f} {flags(7)}")
+    let us: Vec<u32> = #[1, 4000000000]
+    let mut w = us
+    for _ in 0..3 { w = widen(#[7, 9]) }
+    println(f"{w} {us}")
+}

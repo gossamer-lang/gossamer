@@ -302,7 +302,7 @@ impl Lowerer<'_> {
                     }
                 }
                 AstExprKind::Index { index, .. } => {
-                    let index = self.lower_expr(index);
+                    let index = self.lower_sequence_index(index);
                     let index_ty = index.ty;
                     let index_name = format!("__gos_map_slot_index_{}", self.fresh().0);
                     index_stmts.push(self.entry_let_stmt(
@@ -733,6 +733,114 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Desugars `m.inc(k)` / `m.inc(k, by)` on a map whose values are an
+    /// integer type other than `i64` into
+    /// `{ let __entry_k = k; let mut __entry_v = get-or-zero;
+    ///    __entry_v = __entry_v + by; m.insert(__entry_k, __entry_v); __entry_v }`,
+    /// so the count is checked against overflow at the value's own width on
+    /// every tier; an `i64` map keeps the counter shims. The receiver is read
+    /// twice, so it must be a place built from paths, fields, and indexes by
+    /// paths or literals.
+    pub(super) fn desugar_narrow_counter_inc(&mut self, expr: &AstExpr) -> Option<HirExpr> {
+        use gossamer_types::{IntTy, TyKind};
+        let AstExprKind::MethodCall {
+            receiver: map_expr,
+            name,
+            args,
+            ..
+        } = &expr.kind
+        else {
+            return None;
+        };
+        if name.name.as_str() != "inc" || !(1..=2).contains(&args.len()) || !pure_place(map_expr) {
+            return None;
+        }
+        let mut map_ty = self.ty_of(map_expr.id);
+        while let TyKind::Ref { inner, .. } = self.tcx.kind_of(map_ty) {
+            map_ty = *inner;
+        }
+        let TyKind::HashMap { value, .. } = self.tcx.kind_of(map_ty) else {
+            return None;
+        };
+        let value_ty = *value;
+        if !matches!(self.tcx.kind_of(value_ty), TyKind::Int(int) if *int != IntTy::I64) {
+            return None;
+        }
+        let span = expr.span;
+        let key = self.lower_expr(&args[0]);
+        let by = match args.get(1) {
+            Some(arg) => self.lower_expr(arg),
+            None => self.int_literal_of(span, value_ty, 1),
+        };
+        let zero = self.int_literal_of(span, value_ty, 0);
+        let map = self.lower_expr(map_expr);
+        let map_again = self.lower_expr(map_expr);
+        let key_ty = key.ty;
+        let (k_let, v_let) = self.entry_prelude(span, key, zero, map, value_ty);
+        let read = self.entry_path(span, "__entry_v", value_ty);
+        let sum = HirExpr {
+            id: self.fresh(),
+            span,
+            ty: value_ty,
+            kind: HirExprKind::Binary {
+                op: crate::HirBinaryOp::Add,
+                lhs: Box::new(read),
+                rhs: Box::new(by),
+            },
+        };
+        let place = self.entry_path(span, "__entry_v", value_ty);
+        let unit_ty = self.unit();
+        let add = HirStmt {
+            id: self.fresh(),
+            span,
+            kind: HirStmtKind::Expr {
+                expr: HirExpr {
+                    id: self.fresh(),
+                    span,
+                    ty: unit_ty,
+                    kind: HirExprKind::Assign {
+                        place: Box::new(place),
+                        value: Box::new(sum),
+                    },
+                },
+                has_semi: true,
+            },
+        };
+        let insert_call = self.entry_insert_call(span, map_again, key_ty, value_ty);
+        let insert_stmt = HirStmt {
+            id: self.fresh(),
+            span,
+            kind: HirStmtKind::Expr {
+                expr: insert_call,
+                has_semi: true,
+            },
+        };
+        let tail = self.entry_path(span, "__entry_v", value_ty);
+        Some(HirExpr {
+            id: self.fresh(),
+            span,
+            ty: value_ty,
+            kind: HirExprKind::Block(HirBlock {
+                id: self.fresh(),
+                span,
+                stmts: vec![k_let, v_let, add, insert_stmt],
+                tail: Some(Box::new(tail)),
+                ty: value_ty,
+                is_comptime: false,
+            }),
+        })
+    }
+
+    /// The integer literal `value` of type `ty`.
+    fn int_literal_of(&mut self, span: Span, ty: gossamer_types::Ty, value: i64) -> HirExpr {
+        HirExpr {
+            id: self.fresh(),
+            span,
+            ty,
+            kind: HirExprKind::Literal(crate::HirLiteral::Int(value.to_string())),
+        }
+    }
+
     pub(super) fn desugar_or_insert_value(&mut self, expr: &AstExpr) -> Option<HirExpr> {
         let AstExprKind::MethodCall {
             receiver: map_expr,
@@ -1013,5 +1121,19 @@ impl Lowerer<'_> {
             ty,
             kind: HirExprKind::Placeholder,
         }
+    }
+}
+
+/// Whether `expr` is a place that reads the same storage each time it is
+/// evaluated: a path, a field of one, or an element indexed by a path or a
+/// literal.
+fn pure_place(expr: &AstExpr) -> bool {
+    match &expr.kind {
+        AstExprKind::Path(_) => true,
+        AstExprKind::FieldAccess { receiver, .. } => pure_place(receiver),
+        AstExprKind::Index { base, index } => {
+            pure_place(base) && matches!(index.kind, AstExprKind::Path(_) | AstExprKind::Literal(_))
+        }
+        _ => false,
     }
 }

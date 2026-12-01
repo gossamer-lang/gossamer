@@ -210,3 +210,129 @@ fn read_thread_limit() -> Option<usize> {
 fn read_thread_limit() -> Option<usize> {
     None
 }
+
+/// Physical processor cores this machine has, counting each core once
+/// however many hardware threads it runs, or `None` where the platform does
+/// not say.
+#[must_use]
+pub fn physical_cores() -> Option<usize> {
+    read_physical_cores().filter(|&cores| cores > 0)
+}
+
+// Each online CPU names its package and its core within the package; the
+// distinct pairs are the cores.
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
+fn read_physical_cores() -> Option<usize> {
+    let mut cores = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(index) = name.to_str().and_then(|n| n.strip_prefix("cpu")) else {
+            continue;
+        };
+        if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let topology = entry.path().join("topology");
+        let read = |file: &str| std::fs::read_to_string(topology.join(file)).ok();
+        let (Some(package), Some(core)) = (read("physical_package_id"), read("core_id")) else {
+            continue;
+        };
+        cores.insert((package.trim().to_string(), core.trim().to_string()));
+    }
+    (!cores.is_empty()).then_some(cores.len())
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "freebsd"), not(miri)))]
+fn read_physical_cores() -> Option<usize> {
+    let name = if cfg!(target_os = "macos") {
+        c"hw.physicalcpu"
+    } else {
+        c"kern.smp.cores"
+    };
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: `name` is NUL-terminated, and `value` and `len` describe a live
+    // buffer of `len` bytes, which the call writes at most.
+    let status = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::from_mut(&mut value).cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 || len != std::mem::size_of::<libc::c_int>() {
+        return None;
+    }
+    usize::try_from(value).ok()
+}
+
+// Windows lists one processor-core record per core among its logical
+// processor records.
+#[cfg(windows)]
+fn read_physical_cores() -> Option<usize> {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformation, RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+    };
+    let record = std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+    let mut bytes: u32 = 0;
+    // SAFETY: a null buffer with a zero length asks only for the length the
+    // records need, which the call writes into `bytes`.
+    unsafe { GetLogicalProcessorInformation(std::ptr::null_mut(), &raw mut bytes) };
+    let count = usize::try_from(bytes).ok()?.div_ceil(record);
+    if count == 0 {
+        return None;
+    }
+    // SAFETY: the records are plain integers and unions of them, for which all
+    // zeroes is a value.
+    let mut records: Vec<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> =
+        (0..count).map(|_| unsafe { std::mem::zeroed() }).collect();
+    let mut len = u32::try_from(count * record).ok()?;
+    // SAFETY: `records` holds `len` bytes of records, which the call fills at
+    // most, and `len` is a live local the call updates.
+    if unsafe { GetLogicalProcessorInformation(records.as_mut_ptr(), &raw mut len) } == 0 {
+        return None;
+    }
+    let filled = usize::try_from(len).ok()? / record;
+    Some(
+        records[..filled.min(records.len())]
+            .iter()
+            .filter(|info| info.Relationship == RelationProcessorCore)
+            .count(),
+    )
+}
+
+// Other platforms report no core count here.
+#[cfg(any(
+    miri,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))
+))]
+fn read_physical_cores() -> Option<usize> {
+    None
+}
+
+#[cfg(test)]
+mod core_count_tests {
+    #[test]
+    fn physical_cores_are_at_most_the_logical_processors() {
+        let physical = super::physical_cores();
+        if cfg!(all(
+            any(target_os = "linux", windows, target_os = "macos"),
+            not(miri)
+        )) {
+            let physical = physical.expect("this platform reports its cores");
+            let logical = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+            assert!(
+                physical >= 1 && physical <= logical.max(physical),
+                "{physical} cores"
+            );
+        }
+    }
+}

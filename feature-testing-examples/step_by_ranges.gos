@@ -1,0 +1,58 @@
+// `step_by` on a range or a sequence walk advances its counter by the step,
+// computed or literal, and an inclusive range ending at its type's maximum
+// stops on its last element rather than stepping past it.
+
+fn primes_below(n: i64) -> i64 {
+    let mut flags = #[true; n + 1]
+    let mut count = 0
+    let mut p = 2
+    while p <= n {
+        if flags[p] {
+            count += 1
+            for j in (p * p..=n).step_by(p) { flags[j] = false }
+        }
+        p += 1
+    }
+    count
+}
+
+fn main() {
+    println(primes_below(100000))
+    let k = 3
+    let evens: Vec<i64> = (0..20).step_by(k).collect()
+    println(evens)
+    let total = (1..=10).step_by(k).sum()
+    println(total)
+    let xs = #[10, 20, 30, 40, 50, 60, 70]
+    let picked: Vec<i64> = xs.iter().step_by(k).collect()
+    println(picked)
+    let back: Vec<i64> = (0..10).rev().step_by(4).collect()
+    println(back)
+    let hi = i64::MAX
+    println((hi - 2..=hi).map(|x| x - hi).sum())
+    let tail: Vec<i64> = (hi - 4..=hi).step_by(2).map(|x| hi - x).collect()
+    println(tail)
+    let mut c = 0
+    for _ in (hi - 2..=hi) { c += 1 }
+    println(c)
+    let mut bytes = 0
+    for b in 0..=255u8 { bytes += b as i64 }
+    println(bytes)
+    let lo = i64::MIN
+    let wide: Vec<i64> = (lo..=lo + 10).step_by(5).map(|x| x - lo).collect()
+    println(wide)
+    let far = (lo..=hi).step_by(i64::MAX).count()
+    println(far)
+    let mut widths = 0
+    for _ in (u64::MAX - 2)..=u64::MAX { widths += 1 }
+    for _ in 125i8..=127 { widths += 1 }
+    for _ in i32::MAX - 1..=i32::MAX { widths += 1 }
+    let empty_lo: i64 = 5
+    let empty_hi: i64 = 3
+    for _ in empty_lo..=empty_hi { widths += 100 }
+    for i in 0..=4 {
+        if i == 2 { continue }
+        widths += 10
+    }
+    println(widths)
+}

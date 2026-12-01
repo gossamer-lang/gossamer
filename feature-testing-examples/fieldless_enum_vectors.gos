@@ -1,0 +1,94 @@
+// A vector of a fieldless enum stores each element in the enum's declared
+// discriminant width (one byte for most), and every operation on it reads
+// the same values a word-per-element vector would: indexing, equality,
+// ordering, hashing as a map key, dedup, printing, and serde. A struct field
+// of such an enum packs to the same width.
+use std::encoding::json
+
+#[derive(PartialOrd, Ord)]
+enum Cell {
+    Wall
+    Open
+    Path
+}
+
+#[derive(PartialOrd, Ord)]
+struct Tile {
+    kind: Cell
+    height: u8
+    seen: bool
+}
+
+enum Level: u16 {
+    Low
+    Mid
+    High
+}
+
+fn count_open(cells: Vec<Cell>) -> i64 {
+    let mut n = 0
+    for c in cells {
+        if c == Cell::Open { n += 1 }
+    }
+    n
+}
+
+fn main() {
+    let mut cells: Vec<Cell> = #[]
+    for i in 0..10 {
+        cells.push(if i % 3 == 0 { Cell::Wall } else if i % 3 == 1 { Cell::Open } else { Cell::Path })
+    }
+    cells[2] = Cell::Wall
+    let last = cells.pop()
+    println(f"{cells} {last:?} {cells.len()} {count_open(cells)}")
+
+    let mut sorted = cells.clone()
+    sorted.sort()
+    println(f"{sorted} {cells.contains(Cell::Path)} {cells == sorted} {cells == cells.clone()}")
+
+    let text = json::encode(cells).unwrap_or("encode failed")
+    let back = json::decode::<Vec<Cell>>(text).unwrap_or(#[])
+    println(f"{text} {back == cells}")
+
+    let mut grid: Vec<Vec<Cell>> = #[#[Cell::Wall; 3]; 2]
+    grid[1][2] = Cell::Open
+    println(grid)
+
+    let mut seen: Map<Vec<Cell>, i64> = Map::new()
+    seen[#[Cell::Open, Cell::Wall]] = 1
+    seen[#[Cell::Open, Cell::Wall]] += 1
+    seen[#[Cell::Path]] = 5
+    println(f"{seen[#[Cell::Open, Cell::Wall]]} {seen.len()}")
+
+    let d = #[Cell::Wall, Cell::Wall, Cell::Open, Cell::Open, Cell::Wall]
+    println(d.dedup())
+
+    let _ = cells.insert(0, Cell::Open)
+    let _ = cells.remove(1)
+    cells.reverse()
+    println(f"{cells} {cells[1..4]}")
+
+    let mut tiles: Vec<Tile> = #[]
+    for i in 0..6 {
+        let kind = if i % 2 == 0 { Cell::Wall } else { Cell::Open }
+        tiles.push(Tile { kind, height: (i * 40) as% u8, seen: i % 3 == 0 })
+    }
+    tiles[1].kind = Cell::Path
+    match tiles[3].kind {
+        Cell::Wall => println("wall")
+        Cell::Open => println("open")
+        Cell::Path => println("path")
+    }
+    tiles.sort()
+    println(tiles)
+    let tiles_text = json::encode(tiles).unwrap_or("encode failed")
+    let tiles_back = json::decode::<Vec<Tile>>(tiles_text).unwrap_or(#[])
+    println(f"{tiles_text} {tiles_back == tiles}")
+    let mut by_tile: Map<Tile, i64> = Map::new()
+    by_tile[tiles[0]] = 3
+    by_tile.inc(tiles[0])
+    println(f"{by_tile[tiles[0]]} {tiles[0] < tiles[5]}")
+
+    let levels = #[Level::High, Level::Low, Level::Mid]
+    println(f"{levels} {levels[0] == Level::High}")
+}

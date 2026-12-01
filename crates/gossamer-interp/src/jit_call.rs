@@ -39,11 +39,13 @@ use std::mem;
 use std::sync::Arc;
 
 #[cfg(target_arch = "wasm32")]
-use crate::jit_stub::{ArrayElem, JitFn, JitKind, TUPLE_RETURN_MAX, TupleElem, TupleElems};
+use crate::jit_stub::{
+    ArrayElem, JitFn, JitKind, NarrowElem as JitNarrowElem, TUPLE_RETURN_MAX, TupleElem, TupleElems,
+};
 use gossamer_abi::jit_carrier::{CarrierNode, CarrierShape};
 #[cfg(not(target_arch = "wasm32"))]
 use gossamer_codegen_cranelift::{
-    ArrayElem, JitFn, JitKind, TUPLE_RETURN_MAX, TupleElem, TupleElems,
+    ArrayElem, JitFn, JitKind, NarrowElem as JitNarrowElem, TUPLE_RETURN_MAX, TupleElem, TupleElems,
 };
 use gossamer_runtime::c_abi as rt;
 
@@ -73,6 +75,7 @@ fn build_native_arg(kind: JitKind, value: &Value) -> Option<i64> {
             _ => None,
         },
         JitKind::NativeVecU8 => build_native_vec_u8(value),
+        JitKind::NativeVecNarrow(elem) => build_native_vec_narrow(value, elem),
         JitKind::NativeStr => build_native_str(value),
         JitKind::U8VecHandle => build_native_u8vec(value),
         _ => None,
@@ -92,6 +95,8 @@ fn build_native_arg(kind: JitKind, value: &Value) -> Option<i64> {
                 .len()
                 .saturating_mul(native_struct_shape(sidx).map_or(8, |shape| shape.words * 8)),
             (JitKind::NativeVecU8, _) => value.byte_slice().map_or(0, |bytes| bytes.len()),
+            (JitKind::NativeVecNarrow(elem), _) => narrow_words(value)
+                .map_or(0, |words| words.len().saturating_mul(elem.bytes() as usize)),
             (JitKind::NativeStr, Value::String(value)) => value.byte_len(),
             (JitKind::U8VecHandle, _) => {
                 crate::builtins::u8vec_snapshot_bytes(value).map_or(0, |bytes| bytes.len())
@@ -350,6 +355,94 @@ fn build_native_vec_u8(value: &Value) -> Option<i64> {
     // vector before this borrow ends.
     let v = unsafe { rt::gos_rt_vec_from_packed_arr(1, bytes.as_ptr(), len) };
     (!v.is_null()).then_some(v as i64)
+}
+
+/// The elements of a VM sequence of narrow integers, `bool`s, or `char`s as
+/// words: an integer's value, a `bool` as 0 or 1, a `char`'s code point.
+fn narrow_words(value: &Value) -> Option<Vec<i64>> {
+    let word = |v: &Value| match v {
+        Value::Int(n) => Some(*n),
+        Value::Bool(b) => Some(i64::from(*b)),
+        Value::Char(c) => Some(i64::from(u32::from(*c))),
+        _ => None,
+    };
+    match value {
+        Value::IntArray(xs) => Some(xs.to_vec()),
+        Value::BoolVec(xs) => Some(xs.iter().map(|b| i64::from(*b)).collect()),
+        Value::CharVec(xs) => Some(xs.iter().map(|c| i64::from(u32::from(*c))).collect()),
+        Value::Array(xs) => xs.iter().map(word).collect(),
+        _ => None,
+    }
+}
+
+/// Builds an owned `*mut GosVec` of `elem`s at their own width from a VM
+/// sequence, marked signed where `elem` is. Returns the pointer as `i64`
+/// (trampoline-owned).
+fn build_native_vec_narrow(value: &Value, elem: JitNarrowElem) -> Option<i64> {
+    let words = narrow_words(value)?;
+    let width = elem.bytes() as usize;
+    let mut bytes = Vec::with_capacity(words.len() * width);
+    for word in &words {
+        bytes.extend_from_slice(&word.to_le_bytes()[..width]);
+    }
+    let len = i64::try_from(words.len()).ok()?;
+    // SAFETY: `bytes` is `len` elements of `width` initialised bytes, copied
+    // into the fresh vector before this borrow ends.
+    let v = unsafe { rt::gos_rt_vec_from_packed_arr(elem.bytes(), bytes.as_ptr(), len) };
+    if v.is_null() {
+        return None;
+    }
+    if elem.signed() {
+        // SAFETY: `v` is the live vector built above.
+        unsafe { rt::vec::gos_rt_vec_mark_signed_elems(v) };
+    }
+    Some(v as i64)
+}
+
+/// The VM value of a `GosVec` of `elem`s: each element read at the width the
+/// vector records and widened by `elem`'s sign, as the sequence the VM gives
+/// a vector of that element.
+fn narrow_vec_to_value(ptr: i64, elem: JitNarrowElem) -> Value {
+    let v = ptr as *const rt::vec::GosVec;
+    let words: Vec<i64> = if v.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: `v` is a live `GosVec` (a param we built or the body's owned
+        // return), whose buffer holds `len` elements of `elem_bytes` each.
+        unsafe {
+            let len = usize::try_from(rt::gos_rt_vec_len(v)).unwrap_or(0);
+            let width = ((*v).elem_bytes as usize).clamp(1, 8);
+            let data = (*v).ptr.0.cast_const();
+            (0..len)
+                .map(|i| {
+                    let mut raw = [0u8; 8];
+                    std::ptr::copy_nonoverlapping(data.add(i * width), raw.as_mut_ptr(), width);
+                    let unsigned = i64::from_le_bytes(raw);
+                    if elem.signed() && width < 8 {
+                        let shift = 64 - 8 * width as u32;
+                        (unsigned << shift) >> shift
+                    } else {
+                        unsigned
+                    }
+                })
+                .collect()
+        }
+    };
+    match elem {
+        JitNarrowElem::Bool => Value::BoolVec(Arc::new(words.iter().map(|w| *w != 0).collect())),
+        JitNarrowElem::Char => Value::CharVec(Arc::new(
+            words
+                .iter()
+                .map(|w| {
+                    u32::try_from(*w)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .unwrap_or('\u{FFFD}')
+                })
+                .collect(),
+        )),
+        _ => Value::IntArray(Arc::new(words)),
+    }
 }
 
 /// Builds an owned `*mut c_char` cstring from a VM string. Returns the
@@ -1849,6 +1942,7 @@ fn native_ptr_to_value(kind: JitKind, ptr: i64) -> Value {
             let bytes = unsafe { rt::vec::vec_bytes(ptr as *const rt::vec::GosVec) };
             Value::ByteVec(Arc::new(bytes))
         }
+        JitKind::NativeVecNarrow(elem) => narrow_vec_to_value(ptr, elem),
         JitKind::NativeVecF64 => {
             if ptr == 0 {
                 return Value::FloatVec(Arc::new(Vec::new()));
@@ -1997,6 +2091,7 @@ unsafe fn free_native(kind: JitKind, ptr: i64) {
         | JitKind::NativeVecTupleIF
         | JitKind::NativeVecStruct(_)
         | JitKind::NativeVecU8
+        | JitKind::NativeVecNarrow(_)
         | JitKind::NativeVecVecI64 => unsafe {
             rt::gos_rt_vec_free(ptr as *mut rt::vec::GosVec);
         },
@@ -2064,6 +2159,7 @@ fn free_natives(natives: &[NativeArg], ret: Option<(JitKind, i64)>) {
                 | JitKind::NativeVecTupleIF
                 | JitKind::NativeVecStruct(_)
                 | JitKind::NativeVecU8
+                | JitKind::NativeVecNarrow(_)
                 | JitKind::NativeStr
         );
         if counted_return && ptr != 0 {
@@ -2470,7 +2566,9 @@ macro_rules! call_through {
             | JitKind::NativeVecStr
             | JitKind::NativeVecTupleIF
 
-            | JitKind::NativeVecStruct(_)| JitKind::NativeVecU8
+            | JitKind::NativeVecStruct(_)
+            | JitKind::NativeVecU8
+            | JitKind::NativeVecNarrow(_)
             | JitKind::NativeVecVecI64
             | JitKind::U8VecHandle
             | JitKind::BytesView => {
@@ -3910,7 +4008,8 @@ pub(crate) fn prepare(jit: std::sync::Arc<JitFn>) -> Option<Prepared> {
         | JitKind::NativeVecStr
         | JitKind::NativeVecTupleIF
         | JitKind::NativeVecStruct(_)
-        | JitKind::NativeVecU8) => (JitKind::I64, None, Some(k), None),
+        | JitKind::NativeVecU8
+        | JitKind::NativeVecNarrow(_)) => (JitKind::I64, None, Some(k), None),
         // A byte view lends a caller's storage for one call; it is never
         // answered.
         JitKind::BytesView => {
@@ -3977,6 +4076,7 @@ pub(crate) fn prepare(jit: std::sync::Arc<JitFn>) -> Option<Prepared> {
                     | JitKind::NativeVecTupleIF
                     | JitKind::NativeVecStruct(_)
                     | JitKind::NativeVecU8
+                    | JitKind::NativeVecNarrow(_)
                     | JitKind::BytesView
                     | JitKind::NativeVecVecI64
                     | JitKind::U8VecHandle
@@ -4111,6 +4211,7 @@ pub(crate) fn invoke_prepared(p: &Prepared, args: &[Value], graph_cache: &GraphC
                 | JitKind::NativeVecTupleIF
                 | JitKind::NativeVecStruct(_)
                 | JitKind::NativeVecU8
+                | JitKind::NativeVecNarrow(_)
                 | JitKind::BytesView
                 | JitKind::NativeVecVecI64
                 | JitKind::U8VecHandle
@@ -4334,7 +4435,8 @@ fn invoke_prepared_native(p: &Prepared, args: &[Value], graph_cache: &GraphCache
             | JitKind::NativeVecStr
             | JitKind::NativeVecTupleIF
             | JitKind::NativeVecStruct(_)
-            | JitKind::NativeVecU8 => {
+            | JitKind::NativeVecU8
+            | JitKind::NativeVecNarrow(_) => {
                 // Unwrap a `&mut` write-back cell so we marshal its inner
                 // aggregate; record the cell so mutations flow back.
                 let (inner, cell) = match value {

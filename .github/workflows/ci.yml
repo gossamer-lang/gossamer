@@ -178,7 +178,8 @@ jobs:
       fail-fast: false
       matrix:
         suites:
-          - general-0 general-1
+          - general-0
+          - general-1
           - general-2
           - parity-0-0 parity-4-5
           - parity-1-1
@@ -195,8 +196,15 @@ jobs:
           SUITES: ${{ matrix.suites }}
         with:
           usesh: true
-          mem: 14336
-          copyback: false
+          # The guest's file cache grows to whatever memory it is given, and
+          # the VM process holds all of it on the 16 GB runner, so the VM is
+          # sized to leave the runner its own headroom. The peak the tests
+          # reach is printed below.
+          mem: 10240
+          # Copyback runs only after a run that exits 0, so the run records
+          # its status in a file, keeps only the test logs, and exits 0; the
+          # step after this one reports the status.
+          copyback: true
           envs: CARGO_TERM_COLOR RUSTFLAGS RUSTUP_TOOLCHAIN CARGO_PROFILE_DEV_DEBUG SUITES
           # The shards compile nothing of the workspace, but the binding
           # fixtures build their crates with Cargo and `gos build` drives
@@ -207,11 +215,35 @@ jobs:
           run: |
             . "$HOME/.cargo/env"
             export CARGO_BIN="$(rustup which cargo)" RUNNER_OS=FreeBSD RUST_BACKTRACE=full
+            # Samples the guest's active and wired pages, the memory the
+            # tests hold, so the VM's size rests on a measured peak.
+            page=$(sysctl -n hw.pagesize)
+            ( peak=0; while :; do
+                used=$(( ($(sysctl -n vm.stats.vm.v_active_count) + $(sysctl -n vm.stats.vm.v_wire_count)) * page / 1048576 ))
+                [ "$used" -gt "$peak" ] && peak=$used && echo "$peak" > /tmp/vm-peak-mib
+                sleep 5
+              done ) &
+            sampler=$!
             rc=0
             for suite in $SUITES; do
               bash .github/scripts/native-tests.sh run "$suite" || rc=1
             done
-            exit "$rc"
+            kill "$sampler" 2>/dev/null
+            echo "FreeBSD guest peak active+wired: $(cat /tmp/vm-peak-mib 2>/dev/null || echo unknown) MiB"
+            echo "$rc" > freebsd-tests-rc
+            find native-build-artifacts -mindepth 1 -maxdepth 1 ! -name test-logs -exec rm -rf {} +
+            rm -rf target native-tests.tar.*
+      - name: Report FreeBSD result
+        shell: bash
+        run: exit "$(cat freebsd-tests-rc 2>/dev/null || echo 1)"
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-test-logs-freebsd-${{ strategy.job-index }}
+          path: native-build-artifacts/test-logs
+          retention-days: 7
+          if-no-files-found: ignore
 
   test-cli-general:
     name: Test non-native (${{ matrix.suite }})
@@ -258,6 +290,32 @@ jobs:
           RUST_BACKTRACE: "full"
         run: |
           eval '${{ matrix.command }}'
+
+  # The idiom canary against the newest LLVM a stable Rust ships (its
+  # `llvm-tools`), which downstream builds pick up before the toolchain moves
+  # to that major. A shape LLVM stops recognising fails here first.
+  llvm-canary:
+    name: LLVM idiom canary (Rust stable LLVM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust-test-setup
+        with:
+          cache-key: debug
+      - name: Select the LLVM tools of the current stable Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component llvm-tools
+          bin="$(rustup run stable rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin"
+          "$bin/opt" --version
+          echo "GOS_LLVM_OPT=$bin/opt" >> "$GITHUB_ENV"
+          echo "GOS_LLC=$bin/llc" >> "$GITHUB_ENV"
+      - name: Run the canary
+        shell: bash
+        env:
+          RUST_BACKTRACE: "full"
+        run: '"$CARGO_BIN" test -p gossamer-cli --test llvm_idiom_canary -- --nocapture'
 
   test-workspace:
     name: Test workspace (${{ matrix.suite }})

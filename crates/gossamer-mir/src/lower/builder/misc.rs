@@ -628,73 +628,120 @@ impl<'a> Builder<'a> {
                         p
                     }
                 };
-                let elem_kinds: Vec<Ty> = match self.tcx.kind_of(elem_ty) {
-                    gossamer_types::TyKind::Tuple(elems) => elems.clone(),
-                    _ => Vec::new(),
-                };
-                // Each part starts where the ones before it end, so the walk
-                // carries a running byte offset rather than a per-index one: a
-                // part that is itself an aggregate occupies several slots.
-                let mut byte_off: i128 = 0;
-                for (i, sub_pat) in sub_pats.iter().enumerate() {
-                    let field_ty = if matches!(
-                        self.tcx.kind_of(sub_pat.ty),
-                        gossamer_types::TyKind::Var(_) | gossamer_types::TyKind::Error
-                    ) {
-                        elem_kinds
-                            .get(i)
-                            .copied()
-                            .filter(|t| {
-                                !matches!(
-                                    self.tcx.kind_of(*t),
-                                    gossamer_types::TyKind::Var(_) | gossamer_types::TyKind::Error
-                                )
-                            })
-                            .unwrap_or(i64_ty)
-                    } else {
-                        sub_pat.ty
-                    };
-                    let field_bytes = i128::from(self.elem_bytes_of(field_ty).max(8));
-                    let part_off = byte_off;
-                    byte_off += field_bytes;
-                    let HirPatKind::Binding { name, mutable } = &sub_pat.kind else {
-                        continue;
-                    };
-                    let bind_local = self.push_local(field_ty, Some(name.clone()), *mutable);
-                    self.bind_local(&name.name, bind_local);
-                    // An inline aggregate part holds its words in the element's
-                    // own slots, so the binding names their address and later
-                    // field reads take their offsets from there. A single-word
-                    // part is the word itself.
-                    if self.is_inline_aggregate_ty(field_ty) {
-                        self.emit_assign(
-                            Place::local(bind_local),
-                            Rvalue::BinaryOp {
-                                op: BinOp::Add,
-                                lhs: Operand::Copy(Place::local(slot_ptr)),
-                                rhs: Operand::Const(ConstValue::Int(part_off)),
-                            },
-                            span,
-                        );
-                        continue;
-                    }
-                    let off_local = self.fresh(i64_ty);
+                // A packed tuple's elements sit at their own offsets and
+                // widths, which a projection through the element's address
+                // reads as any packed field is read.
+                if self.tcx.packed_layout(elem_ty).is_some() {
+                    let ref_ty = self.tcx.intern(gossamer_types::TyKind::Ref {
+                        mutability: gossamer_types::Mutbl::Not,
+                        inner: elem_ty,
+                    });
+                    let elem_ref = self.fresh(ref_ty);
                     self.emit_assign(
-                        Place::local(off_local),
-                        Rvalue::Use(Operand::Const(ConstValue::Int(part_off))),
+                        Place::local(elem_ref),
+                        Rvalue::Use(Operand::Copy(Place::local(slot_ptr))),
                         span,
                     );
-                    let after_load = self.new_block(span);
-                    self.terminate(Terminator::Call {
-                        callee: Operand::Const(ConstValue::Str("gos_load".to_string())),
-                        args: vec![
-                            Operand::Copy(Place::local(slot_ptr)),
-                            Operand::Copy(Place::local(off_local)),
-                        ],
-                        destination: Place::local(bind_local),
-                        target: Some(after_load),
-                    });
-                    self.set_current(after_load);
+                    let elem_kinds: Vec<Ty> = match self.tcx.kind_of(elem_ty) {
+                        gossamer_types::TyKind::Tuple(elems) => elems.clone(),
+                        _ => Vec::new(),
+                    };
+                    for (i, sub_pat) in sub_pats.iter().enumerate() {
+                        let HirPatKind::Binding { name, mutable } = &sub_pat.kind else {
+                            continue;
+                        };
+                        let field_ty = if matches!(
+                            self.tcx.kind_of(sub_pat.ty),
+                            gossamer_types::TyKind::Var(_) | gossamer_types::TyKind::Error
+                        ) {
+                            elem_kinds.get(i).copied().unwrap_or(sub_pat.ty)
+                        } else {
+                            sub_pat.ty
+                        };
+                        let bind_local = self.push_local(field_ty, Some(name.clone()), *mutable);
+                        self.bind_local(&name.name, bind_local);
+                        self.emit_assign(
+                            Place::local(bind_local),
+                            Rvalue::Use(Operand::Copy(Place {
+                                local: elem_ref,
+                                projection: vec![
+                                    crate::ir::Projection::Deref,
+                                    crate::ir::Projection::Field(i as u32),
+                                ],
+                            })),
+                            span,
+                        );
+                    }
+                } else {
+                    let elem_kinds: Vec<Ty> = match self.tcx.kind_of(elem_ty) {
+                        gossamer_types::TyKind::Tuple(elems) => elems.clone(),
+                        _ => Vec::new(),
+                    };
+                    // Each part starts where the ones before it end, so the walk
+                    // carries a running byte offset rather than a per-index one: a
+                    // part that is itself an aggregate occupies several slots.
+                    let mut byte_off: i128 = 0;
+                    for (i, sub_pat) in sub_pats.iter().enumerate() {
+                        let field_ty = if matches!(
+                            self.tcx.kind_of(sub_pat.ty),
+                            gossamer_types::TyKind::Var(_) | gossamer_types::TyKind::Error
+                        ) {
+                            elem_kinds
+                                .get(i)
+                                .copied()
+                                .filter(|t| {
+                                    !matches!(
+                                        self.tcx.kind_of(*t),
+                                        gossamer_types::TyKind::Var(_)
+                                            | gossamer_types::TyKind::Error
+                                    )
+                                })
+                                .unwrap_or(i64_ty)
+                        } else {
+                            sub_pat.ty
+                        };
+                        let field_bytes = i128::from(self.elem_bytes_of(field_ty).max(8));
+                        let part_off = byte_off;
+                        byte_off += field_bytes;
+                        let HirPatKind::Binding { name, mutable } = &sub_pat.kind else {
+                            continue;
+                        };
+                        let bind_local = self.push_local(field_ty, Some(name.clone()), *mutable);
+                        self.bind_local(&name.name, bind_local);
+                        // An inline aggregate part holds its words in the element's
+                        // own slots, so the binding names their address and later
+                        // field reads take their offsets from there. A single-word
+                        // part is the word itself.
+                        if self.is_inline_aggregate_ty(field_ty) {
+                            self.emit_assign(
+                                Place::local(bind_local),
+                                Rvalue::BinaryOp {
+                                    op: BinOp::Add,
+                                    lhs: Operand::Copy(Place::local(slot_ptr)),
+                                    rhs: Operand::Const(ConstValue::Int(part_off)),
+                                },
+                                span,
+                            );
+                            continue;
+                        }
+                        let off_local = self.fresh(i64_ty);
+                        self.emit_assign(
+                            Place::local(off_local),
+                            Rvalue::Use(Operand::Const(ConstValue::Int(part_off))),
+                            span,
+                        );
+                        let after_load = self.new_block(span);
+                        self.terminate(Terminator::Call {
+                            callee: Operand::Const(ConstValue::Str("gos_load".to_string())),
+                            args: vec![
+                                Operand::Copy(Place::local(slot_ptr)),
+                                Operand::Copy(Place::local(off_local)),
+                            ],
+                            destination: Place::local(bind_local),
+                            target: Some(after_load),
+                        });
+                        self.set_current(after_load);
+                    }
                 }
             }
             _ => {}
@@ -1041,6 +1088,27 @@ impl<'a> Builder<'a> {
             span,
         );
 
+        let int_kind = match self.tcx.kind_of(int_ty) {
+            TyKind::Int(int) => Some(*int),
+            _ => None,
+        };
+        let at_max = match (inclusive, end_local, int_kind) {
+            (true, Some(end_local), Some(int)) => {
+                let bool_ty = self.tcx.bool_ty();
+                let at_max = self.fresh(bool_ty);
+                self.emit_assign(
+                    Place::local(at_max),
+                    Rvalue::BinaryOp {
+                        op: BinOp::Eq,
+                        lhs: Operand::Copy(Place::local(end_local)),
+                        rhs: Operand::Const(ConstValue::Int(int_max(int))),
+                    },
+                    span,
+                );
+                Some(at_max)
+            }
+            _ => None,
+        };
         let header = self.new_block(span);
         let body_block = self.new_block(span);
         let step_block = self.new_block(span);
@@ -1106,16 +1174,56 @@ impl<'a> Builder<'a> {
         self.terminate(Terminator::Goto { target: step_block });
 
         self.set_current(step_block);
+        // An inclusive range ending at its type's maximum stops on that
+        // element rather than stepping past it. Whether it ends there is
+        // decided once, before the loop, so a loop whose end is below the
+        // maximum keeps its plain shape once the test is unswitched.
+        if inclusive && let Some(at_max) = at_max {
+            let advance = self.new_block(span);
+            let ends_here = self.new_block(span);
+            self.terminate(Terminator::SwitchInt {
+                discriminant: Operand::Copy(Place::local(at_max)),
+                arms: vec![(0, advance)],
+                default: ends_here,
+            });
+            self.set_current(ends_here);
+            let bool_ty = self.tcx.bool_ty();
+            let last = self.fresh(bool_ty);
+            if let Some(end_local) = end_local {
+                self.emit_assign(
+                    Place::local(last),
+                    Rvalue::BinaryOp {
+                        op: BinOp::Eq,
+                        lhs: Operand::Copy(Place::local(counter)),
+                        rhs: Operand::Copy(Place::local(end_local)),
+                    },
+                    span,
+                );
+            }
+            self.terminate(Terminator::SwitchInt {
+                discriminant: Operand::Copy(Place::local(last)),
+                arms: vec![(0, advance)],
+                default: exit,
+            });
+            self.set_current(advance);
+        }
         let one = self.fresh(int_ty);
         self.emit_assign(
             Place::local(one),
             Rvalue::Use(Operand::Const(ConstValue::Int(1))),
             span,
         );
+        // Past the test above an inclusive step cannot overflow: below the
+        // maximum the counter is below the end, and at it the loop has left.
+        let step_op = if at_max.is_some() {
+            BinOp::WrappingAdd
+        } else {
+            BinOp::Add
+        };
         self.emit_assign(
             Place::local(counter),
             Rvalue::BinaryOp {
-                op: BinOp::Add,
+                op: step_op,
                 lhs: Operand::Copy(Place::local(counter)),
                 rhs: Operand::Copy(Place::local(one)),
             },
@@ -1526,5 +1634,22 @@ impl<'a> Builder<'a> {
             span,
         );
         local
+    }
+}
+
+/// The largest value of the integer type `int`.
+fn int_max(int: gossamer_types::IntTy) -> i128 {
+    use gossamer_types::IntTy;
+    match int {
+        IntTy::I8 => i128::from(i8::MAX),
+        IntTy::I16 => i128::from(i16::MAX),
+        IntTy::I32 => i128::from(i32::MAX),
+        IntTy::I64 | IntTy::Isize => i128::from(i64::MAX),
+        IntTy::I128 => i128::MAX,
+        IntTy::U8 => i128::from(u8::MAX),
+        IntTy::U16 => i128::from(u16::MAX),
+        IntTy::U32 => i128::from(u32::MAX),
+        IntTy::U64 | IntTy::Usize => i128::from(u64::MAX),
+        IntTy::U128 => i128::MAX,
     }
 }

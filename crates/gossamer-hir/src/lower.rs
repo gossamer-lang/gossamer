@@ -1472,7 +1472,10 @@ impl Lowerer<'_> {
                 {
                     return kind;
                 }
-                if let Some(desugared) = self.desugar_or_insert_value(expr) {
+                if let Some(desugared) = self
+                    .desugar_or_insert_value(expr)
+                    .or_else(|| self.desugar_narrow_counter_inc(expr))
+                {
                     return desugared.kind;
                 }
                 // `it.join(sep)` on an iterator joins what it yields: the
@@ -1505,7 +1508,9 @@ impl Lowerer<'_> {
                 }
                 if name.name == "try_into"
                     && args.is_empty()
-                    && let Some(kind) = self.lower_int_try_into(receiver, expr)
+                    && let Some(kind) = self
+                        .lower_int_try_into(receiver, expr)
+                        .or_else(|| self.lower_sequence_try_into(receiver, expr))
                 {
                     return kind;
                 }
@@ -1697,7 +1702,7 @@ impl Lowerer<'_> {
             }
             AstExprKind::Index { base, index } => HirExprKind::Index {
                 base: Box::new(self.lower_expr(base)),
-                index: Box::new(self.lower_expr(index)),
+                index: Box::new(self.lower_sequence_index(index)),
             },
             AstExprKind::Unary {
                 op: UnaryOp::Neg,

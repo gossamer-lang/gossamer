@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.87.0 - Compact data layout and parallel builds
+
+- `.len()` and the other string reads on a `match` or `if` value that is a literal on one arm and a computed string on another answer the computed string's value in native code, where they answered the literal's.
+- An index of a `Vec`, an array, a slice, or a `String` may be of any integer type on every tier, as `adj[v]` with `v: i32` already read: a `u64`, `usize`, `i128`, or `u128` index past the `i64` range now panics naming its value, where a native build of an `i128` index failed to compile, the bytecode VM stopped with an internal type error, and a `u64` reported a wrapped `-1`.
+- An index that is not an integer (`xs[1.5]`, `xs["a"]`, `xs[true]`) is `GT0149` when checked, where it checked and failed only at run time.
+- A negative index the compiler can evaluate on a `Vec`, a slice, or a `String` (`xs[-1]`, `xs[2 - 3]`) is `GT0148`, as a constant index past a fixed array's end is `GT0133`.
+- A `Vec` of a fieldless enum stores each element in the enum's declared width (one byte up to 256 variants) in native code, where it took a word. A struct field of such an enum packs the same way, so `struct Tile { kind: Cell, height: u8 }` is 8 bytes, not 16.
+- A tuple whose elements are all integers, `bool`, `char`, or `f64` lays out as a struct of the same fields does in native code, each element at its own width: `(i32, i32)` is 8 bytes, not 16.
+- A `Vec<char>` built by pushes holds four bytes per element on the bytecode VM, where it held a sixteen-byte value.
+- A `Vec<bool>` built by pushes holds one byte per element on the bytecode VM, where it held a sixteen-byte value, and builds faster.
+- A collection in an f-string or a `println` shows its value where it is read on the compiled tiers, as on the VM: `f"{v} {v.pop():?}"` prints `v` before the pop.
+- A `Vec<f64>` built by pushes keys a map or set by its elements on the bytecode VM, where every such key landed in one entry.
+- A fieldless enum converts to an integer with `as`, answering the variant's position in declaration order (`Suit::Hearts as u8`), into any integer type that holds every position. An enum whose variants declare discriminants (`A = 5`) is refused, as before.
+- `m.inc(k)` and `m.inc(k, by)` work on a map of any integer value type (`Map<u32, i32>`, `Map<String, u8>`), counting and checking overflow in that type, and answer the new count in it.
+- `v.try_into()` converts a `Vec`, slice, or array to a fixed array `[T; N]`, answering an error naming both lengths when they differ.
+- `x.try_into().unwrap()` and `x.try_into()?` type their target from the use site, where they reported `GT0066`.
+- A closure handed to an eager sequence method (`map`, `filter`, `any`, `sort_by_key`, `retain`, ...) may read a reference such as `&mut self`, since it runs before the call returns; any other closure reading one is still `GT0052`.
+- `for x in (a..=b).step_by(k)` and the other `step_by` chains over a range or sequence advance by `k` each turn, where a computed step walked every element in between: a sieve's inner loop runs as fast as the equivalent `while` loop.
+- An inclusive range ending at its type's maximum (`for i in a..=i64::MAX`, `(a..=hi).sum()`, `for b in 0..=255u8`) stops on its last element on every tier, where native code panicked with an overflow and the bytecode VM never ended.
+- `step_by` with a step below one panics with the same message on every tier.
+- A `&mut self` method or a `&mut` argument reaching an element of a vector built by `#[row; n]` writes that row alone in native code, where every row sharing the buffer saw the write.
+- A function taking or answering a `Vec` of `i8`, `i16`, `u16`, `i32`, `u32`, `bool`, or `char` runs compiled under `gos run`, where it stayed on the bytecode VM.
+- A `&mut` argument naming an element of a `Vec` or slice of `u8`, `u16`, `i32`, `f32`, `bool`, `char`, or a fieldless enum (`bump(&mut cells[i])`) writes that element alone in native code, where it overwrote the elements after it.
+- `f(&mut e)` on a fieldless enum `e` writes `e` in native code, where it faulted.
+- A `Map` or `Set` keyed by a `Vec` of strings, of vectors, or of structs (`Map<Vec<String>, i64>`, a tuple or struct holding one) keys by content in native code, where equal keys built apart missed each other and `m.inc(k)` failed to link.
+- `for (key, value) in m` over a `Vec`-keyed map binds each key and value in native code, where it bound the key's address and never ended.
+- A struct key whose fields include a fieldless enum finds its entries in a map ordered by the struct's derived `Ord` in native code, and `m.inc(k)` on one links.
+- `gos build` compiles faster from scratch and after an edit: each generic instance compiles with the module that declares its type arguments and a serde helper with its type's module, so an edit to the entry module recompiles only its own code; a very large function or module compiles as several LLVM modules; the largest start first; LLVM runs one job per physical core, capped by free memory at 128 MiB a job (`GOS_LLVM_JOBS` overrides); and the per-function MIR passes run on every core, which also starts `gos run` sooner.
+
 ## 0.86.3 - Faster native code under newer LLVM, maps, and CSV
 
 - A loop that branches on an integer `!=` keeps the shape LLVM's idiom recognition matches when built with LLVM 23 (such as the `opt` and `llc` that ship with Rust 1.100): a bit-at-a-time reflected CRC loop compiles to a table lookup again, about three times faster than the loop LLVM 23 otherwise leaves.

@@ -62,9 +62,9 @@ pub use monomorph::{
 pub use opt::{
     UniquenessReport, carrier_payload_views, const_branch_elim, const_fold, const_value_of,
     copy_propagate, dead_block_sweep, dead_store_elim, enable_uniqueness_report, inline_general,
-    inline_small_callees, inline_trivial_wrappers, optimise, optimise_debug, optimise_for_jit,
-    optimise_for_jit_with_effects, optimise_with_effects, propagate_entry_bounds,
-    report_bounds_sites, share_exit_tails, statement_count,
+    inline_small_callees, inline_trivial_wrappers, optimise, optimise_all_with_effects,
+    optimise_debug, optimise_for_jit, optimise_for_jit_with_effects, optimise_with_effects,
+    propagate_entry_bounds, report_bounds_sites, share_exit_tails, statement_count,
 };
 
 /// Whether any of `bodies` calls a `[rust-bindings]` item, which a native
