@@ -2215,6 +2215,29 @@ impl TyCtxt {
         }
     }
 
+    /// Whether `ty` is a standard container held as a runtime handle: `Set`
+    /// (sentinel offset 7), `BTreeSet` (18), `Deque` (19), `MaxHeap` (28),
+    /// `MinHeap` (30), `Queue` (31), or `Stack` (32). Like a `Vec`, a
+    /// reference to one is the handle itself, which its methods take.
+    #[must_use]
+    pub fn is_container_handle(&self, ty: Ty) -> bool {
+        matches!(
+            self.kind(ty),
+            Some(TyKind::Adt { def, .. })
+                if matches!(u32::MAX - def.local, 7 | 18 | 19 | 28 | 30 | 31 | 32)
+        )
+    }
+
+    /// Whether `ty` is a struct or enum the program declares, as opposed to a
+    /// standard type the toolchain supplies under a reserved definition id.
+    #[must_use]
+    pub fn is_program_adt(&self, ty: Ty) -> bool {
+        matches!(
+            self.kind(ty),
+            Some(TyKind::Adt { def, .. }) if def.local < u32::MAX - 64
+        )
+    }
+
     /// Records that the struct `def` has an `impl Drop`.
     pub fn register_drop_type(&mut self, def: gossamer_resolve::DefId) {
         self.drop_types.insert(def);

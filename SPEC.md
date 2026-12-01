@@ -84,9 +84,11 @@ The language is designed so that:
   a chain of named stages, not as a `for` loop building up a `let
   mut` accumulator. `for` loops keep their place for side-effects
   and complex state; transformations should compose. Every stdlib free
-  function takes its data first, so `iter::map(xs, f)` reads as the
-  `xs.map(f)` it stands for, and a `|>` step names the slot the value
-  fills so `x |> |v| f(a, b, v)` reads as `f(a, b, x)`.
+  function takes its data first, so `strings::split(s, ",")` reads as
+  the `s.split(",")` it stands for, and a `|>` step names the slot the
+  value fills so `x |> |v| f(a, b, v)` reads as `f(a, b, x)`. Sequence
+  transformations are written one way, as method chains:
+  `xs.filter(p).map(f).sum()`.
 - A single pass over the source file classifies it into tokens.
 - A single recursive-descent parser produces an AST without
   context-dependent parsing tricks beyond bounded lookahead.
@@ -371,7 +373,7 @@ So:
 
 ```
 let s = read_file(path)?
-&s |> strings::lines |> |v| iter::for_each(v, handle)   // two statements
+&s |> strings::lines |> |v| v.for_each(handle)           // two statements
 let n = values
     |> sum
     |> |v| v * 2                                           // one pipeline
@@ -2278,26 +2280,17 @@ name |> |v| format("hello {}", v) |> println
 3 |> double |> negate
 ```
 
-Idiomatic iterator chains:
+A sequence transformation is a method chain, not a pipe: methods chain
+on their own, and `|>` is for free functions.
 
 ```
-let total =
-  1..=100
-  |> |v| iter::filter(v, |n| n % 2 == 0)
-  |> |v| iter::map(v, |n| n * n)
-  |> iter::sum::<i64>()
-```
-
-Desugars to:
-
-```
-let total = iter::sum::<i64>(iter::map(iter::filter(1..=100, |n| n % 2 == 0), |n| n * n))
+let total = (1..=100).filter(|n| n % 2 == 0).map(|n| n * n).sum()
 ```
 
 **Argument-order convention.** Every stdlib free function takes the
 value it transforms as its **first** positional parameter, so a free call
-reads as the method it stands for: `iter::map(xs, f)` beside `xs.map(f)`,
-`strings::split(s, ",")` beside `s.split(",")`. A call written with the
+reads as the method it stands for: `strings::split(s, ",")` beside
+`s.split(",")`. A call written with the
 data in the trailing slot reports `GR0021` and still means what it did,
 so the rest of the body is diagnosed on its own terms.
 
@@ -3591,12 +3584,12 @@ import is needed. Mutating helpers (`xs.push`, `xs.pop`, `xs.sort`,
 `xs.swap`, `m.inc`, `m.or_insert`) are methods for the same reason -
 they operate by side-effect on the receiver.
 
-The same transformations also exist as **free functions in
-`std::iter`** (§4.6), which is the shape `|>` pipelines want:
-`0..n |> iter::sum`. Each takes its data first, so `iter::map(xs, f)`
-reads as the `xs.map(f)` it stands for. The two spellings name one
-implementation; the method form is the default and the free form exists
-for piping.
+`std::iter` still answers the same transformations as free functions
+(`iter::map(xs, f)` is `xs.map(f)`), but a call of one that has a method
+twin is `GL0071`, and `gos check --fix` rewrites it, pipe and all, to the
+method chain: one vocabulary for every pipeline. `iter::once`,
+`iter::empty`, `iter::repeat`, `iter::sort_by`, and `iter::sort_by_key`,
+which have no method twin, stay.
 
 Arrays and slices reach the eager combinators through `iter()` first;
 `Vec` carries them directly. `%i` in the REPL reports each type's real

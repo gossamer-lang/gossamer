@@ -9,10 +9,10 @@
  *     gos run examples/cat.gos examples/cat.gos
  */
 
-use std::{env, errors, fs, iter, result}
+use std::{env, errors, fs, result}
 
 fn cat(f: String) -> Result<(), errors::Error> {
     fs::read_to_string(f) |> |v| result::map(v, |s| print(s))
 }
 
-env::args() |> |v| iter::for_each(v, |f| cat(f) |> |v| result::unwrap_or_else(v, |e| eprintln(f"{f}: {e}")))
+env::args() |> |v| v.for_each(|f| cat(f) |> |v| result::unwrap_or_else(v, |e| eprintln(f"{f}: {e}")))

@@ -8,8 +8,6 @@
  * so the doc strings call that out.
  */
 
-use std::iter
-
 // Returns the rev sequence of byte codes. Treats input
 // as bytes - multi-byte UTF-8 would be split mid-codepoint.
 fn reverse_bytes(text: String) -> Vec<i64> {
@@ -31,6 +29,6 @@ for s in inputs {
     let label = if is_palindrome(s) { "palindrome" } else { "not palindrome" }
     println(f"{s} rev-bytes={rev.len()} ({label})")
     print("  codes:")
-    rev |> |v| iter::for_each(v, |code: i64| print(f" {code}"))
+    rev.for_each(|code: i64| print(f" {code}"))
     println()
 }

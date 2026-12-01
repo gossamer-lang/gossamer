@@ -1,0 +1,69 @@
+// A `for` over a range or a chain steps its counter after the body unless
+// the body may `continue` the loop, which skips the rest of the turn; both
+// placements visit the same elements, up to the ends of `i64`.
+
+fn main() {
+    let mut seen = #[]
+    for i in (0..20).step_by(3) {
+        if i % 2 == 0 { continue }
+        seen.push(i)
+    }
+    println(seen)
+
+    let mut pairs = #[]
+    'outer: for i in (1..=10).step_by(4) {
+        for j in 0..3 {
+            if j == 1 { continue 'outer }
+            pairs.push((i, j))
+        }
+    }
+    println(pairs)
+
+    let mut inner = 0
+    for i in (0..=9).step_by(2) {
+        for j in 0..4 {
+            if j == 2 { continue }
+            inner += i * j
+        }
+    }
+    println(inner)
+
+    let mut closures = 0
+    for i in (5..=25).step_by(5) {
+        let odd = #[1, 2, 3].filter(|x| x % 2 != 0)
+        closures += i * odd.len()
+    }
+    println(closures)
+
+    let mut tail = #[]
+    for i in ((i64::MAX - 10)..=i64::MAX).step_by(4) { tail.push(i - (i64::MAX - 10)) }
+    println(tail)
+
+    let mut skipped = #[]
+    for i in ((i64::MAX - 10)..=i64::MAX).step_by(3) {
+        if i == i64::MAX - 7 { continue }
+        skipped.push(i - (i64::MAX - 10))
+    }
+    println(skipped)
+
+    let mut low = #[]
+    for i in (i64::MIN..(i64::MIN + 9)).step_by(4) { low.push(i - i64::MIN) }
+    println(low)
+
+    let mut wide = 0
+    for i in (i64::MIN..=i64::MAX).step_by(i64::MAX) { wide += 1; if i == i64::MAX { wide += 100 } }
+    println(wide)
+
+    let mut sum = 0
+    for i in 0..=5 {
+        if i == 3 { continue }
+        sum += i
+    }
+    for i in (3..=5).map(|x| x * 2) { sum += i }
+    println(sum)
+
+    let mut empty = 0
+    for _ in (5..=4).step_by(2) { empty += 1 }
+    for _ in (5..5).step_by(1) { empty += 1 }
+    println(empty)
+}

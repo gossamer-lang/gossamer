@@ -1,12 +1,14 @@
 // Statements and the blocks that desugar into runtime calls (`arena`,
 // `cohort`): what `gossamer_parse`'s `statements.rs` and `cohort.rs` parse.
 
-use ast::{AssignOp, Block, BlockKind, Expr, ExprKind, Ident, Literal, MatchArm, Mutability, PathExpr, PathSegment, Pattern, PatternKind, Span, Stmt, StmtKind}
-use lex
-use parse
-use parse::Parser
-use parse_expr
-use parse_items
+use {
+    ast::{AssignOp, Block, BlockKind, Expr, ExprKind, Ident, Literal, MatchArm, Mutability, PathExpr, PathSegment, Pattern, PatternKind, Span, Stmt, StmtKind}
+    lex
+    parse
+    parse::Parser
+    parse_expr
+    parse_items
+}
 
 pub fn parse_stmt(p: &mut Parser) -> Stmt {
     let start_span = parse::peek_span(p)
@@ -77,7 +79,7 @@ fn parse_stmt_kind(p: &mut Parser) -> StmtKind {
         parse::recover_in_block(p)
     }
     let has_semi = parse::eat(p, parse::P_SEMI)
-    StmtKind::StmtExpr { expr: expression, has_semi: has_semi }
+    StmtKind::StmtExpr { expr: expression, has_semi }
 }
 
 fn at_defer_stmt(p: &mut Parser) -> bool {
@@ -189,7 +191,7 @@ fn parse_let_stmt(p: &mut Parser) -> StmtKind {
         }
     }
     parse::eat(p, parse::P_SEMI)
-    StmtKind::Let { pattern: pattern, ty: ty, init: init }
+    StmtKind::Let { pattern, ty, init }
 }
 
 fn parse_comma_assignment(p: &mut Parser, first: Expr) -> Expr {
@@ -214,7 +216,7 @@ fn parse_comma_assignment(p: &mut Parser, first: Expr) -> Expr {
     p.empty_brace -= 1
     let span = parse::join(p, start, value.span)
     let id = parse::alloc(p)
-    parse::mk_expr(id, span, ExprKind::Assign { op: op, place: place, value: value })
+    parse::mk_expr(id, span, ExprKind::Assign { op, place, value })
 }
 
 pub fn parse_comma_value_list(p: &mut Parser) -> Expr {
@@ -286,15 +288,15 @@ fn parse_let_else_block(p: &mut Parser, pattern: Pattern, init: Expr) -> StmtKin
     let wid = parse::alloc(p)
     let wildcard = parse::mk_pat(wid, else_span, PatternKind::Wildcard)
     let mid = parse::alloc(p)
-    let arms = #[MatchArm { pattern: pattern, guard: None, body: success_body }, MatchArm { pattern: wildcard, guard: None, body: else_expr }]
-    let match_expr = parse::mk_expr(mid, pat_span, ExprKind::Match { scrutinee: init, arms: arms })
+    let arms = #[MatchArm { pattern, guard: None, body: success_body }, MatchArm { pattern: wildcard, guard: None, body: else_expr }]
+    let match_expr = parse::mk_expr(mid, pat_span, ExprKind::Match { scrutinee: init, arms })
     StmtKind::Let { pattern: outer_pat, ty: None, init: Some(match_expr) }
 }
 
 fn make_var_tuple_expr(p: &mut Parser, names: Vec<Ident>, span: Span) -> Expr {
     let mut refs: Vec<Expr> = #[]
     for name in names {
-        let path = PathExpr { segments: #[PathSegment { name: name, generics: #[] }] }
+        let path = PathExpr { segments: #[PathSegment { name, generics: #[] }] }
         let id = parse::alloc(p)
         refs.push(parse::mk_expr(id, span, ExprKind::Path(path)))
     }

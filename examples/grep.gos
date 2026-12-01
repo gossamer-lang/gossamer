@@ -10,12 +10,7 @@
  *     gos run examples/grep.gos --count needle < input.txt
  */
 
-use std::bufio
-use std::errors
-use std::env
-use std::flag
-use std::io
-use std::process
+use {std::bufio, std::errors, std::env, std::flag, std::io, std::process}
 
 let mut fs = flag::Set::new("grep")
 let count = fs.bool("count", false, "print only the match count")

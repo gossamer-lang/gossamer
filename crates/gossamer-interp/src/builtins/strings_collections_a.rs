@@ -1090,6 +1090,32 @@ fn builtin_map_get_or(args: &[Value]) -> RuntimeResult<Value> {
 /// integer-valued `HashMap` or `IntMap`. Returns the post-increment
 /// value. Equivalent to `*m.entry(k).or_insert(0) += by` in Rust.
 fn builtin_map_inc(args: &[Value]) -> RuntimeResult<Value> {
+    map_inc_within(args, i64::MIN, i64::MAX)
+}
+
+/// `m.__inc_within(key, by, lo, hi)`: `inc` on a map whose integer values
+/// span `lo..=hi`, which HIR writes for a value type narrower than `i64`.
+fn builtin_map_inc_within(args: &[Value]) -> RuntimeResult<Value> {
+    let bound = |index: usize, fallback: i64| match args.get(index) {
+        Some(Value::Int(n)) => *n,
+        _ => fallback,
+    };
+    map_inc_within(args, bound(3, i64::MIN), bound(4, i64::MAX))
+}
+
+/// `count + by` for a counter whose value type spans `lo..=hi`: the
+/// language's addition, which panics where the sum leaves that type, before
+/// the counter changes.
+pub(crate) fn counter_sum(count: i64, by: i64, lo: i64, hi: i64) -> RuntimeResult<i64> {
+    match count.checked_add(by) {
+        Some(next) if (lo..=hi).contains(&next) => Ok(next),
+        _ => Err(RuntimeError::Panic("attempt to add with overflow".to_string())),
+    }
+}
+
+/// Adds `args[2]` (one when absent) to the counter at key `args[1]` of the
+/// map `args[0]`, within `lo..=hi`, and answers the new count.
+fn map_inc_within(args: &[Value], lo: i64, hi: i64) -> RuntimeResult<Value> {
     let by = match args.get(2) {
         Some(Value::Int(n)) => *n,
         _ => 1,
@@ -1101,10 +1127,11 @@ fn builtin_map_inc(args: &[Value]) -> RuntimeResult<Value> {
             };
             let key = MapKey::from_value(key_value);
             let mut guard = map.lock();
-            let new_val = match guard.get(&key) {
-                Some(Value::Int(v)) => v + by,
-                _ => by,
+            let count = match guard.get(&key) {
+                Some(Value::Int(v)) => *v,
+                _ => 0,
             };
+            let new_val = counter_sum(count, by, lo, hi)?;
             guard.insert(key, Value::Int(new_val));
             Ok(Value::Int(new_val))
         }
@@ -1113,7 +1140,7 @@ fn builtin_map_inc(args: &[Value]) -> RuntimeResult<Value> {
                 return Ok(Value::Int(0));
             };
             let mut guard = map.lock();
-            let new_val = guard.get(k).copied().unwrap_or(0) + by;
+            let new_val = counter_sum(guard.get(k).copied().unwrap_or(0), by, lo, hi)?;
             guard.insert(*k, new_val);
             Ok(Value::Int(new_val))
         }
@@ -1126,11 +1153,12 @@ fn builtin_map_inc(args: &[Value]) -> RuntimeResult<Value> {
             // case when counting) updates in place with no key clone;
             // only a first insert pays the `SmolStr` clone.
             if let Some(slot) = guard.get_mut(k) {
-                *slot += by;
+                *slot = counter_sum(*slot, by, lo, hi)?;
                 return Ok(Value::Int(*slot));
             }
-            guard.insert(k.clone(), by);
-            Ok(Value::Int(by))
+            let first = counter_sum(0, by, lo, hi)?;
+            guard.insert(k.clone(), first);
+            Ok(Value::Int(first))
         }
         _ => Ok(Value::Int(0)),
     }
@@ -1240,18 +1268,20 @@ fn builtin_map_inc_at(args: &[Value]) -> RuntimeResult<Value> {
         Some(Value::Map(map)) => {
             let key = MapKey::Str(kmer);
             let mut guard = map.lock();
-            let new_val = match guard.get(&key) {
-                Some(Value::Int(v)) => v + by,
-                _ => by,
+            let count = match guard.get(&key) {
+                Some(Value::Int(v)) => *v,
+                _ => 0,
             };
+            let new_val = counter_sum(count, by, i64::MIN, i64::MAX)?;
             guard.insert(key, Value::Int(new_val));
             Ok(Value::Int(new_val))
         }
         Some(Value::StrIntMap(map)) => {
             let mut guard = map.lock();
-            let entry = guard.entry(kmer).or_insert(0);
-            *entry += by;
-            Ok(Value::Int(*entry))
+            let count = guard.get(&kmer).copied().unwrap_or(0);
+            let new_val = counter_sum(count, by, i64::MIN, i64::MAX)?;
+            guard.insert(kmer, new_val);
+            Ok(Value::Int(new_val))
         }
         _ => Ok(Value::Int(0)),
     }
@@ -1528,7 +1558,7 @@ pub(crate) fn builtin_map_iter(args: &[Value]) -> RuntimeResult<Value> {
 /// `m.inc_batch(keys, by)` - typed batch counter increment for
 /// `Value::IntMap`. Takes the map's mutex once and applies the
 /// `+= by` to every i64 key in the input vec, amortising the
-/// `parking_lot::Mutex` acquisition that `Op::IntMapInc` would
+/// `parking_lot::Mutex` acquisition that `m.inc(key)` would
 /// pay per call. Returns the map handle to mirror `insert`'s
 /// shape.
 ///
@@ -1547,13 +1577,15 @@ fn builtin_map_inc_batch(args: &[Value]) -> RuntimeResult<Value> {
             match args.get(1) {
                 Some(Value::IntArray(keys)) => {
                     for k in keys.iter() {
-                        *locked.entry(*k).or_insert(0) += by;
+                        let entry = locked.entry(*k).or_insert(0);
+                        *entry = counter_sum(*entry, by, i64::MIN, i64::MAX)?;
                     }
                 }
                 Some(Value::Array(items)) => {
                     for v in items.iter() {
                         if let Value::Int(k) = v {
-                            *locked.entry(*k).or_insert(0) += by;
+                            let entry = locked.entry(*k).or_insert(0);
+                            *entry = counter_sum(*entry, by, i64::MIN, i64::MAX)?;
                         }
                     }
                 }
@@ -1569,7 +1601,7 @@ fn builtin_map_inc_batch(args: &[Value]) -> RuntimeResult<Value> {
                     let key = MapKey::from_value(v);
                     let entry = locked.get_or_insert_with(key, || Value::Int(0));
                     if let Value::Int(n) = entry {
-                        *n += by;
+                        *n = counter_sum(*n, by, i64::MIN, i64::MAX)?;
                     }
                 }
             }

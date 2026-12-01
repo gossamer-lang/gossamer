@@ -25,6 +25,7 @@ mod lints;
 
 pub mod migrate;
 mod naming;
+mod one_way;
 mod type_forms;
 
 pub use explain::lint_explanation;
@@ -192,6 +193,15 @@ pub const DAY_ONE_LINTS: &[&str] = &[
     "non_camel_case_types",
     "non_snake_case",
     "non_upper_case_globals",
+    // One way to write it: a second spelling, rewritten to the standard one.
+    "iter_function",
+    "min_max_function",
+    "json_alias",
+    "empty_collection_new",
+    "qualified_method_call",
+    "counter_insert",
+    "field_shorthand",
+    "split_imports",
     // Type-aware: reported from the checked program through [`leveled`].
     "unjoined_task",
     "lossy_cast",
@@ -450,6 +460,14 @@ pub fn lint_code(id: &str) -> Code {
         "day_duration" => Code("GL0069"),
         "undeclared_return_value" => Code("GL0055"),
         "option_rendered" => Code("GL0067"),
+        "iter_function" => Code("GL0071"),
+        "min_max_function" => Code("GL0072"),
+        "json_alias" => Code("GL0073"),
+        "empty_collection_new" => Code("GL0074"),
+        "qualified_method_call" => Code("GL0075"),
+        "counter_insert" => Code("GL0076"),
+        "field_shorthand" => Code("GL0077"),
+        "split_imports" => Code("GL0078"),
         "non_camel_case_types" => Code("GL0057"),
         "non_snake_case" => Code("GL0058"),
         "non_upper_case_globals" => Code("GL0059"),

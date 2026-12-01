@@ -14,8 +14,7 @@
  *     gos run examples/json_structs.gos
  */
 
-use std::encoding::json
-use std::errors
+use {std::encoding::json, std::errors}
 
 struct Address {
     city: String

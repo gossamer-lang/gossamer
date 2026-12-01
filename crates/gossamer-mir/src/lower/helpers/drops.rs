@@ -1326,6 +1326,7 @@ fn answers_borrowed_element(name: &str) -> bool {
     if matches!(
         name,
         "gos_rt_vec_get_i128"
+            | "gos_rt_vec_get_opt"
             | "gos_rt_vec_first"
             | "gos_rt_vec_last"
             // The upgrade's fresh strong reference is pinned by the shadow

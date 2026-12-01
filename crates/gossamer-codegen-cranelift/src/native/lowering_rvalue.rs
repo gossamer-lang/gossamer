@@ -1240,7 +1240,14 @@ pub(super) fn lower_rvalue_into(
                 // address either. Its slot is the pair of words, and the
                 // reference is that slot's address.
                 let is_two_word_carrier = crate::native::compile::is_inline_two_word_ty(tcx, ty);
-                if is_addressable_value || is_two_word_carrier {
+                // A `Set` local's MIR type is the opaque word its constructor
+                // answers; a reference the destination types as one to a
+                // container is the handle itself.
+                let names_container = dest_ty.is_some_and(|dest| {
+                    matches!(tcx.kind_of(dest), gossamer_types::TyKind::Ref { inner, .. }
+                        if tcx.is_container_handle(*inner))
+                });
+                if !names_container && (is_addressable_value || is_two_word_carrier) {
                     let ptr_ty = module.target_config().pointer_type();
                     let bytes = if is_two_word_carrier { 16 } else { 8 };
                     let slot =
@@ -1274,7 +1281,8 @@ pub(super) fn lower_rvalue_into(
                             | gossamer_types::TyKind::Slice(_)
                             | gossamer_types::TyKind::Vec(_)
                             | gossamer_types::TyKind::HashMap { .. }
-                    ) || tcx.is_managed_handle(leaf_ty))
+                    ) || tcx.is_managed_handle(leaf_ty)
+                        || tcx.is_container_handle(leaf_ty))
                 {
                     builder.ins().load(
                         module.target_config().pointer_type(),

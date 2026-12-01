@@ -3,8 +3,7 @@
 // into structs. Indexed reads must stay constant time, or the walk turns
 // quadratic.
 
-use std::encoding::json
-use std::errors
+use {std::encoding::json, std::errors}
 
 struct Geo {
     lat: f64

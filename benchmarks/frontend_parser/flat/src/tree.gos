@@ -195,7 +195,7 @@ pub const N_KIND: i64 = 3
 pub fn new_tree(src: String, file: i64) -> Tree {
     let mut w: Vec<i64> = Vec::with_capacity(src.byte_len() + 16)
     w.push(0)
-    Tree { w: w, extra: #[], src: src, file: file }
+    Tree { w, extra: #[], src, file }
 }
 
 impl Tree {

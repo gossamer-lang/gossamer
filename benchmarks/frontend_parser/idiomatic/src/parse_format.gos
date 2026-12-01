@@ -2,13 +2,14 @@
 // expand at parse time (`println`, `format`, `matches`, `dbg`, ...): what
 // `gossamer_parse`'s `expressions.rs` builds for them, node for node.
 
-use std::regex
-
-use ast::{Block, BlockKind, Expr, ExprKind, FieldSelector, Literal, Mutability, Pattern, PatternKind, Span, Stmt, StmtKind}
-use lex
-use parse
-use parse::Parser
-use parse_expr
+use {
+    std::regex
+    ast::{Block, BlockKind, Expr, ExprKind, FieldSelector, Literal, Mutability, Pattern, PatternKind, Span, Stmt, StmtKind}
+    lex
+    parse
+    parse::Parser
+    parse_expr
+}
 
 const PLACEHOLDER_MARK: char = '\u{F8FF}'
 const PAD_REQUEST_DEFAULT: i64 = 0
@@ -658,7 +659,7 @@ fn parse_format_spec(inner: String) -> Option<Seg> {
     if align == 0 && !alternate && !saw_width && precision < 0 && radix == 0 && !sign_plus && exponent < 0 {
         return None
     }
-    let spec = Spec { fill: fill, align: align, width: width, precision: precision, radix: radix, upper: upper, alternate: alternate, debug: false, zero_pad: zero_pad, sign_plus: sign_plus, exponent: exponent }
+    let spec = Spec { fill, align, width, precision, radix, upper, alternate, debug: false, zero_pad, sign_plus, exponent }
     if head.byte_len() == 0 {
         return Some(Seg::SPositionalSpec(spec))
     }
@@ -798,7 +799,7 @@ fn interpolation_pieces(body: String, multiline: bool) -> Vec<Piece> {
                 if text_start < i {
                     pieces.push(Piece { placeholder: false, start: text_start, end: i, len: 0, colon: -1 })
                 }
-                pieces.push(Piece { placeholder: true, start: i, end: i + len, len: len, colon: colon })
+                pieces.push(Piece { placeholder: true, start: i, end: i + len, len, colon })
                 i += len
                 text_start = i
             } else {

@@ -1,9 +1,7 @@
 // Parses `PP_FILE` `PP_REPS` times and writes the last parse's blob and
 // diagnostics to `PP_OUT`.
 
-use std::{env, fs}
-
-use parse_items
+use {std::{env, fs}, parse_items}
 
 /// Parses and encodes `text`, writes the result to `dest`, and answers its
 /// length.

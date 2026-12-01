@@ -2006,3 +2006,40 @@ fn main() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn map_counter_overflow_panics_at_the_value_width() {
+    // A counter adds as `+` does: past its value type's bounds it panics,
+    // whether the map holds `i64` or a narrower integer, on every tier.
+    let cases = [
+        (
+            "wide",
+            "fn main() {\n    let mut m: Map<i64, i64> = Map::new()\n    m.insert(1, 9223372036854775800)\n    println(m.inc(1, 7))\n    println(m.inc(1))\n}\n",
+            "9223372036854775807\n",
+        ),
+        (
+            "narrow",
+            "fn main() {\n    let mut m: Map<String, u8> = Map::new()\n    println(m.inc(\"k\", 255))\n    println(m.inc(\"k\"))\n}\n",
+            "255\n",
+        ),
+        (
+            "written",
+            "fn main() {\n    let mut m: Map<u32, i16> = Map::new()\n    m.insert(1, 32767)\n    println(m[1])\n    m.insert(1, m.get_or(1, 0) + 1)\n}\n",
+            "32767\n",
+        ),
+    ];
+    for (tag, src, expected) in cases {
+        let dir = fresh_dir(&format!("map_counter_overflow_{tag}"));
+        let path = write_source(&dir, tag, src);
+        let vm = run_vm(&path);
+        assert_eq!(vm.0, expected, "vm {tag}");
+        assert_eq!(vm.2, Some(101), "vm {tag} stderr: {}", vm.1);
+        assert!(vm.1.contains("attempt to add with overflow"), "vm {tag}: {}", vm.1);
+        let bin = build_native_with_flag(&path, &dir, true).expect("native build");
+        let native = run_native(&bin);
+        assert_eq!(native.0, expected, "native {tag}");
+        assert_eq!(native.2, Some(101), "native {tag} stderr: {}", native.1);
+        assert!(native.1.contains("attempt to add with overflow"), "native {tag}: {}", native.1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

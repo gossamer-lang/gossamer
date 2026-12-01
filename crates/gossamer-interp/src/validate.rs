@@ -639,17 +639,6 @@ pub(crate) fn validate_chunk(chunk: &FnChunk) -> Result<(), ValidationError> {
                 check_v(op_idx, key_reg)?;
                 check_v(op_idx, value_reg)?;
             }
-            Op::MapInc {
-                dst,
-                map_reg,
-                key_reg,
-                by_reg,
-            } => {
-                check_v(op_idx, dst)?;
-                check_v(op_idx, map_reg)?;
-                check_v(op_idx, key_reg)?;
-                check_v(op_idx, by_reg)?;
-            }
             Op::Wide { idx } => {
                 check_pool(op_idx, u32::from(idx), wide_len, PoolKind::WideOps)?;
                 validate_wide_op(
@@ -855,17 +844,6 @@ pub(crate) fn validate_chunk(chunk: &FnChunk) -> Result<(), ValidationError> {
             | Op::BuildStrIntMapWithCapacity { dst_v, capacity_i } => {
                 check_v(op_idx, dst_v)?;
                 check_i(op_idx, capacity_i)?;
-            }
-            Op::IntMapInc {
-                dst_i,
-                map_reg,
-                key_i,
-                by_i,
-            } => {
-                check_i(op_idx, dst_i)?;
-                check_v(op_idx, map_reg)?;
-                check_i(op_idx, key_i)?;
-                check_i(op_idx, by_i)?;
             }
             Op::IntMapGetOr {
                 dst_i,
@@ -1946,7 +1924,6 @@ pub(crate) fn register_effects(
         | Op::StrSubstring { dst, .. }
         | Op::MapIncMethod { dst, .. }
         | Op::MapInsert { dst, .. }
-        | Op::MapInc { dst, .. }
         | Op::MethodCall { dst, .. }
         | Op::Call { dst, .. }
         | Op::CallGlobal { dst, .. }
@@ -2043,7 +2020,6 @@ pub(crate) fn register_effects(
         | Op::StrByteAtI64 { dst_i, .. }
         | Op::StrByteAtAddI64 { dst_i, .. }
         | Op::StrLenI64 { dst_i, .. }
-        | Op::IntMapInc { dst_i, .. }
         | Op::IntMapGetOr { dst_i, .. }
         | Op::IntMapLen { dst_i, .. }
         | Op::FieldGetI64 { dst_i, .. }
@@ -2155,12 +2131,6 @@ pub(crate) fn register_effects(
             ..
         } => effect.v_reads.extend([recv_reg, start_reg, end_reg]),
         Op::MapIncMethod {
-            map_reg,
-            key_reg,
-            by_reg,
-            ..
-        }
-        | Op::MapInc {
             map_reg,
             key_reg,
             by_reg,
@@ -2336,15 +2306,6 @@ pub(crate) fn register_effects(
             effect.v_reads.push(base);
             effect.i_reads.push(index_i);
             effect.f_reads.push(value_f);
-        }
-        Op::IntMapInc {
-            map_reg,
-            key_i,
-            by_i,
-            ..
-        } => {
-            effect.v_reads.push(map_reg);
-            effect.i_reads.extend([key_i, by_i]);
         }
         Op::IntMapGetOr {
             map_reg,

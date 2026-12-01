@@ -9,8 +9,7 @@
  *     gos run examples/cli_args.gos --name jane --verbose --port 9000 alpha beta
  */
 
-use std::env
-use std::flag
+use {std::env, std::flag}
 
 let mut fs = flag::Set::new("cli_args")
 let name = fs.string("name", "world", "greeting target")

@@ -629,92 +629,77 @@ impl<'a> Builder<'a> {
         MethodLowering::Pass
     }
 
-    /// Map counter idioms: fused `insert(k, get_or+by)`, `inc`, struct-keyed ops.
+    /// Map counter idioms (`inc`, `__inc_within`) and struct-keyed ops.
     pub(super) fn lower_map_idiom_method(
         &mut self,
         receiver: &HirExpr,
         method: &Ident,
         args: &[HirExpr],
-        ty: Ty,
         span: Span,
     ) -> MethodLowering {
-        // Fused-increment peephole: `m.insert(k, m.get_or(k, 0)
-        // + by)` (or `… + 1`) on an i64-keyed map collapses into
-        // a single `gos_rt_map_inc_i64(m, k, by)` call. Halves
-        // the lock + hash work on every counter-style loop.
-        if method.name.as_str() == "insert" && args.len() == 2 {
-            if let Some(local) = self.try_lower_map_inc(receiver, &args[0], &args[1], ty, span) {
-                return MethodLowering::Handled(Some(local));
-            }
-        }
-        // `m.inc(key)` / `m.inc(key, by)` for `HashMap<String, i64>`.
-        // The interpreter ships a dedicated counter idiom; the
-        // compiled tier needs a matching dispatch or values stay
-        // at zero. Default `by` to 1 when only the key is given.
-        if method.name.as_str() == "inc" && (args.len() == 1 || args.len() == 2) {
+        // `m.inc(key[, by])` on a map of integer counters keyed by an integer
+        // or a `String`, and the `m.__inc_within(key, by, lo, hi)` HIR writes
+        // for a counter narrower than `i64`: one probe of the table, the sum
+        // checked against the value type's bounds.
+        let is_inc = method.name.as_str() == "inc" && (args.len() == 1 || args.len() == 2);
+        let is_inc_within = method.name.as_str() == "__inc_within" && args.len() == 4;
+        if is_inc || is_inc_within {
             let recv_ty_local = self
                 .receiver_local_from_path(receiver)
                 .map_or(receiver.ty, |l| self.locals[l.0 as usize].ty);
-            let val_kind = self.hash_map_value_kind(recv_ty_local);
-            let key_kind = self.hash_map_key_kind(recv_ty_local);
-            if std::env::var("GOS_DEBUG_FALLBACK").is_ok() {
-                let (key_dbg, val_dbg) = match self.tcx.kind_of(recv_ty_local) {
-                    gossamer_types::TyKind::HashMap { key, value, .. } => (
-                        format!("{:?}", self.tcx.kind_of(*key)),
-                        format!("{:?}", self.tcx.kind_of(*value)),
-                    ),
-                    other => (format!("{other:?}"), String::new()),
+            let fn_name = match self.hash_map_key_kind(recv_ty_local) {
+                Some(MapKeyKind::String) => Some("gos_rt_map_inc_typed_str_i64"),
+                Some(MapKeyKind::I64) => Some("gos_rt_map_inc_i64"),
+                _ => None,
+            };
+            if let (Some(fn_name), Some((lo, hi))) = (fn_name, self.counter_bounds(recv_ty_local)) {
+                let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+                let Some(recv_local) = self.lower_expr(receiver) else {
+                    return MethodLowering::Handled(None);
                 };
-                eprintln!(
-                    "inc gate: key={key_dbg} value={val_dbg} val_is_i64={} key_str={} key_i64={}",
-                    matches!(val_kind, Some(MapValueKind::I64)),
-                    matches!(key_kind, Some(MapKeyKind::String)),
-                    matches!(key_kind, Some(MapKeyKind::I64)),
-                );
-            }
-            if matches!(val_kind, Some(MapValueKind::I64)) {
-                let (fn_name, key_kind_ok) = match key_kind {
-                    Some(MapKeyKind::String) => ("gos_rt_map_inc_typed_str_i64", true),
-                    Some(MapKeyKind::I64) => ("gos_rt_map_inc_i64", true),
-                    _ => ("", false),
+                let Some(key_local) = self.lower_expr(&args[0]) else {
+                    return MethodLowering::Handled(None);
                 };
-                if key_kind_ok {
-                    let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
-                    let Some(recv_local) = self.lower_expr(receiver) else {
-                        return MethodLowering::Handled(None);
-                    };
-                    let Some(key_local) = self.lower_expr(&args[0]) else {
-                        return MethodLowering::Handled(None);
-                    };
-                    let by_local = if args.len() == 2 {
-                        match self.lower_expr(&args[1]) {
-                            Some(v) => v,
-                            None => return MethodLowering::Handled(None),
-                        }
-                    } else {
-                        let l = self.fresh(i64_ty);
-                        self.emit_assign(
-                            Place::local(l),
-                            Rvalue::Use(Operand::Const(ConstValue::Int(1))),
-                            span,
-                        );
-                        l
-                    };
-                    let dest = self.fresh(i64_ty);
-                    let next = self.new_block(span);
-                    self.terminate(Terminator::Call {
-                        callee: Operand::Const(ConstValue::Str(fn_name.to_string())),
-                        args: vec![
-                            Operand::Copy(Place::local(recv_local)),
-                            Operand::Copy(Place::local(key_local)),
-                            Operand::Copy(Place::local(by_local)),
-                        ],
-                        destination: Place::local(dest),
-                        target: Some(next),
-                    });
-                    self.set_current(next);
+                let by = match args.get(1) {
+                    Some(by) => match self.lower_expr(by) {
+                        Some(v) => Operand::Copy(Place::local(v)),
+                        None => return MethodLowering::Handled(None),
+                    },
+                    None => Operand::Const(ConstValue::Int(1)),
+                };
+                let dest = self.fresh(i64_ty);
+                let next = self.new_block(span);
+                self.terminate(Terminator::Call {
+                    callee: Operand::Const(ConstValue::Str(fn_name.to_string())),
+                    args: vec![
+                        Operand::Copy(Place::local(recv_local)),
+                        Operand::Copy(Place::local(key_local)),
+                        by,
+                        Operand::Const(ConstValue::Int(lo.into())),
+                        Operand::Const(ConstValue::Int(hi.into())),
+                    ],
+                    destination: Place::local(dest),
+                    target: Some(next),
+                });
+                self.set_current(next);
+                let value_ty = self
+                    .hash_map_kv_tys(recv_ty_local)
+                    .map_or(i64_ty, |(_, value)| value);
+                if value_ty == i64_ty {
                     return MethodLowering::Handled(Some(dest));
                 }
+                // The shim answers the count as a word, which fits the
+                // value type by its bounds.
+                let narrowed = self.fresh(value_ty);
+                self.emit_assign(
+                    Place::local(narrowed),
+                    Rvalue::Cast {
+                        operand: Operand::Copy(Place::local(dest)),
+                        target: value_ty,
+                    },
+                    span,
+                );
+                return MethodLowering::Handled(Some(narrowed));
             }
         }
         // Map operations on a HashMap keyed by a flat aggregate: hash the
@@ -1532,10 +1517,14 @@ impl<'a> Builder<'a> {
         receiver: &HirExpr,
         method: &str,
     ) -> bool {
+        let declared = self.tcx.is_program_adt(receiver_ty) || self.tcx.is_program_adt(receiver.ty);
+        // A `Set` local's MIR type is the opaque word its constructor answers,
+        // so the receiver expression's own type names the container too.
         [
             self.adt_dispatch_name(receiver_ty),
             self.struct_name_from_expr(receiver),
             self.builtin_impl_owner_name(receiver_ty),
+            self.builtin_impl_owner_name(receiver.ty),
         ]
         .into_iter()
         .flatten()
@@ -1545,7 +1534,7 @@ impl<'a> Builder<'a> {
             // rather than replacing any it already had. A declared type has no
             // surface of its own here, and a primitive's is not one an `impl`
             // can collide with, so both keep the block they name.
-            !gossamer_types::core_type_declares_method(&owner, method)
+            (declared || !gossamer_types::core_type_declares_method(&owner, method))
                 && self
                     .impl_methods
                     .contains_key(&format!("{owner}::{method}"))

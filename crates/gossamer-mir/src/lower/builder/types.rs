@@ -240,6 +240,9 @@ impl<'a> Builder<'a> {
                 Some(if *ordered { "BTreeMap" } else { "Map" }.to_string())
             }
             TyKind::Tuple(parts) => Some(format!("tuple_{}", parts.len())),
+            TyKind::Adt { def, .. } if self.tcx.is_container_handle(cur) => {
+                self.tcx.def_name(*def).map(str::to_string)
+            }
             _ => None,
         }
     }
@@ -607,6 +610,27 @@ impl<'a> Builder<'a> {
                 _ => return None,
             }
         }
+    }
+
+    /// The bounds of a map's integer counter values, for the counter shims
+    /// that add within them, or `None` for any other value type or one
+    /// whose bounds pass `i64`'s.
+    pub(crate) fn counter_bounds(&self, map_ty: Ty) -> Option<(i64, i64)> {
+        use gossamer_types::{IntTy, TyKind};
+        let (_, value) = self.hash_map_kv_tys(map_ty)?;
+        let TyKind::Int(int) = self.tcx.kind_of(value) else {
+            return None;
+        };
+        Some(match int {
+            IntTy::I8 => (i8::MIN.into(), i8::MAX.into()),
+            IntTy::I16 => (i16::MIN.into(), i16::MAX.into()),
+            IntTy::I32 => (i32::MIN.into(), i32::MAX.into()),
+            IntTy::I64 | IntTy::Isize => (i64::MIN, i64::MAX),
+            IntTy::U8 => (0, u8::MAX.into()),
+            IntTy::U16 => (0, u16::MAX.into()),
+            IntTy::U32 => (0, u32::MAX.into()),
+            _ => return None,
+        })
     }
 
     /// Whether a map's value is an `Option` / `Result`, which the map keeps

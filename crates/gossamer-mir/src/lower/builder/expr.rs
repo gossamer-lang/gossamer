@@ -4437,6 +4437,7 @@ impl<'a> Builder<'a> {
                         self.tcx.kind_of(elem),
                         gossamer_types::TyKind::Tuple(_) | gossamer_types::TyKind::Adt { .. }
                     ) && !self.tcx.is_managed_handle(elem)
+                        && !self.tcx.is_container_handle(elem)
                         && (self.type_slot_bytes(elem) >= 8 || elem_is_user_struct);
                     if elem_aggregate {
                         // Materialise the element address with

@@ -334,10 +334,8 @@ pub enum Op {
         end_reg: Reg,
     },
     /// Specialised `m.inc(key[, by]) -> i64` counter increment for a
-    /// `HashMap`-typed receiver - the method form, distinct from the
-    /// `Op::MapInc` / `Op::IntMapInc` ops that fuse the
-    /// `m.insert(k, m.get_or(k, 0) + by)` pattern. Acquires the map's
-    /// lock once and increments in place, skipping the `Op::MethodCall`
+    /// `HashMap`-typed receiver. Acquires the map's lock once and
+    /// increments in place, skipping the `Op::MethodCall`
     /// IC + map-handle clone + `&[Value]` round-trip that dominate a
     /// counting loop. Dispatches on the actual map storage
     /// (`StrIntMap` / `IntMap` / boxed `Map`) at runtime and falls back
@@ -361,23 +359,6 @@ pub enum Op {
         map_reg: Reg,
         key_reg: Reg,
         value_reg: Reg,
-    },
-    /// Specialised `m.insert(k, m.get_or(k, 0) + by)` - fused
-    /// counter-increment super-instruction. Collapses the two
-    /// `MethodCall`s, two IC probes, two arg-vec materialisations,
-    /// and (crucially) the two `parking_lot::Mutex` acquisitions
-    /// into a single `entry()`-API increment under one lock.
-    /// Counter-style hot loops are dominated by this pattern.
-    MapInc {
-        /// Destination register (the resulting Map handle, mirroring
-        /// the original `insert` return value).
-        dst: Reg,
-        /// Register holding the Map (`Value::Map`).
-        map_reg: Reg,
-        /// Register holding the key (any hashable Value).
-        key_reg: Reg,
-        /// Register holding the increment (`Value::Int`).
-        by_reg: Reg,
     },
     /// Specialised `m.inc_at(seq, start, len, by)` - zero-copy
     /// slice-hash counter that hashes `seq[start..start+len]`
@@ -645,21 +626,6 @@ pub enum Op {
         dst_v: Reg,
         /// Requested capacity in the typed integer register file.
         capacity_i: Reg,
-    },
-    /// Typed counterpart to [`Op::MapInc`] for `Value::IntMap`. Reads
-    /// the key and increment from the i64 register file, mutates
-    /// the map's slot in place, and writes the post-increment value
-    /// to `dst_i`. Skips the `MapKey` enum dispatch and the
-    /// `Value::Int` box that the generic `Op::MapInc` does.
-    IntMapInc {
-        /// Destination `i64` register receiving the post-increment value.
-        dst_i: Reg,
-        /// `Value` register holding the `Value::IntMap`.
-        map_reg: Reg,
-        /// `i64` register holding the key.
-        key_i: Reg,
-        /// `i64` register holding the increment amount.
-        by_i: Reg,
     },
     /// `dst_i = map.get_or(key, default)` for `Value::IntMap`.
     IntMapGetOr {

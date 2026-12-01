@@ -3856,6 +3856,14 @@ impl TypeChecker<'_> {
                 let inner = *inner;
                 self.is_orderable_elem(inner)
             }
+            // A type parameter is ordered where its bounds say so, as
+            // `impl<T: Ord> Heap<T> for MaxHeap<T>` does.
+            Some(TyKind::Param { name, .. }) => {
+                let name = name.to_string();
+                self.with_supertraits(self.bounds_of_param(&name))
+                    .iter()
+                    .any(|bound| bound.rsplit("::").next() == Some("Ord"))
+            }
             Some(TyKind::Vec(inner) | TyKind::Slice(inner) | TyKind::Array { elem: inner, .. }) => {
                 let inner = *inner;
                 self.is_orderable_elem(inner)
