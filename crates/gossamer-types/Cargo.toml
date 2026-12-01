@@ -12,6 +12,7 @@ description = "Type checker and trait solver for the Gossamer compiler."
 workspace = true
 
 [dependencies]
+gossamer-abi = { workspace = true }
 gossamer-ast = { workspace = true }
 gossamer-diagnostics = { workspace = true }
 gossamer-lex = { workspace = true }

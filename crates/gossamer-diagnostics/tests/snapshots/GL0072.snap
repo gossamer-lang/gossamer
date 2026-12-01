@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GL0072]: `max`, `min`, or `clamp` written as a free function: `max(a, b)`, - here
+--- framed ---
+error[GL0072]: `max`, `min`, or `clamp` written as a free function: `max(a, b)`,
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

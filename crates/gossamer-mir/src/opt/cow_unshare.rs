@@ -31,6 +31,7 @@ const COW_VEC_WRITERS: &[(&str, usize)] = &[
     ("gos_rt_vec_push", 0),
     ("gos_rt_vec_push_i128", 0),
     ("gos_rt_vec_push_i64", 0),
+    ("gos_rt_vec_push_take", 0),
     ("gos_rt_vec_remove_at", 0),
     ("gos_rt_vec_remove_safe", 0),
     ("gos_rt_vec_reserve_at_least", 0),
@@ -220,12 +221,17 @@ fn cow_scan(body: &Body, tcx: &TyCtxt, effects: &ProgramEffects) -> CowScan {
             if let Some(summary) = summary {
                 for (i, arg) in args.iter().enumerate() {
                     let lent = summary.as_ref().is_none_or(|s| s.param(i).lends);
-                    if lent
-                        && let Some(l) = cow_operand_local(arg)
-                        && cow_ty_is_vec(tcx, body.locals[l.0 as usize].ty)
-                    {
+                    let Some(l) = cow_operand_local(arg).filter(|_| lent) else {
+                        continue;
+                    };
+                    let ty = body.locals[l.0 as usize].ty;
+                    if cow_ty_is_vec(tcx, ty) {
                         sinks.push((l, site));
                         inline_writes.push((l, site));
+                    } else if cow_ty_is_mut_ref(tcx, ty) {
+                        // A `&mut` element the callee writes through reaches
+                        // into the vectors it was read from.
+                        sinks.push((l, site));
                     }
                 }
             }
@@ -1084,6 +1090,14 @@ fn cow_call_only_reads(name: &str) -> bool {
         )
         || READ_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
         || READ_PARTS.iter().any(|part| name.contains(part))
+}
+
+/// Whether `ty` is a `&mut` reference.
+fn cow_ty_is_mut_ref(tcx: &TyCtxt, ty: Ty) -> bool {
+    matches!(
+        tcx.kind_of(ty),
+        TyKind::Ref { mutability: gossamer_types::Mutbl::Mut, .. }
+    )
 }
 
 /// Whether `ty` is a `&mut` vector or slice.

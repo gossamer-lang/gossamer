@@ -84,9 +84,11 @@ The language is designed so that:
   a chain of named stages, not as a `for` loop building up a `let
   mut` accumulator. `for` loops keep their place for side-effects
   and complex state; transformations should compose. Every stdlib free
-  function takes its data first, so `iter::map(xs, f)` reads as the
-  `xs.map(f)` it stands for, and a `|>` step names the slot the value
-  fills so `x |> |v| f(a, b, v)` reads as `f(a, b, x)`.
+  function takes its data first, so `strings::split(s, ",")` reads as
+  the `s.split(",")` it stands for, and a `|>` step names the slot the
+  value fills so `x |> |v| f(a, b, v)` reads as `f(a, b, x)`. Sequence
+  transformations are written one way, as method chains:
+  `xs.filter(p).map(f).sum()`.
 - A single pass over the source file classifies it into tokens.
 - A single recursive-descent parser produces an AST without
   context-dependent parsing tricks beyond bounded lookahead.
@@ -371,7 +373,7 @@ So:
 
 ```
 let s = read_file(path)?
-&s |> strings::lines |> |v| iter::for_each(v, handle)   // two statements
+&s |> strings::lines |> |v| v.for_each(handle)           // two statements
 let n = values
     |> sum
     |> |v| v * 2                                           // one pipeline
@@ -500,6 +502,13 @@ and on a float saturates; `v.clamp(0, 255) as u8` saturates an integer;
 `v.try_into()` to an integer type, from an integer or a float, answers
 `Ok(v as T)` or an `errors::Error` exactly where `as` would panic, for a
 caller that handles the miss.
+
+**Enum to integer.** A fieldless enum whose variants declare no
+discriminants converts with `as` to an integer type: the value is the
+variant's position in declaration order, from zero (`Suit::Hearts as u8`).
+The target must hold every position, so the cast never fails; one too
+narrow, or an enum a variant of which declares a discriminant (`A = 5`), is
+GT0005.
 The test is compiled only where the operand's form leaves it undecided: a
 widening cast, a literal in range, a mask (`v & 0xFF`), a remainder or shift
 that bounds it, and a `clamp` with literal bounds need none. Each cast that
@@ -674,6 +683,18 @@ Sequence iteration yields
 managed element values rather than element references; the iterator retains
 its source state and detects structural mutation.
 
+#### Element indexing
+
+`xs[i]` on a `Vec`, a fixed array, a slice, or a `String` takes an index of
+any integer type, signed or unsigned, of any width: `adj[v]` with `v: i32`
+needs no cast. The index is compared with `0..len` as the value it is, and one
+outside panics naming it (`vec index out of bounds: the len is 3 but the
+index is -1`). An index of a type wider than `i64` (`u64`, `usize`, `i128`,
+`u128`) whose value is past the `i64` range panics naming that value, since no
+sequence is that long. A negative index the compiler can evaluate is
+`GT0148`, and an index that is not an integer (`xs[1.5]`, `xs["a"]`) is
+`GT0149`. A `Map` is indexed by its key type, not by these rules.
+
 ### 3.3a Slicing
 
 A range in index position takes a subsequence:
@@ -794,7 +815,12 @@ temporary for the duration of that call. A reference cannot be returned,
 nested in an owned local, field, container, channel, or closure, or sent to a
 goroutine. The only reference return exception is a shared `&str` expression
 proved to consist entirely of static string literals. These rules are checked
-with GT0052.
+with GT0052. A closure written directly as the argument of an eager
+sequence method (`map`, `filter`, `filter_map`, `flat_map`, `for_each`,
+`any`, `all`, `find`, `position`, `fold`, `reduce`, `count`, `partition`,
+`retain`, `sort_by`, `sort_by_key`, `min_by_key`, `max_by_key` on a `Vec`,
+array, or slice) runs before the method returns, so it may read a reference
+such as `&mut self`; it still may not return one.
 
 Shared and mutable named references remain active until their lexical scope
 ends. Any active reference prevents mutation through the source binding, and
@@ -1500,7 +1526,12 @@ never from the receiver. To an integer type from an integer or a float,
 `.try_into()` is built in: it answers `Ok(v as T)` when `v` fits `T` (a
 float truncated toward zero) and an `errors::Error` naming `T` when it does
 not, NaN and the infinities included
-(`let b: Result<u8, errors::Error> = v.try_into()`).
+(`let b: Result<u8, errors::Error> = v.try_into()`). From a `Vec`, slice,
+or array to a fixed array `[T; N]` of its element it answers the array when
+the length is `N` and an `errors::Error` naming both lengths otherwise.
+Because `.try_into()` always answers a `Result`, `.unwrap()` and `?` on it
+take their target from the use site too
+(`let a: [i64; 3] = v.try_into()?`).
 Any other pair with no `impl TryFrom` behind it is GT0066. An annotated binding, a typed parameter, and a
 return position each fix it; a call none of them reach has no target at
 all, which is GT0066 as well.
@@ -2249,26 +2280,17 @@ name |> |v| format("hello {}", v) |> println
 3 |> double |> negate
 ```
 
-Idiomatic iterator chains:
+A sequence transformation is a method chain, not a pipe: methods chain
+on their own, and `|>` is for free functions.
 
 ```
-let total =
-  1..=100
-  |> |v| iter::filter(v, |n| n % 2 == 0)
-  |> |v| iter::map(v, |n| n * n)
-  |> iter::sum::<i64>()
-```
-
-Desugars to:
-
-```
-let total = iter::sum::<i64>(iter::map(iter::filter(1..=100, |n| n % 2 == 0), |n| n * n))
+let total = (1..=100).filter(|n| n % 2 == 0).map(|n| n * n).sum()
 ```
 
 **Argument-order convention.** Every stdlib free function takes the
 value it transforms as its **first** positional parameter, so a free call
-reads as the method it stands for: `iter::map(xs, f)` beside `xs.map(f)`,
-`strings::split(s, ",")` beside `s.split(",")`. A call written with the
+reads as the method it stands for: `strings::split(s, ",")` beside
+`s.split(",")`. A call written with the
 data in the trailing slot reports `GR0021` and still means what it did,
 so the rest of the body is diagnosed on its own terms.
 
@@ -3562,12 +3584,12 @@ import is needed. Mutating helpers (`xs.push`, `xs.pop`, `xs.sort`,
 `xs.swap`, `m.inc`, `m.or_insert`) are methods for the same reason -
 they operate by side-effect on the receiver.
 
-The same transformations also exist as **free functions in
-`std::iter`** (§4.6), which is the shape `|>` pipelines want:
-`0..n |> iter::sum`. Each takes its data first, so `iter::map(xs, f)`
-reads as the `xs.map(f)` it stands for. The two spellings name one
-implementation; the method form is the default and the free form exists
-for piping.
+`std::iter` still answers the same transformations as free functions
+(`iter::map(xs, f)` is `xs.map(f)`), but a call of one that has a method
+twin is `GL0071`, and `gos check --fix` rewrites it, pipe and all, to the
+method chain: one vocabulary for every pipeline. `iter::once`,
+`iter::empty`, `iter::repeat`, `iter::sort_by`, and `iter::sort_by_key`,
+which have no method twin, stay.
 
 Arrays and slices reach the eager combinators through `iter()` first;
 `Vec` carries them directly. `%i` in the REPL reports each type's real

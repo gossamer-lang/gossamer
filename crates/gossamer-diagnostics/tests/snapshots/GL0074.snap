@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GL0074]: An empty `Vec`, `Map`, or `Set` built with `Vec::new()`, `Map::new()`, - here
+--- framed ---
+error[GL0074]: An empty `Vec`, `Map`, or `Set` built with `Vec::new()`, `Map::new()`,
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

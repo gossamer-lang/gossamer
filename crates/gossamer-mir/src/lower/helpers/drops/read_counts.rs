@@ -233,7 +233,15 @@ pub(crate) fn fuse_substring_map_inc(body: &mut Body, tcx: &gossamer_types::TyCt
             }
             _ => continue,
         };
-        let (m, key_place, last) = match args.as_slice() {
+        let args = if takes_last && name.starts_with("gos_rt_map_inc") {
+            match crate::opt::counter_args_in_i64(args) {
+                Some(args) => args,
+                None => continue,
+            }
+        } else {
+            args.as_slice()
+        };
+        let (m, key_place, last) = match args {
             [m, Operand::Copy(key_place)] if !takes_last => (m, key_place, None),
             [m, Operand::Copy(key_place), last] if takes_last => (m, key_place, Some(last)),
             _ => continue,

@@ -1529,12 +1529,14 @@ pub(super) fn lower_intrinsic_call_string(
         // the runtime as a clean little-endian 8-byte payload.
         "gos_rt_vec_push"
         | "gos_rt_vec_push_owned"
+        | "gos_rt_vec_push_take"
         | "gos_rt_deque_push_back_wide"
         | "gos_rt_deque_push_front_wide" => {
             let callee: &'static str = match name {
                 "gos_rt_deque_push_back_wide" => "gos_rt_deque_push_back_wide",
                 "gos_rt_deque_push_front_wide" => "gos_rt_deque_push_front_wide",
                 "gos_rt_vec_push_owned" => "gos_rt_vec_push_owned",
+                "gos_rt_vec_push_take" => "gos_rt_vec_push_take",
                 _ => "gos_rt_vec_push",
             };
             let push_fn = intrinsics.extern_fn_by_name(module, callee)?;
@@ -1584,7 +1586,10 @@ pub(super) fn lower_intrinsic_call_string(
                     let slot_addr = builder.ins().stack_addr(ptr_ty, slot, 0);
                     store_i128_words(builder, value, slot_addr, 0);
                     slot_addr
-                } else if matches!(callee, "gos_rt_vec_push" | "gos_rt_vec_push_owned") {
+                } else if matches!(
+                    callee,
+                    "gos_rt_vec_push" | "gos_rt_vec_push_owned" | "gos_rt_vec_push_take"
+                ) {
                     // A scalar crosses as its word, which the runtime stores at
                     // the vector's own width (a packed `f32` narrows from it).
                     let v64 = coerce_arg_to(builder, value, types::I64)?;

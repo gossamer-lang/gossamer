@@ -9,11 +9,7 @@
  *     gos run examples/file_io.gos
  */
 
-use std::encoding::json
-use std::env
-use std::errors
-use std::fs
-use std::path
+use {std::encoding::json, std::env, std::errors, std::fs, std::path}
 
 let dir = path::join(env::temp_dir(), "gossamer-file-io-demo")
 let text_path = path::join(dir, "greeting.txt")

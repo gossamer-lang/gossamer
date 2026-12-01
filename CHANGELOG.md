@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.87.0 - Compact data layout, parallel builds, syntax standardization, cleanup, fixes
+
+- `.len()` and the other string reads on a `match` or `if` value that is a literal on one arm and a computed string on another answer the computed string's value in native code, where they answered the literal's.
+- An index of a `Vec`, an array, a slice, or a `String` may be of any integer type on every tier, as `adj[v]` with `v: i32` already read: a `u64`, `usize`, `i128`, or `u128` index past the `i64` range now panics naming its value, where a native build of an `i128` index failed to compile, the bytecode VM stopped with an internal type error, and a `u64` reported a wrapped `-1`.
+- An index that is not an integer (`xs[1.5]`, `xs["a"]`, `xs[true]`) is `GT0149` when checked, where it checked and failed only at run time.
+- A negative index the compiler can evaluate on a `Vec`, a slice, or a `String` (`xs[-1]`, `xs[2 - 3]`) is `GT0148`, as a constant index past a fixed array's end is `GT0133`.
+- A `Vec` of a fieldless enum stores each element in the enum's declared width (one byte up to 256 variants) in native code, where it took a word. A struct field of such an enum packs the same way, so `struct Tile { kind: Cell, height: u8 }` is 8 bytes, not 16.
+- A tuple whose elements are all integers, `bool`, `char`, or `f64` lays out as a struct of the same fields does in native code, each element at its own width: `(i32, i32)` is 8 bytes, not 16.
+- A `Vec<char>` built by pushes holds four bytes per element on the bytecode VM, where it held a sixteen-byte value.
+- A `Vec<bool>` built by pushes holds one byte per element on the bytecode VM, where it held a sixteen-byte value, and builds faster.
+- A collection in an f-string or a `println` shows its value where it is read on the compiled tiers, as on the VM: `f"{v} {v.pop():?}"` prints `v` before the pop.
+- A `Vec<f64>` built by pushes keys a map or set by its elements on the bytecode VM, where every such key landed in one entry.
+- A fieldless enum converts to an integer with `as`, answering the variant's position in declaration order (`Suit::Hearts as u8`), into any integer type that holds every position. An enum whose variants declare discriminants (`A = 5`) is refused, as before.
+- `m.inc(k)` and `m.inc(k, by)` work on a map of any integer value type (`Map<u32, i32>`, `Map<String, u8>`), counting and checking overflow in that type, and answer the new count in it.
+- `m.inc(k, by)` on a `Map<_, i64>` panics where the count passes `i64::MAX` on every tier, where it wrapped to `i64::MIN`, and a counter of a narrower type keyed by an integer, `bool`, `char`, or `String` probes the table once.
+- `m.insert(k, m.get_or(k, 0) + by)` answers the value it replaced on every tier, where it answered the new count or the map, and counts in the value type on the VM.
+- `m.get_or(k, d)` and `m.or_insert(k, d)` answer a `bool`, `char`, `u64`, float, or enum value as itself in native code, where they answered the stored word or the default.
+- `Map::insert(m, k, v)`, `Set::contains(s, x)`, and the other qualified calls of a map or set method build and run in native code, where they failed to link.
+- `v.try_into()` converts a `Vec`, slice, or array to a fixed array `[T; N]`, answering an error naming both lengths when they differ.
+- `x.try_into().unwrap()` and `x.try_into()?` type their target from the use site, where they reported `GT0066`.
+- A closure handed to an eager sequence method (`map`, `filter`, `any`, `sort_by_key`, `retain`, ...) may read a reference such as `&mut self`, since it runs before the call returns; any other closure reading one is still `GT0052`.
+- `for x in (a..=b).step_by(k)` and the other `step_by` chains over a range or sequence advance by `k` each turn, where a computed step walked every element in between: a sieve's inner loop runs as fast as the equivalent `while` loop.
+- An inclusive range ending at its type's maximum (`for i in a..=i64::MAX`, `(a..=hi).sum()`, `for b in 0..=255u8`) stops on its last element on every tier, where native code panicked with an overflow and the bytecode VM never ended.
+- `step_by` with a step below one panics with the same message on every tier.
+- A `for` over a `step_by` chain runs as a counted loop in native code, about as fast as the `while` loop it replaces.
+- A `&mut self` method or a `&mut` argument reaching an element of a vector built by `#[row; n]` writes that row alone in native code, where every row sharing the buffer saw the write.
+- A copy made inside a loop body of a `Vec` whose elements are structs holding a `Vec` or `Map` (`let b = a`, `#[row; n]`, `let row = grid[1]`) gives each copied element its own nested collections under `gos run` and in native code, where the copies shared them and a write through one showed in the others.
+- A function taking or answering a `Vec` of `i8`, `i16`, `u16`, `i32`, `u32`, `bool`, or `char` runs compiled under `gos run`, where it stayed on the bytecode VM.
+- A struct literal pushed or stored whole (`v.push(Node { item })`) writes each word once in native code, as a call building the same value does.
+- `saturating_add`, `saturating_sub`, `saturating_mul`, and the `overflowing_` forms compute without building an `Option`.
+- A `&mut` argument naming an element of a `Vec` or slice of `u8`, `u16`, `i32`, `f32`, `bool`, `char`, or a fieldless enum (`bump(&mut cells[i])`) writes that element alone in native code, where it overwrote the elements after it.
+- `f(&mut e)` on a fieldless enum `e` writes `e` in native code, where it faulted.
+- A `Map` or `Set` keyed by a `Vec` of strings, of vectors, or of structs (`Map<Vec<String>, i64>`, a tuple or struct holding one) keys by content in native code, where equal keys built apart missed each other and `m.inc(k)` failed to link.
+- `for (key, value) in m` over a `Vec`-keyed map binds each key and value in native code, where it bound the key's address and never ended.
+- A struct key whose fields include a fieldless enum finds its entries in a map ordered by the struct's derived `Ord` in native code, and `m.inc(k)` on one links.
+- `xs.get(i).unwrap_or(d)` on a `Vec`, array, or slice reads the element with one bounds test on every tier, as `if i < xs.len() { xs[i] } else { d }` does, where it built and unwrapped an `Option`.
+- `xs.get(i).unwrap_or(d)` on a `Vec` of vectors or strings answers a value of the caller's own in native code, where the element was freed while the vector still held it.
+- `(0..n).map(f).collect()` builds its `Vec` in one counted loop, with the capacity reserved up front, when `f` answers a struct, a `Vec`, or a `String`, as it already did for numbers; nested, it builds a grid as fast as `Vec::with_capacity` and `push` loops.
+- `#[#[]; n]` builds each empty row directly instead of copying one empty row `n` times.
+- A struct or tuple literal takes a `Map`, `Set`, `Deque`, or heap it is built from without copying it when nothing reads that value again, and a struct or tuple pushed onto a `Vec` as its last use hands the vector its collections and strings, in compiled code, where each step copied every map, set, deque, and heap it held: `rows.push(Row { id, tags: {"k": 1} })` builds one map, not three.
+- `a.max(b)` and `a.min(b)` on integers compile to the comparison an `if` choosing between `a` and `b` makes, on every tier, so they cost what that `if` costs and bound the values that follow the same way.
+- A small helper method called from several places inlines into its callers in native code when the work it does is small, so a helper such as a neighbour count called from a loop costs what the loop written in place costs.
+- A trait method taking `&mut self`, implemented for a `MaxHeap`, `MinHeap`, `Deque`, `Stack`, `Queue`, `Set`, or `BTreeSet`, changes the container in native code and under `gos run`, where it faulted.
+- A generic `impl<T: Ord> Trait<T> for MaxHeap<T>` (or `MinHeap<T>`) is accepted, where it was refused with `GT0068`, and a generic function over a heap builds in native code.
+- A trait method spelled like one of a container's own methods (`push` on a heap) leaves the container's method answering a call on it, on every tier, where the bytecode VM called the trait method, which then called itself without end.
+- A path to an associated function (`Counter::new`, `Point::scaled`) is that function wherever a callable is taken, as a free function's path is: `run(Counter::new, 4)`, `xs.map(Point::origin_at)`.
+- One way to write each of these, with `gos check --fix` rewriting the other spelling: method chains rather than the `iter::` functions that duplicate them (`GL0071`); `a.max(b)`, `a.min(b)`, `x.clamp(lo, hi)` rather than `max`, `min`, `clamp`, `math::max`, and `math::min` called as functions (`GL0072`); `json::encode` / `json::decode` (and the `toml::` and `yaml::` twins) rather than `to_json` / `from_json`, `to_toml` / `from_toml`, `to_yaml` / `from_yaml` (`GL0073`); `#[]`, `{}`, `#{}` rather than `Vec::new()`, `Map::new()`, `Set::new()` (`GL0074`); `m.insert(k, v)` rather than `Map::insert(m, k, v)` (`GL0075`); `m.inc(k, by)` rather than `m.insert(k, m.get_or(k, 0) + by)` (`GL0076`); `P { x }` rather than `P { x: x }` (`GL0077`); and one `use { .. }` rather than several `use` lines (`GL0078`). Each is a warning.
+- `gos build` compiles faster from scratch and after an edit: each generic instance compiles with the module that declares its type arguments and a serde helper with its type's module, so an edit to the entry module recompiles only its own code; a very large function or module compiles as several LLVM modules; the largest start first; LLVM runs one job per physical core, capped by free memory at 128 MiB a job (`GOS_LLVM_JOBS` overrides); and the per-function MIR passes run on every core, which also starts `gos run` sooner.
+
 ## 0.86.3 - Faster native code under newer LLVM, maps, and CSV
 
 - A loop that branches on an integer `!=` keeps the shape LLVM's idiom recognition matches when built with LLVM 23 (such as the `opt` and `llc` that ship with Rust 1.100): a bit-at-a-time reflected CRC loop compiles to a table lookup again, about three times faster than the loop LLVM 23 otherwise leaves.

@@ -1,9 +1,7 @@
 // Times binding calls: a scalar, a string, an opaque handle, and a 4 KB
 // buffer, in ns per call. `gos run` measures the VM and the JIT,
 // `gos run --no-jit` the VM alone.
-use std::time
-use bench_binding
-use Tally
+use {std::time, bench_binding, Tally}
 
 fn per_call(started: time::Instant, n: i64) -> i64 {
     started.elapsed().as_nanos() / n

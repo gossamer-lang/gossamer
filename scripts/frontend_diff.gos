@@ -12,9 +12,7 @@
 // A PATH is a `.gos` file or a directory whose `.gos` files are compared.
 // The exit code is 1 when any unit differs.
 
-use std::{env, fs, process}
-use std::encoding::json
-use std::process::Command
+use {std::{env, fs, process}, std::encoding::json, std::process::Command}
 
 const SCHEMA: String = "benchmarks/frontend_parser/schema/blob.json"
 
@@ -92,7 +90,7 @@ fn check(gos: String, side: Side, unit: String, blob: String) -> Run {
         Ok(b) => Some(b)
         Err(_) => None
     }
-    Run { transcript: transcript, blob: bytes }
+    Run { transcript, blob: bytes }
 }
 
 /// The MIR dump and the IR units of a debug build of `unit`.
@@ -114,7 +112,7 @@ fn build(gos: String, side: Side, unit: String, dir: String) -> (String, Map<Str
         Ok(out) => f"{out.code}\n{out.stderr}"
         Err(e) => f"failed to run: {e}"
     }
-    let mut units: Map<String, String> = Map::new()
+    let mut units: Map<String, String> = {}
     if let Ok(entries) = fs::read_dir(ir) {
         for e in entries {
             if let Ok(text) = fs::read_to_string(e.path) {

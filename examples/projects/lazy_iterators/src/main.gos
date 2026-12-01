@@ -1,10 +1,7 @@
 use std::iter
 
 fn main() {
-    let result = (0..20)
-        |> |v| iter::map(v, |x| x * 3)
-        |> |v| iter::filter(v, |x| x % 2 == 0)
-        |> |v| iter::take(v, 5)
+    let result = ((0..20)).map(|x| x * 3).filter(|x| x % 2 == 0).take(5)
         |> iter::collect
     println(f"{result:?}")
 }

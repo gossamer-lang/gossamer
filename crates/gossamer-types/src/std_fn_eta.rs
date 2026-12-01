@@ -41,10 +41,13 @@ pub fn expand_std_fn_values(sf: &mut SourceFile, resolutions: &mut Resolutions) 
     }
     let mut tuple_variants = HashMap::new();
     collect_tuple_variants(&sf.items, resolutions, &mut tuple_variants);
+    let mut assoc_fns = HashMap::new();
+    collect_assoc_fns(&sf.items, &mut assoc_fns);
     let mut pass = Expand {
         ids: &mut ids,
         resolutions,
         tuple_variants,
+        assoc_fns,
         rewritten: 0,
     };
     pass.visit_source_file(sf);
@@ -60,7 +63,59 @@ struct Expand<'a> {
     /// the enum's declared path (`ui::Event`) and the variant's name, so
     /// same-named enums in different modules stay apart.
     tuple_variants: HashMap<(String, String), usize>,
+    /// Parameter count of every associated function (one with no `self`)
+    /// a type this unit declares carries, keyed by the type's name and the
+    /// function's.
+    assoc_fns: HashMap<(String, String), usize>,
     rewritten: usize,
+}
+
+/// Records the parameter count of each associated function `items` declare
+/// for a type, in its body or in an `impl`, at any module depth.
+fn collect_assoc_fns(items: &[Item], out: &mut HashMap<(String, String), usize>) {
+    let record =
+        |out: &mut HashMap<(String, String), usize>, owner: &str, decl: &gossamer_ast::FnDecl| {
+            if decl
+                .params
+                .iter()
+                .all(|param| !matches!(param, gossamer_ast::FnParam::Receiver(_)))
+            {
+                out.insert(
+                    (owner.to_string(), decl.name.name.clone()),
+                    decl.params.len(),
+                );
+            }
+        };
+    for item in items {
+        match &item.kind {
+            ItemKind::Struct(decl) => {
+                for inner in &decl.items {
+                    if let gossamer_ast::ImplItem::Fn(f) = inner {
+                        record(out, &decl.name.name, f);
+                    }
+                }
+            }
+            ItemKind::Impl(decl) => {
+                let gossamer_ast::TypeKind::Path(path) = &decl.self_ty.kind else {
+                    continue;
+                };
+                let Some(owner) = path.segments.last().map(|s| s.name.name.clone()) else {
+                    continue;
+                };
+                for inner in &decl.items {
+                    if let gossamer_ast::ImplItem::Fn(f) = inner {
+                        record(out, &owner, f);
+                    }
+                }
+            }
+            ItemKind::Mod(decl) => {
+                if let ModBody::Inline(inner) = &decl.body {
+                    collect_assoc_fns(inner, out);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Records the payload arity of each tuple variant `items` declare, at any
@@ -99,6 +154,29 @@ fn collect_tuple_variants(
 }
 
 impl Expand<'_> {
+    /// Parameter count of the associated function `Type::name` names, when
+    /// `Type` is a struct or enum this unit declares: such a path in value
+    /// position is that function, as a free function's path is.
+    fn assoc_fn_arity(&self, node: NodeId, path: &PathExpr) -> Option<usize> {
+        let [.., owner, name] = path.segments.as_slice() else {
+            return None;
+        };
+        let kind = match self.resolutions.get(node)? {
+            Resolution::Def { kind, .. } => kind,
+            Resolution::Import { .. } => {
+                let def = self.resolutions.import_def(node)?;
+                self.resolutions.kind_of(def)?
+            }
+            _ => return None,
+        };
+        if !matches!(kind, DefKind::Struct | DefKind::Enum) {
+            return None;
+        }
+        self.assoc_fns
+            .get(&(owner.name.name.clone(), name.name.name.clone()))
+            .copied()
+    }
+
     /// Arity of the std function `path` names, or `None` when the path
     /// is not a catalogued std free function.
     fn std_fn_arity(path: &PathExpr) -> Option<usize> {
@@ -302,7 +380,9 @@ impl VisitorMut for Expand<'_> {
         }
         walk_expr_mut(self, expr);
         let variant_arity = match &expr.kind {
-            ExprKind::Path(path) => self.tuple_variant_arity(expr.id, path),
+            ExprKind::Path(path) => self
+                .tuple_variant_arity(expr.id, path)
+                .or_else(|| self.assoc_fn_arity(expr.id, path)),
             _ => None,
         };
         if variant_arity.is_none() && self.resolves_locally(expr) {

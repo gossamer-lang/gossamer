@@ -1,0 +1,39 @@
+// A graph kept as `Vec<Vec<i32>>` is indexed by its own `i32` vertex ids, and
+// an index of any integer type reaches through nested vectors and a map's
+// value.
+fn bfs(adj: Vec<Vec<i32>>, start: i32, target: i32) -> i32 {
+    let mut seen: Vec<bool> = #[false; adj.len()]
+    let mut queue = Deque::new()
+    seen[start] = true
+    queue.push_back((start, 0))
+    while let Some((v, dist)) = queue.pop_front() {
+        for n in adj[v] {
+            if n == target { return dist + 1 }
+            if !seen[n] {
+                seen[n] = true
+                queue.push_back((n, dist + 1))
+            }
+        }
+    }
+    -1
+}
+
+fn main() {
+    let mut adj: Vec<Vec<i32>> = #[]
+    for _ in 0..6 { adj.push(#[]) }
+    for i in 1..6 {
+        let a = i as% i32
+        adj[a].push(a - 1)
+        adj[a - 1].push(a)
+    }
+    println(bfs(adj, 0, 5))
+
+    let row: u64 = 1
+    let col: usize = 0
+    let mut grid = #[#[1, 2], #[3, 4]]
+    grid[row][col] = 9
+    let slot: u128 = 1
+    let mut slots: Map<String, Vec<i64>> = { "k": #[0, 0] }
+    slots["k"][slot] = 8
+    println(f"{grid} {slots}")
+}

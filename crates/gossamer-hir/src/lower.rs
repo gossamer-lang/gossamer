@@ -984,6 +984,61 @@ impl Lowerer<'_> {
         self.ty_of(init)
     }
 
+    /// `Map::insert(m, k, v)` and every other qualified call of a built-in
+    /// map's or set's method, spelled as the method call `m.insert(k, v)`,
+    /// which every tier and every method desugar already lowers. The call
+    /// keeps its own id, which carries its type. A constructor takes no
+    /// receiver and stays a call.
+    fn qualified_collection_method(&mut self, expr: &AstExpr) -> Option<AstExpr> {
+        use gossamer_types::TyKind;
+        let AstExprKind::Call { callee, args } = &expr.kind else {
+            return None;
+        };
+        let AstExprKind::Path(path) = &callee.kind else {
+            return None;
+        };
+        let [.., owner, method] = path.segments.as_slice() else {
+            return None;
+        };
+        if matches!(
+            method.name.name.as_str(),
+            "new" | "from" | "with_capacity" | "default"
+        ) {
+            return None;
+        }
+        let (receiver, rest) = args.split_first()?;
+        let mut receiver_ty = self.ty_of(receiver.id);
+        while let TyKind::Ref { inner, .. } = self.tcx.kind_of(receiver_ty) {
+            receiver_ty = *inner;
+        }
+        let owner = owner.name.name.as_str();
+        let owns = match self.tcx.kind_of(receiver_ty) {
+            TyKind::HashMap { ordered, .. } => owner == if *ordered { "BTreeMap" } else { "Map" },
+            TyKind::Adt { def, .. } => {
+                matches!(
+                    owner,
+                    "Set" | "BTreeSet" | "Deque" | "Queue" | "Stack" | "MaxHeap" | "MinHeap"
+                ) && self.tcx.def_name(*def) == Some(owner)
+            }
+            _ => false,
+        };
+        if !owns {
+            return None;
+        }
+        Some(AstExpr {
+            id: expr.id,
+            span: expr.span,
+            kind: AstExprKind::MethodCall {
+                receiver: Box::new(receiver.clone()),
+                name: method.name.clone(),
+                name_span: callee.span,
+                desugared_from: None,
+                generics: method.generics.clone(),
+                args: rest.to_vec(),
+            },
+        })
+    }
+
     fn ty_of(&mut self, node: NodeId) -> gossamer_types::Ty {
         // `Range<T>` is a type-layer spelling of `Iterator<T>`; lowering and
         // every backend below it know only the latter.
@@ -1256,6 +1311,9 @@ impl Lowerer<'_> {
         if let Some(value) = self.entry_arg_values.remove(&expr.id) {
             return value;
         }
+        if let Some(method_call) = self.qualified_collection_method(expr) {
+            return self.lower_expr(&method_call);
+        }
         if let Some(wrapped) = self.lower_call_with_entry_args(expr) {
             return wrapped;
         }
@@ -1472,7 +1530,13 @@ impl Lowerer<'_> {
                 {
                     return kind;
                 }
-                if let Some(desugared) = self.desugar_or_insert_value(expr) {
+                if let Some(desugared) = self
+                    .desugar_or_insert_value(expr)
+                    .or_else(|| self.desugar_narrow_counter_inc(expr))
+                    .or_else(|| self.desugar_get_unwrap_or(expr))
+                    .or_else(|| self.desugar_aggregate_get_or(expr))
+                    .or_else(|| self.desugar_int_min_max(expr))
+                {
                     return desugared.kind;
                 }
                 // `it.join(sep)` on an iterator joins what it yields: the
@@ -1505,7 +1569,9 @@ impl Lowerer<'_> {
                 }
                 if name.name == "try_into"
                     && args.is_empty()
-                    && let Some(kind) = self.lower_int_try_into(receiver, expr)
+                    && let Some(kind) = self
+                        .lower_int_try_into(receiver, expr)
+                        .or_else(|| self.lower_sequence_try_into(receiver, expr))
                 {
                     return kind;
                 }
@@ -1697,7 +1763,7 @@ impl Lowerer<'_> {
             }
             AstExprKind::Index { base, index } => HirExprKind::Index {
                 base: Box::new(self.lower_expr(base)),
-                index: Box::new(self.lower_expr(index)),
+                index: Box::new(self.lower_sequence_index(index)),
             },
             AstExprKind::Unary {
                 op: UnaryOp::Neg,
@@ -3096,6 +3162,7 @@ impl Lowerer<'_> {
                 let expr = self
                     .desugar_or_insert_mutation(expr)
                     .or_else(|| self.desugar_map_index_mutation(expr))
+                    .or_else(|| self.desugar_counter_insert(expr))
                     .unwrap_or_else(|| self.lower_expr(expr));
                 HirStmtKind::Expr {
                     expr,

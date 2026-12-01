@@ -1,0 +1,147 @@
+// A tuple of scalars lays out as the struct of the same fields does:
+// `(i32, i32)` is 8 bytes, not 16. Every producer and consumer of tuples
+// reads the same values: literals, field reads and writes, destructuring
+// loops, zip and unzip, map iteration, sorting, hashing and ordering as map
+// and set keys, serde, channels, deques, heaps, and `&mut` to an element.
+use std::encoding::json
+use std::sync::channel
+
+fn swap(p: (i32, i32)) -> (i32, i32) { (p.1, p.0) }
+
+fn total(ps: Vec<(i32, i32)>) -> i64 {
+    let mut t = 0
+    for (a, b) in ps { t += a as i64 * 10 + b as i64 }
+    t
+}
+
+fn bump(p: &mut (u8, u8)) { p.0 += 1 }
+
+fn churn(n: i64) -> i64 {
+    let mut ps: Vec<(i32, i16)> = #[]
+    for i in 0..n { ps.push(((i * 7) as% i32, -(i as% i16))) }
+    ps[1] = (5, 5)
+    let mut total = 0
+    for (a, b) in ps { total += a as i64 - b as i64 }
+    total + ps[2].0 as i64
+}
+
+fn main() {
+    let mut ps: Vec<(i32, i32)> = #[]
+    for i in 0..5 { ps.push((i as% i32, -(i as% i32))) }
+    ps[2] = (7, -7)
+    ps[3].1 = 99
+    println(f"{ps} {ps.len()} {total(ps)} {swap(ps[1])}")
+    let xs: Vec<i32> = #[3, 1, 2]
+    let ys: Vec<i32> = #[-1, -2, -3]
+    let zipped = xs.iter().zip(ys.iter()).collect::<Vec<(i32, i32)>>()
+    println(zipped)
+    for (i, x) in xs.iter().enumerate() { print(f"{i}:{x} ") }
+    println("")
+    let mut sorted = zipped.clone()
+    sorted.sort()
+    println(f"{sorted} {sorted.contains((1, -2))} {sorted == zipped}")
+    sorted.sort_by_key(|p| p.1)
+    println(sorted)
+    let mut m: Map<i32, u8> = Map::new()
+    m[5] = 1
+    m[-3] = 2
+    let mut es: Vec<(i32, u8)> = m.iter().collect()
+    es.sort()
+    println(es)
+    for (k, v) in m { if k < 0 { println(f"{k} {v}") } }
+    let mut counts: Map<(u8, u8), i64> = Map::new()
+    counts.inc((1, 2))
+    counts.inc((1, 2))
+    println(counts)
+    let mut bs: (u8, u8) = (1, 2)
+    bump(&mut bs)
+    println(bs)
+    let text = json::encode(ps).unwrap_or("x")
+    let back = json::decode::<Vec<(i32, i32)>>(text).unwrap_or(#[])
+    println(f"{text} {back == ps}")
+    let a: Option<i32> = Some(4)
+    let b: Option<i32> = Some(-4)
+    println(a.zip(b))
+    let firsts: Vec<i32> = ps.map(|p| p.0)
+    println(firsts)
+    let cs: Vec<(char, char)> = #[('a', 'b'), ('c', 'd')]
+    println(f"{cs} {cs[1].0}")
+    let big: Vec<(i32, i32, i64)> = #[(1, 2, 3), (4, 5, 6)]
+    println(f"{big[1]} {big[0].2}")
+    let mut set: Set<(i32, i32)> = #{}
+    set.insert((1, 1))
+    set.insert((1, 1))
+    println(set.len())
+    let mut h = MinHeap::new()
+    h.push((3 as i32, 1 as i32))
+    h.push((1 as i32, 9 as i32))
+    println(h.pop())
+    more()
+    println(churn(50))
+}
+
+struct Seg {
+    span: (i32, i32)
+    name: String
+}
+
+fn bump32(x: &mut i32) { *x += 100 }
+
+fn pair_of(i: i64) -> (u16, u16) { ((i * 3) as% u16, (i * 5) as% u16) }
+
+fn more() {
+    let xs: Vec<i32> = #[3, 1, 2]
+    let ys: Vec<i32> = #[-1, -2, -3]
+    let z = xs.zip(ys)
+    println(z)
+    let a, b = z.unzip()
+    println(f"{a} {b}")
+    let mut m: Map<i32, i32> = Map::new()
+    m[1] = -1
+    m[2] = -2
+    let mut es: Vec<(i32, i32)> = m.iter().collect()
+    es.sort()
+    println(es)
+    let mut bt: BTreeMap<(u8, u8), String> = BTreeMap::new()
+    bt[(2, 1)] = "b"
+    bt[(1, 9)] = "a"
+    println(bt)
+    let mut set: BTreeSet<(i16, i16)> = BTreeSet::new()
+    set.insert((5, -5))
+    set.insert((-5, 5))
+    println(set)
+    let d = #[(1 as i32, 1 as i32), (1, 1), (2, 2)].dedup()
+    println(d)
+    let mut q = Deque::new()
+    q.push_back((1 as u8, 2 as u8))
+    q.push_front((3 as u8, 4 as u8))
+    println(f"{q.pop_back():?} {q.len()}")
+    let tx, rx = channel()
+    let _ = cohort {
+        spawn(|| {
+            tx.send((7 as i32, -7 as i32))
+            tx.close()
+        })
+        while let Some(p) = rx.recv() { println(p) }
+    }
+    let s = Seg { span: (3, 9), name: "s" }
+    println(f"{s.span.1} {s}")
+    let mut t: (i32, i32) = (1, 2)
+    bump32(&mut t.1)
+    println(t)
+    let mut hs: Map<(i32, i32), Vec<i64>> = Map::new()
+    hs[(1, 2)] = #[1]
+    hs[(1, 2)].push(2)
+    println(hs)
+    let mut ps: Vec<(u16, u16)> = (0..5).map(pair_of).collect()
+    ps.sort_by(|p, q| q.1.cmp(p.1))
+    println(f"{ps} {ps.iter().map(|p| p.0 as i64).sum()}")
+    let arr: [(i8, i8); 3] = [(1, -1), (2, -2), (3, -3)]
+    println(f"{arr} {arr[2].1}")
+    let opt: Option<(i32, i32)> = Some((4, 5))
+    if let Some((x, y)) = opt { println(x + y) }
+    let found = ps.find(|p| p.1 > 10)
+    println(found)
+    let pos = ps.position(|p| p.0 == 6)
+    println(pos)
+}

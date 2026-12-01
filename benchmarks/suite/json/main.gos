@@ -1,4 +1,4 @@
-use std::errors
+use {std::errors, std::encoding::json}
 
 struct Record {
     id: i64
@@ -9,8 +9,8 @@ fn main() -> Result<(), errors::Error> {
     let value = Record { id: 42, name: "gossamer", active: true }
     let mut total = 0
     for _ in 0..10_000 {
-        let text = to_json::<Record>(value)?
-        let decoded: Record = from_json::<Record>(text)?
+        let text = json::encode::<Record>(value)?
+        let decoded: Record = json::decode::<Record>(text)?
         total += decoded.id + decoded.name.len() as i64
     }
     println("{}", total)

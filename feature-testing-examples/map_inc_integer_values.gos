@@ -1,0 +1,24 @@
+// `m.inc(k)` and `m.inc(k, by)` count in the map's own integer value type,
+// answering the new count.
+
+fn main() {
+    let mut hits: Map<u32, i32> = Map::new()
+    hits.inc(7)
+    let second = hits.inc(7)
+    hits.inc(9, 5)
+    println(f"{second} {hits[7]} {hits[9]}")
+    let mut small: Map<String, u8> = Map::new()
+    small.inc("a", 250)
+    small.inc("a", 5)
+    println(small["a"])
+    let mut signed: Map<char, i16> = Map::new()
+    for c in "abracadabra" { signed.inc(c, -1) }
+    let mut keys = signed.keys()
+    keys.sort()
+    for k in keys { print(f"{k}{signed[k]} ") }
+    println("")
+    let mut wide = Map::new()
+    wide.inc("x")
+    wide.inc("x", 41)
+    println(wide["x"])
+}

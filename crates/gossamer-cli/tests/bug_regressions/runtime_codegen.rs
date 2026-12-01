@@ -1936,3 +1936,110 @@ fn main() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mut_method_on_shared_row_element_writes_its_own_row() {
+    // `#[row; 2]` builds rows sharing one buffer until a write. A `&mut self`
+    // method called on `grid.cells[y][0]`, left as a call rather than inlined,
+    // writes through the element pointer, so the row it was read from takes a
+    // buffer of its own first: each row sees only its own push.
+    let src = r#"
+struct Cell {
+    ns: Vec<i64> = #[]
+
+    fn add(&mut self, v: i64) { self.ns.push(v) }
+}
+
+struct Grid {
+    cells: Vec<Vec<Cell>>
+
+    fn link(&mut self) {
+        for y in 0..2 { self.cells[y][0].add(y) }
+    }
+
+    fn link_field(&mut self) {
+        for y in 0..2 { self.cells[y][0].ns.push(y) }
+    }
+}
+
+fn link_free(g: &mut Grid) {
+    for y in 0..2 { g.cells[y][0].add(y) }
+}
+
+fn main() {
+    let mut g = Grid { cells: #[#[Cell {}; 1]; 2] }
+    g.link()
+    println("method {} {}", g.cells[0][0].ns, g.cells[1][0].ns)
+
+    let mut h = Grid { cells: #[#[Cell {}; 1]; 2] }
+    h.link_field()
+    println("field {} {}", h.cells[0][0].ns, h.cells[1][0].ns)
+
+    let mut k = Grid { cells: #[#[Cell {}; 1]; 2] }
+    link_free(&mut k)
+    println("free {} {}", k.cells[0][0].ns, k.cells[1][0].ns)
+
+    let mut m = Grid { cells: #[#[Cell {}; 1]; 2] }
+    m.cells[0][0].add(0)
+    m.cells[1][0].add(1)
+    println("direct {} {}", m.cells[0][0].ns, m.cells[1][0].ns)
+
+    let a: Vec<Cell> = #[Cell {}]
+    let mut b = a
+    b[0].add(1)
+    println("copy {} {}", a[0].ns, b[0].ns)
+}
+"#;
+    let expected = "method #[0] #[1]\nfield #[0] #[1]\nfree #[0] #[1]\ndirect #[0] #[1]\ncopy #[] #[1]\n";
+    let dir = fresh_dir("mut_method_shared_row");
+    let path = write_source(&dir, "mut_method_shared_row", src);
+    let vm = run_vm(&path);
+    assert_eq!(vm.2, Some(0), "vm stderr: {}", vm.1);
+    assert_eq!(vm.0, expected, "vm");
+    for release in [false, true] {
+        let out = dir.join(if release { "release" } else { "debug" });
+        fs::create_dir_all(&out).unwrap();
+        let bin = build_native_with_flag(&path, &out, release).expect("native build");
+        let native = run_native(&bin);
+        assert_eq!(native.2, Some(0), "native stderr: {}", native.1);
+        assert_eq!(native.0, expected, "native release={release}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn map_counter_overflow_panics_at_the_value_width() {
+    // A counter adds as `+` does: past its value type's bounds it panics,
+    // whether the map holds `i64` or a narrower integer, on every tier.
+    let cases = [
+        (
+            "wide",
+            "fn main() {\n    let mut m: Map<i64, i64> = Map::new()\n    m.insert(1, 9223372036854775800)\n    println(m.inc(1, 7))\n    println(m.inc(1))\n}\n",
+            "9223372036854775807\n",
+        ),
+        (
+            "narrow",
+            "fn main() {\n    let mut m: Map<String, u8> = Map::new()\n    println(m.inc(\"k\", 255))\n    println(m.inc(\"k\"))\n}\n",
+            "255\n",
+        ),
+        (
+            "written",
+            "fn main() {\n    let mut m: Map<u32, i16> = Map::new()\n    m.insert(1, 32767)\n    println(m[1])\n    m.insert(1, m.get_or(1, 0) + 1)\n}\n",
+            "32767\n",
+        ),
+    ];
+    for (tag, src, expected) in cases {
+        let dir = fresh_dir(&format!("map_counter_overflow_{tag}"));
+        let path = write_source(&dir, tag, src);
+        let vm = run_vm(&path);
+        assert_eq!(vm.0, expected, "vm {tag}");
+        assert_eq!(vm.2, Some(101), "vm {tag} stderr: {}", vm.1);
+        assert!(vm.1.contains("attempt to add with overflow"), "vm {tag}: {}", vm.1);
+        let bin = build_native_with_flag(&path, &dir, true).expect("native build");
+        let native = run_native(&bin);
+        assert_eq!(native.0, expected, "native {tag}");
+        assert_eq!(native.2, Some(101), "native {tag} stderr: {}", native.1);
+        assert!(native.1.contains("attempt to add with overflow"), "native {tag}: {}", native.1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

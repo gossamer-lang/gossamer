@@ -8,9 +8,7 @@
 // from a record rather than marked failing, so the comparison is over the
 // tiers each row actually states.
 
-use std::{env, fs, process, sort}
-use std::collections::Map
-use std::encoding::json
+use {std::{env, fs, process, sort}, std::collections::Map, std::encoding::json}
 
 /// The catalog rows of `path`, each rendered as the tiers it states.
 fn evidence(path: String, only_catalog: bool) -> Map<String, String> {
@@ -28,7 +26,7 @@ fn evidence(path: String, only_catalog: bool) -> Map<String, String> {
             process::exit(1)
         }
     }
-    let mut rows: Map<String, String> = Map::new()
+    let mut rows: Map<String, String> = {}
     for record in json::as_array(document).unwrap_or(#[]) {
         let name = field(record, "name")
         if only_catalog && !name.starts_with("std::") && !name.starts_with("lang::") {

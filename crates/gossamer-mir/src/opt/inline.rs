@@ -116,6 +116,43 @@ fn body_cost(body: &Body) -> usize {
     body.blocks.iter().map(|b| b.stmts.len() + 1).sum()
 }
 
+/// [`body_cost`] counting only statements and terminators that do work. A
+/// constant or a whole scalar local moved into a local, and a jump, cost
+/// nothing: copy propagation and block merging remove them from the code the
+/// body compiles to.
+fn work_cost(body: &Body, tcx: &TyCtxt) -> usize {
+    use crate::ir::{Rvalue, StatementKind};
+    let scalar = |local: Local| {
+        matches!(
+            tcx.kind_of(body.local_ty(local)),
+            gossamer_types::TyKind::Int(_)
+                | gossamer_types::TyKind::Float(_)
+                | gossamer_types::TyKind::Bool
+                | gossamer_types::TyKind::Char
+        )
+    };
+    let moves_only = |stmt: &crate::ir::Statement| {
+        matches!(
+            &stmt.kind,
+            StatementKind::Assign { place, rvalue: Rvalue::Use(op) }
+                if place.projection.is_empty()
+                    && scalar(place.local)
+                    && match op {
+                        Operand::Const(_) => true,
+                        Operand::Copy(src) => src.projection.is_empty(),
+                        Operand::FnRef { .. } => false,
+                    }
+        )
+    };
+    body.blocks
+        .iter()
+        .map(|b| {
+            let work = b.stmts.iter().filter(|stmt| !moves_only(stmt)).count();
+            work + usize::from(!matches!(b.terminator, Terminator::Goto { .. }))
+        })
+        .sum()
+}
+
 /// Snapshot of an inlineable callee body: its arity, its locals
 /// (for splicing into the caller's local table), and its one
 /// computation block's statements.
@@ -487,18 +524,33 @@ fn remap_rvalue(rv: &Rvalue, remap: &impl Fn(Local) -> Local) -> Rvalue {
 #[derive(Clone)]
 struct GeneralCallee {
     body: Body,
+    /// The weight that decides whether the callee inlines at all.
     cost: usize,
+    /// The weight its splice charges against the caller's growth budget.
+    size: usize,
 }
 
 /// Decides whether `body` may be inlined as a whole-CFG splice.
 /// Requires a real (non-diverging) `Return` path, bounded cost, and no
 /// `Drop` terminator: drop semantics depend on the callee's own scope
 /// boundaries, so relocating a `Drop` into the caller is unsound.
-fn try_build_general(body: &Body) -> Option<GeneralCallee> {
+///
+/// A callee called from more than one place is weighed by the work it does
+/// ([`work_cost`]): LLVM inlines a function with one caller itself, where it
+/// sees the code both sides compile to, but weighs one with several callers
+/// after unrolling its loops, and keeps such a helper a call even where
+/// inlining it is what the loop written in place compiles to.
+fn try_build_general(body: &Body, tcx: &TyCtxt, call_sites: usize) -> Option<GeneralCallee> {
     if body.blocks.is_empty() {
         return None;
     }
-    let cost = body_cost(body);
+    // Helpers the toolchain writes (`__gos_*`) keep the plain weight: the
+    // weighing by work is for the program's own helpers.
+    let cost = if call_sites > 1 && !body.name.starts_with("__gos_") {
+        body_cost(body).min(work_cost(body, tcx))
+    } else {
+        body_cost(body)
+    };
     // Register candidates up to the const-arg promotion ceiling; the
     // application pass admits the mid-window ones only at constant-fed
     // call sites.
@@ -521,6 +573,7 @@ fn try_build_general(body: &Body) -> Option<GeneralCallee> {
     Some(GeneralCallee {
         body: body.clone(),
         cost,
+        size: body_cost(body),
     })
 }
 
@@ -540,6 +593,14 @@ pub fn inline_general(bodies: &mut [Body], tcx: &TyCtxt) {
         return;
     }
     let def_to_name = def_to_name_map(bodies);
+    let mut call_sites: HashMap<String, usize> = HashMap::new();
+    for block in bodies.iter().flat_map(|b| &b.blocks) {
+        if let Terminator::Call { callee, .. } = &block.terminator
+            && let Some(name) = callee_body_name(callee, &def_to_name)
+        {
+            *call_sites.entry(name).or_default() += 1;
+        }
+    }
     let mut callees: HashMap<String, GeneralCallee> = HashMap::new();
     for b in bodies.iter() {
         // A self-recursive callee would re-inline its own body one level per
@@ -553,7 +614,8 @@ pub fn inline_general(bodies: &mut [Body], tcx: &TyCtxt) {
         if self_recursive || reads_own_backtrace(b) {
             continue;
         }
-        if let Some(gc) = try_build_general(b) {
+        let sites = call_sites.get(b.name.as_str()).copied().unwrap_or(0);
+        if let Some(gc) = try_build_general(b, tcx, sites) {
             callees.insert(b.name.clone(), gc);
         }
     }
@@ -617,11 +679,11 @@ fn inline_general_into(
             bi += 1;
             continue;
         }
-        if gc.cost > budget {
+        if gc.size > budget {
             bi += 1;
             continue;
         }
-        budget -= gc.cost;
+        budget -= gc.size;
         splice_callee(body, bi, &gc.body, &args, &destination, continuation, tcx);
         if promoted {
             const_fold(body);

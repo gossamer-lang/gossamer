@@ -276,13 +276,33 @@ fn keep_word_fields_where_required(
     tcx: &mut TyCtxt,
 ) {
     let mut kept = Vec::new();
+    let mut kept_tuples = Vec::new();
     let mut unresolved = false;
     for item in &program.items {
-        walk_item_exprs(item, &mut |expr| match narrow_field_borrow(expr, tcx) {
-            NarrowBorrow::None => {}
-            NarrowBorrow::Of(def) => kept.push(def),
-            NarrowBorrow::Unresolved => unresolved = true,
+        walk_item_exprs(item, &mut |expr| {
+            match narrow_field_borrow(expr, tcx) {
+                NarrowBorrow::None => {}
+                NarrowBorrow::Of(def) => kept.push(def),
+                NarrowBorrow::OfTuple(ty) => kept_tuples.push(ty),
+                NarrowBorrow::Unresolved => unresolved = true,
+            }
+            // A compiler-private runtime builtin answers its tuples one word
+            // per element, the layout the injected wrapper reading it expects.
+            if let HirExprKind::Call { callee, .. } = &expr.kind
+                && let HirExprKind::Path { segments, .. } = &callee.kind
+                && segments
+                    .last()
+                    .is_some_and(|segment| segment.name.starts_with("__gos_"))
+            {
+                push_tuple_tys(tcx, expr.ty, &mut kept_tuples);
+            }
         });
+    }
+    for ty in kept_tuples {
+        tcx.keep_word_tuple(ty);
+    }
+    if unresolved {
+        tcx.keep_word_tuples();
     }
     let mut binding_names = std::collections::HashSet::new();
     for module in gossamer_resolve::all_external_modules() {
@@ -303,6 +323,28 @@ fn keep_word_fields_where_required(
     }
 }
 
+/// Every tuple type `ty` holds, through `Option`, `Result`, and sequences.
+fn push_tuple_tys(tcx: &TyCtxt, ty: gossamer_types::Ty, out: &mut Vec<gossamer_types::Ty>) {
+    use gossamer_types::TyKind;
+    match tcx.kind_of(ty) {
+        TyKind::Tuple(elems) => {
+            out.push(ty);
+            for elem in elems.clone() {
+                push_tuple_tys(tcx, elem, out);
+            }
+        }
+        TyKind::Vec(inner) | TyKind::Slice(inner) | TyKind::Ref { inner, .. } => {
+            push_tuple_tys(tcx, *inner, out);
+        }
+        TyKind::Adt { def, substs } if def.local == u32::MAX || def.local == u32::MAX - 1 => {
+            for arg in substs.types() {
+                push_tuple_tys(tcx, arg, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// What a `&mut <place>.field` borrow says about the struct holding the field.
 /// A narrow scalar and an `Option` held in one word both answer for it.
 enum NarrowBorrow {
@@ -310,6 +352,8 @@ enum NarrowBorrow {
     None,
     /// It borrows a narrow field of this struct.
     Of(gossamer_resolve::DefId),
+    /// It borrows a narrow element of this tuple type.
+    OfTuple(gossamer_types::Ty),
     /// It borrows a field whose owner the checker left unresolved, so no
     /// struct can be ruled out.
     Unresolved,
@@ -337,7 +381,8 @@ fn narrow_field_borrow(expr: &HirExpr, tcx: &TyCtxt) -> NarrowBorrow {
             )
             | TyKind::Var(_)
             | TyKind::Error
-    ) || tcx.is_niche_option(operand.ty);
+    ) || tcx.is_niche_option(operand.ty)
+        || tcx.narrow_int_storage(operand.ty).is_some();
     if !narrow {
         return NarrowBorrow::None;
     }
@@ -347,6 +392,7 @@ fn narrow_field_borrow(expr: &HirExpr, tcx: &TyCtxt) -> NarrowBorrow {
     }
     match tcx.kind_of(owner) {
         TyKind::Adt { def, .. } => NarrowBorrow::Of(*def),
+        TyKind::Tuple(_) => NarrowBorrow::OfTuple(owner),
         TyKind::Var(_) | TyKind::Error => NarrowBorrow::Unresolved,
         _ => NarrowBorrow::None,
     }
@@ -478,7 +524,7 @@ fn walk_block_exprs(block: &HirBlock, visit: &mut dyn FnMut(&HirExpr)) {
 
 /// Hands `expr` and every expression inside it to `visit`. Every kind is
 /// named, so a new expression kind does not compile until it is walked.
-fn walk_exprs(expr: &HirExpr, visit: &mut dyn FnMut(&HirExpr)) {
+pub(crate) fn walk_exprs(expr: &HirExpr, visit: &mut dyn FnMut(&HirExpr)) {
     visit(expr);
     match &expr.kind {
         HirExprKind::Literal(_)
@@ -805,6 +851,7 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
         fuse_substring_map_inc(body, tcx);
         view_read_only_string_bytes(body);
         read_packed_elements_by_value(body, tcx);
+        pack_runtime_built_tuples(body, tcx, &user_fn_names);
         release_mapped_payloads(body, tcx);
         own_carrier_payloads(body, tcx, &user_fn_names);
     });
@@ -905,7 +952,8 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
                 *report = crate::opt::UniquenessReport {
                     shares_transferred: crate::opt::transfer_last_use_shares(body, tcx, &summaries)
                         + crate::opt::transfer_carrier_payload_shares(body, tcx, &summaries)
-                        + crate::opt::move_boxed_payload_sources(body, tcx, &summaries),
+                        + crate::opt::move_boxed_payload_sources(body, tcx, &summaries)
+                        + crate::opt::move_pushed_aggregate_children(body, tcx, &summaries),
                     clones_moved: crate::opt::move_unique_clones(body, tcx, &summaries),
                 };
             });

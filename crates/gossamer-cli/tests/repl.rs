@@ -2730,7 +2730,7 @@ fn repl_rejects_negative_size_arguments_across_stdlib() {
         "strings::pad_left: width must be non-negative",
         "strings::replacen: count must be non-negative",
         "Vec::take: count must be non-negative",
-        "Vec::step_by: count must be non-negative",
+        "Vec::step_by: count must be positive",
         "iter::windows: count must be non-negative",
         "iter::repeat: count must be non-negative",
         "Vec::with_capacity: capacity must be non-negative",

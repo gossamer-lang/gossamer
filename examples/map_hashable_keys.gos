@@ -9,7 +9,7 @@ struct Cell { row: i64, col: i64 }
 enum Piece { Empty, Pawn(i64) }
 
 // A tuple key is the natural spelling for a coordinate.
-let mut grid: Map<(i64, i64), String> = Map::new()
+let mut grid: Map<(i64, i64), String> = {}
 grid.insert((0, 0), "origin")
 grid.insert((2, 3), "target")
 println(f"at (2, 3): {grid.get((2, 3)).unwrap_or("empty")}")
@@ -21,12 +21,12 @@ for key in grid.keys() {
 
 // A struct key works the same way, and an equal struct built later
 // finds the entry the first one created.
-let mut visited: Map<Cell, i64> = Map::new()
+let mut visited: Map<Cell, i64> = {}
 visited.insert(Cell { row: 1, col: 2 }, 5)
 println(f"revisit: {visited.get(Cell { row: 1, col: 2 }).unwrap_or(-1)}")
 
 // Enum keys hash by discriminant and payload.
-let mut counts: Map<Piece, i64> = Map::new()
+let mut counts: Map<Piece, i64> = {}
 counts.inc(Piece::Empty)
 counts.inc(Piece::Pawn(1))
 counts.inc(Piece::Pawn(1))
@@ -35,7 +35,7 @@ println(f"pawn 1 {counts.get_or(Piece::Pawn(1), 0)}")
 println(f"pawn 2 {counts.get_or(Piece::Pawn(2), 0)}")
 
 // A fixed array keys by its elements.
-let mut spans: Map<[i64; 2], String> = Map::new()
+let mut spans: Map<[i64; 2], String> = {}
 spans.insert([10, 20], "first")
 println(f"span: {spans.get([10, 20]).unwrap_or("none")}")
 

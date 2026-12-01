@@ -1,0 +1,35 @@
+// A sequence converts to a fixed array of its length with `try_into`, which
+// answers an error naming both lengths otherwise; `.unwrap()` and `?` read
+// the conversion's `Result` directly.
+
+use std::errors
+
+fn first_three(xs: Vec<i64>) -> Result<[i64; 3], errors::Error> {
+    let fixed: [i64; 3] = xs.try_into()?
+    Ok(fixed)
+}
+
+fn main() {
+    let v: Vec<i64> = #[1, 2, 3]
+    let a: [i64; 3] = v.try_into().unwrap()
+    println(a)
+    match first_three(#[4, 5]) {
+        Ok(fixed) => println(fixed)
+        Err(e) => println(e.message())
+    }
+    println(first_three(#[7, 8, 9]).unwrap())
+    let names: Vec<String> = #["x", "y"]
+    let pair: [String; 2] = names.try_into().unwrap()
+    println(pair)
+    let mut table: Vec<i64> = #[0; 256]
+    table[255] = 9
+    let fixed: [i64; 256] = table.try_into().unwrap()
+    println(f"{fixed.len()} {fixed[255]}")
+    let none: Vec<i64> = #[]
+    let empty: [i64; 0] = none.try_into().unwrap()
+    println(empty.len())
+    let n: i64 = 300
+    let w: u16 = n.try_into().unwrap()
+    let narrow: Result<u8, errors::Error> = n.try_into()
+    println(f"{w} {narrow.is_err()}")
+}

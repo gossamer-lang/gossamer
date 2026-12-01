@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GL0073]: `to_json(v)` or `from_json::<T>(text)` (and the TOML and YAML twins), - here
+--- framed ---
+error[GL0073]: `to_json(v)` or `from_json::<T>(text)` (and the TOML and YAML twins),
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

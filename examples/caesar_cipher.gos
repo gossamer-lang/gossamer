@@ -11,8 +11,6 @@
  * for `std::crypto::aead`.
  */
 
-use std::iter
-
 fn shift_byte(b: i64, key: i64) -> i64 {
     if b >= 65 && b <= 90 {
         65 + (b - 65 + key + 26 * 26) % 26
@@ -24,7 +22,7 @@ fn shift_byte(b: i64, key: i64) -> i64 {
 }
 
 fn shift_codes(codes: [i64], key: i64) -> Vec<i64> {
-    codes |> |v| iter::map(v, |c: i64| shift_byte(c, key))
+    codes.map(|c: i64| shift_byte(c, key))
 }
 
 // "Hello, world!" as ASCII codes.

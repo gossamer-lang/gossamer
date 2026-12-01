@@ -1,6 +1,8 @@
 //! The method names each built-in receiver answers, as the checker admits them.
 
-use super::{AUTOMATIC_METHODS, SEQUENCE_COMBINATOR_METHODS, SET_METHODS};
+use super::{
+    AUTOMATIC_METHODS, DEQUE_METHODS, PUSH_POP_METHODS, SEQUENCE_COMBINATOR_METHODS, SET_METHODS,
+};
 use crate::builtin_traits::ITERATOR_BOUND_METHODS as ITERATOR_METHODS;
 
 /// The canonical `String` method surface. Mirrors the compiled-tier
@@ -444,6 +446,8 @@ pub(super) fn core_type_own_method_names(owner: &str) -> Option<Vec<&'static str
             .collect(),
         "Iterator" | "Range" => ITERATOR_METHODS.to_vec(),
         "Tuple" => TUPLE_METHODS.to_vec(),
+        "Deque" => DEQUE_METHODS.to_vec(),
+        "Queue" | "Stack" | "MaxHeap" | "MinHeap" => PUSH_POP_METHODS.to_vec(),
         _ => return None,
     };
     Some(names)

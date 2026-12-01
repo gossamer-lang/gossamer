@@ -4,9 +4,7 @@
 // copy is new records; a part of the subtree the walk does not renumber is
 // shared with the original, which no record write reaches.
 
-use parse
-use parse::Parser
-use tree
+use {parse, parse::Parser, tree}
 
 fn w(p: &mut Parser, r: i64, i: i64) -> i64 {
     p.t.w[r + i]

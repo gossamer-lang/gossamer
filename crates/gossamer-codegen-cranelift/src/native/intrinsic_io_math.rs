@@ -453,6 +453,18 @@ pub(super) fn lower_intrinsic_call_io_math(
                         )?;
                         append_rendered(module, builder, intrinsics, s)?;
                     }
+                    PrintKind::PackedTuple(stream) => {
+                        let s = super::print_emit::emit_packed_tuple_format_value(
+                            module, builder, value, &stream, intrinsics,
+                        )?;
+                        append_rendered(module, builder, intrinsics, s)?;
+                    }
+                    PrintKind::VecPacked(stream) => {
+                        let s = super::print_emit::emit_vec_packed_format_value(
+                            module, builder, value, &stream, bare, intrinsics,
+                        )?;
+                        append_rendered(module, builder, intrinsics, s)?;
+                    }
                     PrintKind::Map => {
                         let s = emit_map_format_value(module, builder, value, intrinsics)?;
                         append_rendered(module, builder, intrinsics, s)?;

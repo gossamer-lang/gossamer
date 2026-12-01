@@ -1,0 +1,7 @@
+// ERROR: GT0149
+
+fn main() {
+    let xs = #[10, 20, 30]
+    let at = 1.0
+    println(xs[at])
+}

@@ -9,8 +9,7 @@
  * full XML parse and serialise support.
  */
 
-use std::html
-use std::encoding
+use {std::html, std::encoding}
 
 // HTML escaping - critical for preventing XSS in template output.
 let raw = "<script>alert('XSS & injection')</script>"

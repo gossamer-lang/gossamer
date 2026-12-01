@@ -35,6 +35,16 @@ pub fn fixes(sf: &SourceFile, registry: &Registry, source: &str) -> Vec<Fix> {
         if matches!(level, crate::Level::Allow) {
             continue;
         }
+        if let Some(found) = crate::one_way::find(id, sf, source) {
+            out.extend(found.into_iter().filter_map(|r| {
+                r.replacement.map(|replacement| Fix {
+                    span: r.span,
+                    replacement,
+                    lint_id: id,
+                })
+            }));
+            continue;
+        }
         match id {
             // Safe to apply: the rewrite is span-local and the migration
             // that shares this rule refuses any call whose data argument

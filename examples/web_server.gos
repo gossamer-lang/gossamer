@@ -22,9 +22,7 @@
  *     curl -i 'http://localhost:8080/echo?msg=hi'
  */
 
-use std::env
-use std::http
-use std::http::router
+use {std::env, std::http, std::http::router}
 
 // --- Handlers - each is a one-job function ---
 

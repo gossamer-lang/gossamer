@@ -6,18 +6,16 @@
  * the helper; the call site stays immutable.
  */
 
-use std::iter
-
 fn sum(xs: [i64]) -> i64 {
-    xs |> |v| iter::sum_by(v, |n: i64| n)
+    xs.sum_by(|n: i64| n)
 }
 
 fn product(xs: [i64]) -> i64 {
-    xs |> |v| iter::fold(v, 1, |acc, n| acc * n)
+    xs.fold(1, |acc, n| acc * n)
 }
 
 fn maximum(xs: [i64]) -> Option<i64> {
-    xs |> iter::max
+    xs.max()
 }
 
 let xs: [i64; 9] = #[4, 9, 1, 7, 3, 8, 2, 6, 5]

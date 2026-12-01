@@ -1,0 +1,74 @@
+// A struct or tuple pushed onto a vector as its last use hands its maps,
+// sets, deques, heaps, vectors, and strings to the vector; one read again
+// after the push keeps its own.
+
+struct Entry {
+    id: i64
+    tags: Map<String, i64>
+}
+
+struct Bag {
+    name: String
+    seen: Set<i64>
+    queue: Deque<i64>
+    best: MaxHeap<i64>
+    items: Vec<i64>
+    counts: Map<i64, i64>
+}
+
+fn bag(i: i64) -> Bag {
+    let mut queue = Deque::new()
+    queue.push_back(i)
+    let mut best = MaxHeap::new()
+    best.push(i * 2)
+    Bag { name: f"bag{i}", seen: #{ i }, queue, best, items: #[i, i + 1], counts: { i: i * 10 } }
+}
+
+fn main() {
+    let mut entries: Vec<Entry> = #[]
+    for i in 0..5 {
+        entries.push(Entry { id: i, tags: { "k": i } })
+    }
+    let mut total = 0
+    for e in entries { total += e.id + e.tags["k"] }
+    println(f"entries {entries.len()} total {total}")
+
+    let mut kept: Vec<Entry> = #[]
+    let mut last = Entry { id: 0, tags: {} }
+    for i in 0..3 {
+        let e = Entry { id: i, tags: { "n": i * 3 } }
+        kept.push(e)
+        last = e
+    }
+    last.tags.insert("extra", 1)
+    println(f"kept {kept[2].tags.len()} last {last.tags.len()}")
+
+    let mut bags: Vec<Bag> = #[]
+    for i in 0..4 {
+        if i % 2 == 0 {
+            bags.push(bag(i))
+        } else {
+            let b = bag(i * 100)
+            bags.push(b)
+        }
+    }
+    for b in bags {
+        println(f"{b.name} {b.seen.len()} {b.queue.len()} {b.best.len()} {b.items} {b.counts.len()}")
+    }
+
+    let mut pairs: Vec<(String, Map<String, i64>)> = #[]
+    for i in 0..3 {
+        pairs.push((f"p{i}", { "v": i }))
+    }
+    println(f"pairs {pairs.len()} {pairs[1].0} {pairs[1].1["v"]}")
+
+    let mut sum = 0
+    arena {
+        let mut local: Vec<Entry> = #[]
+        for i in 0..4 {
+            local.push(Entry { id: i, tags: { "a": i } })
+        }
+        for e in local { sum += e.tags["a"] }
+    }
+    println(f"arena {sum}")
+}

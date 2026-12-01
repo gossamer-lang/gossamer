@@ -853,6 +853,9 @@ pub(crate) fn lower_program_full(
             if let Some(tags) = super::operand::tuple_tags_for_ty(tcx, ty) {
                 intrinsics.intern_tuple_tags(module, &tags)?;
             }
+            if let Some(stream) = super::operand::packed_tuple_stream(tcx, ty) {
+                intrinsics.intern_tuple_tags(module, &stream)?;
+            }
         }
     }
 

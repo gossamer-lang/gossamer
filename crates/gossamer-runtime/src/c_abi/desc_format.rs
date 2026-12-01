@@ -56,8 +56,10 @@ unsafe fn render_vec_elem(
         // SAFETY: `elem` addresses one 4-byte element (contract).
         let bits = unsafe { elem.cast::<u32>().read_unaligned() };
         Some(crate::c_abi::vec::f32_bits_to_word(bits))
-    } else if vec.elem_bytes < 8 && matches!(elem_tag, 0 | 1 | 3 | 4) {
-        // The descriptor's tag says whether a narrow integer is signed.
+    } else if vec.elem_bytes < 8 {
+        // A narrow element is a scalar or a fieldless enum's discriminant in
+        // its low bytes; the descriptor's tag says whether an integer is
+        // signed.
         // SAFETY: `elem` addresses one element of `elem_bytes` bytes (contract).
         Some(unsafe { crate::c_abi::desc_cmp::narrow_scalar(elem, vec.elem_bytes, elem_tag == 0) })
     } else {
@@ -68,6 +70,89 @@ unsafe fn render_vec_elem(
         Some(word) => unsafe { render_desc_value(out, (&raw const word).cast(), tags, &mut c) },
         // SAFETY: `elem` is laid out as the element descriptor describes (contract).
         None => unsafe { render_desc_value(out, elem, tags, &mut c) },
+    }
+}
+
+/// Renders the packed tuple at `slot` per the `DESC_PACKED` entry at
+/// `cursor`, advancing past it.
+///
+/// # Safety
+/// `slot` holds the tuple, or one word addressing it, as `storage` says.
+unsafe fn render_packed_tuple(
+    out: &mut String,
+    slot: *const u8,
+    tags: DescStream,
+    cursor: &mut usize,
+    storage: Storage,
+) {
+    let leaves = tags.byte(*cursor + 2) as usize;
+    *cursor += 3;
+    let base: *const u8 = if storage == Storage::Inline {
+        slot
+    } else {
+        // SAFETY: `slot` holds one word, the tuple's boxed address, in by-word storage.
+        let word = unsafe { (slot as *const i64).read_unaligned() };
+        std::ptr::with_exposed_provenance(word as usize)
+    };
+    if base.is_null() {
+        out.push_str("()");
+        // SAFETY: `cursor` addresses the entry's first leaf.
+        unsafe { skip_packed_leaves(tags, cursor, leaves) };
+        return;
+    }
+    out.push('(');
+    for index in 0..leaves {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        let offset = usize::from(tags.u16(*cursor));
+        let kind = tags.byte(*cursor + 2);
+        *cursor += 3;
+        // SAFETY: `base` holds the packed value, and `offset` is one of its leaves.
+        let leaf = unsafe { base.add(offset) };
+        if matches!(
+            kind,
+            gossamer_abi::packed_leaf::NESTED | gossamer_abi::packed_leaf::NICHE
+        ) {
+            // SAFETY: a nested leaf's own descriptor follows and describes the
+            // words at its offset.
+            unsafe { render_desc_storage(out, leaf, tags, cursor, Storage::Inline) };
+        } else {
+            // SAFETY: `leaf` addresses a scalar of the width `kind` names.
+            let (word, tag) = unsafe { packed_leaf_word(leaf, kind) };
+            // SAFETY: `word` is a scalar of the flat kind `tag` names.
+            unsafe { render_tagged_word(out, word, tag) };
+        }
+    }
+    if leaves == 1 {
+        out.push(',');
+    }
+    out.push(')');
+}
+
+/// The word a packed scalar leaf reads as, and the flat tuple tag that
+/// renders it: a signed integer sign-extended, an unsigned one, a `bool`, or
+/// a `char` zero-extended, and a float as its bits.
+///
+/// # Safety
+/// `leaf` addresses a scalar of the width `kind` names.
+unsafe fn packed_leaf_word(leaf: *const u8, kind: u8) -> (i64, u8) {
+    use gossamer_abi::packed_leaf;
+    // SAFETY: `leaf` addresses a scalar of the width `kind` names (contract).
+    unsafe {
+        match kind {
+            packed_leaf::I8 => (i64::from(leaf.cast::<i8>().read_unaligned()), 0),
+            packed_leaf::U8 => (i64::from(leaf.read_unaligned()), 1),
+            packed_leaf::I16 => (i64::from(leaf.cast::<i16>().read_unaligned()), 0),
+            packed_leaf::U16 => (i64::from(leaf.cast::<u16>().read_unaligned()), 1),
+            packed_leaf::I32 => (i64::from(leaf.cast::<i32>().read_unaligned()), 0),
+            packed_leaf::U32 => (i64::from(leaf.cast::<u32>().read_unaligned()), 1),
+            packed_leaf::U64 => (leaf.cast::<i64>().read_unaligned(), 1),
+            packed_leaf::FLOAT => (leaf.cast::<i64>().read_unaligned(), 2),
+            packed_leaf::BOOL => (i64::from(leaf.read_unaligned()), 3),
+            packed_leaf::CHAR => (i64::from(leaf.cast::<u32>().read_unaligned()), 4),
+            _ => (leaf.cast::<i64>().read_unaligned(), 0),
+        }
     }
 }
 
@@ -451,6 +536,12 @@ pub(crate) unsafe fn render_desc_storage(
                 }
             }
         }
+        // A packed value in a rendering stream is a tuple of scalars, each
+        // element at its own offset and width.
+        // SAFETY: `slot` holds the value as `storage` says (this `unsafe fn`'s contract).
+        gossamer_abi::DESC_PACKED => unsafe {
+            render_packed_tuple(out, slot, tags, cursor, storage);
+        },
         gossamer_abi::DESC_VEC => {
             *cursor += 1;
             // SAFETY: `slot` holds one word, the `Vec`'s handle.

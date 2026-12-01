@@ -118,11 +118,29 @@ fn refusal_help(
     out
 }
 
+/// The help for an index of the wrong kind.
+fn index_help(error: &TypeError) -> Option<&'static str> {
+    Some(match error {
+        TypeError::IndexNotInteger { .. } => {
+            "any integer type indexes (`i64`, `i32`, `u8`, ...); convert the value to one, or \
+             use a `Map` to look values up by other keys"
+        }
+        TypeError::NegativeConstIndex { .. } => {
+            "an index of a `Vec`, a slice, or a `String` is in 0..len; read from the end with \
+             `xs[xs.len() - 1]` or `xs.last()`"
+        }
+        _ => return None,
+    })
+}
+
 /// container never calls.
 fn source_rule_help(
     error: &TypeError,
     mut out: gossamer_diagnostics::Diagnostic,
 ) -> gossamer_diagnostics::Diagnostic {
+    if let Some(help) = index_help(error) {
+        return out.with_help(help);
+    }
     match error {
         TypeError::ConstIndexOutOfBounds { len, .. } => {
             out = out.with_help(if *len == 0 {
@@ -1289,6 +1307,20 @@ pub enum TypeError {
         /// The indexed value, as written.
         target: String,
     },
+    /// An index of a `Vec`, a slice, an array, or a `String` is not an
+    /// integer.
+    #[error("an index is an integer, and this one is `{ty}`")]
+    IndexNotInteger {
+        /// The index's type, as rendered.
+        ty: String,
+    },
+    /// A constant index of a `Vec`, a slice, or a `String` is negative, so it
+    /// names no element of any of them.
+    #[error("index {index} is negative, and an index counts from 0")]
+    NegativeConstIndex {
+        /// The index's value.
+        index: String,
+    },
     /// A constant index names no element of a fixed array.
     #[error("index {index} is out of bounds for an array of {len} element(s)")]
     ConstIndexOutOfBounds {
@@ -1686,6 +1718,8 @@ impl TypeError {
             Self::UserIndexWrite { .. } => "user-index-write",
             Self::StaticMutOutsideUnsafe { .. } => "static-mut-outside-unsafe",
             Self::ConstIndexOutOfBounds { .. } => "const-index-out-of-bounds",
+            Self::NegativeConstIndex { .. } => "negative-const-index",
+            Self::IndexNotInteger { .. } => "index-not-integer",
             Self::ConstArithmetic { .. } => "const-arithmetic",
             Self::UnreachableCode => "unreachable-code",
             Self::DuplicateLiteralKey { .. } => "duplicate-literal-key",
@@ -1862,6 +1896,8 @@ impl TypeError {
             Self::DropTypeShape { .. } => "GT0145",
             Self::DropClone { .. } => "GT0146",
             Self::PrecisionOnNonNumber { .. } => "GT0147",
+            Self::NegativeConstIndex { .. } => "GT0148",
+            Self::IndexNotInteger { .. } => "GT0149",
         }
     }
 }
@@ -2877,6 +2913,8 @@ impl TypeDiagnostic {
                 ));
             }
             TypeError::ConstIndexOutOfBounds { .. }
+            | TypeError::NegativeConstIndex { .. }
+            | TypeError::IndexNotInteger { .. }
             | TypeError::HashKeyCustomEq { .. }
             | TypeError::DuplicateLiteralKey { .. }
             | TypeError::UnreachableCode

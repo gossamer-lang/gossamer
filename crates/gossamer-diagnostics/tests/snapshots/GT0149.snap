@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GT0149]: An index of a `Vec`, a slice, an array, or a `String` that is not - here
+--- framed ---
+error[GT0149]: An index of a `Vec`, a slice, an array, or a `String` that is not
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

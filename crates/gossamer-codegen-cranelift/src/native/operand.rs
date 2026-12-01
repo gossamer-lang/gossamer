@@ -193,6 +193,12 @@ pub(super) enum PrintKind {
     /// A `Vec` of tuples formatted via `gos_rt_vec_format_tuple`: the
     /// per-field tag stream each element renders through, and its arity.
     VecTuple(Vec<u8>, i64),
+    /// A `Vec` of packed tuples, rendered through
+    /// `gos_rt_vec_format_desc` with the element's descriptor stream.
+    VecPacked(Vec<u8>),
+    /// A packed tuple, rendered through `gos_rt_tuple_format_desc` with its
+    /// descriptor stream.
+    PackedTuple(Vec<u8>),
     /// `[i64; N]` flat-buffer literal (no GosVec header). Formatted
     /// via `gos_rt_arr_format_i64(ptr, len)`.
     ArrI64(i64),
@@ -328,6 +334,11 @@ fn runtime_ty(tcx: &TyCtxt, mut ty: Ty) -> Ty {
 
 fn tuple_elem_tags(tcx: &TyCtxt, ty: Ty) -> Option<Vec<u8>> {
     let peeled = runtime_ty(tcx, ty);
+    // A packed tuple's elements are not one word each, which a flat tag
+    // stream assumes.
+    if tcx.packed_layout(peeled).is_some() {
+        return None;
+    }
     if let TyKind::Tuple(nested) = tcx.kind_of(peeled) {
         let nested: Vec<Ty> = nested.clone();
         if nested.is_empty() || nested.len() > usize::from(u8::MAX) {
@@ -342,6 +353,20 @@ fn tuple_elem_tags(tcx: &TyCtxt, ty: Ty) -> Option<Vec<u8>> {
     tuple_elem_tag(tcx, ty).map(|tag| vec![tag])
 }
 
+/// The descriptor stream a packed tuple renders through: an empty formatter
+/// table, then its [`gossamer_abi::DESC_PACKED`] descriptor. `None` for a
+/// tuple that keeps one word per element.
+pub(super) fn packed_tuple_stream(tcx: &TyCtxt, ty: Ty) -> Option<Vec<u8>> {
+    let ty = runtime_ty(tcx, ty);
+    if !matches!(tcx.kind_of(ty), TyKind::Tuple(_)) {
+        return None;
+    }
+    let desc = tcx.packed_scalar_desc(ty)?;
+    let mut stream = 0i64.to_le_bytes().to_vec();
+    stream.extend(desc);
+    Some(stream)
+}
+
 /// The tag stream for `ty` when it is a printable tuple, or `None`.
 /// Drives the pre-intern pass, which must place every stream the
 /// parallel phase can ask for into the intrinsic cache first.
@@ -353,7 +378,7 @@ pub(super) fn tuple_tags_for_ty(tcx: &TyCtxt, ty: Ty) -> Option<Vec<u8>> {
     let TyKind::Tuple(elems) = tcx.kind_of(peeled) else {
         return None;
     };
-    if elems.is_empty() {
+    if elems.is_empty() || tcx.packed_layout(peeled).is_some() {
         return None;
     }
     let mut tags = Vec::with_capacity(elems.len());
@@ -393,6 +418,9 @@ fn vec_tuple_kind(tcx: &TyCtxt, elem: Ty, label: &'static str) -> PrintKind {
         TyKind::Tuple(fields) => fields.len(),
         _ => 0,
     };
+    if let Some(stream) = packed_tuple_stream(tcx, elem) {
+        return PrintKind::VecPacked(stream);
+    }
     match tuple_elem_tags(tcx, elem) {
         // The element's own stream starts with the nested marker and count;
         // the renderer takes the per-field tags after them.
@@ -417,7 +445,7 @@ pub(super) fn tuple_tags(tcx: &TyCtxt, body: &Body, operand: &Operand) -> Option
     let TyKind::Tuple(elems) = tcx.kind_of(ty) else {
         return None;
     };
-    if elems.is_empty() {
+    if elems.is_empty() || tcx.packed_layout(ty).is_some() {
         return None;
     }
     let count = elems.len();
@@ -814,7 +842,9 @@ pub(super) fn operand_print_kind(body: &Body, tcx: &TyCtxt, operand: &Operand) -
                 // `format!("{x:?}")` or write their own
                 // stringification.
                 TyKind::Tuple(_) => {
-                    if tuple_tags(tcx, body, operand).is_some() {
+                    if let Some(stream) = packed_tuple_stream(tcx, ty) {
+                        PrintKind::PackedTuple(stream)
+                    } else if tuple_tags(tcx, body, operand).is_some() {
                         PrintKind::Tuple
                     } else {
                         PrintKind::Unsupported("tuple")

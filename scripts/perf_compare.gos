@@ -10,8 +10,7 @@
 // two-column baseline stays readable, and peak RSS begins gating for a
 // row once a three-column entry has been written on main.
 
-use std::{env, fs, process}
-use std::collections::Map
+use {std::{env, fs, process}, std::collections::Map}
 
 /// One row: the reading, and the peak RSS when the baseline carries it.
 struct Row {
@@ -29,7 +28,7 @@ const NO_RSS: i64 = -1
 /// comparing two runs sees the rows where the run wrote them. A name
 /// stated twice keeps its first position and its last reading.
 fn load(path: String) -> (Map<String, Row>, Vec<String>) {
-    let mut rows: Map<String, Row> = Map::new()
+    let mut rows: Map<String, Row> = {}
     let mut order = #[]
     let text = match fs::read_to_string(path) {
         Ok(text) => text
@@ -49,7 +48,7 @@ fn load(path: String) -> (Map<String, Row>, Vec<String>) {
         if !rows.contains_key(name) {
             order.push(name)
         }
-        rows.insert(name, Row { ns: ns, rss: rss })
+        rows.insert(name, Row { ns, rss })
     }
     (rows, order)
 }
@@ -86,7 +85,7 @@ fn main() {
         let calibrated = name.starts_with("bench:")
         let limit_ratio = if calibrated { 1.25 } else { 1.5 }
         let min_delta = if calibrated {
-            max(500, base_row.ns * 5 / 100)
+            500.max(base_row.ns * 5 / 100)
         } else {
             10_000_000
         }

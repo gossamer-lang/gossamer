@@ -1079,16 +1079,66 @@ pub(super) fn lower_intrinsic_call_collections(
                 let elem_slot = i64::try_from(index)
                     .unwrap_or(i64::MAX)
                     .saturating_mul(stride);
-                let key_off = i32::try_from(elem_slot.saturating_mul(8)).unwrap_or(i32::MAX);
-                let val_off =
-                    i32::try_from(elem_slot.saturating_add(value_offset).saturating_mul(8))
-                        .unwrap_or(i32::MAX);
-                let key_val = builder
-                    .ins()
-                    .load(key_cl, MemFlagsData::trusted(), base, key_off);
-                let val_val = builder
-                    .ins()
-                    .load(val_cl, MemFlagsData::trusted(), base, val_off);
+                let (key_val, val_val) = match tcx.packed_layout(elem) {
+                    // A packed pair holds its key and value at their own
+                    // offsets and widths, each read widened to a word.
+                    Some(layout) => {
+                        let at = elem_slot.saturating_mul(8);
+                        let mut read = |field: usize, ty: Ty| {
+                            let off = i32::try_from(
+                                at.saturating_add(i64::from(layout.field_offsets[field])),
+                            )
+                            .unwrap_or(i32::MAX);
+                            let narrow = tcx.narrow_int_storage(ty).or(match tcx.kind_of(ty) {
+                                TyKind::Bool => Some((1, false)),
+                                TyKind::Char => Some((4, false)),
+                                _ => None,
+                            });
+                            match narrow {
+                                Some((bytes, signed)) => {
+                                    let storage = match bytes {
+                                        1 => types::I8,
+                                        2 => types::I16,
+                                        _ => types::I32,
+                                    };
+                                    let raw = builder.ins().load(
+                                        storage,
+                                        MemFlagsData::trusted(),
+                                        base,
+                                        off,
+                                    );
+                                    if signed {
+                                        builder.ins().sextend(types::I64, raw)
+                                    } else {
+                                        builder.ins().uextend(types::I64, raw)
+                                    }
+                                }
+                                None => builder.ins().load(
+                                    types::I64,
+                                    MemFlagsData::trusted(),
+                                    base,
+                                    off,
+                                ),
+                            }
+                        };
+                        (read(0, *key_ty), read(1, *val_ty))
+                    }
+                    None => {
+                        let key_off =
+                            i32::try_from(elem_slot.saturating_mul(8)).unwrap_or(i32::MAX);
+                        let val_off =
+                            i32::try_from(elem_slot.saturating_add(value_offset).saturating_mul(8))
+                                .unwrap_or(i32::MAX);
+                        (
+                            builder
+                                .ins()
+                                .load(key_cl, MemFlagsData::trusted(), base, key_off),
+                            builder
+                                .ins()
+                                .load(val_cl, MemFlagsData::trusted(), base, val_off),
+                        )
+                    }
+                };
                 // Each insert consumes a share of the strings it is handed, and
                 // the array keeps the shares it holds, so the insert is handed
                 // shares of its own.

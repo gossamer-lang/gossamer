@@ -221,6 +221,7 @@ pub(super) fn type_is_zero_sized(tcx: &TyCtxt, ty: Ty) -> bool {
 
 pub(super) fn type_slot_count(tcx: &TyCtxt, ty: Ty) -> u32 {
     match tcx.kind_of(ty).clone() {
+        TyKind::Tuple(_) if let Some(layout) = tcx.packed_layout(ty) => layout.size / 8,
         TyKind::Tuple(elems) => elems
             .iter()
             .map(|t| type_slot_count(tcx, *t))
@@ -349,6 +350,9 @@ pub(super) fn operand_elem_slots(
 pub(super) fn field_byte_offset(tcx: &TyCtxt, ty: Ty, idx: u32) -> u32 {
     let target = idx as usize;
     match tcx.kind_of(ty).clone() {
+        TyKind::Tuple(_) if let Some(layout) = tcx.packed_layout(ty) => {
+            layout.field_offsets.get(target).copied().unwrap_or(0)
+        }
         TyKind::Tuple(elems) => elems
             .iter()
             .take(target)
@@ -389,6 +393,19 @@ pub(super) fn packed_scalar_storage(tcx: &TyCtxt, ty: Ty) -> ir::Type {
         TyKind::Int(IntTy::I16 | IntTy::U16) => types::I16,
         TyKind::Char | TyKind::Int(IntTy::I32 | IntTy::U32) => types::I32,
         TyKind::Float(_) => types::F64,
+        _ => match tcx.narrow_int_storage(ty) {
+            Some((bytes, _)) => cl_int_of_bytes(bytes),
+            None => types::I64,
+        },
+    }
+}
+
+/// The Cranelift integer type `bytes` wide, for a narrow field's storage.
+fn cl_int_of_bytes(bytes: u32) -> ir::Type {
+    match bytes {
+        1 => types::I8,
+        2 => types::I16,
+        4 => types::I32,
         _ => types::I64,
     }
 }
@@ -414,19 +431,8 @@ pub(super) fn packed_integer_field(
         parent_ty = *inner;
     }
     tcx.packed_layout(parent_ty)?;
-    match tcx.kind_of(field_ty_at(tcx, parent_ty, *idx)?) {
-        TyKind::Int(
-            int_ty @ (IntTy::I8 | IntTy::U8 | IntTy::I16 | IntTy::U16 | IntTy::I32 | IntTy::U32),
-        ) => {
-            let storage = match int_ty {
-                IntTy::I8 | IntTy::U8 => types::I8,
-                IntTy::I16 | IntTy::U16 => types::I16,
-                _ => types::I32,
-            };
-            Some((storage, !int_ty_is_unsigned(*int_ty)))
-        }
-        _ => None,
-    }
+    let (bytes, signed) = tcx.narrow_int_storage(field_ty_at(tcx, parent_ty, *idx)?)?;
+    Some((cl_int_of_bytes(bytes), signed))
 }
 
 pub(super) fn field_ty_at(tcx: &TyCtxt, ty: Ty, idx: u32) -> Option<Ty> {

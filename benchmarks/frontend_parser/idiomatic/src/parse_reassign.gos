@@ -2,9 +2,11 @@
 // `gossamer_ast`'s `VisitorMut` walk reaches each expression, statement,
 // pattern, type, and item: a node takes its id before its children.
 
-use ast::{ArrayExpr, Block, ClosureParam, EnumDecl, EnumVariant, Expr, ExprKind, FnDecl, FnParam, GenericArg, ImplDecl, ImplItem, Item, ItemKind, MatchArm, ModBody, ModDecl, PathExpr, PathSegment, Pattern, PatternKind, SelectArm, SelectOp, Stmt, StmtKind, StructBody, StructExprField, StructField, TraitDecl, TraitItem, TupleField, Type, TypeKind, TypePath, TypePathSegment}
-use parse
-use parse::Parser
+use {
+    ast::{ArrayExpr, Block, ClosureParam, EnumDecl, EnumVariant, Expr, ExprKind, FnDecl, FnParam, GenericArg, ImplDecl, ImplItem, Item, ItemKind, MatchArm, ModBody, ModDecl, PathExpr, PathSegment, Pattern, PatternKind, SelectArm, SelectOp, Stmt, StmtKind, StructBody, StructExprField, StructField, TraitDecl, TraitItem, TupleField, Type, TypeKind, TypePath, TypePathSegment}
+    parse
+    parse::Parser
+}
 
 pub fn expr(p: &mut Parser, e: Expr) -> Expr {
     let id = parse::alloc(p)
@@ -13,9 +15,9 @@ pub fn expr(p: &mut Parser, e: Expr) -> Expr {
         ExprKind::ExprBlock(b) => ExprKind::ExprBlock(block(p, b)),
         ExprKind::Unsafe(b) => ExprKind::Unsafe(block(p, b)),
         ExprKind::Try(inner) => ExprKind::Try(expr(p, inner)),
-        ExprKind::Unary { op, operand } => ExprKind::Unary { op: op, operand: expr(p, operand) },
-        ExprKind::FieldAccess { receiver, field } => ExprKind::FieldAccess { receiver: expr(p, receiver), field: field },
-        ExprKind::Loop { label, body } => ExprKind::Loop { label: label, body: expr(p, body) },
+        ExprKind::Unary { op, operand } => ExprKind::Unary { op, operand: expr(p, operand) },
+        ExprKind::FieldAccess { receiver, field } => ExprKind::FieldAccess { receiver: expr(p, receiver), field },
+        ExprKind::Loop { label, body } => ExprKind::Loop { label, body: expr(p, body) },
         ExprKind::Tuple(items) => ExprKind::Tuple(exprs(p, items)),
         ExprKind::MapLiteral(items) => ExprKind::MapLiteral(exprs(p, items)),
         ExprKind::SetLiteral(items) => ExprKind::SetLiteral(exprs(p, items)),
@@ -34,7 +36,7 @@ pub fn expr(p: &mut Parser, e: Expr) -> Expr {
         }
         ExprKind::MethodCall { receiver, name, name_span, desugared_from, generics, args } => {
             let r = expr(p, receiver)
-            ExprKind::MethodCall { receiver: r, name: name, name_span: name_span, desugared_from: desugared_from, generics: generics, args: exprs(p, args) }
+            ExprKind::MethodCall { receiver: r, name, name_span, desugared_from, generics, args: exprs(p, args) }
         }
         ExprKind::Index { base, index } => {
             let b = expr(p, base)
@@ -42,15 +44,15 @@ pub fn expr(p: &mut Parser, e: Expr) -> Expr {
         }
         ExprKind::Binary { op, lhs, rhs } => {
             let l = expr(p, lhs)
-            ExprKind::Binary { op: op, lhs: l, rhs: expr(p, rhs) }
+            ExprKind::Binary { op, lhs: l, rhs: expr(p, rhs) }
         }
         ExprKind::Assign { op, place, value } => {
             let pl = expr(p, place)
-            ExprKind::Assign { op: op, place: pl, value: expr(p, value) }
+            ExprKind::Assign { op, place: pl, value: expr(p, value) }
         }
         ExprKind::Cast { value, ty, wrapping } => {
             let v = expr(p, value)
-            ExprKind::Cast { value: v, ty: type_(p, ty), wrapping: wrapping }
+            ExprKind::Cast { value: v, ty: type_(p, ty), wrapping }
         }
         ExprKind::If { condition, then_branch, else_branch } => {
             let c = expr(p, condition)
@@ -70,18 +72,18 @@ pub fn expr(p: &mut Parser, e: Expr) -> Expr {
                     Some(g) => Some(expr(p, g)),
                     None => None,
                 }
-                out.push(MatchArm { pattern: pat, guard: guard, body: expr(p, arm.body) })
+                out.push(MatchArm { pattern: pat, guard, body: expr(p, arm.body) })
             }
             ExprKind::Match { scrutinee: s, arms: out }
         }
         ExprKind::While { label, condition, body } => {
             let c = expr(p, condition)
-            ExprKind::While { label: label, condition: c, body: expr(p, body) }
+            ExprKind::While { label, condition: c, body: expr(p, body) }
         }
         ExprKind::For { label, pattern: pat, iter, body } => {
             let pt = pattern(p, pat)
             let it = expr(p, iter)
-            ExprKind::For { label: label, pattern: pt, iter: it, body: expr(p, body) }
+            ExprKind::For { label, pattern: pt, iter: it, body: expr(p, body) }
         }
         ExprKind::Closure { params, ret, body } => {
             let mut out: Vec<ClosureParam> = #[]
@@ -91,7 +93,7 @@ pub fn expr(p: &mut Parser, e: Expr) -> Expr {
                     Some(t) => Some(type_(p, t)),
                     None => None,
                 }
-                out.push(ClosureParam { pattern: pt, ty: ty })
+                out.push(ClosureParam { pattern: pt, ty })
             }
             let r = match ret {
                 Some(t) => Some(type_(p, t)),
@@ -100,17 +102,17 @@ pub fn expr(p: &mut Parser, e: Expr) -> Expr {
             ExprKind::Closure { params: out, ret: r, body: expr(p, body) }
         }
         ExprKind::Return(value) => ExprKind::Return(opt_expr(p, value)),
-        ExprKind::Break { label, value } => ExprKind::Break { label: label, value: opt_expr(p, value) },
+        ExprKind::Break { label, value } => ExprKind::Break { label, value: opt_expr(p, value) },
         ExprKind::Struct { path, fields, base, syntax } => {
             let mut out: Vec<StructExprField> = #[]
             for f in fields {
                 out.push(StructExprField { name: f.name, value: opt_expr(p, f.value) })
             }
-            ExprKind::Struct { path: path, fields: out, base: opt_expr(p, base), syntax: syntax }
+            ExprKind::Struct { path, fields: out, base: opt_expr(p, base), syntax }
         }
         ExprKind::Range { start, end, kind } => {
             let s = opt_expr(p, start)
-            ExprKind::Range { start: s, end: opt_expr(p, end), kind: kind }
+            ExprKind::Range { start: s, end: opt_expr(p, end), kind }
         }
         other => other,
     }
@@ -154,7 +156,7 @@ fn select_arm(p: &mut Parser, arm: SelectArm) -> SelectArm {
         }
         SelectOp::Default => SelectOp::Default,
     }
-    SelectArm { op: op, body: expr(p, arm.body) }
+    SelectArm { op, body: expr(p, arm.body) }
 }
 
 pub fn block(p: &mut Parser, b: Block) -> Block {
@@ -163,7 +165,7 @@ pub fn block(p: &mut Parser, b: Block) -> Block {
         stmts.push(stmt(p, s))
     }
     let tail = opt_expr(p, b.tail)
-    Block { stmts: stmts, tail: tail, synthetic: b.synthetic, kind: b.kind }
+    Block { stmts, tail, synthetic: b.synthetic, kind: b.kind }
 }
 
 fn stmt(p: &mut Parser, s: Stmt) -> Stmt {
@@ -177,7 +179,7 @@ fn stmt(p: &mut Parser, s: Stmt) -> Stmt {
             }
             StmtKind::Let { pattern: pt, ty: t, init: opt_expr(p, init) }
         }
-        StmtKind::StmtExpr { expr: e, has_semi } => StmtKind::StmtExpr { expr: expr(p, e), has_semi: has_semi },
+        StmtKind::StmtExpr { expr: e, has_semi } => StmtKind::StmtExpr { expr: expr(p, e), has_semi },
         StmtKind::Defer(e) => StmtKind::Defer(expr(p, e)),
         StmtKind::StmtItem(i) => StmtKind::StmtItem(item(p, i)),
     }
@@ -200,7 +202,7 @@ fn path_expr(p: &mut Parser, path: PathExpr) -> PathExpr {
     for s in path.segments {
         segments.push(PathSegment { name: s.name, generics: generic_args(p, s.generics) })
     }
-    PathExpr { segments: segments }
+    PathExpr { segments }
 }
 
 fn type_path(p: &mut Parser, path: TypePath) -> TypePath {
@@ -208,7 +210,7 @@ fn type_path(p: &mut Parser, path: TypePath) -> TypePath {
     for s in path.segments {
         segments.push(TypePathSegment { name: s.name, generics: generic_args(p, s.generics), assoc_bindings: s.assoc_bindings })
     }
-    TypePath { segments: segments }
+    TypePath { segments }
 }
 
 fn type_(p: &mut Parser, t: Type) -> Type {
@@ -227,7 +229,7 @@ fn type_(p: &mut Parser, t: Type) -> Type {
             TypeKind::Array { elem: e, len: expr(p, len) }
         }
         TypeKind::Slice(elem) => TypeKind::Slice(type_(p, elem)),
-        TypeKind::Ref { mutability, inner } => TypeKind::Ref { mutability: mutability, inner: type_(p, inner) },
+        TypeKind::Ref { mutability, inner } => TypeKind::Ref { mutability, inner: type_(p, inner) },
         TypeKind::Fn { kind, params, ret } => {
             let mut out: Vec<Type> = #[]
             for x in params {
@@ -237,7 +239,7 @@ fn type_(p: &mut Parser, t: Type) -> Type {
                 Some(x) => Some(type_(p, x)),
                 None => None,
             }
-            TypeKind::Fn { kind: kind, params: out, ret: r }
+            TypeKind::Fn { kind, params: out, ret: r }
         }
         other => other,
     }
@@ -260,7 +262,7 @@ fn pattern(p: &mut Parser, pat: Pattern) -> Pattern {
                 Some(x) => Some(pattern(p, x)),
                 None => None,
             }
-            PatternKind::PatternIdent { mutability: mutability, name: name, subpattern: sub }
+            PatternKind::PatternIdent { mutability, name, subpattern: sub }
         }
         PatternKind::Path(path) => PatternKind::Path(type_path(p, path)),
         PatternKind::Tuple(items) => PatternKind::Tuple(patterns(p, items)),
@@ -282,10 +284,10 @@ fn pattern(p: &mut Parser, pat: Pattern) -> Pattern {
                 }
                 out.push(ast::FieldPattern { name: f.name, pattern: sub })
             }
-            PatternKind::Struct { path: path, fields: out, rest: rest }
+            PatternKind::Struct { path, fields: out, rest }
         }
-        PatternKind::TupleStruct { path, elems } => PatternKind::TupleStruct { path: path, elems: patterns(p, elems) },
-        PatternKind::Ref { mutability, inner } => PatternKind::Ref { mutability: mutability, inner: pattern(p, inner) },
+        PatternKind::TupleStruct { path, elems } => PatternKind::TupleStruct { path, elems: patterns(p, elems) },
+        PatternKind::Ref { mutability, inner } => PatternKind::Ref { mutability, inner: pattern(p, inner) },
         other => other,
     }
     parse::mk_pat(id, pat.span, kind)
@@ -323,11 +325,11 @@ fn item(p: &mut Parser, it: Item) -> Item {
                             Some(x) => Some(type_(p, x)),
                             None => None,
                         }
-                        TraitItem::TraitItemType { attrs: attrs, name: name, bounds: bounds, default: df }
+                        TraitItem::TraitItemType { attrs, name, bounds, default: df }
                     }
                     TraitItem::Const { attrs, name, ty, default } => {
                         let t = type_(p, ty)
-                        TraitItem::Const { attrs: attrs, name: name, ty: t, default: opt_expr(p, default) }
+                        TraitItem::Const { attrs, name, ty: t, default: opt_expr(p, default) }
                     }
                 })
             }
@@ -341,10 +343,10 @@ fn item(p: &mut Parser, it: Item) -> Item {
             for ii in d.items {
                 items.push(match ii {
                     ImplItem::Fn(f) => ImplItem::Fn(fn_decl(p, f)),
-                    ImplItem::ImplItemType { attrs, name, ty } => ImplItem::ImplItemType { attrs: attrs, name: name, ty: type_(p, ty) },
+                    ImplItem::ImplItemType { attrs, name, ty } => ImplItem::ImplItemType { attrs, name, ty: type_(p, ty) },
                     ImplItem::Const { attrs, name, ty, value } => {
                         let t = type_(p, ty)
-                        ImplItem::Const { attrs: attrs, name: name, ty: t, value: expr(p, value) }
+                        ImplItem::Const { attrs, name, ty: t, value: expr(p, value) }
                     }
                 })
             }
@@ -379,11 +381,11 @@ fn item(p: &mut Parser, it: Item) -> Item {
                 }
                 ModBody::External => ModBody::External,
             }
-            ItemKind::Mod(ModDecl { name: decl.name, body: body })
+            ItemKind::Mod(ModDecl { name: decl.name, body })
         }
         other => other,
     }
-    Item { id: id, span: it.span, attrs: it.attrs, visibility: it.visibility, kind: kind }
+    Item { id, span: it.span, attrs: it.attrs, visibility: it.visibility, kind }
 }
 
 fn struct_body(p: &mut Parser, body: StructBody) -> StructBody {
@@ -417,7 +419,7 @@ fn fn_decl(p: &mut Parser, decl: FnDecl) -> FnDecl {
         params.push(match param {
             FnParam::Typed { pattern: pat, ty, is_comptime, default } => {
                 let pt = pattern(p, pat)
-                FnParam::Typed { pattern: pt, ty: type_(p, ty), is_comptime: is_comptime, default: default }
+                FnParam::Typed { pattern: pt, ty: type_(p, ty), is_comptime, default }
             }
             other => other,
         })

@@ -222,6 +222,8 @@ fn flat_receiver_len(value: &Value) -> usize {
         Value::InlineByteArray(values) => values.len(),
         Value::ByteVec(values) => values.len(),
         Value::FloatVec(values) => values.len(),
+        Value::CharVec(values) => values.len(),
+        Value::BoolVec(values) => values.len(),
         _ => 0,
     }
 }
@@ -1824,7 +1826,12 @@ impl Vm {
                                         if let Value::String(k) = &registers[key_reg as usize] {
                                             let mut guard = map.lock();
                                             let new_val = if let Some(slot) = guard.get_mut(k) {
-                                                *slot += by;
+                                                *slot = crate::builtins::counter_sum(
+                                                    *slot,
+                                                    by,
+                                                    i64::MIN,
+                                                    i64::MAX,
+                                                )?;
                                                 *slot
                                             } else {
                                                 guard.insert(k.clone(), by);
@@ -1838,7 +1845,12 @@ impl Vm {
                                     Value::IntMap(map) => {
                                         if let Value::Int(k) = &registers[key_reg as usize] {
                                             let mut guard = map.lock();
-                                            let new_val = guard.get(k).copied().unwrap_or(0) + by;
+                                            let new_val = crate::builtins::counter_sum(
+                                                guard.get(k).copied().unwrap_or(0),
+                                                by,
+                                                i64::MIN,
+                                                i64::MAX,
+                                            )?;
                                             guard.insert(*k, new_val);
                                             Some(Value::Int(new_val))
                                         } else {
@@ -1848,10 +1860,16 @@ impl Vm {
                                     Value::Map(map) => {
                                         let key = MapKey::from_value(&registers[key_reg as usize]);
                                         let mut guard = map.lock();
-                                        let new_val = match guard.get(&key) {
-                                            Some(Value::Int(v)) => v + by,
-                                            _ => by,
+                                        let count = match guard.get(&key) {
+                                            Some(Value::Int(v)) => *v,
+                                            _ => 0,
                                         };
+                                        let new_val = crate::builtins::counter_sum(
+                                            count,
+                                            by,
+                                            i64::MIN,
+                                            i64::MAX,
+                                        )?;
                                         guard.insert(key, Value::Int(new_val));
                                         Some(Value::Int(new_val))
                                     }
@@ -2266,48 +2284,6 @@ impl Vm {
                                     }
                                 }
                             }
-                            Op::MapInc {
-                                dst,
-                                map_reg,
-                                key_reg,
-                                by_reg,
-                            } => {
-                                // Fused `m.insert(k, m.get_or(k, 0) + by)`. The
-                                // compiler only emits this op for receivers
-                                // statically typed `HashMap`, so the fast arm
-                                // is the only one that runs in practice. The
-                                // generic arm handles polymorphic-by-promotion
-                                // value shapes (i.e. a slot already holding
-                                // something other than `Value::Int`) by going
-                                // through the normal `bin_arith` path.
-                                let result = if let Value::Map(map) = &registers[map_reg as usize] {
-                                    let key = MapKey::from_value(&registers[key_reg as usize]);
-                                    let by_val = &registers[by_reg as usize];
-                                    let mut guard = map.lock();
-                                    let entry = guard.get_or_insert_with(key, || Value::Int(0));
-                                    if let (Value::Int(cur), Value::Int(b)) = (&*entry, by_val) {
-                                        *entry = Value::Int(*cur + *b);
-                                    } else {
-                                        let cur = entry.clone();
-                                        let sum = bin_arith(
-                                            &cur,
-                                            by_val,
-                                            i64::wrapping_add,
-                                            |a, b| a + b,
-                                            "+",
-                                        )?;
-                                        *entry = sum;
-                                    }
-                                    let cloned = Arc::clone(map);
-                                    drop(guard);
-                                    Value::Map(cloned)
-                                } else {
-                                    // Receiver isn't a Map (shouldn't happen for
-                                    // a HashMap-typed receiver, but stay total).
-                                    registers[map_reg as usize].clone()
-                                };
-                                registers[dst as usize] = result;
-                            }
                             Op::IndexGet { dst, base, index } => {
                                 let b = &registers[base as usize];
                                 let i = &registers[index as usize];
@@ -2598,6 +2574,8 @@ impl Vm {
                                     Value::InlineByteArray(data) => data.len() as i64,
                                     Value::ByteVec(data) => data.len() as i64,
                                     Value::FloatVec(data) => data.len() as i64,
+                                    Value::CharVec(data) => data.len() as i64,
+                                    Value::BoolVec(data) => data.len() as i64,
                                     _ => 0,
                                 };
                                 if idx < 0 || idx > len {
@@ -2670,6 +2648,16 @@ impl Vm {
                                             v.insert(idx as usize, f);
                                         }
                                     }
+                                    Value::CharVec(data) => {
+                                        if let Value::Char(c) = new_value {
+                                            Arc::make_mut(data).insert(idx as usize, c);
+                                        }
+                                    }
+                                    Value::BoolVec(data) => {
+                                        if let Value::Bool(c) = new_value {
+                                            Arc::make_mut(data).insert(idx as usize, c);
+                                        }
+                                    }
                                     _ => {}
                                 }
                                 registers[dst as usize] = Value::variant("Ok", vec![Value::Unit]);
@@ -2695,6 +2683,8 @@ impl Vm {
                                     Value::InlineByteArray(values) => values.len(),
                                     Value::ByteVec(values) => values.len(),
                                     Value::FloatVec(values) => values.len(),
+                                    Value::CharVec(values) => values.len(),
+                                    Value::BoolVec(values) => values.len(),
                                     _ => {
                                         return Err(RuntimeError::Type(
                                             "VecSwapDiscard: unsupported receiver".to_string(),
@@ -2725,6 +2715,8 @@ impl Vm {
                                     }
                                     Value::ByteVec(values) => Arc::make_mut(values).swap(a, b),
                                     Value::FloatVec(values) => Arc::make_mut(values).swap(a, b),
+                                    Value::CharVec(values) => Arc::make_mut(values).swap(a, b),
+                                    Value::BoolVec(values) => Arc::make_mut(values).swap(a, b),
                                     _ => unreachable!("validated Vec swap receiver"),
                                 }
                             }
@@ -2737,6 +2729,8 @@ impl Vm {
                                     Value::InlineByteArray(data) => data.len() as i64,
                                     Value::ByteVec(data) => data.len() as i64,
                                     Value::FloatVec(data) => data.len() as i64,
+                                    Value::CharVec(data) => data.len() as i64,
+                                    Value::BoolVec(data) => data.len() as i64,
                                     _ => 0,
                                 };
                                 if idx < 0 || idx >= len {
@@ -2776,6 +2770,14 @@ impl Vm {
                                         let v = Arc::make_mut(data);
                                         v.remove(idx);
                                     }
+                                    Value::CharVec(data) => {
+                                        let v = Arc::make_mut(data);
+                                        v.remove(idx);
+                                    }
+                                    Value::BoolVec(data) => {
+                                        let v = Arc::make_mut(data);
+                                        v.remove(idx);
+                                    }
                                     _ => {}
                                 }
                             }
@@ -2792,6 +2794,8 @@ impl Vm {
                                     Value::InlineByteArray(data) => data.len() as i64,
                                     Value::ByteVec(data) => data.len() as i64,
                                     Value::FloatVec(data) => data.len() as i64,
+                                    Value::CharVec(data) => data.len() as i64,
+                                    Value::BoolVec(data) => data.len() as i64,
                                     _ => 0,
                                 };
                                 if idx < 0 || idx >= len {
@@ -2833,6 +2837,14 @@ impl Vm {
                                     Value::FloatVec(data) => {
                                         let v = Arc::make_mut(data);
                                         Value::Float(v.remove(idx as usize))
+                                    }
+                                    Value::CharVec(data) => {
+                                        let v = Arc::make_mut(data);
+                                        Value::Char(v.remove(idx as usize))
+                                    }
+                                    Value::BoolVec(data) => {
+                                        let v = Arc::make_mut(data);
+                                        Value::Bool(v.remove(idx as usize))
                                     }
                                     _ => {
                                         return Err(RuntimeError::Type(
@@ -4097,10 +4109,11 @@ impl Vm {
                                 end_i,
                                 target,
                             } => unsafe {
-                                let next =
-                                    (*ints.get_unchecked(counter_i as usize)).wrapping_add(1);
-                                *ints.get_unchecked_mut(counter_i as usize) = next;
-                                if next <= *ints.get_unchecked(end_i as usize) {
+                                // An inclusive range ends on its last element,
+                                // so one ending at `i64::MAX` never steps past it.
+                                let current = *ints.get_unchecked(counter_i as usize);
+                                if current < *ints.get_unchecked(end_i as usize) {
+                                    *ints.get_unchecked_mut(counter_i as usize) = current + 1;
                                     poll_vm_backedge(&mut preempt_countdown);
                                     pc = target;
                                 }
@@ -5173,27 +5186,6 @@ impl Vm {
                                         crate::value::dense_map_with_capacity(capacity),
                                     )));
                             }
-                            Op::IntMapInc {
-                                dst_i,
-                                map_reg,
-                                key_i,
-                                by_i,
-                            } => unsafe {
-                                let key = *ints.get_unchecked(key_i as usize);
-                                let by = *ints.get_unchecked(by_i as usize);
-                                let m = registers.get_unchecked(map_reg as usize);
-                                let Value::IntMap(map) = m else {
-                                    return Err(RuntimeError::Type(
-                                        "IntMapInc: receiver lost typed invariant".to_string(),
-                                    ));
-                                };
-                                let mut guard = map.lock();
-                                let entry = guard.entry(key).or_insert(0);
-                                *entry += by;
-                                let post = *entry;
-                                drop(guard);
-                                *ints.get_unchecked_mut(dst_i as usize) = post;
-                            },
                             Op::IntMapGetOr {
                                 dst_i,
                                 map_reg,
@@ -5347,6 +5339,16 @@ fn promote_scalar_push(recv: &Value, new_value: &Value) -> Option<Value> {
             let mut data = Vec::with_capacity(items.capacity().max(1));
             data.push(*f);
             Some(Value::FloatVec(Arc::new(data)))
+        }
+        (Value::Array(items), Value::Char(c)) if items.is_empty() => {
+            let mut data = Vec::with_capacity(items.capacity().max(1));
+            data.push(*c);
+            Some(Value::CharVec(Arc::new(data)))
+        }
+        (Value::Array(items), Value::Bool(b)) if items.is_empty() => {
+            let mut data = Vec::with_capacity(items.capacity().max(1));
+            data.push(*b);
+            Some(Value::BoolVec(Arc::new(data)))
         }
         (Value::IntArray(data), Value::Float(f)) => {
             let mut wide = Vec::with_capacity(data.capacity().max(data.len() + 1));
@@ -5596,6 +5598,28 @@ pub(super) fn index_set_value(b: &mut Value, raw: i64, new_value: Value) -> Runt
                 }
             }
         }
+        Value::CharVec(data) => {
+            if raw < 0 || raw as usize >= data.len() {
+                return Err(crate::vm::index_oob_panic(raw, data.len()));
+            }
+            let Value::Char(c) = new_value else {
+                return Err(RuntimeError::Type(
+                    "IndexSet on a char vector expects a char value".to_string(),
+                ));
+            };
+            Arc::make_mut(data)[raw as usize] = c;
+        }
+        Value::BoolVec(data) => {
+            if raw < 0 || raw as usize >= data.len() {
+                return Err(crate::vm::index_oob_panic(raw, data.len()));
+            }
+            let Value::Bool(c) = new_value else {
+                return Err(RuntimeError::Type(
+                    "IndexSet on a char vector expects a char value".to_string(),
+                ));
+            };
+            Arc::make_mut(data)[raw as usize] = c;
+        }
         // An array of structs whose fields are all floats keeps them flat,
         // `stride` per element; a whole element is stored field by field.
         Value::FloatArray(fa) if fa.stride > 0 => {
@@ -5661,6 +5685,14 @@ pub(super) fn vec_resize_value(recv: &mut Value, new_len: usize, fill: Value) ->
             Arc::make_mut(data).resize(new_len, *f);
             return Ok(());
         }
+        (Value::CharVec(data), Value::Char(c)) => {
+            Arc::make_mut(data).resize(new_len, *c);
+            return Ok(());
+        }
+        (Value::BoolVec(data), Value::Bool(c)) => {
+            Arc::make_mut(data).resize(new_len, *c);
+            return Ok(());
+        }
         (Value::ByteVec(data), Value::Int(n)) => {
             Arc::make_mut(data).resize(new_len, *n as u8);
             return Ok(());
@@ -5707,6 +5739,16 @@ pub(super) fn vec_push_value(recv: &mut Value, new_value: Value) {
             Value::Int(n) => Arc::make_mut(data).push(n as f64),
             _ => {}
         },
+        Value::CharVec(data) => {
+            if let Value::Char(c) = new_value {
+                Arc::make_mut(data).push(c);
+            }
+        }
+        Value::BoolVec(data) => {
+            if let Value::Bool(c) = new_value {
+                Arc::make_mut(data).push(c);
+            }
+        }
         _ => {}
     }
 }
@@ -5727,6 +5769,8 @@ fn vec_swap_value(v: &mut Value, a: i64, b: i64) -> RuntimeResult<()> {
         Value::InlineByteArray(values) => values.len(),
         Value::ByteVec(values) => values.len(),
         Value::FloatVec(values) => values.len(),
+        Value::CharVec(values) => values.len(),
+        Value::BoolVec(values) => values.len(),
         _ => 0,
     };
     let in_bounds = |index: i64| usize::try_from(index).is_ok_and(|index| index < len);
@@ -5749,6 +5793,8 @@ fn vec_swap_value(v: &mut Value, a: i64, b: i64) -> RuntimeResult<()> {
         }
         Value::ByteVec(values) => Arc::make_mut(values).swap(a, b),
         Value::FloatVec(values) => Arc::make_mut(values).swap(a, b),
+        Value::CharVec(values) => Arc::make_mut(values).swap(a, b),
+        Value::BoolVec(values) => Arc::make_mut(values).swap(a, b),
         _ => {}
     }
     Ok(())
@@ -5764,6 +5810,8 @@ fn vec_pop_value(v: &mut Value) -> Value {
         Value::InlineByteArray(data) => !data.is_empty(),
         Value::ByteVec(data) => !data.is_empty(),
         Value::FloatVec(data) => !data.is_empty(),
+        Value::CharVec(data) => !data.is_empty(),
+        Value::BoolVec(data) => !data.is_empty(),
         _ => false,
     };
     if has_item {
@@ -5788,6 +5836,8 @@ fn vec_pop_value(v: &mut Value) -> Value {
             .pop()
             .map(|value| Value::Int(i64::from(value))),
         Value::FloatVec(data) => Arc::make_mut(data).pop().map(Value::Float),
+        Value::CharVec(data) => Arc::make_mut(data).pop().map(Value::Char),
+        Value::BoolVec(data) => Arc::make_mut(data).pop().map(Value::Bool),
         _ => None,
     };
     match popped {

@@ -413,6 +413,71 @@ pub const REGISTRY: &[(&str, &str)] = &[
             also does other work, such as writing a file, is not reported.",
     ),
     (
+        "GL0071",
+        "A call of a `std::iter` function that is the method of the same name on\n\
+            its first argument: `iter::map(xs, f)` is `xs.map(f)`, and\n\
+            `xs |> |v| iter::filter(v, p)` is `xs.filter(p)`. The language\n\
+            writes these pipelines one way, as method chains, so a reader\n\
+            meets one vocabulary. `iter::range(a, b)` is `(a..b).collect()`.\n\
+            `gos check --fix` rewrites each call. The `iter::` spellings are\n\
+            to be removed in a later release; `iter::once`, `iter::empty`,\n\
+            `iter::repeat`, `iter::sort_by`, and `iter::sort_by_key`, which have\n\
+            no method twin, stay.",
+    ),
+    (
+        "GL0072",
+        "`max`, `min`, or `clamp` written as a free function: `max(a, b)`,\n\
+            `math::max(x, y)`. Each is a method of the value it bounds,\n\
+            `a.max(b)`, `x.clamp(lo, hi)`, which works on every number type,\n\
+            where `math::max` takes only `f64`. `gos check --fix` rewrites each\n\
+            call.",
+    ),
+    (
+        "GL0073",
+        "`to_json(v)` or `from_json::<T>(text)` (and the TOML and YAML twins),\n\
+            the prelude names for `json::encode(v)` and `json::decode::<T>(text)`.\n\
+            The language spells serde one way, through the format's module.\n\
+            `gos check --fix` rewrites a call in a file that imports the module.",
+    ),
+    (
+        "GL0074",
+        "An empty `Vec`, `Map`, or `Set` built with `Vec::new()`, `Map::new()`,\n\
+            or `Set::new()`. Each has a literal, `#[]`, `{}`, and `#{}`, which is\n\
+            the one spelling of an empty one. `with_capacity` asks for something\n\
+            more and is not reported, nor is `T::new()` of a collection with no\n\
+            literal (`Queue`, `Stack`, `Deque`, the heaps, the `BTree` types).",
+    ),
+    (
+        "GL0075",
+        "A collection's method called through its type: `Map::insert(m, k, v)`,\n\
+            `Vec::len(xs)`. At an ordinary call site that is the method call\n\
+            `m.insert(k, v)`, which is how the language writes it. The qualified\n\
+            form stays for a method passed as a value. `gos check --fix`\n\
+            rewrites each call.",
+    ),
+    (
+        "GL0076",
+        "A count kept with `m.insert(k, m.get_or(k, 0) + by)`. That is a\n\
+            counter, written `m.inc(k)` or `m.inc(k, by)`, which reads and writes\n\
+            the entry once and checks the count against overflow in the map's\n\
+            value type. Only a statement whose answer is unused is reported, as\n\
+            `insert` answers the value it replaced and `inc` the new count.",
+    ),
+    (
+        "GL0077",
+        "A struct literal field filled from the binding of its own name and\n\
+            written twice: `Point { x: x, y: y }`. The shorthand `Point { x, y }`\n\
+            is the one spelling. `gos check --fix` rewrites each field.",
+    ),
+    (
+        "GL0078",
+        "A file whose imports are several `use` declarations side by side.\n\
+            One `use { .. }` holds them all, which is the one layout:\n\
+            `use {std::{env, fs}, util::add}`, one entry per line once it\n\
+            passes 100 columns. Imports separated by a comment, or under a\n\
+            `#[cfg(..)]`, are left as written. `gos check --fix` merges them.",
+    ),
+    (
         "GM0001",
         "Generic monomorphization received a type substitution that the\n\
                      compiler does not yet support - typically a generic parameter\n\
@@ -1131,9 +1196,11 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "GT0005",
         "The `as` cast is restricted to a whitelist of conversions:\n\
                      numeric <-> numeric, `bool`/`char` -> integer, `u8` -> `char`,\n\
-                     and same-type no-ops. Struct / enum / String sources are\n\
-                     rejected. Use a conversion method when you need serialisation;\n\
-                     `as` does not run code.",
+                     a fieldless enum -> an integer type holding every variant's\n\
+                     position, and same-type no-ops. Struct, payload-carrying enum,\n\
+                     and String sources are rejected, as is an enum a variant of\n\
+                     which declares a discriminant (`A = 5`). Use a conversion\n\
+                     method when you need serialisation; `as` does not run code.",
     ),
     (
         "GT0006",
@@ -1404,7 +1471,9 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "A reference would escape the lexical storage boundary that keeps its\n\
                      referent valid, such as a return, aggregate field, closure,\n\
                      channel, or goroutine. Keep the reference local or pass an owned\n\
-                     value across that boundary.",
+                     value across that boundary. A closure passed straight to an eager\n\
+                     sequence method (`xs.map(|x| x + self.base)`) runs before the\n\
+                     call returns, so it may read a reference.",
     ),
     (
         "GT0053",
@@ -2223,6 +2292,21 @@ pub const REGISTRY: &[(&str, &str)] = &[
             the first N characters. An `Option`, a collection, a struct, a\n\
             `bool`, or a `char` has no such reading: format the number inside\n\
             it, or drop the precision.",
+    ),
+    (
+        "GT0148",
+        "A negative index the compiler can evaluate (a literal, a `const`,\n\
+            an immutable binding a constant initializes, or arithmetic on them)\n\
+            on a `Vec`, a slice, or a `String`: `xs[-1]`. An index counts from\n\
+            0, so the access would panic every time it runs. Read from the end\n\
+            with `xs[xs.len() - 1]`, or `xs.last()` for an `Option`.",
+    ),
+    (
+        "GT0149",
+        "An index of a `Vec`, a slice, an array, or a `String` that is not\n\
+            an integer: `xs[1.5]`, `xs[true]`, `xs[\"a\"]`. Any integer type\n\
+            indexes (`i64`, `i32`, `u8`, `u64`, ...). Convert the value to an\n\
+            integer, or keep the values in a `Map` to look them up by key.",
     ),
     (
         "GX0001",

@@ -20,7 +20,7 @@ println("primes: {} entries, first={}, last={}"
     primes.len(), primes[0], primes[primes.len() - 1])
 
 // --- map (hash) - `if let` reads the natural way ---
-let mut scores: Map<String, i64> = Map::new()
+let mut scores: Map<String, i64> = {}
 scores.insert("alice", 95)
 scores.insert("bob", 87)
 if let Some(n) = scores.get("alice") {
@@ -30,7 +30,7 @@ if let Some(n) = scores.get("alice") {
 }
 
 // --- counter idiom - `inc` halves the lock + hash work ---
-let mut tally: Map<String, i64> = Map::new()
+let mut tally: Map<String, i64> = {}
 tally.inc("apple")
 tally.inc("apple", 4)
 tally.inc("banana")
@@ -47,7 +47,7 @@ for (key, value) in ranked.iter() {
 }
 
 // --- set ---
-let mut seen: Set<String> = Set::new()
+let mut seen: Set<String> = #{}
 seen.insert("alpha")
 seen.insert("beta")
 seen.insert("alpha")

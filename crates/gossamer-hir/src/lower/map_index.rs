@@ -302,7 +302,7 @@ impl Lowerer<'_> {
                     }
                 }
                 AstExprKind::Index { index, .. } => {
-                    let index = self.lower_expr(index);
+                    let index = self.lower_sequence_index(index);
                     let index_ty = index.ty;
                     let index_name = format!("__gos_map_slot_index_{}", self.fresh().0);
                     index_stmts.push(self.entry_let_stmt(
@@ -733,6 +733,551 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Desugars `m.inc(k)` / `m.inc(k, by)` on a map whose values are an
+    /// integer type other than `i64`, so the count is checked against
+    /// overflow at the value's own width on every tier; an `i64` map keeps
+    /// the counter shims. A key the counter shims hash (an integer, `bool`,
+    /// `char`, or `String`) with a value whose bounds fit `i64` becomes
+    /// `m.__inc_within(k, by, MIN, MAX)`, one probe of the table. Any other
+    /// becomes
+    /// `{ let __entry_k = k; let mut __entry_v = get-or-zero;
+    ///    __entry_v = __entry_v + by; m.insert(__entry_k, __entry_v); __entry_v }`,
+    /// which reads the receiver twice, so it must be a place built from
+    /// paths, fields, and indexes by paths or literals.
+    pub(super) fn desugar_narrow_counter_inc(&mut self, expr: &AstExpr) -> Option<HirExpr> {
+        use gossamer_types::{IntTy, TyKind};
+        let AstExprKind::MethodCall {
+            receiver: map_expr,
+            name,
+            args,
+            ..
+        } = &expr.kind
+        else {
+            return None;
+        };
+        if name.name.as_str() != "inc" || !(1..=2).contains(&args.len()) {
+            return None;
+        }
+        let (key_ty, value_ty) = self.map_kv_tys(map_expr)?;
+        let TyKind::Int(value_int) = *self.tcx.kind_of(value_ty) else {
+            return None;
+        };
+        if value_int == IntTy::I64 {
+            return None;
+        }
+        let span = expr.span;
+        if self.counter_probes_key(key_ty)
+            && let Some(bounds) = counter_bounds(value_int)
+        {
+            let key = self.lower_expr(&args[0]);
+            let by = match args.get(1) {
+                Some(arg) => self.lower_expr(arg),
+                None => self.int_literal_of(span, value_ty, 1),
+            };
+            let map = self.lower_expr(map_expr);
+            return Some(self.counter_call(map, key, by, Some(bounds), value_ty, span));
+        }
+        if !pure_place(map_expr) {
+            return None;
+        }
+        let key = self.lower_expr(&args[0]);
+        let by = match args.get(1) {
+            Some(arg) => self.lower_expr(arg),
+            None => self.int_literal_of(span, value_ty, 1),
+        };
+        let zero = self.int_literal_of(span, value_ty, 0);
+        let map = self.lower_expr(map_expr);
+        let map_again = self.lower_expr(map_expr);
+        let key_ty = key.ty;
+        let (k_let, v_let) = self.entry_prelude(span, key, zero, map, value_ty);
+        let read = self.entry_path(span, "__entry_v", value_ty);
+        let sum = HirExpr {
+            id: self.fresh(),
+            span,
+            ty: value_ty,
+            kind: HirExprKind::Binary {
+                op: crate::HirBinaryOp::Add,
+                lhs: Box::new(read),
+                rhs: Box::new(by),
+            },
+        };
+        let place = self.entry_path(span, "__entry_v", value_ty);
+        let unit_ty = self.unit();
+        let add = HirStmt {
+            id: self.fresh(),
+            span,
+            kind: HirStmtKind::Expr {
+                expr: HirExpr {
+                    id: self.fresh(),
+                    span,
+                    ty: unit_ty,
+                    kind: HirExprKind::Assign {
+                        place: Box::new(place),
+                        value: Box::new(sum),
+                    },
+                },
+                has_semi: true,
+            },
+        };
+        let insert_call = self.entry_insert_call(span, map_again, key_ty, value_ty);
+        let insert_stmt = HirStmt {
+            id: self.fresh(),
+            span,
+            kind: HirStmtKind::Expr {
+                expr: insert_call,
+                has_semi: true,
+            },
+        };
+        let tail = self.entry_path(span, "__entry_v", value_ty);
+        Some(HirExpr {
+            id: self.fresh(),
+            span,
+            ty: value_ty,
+            kind: HirExprKind::Block(HirBlock {
+                id: self.fresh(),
+                span,
+                stmts: vec![k_let, v_let, add, insert_stmt],
+                tail: Some(Box::new(tail)),
+                ty: value_ty,
+                is_comptime: false,
+            }),
+        })
+    }
+
+    /// Lowers a statement `m.insert(k, m.get_or(k, 0) + by)`, whose answer
+    /// nothing reads, as the counter it spells: `m.inc(k, by)` on an `i64`
+    /// map, `m.__inc_within(k, by, MIN, MAX)` on a narrower one. Either probes
+    /// the table once and checks the sum at the value type's width. The map
+    /// and key are pure places read once instead of twice.
+    pub(super) fn desugar_counter_insert(&mut self, expr: &AstExpr) -> Option<HirExpr> {
+        use gossamer_types::{IntTy, TyKind};
+        let AstExprKind::MethodCall {
+            receiver: map_expr,
+            name,
+            args,
+            ..
+        } = &expr.kind
+        else {
+            return None;
+        };
+        let [key, value] = args.as_slice() else {
+            return None;
+        };
+        if name.name.as_str() != "insert"
+            || !pure_place(map_expr)
+            || !matches!(key.kind, AstExprKind::Path(_) | AstExprKind::Literal(_))
+        {
+            return None;
+        }
+        let AstExprKind::Binary {
+            op: gossamer_ast::BinaryOp::Add,
+            lhs,
+            rhs,
+        } = &value.kind
+        else {
+            return None;
+        };
+        let by = if reads_counter(lhs, map_expr, key) {
+            rhs
+        } else if reads_counter(rhs, map_expr, key) {
+            lhs
+        } else {
+            return None;
+        };
+        let (key_ty, value_ty) = self.map_kv_tys(map_expr)?;
+        let TyKind::Int(value_int) = *self.tcx.kind_of(value_ty) else {
+            return None;
+        };
+        let bounds = if value_int == IntTy::I64 {
+            None
+        } else if self.counter_probes_key(key_ty) {
+            Some(counter_bounds(value_int)?)
+        } else {
+            return None;
+        };
+        let map = self.lower_expr(map_expr);
+        let key = self.lower_expr(key);
+        let by = self.lower_expr(by);
+        Some(self.counter_call(map, key, by, bounds, value_ty, expr.span))
+    }
+
+    /// The key and value types of the map `map_expr` reads, through any
+    /// references, or `None` when it is not a map.
+    fn map_kv_tys(&mut self, map_expr: &AstExpr) -> Option<(Ty, Ty)> {
+        use gossamer_types::TyKind;
+        let mut map_ty = self.ty_of(map_expr.id);
+        while let TyKind::Ref { inner, .. } = self.tcx.kind_of(map_ty) {
+            map_ty = *inner;
+        }
+        let TyKind::HashMap { key, value, .. } = self.tcx.kind_of(map_ty) else {
+            return None;
+        };
+        Some((*key, *value))
+    }
+
+    /// Whether the single-probe counter hashes a key of type `key_ty`: an
+    /// integer of a word or less, a `bool`, a `char`, or a `String`.
+    fn counter_probes_key(&self, key_ty: Ty) -> bool {
+        use gossamer_types::{IntTy, TyKind};
+        match self.tcx.kind_of(key_ty) {
+            TyKind::Int(int) => !matches!(int, IntTy::I128 | IntTy::U128),
+            TyKind::Bool | TyKind::Char | TyKind::String => true,
+            _ => false,
+        }
+    }
+
+    /// `map.inc(key, by)`, or `map.__inc_within(key, by, lo, hi)` for a
+    /// counter whose value type spans `bounds`.
+    fn counter_call(
+        &mut self,
+        map: HirExpr,
+        key: HirExpr,
+        by: HirExpr,
+        bounds: Option<(i64, i64)>,
+        value_ty: Ty,
+        span: Span,
+    ) -> HirExpr {
+        let mut args = vec![key, by];
+        let method = match bounds {
+            None => "inc",
+            Some((lo, hi)) => {
+                let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+                args.push(self.int_literal_of(span, i64_ty, lo));
+                args.push(self.int_literal_of(span, i64_ty, hi));
+                "__inc_within"
+            }
+        };
+        HirExpr {
+            id: self.fresh(),
+            span,
+            ty: value_ty,
+            kind: HirExprKind::MethodCall {
+                receiver: Box::new(map),
+                name: Ident {
+                    name: method.to_string(),
+                },
+                args,
+                owner: None,
+            },
+        }
+    }
+
+    /// Lowers `m.get(k).unwrap_or(d)` on a map as `m.get_or(k, d)`, which
+    /// reads the value where it lies instead of building an `Option` to
+    /// take it back out of. Both evaluate `k`, then `d`, whether or not the
+    /// key is present.
+    pub(super) fn desugar_get_unwrap_or(&mut self, expr: &AstExpr) -> Option<HirExpr> {
+        use gossamer_types::TyKind;
+        let AstExprKind::MethodCall {
+            receiver: read,
+            name,
+            args,
+            ..
+        } = &expr.kind
+        else {
+            return None;
+        };
+        let [default] = args.as_slice() else {
+            return None;
+        };
+        if name.name.as_str() != "unwrap_or" {
+            return None;
+        }
+        let AstExprKind::MethodCall {
+            receiver: map_expr,
+            name: get,
+            args: get_args,
+            generics,
+            ..
+        } = &read.kind
+        else {
+            return None;
+        };
+        let [key] = get_args.as_slice() else {
+            return None;
+        };
+        if get.name.as_str() != "get" || !generics.is_empty() {
+            return None;
+        }
+        let mut map_ty = self.ty_of(map_expr.id);
+        while let TyKind::Ref { inner, .. } = self.tcx.kind_of(map_ty) {
+            map_ty = *inner;
+        }
+        if matches!(
+            self.tcx.kind_of(map_ty),
+            TyKind::Vec(_) | TyKind::Array { .. } | TyKind::Slice(_)
+        ) {
+            return self.desugar_seq_get_unwrap_or(expr, map_expr, key, default);
+        }
+        // A scalar or a `String` value lies in the map as itself; any other
+        // value keeps the `Option` read, whose copy rules it already follows.
+        let TyKind::HashMap { value, .. } = self.tcx.kind_of(map_ty) else {
+            return None;
+        };
+        let value = *value;
+        if !matches!(
+            self.tcx.kind_of(value),
+            TyKind::Int(int) if !int.is_wide()
+        ) && !matches!(
+            self.tcx.kind_of(value),
+            TyKind::Bool | TyKind::Char | TyKind::Float(_) | TyKind::String
+        ) {
+            return None;
+        }
+        let ty = self.ty_of(expr.id);
+        let map = self.lower_expr(map_expr);
+        let key = self.lower_expr(key);
+        let default = self.lower_expr(default);
+        Some(HirExpr {
+            id: self.fresh(),
+            span: expr.span,
+            ty,
+            kind: HirExprKind::MethodCall {
+                receiver: Box::new(map),
+                name: Ident {
+                    name: "get_or".to_string(),
+                },
+                args: vec![key, default],
+                owner: None,
+            },
+        })
+    }
+
+    /// Lowers `xs.get(i).unwrap_or(d)` on a sequence as
+    /// `{ let i' = i; let d' = d; if i' >= 0 && i' < xs.len() { xs[i'] } else { d' } }`:
+    /// a bounds test and an element read, with no `Option` built between
+    /// them. `xs` is read twice, so it must be a pure place; the index and
+    /// the default are evaluated once each, in source order, and call
+    /// nothing, so reading `xs` after them reads the same value.
+    fn desugar_seq_get_unwrap_or(
+        &mut self,
+        expr: &AstExpr,
+        seq_expr: &AstExpr,
+        index: &AstExpr,
+        default: &AstExpr,
+    ) -> Option<HirExpr> {
+        const INDEX: &str = "__get_index";
+        const DEFAULT: &str = "__get_default";
+        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+        if !pure_place(seq_expr)
+            || self.ty_of(index.id) != i64_ty
+            || !self.call_free(index)
+            || !self.call_free(default)
+        {
+            return None;
+        }
+        let span = expr.span;
+        let ty = self.ty_of(expr.id);
+        let index = self.lower_expr(index);
+        let default = self.lower_expr(default);
+        let stmts = vec![
+            self.entry_let_stmt(span, INDEX, i64_ty, false, index),
+            self.entry_let_stmt(span, DEFAULT, ty, false, default),
+        ];
+        let read_index = self.entry_path(span, INDEX, i64_ty);
+        let zero = self.int_lit(0, i64_ty, span);
+        let not_negative = self.conv_compare(crate::HirBinaryOp::Ge, read_index, zero, span);
+        let seq = self.lower_expr(seq_expr);
+        let len = self.method_call(seq, "len", Vec::new(), i64_ty, span);
+        let read_index = self.entry_path(span, INDEX, i64_ty);
+        let below_len = self.conv_compare(crate::HirBinaryOp::Lt, read_index, len, span);
+        let in_bounds = self.conv_compare(crate::HirBinaryOp::And, not_negative, below_len, span);
+        let seq = self.lower_expr(seq_expr);
+        let read_index = self.entry_path(span, INDEX, i64_ty);
+        let element = HirExpr {
+            id: self.fresh(),
+            span,
+            ty,
+            kind: HirExprKind::Index {
+                base: Box::new(seq),
+                index: Box::new(read_index),
+            },
+        };
+        let fallback = self.entry_path(span, DEFAULT, ty);
+        let pick = HirExpr {
+            id: self.fresh(),
+            span,
+            ty,
+            kind: HirExprKind::If {
+                condition: Box::new(in_bounds),
+                then_branch: Box::new(element),
+                else_branch: Some(Box::new(fallback)),
+            },
+        };
+        Some(self.prefixed(stmts, pick, span))
+    }
+
+    /// Whether evaluating `expr` calls nothing: literals, places, casts, and
+    /// operators other than `|>` over them whose operands are primitive
+    /// values, which no user operator impl reaches.
+    fn call_free(&mut self, expr: &AstExpr) -> bool {
+        use gossamer_ast::{BinaryOp, UnaryOp};
+        match &expr.kind {
+            AstExprKind::Literal(_) | AstExprKind::Path(_) => true,
+            AstExprKind::FieldAccess { .. } | AstExprKind::Index { .. } => pure_place(expr),
+            AstExprKind::Unary { op, operand } => {
+                matches!(op, UnaryOp::Neg | UnaryOp::Not)
+                    && self.is_primitive(operand)
+                    && self.call_free(operand)
+            }
+            AstExprKind::Binary { op, lhs, rhs } => {
+                !matches!(op, BinaryOp::PipeGt)
+                    && self.is_primitive(lhs)
+                    && self.is_primitive(rhs)
+                    && self.call_free(lhs)
+                    && self.call_free(rhs)
+            }
+            AstExprKind::Cast { value, .. } => self.is_primitive(value) && self.call_free(value),
+            _ => false,
+        }
+    }
+
+    /// Whether `expr` is a number, `bool`, or `char`.
+    fn is_primitive(&mut self, expr: &AstExpr) -> bool {
+        use gossamer_types::TyKind;
+        let ty = self.ty_of(expr.id);
+        matches!(
+            self.tcx.kind_of(ty),
+            TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
+        )
+    }
+
+    /// Lowers `a.max(b)` / `a.min(b)` on integers as
+    /// `{ let a' = a; let b' = b; if a' > b' { a' } else { b' } }` (`<` for
+    /// `min`), the comparison the call makes, on every tier: the choice is
+    /// then plain control flow that later passes read through, as they read
+    /// the `if` written by hand.
+    pub(super) fn desugar_int_min_max(&mut self, expr: &AstExpr) -> Option<HirExpr> {
+        use gossamer_types::TyKind;
+        const LEFT: &str = "__minmax_left";
+        const RIGHT: &str = "__minmax_right";
+        let AstExprKind::MethodCall {
+            receiver,
+            name,
+            args,
+            generics,
+            ..
+        } = &expr.kind
+        else {
+            return None;
+        };
+        let op = match name.name.as_str() {
+            "max" => crate::HirBinaryOp::Gt,
+            "min" => crate::HirBinaryOp::Lt,
+            _ => return None,
+        };
+        let [other] = args.as_slice() else {
+            return None;
+        };
+        let ty = self.ty_of(expr.id);
+        if !generics.is_empty()
+            || !matches!(self.tcx.kind_of(ty), TyKind::Int(_))
+            || self.ty_of(receiver.id) != ty
+            || self.ty_of(other.id) != ty
+        {
+            return None;
+        }
+        let span = expr.span;
+        let left = self.lower_expr(receiver);
+        let right = self.lower_expr(other);
+        let stmts = vec![
+            self.entry_let_stmt(span, LEFT, ty, false, left),
+            self.entry_let_stmt(span, RIGHT, ty, false, right),
+        ];
+        let read_left = self.entry_path(span, LEFT, ty);
+        let read_right = self.entry_path(span, RIGHT, ty);
+        let keeps_left = self.conv_compare(op, read_left, read_right, span);
+        let left = self.entry_path(span, LEFT, ty);
+        let right = self.entry_path(span, RIGHT, ty);
+        let pick = HirExpr {
+            id: self.fresh(),
+            span,
+            ty,
+            kind: HirExprKind::If {
+                condition: Box::new(keeps_left),
+                then_branch: Box::new(left),
+                else_branch: Some(Box::new(right)),
+            },
+        };
+        Some(self.prefixed(stmts, pick, span))
+    }
+
+    /// Lowers `m.get_or(k, d)` on a map of enum or struct values as
+    /// `m.get(k).unwrap_or(d)`: such a value lies in the map as an aggregate,
+    /// which the `Option` read copies out by its own layout, where the
+    /// word-valued `get_or` reads one word.
+    pub(super) fn desugar_aggregate_get_or(&mut self, expr: &AstExpr) -> Option<HirExpr> {
+        use gossamer_types::TyKind;
+        let AstExprKind::MethodCall {
+            receiver: map_expr,
+            name,
+            args,
+            generics,
+            ..
+        } = &expr.kind
+        else {
+            return None;
+        };
+        let [key, default] = args.as_slice() else {
+            return None;
+        };
+        if name.name.as_str() != "get_or" || !generics.is_empty() {
+            return None;
+        }
+        let mut map_ty = self.ty_of(map_expr.id);
+        while let TyKind::Ref { inner, .. } = self.tcx.kind_of(map_ty) {
+            map_ty = *inner;
+        }
+        let TyKind::HashMap { value, .. } = self.tcx.kind_of(map_ty) else {
+            return None;
+        };
+        let value_ty = *value;
+        if !matches!(self.tcx.kind_of(value_ty), TyKind::Adt { .. }) {
+            return None;
+        }
+        let span = expr.span;
+        let option_ty = self.option_of(value_ty);
+        let map = self.lower_expr(map_expr);
+        let key = self.lower_expr(key);
+        let default = self.lower_expr(default);
+        let read = HirExpr {
+            id: self.fresh(),
+            span,
+            ty: option_ty,
+            kind: HirExprKind::MethodCall {
+                receiver: Box::new(map),
+                name: Ident {
+                    name: "get".to_string(),
+                },
+                args: vec![key],
+                owner: None,
+            },
+        };
+        Some(HirExpr {
+            id: self.fresh(),
+            span,
+            ty: value_ty,
+            kind: HirExprKind::MethodCall {
+                receiver: Box::new(read),
+                name: Ident {
+                    name: "unwrap_or".to_string(),
+                },
+                args: vec![default],
+                owner: None,
+            },
+        })
+    }
+
+    /// The integer literal `value` of type `ty`.
+    fn int_literal_of(&mut self, span: Span, ty: gossamer_types::Ty, value: i64) -> HirExpr {
+        HirExpr {
+            id: self.fresh(),
+            span,
+            ty,
+            kind: HirExprKind::Literal(crate::HirLiteral::Int(value.to_string())),
+        }
+    }
+
     pub(super) fn desugar_or_insert_value(&mut self, expr: &AstExpr) -> Option<HirExpr> {
         let AstExprKind::MethodCall {
             receiver: map_expr,
@@ -1014,4 +1559,84 @@ impl Lowerer<'_> {
             kind: HirExprKind::Placeholder,
         }
     }
+}
+
+/// Whether `expr` is a place that reads the same storage each time it is
+/// evaluated: a path, a field of one, or an element indexed by a path or a
+/// literal.
+fn pure_place(expr: &AstExpr) -> bool {
+    match &expr.kind {
+        AstExprKind::Path(_) => true,
+        AstExprKind::FieldAccess { receiver, .. } => pure_place(receiver),
+        AstExprKind::Index { base, index } => {
+            pure_place(base) && matches!(index.kind, AstExprKind::Path(_) | AstExprKind::Literal(_))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` is `map.get_or(key, 0)`, a counter's current count.
+fn reads_counter(expr: &AstExpr, map: &AstExpr, key: &AstExpr) -> bool {
+    let AstExprKind::MethodCall {
+        receiver,
+        name,
+        args,
+        ..
+    } = &expr.kind
+    else {
+        return false;
+    };
+    let [read_key, default] = args.as_slice() else {
+        return false;
+    };
+    name.name.as_str() == "get_or"
+        && same_place(receiver, map)
+        && same_place(read_key, key)
+        && matches!(&default.kind, AstExprKind::Literal(gossamer_ast::Literal::Int(n)) if n == "0")
+}
+
+/// Whether two pure places (see [`pure_place`]) or literals name the same
+/// value.
+fn same_place(a: &AstExpr, b: &AstExpr) -> bool {
+    match (&a.kind, &b.kind) {
+        (AstExprKind::Path(x), AstExprKind::Path(y)) => x.segments == y.segments,
+        (AstExprKind::Literal(x), AstExprKind::Literal(y)) => x == y,
+        (
+            AstExprKind::FieldAccess {
+                receiver: ra,
+                field: fa,
+            },
+            AstExprKind::FieldAccess {
+                receiver: rb,
+                field: fb,
+            },
+        ) => fa == fb && same_place(ra, rb),
+        (
+            AstExprKind::Index {
+                base: ba,
+                index: ia,
+            },
+            AstExprKind::Index {
+                base: bb,
+                index: ib,
+            },
+        ) => same_place(ba, bb) && same_place(ia, ib),
+        _ => false,
+    }
+}
+
+/// The bounds of a counter value type narrower than `i64` that fit an `i64`,
+/// which the single-probe counter adds within.
+fn counter_bounds(int: gossamer_types::IntTy) -> Option<(i64, i64)> {
+    use gossamer_types::IntTy;
+    Some(match int {
+        IntTy::I8 => (i8::MIN.into(), i8::MAX.into()),
+        IntTy::I16 => (i16::MIN.into(), i16::MAX.into()),
+        IntTy::I32 => (i32::MIN.into(), i32::MAX.into()),
+        IntTy::Isize => (i64::MIN, i64::MAX),
+        IntTy::U8 => (0, u8::MAX.into()),
+        IntTy::U16 => (0, u16::MAX.into()),
+        IntTy::U32 => (0, u32::MAX.into()),
+        _ => return None,
+    })
 }

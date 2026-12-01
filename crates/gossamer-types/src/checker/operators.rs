@@ -2992,6 +2992,14 @@ impl TypeChecker<'_> {
         if cast_allowed(&from_kind, &to_kind) {
             return;
         }
+        // A fieldless enum converts to the integer of its position, which
+        // every one of its variants must fit in the target.
+        if let TyKind::Int(int) = to_kind
+            && let Some(variants) = self.tcx.enum_cast_variants(resolved_from)
+            && i128::try_from(variants.len()).is_ok_and(|n| n - 1 <= int_max(int))
+        {
+            return;
+        }
         let from = self.render_public_ty(resolved_from);
         let to = self.render_public_ty(resolved_to);
         self.diagnostics.push(TypeDiagnostic::new(
@@ -3760,4 +3768,17 @@ fn is_arithmetic(op: BinaryOp) -> bool {
         op,
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem
     )
+}
+
+/// The largest value of the integer type `int`.
+fn int_max(int: IntTy) -> i128 {
+    match int {
+        IntTy::I8 => i128::from(i8::MAX),
+        IntTy::I16 => i128::from(i16::MAX),
+        IntTy::I32 => i128::from(i32::MAX),
+        IntTy::U8 => i128::from(u8::MAX),
+        IntTy::U16 => i128::from(u16::MAX),
+        IntTy::U32 => i128::from(u32::MAX),
+        _ => i128::from(i64::MAX),
+    }
 }
