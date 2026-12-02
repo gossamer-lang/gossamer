@@ -121,6 +121,8 @@ pub enum NarrowElem {
     Bool,
     /// `char`.
     Char,
+    /// `f32`, its four-byte IEEE value.
+    F32,
 }
 
 impl NarrowElem {
@@ -130,7 +132,7 @@ impl NarrowElem {
         match self {
             Self::I8 | Self::Bool => 1,
             Self::I16 | Self::U16 => 2,
-            Self::I32 | Self::U32 | Self::Char => 4,
+            Self::I32 | Self::U32 | Self::Char | Self::F32 => 4,
         }
     }
 

@@ -1,0 +1,10 @@
+// ERROR: GT0005
+
+enum Status {
+    Ok = 200
+    NotFound = 404
+}
+
+fn main() {
+    println(Status::Ok as u8)
+}

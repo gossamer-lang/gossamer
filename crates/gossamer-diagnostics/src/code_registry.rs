@@ -2309,6 +2309,15 @@ pub const REGISTRY: &[(&str, &str)] = &[
             integer, or keep the values in a `Map` to look them up by key.",
     ),
     (
+        "GT0150",
+        "A variant's discriminant (`A = 5`) that is not an integer constant,\n\
+            that repeats another variant's value, or that sits on an enum whose\n\
+            variants carry fields. A discriminant is the number `as` converts\n\
+            the variant to; a variant without one takes the value after the\n\
+            variant before it, counting from 0. Give each variant a distinct\n\
+            constant, or drop the discriminants and match on the variants.",
+    ),
+    (
         "GX0001",
         "An operation received a value of an incompatible type. The\n\
                      diagnostic names the type that was required and the type\n\

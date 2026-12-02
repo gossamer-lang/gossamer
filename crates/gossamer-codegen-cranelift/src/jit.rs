@@ -58,6 +58,8 @@ pub enum NarrowElem {
     Bool,
     /// `char`, its four-byte code point.
     Char,
+    /// `f32`, its four-byte IEEE value.
+    F32,
 }
 
 impl NarrowElem {
@@ -67,7 +69,7 @@ impl NarrowElem {
         match self {
             Self::I8 | Self::Bool => 1,
             Self::I16 | Self::U16 => 2,
-            Self::I32 | Self::U32 | Self::Char => 4,
+            Self::I32 | Self::U32 | Self::Char | Self::F32 => 4,
         }
     }
 
@@ -502,7 +504,7 @@ fn bodies_reaching_unshared_statics<'a>(
         .map(|b| {
             (
                 b.name.as_str(),
-                body_user_calls(b, &all_names, &by_last, &def_to_name).0,
+                body_user_calls(b, tcx, &all_names, &by_last, &def_to_name).0,
             )
         })
         .collect();
@@ -539,6 +541,7 @@ fn names_by_last_segment<'a>(
 
 fn body_user_calls<'a>(
     body: &'a Body,
+    tcx: &TyCtxt,
     all_names: &std::collections::HashSet<&'a str>,
     by_last: &HashMap<&'a str, Vec<&'a str>>,
     def_to_name: &HashMap<u32, &'a str>,
@@ -551,9 +554,30 @@ fn body_user_calls<'a>(
     let mut calls = body_value_refs(body, all_names);
     let mut unresolved = false;
     for block in &body.blocks {
-        let Terminator::Call { callee, .. } = &block.terminator else {
+        let Terminator::Call { callee, args, .. } = &block.terminator else {
             continue;
         };
+        // A value printed through its descriptor reaches each formatter the
+        // descriptor names by address, so those travel into the unit too.
+        if let Operand::Const(ConstValue::Str(name)) = callee
+            && matches!(
+                name.as_str(),
+                "__concat" | "__debug" | "println" | "print" | "eprintln" | "eprint"
+            )
+        {
+            let method = if name == "__debug" {
+                "fmt"
+            } else {
+                "to_string"
+            };
+            for arg in args {
+                for names in &crate::native::print_formatter_names(body, tcx, arg, method) {
+                    if let Some(found) = names.iter().find_map(|n| all_names.get(n.as_str())) {
+                        calls.push(found);
+                    }
+                }
+            }
+        }
         match callee {
             Operand::Const(ConstValue::Str(name)) if all_names.contains(name.as_str()) => {
                 calls.push(name.as_str());
@@ -776,7 +800,7 @@ fn jit_compile_set<'a>(
 
     let mut graph: HashMap<&str, Vec<&str>> = HashMap::new();
     for b in bodies {
-        let (calls, _) = body_user_calls(b, &all_names, &by_last, &def_to_name);
+        let (calls, _) = body_user_calls(b, tcx, &all_names, &by_last, &def_to_name);
         graph.insert(b.name.as_str(), calls);
     }
     let reaches_self = |start: &str| -> bool {
@@ -874,7 +898,7 @@ fn jit_compile_set<'a>(
         let Some(body) = body_map.get(name) else {
             continue;
         };
-        let (calls, _) = body_user_calls(body, &all_names, &by_last, &def_to_name);
+        let (calls, _) = body_user_calls(body, tcx, &all_names, &by_last, &def_to_name);
         for callee in calls {
             let ok = body_map.get(callee).is_some_and(|b| {
                 // A dependency pulled into the same native module never
@@ -904,7 +928,8 @@ fn jit_compile_set<'a>(
             let Some(body) = body_map.get(name) else {
                 continue;
             };
-            let (calls, unresolved) = body_user_calls(body, &all_names, &by_last, &def_to_name);
+            let (calls, unresolved) =
+                body_user_calls(body, tcx, &all_names, &by_last, &def_to_name);
             let calls_excluded = calls.iter().any(|c| !included.contains(c));
             let handles = body_crosses_handle_registries(body);
             if unresolved || calls_excluded || handles {
@@ -1052,7 +1077,7 @@ pub fn jit_entry_body_names_with_admitted(
     let graph: HashMap<&str, Vec<&str>> = bodies
         .iter()
         .map(|body| {
-            let (calls, _) = body_user_calls(body, &all_names, &by_last, &def_to_name);
+            let (calls, _) = body_user_calls(body, tcx, &all_names, &by_last, &def_to_name);
             (body.name.as_str(), calls)
         })
         .collect();
@@ -1156,7 +1181,7 @@ pub fn jit_compile_body_names_for_trigger(
     let graph: HashMap<&str, Vec<&str>> = bodies
         .iter()
         .map(|body| {
-            let (calls, _) = body_user_calls(body, &all_names, &by_last, &def_to_name);
+            let (calls, _) = body_user_calls(body, tcx, &all_names, &by_last, &def_to_name);
             (body.name.as_str(), calls)
         })
         .collect();
@@ -1430,7 +1455,7 @@ fn restrict_static_leaky_bodies<'a>(
         .map(|b| {
             (
                 b.name.as_str(),
-                body_user_calls(b, &all_names, &by_last, &def_to_name).0,
+                body_user_calls(b, tcx, &all_names, &by_last, &def_to_name).0,
             )
         })
         .collect();
@@ -3412,6 +3437,9 @@ fn sequence_kind(tcx: &TyCtxt, elem: Ty, struct_shapes: &HashMap<Ty, u32>) -> Op
         TyKind::Int(gossamer_types::IntTy::U32) => Some(JitKind::NativeVecNarrow(NarrowElem::U32)),
         TyKind::Bool => Some(JitKind::NativeVecNarrow(NarrowElem::Bool)),
         TyKind::Char => Some(JitKind::NativeVecNarrow(NarrowElem::Char)),
+        TyKind::Float(gossamer_types::FloatTy::F32) => {
+            Some(JitKind::NativeVecNarrow(NarrowElem::F32))
+        }
         // `&Vec<String>` / `&[String]`: a `STRING`-kind `GosVec` whose slots
         // hold owned cstrings, which is the layout both compiled tiers build.
         // Borrowed only - the trampoline owns the vec it builds and deep-frees
@@ -3434,19 +3462,21 @@ fn sequence_kind(tcx: &TyCtxt, elem: Ty, struct_shapes: &HashMap<Ty, u32>) -> Op
     }
 }
 
-/// Whether `ty` is a struct whose fields are all scalars, which a `Vec` holds
-/// as its slots with nothing to release.
+/// Whether `ty` is a struct whose fields are all scalars or fieldless enums
+/// (a variant index), which a `Vec` holds as its slots with nothing to
+/// release.
 fn is_scalar_struct(tcx: &TyCtxt, ty: Ty) -> bool {
     let TyKind::Adt { def, substs } = tcx.kind_of(ty) else {
         return false;
     };
     tcx.adt_field_tys(*def, substs).is_some_and(|fields| {
         !fields.is_empty()
-            && fields.iter().all(|field| {
-                matches!(
-                    tcx.kind_of(*field),
-                    TyKind::Bool | TyKind::Int(_) | TyKind::Float(_) | TyKind::Char
-                )
+            && fields.iter().all(|field| match tcx.kind_of(*field) {
+                TyKind::Bool | TyKind::Int(_) | TyKind::Float(_) | TyKind::Char => true,
+                TyKind::Adt { def, .. } => tcx
+                    .enum_variant_tys(*def)
+                    .is_some_and(|variants| variants.iter().all(Vec::is_empty)),
+                _ => false,
             })
     })
 }

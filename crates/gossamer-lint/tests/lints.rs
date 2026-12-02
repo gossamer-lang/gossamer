@@ -620,3 +620,120 @@ fn identity_op_reads_hex_digits_that_are_letters() {
         assert!(!has_code(&lint(source), "GL0023"), "{source}");
     }
 }
+
+#[test]
+fn iter_function_fires_on_a_free_function_with_a_method_twin() {
+    let source = "use std::iter\nfn f(xs: Vec<i64>) -> i64 { iter::sum(xs) }\n";
+    assert!(
+        has_code(&lint(source), "GL0071"),
+        "{:?}",
+        diags_codes(&lint(source))
+    );
+    assert!(!has_code(
+        &lint("fn f(xs: Vec<i64>) -> i64 { xs.iter().sum() }\n"),
+        "GL0071"
+    ));
+}
+
+#[test]
+fn min_max_function_fires_on_free_max_and_not_on_the_method() {
+    assert!(has_code(
+        &lint("fn f(a: i64, b: i64) -> i64 { max(a, b) }\n"),
+        "GL0072"
+    ));
+    assert!(!has_code(
+        &lint("fn f(a: i64, b: i64) -> i64 { a.max(b) }\n"),
+        "GL0072"
+    ));
+}
+
+#[test]
+fn json_alias_fires_on_to_json_and_not_on_encode() {
+    let alias = "use std::encoding::json\nfn f(v: Vec<i64>) -> String { to_json(v).unwrap() }\n";
+    assert!(
+        has_code(&lint(alias), "GL0073"),
+        "{:?}",
+        diags_codes(&lint(alias))
+    );
+    let module =
+        "use std::encoding::json\nfn f(v: Vec<i64>) -> String { json::encode(v).unwrap() }\n";
+    assert!(!has_code(&lint(module), "GL0073"));
+}
+
+#[test]
+fn empty_collection_new_fires_where_the_literal_reads_as_a_collection() {
+    for source in [
+        "fn f() -> Vec<i64> { let v: Vec<i64> = Vec::new()\n v }\n",
+        "fn f() -> Map<String, i64> { let m: Map<String, i64> = Map::new()\n m }\n",
+        "fn f(m: Map<String, i64>) -> i64 { m.len() }\nfn g() -> i64 { f(Map::new()) }\n",
+        "struct S { m: Map<String, i64> }\nfn f(s: &mut S) { s.m = Map::new() }\n",
+        "fn f() -> Map<String, i64> { return Map::new() }\n",
+    ] {
+        assert!(has_code(&lint(source), "GL0074"), "{source}");
+    }
+}
+
+#[test]
+fn empty_collection_new_is_silent_where_braces_read_as_a_block() {
+    for source in [
+        "fn f() -> Map<String, i64> {\n    Map::new()\n}\n",
+        "fn f(c: bool) -> Map<String, i64> {\n    if c { Map::new() } else { {\"a\": 1} }\n}\n",
+        "fn f() -> Vec<i64> { Vec::with_capacity(4) }\n",
+    ] {
+        assert!(!has_code(&lint(source), "GL0074"), "{source}");
+    }
+}
+
+#[test]
+fn qualified_method_call_fires_on_a_collection_method_through_its_type() {
+    let source = "fn f(xs: Vec<i64>) -> i64 { Vec::len(xs) }\n";
+    assert!(
+        has_code(&lint(source), "GL0075"),
+        "{:?}",
+        diags_codes(&lint(source))
+    );
+    assert!(!has_code(
+        &lint("fn f(xs: Vec<i64>) -> i64 { xs.len() }\n"),
+        "GL0075"
+    ));
+}
+
+#[test]
+fn counter_insert_fires_on_insert_of_get_or_plus_one() {
+    let source = "fn f(mut m: Map<String, i64>) { m.insert(\"k\", m.get_or(\"k\", 0) + 1) }\n";
+    assert!(
+        has_code(&lint(source), "GL0076"),
+        "{:?}",
+        diags_codes(&lint(source))
+    );
+    assert!(!has_code(
+        &lint("fn f(mut m: Map<String, i64>) { m.inc(\"k\") }\n"),
+        "GL0076"
+    ));
+}
+
+#[test]
+fn field_shorthand_fires_on_a_field_filled_from_its_own_name() {
+    let source = "struct P { x: i64 }\nfn f(x: i64) -> P { P { x: x } }\n";
+    assert!(
+        has_code(&lint(source), "GL0077"),
+        "{:?}",
+        diags_codes(&lint(source))
+    );
+    let shorthand = "struct P { x: i64 }\nfn f(x: i64) -> P { P { x } }\n";
+    assert!(!has_code(&lint(shorthand), "GL0077"));
+}
+
+#[test]
+fn split_imports_fires_on_adjacent_uses_and_not_on_one_group() {
+    let split = "use std::fs\nuse std::env\nfn main() {}\n";
+    assert!(
+        has_code(&lint(split), "GL0078"),
+        "{:?}",
+        diags_codes(&lint(split))
+    );
+    assert!(!has_code(
+        &lint("use std::{env, fs}\nfn main() {}\n"),
+        "GL0078"
+    ));
+}

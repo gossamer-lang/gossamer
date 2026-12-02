@@ -184,7 +184,7 @@ pub(super) fn emit_per_arg_print(
                 builder.ins().call(fref, &[ptr]);
             }
         }
-        let kind = operand_print_kind(body, tcx, arg);
+        let kind = operand_print_kind(body, tcx, arg, "to_string");
         if let PrintKind::Unsupported(label) = kind {
             // 0.8.0: no `<value>` placeholder fallback. A type the
             // print path doesn't know how to render is a compile
@@ -491,6 +491,15 @@ pub(super) fn emit_per_arg_print(
                 builder.ins().call(fref, &[s]);
                 free_rendered_string(module, builder, intrinsics, s)?;
             }
+            PrintKind::SetAggregate { .. } => {
+                bail!("native codegen: a set's element descriptor was not resolved")
+            }
+            kind @ (PrintKind::Desc(_) | PrintKind::SetDesc { .. } | PrintKind::F32Text { .. }) => {
+                let s = emit_desc_kind(module, builder, body, tcx, arg, value, &kind, intrinsics)?;
+                let fref = module.declare_func_in_func(print_str, builder.func);
+                builder.ins().call(fref, &[s]);
+                free_rendered_string(module, builder, intrinsics, s)?;
+            }
             PrintKind::VecPacked(stream) => {
                 let s = emit_vec_packed_format_value(
                     module, builder, value, &stream, bare, intrinsics,
@@ -515,6 +524,13 @@ pub(super) fn emit_per_arg_print(
             }
             PrintKind::HandleFormat(symbol) => {
                 let s = emit_handle_format_value(module, builder, value, symbol, intrinsics)?;
+                let fref = module.declare_func_in_func(print_str, builder.func);
+                builder.ins().call(fref, &[s]);
+                free_rendered_string(module, builder, intrinsics, s)?;
+            }
+            PrintKind::SetTagged { tag, ordered } => {
+                let s =
+                    emit_set_tagged_format_value(module, builder, value, tag, ordered, intrinsics)?;
                 let fref = module.declare_func_in_func(print_str, builder.func);
                 builder.ins().call(fref, &[s]);
                 free_rendered_string(module, builder, intrinsics, s)?;
@@ -703,6 +719,225 @@ pub(super) fn emit_tuple_format_value(
     Ok(builder.inst_results(call)[0])
 }
 
+/// The address of `desc` laid out as the runtime reads a descriptor stream:
+/// the formatter count, each formatter's address, then the descriptor bytes,
+/// in a slot of this frame. A formatter the module does not hold is an
+/// error, which leaves the body on the VM.
+fn emit_desc_stream(
+    module: &mut dyn Module,
+    builder: &mut FunctionBuilder<'_>,
+    desc: &ValueDesc,
+    intrinsics: &mut IntrinsicContext,
+) -> Result<ir::Value> {
+    let ptr_ty = module.target_config().pointer_type();
+    let table = 8 + 8 * desc.fns.len();
+    let size =
+        u32::try_from(table + desc.bytes.len()).map_err(|_| anyhow!("descriptor too large"))?;
+    let stream = builder.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        size.next_multiple_of(8),
+        3,
+    ));
+    let count = builder.ins().iconst(types::I64, desc.fns.len() as i64);
+    builder.ins().stack_store(ptr_ty, count, stream, 0);
+    for (i, names) in desc.fns.iter().enumerate() {
+        let Some(id) = names
+            .iter()
+            .find_map(|n| intrinsics.functions.get(n).copied())
+        else {
+            bail!(
+                "native codegen: no formatter {} in this module",
+                names.join(" or ")
+            );
+        };
+        let fref = module.declare_func_in_func(id, builder.func);
+        let addr = builder.ins().func_addr(ptr_ty, fref);
+        builder
+            .ins()
+            .stack_store(ptr_ty, addr, stream, (8 + 8 * i) as i32);
+    }
+    for (i, chunk) in desc.bytes.chunks(8).enumerate() {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        let v = builder.ins().iconst(types::I64, i64::from_le_bytes(word));
+        builder
+            .ins()
+            .stack_store(ptr_ty, v, stream, (table + 8 * i) as i32);
+    }
+    Ok(builder.ins().stack_addr(ptr_ty, stream, 0))
+}
+
+/// Emits `gos_rt_set_format_desc` (or `_ekey` for enum elements) for the set
+/// handle `value`, its elements rendered through `desc`.
+pub(super) fn emit_set_desc_format_value(
+    module: &mut dyn Module,
+    builder: &mut FunctionBuilder<'_>,
+    value: ir::Value,
+    desc: &ValueDesc,
+    ekey: bool,
+    ordered: i64,
+    intrinsics: &mut IntrinsicContext,
+) -> Result<ir::Value> {
+    let stream_ptr = emit_desc_stream(module, builder, desc, intrinsics)?;
+    let symbol = if ekey {
+        "gos_rt_set_format_ekey"
+    } else {
+        "gos_rt_set_format_desc"
+    };
+    let f = intrinsics.extern_fn_by_name(module, symbol)?;
+    let fref = module.declare_func_in_func(f, builder.func);
+    let ordered = builder.ins().iconst(types::I32, ordered);
+    let call = builder.ins().call(fref, &[value, ordered, stream_ptr]);
+    Ok(builder.inst_results(call)[0])
+}
+
+/// Renders each of `args` that prints through its descriptor, ahead of the
+/// join that prints them all. A descriptor may name a program formatter,
+/// which builds its text in the same per-thread buffer the join fills, so
+/// its rendering finishes before the join opens that buffer.
+pub(super) fn prerender_desc_args(
+    module: &mut dyn Module,
+    builder: &mut FunctionBuilder<'_>,
+    locals: &mut HashMap<Local, Variable>,
+    body: &Body,
+    tcx: &TyCtxt,
+    args: &[Operand],
+    method: &str,
+    intrinsics: &mut IntrinsicContext,
+) -> Result<Vec<Option<ir::Value>>> {
+    let mut rendered = Vec::with_capacity(args.len());
+    for arg in args {
+        let kind = operand_print_kind(body, tcx, arg, method);
+        if !matches!(
+            kind,
+            PrintKind::Desc(_) | PrintKind::SetDesc { .. } | PrintKind::F32Text { .. }
+        ) {
+            rendered.push(None);
+            continue;
+        }
+        let value = lower_operand(module, builder, locals, body, tcx, arg, None, intrinsics)?;
+        rendered.push(Some(emit_desc_kind(
+            module, builder, body, tcx, arg, value, &kind, intrinsics,
+        )?));
+    }
+    Ok(rendered)
+}
+
+/// The rendering of a [`PrintKind::Desc`], [`PrintKind::SetDesc`], or
+/// [`PrintKind::F32Text`] value.
+pub(super) fn emit_desc_kind(
+    module: &mut dyn Module,
+    builder: &mut FunctionBuilder<'_>,
+    body: &Body,
+    tcx: &TyCtxt,
+    arg: &Operand,
+    value: ir::Value,
+    kind: &PrintKind,
+    intrinsics: &mut IntrinsicContext,
+) -> Result<ir::Value> {
+    match kind {
+        PrintKind::Desc(desc) => {
+            emit_desc_format_value(module, builder, body, tcx, arg, value, desc, intrinsics)
+        }
+        PrintKind::SetDesc {
+            desc,
+            ekey,
+            ordered,
+        } => emit_set_desc_format_value(module, builder, value, desc, *ekey, *ordered, intrinsics),
+        PrintKind::F32Text { debug } => {
+            let symbol = if *debug {
+                "gos_rt_f32_debug_to_str"
+            } else {
+                "gos_rt_f32_to_str"
+            };
+            let wide = if value_type(value, builder) == types::F32 {
+                builder.ins().fpromote(types::F64, value)
+            } else {
+                value
+            };
+            let ptr_ty = module.target_config().pointer_type();
+            let f = intrinsics.extern_fn(module, symbol, &[types::F64], &[ptr_ty])?;
+            let fref = module.declare_func_in_func(f, builder.func);
+            let call = builder.ins().call(fref, &[wide]);
+            Ok(builder.inst_results(call)[0])
+        }
+        _ => bail!("native codegen: not a descriptor rendering"),
+    }
+}
+
+/// Emits `gos_rt_tuple_format_desc(slots, stream)` for `arg`, whose value is
+/// `value`, rendered through `desc`, and returns the rendered string pointer.
+///
+/// The walk reads the value laid out as it is stored inline: an aggregate's
+/// slots, a carrier's two words, or one word. The stream is the formatter
+/// table then the descriptor bytes, built in this frame so the parallel
+/// lowering declares no module data. A formatter the module does not hold is
+/// an error, which leaves the body on the VM.
+pub(super) fn emit_desc_format_value(
+    module: &mut dyn Module,
+    builder: &mut FunctionBuilder<'_>,
+    body: &Body,
+    tcx: &TyCtxt,
+    arg: &Operand,
+    value: ir::Value,
+    desc: &ValueDesc,
+    intrinsics: &mut IntrinsicContext,
+) -> Result<ir::Value> {
+    let ptr_ty = module.target_config().pointer_type();
+    let slots = if operand_aggregate_slots(body, tcx, arg).is_some() {
+        value
+    } else {
+        let ty = value_type(value, builder);
+        let slot =
+            builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+        let word = if ty == types::I128 {
+            let (lo, hi) = builder.ins().isplit(value);
+            builder.ins().stack_store(ptr_ty, lo, slot, 0);
+            builder.ins().stack_store(ptr_ty, hi, slot, 8);
+            None
+        } else if ty == types::F32 {
+            let wide = builder.ins().fpromote(types::F64, value);
+            Some(
+                builder
+                    .ins()
+                    .bitcast(types::I64, ir::MemFlagsData::new(), wide),
+            )
+        } else if ty == types::F64 {
+            Some(
+                builder
+                    .ins()
+                    .bitcast(types::I64, ir::MemFlagsData::new(), value),
+            )
+        } else if ty == types::I64 {
+            Some(value)
+        } else if ty.is_int() && ty.bits() < 64 {
+            let signed = match arg {
+                Operand::Copy(place) => matches!(
+                    tcx.kind_of(resolve_place_ty(tcx, body, place)),
+                    TyKind::Int(int) if int.is_signed()
+                ),
+                _ => true,
+            };
+            Some(if signed {
+                builder.ins().sextend(types::I64, value)
+            } else {
+                builder.ins().uextend(types::I64, value)
+            })
+        } else {
+            bail!("native codegen: no descriptor slot for a {ty} value");
+        };
+        if let Some(word) = word {
+            builder.ins().stack_store(ptr_ty, word, slot, 0);
+        }
+        builder.ins().stack_addr(ptr_ty, slot, 0)
+    };
+    let stream_ptr = emit_desc_stream(module, builder, desc, intrinsics)?;
+    let f = intrinsics.extern_fn_by_name(module, "gos_rt_tuple_format_desc")?;
+    let fref = module.declare_func_in_func(f, builder.func);
+    let call = builder.ins().call(fref, &[slots, stream_ptr]);
+    Ok(builder.inst_results(call)[0])
+}
+
 /// Emits `gos_rt_tuple_format_desc(slots, stream)` for a packed tuple at
 /// `value` and returns the rendered string pointer. `stream` was interned
 /// before the parallel lowering phase.
@@ -849,6 +1084,24 @@ pub(super) fn emit_set_format_value(
     Ok(builder.inst_results(call)[0])
 }
 
+/// Emits `gos_rt_set_format_tagged(set, ordered, tag)` and returns the
+/// rendered string pointer.
+pub(super) fn emit_set_tagged_format_value(
+    module: &mut dyn Module,
+    builder: &mut FunctionBuilder<'_>,
+    value: ir::Value,
+    tag: i32,
+    ordered: i32,
+    intrinsics: &mut IntrinsicContext,
+) -> Result<ir::Value> {
+    let f = intrinsics.extern_fn_by_name(module, "gos_rt_set_format_tagged")?;
+    let fref = module.declare_func_in_func(f, builder.func);
+    let ordered_v = builder.ins().iconst(types::I32, i64::from(ordered));
+    let tag_v = builder.ins().iconst(types::I32, i64::from(tag));
+    let call = builder.ins().call(fref, &[value, ordered_v, tag_v]);
+    Ok(builder.inst_results(call)[0])
+}
+
 pub(super) fn emit_args_to_concat_string(
     module: &mut dyn Module,
     builder: &mut FunctionBuilder<'_>,
@@ -871,6 +1124,16 @@ pub(super) fn emit_args_to_concat_string(
     // throwaway String and then drops the previous accumulator; the
     // batched buffer appends bytes into one growing buffer and
     // hands back a single owned String at the end.
+    let prerendered = prerender_desc_args(
+        module,
+        builder,
+        locals,
+        body,
+        tcx,
+        args,
+        "to_string",
+        intrinsics,
+    )?;
     let init = intrinsics.extern_fn_by_name(module, "gos_rt_concat_init")?;
     let init_ref = module.declare_func_in_func(init, builder.func);
     builder.ins().call(init_ref, &[]);
@@ -890,7 +1153,7 @@ pub(super) fn emit_args_to_concat_string(
                 builder.ins().call(fref, &[sep_ptr]);
             }
         }
-        let kind = operand_print_kind(body, tcx, arg);
+        let kind = operand_print_kind(body, tcx, arg, "to_string");
         if let PrintKind::Unsupported(label) = kind {
             bail!(
                 "native codegen: cannot stringify a value of {label} type - \
@@ -1124,6 +1387,17 @@ pub(super) fn emit_args_to_concat_string(
                 builder.ins().call(fref, &[s]);
                 free_rendered_string(module, builder, intrinsics, s)?;
             }
+            PrintKind::SetAggregate { .. } => {
+                bail!("native codegen: a set's element descriptor was not resolved")
+            }
+            PrintKind::Desc(_) | PrintKind::SetDesc { .. } | PrintKind::F32Text { .. } => {
+                let s = prerendered[idx]
+                    .ok_or_else(|| anyhow!("native codegen: descriptor argument not rendered"))?;
+                let f = intrinsics.extern_fn_by_name(module, "gos_rt_concat_str")?;
+                let fref = module.declare_func_in_func(f, builder.func);
+                builder.ins().call(fref, &[s]);
+                free_rendered_string(module, builder, intrinsics, s)?;
+            }
             PrintKind::VecPacked(stream) => {
                 let s = emit_vec_packed_format_value(
                     module, builder, value, &stream, bare, intrinsics,
@@ -1151,6 +1425,14 @@ pub(super) fn emit_args_to_concat_string(
             }
             PrintKind::HandleFormat(symbol) => {
                 let s = emit_handle_format_value(module, builder, value, symbol, intrinsics)?;
+                let f = intrinsics.extern_fn_by_name(module, "gos_rt_concat_str")?;
+                let fref = module.declare_func_in_func(f, builder.func);
+                builder.ins().call(fref, &[s]);
+                free_rendered_string(module, builder, intrinsics, s)?;
+            }
+            PrintKind::SetTagged { tag, ordered } => {
+                let s =
+                    emit_set_tagged_format_value(module, builder, value, tag, ordered, intrinsics)?;
                 let f = intrinsics.extern_fn_by_name(module, "gos_rt_concat_str")?;
                 let fref = module.declare_func_in_func(f, builder.func);
                 builder.ins().call(fref, &[s]);

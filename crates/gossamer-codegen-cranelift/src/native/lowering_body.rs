@@ -533,9 +533,10 @@ pub(super) fn lower_body(
                     field_store_targets.insert(place.local.0);
                 }
             }
-            // An `unwrap` answers the payload words a carrier's box keeps, and
-            // an element address the words a vector keeps; the destination
-            // copies them into storage of its own.
+            // An `unwrap` answers the payload words a carrier's box keeps, an
+            // element address the words a vector keeps, and a map read the
+            // words of the value it lends; the destination copies them into
+            // storage of its own.
             if let Operand::Const(gossamer_mir::ConstValue::Str(name)) = callee
                 && matches!(
                     name.as_str(),
@@ -543,6 +544,9 @@ pub(super) fn lower_body(
                         | "gos_rt_option_unwrap"
                         | "gos_rt_vec_get_ptr"
                         | "gos_rt_vec_get_ptr_unchecked"
+                        | "gos_rt_map_get_i64"
+                        | "gos_rt_map_get_str_i64"
+                        | "gos_rt_map_get_typed_str_i64"
                 )
                 && destination.projection.is_empty()
             {

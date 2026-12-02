@@ -1140,6 +1140,7 @@ pub(super) fn lower_rvalue_into(
                 if !is_zero {
                     let element =
                         lower_operand(module, builder, locals, body, tcx, value, None, intrinsics)?;
+                    let element = widen_to_slot_word(builder, tcx, body, value, element);
                     if *count <= UNROLL_LIMIT {
                         for i in 0..*count {
                             let offset = ir::immediates::Offset32::new(
@@ -1228,8 +1229,9 @@ pub(super) fn lower_rvalue_into(
                         | gossamer_types::TyKind::Bool
                         | gossamer_types::TyKind::Char
                         | gossamer_types::TyKind::Param { .. }
-                ) || (*mutable
-                    && (matches!(tcx.kind_of(ty), gossamer_types::TyKind::String)
+                ) || tcx.fieldless_enum_bytes(ty).is_some()
+                    || (*mutable
+                        && (matches!(tcx.kind_of(ty), gossamer_types::TyKind::String)
                         // A `&mut` payload enum is the receiver a callee
                         // rebinds whole (`*self = Variant(..)`), so it names a
                         // slot and the post-call reload carries the new node

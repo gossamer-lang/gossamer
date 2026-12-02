@@ -1,0 +1,50 @@
+// A variant may declare the number `as` converts it to; a variant without
+// one takes the value after the variant before it, counting from 0. Matching
+// and storage go by variant, whatever the numbers.
+
+const BASE: i64 = 0x40
+
+enum Status {
+    Ok = 200
+    Created
+    NotFound = 404
+    Teapot = 418
+}
+
+enum Opcode {
+    Nop
+    Load = BASE
+    Store
+    Jump = BASE * 2 + 1
+}
+
+enum Level { Low = -1, Mid, High = 10 }
+
+fn code(s: Status) -> i64 { s as i64 }
+
+fn describe(s: Status) -> String {
+    match s {
+        Status::Ok => "ok"
+        Status::Created => "created"
+        Status::NotFound => "missing"
+        Status::Teapot => "teapot"
+    }
+}
+
+fn main() {
+    let all = #[Status::Ok, Status::Created, Status::NotFound, Status::Teapot]
+    for s in all { println(f"{describe(s)} {code(s)} {s as u16}") }
+    println(f"{Opcode::Nop as u8} {Opcode::Load as u8} {Opcode::Store as u8} {Opcode::Jump as u8}")
+    println(f"{Level::Low as i8} {Level::Mid as i32} {Level::High as i64}")
+    let mut total = 0
+    for i in 0..1000 {
+        let s = all[i % 4]
+        total += s as i64
+    }
+    println(total)
+    let sorted = #[Level::High, Level::Low, Level::Mid]
+    let mut keys = sorted.map(|l| l as i64)
+    keys.sort()
+    println(keys)
+    println(Status::Teapot == Status::Teapot)
+}

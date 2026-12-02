@@ -12,6 +12,83 @@ use super::{
 impl TypeChecker<'_> {
     pub(super) fn collect_signatures(&mut self, items: &[Item]) {
         self.collect_signatures_in(items, &mut Vec::new());
+        self.settle_discriminants();
+    }
+
+    /// Gives each variant of an enum that declares discriminants its value:
+    /// the constant it declares, or one more than the variant before it,
+    /// counting from 0. A discriminant that is not an integer constant, that
+    /// repeats another variant's value, or that sits on an enum whose
+    /// variants carry fields is GT0150.
+    fn settle_discriminants(&mut self) {
+        for (def, decl, span) in std::mem::take(&mut self.pending_discriminants) {
+            let fieldless = decl.variants.iter().all(|variant| match &variant.body {
+                StructBody::Unit => true,
+                StructBody::Tuple(fields) => fields.is_empty(),
+                StructBody::Named(fields) => fields.is_empty(),
+            });
+            let mut values: Vec<i128> = Vec::with_capacity(decl.variants.len());
+            let mut valid = true;
+            for variant in &decl.variants {
+                let name = &variant.name.name;
+                let fail = |checker: &mut Self, reason: String, at: Span| {
+                    checker.emit(
+                        TypeError::InvalidDiscriminant {
+                            variant: name.clone(),
+                            reason,
+                        },
+                        at,
+                    );
+                };
+                let value = match &variant.discriminant {
+                    Some(expr) if !fieldless => {
+                        fail(
+                            self,
+                            "is declared on an enum whose variants carry fields".to_string(),
+                            expr.span,
+                        );
+                        valid = false;
+                        break;
+                    }
+                    Some(expr) => {
+                        if let Ok(Some(value)) = self.const_int_eval(expr, crate::IntTy::I64) {
+                            value
+                        } else {
+                            fail(
+                                self,
+                                "is not an integer constant that fits `i64`".to_string(),
+                                expr.span,
+                            );
+                            valid = false;
+                            break;
+                        }
+                    }
+                    None => match values.last() {
+                        Some(previous) if *previous < i128::from(i64::MAX) => previous + 1,
+                        Some(_) => {
+                            fail(self, "would follow `i64::MAX`".to_string(), span);
+                            valid = false;
+                            break;
+                        }
+                        None => 0,
+                    },
+                };
+                if let Some(other) = values.iter().position(|v| *v == value) {
+                    let reason = format!(
+                        "is {value}, which `{}` already is",
+                        decl.variants[other].name.name
+                    );
+                    let at = variant.discriminant.as_ref().map_or(span, |expr| expr.span);
+                    fail(self, reason, at);
+                    valid = false;
+                    break;
+                }
+                values.push(value);
+            }
+            if valid {
+                self.tcx.register_enum_discriminants(def, values);
+            }
+        }
     }
 
     /// Registers every signature in `items`, tracking the module path so a
@@ -438,7 +515,7 @@ impl TypeChecker<'_> {
                 .iter()
                 .any(|variant| variant.discriminant.is_some())
             {
-                self.tcx.register_explicit_discriminants(def);
+                self.pending_discriminants.push((def, decl.clone(), span));
             }
             // Payload-bearing enums are reference-counted heap
             // values; register the def eagerly so the MIR drop pass

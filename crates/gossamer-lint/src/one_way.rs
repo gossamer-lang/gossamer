@@ -503,6 +503,11 @@ impl Finder<'_> {
             "Set" => "#{}",
             _ => return,
         };
+        // `{}` is also an empty block, which is what the parser reads at a
+        // block's tail or as a statement; there `Map::new()` is the spelling.
+        if literal == "{}" && !empty_braces_read_as_map(self.src, expr.span) {
+            return;
+        }
         self.report(
             expr.span,
             format!("an empty `{}` has a literal", owner.name.name),
@@ -561,9 +566,26 @@ impl Finder<'_> {
 
     /// `m.insert(k, m.get_or(k, 0) + by)` written as a statement.
     fn check_counter_insert(&mut self, stmt: &Stmt) {
-        let StmtKind::Expr { expr, .. } = &stmt.kind else {
+        if let StmtKind::Expr { expr, .. } = &stmt.kind {
+            self.check_counter_expr(expr);
+        }
+    }
+
+    /// The tail of a function that answers nothing discards its value as a
+    /// statement does.
+    fn check_counter_tail(&mut self, decl: &gossamer_ast::FnDecl) {
+        if decl.ret.is_some() {
             return;
-        };
+        }
+        if let Some(body) = &decl.body
+            && let ExprKind::Block(block) = &body.kind
+            && let Some(tail) = &block.tail
+        {
+            self.check_counter_expr(tail);
+        }
+    }
+
+    fn check_counter_expr(&mut self, expr: &Expr) {
         let ExprKind::MethodCall {
             receiver,
             name,
@@ -702,6 +724,23 @@ fn mentions(expr: &Expr, name: &str) -> bool {
 }
 
 impl Visitor for Finder<'_> {
+    fn visit_item(&mut self, item: &gossamer_ast::Item) {
+        if self.kind == Kind::CounterInsert {
+            match &item.kind {
+                gossamer_ast::ItemKind::Fn(decl) => self.check_counter_tail(decl),
+                gossamer_ast::ItemKind::Impl(decl) => {
+                    for member in &decl.items {
+                        if let gossamer_ast::ImplItem::Fn(method) = member {
+                            self.check_counter_tail(method);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        gossamer_ast::visitor::walk_item(self, item);
+    }
+
     fn visit_stmt(&mut self, stmt: &Stmt) {
         if self.kind == Kind::CounterInsert {
             self.check_counter_insert(stmt);
@@ -721,6 +760,41 @@ impl Visitor for Finder<'_> {
         }
         walk_expr(self, expr);
     }
+}
+
+/// Whether `src` with the text at `span` replaced by `{}` parses that `{}`
+/// as an empty map literal rather than an empty block.
+fn empty_braces_read_as_map(src: &str, span: Span) -> bool {
+    struct MapAt {
+        start: u32,
+        found: bool,
+    }
+    impl Visitor for MapAt {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if expr.span.start == self.start
+                && matches!(&expr.kind, ExprKind::MapLiteral(entries) if entries.is_empty())
+            {
+                self.found = true;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let (Some(before), Some(after)) =
+        (src.get(..span.start as usize), src.get(span.end as usize..))
+    else {
+        return false;
+    };
+    let rewritten = format!("{before}{{}}{after}");
+    let (file, diagnostics) = gossamer_parse::parse_source_file(&rewritten, span.file);
+    if !diagnostics.is_empty() {
+        return false;
+    }
+    let mut finder = MapAt {
+        start: span.start,
+        found: false,
+    };
+    finder.visit_source_file(&file);
+    finder.found
 }
 
 /// A file whose top-level imports are written as more than one `use`, when

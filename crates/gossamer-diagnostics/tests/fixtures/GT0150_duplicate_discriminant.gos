@@ -1,0 +1,10 @@
+// ERROR: GT0150
+
+enum Code {
+    Ok = 200
+    Accepted = 200
+}
+
+fn main() {
+    println(Code::Ok as i64)
+}

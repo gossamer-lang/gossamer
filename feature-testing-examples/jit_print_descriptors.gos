@@ -1,0 +1,71 @@
+// Values whose shape no flat formatter covers - an `Option` or `Result` of a
+// struct, enum, tuple, or collection, collections of structs, sets of
+// aggregates and enums, containers of strings, `f32` and 128-bit fields -
+// print the same on every tier, with the printing body compiled.
+
+struct P { x: i64 }
+
+#[derive(Debug)]
+enum Shape {
+    Dot
+    Circle(f64)
+    Rect { w: i64, h: i64 }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum K {
+    A
+    B(i64)
+}
+
+#[derive(Debug)]
+struct Wrap<T> { v: T }
+
+fn main() {
+    let mut total = 0
+    for i in 0..3 { total += i }
+
+    let p: Option<P> = Some(P { x: total })
+    let none: Option<P> = None
+    let c: Option<Shape> = Some(Shape::Rect { w: 4, h: 5 })
+    let pair: Option<(i64, i64)> = Some((2, 4))
+    let v: Option<Vec<i64>> = Some(#[1, 2])
+    let f: Option<f32> = Some(0.1)
+    let r: Result<P, String> = Ok(P { x: 9 })
+    let nested: Option<Option<i64>> = Some(Some(3))
+    println(f"{p:?} {none:?} {c:?} {pair:?} {v:?} {f:?} {r:?} {nested:?}")
+
+    let ps = #[P { x: 1 }, P { x: total }]
+    let m: Map<String, P> = { "a": P { x: 2 } }
+    let shapes = #[Shape::Dot, Shape::Circle(1.5), Shape::Rect { w: 2, h: 3 }]
+    println(f"{ps:?} {m:?} {shapes:?}")
+
+    let t: (i64, f32) = (1, 0.5)
+    let big: (i128, String) = (i128::MAX, "max")
+    let w: Option<Wrap<f32>> = Some(Wrap { v: 0.25 })
+    let vt: Vec<(i64, f32)> = #[(1, 0.5), (2, 0.25)]
+    let arr: [Option<i64>; 2] = [Some(1), None]
+    println(f"{t:?} {big:?} {w:?} {vt:?} {arr:?}")
+
+    let mut st: Stack<String> = Stack::new()
+    st.push("x")
+    st.push("y")
+    let mut q: Queue<f64> = Queue::new()
+    q.push(1.5)
+    let vv: Vec<Vec<f64>> = #[#[1.5], #[2.0, 3.0]]
+    let mk: Map<(i64, i64), i64> = { (1, 2): 3 }
+    let vo: Vec<Option<String>> = #[Some("z"), None]
+    println(f"{st:?} {q:?} {vv:?} {mk:?} {vo:?}")
+
+    let tuples: Set<(i64, i64)> = #{ (1, 2), (3, 4) }
+    let mut ordered: BTreeSet<(i64, String)> = BTreeSet::new()
+    ordered.insert((2, "b"))
+    ordered.insert((1, "a"))
+    let mut ints: BTreeSet<i64> = BTreeSet::new()
+    ints.insert(5)
+    ints.insert(2)
+    let mut ks: Set<K> = #{}
+    ks.insert(K::B(3))
+    println(f"{tuples:?} {ordered:?} {ints:?} {ks:?} {ks.contains(K::B(3))}")
+    println(none)
+}

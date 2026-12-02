@@ -1,0 +1,22 @@
+// A set of one-word elements other than signed integers - `bool`, `char`,
+// a float, a `u64` past `i64::MAX` - prints each element as the value it
+// holds, whether the set is filled by inserts or built from a sequence, and
+// whether the printing body is compiled or not.
+fn main() {
+    let mut warm = 0
+    for i in 0..3 { warm += i }
+    let big: u64 = 9_223_372_036_854_775_817
+    let mut flags: Set<bool> = #{}
+    flags.insert(true)
+    let mut letters: BTreeSet<char> = BTreeSet::new()
+    letters.insert('b')
+    letters.insert('a')
+    let mut weights: BTreeSet<f64> = BTreeSet::new()
+    weights.insert(1.5)
+    weights.insert(-2.0)
+    let mut ids: Set<u64> = #{}
+    ids.insert(big)
+    let built: BTreeSet<u64> = BTreeSet::from(#[big, 3])
+    println(f"{flags:?} {letters:?} {weights:?} {ids:?} {built:?}")
+    println(f"{letters} {built} {warm}")
+}

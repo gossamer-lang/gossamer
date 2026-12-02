@@ -95,6 +95,12 @@ fn build_native_arg(kind: JitKind, value: &Value) -> Option<i64> {
                 .len()
                 .saturating_mul(native_struct_shape(sidx).map_or(8, |shape| shape.words * 8)),
             (JitKind::NativeVecU8, _) => value.byte_slice().map_or(0, |bytes| bytes.len()),
+            (JitKind::NativeVecNarrow(JitNarrowElem::F32), Value::FloatVec(values)) => {
+                values.len().saturating_mul(4)
+            }
+            (JitKind::NativeVecNarrow(JitNarrowElem::F32), Value::FloatArray(values)) => {
+                values.data.len().saturating_mul(4)
+            }
             (JitKind::NativeVecNarrow(elem), _) => narrow_words(value)
                 .map_or(0, |words| words.len().saturating_mul(elem.bytes() as usize)),
             (JitKind::NativeStr, Value::String(value)) => value.byte_len(),
@@ -379,6 +385,9 @@ fn narrow_words(value: &Value) -> Option<Vec<i64>> {
 /// sequence, marked signed where `elem` is. Returns the pointer as `i64`
 /// (trampoline-owned).
 fn build_native_vec_narrow(value: &Value, elem: JitNarrowElem) -> Option<i64> {
+    if elem == JitNarrowElem::F32 {
+        return build_native_vec_f32(value);
+    }
     let words = narrow_words(value)?;
     let width = elem.bytes() as usize;
     let mut bytes = Vec::with_capacity(words.len() * width);
@@ -399,11 +408,67 @@ fn build_native_vec_narrow(value: &Value, elem: JitNarrowElem) -> Option<i64> {
     Some(v as i64)
 }
 
+/// Builds an owned `*mut GosVec` of four-byte `f32`s from the VM's floats,
+/// each of which holds an `f32`'s value. Returns the pointer as `i64`
+/// (trampoline-owned).
+fn build_native_vec_f32(value: &Value) -> Option<i64> {
+    let float = |v: &Value| match v {
+        Value::Float(x) => Some(*x),
+        Value::Int(n) => Some(*n as f64),
+        _ => None,
+    };
+    let floats: Vec<f64> = match value {
+        Value::FloatVec(xs) => xs.to_vec(),
+        Value::FloatArray(inner) => inner.data.to_vec(),
+        Value::Array(xs) => xs.iter().map(float).collect::<Option<_>>()?,
+        _ => return None,
+    };
+    let bytes: Vec<u8> = floats
+        .iter()
+        .flat_map(|x| (*x as f32).to_bits().to_le_bytes())
+        .collect();
+    let len = i64::try_from(floats.len()).ok()?;
+    // SAFETY: `bytes` is `len` elements of four initialised bytes, copied into
+    // the fresh vector before this borrow ends.
+    let v = unsafe { rt::gos_rt_vec_from_packed_arr(4, bytes.as_ptr(), len) };
+    if v.is_null() {
+        return None;
+    }
+    // SAFETY: `v` is the live vector built above, which nothing else names yet.
+    unsafe { (*v).elem_kind = rt::vec::vec_elem_kind::F32 };
+    Some(v as i64)
+}
+
+/// The VM floats of a `GosVec` of four-byte `f32`s.
+fn f32_vec_to_value(v: *const rt::vec::GosVec) -> Value {
+    let floats: Vec<f64> = if v.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: `v` is a live `GosVec` (a param we built or the body's owned
+        // return), whose buffer holds `len` four-byte elements.
+        unsafe {
+            let len = usize::try_from(rt::gos_rt_vec_len(v)).unwrap_or(0);
+            let data = (*v).ptr.0.cast_const();
+            (0..len)
+                .map(|i| {
+                    let mut raw = [0u8; 4];
+                    std::ptr::copy_nonoverlapping(data.add(i * 4), raw.as_mut_ptr(), 4);
+                    f64::from(f32::from_le_bytes(raw))
+                })
+                .collect()
+        }
+    };
+    Value::FloatVec(Arc::new(floats))
+}
+
 /// The VM value of a `GosVec` of `elem`s: each element read at the width the
 /// vector records and widened by `elem`'s sign, as the sequence the VM gives
 /// a vector of that element.
 fn narrow_vec_to_value(ptr: i64, elem: JitNarrowElem) -> Value {
     let v = ptr as *const rt::vec::GosVec;
+    if elem == JitNarrowElem::F32 {
+        return f32_vec_to_value(v);
+    }
     let words: Vec<i64> = if v.is_null() {
         Vec::new()
     } else {
@@ -1261,6 +1326,37 @@ fn write_struct_field(slots: &mut [i64], place: NativeFieldPlacement, word: i64)
 /// call; a `&mut self` body mutates its slots in place and those slots are
 /// read back by [`read_native_struct`]. `None` means the value did not match
 /// the registered struct shape, so the caller falls back to bytecode.
+/// The variant index a struct field of the fieldless enum with by-index
+/// shape `sidx` holds for `value`, or `None` for a value of another shape.
+fn fieldless_enum_word(sidx: u32, value: &Value) -> Option<i64> {
+    let shape = crate::value::native_shape(sidx).filter(|shape| shape.by_index)?;
+    match value {
+        Value::Variant(inner) if inner.fields.is_empty() => {
+            let disc = shape
+                .variants
+                .iter()
+                .position(|v| v.name == inner.name.as_str())?;
+            i64::try_from(disc).ok()
+        }
+        Value::NativeEnum(h) if h.shape.index == sidx => i64::try_from(h.ptr).ok(),
+        _ => None,
+    }
+}
+
+/// The VM value of the variant index `word` a struct field of the fieldless
+/// enum with by-index shape `sidx` holds: the same handle a body answering
+/// the enum gives back.
+fn fieldless_enum_value(sidx: u32, word: i64) -> Value {
+    match crate::value::native_shape(sidx).filter(|shape| shape.by_index) {
+        Some(shape) => Value::NativeEnum(Arc::new(crate::value::NativeEnumOwner {
+            ptr: word as usize,
+            shape,
+            owned: true,
+        })),
+        None => Value::Unit,
+    }
+}
+
 fn build_native_struct(
     value: &Value,
     shape: Arc<NativeStructShape>,
@@ -1331,6 +1427,13 @@ fn build_native_struct(
                 };
                 cell.word()
             }
+            (NativeFieldKind::Enum(sidx), value) => {
+                let Some(word) = fieldless_enum_word(*sidx, value) else {
+                    free_native_struct_slots(&slots, &shape);
+                    return None;
+                };
+                word
+            }
             // Other heap fields cannot reach a registered struct shape, and a
             // value whose kind does not match the field declines the marshal.
             _ => {
@@ -1375,6 +1478,10 @@ fn write_nested_struct(
             (NativeFieldKind::F64, Value::Int(n)) => (*n as f64).to_bits() as i64,
             (NativeFieldKind::Bool, Value::Bool(b)) => i64::from(*b),
             (NativeFieldKind::Char, Value::Char(c)) => *c as i64,
+            (NativeFieldKind::Enum(sidx), value) => match fieldless_enum_word(*sidx, value) {
+                Some(word) => word,
+                None => return false,
+            },
             _ => return false,
         };
         let mut place = child.placements[i];
@@ -1400,6 +1507,7 @@ pub(crate) fn read_nested_struct(slots: &[i64], base: u32, child: &NativeStructS
                 NativeFieldKind::Char => {
                     Value::Char(char::from_u32(word as u32).unwrap_or('\u{0}'))
                 }
+                NativeFieldKind::Enum(sidx) => fieldless_enum_value(*sidx, word),
                 _ => Value::Int(word),
             };
             (*name, v)
@@ -1464,10 +1572,10 @@ fn read_native_struct(ptr: i64, shape: &NativeStructShape) -> Value {
                     .map_or(Value::Unit, |cell| {
                         crate::stdlib_builtins::atomic_handle(atomic_type_name(*offset), cell)
                     }),
+                NativeFieldKind::Enum(sidx) => fieldless_enum_value(*sidx, word),
                 // Struct shapes hold scalars, strings, nested scalar structs,
-                // and atomics only.
-                NativeFieldKind::Enum(_)
-                | NativeFieldKind::VecEnum(_)
+                // fieldless enums, and atomics only.
+                NativeFieldKind::VecEnum(_)
                 | NativeFieldKind::VecStrEnumTuple(_)
                 | NativeFieldKind::VecStr
                 | NativeFieldKind::BoxedStruct(_)

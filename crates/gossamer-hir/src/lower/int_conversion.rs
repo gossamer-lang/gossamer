@@ -74,8 +74,8 @@ const INDEX_SOURCE: &str = "__index_source";
 impl Lowerer<'_> {
     /// Lowers `value as T`, with the range test the checker says it needs.
     /// `e as T` on a fieldless enum: `match e { V0 => 0, V1 => 1, .. }`,
-    /// each arm the variant's position as a `T`. The checker admitted the
-    /// cast only where every position fits `T`.
+    /// each arm the variant's discriminant as a `T`. The checker admitted the
+    /// cast only where every discriminant fits `T`.
     fn enum_position_cast(
         &mut self,
         value: &HirExpr,
@@ -85,11 +85,10 @@ impl Lowerer<'_> {
         if !matches!(self.tcx.kind_of(target), gossamer_types::TyKind::Int(_)) {
             return None;
         }
-        let variants = self.tcx.enum_cast_variants(value.ty)?.to_vec();
+        let variants = self.tcx.enum_cast_variants(value.ty)?;
         let arms = variants
             .into_iter()
-            .enumerate()
-            .map(|(position, name)| crate::HirMatchArm {
+            .map(|(name, discriminant)| crate::HirMatchArm {
                 pattern: HirPat {
                     id: self.fresh(),
                     span,
@@ -100,18 +99,35 @@ impl Lowerer<'_> {
                     },
                 },
                 guard: None,
-                body: HirExpr {
-                    id: self.fresh(),
-                    span,
-                    ty: target,
-                    kind: HirExprKind::Literal(HirLiteral::Int(position.to_string())),
-                },
+                body: self.discriminant_literal(discriminant, target, span),
             })
             .collect();
         Some(HirExprKind::Match {
             scrutinee: Box::new(value.clone()),
             arms,
         })
+    }
+
+    /// `value` as an integer literal of type `ty`, negated when below zero.
+    fn discriminant_literal(&mut self, value: i128, ty: Ty, span: Span) -> HirExpr {
+        let literal = HirExpr {
+            id: self.fresh(),
+            span,
+            ty,
+            kind: HirExprKind::Literal(HirLiteral::Int(value.unsigned_abs().to_string())),
+        };
+        if value >= 0 {
+            return literal;
+        }
+        HirExpr {
+            id: self.fresh(),
+            span,
+            ty,
+            kind: HirExprKind::Unary {
+                op: crate::HirUnaryOp::Neg,
+                operand: Box::new(literal),
+            },
+        }
     }
 
     pub(super) fn lower_cast(
