@@ -39,15 +39,12 @@ fn run_interp(source: &str) -> Result<(), String> {
         .map_err(|e| format!("runtime: {e}"))
 }
 
-/// Serializes the networking tests below. They share two process-global
-/// resources: `set_http_max_requests` (a single override every server in
-/// the process reads) and the OS ephemeral-port handoff - each test
-/// probes a free port with `bind("127.0.0.1:0")`, drops it, then has the
-/// interpreter rebind that same address. Run concurrently, one test's
-/// server can claim the port another just probed, so a client reaches the
-/// wrong server (or none, once the thief consumes the single permitted
-/// request). Held for each test's duration, this lock keeps the
-/// probe-to-teardown window exclusive within the process.
+/// Serializes the networking tests below. They share
+/// `set_http_max_requests`, a single override every server in the process
+/// reads, so each test's server answers its own requests only while it holds
+/// this lock. Each server listens on a fixed port no other test names, below
+/// the ephemeral ranges of Linux, macOS, and Windows, where no port the
+/// system picks for another socket can take it.
 static NET_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn net_guard() -> std::sync::MutexGuard<'static, ()> {
@@ -65,9 +62,7 @@ fn native_http_serve_dispatches_user_handler() {
     // deadlocks.
     gossamer_interp::set_http_max_requests(1);
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    let addr: std::net::SocketAddr = "127.0.0.1:23930".parse().unwrap();
 
     let source = format!(
         "struct App {{ }}\n\
@@ -362,9 +357,7 @@ fn server_request_raw_body_preserves_binary_post_bytes() {
     let _net = net_guard();
     gossamer_interp::set_http_max_requests(1);
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    let addr: std::net::SocketAddr = "127.0.0.1:23931".parse().unwrap();
 
     // The handler reports `raw_body`'s length and byte sum. The
     // payload [0x68, 0xFF, 0x00, 0x69] contains an invalid-UTF-8
@@ -451,9 +444,7 @@ fn handler_with_header_chain_reaches_the_wire_with_replace_semantics() {
     let _net = net_guard();
     gossamer_interp::set_http_max_requests(1);
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    let addr: std::net::SocketAddr = "127.0.0.1:23932".parse().unwrap();
 
     let source = format!(
         "struct App {{ }}\n\
@@ -572,9 +563,7 @@ fn proxy_handler_streams_upstream_body_as_chunked_passthrough() {
     gossamer_interp::set_http_max_requests(1);
     let (upstream_addr, upstream) = spawn_canned_body_server(b"proxied payload bytes");
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    let addr: std::net::SocketAddr = "127.0.0.1:23933".parse().unwrap();
 
     let source = format!(
         "struct App {{ }}\n\
@@ -631,9 +620,7 @@ fn response_stream_construction_consumes_the_client_stream() {
     gossamer_interp::set_http_max_requests(1);
     let (upstream_addr, upstream) = spawn_canned_body_server(b"consume-me");
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    let addr: std::net::SocketAddr = "127.0.0.1:23934".parse().unwrap();
 
     // After `Response::stream(...)`, the ResponseStream handle is
     // consumed: `next_chunk` must yield None. If it still yields

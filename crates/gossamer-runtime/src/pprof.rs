@@ -155,7 +155,8 @@ fn symbolise(pc: usize) -> Frame {
         if frame.function.is_empty()
             && let Some(name) = symbol.name()
         {
-            frame.function = name.to_string();
+            gossamer_abi::program_symbol::source_name(&name.to_string())
+                .clone_into(&mut frame.function);
         }
         if let Some(path) = symbol.filename() {
             frame.file = path.display().to_string();

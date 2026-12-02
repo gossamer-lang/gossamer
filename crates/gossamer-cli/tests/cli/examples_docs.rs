@@ -23,65 +23,52 @@ fn run_executes_every_terminating_example() {
 /// `gos run examples/web_server.gos` in a child process, connects,
 /// drives a real HTTP/1.1 request, and inspects the response.
 ///
-/// The example takes its listen address, so the test hands it one the kernel
-/// chose and every answer below is an assertion rather than a skip.
+/// The example is told to listen on port 0, so the system picks a port no
+/// other listener holds, and the example announces the address it bound.
 #[test]
 fn web_server_example_binds_and_serves_real_requests() {
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
-    use std::thread;
     use std::time::Duration;
 
-    // The kernel names the port and the example is told which one, so this
-    // test contends with nothing - not another tier's run, and not whatever a
-    // developer left listening on a well-known number.
-    let addr = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
-        let addr = probe.local_addr().expect("read the bound address");
-        drop(probe);
-        addr.to_string()
-    };
-
-    let mut child = match std::process::Command::new(gos_bin())
+    let mut child = std::process::Command::new(gos_bin())
         .arg("run")
         .arg(examples_dir().join("web_server.gos"))
-        .arg(&addr)
-        .stdout(std::process::Stdio::null())
+        .arg("127.0.0.1:0")
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-    {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("skipping - could not spawn gos: {err}");
-            return;
-        }
-    };
+        .expect("spawn gos");
 
-    let mut response: Option<Vec<u8>> = None;
-    for _ in 0..40 {
-        thread::sleep(Duration::from_millis(100));
-        if let Ok(mut stream) = TcpStream::connect(&addr) {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let _ =
-                stream.write_all(b"GET /echo?name=jane&x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
-            stream.shutdown(std::net::Shutdown::Write).unwrap();
-            let mut buf = Vec::new();
-            if stream.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-                response = Some(buf);
-                break;
-            }
-        }
-    }
+    let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut announcement = String::new();
+    let _ = stdout.read_line(&mut announcement);
+    let addr = announcement
+        .trim_end()
+        .strip_prefix("listening on ")
+        .map(str::to_owned);
+
+    let exchange = |addr: &str| -> std::io::Result<Vec<u8>> {
+        let mut stream = TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.write_all(b"GET /echo?name=jane&x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+        stream.shutdown(std::net::Shutdown::Write)?;
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf)?;
+        Ok(buf)
+    };
+    let response = addr.as_deref().map(exchange);
     let _ = child.kill();
     let _ = child.wait();
 
-    let body = response.unwrap_or_else(|| panic!("{addr} never answered the echo request"));
+    let addr = addr.unwrap_or_else(|| panic!("no address announced: {announcement:?}"));
+    let body = response
+        .expect("an announced address")
+        .unwrap_or_else(|e| panic!("{addr} echo request failed: {e}"));
     let text = String::from_utf8_lossy(&body);
     assert!(
         text.starts_with("HTTP/1.1 "),
-        "response is not HTTP/1.1: {text}"
+        "{addr} answered with no HTTP/1.1 response: {text}"
     );
     assert!(
         text.contains("method") && text.contains("GET"),

@@ -87,7 +87,7 @@ fn simd_kernel_compiles_to_vector_instructions_without_fused_multiply_add() {
 
     // The program's own functions are internal, so the kernel may be inlined
     // into `main`; its inputs come from the arguments so its arithmetic stays.
-    let mut body = disassembly_of(&binary, "simd_affine_kernel");
+    let mut body = disassembly_of(&binary, "gosu_simd_affine_kernel");
     if body.is_empty() {
         body = disassembly_of(&binary, "gos_main");
     }

@@ -176,8 +176,8 @@ fn ir_body_line_count(ir: &str, fn_name: &str) -> Option<usize> {
 struct Shape {
     tag: &'static str,
     source: &'static str,
-    /// `(fn_name, min_body_lines)` - `fn_name` is the unmangled
-    /// Gossamer name; `mangle_fn_name` rewrites only `main`.
+    /// `(fn_name, min_body_lines)` - `fn_name` is the symbol: `gos_main`
+    /// for `main`, `gosu_<name>` for a top-level function.
     expect: &'static [(&'static str, usize)],
 }
 
@@ -191,7 +191,7 @@ fn main() {
     println("{}", x)
 }
 "#,
-        expect: &[("add", 2), ("gos_main", 2)],
+        expect: &[("gosu_add", 2), ("gos_main", 2)],
     },
     Shape {
         tag: "branch_loop",
@@ -205,7 +205,7 @@ fn sum_to(n: i64) -> i64 {
 }
 fn main() { println("{}", sum_to(10)) }
 "#,
-        expect: &[("sum_to", 5), ("gos_main", 2)],
+        expect: &[("gosu_sum_to", 5), ("gos_main", 2)],
     },
     Shape {
         tag: "struct_field",
@@ -218,7 +218,7 @@ fn main() {
     println("{}", dot(p, q))
 }
 "#,
-        expect: &[("dot", 4)],
+        expect: &[("gosu_dot", 4)],
     },
     Shape {
         tag: "string_concat",
@@ -226,7 +226,7 @@ fn main() {
 fn greet(name: String) -> String { format("hi {}", name) }
 fn main() { println("{}", greet("world")) }
 "#,
-        expect: &[("greet", 2)],
+        expect: &[("gosu_greet", 2)],
     },
     Shape {
         tag: "closure_apply",
@@ -250,7 +250,7 @@ fn name(n: i64) -> String {
 }
 fn main() { println("{}", name(1)) }
 "#,
-        expect: &[("name", 4)],
+        expect: &[("gosu_name", 4)],
     },
     Shape {
         tag: "vec_iter",
@@ -265,7 +265,7 @@ fn main() {
     println("{}", total(xs))
 }
 "#,
-        expect: &[("total", 4)],
+        expect: &[("gosu_total", 4)],
     },
     Shape {
         tag: "tuple_return",
@@ -276,7 +276,7 @@ fn main() {
     println("{} {}", q, r)
 }
 "#,
-        expect: &[("divmod", 2)],
+        expect: &[("gosu_divmod", 2)],
     },
     Shape {
         tag: "result_question",
@@ -289,7 +289,7 @@ fn parse_or_zero(s: String) -> i64 {
 }
 fn main() { println("{}", parse_or_zero("42")) }
 "#,
-        expect: &[("parse_or_zero", 3)],
+        expect: &[("gosu_parse_or_zero", 3)],
     },
     Shape {
         tag: "format_macro",
@@ -297,7 +297,7 @@ fn main() { println("{}", parse_or_zero("42")) }
 fn label(n: i64) -> String { format("n={}", n) }
 fn main() { println("{}", label(7)) }
 "#,
-        expect: &[("label", 2)],
+        expect: &[("gosu_label", 2)],
     },
     Shape {
         tag: "while_break",
@@ -315,7 +315,7 @@ fn main() {
     println("{}", first_negative(xs))
 }
 "#,
-        expect: &[("first_negative", 4)],
+        expect: &[("gosu_first_negative", 4)],
     },
     Shape {
         tag: "float_arith",
@@ -323,7 +323,7 @@ fn main() {
 fn norm(x: f64, y: f64) -> f64 { x * x + y * y }
 fn main() { println("{:.2}", norm(3.0, 4.0)) }
 "#,
-        expect: &[("norm", 2)],
+        expect: &[("gosu_norm", 2)],
     },
     Shape {
         tag: "bool_logic",
@@ -337,7 +337,7 @@ fn main() {
     println("{}", classify(-1))
 }
 "#,
-        expect: &[("classify", 2)],
+        expect: &[("gosu_classify", 2)],
     },
     Shape {
         tag: "shadowing",
@@ -350,7 +350,7 @@ fn ladder(x: i64) -> i64 {
 }
 fn main() { println("{}", ladder(10)) }
 "#,
-        expect: &[("ladder", 4)],
+        expect: &[("gosu_ladder", 4)],
     },
     Shape {
         tag: "if_chain_branches",
@@ -366,7 +366,7 @@ fn main() {
     println("{}", grade(72))
 }
 "#,
-        expect: &[("grade", 4)],
+        expect: &[("gosu_grade", 4)],
     },
     Shape {
         tag: "nested_loops",
@@ -386,7 +386,7 @@ fn product_table(n: i64) -> i64 {
 }
 fn main() { println("{}", product_table(4)) }
 "#,
-        expect: &[("product_table", 8)],
+        expect: &[("gosu_product_table", 8)],
     },
     Shape {
         tag: "char_string",
@@ -399,7 +399,7 @@ fn main() {
     println("{}", first_char_code(""))
 }
 "#,
-        expect: &[("first_char_code", 2)],
+        expect: &[("gosu_first_char_code", 2)],
     },
     Shape {
         tag: "struct_method",
@@ -429,7 +429,7 @@ fn main() {
     println("{}", maybe_neg(200))
 }
 "#,
-        expect: &[("maybe_neg", 4)],
+        expect: &[("gosu_maybe_neg", 4)],
     },
 ];
 
@@ -531,7 +531,7 @@ fn main() {
         return;
     }
     let (ir, bin) = build_and_capture_ir(SOURCE, "ne_branch");
-    let body = ir_body(&ir, "crc32");
+    let body = ir_body(&ir, "gosu_crc32");
     let equalities: Vec<&str> = body
         .iter()
         .filter_map(|line| {

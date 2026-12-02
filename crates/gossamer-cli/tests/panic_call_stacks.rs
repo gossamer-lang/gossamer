@@ -182,7 +182,7 @@ fn release_report_names_program_frames_through_the_trimmed_symbol_table() {
         .filter_map(|s| s.name().ok().map(str::to_string))
         .filter(|n| !n.is_empty())
         .collect();
-    assert!(names.iter().any(|n| n == "pick"), "{names:?}");
+    assert!(names.iter().any(|n| n == "gosu_pick"), "{names:?}");
     assert!(
         names
             .iter()

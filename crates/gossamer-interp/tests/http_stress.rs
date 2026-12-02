@@ -7,7 +7,7 @@
 //! cannot surface.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -44,9 +44,7 @@ fn sequential_multi_connection_server_serves_every_request() {
     let total_requests = (WORKERS as u64) * REQUESTS_PER_WORKER;
     gossamer_interp::set_http_max_requests(total_requests);
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    let addr: std::net::SocketAddr = "127.0.0.1:23935".parse().unwrap();
 
     let source = format!(
         "struct App {{ }}\n\

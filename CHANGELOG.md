@@ -3,6 +3,7 @@
 ## 0.87.2 - JIT fixes and improved tier parity
 
 - The tier-parity walk now compiles every function the JIT can lower, not only those with loops, which found the bugs below. `GOSSAMER_JIT_PROMOTE_ALL=1` turns this on for `gos run`.
+- In a native build, a top-level function named like a C library function, such as `remove`, no longer replaces it for the C code the program links.
 Under `gos run`, when the function involved is compiled:
 - A slice of structs, enums, or `f32` prints as `[..]`, not `#[..]`.
 - `env::program_name()` gives the script name, not `gos`.

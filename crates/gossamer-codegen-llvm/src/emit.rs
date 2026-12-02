@@ -841,8 +841,8 @@ struct ModuleCtx<'a> {
     fn_name_by_def: &'a std::collections::HashMap<u32, String>,
     param_tys_by_name: &'a std::collections::HashMap<String, Vec<gossamer_types::Ty>>,
     capture_summary: &'a gossamer_mir::CaptureSummary,
-    /// The program's `#[export]` symbols, which every renderer names alike.
-    exports: &'a std::collections::HashSet<String>,
+    /// The program body names emitted under the program symbol prefix.
+    prefixed_symbols: &'a std::collections::HashSet<String>,
     /// The names bodies are emitted under.
     symbols: &'a stable_symbols::StableSymbols,
     /// For a debug build, the specialisations by symbol: each chunk carries
@@ -1394,7 +1394,7 @@ fn render_chunk_module(
     imports: &[usize],
     ctx: &ModuleCtx<'_>,
 ) -> Result<String, BuildError> {
-    let _exports = crate::lower::ExportScope::with_symbols(ctx.exports.clone());
+    let _symbols = crate::lower::SymbolScope::with_symbols(ctx.prefixed_symbols.clone());
     let string_pool =
         std::rc::Rc::new(std::cell::RefCell::new(crate::lower::StringPool::default()));
 
@@ -1842,8 +1842,9 @@ fn compile_bodies_parallel_incremental(
 
     let exports: std::collections::HashSet<String> =
         gossamer_mir::export_symbols(bodies).into_iter().collect();
+    let prefixed = crate::lower::prefixed_symbols(bodies, &exports);
     let symbols = {
-        let _scope = crate::lower::ExportScope::with_symbols(exports.clone());
+        let _scope = crate::lower::SymbolScope::with_symbols(prefixed.clone());
         stable_symbols::StableSymbols::for_program(bodies, tcx)
     };
 
@@ -1855,7 +1856,7 @@ fn compile_bodies_parallel_incremental(
         codegen_chunks_placed(bodies, tcx)
     };
     let instance_by_symbol = if matches!(profile, OptProfile::Debug) && body_chunks.len() > 1 {
-        detach_instances(bodies, &exports, &mut body_chunks, &symbols)
+        detach_instances(bodies, &prefixed, &mut body_chunks, &symbols)
     } else {
         std::collections::HashMap::new()
     };
@@ -1866,7 +1867,7 @@ fn compile_bodies_parallel_incremental(
         fn_name_by_def: &fn_name_by_def,
         param_tys_by_name: &param_tys_by_name,
         capture_summary: &capture_summary,
-        exports: &exports,
+        prefixed_symbols: &prefixed,
         symbols: &symbols,
         instance_by_symbol: &instance_by_symbol,
         triple: &llvm_triple,
@@ -1877,7 +1878,7 @@ fn compile_bodies_parallel_incremental(
     let mut chunks_to_compile: Vec<(usize, String, PathBuf, PathBuf, usize)> = Vec::new();
     let mut result_objects: Vec<(usize, PathBuf)> = Vec::new();
     let body_symbols: std::collections::HashSet<String> = {
-        let _scope = crate::lower::ExportScope::with_symbols(exports.clone());
+        let _scope = crate::lower::SymbolScope::with_symbols(prefixed.clone());
         bodies
             .iter()
             .map(|body| crate::lower::mangle_fn_name(&body.name).into_owned())
@@ -2008,11 +2009,11 @@ fn compile_bodies_parallel_incremental(
 /// were lowered.
 fn detach_instances(
     bodies: &[Body],
-    exports: &std::collections::HashSet<String>,
+    prefixed: &std::collections::HashSet<String>,
     chunks: &mut Vec<Vec<usize>>,
     symbols: &stable_symbols::StableSymbols,
 ) -> std::collections::HashMap<String, usize> {
-    let _scope = crate::lower::ExportScope::with_symbols(exports.clone());
+    let _scope = crate::lower::SymbolScope::with_symbols(prefixed.clone());
     let cabi_handlers = collect_cabi_handlers(bodies);
     let detached: Vec<bool> = bodies
         .iter()
@@ -2356,7 +2357,7 @@ fn render_module_to_path(
         None => "module.body".to_string(),
     });
 
-    let _exports = crate::lower::ExportScope::enter(bodies);
+    let _symbols = crate::lower::SymbolScope::enter(bodies);
     let mut fn_name_by_def: std::collections::HashMap<u32, String> =
         std::collections::HashMap::new();
     let mut param_tys_by_name: std::collections::HashMap<String, Vec<gossamer_types::Ty>> =

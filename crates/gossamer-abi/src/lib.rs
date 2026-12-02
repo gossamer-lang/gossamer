@@ -12,6 +12,8 @@ pub mod format_pad;
 pub mod int_range;
 pub mod jit_carrier;
 pub mod macos_deployment;
+/// The symbols a native build gives the program's functions.
+pub mod program_symbol;
 pub mod rc;
 /// ABI registry - the typed list of all `gos_rt_*` symbols.
 pub mod registry;

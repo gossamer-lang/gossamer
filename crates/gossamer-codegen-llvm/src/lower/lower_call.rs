@@ -1821,8 +1821,7 @@ impl<'a> Lowerer<'a> {
             {
                 return false;
             }
-            let symbol = mangle_fn_name(&name);
-            let Some(params) = self.param_tys_by_name.get(symbol.as_ref()) else {
+            let Some(params) = self.param_tys_by_name.get(&name) else {
                 return false;
             };
             positions.iter().all(|&i| {
