@@ -69,7 +69,8 @@ pub fn set_program_args(args: &[String]) {
         v.clear();
         v.extend_from_slice(args);
     }
-    crate::set_runtime_args(args);
+    let program = PROGRAM_NAME.read().clone();
+    crate::set_runtime_args(program.as_deref().unwrap_or("gos"), args);
 }
 
 /// Sets the program name returned by `os::program_name()`. The CLI

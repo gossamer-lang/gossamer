@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.87.2 - JIT fixes and improved tier parity
+
+- The tier-parity walk now compiles every function the JIT can lower, not only those with loops, which found the bugs below. `GOSSAMER_JIT_PROMOTE_ALL=1` turns this on for `gos run`.
+Under `gos run`, when the function involved is compiled:
+- A slice of structs, enums, or `f32` prints as `[..]`, not `#[..]`.
+- `env::program_name()` gives the script name, not `gos`.
+- `runtime::cohorts()` lists the running cohorts instead of none.
+- A tuple of narrow integers such as `(u16, u16)` returned to interpreted code keeps both values.
+- An enum value built by compiled code works in interpreted code: matching its fields through `&mut`, sorting a `Vec` of them, and printing a `Vec` field inside one.
+- A `const` initializer that calls a function many times no longer stops the rest of the program from compiling.
+
 ## 0.87.1 - Enum discriminants and `f32` vectors in the JIT
 
 - A variant's declared discriminant (`enum Status { Ok = 200, Created, NotFound = 404 }`) is the number `as` converts it to, and a variant without one takes one more than the variant before it, counting from 0, as in Rust. Such an enum converts with `as` on every tier, where the cast was refused and the declared numbers did nothing. Matching, storage, and a derived `Ord` still follow declaration order.

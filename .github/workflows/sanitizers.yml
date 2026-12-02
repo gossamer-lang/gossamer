@@ -1,20 +1,20 @@
 name: Sanitizers
 
-# Audit M1 + M2 (0.6.0). Runs ASan / TSan on the unsafe-touching
-# crates against the existing lib test suite. Nightly toolchain
-# is required for -Z sanitizer.
+# Runs ASan / TSan on the unsafe-touching crates against their lib test
+# suites. Nightly toolchain is required for -Z sanitizer.
 #
-# Schedule: every push to main + nightly cron (sanitizers are
-# slow; running them on every PR is too expensive). On-demand
-# invocation via workflow_dispatch when investigating a
-# suspected UB regression.
+# Every push runs it, so each commit is checked once; a newer push to the
+# same branch supersedes the run before it. workflow_dispatch re-runs it on
+# demand when investigating a suspected UB regression.
 
 on:
   push:
     branches: ['**']
-  schedule:
-    - cron: "0 5 * * *"
   workflow_dispatch:
+
+concurrency:
+  group: sanitizers-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always

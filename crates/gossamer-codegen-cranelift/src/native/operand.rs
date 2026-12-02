@@ -202,6 +202,10 @@ pub(super) enum PrintKind {
     /// A value no flat formatter renders, rendered through its descriptor
     /// by `gos_rt_tuple_format_desc`.
     Desc(ValueDesc),
+    /// A slice whose element renders through the descriptor it carries:
+    /// `gos_rt_vec_format_desc` over the slice in bare brackets, since a
+    /// slice shares the `Vec` runtime object and only its type spells it.
+    SliceDesc(ValueDesc),
     /// An `f32` named through a type parameter, rendered as text by
     /// `gos_rt_f32_to_str` (`debug` false) or `gos_rt_f32_debug_to_str`,
     /// the single-precision digits every tier writes.
@@ -849,7 +853,9 @@ pub(crate) fn print_formatter_names(
     method: &str,
 ) -> Vec<Vec<String>> {
     match operand_print_kind(body, tcx, operand, method) {
-        PrintKind::Desc(desc) | PrintKind::SetDesc { desc, .. } => desc.fns,
+        PrintKind::Desc(desc) | PrintKind::SliceDesc(desc) | PrintKind::SetDesc { desc, .. } => {
+            desc.fns
+        }
         _ => Vec::new(),
     }
 }
@@ -873,9 +879,9 @@ pub(super) fn operand_print_kind(
                 tcx.kind_of(*elem),
                 TyKind::Float(gossamer_types::FloatTy::F32)
             )
-            && let Some(desc) = value_descriptor(tcx, ty, method)
+            && let Some(kind) = sequence_desc_kind(tcx, ty, method)
         {
-            return PrintKind::Desc(desc);
+            return kind;
         }
     }
     let kind = flat_print_kind(body, tcx, operand);
@@ -917,9 +923,18 @@ pub(super) fn operand_print_kind(
     ) {
         return kind;
     }
-    match value_descriptor(tcx, ty, method) {
-        Some(desc) => PrintKind::Desc(desc),
-        None => kind,
+    sequence_desc_kind(tcx, peel_refs(tcx, tcx.peel_nominal(ty)), method)
+        .or_else(|| value_descriptor(tcx, ty, method).map(PrintKind::Desc))
+        .unwrap_or(kind)
+}
+
+/// The descriptor rendering of a slice, over its element's descriptor in
+/// bare brackets; `None` for any other type, which renders whole.
+fn sequence_desc_kind(tcx: &TyCtxt, ty: Ty, method: &str) -> Option<PrintKind> {
+    match tcx.kind_of(ty) {
+        TyKind::Slice(elem) => value_descriptor(tcx, *elem, method).map(PrintKind::SliceDesc),
+        TyKind::Vec(_) => value_descriptor(tcx, ty, method).map(PrintKind::Desc),
+        _ => None,
     }
 }
 
