@@ -213,8 +213,17 @@ impl<'a> Lowerer<'a> {
         };
         let tbaa = self.place_payload_tbaa(place);
         if let Some((storage, _)) = self.packed_integer_field(place) {
+            // A fieldless enum renders as `ptr` while its value is the
+            // variant's number, which the field holds as an integer.
+            let (llvm_ty, value) = if llvm_ty == "ptr" {
+                let word = self.fresh();
+                writeln!(self.out, "  {word} = ptrtoint ptr {value} to i64").unwrap();
+                ("i64", word)
+            } else {
+                (llvm_ty, value.to_string())
+            };
             let narrow = if llvm_ty == storage {
-                value.to_string()
+                value
             } else {
                 let narrow = self.fresh();
                 writeln!(

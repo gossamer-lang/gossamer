@@ -1,0 +1,24 @@
+// A map literal whose values are maps, vectors, bytes, floats, fieldless
+// enums, or JSON values, or a `BTreeMap` built from pairs, builds the same in
+// compiled code as on the VM.
+
+use std::encoding::json
+
+enum Dir { N, S }
+
+fn main() {
+    let mut total = 0
+    for i in 0..3 { total += i }
+    let nested: Map<String, Map<String, i64>> = { "x": { "a": 1 }, "y": {} }
+    let vecs: Map<String, Vec<i64>> = { "v": #[1, 2], "w": #[] }
+    let bytes: Map<i64, Vec<u8>> = { 1: #[104, 105] }
+    let floats: Map<String, f64> = { "pi": 3.5 }
+    let dirs: Map<String, Dir> = { "up": Dir::N, "down": Dir::S }
+    let docs: Map<String, json::Value> = { "d": json::parse("[1, 2]").unwrap() }
+    let ordered: BTreeMap<i64, Vec<String>> = BTreeMap::from([(2, #["b"]), (1, #["a"])])
+    let mut inner = nested["x"]
+    inner.insert("b", 2)
+    println(f"{nested:?} {inner.len()} {total}")
+    println(f"{vecs:?} {bytes[1].len()} {floats:?}")
+    println(f"{dirs.len()} {docs["d"]} {ordered:?}")
+}

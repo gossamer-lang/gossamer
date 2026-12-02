@@ -747,6 +747,47 @@ pub(super) fn payload_takes_own_storage(tcx: &TyCtxt, body: &Body, local: Local)
         )
 }
 
+/// Copies the words at `addr`, which a runtime read answers as the address of
+/// an aggregate its container keeps, into `destination`'s own storage, as on
+/// the LLVM tier: the drop pass gives the destination shares of its own, so
+/// it must not name the container's storage. Answers false, writing nothing,
+/// when the destination is not an aggregate with storage of its own.
+pub(super) fn copy_lent_aggregate(
+    builder: &mut FunctionBuilder<'_>,
+    locals: &HashMap<Local, Variable>,
+    body: &Body,
+    tcx: &TyCtxt,
+    intrinsics: &IntrinsicContext,
+    destination: &Place,
+    addr: ir::Value,
+    ptr_ty: ir::Type,
+) -> Result<bool> {
+    if !destination.projection.is_empty()
+        || !intrinsics.stack_slotted.contains(&destination.local)
+        || storage_leaves_through_return(body, intrinsics, destination.local)
+        || !payload_takes_own_storage(tcx, body, destination.local)
+    {
+        return Ok(false);
+    }
+    let Some(&dst_var) = locals.get(&destination.local) else {
+        return Ok(false);
+    };
+    let src = coerce_arg_to(builder, addr, ptr_ty)?;
+    let slots = type_slot_count(tcx, body.local_ty(destination.local)).max(1);
+    let dst_raw = builder.use_var(dst_var);
+    let dst_ptr = coerce_arg_to(builder, dst_raw, ptr_ty)?;
+    for slot_idx in 0..slots {
+        let off = ir::immediates::Offset32::new((slot_idx as i32) * 8);
+        let word = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), src, off);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), word, dst_ptr, off);
+    }
+    Ok(true)
+}
+
 /// True when `rvalue` is a whole-value `Copy` of a place whose leaf type is a
 /// multi-slot aggregate (tuple / array / struct) held in flat slot storage -
 /// the shape that must be memcpy'd word-for-word into the destination's own

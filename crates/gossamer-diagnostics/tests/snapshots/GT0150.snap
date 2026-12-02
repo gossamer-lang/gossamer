@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GT0150]: A variant's discriminant (`A = 5`) that is not an integer constant, - here
+--- framed ---
+error[GT0150]: A variant's discriminant (`A = 5`) that is not an integer constant,
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

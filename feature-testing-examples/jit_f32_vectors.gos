@@ -1,0 +1,32 @@
+// A function taking or answering a `Vec<f32>` crosses the JIT boundary with
+// its elements as four-byte floats, rounded as `f32` arithmetic rounds.
+
+fn total(xs: Vec<f32>) -> f32 {
+    let mut t: f32 = 0.0
+    for x in xs { t += x }
+    t
+}
+
+fn scale(xs: Vec<f32>, k: f32) -> Vec<f32> {
+    let mut out: Vec<f32> = #[]
+    for x in xs { out.push(x * k) }
+    out
+}
+
+fn damp(xs: &mut Vec<f32>) {
+    for i in 0..xs.len() { xs[i] *= 0.5 }
+}
+
+fn main() {
+    let mut xs: Vec<f32> = #[]
+    for i in 0..100 { xs.push(i as f32 * 0.1) }
+    let mut s: f32 = 0.0
+    for _ in 0..50 { s += total(xs) }
+    println(s)
+    let mut ys: Vec<f32> = #[0.1, 1.5, -3.25]
+    for _ in 0..20 { ys = scale(ys, 1.1) }
+    println(ys)
+    let mut zs: Vec<f32> = #[1.0, 0.3, 1e-3]
+    for _ in 0..10 { damp(&mut zs) }
+    println(zs)
+}

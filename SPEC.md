@@ -503,12 +503,16 @@ and on a float saturates; `v.clamp(0, 255) as u8` saturates an integer;
 `Ok(v as T)` or an `errors::Error` exactly where `as` would panic, for a
 caller that handles the miss.
 
-**Enum to integer.** A fieldless enum whose variants declare no
-discriminants converts with `as` to an integer type: the value is the
-variant's position in declaration order, from zero (`Suit::Hearts as u8`).
-The target must hold every position, so the cast never fails; one too
-narrow, or an enum a variant of which declares a discriminant (`A = 5`), is
-GT0005.
+**Enum to integer.** A fieldless enum converts with `as` to an integer
+type: the value is the variant's discriminant, the constant it declares
+(`Ok = 200`) or, for a variant that declares none, one more than the variant
+before it, counting from zero, as in Rust. With no declared discriminants
+that is the variant's position (`Suit::Hearts as u8`). The target must hold
+every variant's number, so the cast never fails; one too narrow is GT0005. A
+discriminant is an integer constant (literals, `const` items, `-`, and
+arithmetic) distinct from the other variants', on an enum whose variants
+carry no fields; anything else is GT0150. Matching, storage, and a derived
+`Ord` go by declaration order whatever the numbers.
 The test is compiled only where the operand's form leaves it undecided: a
 widening cast, a literal in range, a mask (`v & 0xFF`), a remainder or shift
 that bounds it, and a `clamp` with literal bounds need none. Each cast that
@@ -1118,9 +1122,10 @@ stored, and nothing else about the enum changes with it:
 `N` is any unsigned width from `u1` to `u64`, sub-byte widths included;
 anything else after the colon reports `GP0050`. A width too narrow for
 the variants reports `GT0081` and names the width they need - `packed
-enum Dir: u1 { N, E, S, W }` needs 2 bits. Variants number from zero in
-declaration order, and the discriminant occupies the low `N` bits of its
-storage with the rest zero, on every tier.
+enum Dir: u1 { N, E, S, W }` needs 2 bits. Variants are stored by their
+position from zero in declaration order, whatever numbers they declare for
+`as`, and the discriminant occupies the low `N` bits of its storage with the
+rest zero, on every tier.
 
 `packed` is contextual: it is a keyword only directly before `enum`, so
 a binding, field, or function may still be called `packed`.
@@ -4451,6 +4456,10 @@ the Rust macros a newcomer reaches for: there is no `vec!`, `map!`,
   `[v; N]` for fixed arrays, `{}` or `{k: v}` for `Map`, and `#{a, b}` for set
   values; there is no `vec!`, `map!`, or `set!`. A repeat literal follows its
   container's spelling: `[v; N]` is a fixed array and `#[v; N]` is a `Vec`.
+  An empty `{}` is a map wherever a value is expected - a `let` initialiser,
+  a field, the right of an assignment, an argument, a `return` or `break`
+  value - and an empty block where a block is: a function, closure, loop, or
+  `if` body, a statement on its own, or a block's tail.
 - `assert(cond[, msg])` and `assert_eq(a, b[, msg])` are prelude
   *functions* called without a `!`; `std::testing` provides the
   non-panicking `check*` variants.

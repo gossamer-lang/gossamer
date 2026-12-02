@@ -201,11 +201,19 @@ pub(super) fn lower_intrinsic_call_io_math(
             } else {
                 "gos_rt_concat_f64"
             };
+            let method = if name == "__debug" {
+                "fmt"
+            } else {
+                "to_string"
+            };
+            let prerendered = super::print_emit::prerender_desc_args(
+                module, builder, locals, body, tcx, args, method, intrinsics,
+            )?;
             let init = intrinsics.extern_fn_by_name(module, "gos_rt_concat_init")?;
             let init_ref = module.declare_func_in_func(init, builder.func);
             builder.ins().call(init_ref, &[]);
-            for arg in args {
-                let kind = operand_print_kind(body, tcx, arg);
+            for (idx, arg) in args.iter().enumerate() {
+                let kind = operand_print_kind(body, tcx, arg, method);
                 let value =
                     lower_operand(module, builder, locals, body, tcx, arg, None, intrinsics)?;
                 let ty = value_type(value, builder);
@@ -459,6 +467,15 @@ pub(super) fn lower_intrinsic_call_io_math(
                         )?;
                         append_rendered(module, builder, intrinsics, s)?;
                     }
+                    PrintKind::SetAggregate { .. } => {
+                        bail!("native codegen: a set's element descriptor was not resolved")
+                    }
+                    PrintKind::Desc(_) | PrintKind::SetDesc { .. } | PrintKind::F32Text { .. } => {
+                        let s = prerendered[idx].ok_or_else(|| {
+                            anyhow!("native codegen: descriptor argument not rendered")
+                        })?;
+                        append_rendered(module, builder, intrinsics, s)?;
+                    }
                     PrintKind::VecPacked(stream) => {
                         let s = super::print_emit::emit_vec_packed_format_value(
                             module, builder, value, &stream, bare, intrinsics,
@@ -478,6 +495,12 @@ pub(super) fn lower_intrinsic_call_io_math(
                     PrintKind::HandleFormat(symbol) => {
                         let s =
                             emit_handle_format_value(module, builder, value, symbol, intrinsics)?;
+                        append_rendered(module, builder, intrinsics, s)?;
+                    }
+                    PrintKind::SetTagged { tag, ordered } => {
+                        let s = super::print_emit::emit_set_tagged_format_value(
+                            module, builder, value, tag, ordered, intrinsics,
+                        )?;
                         append_rendered(module, builder, intrinsics, s)?;
                     }
                     PrintKind::SetFormat(symbol, ordered) => {
@@ -1058,8 +1081,8 @@ pub(super) fn lower_intrinsic_call_io_math(
             );
             Ok(true)
         }
-        // The enum-keyed map helpers take `(map, key_node, desc_symbol,
-        // [word])`. The third argument names the module-global structural
+        // The enum-keyed map and set helpers take `(map, key_node,
+        // desc_symbol, [word])`. The third argument names the module-global structural
         // descriptor blob, so it lowers as that global's address rather than
         // as a string constant.
         "gos_rt_map_insert_ekey_opt"
@@ -1070,10 +1093,16 @@ pub(super) fn lower_intrinsic_call_io_math(
         | "gos_rt_map_or_insert_ekey"
         | "gos_rt_map_inc_ekey"
         | "gos_rt_map_range_ekey"
-        | "gos_rt_set_range_ekey" => {
+        | "gos_rt_set_range_ekey"
+        | "gos_rt_set_insert_ekey"
+        | "gos_rt_set_contains_ekey"
+        | "gos_rt_set_remove_ekey" => {
             let (static_name, ret_ty, has_word): (&'static str, _, _) = match name {
                 "gos_rt_map_range_ekey" => ("gos_rt_map_range_ekey", ptr_ty, false),
                 "gos_rt_set_range_ekey" => ("gos_rt_set_range_ekey", ptr_ty, false),
+                "gos_rt_set_insert_ekey" => ("gos_rt_set_insert_ekey", types::I64, false),
+                "gos_rt_set_contains_ekey" => ("gos_rt_set_contains_ekey", types::I64, false),
+                "gos_rt_set_remove_ekey" => ("gos_rt_set_remove_ekey", types::I64, false),
                 "gos_rt_map_insert_ekey_opt" => ("gos_rt_map_insert_ekey_opt", types::I128, true),
                 "gos_rt_map_get_ekey_opt" => ("gos_rt_map_get_ekey_opt", types::I128, false),
                 "gos_rt_map_pop_ekey" => ("gos_rt_map_pop_ekey", types::I128, false),

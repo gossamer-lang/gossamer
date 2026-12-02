@@ -199,6 +199,36 @@ pub(super) enum PrintKind {
     /// A packed tuple, rendered through `gos_rt_tuple_format_desc` with its
     /// descriptor stream.
     PackedTuple(Vec<u8>),
+    /// A value no flat formatter renders, rendered through its descriptor
+    /// by `gos_rt_tuple_format_desc`.
+    Desc(ValueDesc),
+    /// An `f32` named through a type parameter, rendered as text by
+    /// `gos_rt_f32_to_str` (`debug` false) or `gos_rt_f32_debug_to_str`,
+    /// the single-precision digits every tier writes.
+    F32Text {
+        debug: bool,
+    },
+    /// A set whose elements are aggregates (`ekey` false: stored as their
+    /// slot bytes) or counted enum nodes (`ekey` true), rendered through the
+    /// element's descriptor; `ordered` is 1 for a `BTreeSet`.
+    SetDesc {
+        /// The element's descriptor.
+        desc: ValueDesc,
+        /// Whether the elements are enum nodes.
+        ekey: bool,
+        /// 1 for a `BTreeSet`, 0 for a `Set`.
+        ordered: i64,
+    },
+    /// A set of aggregate or enum elements, named by an element the body
+    /// inserts; [`operand_print_kind`] resolves it to [`Self::SetDesc`].
+    SetAggregate {
+        /// An inserted element.
+        elem: Place,
+        /// Whether the elements are enum nodes.
+        ekey: bool,
+        /// 1 for a `BTreeSet`, 0 for a `Set`.
+        ordered: i64,
+    },
     /// `[i64; N]` flat-buffer literal (no GosVec header). Formatted
     /// via `gos_rt_arr_format_i64(ptr, len)`.
     ArrI64(i64),
@@ -245,6 +275,13 @@ pub(super) enum PrintKind {
     /// A `HashSet` / `BTreeSet` handle rendered by the named runtime shim;
     /// the flag selects the ordered display prefix.
     SetFormat(&'static str, i32),
+    /// A set of one-word elements the renderer reads through a leaf tag
+    /// (`2` float bits, `3` bool, `4` char), rendered by
+    /// `gos_rt_set_format_tagged`; `ordered` is 1 for a `BTreeSet`.
+    SetTagged {
+        tag: i32,
+        ordered: i32,
+    },
     /// `{:?}` of an `Option<T>` with a scalar / String payload, rendered via
     /// `gos_rt_debug_option`. The `u8` is the payload formatter kind.
     Option(u8),
@@ -520,8 +557,61 @@ fn container_format_symbol(def_local: u32) -> Option<&'static str> {
 /// recovered from the constructor that produced `local`. A set's element
 /// kind comes from the constructor or from the inserts against it, the
 /// same evidence the LLVM planner reads.
-fn container_handle_print_kind(body: &Body, local: Local) -> Option<PrintKind> {
-    container_handle_print_kind_seen(body, local, &mut Vec::new())
+fn container_handle_print_kind(body: &Body, tcx: &TyCtxt, local: Local) -> Option<PrintKind> {
+    container_handle_print_kind_seen(body, tcx, local, &mut Vec::new())
+}
+
+/// The set element shape an operand handed to `gos_rt_set_insert_i64` names:
+/// its declared type, or the float a `gos_rt_f64_to_bits` conversion turned
+/// into the word the insert stores. `None` for a plain signed integer.
+fn set_word_elem_kind(body: &Body, tcx: &TyCtxt, elem: &Operand) -> Option<SetWordElem> {
+    let Operand::Copy(place) = elem else {
+        return None;
+    };
+    if place.projection.is_empty()
+        && body.blocks.iter().any(|block| {
+            matches!(
+                &block.terminator,
+                Terminator::Call {
+                    callee: Operand::Const(ConstValue::Str(name)),
+                    destination,
+                    ..
+                } if name == "gos_rt_f64_to_bits"
+                    && destination.local == place.local
+                    && destination.projection.is_empty()
+            )
+        })
+    {
+        return Some(SetWordElem::Tagged(2));
+    }
+    match tcx.kind_of(peel_refs(tcx, resolve_place_ty(tcx, body, place))) {
+        TyKind::Int(IntTy::U64 | IntTy::Usize) => Some(SetWordElem::Unsigned),
+        TyKind::Float(_) => Some(SetWordElem::Tagged(2)),
+        TyKind::Bool => Some(SetWordElem::Tagged(3)),
+        TyKind::Char => Some(SetWordElem::Tagged(4)),
+        _ => None,
+    }
+}
+
+/// How a set of one-word elements other than signed integers renders.
+#[derive(Clone, Copy)]
+enum SetWordElem {
+    /// A `u64` / `usize`, read across the whole unsigned range.
+    Unsigned,
+    /// A leaf tag `gos_rt_set_format_tagged` reads the word through.
+    Tagged(i32),
+}
+
+/// Whether a set built from `source` (a sequence) holds unsigned words.
+fn set_source_unsigned(body: &Body, tcx: &TyCtxt, source: Option<&Operand>) -> bool {
+    let Some(Operand::Copy(place)) = source else {
+        return false;
+    };
+    matches!(
+        tcx.kind_of(peel_refs(tcx, resolve_place_ty(tcx, body, place))),
+        TyKind::Vec(elem) | TyKind::Slice(elem)
+            if matches!(tcx.kind_of(peel_refs(tcx, *elem)), TyKind::Int(IntTy::U64 | IntTy::Usize))
+    )
 }
 
 /// The copy chain this walks is a graph, not a tree: MIR may assign a local
@@ -530,6 +620,7 @@ fn container_handle_print_kind(body: &Body, local: Local) -> Option<PrintKind> {
 /// of following it forever.
 fn container_handle_print_kind_seen(
     body: &Body,
+    tcx: &TyCtxt,
     local: Local,
     seen: &mut Vec<Local>,
 ) -> Option<PrintKind> {
@@ -539,6 +630,9 @@ fn container_handle_print_kind_seen(
     seen.push(local);
     let mut set_ordered = None;
     let mut set_symbol = None;
+    let mut set_word: Option<SetWordElem> = None;
+    let mut set_aggregate: Option<(Place, bool)> = None;
+    let mut inherited: Option<PrintKind> = None;
     for block in &body.blocks {
         for stmt in &block.stmts {
             if let StatementKind::Assign { place, rvalue } = &stmt.kind
@@ -546,7 +640,7 @@ fn container_handle_print_kind_seen(
                 && place.projection.is_empty()
                 && let Rvalue::Use(Operand::Copy(src)) = rvalue
                 && src.projection.is_empty()
-                && let Some(kind) = container_handle_print_kind_seen(body, src.local, seen)
+                && let Some(kind) = container_handle_print_kind_seen(body, tcx, src.local, seen)
             {
                 return Some(kind);
             }
@@ -573,6 +667,8 @@ fn container_handle_print_kind_seen(
             // this call's own operands.
             // Set algebra answers a set of the receiver's element type, so the
             // answer renders the way its receiver does.
+            // The element kind this local's own inserts name still decides,
+            // since a `let mut` binding is filled after the clone it binds.
             if matches!(
                 name.as_str(),
                 "gos_rt_set_clone"
@@ -582,9 +678,9 @@ fn container_handle_print_kind_seen(
                     | "gos_rt_set_symmetric_difference"
             ) && let Some(Operand::Copy(src)) = args.first()
                 && src.projection.is_empty()
-                && let Some(kind) = container_handle_print_kind(body, src.local)
+                && let Some(kind) = container_handle_print_kind(body, tcx, src.local)
             {
-                return Some(kind);
+                inherited = Some(kind);
             }
             match name.as_str() {
                 "gos_rt_set_new" => set_ordered = Some(0),
@@ -592,6 +688,9 @@ fn container_handle_print_kind_seen(
                 "gos_rt_set_from_vec_i64" => {
                     set_ordered = Some(0);
                     set_symbol = Some("gos_rt_set_format_i64");
+                    if set_source_unsigned(body, tcx, args.first()) {
+                        set_word = Some(SetWordElem::Unsigned);
+                    }
                 }
                 "gos_rt_set_from_vec_str" => {
                     set_ordered = Some(0);
@@ -600,6 +699,9 @@ fn container_handle_print_kind_seen(
                 "gos_rt_btree_set_from_vec_i64" => {
                     set_ordered = Some(1);
                     set_symbol = Some("gos_rt_set_format_i64");
+                    if set_source_unsigned(body, tcx, args.first()) {
+                        set_word = Some(SetWordElem::Unsigned);
+                    }
                 }
                 "gos_rt_btree_set_from_vec_str" => {
                     set_ordered = Some(1);
@@ -613,18 +715,56 @@ fn container_handle_print_kind_seen(
         });
         if receives_local {
             match name.as_str() {
-                "gos_rt_set_insert_i64" => set_symbol = Some("gos_rt_set_format_i64"),
+                "gos_rt_set_insert_i64" => {
+                    set_symbol = Some("gos_rt_set_format_i64");
+                    if let Some(elem) = args.get(1) {
+                        set_word = set_word.or(set_word_elem_kind(body, tcx, elem));
+                    }
+                }
                 "gos_rt_set_insert" => set_symbol = Some("gos_rt_set_format_string"),
                 // An aggregate or enum element is rendered through its value
-                // descriptor, which only the bytecode and LLVM tiers build.
+                // descriptor, which the inserted element's type gives.
                 "gos_rt_set_insert_skey" | "gos_rt_set_insert_ekey" => {
-                    return Some(PrintKind::Unsupported("set of aggregates"));
+                    let Some(Operand::Copy(elem)) = args.get(1) else {
+                        return Some(PrintKind::Unsupported("set of aggregates"));
+                    };
+                    set_aggregate = Some((elem.clone(), name == "gos_rt_set_insert_ekey"));
                 }
                 _ => {}
             }
         }
     }
+    let inherited_ordered = match &inherited {
+        Some(PrintKind::SetFormat(_, ordered) | PrintKind::SetTagged { ordered, .. }) => {
+            Some(*ordered)
+        }
+        Some(PrintKind::SetAggregate { ordered, .. }) => i32::try_from(*ordered).ok(),
+        _ => None,
+    };
+    let set_ordered = set_ordered.or(inherited_ordered);
+    if let Some((elem, ekey)) = set_aggregate {
+        return Some(match set_ordered {
+            Some(ordered) => PrintKind::SetAggregate {
+                elem,
+                ekey,
+                ordered: i64::from(ordered),
+            },
+            None => PrintKind::Unsupported("set of aggregates"),
+        });
+    }
+    if set_symbol.is_none()
+        && let Some(kind) = inherited
+    {
+        return Some(kind);
+    }
     let ordered = set_ordered?;
+    match set_word {
+        Some(SetWordElem::Unsigned) => {
+            return Some(PrintKind::SetFormat("gos_rt_set_format_u64", ordered));
+        }
+        Some(SetWordElem::Tagged(tag)) => return Some(PrintKind::SetTagged { tag, ordered }),
+        None => {}
+    }
     Some(PrintKind::SetFormat(
         set_symbol.unwrap_or("gos_rt_set_format_string"),
         ordered,
@@ -700,7 +840,90 @@ fn holds_wide(tcx: &TyCtxt, ty: gossamer_types::Ty, depth: u32) -> bool {
     }
 }
 
-pub(super) fn operand_print_kind(body: &Body, tcx: &TyCtxt, operand: &Operand) -> PrintKind {
+/// The program formatters a print of `operand` through `method` reaches by
+/// address, each as the names it may be declared under.
+pub(crate) fn print_formatter_names(
+    body: &Body,
+    tcx: &TyCtxt,
+    operand: &Operand,
+    method: &str,
+) -> Vec<Vec<String>> {
+    match operand_print_kind(body, tcx, operand, method) {
+        PrintKind::Desc(desc) | PrintKind::SetDesc { desc, .. } => desc.fns,
+        _ => Vec::new(),
+    }
+}
+
+/// How `operand` renders through `method` (`fmt` for `{:?}`, `to_string`
+/// for `{}`): through a flat formatter where one fits the value's shape, and
+/// through its descriptor where none does.
+pub(super) fn operand_print_kind(
+    body: &Body,
+    tcx: &TyCtxt,
+    operand: &Operand,
+    method: &str,
+) -> PrintKind {
+    // A sequence of `f32` renders through its element's descriptor, which
+    // names the single-precision leaf whatever width the sequence stores its
+    // elements at (a map's values answer them a word each).
+    if let Operand::Copy(place) = operand {
+        let ty = peel_refs(tcx, tcx.peel_nominal(resolve_place_ty(tcx, body, place)));
+        if let TyKind::Vec(elem) | TyKind::Slice(elem) = tcx.kind_of(ty)
+            && matches!(
+                tcx.kind_of(*elem),
+                TyKind::Float(gossamer_types::FloatTy::F32)
+            )
+            && let Some(desc) = value_descriptor(tcx, ty, method)
+        {
+            return PrintKind::Desc(desc);
+        }
+    }
+    let kind = flat_print_kind(body, tcx, operand);
+    if let PrintKind::SetAggregate {
+        elem,
+        ekey,
+        ordered,
+    } = &kind
+    {
+        return match place_value_descriptor(tcx, body, elem, method) {
+            Some(desc) => PrintKind::SetDesc {
+                desc,
+                ekey: *ekey,
+                ordered: *ordered,
+            },
+            None => PrintKind::Unsupported("set of aggregates"),
+        };
+    }
+    let PrintKind::Unsupported(_) = kind else {
+        return kind;
+    };
+    let Operand::Copy(place) = operand else {
+        return kind;
+    };
+    let ty = resolve_place_ty(tcx, body, place);
+    if matches!(
+        tcx.kind_of(tcx.peel_nominal(ty)),
+        TyKind::Float(gossamer_types::FloatTy::F32)
+    ) {
+        return PrintKind::F32Text {
+            debug: method == "fmt",
+        };
+    }
+    // An integer the flat paths refuse is a runtime handle whose shape only
+    // its constructor knew, which no descriptor of its static type describes.
+    if matches!(
+        tcx.kind_of(ty),
+        TyKind::Int(_) | TyKind::Bool | TyKind::Char
+    ) {
+        return kind;
+    }
+    match value_descriptor(tcx, ty, method) {
+        Some(desc) => PrintKind::Desc(desc),
+        None => kind,
+    }
+}
+
+fn flat_print_kind(body: &Body, tcx: &TyCtxt, operand: &Operand) -> PrintKind {
     match operand {
         Operand::Const(ConstValue::Str(_)) => PrintKind::StrPtr,
         Operand::Const(ConstValue::Int(_)) => PrintKind::Int,
@@ -731,12 +954,15 @@ pub(super) fn operand_print_kind(body: &Body, tcx: &TyCtxt, operand: &Operand) -
                 }
                 _ => ty,
             };
-            // An `f32` inside a sequence, tuple, map, or carrier renders
-            // through a leaf tag only the descriptor walk carries, which this
-            // tier does not emit, so such a body runs on the VM.
+            // An `f32` inside a tuple, map, or carrier renders through the
+            // leaf tag the descriptor walk carries. A flat sequence of them
+            // renders through the float formatter, which reads the width.
             let flat_f32 = matches!(
                 tcx.kind_of(ty),
-                TyKind::Array { elem, .. } | TyKind::Simd { elem, .. }
+                TyKind::Array { elem, .. }
+                    | TyKind::Simd { elem, .. }
+                    | TyKind::Vec(elem)
+                    | TyKind::Slice(elem)
                     if matches!(tcx.kind_of(*elem), TyKind::Float(gossamer_types::FloatTy::F32))
             );
             if !matches!(tcx.kind_of(ty), TyKind::Float(_)) && !flat_f32 && holds_f32(tcx, ty) {
@@ -793,7 +1019,7 @@ pub(super) fn operand_print_kind(body: &Body, tcx: &TyCtxt, operand: &Operand) -
                     // handle renders through the container's own shim,
                     // not as the pointer value.
                     if place.projection.is_empty()
-                        && let Some(kind) = container_handle_print_kind(body, place.local)
+                        && let Some(kind) = container_handle_print_kind(body, tcx, place.local)
                     {
                         return kind;
                     }
@@ -816,7 +1042,7 @@ pub(super) fn operand_print_kind(body: &Body, tcx: &TyCtxt, operand: &Operand) -
                 TyKind::Duration | TyKind::Instant => PrintKind::Int,
                 // A format site names an `f32` directly only through a type
                 // parameter; its single-precision digits come from the
-                // renderer the other tiers call, so such a body runs on the VM.
+                // renderer the other tiers call (`PrintKind::F32Text`).
                 TyKind::Float(gossamer_types::FloatTy::F32) => {
                     PrintKind::Unsupported("an f32 through a type parameter")
                 }
