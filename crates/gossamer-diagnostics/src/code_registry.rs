@@ -1197,9 +1197,8 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "The `as` cast is restricted to a whitelist of conversions:\n\
                      numeric <-> numeric, `bool`/`char` -> integer, `u8` -> `char`,\n\
                      a fieldless enum -> an integer type holding every variant's\n\
-                     position, and same-type no-ops. Struct, payload-carrying enum,\n\
-                     and String sources are rejected, as is an enum a variant of\n\
-                     which declares a discriminant (`A = 5`). Use a conversion\n\
+                     discriminant, and same-type no-ops. Struct, payload-carrying\n\
+                     enum, and String sources are rejected. Use a conversion\n\
                      method when you need serialisation; `as` does not run code.",
     ),
     (
