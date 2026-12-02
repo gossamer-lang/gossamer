@@ -48,22 +48,29 @@ jobs:
             const appearMs = 10 * 60_000;
             const started = Date.now();
 
+            const { owner, repo } = context.repo;
+            // Every push run of the head commit was created after the
+            // commit was, so a newest-first walk of the runs ends there.
+            const { data: head } = await github.rest.repos.getCommit({ owner, repo, ref: sha });
+            const since = Date.parse(head.commit.committer.date);
+
             // Newest push run of the workflow for this exact commit on the
             // PR's head branch; a re-run keeps its id and reports its
-            // latest attempt.
+            // latest attempt. The listing is unfiltered: GitHub leaves a run
+            // whose status is `queued` out of a listing filtered by event,
+            // branch, or commit, and a run stays `queued` while any of its
+            // jobs waits for a runner.
             async function newestRun(workflow_id) {
-              const { data } = await github.rest.actions.listWorkflowRuns({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                workflow_id,
-                event: 'push',
-                branch,
-                head_sha: sha,
-                per_page: 100,
-              });
-              return data.workflow_runs
-                .filter((r) => r.event === 'push' && r.head_sha === sha && r.head_branch === branch)
-                .sort((a, b) => b.run_number - a.run_number)[0];
+              for await (const { data } of github.paginate.iterator(
+                github.rest.actions.listWorkflowRuns,
+                { owner, repo, workflow_id, per_page: 100 },
+              )) {
+                for (const r of data) {
+                  if (r.event === 'push' && r.head_sha === sha && r.head_branch === branch) return r;
+                  if (Date.parse(r.created_at) < since) return undefined;
+                }
+              }
+              return undefined;
             }
 
             const pending = new Set(workflows);
