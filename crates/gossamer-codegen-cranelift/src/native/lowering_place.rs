@@ -314,9 +314,9 @@ pub(super) fn lower_place_address(
                         || (matches!(tcx.kind_of(peeled), TyKind::Adt { .. })
                             && type_slot_count(tcx, peeled) > 1)
                         || is_inline_aggregate(tcx, peeled);
-                // A TERMINAL `Deref` whose pointee is a one-word value (scalar
-                // or `String`, the `&mut x`-on-place shapes the MIR lowers to a
-                // slot-address `Rvalue::Ref`) keeps `current` as the slot
+                // A TERMINAL `Deref` whose pointee is a one-word value (scalar,
+                // fieldless enum, or `String`, the `&mut x`-on-place shapes the
+                // MIR lowers to a slot-address `Rvalue::Ref`) keeps `current` as the slot
                 // ADDRESS: `lower_place_read` issues the single load and a store
                 // writes through it. Loading here would yield the value, which
                 // the consumer's own load then dereferences a second time -
@@ -332,6 +332,10 @@ pub(super) fn lower_place_address(
                         inner,
                     } if tcx.is_payload_enum(*inner)
                 );
+                // A runtime-managed handle reached through an element address
+                // (`gos_rt_vec_get_ptr` typed `&Vec<T>`) is the same shape: the
+                // reference names the slot holding the handle, so the read's
+                // one load yields the handle.
                 let terminal_value = proj_idx == last_proj
                     && (matches!(
                         tcx.kind_of(peeled),
@@ -340,7 +344,11 @@ pub(super) fn lower_place_address(
                             | TyKind::Bool
                             | TyKind::Char
                             | TyKind::String
-                    ) || mut_enum_slot);
+                            | TyKind::Vec(_)
+                            | TyKind::Slice(_)
+                            | TyKind::HashMap { .. }
+                    ) || tcx.fieldless_enum_bytes(peeled).is_some()
+                        || mut_enum_slot);
                 if !inline_aggregate && !terminal_value {
                     let loaded = builder
                         .ins()

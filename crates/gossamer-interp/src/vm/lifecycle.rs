@@ -2561,8 +2561,23 @@ fn prepare_jit(
     let mut jit_tcx = tcx;
     let slice_pattern_bodies = jit_slice_pattern_body_names(&program);
     let (mut struct_shapes, mut struct_shape_handles) =
-        build_native_struct_shapes(&program, &jit_tcx);
+        build_native_struct_shapes(&program, &jit_tcx, None);
     let (shapes, enum_shape_handles) = build_native_enum_shapes(&program, &jit_tcx, &struct_shapes);
+    // A struct holding a fieldless enum crosses once the enum's by-index
+    // shape exists, which the enum shapes are built after the struct shapes
+    // they read.
+    let (enum_field_shapes, enum_field_handles) =
+        build_native_struct_shapes(&program, &jit_tcx, Some((&shapes, &struct_shapes)));
+    if !enum_field_shapes.is_empty() {
+        struct_shapes.extend(enum_field_shapes);
+        struct_shape_handles = Arc::new(
+            struct_shape_handles
+                .iter()
+                .chain(enum_field_handles.iter())
+                .cloned()
+                .collect(),
+        );
+    }
     // Lift closures exactly as the AOT pipeline does: MIR represents a
     // callable as a top-level body plus an env blob holding its
     // address, so a closure that is still an inline expression here
@@ -3365,9 +3380,19 @@ fn native_carrier_shape(
 /// eligibility check. A registered struct is a flat field-slot block at the
 /// JIT boundary - one 8-byte slot per field. String slots own temporary
 /// native strings that the trampoline copies out and frees after the call.
+/// The shapes a second struct-shape pass reads: the enum shapes by
+/// definition, and the struct shapes the first pass built.
+type PriorShapes<'a> = (
+    &'a std::collections::HashMap<u32, u32>,
+    &'a std::collections::HashMap<Ty, u32>,
+);
+
+/// With `prior`, the pass admits only structs a field of which is a
+/// fieldless enum, each such field crossing as its variant index.
 fn build_native_struct_shapes(
     program: &HirProgram,
     tcx: &TyCtxt,
+    prior: Option<PriorShapes<'_>>,
 ) -> (
     std::collections::HashMap<Ty, u32>,
     Arc<Vec<Arc<crate::value::NativeStructShape>>>,
@@ -3426,6 +3451,15 @@ fn build_native_struct_shapes(
         })
         .map(|(_, local, _)| *local)
         .collect();
+    // A nested scalar struct a second pass names took its index in the first.
+    let prior_struct_index = |local: u32| {
+        let (_, structs) = prior?;
+        let ty = tcx.interned(&TyKind::Adt {
+            def: gossamer_resolve::DefId::local(local),
+            substs: gossamer_types::Substs::new(),
+        })?;
+        structs.get(&ty).copied()
+    };
     let mut cands: Vec<Cand> = Vec::new();
     for (item, def_local, field_names) in &structs {
         let HirItemKind::Adt(adt) = &item.kind else {
@@ -3470,7 +3504,23 @@ fn build_native_struct_shapes(
                 TyKind::Adt { def: inner, .. }
                     if inner.local != *def_local && nested.contains(&inner.local) =>
                 {
-                    Field::Nested(inner.local)
+                    if prior.is_none() {
+                        Field::Nested(inner.local)
+                    } else if let Some(index) = prior_struct_index(inner.local) {
+                        Field::Kind(NativeFieldKind::Struct(index))
+                    } else {
+                        supported = false;
+                        break;
+                    }
+                }
+                TyKind::Adt { def: inner, .. }
+                    if let Some((enums, _)) = prior
+                        && let Some(index) = enums.get(&inner.local)
+                        && tcx
+                            .enum_variant_tys(*inner)
+                            .is_some_and(|variants| variants.iter().all(Vec::is_empty)) =>
+                {
+                    Field::Kind(NativeFieldKind::Enum(*index))
                 }
                 _ => match scalar_kind(*t) {
                     Some(k) => Field::Kind(k),
@@ -3483,6 +3533,12 @@ fn build_native_struct_shapes(
             fields.push((n.name.as_str(), kind));
         }
         if !supported {
+            continue;
+        }
+        let holds_enum = fields
+            .iter()
+            .any(|(_, field)| matches!(field, Field::Kind(NativeFieldKind::Enum(_))));
+        if prior.is_some() && !holds_enum {
             continue;
         }
         let (placements, words) = match tcx.packed_struct_layout(def) {
@@ -3517,6 +3573,12 @@ fn build_native_struct_shapes(
                                     .and_then(|d| tcx.packed_struct_layout(d))
                                     .map_or(names.len() as u32, |layout| layout.size / 8)
                             }),
+                        // A nested struct a second pass resolved spans the
+                        // words its registered shape does.
+                        Field::Kind(NativeFieldKind::Struct(index)) => {
+                            crate::value::native_struct_shape(*index)
+                                .map_or(1, |shape| u32::try_from(shape.words).unwrap_or(1))
+                        }
                         Field::Kind(_) => 1,
                     };
                     placements.push(NativeFieldPlacement {

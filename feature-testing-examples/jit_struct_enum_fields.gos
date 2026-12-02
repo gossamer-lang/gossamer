@@ -1,0 +1,72 @@
+// A struct holding a fieldless enum crosses between the bytecode VM and
+// compiled code: through a `&mut` parameter written back, a by-value return,
+// a `Vec` of them, and an `Option` of one, each field keeping its variant.
+
+enum Kind {
+    Box
+    Switch
+    Radio
+}
+
+struct Check {
+    id: String
+    kind: Kind
+    on: bool
+    level: u8
+}
+
+struct Cell {
+    k: Kind
+    n: i64
+}
+
+fn flip(c: &mut Check) {
+    for _ in 0..2 { c.level +%= 1 }
+    c.kind = Kind::Box
+    c.on = !c.on
+}
+
+fn make(k: Kind) -> Check {
+    let mut level: u8 = 0
+    for _ in 0..3 { level +%= 2 }
+    Check { id: "m", kind: k, on: true, level }
+}
+
+fn count(cs: Vec<Cell>) -> i64 {
+    let mut n = 0
+    for c in cs {
+        match c.k {
+            Kind::Radio => n += c.n
+            _ => n += 1
+        }
+    }
+    n
+}
+
+fn find(cs: Vec<Cell>, want: i64) -> Option<Cell> {
+    for c in cs {
+        if c.n == want { return Some(c) }
+    }
+    None
+}
+
+fn label(k: Kind) -> String {
+    match k {
+        Kind::Box => "box"
+        Kind::Switch => "switch"
+        Kind::Radio => "radio"
+    }
+}
+
+fn main() {
+    let mut c = Check { id: "a", kind: Kind::Radio, on: false, level: 3 }
+    flip(&mut c)
+    flip(&mut c)
+    println(f"{label(c.kind)} {c.on} {c.level} {c.id}")
+    let d = make(Kind::Switch)
+    println(f"{label(d.kind)} {d.level} {d.id}")
+    let cs = #[Cell { k: Kind::Radio, n: 10 }, Cell { k: Kind::Switch, n: 3 }]
+    println(count(cs))
+    let hit = find(cs, 3)
+    println(f"{hit.map(|c| label(c.k)).unwrap_or("none")} {find(cs, 99).is_none()}")
+}

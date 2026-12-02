@@ -1015,17 +1015,47 @@ pub(super) fn lower_intrinsic_call_collections(
             let [key_ty, val_ty] = fields.as_slice() else {
                 bail!("Map::from expects key/value tuple elements");
             };
-            // 0 = i64-shaped storage, 1 = String storage. Anything else has no
-            // typed insert helper, so the body stays on bytecode.
+            // The storage kind the runtime keeps a key or value in: 0 for one
+            // word (a scalar, a container's handle, a JSON value, a fieldless
+            // enum's variant index), 1 for a `String`, 2 for a `Vec<u8>`'s
+            // bytes. A 128-bit value keys by content and is stored as a copy,
+            // which no pre-typed storage holds.
             let storage_kind = |ty: Ty| match tcx.kind_of(ty) {
                 TyKind::Int(int) if int.is_wide() => None,
-                TyKind::Int(_) | TyKind::Bool | TyKind::Char => Some(0i64),
+                TyKind::Int(_)
+                | TyKind::Float(_)
+                | TyKind::Bool
+                | TyKind::Char
+                | TyKind::Duration
+                | TyKind::Instant => Some(0i64),
                 TyKind::String => Some(1i64),
+                TyKind::Vec(elem) | TyKind::Slice(elem)
+                    if matches!(tcx.kind_of(*elem), TyKind::Int(gossamer_types::IntTy::U8)) =>
+                {
+                    Some(2i64)
+                }
+                TyKind::Vec(_) | TyKind::Slice(_) | TyKind::HashMap { .. } | TyKind::JsonValue => {
+                    Some(0i64)
+                }
+                TyKind::Adt { def, .. }
+                    if tcx
+                        .enum_variant_tys(*def)
+                        .is_some_and(|variants| variants.iter().all(Vec::is_empty)) =>
+                {
+                    Some(0i64)
+                }
                 _ => None,
             };
-            let (Some(key_kind), Some(val_kind)) = (storage_kind(*key_ty), storage_kind(*val_ty))
+            // A key hashed by its content has no pre-typed storage: its first
+            // insert installs the content-keyed table.
+            let content_key = matches!(
+                tcx.kind_of(*key_ty),
+                TyKind::Vec(_) | TyKind::Slice(_) | TyKind::HashMap { .. }
+            );
+            let (false, Some(key_kind), Some(val_kind)) =
+                (content_key, storage_kind(*key_ty), storage_kind(*val_ty))
             else {
-                bail!("Map::from supports i64-shaped and String keys and values");
+                bail!("Map::from has no typed storage for this key or value");
             };
             let count = i64::try_from(len.to_usize()).unwrap_or(i64::MAX);
             let new_fn = intrinsics.extern_fn(
@@ -1057,19 +1087,29 @@ pub(super) fn lower_intrinsic_call_collections(
                 let flag = builder.ins().iconst(types::I64, unsigned);
                 builder.ins().call(order_ref, &[map_ptr, flag]);
             }
+            // The ownership tag goes on before the entries do, so each insert
+            // takes the share (or, for a table, the copy) the tag says it keeps.
+            if let Some(marker) = gossamer_mir::map_value_owner_marker(tcx, *val_ty) {
+                let mark_fn = intrinsics.extern_fn(module, marker, &[ptr_ty], &[])?;
+                let mark_ref = module.declare_func_in_func(mark_fn, builder.func);
+                builder.ins().call(mark_ref, &[map_ptr]);
+            }
 
             let base =
                 lower_place_address(module, builder, locals, body, tcx, arg_place, intrinsics)?;
             let stride = i64::from(type_slot_count(tcx, elem).max(1));
             let value_offset = i64::from(type_slot_count(tcx, *key_ty).max(1));
-            let helper = match (key_kind, val_kind) {
-                (0, 0) => "gos_rt_map_insert_i64_i64",
-                (0, 1) => "gos_rt_map_insert_i64_str",
-                (1, 0) => "gos_rt_map_insert_str_i64",
-                _ => "gos_rt_map_insert_str_str",
+            // Only a `String` crosses as its body pointer; every other key or
+            // value, a byte vector included, is the word its slot holds, which
+            // the storage the map was typed with interprets.
+            let helper = match (key_kind == 1, val_kind == 1) {
+                (false, false) => "gos_rt_map_insert_i64_i64",
+                (false, true) => "gos_rt_map_insert_i64_str",
+                (true, false) => "gos_rt_map_insert_str_i64",
+                (true, true) => "gos_rt_map_insert_str_str",
             };
-            let key_cl = if key_kind == 0 { types::I64 } else { ptr_ty };
-            let val_cl = if val_kind == 0 { types::I64 } else { ptr_ty };
+            let key_cl = if key_kind == 1 { ptr_ty } else { types::I64 };
+            let val_cl = if val_kind == 1 { ptr_ty } else { types::I64 };
             let ins_fn = intrinsics.extern_fn(module, helper, &[ptr_ty, key_cl, val_cl], &[])?;
             let ins_ref = module.declare_func_in_func(ins_fn, builder.func);
             let retain_fn =
@@ -1147,6 +1187,16 @@ pub(super) fn lower_intrinsic_call_collections(
                         let _ = builder.ins().call(retain_ref, &[value]);
                     }
                 }
+                // The array releases the JSON handles it holds, so the map is
+                // handed a handle of its own onto the same document.
+                let val_val = if matches!(tcx.kind_of(*val_ty), TyKind::JsonValue) {
+                    let clone_fn = intrinsics.extern_fn_by_name(module, "gos_rt_json_clone")?;
+                    let clone_ref = module.declare_func_in_func(clone_fn, builder.func);
+                    let call = builder.ins().call(clone_ref, &[val_val]);
+                    builder.inst_results(call)[0]
+                } else {
+                    val_val
+                };
                 let _ = builder.ins().call(ins_ref, &[map_ptr, key_val, val_val]);
             }
             define_var_to(
@@ -1471,13 +1521,26 @@ pub(super) fn lower_intrinsic_call_collections(
             let fref = module.declare_func_in_func(get_fn, builder.func);
             let call = builder.ins().call(fref, &[m, k]);
             let v = builder.inst_results(call)[0];
-            define_var_to(
+            // An aggregate value is lent as the address of the words the map
+            // keeps; the destination copies them.
+            if !super::lowering_stmt_term::copy_lent_aggregate(
                 builder,
                 locals,
-                &intrinsics.body_cl_types,
-                destination.local,
+                body,
+                tcx,
+                intrinsics,
+                destination,
                 v,
-            );
+                ptr_ty,
+            )? {
+                define_var_to(
+                    builder,
+                    locals,
+                    &intrinsics.body_cl_types,
+                    destination.local,
+                    v,
+                );
+            }
             Ok(true)
         }
         "gos_rt_map_remove_i64" => {
@@ -1593,13 +1656,26 @@ pub(super) fn lower_intrinsic_call_collections(
             let fref = module.declare_func_in_func(get_fn, builder.func);
             let call = builder.ins().call(fref, &[m, k_val]);
             let v = builder.inst_results(call)[0];
-            define_var_to(
+            // An aggregate value is lent as the address of the words the map
+            // keeps; the destination copies them.
+            if !super::lowering_stmt_term::copy_lent_aggregate(
                 builder,
                 locals,
-                &intrinsics.body_cl_types,
-                destination.local,
+                body,
+                tcx,
+                intrinsics,
+                destination,
                 v,
-            );
+                ptr_ty,
+            )? {
+                define_var_to(
+                    builder,
+                    locals,
+                    &intrinsics.body_cl_types,
+                    destination.local,
+                    v,
+                );
+            }
             Ok(true)
         }
         "gos_rt_map_insert_str_str" => {

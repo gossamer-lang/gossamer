@@ -1,0 +1,60 @@
+// `{}` where a value is expected is an empty map: the right side of an
+// assignment, an argument, a returned or broken value. A closure, loop, or
+// `if` body written `{}` stays an empty block.
+
+struct Note {
+    description: String
+    watches: Map<String, i64>
+}
+
+static mut RINGS: Map<String, i64> = {}
+
+fn message(key: String, text: String, n: i64, extra: Map<String, i64>) -> String {
+    f"{key}:{text}:{n}:{extra.len()}"
+}
+
+fn count(m: Map<String, i64>) -> i64 { m.len() }
+
+fn reset(flag: bool) -> Map<String, i64> {
+    if flag { return {} }
+    { "kept": 1 }
+}
+
+fn load(ok: bool) -> Result<Map<String, i64>, String> {
+    let Some(n) = if ok { Some(1) } else { None } else { return Ok({}) }
+    Ok({ "n": n })
+}
+
+fn main() {
+    let mut note = Note { description: "", watches: { "w": 1 } }
+    note.description = message("choices", "pick", 3, {})
+    note.watches = {}
+    println(f"{note.description} {note.watches.len()}")
+    let lines = 2
+    let verdict = if lines > 1 { Some(message("goto", "line", lines, {})) } else { None }
+    println(verdict.unwrap_or("none"))
+    let plural = message("find", if lines == 1 { "a" } else { "b" }, lines, {})
+    println(plural)
+    unsafe {
+        if RINGS.len() >= 0 { RINGS = {} }
+        println(RINGS.len())
+    }
+    let meta: Map<String, Map<String, i64>> = { "x": { "a": 1 } }
+    println(f"{meta.get("y").unwrap_or({}).len()} {count({})}")
+    println(f"{reset(true).len()} {reset(false).len()}")
+    println(f"{load(false).unwrap().len()} {load(true).unwrap().len()}")
+    let mut total = 0
+    let found = loop {
+        total += 1
+        if total > 3 { break {} }
+    }
+    let found: Map<String, i64> = found
+    let a, b = {}, 7
+    let a: Map<String, i64> = a
+    println(f"{found.len()} {a.len()} {b} {total}")
+    let noop = || {}
+    noop()
+    for _ in 0..2 {}
+    if total > 0 {}
+    println("done")
+}

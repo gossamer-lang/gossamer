@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.87.1 - Enum discriminants and `f32` vectors in the JIT
+
+- A variant's declared discriminant (`enum Status { Ok = 200, Created, NotFound = 404 }`) is the number `as` converts it to, and a variant without one takes one more than the variant before it, counting from 0, as in Rust. Such an enum converts with `as` on every tier, where the cast was refused and the declared numbers did nothing. Matching, storage, and a derived `Ord` still follow declaration order.
+- A discriminant that is not an integer constant, that repeats another variant's value, or that is declared on an enum whose variants carry fields is `GT0150`, where it was accepted and ignored.
+- An enum cast into an integer type too narrow for one of its variants names that variant and its number (`GT0005`).
+- A function taking or answering a `Vec<f32>`, or taking a `&mut Vec<f32>`, runs compiled under `gos run`, where it stayed on the bytecode VM.
+- Printing a `Vec<f32>` or `[f32]` no longer keeps a function on the bytecode VM under `gos run`.
+- A function taking a struct that holds a fieldless enum (`&mut Check` with a `kind: Kind` field), answering one, or taking a `Vec` or answering an `Option` of one runs compiled under `gos run`, where it stayed on the bytecode VM.
+- A function that prints an `Option` or `Result` of a struct, enum, tuple, collection, or `f32`, a collection of structs or enums, a set of tuples or enums, a `Stack` / `Queue` / `Deque` / heap of anything but integers, a map with aggregate keys or values, or a tuple holding an `f32` or a 128-bit integer runs compiled under `gos run`, where it stayed on the bytecode VM.
+- A `BTreeSet` built with `insert` after `BTreeSet::new()` prints its elements under `gos run` when its function is compiled, where it printed `#{}`.
+- A `Set` of an enum whose variants carry payloads (`Set<K>` with `K::B(3)`) inserts, tests, and removes elements under `gos run` when its function is compiled, where the insert crashed.
+- `{}` on the right of an assignment (`s.m = {}`), as an argument (`count({})`, `Ok({})`), or after `return` or `break` is an empty map, where it was read as an empty block and the program failed to check with `GT0001`. A closure, loop, or `if` body written `{}` is still an empty block.
+- `GL0074` (prefer `{}` to `Map::new()`) no longer fires, and `gos lint --fix` no longer rewrites, where `{}` would read as a block: the tail of a function or `if` branch keeps `Map::new()`.
+- `GL0076` (a counter written with `insert` and `get_or`) also fires on the tail of a function that answers nothing.
+- A `sort_by_key` / `sort_by_key_desc` key closure that destructures its element (`|(_, n)| Reverse(n)`, `|P { score, .. }| score`) sorts, where `Reverse` in it was `GR0001`.
+- A map literal whose values are maps, vectors, byte vectors, floats, fieldless enums, or JSON values, or a `BTreeMap::from` of them, runs compiled under `gos run`, where its function stayed on the bytecode VM.
+- Assigning a fieldless enum to a field of a struct packed beside narrow fields (`c.kind = Kind::Switch`, or a call answering the enum) builds natively, where the generated code was rejected.
+- A function passing `&mut` of a fieldless enum (`bump(&mut c)`), or reading an element of a `Vec<Vec<T>>` through `iter::max` / `iter::min`, no longer crashes under `gos run` when it is compiled.
+- A `Set` or `BTreeSet` of `u64`, `bool`, `char`, or floats prints each element as the value it holds under `gos run` when its function is compiled, where a `u64` past `i64::MAX` printed negative, a `bool` printed as `1`, and a set of `char` or floats printed `#{}`.
+- An array that repeats a `char`, `bool`, or narrow integer (`['x'; 4]`) holds that value in every element under `gos run` when its function is compiled, where elements could print empty.
+- A `BTreeSet` of an enum ordered by its derived `Ord` prints, iterates, and converts to a `Vec` in that order on the compiled tiers.
+- `json::encode` of a map whose values are tuples or structs holding a map leaves the inner map intact under `gos run` when its function is compiled, where encoding it again wrote `{}`.
+
 ## 0.87.0 - Compact data layout, parallel builds, syntax standardization, cleanup, fixes
 
 - `.len()` and the other string reads on a `match` or `if` value that is a literal on one arm and a computed string on another answer the computed string's value in native code, where they answered the literal's.

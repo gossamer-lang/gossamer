@@ -1828,32 +1828,16 @@ pub(super) fn lower_intrinsic_call_string(
             // An aggregate destination is a copy of the element, as on the LLVM
             // tier: the drop pass gives it shares of its own, so it must not
             // name the vector's storage.
-            if destination.projection.is_empty()
-                && intrinsics.stack_slotted.contains(&destination.local)
-                && !super::lowering_stmt_term::storage_leaves_through_return(
-                    body,
-                    intrinsics,
-                    destination.local,
-                )
-                && super::lowering_stmt_term::payload_takes_own_storage(
-                    tcx,
-                    body,
-                    destination.local,
-                )
-                && let Some(&dst_var) = locals.get(&destination.local)
-            {
-                let slots = type_slot_count(tcx, body.local_ty(destination.local)).max(1);
-                let dst_raw = builder.use_var(dst_var);
-                let dst_ptr = coerce_arg_to(builder, dst_raw, ptr_ty)?;
-                for slot_idx in 0..slots {
-                    let off = ir::immediates::Offset32::new((slot_idx as i32) * 8);
-                    let word = builder
-                        .ins()
-                        .load(types::I64, MemFlagsData::trusted(), ptr, off);
-                    builder
-                        .ins()
-                        .store(MemFlagsData::trusted(), word, dst_ptr, off);
-                }
+            if super::lowering_stmt_term::copy_lent_aggregate(
+                builder,
+                locals,
+                body,
+                tcx,
+                intrinsics,
+                destination,
+                ptr,
+                ptr_ty,
+            )? {
                 return Ok(true);
             }
             define_var_to(

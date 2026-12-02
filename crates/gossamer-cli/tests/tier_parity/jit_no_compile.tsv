@@ -60,7 +60,6 @@ examples/structured_concurrency.gos	cross-goroutine
 examples/temperature.gos	entry shape
 examples/url_escape_demo.gos	no hot body
 examples/uuid_demo.gos	no hot body
-feature-testing-examples/aggr_element_by_value_args.gos	entry shape
 feature-testing-examples/aggr_enum_vec_combinators.gos	callable local
 feature-testing-examples/aggregate_binding.gos	no hot body
 feature-testing-examples/aggregate_compare.gos	no hot body
@@ -75,7 +74,6 @@ feature-testing-examples/assoc_type_equality_generics.gos	entry shape
 feature-testing-examples/assoc_type_through_bound.gos	entry shape
 feature-testing-examples/atomic_bool.gos	cross-goroutine
 feature-testing-examples/binary_offset_accessors.gos	aggregate ref arg
-feature-testing-examples/bindings_moved_into_holders.gos	entry shape
 feature-testing-examples/bounded_channel.gos	bytecode-only local
 feature-testing-examples/break_unknown_label.gos	no hot body
 feature-testing-examples/btreemap_goroutine_shared.gos	cross-goroutine
@@ -130,7 +128,6 @@ feature-testing-examples/const_initializer_calls_associated_fn.gos	no hot user b
 feature-testing-examples/container_display.gos	entry shape
 feature-testing-examples/container_elements_owned.gos	bytecode-only local
 feature-testing-examples/container_from_packed_and_float_vecs.gos	bytecode-only local
-feature-testing-examples/container_impl_and_literals.gos	admission gate
 feature-testing-examples/container_in_aggregate_rendering.gos	no hot body
 feature-testing-examples/context_aware_waits.gos	cross-goroutine
 feature-testing-examples/context_cancel.gos	no hot body
@@ -155,7 +152,6 @@ feature-testing-examples/debugfmt_aggregates.gos	no hot user body
 feature-testing-examples/debugfmt_floats.gos	no hot body
 feature-testing-examples/debugfmt_nested_adts.gos	no hot user body
 feature-testing-examples/debugfmt_nested_floats.gos	entry shape
-feature-testing-examples/deref_string_concat.gos	string append
 feature-testing-examples/derive_default_in_module.gos	no hot body
 feature-testing-examples/derive_ord_option_field.gos	no hot body
 feature-testing-examples/derive_struct_variant.gos	no hot body
@@ -173,7 +169,6 @@ feature-testing-examples/entry_result_err.gos	no hot body
 feature-testing-examples/entry_toplevel_err.gos	no hot body
 feature-testing-examples/enum_payload_patterns_and_keys.gos	bytecode-only local
 feature-testing-examples/enum_struct_eq.gos	no hot body
-feature-testing-examples/enum_tuple_payload_collections.gos	aggregate print
 feature-testing-examples/fallible_collect.gos	unlowerable local
 feature-testing-examples/fast_string_path_scan.gos	no hot body
 feature-testing-examples/fd_descriptor_user_impl.gos	no hot body
@@ -242,7 +237,6 @@ feature-testing-examples/iter_pairwise_method.gos	no hot body
 feature-testing-examples/iterator_param_argument.gos	unlowerable local
 feature-testing-examples/iterator_trait_user_impl.gos	admission gate
 feature-testing-examples/iterator_values.gos	unlowerable local
-feature-testing-examples/json_encode_nested_maps.gos	unsupported-boundary: every body takes a `&Holder`, or a `Holder` on the serde renderer, which the trampoline cannot marshal
 feature-testing-examples/json_null_rendering.gos	no hot body
 feature-testing-examples/json_set_update.gos	no hot body
 feature-testing-examples/json_value_constructors.gos	no hot body
@@ -255,18 +249,13 @@ feature-testing-examples/local_const_initializers.gos	no hot user body
 feature-testing-examples/main_thread.gos	cross-goroutine
 feature-testing-examples/map_carrier_results.gos	no hot body
 feature-testing-examples/map_channel_ownership.gos	cross-goroutine
-feature-testing-examples/map_in_carrier_ownership.gos	bytecode-only local
 feature-testing-examples/map_inc_at_oob.gos	no hot body
 feature-testing-examples/map_owned_struct_value_rc.gos	bytecode-only local
 feature-testing-examples/map_table_values_owned.gos	entry shape
-feature-testing-examples/map_traversal_key_order.gos	tuple print
-feature-testing-examples/map_tuple_key_tuple_value.gos	no hot body
-feature-testing-examples/map_vec_values_copies.gos	entry shape
 feature-testing-examples/method_dispatch_collision.gos	entry shape
 feature-testing-examples/method_dispatch_collisions.gos	no hot body
 feature-testing-examples/method_name_collision.gos	entry shape
 feature-testing-examples/metrics_observability.gos	no hot body
-feature-testing-examples/module_aggregate_slots.gos	aggregate print
 feature-testing-examples/module_impl_ordering.gos	no hot body
 feature-testing-examples/module_same_fn_names.gos	no hot body
 feature-testing-examples/module_scoped_auto_derives.gos	cross-goroutine
@@ -276,7 +265,6 @@ feature-testing-examples/mut_field_beside_sibling_reads.gos	&mut aggregate param
 feature-testing-examples/mut_param_is_a_copy.gos	no hot body
 feature-testing-examples/mut_ref_container_params.gos	&mut aggregate param
 feature-testing-examples/mut_ref_params.gos	callable local
-feature-testing-examples/mut_ref_payload_enum_param.gos	admission gate
 feature-testing-examples/mut_ref_scalar_writeback.gos	no hot body
 feature-testing-examples/mut_ref_string_writeback.gos	string append
 feature-testing-examples/mut_ref_writes_reach_defers_on_panic.gos	&mut aggregate param
@@ -285,7 +273,6 @@ feature-testing-examples/mutex_poison_recovery.gos	cross-goroutine
 feature-testing-examples/mutex_vs_channel_counter.gos	cross-goroutine
 feature-testing-examples/named_struct_brace_construction.gos	no hot user body
 feature-testing-examples/nested_field_access.gos	entry shape
-feature-testing-examples/nested_place_writes.gos	&mut aggregate param
 feature-testing-examples/nested_struct_items.gos	no hot body
 feature-testing-examples/nested_struct_record_update.gos	entry shape
 feature-testing-examples/net_ip.gos	no hot body
@@ -307,7 +294,6 @@ feature-testing-examples/operator_overloads.gos	entry shape
 feature-testing-examples/operator_rhs_types.gos	entry shape
 feature-testing-examples/option_default.gos	no hot body
 feature-testing-examples/option_result_chain_methods.gos	no hot body
-feature-testing-examples/or_insert_field_assignment.gos	bytecode-only local
 feature-testing-examples/or_insert_field_path_write.gos	entry shape
 feature-testing-examples/or_patterns.gos	no hot body
 feature-testing-examples/os_signal_subscribe.gos	no hot body
@@ -355,7 +341,6 @@ feature-testing-examples/slice_methods.gos	no hot body
 feature-testing-examples/slice_pattern_fixed_array.gos	no hot body
 feature-testing-examples/slot_container_value_semantics.gos	container param kinds
 feature-testing-examples/sort_by_key_callable_keys.gos	callable local
-feature-testing-examples/sort_nested_sequences.gos	aggregate print
 feature-testing-examples/sort_with_closure.gos	no hot body
 feature-testing-examples/spawn_aggregate_arguments.gos	cross-goroutine
 feature-testing-examples/spawn_join.gos	no hot body
@@ -418,8 +403,6 @@ feature-testing-examples/sync_map_demo.gos	no hot body
 feature-testing-examples/sync_map_imported.gos	cross-goroutine
 feature-testing-examples/sync_rwlock.gos	no hot body
 feature-testing-examples/sync_rwlock_lifetimes.gos	bytecode-only local
-feature-testing-examples/table_carrier_ownership.gos	entry shape
-feature-testing-examples/table_value_semantics.gos	bytecode-only local
 feature-testing-examples/tail_call_shared_arguments.gos	no hot body
 feature-testing-examples/text_template.gos	bytecode-only local
 feature-testing-examples/time_add_date.gos	unsupported-boundary: every body takes or answers a `time::Time` wrapper struct, which the trampoline cannot marshal, and `main` has no loop
@@ -504,7 +487,5 @@ feature-testing-examples/static_mut_through_unsafe_block.gos	no hot body
 feature-testing-examples/hash_keys_by_definition.gos	no hot body
 feature-testing-examples/mutex_guard_scope.gos	cross-goroutine
 feature-testing-examples/mutex_poison.gos	cross-goroutine
-feature-testing-examples/any_integer_index_nested.gos	admission gate
-feature-testing-examples/fieldless_enum_vectors.gos	admission gate
 feature-testing-examples/sequence_map_keys.gos	bytecode-only local
 feature-testing-examples/closure_reads_mut_self.gos	no hot body

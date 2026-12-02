@@ -1,0 +1,24 @@
+// A `sort_by_key` key closure that destructures its element - a tuple or a
+// struct pattern - orders by its key, `Reverse(..)` members descending.
+
+struct P { name: String, score: i64 }
+
+fn main() {
+    let mut ps = #[("a", 3), ("b", 9), ("c", 1), ("d", 9)]
+    ps.sort_by_key(|(_, n)| Reverse(n))
+    println(ps)
+    ps.sort_by_key(|(name, n)| (n, Reverse(name)))
+    println(ps)
+    ps.sort_by_key_desc(|(name, _)| name)
+    println(ps)
+    let mut qs = #[P { name: "x", score: 2 }, P { name: "y", score: 5 }]
+    qs.sort_by_key(|P { score, .. } | Reverse(score))
+    println(qs.map(|p| p.name))
+    let mut total = 0
+    for _ in 0..3 {
+        let mut rs = #[(1, 2), (2, 1)]
+        rs.sort_by_key(|(a, b)| (Reverse(b), a))
+        total += rs[0].0
+    }
+    println(total)
+}
