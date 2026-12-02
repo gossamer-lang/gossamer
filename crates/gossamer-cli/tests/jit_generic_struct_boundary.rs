@@ -116,3 +116,47 @@ fn structs_holding_fieldless_enums_cross_the_jit_boundary() {
         &["flip", "make", "count", "find"],
     );
 }
+
+#[test]
+fn enum_values_and_packed_tuples_compiled_code_builds_serve_interpreted_code() {
+    assert_boundary_parity("jit_native_enum_values.gos", &["make"]);
+}
+
+/// A body a constant's initializer makes hot while the program loads leaves
+/// the one compile to the program: `main`'s loop still runs as native code.
+#[test]
+fn a_body_made_hot_while_loading_leaves_the_compile_to_main() {
+    let dir = std::env::temp_dir().join(format!("gos-jit-load-hot-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let source = dir.join("main.gos");
+    std::fs::write(
+        &source,
+        "fn fib(n: i64) -> i64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\n\
+         fn main() {\n\
+         \x20   const F: i64 = fib(15)\n\
+         \x20   let mut total = 0\n\
+         \x20   for i in 0..1000 { total += i % 7 }\n\
+         \x20   println(f\"{F} {total}\")\n\
+         }\n",
+    )
+    .expect("write program");
+    let output = Command::new(gos_bin())
+        .arg("run")
+        .arg(&source)
+        .env("GOS_JIT", "1")
+        .env("GOS_JIT_TRACE", "1")
+        .env_remove("GOSSAMER_JIT_THRESHOLD")
+        .env_remove("GOSSAMER_JIT_MIN_WORK")
+        .env_remove("GOSSAMER_JIT_PROMOTE_ALL")
+        .output()
+        .expect("run gos");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stdout.trim(), "610 2997");
+    assert!(
+        stderr.contains("jit: native hit main"),
+        "main did not run as compiled code: {stderr}"
+    );
+}

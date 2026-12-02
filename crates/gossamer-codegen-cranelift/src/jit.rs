@@ -820,7 +820,7 @@ fn jit_compile_set<'a>(
     };
     let loop_bodies: std::collections::HashSet<&str> = bodies
         .iter()
-        .filter(|body| body_has_loop(body))
+        .filter(|body| body_runs_hot(body))
         .map(|body| body.name.as_str())
         .collect();
     let reaches_loop_body = |start: &str| -> bool {
@@ -862,7 +862,7 @@ fn jit_compile_set<'a>(
             // bytecode even when every recursive call was otherwise
             // lowerable.
             let recursive_rc_return = false;
-            let amortizes = recursive || body_has_loop(b) || reaches_loop_body(b.name.as_str());
+            let amortizes = recursive || body_runs_hot(b) || reaches_loop_body(b.name.as_str());
             if trace
                 && (!kinds_ok
                     || unlowerable_local
@@ -1104,7 +1104,7 @@ pub fn jit_entry_body_names_with_admitted(
             let is_hot = bodies
                 .iter()
                 .find(|body| body.name == name)
-                .is_some_and(|body| body_has_loop(body) || recursive(name));
+                .is_some_and(|body| body_runs_hot(body) || recursive(name));
             if admitted.contains(name) && is_hot {
                 return true;
             }
@@ -1126,7 +1126,7 @@ pub fn jit_entry_body_names_with_admitted(
             // copy of is always an entry: compiled code uses the native cell,
             // so interpreted callers must run the compiled body too.
             entry_compatible
-                && (body_has_loop(body)
+                && (body_runs_hot(body)
                     || recursive(body.name.as_str())
                     || reaches_admitted_hot_body(body.name.as_str())
                     || reaching_statics.contains(body.name.as_str()))
@@ -1285,7 +1285,7 @@ pub fn jit_eager_loop_bodies(
         .iter()
         .filter(|body| {
             compile_set.contains(body.name.as_str())
-                && (body_has_loop(body) || reaching_statics.contains(body.name.as_str()))
+                && (body_runs_hot(body) || reaching_statics.contains(body.name.as_str()))
         })
         .map(|body| body.name.clone())
         .collect()
@@ -1310,7 +1310,24 @@ fn body_crosses_handle_registries(body: &Body) -> bool {
             )
         })
     });
-    uses_handles && (body.name != "main" || body_has_loop(body))
+    uses_handles && (body.name != "main" || body_runs_hot(body))
+}
+
+/// `GOSSAMER_JIT_PROMOTE_ALL=1` treats every body as hot: each one the JIT
+/// can lower compiles before its first call, a loop-free `main` included, so
+/// the tier-parity walk puts straight-line programs through Cranelift too.
+#[must_use]
+pub fn promotes_every_body() -> bool {
+    static PROMOTE_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROMOTE_ALL.get_or_init(|| {
+        std::env::var("GOSSAMER_JIT_PROMOTE_ALL").is_ok_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+/// Whether `body` does enough work per entry to promote: a loop, or every
+/// body under [`promotes_every_body`].
+fn body_runs_hot(body: &Body) -> bool {
+    promotes_every_body() || body_has_loop(body)
 }
 
 fn body_has_loop(body: &Body) -> bool {
@@ -2889,7 +2906,9 @@ fn body_has_cross_goroutine_ops(body: &Body) -> bool {
 fn is_cross_goroutine_rt(name: &str) -> bool {
     const FAMILIES: &[&str] = &[
         "gos_rt_spawn",
-        "gos_rt_cohort_",
+        // Every cohort shim, `gos_rt_cohorts` (the live-cohort listing)
+        // included: the VM's cohorts are in its own registry.
+        "gos_rt_cohort",
         "gos_rt_join",
         "gos_rt_chan_",
         "gos_rt_wg_",
@@ -3608,7 +3627,11 @@ fn ty_to_kind(
         // RETURN (the `(Node, i64)` / `(i64, i64)` constructor shape). Every
         // element must classify; otherwise stay on bytecode. `body_kinds`
         // rejects this as a parameter - it is a return-only marshalling shape.
-        TyKind::Tuple(elems) if (2..=TUPLE_RETURN_MAX).contains(&elems.len()) => {
+        // A packed tuple shares its words between elements, which this
+        // word-per-element shape cannot read, so it stays on bytecode.
+        TyKind::Tuple(elems)
+            if (2..=TUPLE_RETURN_MAX).contains(&elems.len()) && tcx.packed_layout(ty).is_none() =>
+        {
             let kinds = elems
                 .iter()
                 .map(|elem| ty_to_tuple_elem(tcx, *elem, enum_shapes))

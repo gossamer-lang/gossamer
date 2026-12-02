@@ -309,6 +309,11 @@ impl Vm {
                             self.jit_counters.tier_up_requested();
                             if state.jit_observed_work.get() >= state.jit_min_work {
                                 self.try_compile_jit_lazy(chunk.name);
+                                // A body made hot while the program loads asks
+                                // again on its next call, once the snapshot exists.
+                                if self.jit.read().compiled == super::JitCompileState::Unprepared {
+                                    state.hot_counter.set(1);
+                                }
                             } else {
                                 self.jit_counters.work_floor_deferred();
                                 state.hot_counter.set(1);

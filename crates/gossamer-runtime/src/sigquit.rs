@@ -474,11 +474,12 @@ pub fn render_native_panic_trace() -> String {
         if is_runtime_frame(sym) {
             continue;
         }
-        // The program's `main` is emitted as `gos_main`, which an optimised
-        // build may inline into the shim `main` runs it through; the report
-        // names the function the source declares.
-        let entry = sym == "gos_main" || sym == "gos_main_shim" || sym == "main";
-        let mut line = format!("    at {}", if entry { "main" } else { sym.as_str() });
+        // The report names the function the source declares, whatever
+        // symbol the build gave it; an optimised build may inline `main`
+        // into the shim the C `main` runs it through.
+        let name = gossamer_abi::program_symbol::source_name(sym);
+        let entry = name == "main";
+        let mut line = format!("    at {name}");
         if let Some(location) = location {
             line.push_str(" (");
             line.push_str(location);

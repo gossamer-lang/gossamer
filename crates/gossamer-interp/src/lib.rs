@@ -59,7 +59,8 @@ pub use stdlib_builtins::iter::reset_lazy_iterator_state;
 
 /// Pushes `args` into the runtime's `ARGS_PTR` so JIT-compiled
 /// `gos_rt_os_args` reads see the same list `os::args()` returns
-/// in the bytecode VM. Process-lifetime ownership of the
+/// in the bytecode VM. `program` is the argv[0] the runtime takes as
+/// the program name, the one `os::program_name()` answers on both tiers. Process-lifetime ownership of the
 /// `CString`s lives in a `Mutex` here; `*const c_char` doesn't
 /// implement `Send` so we wrap the pointer table in a
 /// `repr(transparent)` newtype that we explicitly mark `Send`.
@@ -71,7 +72,7 @@ pub use stdlib_builtins::iter::reset_lazy_iterator_state;
     clippy::similar_names,
     reason = "argc/argv are the Unix-standard names for the C main signature"
 )]
-pub(crate) fn set_runtime_args(args: &[String]) {
+pub(crate) fn set_runtime_args(program: &str, args: &[String]) {
     use std::ffi::CString;
     use std::os::raw::c_char;
     use std::sync::Mutex;
@@ -91,8 +92,8 @@ pub(crate) fn set_runtime_args(args: &[String]) {
     static OWNED: Mutex<(Vec<CString>, Vec<ArgPtr>)> = Mutex::new((Vec::new(), Vec::new()));
 
     let mut owned = OWNED.lock().expect("runtime-args mutex poisoned");
-    let mut all = vec![CString::new("gos").expect("static label")];
-    for a in args {
+    let mut all = Vec::with_capacity(args.len() + 1);
+    for a in std::iter::once(program).chain(args.iter().map(String::as_str)) {
         let cstr = CString::new(a.as_bytes()).unwrap_or_else(|_| {
             let cleaned: Vec<u8> = a.bytes().filter(|b| *b != 0).collect();
             CString::new(cleaned).expect("cleaned bytes have no NUL")

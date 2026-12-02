@@ -1082,7 +1082,7 @@ impl<'a> Lowerer<'a> {
         let table: String = desc
             .fns
             .iter()
-            .map(|f| format!("ptr @\"{f}\""))
+            .map(|f| format!("ptr @\"{}\"", crate::lower::mangle_fn_name(f)))
             .collect::<Vec<_>>()
             .join(", ");
         let n = desc.fns.len();

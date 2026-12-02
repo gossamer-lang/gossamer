@@ -494,7 +494,10 @@ pub(super) fn emit_per_arg_print(
             PrintKind::SetAggregate { .. } => {
                 bail!("native codegen: a set's element descriptor was not resolved")
             }
-            kind @ (PrintKind::Desc(_) | PrintKind::SetDesc { .. } | PrintKind::F32Text { .. }) => {
+            kind @ (PrintKind::Desc(_)
+            | PrintKind::SliceDesc(_)
+            | PrintKind::SetDesc { .. }
+            | PrintKind::F32Text { .. }) => {
                 let s = emit_desc_kind(module, builder, body, tcx, arg, value, &kind, intrinsics)?;
                 let fref = module.declare_func_in_func(print_str, builder.func);
                 builder.ins().call(fref, &[s]);
@@ -810,7 +813,10 @@ pub(super) fn prerender_desc_args(
         let kind = operand_print_kind(body, tcx, arg, method);
         if !matches!(
             kind,
-            PrintKind::Desc(_) | PrintKind::SetDesc { .. } | PrintKind::F32Text { .. }
+            PrintKind::Desc(_)
+                | PrintKind::SliceDesc(_)
+                | PrintKind::SetDesc { .. }
+                | PrintKind::F32Text { .. }
         ) {
             rendered.push(None);
             continue;
@@ -823,8 +829,8 @@ pub(super) fn prerender_desc_args(
     Ok(rendered)
 }
 
-/// The rendering of a [`PrintKind::Desc`], [`PrintKind::SetDesc`], or
-/// [`PrintKind::F32Text`] value.
+/// The rendering of a [`PrintKind::Desc`], [`PrintKind::SliceDesc`],
+/// [`PrintKind::SetDesc`], or [`PrintKind::F32Text`] value.
 pub(super) fn emit_desc_kind(
     module: &mut dyn Module,
     builder: &mut FunctionBuilder<'_>,
@@ -838,6 +844,15 @@ pub(super) fn emit_desc_kind(
     match kind {
         PrintKind::Desc(desc) => {
             emit_desc_format_value(module, builder, body, tcx, arg, value, desc, intrinsics)
+        }
+        PrintKind::SliceDesc(desc) => {
+            let stream_ptr = emit_desc_stream(module, builder, desc, intrinsics)?;
+            let f = intrinsics.extern_fn_by_name(module, "gos_rt_vec_format_desc")?;
+            let fref = module.declare_func_in_func(f, builder.func);
+            let start = builder.ins().iconst(types::I64, 0);
+            let bare = builder.ins().iconst(types::I32, 1);
+            let call = builder.ins().call(fref, &[value, stream_ptr, start, bare]);
+            Ok(builder.inst_results(call)[0])
         }
         PrintKind::SetDesc {
             desc,
@@ -1390,7 +1405,10 @@ pub(super) fn emit_args_to_concat_string(
             PrintKind::SetAggregate { .. } => {
                 bail!("native codegen: a set's element descriptor was not resolved")
             }
-            PrintKind::Desc(_) | PrintKind::SetDesc { .. } | PrintKind::F32Text { .. } => {
+            PrintKind::Desc(_)
+            | PrintKind::SliceDesc(_)
+            | PrintKind::SetDesc { .. }
+            | PrintKind::F32Text { .. } => {
                 let s = prerendered[idx]
                     .ok_or_else(|| anyhow!("native codegen: descriptor argument not rendered"))?;
                 let f = intrinsics.extern_fn_by_name(module, "gos_rt_concat_str")?;

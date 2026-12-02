@@ -239,6 +239,11 @@ fn skip_uint_desc(desc: &[u8], cursor: &mut usize) {
 }
 
 fn convert_uint(value: &Value, desc: &[u8], cursor: &mut usize) -> Value {
+    // A node compiled code built is described in the VM's own form, which
+    // the descriptor's struct and variant steps read.
+    if let Value::NativeEnum(owner) = value {
+        return convert_uint(&native_enum_to_variant(owner), desc, cursor);
+    }
     let tag = desc.get(*cursor).copied().unwrap_or(uint_desc::NONE);
     *cursor += 1;
     match tag {

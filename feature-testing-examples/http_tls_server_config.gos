@@ -2,9 +2,8 @@
 // certificate (mutual TLS), one that serves a second certificate by SNI name,
 // and a reload that reaches the next handshake without a restart. Each client
 // names the certificate it was served by comparing the peer's certificate
-// with the known ones. The addresses come from the test harness, with fixed
-// ones when the program runs alone.
-use std::{env, http, net, process, time, tls}
+// with the known ones. The fixed ports are this fixture's own.
+use std::{http, net, process, time, tls}
 use std::encoding::pem
 
 const CA: String = "-----BEGIN CERTIFICATE-----\nMIIBpDCCAUmgAwIBAgIUHyduEeFdF38I0DxCOXdYOi/Qi2kwCgYIKoZIzj0EAwIw\nHjEcMBoGA1UEAwwTR29zc2FtZXIgRml4dHVyZSBDQTAgFw0yNjExMjYxMDMwMjFa\nGA8yMTI2MTEwMjEwMzAyMVowHjEcMBoGA1UEAwwTR29zc2FtZXIgRml4dHVyZSBD\nQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABGr+5syS/ELdZodU91XvWp0H11d6\nWbs4jKSMVXiXkbd+oEBYfY8y2hONo9NsYB2H2sln+bHwC1v/6r6/6w+u0vOjYzBh\nMB0GA1UdDgQWBBQMHKXKgVJSNnaV1+tTthpk2mX0GDAfBgNVHSMEGDAWgBQMHKXK\ngVJSNnaV1+tTthpk2mX0GDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIB\nBjAKBggqhkjOPQQDAgNJADBGAiEAp1mq/UJpjMAMWDhGfWZFnavMiQNKzaB28cZS\n/KfMygICIQCdl0q/Z0TZt9HyyWz1+kRVmPqxryXqX2GpXJOeyWUntg==\n-----END CERTIFICATE-----\n"
@@ -33,11 +32,6 @@ impl http::Handler for App {
     fn serve(&self, _r: http::Request) -> http::Response {
         http::Response::text(200, "tls config ok")
     }
-}
-
-fn address(index: i64, fallback: String) -> String {
-    let args = env::args()
-    if args.len() > index { args[index] } else { fallback }
 }
 
 fn await_ready(addr: String) {
@@ -104,8 +98,8 @@ fn with_identity(addr: String) -> String {
 }
 
 fn main() {
-    let strict_addr = address(1, "127.0.0.1:23985")
-    let open_addr = address(2, "127.0.0.1:23972")
+    let strict_addr = "127.0.0.1:23985"
+    let open_addr = "127.0.0.1:23972"
     let strict = tls::ServerConfig::new(CERT_A, KEY_A, client_ca: Some(CA)).unwrap()
     let open = tls::ServerConfig::new(CERT_A, KEY_A, client_ca: Some(CA), client_auth_optional: true).unwrap()
     open.add_sni("other.test", CERT_B, KEY_B).unwrap()

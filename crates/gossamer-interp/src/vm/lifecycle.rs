@@ -440,6 +440,7 @@ impl Vm {
         enable_inlining: bool,
     ) -> RuntimeResult<()> {
         let mut tcx = tcx;
+        self.jit.write().compiled = JitCompileState::Unprepared;
         // Every tier calls a foreign function through the one dispatcher
         // name: bytecode reaches the native builtin, MIR an intrinsic.
         let routed = gossamer_hir::route_foreign_calls(source, &mut tcx);
@@ -1075,7 +1076,7 @@ impl Vm {
         // the VM, so nothing it loads is ever entered again to tier up.
         if jit_call::jit_enabled()
             && !self.collect_comptime.get()
-            && has_jit_eligible_fn(program)
+            && (jit_backend::promotes_every_body() || has_jit_eligible_fn(program))
             && !self.coverage_active()
         {
             let roots = self.entry_points.borrow().clone();
@@ -1137,6 +1138,10 @@ impl Vm {
                     .clone_from(&ready.source_locations);
                 *self.mir_bodies.borrow_mut() = Some(Arc::clone(&ready.bodies));
                 *self.tcx_snapshot.borrow_mut() = Some(Arc::clone(&ready.tcx));
+                let mut state = self.jit.write();
+                if state.compiled == JitCompileState::Unprepared {
+                    state.compiled = JitCompileState::Pending;
+                }
             }
         }
     }
@@ -1150,7 +1155,10 @@ impl Vm {
             let state = self.jit.read();
             if matches!(
                 state.compiled,
-                JitCompileState::Done | JitCompileState::InProgress | JitCompileState::Failed
+                JitCompileState::Done
+                    | JitCompileState::InProgress
+                    | JitCompileState::Failed
+                    | JitCompileState::Unprepared
             ) {
                 return;
             }
@@ -1238,11 +1246,20 @@ impl Vm {
         let entry_names = jit_backend::jit_entry_body_names_with_admitted(&bodies, &tcx, &selected);
         bodies.retain(|body| selected.contains(body.name.as_str()));
         if bodies.is_empty() {
+            if trace {
+                eprintln!(
+                    "jit: no body admitted at the first tier-up ({} statics written by bytecode)",
+                    vm_statics.len()
+                );
+            }
             self.jit.write().compiled = JitCompileState::Failed;
             self.release_terminal_jit_snapshot();
             return;
         }
         if !jit_mir_fits_pre_admission_budget(&bodies) {
+            if trace {
+                eprintln!("jit: admitted MIR exceeds the pre-admission budget");
+            }
             self.jit_counters.pre_admission_skipped_compile();
             self.jit.write().compiled = JitCompileState::Failed;
             self.release_terminal_jit_snapshot();
