@@ -748,6 +748,10 @@ pub(crate) enum JitCompileState {
     /// No tier-up trigger has fired on this `Vm` yet.
     #[default]
     Pending,
+    /// The program is still loading: its initializers and constant folds
+    /// run before the compile snapshot exists, so a body they make hot
+    /// waits for the snapshot rather than settling the one compile.
+    Unprepared,
     /// `compile_to_jit` is mid-flight on this thread. Other
     /// hot-counter trips on the same `Vm` skip; child VMs in
     /// other goroutines run their own per-`Vm` compile.
@@ -2637,6 +2641,19 @@ fn variant_parts(value: &Value) -> Option<(Option<i64>, &str, Vec<Value>)> {
                 s.fields.iter().map(|(_, v)| v.clone()).collect(),
             ))
         }
+        // A node compiled code built ranks by its discriminant, which is the
+        // variant's declared position.
+        Value::NativeEnum(owner) => {
+            let disc = crate::value::native_enum_disc(owner.ptr, &owner.shape);
+            let variant = owner.shape.variants.get(disc)?;
+            Some((
+                Some(disc as i64),
+                variant.name,
+                (0..variant.fields.len())
+                    .map(|i| crate::value::native_enum_field(owner, i))
+                    .collect(),
+            ))
+        }
         _ => None,
     }
 }
@@ -2691,6 +2708,15 @@ pub(crate) fn field_get(receiver: &Value, name: &str) -> RuntimeResult<Value> {
 /// new state only if they share the same `Arc` (value-aggregate
 /// semantics) when the receiver is a local (register) binding.
 pub(crate) fn field_set(receiver: &mut Value, name: &str, new_value: Value) -> RuntimeResult<()> {
+    // Compiled code hands the VM a struct variant as a native node; the VM
+    // holds one as a struct named by its variant, so the write lands on that
+    // form of the same value.
+    if let Value::NativeEnum(owner) = receiver {
+        let converted = crate::value::native_enum_to_variant(owner);
+        if matches!(converted, Value::Struct(_)) {
+            *receiver = converted;
+        }
+    }
     let Value::Struct(struct_arc) = receiver else {
         return Err(RuntimeError::Type(format!(
             "cannot assign to field `{name}` on non-struct `{receiver}`"

@@ -612,7 +612,12 @@ pub(super) fn render_cabi_thunk_with_linkage(
         params.join(", ")
     );
     writeln!(out, "entry:").unwrap();
-    let _ = writeln!(out, "  %r = call i128 @\"{name}\"({})", params.join(", "));
+    let _ = writeln!(
+        out,
+        "  %r = call i128 @\"{}\"({})",
+        crate::lower::mangle_fn_name(name),
+        params.join(", ")
+    );
     writeln!(out, "  %v = bitcast i128 %r to <16 x i8>").unwrap();
     writeln!(out, "  ret <16 x i8> %v").unwrap();
     writeln!(out, "}}").unwrap();

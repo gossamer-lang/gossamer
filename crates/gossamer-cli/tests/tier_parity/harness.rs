@@ -109,15 +109,13 @@ struct Spec {
     /// expected to read differently there (debug builds panic on
     /// integer overflow where release wraps).
     skip_debug_aot: Option<&'static str>,
-    /// HTTP-server fixture: spawn, sleep `boot_ms`, send a probe,
-    /// kill, compare the probe response across tiers.
+    /// HTTP-server fixture: spawn, wait for the address it announces,
+    /// send a probe, kill, compare the probe response across tiers.
     server: Option<ServerFixture>,
 }
 
 #[derive(Clone, Copy)]
 struct ServerFixture {
-    /// Wait this long after launch before issuing the probe.
-    boot_ms: u64,
     /// Probe path, e.g. `/health`.
     probe_path: &'static str,
 }
@@ -659,7 +657,6 @@ const SPECS: &[Spec] = &[
     spec("examples/vowel_count.gos"),
     Spec {
         server: Some(ServerFixture {
-            boot_ms: 800,
             probe_path: "/health",
         }),
         ..spec("examples/web_server.gos")
@@ -2539,6 +2536,8 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/empty_map_value_positions.gos"),
     spec("feature-testing-examples/sort_by_key_pattern_params.gos"),
     spec("feature-testing-examples/set_word_element_kinds.gos"),
+    spec("feature-testing-examples/compiled_slice_spelling.gos"),
+    spec("feature-testing-examples/jit_native_enum_values.gos"),
     // `step_by` advances by its step; inclusive ranges stop at their end.
     spec("feature-testing-examples/step_by_ranges.gos"),
     // `Map::inc` counts in the map's own integer value type.
@@ -3020,6 +3019,10 @@ fn run_jit(src: &Path, args: &[&str], stdin: &[u8]) -> Run {
         .arg(src)
         .env("GOSSAMER_JIT_THRESHOLD", "1")
         .env("GOSSAMER_JIT_MIN_WORK", "0")
+        // Every body the JIT can lower compiles, straight-line ones
+        // included, so the row exercises Cranelift on the whole program
+        // rather than only on its loops.
+        .env("GOSSAMER_JIT_PROMOTE_ALL", "1")
         // Makes the Cranelift tier report how many native entries it
         // installed, so `parity_walk` can prove the run was not a second
         // bytecode-VM execution wearing the JIT's label.
@@ -3027,6 +3030,7 @@ fn run_jit(src: &Path, args: &[&str], stdin: &[u8]) -> Run {
         .env_remove("GOS_JIT");
     let mut parts: Vec<String> = vec![
         "GOSSAMER_JIT_THRESHOLD=1".to_string(),
+        "GOSSAMER_JIT_PROMOTE_ALL=1".to_string(),
         gos.display().to_string(),
     ];
     parts.push("run".to_string());
@@ -3511,7 +3515,7 @@ fn spec_parity_failures(spec: &Spec, compiled: Tier) -> Vec<String> {
             failures.push(format!(
                 "{path}: the cranelift tier installed no native entry, so this row \
                  compared the bytecode VM against itself. Run `GOS_JIT_TRACE=1 \
-                 GOSSAMER_JIT_THRESHOLD=1 gos run {path}` to see which admission \
+                 GOSSAMER_JIT_PROMOTE_ALL=1 gos run {path}` to see which admission \
                  rule excluded every body, then either restore JIT coverage or add \
                  the fixture to jit_no_compile.tsv with the reason.",
                 path = spec.path,

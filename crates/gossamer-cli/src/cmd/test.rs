@@ -2480,11 +2480,18 @@ pub(crate) mod tier_parity {
         run_interpreted(file, &[("GOS_JIT", "0")], budget)
     }
 
-    /// Runs `file` with the promotion threshold at one call, so every
-    /// eligible body reaches Cranelift and this column reports the JIT
-    /// rather than a second bytecode run.
+    /// Runs `file` with every body the JIT can lower compiled before its
+    /// first call, so this column reports the JIT rather than a second
+    /// bytecode run.
     fn run_cranelift(file: &Path, budget: Duration) -> Outcome {
-        run_interpreted(file, &[("GOSSAMER_JIT_THRESHOLD", "1")], budget)
+        run_interpreted(
+            file,
+            &[
+                ("GOSSAMER_JIT_THRESHOLD", "1"),
+                ("GOSSAMER_JIT_PROMOTE_ALL", "1"),
+            ],
+            budget,
+        )
     }
 
     fn run_interpreted(file: &Path, env: &[(&str, &str)], budget: Duration) -> Outcome {

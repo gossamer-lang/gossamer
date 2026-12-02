@@ -1,5 +1,6 @@
-# Fixtures whose forced-JIT run installs no native entry, with the admission
-# reason GOS_JIT_TRACE reports. Read by `tier_parity`: a fixture NOT listed here
+# Fixtures whose forced-JIT run (`GOSSAMER_JIT_PROMOTE_ALL=1`: every body the
+# JIT can lower compiles before its first call) installs no native entry, with
+# the admission reason GOS_JIT_TRACE reports. Read by `tier_parity`: a fixture NOT listed here
 # must install at least one native entry, otherwise its "cranelift" parity row
 # is a second bytecode-VM run. A listed fixture that starts compiling fails the
 # walk as a stale row - shrinking this file is the point.
@@ -9,483 +10,92 @@
 #   aggregate print       renders a `Vec` of a user aggregate, whose derived
 #                         `fmt` is a bytecode body with no native address to
 #                         put in a descriptor
-#   aggregate ref arg     passes a `&Vec<T>` / `&mut Vec<T>` the admission gate
-#                         cannot lower at the call boundary
 #   &mut aggregate param  a `&mut` aggregate parameter the trampoline cannot
 #                         marshal back to the caller
 #   bytecode-only local   body holds another local repr the JIT cannot lower
-#   callable local        body holds a closure / fn-pointer local (the JIT has
-#                         no closure-invocation lowering; deliberate)
 #   cross-goroutine       spawns a goroutine or touches a channel / sync object
 #   entry shape           every compiled body failed the entry-shape gate
-#   no hot body           no loop or recursion reaches the promotion threshold
-#   no hot user body      only compiler-injected bodies reached the gate at all;
-#                         nothing the program itself declares became hot
+#   rejected program      the front end refuses the program, so nothing runs
+#   slice pattern         every body matches a slice pattern, which the JIT
+#                         leaves to the VM
 #   string append         appends string bytes in place
-#   tuple print           prints an `Option` or `Result` whose payload is a tuple,
-#                         which the native print path leaves to the VM, and no
-#                         other body has a loop
-#   unlowerable local     a local the lowering itself refuses
-#   unlowered call        calls a name with no proven native lowering
 #
 # A reason names a body the program runs. An injected `__gos_serde_*` body is
 # refused in nearly every program that declares a struct, and it reports first,
 # so reading the first `jit: unsupported` line credits the fixture to a body
-# nothing calls - which is how the largest category here came to overstate
-# itself. Re-derive with
-# `GOS_JIT_TRACE=1 GOS_JIT_STATS=1 GOSSAMER_JIT_THRESHOLD=1 gos run <fixture>`
+# nothing calls. Re-derive with
+# `GOS_JIT_TRACE=1 GOS_JIT_STATS=1 GOSSAMER_JIT_PROMOTE_ALL=1 gos run <fixture>`
 # and read only the lines that name a body the program declares.
-examples/big_numbers.gos	no hot body
-examples/caesar_cipher.gos	callable local
 examples/cli_args.gos	bytecode-only local
-examples/collection_patterns.gos	no hot body
-examples/compress_demo.gos	no hot body
 examples/concurrency.gos	bytecode-only local
-examples/crypto_hashing.gos	no hot body
-examples/derive.gos	entry shape
-examples/edge_nan_propagation.gos	no hot body
-examples/encoding_codecs.gos	no hot body
-examples/file_io.gos	no hot body
-examples/generic_struct.gos	no hot body
 examples/grep.gos	bytecode-only local
-examples/hello_world.gos	no hot body
 examples/http_diagnostics_transport.gos	bytecode-only local
-examples/line_count.gos	callable local
-examples/mime_demo.gos	no hot body
-examples/netip_demo.gos	no hot body
-examples/os_user_demo.gos	no hot body
-examples/semicolon_separators.gos	no hot body
-examples/shapes.gos	entry shape
-examples/structured_concurrency.gos	cross-goroutine
-examples/temperature.gos	entry shape
-examples/url_escape_demo.gos	no hot body
-examples/uuid_demo.gos	no hot body
-feature-testing-examples/aggr_enum_vec_combinators.gos	callable local
-feature-testing-examples/aggregate_binding.gos	no hot body
-feature-testing-examples/aggregate_compare.gos	no hot body
-feature-testing-examples/aggregate_field_share_transfer.gos	&mut aggregate param
+feature-testing-examples/aggregate_binding.gos	bytecode-only local
 feature-testing-examples/arena_local_sink_calls.gos	&mut aggregate param
-feature-testing-examples/array_literal_vec_methods.gos	no hot body
-feature-testing-examples/assoc_const_read.gos	entry shape
-feature-testing-examples/assoc_missing_impl_item.gos	no hot body
-feature-testing-examples/assoc_type_binding.gos	entry shape
-feature-testing-examples/assoc_type_default.gos	entry shape
-feature-testing-examples/assoc_type_equality_generics.gos	entry shape
-feature-testing-examples/assoc_type_through_bound.gos	entry shape
-feature-testing-examples/atomic_bool.gos	cross-goroutine
-feature-testing-examples/binary_offset_accessors.gos	aggregate ref arg
+feature-testing-examples/assoc_missing_impl_item.gos	rejected program
 feature-testing-examples/bounded_channel.gos	bytecode-only local
-feature-testing-examples/break_unknown_label.gos	no hot body
-feature-testing-examples/btreemap_goroutine_shared.gos	cross-goroutine
+feature-testing-examples/break_unknown_label.gos	rejected program
 feature-testing-examples/bufio_scanner_next.gos	bytecode-only local
-feature-testing-examples/bufio_writer_reader.gos	unsupported-boundary: every body takes or answers a `bufio::Writer` / `bufio::Reader` wrapper struct or an `fs::File`, which the trampoline cannot marshal, and `main` is not hot
-feature-testing-examples/by_value_container_semantics.gos	admission gate
-feature-testing-examples/callable_in_map_values.gos	no hot body
-feature-testing-examples/callable_payloads_from_fn_items.gos	callable local
-feature-testing-examples/callback_shorthands.gos	callable local
-feature-testing-examples/capture_by_reference.gos	string append
-feature-testing-examples/carrier_payload_debug_shapes.gos	aggregate print
-feature-testing-examples/carrier_payload_views.gos	unsupported-boundary: a struct carrying two-word Option fields crosses the function boundary, which the trampoline cannot marshal - the recursive walk the fixture pins
-feature-testing-examples/cfg_inactive_static_mut.gos	no hot body
-feature-testing-examples/chan_carrier_elements.gos	cross-goroutine
-feature-testing-examples/chan_select_struct_payload.gos	bytecode-only local
-feature-testing-examples/chan_send_value_semantics.gos	cross-goroutine
-feature-testing-examples/chan_struct_local_recv.gos	bytecode-only local
-feature-testing-examples/chan_struct_owned_fields.gos	cross-goroutine
 feature-testing-examples/chan_struct_payload.gos	bytecode-only local
 feature-testing-examples/channel_end_reads.gos	cross-goroutine
-feature-testing-examples/channel_ends_released.gos	cross-goroutine
 feature-testing-examples/channel_fan_in.gos	cross-goroutine
 feature-testing-examples/channel_progress_not_deadlock.gos	cross-goroutine
 feature-testing-examples/channel_semantics_conformance.gos	cross-goroutine
 feature-testing-examples/channel_timers.gos	bytecode-only local
-feature-testing-examples/clone_builtin_dispatch.gos	no hot user body
-feature-testing-examples/closure_capture_aggregate.gos	callable local
-feature-testing-examples/closure_capture_writes.gos	callable local
-feature-testing-examples/closure_env_container_capture.gos	callable local
-feature-testing-examples/closure_env_ownership.gos	cross-goroutine
 feature-testing-examples/closure_goroutine.gos	bytecode-only local
-feature-testing-examples/closure_one_word_struct_capture.gos	no hot body
-feature-testing-examples/closure_payload_typing.gos	callable local
-feature-testing-examples/cohort_basics.gos	cross-goroutine
-feature-testing-examples/cohort_cancel.gos	cross-goroutine
-feature-testing-examples/cohort_drain_deadline.gos	cross-goroutine
 feature-testing-examples/cohort_enumeration.gos	cross-goroutine
-feature-testing-examples/cohort_header_settings.gos	cross-goroutine
-feature-testing-examples/cohort_join_outcome.gos	bytecode-only local
-feature-testing-examples/cohort_library_combinators.gos	cross-goroutine
-feature-testing-examples/collection_update_surface.gos	bytecode-only local
-feature-testing-examples/compress_bzip2.gos	no hot body
-feature-testing-examples/compress_zstd.gos	no hot body
-feature-testing-examples/comptime_codegen.gos	entry shape
-feature-testing-examples/comptime_fold.gos	no hot body
-feature-testing-examples/comptime_inline_for.gos	entry shape
-feature-testing-examples/comptime_params_validate.gos	no hot body
-feature-testing-examples/comptime_reflection.gos	entry shape
 feature-testing-examples/concurrency_stress_shapes.gos	cross-goroutine
 feature-testing-examples/concurrent_atomic.gos	cross-goroutine
-feature-testing-examples/const_initializer_calls_associated_fn.gos	no hot user body
-feature-testing-examples/container_display.gos	entry shape
 feature-testing-examples/container_elements_owned.gos	bytecode-only local
-feature-testing-examples/container_from_packed_and_float_vecs.gos	bytecode-only local
-feature-testing-examples/container_in_aggregate_rendering.gos	no hot body
 feature-testing-examples/context_aware_waits.gos	cross-goroutine
-feature-testing-examples/context_cancel.gos	no hot body
+feature-testing-examples/context_cancel.gos	bytecode-only local
 feature-testing-examples/context_handle_identity.gos	bytecode-only local
 feature-testing-examples/context_lifecycle.gos	cross-goroutine
-feature-testing-examples/contextual_keywords.gos	cross-goroutine
-feature-testing-examples/crate_import_module_paths/src/main.gos	no hot body
-feature-testing-examples/cross_module_struct_fields.gos	no hot user body
-feature-testing-examples/crypto_aead.gos	no hot body
-feature-testing-examples/crypto_compress_kat.gos	no hot body
-feature-testing-examples/crypto_ecdsa.gos	no hot body
-feature-testing-examples/crypto_extra.gos	no hot body
-feature-testing-examples/crypto_password.gos	no hot body
-feature-testing-examples/crypto_rand_bytes.gos	no hot body
-feature-testing-examples/crypto_sha_hex.gos	no hot body
 feature-testing-examples/cycle_shared_goroutines.gos	bytecode-only local
-feature-testing-examples/debug_impl_dispatch.gos	entry shape
-feature-testing-examples/debug_option_result.gos	no hot body
-feature-testing-examples/debug_quoting_strings_chars.gos	no hot body
-feature-testing-examples/debug_string_quoting.gos	admission gate
-feature-testing-examples/debugfmt_aggregates.gos	no hot user body
-feature-testing-examples/debugfmt_floats.gos	no hot body
-feature-testing-examples/debugfmt_nested_adts.gos	no hot user body
-feature-testing-examples/debugfmt_nested_floats.gos	entry shape
-feature-testing-examples/derive_default_in_module.gos	no hot body
-feature-testing-examples/derive_ord_option_field.gos	no hot body
-feature-testing-examples/derive_struct_variant.gos	no hot body
-feature-testing-examples/derive_traits.gos	entry shape
-feature-testing-examples/display_impl_dispatch.gos	bytecode-only local
-feature-testing-examples/doctest_fences.gos	no hot body
-feature-testing-examples/drop_field_writes.gos	unsupported-boundary: every body takes or holds an `impl Drop` handle (`&mut Ledger`, `Ledger`), which the trampoline has no boundary kind for
-feature-testing-examples/drop_handle_goroutines.gos	cross-goroutine
-feature-testing-examples/drop_trait.gos	callable local
-feature-testing-examples/duration_methods.gos	no hot body
-feature-testing-examples/dyn_value_rendering.gos	no hot body
-feature-testing-examples/elemty_float_eager.gos	no hot body
-feature-testing-examples/encoding_xml.gos	no hot body
-feature-testing-examples/entry_result_err.gos	no hot body
-feature-testing-examples/entry_toplevel_err.gos	no hot body
-feature-testing-examples/enum_payload_patterns_and_keys.gos	bytecode-only local
-feature-testing-examples/enum_struct_eq.gos	no hot body
-feature-testing-examples/fallible_collect.gos	unlowerable local
-feature-testing-examples/fast_string_path_scan.gos	no hot body
-feature-testing-examples/fd_descriptor_user_impl.gos	no hot body
-feature-testing-examples/field_iteration_callee_shapes.gos	&mut aggregate param
-feature-testing-examples/fixed_array_mut_param_copy.gos	&mut aggregate param
-feature-testing-examples/flag_cell_duration.gos	no hot body
-feature-testing-examples/float_nan_ordering.gos	aggregate print
-feature-testing-examples/float_remainder.gos	no hot body
-feature-testing-examples/float_sort_total_order.gos	no hot body
-feature-testing-examples/float_total_cmp.gos	no hot body
-feature-testing-examples/fmt_struct_enum.gos	entry shape
-feature-testing-examples/fmt_tuple_map.gos	no hot body
-feature-testing-examples/format_argument_forms.gos	no hot body
-feature-testing-examples/format_spec.gos	no hot body
-feature-testing-examples/format_width_pad_parity.gos	no hot user body
-feature-testing-examples/fs_dir_ops.gos	no hot body
-feature-testing-examples/fs_error_text.gos	no hot body
-feature-testing-examples/fs_file_lock_exclusion.gos	unsupported-boundary: `open_rw` answers an `fs::File`, which has no boundary kind, and `main` runs goroutines
-feature-testing-examples/fs_metadata.gos	entry shape
-feature-testing-examples/fs_permission_modes.gos	no hot body
-feature-testing-examples/fs_read_at_into.gos	no hot body
-feature-testing-examples/fs_read_to_string_missing.gos	no hot body
-feature-testing-examples/fs_temp_file_lifecycle.gos	no hot body
-feature-testing-examples/fs_temp_paths.gos	callable local
-feature-testing-examples/fs_temp_resources.gos	no hot body
-feature-testing-examples/generic_assoc_fn_result_method.gos	entry shape
-feature-testing-examples/generic_body_closure.gos	entry shape
-feature-testing-examples/generic_call_result.gos	entry shape
+feature-testing-examples/flag_cell_duration.gos	bytecode-only local
+feature-testing-examples/fs_read_at_into.gos	bytecode-only local
 feature-testing-examples/generic_channel_payload.gos	cross-goroutine
-feature-testing-examples/generic_enum_float_payload.gos	entry shape
-feature-testing-examples/generic_fn_value_callback.gos	entry shape
-feature-testing-examples/generic_impl_bound_dispatch.gos	entry shape
-feature-testing-examples/generic_iterator_arguments.gos	unlowerable local
-feature-testing-examples/generic_method_fn_only_param.gos	entry shape
-feature-testing-examples/generic_method_takes_named_fn.gos	no hot body
-feature-testing-examples/generic_static_trait_item.gos	entry shape
-feature-testing-examples/generic_struct_rendering.gos	entry shape
-feature-testing-examples/go_stdlib_spawn.gos	no hot body
 feature-testing-examples/goroutine_deque_handle.gos	bytecode-only local
 feature-testing-examples/goroutine_panic_isolation.gos	cross-goroutine
-feature-testing-examples/goroutine_panic_join.gos	bytecode-only local
 feature-testing-examples/goroutine_set_handle.gos	bytecode-only local
 feature-testing-examples/goroutine_shared_map.gos	bytecode-only local
-feature-testing-examples/hashmap_field_through_result.gos	entry shape
-feature-testing-examples/hashset_algebra.gos	entry shape
-feature-testing-examples/heap_enum_vector_field_return.gos	&mut aggregate param
-feature-testing-examples/html_template_render.gos	no hot body
-feature-testing-examples/http2_push.gos	no hot body
-feature-testing-examples/http2_trailers.gos	no hot body
 feature-testing-examples/http_request_literal.gos	unsupported-boundary: every body takes or answers an `http::Request`, which has no boundary kind
 feature-testing-examples/http_response_literals.gos	bytecode-only local: every body holds an `http::Response`, which has no boundary kind
-feature-testing-examples/http_router_lookup.gos	no hot body
 feature-testing-examples/http_serve_err_binding.gos	bytecode-only local
 feature-testing-examples/http_surface.gos	bytecode-only local
-feature-testing-examples/httptest_record_and_clock.gos	no hot body
-feature-testing-examples/httptest_static_server.gos	no hot body
-feature-testing-examples/image_gif_resize.gos	unsupported-boundary: every body takes or answers an `Option` of the `image::Rgba` wrapper struct or a `Result` of an `Image` or a `Vec<u8>`, which the trampoline cannot marshal
-feature-testing-examples/image_pixels.gos	no hot body
-feature-testing-examples/inline_index_remap.gos	admission gate
-feature-testing-examples/inlined_aggregate_ref_param.gos	&mut aggregate param
-feature-testing-examples/instant_methods.gos	no hot body
-feature-testing-examples/integer_constant_signedness.gos	no hot body
-feature-testing-examples/integer_overflow_edges.gos	no hot body
-feature-testing-examples/io_stream_methods_typed.gos	no hot body
-feature-testing-examples/iter_pairwise_method.gos	no hot body
-feature-testing-examples/iterator_param_argument.gos	unlowerable local
-feature-testing-examples/iterator_trait_user_impl.gos	admission gate
-feature-testing-examples/iterator_values.gos	unlowerable local
-feature-testing-examples/json_null_rendering.gos	no hot body
-feature-testing-examples/json_set_update.gos	no hot body
-feature-testing-examples/json_value_constructors.gos	no hot body
-feature-testing-examples/json_yaml_encode.gos	no hot body
-feature-testing-examples/lazy_iter_element_classes.gos	admission gate
-feature-testing-examples/leading_operator_lines.gos	callable local
-feature-testing-examples/let_destructure_struct.gos	entry shape
-feature-testing-examples/literal_forms.gos	no hot body
-feature-testing-examples/local_const_initializers.gos	no hot user body
-feature-testing-examples/main_thread.gos	cross-goroutine
-feature-testing-examples/map_carrier_results.gos	no hot body
+feature-testing-examples/httptest_record_and_clock.gos	bytecode-only local
+feature-testing-examples/httptest_static_server.gos	bytecode-only local
+feature-testing-examples/io_stream_methods_typed.gos	bytecode-only local
 feature-testing-examples/map_channel_ownership.gos	cross-goroutine
-feature-testing-examples/map_inc_at_oob.gos	no hot body
-feature-testing-examples/map_owned_struct_value_rc.gos	bytecode-only local
 feature-testing-examples/map_table_values_owned.gos	entry shape
-feature-testing-examples/method_dispatch_collision.gos	entry shape
-feature-testing-examples/method_dispatch_collisions.gos	no hot body
-feature-testing-examples/method_name_collision.gos	entry shape
-feature-testing-examples/metrics_observability.gos	no hot body
-feature-testing-examples/module_impl_ordering.gos	no hot body
-feature-testing-examples/module_same_fn_names.gos	no hot body
-feature-testing-examples/module_scoped_auto_derives.gos	cross-goroutine
-feature-testing-examples/module_scoped_structural_derives.gos	no hot user body
-feature-testing-examples/module_static_beside_same_named_local.gos	no hot body
-feature-testing-examples/mut_field_beside_sibling_reads.gos	&mut aggregate param
-feature-testing-examples/mut_param_is_a_copy.gos	no hot body
-feature-testing-examples/mut_ref_container_params.gos	&mut aggregate param
-feature-testing-examples/mut_ref_params.gos	callable local
-feature-testing-examples/mut_ref_scalar_writeback.gos	no hot body
-feature-testing-examples/mut_ref_string_writeback.gos	string append
-feature-testing-examples/mut_ref_writes_reach_defers_on_panic.gos	&mut aggregate param
-feature-testing-examples/mutability_explicit_parity.gos	&mut aggregate param
 feature-testing-examples/mutex_poison_recovery.gos	cross-goroutine
 feature-testing-examples/mutex_vs_channel_counter.gos	cross-goroutine
-feature-testing-examples/named_struct_brace_construction.gos	no hot user body
-feature-testing-examples/nested_field_access.gos	entry shape
-feature-testing-examples/nested_struct_items.gos	no hot body
-feature-testing-examples/nested_struct_record_update.gos	entry shape
-feature-testing-examples/net_ip.gos	no hot body
 feature-testing-examples/net_read_into.gos	bytecode-only local
 feature-testing-examples/net_tcp_echo.gos	bytecode-only local
-feature-testing-examples/net_tcp_read_deadline.gos	no hot body
+feature-testing-examples/net_tcp_read_deadline.gos	bytecode-only local
 feature-testing-examples/net_tls_client.gos	bytecode-only local
 feature-testing-examples/net_tls_client_modes.gos	bytecode-only local
 feature-testing-examples/net_unix_echo.gos	bytecode-only local
-feature-testing-examples/non_exhaustive_match_panic.gos	no hot body
-feature-testing-examples/nul_in_strings.gos	no hot body
-feature-testing-examples/numeric_conversion_matrix.gos	no hot body
-feature-testing-examples/oob_index_aggregate_panic.gos	no hot user body
-feature-testing-examples/oob_index_scalar_panic.gos	no hot body
-feature-testing-examples/open_ended_ranges.gos	no hot body
-feature-testing-examples/operator_overload_arith.gos	entry shape
-feature-testing-examples/operator_overload_enum_generic.gos	admission gate
-feature-testing-examples/operator_overloads.gos	entry shape
-feature-testing-examples/operator_rhs_types.gos	entry shape
-feature-testing-examples/option_default.gos	no hot body
-feature-testing-examples/option_result_chain_methods.gos	no hot body
-feature-testing-examples/or_insert_field_path_write.gos	entry shape
-feature-testing-examples/or_patterns.gos	no hot body
-feature-testing-examples/os_signal_subscribe.gos	no hot body
+feature-testing-examples/non_exhaustive_match_panic.gos	admission gate
 feature-testing-examples/owned_set_keys.gos	aggregate print
-feature-testing-examples/packed_enum_repr.gos	admission gate
-feature-testing-examples/panic_hook.gos	callable local
-feature-testing-examples/panic_hook_closure.gos	cross-goroutine
-feature-testing-examples/param_destructure.gos	entry shape
-feature-testing-examples/path_value.gos	no hot body
-feature-testing-examples/pipe_closure_step.gos	no hot body
-feature-testing-examples/pipe_operator_precedence.gos	no hot body
-feature-testing-examples/process_exec.gos	no hot body
-feature-testing-examples/process_pipeline.gos	no hot body
-feature-testing-examples/process_run_in.gos	no hot body
-feature-testing-examples/process_signal_group.gos	no hot body
-feature-testing-examples/process_spawn_pipe.gos	bytecode-only local
-feature-testing-examples/process_wait_timeout.gos	no hot body
-feature-testing-examples/qualified_pattern_paths.gos	no hot body
-feature-testing-examples/question_mark_error_conversion.gos	entry shape
-feature-testing-examples/range_pipeline_iter.gos	no hot body
 feature-testing-examples/rc_tree_teardown.gos	admission gate
-feature-testing-examples/record_update.gos	entry shape
-feature-testing-examples/reference_alias_mutation.gos	entry shape
-feature-testing-examples/reflect_across_packages/src/main.gos	no hot user body
-feature-testing-examples/regex_unicode_categories.gos	no hot body
-feature-testing-examples/result_default.gos	no hot body
-feature-testing-examples/router_closure_route.gos	no hot body
-feature-testing-examples/runtime_guard.gos	bytecode-only local
+feature-testing-examples/router_closure_route.gos	bytecode-only local
 feature-testing-examples/runtime_handles_typed.gos	bytecode-only local
-feature-testing-examples/runtime_max_procs.gos	no hot body
-feature-testing-examples/same_named_types_render/src/main.gos	no hot body
-feature-testing-examples/same_scope_shadow_assignment.gos	no hot body
 feature-testing-examples/scheduler_drain.gos	cross-goroutine
-feature-testing-examples/select_closed_chan_ready.gos	no hot body
+feature-testing-examples/select_closed_chan_ready.gos	cross-goroutine
 feature-testing-examples/select_ctx_cancel.gos	bytecode-only local
 feature-testing-examples/select_default_timing.gos	bytecode-only local
-feature-testing-examples/select_multiplex.gos	no hot body
-feature-testing-examples/select_send_values.gos	cross-goroutine
-feature-testing-examples/self_unit_and_generic_callbacks.gos	callable local
+feature-testing-examples/select_multiplex.gos	cross-goroutine
 feature-testing-examples/send_completes_before_close.gos	cross-goroutine
-feature-testing-examples/sequence_spelling.gos	admission gate
-feature-testing-examples/set_from_sequence.gos	no hot body
-feature-testing-examples/set_literal_rendering.gos	no hot body
-feature-testing-examples/slice_methods.gos	no hot body
-feature-testing-examples/slice_pattern_fixed_array.gos	no hot body
-feature-testing-examples/slot_container_value_semantics.gos	container param kinds
-feature-testing-examples/sort_by_key_callable_keys.gos	callable local
-feature-testing-examples/sort_with_closure.gos	no hot body
-feature-testing-examples/spawn_aggregate_arguments.gos	cross-goroutine
-feature-testing-examples/spawn_join.gos	no hot body
-feature-testing-examples/spawn_operand_order.gos	cross-goroutine
-feature-testing-examples/static_mut_basic.gos	no hot body
-feature-testing-examples/static_place_writes.gos	no hot body
-feature-testing-examples/static_shared_atomic_handles.gos	cross-goroutine
+feature-testing-examples/slice_pattern_fixed_array.gos	slice pattern
 feature-testing-examples/static_values_across_threads.gos	cross-goroutine
-feature-testing-examples/std_type_item_imports.gos	no hot user body
-feature-testing-examples/stdlib_encoding_crypto.gos	no hot body
-feature-testing-examples/stdlib_env_portable.gos	no hot body
-feature-testing-examples/stdlib_fs_ops.gos	no hot body
-feature-testing-examples/stdlib_fs_rename.gos	no hot body
-feature-testing-examples/stdlib_hash.gos	no hot body
-feature-testing-examples/stdlib_io_adapters.gos	no hot body
-feature-testing-examples/stdlib_io_copy.gos	no hot body
-feature-testing-examples/stdlib_io_read_all.gos	no hot body
-feature-testing-examples/stdlib_json_as_bool.gos	bytecode-only local
-feature-testing-examples/stdlib_leaf_calls_and_json_queries.gos	no hot body
-feature-testing-examples/stdlib_math_bits.gos	no hot body
-feature-testing-examples/stdlib_math_const.gos	no hot body
-feature-testing-examples/stdlib_math_pred.gos	no hot body
-feature-testing-examples/stdlib_math_scalar.gos	no hot body
-feature-testing-examples/stdlib_net_dns.gos	no hot body
-feature-testing-examples/stdlib_netip.gos	no hot body
-feature-testing-examples/stdlib_os_introspection.gos	no hot body
-feature-testing-examples/stdlib_parity_batch.gos	no hot body
-feature-testing-examples/stdlib_path_free.gos	no hot body
-feature-testing-examples/stdlib_process.gos	no hot body
-feature-testing-examples/stdlib_slog.gos	no hot body
-feature-testing-examples/stdlib_sort_module.gos	no hot body
-feature-testing-examples/stdlib_strconv.gos	no hot body
-feature-testing-examples/stdlib_strings_free.gos	no hot body
-feature-testing-examples/stdlib_struct_rendering.gos	no hot body
-feature-testing-examples/stdlib_surface_join_parse_take.gos	no hot body
-feature-testing-examples/stdlib_text_codec.gos	no hot body
-feature-testing-examples/stdlib_time_free.gos	no hot body
-feature-testing-examples/stdlib_time_methods.gos	no hot body
-feature-testing-examples/stdlib_type_patterns_and_fields.gos	bytecode-only local
-feature-testing-examples/stdlib_x509.gos	entry shape
-feature-testing-examples/strconv_radix_quote.gos	no hot body
+feature-testing-examples/stdlib_io_adapters.gos	bytecode-only local
+feature-testing-examples/stdlib_io_copy.gos	bytecode-only local
+feature-testing-examples/stdlib_io_read_all.gos	bytecode-only local
 feature-testing-examples/string_append_realloc.gos	string append
-feature-testing-examples/string_byte_at_oob.gos	no hot body
-feature-testing-examples/string_char_needle.gos	no hot body
-feature-testing-examples/string_concat_chain.gos	no hot body
-feature-testing-examples/string_len_bytes.gos	no hot body
-feature-testing-examples/string_match_patterns.gos	no hot body
-feature-testing-examples/string_method_surface.gos	no hot body
 feature-testing-examples/string_place_mutators.gos	&mut aggregate param
-feature-testing-examples/string_push_char.gos	no hot body
-feature-testing-examples/string_unicode_boundaries.gos	no hot body
-feature-testing-examples/struct_field_shorthand.gos	no hot body
-feature-testing-examples/struct_map_keys.gos	entry shape
-feature-testing-examples/struct_tuple_map_key.gos	no hot user body
-feature-testing-examples/struct_update_base.gos	no hot user body
-feature-testing-examples/structural_comparison.gos	callable local
-feature-testing-examples/sync_extra.gos	callable local
-feature-testing-examples/sync_handles_typed.gos	cross-goroutine
-feature-testing-examples/sync_map_demo.gos	no hot body
+feature-testing-examples/sync_map_demo.gos	cross-goroutine
 feature-testing-examples/sync_map_imported.gos	cross-goroutine
-feature-testing-examples/sync_rwlock.gos	no hot body
-feature-testing-examples/sync_rwlock_lifetimes.gos	bytecode-only local
-feature-testing-examples/tail_call_shared_arguments.gos	no hot body
-feature-testing-examples/text_template.gos	bytecode-only local
-feature-testing-examples/time_add_date.gos	unsupported-boundary: every body takes or answers a `time::Time` wrapper struct, which the trampoline cannot marshal, and `main` has no loop
-feature-testing-examples/time_civil.gos	no hot body
-feature-testing-examples/time_civil_defaults.gos	admission gate
-feature-testing-examples/time_duration_api.gos	no hot body
-feature-testing-examples/time_layouts.gos	admission gate
-feature-testing-examples/time_param_dispatch.gos	no hot body
-feature-testing-examples/time_ticker.gos	cross-goroutine
-feature-testing-examples/top_level_exit_code.gos	no hot body
-feature-testing-examples/top_level_hello.gos	no hot body
-feature-testing-examples/top_level_mixed.gos	no hot body
-feature-testing-examples/top_level_question.gos	entry shape
-feature-testing-examples/trait_bounds.gos	entry shape
-feature-testing-examples/trait_method_on_literal.gos	no hot body
-feature-testing-examples/trait_object_dispatch.gos	entry shape
-feature-testing-examples/trait_qualified_calls.gos	entry shape
-feature-testing-examples/try_err_conversion.gos	no hot body
-feature-testing-examples/try_option_propagation.gos	no hot body
-feature-testing-examples/tuple_match_patterns.gos	no hot body
-feature-testing-examples/tuple_structs.gos	entry shape
-feature-testing-examples/tuple_vec_of_aggregates_drop.gos	&mut aggregate param
-feature-testing-examples/tw_go_block.gos	bytecode-only local
-feature-testing-examples/type_alias_transparent.gos	no hot body
-feature-testing-examples/typing_match_exhaustiveness.gos	admission gate
-feature-testing-examples/typing_multi_bound.gos	entry shape
-feature-testing-examples/u64_unsigned.gos	no hot body
-feature-testing-examples/unicode_full.gos	no hot body
-feature-testing-examples/unit_main_goroutine_drain.gos	cross-goroutine
-feature-testing-examples/unit_struct_values.gos	bytecode-only local
-feature-testing-examples/unit_values_in_containers.gos	no hot body
-feature-testing-examples/unsigned_and_nested_rendering.gos	callable local
-feature-testing-examples/user_module_shadows_std_names.gos	no hot body
-feature-testing-examples/user_ordered_keys.gos	bytecode-only local
-feature-testing-examples/user_types_named_like_builtins.gos	entry shape
-feature-testing-examples/usize_compare.gos	no hot body
-feature-testing-examples/utf16_codec.gos	no hot body
-feature-testing-examples/value_enums.gos	entry shape
-feature-testing-examples/value_order_and_equality.gos	no hot body
-feature-testing-examples/variant_named_like_a_const.gos	no hot body
-feature-testing-examples/variant_named_like_module_item.gos	no hot body
-feature-testing-examples/vec_capacity_overflow.gos	no hot body
-feature-testing-examples/vec_copies_into_holders.gos	&mut aggregate param
-feature-testing-examples/vec_get_method.gos	admission gate
-feature-testing-examples/vec_literal_rendering.gos	no hot body
-feature-testing-examples/vec_method_oob_panic.gos	no hot body
-feature-testing-examples/vec_method_remove_oob_panic.gos	no hot body
-feature-testing-examples/vec_ordering.gos	no hot body
-feature-testing-examples/vec_single_field_struct.gos	entry shape
-feature-testing-examples/vecdeque_full.gos	no hot body
 feature-testing-examples/waitgroup_many_waiters.gos	cross-goroutine
 feature-testing-examples/weak_captures.gos	bytecode-only local
 feature-testing-examples/weak_into_strong_cycle.gos	bytecode-only local
-feature-testing-examples/weak_refs.gos	bytecode-only local
-feature-testing-examples/weak_upgrade_ownership.gos	bytecode-only local
-feature-testing-examples/weak_value_referent.gos	bytecode-only local
-feature-testing-examples/winb2_hashset_i64.gos	no hot body
-feature-testing-examples/winb2_json_int_precision.gos	no hot body
-feature-testing-examples/winb2_map_contains.gos	no hot body
-feature-testing-examples/winb2_parse_u64.gos	entry shape
-feature-testing-examples/winb2_smaller_items.gos	no hot body
-feature-testing-examples/winb2_vec_insert_remove.gos	no hot body
-feature-testing-examples/winb_coll_optres.gos	callable local
-feature-testing-examples/winb_coll_set.gos	entry shape
-feature-testing-examples/winb_data_crypto.gos	no hot body
-feature-testing-examples/winb_data_encoding.gos	bytecode-only local
-feature-testing-examples/winb_text_fmt.gos	no hot body
-feature-testing-examples/winb_text_strconv.gos	no hot body
-feature-testing-examples/winb_text_strings.gos	entry shape
-feature-testing-examples/winb_text_unicode.gos	no hot body
-feature-testing-examples/winb_text_utf8.gos	no hot body
-feature-testing-examples/window_writes.gos	no hot body
-feature-testing-examples/write_file_bytes.gos	no hot body
-feature-testing-examples/xml_internal_entities.gos	no hot body
-feature-testing-examples/const_arithmetic_limits.gos	no hot body
-feature-testing-examples/static_atomic_shared_counter.gos	cross-goroutine
-feature-testing-examples/comparison_results_used.gos	no hot body
-feature-testing-examples/match_arms_in_order.gos	no hot body
-feature-testing-examples/map_literal_distinct_keys.gos	no hot body
-feature-testing-examples/bidi_escapes_in_literals.gos	no hot body
-feature-testing-examples/static_mut_through_unsafe_block.gos	no hot body
-feature-testing-examples/hash_keys_by_definition.gos	no hot body
-feature-testing-examples/mutex_guard_scope.gos	cross-goroutine
-feature-testing-examples/mutex_poison.gos	cross-goroutine
-feature-testing-examples/sequence_map_keys.gos	bytecode-only local
-feature-testing-examples/closure_reads_mut_self.gos	no hot body

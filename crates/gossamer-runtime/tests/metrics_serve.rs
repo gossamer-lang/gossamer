@@ -4,8 +4,8 @@
 //! `gos_rt_metrics_serve` mounts a registry on `/metrics` over the
 //! runtime's own HTTP server (`gos_rt_http_serve`), rendering the
 //! registered metrics with `render_registry`. The test builds a
-//! registry through the same constructor shims, serves it on an
-//! ephemeral loopback port from a background thread, and asserts a
+//! registry through the same constructor shims, serves it on a
+//! loopback port from a background thread, and asserts a
 //! real `GET /metrics` returns the Prometheus exposition while every
 //! other path returns `404 not found` - the behaviour parity source
 //! is `gossamer_std::metrics::serve_metrics`.
@@ -15,7 +15,7 @@
 
 use std::ffi::CString;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,16 +23,6 @@ use gossamer_runtime::c_abi::metrics::{
     gos_rt_metrics_counter_inc, gos_rt_metrics_counter_new, gos_rt_metrics_registry_new,
     gos_rt_metrics_registry_register, gos_rt_metrics_serve,
 };
-
-/// Picks a free loopback port by binding `:0` and releasing it. The
-/// serve loop rebinds the same address moments later; the window is
-/// negligible on a serial loopback test.
-fn free_loopback_port() -> u16 {
-    let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe");
-    let port = probe.local_addr().expect("local_addr").port();
-    drop(probe);
-    port
-}
 
 /// Issues one HTTP/1.1 request, returning `(status_line, body)`. Reads
 /// the header block, parses `Content-Length`, then reads exactly that
@@ -105,8 +95,9 @@ fn get_with_startup_retry(addr: &str, path: &str) -> (String, String) {
 
 #[test]
 fn compiled_tier_serves_registry_on_metrics_path() {
-    let port = free_loopback_port();
-    let addr = format!("127.0.0.1:{port}");
+    // A port no other test names, below the ephemeral ranges of Linux,
+    // macOS, and Windows, where no port the system picks can take it.
+    let addr = "127.0.0.1:23936".to_owned();
 
     // Build a registry with one counter through the same C-ABI
     // constructor shims the compiled tier emits.

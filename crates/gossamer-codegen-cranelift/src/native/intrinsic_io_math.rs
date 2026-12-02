@@ -470,7 +470,10 @@ pub(super) fn lower_intrinsic_call_io_math(
                     PrintKind::SetAggregate { .. } => {
                         bail!("native codegen: a set's element descriptor was not resolved")
                     }
-                    PrintKind::Desc(_) | PrintKind::SetDesc { .. } | PrintKind::F32Text { .. } => {
+                    PrintKind::Desc(_)
+                    | PrintKind::SliceDesc(_)
+                    | PrintKind::SetDesc { .. }
+                    | PrintKind::F32Text { .. } => {
                         let s = prerendered[idx].ok_or_else(|| {
                             anyhow!("native codegen: descriptor argument not rendered")
                         })?;

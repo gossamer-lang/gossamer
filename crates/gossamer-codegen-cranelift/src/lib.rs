@@ -36,7 +36,8 @@ pub use jit::{
     compile_to_jit_for_promotion, compile_to_jit_for_promotion_owned, has_worthy_jit_body,
     jit_compile_body_names, jit_compile_body_names_for_trigger,
     jit_compile_body_names_with_vm_statics, jit_eager_loop_bodies, jit_entry_body_names,
-    jit_entry_body_names_with_admitted, jit_promotion_report, shared_static_class,
+    jit_entry_body_names_with_admitted, jit_promotion_report, promotes_every_body,
+    shared_static_class,
 };
 pub use jit_frames::{JitFrame, active_frames as active_jit_frames};
 pub use native::{
