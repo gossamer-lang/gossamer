@@ -218,3 +218,57 @@ fn main() {
     assert!(out.ok, "{}", out.all());
     assert_eq!(out.stdout.trim_end(), "3");
 }
+
+#[test]
+fn a_program_function_named_like_a_c_one_leaves_c_callers_the_c_one() {
+    let project = Project::new(
+        "native-c-names",
+        r#"use std::ffi
+
+unsafe extern "C" {
+    fn probe_remove() -> ffi::c_int
+}
+
+fn remove(code: ffi::c_int) -> String { f"remove answered {code}" }
+
+fn main() {
+    let code = unsafe { probe_remove() }
+    println(remove(code))
+}
+"#,
+    );
+    let manifest = project.dir.join("project.toml");
+    let text = std::fs::read_to_string(&manifest).expect("read the manifest");
+    std::fs::write(
+        &manifest,
+        format!("{text}\n[native]\nsources = [\"csrc/probe.c\"]\n"),
+    )
+    .expect("extend the manifest");
+    std::fs::create_dir_all(project.dir.join("csrc")).expect("create csrc");
+    std::fs::write(
+        project.dir.join("csrc/probe.c"),
+        r#"#include <stdio.h>
+
+/* Creates a file, deletes it through the C library's `remove`, and answers
+   0 once it is gone. */
+int probe_remove(void) {
+    FILE *f = fopen("probe.tmp", "w");
+    if (!f) return 1;
+    fclose(f);
+    if (remove("probe.tmp") != 0) return 2;
+    f = fopen("probe.tmp", "r");
+    if (f) {
+        fclose(f);
+        return 3;
+    }
+    return 0;
+}
+"#,
+    )
+    .expect("write the probe");
+    project.expect_everywhere("remove answered 0");
+    // A debug build keeps every program function visible to the link.
+    let out = project.run_native(false);
+    assert!(out.ok, "{}", out.all());
+    assert_eq!(out.stdout.trim_end(), "remove answered 0");
+}

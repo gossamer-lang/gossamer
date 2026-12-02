@@ -223,34 +223,40 @@ impl Project {
                 }
                 Outcome::from(&cmd.output().expect("run gos"))
             }
-            Tier::Native => {
-                let out_dir = self.dir.join("out");
-                let built = Command::new(gos_binary())
-                    .current_dir(&self.dir)
-                    .arg("build")
-                    .arg("--release")
-                    .arg("--out-dir")
-                    .arg(&out_dir)
-                    .arg("src/main.gos")
-                    .output()
-                    .expect("run gos build");
-                if !built.status.success() {
-                    return Outcome::from(&built);
-                }
-                let name = if cfg!(windows) {
-                    format!("{}.exe", self.tag)
-                } else {
-                    self.tag.clone()
-                };
-                let exe = out_dir.join(name);
-                let out = Command::new(&exe)
-                    .current_dir(&self.dir)
-                    .env(loader_path_var(), self.loader_path())
-                    .output()
-                    .unwrap_or_else(|e| panic!("run {}: {e}", exe.display()));
-                Outcome::from(&out)
-            }
+            Tier::Native => self.run_native(true),
         }
+    }
+
+    /// Builds the entry with `gos build`, `--release` when `release`, and
+    /// runs the binary.
+    pub(crate) fn run_native(&self, release: bool) -> Outcome {
+        let out_dir = self.dir.join("out");
+        let mut command = Command::new(gos_binary());
+        command.current_dir(&self.dir).arg("build");
+        if release {
+            command.arg("--release");
+        }
+        let built = command
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .arg("src/main.gos")
+            .output()
+            .expect("run gos build");
+        if !built.status.success() {
+            return Outcome::from(&built);
+        }
+        let name = if cfg!(windows) {
+            format!("{}.exe", self.tag)
+        } else {
+            self.tag.clone()
+        };
+        let exe = out_dir.join(name);
+        let out = Command::new(&exe)
+            .current_dir(&self.dir)
+            .env(loader_path_var(), self.loader_path())
+            .output()
+            .unwrap_or_else(|e| panic!("run {}: {e}", exe.display()));
+        Outcome::from(&out)
     }
 
     /// Runs the entry on every tier, asserting each succeeds and prints

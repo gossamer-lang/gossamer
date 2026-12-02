@@ -95,22 +95,6 @@ fn run(prog: &Program) -> (i32, String, String) {
 /// Asserts the released binary exits 0 and emits exactly `expected`
 /// on stdout. Failure messages dump both streams plus the exit code
 /// so the source of any drift is visible without re-running.
-/// Rewrites the loopback ports a fixture's inline source names.
-///
-/// The kernel picks each replacement, so a fixture binds a port nothing else
-/// on the box holds - which is what lets these tests run beside each other and
-/// beside whatever a developer has listening.
-fn with_free_ports(body: &str, ports: &[&str]) -> String {
-    let mut out = body.to_string();
-    for port in ports {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
-        let chosen = probe.local_addr().expect("read the bound address").port();
-        drop(probe);
-        out = out.replace(port, &chosen.to_string());
-    }
-    out
-}
-
 fn assert_release_stdout_eq(name: &str, body: &str, expected: &str) {
     let prog = build_release(name, body);
     let (code, stdout, stderr) = run(&prog);
@@ -141,8 +125,7 @@ fn release_request_field_string_methods_dispatch_correctly() {
     // request (the locurlfwd proxy crash shape).
     assert_release_stdout_eq(
         "request_field_methods",
-        &with_free_ports(
-            r#"
+        r#"
 use std::http
 use std::process
 use std::strings
@@ -198,8 +181,6 @@ fn main() {
     process::exit(0)
 }
 "#,
-            &["23924"],
-        ),
         "status=200 body=qlen=7 plen=5 starts=true has=true blen=0\n",
     );
 }
@@ -213,8 +194,7 @@ fn release_http_bare_response_handler_serves_200() {
     // the Response pointer as a Result discriminant and answers 500.
     assert_release_stdout_eq(
         "bare_handler",
-        &with_free_ports(
-            r#"
+        r#"
 use std::http
 use std::process
 use std::time
@@ -260,8 +240,6 @@ fn main() {
     process::exit(0)
 }
 "#,
-            &["23921"],
-        ),
         "status=200 body=bare ok\n",
     );
 }
@@ -275,8 +253,7 @@ fn release_proxy_stream_passthrough_serves_chunked_body() {
     // chunked frames (the locurlfwd proxy-passthrough shape).
     assert_release_stdout_eq(
         "proxy_stream",
-        &with_free_ports(
-            r#"
+        r#"
 use std::http
 use std::process
 use std::time
@@ -293,7 +270,7 @@ struct Proxy { }
 
 impl http::Handler for Proxy {
     fn serve(&self, r: http::Request) -> Result<http::Response, http::Error> {
-        match http::stream(r.method, "http://127.0.0.1:23922/data", r.body, Vec::from([])) {
+        match http::stream(r.method, "http://127.0.0.1:23925/data", r.body, Vec::from([])) {
             Ok(up) => Ok(http::Response::stream(up.status, up.content_type, up)),
             Err(_) => Ok(http::Response::text(502, "bad upstream")),
         }
@@ -301,7 +278,7 @@ impl http::Handler for Proxy {
 }
 
 fn run_upstream() {
-    if let Err(e) = http::serve("127.0.0.1:23922", Upstream { }) {
+    if let Err(e) = http::serve("127.0.0.1:23925", Upstream { }) {
         eprintln("serve failed: {e}")
     }
 }
@@ -337,7 +314,7 @@ fn await_status(url: String, want: i64) -> bool {
 fn main() {
     spawn(|| run_upstream())
     spawn(|| run_proxy())
-    if !await_status("http://127.0.0.1:23922/data", 200) {
+    if !await_status("http://127.0.0.1:23925/data", 200) {
         println("upstream never became ready")
         process::exit(0)
     }
@@ -352,8 +329,6 @@ fn main() {
     process::exit(0)
 }
 "#,
-            &["23922", "23923"],
-        ),
         "status=200 ct=text/plain; charset=utf-8 body=release streamed body\n",
     );
 }

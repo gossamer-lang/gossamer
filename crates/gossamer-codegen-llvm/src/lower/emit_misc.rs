@@ -496,9 +496,10 @@ impl<'a> Lowerer<'a> {
         if self.emit_wide_word_call(symbol, args, destination, target)? {
             return Ok(());
         }
+        let callee = super::unmangle_fn_name(symbol);
         let expected_param_tys: Vec<Option<Ty>> = self
             .param_tys_by_name
-            .get(symbol)
+            .get(callee)
             .map(|tys| tys.iter().map(|t| Some(*t)).collect())
             .unwrap_or_default();
         // For `gos_rt_*` symbols, the runtime registry gives us
@@ -698,7 +699,7 @@ impl<'a> Lowerer<'a> {
             // handed storage of the argument's own: a bare local nothing else
             // in the call names, or a copy.
             if a_ty == "ptr"
-                && self.direct_bodies.contains(symbol)
+                && self.direct_bodies.contains(callee)
                 && let Some(want) = want
                 && !is_unit(self.tcx, want)
                 && is_aggregate(self.tcx, want)
@@ -954,7 +955,7 @@ impl<'a> Lowerer<'a> {
         // another value, whose own lowering owns when its slots are written.
         let sret_bytes = (!symbol.starts_with("gos_rt_")
             && !symbol.starts_with("gos_binding_")
-            && self.callee_uses_sret(symbol)
+            && self.callee_uses_sret(callee)
             && destination.projection.is_empty())
         .then(|| crate::lower::sret_return_bytes(self.tcx, dest_ty_mir))
         .flatten();

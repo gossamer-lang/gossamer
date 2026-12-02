@@ -718,7 +718,8 @@ fn escape_ident(name: &str) -> String {
 /// name. The user's `main` becomes `gos_main` so the C runtime can
 /// own the real `main` (it sets up argv, calls into `gos_main`,
 /// then forwards the i64 return through `gos_rt_main_exit_code`).
-/// Every other name passes through unchanged.
+/// A program body whose name a C symbol could share takes the
+/// [`gossamer_abi::program_symbol::PREFIX`]; every other name passes through unchanged.
 ///
 /// Centralising this here lets both the `define` line in `lower`
 /// and the declaration emitter in `emit` agree without a post-hoc
@@ -726,103 +727,94 @@ fn escape_ident(name: &str) -> String {
 /// string's peak heap on big programs.
 pub(crate) fn mangle_fn_name(name: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
-    // The user's `main` becomes `gos_main`; the C runtime owns the real
-    // `main`.
     if name == "main" {
-        return Cow::Borrowed("gos_main");
+        return Cow::Borrowed(gossamer_abi::program_symbol::MAIN);
     }
-    // Only a user function whose name shadows a libc / system symbol the
-    // statically-linked Rust runtime calls is renamed. Renaming every user
-    // function (a reserved-namespace prefix) regressed RC-heavy code, so the
-    // mangle is scoped to the exact collision: a user `fn getenv` otherwise
-    // interposes libc's `getenv` and the runtime's `gos_rt_os_env` ->
-    // `std::env::var` -> `getenv` path recurses into the user function until
-    // the stack overflows. `gosu_<name>` cannot collide with any of these.
-    // An `#[export]` entry owns its C symbol, so a function the program
-    // also names that way is renamed the same way.
-    if shadows_c_runtime_symbol(name) || EXPORT_SYMBOLS.with(|set| set.borrow().contains(name)) {
-        return Cow::Owned(format!("gosu_{name}"));
+    // A program symbol spelled like a C one would bind the C library's
+    // and every linked object's references to that name (a libc `remove`
+    // a shared library calls, the runtime's `getenv`), so each program
+    // body a C name could match, and each one an `#[export]` entry
+    // names, is emitted under the prefix.
+    if PREFIXED_SYMBOLS.with(|set| set.borrow().contains(name)) {
+        return Cow::Owned(format!("{}{name}", gossamer_abi::program_symbol::PREFIX));
     }
     Cow::Borrowed(name)
 }
 
 thread_local! {
-    /// The C symbols the module being rendered defines as `#[export]`
-    /// entries; see [`ExportScope`].
-    static EXPORT_SYMBOLS: std::cell::RefCell<std::collections::HashSet<String>> =
+    /// The program body names the module being rendered emits under
+    /// [`gossamer_abi::program_symbol::PREFIX`]; see [`SymbolScope`].
+    static PREFIXED_SYMBOLS: std::cell::RefCell<std::collections::HashSet<String>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
-/// Holds the export symbols of the program being rendered for
-/// [`mangle_fn_name`] on this thread until dropped.
-pub(crate) struct ExportScope;
+/// The body name [`mangle_fn_name`] emits as `symbol`, which the tables
+/// keyed by body name (parameter types, answer slots, direct callees)
+/// answer for; any other symbol is its own name.
+pub(crate) fn unmangle_fn_name(symbol: &str) -> &str {
+    if symbol == gossamer_abi::program_symbol::MAIN {
+        return "main";
+    }
+    symbol
+        .strip_prefix(gossamer_abi::program_symbol::PREFIX)
+        .filter(|name| PREFIXED_SYMBOLS.with(|set| set.borrow().contains(*name)))
+        .unwrap_or(symbol)
+}
 
-impl ExportScope {
-    /// Records the export symbols of `bodies`.
+/// The program body names [`mangle_fn_name`] prefixes: each one spelled
+/// as a C identifier, which is where a C symbol of the same name can
+/// live, and each one an `#[export]` entry owns the symbol of.
+pub(crate) fn prefixed_symbols(
+    bodies: &[gossamer_mir::Body],
+    exports: &std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
+    bodies
+        .iter()
+        .map(|body| body.name.as_str())
+        .filter(|name| {
+            *name != "main"
+                && ((is_c_identifier(name) && !name.starts_with(TOOLCHAIN_PREFIX))
+                    || exports.contains(*name))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The prefix of the toolchain's own functions, which no program or C
+/// library declares and which keep their names so a library's helpers are
+/// spelled alike in every program.
+const TOOLCHAIN_PREFIX: &str = "__gos_";
+
+fn is_c_identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|first| first == b'_' || first.is_ascii_alphabetic())
+        && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+}
+
+/// Holds the prefixed body names of the program being rendered for
+/// [`mangle_fn_name`] on this thread until dropped.
+pub(crate) struct SymbolScope;
+
+impl SymbolScope {
+    /// Records the prefixed body names of `bodies`.
     pub(crate) fn enter(bodies: &[gossamer_mir::Body]) -> Self {
-        let symbols = gossamer_mir::export_symbols(bodies);
-        Self::with_symbols(symbols.into_iter().collect())
+        let exports = gossamer_mir::export_symbols(bodies).into_iter().collect();
+        Self::with_symbols(prefixed_symbols(bodies, &exports))
     }
 
-    /// Records `symbols`, already gathered, as the export symbols.
+    /// Records `symbols`, already gathered by [`prefixed_symbols`].
     pub(crate) fn with_symbols(symbols: std::collections::HashSet<String>) -> Self {
-        EXPORT_SYMBOLS.with(|set| *set.borrow_mut() = symbols);
+        PREFIXED_SYMBOLS.with(|set| *set.borrow_mut() = symbols);
         Self
     }
 }
 
-impl Drop for ExportScope {
+impl Drop for SymbolScope {
     fn drop(&mut self) {
-        EXPORT_SYMBOLS.with(|set| set.borrow_mut().clear());
+        PREFIXED_SYMBOLS.with(|set| set.borrow_mut().clear());
     }
-}
-
-/// True when `name` matches a libc / system symbol the statically-linked
-/// Rust runtime (libstd + gossamer-runtime + mimalloc) references, so a
-/// user function of the same name would interpose it at link time. The set
-/// is the C runtime surface those crates actually call - the allocator,
-/// the environment, the memory/string intrinsics, process control, and the
-/// raw I/O / socket syscalls. (Compiler-synthesized helpers carry `gos_*`
-/// / `__*` names and never reach here.)
-fn shadows_c_runtime_symbol(name: &str) -> bool {
-    matches!(
-        name,
-        // environment
-        "getenv" | "setenv" | "unsetenv" | "putenv" | "environ"
-        // allocator
-        | "malloc" | "calloc" | "realloc" | "free" | "aligned_alloc"
-        | "posix_memalign" | "malloc_usable_size" | "reallocarray" | "valloc"
-        // memory / string intrinsics
-        | "memcpy" | "memmove" | "memset" | "memcmp" | "memchr" | "bcmp"
-        | "strlen" | "strnlen" | "strcmp" | "strncmp" | "strcpy" | "strncpy"
-        | "strcat" | "strncat" | "strchr" | "strrchr" | "strstr" | "strdup"
-        // stdio / formatted output
-        | "printf" | "fprintf" | "sprintf" | "snprintf" | "vsnprintf"
-        | "puts" | "fputs" | "fputc" | "putchar" | "fwrite" | "fread"
-        | "fopen" | "fclose" | "fflush" | "fdopen" | "setvbuf"
-        // raw I/O / fs syscalls
-        | "read" | "write" | "pread" | "pwrite" | "open" | "openat" | "close"
-        | "lseek" | "fsync" | "fstat" | "stat" | "lstat" | "fcntl" | "ioctl"
-        | "dup" | "dup2" | "pipe" | "poll" | "select" | "mmap" | "munmap"
-        | "mprotect" | "madvise"
-        // sockets
-        | "socket" | "connect" | "bind" | "listen" | "accept" | "send"
-        | "recv" | "sendto" | "recvfrom" | "setsockopt" | "getsockopt"
-        | "shutdown" | "getaddrinfo" | "freeaddrinfo" | "gethostbyname"
-        | "getsockname" | "getpeername"
-        // process / signals / threads
-        | "exit" | "_exit" | "abort" | "atexit" | "system" | "getpid"
-        | "fork" | "execve" | "execvp" | "waitpid" | "wait" | "kill"
-        | "signal" | "sigaction" | "raise" | "sysconf" | "getrandom"
-        | "pthread_create" | "pthread_join" | "pthread_mutex_lock"
-        | "pthread_mutex_unlock" | "pthread_self" | "sched_yield"
-        | "dlopen" | "dlsym" | "dlclose" | "dlerror"
-        // time
-        | "time" | "clock_gettime" | "gettimeofday" | "nanosleep"
-        | "usleep" | "sleep" | "localtime" | "gmtime" | "mktime"
-        // rng / math the runtime may pull
-        | "rand" | "srand" | "random" | "srandom" | "arc4random"
-    )
 }
 
 /// Maps user-level math path names onto the LLVM intrinsic

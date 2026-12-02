@@ -926,11 +926,11 @@ fn main() {
 "#,
     );
     let ir = render_ir_to_string(&bodies, &tcx, false).unwrap();
-    let body = body_text(&ir, "define i64 @\"check\"(");
+    let body = body_text(&ir, "define i64 @\"gosu_check\"(");
 
     let signature = body.lines().next().unwrap();
     assert_eq!(
-        signature, "define i64 @\"check\"(ptr %p0) #0 {",
+        signature, "define i64 @\"gosu_check\"(ptr %p0) #0 {",
         "a one-word heap enum parameter is the word, with no by-pointer attributes:\n{ir}"
     );
     assert!(
@@ -944,7 +944,7 @@ fn main() {
 
     let calls: Vec<&str> = body
         .lines()
-        .filter(|l| l.contains("call i64 @\"check\"("))
+        .filter(|l| l.contains("call i64 @\"gosu_check\"("))
         .collect();
     assert_eq!(calls.len(), 2, "both recursive calls are present:\n{body}");
     for call in calls {
@@ -967,11 +967,11 @@ fn main() { println("{}", total(Point { x: 1, y: 2 })) }
 "#,
     );
     let ir = render_ir_to_string(&bodies, &tcx, false).unwrap();
-    let body = body_text(&ir, "define i64 @\"total\"(");
+    let body = body_text(&ir, "define i64 @\"gosu_total\"(");
 
     let signature = body.lines().next().unwrap();
     assert_eq!(
-        signature, "define i64 @\"total\"(ptr noalias readonly nocapture %p0) #0 {",
+        signature, "define i64 @\"gosu_total\"(ptr noalias readonly nocapture %p0) #0 {",
         "a flat-slot aggregate keeps the by-pointer convention:\n{ir}"
     );
     assert!(
@@ -996,7 +996,7 @@ fn main() { println("{}", shifted(Point { x: 1, y: 2 })) }
 "#,
     );
     let ir = render_ir_to_string(&bodies, &tcx, false).unwrap();
-    let body = body_text(&ir, "define i64 @\"shifted\"(");
+    let body = body_text(&ir, "define i64 @\"gosu_shifted\"(");
     assert!(
         body.contains("llvm.memcpy.p0.p0.i64(ptr %l1, ptr %p0, i64 16"),
         "the entry copies the caller's two slots into this frame:\n{body}"
@@ -1405,7 +1405,7 @@ fn a_body_answering_through_caller_storage_builds_its_answer_there() {
     let ir = render_ir_to_string(&bodies, &tcx, false).expect("render");
     let fill = ir
         .split("define ")
-        .find(|f| f.contains("@\"fill\"("))
+        .find(|f| f.contains("@\"gosu_fill\"("))
         .unwrap_or_else(|| panic!("fill is defined:\n{ir}"));
     assert!(fill.contains("ptr noalias nocapture %sret"), "{fill}");
     assert!(
@@ -1499,7 +1499,7 @@ fn a_direct_callee_reads_its_aggregate_parameters_in_the_callers_storage() {
     let ir = render_ir_to_string(&bodies, &tcx, false).expect("render");
     let first = ir
         .split("define ")
-        .find(|f| f.contains("@\"first\"("))
+        .find(|f| f.contains("@\"gosu_first\"("))
         .unwrap_or_else(|| panic!("first is defined:\n{ir}"));
     assert!(
         first.contains("ptr noalias readonly nocapture %p0"),

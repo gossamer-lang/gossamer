@@ -2,18 +2,16 @@
 // every tier: `405 Method Not Allowed`, `422 Unprocessable Content`, and an
 // empty phrase for a code with none registered, never a borrowed `OK`.
 //
-// Self-terminating: the client runs in main and exits explicitly. The
-// address comes from the harness, which serializes the run under
-// SERVER_PORT_LOCK in `http_status_reason_parity_across_tiers`.
+// Self-terminating: the client runs in main and exits explicitly, on a fixed
+// port that is this fixture's own.
 
-use std::env
 use std::errors
 use std::http
 use std::net
 use std::process
 use std::time
 
-fn addr() -> String { env::args().first().unwrap_or("127.0.0.1:23895") }
+fn addr() -> String { "127.0.0.1:23895" }
 
 fn answer(r: http::Request) -> Result<http::Response, errors::Error> {
     let status = r.path.substring(1, r.path.byte_len()).to_i64().unwrap_or(500)

@@ -109,15 +109,13 @@ struct Spec {
     /// expected to read differently there (debug builds panic on
     /// integer overflow where release wraps).
     skip_debug_aot: Option<&'static str>,
-    /// HTTP-server fixture: spawn, sleep `boot_ms`, send a probe,
-    /// kill, compare the probe response across tiers.
+    /// HTTP-server fixture: spawn, wait for the address it announces,
+    /// send a probe, kill, compare the probe response across tiers.
     server: Option<ServerFixture>,
 }
 
 #[derive(Clone, Copy)]
 struct ServerFixture {
-    /// Wait this long after launch before issuing the probe.
-    boot_ms: u64,
     /// Probe path, e.g. `/health`.
     probe_path: &'static str,
 }
@@ -659,7 +657,6 @@ const SPECS: &[Spec] = &[
     spec("examples/vowel_count.gos"),
     Spec {
         server: Some(ServerFixture {
-            boot_ms: 800,
             probe_path: "/health",
         }),
         ..spec("examples/web_server.gos")

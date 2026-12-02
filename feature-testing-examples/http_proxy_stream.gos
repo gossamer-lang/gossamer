@@ -18,7 +18,6 @@
 // by `http_proxy_stream_parity_across_tiers` in
 // crates/gossamer-cli/tests/tier_parity.rs.
 
-use std::env
 use std::http
 use std::process
 use std::time
@@ -31,15 +30,10 @@ impl http::Handler for Upstream {
     }
 }
 
-/// The two ports this run listens on. The caller names them, so the fixture
-/// competes with nothing on the box; the defaults are what running it by hand
-/// gets.
-fn upstream_addr() -> String { env::args().first().unwrap_or("127.0.0.1:23877") }
+/// The two ports this run listens on, which no other fixture names.
+fn upstream_addr() -> String { "127.0.0.1:23877" }
 
-fn proxy_addr() -> String {
-    let a = env::args()
-    if a.len() > 1 { a[1] } else { "127.0.0.1:23878" }
-}
+fn proxy_addr() -> String { "127.0.0.1:23878" }
 
 struct Proxy { }
 

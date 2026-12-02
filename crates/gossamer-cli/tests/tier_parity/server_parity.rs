@@ -2,8 +2,8 @@
 // Server fixtures.
 //
 // `web_server.gos` is the only HTTP server in the example set. We
-// verify that each tier boots the listener within the boot
-// budget, responds 200 to `GET /health`, and exits cleanly when
+// verify that each tier binds the port the system picks and
+// announces it, responds 200 to `GET /health`, and exits cleanly when
 // the test process tears it down. The probe is a hand-rolled
 // `TcpStream` so the test depends on no crate-level HTTP client.
 // ----------------------------------------------------------------
@@ -26,18 +26,14 @@ fn web_server_smoke_llvm() {
 /// Runs a self-terminating loopback client+server fixture (server
 /// goroutines + client in `main` + explicit `process::exit`) on
 /// all three tiers sequentially and demands identical stdout and
-/// exit codes. These fixtures bind fixed loopback ports, so they
-/// are excluded from the parallel SPECS walks (`skip_all`) and
-/// serialised under [`SERVER_PORT_LOCK`] here instead.
+/// exit codes. Each fixture binds loopback ports no other fixture
+/// names, below the ephemeral ranges of Linux, macOS, and Windows,
+/// so they are excluded from the parallel SPECS walks (`skip_all`),
+/// which would run one fixture's tiers at once.
 /// `expect_contains` guards against an all-tiers-identically-broken
 /// pass (e.g. every tier printing the same connection error).
 fn self_terminating_server_parity(path: &'static str, expect_contains: &[&str]) {
-    // Every tier of one fixture is given the same pair of addresses, so the
-    // three runs stay comparable, and no two fixtures are given the same pair.
-    let fixture = Spec {
-        args: leaked_free_addrs(),
-        ..spec(path)
-    };
+    let fixture = spec(path);
     let vm = run_tier(&fixture, Tier::Vm).expect("vm run");
     assert_eq!(
         vm.code,
@@ -781,36 +777,44 @@ fn http_raw_bytes_parity_across_tiers() {
     );
 }
 
-/// A loopback address nothing on the box is listening on.
-///
-/// The kernel picks the port from its ephemeral range and the test
-/// hands it to the fixture, so a server fixture competes neither with
-/// another tier's run nor with whatever a developer left listening on
-/// a well-known number.
-fn free_addr() -> String {
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
-    let addr = probe.local_addr().expect("read the bound address");
-    drop(probe);
-    addr.to_string()
-}
+/// The address a server fixture is told to listen on: the system picks the
+/// port when the server binds, so no other listener can take it first, and
+/// the server announces the address it got.
+const ANY_LOOPBACK_PORT: &str = "127.0.0.1:0";
 
-/// Two distinct loopback addresses nothing is listening on, leaked so a
-/// `Spec` can name them. Both listeners are held while the pair is read, so
-/// the kernel cannot answer with one port twice.
-fn leaked_free_addrs() -> &'static [&'static str] {
-    let first = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
-    let second = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
-    let pair = [
-        first.local_addr().expect("read the bound address").to_string(),
-        second.local_addr().expect("read the bound address").to_string(),
-    ];
-    drop(first);
-    drop(second);
-    let leaked: Vec<&'static str> = pair
-        .into_iter()
-        .map(|a| &*Box::leak(a.into_boxed_str()))
-        .collect();
-    Box::leak(leaked.into_boxed_slice())
+/// Reads `child`'s stdout on a thread of its own until the server announces
+/// the address it bound, the last word of the first line that starts with
+/// `announcement`. Answers that address, or why none arrived by `deadline`,
+/// with the thread that collects the whole of the stdout.
+fn announced_addr(
+    child: &mut Child,
+    announcement: &'static str,
+    deadline: Instant,
+) -> (Result<String, String>, std::thread::JoinHandle<String>) {
+    use std::io::{BufRead, BufReader};
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut all = String::new();
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.starts_with(announcement) {
+                let _ = tx.send(line.clone());
+            }
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
+    });
+    let addr = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|e| format!("no `{announcement}` line: {e}"))
+        .and_then(|line| {
+            line.rsplit(' ')
+                .next()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("no address in {line:?}"))
+        });
+    (addr, reader)
 }
 
 fn server_smoke(tier: Tier) {
@@ -819,7 +823,6 @@ fn server_smoke(tier: Tier) {
         .find(|s| s.path == "examples/web_server.gos")
         .expect("web_server spec");
     let server = spec.server.expect("server fixture");
-    let addr = free_addr();
     let deadline = Instant::now() + PER_RUN_TIMEOUT;
 
     let src = workspace_root().join(spec.path);
@@ -828,7 +831,7 @@ fn server_smoke(tier: Tier) {
             let child = Command::new(gos_bin())
                 .arg("run")
                 .arg(&src)
-                .arg(&addr)
+                .arg(ANY_LOOPBACK_PORT)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -844,7 +847,7 @@ fn server_smoke(tier: Tier) {
                 Err(e) => panic!("{} build of web_server.gos failed: {e}", compiled.label()),
             };
             let child = Command::new(&bin)
-                .arg(&addr)
+                .arg(ANY_LOOPBACK_PORT)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -854,28 +857,15 @@ fn server_smoke(tier: Tier) {
         }
     };
 
-    std::thread::sleep(Duration::from_millis(server.boot_ms));
-
-    let probe = http_probe(&addr, server.probe_path, deadline);
+    let (announced, stdout) = announced_addr(&mut child, "listening on ", deadline);
+    let probe = announced.and_then(|addr| http_probe(&addr, server.probe_path, deadline));
     let _ = child.kill();
-    let captured = read_child_streams(&mut child);
+    let mut captured = read_child_streams(&mut child);
+    captured.stdout = stdout.join().unwrap_or_default();
     let _ = child.wait();
     if let Some(s) = scratch {
         let _ = fs::remove_dir_all(s);
     }
-
-    // If the child reported a bind failure mid-run (e.g. another
-    // process raced to grab the port between our pre-flight check
-    // and the spawn), surface that explicitly instead of letting
-    // the test panic on a status mismatch from the other server.
-    let bind_raced = captured.stderr.contains("bind") && captured.stderr.contains("in use");
-    assert!(
-        !bind_raced,
-        "{} web_server: bind raced - port {} taken before child could listen\n--- child stderr ---\n{}",
-        tier.label(),
-        addr,
-        captured.stderr,
-    );
 
     let (status, body) = probe.unwrap_or_else(|e| {
         panic!(
@@ -1167,14 +1157,13 @@ fn http_channel_pool_llvm() {
 fn channel_pool_smoke(tier: Tier) {
     let deadline = Instant::now() + PER_RUN_TIMEOUT;
     let src = workspace_root().join("feature-testing-examples/http_channel_pool.gos");
-    let addr = free_addr();
 
     let (mut child, scratch) = match tier {
         Tier::Vm => {
             let child = Command::new(gos_bin())
                 .arg("run")
                 .arg(&src)
-                .arg(&addr)
+                .arg(ANY_LOOPBACK_PORT)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1190,7 +1179,7 @@ fn channel_pool_smoke(tier: Tier) {
                 Err(e) => panic!("{} build of http_channel_pool.gos failed: {e}", compiled.label()),
             };
             let child = Command::new(&bin)
-                .arg(&addr)
+                .arg(ANY_LOOPBACK_PORT)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1200,19 +1189,23 @@ fn channel_pool_smoke(tier: Tier) {
         }
     };
 
-    std::thread::sleep(Duration::from_millis(1500));
+    let (announced, stdout) = announced_addr(&mut child, "pool of ", deadline);
 
     // Every client is in flight at once, so the pool is emptied and the
     // handlers that find it empty park on the channel.
-    let results: Vec<Result<(u16, String), String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..POOL_CLIENTS)
-            .map(|_| scope.spawn(|| http_probe(&addr, "/pool", deadline)))
-            .collect();
-        handles.into_iter().map(|h| h.join().expect("probe")).collect()
-    });
+    let results: Vec<Result<(u16, String), String>> = match &announced {
+        Ok(addr) => std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..POOL_CLIENTS)
+                .map(|_| scope.spawn(|| http_probe(addr, "/pool", deadline)))
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("probe")).collect()
+        }),
+        Err(e) => vec![Err(e.clone())],
+    };
 
     let _ = child.kill();
-    let captured = read_child_streams(&mut child);
+    let mut captured = read_child_streams(&mut child);
+    captured.stdout = stdout.join().unwrap_or_default();
     let _ = child.wait();
     if let Some(s) = scratch {
         let _ = fs::remove_dir_all(s);

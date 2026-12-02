@@ -8,10 +8,10 @@
  * route table per request and dispatches to the matching function;
  * unmatched paths fall through to a built-in 404 response.
  *
- * The listen address is the first argument, so the server can be given a
- * free port instead of competing for a well-known one:
+ * The listen address is the first argument. Port 0 asks the system for a
+ * free port, and the server prints the address it bound:
  *
- *     gos run examples/web_server.gos 127.0.0.1:9000
+ *     gos run examples/web_server.gos 127.0.0.1:0
  *
  * Run:
  *     gos run examples/web_server.gos
@@ -54,8 +54,9 @@ fn echo(request: http::Request) -> Result<http::Response, http::Error> {
 }
 
 fn main() -> Result<(), http::Error> {
-    let addr = env::args().first().unwrap_or("0.0.0.0:8080")
-    println(f"listening on {addr}")
+    let server = http::Server::new()
+    server.listen(env::args().first().unwrap_or("0.0.0.0:8080"))?
+    println(f"listening on {server.addr()}")
     router::Router::new().get("/", index).get("/health", health).get("/users", list_users).post("/users", create_user).get("/echo", echo)
-        |> |v| http::serve(addr, v)
+        |> |v| server.serve(v)
 }
