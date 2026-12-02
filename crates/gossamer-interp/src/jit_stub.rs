@@ -271,6 +271,12 @@ pub struct JitBodyDecision {
     pub reasons: Vec<&'static str>,
 }
 
+/// wasm has no promotion to force.
+#[must_use]
+pub fn promotes_every_body() -> bool {
+    false
+}
+
 /// wasm never promotes a body to native code.
 #[must_use]
 pub fn has_worthy_jit_body(

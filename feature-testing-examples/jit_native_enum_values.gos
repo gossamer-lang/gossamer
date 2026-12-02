@@ -1,0 +1,54 @@
+// Enum values and packed tuples compiled code builds, used by interpreted
+// code: a `match` through `&mut self` binding a struct variant's fields, a
+// sort by the derived order, a `Vec` field printed inside a sequence, and a
+// tuple of narrow integers answered by a compiled body.
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Shape {
+    Dot
+    Circle { r: i64, label: String }
+    Rect { tags: Vec<String> }
+    Pair(String, String)
+}
+
+impl Shape {
+    fn describe(&mut self) -> String {
+        match self {
+            Shape::Circle { r, label } => f"circle {r} {label}"
+            Shape::Rect { tags } => f"rect {tags.len()}"
+            _ => "other"
+        }
+    }
+}
+
+fn make(n: i64) -> Shape {
+    let mut k = 0
+    for _ in 0..n { k += 1 }
+    match k {
+        0 => Shape::Dot
+        1 => Shape::Circle { r: k * 3, label: f"c{k}" }
+        2 => Shape::Rect { tags: #["a", "b"] }
+        _ => Shape::Pair(f"p{k}", "q")
+    }
+}
+
+fn pair_of(i: i64) -> (u16, u16) {
+    let mut k = 0
+    for _ in 0..i { k += 1 }
+    ((k * 3) as% u16, (k * 5) as% u16)
+}
+
+fn main() {
+    let mut c = make(1)
+    println(c.describe())
+    let mut r = make(2)
+    println(r.describe())
+    let mut sorted = #[make(3), make(2), make(0), make(1)]
+    sorted.sort()
+    println(f"{sorted}")
+    println(f"{make(0) < make(1)} {make(3) > make(2)} {sorted[2]:?}")
+    let mut ps: Vec<(u16, u16)> = (0..4).map(pair_of).collect()
+    ps.sort_by(|p, q| q.1.cmp(p.1))
+    let p = pair_of(2)
+    println(f"{ps} {p} {p.0 + p.1}")
+}

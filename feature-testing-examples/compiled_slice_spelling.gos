@@ -1,0 +1,35 @@
+// A slice prints in bare brackets and a `Vec` in its own spelling, whatever
+// its elements, from a compiled body as from the VM: slices of structs, of
+// enums with payloads, and of `f32`.
+
+struct Point {
+    x: i64
+    y: i64
+}
+
+enum Shape {
+    Dot
+    Circle(f64)
+    Named { name: String }
+}
+
+fn points(xs: [Point]) -> String { f"{xs} {xs:?}" }
+
+fn shapes(xs: [Shape]) -> String { f"{xs} {xs:?}" }
+
+fn floats(xs: [f32]) -> String { f"{xs} {xs:?}" }
+
+fn show(xs: [Point]) {
+    println(xs)
+    println(f"{xs:?}")
+}
+
+fn main() {
+    println(points(#[Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]))
+    println(shapes(#[Shape::Dot, Shape::Circle(1.5), Shape::Named { name: "n" }]))
+    println(floats(#[1.5, 0.1]))
+    show(#[Point { x: 5, y: 6 }])
+    let v = #[Point { x: 7, y: 8 }]
+    let fs: Vec<f32> = #[2.5]
+    println(f"{v:?} {fs}")
+}
