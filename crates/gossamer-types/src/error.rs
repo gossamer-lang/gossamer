@@ -608,6 +608,19 @@ pub enum TypeError {
         /// Target type.
         to: String,
     },
+    /// `e as T` on a fieldless enum where `T` cannot hold the number one of
+    /// its variants converts to.
+    #[error("`{from}` as `{to}`: `{from}::{variant}` is {value}, which `{to}` does not hold")]
+    EnumCastRange {
+        /// The enum.
+        from: String,
+        /// The integer type named.
+        to: String,
+        /// A variant whose number does not fit.
+        variant: String,
+        /// That variant's number.
+        value: i128,
+    },
     /// `.into()` or `.try_into()` was written between two types with no
     /// conversion behind it.
     #[error("no conversion from `{from}` to `{to}`")]
@@ -1307,6 +1320,15 @@ pub enum TypeError {
         /// The indexed value, as written.
         target: String,
     },
+    /// A variant's declared discriminant is not a distinct integer constant
+    /// of an enum whose variants carry no fields.
+    #[error("the discriminant of `{variant}` {reason}")]
+    InvalidDiscriminant {
+        /// The variant, as written.
+        variant: String,
+        /// What is wrong with it.
+        reason: String,
+    },
     /// An index of a `Vec`, a slice, an array, or a `String` is not an
     /// integer.
     #[error("an index is an integer, and this one is `{ty}`")]
@@ -1647,6 +1669,7 @@ impl TypeError {
             Self::DuplicateStructField { .. } => "duplicate-struct-field",
             Self::TooManyStructFields { .. } => "too-many-struct-fields",
             Self::InvalidCast { .. } => "invalid-cast",
+            Self::EnumCastRange { .. } => "enum-cast-range",
             Self::NoConversion { .. } => "no-conversion",
             Self::ConversionTargetUnknown { .. } => "conversion-target-unknown",
             Self::UnknownField { .. } => "unknown-field",
@@ -1720,6 +1743,7 @@ impl TypeError {
             Self::ConstIndexOutOfBounds { .. } => "const-index-out-of-bounds",
             Self::NegativeConstIndex { .. } => "negative-const-index",
             Self::IndexNotInteger { .. } => "index-not-integer",
+            Self::InvalidDiscriminant { .. } => "invalid-discriminant",
             Self::ConstArithmetic { .. } => "const-arithmetic",
             Self::UnreachableCode => "unreachable-code",
             Self::DuplicateLiteralKey { .. } => "duplicate-literal-key",
@@ -1811,7 +1835,7 @@ impl TypeError {
             Self::MissingStructField { .. } => "GT0035",
             Self::DuplicateStructField { .. } => "GT0036",
             Self::TooManyStructFields { .. } => "GT0037",
-            Self::InvalidCast { .. } => "GT0005",
+            Self::InvalidCast { .. } | Self::EnumCastRange { .. } => "GT0005",
             Self::NoConversion { .. } | Self::ConversionTargetUnknown { .. } => "GT0066",
             Self::UnknownField { .. } => "GT0006",
             Self::DiscardedResult => "GT0007",
@@ -1898,6 +1922,7 @@ impl TypeError {
             Self::PrecisionOnNonNumber { .. } => "GT0147",
             Self::NegativeConstIndex { .. } => "GT0148",
             Self::IndexNotInteger { .. } => "GT0149",
+            Self::InvalidDiscriminant { .. } => "GT0150",
         }
     }
 }
@@ -2270,6 +2295,12 @@ impl TypeDiagnostic {
                     .with_note(
                         "positional entries in a named-struct literal fill the next unfilled declared field",
                     );
+            }
+            TypeError::EnumCastRange { .. } => {
+                out = out.with_help(
+                    "an enum converts to each variant's number; name an integer type that holds \
+                     every one, such as `i64`",
+                );
             }
             TypeError::InvalidCast { from, to } => {
                 out = out
@@ -2915,6 +2946,7 @@ impl TypeDiagnostic {
             TypeError::ConstIndexOutOfBounds { .. }
             | TypeError::NegativeConstIndex { .. }
             | TypeError::IndexNotInteger { .. }
+            | TypeError::InvalidDiscriminant { .. }
             | TypeError::HashKeyCustomEq { .. }
             | TypeError::DuplicateLiteralKey { .. }
             | TypeError::UnreachableCode

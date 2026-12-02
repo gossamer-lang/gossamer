@@ -1024,6 +1024,36 @@ impl SbkBuilder {
         SbkRenum { d: self, param, to }.visit_expr(&mut cloned);
         cloned
     }
+    /// A key value read from the element named `to`: the body with a plain
+    /// parameter renamed, or, for a pattern, `{ let <pattern> = to; body }`.
+    fn inline_key(&mut self, body: &SbkExpr, param: &SbkKeyParam, to: &str) -> SbkExpr {
+        match param {
+            SbkKeyParam::Name(name) => self.clone_inline(body, name, to),
+            SbkKeyParam::Pattern(pattern) => {
+                let span = body.span;
+                let mut pattern = pattern.clone();
+                let mut value = body.clone();
+                let mut renum = SbkRenum {
+                    d: self,
+                    param: "",
+                    to: "",
+                };
+                renum.visit_pattern(&mut pattern);
+                renum.visit_expr(&mut value);
+                let element = self.path(to, span);
+                let bind = SbkStmt::new(
+                    self.id(),
+                    span,
+                    gossamer_ast::stmt::StmtKind::Let {
+                        pattern,
+                        ty: None,
+                        init: Some(Box::new(element)),
+                    },
+                );
+                self.block(vec![bind], value, span)
+            }
+        }
+    }
     /// Builds the `|a, b| { let ka = ...; let kb = ...; cmp }` comparator that
     /// orders elements by their key with `<` (flipped for `desc`).
     fn comparator(
@@ -1094,7 +1124,7 @@ impl SbkBuilder {
     fn element_wise_comparator(
         &mut self,
         body: &SbkExpr,
-        param: &str,
+        param: &SbkKeyParam,
         desc: bool,
         span: SbkSpan,
     ) -> SbkExpr {
@@ -1112,8 +1142,8 @@ impl SbkBuilder {
             let flip = reversed ^ desc;
             let a_name = format!("__gos_sbk_a{i}");
             let b_name = format!("__gos_sbk_b{i}");
-            let a_val = self.clone_inline(inner, param, SBK_A);
-            let b_val = self.clone_inline(inner, param, SBK_B);
+            let a_val = self.inline_key(inner, param, SBK_A);
+            let b_val = self.inline_key(inner, param, SBK_B);
             let let_a = self.let_stmt(&a_name, a_val, span);
             let let_b = self.let_stmt(&b_name, b_val, span);
             // The "this element is less" direction: `a < b` ascending, or
@@ -1184,8 +1214,9 @@ impl SbkBuilder {
             return;
         };
         let key_fn = args.pop().expect("checked len == 1");
-        // Inline a closure-literal key (`|e| body`) by substituting its single
-        // ident param; non-closure keys (a fn name / variable) bind and call.
+        // Inline a closure-literal key (`|e| body`, `|(_, n)| body`) through its
+        // single parameter; non-closure keys (a fn name / variable) bind and
+        // call.
         let inline_param = sbk_inline_param(&key_fn);
         let (outer_stmts, comparator) = if let Some(param) = inline_param {
             let body = match &key_fn.kind {
@@ -1294,22 +1325,30 @@ fn sbk_strip_reverse(e: &SbkExpr) -> (&SbkExpr, bool) {
     (e, false)
 }
 
-/// The single ident parameter name of a closure-literal key, or `None`.
-fn sbk_inline_param(key_fn: &SbkExpr) -> Option<String> {
+/// The one parameter of a closure-literal key the desugar inlines.
+enum SbkKeyParam {
+    /// A plain name, substituted where the body reads it.
+    Name(String),
+    /// A destructuring pattern (`|(_, n)|`), bound around each inlined value.
+    Pattern(SbkPattern),
+}
+
+/// The single parameter of a closure-literal key, or `None`.
+fn sbk_inline_param(key_fn: &SbkExpr) -> Option<SbkKeyParam> {
     let SbkExprKind::Closure { params, .. } = &key_fn.kind else {
         return None;
     };
-    if params.len() != 1 {
+    let [param] = params.as_slice() else {
         return None;
-    }
-    match &params[0].pattern.kind {
+    };
+    Some(match &param.pattern.kind {
         gossamer_ast::pattern::PatternKind::Ident {
             name,
             subpattern: None,
             ..
-        } => Some(name.name.as_str().to_owned()),
-        _ => None,
-    }
+        } => SbkKeyParam::Name(name.name.as_str().to_owned()),
+        _ => SbkKeyParam::Pattern(param.pattern.clone()),
+    })
 }
 
 /// Desugars `xs.sort_by_key(f)` / `xs.sort_by_key_desc(f)` into

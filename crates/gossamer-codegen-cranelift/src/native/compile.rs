@@ -1347,6 +1347,7 @@ mod win64_abi_tests {
             &body,
             &tcx,
             &Operand::Copy(Place::local(Local(1))),
+            "fmt",
         );
         assert!(
             matches!(kind, crate::native::operand::PrintKind::Int),

@@ -252,7 +252,7 @@ impl Parser<'_> {
             );
             return place;
         };
-        let value = self.with_empty_braces_as_blocks(Self::parse_comma_value_list);
+        let value = self.with_empty_braces_as_maps(Self::parse_comma_value_list);
         let span = self.join(start, value.span);
         Expr::new(
             self.alloc_id(),

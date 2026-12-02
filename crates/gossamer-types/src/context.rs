@@ -110,8 +110,10 @@ pub struct TyCtxt {
     /// Declared variant names for each user enum.
     #[serde(serialize_with = "gossamer_ast::ordered::map")]
     enum_variant_names: HashMap<gossamer_resolve::DefId, Vec<String>>,
-    /// User enums a variant of which declares a discriminant (`A = 5`).
-    explicit_discriminant_enums: std::collections::HashSet<gossamer_resolve::DefId>,
+    /// The value of each variant, in declaration order, of a fieldless user
+    /// enum a variant of which declares one (`A = 5`).
+    #[serde(serialize_with = "gossamer_ast::ordered::map")]
+    enum_discriminants: HashMap<gossamer_resolve::DefId, Vec<i128>>,
     /// Bits each enum stores its discriminant in, keyed by definition.
     /// Absent for an enum whose declaration asked for nothing special.
     #[serde(serialize_with = "gossamer_ast::ordered::map")]
@@ -739,25 +741,36 @@ impl TyCtxt {
         self.enum_variant_tys.get(&def).map(Vec::as_slice)
     }
 
-    /// Records that a variant of `def` declares its discriminant.
-    pub fn register_explicit_discriminants(&mut self, def: gossamer_resolve::DefId) {
-        self.explicit_discriminant_enums.insert(def);
+    /// Records the value of each variant of `def`, in declaration order, when
+    /// a variant declares one.
+    pub fn register_enum_discriminants(&mut self, def: gossamer_resolve::DefId, values: Vec<i128>) {
+        self.enum_discriminants.insert(def, values);
     }
 
-    /// The number `variant` of the fieldless enum `ty` converts to with
-    /// `as`: its position in declaration order. `None` when `ty` is not a
-    /// fieldless enum, or when a variant declares a discriminant, whose
-    /// value a conversion does not read.
+    /// Each variant of the fieldless enum `ty` with the number it converts to
+    /// with `as`: the value it declares, or one more than the variant before
+    /// it, counting from 0, as in Rust. `None` when `ty` is not a fieldless
+    /// enum.
     #[must_use]
-    pub fn enum_cast_variants(&self, ty: Ty) -> Option<&[String]> {
+    pub fn enum_cast_variants(&self, ty: Ty) -> Option<Vec<(String, i128)>> {
         self.fieldless_enum_bytes(ty)?;
         let TyKind::Adt { def, .. } = self.kind_of(ty) else {
             return None;
         };
-        if self.explicit_discriminant_enums.contains(def) {
-            return None;
-        }
-        self.enum_variant_names(*def)
+        let names = self.enum_variant_names(*def)?;
+        let values = self.enum_discriminants.get(def);
+        Some(
+            names
+                .iter()
+                .enumerate()
+                .map(|(position, name)| {
+                    let value = values
+                        .and_then(|v| v.get(position).copied())
+                        .unwrap_or_else(|| i128::try_from(position).unwrap_or(i128::MAX));
+                    (name.clone(), value)
+                })
+                .collect(),
+        )
     }
 
     /// Records variant names in declaration order for a user enum.

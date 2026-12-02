@@ -837,7 +837,9 @@ pub(super) fn lower_key_by_address(
         _ => None,
     };
     let spill_bytes = key_ty.and_then(|ty| {
-        if is_carrier_ty(tcx, ty) || tcx.is_wide_int(ty) {
+        // An inline two-word enum is carried as one 128-bit value, as a
+        // `Result` / `Option` is, so its words take a slot to be addressed.
+        if is_carrier_ty(tcx, ty) || tcx.is_wide_int(ty) || is_inline_two_word_ty(tcx, ty) {
             Some(16)
         } else if matches!(
             tcx.kind_of(ty),

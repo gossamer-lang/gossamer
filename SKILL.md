@@ -241,8 +241,8 @@ extend(&mut items)     // items is now #[1, 2, 1]
   literal never takes a float type: `#[1, 2.5]` is GT0001, so write `1.0`. `arr[i]` takes any
   integer type (`i64`, `i32`, `u8`, `u64`, ...) - no `as usize`; a negative
   constant index is GT0148, a non-integer one GT0149. `as` casts numeric to numeric, `bool`/`char`
-  to int, and a fieldless enum to the int of its declaration position
-  (`Suit::Hearts as u8`), and panics when the value does not fit, as `+` does on overflow:
+  to int, and a fieldless enum to its discriminant (`Suit::Hearts as u8`;
+  the position from 0 unless variants declare `Ok = 200`), and panics when the value does not fit, as `+` does on overflow:
   `300 as u8` and `1e20 as i64` panic (`cast overflow`). Say what a value
   that may not fit becomes: `v as% u8` keeps the low bits (and saturates a
   float), `v.clamp(0, 255) as u8` saturates, `v.try_into()` answers a

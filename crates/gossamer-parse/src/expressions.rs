@@ -456,7 +456,9 @@ impl Parser<'_> {
         };
         self.bump();
         let value_amp = self.peek_span();
-        let value = self.parse_expr_with_prec(PREC_BELOW_ASSIGN, false);
+        // The right side is a value, never a block, so `{}` there is a map.
+        let value =
+            self.with_empty_braces_as_maps(|p| p.parse_expr_with_prec(PREC_BELOW_ASSIGN, false));
         // `acc += &frag` reads the same operand `acc += frag` does. A
         // plain `=` is not the same question: its right side is a value,
         // and a binding may hold a reference, so `reference = &b` rebinds
@@ -1015,6 +1017,15 @@ impl Parser<'_> {
     }
 
     fn parse_arg_list(&mut self, allow_labels: bool) -> (Vec<Expr>, Vec<gossamer_ast::NamedArg>) {
+        // An argument is a value, so `{}` there is a map, whatever position
+        // the call itself sits in.
+        self.with_empty_braces_as_maps(|p| p.parse_arg_list_inner(allow_labels))
+    }
+
+    fn parse_arg_list_inner(
+        &mut self,
+        allow_labels: bool,
+    ) -> (Vec<Expr>, Vec<gossamer_ast::NamedArg>) {
         self.with_struct_literals_allowed(|p| {
             let mut args = Vec::new();
             let mut labels = Vec::new();
@@ -1357,7 +1368,8 @@ impl Parser<'_> {
             if self.newline_before_peek() || !is_expression_start(self) || at_block_end(self) {
                 return ExprKind::Return(None);
             }
-            let value = self.parse_expr_no_assign();
+            // A returned value is never a block, so `{}` there is a map.
+            let value = self.with_empty_braces_as_maps(Self::parse_expr_no_assign);
             return ExprKind::Return(Some(Box::new(value)));
         }
         if self.at_keyword(Keyword::Break) {
@@ -2118,7 +2130,9 @@ impl Parser<'_> {
         let label = self.try_parse_label();
         let value =
             if !self.newline_before_peek() && is_expression_start(self) && !at_block_end(self) {
-                Some(Box::new(self.parse_expr_no_assign()))
+                Some(Box::new(
+                    self.with_empty_braces_as_maps(Self::parse_expr_no_assign),
+                ))
             } else {
                 None
             };

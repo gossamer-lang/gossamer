@@ -186,6 +186,9 @@ pub use name_lookup::*;
 mod print_emit;
 pub use print_emit::*;
 
+mod value_desc;
+pub(crate) use value_desc::*;
+
 mod ty_layout;
 pub use ty_layout::*;
 

@@ -1197,9 +1197,8 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "The `as` cast is restricted to a whitelist of conversions:\n\
                      numeric <-> numeric, `bool`/`char` -> integer, `u8` -> `char`,\n\
                      a fieldless enum -> an integer type holding every variant's\n\
-                     position, and same-type no-ops. Struct, payload-carrying enum,\n\
-                     and String sources are rejected, as is an enum a variant of\n\
-                     which declares a discriminant (`A = 5`). Use a conversion\n\
+                     discriminant, and same-type no-ops. Struct, payload-carrying\n\
+                     enum, and String sources are rejected. Use a conversion\n\
                      method when you need serialisation; `as` does not run code.",
     ),
     (
@@ -2307,6 +2306,15 @@ pub const REGISTRY: &[(&str, &str)] = &[
             an integer: `xs[1.5]`, `xs[true]`, `xs[\"a\"]`. Any integer type\n\
             indexes (`i64`, `i32`, `u8`, `u64`, ...). Convert the value to an\n\
             integer, or keep the values in a `Map` to look them up by key.",
+    ),
+    (
+        "GT0150",
+        "A variant's discriminant (`A = 5`) that is not an integer constant,\n\
+            that repeats another variant's value, or that sits on an enum whose\n\
+            variants carry fields. A discriminant is the number `as` converts\n\
+            the variant to; a variant without one takes the value after the\n\
+            variant before it, counting from 0. Give each variant a distinct\n\
+            constant, or drop the discriminants and match on the variants.",
     ),
     (
         "GX0001",

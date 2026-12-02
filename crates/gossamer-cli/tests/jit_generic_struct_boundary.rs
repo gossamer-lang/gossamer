@@ -108,3 +108,11 @@ fn a_nested_packed_struct_keeps_the_fields_after_it_across_the_jit_boundary() {
         &["Bar::summary", "Bar::found", "widen"],
     );
 }
+
+#[test]
+fn structs_holding_fieldless_enums_cross_the_jit_boundary() {
+    assert_boundary_parity(
+        "jit_struct_enum_fields.gos",
+        &["flip", "make", "count", "find"],
+    );
+}

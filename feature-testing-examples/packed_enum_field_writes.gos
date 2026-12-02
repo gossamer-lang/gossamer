@@ -1,0 +1,62 @@
+// A fieldless enum stored into a struct field narrower than a word, by a
+// variant, a call's answer, a binding, a `&mut` parameter, or a vector
+// element, reads back as the variant stored, on every tier.
+
+enum Kind {
+    Box
+    Switch
+    Radio
+}
+
+struct Check {
+    id: String
+    kind: Kind
+    on: bool
+    mark: char
+    level: u8
+    small: i16
+}
+
+fn pick(n: i64) -> Kind {
+    if n > 1 { Kind::Radio } else { Kind::Switch }
+}
+
+fn next(k: Kind) -> Kind {
+    match k {
+        Kind::Box => Kind::Switch
+        Kind::Switch => Kind::Radio
+        Kind::Radio => Kind::Box
+    }
+}
+
+fn flip(c: &mut Check) {
+    c.kind = Kind::Box
+    c.on = !c.on
+}
+
+fn main() {
+    let mut c = Check { id: "a", kind: Kind::Box, on: false, mark: 'x', level: 3, small: -2 }
+    c.kind = Kind::Switch
+    println(f"{c.kind as i64}")
+    c.kind = pick(5)
+    println(f"{c.kind as i64}")
+    let k = pick(0)
+    c.kind = k
+    println(f"{c.kind as i64}")
+    c.on = true
+    c.mark = 'y'
+    c.level = 200
+    c.small = -300
+    println(f"{c.id} {c.on} {c.mark} {c.level} {c.small}")
+    flip(&mut c)
+    println(f"{c.kind as i64} {c.on}")
+    let mut cs = #[c]
+    cs[0].kind = Kind::Radio
+    println(f"{cs[0].kind as i64} {c.kind as i64}")
+    let mut counts = #[0, 0, 0]
+    for _ in 0..10 {
+        c.kind = next(c.kind)
+        counts[c.kind as i64] += 1
+    }
+    println(f"{c.kind as i64} {counts}")
+}

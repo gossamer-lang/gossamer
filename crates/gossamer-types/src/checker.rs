@@ -843,6 +843,9 @@ struct TypeChecker<'a> {
     /// body's inference has settled: `(operation, report name, span, argument
     /// types, result type)`.
     pending_ffi_types: Vec<(&'static str, &'static str, gossamer_lex::Span, Vec<Ty>, Ty)>,
+    /// Enums a variant of which declares a discriminant, settled once every
+    /// `const` the file declares is known: `(definition, declaration, span)`.
+    pending_discriminants: Vec<(DefId, gossamer_ast::EnumDecl, gossamer_lex::Span)>,
     /// C globals declared `static NAME: T` in an extern block, with their
     /// names.
     foreign_statics: HashMap<DefId, String>,
@@ -1415,6 +1418,7 @@ impl<'a> TypeChecker<'a> {
             reference_origins: vec![HashMap::new()],
             closure_captures: vec![HashMap::new()],
             pending_ffi_types: Vec::new(),
+            pending_discriminants: Vec::new(),
             foreign_statics: HashMap::new(),
             addr_of_args: HashSet::new(),
             pending_ffi_layouts: Vec::new(),

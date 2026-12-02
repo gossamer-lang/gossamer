@@ -2992,12 +2992,28 @@ impl TypeChecker<'_> {
         if cast_allowed(&from_kind, &to_kind) {
             return;
         }
-        // A fieldless enum converts to the integer of its position, which
-        // every one of its variants must fit in the target.
+        // A fieldless enum converts to each variant's discriminant, every one
+        // of which must fit the target.
         if let TyKind::Int(int) = to_kind
             && let Some(variants) = self.tcx.enum_cast_variants(resolved_from)
-            && i128::try_from(variants.len()).is_ok_and(|n| n - 1 <= int_max(int))
         {
+            let Some((variant, value)) = variants
+                .into_iter()
+                .find(|(_, value)| *value > int_max(int) || (*value < 0 && !int.is_signed()))
+            else {
+                return;
+            };
+            let from = self.render_public_ty(resolved_from);
+            let to = self.render_public_ty(resolved_to);
+            self.diagnostics.push(TypeDiagnostic::new(
+                TypeError::EnumCastRange {
+                    from,
+                    to,
+                    variant,
+                    value,
+                },
+                span,
+            ));
             return;
         }
         let from = self.render_public_ty(resolved_from);

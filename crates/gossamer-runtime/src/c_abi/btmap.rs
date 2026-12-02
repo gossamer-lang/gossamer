@@ -81,9 +81,13 @@ fn int_elem(vec: crate::c_abi::vec::VecView<'_>, i: usize, out: &mut String) {
 
 /// Writes one `f64` element from the bits its slot holds.
 fn float_elem(vec: crate::c_abi::vec::VecView<'_>, i: usize, out: &mut String) {
-    out.push_str(&crate::builtins::format_float_debug(f64::from_bits(
-        vec.word(i) as u64,
-    )));
+    let value = f64::from_bits(vec.word(i) as u64);
+    // A vec of `f32`s widens each to its `f64`, which renders at `f32` precision.
+    if crate::c_abi::vec::vec_packs_f32(vec.header()) {
+        out.push_str(&crate::builtins::format_f32_debug(value));
+    } else {
+        out.push_str(&crate::builtins::format_float_debug(value));
+    }
 }
 
 /// Writes every element of a `Vec<String>` quoted, between the brackets `bare`

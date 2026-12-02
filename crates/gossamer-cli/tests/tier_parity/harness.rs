@@ -488,6 +488,7 @@ const SPECS: &[Spec] = &[
         ..spec("feature-testing-examples/nested_row_table_oob.gos")
     },
     spec("feature-testing-examples/packed_struct_layout.gos"),
+    spec("feature-testing-examples/packed_enum_field_writes.gos"),
     // `Vec<u8>` reductions read packed bytes, and a lazy `filter_map` calls
     // its callback one element per pull.
     spec("feature-testing-examples/narrow_and_lazy_combinators.gos"),
@@ -2531,12 +2532,20 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/vm_char_vectors.gos"),
     // A narrow-element `Vec` crosses the JIT boundary at its own width.
     spec("feature-testing-examples/jit_narrow_vectors.gos"),
+    spec("feature-testing-examples/jit_f32_vectors.gos"),
+    spec("feature-testing-examples/jit_print_descriptors.gos"),
+    spec("feature-testing-examples/jit_struct_enum_fields.gos"),
+    spec("feature-testing-examples/jit_map_literal_values.gos"),
+    spec("feature-testing-examples/empty_map_value_positions.gos"),
+    spec("feature-testing-examples/sort_by_key_pattern_params.gos"),
+    spec("feature-testing-examples/set_word_element_kinds.gos"),
     // `step_by` advances by its step; inclusive ranges stop at their end.
     spec("feature-testing-examples/step_by_ranges.gos"),
     // `Map::inc` counts in the map's own integer value type.
     spec("feature-testing-examples/map_inc_integer_values.gos"),
     // A fieldless enum converts to its position with `as`.
     spec("feature-testing-examples/enum_as_integer.gos"),
+    spec("feature-testing-examples/enum_discriminants.gos"),
     // An eager sequence closure may read `&mut self`.
     spec("feature-testing-examples/closure_reads_mut_self.gos"),
     // A sequence converts to a fixed array with `try_into`.

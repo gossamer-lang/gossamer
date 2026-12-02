@@ -1496,7 +1496,9 @@ pub unsafe extern "C" fn gos_rt_set_to_vec_ekey(
         // SAFETY: `s` is a handle from compiled code, checked non-null above and live for the whole call.
         let s = unsafe { &*s };
         let mut entries: Vec<_> = s.struct_inner.iter().collect();
-        if s.ordered {
+        // A tree walks in the set's own order, the element type's `cmp`
+        // included, where a node-word key's bytes order nothing.
+        if s.ordered && !s.struct_inner.is_ordered() {
             entries.sort_unstable_by_key(|(key, _)| *key);
         }
         for (_, slots) in entries {
@@ -1531,7 +1533,11 @@ pub unsafe extern "C-unwind" fn gos_rt_set_format_ekey(
             // SAFETY: `s` is non-null (checked above) and live for the call (C-ABI contract).
             let set = unsafe { &*s };
             let mut entries: Vec<_> = set.struct_inner.iter().collect();
-            entries.sort_unstable_by_key(|(key, _)| *key);
+            // A tree walks in the set's own order, the element type's `cmp`
+            // included, where a node-word key's bytes order nothing.
+            if !set.struct_inner.is_ordered() {
+                entries.sort_unstable_by_key(|(key, _)| *key);
+            }
             for (index, (_, slots)) in entries.iter().enumerate() {
                 if index > 0 {
                     out.push_str(", ");
