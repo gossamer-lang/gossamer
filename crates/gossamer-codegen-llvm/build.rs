@@ -1,4 +1,5 @@
-//! Build-time cache stamp for LLVM codegen source changes.
+//! Build-time cache stamp for LLVM codegen source changes, including the ABI
+//! constants (header offsets, registry) the emitted IR bakes in.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,12 +31,14 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../gossamer-abi/src");
 
     let manifest_dir = PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
     );
     let mut files = Vec::new();
     collect_rs_files(&manifest_dir.join("src"), &mut files);
+    collect_rs_files(&manifest_dir.join("../gossamer-abi/src"), &mut files);
     files.sort();
 
     let mut hash = FNV_OFFSET;

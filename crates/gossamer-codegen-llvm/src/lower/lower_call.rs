@@ -753,8 +753,7 @@ impl<'a> Lowerer<'a> {
         if name == "gos_rt_vec_pop_opt"
             && args.len() == 1
             && render_ty(self.tcx, self.body.local_ty(destination.local)) == "i128"
-            && (self.vec_operand_has_word_elem(&args[0])
-                || self.vec_operand_has_byte_elem(&args[0]))
+            && self.vec_operand_scalar_shape(&args[0]).is_some()
         {
             self.lower_vec_pop_opt_inline(args, destination, target)?;
             return Ok(());
@@ -841,24 +840,21 @@ impl<'a> Lowerer<'a> {
         // proved both indices, so the swap is the stores alone.
         if name == "gos_rt_vec_swap_unchecked"
             && args.len() == 3
-            && (self.vec_operand_has_word_elem(&args[0])
-                || self.vec_operand_has_byte_elem(&args[0]))
+            && self.vec_operand_scalar_shape(&args[0]).is_some()
         {
             self.lower_vec_swap_unchecked_inline(args, target)?;
             return Ok(());
         }
         if name == "gos_rt_vec_swap_safe"
             && args.len() == 3
-            && (self.vec_operand_has_word_elem(&args[0])
-                || self.vec_operand_has_byte_elem(&args[0]))
+            && self.vec_operand_scalar_shape(&args[0]).is_some()
         {
             self.lower_vec_swap_safe_inline(args, target)?;
             return Ok(());
         }
         if name == "gos_rt_vec_swap_i64"
             && args.len() == 3
-            && (self.vec_operand_has_word_elem(&args[0])
-                || self.vec_operand_has_byte_elem(&args[0]))
+            && self.vec_operand_scalar_shape(&args[0]).is_some()
         {
             self.lower_vec_swap_i64_inline(args, destination, target)?;
             return Ok(());

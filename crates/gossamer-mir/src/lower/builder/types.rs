@@ -101,6 +101,7 @@ impl<'a> Builder<'a> {
             effect_free_pair_keys,
             local_struct: HashMap::new(),
             mut_receiver_reloads: HashMap::new(),
+            array_write_backs: HashMap::new(),
             slot_ref_locals: std::collections::HashSet::new(),
             local_elem_struct: HashMap::new(),
             local_closure: HashMap::new(),

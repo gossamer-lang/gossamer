@@ -1,4 +1,5 @@
-//! Vec element buffers large enough to take straight from the kernel.
+//! Vec element buffers and string bodies large enough to take straight from
+//! the kernel.
 //!
 //! A doubling vector hands back every buffer it outgrows. Inside the
 //! allocator those buffers stay committed for its purge delay, and the next
@@ -29,10 +30,14 @@ pub(crate) const MAPPED_BYTES: usize = 1 << 20;
 )))]
 pub(crate) const MAPPED_BYTES: usize = usize::MAX;
 
-/// Bytes in front of a mapped buffer recording the mapping's length. A
-/// multiple of 64 so the buffer keeps the alignment of the page it starts on
-/// to a cache line.
-const HEADER: usize = 64;
+/// Where a mapped buffer starts in its mapping: one cache line in, past the
+/// word at the mapping's start that records the mapping's length, so the
+/// buffer is aligned to a cache line.
+const OFFSET: usize = 64;
+
+/// The alignment every mapped buffer has.
+#[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
+pub(crate) const BUFFER_ALIGN: usize = OFFSET;
 
 /// Whether a buffer of `bytes` is mapped. The decision depends on the size
 /// alone, so the free of a buffer, which passes the size it was allocated
@@ -42,39 +47,53 @@ pub(crate) fn is_mapped(bytes: usize) -> bool {
     bytes >= MAPPED_BYTES
 }
 
+/// Whether `p` sits where a mapped buffer starts: [`OFFSET`] bytes into a
+/// page. A mapped buffer always does, and from such an address the bytes
+/// back to its page's start lie on the page `p` is on.
+#[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
+#[inline]
+pub(crate) fn has_buffer_shape(p: *const u8) -> bool {
+    let into_page = (p as usize) % page_size();
+    MAPPED_BYTES != usize::MAX && into_page == OFFSET
+}
+
 /// The length a mapping holding `bytes` of buffer needs: whole pages.
 fn needed_len(bytes: usize) -> usize {
     let page = page_size();
     bytes
-        .saturating_add(HEADER)
+        .saturating_add(OFFSET)
         .div_ceil(page)
         .saturating_mul(page)
 }
 
-/// The mapping a buffer at `p` lives in, and its length.
+/// The mapping a buffer at `p` lives in, and its length. The buffer starts
+/// less than a page into its mapping, whose first word records the length.
 ///
 /// # Safety
 ///
 /// `p` is a buffer [`map`] or [`remap`] answered and has not been freed.
 unsafe fn mapping_of(p: *mut u8) -> (*mut u8, usize) {
-    // SAFETY: the buffer starts `HEADER` bytes into its mapping, whose first
-    // word records the mapping's length.
+    let into_page = (p as usize) % page_size();
+    // SAFETY: the mapping starts at the page `p` is on, and its first word
+    // is the length.
     unsafe {
-        let base = p.sub(HEADER);
+        let base = p.sub(into_page);
         (base, base.cast::<usize>().read())
     }
 }
 
-/// The buffer inside a mapping at `base` of `len` bytes, its header written.
+/// The buffer `offset` bytes into a mapping at `base` of `len` bytes, its
+/// length word written.
 ///
 /// # Safety
 ///
-/// `base` is a writable mapping of `len` bytes.
-unsafe fn buffer_in(base: *mut u8, len: usize) -> *mut u8 {
-    // SAFETY: the mapping holds at least `HEADER` bytes.
+/// `base` is a writable mapping of `len` bytes, and `len` covers `offset`
+/// and the buffer the caller places there.
+unsafe fn buffer_in(base: *mut u8, len: usize, offset: usize) -> *mut u8 {
+    // SAFETY: the mapping holds at least `OFFSET >= offset` bytes.
     unsafe {
         base.cast::<usize>().write(len);
-        base.add(HEADER)
+        base.add(offset)
     }
 }
 
@@ -85,28 +104,39 @@ unsafe fn buffer_in(base: *mut u8, len: usize) -> *mut u8 {
 /// `p` is a live buffer [`map`] or [`remap`] answered.
 pub(crate) unsafe fn usable(p: *const u8) -> usize {
     // SAFETY: forwarded from the caller.
-    let (_, len) = unsafe { mapping_of(p.cast_mut()) };
-    len - HEADER
+    let (base, len) = unsafe { mapping_of(p.cast_mut()) };
+    len - (p as usize - base as usize)
 }
 
 /// A mapped buffer of at least `bytes`, for a vector whose size is known: a
 /// larger cached mapping that serves it gives back the pages past `bytes`.
 pub(crate) fn map(bytes: usize) -> *mut u8 {
-    map_kept(bytes, false)
+    try_map(bytes, false).unwrap_or_else(|| out_of_memory(bytes))
 }
 
 /// A mapped buffer of at least `bytes` for a vector growing geometrically. A
 /// larger cached mapping that serves it is kept whole, so the growth that
 /// follows stays in place, in pages already touched.
 pub(crate) fn map_growing(bytes: usize) -> *mut u8 {
-    map_kept(bytes, true)
+    try_map(bytes, true).unwrap_or_else(|| out_of_memory(bytes))
 }
 
-fn map_kept(bytes: usize, keep_tail: bool) -> *mut u8 {
+/// [`map`], or with `keep_tail` [`map_growing`], answering `None` when the
+/// system has no memory to map rather than panicking, as an allocator must.
+pub(crate) fn try_map(bytes: usize, keep_tail: bool) -> Option<*mut u8> {
     let need = needed_len(bytes);
-    let (base, len) = take_cached(need, keep_tail).unwrap_or_else(|| (os::map(need), need));
-    // SAFETY: `base` is a writable mapping of `len` bytes.
-    unsafe { buffer_in(base, len) }
+    let (base, len) = if let Some(cached) = take_cached(need, keep_tail) {
+        cached
+    } else {
+        let fresh = os::map(need);
+        if fresh.is_null() {
+            return None;
+        }
+        (fresh, need)
+    };
+    // SAFETY: `base` is a writable mapping of `len` bytes, which `needed_len`
+    // sized for the buffer at `OFFSET`.
+    Some(unsafe { buffer_in(base, len, OFFSET) })
 }
 
 /// Frees a mapped buffer: into the cache while the allocator holds freed
@@ -117,12 +147,90 @@ fn map_kept(bytes: usize, keep_tail: bool) -> *mut u8 {
 /// `p` is a live buffer [`map`] or [`remap`] answered, unused after the call.
 pub(crate) unsafe fn unmap(p: *mut u8) {
     // SAFETY: forwarded from the caller.
+    if unsafe { cache_or_release(p) } {
+        ensure_purger(crate::allocator_purge_delay());
+    }
+}
+
+/// [`unmap`] for the process's global allocator, which makes no thread: a
+/// thread is not made from inside an allocation call, which may run in a
+/// forked child, during a thread's or the process's teardown, or under a lock
+/// the thread start needs. The mapping waits in the cache only while the
+/// standing purger is there to return it once its delay expires, and goes
+/// back to the kernel at once otherwise.
+///
+/// # Safety
+///
+/// As [`unmap`].
+#[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
+pub(crate) unsafe fn unmap_from_allocator(p: *mut u8) {
+    let Some(purger) = standing_purger() else {
+        // SAFETY: forwarded from the caller.
+        let (base, len) = unsafe { mapping_of(p) };
+        // SAFETY: `base` is a whole live mapping of `len` bytes, now unused.
+        unsafe { os::unmap(base, len) };
+        return;
+    };
+    // SAFETY: forwarded from the caller.
+    if unsafe { cache_or_release(p) } {
+        purger.unpark();
+    }
+}
+
+/// The purger started at program startup, and the id of the process that
+/// started it: a forked child has no such thread.
+static STANDING_PURGER: std::sync::OnceLock<Option<(std::thread::Thread, u32)>> =
+    std::sync::OnceLock::new();
+
+/// Starts the thread that returns freed memory once its purge delay expires,
+/// parked while none waits, unless it runs or freed memory waits for no
+/// delay. Called where a thread can be made, at program startup: memory the
+/// global allocator frees can then wait in the cache, since waking a parked
+/// thread makes no allocation.
+pub(crate) fn start_standing_purger() {
+    if crate::allocator_purge_delay().is_zero() {
+        return;
+    }
+    STANDING_PURGER.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("gos-purge".to_string())
+            .stack_size(64 << 10)
+            .spawn(|| {
+                loop {
+                    if pending() {
+                        std::thread::sleep(crate::allocator_purge_delay());
+                        crate::purge_expired_allocator_memory();
+                    } else {
+                        // An unpark that comes before this park makes it return at once.
+                        std::thread::park();
+                    }
+                }
+            })
+            .ok()
+            .map(|handle| (handle.thread().clone(), std::process::id()))
+    });
+}
+
+/// The standing purger, when this process started one.
+fn standing_purger() -> Option<&'static std::thread::Thread> {
+    let (thread, pid) = STANDING_PURGER.get()?.as_ref()?;
+    (*pid == std::process::id()).then_some(thread)
+}
+
+/// Puts the mapping of the buffer `p` in the cache, answering `true`, or
+/// returns it to the kernel at once when freed memory waits for no delay.
+///
+/// # Safety
+///
+/// As [`unmap`].
+unsafe fn cache_or_release(p: *mut u8) -> bool {
+    // SAFETY: forwarded from the caller.
     let (base, len) = unsafe { mapping_of(p) };
     let delay = crate::allocator_purge_delay();
     if delay.is_zero() {
         // SAFETY: `base` is a whole live mapping of `len` bytes, now unused.
         unsafe { os::unmap(base, len) };
-        return;
+        return false;
     }
     let mut cache = CACHE.lock();
     expire(&mut cache, delay);
@@ -131,8 +239,7 @@ pub(crate) unsafe fn unmap(p: *mut u8) {
         len,
         freed_at: Instant::now(),
     });
-    drop(cache);
-    ensure_purger(delay);
+    true
 }
 
 /// Whether freed memory waits for its purge delay: a cached mapping or a
@@ -151,6 +258,10 @@ static PURGER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// do; this thread covers it, and exits once the cache is empty.
 pub(crate) fn ensure_purger(delay: std::time::Duration) {
     use std::sync::atomic::Ordering;
+    if let Some(purger) = standing_purger() {
+        purger.unpark();
+        return;
+    }
     if PURGER_RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -187,16 +298,29 @@ pub(crate) fn ensure_purger(delay: std::time::Duration) {
 /// `new > old`, and `p` is not used after the call.
 pub(crate) unsafe fn remap(p: *mut u8, old: usize, new: usize) -> *mut u8 {
     // SAFETY: forwarded from the caller.
+    unsafe { try_remap(p, old, new) }.unwrap_or_else(|| out_of_memory(new))
+}
+
+/// [`remap`], answering `None` when the system has no memory for the larger
+/// mapping, in which case `p` is left as it was, still live.
+///
+/// # Safety
+///
+/// As [`remap`], except that `p` stays usable when the answer is `None`.
+pub(crate) unsafe fn try_remap(p: *mut u8, old: usize, new: usize) -> Option<*mut u8> {
+    // SAFETY: forwarded from the caller.
     let (base, len) = unsafe { mapping_of(p) };
+    let offset = p as usize - base as usize;
     let need = needed_len(new);
     if need <= len {
-        return p;
+        return Some(p);
     }
     // SAFETY: `base` is a whole live mapping of `len` bytes holding the
-    // buffer's `old` bytes past its header, unused after the call.
-    let (base, len) = unsafe { os::grow(base, len, need, HEADER + old) };
-    // SAFETY: `base` is a writable mapping of `len` bytes.
-    unsafe { buffer_in(base, len) }
+    // buffer's `old` bytes `offset` bytes in, unused after a growth.
+    let (base, len) = unsafe { os::grow(base, len, need, offset + old) }?;
+    // SAFETY: `base` is a writable mapping of `len` bytes; the buffer keeps
+    // its offset, so its bytes stay where the growth copied them.
+    Some(unsafe { buffer_in(base, len, offset) })
 }
 
 /// Returns to the kernel every cached mapping freed longer ago than the
@@ -301,7 +425,12 @@ fn take_from(
     drop(cache);
     // SAFETY: the cached mapping is whole, live, and now owned here; its
     // contents are dead, so nothing of it needs keeping.
-    Some(unsafe { os::grow(entry.base, entry.len, need, 0) })
+    let grown = unsafe { os::grow(entry.base, entry.len, need, 0) };
+    if grown.is_none() {
+        // SAFETY: the growth left the mapping whole, and nothing references it.
+        unsafe { os::unmap(entry.base, entry.len) };
+    }
+    grown
 }
 
 /// The process cannot continue without the buffer it asked for; report it the
@@ -336,7 +465,8 @@ fn page_size() -> usize {
 
 #[cfg(all(unix, not(any(tsan, miri, fuzzing, target_arch = "wasm32"))))]
 mod os {
-    /// A fresh, zeroed, writable mapping of `len` bytes.
+    /// A fresh, zeroed, writable mapping of `len` bytes, or null when the
+    /// kernel has none.
     pub(super) fn map(len: usize) -> *mut u8 {
         // SAFETY: an anonymous private mapping at a kernel-chosen address
         // touches no existing memory.
@@ -351,7 +481,7 @@ mod os {
             )
         };
         if p == libc::MAP_FAILED {
-            super::out_of_memory(len);
+            return std::ptr::null_mut();
         }
         p.cast()
     }
@@ -372,54 +502,61 @@ mod os {
     /// `base` is a whole live mapping of `len` bytes, `keep <= len` is a
     /// whole number of pages, and nothing reads past `keep`.
     pub(super) unsafe fn trim(base: *mut u8, len: usize, keep: usize) -> usize {
+        if keep >= len {
+            return len;
+        }
         // SAFETY: the tail is a whole-page range inside the caller's mapping.
         let unmapped = unsafe { libc::munmap(base.add(keep).cast(), len - keep) } == 0;
         if unmapped { keep } else { len }
     }
 
     /// Grows a mapping of `len` bytes to `need`, keeping its first `keep`
-    /// bytes; the kernel moves the pages rather than copying them.
+    /// bytes; the kernel moves the pages rather than copying them. `None`
+    /// when the kernel cannot, with the mapping left as it was.
     ///
     /// # Safety
     ///
-    /// `base` is a whole live mapping of `len < need` bytes, unused after.
+    /// `base` is a whole live mapping of `len < need` bytes, unused after a
+    /// growth.
     #[cfg(target_os = "linux")]
     pub(super) unsafe fn grow(
         base: *mut u8,
         len: usize,
         need: usize,
         _keep: usize,
-    ) -> (*mut u8, usize) {
+    ) -> Option<(*mut u8, usize)> {
         // SAFETY: forwarded from the caller; `MREMAP_MAYMOVE` may relocate
         // the mapping, whose old address is not used after.
         let p = unsafe { libc::mremap(base.cast(), len, need, libc::MREMAP_MAYMOVE) };
-        if p == libc::MAP_FAILED {
-            super::out_of_memory(need);
-        }
-        (p.cast(), need)
+        (p != libc::MAP_FAILED).then_some((p.cast(), need))
     }
 
     /// Grows a mapping of `len` bytes to `need` through a fresh mapping,
     /// copying its first `keep` bytes, where the kernel cannot move pages.
+    /// `None` when the kernel has no fresh mapping, with the old one kept.
     ///
     /// # Safety
     ///
-    /// `base` is a whole live mapping of `len < need` bytes, unused after.
+    /// `base` is a whole live mapping of `len < need` bytes, unused after a
+    /// growth.
     #[cfg(not(target_os = "linux"))]
     pub(super) unsafe fn grow(
         base: *mut u8,
         len: usize,
         need: usize,
         keep: usize,
-    ) -> (*mut u8, usize) {
+    ) -> Option<(*mut u8, usize)> {
         let p = map(need);
+        if p.is_null() {
+            return None;
+        }
         // SAFETY: `base` holds `len >= keep` bytes and `p` `need > len`;
         // distinct mappings.
         unsafe {
             std::ptr::copy_nonoverlapping(base, p, keep);
             unmap(base, len);
         }
-        (p, need)
+        Some((p, need))
     }
 }
 
@@ -430,7 +567,8 @@ mod os {
         VirtualFree,
     };
 
-    /// A fresh, zeroed, writable region of `len` bytes.
+    /// A fresh, zeroed, writable region of `len` bytes, or null when the
+    /// system has none.
     pub(super) fn map(len: usize) -> *mut u8 {
         // SAFETY: reserving and committing fresh pages at a system-chosen
         // address touches no existing memory.
@@ -442,9 +580,6 @@ mod os {
                 PAGE_READWRITE,
             )
         };
-        if p.is_null() {
-            super::out_of_memory(len);
-        }
         p.cast()
     }
 
@@ -486,15 +621,18 @@ mod os {
         len: usize,
         need: usize,
         keep: usize,
-    ) -> (*mut u8, usize) {
+    ) -> Option<(*mut u8, usize)> {
         let p = map(need);
+        if p.is_null() {
+            return None;
+        }
         // SAFETY: `base` holds `len >= keep` bytes and `p` `need > len`;
         // distinct regions.
         unsafe {
             std::ptr::copy_nonoverlapping(base, p, keep);
             unmap(base, len);
         }
-        (p, need)
+        Some((p, need))
     }
 }
 
@@ -505,8 +643,8 @@ mod os {
     not(any(tsan, miri, fuzzing, target_arch = "wasm32"))
 )))]
 mod os {
-    pub(super) fn map(len: usize) -> *mut u8 {
-        super::out_of_memory(len)
+    pub(super) fn map(_len: usize) -> *mut u8 {
+        std::ptr::null_mut()
     }
 
     /// # Safety
@@ -529,8 +667,9 @@ mod os {
         _len: usize,
         need: usize,
         _keep: usize,
-    ) -> (*mut u8, usize) {
-        super::out_of_memory(need)
+    ) -> Option<(*mut u8, usize)> {
+        let _ = need;
+        None
     }
 }
 

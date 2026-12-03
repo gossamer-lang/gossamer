@@ -13,9 +13,7 @@
 #![allow(static_mut_refs)]
 #![allow(clippy::wildcard_imports)]
 
-use std::alloc::Layout;
-#[cfg(any(tsan, miri, fuzzing, target_arch = "wasm32"))]
-use std::alloc::{alloc, dealloc};
+use std::alloc::{Layout, alloc, dealloc, realloc};
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -114,12 +112,12 @@ fn owner_check(body: *const c_char) -> u64 {
 #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
 #[inline]
 fn body_is_probeable(s: *const c_char) -> bool {
+    let base = s.cast::<u8>().wrapping_sub(STRING_BODY_OFFSET);
     // SAFETY: mimalloc answers from its segment map without touching `p`.
-    unsafe {
-        libmimalloc_sys::mi_is_in_heap_region(
-            s.cast::<u8>().wrapping_sub(STRING_BODY_OFFSET).cast(),
-        )
-    }
+    let in_heap = unsafe { libmimalloc_sys::mi_is_in_heap_region(base.cast()) };
+    // A mapped body's allocation starts on the page `s` is on, which a
+    // readable `s` proves mapped.
+    in_heap || crate::c_abi::vec::mapped::has_buffer_shape(base)
 }
 
 #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
@@ -1070,6 +1068,11 @@ fn alloc_growable(parts: &[&[u8]], cap: usize) -> *mut c_char {
 /// and guarantees 16-byte alignment, which covers the 8 this layout wants.
 /// The sanitizer and wasm builds keep the facade, where the global allocator
 /// is the system one and mixing would free across allocators.
+///
+/// A body large enough to be mapped comes from the global allocator, which
+/// gives a block that size a mapping of its own: the capacity it has not
+/// filled costs no memory, and it grows in place (see
+/// [`grow_large_builder`]).
 #[inline]
 fn string_body_alloc(layout: Layout) -> *mut u8 {
     // A body the system can never back is refused like an allocation that
@@ -1078,32 +1081,106 @@ fn string_body_alloc(layout: Layout) -> *mut u8 {
         return std::ptr::null_mut();
     }
     #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
-    {
+    if !crate::c_abi::vec::mapped::is_mapped(layout.size()) {
         // SAFETY: `mi_malloc` accepts any size and answers null on failure.
-        unsafe { libmimalloc_sys::mi_malloc(layout.size()).cast() }
+        return unsafe { libmimalloc_sys::mi_malloc(layout.size()).cast() };
     }
-    #[cfg(any(tsan, miri, fuzzing, target_arch = "wasm32"))]
-    {
-        // SAFETY: `layout` has a non-zero size (a string's header and terminator at least).
-        unsafe { alloc(layout) }
-    }
+    // SAFETY: `layout` has a non-zero size (a string's header and terminator at least).
+    unsafe { alloc(layout) }
 }
 
 /// Companion to [`string_body_alloc`].
 #[inline]
 unsafe fn string_body_free(base: *mut u8, layout: Layout) {
     #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
-    {
-        let _ = layout;
+    if !crate::c_abi::vec::mapped::is_mapped(layout.size()) {
         // SAFETY: this `unsafe fn`'s caller passes `base` a string allocation that nothing uses
         // afterwards.
         unsafe { libmimalloc_sys::mi_free(base.cast()) };
+        return;
     }
-    #[cfg(any(tsan, miri, fuzzing, target_arch = "wasm32"))]
-    {
-        // SAFETY: this `unsafe fn`'s caller passes `base` as a block allocated with `layout`, not
-        // freed before.
-        unsafe { dealloc(base, layout) };
+    // SAFETY: this `unsafe fn`'s caller passes `base` as a block of `layout`'s size class, not
+    // freed before; the global allocator tells its own mappings from mimalloc's blocks.
+    unsafe { dealloc(base, layout) };
+}
+
+/// Appends `parts` to the solely held heap builder `acc` by reallocating its
+/// body to `new_cap`, or answers `None` when the body is not one the global
+/// allocator grows in place.
+///
+/// A body of a mapped size grows as a mapping: its content and pages stay,
+/// and the capacity the appends have not reached is never touched, so a
+/// document built by appending holds about its own length rather than the old
+/// and new buffers of each doubling.
+///
+/// # Safety
+///
+/// `acc` is a live builder body of capacity `cap` holding `len_a` content
+/// bytes, with a reference count of one that this call consumes, and
+/// `len_a` plus the parts' length exceeds `cap` and fits in `new_cap`.
+unsafe fn grow_large_builder(
+    acc: *const c_char,
+    len_a: usize,
+    cap: usize,
+    parts: &[&[u8]],
+    new_cap: usize,
+) -> Option<*mut c_char> {
+    let old_total = STRING_BODY_OFFSET + cap + 1 + str_index_bytes(cap);
+    let base = acc.cast::<u8>().cast_mut().wrapping_sub(STRING_BODY_OFFSET);
+    if !crate::c_abi::vec::mapped::is_mapped(old_total) || new_cap > u32::MAX as usize {
+        return None;
+    }
+    // SAFETY: a builder body's owner sits `STRING_BODY_OFFSET` below it.
+    if unsafe { (*base.cast::<StringOwner>()).destructor } != STRING_DTOR_HEAP {
+        return None;
+    }
+    let added: usize = parts.iter().map(|p| p.len()).sum();
+    let new_total = STRING_BODY_OFFSET + new_cap + 1 + str_index_bytes(new_cap);
+    if crate::memory_limit::exceeds_commit_limit(new_total as u128) {
+        return None;
+    }
+    // SAFETY: the body is a global-allocator block of `old_total` bytes, at
+    // the alignment every string body has, held only by this call.
+    let base = unsafe {
+        realloc(
+            base,
+            Layout::from_size_align_unchecked(old_total, 8),
+            new_total,
+        )
+    };
+    if base.is_null() {
+        return None;
+    }
+    unregister_heap_string_body(acc);
+    // SAFETY: `base` now holds `new_total` bytes whose first `old_total` are
+    // the body as it was: the index footer moves to where the new capacity
+    // puts it before the appended content covers its old place.
+    unsafe {
+        let content = base.add(STRING_BODY_OFFSET);
+        std::ptr::copy(
+            content.add(cap + 1),
+            content.add(new_cap + 1),
+            str_index_bytes(cap),
+        );
+        let mut at = len_a;
+        for part in parts {
+            std::ptr::copy_nonoverlapping(part.as_ptr(), content.add(at), part.len());
+            at += part.len();
+        }
+        *content.add(at) = 0;
+        let hdr = base.add(STRING_OWNER_BYTES);
+        std::ptr::copy_nonoverlapping((new_cap as u32).to_le_bytes().as_ptr(), hdr.add(4), 4);
+        std::ptr::copy_nonoverlapping((at as u32).to_le_bytes().as_ptr(), hdr.add(8), 4);
+        let body = content.cast::<c_char>();
+        (*base.cast::<StringOwner>()).check = owner_check(body);
+        register_heap_string_body(body);
+        extend_str_index(
+            body,
+            len_a,
+            std::slice::from_raw_parts(content.add(len_a), added),
+            new_cap,
+        );
+        Some(body)
     }
 }
 
@@ -2702,10 +2779,18 @@ pub unsafe extern "C" fn gos_rt_str_concat_drop_a(
                 }
                 return a.cast_mut();
             }
+            let new_cap = (new_len * 2).max(64);
+            if rc == 1 {
+                // SAFETY: `a` is a solely held builder of capacity `cap` and
+                // length `len_a` that `b` overflows; this call owns its share.
+                let grown = unsafe { grow_large_builder(a, len_a, cap, &[b_bytes], new_cap) };
+                if let Some(grown) = grown {
+                    return grown;
+                }
+            }
             // Shared or capacity exhausted: copy, allocate fresh, drop one ref.
             // SAFETY: `a`'s first `len_a` bytes are its content.
             let a_content = unsafe { std::slice::from_raw_parts(a.cast::<u8>(), len_a) };
-            let new_cap = (new_len * 2).max(64);
             let result = alloc_growable(&[a_content, b_bytes], new_cap);
             // SAFETY: `a` arrived as a consuming accumulator, so this call owns the share it
             // releases (C-ABI contract).
@@ -2785,9 +2870,18 @@ pub unsafe extern "C" fn gos_rt_str_append_bytes(
             }
             return acc.cast_mut();
         }
+        let new_cap = (new_len * 2).max(64);
+        if rc == 1 {
+            // SAFETY: `acc` is a solely held builder of capacity `cap` and
+            // length `len_a` that `b` overflows; this call owns its share.
+            let grown = unsafe { grow_large_builder(acc, len_a, cap, &[b_bytes], new_cap) };
+            if let Some(grown) = grown {
+                return grown;
+            }
+        }
         // SAFETY: `acc`'s first `len_a` bytes are its content.
         let a_content = unsafe { std::slice::from_raw_parts(acc.cast::<u8>(), len_a) };
-        let result = alloc_growable(&[a_content, b_bytes], (new_len * 2).max(64));
+        let result = alloc_growable(&[a_content, b_bytes], new_cap);
         // SAFETY: `acc` arrived as a consuming accumulator, so this call owns the share it
         // releases (C-ABI contract).
         unsafe { gos_rt_str_free(acc.cast_mut()) };
@@ -4315,12 +4409,21 @@ pub(crate) unsafe fn str_append_parts(
             }
             return acc.cast_mut();
         }
+        let new_cap = ((len_a + added) * 2).max(64);
+        if rc == 1 {
+            // SAFETY: `acc` is a solely held builder of capacity `cap` and
+            // length `len_a` that `parts` overflow; this call owns its share.
+            let grown = unsafe { grow_large_builder(acc, len_a, cap, parts, new_cap) };
+            if let Some(grown) = grown {
+                return grown;
+            }
+        }
         // SAFETY: `acc`'s first `len_a` bytes are its content.
         let a_content = unsafe { std::slice::from_raw_parts(acc.cast::<u8>(), len_a) };
         let mut all: Vec<&[u8]> = Vec::with_capacity(parts.len() + 1);
         all.push(a_content);
         all.extend_from_slice(parts);
-        let result = alloc_growable(&all, ((len_a + added) * 2).max(64));
+        let result = alloc_growable(&all, new_cap);
         // SAFETY: `acc` arrived as a consuming accumulator, so this call owns the share it
         // releases.
         unsafe { gos_rt_str_free(acc.cast_mut()) };
@@ -4791,5 +4894,79 @@ mod integer_precision_tests {
             text(gos_rt_u128_prec_to_str(-1, -1, 0)),
             u128::MAX.to_string()
         );
+    }
+}
+
+#[cfg(all(test, unix, not(any(tsan, miri, fuzzing))))]
+mod mapped_body_tests {
+    use super::{
+        STRING_BODY_OFFSET, gos_rt_str_append_bytes, gos_rt_str_char_at, gos_rt_str_free,
+        gos_rt_str_retain, is_managed_string, typed_str_bytes, typed_str_char_len,
+    };
+    use std::os::raw::c_char;
+
+    /// Appends `chunk` to `acc` until it holds at least `bytes`, answering the
+    /// builder and the text it should hold.
+    fn build(mut acc: *mut c_char, chunk: &str, bytes: usize) -> (*mut c_char, String) {
+        let mut expected = String::new();
+        while expected.len() < bytes {
+            // SAFETY: `acc` is null or the builder the previous append answered,
+            // whose share this append consumes.
+            acc = unsafe { gos_rt_str_append_bytes(acc, chunk.as_ptr(), chunk.len() as i64) };
+            expected.push_str(chunk);
+        }
+        (acc, expected)
+    }
+
+    /// Whether the body `s` is a mapping of its own: one mimalloc does not
+    /// hold, which the global allocator maps.
+    fn mapped(s: *const c_char) -> bool {
+        let base = s.cast::<u8>().wrapping_sub(STRING_BODY_OFFSET);
+        // SAFETY: mimalloc answers from its segment map without touching `base`.
+        !unsafe { libmimalloc_sys::mi_is_in_heap_region(base.cast()) }
+    }
+
+    #[test]
+    fn a_builder_past_the_mapped_size_keeps_its_text_and_characters_as_it_grows() {
+        // A multi-byte character in every chunk keeps a real character index,
+        // which each in-place growth moves with the capacity.
+        let chunk = "ab\u{e9}cd-0123456789\u{2603}xyz\n";
+        let (s, expected) = build(std::ptr::null_mut(), chunk, 6 << 20);
+        assert!(mapped(s), "a 6 MiB builder is a mapping of its own");
+        assert!(
+            is_managed_string(s),
+            "the untyped probe knows a mapped body"
+        );
+        // SAFETY: `s` is the live builder just made.
+        unsafe {
+            assert_eq!(typed_str_bytes(s), expected.as_bytes());
+            let chars: Vec<char> = expected.chars().collect();
+            assert_eq!(typed_str_char_len(s), chars.len());
+            for i in [0, 2, 17, chars.len() / 3, chars.len() / 2, chars.len() - 1] {
+                assert_eq!(
+                    gos_rt_str_char_at(s, i as i64),
+                    chars[i] as i64,
+                    "character {i}"
+                );
+            }
+            gos_rt_str_free(s);
+        }
+    }
+
+    #[test]
+    fn a_shared_mapped_builder_is_copied_rather_than_grown_under_its_other_holder() {
+        let (s, expected) = build(std::ptr::null_mut(), "0123456789abcdef", 2 << 20);
+        assert!(mapped(s));
+        // SAFETY: `s` is live; the retain gives a second holder its own share.
+        unsafe { gos_rt_str_retain(s) };
+        let (grown, _) = build(s, "tail", expected.len() + (2 << 20));
+        assert_ne!(grown, s, "a shared builder answers a new body");
+        // SAFETY: `s` still holds the share the retain took, and `grown` its own.
+        unsafe {
+            assert_eq!(typed_str_bytes(s), expected.as_bytes());
+            assert!(typed_str_bytes(grown).starts_with(expected.as_bytes()));
+            gos_rt_str_free(s);
+            gos_rt_str_free(grown);
+        }
     }
 }

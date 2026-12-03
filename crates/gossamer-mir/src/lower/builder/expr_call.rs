@@ -1456,7 +1456,16 @@ impl<'a> Builder<'a> {
                                 matches!(self.tcx.kind_of(expected), TyKind::Ref { .. });
                             if param_is_borrow {
                                 let frame = Self::frame_view_ok(callee_effects, idx);
-                                self.coerce_borrow_array_to_vec(local, elem, len, frame, span)
+                                let writes = matches!(
+                                    self.tcx.kind_of(expected),
+                                    TyKind::Ref {
+                                        mutability: gossamer_types::Mutbl::Mut,
+                                        ..
+                                    }
+                                );
+                                self.coerce_borrow_array_to_vec(
+                                    local, elem, len, frame, writes, span,
+                                )
                             } else {
                                 self.coerce_array_to_vec(local, elem, len, span)
                             }
