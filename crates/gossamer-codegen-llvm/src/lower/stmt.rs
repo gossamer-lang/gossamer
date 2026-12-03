@@ -448,6 +448,10 @@ impl<'a> Lowerer<'a> {
                     self.emit_vec_unshare_inline(&v);
                     return Ok(());
                 }
+                if *name == "gos_rt_vec_settle_narrow" {
+                    self.lower_call_intrinsic(name, args, place.local)?;
+                    return Ok(());
+                }
                 self.lower_runtime_call_intrinsic(name, args, place.local)?;
                 return Ok(());
             }

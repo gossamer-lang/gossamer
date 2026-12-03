@@ -547,10 +547,13 @@ fn llvm_vec_elem_kind_from_local(body: &Body, tcx: &TyCtxt, dest_local: Local) -
 /// unresolved one, or an opaque handle whose width only the header records -
 /// so an index into such a vector reads the width the header carries.
 pub(crate) fn settled_elem_bytes(tcx: &TyCtxt, elem: Ty) -> Option<i64> {
-    // A vector a runtime shim builds may hold a packing element type as
-    // whole words, so its width is the header's to say.
-    if tcx.vec_narrow_scalar(elem).is_some() || tcx.vec_packs_f32(elem) {
-        return None;
+    // A packing element type settles its own width: a vector a runtime shim
+    // builds with whole words is narrowed where it gets its element type.
+    if tcx.vec_packs_f32(elem) {
+        return Some(4);
+    }
+    if let Some((width, _)) = tcx.vec_narrow_scalar(elem) {
+        return Some(i64::from(width));
     }
     match tcx.kind(elem) {
         Some(

@@ -787,6 +787,10 @@ const SPECS: &[Spec] = &[
     // Sequences of narrow integers and chars keep each element's sign and
     // range through construction, closures, search, order, and serde.
     spec("feature-testing-examples/vec_narrow_elements.gos"),
+    // Map keys and values, set and array copies, collected iterators,
+    // decoded documents, and arrays lent `&mut` all hold narrow elements
+    // packed, and a lent array sees the callee's writes.
+    spec("feature-testing-examples/vec_narrow_producers.gos"),
     // The inline Option/Result enum payload crosses fn boundaries as i128;
     // combined with wide shifts and comparisons this pins the i128 ABI and
     // instruction lowering bit-identically across tiers (the aarch64 backend

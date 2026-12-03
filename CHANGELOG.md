@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.87.3 - Leaner memory and HTTP hang-ups on macOS/FreeBSD
+
+- A string built by appending holds about its own length in memory: past a megabyte it grows in place, without storing unused capacity.
+- Large buffers the runtime makes for its own work, such as CSV tables and JSON or template output, are reused from one use to the next instead of staying resident after they are freed.
+- In a native build, a `Vec` of `i32`, `u32`, `f32`, `char`, 16-bit integers, or small enums always stores its elements at their own width, so indexing, `swap`, and `pop` run as fast as on a `Vec` of `i64`. Vectors returned by map `keys()`/`values()`, set `to_vec()`, `collect()`, and decoders are now stored packed too.
+- An empty `Vec` no longer carries an inline buffer that goes unused once it grows, which cuts memory for programs holding many vectors (a graph's adjacency lists take about a quarter less).
+- A loop whose only allocation is the message of a `panic` (including the check behind a checked `as` cast) no longer pays for a per-iteration memory region, so such loops run several times faster.
+- A program that reads `csv::read` results by index keeps one offset per record instead of one per field, and unescapes a quoted field only when it is read, so it uses about two thirds of the memory and runs faster.
+- On macOS and FreeBSD, a compiled HTTP server cancels a request whose client hung up even when the request and the hang-up arrived together.
+In a native build:
+- An `[f32; N]` array converted to a `Vec` or passed as `[f32]` keeps its values instead of reading as zeros.
+- A function that writes through a `&mut [u8]`, `&mut [i16]`, or other narrow slice borrowed from a fixed-size array updates the array.
+
 ## 0.87.2 - JIT fixes and improved tier parity
 
 - The tier-parity walk now compiles every function the JIT can lower, not only those with loops, which found the bugs below. `GOSSAMER_JIT_PROMOTE_ALL=1` turns this on for `gos run`.

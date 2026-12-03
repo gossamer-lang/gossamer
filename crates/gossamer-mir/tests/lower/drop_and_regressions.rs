@@ -1532,6 +1532,35 @@ fn main() {
 }
 
 #[test]
+fn loop_building_only_panic_messages_gets_no_region() {
+    let source = r#"
+fn fill(n: i64, base: i64, g: &mut Vec<i32>) {
+    for i in 0..n {
+        let t = base + i
+        if t < 0 { panic(f"negative at {i}") }
+        g[i] = t as i32
+    }
+}
+
+fn main() {
+    let mut g: Vec<i32> = #[0; 4]
+    fill(4, 1, &mut g)
+    println(g[3])
+}
+"#;
+    let (bodies, _) = build(source);
+    let fill = bodies
+        .iter()
+        .find(|body| body.name == "fill")
+        .expect("fill");
+    let names = call_names(fill);
+    assert!(
+        !names.iter().any(|name| name == "gos_rt_arena_push"),
+        "strings built only for a panic must not region the loop: {names:?}"
+    );
+}
+
+#[test]
 fn nested_nonescaping_block_gets_one_automatic_region() {
     let source = r"
 enum Node { Leaf(i64), Pair(Node, Node) }

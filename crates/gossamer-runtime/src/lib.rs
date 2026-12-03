@@ -58,13 +58,41 @@ struct SamplingAllocator;
 #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
 const MI_BLOCK_ALIGN: usize = std::mem::size_of::<usize>();
 
+/// Whether a new block of `layout` is a mapping of its own: one at least the
+/// size the runtime maps its large buffers at, aligned no wider than a mapped
+/// buffer is. Such a block grows in place through `realloc`, its untouched
+/// capacity costs no memory, and a freed one waits in the same cache that
+/// serves the runtime's own large buffers, so a program that builds large
+/// buffers in turn reuses one set of pages instead of leaving each freed
+/// block resident for the allocator's purge delay.
 #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
-// SAFETY: every method forwards to mimalloc, which upholds the
-// `GlobalAlloc` contract; the sampling hook only reads the layout size.
+#[inline]
+fn takes_mapping(size: usize, align: usize) -> bool {
+    align <= crate::c_abi::vec::mapped::BUFFER_ALIGN && crate::c_abi::vec::mapped::is_mapped(size)
+}
+
+/// Whether the live block at `ptr`, allocated `size` bytes, is a mapping of
+/// its own. A block of a mapped size can still be mimalloc's (zeroed, or
+/// aligned wider than a mapping), so the size alone does not say.
+#[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
+#[inline]
+fn is_mapped_block(ptr: *const u8, size: usize) -> bool {
+    crate::c_abi::vec::mapped::is_mapped(size)
+        // SAFETY: mimalloc answers from its segment map without touching `ptr`.
+        && !unsafe { libmimalloc_sys::mi_is_in_heap_region(ptr.cast()) }
+}
+
+#[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
+// SAFETY: every method forwards to mimalloc or to the runtime's mapped
+// buffers, which uphold the `GlobalAlloc` contract; `dealloc` and `realloc`
+// send a block back to the one that made it. The sampling hook only reads the
+// layout size.
 unsafe impl std::alloc::GlobalAlloc for SamplingAllocator {
     #[inline]
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        let ptr = if layout.align() <= MI_BLOCK_ALIGN {
+        let ptr = if takes_mapping(layout.size(), layout.align()) {
+            crate::c_abi::vec::mapped::try_map(layout.size(), false).unwrap_or(std::ptr::null_mut())
+        } else if layout.align() <= MI_BLOCK_ALIGN {
             // SAFETY: every mimalloc block satisfies a word alignment.
             unsafe { libmimalloc_sys::mi_malloc(layout.size()) }.cast::<u8>()
         } else {
@@ -79,6 +107,12 @@ unsafe impl std::alloc::GlobalAlloc for SamplingAllocator {
 
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        if is_mapped_block(ptr, layout.size()) {
+            // SAFETY: a mapped block is a buffer `mapped::try_map` or
+            // `try_remap` answered, and the caller gives it up.
+            unsafe { crate::c_abi::vec::mapped::unmap_from_allocator(ptr) };
+            return;
+        }
         // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract.
         unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) }
     }
@@ -100,7 +134,25 @@ unsafe impl std::alloc::GlobalAlloc for SamplingAllocator {
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
-        let out = if layout.align() <= MI_BLOCK_ALIGN {
+        let old_size = layout.size();
+        let out = if is_mapped_block(ptr, old_size) {
+            if new_size >= old_size {
+                // SAFETY: `ptr` is a live mapped block of `old_size` bytes,
+                // left live when the growth fails.
+                unsafe { crate::c_abi::vec::mapped::try_remap(ptr, old_size, new_size) }
+                    .unwrap_or(std::ptr::null_mut())
+            } else if crate::c_abi::vec::mapped::is_mapped(new_size) {
+                // A mapping shrunk to a size still mapped keeps its pages; its
+                // free reads the mapping's own length.
+                ptr
+            } else {
+                // SAFETY: `relocate` takes the caller's contract.
+                unsafe { relocate(ptr, old_size, new_size, layout.align()) }
+            }
+        } else if new_size > old_size && takes_mapping(new_size, layout.align()) {
+            // SAFETY: `relocate` takes the caller's contract.
+            unsafe { relocate(ptr, old_size, new_size, layout.align()) }
+        } else if layout.align() <= MI_BLOCK_ALIGN {
             // SAFETY: `ptr` is a live mimalloc block and every block it
             // hands back satisfies a word alignment.
             unsafe { libmimalloc_sys::mi_realloc(ptr.cast(), new_size) }.cast::<u8>()
@@ -113,6 +165,39 @@ unsafe impl std::alloc::GlobalAlloc for SamplingAllocator {
         }
         out
     }
+}
+
+/// Moves the live block at `ptr` of `old_size` bytes into a new block of
+/// `new_size` bytes made as the global allocator's `alloc` would make it,
+/// freeing the old one; null, with `ptr` still live, when no new block can be
+/// had.
+///
+/// # Safety
+///
+/// `ptr` is a live block of this allocator of `old_size` bytes at `align`,
+/// unused after a non-null answer.
+#[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
+unsafe fn relocate(ptr: *mut u8, old_size: usize, new_size: usize, align: usize) -> *mut u8 {
+    use std::alloc::GlobalAlloc;
+    // SAFETY: `GlobalAlloc::realloc`'s contract makes `new_size` with `align` a
+    // valid layout, and `old_size` the one `ptr` was made with.
+    let (new_layout, old_layout) = unsafe {
+        (
+            std::alloc::Layout::from_size_align_unchecked(new_size, align),
+            std::alloc::Layout::from_size_align_unchecked(old_size, align),
+        )
+    };
+    // SAFETY: a non-zero layout, as `realloc`'s contract guarantees.
+    let out = unsafe { GLOBAL_ALLOCATOR.alloc(new_layout) };
+    if !out.is_null() {
+        // SAFETY: both blocks are live and distinct, and each holds at least
+        // the bytes copied.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr, out, old_size.min(new_size));
+            GLOBAL_ALLOCATOR.dealloc(ptr, old_layout);
+        }
+    }
+    out
 }
 
 // mimalloc's `mi_option_arena_eager_commit` (4), `mi_option_purge_delay`
@@ -546,7 +631,7 @@ mod allocator_tests {
         if std::env::var_os("MIMALLOC_OS_TAG").is_none() {
             assert_eq!(
                 tag_default,
-                i64::from(super::HEAP_VM_TAG),
+                super::HEAP_VM_TAG,
                 "the heap is tagged as the program's own before main",
             );
         }
@@ -622,5 +707,47 @@ mod allocator_tests {
             None,
             "with no purge delay every mark collects"
         );
+    }
+}
+
+#[cfg(all(
+    test,
+    any(unix, windows),
+    not(any(tsan, miri, fuzzing, target_arch = "wasm32"))
+))]
+mod mapped_allocation_tests {
+    use super::is_mapped_block;
+    use crate::c_abi::vec::mapped::MAPPED_BYTES;
+
+    /// A large `Vec` the runtime's own code grows is a mapping of its own,
+    /// grown in place with its contents kept, and goes back to mimalloc once
+    /// it shrinks below the mapped size.
+    #[test]
+    fn a_large_rust_buffer_grows_as_a_mapping_and_shrinks_back_to_the_allocator() {
+        let mut v: Vec<u64> = Vec::with_capacity(MAPPED_BYTES / 8);
+        assert!(is_mapped_block(v.as_ptr().cast(), v.capacity() * 8));
+        v.extend(0..(MAPPED_BYTES as u64 / 8) * 3);
+        assert!(is_mapped_block(v.as_ptr().cast(), v.capacity() * 8));
+        assert!(v.iter().enumerate().all(|(i, &x)| x == i as u64));
+        v.truncate(16);
+        v.shrink_to_fit();
+        assert!(!is_mapped_block(v.as_ptr().cast(), v.capacity() * 8));
+        assert_eq!(v, (0..16).collect::<Vec<u64>>());
+    }
+
+    /// A small buffer that grows past the mapped size moves into a mapping,
+    /// and a zeroed one of that size stays with mimalloc, which hands out
+    /// zeroed pages already.
+    #[test]
+    fn a_buffer_crossing_the_mapped_size_moves_and_a_zeroed_one_stays() {
+        let mut v: Vec<u8> = b"keep me".to_vec();
+        v.resize(MAPPED_BYTES * 2, 7);
+        assert!(is_mapped_block(v.as_ptr(), v.capacity()));
+        assert_eq!(&v[..7], b"keep me");
+        assert!(v[7..].iter().all(|&b| b == 7));
+
+        let zeroed = vec![0u8; MAPPED_BYTES * 2];
+        assert!(!is_mapped_block(zeroed.as_ptr(), zeroed.capacity()));
+        assert!(zeroed.iter().all(|&b| b == 0));
     }
 }

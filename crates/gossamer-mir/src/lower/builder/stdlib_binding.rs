@@ -862,7 +862,7 @@ impl<'a> Builder<'a> {
         };
         let elem_ty = *elem;
         let len_val = len.to_usize();
-        let elem_bytes = self.elem_bytes_of(elem_ty);
+        let elem_bytes = self.array_copy_elem_bytes(elem_ty);
         let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
         let elem_bytes_local = self.fresh(i64_ty);
         self.emit_assign(
@@ -890,6 +890,20 @@ impl<'a> Builder<'a> {
         });
         self.set_current(next);
         vec_local
+    }
+
+    /// The element width `gos_rt_vec_from_arr` copies an array of `elem`
+    /// at. An `f32` slot holds the word compiled code carries for it, the
+    /// `f64` holding its value, so the copy keeps whole words and the vector
+    /// is narrowed where it gets its element type
+    /// (`insert_narrow_vec_settles`); any other element packs from the low
+    /// bytes of its slot.
+    fn array_copy_elem_bytes(&self, elem: Ty) -> u32 {
+        if self.tcx.vec_packs_f32(elem) {
+            8
+        } else {
+            self.elem_bytes_of(elem)
+        }
     }
 
     /// Converts the fixed array `raw` to a `Vec` of the same elements, as a
@@ -923,7 +937,7 @@ impl<'a> Builder<'a> {
         self.emit_assign(
             Place::local(elem_bytes_local),
             Rvalue::Use(Operand::Const(ConstValue::Int(i128::from(
-                self.elem_bytes_of(elem_ty),
+                self.array_copy_elem_bytes(elem_ty),
             )))),
             span,
         );
@@ -960,21 +974,28 @@ impl<'a> Builder<'a> {
     /// view, so its header goes in a slot of this frame rather than on the
     /// heap; its release is then a no-op.
     ///
-    /// A vector of one-byte elements holds them packed, which no view over
-    /// an array's one-word slots can be, so such an array is copied into a
-    /// vector of its own instead.
+    /// A vector of elements narrower than a word holds them packed, which no
+    /// view over an array's one-word slots can be, so such an array is copied
+    /// into a vector of its own instead. With `writes` set the borrow is
+    /// mutable, and the call the copy is handed to stores it back into the
+    /// array (see `array_write_backs`).
     pub(crate) fn coerce_borrow_array_to_vec(
         &mut self,
         raw: Local,
         elem_ty: Ty,
         len: gossamer_types::ArrayLen,
         frame: bool,
+        writes: bool,
         span: Span,
     ) -> Local {
         use gossamer_types::TyKind;
         let elem_bytes = self.elem_bytes_of(elem_ty);
-        if elem_bytes == 1 {
-            return self.coerce_array_to_vec(raw, elem_ty, len, span);
+        if elem_bytes < 8 {
+            let copy = self.coerce_array_to_vec(raw, elem_ty, len, span);
+            if writes {
+                self.array_write_backs.insert(copy, (copy, raw));
+            }
+            return copy;
         }
         let len = len.to_usize();
         let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);

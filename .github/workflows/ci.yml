@@ -391,6 +391,15 @@ jobs:
       - uses: ./.github/actions/rust-test-setup
         with:
           cache-key: debug
+      # The Clippy job lints Linux code only; code under a macOS or Windows
+      # `cfg` is linted where it compiles.
+      - name: Lint OS-sensitive libraries
+        shell: bash
+        run: |
+          rustup component add clippy
+          "$CARGO_BIN" clippy --all-targets \
+            -p gossamer-runtime -p gossamer-sched -p gossamer-coro -p gossamer-std \
+            -- -D warnings
       - name: Test OS-sensitive libraries
         shell: bash
         env:

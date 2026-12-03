@@ -1285,90 +1285,139 @@ pub(crate) fn read_packed_elements_by_value(body: &mut Body, tcx: &gossamer_type
     }
 }
 
-/// Tags each vector of `i8`, `i16`, or `i32` a runtime call answers as
-/// signed (`gos_rt_vec_mark_signed_elems`), so the runtime reads its narrow
-/// elements with their sign. A vector compiled code constructs carries the
-/// kind from its constructor and one a user function answers was tagged where
-/// it was built; this covers the vectors a runtime shim builds at the width
-/// compiled code hands it. The marker writes only a vector not yet tagged.
-pub(crate) fn insert_signed_vec_marks(
+/// Settles each vector a runtime call answers whose element type packs
+/// narrower than a word (`gos_rt_vec_settle_narrow`): runtime shims carry
+/// scalars as words, so one may build such a vector a word per element, and
+/// compiled code indexes it at the element type's own width. The settle
+/// also tags a signed element type, so the runtime reads it with its sign. A
+/// vector compiled code builds is packed from its constructor and one a user
+/// function answers was settled where it was built, so the settle finds
+/// nothing to do for either.
+pub(crate) fn insert_narrow_vec_settles(
     body: &mut Body,
     tcx: &gossamer_types::TyCtxt,
     user_fn_names: &std::collections::HashSet<String>,
 ) {
+    use gossamer_abi::narrow_elem;
     use gossamer_types::{IntTy, TyKind};
-    let narrow_signed = |l: Local| -> bool {
-        body.locals.get(l.0 as usize).is_some_and(|decl| {
-            matches!(
-                tcx.kind_of(decl.ty),
-                TyKind::Vec(e) | TyKind::Slice(e)
-                    if matches!(tcx.kind_of(*e), TyKind::Int(IntTy::I8 | IntTy::I16 | IntTy::I32))
-            )
+    let packing = |l: Local| -> Option<(i64, i64)> {
+        let decl = body.locals.get(l.0 as usize)?;
+        let (TyKind::Vec(e) | TyKind::Slice(e)) = tcx.kind_of(decl.ty) else {
+            return None;
+        };
+        let e = *e;
+        if tcx.vec_packs_f32(e) {
+            return Some((4, narrow_elem::F32));
+        }
+        if let Some((width, signed)) = tcx.vec_narrow_scalar(e) {
+            let kind = if signed {
+                narrow_elem::SIGNED
+            } else {
+                narrow_elem::UNSIGNED
+            };
+            return Some((i64::from(width), kind));
+        }
+        matches!(tcx.kind_of(e), TyKind::Bool | TyKind::Int(IntTy::U8))
+            .then_some((1, narrow_elem::UNSIGNED))
+    };
+    // A borrowed array view addresses the array's own one-word slots.
+    let settles = |name: &str| {
+        !user_fn_names.contains(name)
+            && !matches!(name, "gos_rt_vec_borrow_arr" | "gos_rt_vec_borrow_arr_into")
+    };
+    // A call reading an element out of a typed container (an index, a pop,
+    // a map or `Option` read) answers a value compiled code already holds
+    // settled: the result's type is a direct type argument of an argument's.
+    let reads_element = |args: &[Operand], dest: Local| -> bool {
+        let dest_ty = body.locals[dest.0 as usize].ty;
+        args.iter().any(|arg| {
+            let Operand::Copy(place) = arg else {
+                return false;
+            };
+            if !place.projection.is_empty() {
+                return false;
+            }
+            let mut ty = body.locals[place.local.0 as usize].ty;
+            while let TyKind::Ref { inner, .. } = tcx.kind_of(ty) {
+                ty = *inner;
+            }
+            match tcx.kind_of(ty) {
+                TyKind::Vec(e) | TyKind::Slice(e) | TyKind::Array { elem: e, .. } => *e == dest_ty,
+                TyKind::HashMap { key, value, .. } => *key == dest_ty || *value == dest_ty,
+                TyKind::Adt { substs, .. } => substs.types().contains(&dest_ty),
+                _ => false,
+            }
         })
     };
-    let runtime_call = |name: &str| !user_fn_names.contains(name);
-    let mut stmt_marks: Vec<(usize, usize, Local)> = Vec::new();
-    let mut head_marks: Vec<(usize, Local)> = Vec::new();
+    let mut stmt_settles: Vec<(usize, usize, Local, (i64, i64))> = Vec::new();
+    let mut head_settles: Vec<(usize, Local, (i64, i64))> = Vec::new();
     for (bi, block) in body.blocks.iter().enumerate() {
         for (si, stmt) in block.stmts.iter().enumerate() {
             if let StatementKind::Assign {
                 place,
-                rvalue: Rvalue::CallIntrinsic { name, .. },
+                rvalue: Rvalue::CallIntrinsic { name, args },
             } = &stmt.kind
                 && place.projection.is_empty()
-                && runtime_call(name)
-                && narrow_signed(place.local)
+                && settles(name)
+                && !reads_element(args, place.local)
+                && let Some(p) = packing(place.local)
             {
-                stmt_marks.push((bi, si + 1, place.local));
+                stmt_settles.push((bi, si + 1, place.local, p));
             }
         }
         if let Terminator::Call {
             callee: Operand::Const(ConstValue::Str(name)),
+            args,
             destination,
             target: Some(t),
-            ..
         } = &block.terminator
             && destination.projection.is_empty()
-            && runtime_call(name)
-            && narrow_signed(destination.local)
+            && settles(name)
+            && !reads_element(args, destination.local)
+            && let Some(p) = packing(destination.local)
         {
-            head_marks.push((t.0 as usize, destination.local));
+            head_settles.push((t.0 as usize, destination.local, p));
         }
     }
-    if stmt_marks.is_empty() && head_marks.is_empty() {
+    if stmt_settles.is_empty() && head_settles.is_empty() {
         return;
     }
     let unit_ty = tcx.unit_interned().unwrap_or(body.locals[0].ty);
-    let mark = |body: &mut Body, l: Local, span: gossamer_lex::Span| -> Statement {
-        let dest = Local(u32::try_from(body.locals.len()).expect("local overflow"));
-        body.locals.push(LocalDecl {
-            ty: unit_ty,
-            debug_name: None,
-            mutable: false,
-            region: false,
-        });
-        Statement {
-            kind: StatementKind::Assign {
-                place: Place::local(dest),
-                rvalue: Rvalue::CallIntrinsic {
-                    name: "gos_rt_vec_mark_signed_elems",
-                    args: vec![Operand::Copy(Place::local(l))],
+    let settle =
+        |body: &mut Body, l: Local, (width, kind): (i64, i64), span: gossamer_lex::Span| {
+            let dest = Local(u32::try_from(body.locals.len()).expect("local overflow"));
+            body.locals.push(LocalDecl {
+                ty: unit_ty,
+                debug_name: None,
+                mutable: false,
+                region: false,
+            });
+            Statement {
+                kind: StatementKind::Assign {
+                    place: Place::local(dest),
+                    rvalue: Rvalue::CallIntrinsic {
+                        name: "gos_rt_vec_settle_narrow",
+                        args: vec![
+                            Operand::Copy(Place::local(l)),
+                            Operand::Const(ConstValue::Int(i128::from(width))),
+                            Operand::Const(ConstValue::Int(i128::from(kind))),
+                        ],
+                    },
                 },
-            },
-            span,
-            inlined: None,
-        }
-    };
+                span,
+                inlined: None,
+            }
+        };
     // Descending gaps keep the earlier indices of a block valid.
-    stmt_marks.sort_by_key(|m| std::cmp::Reverse((m.0, m.1)));
-    for (bi, gap, l) in stmt_marks {
+    stmt_settles.sort_by_key(|m| std::cmp::Reverse((m.0, m.1)));
+    for (bi, gap, l, p) in stmt_settles {
         let span = body.blocks[bi].span;
-        let stmt = mark(body, l, span);
+        let stmt = settle(body, l, p, span);
         body.blocks[bi].stmts.insert(gap, stmt);
     }
-    for (bi, l) in head_marks {
+    for (bi, l, p) in head_settles {
         let span = body.blocks[bi].span;
-        let stmt = mark(body, l, span);
+        let stmt = settle(body, l, p, span);
         body.blocks[bi].stmts.insert(0, stmt);
     }
 }
