@@ -96,17 +96,17 @@ pub const DATABASE_SQL: StdModule = StdModule {
         StdItem {
             name: "Conn",
             kind: StdItemKind::Type,
-            doc: "Open database connection. `prepare`, `execute`, `query`, `query_each`, `begin`, `begin_with`, `ping`, `execute_many`, `execute_ctx`, `query_ctx`, `interrupt`, `close` (closing sweeps any cursors still open on the connection).",
+            doc: "Open database connection. `prepare`, `execute`, `query`, `query_each`, `begin`, `begin_with`, `ping`, `set_busy_timeout`, `interrupt`, `copy_in`, `copy_out`, `listen`, `unlisten`, `poll_notification`, `close` (closing sweeps any cursors still open on the connection). `copy_*`, `listen`, `unlisten`, and `poll_notification` answer an error on a driver without them.",
         },
         StdItem {
             name: "Tx",
             kind: StdItemKind::Type,
-            doc: "Active transaction. `commit`, `rollback`, `savepoint`, `release_savepoint`, `rollback_to_savepoint`, `execute`.",
+            doc: "Active transaction. `commit`, `rollback`, `execute`, `execute_params`, `query`, `savepoint`, `release_savepoint`, `rollback_to_savepoint`.",
         },
         StdItem {
             name: "Stmt",
             kind: StdItemKind::Type,
-            doc: "Prepared statement.",
+            doc: "Prepared statement. `execute`, `query`, `close`.",
         },
         StdItem {
             name: "Rows",
@@ -116,7 +116,7 @@ pub const DATABASE_SQL: StdModule = StdModule {
         StdItem {
             name: "Row",
             kind: StdItemKind::Type,
-            doc: "Current row inside a `Rows` walk; valid until the cursor advances or closes. Typed `get_i64`, `get_f64`, `get_bool`, `get_text`, `get_blob` plus `get_opt_*` and `is_null`.",
+            doc: "Current row inside a `Rows` walk; valid until the cursor advances or closes. Typed `get_i64`, `get_f64`, `get_bool`, `get_text`, `get_blob` plus `get_opt_*`, `is_null`, and `width` (its column count).",
         },
         StdItem {
             name: "Value",
@@ -136,7 +136,7 @@ pub const DATABASE_SQL: StdModule = StdModule {
         StdItem {
             name: "Pool",
             kind: StdItemKind::Type,
-            doc: "Connection pool. `new`, `fill`, `get` (blocks up to `acquire_timeout`), `len`. Cheap to clone.",
+            doc: "Connection pool from `pool_open` / `pool_open_with`. `acquire` (blocks up to the acquire timeout), `live`, `idle`, `close_idle`. Cheap to clone.",
         },
         StdItem {
             name: "PoolConfig",

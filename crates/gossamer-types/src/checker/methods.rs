@@ -1200,8 +1200,8 @@ impl TypeChecker<'_> {
         true
     }
 
-    /// Rejects `x.nowhere()` on a scalar receiver. A scalar declares no
-    /// methods of its own: the surface it answers is the `math` row set,
+    /// Rejects `x.nowhere()` on a scalar or `()` receiver. Neither declares
+    /// methods of its own: the surface a scalar answers is the `math` row set,
     /// the conversions, and a `use` that binds the name as a free value.
     /// Anything else has no binding on any tier and can only fail at run
     /// time, so it is named here instead.
@@ -1219,7 +1219,9 @@ impl TypeChecker<'_> {
         if !literal
             && !matches!(
                 self.tcx.kind(resolved),
-                Some(TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char)
+                Some(
+                    TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::Unit
+                )
             )
         {
             return false;

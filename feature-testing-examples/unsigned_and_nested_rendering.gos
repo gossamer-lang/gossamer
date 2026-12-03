@@ -8,6 +8,8 @@
 // Option and Result ordering; and a Vec or a u64 reached through a type
 // parameter - a generic struct field rendered by its derived Debug, a generic
 // function's format site, a Map value, a Vec element, and an Option payload.
+// Vecs nested a dozen deep keep their spelling, their u64 and f32 leaves,
+// and a user `Display` at the bottom.
 use std::{iter, sort}
 use std::collections::Deque
 
@@ -15,6 +17,12 @@ struct Account { id: u64, history: Vec<u64> }
 
 #[derive(Debug)]
 struct Wrap<T> { value: T, tag: i64 }
+
+struct Pin { n: i64 }
+
+impl Display for Pin {
+    fn fmt(&self) -> String { f"pin{self.n}" }
+}
 
 fn show<T>(v: T) -> String { format("{:?}", v) }
 
@@ -131,4 +139,8 @@ fn main() {
     println("generic map value {:?}", boxes)
     let listed = #[Wrap { value: #[3], tag: 1 }]
     println("generic vec element {:?} option payload {:?}", listed, Some(Wrap { value: #[4], tag: 2 }))
+    let deep = #[#[#[#[#[#[#[#[#[#[#[#[(big, 1.5f32)]]]]]]]]]]]]
+    println("deep {}", deep)
+    let deep_pin = #[#[#[#[#[#[#[#[#[#[#[Pin { n: 1 }]]]]]]]]]]]
+    println("deep display {}", deep_pin)
 }

@@ -153,6 +153,10 @@ fn push_desc(
     params: &[gossamer_types::Ty],
 ) {
     use gossamer_types::TyKind;
+    // `depth` counts the structs whose fields are expanded on the way here:
+    // that expansion is the only step a recursive type repeats forever, while
+    // sequences, tuples, maps, and carriers nest only as far as the type is
+    // written.
     if depth > 8 {
         out.push(uint_desc::NONE);
         return;
@@ -173,7 +177,7 @@ fn push_desc(
     }
     match tcx.kind(peeled) {
         Some(TyKind::Param { idx, .. }) => match params.get(idx.0 as usize) {
-            Some(arg) => push_desc(tcx, *arg, out, depth + 1, walk, &[]),
+            Some(arg) => push_desc(tcx, *arg, out, depth, walk, &[]),
             None => out.push(uint_desc::NONE),
         },
         // A `Vec` renders in its own spelling; a fixed array and a slice
@@ -181,12 +185,12 @@ fn push_desc(
         Some(TyKind::Vec(elem)) => {
             let elem = *elem;
             out.push(uint_desc::VEC);
-            push_desc(tcx, elem, out, depth + 1, walk, params);
+            push_desc(tcx, elem, out, depth, walk, params);
         }
         Some(TyKind::Slice(elem) | TyKind::Array { elem, .. }) => {
             let elem = *elem;
             out.push(uint_desc::SEQ);
-            push_desc(tcx, elem, out, depth + 1, walk, params);
+            push_desc(tcx, elem, out, depth, walk, params);
         }
         Some(TyKind::Tuple(elems)) => {
             let elems = elems.clone();
@@ -197,14 +201,14 @@ fn push_desc(
             out.push(uint_desc::TUPLE);
             out.push(arity);
             for elem in elems {
-                push_desc(tcx, elem, out, depth + 1, walk, params);
+                push_desc(tcx, elem, out, depth, walk, params);
             }
         }
         Some(TyKind::HashMap { key, value, .. }) => {
             let (key, value) = (*key, *value);
             out.push(uint_desc::MAP);
-            push_desc(tcx, key, out, depth + 1, walk, params);
-            push_desc(tcx, value, out, depth + 1, walk, params);
+            push_desc(tcx, key, out, depth, walk, params);
+            push_desc(tcx, value, out, depth, walk, params);
         }
         // `Option` and `Result` are the sentinel Adts `u32::MAX - 1` and
         // `u32::MAX`; a `Set` / `BTreeSet` is `u32::MAX - 7` / `- 18`.
@@ -212,7 +216,7 @@ fn push_desc(
             let payload = substs.types().first().copied();
             out.push(uint_desc::OPTION);
             match payload {
-                Some(payload) => push_desc(tcx, payload, out, depth + 1, walk, params),
+                Some(payload) => push_desc(tcx, payload, out, depth, walk, params),
                 None => out.push(uint_desc::NONE),
             }
         }
@@ -222,7 +226,7 @@ fn push_desc(
             out.push(uint_desc::RESULT);
             for arm in [ok, err] {
                 match arm {
-                    Some(arm) => push_desc(tcx, arm, out, depth + 1, walk, params),
+                    Some(arm) => push_desc(tcx, arm, out, depth, walk, params),
                     None => out.push(uint_desc::NONE),
                 }
             }
@@ -236,7 +240,7 @@ fn push_desc(
             let elem = substs.types().first().copied();
             out.push(uint_desc::CONTAINER);
             match elem {
-                Some(elem) => push_desc(tcx, elem, out, depth + 1, walk, params),
+                Some(elem) => push_desc(tcx, elem, out, depth, walk, params),
                 None => out.push(uint_desc::NONE),
             }
         }
@@ -273,7 +277,7 @@ fn push_set_render_desc(
 ) {
     let mut elem_desc = Vec::new();
     match elem {
-        Some(elem) => push_desc(tcx, elem, &mut elem_desc, depth + 1, walk, params),
+        Some(elem) => push_desc(tcx, elem, &mut elem_desc, depth, walk, params),
         None => elem_desc.push(uint_desc::NONE),
     }
     if elem_desc.iter().any(|b| *b != uint_desc::NONE) {

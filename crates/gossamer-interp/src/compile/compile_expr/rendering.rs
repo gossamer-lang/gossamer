@@ -129,7 +129,7 @@ impl<'tcx> FnBuilder<'tcx> {
         // elements the same way, at any depth. The value carries its type
         // name at run time, so the walk resolves each element's method
         // itself; this only decides whether the walk is worth entering.
-        if !self.ty_contains_user_rendering(self.static_ty(arg), 0, method) {
+        if !self.ty_contains_user_rendering(self.static_ty(arg), method) {
             return Ok(None);
         }
         let idx = self.global_idx("__render_display");
@@ -165,7 +165,7 @@ impl<'tcx> FnBuilder<'tcx> {
         // knows both, and hands over `Variant=Type::method` lines for every
         // enum nested in the operand.
         let mut aliases = String::new();
-        self.collect_variant_rendering_aliases(self.static_ty(arg), 0, method, &mut aliases);
+        self.collect_variant_rendering_aliases(self.static_ty(arg), method, &mut aliases);
         let alias_reg = self.alloc_reg();
         let const_idx = self.const_idx(
             ConstKey::String(aliases.clone()),
@@ -218,16 +218,7 @@ impl<'tcx> FnBuilder<'tcx> {
     /// Appends one `Variant=Type::method` line per variant of every enum
     /// nested in `ty` whose own type supplies a rendering, so the runtime
     /// walk can resolve a variant value back to its enum.
-    fn collect_variant_rendering_aliases(
-        &self,
-        ty: Ty,
-        depth: u32,
-        method: &str,
-        out: &mut String,
-    ) {
-        if depth > 8 {
-            return;
-        }
+    fn collect_variant_rendering_aliases(&self, ty: Ty, method: &str, out: &mut String) {
         let mut resolved = ty;
         while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(resolved) {
             resolved = *inner;
@@ -246,21 +237,21 @@ impl<'tcx> FnBuilder<'tcx> {
                     }
                 }
                 for arg in substs.types() {
-                    self.collect_variant_rendering_aliases(arg, depth + 1, method, out);
+                    self.collect_variant_rendering_aliases(arg, method, out);
                 }
             }
             Some(TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. }) => {
-                self.collect_variant_rendering_aliases(*elem, depth + 1, method, out);
+                self.collect_variant_rendering_aliases(*elem, method, out);
             }
             Some(TyKind::Tuple(elems)) => {
                 for elem in elems.clone() {
-                    self.collect_variant_rendering_aliases(elem, depth + 1, method, out);
+                    self.collect_variant_rendering_aliases(elem, method, out);
                 }
             }
             Some(TyKind::HashMap { key, value, .. }) => {
                 let (key, value) = (*key, *value);
-                self.collect_variant_rendering_aliases(key, depth + 1, method, out);
-                self.collect_variant_rendering_aliases(value, depth + 1, method, out);
+                self.collect_variant_rendering_aliases(key, method, out);
+                self.collect_variant_rendering_aliases(value, method, out);
             }
             _ => {}
         }
@@ -268,13 +259,9 @@ impl<'tcx> FnBuilder<'tcx> {
 
     /// Whether `ty`, or a type nested inside it, supplies its own rendering
     /// for this channel.
-    fn ty_contains_user_rendering(&self, ty: Ty, depth: u32, method: &str) -> bool {
-        // A recursive type would otherwise walk forever; a rendering method
-        // that only appears below this many levels is rare enough that the
-        // synthesized form is the honest answer.
-        if depth > 8 {
-            return false;
-        }
+    /// The walk follows type arguments, never a struct's fields, so it ends
+    /// where the written type does.
+    fn ty_contains_user_rendering(&self, ty: Ty, method: &str) -> bool {
         let mut resolved = ty;
         while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(resolved) {
             resolved = *inner;
@@ -284,22 +271,22 @@ impl<'tcx> FnBuilder<'tcx> {
         }
         match self.tcx.kind(resolved) {
             Some(TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. }) => {
-                self.ty_contains_user_rendering(*elem, depth + 1, method)
+                self.ty_contains_user_rendering(*elem, method)
             }
             Some(TyKind::Tuple(elems)) => elems
                 .clone()
                 .iter()
-                .any(|elem| self.ty_contains_user_rendering(*elem, depth + 1, method)),
+                .any(|elem| self.ty_contains_user_rendering(*elem, method)),
             Some(TyKind::HashMap { key, value, .. }) => {
                 let (key, value) = (*key, *value);
-                self.ty_contains_user_rendering(key, depth + 1, method)
-                    || self.ty_contains_user_rendering(value, depth + 1, method)
+                self.ty_contains_user_rendering(key, method)
+                    || self.ty_contains_user_rendering(value, method)
             }
             Some(TyKind::Adt { substs, .. }) => substs
                 .types()
                 .clone()
                 .into_iter()
-                .any(|arg| self.ty_contains_user_rendering(arg, depth + 1, method)),
+                .any(|arg| self.ty_contains_user_rendering(arg, method)),
             _ => false,
         }
     }
