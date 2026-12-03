@@ -2000,7 +2000,14 @@ impl<'a> Builder<'a> {
                         if matches!(self.tcx.kind_of(expected), TyKind::Ref { .. }) {
                             // The receiver is parameter 0 of the summary.
                             let frame = Self::frame_view_ok(callee_effects, index + 1);
-                            self.coerce_borrow_array_to_vec(a, elem, len, frame, span)
+                            let writes = matches!(
+                                self.tcx.kind_of(expected),
+                                TyKind::Ref {
+                                    mutability: gossamer_types::Mutbl::Mut,
+                                    ..
+                                }
+                            );
+                            self.coerce_borrow_array_to_vec(a, elem, len, frame, writes, span)
                         } else {
                             self.coerce_array_to_vec(a, elem, len, span)
                         }

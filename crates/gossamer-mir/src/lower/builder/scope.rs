@@ -419,6 +419,23 @@ impl<'a> Builder<'a> {
                 },
                 _ => None,
             };
+            let write_backs: Vec<(BlockId, Local, Local)> = match &terminator {
+                Terminator::Call {
+                    args,
+                    target: Some(target),
+                    ..
+                } if !self.array_write_backs.is_empty() => args
+                    .iter()
+                    .filter_map(|arg| match arg {
+                        Operand::Copy(place) if place.projection.is_empty() => {
+                            self.array_write_backs.remove(&place.local)
+                        }
+                        _ => None,
+                    })
+                    .map(|(copy, array)| (*target, copy, array))
+                    .collect(),
+                _ => Vec::new(),
+            };
             if let Terminator::Call {
                 callee: Operand::Const(ConstValue::Str(name)),
                 args,
@@ -469,6 +486,25 @@ impl<'a> Builder<'a> {
                             local: ref_local,
                             projection: vec![crate::ir::Projection::Deref],
                         })),
+                    },
+                    span,
+                    inlined: None,
+                };
+                self.blocks[target.0 as usize].stmts.insert(0, stmt);
+            }
+            for (target, copy, array) in write_backs {
+                let unit = self.tcx.unit();
+                let dest = self.fresh(unit);
+                let stmt = crate::ir::Statement {
+                    kind: crate::ir::StatementKind::Assign {
+                        place: Place::local(dest),
+                        rvalue: Rvalue::CallIntrinsic {
+                            name: "gos_rt_vec_store_to_arr",
+                            args: vec![
+                                Operand::Copy(Place::local(copy)),
+                                Operand::Copy(Place::local(array)),
+                            ],
+                        },
                     },
                     span,
                     inlined: None,

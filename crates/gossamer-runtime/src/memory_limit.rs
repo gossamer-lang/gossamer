@@ -116,15 +116,15 @@ fn read_available_memory() -> Option<u64> {
     }
     // SAFETY: `vm_statistics64` is plain integers, for which all zeroes is a
     // value.
-    let mut stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
     let mut count = libc::HOST_VM_INFO64_COUNT;
     // SAFETY: `mach_host_self` takes no arguments and answers the host port;
-    // `stats` is a `vm_statistics64` of the `count` words the call fills.
+    // `vm` is a `vm_statistics64` of the `count` words the call fills.
     let status = unsafe {
         libc::host_statistics64(
             mach_host_self(),
             libc::HOST_VM_INFO64,
-            std::ptr::from_mut(&mut stats).cast(),
+            std::ptr::from_mut(&mut vm).cast(),
             &raw mut count,
         )
     };
@@ -133,7 +133,7 @@ fn read_available_memory() -> Option<u64> {
     }
     // SAFETY: `sysconf` reads a configuration value and touches no memory.
     let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
-    (u64::from(stats.free_count) + u64::from(stats.inactive_count)).checked_mul(page)
+    (u64::from(vm.free_count) + u64::from(vm.inactive_count)).checked_mul(page)
 }
 
 #[cfg(windows)]

@@ -118,6 +118,12 @@ pub(crate) struct Builder<'a> {
     /// a materialised slot; reloading the place from that slot after the call
     /// is what carries the callee's write back.
     pub(crate) mut_receiver_reloads: HashMap<Local, Local>,
+    /// Arrays a call borrows mutably through a packed copy, keyed by the
+    /// local the call is handed (the copy, or a window of it) and valued by
+    /// the copy and the array's storage. An array keeps one word per element
+    /// where a vector packs narrower elements, so the callee writes the copy
+    /// and the call's continuation stores it back into the array.
+    pub(crate) array_write_backs: HashMap<Local, (Local, Local)>,
     /// Locals bound to the *address* of a vec slot by a `&mut` for-loop.
     /// The slot of a heap-container element holds a pointer, so a method
     /// call on such a binding loads that pointer before dispatching, while

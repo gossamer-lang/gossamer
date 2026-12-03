@@ -38,6 +38,17 @@ pub const VEC_OWNER_OFFSET: u64 = 40;
 /// exists.
 pub const VEC_OWNER_MUTATION_GENERATION_OFFSET: u64 = 8;
 
+/// The element kinds `gos_rt_vec_settle_narrow` takes: how a one-word element
+/// narrows to the width its element type packs to.
+pub mod narrow_elem {
+    /// An unsigned integer, `char`, `bool`, or fieldless enum: its low bytes.
+    pub const UNSIGNED: i64 = 0;
+    /// A signed integer: its low bytes, read back sign-extended.
+    pub const SIGNED: i64 = 1;
+    /// An `f32`, carried in a word as the `f64` holding its value.
+    pub const F32: i64 = 2;
+}
+
 /// Tag byte introducing a nested tuple in a `gos_rt_tuple_format` /
 /// `gos_rt_tuple_cmp` tag stream. The next byte is the nested tuple's
 /// element count, followed by that many tags, recursively. A nested

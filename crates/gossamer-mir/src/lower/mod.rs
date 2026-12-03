@@ -876,7 +876,7 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
         insert_vec_elem_metas(body, tcx, &user_fn_names);
     }
     for_each_body(rest, tcx, |body, tcx| {
-        insert_signed_vec_marks(body, tcx, &user_fn_names);
+        insert_narrow_vec_settles(body, tcx, &user_fn_names);
         insert_early_releases(body, tcx);
         insert_copied_key_releases(body, tcx);
         drop_unread_map_insert_results(body, tcx);

@@ -1859,12 +1859,12 @@ impl<'a> Builder<'a> {
             match (lhs_arr, rhs_arr, lhs_vec, rhs_vec) {
                 (Some((elem, len)), None, None, Some(tag)) => {
                     let coerced =
-                        self.coerce_borrow_array_to_vec(lhs_local, elem, len, false, span);
+                        self.coerce_borrow_array_to_vec(lhs_local, elem, len, false, false, span);
                     return Some(self.lower_vec_eq(op, coerced, rhs_local, tag, span));
                 }
                 (None, Some((elem, len)), Some(tag), None) => {
                     let coerced =
-                        self.coerce_borrow_array_to_vec(rhs_local, elem, len, false, span);
+                        self.coerce_borrow_array_to_vec(rhs_local, elem, len, false, false, span);
                     return Some(self.lower_vec_eq(op, lhs_local, coerced, tag, span));
                 }
                 _ => {}
@@ -4765,11 +4765,15 @@ impl<'a> Builder<'a> {
             span,
         )?;
         let vec_local = match array_len {
-            Some(len) => self.coerce_borrow_array_to_vec(base_local, elem, len, false, span),
+            Some(len) => self.coerce_borrow_array_to_vec(base_local, elem, len, false, true, span),
             None => base_local,
         };
         let window_ty = self.tcx.intern(TyKind::Slice(elem));
         let dest = self.fresh(window_ty);
+        // The call handed the window stores its copy back into the array.
+        if let Some(write_back) = self.array_write_backs.remove(&vec_local) {
+            self.array_write_backs.insert(dest, write_back);
+        }
         let next = self.new_block(span);
         self.terminate(Terminator::Call {
             callee: Operand::Const(ConstValue::Str("gos_rt_vec_window".to_string())),
