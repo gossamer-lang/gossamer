@@ -3,7 +3,7 @@
 ## 0.87.3 - Leaner memory and HTTP hang-ups on macOS/FreeBSD
 
 - A string built by appending holds about its own length in memory: past a megabyte it grows in place, without storing unused capacity.
-- Large buffers the runtime makes for its own work, such as CSV tables and JSON or template output, are reused from one use to the next instead of staying resident after they are freed.
+- Large buffers the runtime makes for its own work, such as CSV tables and JSON or template output, are reused from one use to the next instead of staying resident after they are freed. A large block freed by a program or its Rust bindings goes back to the system once the allocator's purge delay passes, even in a program that has gone idle; a background thread, `gos-purge`, does this and stays parked while there is nothing to return.
 - In a native build, a `Vec` of `i32`, `u32`, `f32`, `char`, 16-bit integers, or small enums always stores its elements at their own width, so indexing, `swap`, and `pop` run as fast as on a `Vec` of `i64`. Vectors returned by map `keys()`/`values()`, set `to_vec()`, `collect()`, and decoders are now stored packed too.
 - An empty `Vec` no longer carries an inline buffer that goes unused once it grows, which cuts memory for programs holding many vectors (a graph's adjacency lists take about a quarter less).
 - A loop whose only allocation is the message of a `panic` (including the check behind a checked `as` cast) no longer pays for a per-iteration memory region, so such loops run several times faster.

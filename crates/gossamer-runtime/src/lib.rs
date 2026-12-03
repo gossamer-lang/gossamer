@@ -404,6 +404,13 @@ pub fn allocator_purge_delay() -> std::time::Duration {
     }
 }
 
+/// Starts the thread that returns freed large blocks to the kernel once the
+/// allocator's purge delay expires, so a process that frees memory and then
+/// waits does not keep it. Called once at startup, where a thread can be made.
+pub fn start_memory_purger() {
+    c_abi::vec::mapped::start_standing_purger();
+}
+
 /// Returns to the kernel the freed memory whose purge delay has expired,
 /// large vector buffers included.
 ///
