@@ -18,7 +18,7 @@ use rustc_hash::FxHashMap;
 use super::*;
 use kind_ops::{self, Kind};
 
-mod mapped;
+pub(crate) mod mapped;
 
 /// A vector returned on one branch remains this frame's on other branches.
 ///
@@ -817,7 +817,7 @@ pub(crate) fn alloc_box_vec(elem_bytes: u32, elem_kind: u8, cap: i64, len: i64) 
             return tail;
         }
     }
-    let (init_ptr, real_cap, flag) = if nests && cap == 0 {
+    let (init_ptr, real_cap, flag) = if cap == 0 {
         // Room comes from the first push, as a buffer of its own.
         (SyncRawPtr::NULL, 0, 0u8)
     } else if cap <= icap && !nests {
@@ -831,7 +831,7 @@ pub(crate) fn alloc_box_vec(elem_bytes: u32, elem_kind: u8, cap: i64, len: i64) 
         )
     };
     crate::c_abi::ledger::vec_inc();
-    if flag != 0 || nests {
+    if flag != 0 || nests || cap == 0 {
         let boxed = Box::new(GosVec {
             len,
             cap: real_cap,
@@ -2289,6 +2289,105 @@ pub unsafe extern "C" fn gos_rt_vec_mark_signed_elems(v: *mut GosVec) {
     if vec.elem_kind == vec_elem_kind::PRIMITIVE && matches!(vec.elem_bytes, 1 | 2 | 4) {
         vec.elem_kind = vec_elem_kind::SIGNED;
     }
+}
+
+/// Brings a vector whose element type packs to `width` bytes to that width,
+/// so compiled code indexes it at a constant stride. Runtime shims carry
+/// scalars as words and build such a vector with one word per element (an
+/// `f32` as the `f64` holding its value); compiled code calls this where the
+/// vector gets its element type. A vector already at `width` keeps its
+/// elements. Either way a signed element type tags the vector signed (see
+/// [`vec_elem_kind::SIGNED`]).
+///
+/// # Safety
+///
+/// `v` is null or a live `Vec` this frame holds.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_vec_settle_narrow(v: *mut GosVec, width: i64, kind: i64) {
+    if v.is_null() {
+        return;
+    }
+    // SAFETY: `v` is a handle from compiled code, checked non-null above.
+    let eb = unsafe { (*v).elem_bytes };
+    if i64::from(eb) == 8 && matches!(width, 1 | 2 | 4) {
+        // SAFETY: forwarded from the caller.
+        unsafe { vec_pack_words(v, width as usize, kind == gossamer_abi::narrow_elem::F32) };
+    }
+    // SAFETY: as above; the packing has finished writing the header.
+    let vec = unsafe { &mut *v };
+    let tag = match kind {
+        gossamer_abi::narrow_elem::SIGNED => vec_elem_kind::SIGNED,
+        gossamer_abi::narrow_elem::F32 => vec_elem_kind::F32,
+        _ => return,
+    };
+    if vec.elem_kind == vec_elem_kind::PRIMITIVE && i64::from(vec.elem_bytes) == width {
+        vec.elem_kind = tag;
+    }
+}
+
+/// Stores each element of `v`, the packed copy of an array a call borrowed
+/// mutably, back into the array's one-word slots at `data`, as the word
+/// compiled code carries for it.
+///
+/// # Safety
+///
+/// `v` is null or a live `Vec` of scalar elements; `data` is null or holds
+/// at least `v`'s length of writable 8-byte slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_vec_store_to_arr(v: *const GosVec, data: *mut u8) {
+    if v.is_null() || data.is_null() {
+        return;
+    }
+    // SAFETY: `v` is live (caller).
+    let vec = unsafe { &*v };
+    for i in 0..vec.len.max(0) {
+        // SAFETY: `i` is below the length; slot `i` is writable (caller).
+        unsafe {
+            let word = vec_elem_load_i64(vec, i);
+            data.add(i as usize * 8).cast::<i64>().write_unaligned(word);
+        }
+    }
+}
+
+/// Repacks the one-word elements of `v` to `width` bytes in place: the low
+/// bytes of each integer word, or the `f32` an `f64` word holds. The buffer
+/// keeps its bytes, so its capacity in elements grows by `8 / width`.
+///
+/// # Safety
+///
+/// `v` is a live `Vec` of one-word scalar elements this frame holds.
+#[cold]
+unsafe fn vec_pack_words(v: *mut GosVec, width: usize, float: bool) {
+    // SAFETY: `v` is live (caller); a buffer copies share is copied first.
+    unsafe { vec_unshare(v) };
+    // SAFETY: `v` is live and, unshared, written here alone.
+    let vec = unsafe { &mut *v };
+    // A view's elements belong to the storage it views, which its own
+    // element type lays out.
+    if vec_is_window(vec) || vec_is_frame(vec) || vec_is_str_view(vec) {
+        return;
+    }
+    let len = vec.len.max(0) as usize;
+    let data = vec.ptr.as_ptr();
+    for i in 0..len {
+        // SAFETY: element `i` is one word in `len` words of the buffer; the
+        // packed element `i` ends at or before word `i`'s end, so no write
+        // reaches a word not yet read.
+        unsafe {
+            let word = data.add(i * 8).cast::<u64>().read_unaligned();
+            let dst = data.add(i * width);
+            match (width, float) {
+                (4, true) => dst
+                    .cast::<f32>()
+                    .write_unaligned(f64::from_bits(word) as f32),
+                (4, false) => dst.cast::<u32>().write_unaligned(word as u32),
+                (2, _) => dst.cast::<u16>().write_unaligned(word as u16),
+                _ => dst.write(word as u8),
+            }
+        }
+    }
+    vec.elem_bytes = width as u32;
+    vec.cap = vec.cap.max(0) * (8 / width as i64);
 }
 
 /// Tags `v` as owning reference-counted enum-node elements

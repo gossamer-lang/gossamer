@@ -48,6 +48,7 @@ pub use binding_dispatch::install_for_args as install_bindings_for_args;
 /// and the recursion guard armed at the thread's shallowest point.
 pub fn prepare_main_thread() {
     gossamer_runtime::init_process_allocator();
+    gossamer_runtime::start_memory_purger();
     arm_main_thread_guard();
 }
 

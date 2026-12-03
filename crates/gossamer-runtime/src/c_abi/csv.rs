@@ -121,20 +121,26 @@ pub unsafe extern "C" fn gos_rt_csv_read(input: *const c_char) -> i128 {
 /// The records of a CSV document as offsets into its text, for a program
 /// that reads `csv::read`'s answer only by indexing it.
 ///
-/// The table holds a share of the program's string rather than a copy of it.
-/// A field with no quote is a span of the text; a quoted one is unescaped
-/// once into `unquoted`. A field becomes a `String` only when the program
-/// reads one as text, and then only for the length of the call reading it.
+/// The table holds a share of the program's string rather than a copy of it,
+/// and one offset per record. A record is split into field spans when the
+/// program first reads one of its fields, and they stay at hand until it
+/// reads another record. A quoted field is unescaped when it is read. A field
+/// becomes a `String` only when the program reads one as text, and then only
+/// for the length of the call reading it.
 pub struct CsvTable {
     text: TableText,
     /// The document `text` holds, borrowed once at construction: the share
     /// or the box keeps it live and unchanged for the table's life.
     doc: *const str,
+    /// The byte offset of each record in the text.
+    starts: Vec<usize>,
+    /// The record `fields` describes, or `usize::MAX`.
+    walked: usize,
+    /// The walked record's fields: each one's span in the text, and whether
+    /// it is quoted.
+    fields: Vec<(usize, usize, bool)>,
+    /// The text of the quoted field read last.
     unquoted: String,
-    /// Each field's span: in the text, or in `unquoted` when it is quoted.
-    fields: Vec<FieldSpan>,
-    /// Index of each record's first field, then one past the last field.
-    records: Vec<u32>,
     /// The field string the last text read answered, freed by the next.
     current: *mut c_char,
 }
@@ -148,57 +154,13 @@ enum TableText {
     Owned { _text: Box<str> },
 }
 
-/// A field's place: its start and, above the low bit, its length; the low bit
-/// says the span is in the table's unescaped text rather than the document.
-#[derive(Clone, Copy)]
-struct FieldSpan {
-    start: u32,
-    len_and_quoted: u32,
-}
-
-impl FieldSpan {
-    fn new(start: usize, end: usize, quoted: bool) -> Self {
-        Self {
-            start: start as u32,
-            len_and_quoted: ((end - start) as u32) << 1 | u32::from(quoted),
-        }
-    }
-
-    fn range(self) -> std::ops::Range<usize> {
-        let start = self.start as usize;
-        start..start + (self.len_and_quoted >> 1) as usize
-    }
-
-    fn quoted(self) -> bool {
-        self.len_and_quoted & 1 == 1
-    }
-}
-
-/// The most fields `input` can hold: every field but a document's last ends
-/// at a `,` or a line break, and a quoted one only adds separators.
-fn field_bound(input: &str) -> usize {
-    // A byte-wide count per chunk keeps the scan vectorized.
-    let separators: usize = input
-        .as_bytes()
-        .chunks(usize::from(u8::MAX))
-        .map(|chunk| {
-            usize::from(
-                chunk
-                    .iter()
-                    .fold(0u8, |n, &b| n + u8::from(matches!(b, b',' | b'\n'))),
-            )
-        })
-        .sum();
-    separators + 1
-}
-
 impl CsvTable {
     /// The table of `input`, the text of the string body `body`.
     ///
     /// # Safety
     /// `body` is null or the live string body `input` borrows.
     unsafe fn read(body: *const c_char, input: &str) -> Result<Self, String> {
-        let base = input.as_ptr() as usize;
+        let starts = csv::record_starts(input)?;
         // A typed heap or static body outlives the table through a share; text
         // in an arena region could be reclaimed under it, and a foreign string
         // has no count to share, so those are copied.
@@ -215,53 +177,44 @@ impl CsvTable {
             let doc = std::ptr::from_ref::<str>(&owned);
             (TableText::Owned { _text: owned }, doc)
         };
-        let mut table = Self {
+        Ok(Self::over(text, doc, starts))
+    }
+
+    fn over(text: TableText, doc: *const str, starts: Vec<usize>) -> Self {
+        Self {
             text,
             doc,
+            starts,
+            walked: usize::MAX,
+            fields: Vec::new(),
             unquoted: String::new(),
-            fields: Vec::with_capacity(field_bound(input)),
-            records: vec![0],
             current: std::ptr::null_mut(),
-        };
-        let mut scratch = String::new();
-        csv::for_each_record(input, &mut scratch, |event| match event {
-            csv::Event::Field(field) => {
-                let at = (field.as_ptr() as usize).wrapping_sub(base);
-                // An unquoted field is a run of the input itself; a quoted
-                // one was assembled in the walk's scratch buffer.
-                let span = if at <= input.len() && at + field.len() <= input.len() {
-                    FieldSpan::new(at, at + field.len(), false)
-                } else {
-                    let start = table.unquoted.len();
-                    table.unquoted.push_str(field);
-                    FieldSpan::new(start, table.unquoted.len(), true)
-                };
-                table.fields.push(span);
-            }
-            csv::Event::EndRecord => table.records.push(table.fields.len() as u32),
-        })?;
-        Ok(table)
+        }
     }
 
     fn len(&self) -> usize {
-        self.records.len() - 1
+        self.starts.len()
     }
 
     /// The document's text.
-    fn text(&self) -> &str {
+    fn text<'a>(&self) -> &'a str {
         // SAFETY: `doc` borrows the text `self.text` keeps live and
-        // unchanged until the table is dropped.
+        // unchanged until the table is dropped, which outlives every read.
         unsafe { &*self.doc }
     }
 
-    /// The field spans of record `record`, which the caller has checked.
-    fn record(&self, record: usize) -> &[FieldSpan] {
-        &self.fields[self.records[record] as usize..self.records[record + 1] as usize]
+    /// The fields of record `record`, which the caller has checked.
+    fn record(&mut self, record: usize) -> &[(usize, usize, bool)] {
+        if self.walked != record {
+            csv::field_spans(self.text(), self.starts[record], &mut self.fields);
+            self.walked = record;
+        }
+        &self.fields
     }
 
     /// The text of field `field` of record `record`, panicking as indexing
     /// the rows `csv::read` answers would.
-    fn field(&self, record: i64, field: i64) -> &str {
+    fn field(&mut self, record: i64, field: i64) -> &str {
         let records = self.len() as i64;
         if record < 0 || record >= records {
             crate::c_abi::panic::panic_oob_text("vec index", record, records);
@@ -271,13 +224,15 @@ impl CsvTable {
         if field < 0 || field >= count {
             crate::c_abi::panic::panic_oob_text("vec index", field, count);
         }
-        let span = spans[field as usize];
+        let (start, end, quoted) = spans[field as usize];
         // A field ends only at an ASCII separator or quote of the text, so
         // its span lies on character boundaries.
-        if span.quoted() {
-            &self.unquoted[span.range()]
+        let raw = &self.text()[start..end];
+        if quoted {
+            csv::unquote(raw, &mut self.unquoted);
+            &self.unquoted
         } else {
-            &self.text()[span.range()]
+            raw
         }
     }
 }
@@ -329,16 +284,13 @@ pub extern "C" fn gos_rt_csv_table_unwrap_or_empty(r: i128) -> i64 {
         if crate::c_abi::result::gos_rt_result_disc(r) == 0 {
             return crate::c_abi::result::gos_rt_result_payload(r);
         }
-        let empty = CsvTable {
-            text: TableText::Owned {
+        let empty = CsvTable::over(
+            TableText::Owned {
                 _text: Box::default(),
             },
-            doc: "",
-            unquoted: String::new(),
-            fields: Vec::new(),
-            records: vec![0],
-            current: std::ptr::null_mut(),
-        };
+            "",
+            Vec::new(),
+        );
         Box::into_raw(Box::new(empty)) as i64
     })
 }

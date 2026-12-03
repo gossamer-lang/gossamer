@@ -27,6 +27,17 @@ use super::effects::{
 use super::for_loop::detect_for_loop;
 use gossamer_types::is_mutating_method_name;
 
+/// Whether a call never returns: typed `!`, or one of the builtins that end
+/// the goroutine (`panic`, `todo`, `unimplemented`, `unreachable`).
+fn diverges(tcx: &TyCtxt, call: &HirExpr, callee: &HirExpr) -> bool {
+    matches!(tcx.kind_of(call.ty), TyKind::Never)
+        || matches!(&callee.kind, HirExprKind::Path { def: None, segments }
+        if matches!(
+            segments.as_slice(),
+            [name] if matches!(name.name.as_str(), "panic" | "todo" | "unimplemented" | "unreachable")
+        ))
+}
+
 /// True for types whose values carry no heap ownership - copying or
 /// dropping them frees nothing, so they can flow out of a region freely.
 pub(crate) fn is_copy_ty(tcx: &TyCtxt, ty: Ty) -> bool {
@@ -604,7 +615,14 @@ impl<'a> LoopEligibility<'a> {
             self.allocates = true;
         }
         self.reject_stranding(e.ty);
+        // Arguments of a call that never returns (a panic's message) are built
+        // only on a path that ends the iteration, so they do not make the body
+        // worth a region.
+        let allocates = self.allocates;
         let origins: Vec<Origin> = args.iter().map(|a| self.expr(a)).collect();
+        if diverges(self.tcx, e, callee) {
+            self.allocates = allocates;
+        }
         match &callee.kind {
             HirExprKind::Path {
                 def: Some(d),

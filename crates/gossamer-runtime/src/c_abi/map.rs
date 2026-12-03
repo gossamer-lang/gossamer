@@ -4743,14 +4743,19 @@ pub unsafe extern "C" fn gos_rt_map_set_ordered_by(
 
 unsafe fn map_keys_ordered(m: *const GosMap, order: KeyOrder) -> *mut GosVec {
     {
-        let out = gos_rt_vec_new(8);
         if m.is_null() {
-            return out;
+            return gos_rt_vec_new(8);
         }
         // SAFETY: `m` is non-null (checked above), and this `unsafe fn`'s caller passes a live
         // `Map`.
         let map = unsafe { &*m };
         let storage = map.storage.lock();
+        // The snapshot's length is the map's, so it is allocated once.
+        let out = crate::c_abi::vec::gos_rt_vec_with_capacity_typed(
+            8,
+            storage.len() as i64,
+            vec_elem_kind::PRIMITIVE,
+        );
         let push_key = |k: &i64| {
             let bytes = k.to_ne_bytes();
             // SAFETY: `out` is the live vec made above, and `bytes` one 8-byte key.
@@ -4884,14 +4889,19 @@ unsafe fn map_values_carrier_ordered(m: *const GosMap, order: KeyOrder) -> *mut 
 
 unsafe fn map_values_ordered(m: *const GosMap, order: KeyOrder) -> *mut GosVec {
     {
-        let out = gos_rt_vec_new(8);
         if m.is_null() {
-            return out;
+            return gos_rt_vec_new(8);
         }
         // SAFETY: `m` is non-null (checked above), and this `unsafe fn`'s caller passes a live
         // `Map`.
         let map = unsafe { &*m };
         let storage = map.storage.lock();
+        // The snapshot's length is the map's, so it is allocated once.
+        let out = crate::c_abi::vec::gos_rt_vec_with_capacity_typed(
+            8,
+            storage.len() as i64,
+            vec_elem_kind::PRIMITIVE,
+        );
         // Emit values in key-sorted order so `keys()` / `values()` /
         // `iter()` agree and the order is deterministic across tiers.
         let push_val = |v: i64| {
@@ -4954,13 +4964,18 @@ pub unsafe extern "C" fn gos_rt_map_keys_str(m: *const GosMap) -> *mut GosVec {
     ffi_entry!({
         // STRING-typed: the snapshot owns its key strings, so
         // `gos_rt_vec_free` reclaims them even on early `break`.
-        let out = crate::c_abi::vec::gos_rt_vec_new_typed(8, vec_elem_kind::STRING);
         if m.is_null() {
-            return out;
+            return crate::c_abi::vec::gos_rt_vec_new_typed(8, vec_elem_kind::STRING);
         }
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &*m };
         let storage = map.storage.lock();
+        // The snapshot's length is the map's, so it is allocated once.
+        let out = crate::c_abi::vec::gos_rt_vec_with_capacity_typed(
+            8,
+            storage.len() as i64,
+            vec_elem_kind::STRING,
+        );
         let push_key = |k: &[u8]| {
             // An ASCII key needs no scan for its character index.
             let cstr = if k.is_ascii() {
@@ -5020,14 +5035,19 @@ pub unsafe extern "C" fn gos_rt_map_values_str(m: *const GosMap) -> *mut GosVec 
 unsafe fn map_values_str_ordered(m: *const GosMap, order: KeyOrder) -> *mut GosVec {
     {
         // STRING-typed - same ownership contract as `gos_rt_map_keys_str`.
-        let out = crate::c_abi::vec::gos_rt_vec_new_typed(8, vec_elem_kind::STRING);
         if m.is_null() {
-            return out;
+            return crate::c_abi::vec::gos_rt_vec_new_typed(8, vec_elem_kind::STRING);
         }
         // SAFETY: `m` is non-null (checked above), and this `unsafe fn`'s caller passes a live
         // `Map`.
         let map = unsafe { &*m };
         let storage = map.storage.lock();
+        // The snapshot's length is the map's, so it is allocated once.
+        let out = crate::c_abi::vec::gos_rt_vec_with_capacity_typed(
+            8,
+            storage.len() as i64,
+            vec_elem_kind::STRING,
+        );
         let push_val = |v: &[u8]| {
             let cstr = alloc_cstring(v);
             let slot = (cstr as usize as i64).to_ne_bytes();

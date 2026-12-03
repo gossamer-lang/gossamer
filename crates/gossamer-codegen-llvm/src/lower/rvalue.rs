@@ -1874,6 +1874,25 @@ impl<'a> Lowerer<'a> {
                 }
                 .to_string());
             }
+            RawIntrinsic::Runtime if name == "gos_rt_vec_settle_narrow" => {
+                let const_arg = |op: &Operand| match op {
+                    Operand::Const(gossamer_mir::ConstValue::Int(n)) => i64::try_from(*n).ok(),
+                    _ => None,
+                };
+                let (Some(width), Some(kind)) = (const_arg(&args[1]), const_arg(&args[2])) else {
+                    return Err(BuildError::InternalLoweringBug(
+                        "gos_rt_vec_settle_narrow takes a constant width and kind",
+                    ));
+                };
+                let v = self.lower_operand(&args[0])?;
+                self.emit_vec_settle_narrow_inline(&v, width, kind);
+                return Ok(match dest_ty.as_str() {
+                    "ptr" => "null",
+                    "double" | "float" => "0.0",
+                    _ => "0",
+                }
+                .to_string());
+            }
             RawIntrinsic::Runtime if name == "gos_rt_heap_u8_set" => {
                 let v = self.lower_operand(&args[0])?;
                 let idx = self.lower_operand(&args[1])?;

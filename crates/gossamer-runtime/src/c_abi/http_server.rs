@@ -1785,13 +1785,15 @@ static PEER_WATCH_WAKE: parking_lot::Condvar = parking_lot::Condvar::new();
 /// in flight, and cancels that request's context when it does.
 ///
 /// The connection thread is inside the handler and cannot also read, so the
-/// probe is a zero-length peek from elsewhere: it never consumes a byte, so
-/// a pipelined successor still arrives intact. A client that aborts
-/// therefore stops the work it asked for instead of paying for it to finish.
+/// hang-up is observed from elsewhere without consuming a byte, and a
+/// pipelined successor still arrives intact. A client that aborts therefore
+/// stops the work it asked for instead of paying for it to finish.
 ///
-/// One process-wide thread watches every connection. On Unix it sleeps in an
-/// epoll set and wakes only when a watched socket turns readable; on Windows,
-/// which has no readiness source for a borrowed socket, it probes each round.
+/// One process-wide thread watches every connection. On Linux it sleeps in an
+/// epoll set that reports only a peer's hang-up; on the other Unix systems in
+/// a kqueue whose readable events carry an end-of-stream flag; on Windows,
+/// which has no readiness source for a borrowed socket, it probes each round
+/// with a zero-length peek.
 /// Registration happens once, when the connection is accepted, and the slot
 /// it returns is what a request publishes its context into - so serving a
 /// request costs a relaxed store rather than a turn of a process-wide lock.
@@ -1924,12 +1926,15 @@ fn peer_hangup_loop(set: &HangupSet) {
 /// Sleeps until a watched socket turns readable, then marks or cancels the
 /// connections whose peer has left.
 ///
-/// A readable socket may only hold the next pipelined request, so readiness
-/// is confirmed with the same zero-length peek the probe takes. Events are
-/// handled under the registry lock, and a connection deregisters under that
-/// same lock while it still owns its socket, so a descriptor is never peeked
-/// after its connection ended; ids name connections, so an event for one that
-/// ended finds no entry even when its descriptor was reused.
+/// A readable socket may only hold the next pipelined request, so the peer
+/// has left only when the event carries kqueue's end-of-stream flag, which it
+/// does whatever bytes are still queued. Readiness is edge-triggered, and a
+/// request and its client's hang-up can arrive in one edge, so the flag is
+/// the only report of that hang-up: no later edge follows once the request
+/// has been read. Events are handled under the registry lock, and a
+/// connection deregisters under that same lock while it still owns its
+/// socket; ids name connections, so an event for one that ended finds no
+/// entry even when its descriptor was reused.
 #[cfg(all(unix, not(target_os = "linux")))]
 fn peer_watch_loop(mut poll: mio::Poll) {
     let mut events = mio::Events::with_capacity(256);
@@ -1943,8 +1948,8 @@ fn peer_watch_loop(mut poll: mio::Poll) {
         let state = PEER_WATCH.lock();
         for event in &events {
             let id = event.token().0 as u64;
-            if let Some(entry) = state.entries.iter().find(|entry| entry.id == id)
-                && peer_is_gone(entry.socket)
+            if (event.is_read_closed() || event.is_error())
+                && let Some(entry) = state.entries.iter().find(|entry| entry.id == id)
             {
                 peer_left(&entry.ctx);
             }

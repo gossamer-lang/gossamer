@@ -82,11 +82,34 @@ enum PackedElem {
     F32,
 }
 
+impl PackedElem {
+    /// Bytes one element takes in a vector built packed.
+    fn width(self) -> u32 {
+        match self {
+            PackedElem::Int { width, .. } => width,
+            PackedElem::F32 => 4,
+        }
+    }
+}
+
+/// The scalar element an inline `Vec::swap` or `Vec::pop` accesses.
+#[derive(Clone, Copy)]
+pub(crate) enum ScalarShape {
+    /// Eight bytes, settled by the element type.
+    Word,
+    /// One byte, settled by the element type.
+    Byte,
+    /// A scalar that packs to this many bytes.
+    Narrow(u32),
+}
+
 enum ElemStride {
     /// Eight bytes, settled by the element type.
     Word,
     /// One byte, settled by the element type.
     Byte,
+    /// A packing element type, at its own width.
+    Narrow(PackedElem),
     /// The width the header records, named by an SSA value.
     Header(String),
 }
@@ -474,49 +497,27 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Loads the element at `ea` of a vector whose header records the width
-    /// `eb`, as a word: an element type that packs (`narrow`) reads its own
-    /// width when the header records it and a word otherwise; any other reads
-    /// a byte when the header records one and a word otherwise.
-    fn emit_header_elem_load(
-        &mut self,
-        ea: &str,
-        eb: &str,
-        narrow: Option<PackedElem>,
-        labels: &str,
-    ) -> String {
-        let (width, ext) = match narrow {
-            Some(PackedElem::Int { width, signed }) => {
-                (width, if signed { "sext" } else { "zext" })
-            }
-            Some(PackedElem::F32) => (4, "fpext"),
-            None => (1, "zext"),
-        };
-        let bits = width * 8;
-        let (narrow_b, word_b, join_b) = (
+    /// `eb`, as a word: a byte when the header records one and a word
+    /// otherwise. An element type that packs narrower takes the constant
+    /// stride of [`Self::emit_narrow_elem_load`] instead.
+    fn emit_header_elem_load(&mut self, ea: &str, eb: &str, labels: &str) -> String {
+        let (byte_b, word_b, join_b) = (
             format!("{labels}_narrow"),
             format!("{labels}_word"),
             format!("{labels}_join"),
         );
-        let is_narrow = self.fresh();
-        writeln!(self.out, "  {is_narrow} = icmp eq i64 {eb}, {width}").unwrap();
+        let is_byte = self.fresh();
+        writeln!(self.out, "  {is_byte} = icmp eq i64 {eb}, 1").unwrap();
         writeln!(
             self.out,
-            "  br i1 {is_narrow}, label %{narrow_b}, label %{word_b}"
+            "  br i1 {is_byte}, label %{byte_b}, label %{word_b}"
         )
         .unwrap();
-        writeln!(self.out, "{narrow_b}:").unwrap();
+        writeln!(self.out, "{byte_b}:").unwrap();
         let small = self.fresh();
+        writeln!(self.out, "  {small} = load i8, ptr {ea}{TBAA_DATA}").unwrap();
         let widened = self.fresh();
-        if matches!(narrow, Some(PackedElem::F32)) {
-            // The word carries the `f64` holding the `f32`'s value.
-            writeln!(self.out, "  {small} = load float, ptr {ea}{TBAA_DATA}").unwrap();
-            let double = self.fresh();
-            writeln!(self.out, "  {double} = fpext float {small} to double").unwrap();
-            writeln!(self.out, "  {widened} = bitcast double {double} to i64").unwrap();
-        } else {
-            writeln!(self.out, "  {small} = load i{bits}, ptr {ea}{TBAA_DATA}").unwrap();
-            writeln!(self.out, "  {widened} = {ext} i{bits} {small} to i64").unwrap();
-        }
+        writeln!(self.out, "  {widened} = zext i8 {small} to i64").unwrap();
         writeln!(self.out, "  br label %{join_b}").unwrap();
         writeln!(self.out, "{word_b}:").unwrap();
         let word = self.fresh();
@@ -526,41 +527,93 @@ impl<'a> Lowerer<'a> {
         let loaded = self.fresh();
         writeln!(
             self.out,
-            "  {loaded} = phi i64 [ {widened}, %{narrow_b} ], [ {word}, %{word_b} ]"
+            "  {loaded} = phi i64 [ {widened}, %{byte_b} ], [ {word}, %{word_b} ]"
         )
         .unwrap();
         loaded
     }
 
-    /// Stores the word `val` as the element at `ea` of a vector whose header
-    /// records the width `eb`, at the width [`Self::emit_header_elem_load`]
-    /// reads it with, then branches to `done`.
-    fn emit_header_elem_store(
-        &mut self,
-        ea: &str,
-        eb: &str,
-        val: &str,
-        narrow: Option<PackedElem>,
-        labels: &str,
-        done: &str,
-    ) {
-        let width = match narrow {
-            Some(PackedElem::Int { width, .. }) => width,
-            Some(PackedElem::F32) => 4,
-            None => 1,
-        };
-        let bits = width * 8;
-        let (narrow_b, word_b) = (format!("{labels}_narrow"), format!("{labels}_word"));
-        let is_narrow = self.fresh();
-        writeln!(self.out, "  {is_narrow} = icmp eq i64 {eb}, {width}").unwrap();
+    /// The width the header of the vector at `vec_ptr` records, as an `i32`.
+    fn vec_header_elem_bytes(&mut self, vec_ptr: &str) -> String {
+        let eb_addr = self.fresh();
         writeln!(
             self.out,
-            "  br i1 {is_narrow}, label %{narrow_b}, label %{word_b}"
+            "  {eb_addr} = getelementptr i8, ptr {vec_ptr}, i64 16"
         )
         .unwrap();
-        writeln!(self.out, "{narrow_b}:").unwrap();
+        let eb = self.fresh();
+        writeln!(self.out, "  {eb} = load i32, ptr {eb_addr}{TBAA_HEADER}").unwrap();
+        eb
+    }
+
+    /// Checks, in a debug build, that the vector at `vec_ptr` holds its
+    /// elements at `width` bytes, the width its packing element type gives
+    /// every vector of it (`insert_narrow_vec_settles` narrows the ones a
+    /// runtime shim builds). A release build indexes at that width unread.
+    fn emit_packed_width_check(&mut self, vec_ptr: &str, width: u32) {
+        if !matches!(crate::emit::opt_profile(), crate::emit::OptProfile::Debug) {
+            return;
+        }
+        let s = self.next_ssa;
+        self.next_ssa += 1;
+        let (bad_b, ok_b) = (format!("pw_bad_{s}"), format!("pw_ok_{s}"));
+        let eb = self.vec_header_elem_bytes(vec_ptr);
+        let packed = self.fresh();
+        writeln!(self.out, "  {packed} = icmp eq i32 {eb}, {width}").unwrap();
+        writeln!(self.out, "  br i1 {packed}, label %{ok_b}, label %{bad_b}").unwrap();
+        let cold_start = self.out.len();
+        writeln!(self.out, "{bad_b}:").unwrap();
+        declare_rt(&mut self.runtime_refs, "gos_rt_panic");
+        let (label, _) = self
+            .strings
+            .borrow_mut()
+            .intern("internal error: a vector of a packed element type holds whole words");
+        writeln!(self.out, "  call void @gos_rt_panic(ptr {label})").unwrap();
+        writeln!(self.out, "  unreachable").unwrap();
+        self.mark_cold(cold_start);
+        writeln!(self.out, "{ok_b}:").unwrap();
+    }
+
+    /// Loads element `idx` of a vector whose element type packs to `narrow`
+    /// and whose data starts at `data`, as a word: the index scales by the
+    /// type's constant width, which folds into the address.
+    fn emit_narrow_elem_load(&mut self, data: &str, idx: &str, narrow: PackedElem) -> String {
+        let width = narrow.width();
+        let bits = width * 8;
+        let off = self.fresh();
+        writeln!(self.out, "  {off} = mul i64 {idx}, {width}").unwrap();
+        let ea = self.elem_addr(data, &off);
         let small = self.fresh();
-        if matches!(narrow, Some(PackedElem::F32)) {
+        let widened = self.fresh();
+        match narrow {
+            PackedElem::F32 => {
+                // The word carries the `f64` holding the `f32`'s value.
+                writeln!(self.out, "  {small} = load float, ptr {ea}{TBAA_DATA}").unwrap();
+                let double = self.fresh();
+                writeln!(self.out, "  {double} = fpext float {small} to double").unwrap();
+                writeln!(self.out, "  {widened} = bitcast double {double} to i64").unwrap();
+            }
+            PackedElem::Int { signed, .. } => {
+                let ext = if signed { "sext" } else { "zext" };
+                writeln!(self.out, "  {small} = load i{bits}, ptr {ea}{TBAA_DATA}").unwrap();
+                writeln!(self.out, "  {widened} = {ext} i{bits} {small} to i64").unwrap();
+            }
+        }
+        widened
+    }
+
+    /// Stores the word `val` as element `idx` of the vector at `vec_ptr`,
+    /// the counterpart of [`Self::emit_narrow_elem_load`]. The data pointer
+    /// it reads is the one the access's dominating header read already
+    /// loaded, which LLVM reuses.
+    fn emit_narrow_elem_store(&mut self, vec_ptr: &str, idx: &str, val: &str, narrow: PackedElem) {
+        let width = narrow.width();
+        let bits = width * 8;
+        let off = self.fresh();
+        writeln!(self.out, "  {off} = mul i64 {idx}, {width}").unwrap();
+        let ea = self.vec_elem_addr(vec_ptr, &off);
+        let small = self.fresh();
+        if matches!(narrow, PackedElem::F32) {
             let double = self.fresh();
             writeln!(self.out, "  {double} = bitcast i64 {val} to double").unwrap();
             writeln!(self.out, "  {small} = fptrunc double {double} to float").unwrap();
@@ -569,6 +622,24 @@ impl<'a> Lowerer<'a> {
             writeln!(self.out, "  {small} = trunc i64 {val} to i{bits}").unwrap();
             writeln!(self.out, "  store i{bits} {small}, ptr {ea}{TBAA_DATA}").unwrap();
         }
+    }
+
+    /// Stores the word `val` as the element at `ea` of a vector whose header
+    /// records the width `eb`, at the width [`Self::emit_header_elem_load`]
+    /// reads it with, then branches to `done`.
+    fn emit_header_elem_store(&mut self, ea: &str, eb: &str, val: &str, labels: &str, done: &str) {
+        let (byte_b, word_b) = (format!("{labels}_narrow"), format!("{labels}_word"));
+        let is_byte = self.fresh();
+        writeln!(self.out, "  {is_byte} = icmp eq i64 {eb}, 1").unwrap();
+        writeln!(
+            self.out,
+            "  br i1 {is_byte}, label %{byte_b}, label %{word_b}"
+        )
+        .unwrap();
+        writeln!(self.out, "{byte_b}:").unwrap();
+        let small = self.fresh();
+        writeln!(self.out, "  {small} = trunc i64 {val} to i8").unwrap();
+        writeln!(self.out, "  store i8 {small}, ptr {ea}{TBAA_DATA}").unwrap();
         writeln!(self.out, "  br label %{done}").unwrap();
         writeln!(self.out, "{word_b}:").unwrap();
         writeln!(self.out, "  store i64 {val}, ptr {ea}{TBAA_DATA}").unwrap();
@@ -906,6 +977,9 @@ impl<'a> Lowerer<'a> {
             // index itself. One `i8` load, no header `elem_bytes` load and no
             // `is_byte` branch.
             (idx.clone(), ElemStride::Byte)
+        } else if let Some(narrow) = self.vec_operand_narrow_elem(&args[0]) {
+            self.emit_packed_width_check(&vec_ptr, narrow.width());
+            (idx.clone(), ElemStride::Narrow(narrow))
         } else {
             let (off, eb) = self.vec_elem_offset(&vec_ptr, &idx, &args[0]);
             (off, ElemStride::Header(eb))
@@ -933,10 +1007,8 @@ impl<'a> Lowerer<'a> {
                 writeln!(self.out, "  {b64} = zext i8 {b8} to i64").unwrap();
                 b64
             }
-            ElemStride::Header(eb) => {
-                let narrow = self.vec_operand_narrow_elem(&args[0]);
-                self.emit_header_elem_load(&ea, &eb, narrow, &format!("vg_{s}"))
-            }
+            ElemStride::Narrow(narrow) => self.emit_narrow_elem_load(&data, &idx, narrow),
+            ElemStride::Header(eb) => self.emit_header_elem_load(&ea, &eb, &format!("vg_{s}")),
         };
         self.store_i64_as(&loaded, &dest_ty, &dest_slot);
         writeln!(self.out, "  br label %{cont}").unwrap();
@@ -1028,11 +1100,14 @@ impl<'a> Lowerer<'a> {
             let b64 = self.fresh();
             writeln!(self.out, "  {b64} = zext i8 {b8} to i64").unwrap();
             b64
+        } else if let Some(narrow) = self.vec_operand_narrow_elem(&args[0]) {
+            self.emit_packed_width_check(&vec_ptr, narrow.width());
+            let data = self.vec_data_ptr(&vec_ptr);
+            self.emit_narrow_elem_load(&data, &idx, narrow)
         } else {
             let (off, eb) = self.vec_elem_offset(&vec_ptr, &idx, &args[0]);
             let ea = self.vec_elem_addr(&vec_ptr, &off);
-            let narrow = self.vec_operand_narrow_elem(&args[0]);
-            self.emit_header_elem_load(&ea, &eb, narrow, &format!("vgu_{s}"))
+            self.emit_header_elem_load(&ea, &eb, &format!("vgu_{s}"))
         };
         self.store_i64_as(&loaded, &dest_ty, &dest_slot);
         emit_terminator_branch(&mut self.out, target);
@@ -1196,6 +1271,9 @@ impl<'a> Lowerer<'a> {
             // index itself. One `i8` store, no header `elem_bytes` load and no
             // `is_byte` branch.
             (idx.clone(), ElemStride::Byte)
+        } else if let Some(narrow) = self.vec_operand_narrow_elem(&args[0]) {
+            self.emit_packed_width_check(&vec_ptr, narrow.width());
+            (idx.clone(), ElemStride::Narrow(narrow))
         } else {
             let (off, eb) = self.vec_elem_offset(&vec_ptr, &idx, &args[0]);
             (off, ElemStride::Header(eb))
@@ -1223,10 +1301,10 @@ impl<'a> Lowerer<'a> {
                 writeln!(self.out, "  {v8} = trunc i64 {val} to i8").unwrap();
                 writeln!(self.out, "  store i8 {v8}, ptr {ea}{TBAA_DATA}").unwrap();
             }
+            ElemStride::Narrow(narrow) => self.emit_narrow_elem_store(&vec_ptr, &idx, &val, narrow),
             ElemStride::Header(eb) => {
-                let narrow = self.vec_operand_narrow_elem(&args[0]);
                 let tail = format!("vs_tail_{s}");
-                self.emit_header_elem_store(&ea, &eb, &val, narrow, &format!("vs_{s}"), &tail);
+                self.emit_header_elem_store(&ea, &eb, &val, &format!("vs_{s}"), &tail);
                 writeln!(self.out, "{tail}:").unwrap();
             }
         }
@@ -1312,17 +1390,73 @@ impl<'a> Lowerer<'a> {
             let v8 = self.fresh();
             writeln!(self.out, "  {v8} = trunc i64 {val} to i8").unwrap();
             writeln!(self.out, "  store i8 {v8}, ptr {ea}{TBAA_DATA}").unwrap();
+        } else if let Some(narrow) = self.vec_operand_narrow_elem(&args[0]) {
+            self.emit_packed_width_check(&vec_ptr, narrow.width());
+            self.emit_narrow_elem_store(&vec_ptr, &idx, &val, narrow);
         } else {
             let (off, eb) = self.vec_elem_offset(&vec_ptr, &idx, &args[0]);
             let ea = self.vec_elem_addr(&vec_ptr, &off);
-            let narrow = self.vec_operand_narrow_elem(&args[0]);
             let join_b = format!("vsu_join_{s}");
-            self.emit_header_elem_store(&ea, &eb, &val, narrow, &format!("vsu_{s}"), &join_b);
+            self.emit_header_elem_store(&ea, &eb, &val, &format!("vsu_{s}"), &join_b);
             writeln!(self.out, "{join_b}:").unwrap();
         }
         let _ = destination;
         emit_terminator_branch(&mut self.out, target);
         Ok(())
+    }
+
+    /// The element shape an inline `Vec::swap` or `Vec::pop` accesses, for a
+    /// receiver whose element type is a scalar; `None` for any other.
+    pub(crate) fn vec_operand_scalar_shape(&self, op: &Operand) -> Option<ScalarShape> {
+        if self.vec_operand_has_word_elem(op) {
+            Some(ScalarShape::Word)
+        } else if self.vec_operand_has_byte_elem(op) {
+            Some(ScalarShape::Byte)
+        } else {
+            self.vec_operand_narrow_elem(op).map(|narrow| {
+                ScalarShape::Narrow(match narrow {
+                    PackedElem::Int { width, .. } => width,
+                    PackedElem::F32 => 4,
+                })
+            })
+        }
+    }
+
+    /// Exchanges elements `i` and `j` of the vector at `vec_ptr`, whose
+    /// element data starts at `data`, at the element type's own width.
+    fn emit_vec_elem_exchange(
+        &mut self,
+        vec_ptr: &str,
+        data: &str,
+        i: &str,
+        j: &str,
+        shape: ScalarShape,
+    ) {
+        match shape {
+            ScalarShape::Word => self.emit_strided_exchange(data, i, j, 8),
+            ScalarShape::Byte => self.emit_strided_exchange(data, i, j, 1),
+            ScalarShape::Narrow(width) => {
+                self.emit_packed_width_check(vec_ptr, width);
+                self.emit_strided_exchange(data, i, j, width);
+            }
+        }
+    }
+
+    /// Exchanges the `width`-byte elements `i` and `j` of the data at `data`.
+    fn emit_strided_exchange(&mut self, data: &str, i: &str, j: &str, width: u32) {
+        let ty = format!("i{}", width * 8);
+        let i_off = self.fresh();
+        writeln!(self.out, "  {i_off} = mul i64 {i}, {width}").unwrap();
+        let j_off = self.fresh();
+        writeln!(self.out, "  {j_off} = mul i64 {j}, {width}").unwrap();
+        let i_addr = self.elem_addr(data, &i_off);
+        let j_addr = self.elem_addr(data, &j_off);
+        let a = self.fresh();
+        writeln!(self.out, "  {a} = load {ty}, ptr {i_addr}{TBAA_DATA}").unwrap();
+        let b = self.fresh();
+        writeln!(self.out, "  {b} = load {ty}, ptr {j_addr}{TBAA_DATA}").unwrap();
+        writeln!(self.out, "  store {ty} {b}, ptr {i_addr}{TBAA_DATA}").unwrap();
+        writeln!(self.out, "  store {ty} {a}, ptr {j_addr}{TBAA_DATA}").unwrap();
     }
 
     /// Inline fast path for `gos_rt_vec_swap_i64(vec, i, j)`. This preserves
@@ -1335,13 +1469,11 @@ impl<'a> Lowerer<'a> {
         destination: &Place,
         target: Option<&gossamer_mir::BlockId>,
     ) -> Result<(), BuildError> {
-        let word_elem = self.vec_operand_has_word_elem(&args[0]);
-        let byte_elem = !word_elem && self.vec_operand_has_byte_elem(&args[0]);
-        if !word_elem && !byte_elem {
+        let Some(shape) = self.vec_operand_scalar_shape(&args[0]) else {
             return Err(BuildError::InternalLoweringBug(
-                "inline Vec::swap requires statically word- or byte-sized elements",
+                "inline Vec::swap requires a scalar element",
             ));
-        }
+        };
         let vec_ptr = self.vec_operand_ptr(&args[0])?;
         let i_raw = self.lower_operand(&args[1])?;
         let i = self.widen_to_i64(&args[1], &i_raw);
@@ -1372,29 +1504,7 @@ impl<'a> Lowerer<'a> {
         writeln!(self.out, "  br i1 {j_bad}, label %{cont}, label %{swap}").unwrap();
 
         writeln!(self.out, "{swap}:").unwrap();
-        if word_elem {
-            let i_off = self.fresh();
-            writeln!(self.out, "  {i_off} = mul i64 {i}, 8").unwrap();
-            let j_off = self.fresh();
-            writeln!(self.out, "  {j_off} = mul i64 {j}, 8").unwrap();
-            let i_addr = self.elem_addr(&data, &i_off);
-            let j_addr = self.elem_addr(&data, &j_off);
-            let a = self.fresh();
-            writeln!(self.out, "  {a} = load i64, ptr {i_addr}{TBAA_DATA}").unwrap();
-            let b = self.fresh();
-            writeln!(self.out, "  {b} = load i64, ptr {j_addr}{TBAA_DATA}").unwrap();
-            writeln!(self.out, "  store i64 {b}, ptr {i_addr}{TBAA_DATA}").unwrap();
-            writeln!(self.out, "  store i64 {a}, ptr {j_addr}{TBAA_DATA}").unwrap();
-        } else {
-            let i_addr = self.elem_addr(&data, &i);
-            let j_addr = self.elem_addr(&data, &j);
-            let a = self.fresh();
-            writeln!(self.out, "  {a} = load i8, ptr {i_addr}{TBAA_DATA}").unwrap();
-            let b = self.fresh();
-            writeln!(self.out, "  {b} = load i8, ptr {j_addr}{TBAA_DATA}").unwrap();
-            writeln!(self.out, "  store i8 {b}, ptr {i_addr}{TBAA_DATA}").unwrap();
-            writeln!(self.out, "  store i8 {a}, ptr {j_addr}{TBAA_DATA}").unwrap();
-        }
+        self.emit_vec_elem_exchange(&vec_ptr, &data, &i, &j, shape);
         writeln!(self.out, "  br label %{cont}").unwrap();
 
         writeln!(self.out, "{cont}:").unwrap();
@@ -1423,41 +1533,18 @@ impl<'a> Lowerer<'a> {
         args: &[Operand],
         target: Option<&gossamer_mir::BlockId>,
     ) -> Result<(), BuildError> {
-        let word_elem = self.vec_operand_has_word_elem(&args[0]);
-        let byte_elem = !word_elem && self.vec_operand_has_byte_elem(&args[0]);
-        if !word_elem && !byte_elem {
+        let Some(shape) = self.vec_operand_scalar_shape(&args[0]) else {
             return Err(BuildError::InternalLoweringBug(
-                "inline unchecked Vec::swap requires statically word- or byte-sized elements",
+                "inline unchecked Vec::swap requires a scalar element",
             ));
-        }
+        };
         let vec_ptr = self.vec_operand_ptr(&args[0])?;
         let i_raw = self.lower_operand(&args[1])?;
         let i = self.widen_to_i64(&args[1], &i_raw);
         let j_raw = self.lower_operand(&args[2])?;
         let j = self.widen_to_i64(&args[2], &j_raw);
         let (_len, data) = self.vec_header_len_data(&vec_ptr);
-        let stride = if word_elem { 8 } else { 1 };
-        let i_off = self.fresh();
-        writeln!(self.out, "  {i_off} = mul i64 {i}, {stride}").unwrap();
-        let j_off = self.fresh();
-        writeln!(self.out, "  {j_off} = mul i64 {j}, {stride}").unwrap();
-        let i_addr = self.elem_addr(&data, &i_off);
-        let j_addr = self.elem_addr(&data, &j_off);
-        if word_elem {
-            let a = self.fresh();
-            writeln!(self.out, "  {a} = load i64, ptr {i_addr}{TBAA_DATA}").unwrap();
-            let b = self.fresh();
-            writeln!(self.out, "  {b} = load i64, ptr {j_addr}{TBAA_DATA}").unwrap();
-            writeln!(self.out, "  store i64 {b}, ptr {i_addr}{TBAA_DATA}").unwrap();
-            writeln!(self.out, "  store i64 {a}, ptr {j_addr}{TBAA_DATA}").unwrap();
-        } else {
-            let a = self.fresh();
-            writeln!(self.out, "  {a} = load i8, ptr {i_addr}{TBAA_DATA}").unwrap();
-            let b = self.fresh();
-            writeln!(self.out, "  {b} = load i8, ptr {j_addr}{TBAA_DATA}").unwrap();
-            writeln!(self.out, "  store i8 {b}, ptr {i_addr}{TBAA_DATA}").unwrap();
-            writeln!(self.out, "  store i8 {a}, ptr {j_addr}{TBAA_DATA}").unwrap();
-        }
+        self.emit_vec_elem_exchange(&vec_ptr, &data, &i, &j, shape);
         emit_terminator_branch(&mut self.out, target);
         Ok(())
     }
@@ -1467,13 +1554,11 @@ impl<'a> Lowerer<'a> {
         args: &[Operand],
         target: Option<&gossamer_mir::BlockId>,
     ) -> Result<(), BuildError> {
-        let word_elem = self.vec_operand_has_word_elem(&args[0]);
-        let byte_elem = !word_elem && self.vec_operand_has_byte_elem(&args[0]);
-        if !word_elem && !byte_elem {
+        let Some(shape) = self.vec_operand_scalar_shape(&args[0]) else {
             return Err(BuildError::InternalLoweringBug(
-                "inline Vec::swap requires statically word- or byte-sized elements",
+                "inline Vec::swap requires a scalar element",
             ));
-        }
+        };
 
         let vec_ptr = self.vec_operand_ptr(&args[0])?;
         let i_raw = self.lower_operand(&args[1])?;
@@ -1529,29 +1614,7 @@ impl<'a> Lowerer<'a> {
         self.mark_cold(cold_start);
 
         writeln!(self.out, "{swap}:").unwrap();
-        if word_elem {
-            let i_off = self.fresh();
-            writeln!(self.out, "  {i_off} = mul i64 {i}, 8").unwrap();
-            let j_off = self.fresh();
-            writeln!(self.out, "  {j_off} = mul i64 {j}, 8").unwrap();
-            let i_addr = self.elem_addr(&data, &i_off);
-            let j_addr = self.elem_addr(&data, &j_off);
-            let a = self.fresh();
-            writeln!(self.out, "  {a} = load i64, ptr {i_addr}{TBAA_DATA}").unwrap();
-            let b = self.fresh();
-            writeln!(self.out, "  {b} = load i64, ptr {j_addr}{TBAA_DATA}").unwrap();
-            writeln!(self.out, "  store i64 {b}, ptr {i_addr}{TBAA_DATA}").unwrap();
-            writeln!(self.out, "  store i64 {a}, ptr {j_addr}{TBAA_DATA}").unwrap();
-        } else {
-            let i_addr = self.elem_addr(&data, &i);
-            let j_addr = self.elem_addr(&data, &j);
-            let a = self.fresh();
-            writeln!(self.out, "  {a} = load i8, ptr {i_addr}{TBAA_DATA}").unwrap();
-            let b = self.fresh();
-            writeln!(self.out, "  {b} = load i8, ptr {j_addr}{TBAA_DATA}").unwrap();
-            writeln!(self.out, "  store i8 {b}, ptr {i_addr}{TBAA_DATA}").unwrap();
-            writeln!(self.out, "  store i8 {a}, ptr {j_addr}{TBAA_DATA}").unwrap();
-        }
+        self.emit_vec_elem_exchange(&vec_ptr, &data, &i, &j, shape);
         writeln!(self.out, "  br label %{join}").unwrap();
 
         writeln!(self.out, "{join}:").unwrap();
@@ -1623,6 +1686,70 @@ impl<'a> Lowerer<'a> {
         } else {
             writeln!(self.out, "  call void @gos_rt_vec_unshare(ptr {v})").unwrap();
         }
+        writeln!(self.out, "  br label %{done_b}").unwrap();
+        self.mark_cold(cold_start);
+        writeln!(self.out, "{done_b}:").unwrap();
+    }
+
+    /// Inline `gos_rt_vec_settle_narrow(v, width, kind)`: a vector already
+    /// at `width` and tagged with a signed or `f32` kind passes the header
+    /// compares; only one a runtime shim built with whole words calls out.
+    pub(crate) fn emit_vec_settle_narrow_inline(&mut self, v: &str, width: i64, kind: i64) {
+        declare_rt(&mut self.runtime_refs, "gos_rt_vec_settle_narrow");
+        let s = self.next_ssa;
+        self.next_ssa += 1;
+        let (check_b, slow_b, done_b) = (
+            format!("vsn_check_{s}"),
+            format!("vsn_slow_{s}"),
+            format!("vsn_done_{s}"),
+        );
+        let isnull = self.fresh();
+        writeln!(self.out, "  {isnull} = icmp eq ptr {v}, null").unwrap();
+        writeln!(
+            self.out,
+            "  br i1 {isnull}, label %{done_b}, label %{check_b}"
+        )
+        .unwrap();
+        writeln!(self.out, "{check_b}:").unwrap();
+        let eb = self.vec_header_elem_bytes(v);
+        let mut settled = self.fresh();
+        writeln!(self.out, "  {settled} = icmp eq i32 {eb}, {width}").unwrap();
+        let tag = match kind {
+            gossamer_abi::narrow_elem::SIGNED => Some(gossamer_types::vec_elem_kind::SIGNED),
+            gossamer_abi::narrow_elem::F32 => Some(gossamer_types::vec_elem_kind::F32),
+            _ => None,
+        };
+        if let Some(tag) = tag {
+            let kind_addr = self.fresh();
+            writeln!(
+                self.out,
+                "  {kind_addr} = getelementptr i8, ptr {v}, i64 20"
+            )
+            .unwrap();
+            let elem_kind = self.fresh();
+            writeln!(
+                self.out,
+                "  {elem_kind} = load i8, ptr {kind_addr}{TBAA_HEADER}"
+            )
+            .unwrap();
+            let tagged = self.fresh();
+            writeln!(self.out, "  {tagged} = icmp eq i8 {elem_kind}, {tag}").unwrap();
+            let both = self.fresh();
+            writeln!(self.out, "  {both} = and i1 {settled}, {tagged}").unwrap();
+            settled = both;
+        }
+        writeln!(
+            self.out,
+            "  br i1 {settled}, label %{done_b}, label %{slow_b}"
+        )
+        .unwrap();
+        let cold_start = self.out.len();
+        writeln!(self.out, "{slow_b}:").unwrap();
+        writeln!(
+            self.out,
+            "  call void @gos_rt_vec_settle_narrow(ptr {v}, i64 {width}, i64 {kind})"
+        )
+        .unwrap();
         writeln!(self.out, "  br label %{done_b}").unwrap();
         self.mark_cold(cold_start);
         writeln!(self.out, "{done_b}:").unwrap();
@@ -2877,7 +3004,9 @@ impl<'a> Lowerer<'a> {
         let elem = *substs.types().first()?;
         // The stride is the one the store's constructor gave it, the element's
         // slot footprint, which is narrower than a word for `char` and `bool`.
+        let packs = self.tcx.vec_narrow_scalar(elem).is_some() || self.tcx.vec_packs_f32(elem);
         (self.tcx.scalar_leaves_only(elem)
+            && !packs
             && crate::lower::settled_elem_bytes(self.tcx, elem).is_some())
         .then(|| i64::from(self.tcx.slot_bytes(elem)))
     }
@@ -3907,19 +4036,18 @@ impl<'a> Lowerer<'a> {
         destination: &Place,
         target: Option<&gossamer_mir::BlockId>,
     ) -> Result<(), BuildError> {
-        let word_elem = self.vec_operand_has_word_elem(&args[0]);
-        let byte_elem = !word_elem && self.vec_operand_has_byte_elem(&args[0]);
-        if !word_elem && !byte_elem {
+        let Some(shape) = self.vec_operand_scalar_shape(&args[0]) else {
             return Err(BuildError::InternalLoweringBug(
-                "inline Vec::pop requires statically word- or byte-sized elements",
+                "inline Vec::pop requires a scalar element",
             ));
-        }
+        };
         let vec_ptr = self.vec_operand_ptr(&args[0])?;
         let s = self.next_ssa;
         self.next_ssa += 1;
-        let (check, some, none, cont) = (
+        let (check, some, loaded_b, none, cont) = (
             format!("vpop_check_{s}"),
             format!("vpop_some_{s}"),
+            format!("vpop_loaded_{s}"),
             format!("vpop_none_{s}"),
             format!("vpop_cont_{s}"),
         );
@@ -3938,22 +4066,38 @@ impl<'a> Lowerer<'a> {
         writeln!(self.out, "{some}:").unwrap();
         let len1 = self.fresh();
         writeln!(self.out, "  {len1} = add i64 {len}, -1").unwrap();
-        writeln!(self.out, "  store i64 {len1}, ptr {vec_ptr}{TBAA_HEADER}").unwrap();
-        let payload = if word_elem {
-            let off = self.fresh();
-            writeln!(self.out, "  {off} = mul i64 {len1}, 8").unwrap();
-            let ea = self.vec_elem_addr(&vec_ptr, &off);
-            let loaded = self.fresh();
-            writeln!(self.out, "  {loaded} = load i64, ptr {ea}{TBAA_DATA}").unwrap();
-            loaded
-        } else {
-            let ea = self.vec_elem_addr(&vec_ptr, &len1);
-            let b8 = self.fresh();
-            writeln!(self.out, "  {b8} = load i8, ptr {ea}{TBAA_DATA}").unwrap();
-            let b64 = self.fresh();
-            writeln!(self.out, "  {b64} = zext i8 {b8} to i64").unwrap();
-            b64
+        // The element is read while it is still inside the length.
+        let payload = match shape {
+            ScalarShape::Word => {
+                let off = self.fresh();
+                writeln!(self.out, "  {off} = mul i64 {len1}, 8").unwrap();
+                let ea = self.vec_elem_addr(&vec_ptr, &off);
+                let loaded = self.fresh();
+                writeln!(self.out, "  {loaded} = load i64, ptr {ea}{TBAA_DATA}").unwrap();
+                loaded
+            }
+            ScalarShape::Byte => {
+                let ea = self.vec_elem_addr(&vec_ptr, &len1);
+                let b8 = self.fresh();
+                writeln!(self.out, "  {b8} = load i8, ptr {ea}{TBAA_DATA}").unwrap();
+                let b64 = self.fresh();
+                writeln!(self.out, "  {b64} = zext i8 {b8} to i64").unwrap();
+                b64
+            }
+            ScalarShape::Narrow(_) => {
+                let narrow = self.vec_operand_narrow_elem(&args[0]).ok_or(
+                    BuildError::InternalLoweringBug(
+                        "inline Vec::pop of a narrow element names its packing",
+                    ),
+                )?;
+                self.emit_packed_width_check(&vec_ptr, narrow.width());
+                let data = self.vec_data_ptr(&vec_ptr);
+                self.emit_narrow_elem_load(&data, &len1, narrow)
+            }
         };
+        writeln!(self.out, "  br label %{loaded_b}").unwrap();
+        writeln!(self.out, "{loaded_b}:").unwrap();
+        writeln!(self.out, "  store i64 {len1}, ptr {vec_ptr}{TBAA_HEADER}").unwrap();
         let payload128 = self.fresh();
         writeln!(self.out, "  {payload128} = zext i64 {payload} to i128").unwrap();
         let packed_some = self.fresh();
@@ -3967,7 +4111,7 @@ impl<'a> Lowerer<'a> {
         let packed = self.fresh();
         writeln!(
             self.out,
-            "  {packed} = phi i128 [ {packed_some}, %{some} ], [ 1, %{none} ]"
+            "  {packed} = phi i128 [ {packed_some}, %{loaded_b} ], [ 1, %{none} ]"
         )
         .unwrap();
         let slot = local_slot(destination.local);
