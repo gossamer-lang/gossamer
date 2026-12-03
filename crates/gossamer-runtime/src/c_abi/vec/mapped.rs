@@ -152,19 +152,69 @@ pub(crate) unsafe fn unmap(p: *mut u8) {
     }
 }
 
-/// [`unmap`] for the process's global allocator, which starts no purger
-/// thread: a thread is not made from inside an allocation call, which may run
-/// in a forked child, during a thread's or the process's teardown, or under a
-/// lock the thread start needs. A mapping it caches expires at the next large
-/// allocation or free, or when the scheduler's watchdog purges.
+/// [`unmap`] for the process's global allocator, which makes no thread: a
+/// thread is not made from inside an allocation call, which may run in a
+/// forked child, during a thread's or the process's teardown, or under a lock
+/// the thread start needs. The mapping waits in the cache only while the
+/// standing purger is there to return it once its delay expires, and goes
+/// back to the kernel at once otherwise.
 ///
 /// # Safety
 ///
 /// As [`unmap`].
 #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
 pub(crate) unsafe fn unmap_from_allocator(p: *mut u8) {
+    let Some(purger) = standing_purger() else {
+        // SAFETY: forwarded from the caller.
+        let (base, len) = unsafe { mapping_of(p) };
+        // SAFETY: `base` is a whole live mapping of `len` bytes, now unused.
+        unsafe { os::unmap(base, len) };
+        return;
+    };
     // SAFETY: forwarded from the caller.
-    unsafe { cache_or_release(p) };
+    if unsafe { cache_or_release(p) } {
+        purger.unpark();
+    }
+}
+
+/// The purger started at program startup, and the id of the process that
+/// started it: a forked child has no such thread.
+static STANDING_PURGER: std::sync::OnceLock<Option<(std::thread::Thread, u32)>> =
+    std::sync::OnceLock::new();
+
+/// Starts the thread that returns freed memory once its purge delay expires,
+/// parked while none waits, unless it runs or freed memory waits for no
+/// delay. Called where a thread can be made, at program startup: memory the
+/// global allocator frees can then wait in the cache, since waking a parked
+/// thread makes no allocation.
+pub(crate) fn start_standing_purger() {
+    if crate::allocator_purge_delay().is_zero() {
+        return;
+    }
+    STANDING_PURGER.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("gos-purge".to_string())
+            .stack_size(64 << 10)
+            .spawn(|| {
+                loop {
+                    if pending() {
+                        std::thread::sleep(crate::allocator_purge_delay());
+                        crate::purge_expired_allocator_memory();
+                    } else {
+                        // An unpark that comes before this park makes it return at once.
+                        std::thread::park();
+                    }
+                }
+            })
+            .ok()
+            .map(|handle| (handle.thread().clone(), std::process::id()))
+    });
+}
+
+/// The standing purger, when this process started one.
+fn standing_purger() -> Option<&'static std::thread::Thread> {
+    let (thread, pid) = STANDING_PURGER.get()?.as_ref()?;
+    (*pid == std::process::id()).then_some(thread)
 }
 
 /// Puts the mapping of the buffer `p` in the cache, answering `true`, or
@@ -208,6 +258,10 @@ static PURGER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// do; this thread covers it, and exits once the cache is empty.
 pub(crate) fn ensure_purger(delay: std::time::Duration) {
     use std::sync::atomic::Ordering;
+    if let Some(purger) = standing_purger() {
+        purger.unpark();
+        return;
+    }
     if PURGER_RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
