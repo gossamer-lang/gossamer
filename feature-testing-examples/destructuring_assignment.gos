@@ -53,4 +53,12 @@ fn main() {
         prev, cur = (cur, prev + cur)
     }
     println("{} {}", prev, cur)
+
+    let mut left = #[1, 2]
+    let mut right = #[3]
+    let snapshot = left
+    left, right = right, left
+    left.push(4)
+    right[0] = 9
+    println("{} {} {}", left, right, snapshot)
 }

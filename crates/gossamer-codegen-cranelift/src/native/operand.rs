@@ -814,34 +814,36 @@ fn holds_f32(tcx: &TyCtxt, ty: gossamer_types::Ty) -> bool {
 }
 
 /// Whether a value of `ty` holds a 128-bit integer anywhere inside it: an
-/// element, a field, a payload, a key or a value. `depth` bounds the walk
-/// through recursive types.
-fn holds_wide(tcx: &TyCtxt, ty: gossamer_types::Ty, depth: u32) -> bool {
-    if depth > 8 {
-        return false;
+/// element, a field, a payload, a key or a value. Each type is walked once,
+/// so a recursive or widely shared type costs its size, not its paths.
+fn holds_wide(tcx: &TyCtxt, ty: Ty) -> bool {
+    let mut seen = HashSet::new();
+    let mut pending = vec![ty];
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match tcx.kind_of(ty) {
+            TyKind::Int(int) if int.is_wide() => return true,
+            TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. } => {
+                pending.push(*elem);
+            }
+            TyKind::Ref { inner, .. } => pending.push(*inner),
+            TyKind::Tuple(elems) => pending.extend(elems.iter().copied()),
+            TyKind::HashMap { key, value, .. } => pending.extend([*key, *value]),
+            TyKind::Adt { def, substs } => {
+                pending.extend(substs.types().iter().copied());
+                if let Some(fields) = tcx.adt_field_tys(*def, substs) {
+                    pending.extend(fields.iter().copied());
+                }
+                if let Some(variants) = tcx.enum_variant_tys(*def) {
+                    pending.extend(variants.iter().flatten().copied());
+                }
+            }
+            _ => {}
+        }
     }
-    let next = depth + 1;
-    match tcx.kind_of(ty) {
-        TyKind::Int(int) => int.is_wide(),
-        TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. } => {
-            holds_wide(tcx, *elem, next)
-        }
-        TyKind::Ref { inner, .. } => holds_wide(tcx, *inner, next),
-        TyKind::Tuple(elems) => elems.iter().any(|e| holds_wide(tcx, *e, next)),
-        TyKind::HashMap { key, value, .. } => {
-            holds_wide(tcx, *key, next) || holds_wide(tcx, *value, next)
-        }
-        TyKind::Adt { def, substs } => {
-            substs.types().iter().any(|t| holds_wide(tcx, *t, next))
-                || tcx
-                    .adt_field_tys(*def, substs)
-                    .is_some_and(|fields| fields.iter().any(|f| holds_wide(tcx, *f, next)))
-                || tcx.enum_variant_tys(*def).is_some_and(|variants| {
-                    variants.iter().flatten().any(|f| holds_wide(tcx, *f, next))
-                })
-        }
-        _ => false,
-    }
+    false
 }
 
 /// The program formatters a print of `operand` through `method` reaches by
@@ -1004,8 +1006,7 @@ fn flat_print_kind(body: &Body, tcx: &TyCtxt, operand: &Operand) -> PrintKind {
                 tcx.kind_of(ty),
                 TyKind::Vec(elem) | TyKind::Slice(elem) if tcx.is_wide_int(*elem)
             );
-            if !wide_scalar && !scalar_carrier && !user_type && !wide_seq && holds_wide(tcx, ty, 0)
-            {
+            if !wide_scalar && !scalar_carrier && !user_type && !wide_seq && holds_wide(tcx, ty) {
                 return PrintKind::Unsupported("a value holding a 128-bit integer");
             }
             // A container renders through its own runtime shim whether the

@@ -2148,21 +2148,27 @@ impl Lowerer<'_> {
         value: &'a AstExpr,
         span: Span,
     ) -> HirExprKind {
-        let tuple_ty = self.ty_of(place.id);
-        let lowered_value = self.lower_expr(value);
         let mut targets: Vec<(&'a AstExpr, Ident)> = Vec::new();
         let mut next = 0usize;
-        let pattern = self.destructuring_pattern(elems, tuple_ty, span, &mut next, &mut targets);
         let unit = self.tcx.unit();
-        let mut stmts = vec![HirStmt {
-            id: self.fresh(),
-            span,
-            kind: HirStmtKind::Let {
-                pattern,
-                ty: tuple_ty,
-                init: Some(lowered_value),
-            },
-        }];
+        let mut pairs = Vec::new();
+        let mut stmts = if Self::literal_destructuring_pairs(elems, value, &mut pairs) {
+            self.bind_literal_elements(pairs, &mut next, &mut targets)
+        } else {
+            let tuple_ty = self.ty_of(place.id);
+            let lowered_value = self.lower_expr(value);
+            let pattern =
+                self.destructuring_pattern(elems, tuple_ty, span, &mut next, &mut targets);
+            vec![HirStmt {
+                id: self.fresh(),
+                span,
+                kind: HirStmtKind::Let {
+                    pattern,
+                    ty: tuple_ty,
+                    init: Some(lowered_value),
+                },
+            }]
+        };
         for (target, name) in targets {
             let ty = self.ty_of(target.id);
             let lowered_target = self.lower_expr(target);
@@ -2227,6 +2233,74 @@ impl Lowerer<'_> {
             tail: None,
             is_comptime: false,
         })
+    }
+
+    /// Pairs each destructuring target with its element when the right-hand
+    /// side is a tuple literal of the same shape, nested tuples included.
+    /// Answers `false`, leaving `pairs` unspecified, for any other value.
+    fn literal_destructuring_pairs<'a>(
+        elems: &'a [AstExpr],
+        value: &'a AstExpr,
+        pairs: &mut Vec<(&'a AstExpr, &'a AstExpr)>,
+    ) -> bool {
+        let AstExprKind::Tuple(values) = &value.kind else {
+            return false;
+        };
+        if values.len() != elems.len() {
+            return false;
+        }
+        elems.iter().zip(values).all(|(target, elem)| {
+            if let AstExprKind::Tuple(inner) = &target.kind {
+                Self::literal_destructuring_pairs(inner, elem, pairs)
+            } else {
+                pairs.push((target, elem));
+                true
+            }
+        })
+    }
+
+    /// Binds each element of a tuple-literal right-hand side to a temporary
+    /// of its own, so no tuple holds a second share of any element and each
+    /// temporary hands its value to its target. A `_` target evaluates its
+    /// element and binds nothing.
+    fn bind_literal_elements<'a>(
+        &mut self,
+        pairs: Vec<(&'a AstExpr, &'a AstExpr)>,
+        next: &mut usize,
+        targets: &mut Vec<(&'a AstExpr, Ident)>,
+    ) -> Vec<HirStmt> {
+        let mut stmts = Vec::with_capacity(pairs.len());
+        for (target, elem) in pairs {
+            let lowered = self.lower_expr(elem);
+            let ty = self.ty_of(elem.id);
+            let kind = if target.is_wildcard() {
+                HirPatKind::Wildcard
+            } else {
+                let name = Ident::new(format!("__gos_destructure_{next}"));
+                *next += 1;
+                targets.push((target, name.clone()));
+                HirPatKind::Binding {
+                    name,
+                    mutable: false,
+                }
+            };
+            let pattern = HirPat {
+                id: self.fresh(),
+                span: elem.span,
+                ty,
+                kind,
+            };
+            stmts.push(HirStmt {
+                id: self.fresh(),
+                span: elem.span,
+                kind: HirStmtKind::Let {
+                    pattern,
+                    ty,
+                    init: Some(lowered),
+                },
+            });
+        }
+        stmts
     }
 
     /// Builds the tuple pattern binding one temporary per destructuring

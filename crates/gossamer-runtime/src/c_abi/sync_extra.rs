@@ -29,12 +29,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 // identical observable semantics to the interpreter so tier-parity
 // output matches.
 //
-// Like the compiled `GosWaitGroup`, a waiter blocks its OS worker
-// thread on the condvar. A barrier needs every participant alive
-// at once, so a program must not enqueue more simultaneous
-// participants than the scheduler has worker threads (the main
-// goroutine runs on its own thread and never consumes a pool
-// worker).
+// Like the compiled `GosWaitGroup`, a goroutine waiter parks and gives
+// its carrier back, so participants that outnumber the worker threads
+// still meet; an OS thread that is not a goroutine keeps the condvar.
 
 struct BarrierState {
     expected: usize,
@@ -45,6 +42,8 @@ struct BarrierState {
 pub struct GosBarrier {
     state: Mutex<BarrierState>,
     cv: Condvar,
+    /// Goroutines parked in `wait`, released when the generation turns.
+    parked_waiters: Mutex<Vec<crate::sched::Gid>>,
 }
 
 super::rc::managed_handle!(GosBarrier);
@@ -63,6 +62,7 @@ pub extern "C" fn gos_rt_barrier_new(n: i64) -> *mut GosBarrier {
                 generation: 0,
             }),
             cv: Condvar::new(),
+            parked_waiters: Mutex::new(Vec::new()),
         })
     })
 }
@@ -82,10 +82,31 @@ pub unsafe extern "C-unwind" fn gos_rt_barrier_wait(b: *mut GosBarrier) {
             state.arrived = 0;
             state.generation = state.generation.wrapping_add(1);
             b.cv.notify_all();
+            // Unparked under the state lock, so a waiter that registered
+            // before this turn is never missed.
+            for gid in std::mem::take(&mut *b.parked_waiters.lock()) {
+                crate::sched_global::unpark(gid);
+            }
             return;
         }
-        while state.generation == captured_gen {
-            b.cv.wait(&mut state);
+        if gossamer_coro::in_goroutine() {
+            while state.generation == captured_gen {
+                let mut parked_as = None;
+                let mut guard = Some(state);
+                crate::sched_global::park(crate::sched::ParkReason::Sync, |parker| {
+                    parked_as = Some(parker.gid);
+                    b.parked_waiters.lock().push(parker.gid);
+                    drop(guard.take());
+                });
+                if let Some(g) = parked_as {
+                    b.parked_waiters.lock().retain(|x| *x != g);
+                }
+                state = b.state.lock();
+            }
+        } else {
+            while state.generation == captured_gen {
+                b.cv.wait(&mut state);
+            }
         }
     });
 }

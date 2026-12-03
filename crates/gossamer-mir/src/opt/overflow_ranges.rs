@@ -696,27 +696,39 @@ fn is_element_read(name: &str) -> bool {
     matches!(name, "gos_rt_vec_get_i64" | "gos_rt_vec_get_i64_unchecked")
 }
 
-/// The `Vec` operand and the stored value of an element write or push.
-fn element_store(terminator: &Terminator) -> Option<(&Operand, &Operand)> {
+/// The `Vec` local and the stored value of an element write, a push, or a
+/// repeat constructor (`#[v; n]`), which stores `v` into every element.
+fn element_store(terminator: &Terminator) -> Option<(Local, &Operand)> {
     let Terminator::Call {
         callee: Operand::Const(ConstValue::Str(name)),
         args,
+        destination,
         ..
     } = terminator
     else {
         return None;
     };
     match (name.as_str(), args.as_slice()) {
-        ("gos_rt_vec_set_i64" | "gos_rt_vec_set_i64_unchecked", [vec, _, value])
-        | ("gos_rt_vec_push", [vec, value]) => Some((vec, value)),
+        (
+            "gos_rt_vec_set_i64" | "gos_rt_vec_set_i64_unchecked",
+            [Operand::Copy(vec), _, value],
+        )
+        | ("gos_rt_vec_push", [Operand::Copy(vec), value]) => Some((vec.local, value)),
+        (REPEAT_CONSTRUCTOR, [_, _, value]) if destination.projection.is_empty() => {
+            Some((destination.local, value))
+        }
         _ => None,
     }
 }
 
+/// The runtime constructor of `#[v; n]` over a primitive element; its
+/// arguments are the element width, the count, and the value.
+const REPEAT_CONSTRUCTOR: &str = "gos_rt_vec_repeat_primitive";
+
 /// Integer `Vec` locals whose every element the body stores itself, grouped
 /// by the copies between them; each group maps its members to one id. A
 /// local qualifies when it is not a parameter, every value it holds comes
-/// from an empty constructor or another member, and every other use reads,
+/// from an empty or repeat constructor or another member, and every other use reads,
 /// writes, pushes, measures, frees, or drops it - nothing else can reach its
 /// elements.
 fn whole_seen_vecs(body: &Body, tcx: &TyCtxt) -> HashMap<Local, usize> {
@@ -845,7 +857,7 @@ fn vec_statement_use(stmt: &Statement, index: &HashMap<Local, usize>) -> VecStat
 
 /// The candidates a block's terminator may mention without reaching their
 /// elements other than through a read, write, push, or length: the receiver
-/// of those calls, or the destination of an empty constructor.
+/// of those calls, or the destination of a constructor.
 fn vec_terminator_use(terminator: &Terminator) -> Vec<Local> {
     let Terminator::Call {
         callee: Operand::Const(ConstValue::Str(name)),
@@ -857,7 +869,7 @@ fn vec_terminator_use(terminator: &Terminator) -> Vec<Local> {
         return Vec::new();
     };
     let receiver = args.first().and_then(bare_local);
-    let accessor = matches!(name.as_str(), "gos_rt_vec_len" | "gos_rt_vec_push")
+    let accessor = matches!(name.as_str(), "gos_rt_vec_len" | "gos_rt_len" | "gos_rt_vec_push")
         || is_element_access(name);
     let receiver_only = receiver.is_some_and(|v| {
         !args[1..].iter().any(|a| operand_mentions_local(a, v))
@@ -866,9 +878,13 @@ fn vec_terminator_use(terminator: &Terminator) -> Vec<Local> {
     if accessor && receiver_only {
         return receiver.into_iter().collect();
     }
-    let empty_constructor = matches!(name.as_str(), "gos_rt_vec_with_capacity" | "gos_rt_vec_new")
-        && destination.projection.is_empty();
-    if empty_constructor {
+    // A repeat constructor's elements are the value it stores, which
+    // `element_store` accounts for.
+    let constructor = matches!(
+        name.as_str(),
+        "gos_rt_vec_with_capacity" | "gos_rt_vec_new" | REPEAT_CONSTRUCTOR
+    ) && destination.projection.is_empty();
+    if constructor {
         vec![destination.local]
     } else {
         Vec::new()
@@ -885,10 +901,10 @@ fn stored_element_ranges(
     let body = analysis.body;
     let mut joined: HashMap<usize, Interval> = HashMap::new();
     for (b, block) in body.blocks.iter().enumerate() {
-        let Some((Operand::Copy(vec), value)) = element_store(&block.terminator) else {
+        let Some((vec, value)) = element_store(&block.terminator) else {
             continue;
         };
-        let Some(&group) = vecs.get(&vec.local) else {
+        let Some(&group) = vecs.get(&vec) else {
             continue;
         };
         let Some(mut state) = entry[b].clone() else {
