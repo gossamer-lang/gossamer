@@ -2283,6 +2283,58 @@ fn main() { println(bump(4)) }
 }
 
 #[test]
+fn a_repeat_literal_bounds_later_reads_by_its_value() {
+    let body = optimised_fn(
+        r"
+fn bump(n: i64) -> i64 {
+    let mut a = #[0; n]
+    for i in 0..n { a[i] = (a[i] + i) & 0xFFFFFF }
+    a[0]
+}
+fn main() { println(bump(4)) }
+",
+        "bump",
+    );
+    assert_eq!(checked(&body, BinOp::Add), 0, "every element sum is proven in range");
+}
+
+#[test]
+fn a_repeat_literal_of_an_unbounded_value_keeps_its_reads_checked() {
+    let body = optimised_fn(
+        r"
+fn bump(n: i64, v: i64) -> i64 {
+    let mut a = #[v; n]
+    for i in 0..n { a[i] = (a[i] + i) & 0xFFFFFF }
+    a[0]
+}
+fn main() { println(bump(4, i64::MAX)) }
+",
+        "bump",
+    );
+    assert_eq!(checked(&body, BinOp::Add), 2, "the repeated value may be i64::MAX");
+}
+
+#[test]
+fn summing_a_vec_keeps_the_bounds_of_its_elements() {
+    let body = optimised_fn(
+        r"
+fn bump(n: i64) -> i64 {
+    let mut a = #[0; n]
+    for i in 0..n { a[i] = (a[i] + i) & 0xFFFFFF }
+    a.sum()
+}
+fn main() { println(bump(4)) }
+",
+        "bump",
+    );
+    assert_eq!(
+        checked(&body, BinOp::Add),
+        1,
+        "only the running total of `sum` can overflow; the element sums are in range"
+    );
+}
+
+#[test]
 fn a_vec_lent_to_another_function_keeps_its_reads_checked() {
     let body = optimised_fn(
         r"

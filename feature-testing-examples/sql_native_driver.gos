@@ -2,7 +2,8 @@
 //
 // A trivial in-memory `.gos` driver registers itself as a
 // std::database::sql driver, then is driven through the full
-// Conn/Stmt/Rows facade. The driver is a stateless struct with one
+// Conn/Stmt/Rows facade, and refuses one url, whose error names the
+// driver on every tier. The driver is a stateless struct with one
 // method, `dispatch(self, op, h) -> i64`; all complex data flows
 // through the sql::native_* side-channel helpers keyed by the token
 // `h`. This must produce byte-identical output on the bytecode VM
@@ -31,6 +32,10 @@ struct FakeDriver { }
 impl FakeDriver {
     fn dispatch(&self, op: i64, h: i64) -> i64 {
         if op == OP_OPEN {
+            if sql::native_url(h) == "refuse://" {
+                sql::native_set_error(h, "connection refused")
+                return -1
+            }
             return 0
         }
         if op == OP_PREPARE {
@@ -66,6 +71,10 @@ impl FakeDriver {
 
 fn run() -> Result<(), errors::Error> {
     sql::register_native("fake", FakeDriver { })
+    match sql::open("fake", "refuse://") {
+        Ok(_) => println("opened a refused url")
+        Err(e) => println("open refused: {}", e)
+    }
     let mut db = sql::open("fake", "memory://x")?
     let mut rows = db.query("SELECT greeting", [])?
     while let Some(row) = rows.next_row()? {

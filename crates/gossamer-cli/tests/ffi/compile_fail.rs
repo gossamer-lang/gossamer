@@ -174,6 +174,24 @@ fn main() {
         "GT0106",
         &["outside this process"],
     );
+    rejects(
+        "cf-json-deep",
+        r"use std::encoding::json
+use std::ffi
+use std::ffi::Ptr
+
+struct Holder {
+    p: Ptr<u8>,
+}
+
+fn main() {
+    let p: Ptr<u8> = unsafe { ffi::alloc(1) }
+    println(json::encode(#[#[#[#[#[#[#[#[#[#[Holder { p: p }]]]]]]]]]]))
+}
+",
+        "GT0106",
+        &["outside this process"],
+    );
 }
 
 #[test]

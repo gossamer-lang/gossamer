@@ -1877,6 +1877,15 @@ pub fn native_set_error(h: i64, msg: &str) {
     slot_with(h, |s| s.error = msg.to_string());
 }
 
+/// Rewrites the message a failed op left under `h` as the error of driver
+/// `name`, the form the compiled tier reports for every native driver.
+pub fn native_qualify_error(h: i64, name: &str) {
+    slot_with(h, |s| {
+        let message = std::mem::take(&mut s.error);
+        s.error = Error::driver(name, message).to_string();
+    });
+}
+
 pub fn native_emit_bytes(h: i64, data: &[u8]) {
     slot_with(h, |s| s.out_bytes = data.to_vec());
 }
