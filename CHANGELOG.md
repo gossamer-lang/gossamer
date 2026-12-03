@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.87.4 - Faster swaps and loops, barrier and printing fixes
+
+- A swap written as `a, b = b, a` moves its values instead of copying the vectors or maps it swaps, on every tier.
+- A loop over a vector built as `#[v; n]`, or one that ends in `.sum()`, no longer keeps an overflow check on each element when the values are known to fit, so it vectorizes the same as a loop over a vector built by `push`.
+- A method call on `()`, such as `v.swap(i, j).unwrap()`, is reported as GT0002 instead of type-checking.
+- In a compiled program, goroutines waiting at a `sync::Barrier` give their worker thread back, so a barrier with more parties than worker threads no longer hangs.
+- Under `gos run`, compiling a function that prints a value whose type nests many copies of a recursive type no longer takes seconds or longer.
+- Under `gos run`, a `Vec` nested more than nine deep prints as `#[..]` at every level, and a type with its own `Display` prints through it at any depth.
+- A value holding a `Ptr` or `Handle` nested more than eight levels deep is rejected as GT0106 when serialized or computed in `comptime`, as a shallower one already was.
+- Under `gos run`, an error from a SQL driver written in Gossamer names the driver (`sql: driver fake: connection refused`), as it does in a compiled program.
+- `gos doc std::database::sql` lists every method `Conn`, `Tx`, `Stmt`, `Row`, and `Pool` have, and no longer names `Conn` and `Pool` methods that do not exist.
+
 ## 0.87.3 - Leaner memory and HTTP hang-ups on macOS/FreeBSD
 
 - A string built by appending holds about its own length in memory: past a megabyte it grows in place, without storing unused capacity.

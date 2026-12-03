@@ -1,19 +1,21 @@
 // sync::Semaphore caps concurrent holders; a Permit gives its weight back
-// when the last reference to it goes.
-use std::{sync, time}
+// when the last reference to it goes. The two holders meet at a barrier
+// while they hold their permits, so both are counted at once.
+use std::sync
 use std::sync::MutexCell
 
 fn main() {
     let sem = sync::Semaphore::new(2)
     let active = MutexCell::new(0)
     let peak = MutexCell::new(0)
+    let pair = sync::Barrier::new(2)
     let _ = cohort {
         for i in 0..6 {
             spawn(|| {
                 let _permit = sem.acquire()
                 let now = active.update(|n| n + 1)
                 peak.update(|p| p.max(now))
-                time_pass()
+                pair.wait()
                 active.update(|n| n - 1)
             })
         }
@@ -24,10 +26,4 @@ fn main() {
         println(f"took {p.weight()}; another: {sem.try_acquire().is_some()}")
     }
     println(f"after release: {sem.try_acquire(2).is_some()}")
-}
-
-fn time_pass() {
-    let mut x = 0
-    for i in 0..20_000 { x += i }
-    time::sleep(time::Duration::from_millis(5))
 }

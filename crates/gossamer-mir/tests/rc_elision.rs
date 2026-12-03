@@ -97,6 +97,18 @@ fn a_row_of_constructed_values_stored_by_its_last_use_is_handed_over() {
 }
 
 #[test]
+fn a_swap_of_two_vectors_copies_neither() {
+    let (bodies, _) = lower(
+        "fn build(n: i64) -> Vec<i64> { #[n] }\nfn f() -> i64 {\n let mut a = build(1)\n let mut b = build(2)\n a, b = b, a\n a.push(3)\n a.len() + b.len()\n}\n",
+    );
+    let f = body(&bodies, "f");
+    assert_eq!(
+        count_calls(f, "gos_rt_vec_clone") + count_calls(f, "gos_rt_vec_clone_field"),
+        0
+    );
+}
+
+#[test]
 fn a_copy_of_a_vector_read_again_stays_a_copy() {
     let (bodies, _) = lower(
         "fn build() -> Vec<i64> { #[1, 2] }\nfn f() -> i64 {\n let xs = build()\n let mut ys = xs\n ys.push(3)\n ys.len() + xs.len()\n}\n",

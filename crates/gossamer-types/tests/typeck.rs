@@ -388,6 +388,19 @@ fn char_from_u32_answers_an_option() {
     assert!(!d.is_empty(), "a bare char binding accepted an Option");
 }
 
+/// `()` declares no methods, so a method call on a unit value - such as the
+/// answer of `Vec::swap` - is reported rather than typed as anything.
+#[test]
+fn a_method_on_unit_is_unresolved() {
+    for body in [
+        "let mut v = #[1, 2]\n v.swap(0, 1).unwrap()",
+        "let u = ()\n let _ = u.is_some()",
+    ] {
+        let d = diagnostics_for(&format!("fn main() {{\n {body}\n}}\n"));
+        assert!(has_code(&d, "GT0002"), "{body}: {d:?}");
+    }
+}
+
 /// Each `std::sync` handle answers its own method table: a read typed
 /// against the wrong annotation, an argument of the wrong type, and a name
 /// the handle lacks are all reported where they are written.

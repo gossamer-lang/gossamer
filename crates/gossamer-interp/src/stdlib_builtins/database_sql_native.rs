@@ -25,6 +25,7 @@ type HelperFn = fn(&[Value]) -> RuntimeResult<Value>;
 /// struct) and the dispatch symbol `Type::dispatch`.
 #[derive(Clone)]
 struct NativeDriver {
+    name: String,
     value: Value,
     dispatch_name: String,
 }
@@ -68,6 +69,7 @@ fn register(name: String, value: Value) -> RuntimeResult<Value> {
         _ => "dispatch".to_string(),
     };
     let driver = NativeDriver {
+        name: name.clone(),
         value,
         dispatch_name,
     };
@@ -90,14 +92,18 @@ fn dispatcher<'a>(
             &driver.dispatch_name,
             vec![driver.value.clone(), Value::Int(op), Value::Int(token)],
         );
-        match result {
+        let rc = match result {
             Ok(Value::Int(n)) => n,
             Ok(_) => 0,
             Err(e) => {
                 sql_core::native_set_error(token, &format!("{e}"));
                 -1
             }
+        };
+        if rc < 0 {
+            sql_core::native_qualify_error(token, &driver.name);
         }
+        rc
     }
 }
 

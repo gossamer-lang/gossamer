@@ -246,39 +246,39 @@ impl TypeChecker<'_> {
     }
 
     /// Whether `ty` holds a native address anywhere in its value: a `Ptr`
-    /// or a `Handle`, directly or in a field, element, or payload.
-    fn holds_native_address(&mut self, ty: Ty, depth: u32) -> bool {
-        if depth > 8 {
-            return false;
-        }
-        let ty = self.infer.resolve(self.tcx, ty);
-        if self.ffi_ptr_elem(ty).is_some()
-            || self.is_ffi_handle(ty)
-            || self.ffi_view_elem(ty).is_some()
-        {
-            return true;
-        }
-        match self.tcx.kind(ty).cloned() {
-            Some(TyKind::Vec(inner) | TyKind::Slice(inner) | TyKind::Array { elem: inner, .. }) => {
-                self.holds_native_address(inner, depth + 1)
+    /// or a `Handle`, directly or in a field, element, or payload. Each type
+    /// is walked once, so a recursive type ends and a shared one costs once.
+    fn holds_native_address(&mut self, ty: Ty) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            let ty = self.infer.resolve(self.tcx, ty);
+            if !seen.insert(ty) {
+                continue;
             }
-            Some(TyKind::Tuple(items)) => items
-                .iter()
-                .any(|item| self.holds_native_address(*item, depth + 1)),
-            Some(TyKind::Adt { def, substs }) => {
-                let fields = self
-                    .tcx
-                    .adt_field_tys(def, &substs)
-                    .map(<[Ty]>::to_vec)
-                    .unwrap_or_default();
-                let args = substs.types();
-                fields
-                    .into_iter()
-                    .chain(args)
-                    .any(|field| self.holds_native_address(field, depth + 1))
+            if self.ffi_ptr_elem(ty).is_some()
+                || self.is_ffi_handle(ty)
+                || self.ffi_view_elem(ty).is_some()
+            {
+                return true;
             }
-            _ => false,
+            match self.tcx.kind(ty).cloned() {
+                Some(
+                    TyKind::Vec(inner) | TyKind::Slice(inner) | TyKind::Array { elem: inner, .. },
+                ) => {
+                    pending.push(inner);
+                }
+                Some(TyKind::Tuple(items)) => pending.extend(items),
+                Some(TyKind::Adt { def, substs }) => {
+                    if let Some(fields) = self.tcx.adt_field_tys(def, &substs) {
+                        pending.extend_from_slice(fields);
+                    }
+                    pending.extend(substs.types());
+                }
+                _ => {}
+            }
         }
+        false
     }
 
     /// GT0106 for a `comptime` block or a serialized value whose type holds
@@ -289,7 +289,7 @@ impl TypeChecker<'_> {
         context: &str,
         span: gossamer_lex::Span,
     ) {
-        if self.holds_native_address(ty, 0) {
+        if self.holds_native_address(ty) {
             let ty = self.render_public_ty(ty);
             self.emit(
                 TypeError::Foreign(ForeignError::NotPortable {

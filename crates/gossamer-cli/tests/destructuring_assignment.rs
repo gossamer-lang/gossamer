@@ -28,6 +28,7 @@ hi #[1, 2, 3]
 1 2 3
 42
 21 34
+#[3, 4] #[9, 2] #[1, 2]
 ";
 
 fn assert_stdout(label: &str, output: &std::process::Output) {
