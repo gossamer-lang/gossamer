@@ -130,6 +130,7 @@ impl Guard<'_> {
                     name: Ident::new("len"),
                     args: Vec::new(),
                     owner: None,
+                    bound_trait: None,
                 },
             );
             stmts.push(self.let_stmt(&len_name, i64_ty, len, span));

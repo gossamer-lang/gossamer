@@ -742,6 +742,29 @@ pub(crate) fn install_arena_state(mut state: ArenaState) {
     with_bump_objs(|o| o.set(bump_objs));
 }
 
+/// Runs `f` with this thread's open regions set aside, so what it allocates is
+/// ordinary heap storage. The runtime calls a closure registered earlier (a SQL
+/// driver's dispatch, a binding callback) from inside whatever frame reaches
+/// it, and that frame's regions own nothing the closure keeps. Regions `f`
+/// opens and leaves open, as an unwind through it does, close before the set-
+/// aside ones come back.
+pub(crate) fn without_regions<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<ArenaState>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            close_regions_above(0);
+            if let Some(state) = self.0.take() {
+                install_arena_state(state);
+            }
+        }
+    }
+    if region_depth() == 0 {
+        return f();
+    }
+    let _restore = Restore(Some(take_arena_state()));
+    f()
+}
+
 /// Cleans up any arena regions a request opened but did not close. This guard
 /// is deliberately request-scoped rather than connection-scoped: a suspended
 /// handler retains its region until it actually returns or unwinds, while a

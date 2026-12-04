@@ -24,6 +24,8 @@ use crate::lower::FieldRcKind;
 
 /// Which bodies keep the two-word carrier at their boundary.
 pub(crate) struct CarrierAbi {
+    /// Whether any body takes and answers flattened carriers.
+    flat_calls: bool,
     boxed_names: HashSet<String>,
     boxed_defs: HashSet<DefId>,
     by_def: HashMap<DefId, String>,
@@ -34,8 +36,8 @@ impl CarrierAbi {
     /// Reads off `bodies` which functions are reached other than by a direct
     /// call: closures, and functions whose address a body takes. Those keep
     /// the carrier at their boundary, since whoever calls them through the
-    /// address passes and expects one.
-    pub(crate) fn collect(bodies: &[Body]) -> Self {
+    /// address passes and expects one. Without `flat_calls` every body does.
+    pub(crate) fn collect(bodies: &[Body], flat_calls: bool) -> Self {
         let mut boxed_names = HashSet::new();
         let mut boxed_defs = HashSet::new();
         let mut by_def = HashMap::new();
@@ -75,6 +77,7 @@ impl CarrierAbi {
             }
         }
         Self {
+            flat_calls,
             boxed_names,
             boxed_defs,
             by_def,
@@ -84,13 +87,17 @@ impl CarrierAbi {
 
     /// Whether `body` takes and answers flattened carriers.
     fn body_is_flat(&self, body: &Body) -> bool {
-        !self.boxed_names.contains(&body.name)
+        self.flat_calls
+            && !self.boxed_names.contains(&body.name)
             && !body.def.is_some_and(|def| self.boxed_defs.contains(&def))
     }
 
     /// Whether a call through `callee` reaches a body that takes and answers
     /// flattened carriers.
     fn callee_is_flat(&self, callee: &Operand) -> bool {
+        if !self.flat_calls {
+            return false;
+        }
         match callee {
             Operand::FnRef { def, .. } => {
                 !self.boxed_defs.contains(def)
@@ -229,6 +236,7 @@ pub(crate) fn flatten_carriers(body: &mut Body, abi: &CarrierAbi, tcx: &mut TyCt
             flat[index] = None;
         }
     }
+    keep_read_only_struct_carriers_boxed(body, abi, tcx, &mut flat, arity, boundary_flat);
     for (index, slot) in flat.iter().enumerate() {
         if let Some(f) = slot {
             body.locals[index].ty = f.tuple;
@@ -246,6 +254,95 @@ pub(crate) fn flatten_carriers(body: &mut Body, abi: &CarrierAbi, tcx: &mut TyCt
         rw.substitute_shadows(&shadow);
     }
     rw.rewrite_blocks(&shadow);
+}
+
+/// Leaves boxed each carrier of a struct that some definition reads out of a
+/// boxed carrier: a field, a container lookup, a runtime helper, a call to a
+/// body that answers the carrier form. The boxed form is read in place there,
+/// where the flat one would copy the struct and take its counted fields'
+/// shares. A carrier the body builds, copies from another flat one, or takes
+/// from a flat callee stays flat. Parameters and the return slot follow the
+/// boundary and are left as they are.
+fn keep_read_only_struct_carriers_boxed(
+    body: &Body,
+    abi: &CarrierAbi,
+    tcx: &TyCtxt,
+    flat: &mut [Option<Flat>],
+    arity: usize,
+    boundary_flat: bool,
+) {
+    let holds_struct = |f: &Flat| match tcx.kind_of(f.carrier) {
+        TyKind::Adt { substs, .. } => substs
+            .types()
+            .iter()
+            .any(|p| tcx.is_by_value_struct(tcx.peel_nominal(*p))),
+        _ => false,
+    };
+    let fixed = |index: usize| boundary_flat && index <= arity;
+    loop {
+        let mut changed = false;
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                    continue;
+                };
+                let index = place.local.0 as usize;
+                if !place.projection.is_empty() || fixed(index) {
+                    continue;
+                }
+                let Some(f) = flat.get(index).copied().flatten() else {
+                    continue;
+                };
+                if !holds_struct(&f) {
+                    continue;
+                }
+                let built = match rvalue {
+                    Rvalue::CallIntrinsic { name, args }
+                        if matches!(*name, "gos_rt_result_new" | "gos_rt_result_new_owned") =>
+                    {
+                        matches!(args.first(), Some(Operand::Const(_)))
+                    }
+                    Rvalue::Use(Operand::Const(_)) => true,
+                    Rvalue::Use(Operand::Copy(source)) => {
+                        source.projection.is_empty()
+                            && flat
+                                .get(source.local.0 as usize)
+                                .copied()
+                                .flatten()
+                                .is_some()
+                    }
+                    _ => false,
+                };
+                if !built {
+                    flat[index] = None;
+                    changed = true;
+                }
+            }
+            if let Terminator::Call {
+                callee,
+                destination,
+                ..
+            } = &block.terminator
+            {
+                let index = destination.local.0 as usize;
+                if destination.projection.is_empty()
+                    && !fixed(index)
+                    && flat
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|f| holds_struct(&f))
+                    && !abi.callee_is_flat(callee)
+                {
+                    flat[index] = None;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 /// Whether a use of `local` needs the two-word carrier in storage.
@@ -266,6 +363,18 @@ fn needs_boxed_storage(body: &Body, local: Local) -> bool {
                     }
                     if let Rvalue::Ref { place, .. } | Rvalue::Len(place) = rvalue
                         && place.local == local
+                    {
+                        return true;
+                    }
+                    // A carrier stored whole into a heap slot lives there as
+                    // the carrier, and the slot's share is taken on it.
+                    if let Rvalue::CallIntrinsic {
+                        name: "gos_store" | "gos_store_i128",
+                        args,
+                    } = rvalue
+                        && args.iter().any(|arg| {
+                            matches!(arg, Operand::Copy(p) if p.local == local && p.projection.is_empty())
+                        })
                     {
                         return true;
                     }
@@ -541,9 +650,18 @@ impl Rewriter<'_, '_> {
     }
 
     /// The arm a payload of type `ty` belongs to in the carrier `f`.
+    /// The one arm whose payload has type `ty`; `None` when no arm or both
+    /// arms do, as in a `Result<T, T>`, where only the discriminant tells.
     fn arm_of(&self, f: Flat, ty: Ty) -> Option<usize> {
         let ty = self.tcx.peel_nominal(ty);
-        self.arms(f).iter().position(|arm| *arm == ty)
+        let arms = self.arms(f);
+        let mut matching = arms
+            .iter()
+            .enumerate()
+            .filter(|(_, arm)| **arm == ty)
+            .map(|(index, _)| index);
+        let first = matching.next()?;
+        matching.next().is_none().then_some(first)
     }
 
     /// A boxed carrier holding what the flattened local `local` holds.
@@ -851,12 +969,40 @@ impl Rewriter<'_, '_> {
             | "gos_rt_result_payload_i128"
             | "gos_rt_result_payload_f64" => {
                 let dest_ty = self.place_ty(place)?;
-                let arm = self.arm_of(f, dest_ty).unwrap_or(0);
-                self.assign(
-                    place.clone(),
-                    Rvalue::Use(Operand::Copy(field(local, arm as u32 + 1))),
-                    span,
-                );
+                match self.arm_of(f, dest_ty) {
+                    Some(arm) => self.assign(
+                        place.clone(),
+                        Rvalue::Use(Operand::Copy(field(local, arm as u32 + 1))),
+                        span,
+                    ),
+                    None if self.arms(f).len() == 2 => {
+                        let read = |rw: &mut Self, arm: u32| {
+                            rw.assign(
+                                place.clone(),
+                                Rvalue::Use(Operand::Copy(field(local, arm + 1))),
+                                span,
+                            );
+                        };
+                        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+                        let disc = self.local(i64_ty);
+                        self.assign(
+                            Place::local(disc),
+                            Rvalue::Use(Operand::Copy(field(local, 0))),
+                            span,
+                        );
+                        self.branch_on_disc(
+                            Operand::Copy(Place::local(disc)),
+                            span,
+                            |rw| read(rw, 0),
+                            |rw| read(rw, 1),
+                        );
+                    }
+                    None => self.assign(
+                        place.clone(),
+                        Rvalue::Use(Operand::Copy(field(local, 1))),
+                        span,
+                    ),
+                }
             }
             "gos_rt_option_is_some"
             | "gos_rt_result_is_ok"

@@ -432,6 +432,18 @@ pub enum TyKind {
         /// on the fuzz harness.
         name: Box<str>,
     },
+    /// An associated type reached through a type parameter's bound that no
+    /// equality constraint, trait default, or single implementor pins while a
+    /// generic body is checked (`D::Conn` under `D: Driver`). Substituting the
+    /// parameter resolves it against the impl its instantiation names.
+    Projection {
+        /// The parameter (or type) the projection is written against.
+        base: Ty,
+        /// The trait declaring the associated type.
+        trait_name: Box<str>,
+        /// The associated type's name.
+        name: Box<str>,
+    },
     /// A type that could not be resolved; diagnostics have already been
     /// produced.
     Error,

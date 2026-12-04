@@ -31,27 +31,27 @@ fn main() {
     let mut written = ranked()
     written.sort()
     println("sort {}", written)
-    println("stable {}", sort::sort_stable(ranked()))
+    println("stable {}", ({ let mut sorted = ranked(); sorted.sort(); sorted }))
     println("min {:?}", ranked().min())
     println("max {:?}", ranked().max())
     println("iter min {:?}", ranked().iter().min())
     println("iter max {:?}", ranked().iter().max())
 
     // Already descending, so a search reads the same order it was built in.
-    println("search {:?}", sort::binary_search(written, Ranked { x: 2 }))
-    println("point {}", sort::partition_point(written, Ranked { x: 2 }))
+    println("search {:?}", written.binary_search(Ranked { x: 2 }).ok())
+    println("point {}", written.partition_point(Ranked { x: 2 }))
 
     let mut structural = plain()
     structural.sort()
     println("plain sort {}", structural)
-    println("plain stable {}", sort::sort_stable(plain()))
+    println("plain stable {}", ({ let mut sorted = plain(); sorted.sort(); sorted }))
     println("plain min {:?}", plain().min())
 
     let tuples = #[(2, "b"), (1, "a"), (3, "c")]
-    println("tuple stable {}", sort::sort_stable(tuples))
-    let sorted = sort::sort_stable(tuples)
-    println("tuple search {:?}", sort::binary_search(sorted, (2, "b")))
-    println("tuple point {}", sort::partition_point(sorted, (2, "b")))
+    println("tuple stable {}", ({ let mut sorted = tuples; sorted.sort(); sorted }))
+    let sorted = ({ let mut sorted = tuples; sorted.sort(); sorted })
+    println("tuple search {:?}", sorted.binary_search((2, "b")).ok())
+    println("tuple point {}", sorted.partition_point((2, "b")))
 
-    println("scalars {} {:?}", sort::sort_stable(#[3, 1, 2]), sort::binary_search(#[1, 3, 5], 3))
+    println("scalars {} {:?}", ({ let mut sorted = #[3, 1, 2]; sorted.sort(); sorted }), #[1, 3, 5].binary_search(3).ok())
 }

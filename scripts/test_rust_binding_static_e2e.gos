@@ -55,7 +55,7 @@ fn produced_binary(directory: String) -> Option<String> {
             names.push(entry.name)
         }
     }
-    let ordered = sort::sort_stable(names)
+    let ordered = ({ let mut sorted = names; sorted.sort(); sorted })
     if ordered.is_empty() {
         return None
     }

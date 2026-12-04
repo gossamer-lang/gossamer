@@ -16,8 +16,8 @@ fn main() {
             println("{}", node.get("children").unwrap().at(0))
             let out = encoding::xml::encode(node).unwrap_or("")
             println("{}", out)
-            println("has_body={}", strings::contains(out, "<body>"))
-            println("self_closing={}", strings::contains(out, "<empty/>"))
+            println("has_body={}", out.contains("<body>"))
+            println("self_closing={}", out.contains("<empty/>"))
         }
         Err(e) => println("err: {}", e)
     }

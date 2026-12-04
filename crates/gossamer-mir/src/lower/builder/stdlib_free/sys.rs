@@ -301,13 +301,16 @@ impl<'a> Builder<'a> {
                     self.tcx.intern(gossamer_types::TyKind::Vec(s)),
                 )
             }
-            // io::Copy(dst, src) / io::ReadAll(reader) - Go-shaped
-            // stream helpers over the fd-tagged `*GosStream` handles.
-            "io::Copy" => (
+            // io::copy(dst, src) / io::read_all(reader) - Go-shaped stream
+            // helpers over the fd-tagged `*GosStream` handles; `Copy` and
+            // `ReadAll` are their retired spellings.
+            "io::copy" | "io::Copy" => (
                 "gos_rt_io_copy",
                 self.tcx.int_ty(gossamer_types::IntTy::I64),
             ),
-            "io::ReadAll" => ("gos_rt_io_read_all", self.result_string_error_adt_ty()),
+            "io::read_all" | "io::ReadAll" => {
+                ("gos_rt_io_read_all", self.result_string_error_adt_ty())
+            }
             // The stream adapters answer an `io::MemoryStream`: a counted handle
             // whose last share gives its registry row back.
             "io::string_reader" | "io::buffer_writer" | "io::limit_reader" | "io::tee_reader"

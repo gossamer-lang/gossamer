@@ -1974,6 +1974,11 @@ fn {BINARY_SEARCH_PREFIX}{sym}(xs: Vec<{self_ty}>, target: {self_ty}) -> Option<
     let at = {PARTITION_POINT_PREFIX}{sym}(xs, target)
     if at < xs.len() && {cmp}(xs[at], target) == 0 {{ Some(at) }} else {{ None }}
 }}
+
+fn {BINARY_SEARCH_RESULT_PREFIX}{sym}(xs: Vec<{self_ty}>, target: {self_ty}) -> Result<i64, i64> {{
+    let at = {PARTITION_POINT_PREFIX}{sym}(xs, target)
+    if at < xs.len() && {cmp}(xs[at], target) == 0 {{ Ok(at) }} else {{ Err(at) }}
+}}
 ",
                 sym = ty.symbol,
             ));
@@ -1989,13 +1994,20 @@ fn searches_sorted_sequences(parsed: &SourceFile) -> bool {
     }
     impl gossamer_ast::visitor::Visitor for Search {
         fn visit_expr(&mut self, expr: &gossamer_ast::Expr) {
-            if let gossamer_ast::ExprKind::Call { callee, .. } = &expr.kind
-                && let gossamer_ast::ExprKind::Path(path) = &callee.kind
-                && path.segments.last().is_some_and(|s| {
-                    matches!(s.name.name.as_str(), "binary_search" | "partition_point")
-                })
-            {
-                self.found = true;
+            let searching = |name: &str| matches!(name, "binary_search" | "partition_point");
+            match &expr.kind {
+                gossamer_ast::ExprKind::Call { callee, .. }
+                    if let gossamer_ast::ExprKind::Path(path) = &callee.kind
+                        && path.segments.last().is_some_and(|s| searching(&s.name.name)) =>
+                {
+                    self.found = true;
+                }
+                gossamer_ast::ExprKind::MethodCall { name, args, .. }
+                    if args.len() == 1 && searching(&name.name) =>
+                {
+                    self.found = true;
+                }
+                _ => {}
             }
             gossamer_ast::visitor::walk_expr(self, expr);
         }
@@ -2194,6 +2206,8 @@ fn emit_enum_derive_impl(
                         .unzip();
                     format!("format(\"{vn}({})\", {})", holes.join(", "), args.join(", "))
                 }
+                // A variant with no fields reads as it is written, `Name {}`.
+                StructBody::Named(fields) if fields.is_empty() => format!("\"{vn} {{}}\""),
                 StructBody::Named(fields) => {
                     let (parts, args): (Vec<String>, Vec<String>) = fields
                         .iter()
@@ -2247,6 +2261,14 @@ fn emit_named_struct_fmt_impl(
 ) {
     let mut tmpl = String::new();
     tmpl.push_str(name);
+    // A struct with no fields reads as it is written, `Name {}`.
+    if field_names.is_empty() {
+        tmpl.push_str(" {{}}");
+        out.push_str(&format!(
+            "    fn {method}(&self) -> String {{ format(\"{tmpl}\") }}\n"
+        ));
+        return;
+    }
     tmpl.push_str(" {{ ");
     for (i, f) in field_names.iter().enumerate() {
         if i > 0 {
@@ -2269,16 +2291,10 @@ fn emit_named_struct_fmt_impl(
             None => field_render(method, &f.ty, aliases, params, &format!("self.{}", f.name.name)).1,
         })
         .collect();
-    if field_names.is_empty() {
-        out.push_str(&format!(
-            "    fn {method}(&self) -> String {{ format(\"{tmpl}\") }}\n"
-        ));
-    } else {
-        out.push_str(&format!(
-            "    fn {method}(&self) -> String {{ format(\"{tmpl}\", {}) }}\n",
-            argvals.join(", ")
-        ));
-    }
+    out.push_str(&format!(
+        "    fn {method}(&self) -> String {{ format(\"{tmpl}\", {}) }}\n",
+        argvals.join(", ")
+    ));
 }
 
 /// `("<T, U>", "Name<T, U>")` for a generic struct, or `("", "Name")` for a

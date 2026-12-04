@@ -709,7 +709,12 @@ fn body_uses_unlowerable_local_repr(
                     && body
                         .locals
                         .get(place.local.0 as usize)
-                        .is_some_and(|l| matches!(tcx.kind_of(l.ty), TyKind::Param { .. }))
+                        .is_some_and(|l| {
+                            matches!(
+                                tcx.kind_of(l.ty),
+                                TyKind::Param { .. } | TyKind::Projection { .. }
+                            )
+                        })
             )
         })
     });
@@ -2844,7 +2849,7 @@ fn jit_local_ty_needs_bytecode_inner(
         | TyKind::Alias { .. }
         | TyKind::Dyn(_)
         | TyKind::Error => true,
-        TyKind::Var(_) | TyKind::Param { .. } => false,
+        TyKind::Var(_) | TyKind::Param { .. } | TyKind::Projection { .. } => false,
         TyKind::Ref { .. } => unreachable!("reference layers are peeled above"),
     }
 }

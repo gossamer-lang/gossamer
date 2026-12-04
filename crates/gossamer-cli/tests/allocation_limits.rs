@@ -115,9 +115,5 @@ fn a_capacity_past_memory_panics_on_every_tier() {
 
 #[test]
 fn a_repeated_string_past_memory_panics_on_every_tier() {
-    assert_out_of_memory(
-        "repeat",
-        "let v = strings::repeat(\"ab\", n)",
-        "20000000000000",
-    );
+    assert_out_of_memory("repeat", "let v = \"ab\".repeat(n)", "20000000000000");
 }

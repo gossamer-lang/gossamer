@@ -427,8 +427,10 @@ pub unsafe extern "C" fn gos_rt_join(ch: *mut super::chan::GosChan) -> i128 {
             return super::result::pack_result(1, 0);
         }
         let mut buf = [0u8; 8];
+        // The child's outcome always arrives, cancelled cohort or not: a
+        // cancelled child still leaves through its own exit path.
         // SAFETY: `buf` is an 8-byte sink matching the channel width.
-        let ok = unsafe { super::chan::gos_rt_chan_recv(ch, buf.as_mut_ptr()) };
+        let ok = unsafe { super::chan::chan_recv(ch, buf.as_mut_ptr(), false) };
         if ok == 0 {
             return super::result::pack_result(1, 0);
         }

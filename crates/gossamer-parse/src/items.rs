@@ -9,7 +9,7 @@ use gossamer_ast::{
     StructBody, StructDecl, StructField, TraitBound, TraitDecl, TraitItem, TupleField,
     TypeAliasDecl, TypePath, TypePathSegment, Visibility, WhereClause,
 };
-use gossamer_lex::{Keyword, Punct, TokenKind};
+use gossamer_lex::{Keyword, Punct, Span, TokenKind};
 
 use crate::diagnostic::ParseError;
 use crate::parser::Parser;
@@ -1409,6 +1409,7 @@ impl Parser<'_> {
     }
 
     fn parse_type_alias_decl(&mut self, newtype: bool) -> TypeAliasDecl {
+        let keyword = self.peek_span();
         self.bump();
         let name = self.parse_ident_required("type alias name");
         let generics = self.parse_generics();
@@ -1418,9 +1419,23 @@ impl Parser<'_> {
         // concept has a standard name, so `newtype X = T` replaces it.
         let mut nominal = newtype;
         if self.at_contextual_new_before_type() {
-            let span = self.peek_span();
+            let new_span = self.peek_span();
             self.bump();
-            self.record(ParseError::OpaqueAliasSpelling, span);
+            // The rewrite covers `type` through `new`, keeping the name and
+            // generics as written between them, so applying it leaves
+            // `newtype X = T` and never the transparent `type X = T`.
+            let between = self
+                .slice(Span::new(keyword.file, keyword.end, new_span.start))
+                .trim_end();
+            let rewrite = if newtype {
+                format!("{}{between}", self.slice(keyword))
+            } else {
+                format!("newtype{between}")
+            };
+            self.record(
+                ParseError::OpaqueAliasSpelling { rewrite },
+                Span::new(keyword.file, keyword.start, new_span.end),
+            );
             nominal = true;
         }
         let ty = self.parse_type();

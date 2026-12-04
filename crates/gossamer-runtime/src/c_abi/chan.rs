@@ -655,9 +655,24 @@ const CLOSED_SEND: i32 = -2;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_chan_recv(c: *mut GosChan, out: *mut u8) -> i32 {
+    // SAFETY: as `chan_recv` requires (C-ABI contract).
+    ffi_entry!({ unsafe { chan_recv(c, out, true) } })
+}
+
+/// A blocking receive into `out`: 1 with a value, 0 once the channel is
+/// closed and drained. With `observe_cancel`, a cancelled cohort answers 0 as
+/// a closed channel does once what already arrived is handed over; without it
+/// the receive waits for the value whatever the cohort's state, as a join
+/// does, since a child's outcome always arrives.
+///
+/// # Safety
+///
+/// `c` is null or a live channel or `Receiver` end, and `out` null or a slot
+/// one element of the channel's width.
+pub(crate) unsafe fn chan_recv(c: *mut GosChan, out: *mut u8, observe_cancel: bool) -> i32 {
     // SAFETY: a channel argument is null or a live channel or `Receiver` end.
     let c = unsafe { chan_of(c) };
-    ffi_entry!({
+    {
         if c.is_null() || out.is_null() {
             return 0;
         }
@@ -669,10 +684,8 @@ pub unsafe extern "C" fn gos_rt_chan_recv(c: *mut GosChan, out: *mut u8) -> i32 
             // channel does: nothing more is coming. What already arrived is
             // still handed over, because a closed channel drains before it
             // answers, and cancellation says no more will be sent rather
-            // than that a delivered value is dropped. A join handle carries
-            // its child's outcome on this path, and the failure that
-            // cancelled the cohort is often the very value in the buffer.
-            if super::cohort::current_is_cancelled() {
+            // than that a delivered value is dropped.
+            if observe_cancel && super::cohort::current_is_cancelled() {
                 let mut guard = chan.buf.lock();
                 chan.sync_ready(storage_len(&guard));
                 // SAFETY: `out` is this shim's receive slot, one element of the channel's width
@@ -736,7 +749,7 @@ pub unsafe extern "C" fn gos_rt_chan_recv(c: *mut GosChan, out: *mut u8) -> i32 
                 drop(guard);
             }
         }
-    })
+    }
 }
 
 #[unsafe(no_mangle)]

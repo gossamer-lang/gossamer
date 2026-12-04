@@ -38,8 +38,8 @@ fn main() {
 
     // ---- strings::* free fns ----
     let parts: Vec<String> = Vec::from(["a", "b", "c"])
-    println("join = {}", strings::join(parts, "-"))
-    match strings::rfind("foo/bar/baz", "/") {
+    println("join = {}", parts.join("-"))
+    match "foo/bar/baz".rfind("/") {
         Some(i) => println("rfind = {}", i)
         None => println("rfind = none")
     }

@@ -642,6 +642,28 @@ impl TypeChecker<'_> {
         None
     }
 
+    /// `xs.partition_point(pivot)` on an ascending sequence: the count of
+    /// elements below `pivot`, an `i64`. `None` for any other call.
+    fn check_partition_point(
+        &mut self,
+        method: &str,
+        receiver_ty: Ty,
+        args: &[Expr],
+    ) -> Option<Ty> {
+        let ("partition_point", [pivot]) = (method, args) else {
+            return None;
+        };
+        let resolved = self.infer.resolve(self.tcx, receiver_ty);
+        let resolved = self.peel_refs(resolved);
+        let elem = match self.tcx.kind(resolved) {
+            Some(TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. }) => *elem,
+            _ => return None,
+        };
+        let pivot_ty = self.check_expr(pivot);
+        self.unify(elem, pivot_ty, pivot.span);
+        Some(self.tcx.int_ty(IntTy::I64))
+    }
+
     /// `t.render(data)` on a `text::template::Template` or
     /// `html::template::Template`: `data` is any value with a JSON form,
     /// encoded where the call is written (HIR `template_render`). `None` for
@@ -749,6 +771,12 @@ impl TypeChecker<'_> {
         if let Some(ty) = self.check_template_render(method, receiver_ty, args) {
             return ty;
         }
+        if let Some(ty) = self.check_big_integer_method(method, receiver_ty, args, call_span) {
+            return ty;
+        }
+        if let Some(ty) = self.check_partition_point(method, receiver_ty, args) {
+            return ty;
+        }
         if let Some(ty) = self
             .check_simd_method(method, receiver_ty, args, generics, call_span)
             .or_else(|| self.check_parallel_adapter(method, receiver_ty, args, receiver.span))
@@ -761,6 +789,12 @@ impl TypeChecker<'_> {
         }
         self.check_mutating_method_receiver(receiver, receiver_ty, method);
         self.reject_private_method_call(receiver_ty, method, receiver.span);
+        // A type-parameter receiver names no `impl` block; the bound trait
+        // declaring the method is what the lowering reads `self`'s mode from.
+        let resolved = self.peel_refs(self.infer.resolve(self.tcx, receiver_ty));
+        if let Some(trait_name) = self.bound_declaring(resolved, method) {
+            self.table.insert_method_trait(call_id, trait_name);
+        }
         if let Some(ty) = self.check_param_receiver_method(receiver_ty, method, args, receiver.span)
         {
             return ty;
@@ -1287,6 +1321,22 @@ impl TypeChecker<'_> {
 
     /// Records the owner of each method call on a numeric literal, once
     /// defaulting has given the literal its type.
+    /// The bound of type parameter `param` that declares `method`, by the
+    /// name the bound is written with.
+    fn bound_declaring(&self, param: Ty, method: &str) -> Option<String> {
+        let Some(TyKind::Param { idx, .. }) = self.tcx.kind(param) else {
+            return None;
+        };
+        self.current_param_bounds
+            .get(idx.0 as usize)?
+            .iter()
+            .find(|bound| {
+                self.trait_method_ret
+                    .contains_key(&((*bound).clone(), method.to_string()))
+            })
+            .cloned()
+    }
+
     /// Records, for a call the named-argument rewrite waits on, the type
     /// `receiver_ty` names, or the bound trait declaring `method` for a
     /// type-parameter receiver, by its declared name.
@@ -1295,17 +1345,8 @@ impl TypeChecker<'_> {
             return;
         }
         let resolved = self.peel_refs(self.infer.resolve(self.tcx, receiver_ty));
-        let owner = if let Some(TyKind::Param { idx, .. }) = self.tcx.kind(resolved) {
-            let idx = idx.0 as usize;
-            self.current_param_bounds.get(idx).and_then(|bounds| {
-                bounds
-                    .iter()
-                    .find(|bound| {
-                        self.trait_method_ret
-                            .contains_key(&((*bound).clone(), method.to_string()))
-                    })
-                    .cloned()
-            })
+        let owner = if matches!(self.tcx.kind(resolved), Some(TyKind::Param { .. })) {
+            self.bound_declaring(resolved, method)
         } else {
             self.impl_owner_of(resolved)
         };
@@ -2650,6 +2691,9 @@ impl TypeChecker<'_> {
             Some(TyKind::Var(vid)) if self.infer.is_unresolved_float_var(vid) => "f64".to_string(),
             Some(TyKind::Var(_)) => "_".to_string(),
             Some(TyKind::Param { name, .. }) => name.to_string(),
+            Some(TyKind::Projection { base, name, .. }) => {
+                format!("{}::{name}", self.render_public_ty(base))
+            }
             Some(TyKind::Error) => "<error>".to_string(),
             None => format!("<ty:{}>", resolved.as_u32()),
         }

@@ -518,7 +518,7 @@ struct __gos_math_Decimal {
     scale: i64
 }
 
-fn __gos_math_decimal_ten_pow(n: i64) -> big::Int { big::int_pow(big::int_from_i64(10), n) }
+fn __gos_math_decimal_ten_pow(n: i64) -> big::Int { big::int_from_i64(10).pow(n) }
 
 fn __gos_math_decimal_canonical(mantissa: big::Int, scale: i64) -> __gos_math_Decimal {
     let zero = big::int_from_i64(0)
@@ -581,8 +581,8 @@ impl __gos_math_Decimal {
         let r = n % d
         let zero = big::int_from_i64(0)
         let one = big::int_from_i64(1)
-        let twice = big::int_abs(r + r)
-        let whole = big::int_abs(d)
+        let twice = (r + r).abs()
+        let whole = d.abs()
         let negative = (n < zero) != (d < zero)
         let mut rounded = q
         if twice > whole || (twice == whole && q % big::int_from_i64(2) != zero) {
@@ -596,7 +596,7 @@ impl __gos_math_Decimal {
         self.div_scaled(__gos_math_Decimal::from_i64(1), scale)
     }
 
-    fn abs(self) -> __gos_math_Decimal { __gos_math_Decimal { mantissa: big::int_abs(self.mantissa), scale: self.scale } }
+    fn abs(self) -> __gos_math_Decimal { __gos_math_Decimal { mantissa: self.mantissa.abs(), scale: self.scale } }
 
     fn is_zero(self) -> bool { self.mantissa == big::int_from_i64(0) }
 
@@ -632,13 +632,13 @@ impl Neg for __gos_math_Decimal {
 impl Ord for __gos_math_Decimal {
     fn cmp(&self, other: __gos_math_Decimal) -> i64 {
         let a, b, _ = __gos_math_decimal_aligned(*self, other)
-        big::int_cmp(a, b)
+        a.cmp(b)
     }
 }
 
 impl Display for __gos_math_Decimal {
     fn fmt(&self) -> String {
-        let digits = big::int_to_str(big::int_abs(self.mantissa))
+        let digits = self.mantissa.abs().to_string()
         let negative = self.mantissa < big::int_from_i64(0)
         let sign = if negative { "-" } else { "" }
         if self.scale == 0 { return f"{sign}{digits}" }
@@ -666,7 +666,7 @@ fn __gos_math_rational_of(num: big::Int, den: big::Int) -> __gos_math_Rational {
     let zero = big::int_from_i64(0)
     if den == zero { panic("divide by zero") }
     if num == zero { return __gos_math_Rational { __num: zero, __den: big::int_from_i64(1) } }
-    let g = big::int_gcd(num, den)
+    let g = num.gcd(den)
     let mut n = num / g
     let mut d = den / g
     if d < zero {
@@ -732,7 +732,7 @@ impl __gos_math_Rational {
     fn denominator(&self) -> big::Int { self.__den }
 
     fn to_f64(&self) -> f64 {
-        let text = match __gos_rational_to_f64_raw(big::int_to_str(self.__num), big::int_to_str(self.__den)) {
+        let text = match __gos_rational_to_f64_raw(self.__num.to_string(), self.__den.to_string()) {
             Ok(text) => text,
             Err(e) => panic(f"rational: a reduced ratio answered {e}"),
         }
@@ -748,7 +748,7 @@ impl __gos_math_Rational {
 
     fn is_integer(&self) -> bool { self.__den == big::int_from_i64(1) }
 
-    fn abs(&self) -> __gos_math_Rational { __gos_math_Rational { __num: big::int_abs(self.__num), __den: self.__den } }
+    fn abs(&self) -> __gos_math_Rational { __gos_math_Rational { __num: self.__num.abs(), __den: self.__den } }
 
     fn recip(&self) -> __gos_math_Rational { __gos_math_rational_of(self.__den, self.__num) }
 }
@@ -783,14 +783,14 @@ impl Neg for __gos_math_Rational {
 
 impl Ord for __gos_math_Rational {
     fn cmp(&self, other: __gos_math_Rational) -> i64 {
-        big::int_cmp(self.__num * other.__den, other.__num * self.__den)
+        (self.__num * other.__den).cmp(other.__num * self.__den)
     }
 }
 
 impl Display for __gos_math_Rational {
     fn fmt(&self) -> String {
-        if self.__den == big::int_from_i64(1) { return big::int_to_str(self.__num) }
-        f"{big::int_to_str(self.__num)}/{big::int_to_str(self.__den)}"
+        if self.__den == big::int_from_i64(1) { return self.__num.to_string() }
+        f"{self.__num}/{self.__den}"
     }
 }
 "#;
@@ -3893,6 +3893,10 @@ impl __gos_sql_Conn {
             process_id: __gos_sql_notification_pid_raw(self.__handle),
         }))
     }
+    fn last_insert_id(&self) -> Option<i64> {
+        if __gos_sql_conn_has_last_insert_id_raw(self.__handle) == 0 { return None }
+        Some(__gos_sql_conn_last_insert_id_raw(self.__handle))
+    }
     fn close(&mut self) -> Result<(), errors::Error> {
         if __gos_sql_conn_close_raw(self.__handle) < 0 { return Err(__gos_sql_err()) }
         Ok(())
@@ -4176,10 +4180,353 @@ impl __gos_sql_Tx {
         if __gos_sql_tx_release_savepoint_raw(self.__handle, name) < 0 { return Err(__gos_sql_err()) }
         Ok(())
     }
+    fn last_insert_id(&self) -> Option<i64> {
+        if __gos_sql_tx_has_last_insert_id_raw(self.__handle) == 0 { return None }
+        Some(__gos_sql_tx_last_insert_id_raw(self.__handle))
+    }
     fn rollback_to_savepoint(&mut self, name: String) -> Result<(), errors::Error> {
         if __gos_sql_tx_rollback_to_savepoint_raw(self.__handle, name) < 0 { return Err(__gos_sql_err()) }
         Ok(())
     }
+}
+struct __gos_sql_ExecResult { rows_affected: i64, last_insert_id: Option<i64> = None }
+fn __gos_sql_unsupported(what: String) -> errors::Error {
+    errors::new(f"{what} is not supported by this driver")
+}
+trait __gos_sql_Driver {
+    type Conn
+    type Stmt
+    type Rows
+    fn open(&self, url: String) -> Result<Self::Conn, errors::Error>
+    fn close(&self, conn: Self::Conn) -> Result<(), errors::Error> { Ok(()) }
+    fn prepare(&self, conn: &mut Self::Conn, sql: String) -> Result<Self::Stmt, errors::Error>
+    fn execute(&self, stmt: &mut Self::Stmt, params: Vec<__gos_sql_Value>) -> Result<__gos_sql_ExecResult, errors::Error>
+    fn query(&self, stmt: &mut Self::Stmt, params: Vec<__gos_sql_Value>) -> Result<Self::Rows, errors::Error>
+    fn close_stmt(&self, stmt: Self::Stmt) {}
+    fn columns(&self, rows: Self::Rows) -> Vec<String>
+    fn next_row(&self, rows: &mut Self::Rows) -> Result<Option<Vec<__gos_sql_Value>>, errors::Error>
+    fn close_rows(&self, rows: Self::Rows) {}
+    fn begin(&self, conn: &mut Self::Conn, iso: __gos_sql_IsolationLevel) -> Result<(), errors::Error> { Err(__gos_sql_unsupported("begin")) }
+    fn commit(&self, conn: &mut Self::Conn) -> Result<(), errors::Error> { Err(__gos_sql_unsupported("commit")) }
+    fn rollback(&self, conn: &mut Self::Conn) -> Result<(), errors::Error> { Err(__gos_sql_unsupported("rollback")) }
+    fn ping(&self, conn: &mut Self::Conn) -> Result<(), errors::Error> { Ok(()) }
+    fn set_busy_timeout(&self, conn: &mut Self::Conn, ms: i64) -> Result<(), errors::Error> { Err(__gos_sql_unsupported("set_busy_timeout")) }
+    fn copy_in(&self, conn: &mut Self::Conn, sql: String, data: Vec<u8>) -> Result<i64, errors::Error> { Err(__gos_sql_unsupported("copy_in")) }
+    fn copy_out(&self, conn: &mut Self::Conn, sql: String) -> Result<Vec<u8>, errors::Error> { Err(__gos_sql_unsupported("copy_out")) }
+    fn listen(&self, conn: &mut Self::Conn, channel: String) -> Result<(), errors::Error> { Err(__gos_sql_unsupported("listen")) }
+    fn unlisten(&self, conn: &mut Self::Conn, channel: String) -> Result<(), errors::Error> { Err(__gos_sql_unsupported("unlisten")) }
+    fn poll_notification(&self, conn: &mut Self::Conn, timeout_ms: i64) -> Result<Option<__gos_sql_Notification>, errors::Error> { Err(__gos_sql_unsupported("poll_notification")) }
+}
+const __gos_sql_OP_OPEN: i64 = 0
+const __gos_sql_OP_CLOSE: i64 = 1
+const __gos_sql_OP_PREPARE: i64 = 2
+const __gos_sql_OP_STMT_EXECUTE: i64 = 3
+const __gos_sql_OP_STMT_QUERY: i64 = 4
+const __gos_sql_OP_STMT_CLOSE: i64 = 5
+const __gos_sql_OP_ROWS_NEXT: i64 = 6
+const __gos_sql_OP_ROWS_CLOSE: i64 = 7
+const __gos_sql_OP_BEGIN_WITH: i64 = 8
+const __gos_sql_OP_COMMIT: i64 = 9
+const __gos_sql_OP_ROLLBACK: i64 = 10
+const __gos_sql_OP_TX_EXECUTE: i64 = 11
+const __gos_sql_OP_TX_EXECUTE_PARAMS: i64 = 12
+const __gos_sql_OP_TX_QUERY_PARAMS: i64 = 13
+const __gos_sql_OP_PING: i64 = 14
+const __gos_sql_OP_SET_BUSY_TIMEOUT: i64 = 15
+const __gos_sql_OP_INTERRUPT: i64 = 16
+const __gos_sql_OP_COPY_IN: i64 = 17
+const __gos_sql_OP_COPY_OUT: i64 = 18
+const __gos_sql_OP_LISTEN: i64 = 19
+const __gos_sql_OP_UNLISTEN: i64 = 20
+const __gos_sql_OP_POLL_NOTIFICATION: i64 = 21
+fn __gos_sql_take<T>(cell: sync::MutexCell<Map<i64, T>>, k: i64) -> Option<T> {
+    let mut out = None
+    cell.update(|mut m| {
+        out = m.remove(k)
+        m
+    })
+    out
+}
+fn __gos_sql_put<T>(cell: sync::MutexCell<Map<i64, T>>, k: i64, v: T) -> () {
+    cell.update(|mut m| {
+        m[k] = v
+        m
+    })
+}
+fn __gos_sql_native_fail(h: i64, e: errors::Error) -> i64 {
+    __gos_sql_native_set_error(h, f"{e}")
+    -1
+}
+fn __gos_sql_native_params(h: i64) -> Vec<__gos_sql_Value> {
+    let mut out: Vec<__gos_sql_Value> = #[]
+    for i in 0..__gos_sql_native_param_count(h) {
+        let p = __gos_sql_native_param(h, i)
+        let kind = __gos_sql_native_value_kind(p)
+        out.push(if kind == 1 {
+            __gos_sql_Value::Bool(__gos_sql_native_value_int_of(p) != 0)
+        } else if kind == 2 {
+            __gos_sql_Value::Int(__gos_sql_native_value_int_of(p))
+        } else if kind == 3 {
+            __gos_sql_Value::Float(__gos_sql_native_value_float_of(p))
+        } else if kind == 4 {
+            __gos_sql_Value::Text(__gos_sql_native_value_text_of(p))
+        } else if kind == 5 {
+            __gos_sql_Value::Blob(__gos_sql_native_value_blob_of(p))
+        } else {
+            __gos_sql_Value::Null
+        })
+    }
+    out
+}
+fn __gos_sql_native_value(v: __gos_sql_Value) -> i64 {
+    match v {
+        __gos_sql_Value::Null => __gos_sql_native_value_null()
+        __gos_sql_Value::Bool(b) => __gos_sql_native_value_bool(b)
+        __gos_sql_Value::Int(n) => __gos_sql_native_value_int(n)
+        __gos_sql_Value::Float(f) => __gos_sql_native_value_float(f)
+        __gos_sql_Value::Text(s) => __gos_sql_native_value_text(s)
+        __gos_sql_Value::Blob(b) => __gos_sql_native_value_blob(b)
+    }
+}
+fn __gos_sql_isolation(code: i64) -> __gos_sql_IsolationLevel {
+    if code == 1 { return __gos_sql_IsolationLevel::ReadUncommitted }
+    if code == 2 { return __gos_sql_IsolationLevel::ReadCommitted }
+    if code == 3 { return __gos_sql_IsolationLevel::RepeatableRead }
+    if code == 4 { return __gos_sql_IsolationLevel::Serializable }
+    __gos_sql_IsolationLevel::Default
+}
+/// Runs a driver's ops for the runtime. Each connection, statement, and
+/// result set lives in its own map, taken out for the call that uses it and
+/// put back when the call ends, a panic included, so a slow call on one does
+/// not hold up the others and a failed one leaves it in place.
+struct __gos_sql_Adapter<D: __gos_sql_Driver> {
+    driver: D
+    conns: sync::MutexCell<Map<i64, D::Conn>>
+    stmts: sync::MutexCell<Map<i64, D::Stmt>>
+    rows: sync::MutexCell<Map<i64, D::Rows>>
+    tx_conns: sync::MutexCell<Map<i64, i64>>
+    rows_stmts: sync::MutexCell<Map<i64, D::Stmt>>
+}
+impl<D: __gos_sql_Driver> __gos_sql_Adapter<D> {
+    fn dispatch(&self, op: i64, h: i64) -> i64 {
+        if op == __gos_sql_OP_OPEN { return self.open(h) }
+        if op == __gos_sql_OP_CLOSE { return self.close(h) }
+        if op == __gos_sql_OP_PREPARE { return self.prepare(h) }
+        if op == __gos_sql_OP_STMT_EXECUTE { return self.stmt_execute(h) }
+        if op == __gos_sql_OP_STMT_QUERY { return self.stmt_query(h) }
+        if op == __gos_sql_OP_STMT_CLOSE { return self.stmt_close(h) }
+        if op == __gos_sql_OP_ROWS_NEXT { return self.rows_next(h) }
+        if op == __gos_sql_OP_ROWS_CLOSE { return self.rows_close(h) }
+        if op == __gos_sql_OP_BEGIN_WITH { return self.begin(h) }
+        if op == __gos_sql_OP_COMMIT || op == __gos_sql_OP_ROLLBACK { return self.finish(h, op == __gos_sql_OP_COMMIT) }
+        if op == __gos_sql_OP_TX_EXECUTE || op == __gos_sql_OP_TX_EXECUTE_PARAMS { return self.tx_execute(h) }
+        if op == __gos_sql_OP_TX_QUERY_PARAMS { return self.tx_query(h) }
+        if op == __gos_sql_OP_INTERRUPT { return 0 }
+        self.on_conn(op, h)
+    }
+    fn open(&self, h: i64) -> i64 {
+        match self.driver.open(__gos_sql_native_url(h)) {
+            Ok(conn) => {
+                __gos_sql_put(self.conns, h, conn)
+                0
+            }
+            Err(e) => __gos_sql_native_fail(h, e)
+        }
+    }
+    fn close(&self, h: i64) -> i64 {
+        let mut ended: Vec<i64> = #[]
+        for (tx, conn) in self.tx_conns.get() {
+            if conn == h { ended.push(tx) }
+        }
+        for tx in ended { let _ = __gos_sql_take(self.tx_conns, tx) }
+        let Some(conn) = __gos_sql_take(self.conns, h) else { return 0 }
+        match self.driver.close(conn) {
+            Ok(()) => 0
+            Err(e) => __gos_sql_native_fail(h, e)
+        }
+    }
+    fn prepare(&self, h: i64) -> i64 {
+        match self.prepare_on(__gos_sql_native_parent(h), __gos_sql_native_sql(h)) {
+            Ok(stmt) => {
+                __gos_sql_put(self.stmts, h, stmt)
+                0
+            }
+            Err(e) => __gos_sql_native_fail(h, e)
+        }
+    }
+    fn prepare_on(&self, c: i64, sql: String) -> Result<D::Stmt, errors::Error> {
+        let Some(mut conn) = __gos_sql_take(self.conns, c) else { return Err(errors::new("connection is closed")) }
+        defer __gos_sql_put(self.conns, c, conn)
+        self.driver.prepare(&mut conn, sql)
+    }
+    fn report(&self, h: i64, done: Result<__gos_sql_ExecResult, errors::Error>) -> i64 {
+        match done {
+            Ok(r) => {
+                if let Some(id) = r.last_insert_id { __gos_sql_native_set_last_insert_id(h, id) }
+                r.rows_affected
+            }
+            Err(e) => __gos_sql_native_fail(h, e)
+        }
+    }
+    fn stmt_execute(&self, h: i64) -> i64 {
+        let Some(mut stmt) = __gos_sql_take(self.stmts, h) else { return __gos_sql_native_fail(h, errors::new("statement is closed")) }
+        defer __gos_sql_put(self.stmts, h, stmt)
+        self.report(h, self.driver.execute(&mut stmt, __gos_sql_native_params(h)))
+    }
+    fn emit(&self, out: i64, found: Result<D::Rows, errors::Error>) -> Result<(), errors::Error> {
+        let rows = found?
+        for name in self.driver.columns(rows) {
+            __gos_sql_native_push_column(out, name)
+        }
+        __gos_sql_put(self.rows, out, rows)
+        Ok(())
+    }
+    fn stmt_query(&self, h: i64) -> i64 {
+        let Some(mut stmt) = __gos_sql_take(self.stmts, h) else { return __gos_sql_native_fail(h, errors::new("statement is closed")) }
+        defer __gos_sql_put(self.stmts, h, stmt)
+        match self.emit(__gos_sql_native_out_handle(h), self.driver.query(&mut stmt, __gos_sql_native_params(h))) {
+            Ok(()) => 0
+            Err(e) => __gos_sql_native_fail(h, e)
+        }
+    }
+    fn stmt_close(&self, h: i64) -> i64 {
+        if let Some(stmt) = __gos_sql_take(self.stmts, h) { self.driver.close_stmt(stmt) }
+        0
+    }
+    fn rows_next(&self, h: i64) -> i64 {
+        let Some(mut rows) = __gos_sql_take(self.rows, h) else { return 0 }
+        defer __gos_sql_put(self.rows, h, rows)
+        match self.driver.next_row(&mut rows) {
+            Ok(Some(values)) => {
+                for v in values {
+                    __gos_sql_native_push_value(h, __gos_sql_native_value(v))
+                }
+                __gos_sql_native_row_ready(h)
+                0
+            }
+            Ok(None) => 0
+            Err(e) => __gos_sql_native_fail(h, e)
+        }
+    }
+    fn rows_close(&self, h: i64) -> i64 {
+        if let Some(rows) = __gos_sql_take(self.rows, h) { self.driver.close_rows(rows) }
+        if let Some(stmt) = __gos_sql_take(self.rows_stmts, h) { self.driver.close_stmt(stmt) }
+        0
+    }
+    fn begin(&self, h: i64) -> i64 {
+        let c = __gos_sql_native_parent(h)
+        let iso = __gos_sql_isolation(__gos_sql_native_iso(h))
+        let Some(mut conn) = __gos_sql_take(self.conns, c) else { return __gos_sql_native_fail(h, errors::new("connection is closed")) }
+        defer __gos_sql_put(self.conns, c, conn)
+        match self.driver.begin(&mut conn, iso) {
+            Ok(()) => {
+                __gos_sql_put(self.tx_conns, h, c)
+                0
+            }
+            Err(e) => __gos_sql_native_fail(h, e)
+        }
+    }
+    fn finish(&self, h: i64, commit: bool) -> i64 {
+        let Some(c) = __gos_sql_take(self.tx_conns, h) else { return __gos_sql_native_fail(h, errors::new("transaction is finished")) }
+        let Some(mut conn) = __gos_sql_take(self.conns, c) else { return __gos_sql_native_fail(h, errors::new("connection is closed")) }
+        defer __gos_sql_put(self.conns, c, conn)
+        match if commit { self.driver.commit(&mut conn) } else { self.driver.rollback(&mut conn) } {
+            Ok(()) => 0
+            Err(e) => __gos_sql_native_fail(h, e)
+        }
+    }
+    fn tx_conn(&self, h: i64) -> Result<i64, errors::Error> {
+        match self.tx_conns.get().get(h) {
+            Some(c) => Ok(c)
+            None => Err(errors::new("transaction is finished"))
+        }
+    }
+    fn tx_execute(&self, h: i64) -> i64 {
+        let prepared = match self.tx_conn(h) {
+            Ok(c) => self.prepare_on(c, __gos_sql_native_sql(h))
+            Err(e) => Err(e)
+        }
+        let mut stmt = match prepared {
+            Ok(stmt) => stmt
+            Err(e) => return __gos_sql_native_fail(h, e)
+        }
+        defer self.driver.close_stmt(stmt)
+        self.report(h, self.driver.execute(&mut stmt, __gos_sql_native_params(h)))
+    }
+    fn tx_query(&self, h: i64) -> i64 {
+        let prepared = match self.tx_conn(h) {
+            Ok(c) => self.prepare_on(c, __gos_sql_native_sql(h))
+            Err(e) => Err(e)
+        }
+        let mut stmt = match prepared {
+            Ok(stmt) => stmt
+            Err(e) => return __gos_sql_native_fail(h, e)
+        }
+        let out = __gos_sql_native_out_handle(h)
+        let found = self.driver.query(&mut stmt, __gos_sql_native_params(h))
+        match self.emit(out, found) {
+            Ok(()) => {
+                __gos_sql_put(self.rows_stmts, out, stmt)
+                0
+            }
+            Err(e) => {
+                self.driver.close_stmt(stmt)
+                __gos_sql_native_fail(h, e)
+            }
+        }
+    }
+    fn on_conn(&self, op: i64, h: i64) -> i64 {
+        let Some(mut conn) = __gos_sql_take(self.conns, h) else { return __gos_sql_native_fail(h, errors::new("connection is closed")) }
+        defer __gos_sql_put(self.conns, h, conn)
+        match self.conn_op(op, h, &mut conn) {
+            Ok(n) => n
+            Err(e) => __gos_sql_native_fail(h, e)
+        }
+    }
+    fn conn_op(&self, op: i64, h: i64, conn: &mut D::Conn) -> Result<i64, errors::Error> {
+        if op == __gos_sql_OP_PING {
+            self.driver.ping(conn)?
+            return Ok(0)
+        }
+        if op == __gos_sql_OP_SET_BUSY_TIMEOUT {
+            self.driver.set_busy_timeout(conn, __gos_sql_native_timeout(h))?
+            return Ok(0)
+        }
+        if op == __gos_sql_OP_COPY_IN {
+            return self.driver.copy_in(conn, __gos_sql_native_sql(h), __gos_sql_native_data(h))
+        }
+        if op == __gos_sql_OP_COPY_OUT {
+            let bytes = self.driver.copy_out(conn, __gos_sql_native_sql(h))?
+            __gos_sql_native_emit_bytes(h, bytes)
+            return Ok(0)
+        }
+        if op == __gos_sql_OP_LISTEN {
+            self.driver.listen(conn, __gos_sql_native_channel(h))?
+            return Ok(0)
+        }
+        if op == __gos_sql_OP_UNLISTEN {
+            self.driver.unlisten(conn, __gos_sql_native_channel(h))?
+            return Ok(0)
+        }
+        if op == __gos_sql_OP_POLL_NOTIFICATION {
+            if let Some(n) = self.driver.poll_notification(conn, __gos_sql_native_timeout(h))? {
+                __gos_sql_native_set_notification(h, n.channel, n.payload, n.process_id)
+            }
+            return Ok(0)
+        }
+        Err(errors::new(f"op {op} is not supported"))
+    }
+}
+fn __gos_sql_register_native<D: __gos_sql_Driver>(name: String, driver: D) {
+    let adapter = __gos_sql_Adapter {
+        driver,
+        conns: sync::MutexCell::new({}),
+        stmts: sync::MutexCell::new({}),
+        rows: sync::MutexCell::new({}),
+        tx_conns: sync::MutexCell::new({}),
+        rows_stmts: sync::MutexCell::new({}),
+    }
+    __gos_sql_register_dispatch_raw(name, |op: i64, h: i64| adapter.dispatch(op, h))
 }
 "#;
 
@@ -4206,7 +4553,7 @@ fn __gos_http_bytes_to_str(b: [u8]) -> String {
 struct __gos_http_form_Form { pairs: Vec<(String, String)> }
 fn __gos_http_form_parse(body: String) -> __gos_http_form_Form {
     let mut pairs: Vec<(String, String)> = Vec::from([])
-    let raw_pairs: Vec<String> = strings::split(body, "&")
+    let raw_pairs: Vec<String> = body.split("&")
     for pair in raw_pairs {
         let p: String = pair
         if p == "" { continue }
@@ -4261,7 +4608,7 @@ fn __gos_http_multipart_boundary(content_type: String) -> String {
 }
 fn __gos_http_multipart_header_value(head: String, key: String) -> String {
     let target = key.to_lowercase()
-    let lines: Vec<String> = strings::lines(head)
+    let lines: Vec<String> = head.lines()
     for line in lines {
         let l: String = line
         match l.split_once(":") {
@@ -4288,7 +4635,7 @@ fn __gos_http_multipart_disp_param(disp: String, key: String) -> String {
 fn __gos_http_multipart_parse(body: [u8], boundary: String) -> Vec<__gos_http_multipart_Part> {
     let text = __gos_http_bytes_to_str(body)
     let delim = "--" + boundary
-    let segments: Vec<String> = strings::split(text, delim)
+    let segments: Vec<String> = text.split(delim)
     let mut parts: Vec<__gos_http_multipart_Part> = Vec::from([])
     for seg in segments {
         let s: String = seg

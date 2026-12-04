@@ -6,7 +6,7 @@ use std::io
 use std::errors
 
 fn main() -> Result<(), errors::Error> {
-    let content = io::ReadAll(io::stdin())?
+    let content = io::read_all(io::stdin())?
     println("[bytes {}]", content.len())
     print("{}", content)
     Ok(())

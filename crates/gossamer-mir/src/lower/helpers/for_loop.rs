@@ -189,6 +189,7 @@ pub(crate) fn detect_for_loop(body: &HirExpr) -> Option<ForLoopShape<'_>> {
         name,
         args,
         owner: None,
+        ..
     } = &scrutinee.kind
     else {
         return None;

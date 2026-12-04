@@ -543,16 +543,23 @@ jobs:
           prefix-key: v4
           shared-key: debug
           save-if: false
+      - uses: actions/checkout@v7
+        with:
+          repository: gossamer-lang/gossamer-docs
+          path: gossamer-docs
       - name: Build gos
+        id: build
         run: cargo build --bin gos
       - name: Walk every fixture across the VM, the JIT, and the native build
-        run: ./target/debug/gos test --tier-parity --report status || true
+        run: ./target/debug/gos test --tier-parity --report status
       - name: Fail when the committed evidence is stale
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           ./target/debug/gos run scripts/feature_status_diff.gos \
             target/debug/.feature-status.json resources/feature-status.json
       - name: The reported status may not exceed its evidence
-        run: ./target/debug/gos feature-status --check
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ./target/debug/gos feature-status --check --docs-root gossamer-docs/docs
 
   # Checks that each run a `gos` script against a debug `gos`, built once.
   # Every check after the build runs whatever an earlier one reported, so one

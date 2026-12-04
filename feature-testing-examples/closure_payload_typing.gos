@@ -19,7 +19,7 @@ fn main() {
     }
 
     let name: Option<String> = Some("ada")
-    let loud = name |> |v| option::map(v, |s| strings::to_uppercase(s)) |> |v| option::unwrap_or(v, "none")
+    let loud = name |> |v| v.map(|s| s.to_uppercase()) |> |v| v.unwrap_or("none")
     println("option_map={}", loud)
 
     let words = #["alpha", "be", "gamma"]
@@ -33,7 +33,7 @@ fn main() {
     }
 
     let failing: Result<i64, errors::Error> = Err(errors::new("nope"))
-    failing |> |v| result::unwrap_or_else(v, |e| println("unwrap_or_else={e}"))
+    failing |> |v| v.unwrap_or_else(|e| println("unwrap_or_else={e}"))
 
     let eta: Result<i64, String> = Err("raw")
     let lifted = eta.map_err(errors::new)
@@ -47,12 +47,12 @@ fn main() {
             let rendered = format("net: {e}")
             println(
                 "refused_prefix={} refused_class={}"
-                strings::starts_with(rendered, "net: http: transport:")
-                strings::contains(rendered, "onnection refused")
+                rendered.starts_with("net: http: transport:")
+                rendered.contains("onnection refused")
             )
         }
     }
 
     let good: Result<i64, String> = Ok(1)
-    println("is_ok={} is_err={}", good |> result::is_ok, bad |> result::is_err)
+    println("is_ok={} is_err={}", good.is_ok(), bad.is_err())
 }

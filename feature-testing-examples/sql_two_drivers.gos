@@ -1,0 +1,114 @@
+// Two SQL drivers written in Gossamer in one program, each with its own
+// connection, statement, and row types. The adapter `sql::register_native`
+// wraps each in, and generic code bounded by `sql::Driver`, name
+// `D::Conn` and the rest through the bound; each instantiation reaches its
+// own driver's types, on every tier.
+
+use std::{database::sql, errors}
+
+struct CountConn { opened: String }
+struct CountStmt { sql: String }
+struct CountRows { left: i64 }
+struct Counter { }
+
+impl sql::Driver for Counter {
+    type Conn = CountConn
+    type Stmt = CountStmt
+    type Rows = CountRows
+
+    fn open(&self, url: String) -> Result<CountConn, errors::Error> {
+        Ok(CountConn { opened: url })
+    }
+
+    fn prepare(&self, conn: &mut CountConn, sql: String) -> Result<CountStmt, errors::Error> {
+        Ok(CountStmt { sql: f"{sql} on {conn.opened}" })
+    }
+
+    fn execute(&self, stmt: &mut CountStmt, params: Vec<sql::Value>) -> Result<sql::ExecResult, errors::Error> {
+        Ok(sql::ExecResult { rows_affected: stmt.sql.len() })
+    }
+
+    fn query(&self, stmt: &mut CountStmt, params: Vec<sql::Value>) -> Result<CountRows, errors::Error> {
+        Ok(CountRows { left: 2 })
+    }
+
+    fn columns(&self, rows: CountRows) -> Vec<String> {
+        #["n"]
+    }
+
+    fn next_row(&self, rows: &mut CountRows) -> Result<Option<Vec<sql::Value>>, errors::Error> {
+        if rows.left == 0 {
+            return Ok(None)
+        }
+        rows.left -= 1
+        Ok(Some(#[sql::Value::Int(rows.left)]))
+    }
+}
+
+struct EchoConn { }
+struct EchoStmt { text: String }
+struct EchoRows { text: String, done: bool }
+struct Echo { prefix: String }
+
+impl sql::Driver for Echo {
+    type Conn = EchoConn
+    type Stmt = EchoStmt
+    type Rows = EchoRows
+
+    fn open(&self, url: String) -> Result<EchoConn, errors::Error> {
+        Ok(EchoConn { })
+    }
+
+    fn prepare(&self, conn: &mut EchoConn, sql: String) -> Result<EchoStmt, errors::Error> {
+        Ok(EchoStmt { text: f"{self.prefix}{sql}" })
+    }
+
+    fn execute(&self, stmt: &mut EchoStmt, params: Vec<sql::Value>) -> Result<sql::ExecResult, errors::Error> {
+        Ok(sql::ExecResult { rows_affected: 1, last_insert_id: Some(params.len()) })
+    }
+
+    fn query(&self, stmt: &mut EchoStmt, params: Vec<sql::Value>) -> Result<EchoRows, errors::Error> {
+        Ok(EchoRows { text: stmt.text, done: false })
+    }
+
+    fn columns(&self, rows: EchoRows) -> Vec<String> {
+        #["text"]
+    }
+
+    fn next_row(&self, rows: &mut EchoRows) -> Result<Option<Vec<sql::Value>>, errors::Error> {
+        if rows.done {
+            return Ok(None)
+        }
+        rows.done = true
+        Ok(Some(#[sql::Value::Text(rows.text)]))
+    }
+}
+
+/// Opens a connection straight from a driver, generic over which one.
+fn open_direct<D: sql::Driver>(driver: D, url: String) -> Result<D::Conn, errors::Error> {
+    driver.open(url)
+}
+
+fn main() -> Result<(), errors::Error> {
+    let direct = open_direct(Counter { }, "direct://")?
+    println(f"opened directly: {direct.opened}")
+    sql::register_native("counter", Counter { })
+    sql::register_native("echo", Echo { prefix: "echo: " })
+    let mut counts = sql::open("counter", "c://one")?
+    let mut echoes = sql::open("echo", "e://")?
+    println(f"counter execute: {counts.execute("INSERT", [])?}")
+    println(f"echo execute: {echoes.execute("INSERT", [sql::Value::Int(1), sql::Value::Int(2)])?}, id {echoes.last_insert_id():?}")
+    let mut rows = counts.query("SELECT", [])?
+    while let Some(row) = rows.next_row()? {
+        println(f"counter row {row.get_i64("n")?}")
+    }
+    rows.close()?
+    let mut said = echoes.query("hello", [])?
+    while let Some(row) = said.next_row()? {
+        println(row.get_text("text")?)
+    }
+    said.close()?
+    counts.close()?
+    echoes.close()?
+    Ok(())
+}

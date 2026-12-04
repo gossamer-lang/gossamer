@@ -52,8 +52,8 @@ fn main() {
     println("hex_built={}", hex::encode(built.as_bytes()))
 
     // `strings` operations keep the bytes on both sides of a NUL.
-    println("upper={}", hex::encode(strings::to_uppercase(literal).as_bytes()))
-    println("replace={}", hex::encode(strings::replace(literal, "two", "2").as_bytes()))
+    println("upper={}", hex::encode(literal.to_uppercase().as_bytes()))
+    println("replace={}", hex::encode(literal.replace("two", "2").as_bytes()))
     println("split_parts={}", literal.split(nul()).len())
     println("split_lens={} {}", literal.split(nul())[0].len(), literal.split(nul())[2].len())
     println("join={}", hex::encode(#["a", "b"].join(nul()).as_bytes()))

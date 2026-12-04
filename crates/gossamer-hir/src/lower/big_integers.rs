@@ -5,7 +5,7 @@ use gossamer_ast::{AssignOp, BinaryOp as AstBinOp, Expr as AstExpr, NodeId};
 use gossamer_lex::Span;
 use gossamer_types::IntTy;
 use gossamer_types::big_integers::{
-    big_int_operator, big_uint_operator, compound_binary, is_comparison,
+    big_int_operator, big_method_function, big_uint_operator, compound_binary, is_comparison,
 };
 
 use crate::tree::{HirExpr, HirExprKind};
@@ -56,6 +56,78 @@ impl Lowerer<'_> {
             op: lower_binary_op(op),
             lhs: Box::new(order),
             rhs: Box::new(zero),
+        })
+    }
+
+    /// A method on a big integer as a call of the `math::big` function that
+    /// computes it, the receiver first: `a.abs()` as `int_abs(a)`. `None`
+    /// for any other call.
+    pub(super) fn lower_big_method(&mut self, expr: &AstExpr) -> Option<HirExpr> {
+        let gossamer_ast::ExprKind::MethodCall {
+            receiver,
+            name,
+            args,
+            ..
+        } = &expr.kind
+        else {
+            return None;
+        };
+        let signed = self.big_integer_at(receiver.id)?;
+        let function = big_method_function(signed, &name.name)?;
+        let mut lowered = vec![self.lower_expr(receiver)];
+        lowered.extend(args.iter().map(|arg| self.lower_expr(arg)));
+        let mut call = self.big_call(function, lowered, expr.span);
+        // A big integer answer stays the decimal text `big_call` types it as;
+        // any other answer is the type the checker gave the call.
+        if let Some(ty) = self.table.get(expr.id)
+            && self.tcx.big_integer_signed(ty).is_none()
+        {
+            call.ty = ty;
+        }
+        Some(call)
+    }
+
+    /// `xs.partition_point(pivot)` on a sequence as a call of
+    /// `sort::partition_point(xs, pivot)`, which every tier implements.
+    /// `None` for any other call.
+    pub(super) fn lower_partition_point(&mut self, expr: &AstExpr) -> Option<HirExpr> {
+        let gossamer_ast::ExprKind::MethodCall {
+            receiver,
+            name,
+            args,
+            ..
+        } = &expr.kind
+        else {
+            return None;
+        };
+        let ("partition_point", [pivot]) = (name.name.as_str(), args.as_slice()) else {
+            return None;
+        };
+        let receiver_ty = self.table.get(receiver.id)?;
+        let mut peeled = receiver_ty;
+        while let Some(gossamer_types::TyKind::Ref { inner, .. }) = self.tcx.kind(peeled) {
+            peeled = *inner;
+        }
+        if !matches!(
+            self.tcx.kind(peeled),
+            Some(
+                gossamer_types::TyKind::Vec(_)
+                    | gossamer_types::TyKind::Slice(_)
+                    | gossamer_types::TyKind::Array { .. }
+            )
+        ) {
+            return None;
+        }
+        let lowered = vec![self.lower_expr(receiver), self.lower_expr(pivot)];
+        let callee = self.conv_path_of(&["sort", "partition_point"], expr.span);
+        Some(HirExpr {
+            id: self.fresh(),
+            span: expr.span,
+            ty: self.tcx.int_ty(IntTy::I64),
+            kind: HirExprKind::Call {
+                callee: Box::new(callee),
+                args: lowered,
+            },
         })
     }
 

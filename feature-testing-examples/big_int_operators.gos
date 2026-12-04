@@ -18,14 +18,14 @@ fn main() {
     for _ in 0..100 {
         x = x * two
     }
-    println(big::int_to_str(x))
+    println(x.to_string())
     let ten = big::int_from_i64(10)
     let nine = big::int_from_i64(9)
     println(f"{ten < nine} {ten > nine} {ten <= ten} {ten == ten} {ten != nine}")
     println(f"{ten - nine - ten} {-ten} {x / ten} {x % ten}")
     println(factorial(30))
     let u = big::uint_from_u64(5)
-    println(big::uint_to_str(u * u + u))
-    println(big::int_to_i64(x))
-    println(big::int_to_i64(ten))
+    println((u * u + u).to_string())
+    println(x.to_i64())
+    println(ten.to_i64())
 }

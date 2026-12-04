@@ -225,6 +225,40 @@ impl<'a> Builder<'a> {
         Some(self.lower_unit(span))
     }
 
+    /// `__gos_sql_register_dispatch_raw(name, f)`: registers a SQL driver
+    /// whose ops run through `f`, handed over as an `Fn(i64, i64) -> i64`
+    /// environment the runtime keeps a share of.
+    fn lower_sql_register_dispatch(
+        &mut self,
+        name: &HirExpr,
+        dispatch: &HirExpr,
+        span: Span,
+    ) -> Option<Local> {
+        let name = self.lower_expr(name)?;
+        let raw = self.lower_expr(dispatch)?;
+        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+        let sig = gossamer_types::FnSig {
+            inputs: vec![i64_ty, i64_ty],
+            output: i64_ty,
+        };
+        let fn_ty = self.tcx.intern(TyKind::FnTrait(sig));
+        let env = self.coerce_to_fn_trait_if_needed(raw, fn_ty, span);
+        let unit = self.tcx.unit();
+        let dest = self.fresh(unit);
+        let next = self.new_block(span);
+        self.terminate(Terminator::Call {
+            callee: Operand::Const(ConstValue::Str("gos_rt_sql_register_dispatch".to_string())),
+            args: vec![
+                Operand::Copy(Place::local(name)),
+                Operand::Copy(Place::local(env)),
+            ],
+            destination: Place::local(dest),
+            target: Some(next),
+        });
+        self.set_current(next);
+        Some(self.lower_unit(span))
+    }
+
     pub(crate) fn lower_call(
         &mut self,
         call: gossamer_hir::HirId,
@@ -381,15 +415,13 @@ impl<'a> Builder<'a> {
                     return Some(local);
                 }
             }
-            // `sql::register_native(name, driver)` (autoderive-mangled
-            // to `__gos_sql_register_native`): capture the driver's env
-            // + `gos_fn_addr("<Type>::dispatch")` so the runtime can
-            // dispatch back into the `.gos` driver per op. Same Rust ->
-            // Gossamer bridge as `http::serve`.
-            if joined == "__gos_sql_register_native" && args.len() == 2 {
-                if let Some(local) = self.lower_sql_register_native(&args[0], &args[1], ty, span) {
-                    return Some(local);
-                }
+            // The injected `sql::register_native` hands the runtime the
+            // closure that runs a driver's ops, so it crosses as the
+            // `Fn(i64, i64) -> i64` environment the runtime calls.
+            if joined == "__gos_sql_register_dispatch_raw"
+                && let [name, dispatch] = args
+            {
+                return self.lower_sql_register_dispatch(name, dispatch, span);
             }
             // `http::serve_h2c(addr, handler, config)` - ignore the
             // config argument in compiled mode and use the runtime

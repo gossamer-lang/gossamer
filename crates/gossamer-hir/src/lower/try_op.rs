@@ -417,6 +417,7 @@ impl Lowerer<'_> {
                     name: Ident::new("to_string"),
                     args: Vec::new(),
                     owner: None,
+                    bound_trait: None,
                 },
             }
         };

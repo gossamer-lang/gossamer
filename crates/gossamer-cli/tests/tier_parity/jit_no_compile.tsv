@@ -44,6 +44,7 @@ feature-testing-examples/channel_semantics_conformance.gos	cross-goroutine
 feature-testing-examples/channel_timers.gos	bytecode-only local
 feature-testing-examples/closure_goroutine.gos	bytecode-only local
 feature-testing-examples/cohort_enumeration.gos	cross-goroutine
+feature-testing-examples/cohort_join_after_cancel.gos	cross-goroutine
 feature-testing-examples/concurrency_stress_shapes.gos	cross-goroutine
 feature-testing-examples/concurrent_atomic.gos	cross-goroutine
 feature-testing-examples/container_elements_owned.gos	bytecode-only local

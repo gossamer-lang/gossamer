@@ -580,10 +580,7 @@ pub(crate) fn settled_elem_bytes(tcx: &TyCtxt, elem: Ty) -> Option<i64> {
 
 /// The stride of a `Vec<elem>` element, as every tier lays it out.
 fn llvm_elem_bytes(tcx: &TyCtxt, elem: Ty) -> i64 {
-    i64::from(
-        tcx.vec_scalar_elem_bytes(elem)
-            .unwrap_or_else(|| tcx.slot_bytes(elem)),
-    )
+    i64::from(tcx.vec_elem_stride(elem))
 }
 
 fn llvm_vec_elem_bytes_from_local(body: &Body, tcx: &TyCtxt, dest_local: Local) -> Option<i64> {

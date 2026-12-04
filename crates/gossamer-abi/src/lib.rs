@@ -171,6 +171,17 @@ pub const TUPLE_TAG_I128: u8 = 40;
 /// Leaf tag for a `u128`, laid out as [`TUPLE_TAG_I128`].
 pub const TUPLE_TAG_U128: u8 = 41;
 
+/// The byte stride of a `Vec` element laid out packed across `words` words,
+/// whose last field ends at byte `end`: `end` rounded up to a power of two
+/// while that is under a word, so every field keeps its alignment from one
+/// element to the next, and the whole words otherwise. Every tier and the
+/// runtime lay a vector of packed values out with this stride.
+#[must_use]
+pub const fn packed_elem_stride(end: u32, words: u32) -> u32 {
+    let bytes = end.next_power_of_two();
+    if bytes < 8 { bytes } else { words * 8 }
+}
+
 /// How a [`DESC_PACKED`] leaf is stored and ordered.
 pub mod packed_leaf {
     /// A signed integer in one byte.

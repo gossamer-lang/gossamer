@@ -394,6 +394,12 @@ pub enum HirExprKind {
         /// block to call. Carrying the answer is what lets two types implement
         /// one trait and each call reach its own body.
         owner: Option<Ident>,
+        /// The trait the method is reached through when the receiver is a type
+        /// parameter, the bound that declares it. Such a receiver names no
+        /// `impl` block, and the trait's declaration says how the method takes
+        /// `self`. Boxed, since few calls carry one and every expression pays
+        /// for the widest variant.
+        bound_trait: Option<Box<Ident>>,
     },
     /// Field access `receiver.name`.
     Field {

@@ -10,16 +10,16 @@ use std::{iter, sort, strings}
 
 fn main() {
     let names = #["gamma", "alpha", "beta"]
-    for name in sort::sort_stable(names) {
+    for name in ({ let mut sorted = names; sorted.sort(); sorted }) {
         println("sorted: {}", name)
     }
 
     let numbers = #[3, 1, 2]
-    for value in sort::sort_stable(numbers) {
+    for value in ({ let mut sorted = numbers; sorted.sort(); sorted }) {
         println("number: {}", value)
     }
 
-    for part in strings::split("a,b,c", ",") {
+    for part in "a,b,c".split(",") {
         println("part: {}", part)
     }
 
@@ -29,7 +29,7 @@ fn main() {
 
     // The same sequence bound first, which always worked, so the two
     // spellings are pinned against each other.
-    let ordered = sort::sort_stable(names)
+    let ordered = ({ let mut sorted = names; sorted.sort(); sorted })
     for name in ordered {
         println("bound: {}", name)
     }

@@ -45,7 +45,7 @@ fn serve_app() {
 
 fn header_of(response: http::Response, wanted: String) -> String {
     for (name, value) in response.headers {
-        if strings::to_lowercase(name) == wanted {
+        if name.to_lowercase() == wanted {
             return value
         }
     }

@@ -58,7 +58,7 @@ fn samples(paths: Vec<String>) -> Map<String, Vec<i64>> {
 /// The middle value of `xs`, or the mean of the middle pair, truncated
 /// the way an integer nanosecond reading is.
 fn median(xs: Vec<i64>) -> i64 {
-    let ordered = sort::sort_stable(xs)
+    let ordered = ({ let mut sorted = xs; sorted.sort(); sorted })
     let middle = ordered.len() / 2
     if ordered.len() % 2 == 1 {
         return ordered[middle]

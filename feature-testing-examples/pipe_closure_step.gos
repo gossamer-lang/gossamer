@@ -40,7 +40,7 @@ fn main() {
     // the closure's parameter is the slot, so a data-first callee reads
     // like a data-last one
     println("{}", 3 |> |v| scale(10, v))
-    match "world" |> |v| strings::slice(v, 1, 4) {
+    match "world" |> |v| v.slice(1, 4) {
         Ok(part) => println("{}", part)
         Err(_) => println("slice failed")
     }
@@ -80,7 +80,7 @@ mod pipe_closure_step_tests {
 
     #[test]
     fn a_closure_names_a_leading_slot() {
-        match "world" |> |v| strings::slice(v, 1, 4) {
+        match "world" |> |v| v.slice(1, 4) {
             Ok(part) => {
                 let _ = testing::check(part == "orl", "x |> |v| f(v, a) is f(x, a)")
             }

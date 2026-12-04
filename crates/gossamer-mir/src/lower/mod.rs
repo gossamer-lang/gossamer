@@ -803,7 +803,7 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
     // Which callees borrow a `json::Value` they are handed, so the carrier a
     // combinator reads the handle out of can be reclaimed after the call.
     let json_borrowing_fns = collect_json_borrowing_fns(bodies, tcx);
-    let carrier_abi = flat_carriers::CarrierAbi::collect(bodies);
+    let carrier_abi = flat_carriers::CarrierAbi::collect(bodies, tcx.flat_carrier_calls());
     // Each body runs the passes below in this order. A pass that interns a type
     // or registers a meta in `tcx` runs over the bodies in order, so what it
     // records, and the ids it assigns, are the same on every run; the passes

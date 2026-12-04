@@ -26,19 +26,19 @@ fn main() {
 
     // fold / reduce (+ empty reduce -> None).
     println("fold {}", xs |> |v| iter::fold(v, 1000, |a: i64, b: i64| a + b))
-    println("reduce {}", xs |> |v| iter::reduce(v, |a: i64, b: i64| a * b) |> |v| option::unwrap_or(v, 0))
+    println("reduce {}", xs |> |v| iter::reduce(v, |a: i64, b: i64| a * b) |> |v| v.unwrap_or(0))
     let empty: Vec<i64> = Vec::from([])
-    println("reduce empty {}", empty |> |v| iter::reduce(v, |a: i64, b: i64| a + b) |> |v| option::unwrap_or(v, -1))
+    println("reduce empty {}", empty |> |v| iter::reduce(v, |a: i64, b: i64| a + b) |> |v| v.unwrap_or(-1))
 
     // find present + absent.
-    println("find {}", xs |> |v| iter::find(v, |n: i64| n > 3) |> |v| option::unwrap_or(v, 0))
-    println("find none {}", xs |> |v| iter::find(v, |n: i64| n > 99) |> |v| option::unwrap_or(v, -1))
+    println("find {}", xs |> |v| iter::find(v, |n: i64| n > 3) |> |v| v.unwrap_or(0))
+    println("find none {}", xs |> |v| iter::find(v, |n: i64| n > 99) |> |v| v.unwrap_or(-1))
 
     // array terminals: sum / count / min / max.
     println("sum {}", #[3, 1, 2, 4] |> iter::sum)
     println("count {}", #[3, 1, 2, 4] |> iter::count)
-    println("min {}", #[3, 1, 2, 4] |> iter::min |> |v| option::unwrap_or(v, 0))
-    println("max {}", #[3, 1, 2, 4] |> iter::max |> |v| option::unwrap_or(v, 0))
+    println("min {}", #[3, 1, 2, 4] |> iter::min |> |v| v.unwrap_or(0))
+    println("max {}", #[3, 1, 2, 4] |> iter::max |> |v| v.unwrap_or(0))
 
     // sum_by, take, skip, step_by (eager free fns).
     println("sum_by {}", xs |> |v| iter::sum_by(v, |n: i64| n * n))

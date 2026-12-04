@@ -601,6 +601,15 @@ impl Channel {
     /// drains and exits cleanly when the producer closes.
     #[must_use]
     pub fn recv(&self) -> RecvOutcome {
+        self.recv_observing(true)
+    }
+
+    /// [`Self::recv`], with `observe_cancel` saying whether a cancelled
+    /// cohort ends the wait. A join waits for its child's outcome whatever
+    /// the cohort's state, since a cancelled child still leaves through its
+    /// own exit path and delivers it.
+    #[must_use]
+    pub fn recv_observing(&self, observe_cancel: bool) -> RecvOutcome {
         let mut guard = self.inner.state.lock();
         // The registration is held across the wait *and* the take that ends
         // it. Dropping it the moment the wait returns would leave a queued
@@ -612,10 +621,8 @@ impl Channel {
             // channel does: nothing more is coming. What already arrived is
             // still handed over, because a closed channel drains before it
             // answers `None` and cancellation says no more will be sent, not
-            // that a delivered value is dropped. A join handle carries its
-            // child's outcome on this path, and the failure that cancelled
-            // the cohort is often the very value waiting in the buffer.
-            if crate::stdlib_builtins::cohort::current_is_cancelled() {
+            // that a delivered value is dropped.
+            if observe_cancel && crate::stdlib_builtins::cohort::current_is_cancelled() {
                 if let Some(value) = guard.pop_message() {
                     break RecvOutcome::Value(value);
                 }

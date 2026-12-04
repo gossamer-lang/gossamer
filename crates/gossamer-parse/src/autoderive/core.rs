@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 
 use gossamer_ast::{
-    BINARY_SEARCH_PREFIX, EnumDecl, EnumVariant, GenericArg, Item, ItemKind, ModBody,
+    BINARY_SEARCH_PREFIX, BINARY_SEARCH_RESULT_PREFIX, EnumDecl, EnumVariant, GenericArg, Item, ItemKind, ModBody,
     ModulePath, NodeId, PARTITION_POINT_PREFIX, SourceFile, STRUCTURAL_COMPARATOR_PREFIX,
     StructBody, StructDecl, TypeKind, USER_COMPARATOR_PREFIX, UseDecl, UseTarget,
 };

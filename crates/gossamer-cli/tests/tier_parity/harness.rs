@@ -1533,6 +1533,20 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/narrow_element_mut_refs.gos"),
     // A tuple of scalars packs as the struct of the same fields does.
     spec("feature-testing-examples/packed_tuples.gos"),
+    // Chunked transfer coding and Server-Sent Events blocks render the same
+    // wire bytes on every tier, and a malformed chunked body decodes to "".
+    spec("feature-testing-examples/http_chunked_codec.gos"),
+    spec("feature-testing-examples/http_sse_events.gos"),
+    // Each Stable module's items, and each fallible one's error path: bad
+    // input to a decoder, a forged tag or signature, a missing file.
+    spec("feature-testing-examples/stable_compress_contracts.gos"),
+    spec("feature-testing-examples/stable_crypto_contracts.gos"),
+    spec("feature-testing-examples/stable_encoding_contracts.gos"),
+    spec("feature-testing-examples/stable_system_contracts.gos"),
+    // A struct or tuple of scalars ending inside a word sits in a vector at
+    // its own width, through every element operation and runtime-built
+    // vector.
+    spec("feature-testing-examples/packed_struct_vectors.gos"),
     // `json::encode` refuses a NaN or an infinity.
     spec("feature-testing-examples/json_non_finite_refused.gos"),
     spec("feature-testing-examples/duplicate_keys.gos"),
@@ -2018,6 +2032,22 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/const_string_tables.gos"),
     spec("feature-testing-examples/aggregate_option_fields_at_entry.gos"),
     spec("feature-testing-examples/enum_carrier_payloads.gos"),
+    // An `Option` or `Result` of a struct or a by-value enum, held in a
+    // local beside its discriminant: stored into a heap value's field, both
+    // arms of a `Result<T, T>`, and counted fields crossing returns and `?`.
+    spec("feature-testing-examples/flat_carrier_payloads.gos"),
+    // An eager closure reading a `&mut` parameter sees the writes made
+    // before it, and writes around it reach the caller.
+    spec("feature-testing-examples/mut_ref_eager_closure_capture.gos"),
+    // Big integers: operators, methods, constructors, and the checked
+    // division whose zero divisor answers an error.
+    spec("feature-testing-examples/big_int_methods.gos"),
+    // A program type implementing `io::Reader` and `io::Writer`, reached
+    // through generic bounds.
+    spec("feature-testing-examples/io_reader_writer_traits.gos"),
+    // A vector held past what its header's count records keeps its contents
+    // while any holder lives.
+    spec("feature-testing-examples/vec_header_count_saturation.gos"),
     spec("feature-testing-examples/region_vec_clone.gos"),
     spec("feature-testing-examples/enum_struct_variant_guarded_fields.gos"),
     spec("feature-testing-examples/struct_update_base.gos"),
@@ -2183,12 +2213,40 @@ const SPECS: &[Spec] = &[
     // slice / rest patterns (`[a, b]`, `[first, ..rest]`, `[.., last]`).
     spec("feature-testing-examples/labeled_loops.gos"),
     spec("feature-testing-examples/slice_patterns.gos"),
-    // Gossamer-native SQL driver dispatch: a `.gos` struct registers
-    // itself as a std::database::sql driver (sql::register_native) and
-    // is driven through the full Conn/Stmt/Rows facade. Cross-tier
-    // gate for the register_native bridge + native_* side-channel.
+    // SQL drivers written in Gossamer: a type implementing `sql::Driver`,
+    // registered with `sql::register_native` and driven through the
+    // Conn/Stmt/Rows/Tx facade, including execute ids, transactions,
+    // an error from each op, and two connections at once.
     spec("feature-testing-examples/sql_native_driver.gos"),
     spec("feature-testing-examples/sql_native_driver_stateful.gos"),
+    spec("feature-testing-examples/sql_driver_trait.gos"),
+    // Two drivers in one program, and generic code naming `D::Conn`
+    // through an `sql::Driver` bound: each instantiation reaches its own
+    // driver's associated types.
+    spec("feature-testing-examples/sql_two_drivers.gos"),
+    // A trait method called through a generic bound reaches the bound's
+    // method, writing `self` back only when the trait takes `&mut self`.
+    spec("feature-testing-examples/trait_bound_method_dispatch.gos"),
+    // A field-less struct crosses closures and containers as a value of
+    // its own and prints as written.
+    spec("feature-testing-examples/empty_struct_containers.gos"),
+    // Goroutines sharing one `MutexCell` of a map of structs.
+    spec("feature-testing-examples/mutex_cell_shared_map.gos"),
+    // A panic or `process::exit` in a closure the runtime calls back (a
+    // `sort_by` comparator, a `MutexCell` update, an iterator adapter, a SQL
+    // driver op) unwinds or exits the same way on every tier.
+    spec("feature-testing-examples/callback_panic_unwinds.gos"),
+    Spec {
+        allow_nonzero: true,
+        ..spec("feature-testing-examples/callback_exit_status.gos")
+    },
+    Spec {
+        allow_nonzero: true,
+        ..spec("feature-testing-examples/sql_driver_exit.gos")
+    },
+    // Joining a child spawned after its cohort was cancelled answers what
+    // the child returned.
+    spec("feature-testing-examples/cohort_join_after_cancel.gos"),
     // Qualified type-path annotation (`util::Rec` in `&util::Rec` param and
     // `&mut util::Rec` param) resolves to the struct's Adt on all tiers so
     // field access lowers to a real Field projection instead of falling

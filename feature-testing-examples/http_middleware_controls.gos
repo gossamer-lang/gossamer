@@ -78,7 +78,7 @@ fn main() {
         Ok(r) => println("under status={} body={}", r.status, r.body)
         Err(e) => println("under error: {}", e)
     }
-    match http::post("http://127.0.0.1:23888/x", strings::repeat("x", 64), "text/plain") {
+    match http::post("http://127.0.0.1:23888/x", "x".repeat(64), "text/plain") {
         Ok(r) => println("over status={}", r.status)
         Err(e) => println("over error: {}", e)
     }

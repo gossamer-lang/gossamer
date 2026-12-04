@@ -1,72 +1,62 @@
-// A Gossamer-native SQL driver with state (sql::register_native).
+// A SQL driver written in Gossamer, with state (sql::Driver).
 //
-// The driver carries its greeting in a field, and it is registered by a
-// function that returns before any query runs, while other work reuses the
-// stack. The registry keeps the driver for the process, so every tier
-// answers the query from the driver's own field.
+// The driver carries its greeting in a field and is registered by a function
+// that returns before any query runs, while other work reuses the stack. The
+// registry keeps the driver for the process, so every tier answers the query
+// from the driver's own field. Each connection counts the statements it
+// prepares, and a statement reads that count from what it carries.
 
 use std::database::sql
 use std::errors
 
-// Op codes shared with the runtime (gossamer-runtime c_abi::sql).
-const OP_OPEN: i64 = 0
-const OP_CLOSE: i64 = 1
-const OP_PREPARE: i64 = 2
-const OP_STMT_QUERY: i64 = 4
-const OP_STMT_CLOSE: i64 = 5
-const OP_ROWS_NEXT: i64 = 6
-const OP_ROWS_CLOSE: i64 = 7
+struct GreetConn { prepared: i64 }
+struct GreetStmt { serial: i64 }
+struct GreetRows { left: i64, serial: i64 }
 
-// The cursor is one-shot: STMT_QUERY arms it, the first ROWS_NEXT
-// yields a row, the next marks end-of-set. A scalar static mut is a
-// real shared global on every tier.
-static mut ROW_PENDING: bool = false
-
-struct FakeDriver {
+struct GreetDriver {
     greeting: String
     padding: Vec<i64>
 }
 
-impl FakeDriver {
-    fn dispatch(&self, op: i64, h: i64) -> i64 {
-        if op == OP_OPEN {
-            return 0
+impl sql::Driver for GreetDriver {
+    type Conn = GreetConn
+    type Stmt = GreetStmt
+    type Rows = GreetRows
+
+    fn open(&self, url: String) -> Result<GreetConn, errors::Error> {
+        Ok(GreetConn { prepared: 0 })
+    }
+
+    fn prepare(&self, conn: &mut GreetConn, sql: String) -> Result<GreetStmt, errors::Error> {
+        conn.prepared += 1
+        Ok(GreetStmt { serial: conn.prepared })
+    }
+
+    fn execute(&self, stmt: &mut GreetStmt, params: Vec<sql::Value>) -> Result<sql::ExecResult, errors::Error> {
+        Ok(sql::ExecResult { rows_affected: 0 })
+    }
+
+    fn query(&self, stmt: &mut GreetStmt, params: Vec<sql::Value>) -> Result<GreetRows, errors::Error> {
+        Ok(GreetRows { left: 1, serial: stmt.serial })
+    }
+
+    fn columns(&self, rows: GreetRows) -> Vec<String> {
+        #["greeting", "serial"]
+    }
+
+    fn next_row(&self, rows: &mut GreetRows) -> Result<Option<Vec<sql::Value>>, errors::Error> {
+        if rows.left == 0 {
+            return Ok(None)
         }
-        if op == OP_PREPARE {
-            return 0
-        }
-        if op == OP_STMT_QUERY {
-            let rows = sql::native_out_handle(h)
-            sql::native_push_column(rows, "greeting")
-            unsafe { ROW_PENDING = true }
-            return 0
-        }
-        if op == OP_ROWS_NEXT {
-            if unsafe { ROW_PENDING } {
-                sql::native_push_value(h, sql::value_text(self.greeting))
-                sql::native_row_ready(h)
-                unsafe { ROW_PENDING = false }
-            }
-            return 0
-        }
-        if op == OP_CLOSE {
-            return 0
-        }
-        if op == OP_STMT_CLOSE {
-            return 0
-        }
-        if op == OP_ROWS_CLOSE {
-            return 0
-        }
-        sql::native_set_error(h, "fake driver: unsupported op")
-        -1
+        rows.left -= 1
+        Ok(Some(#[sql::Value::Text(self.greeting), sql::Value::Int(rows.serial)]))
     }
 }
 
 fn setup() {
     let mut greeting = "hello, "
     greeting += "stateful driver"
-    sql::register_native("fake", FakeDriver { greeting: greeting, padding: #[1, 2, 3] })
+    sql::register_native("greet", GreetDriver { greeting: greeting, padding: #[1, 2, 3] })
 }
 
 fn churn() -> i64 {
@@ -82,12 +72,14 @@ fn churn() -> i64 {
 fn run() -> Result<(), errors::Error> {
     setup()
     println("churn {}", churn())
-    let mut db = sql::open("fake", "memory://x")?
-    let mut rows = db.query("SELECT greeting", [])?
-    while let Some(row) = rows.next_row()? {
-        println("greeting = {}", row.get_text("greeting")?)
+    let mut db = sql::open("greet", "memory://x")?
+    for _ in 0..2 {
+        let mut rows = db.query("SELECT greeting", [])?
+        while let Some(row) = rows.next_row()? {
+            println("greeting = {} (statement {})", row.get_text("greeting")?, row.get_i64("serial")?)
+        }
+        rows.close()?
     }
-    rows.close()?
     db.close()?
     Ok(())
 }

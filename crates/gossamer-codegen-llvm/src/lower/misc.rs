@@ -839,11 +839,12 @@ impl<'a> Lowerer<'a> {
         if !boxed_carrier && !is_aggregate(self.tcx, local_ty) && !self.tcx.is_wide_int(local_ty) {
             return None;
         }
-        let slots = slot_count(self.tcx, local_ty)?;
-        if slots == 0 {
-            return None;
-        }
-        let bytes = u64::from(slots) * 8;
+        // A field-less aggregate still takes the one word its slot is laid out
+        // as, and whatever holds the copy owns a block either way, so its copy
+        // is a word wide with nothing to read from: the block's own zeros
+        // stand for every field it does not have.
+        let own_slots = slot_count(self.tcx, local_ty)?;
+        let bytes = u64::from(own_slots.max(1)) * 8;
         // Aggregate types with a registered copy-blob meta become
         // reference-counted copies (`gos_rt_rc_alloc_copy`): the blob
         // retains its children, registers in the copy-blob provenance set,
@@ -874,7 +875,11 @@ impl<'a> Lowerer<'a> {
                 format!("@\"{sym}\"")
             };
             let allocator = self.rc_alloc_entry(moved, Some(&sym));
-            let src = local_slot(place.local);
+            let src = if own_slots == 0 {
+                "null".to_string()
+            } else {
+                local_slot(place.local)
+            };
             let heap = self.emit_rc_alloc(allocator, bytes, &meta, &src);
             let heap_i64 = self.fresh();
             writeln!(self.out, "  {heap_i64} = ptrtoint ptr {heap} to i64").unwrap();
@@ -894,12 +899,14 @@ impl<'a> Lowerer<'a> {
             "  {heap} = call noalias ptr @{helper}(i64 {bytes})"
         )
         .unwrap();
-        let src = local_slot(place.local);
-        writeln!(
-            self.out,
-            "  call void @llvm.memcpy.p0.p0.i64(ptr {heap}, ptr {src}, i64 {bytes}, i1 false)"
-        )
-        .unwrap();
+        if own_slots > 0 {
+            let src = local_slot(place.local);
+            writeln!(
+                self.out,
+                "  call void @llvm.memcpy.p0.p0.i64(ptr {heap}, ptr {src}, i64 {bytes}, i1 false)"
+            )
+            .unwrap();
+        }
         // The leak allocator raw-copies the aggregate's words, so any
         // guarded (RC) child it now shares - a `String` / `Vec` field of a
         // map-stored struct - must be retained, or it is freed when the
@@ -1292,9 +1299,13 @@ impl<'a> Lowerer<'a> {
                         }
                         ConcatKind::Unsupported
                     }
-                    Some(TyKind::Param { .. } | TyKind::Alias { .. } | TyKind::Error) | None => {
-                        ConcatKind::Int
-                    }
+                    Some(
+                        TyKind::Param { .. }
+                        | TyKind::Projection { .. }
+                        | TyKind::Alias { .. }
+                        | TyKind::Error,
+                    )
+                    | None => ConcatKind::Int,
                     Some(TyKind::Nominal { .. }) => {
                         unreachable!("nominal aliases are peeled above")
                     }

@@ -1179,27 +1179,22 @@ impl GosHttpRequest {
     }
 }
 
-/// chunked::encode - wrap one buffer in HTTP/1.1 chunked
-/// transfer-encoding with a single data chunk + terminator.
+/// chunked::encode - wrap one buffer in HTTP/1.1 chunked transfer coding.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_chunked_encode(data: *const c_char) -> *mut c_char {
     ffi_entry!({
-        if data.is_null() {
-            return alloc_cstring(b"");
-        }
-        // SAFETY: `data` is a String argument from compiled code, null or a live string body for the whole call.
-        let bytes = unsafe { crate::c_abi::gos_str_arg_bytes(data) };
-        let out = format!("{:x}\r\n", bytes.len());
-        let mut buf: Vec<u8> = Vec::with_capacity(bytes.len() + out.len() + 7);
-        buf.extend_from_slice(out.as_bytes());
-        buf.extend_from_slice(bytes);
-        buf.extend_from_slice(b"\r\n0\r\n\r\n");
-        alloc_cstring(&buf)
+        let bytes = if data.is_null() {
+            &[][..]
+        } else {
+            // SAFETY: `data` is a non-null String argument from compiled code, a live string body for the whole call.
+            unsafe { crate::c_abi::gos_str_arg_bytes(data) }
+        };
+        alloc_cstring(&crate::codec::chunked::encode(bytes))
     })
 }
 
-/// chunked::decode - concat the data chunks from a complete
-/// chunked body (trailers discarded).
+/// chunked::decode - the data of a complete chunked body, or `""` when it is
+/// malformed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_chunked_decode(data: *const c_char) -> *mut c_char {
     ffi_entry!({
@@ -1208,43 +1203,7 @@ pub unsafe extern "C" fn gos_rt_chunked_decode(data: *const c_char) -> *mut c_ch
         }
         // SAFETY: `data` is a String argument from compiled code, null or a live string body for the whole call.
         let bytes = unsafe { crate::c_abi::gos_str_arg_bytes(data) };
-        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-        let mut i = 0usize;
-        while i < bytes.len() {
-            // Read hex chunk size up to CRLF.
-            let mut j = i;
-            while j < bytes.len() && bytes[j] != b'\r' {
-                j += 1;
-            }
-            let line = std::str::from_utf8(&bytes[i..j]).unwrap_or("");
-            let size_str = line.split(';').next().unwrap_or(line).trim();
-            let Ok(size) = u64::from_str_radix(size_str, 16) else {
-                return alloc_cstring(b"");
-            };
-            // Skip CRLF.
-            i = j + 2;
-            if size == 0 {
-                // Skip trailers up to terminating blank line.
-                while i + 1 < bytes.len() && &bytes[i..i + 2] != b"\r\n" {
-                    while i < bytes.len() && bytes[i] != b'\n' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                break;
-            }
-            let take = size as usize;
-            if i + take > bytes.len() {
-                return alloc_cstring(b"");
-            }
-            out.extend_from_slice(&bytes[i..i + take]);
-            i += take;
-            // Skip data-trailing CRLF.
-            if i + 1 < bytes.len() {
-                i += 2;
-            }
-        }
-        alloc_cstring(&out)
+        alloc_cstring(&crate::codec::chunked::decode(bytes).unwrap_or_default())
     })
 }
 

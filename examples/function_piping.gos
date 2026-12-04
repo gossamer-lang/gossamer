@@ -64,7 +64,7 @@ println(f"sum of even squares: {total}")
 // Pipeline through Option: first match, fall back to a default.
 let xs = #[1, 3, 5, 9, 14, 21]
 let first_big = xs.find(|n: i64| n > 10)
-    |> |v| option::unwrap_or(v, -1)
+    |> |v| v.unwrap_or(-1)
 println(f"first > 10 (or -1): {first_big}")
 
 // Filter twice - `iter::count` reports each subset's size.

@@ -352,6 +352,7 @@ impl<'tcx> FnBuilder<'tcx> {
                 name,
                 args,
                 owner: None,
+                ..
             } if self.try_compile_inplace_vec_stmt(receiver, name, args)? => {
                 return Ok(());
             }

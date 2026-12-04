@@ -221,6 +221,7 @@ impl Lowerer<'_> {
                     name: Ident::new("chars"),
                     args: Vec::new(),
                     owner: None,
+                    bound_trait: None,
                 },
             };
         } else if let HirExprKind::Range { start, .. } = &mut iter_expr.kind
@@ -276,6 +277,7 @@ impl Lowerer<'_> {
                     name,
                     args,
                     owner: None,
+                    ..
                 } if args.is_empty() && (name.name == "iter" || name.name == "enumerate") => {
                     cur = receiver;
                 }
@@ -343,6 +345,7 @@ impl Lowerer<'_> {
                 name: Ident::new("next"),
                 args: Vec::new(),
                 owner: None,
+                bound_trait: None,
             },
         };
         let loop_expr = self.assemble_for_loop(pattern, next_call, body, label, span);
@@ -379,6 +382,7 @@ impl Lowerer<'_> {
                 name: Ident::new("next"),
                 args: Vec::new(),
                 owner: None,
+                bound_trait: None,
             },
         };
         self.assemble_for_loop(pattern, next_call, body, label, span)

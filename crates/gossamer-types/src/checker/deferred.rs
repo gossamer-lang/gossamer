@@ -274,6 +274,9 @@ impl TypeChecker<'_> {
         }
         for bound in bounds {
             let key = (bound, method.to_string());
+            if let Some(sig) = self.bound_method_sig(&key, t, &param_name) {
+                return Some(sig);
+            }
             if let Some(ret) = self.trait_method_ret.get(&key).copied() {
                 let params = self
                     .trait_method_params
@@ -299,6 +302,39 @@ impl TypeChecker<'_> {
             }
         }
         None
+    }
+
+    /// The return and parameter types of trait method `key` for a call whose
+    /// receiver is the type parameter `param` (`param_name`): the declared
+    /// signature re-read with `Self` standing for `param`, so an associated
+    /// type anywhere in it (`Result<Self::Conn, E>`, `&mut Self::Conn`) is
+    /// the parameter's projection. `None` for a method with type parameters
+    /// of its own, which the declaration-time types answer.
+    fn bound_method_sig(
+        &mut self,
+        key: &(String, String),
+        param: Ty,
+        param_name: &str,
+    ) -> Option<(Ty, Vec<Ty>)> {
+        let decl = self.trait_method_decls.get(key)?.clone();
+        if !decl.generics.params.is_empty() {
+            return None;
+        }
+        let prior_alias = self.self_param_alias.replace(param_name.to_string());
+        let prior_self = self.current_self_ty.replace(param);
+        let params: Vec<Ty> = decl
+            .params
+            .iter()
+            .filter(|p| matches!(p, FnParam::Typed { .. }))
+            .map(|p| self.param_ty(p))
+            .collect();
+        let ret = match decl.ret.as_ref() {
+            Some(ty) => self.type_from_ast(ty),
+            None => self.tcx.unit(),
+        };
+        self.current_self_ty = prior_self;
+        self.self_param_alias = prior_alias;
+        Some((ret, params))
     }
 
     /// Rejects a binary operator whose left or right operand is a generic
