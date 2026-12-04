@@ -280,6 +280,7 @@ impl<'a> Builder<'a> {
                     name: stringify,
                     args: stringify_args,
                     owner: None,
+                    ..
                 } if stringify.name == "to_string" && stringify_args.is_empty() => {
                     match self.tcx.kind_of(numeric.ty) {
                         TyKind::Int(int_ty) if int_ty.is_signed() => Some(numeric.as_ref()),
@@ -443,6 +444,7 @@ impl<'a> Builder<'a> {
                 name: intersection,
                 args: intersection_args,
                 owner: None,
+                ..
             } = &receiver.kind
             && intersection.name == "intersection"
             && intersection_args.len() == 1

@@ -1428,6 +1428,8 @@ fn render_display(
         // because something else in the operand carries its own rendering
         // must not change how an error inside it shows.
         Value::Struct(_) if let Some(text) = crate::value::error_chain_text(value) => Ok(text),
+        // A struct with no fields reads as it is written, `Name {}`.
+        Value::Struct(inner) if inner.fields.is_empty() => Ok(format!("{} {{}}", inner.name)),
         Value::Struct(inner) => {
             let mut parts = Vec::with_capacity(inner.fields.len());
             for (name, field) in &inner.fields {
@@ -1544,7 +1546,7 @@ fn builtin_channel_join(args: &[Value]) -> RuntimeResult<Value> {
         ));
     };
     crate::vm::goroutine::run_queued_inline(channel.identity());
-    let outcome = channel.recv();
+    let outcome = channel.recv_observing(false);
     // Joining is how a child's outcome reaches the program, so a failure
     // read here is not one the root cohort reports as unobserved at exit.
     // Marked after the outcome arrives, by which point the child has

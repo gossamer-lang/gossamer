@@ -49,7 +49,7 @@ fn yaml_files(directory: String) -> Vec<String> {
             }
         }
     }
-    sort::sort_stable(found)
+    ({ let mut sorted = found; sorted.sort(); sorted })
 }
 
 /// Reports `path`, answering whether it is usable.

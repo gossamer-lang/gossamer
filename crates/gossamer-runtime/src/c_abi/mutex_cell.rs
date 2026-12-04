@@ -202,6 +202,10 @@ pub unsafe extern "C" fn gos_rt_mutex_cell_box_new(
     ffi_entry!({
         // SAFETY: `boxed` is a live vector (caller); the slot takes a share.
         unsafe { super::vec::gos_rt_vec_retain(boxed) };
+        // Every goroutine that reaches the cell reaches the value, so its
+        // counts are atomic from the moment it is published.
+        // SAFETY: as above.
+        unsafe { super::vec::gos_rt_vec_mark_shared(boxed) };
         super::rc::alloc_managed(GosMutexCell {
             inner: parking_lot::Mutex::new(boxed as i64),
             last_release_gid: AtomicI64::new(-1),
@@ -251,8 +255,12 @@ pub unsafe extern "C" fn gos_rt_mutex_cell_box_set(
         }
         // SAFETY: `shared` is a live handle (caller).
         let shared = unsafe { &*shared };
-        // SAFETY: `boxed` is a live vector (caller); the slot takes a share.
-        unsafe { super::vec::gos_rt_vec_retain(boxed) };
+        // SAFETY: `boxed` is a live vector (caller); the slot takes a share,
+        // and every goroutine that reaches the cell reaches the value.
+        unsafe {
+            super::vec::gos_rt_vec_retain(boxed);
+            super::vec::gos_rt_vec_mark_shared(boxed);
+        }
         let old = std::mem::replace(&mut *shared.inner.lock(), boxed as i64);
         shared.record_release();
         // SAFETY: `old` is the share the slot held, given up here.
@@ -307,8 +315,14 @@ pub unsafe extern "C" fn gos_rt_mutex_cell_box_store_unlock(
         }
         // SAFETY: `shared` is a live handle (caller).
         let shared = unsafe { &*shared };
-        // SAFETY: `boxed` is a live vector (caller); the slot takes a share.
-        unsafe { super::vec::gos_rt_vec_retain(boxed) };
+        // SAFETY: `boxed` is a live vector (caller); the slot takes a share,
+        // and the value is marked shared before the lock that publishes it is
+        // given back, so the old value's release below and another
+        // goroutine's next update count the children both reach atomically.
+        unsafe {
+            super::vec::gos_rt_vec_retain(boxed);
+            super::vec::gos_rt_vec_mark_shared(boxed);
+        }
         // SAFETY: the caller holds the lock, so nothing else reaches the slot.
         let old = unsafe { std::ptr::replace(shared.inner.data_ptr(), boxed as i64) };
         shared.record_release();

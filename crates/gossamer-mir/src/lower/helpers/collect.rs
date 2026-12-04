@@ -1296,6 +1296,7 @@ impl PairKeyWalk<'_> {
                 name,
                 args,
                 owner,
+                ..
             } => {
                 owner.is_none()
                     && args.is_empty()

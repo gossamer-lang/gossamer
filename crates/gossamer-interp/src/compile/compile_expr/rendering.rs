@@ -123,7 +123,9 @@ impl<'tcx> FnBuilder<'tcx> {
             let name = Ident {
                 name: method.to_string(),
             };
-            return self.compile_method_call(arg, &name, &[], None).map(Some);
+            return self
+                .compile_method_call(arg, &name, &[], None, None)
+                .map(Some);
         }
         // A container, tuple, or `Option` holding such a type renders its
         // elements the same way, at any depth. The value carries its type

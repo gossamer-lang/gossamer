@@ -416,6 +416,10 @@ const PRELUDE_VALUES: &[&str] = &[
     "__gos_sql_conn_query_raw",
     "__gos_sql_conn_begin_raw",
     "__gos_sql_conn_begin_with_raw",
+    "__gos_sql_conn_has_last_insert_id_raw",
+    "__gos_sql_conn_last_insert_id_raw",
+    "__gos_sql_tx_has_last_insert_id_raw",
+    "__gos_sql_tx_last_insert_id_raw",
     "__gos_sql_conn_ping_raw",
     "__gos_sql_conn_set_busy_timeout_raw",
     "__gos_sql_conn_interrupt_raw",
@@ -457,10 +461,9 @@ const PRELUDE_VALUES: &[&str] = &[
     "__gos_sql_pool_idle_raw",
     "__gos_sql_pool_close_idle_raw",
     "__gos_sql_migrate_up_raw",
-    // Gossamer-native driver dispatch: the `register_native` leaf is
-    // custom-lowered (captures the driver env + dispatch fn-address);
-    // the rest are the side-channel helpers a `.gos` driver calls.
-    "__gos_sql_register_native",
+    // Gossamer-native driver dispatch: the injected `sql::register_native`
+    // hands the runtime the closure that runs a driver's ops, and its adapter
+    // reads and writes each op through the side-channel helpers.
     "__gos_sql_native_url",
     "__gos_sql_native_sql",
     "__gos_sql_native_parent",
@@ -477,8 +480,8 @@ const PRELUDE_VALUES: &[&str] = &[
     "__gos_sql_native_set_error",
     "__gos_sql_native_emit_bytes",
     "__gos_sql_native_set_notification",
-    "__gos_sql_native_set_handle",
-    "__gos_sql_native_handle",
+    "__gos_sql_native_set_last_insert_id",
+    "__gos_sql_register_dispatch_raw",
     "__gos_sql_native_value_null",
     "__gos_sql_native_value_bool",
     "__gos_sql_native_value_int",

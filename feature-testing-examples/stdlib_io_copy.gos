@@ -5,6 +5,6 @@
 use std::io
 
 fn main() {
-    let n = io::Copy(io::stdout(), io::stdin())
+    let n = io::copy(io::stdout(), io::stdin())
     println("[copied {}]", n)
 }

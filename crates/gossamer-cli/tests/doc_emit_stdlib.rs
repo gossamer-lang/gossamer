@@ -285,7 +285,7 @@ fn doc_std_module_lists_its_exports() {
         .expect("spawn gos doc std::strings");
     assert!(out.status.success(), "gos doc std::strings failed");
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("std::strings::trim"), "{text}");
+    assert!(text.contains("std::strings::shell_split"), "{text}");
 }
 
 #[test]
@@ -303,12 +303,15 @@ fn doc_std_group_lists_the_modules_under_it() {
 #[test]
 fn doc_std_item_prints_its_documentation() {
     let out = Command::new(gos_bin())
-        .args(["doc", "std::strings::trim"])
+        .args(["doc", "std::strings::shell_split"])
         .output()
-        .expect("spawn gos doc std::strings::trim");
-    assert!(out.status.success(), "gos doc std::strings::trim failed");
+        .expect("spawn gos doc std::strings::shell_split");
+    assert!(
+        out.status.success(),
+        "gos doc std::strings::shell_split failed"
+    );
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("fn std::strings::trim"), "{text}");
+    assert!(text.contains("fn std::strings::shell_split"), "{text}");
 }
 
 #[test]

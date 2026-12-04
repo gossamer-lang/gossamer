@@ -27,6 +27,11 @@ pub const STRUCTURAL_COMPARATOR_PREFIX: &str = "__gos_ord_";
 /// comparator.
 pub const BINARY_SEARCH_PREFIX: &str = "__gos_bsearch_";
 
+/// Name prefix of the synthesized `Vec::binary_search` over a type: the same
+/// search, answering `Ok` with the first match or `Err` with the insertion
+/// point.
+pub const BINARY_SEARCH_RESULT_PREFIX: &str = "__gos_bsearch_result_";
+
 /// Prefix of the inherent method an operator impl with a right-hand type of
 /// its own becomes (`impl Mul<f64> for V2` -> `__gos_op_mul_f64`). The
 /// operator's method name and the right-hand type follow it.

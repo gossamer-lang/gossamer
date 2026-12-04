@@ -8,11 +8,11 @@ use std::strings
 fn main() {
     let texts = #["abc", "\u{e9}abc", "a\u{301}bc", "x\u{1F600}y\u{1F600}z", "a\0bca", ""]
     for text in texts {
-        let scalar = strings::find(text, "b")
+        let scalar = text.find("b")
         let byte = strings::byte_find(text, "b")
         println(f"{text:?}: find {scalar:?} byte_find {byte:?} last {strings::byte_rfind(text, "a"):?}")
         match byte {
-            Some(at) => println(f"  substring from byte_find: {strings::substring(text, at, at + 1):?}")
+            Some(at) => println(f"  substring from byte_find: {text.substring(at, at + 1):?}")
             None => println("  no match")
         }
         match scalar {

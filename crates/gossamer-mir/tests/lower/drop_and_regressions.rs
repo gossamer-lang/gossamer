@@ -944,7 +944,7 @@ fn aggregate_unwrap_or_copies_the_payload_out_of_the_carrier() {
                   let d = result::unwrap_or(load(2), Inner { a: 0, b: \"i\" })\n\
                   let _ = a.a + b.a + c.a + d.a\n\
                   }\n";
-    let (bodies, _) = build_with_lift(source);
+    let (bodies, tcx) = build_with_lift(source);
     let main = bodies.iter().find(|b| b.name == "main").expect("main");
     let names = call_names(main);
     assert!(
@@ -957,11 +957,23 @@ fn aggregate_unwrap_or_copies_the_payload_out_of_the_carrier() {
         .blocks
         .iter()
         .flat_map(|block| block.stmts.iter())
-        .filter(|stmt| {
-            matches!(&stmt.kind, StatementKind::Assign {
+        .filter(|stmt| match &stmt.kind {
+            // A boxed carrier's payload, or field 1 of a carrier held flat.
+            StatementKind::Assign {
                 rvalue: Rvalue::CallIntrinsic { name, .. },
                 ..
-            } if *name == "gos_rt_result_payload")
+            } => *name == "gos_rt_result_payload",
+            StatementKind::Assign {
+                rvalue: Rvalue::Use(Operand::Copy(place)),
+                ..
+            } => {
+                place.projection.as_slice() == [gossamer_mir::Projection::Field(1)]
+                    && matches!(
+                        tcx.kind_of(main.local_ty(place.local)),
+                        gossamer_types::TyKind::Tuple(_)
+                    )
+            }
+            _ => false,
         })
         .count();
     assert!(
@@ -1557,6 +1569,82 @@ fn main() {
     assert!(
         !names.iter().any(|name| name == "gos_rt_arena_push"),
         "strings built only for a panic must not region the loop: {names:?}"
+    );
+}
+
+#[test]
+fn loop_over_scalar_options_gets_no_region() {
+    let source = r"
+fn bump(n: i64, step: i64) -> Option<i64> {
+    if n > 1000 { None } else { Some(n + step) }
+}
+
+fn steps(limit: i64, step: i64) -> i64 {
+    let mut n = 0
+    let mut count = 0
+    while n < limit {
+        n = match bump(n, step) {
+            Some(x) => x
+            None => break
+        }
+        count += 1
+    }
+    count
+}
+
+fn widths(limit: i64) -> i64 {
+    let mut total = 0
+    for i in 0..limit {
+        let r: Result<i64, i64> = if i % 2 == 0 { Ok(i) } else { Err(i) }
+        total += match r { Ok(v) => v, Err(v) => -v }
+    }
+    total
+}
+
+fn main() {
+    println(steps(10, 1))
+    println(widths(4))
+}
+";
+    let (bodies, _) = build(source);
+    for name in ["steps", "widths"] {
+        let body = bodies
+            .iter()
+            .find(|body| body.name == name)
+            .expect("loop function");
+        let names = call_names(body);
+        assert!(
+            !names.iter().any(|call| call == "gos_rt_arena_push"),
+            "an Option or Result of a scalar is held in two words, so {name} needs no region: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn loop_over_string_options_keeps_its_region() {
+    let source = r#"
+fn total(n: i64) -> i64 {
+    let mut sum = 0
+    for i in 0..n {
+        let label: Option<String> = if i > 0 { Some(f"item {i}") } else { None }
+        sum += match label { Some(s) => s.len(), None => 0 }
+    }
+    sum
+}
+
+fn main() {
+    println(total(3))
+}
+"#;
+    let (bodies, _) = build(source);
+    let body = bodies
+        .iter()
+        .find(|body| body.name == "total")
+        .expect("total");
+    let names = call_names(body);
+    assert!(
+        names.iter().any(|call| call == "gos_rt_arena_push"),
+        "an Option holding a String allocates per iteration: {names:?}"
     );
 }
 
@@ -2606,10 +2694,10 @@ fn fill(mut b: Bag) -> i64 {
 /// A payload read out of a container and wrapped in `Ok(..)` hands the caller a
 /// share of its own.
 ///
-/// The wrapped payload is the copy blob the lookup answered, whose fields the
-/// blob holds counted shares of, so the return slot takes a share of the blob
-/// rather than one per field. A sibling match arm whose expression is a call
-/// leaves the body's other ownership sets empty, and the share is still taken.
+/// The function answers its `Result` of a struct beside the discriminant, so
+/// the return slot takes a share of each counted field of the payload it holds.
+/// A sibling match arm whose expression is a call leaves the body's other
+/// ownership sets empty, and the shares are still taken.
 #[test]
 fn wrapped_container_payload_retains_its_fields_without_other_owned_locals() {
     let source = r#"
@@ -2625,40 +2713,38 @@ fn get_def(eng: Eng, table: String) -> Result<Def, String> {
 "#;
     let (bodies, _) = build(source);
     let body = bodies.iter().find(|b| b.name == "get_def").expect("body");
+    let returned_field_retains = |name: &str, field: u32| {
+        body.blocks
+            .iter()
+            .flat_map(|b| b.stmts.iter())
+            .filter(|stmt| {
+                matches!(
+                    &stmt.kind,
+                    StatementKind::Assign {
+                        rvalue: Rvalue::CallIntrinsic { name: n, args },
+                        ..
+                    } if *n == name
+                        && matches!(
+                            args.first(),
+                            Some(Operand::Copy(p)) if p.local == Local::RETURN
+                                && p.projection.as_slice()
+                                    == [
+                                        gossamer_mir::Projection::Field(1),
+                                        gossamer_mir::Projection::Field(field),
+                                    ]
+                        )
+                )
+            })
+            .count()
+    };
     assert!(
-        rc_calls_on(body, "gos_rt_option_slot_retain_ok", Local::RETURN) >= 1,
-        "the returned carrier takes a share of the payload blob for the caller, \
-         through the `Ok`-only helper since its `Err` is a string"
+        returned_field_retains("gos_rt_str_retain_typed", 0) >= 1,
+        "the returned `Ok` takes a share of the payload's name for the caller"
     );
-    assert_eq!(
-        projected_rc_calls(body, "gos_rt_rc_retain", 0)
-            + projected_rc_calls(body, "gos_rt_vec_retain", 1),
-        0,
-        "the blob holds its fields' shares, so no field is retained on its own"
+    assert!(
+        returned_field_retains("gos_rt_vec_retain", 1) >= 1,
+        "and of its column vector"
     );
-}
-
-/// Calls to `name` whose argument is `<some local>.field`.
-fn projected_rc_calls(body: &gossamer_mir::Body, name: &str, field: u32) -> usize {
-    body.blocks
-        .iter()
-        .flat_map(|b| b.stmts.iter())
-        .filter(|stmt| {
-            matches!(
-                &stmt.kind,
-                StatementKind::Assign {
-                    rvalue: Rvalue::CallIntrinsic { name: n, args },
-                    ..
-                } if *n == name
-                    && matches!(
-                        args.first(),
-                        Some(Operand::Copy(p))
-                            if p.projection.as_slice()
-                                == [gossamer_mir::Projection::Field(field)]
-                    )
-            )
-        })
-        .count()
 }
 
 /// The `gos_rc_alloc` meta symbols a body builds environments with.

@@ -388,10 +388,26 @@ impl InferCtxt {
         self.slots[root as usize] = VarSlot::Resolved(ty);
     }
 
+    /// [`Self::resolve`], then an associated-type projection whose base has
+    /// become a type an impl is filed under is that impl's type.
+    pub fn normalize(&self, tcx: &mut TyCtxt, ty: Ty) -> Ty {
+        let resolved = self.resolve(tcx, ty);
+        let TyKind::Projection { base, name, .. } = tcx.kind_of(resolved).clone() else {
+            return resolved;
+        };
+        let base = self.resolve(tcx, base);
+        if tcx.ty_contains_param(base) || matches!(tcx.kind_of(base), TyKind::Var(_)) {
+            return resolved;
+        }
+        crate::printer::impl_owner_name(tcx, base)
+            .and_then(|owner| tcx.impl_assoc_type(&owner, &name, base))
+            .unwrap_or(resolved)
+    }
+
     /// Unifies two types, mutating the substitution table on success.
     pub fn unify(&mut self, tcx: &mut TyCtxt, lhs: Ty, rhs: Ty) -> Result<(), UnifyError> {
-        let lhs = self.resolve(tcx, lhs);
-        let rhs = self.resolve(tcx, rhs);
+        let lhs = self.normalize(tcx, lhs);
+        let rhs = self.normalize(tcx, rhs);
         if lhs == rhs {
             return Ok(());
         }
@@ -419,6 +435,20 @@ impl InferCtxt {
             (TyKind::Var(vid), _) => self.bind_var(tcx, *vid, rhs),
             (_, TyKind::Var(vid)) => self.bind_var(tcx, *vid, lhs),
             _ if lhs_kind == rhs_kind => Ok(()),
+            // The same associated type of the same trait is one type exactly
+            // when the types it is projected from are.
+            (
+                TyKind::Projection {
+                    base: a,
+                    trait_name: at,
+                    name: an,
+                },
+                TyKind::Projection {
+                    base: b,
+                    trait_name: bt,
+                    name: bn,
+                },
+            ) if at == bt && an == bn => self.unify(tcx, *a, *b),
             _ => self.unify_structural(tcx, lhs_kind, rhs_kind),
         }
     }
@@ -831,6 +861,7 @@ fn occurs_in_kind(infer: &InferCtxt, tcx: &TyCtxt, vid: TyVid, kind: &TyKind) ->
         | TyKind::Var(_)
         | TyKind::Param { .. }
         | TyKind::Error => false,
+        TyKind::Projection { base, .. } => occurs(infer, tcx, vid, *base),
     }
 }
 

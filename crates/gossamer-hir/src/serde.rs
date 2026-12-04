@@ -2261,6 +2261,7 @@ impl Gen<'_> {
                 name: Ident::new(name),
                 args,
                 owner: None,
+                bound_trait: None,
             },
         )
     }
@@ -2710,7 +2711,7 @@ impl Gen<'_> {
         let mut stmts = Vec::with_capacity(emit.pieces.len());
         for piece in emit.pieces {
             match piece {
-                Piece::Stmt(stmt) => stmts.push(stmt),
+                Piece::Stmt(stmt) => stmts.push(*stmt),
                 Piece::Raw(text) => {
                     let w = self.local(WRITER, i64_ty, span);
                     let text = self.string_lit(&text, span);
@@ -2732,7 +2733,7 @@ struct Emit {
 
 enum Piece {
     Raw(String),
-    Stmt(HirStmt),
+    Stmt(Box<HirStmt>),
 }
 
 impl Emit {
@@ -2745,7 +2746,7 @@ impl Emit {
     }
 
     fn stmt(&mut self, stmt: HirStmt) {
-        self.pieces.push(Piece::Stmt(stmt));
+        self.pieces.push(Piece::Stmt(Box::new(stmt)));
     }
 }
 

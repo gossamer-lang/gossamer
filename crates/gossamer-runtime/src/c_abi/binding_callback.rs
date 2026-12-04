@@ -251,6 +251,25 @@ unsafe extern "C" fn invoke_closure(
     args_len: u32,
     result_out: *mut u8,
 ) -> i32 {
+    // The closure may keep what it builds past the binding call that reached
+    // it, so it runs with that frame's regions set aside.
+    // SAFETY: this function's contract is the one `invoke_closure_here` states.
+    super::rc::without_regions(|| unsafe {
+        invoke_closure_here(context, args, args_len, result_out)
+    })
+}
+
+/// [`invoke_closure`]'s body.
+///
+/// # Safety
+///
+/// As for [`invoke_closure`].
+unsafe fn invoke_closure_here(
+    context: *const u8,
+    args: *const u8,
+    args_len: u32,
+    result_out: *mut u8,
+) -> i32 {
     // SAFETY: the table hands back the context registered with this function.
     let callback = unsafe { &*context.cast::<ClosureCallback>() };
     if args_len as usize != callback.params.len() {

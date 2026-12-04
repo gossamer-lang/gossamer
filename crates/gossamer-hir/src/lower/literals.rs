@@ -394,6 +394,7 @@ impl Lowerer<'_> {
                     name: Ident::new("insert"),
                     args: vec![self.lower_expr(key), self.lower_expr(value)],
                     owner: None,
+                    bound_trait: None,
                 },
             };
             stmts.push(HirStmt {
@@ -475,6 +476,7 @@ impl Lowerer<'_> {
                 name: Ident::new("iter"),
                 args: Vec::new(),
                 owner: None,
+                bound_trait: None,
             },
         };
         let walked = HirExprKind::MethodCall {
@@ -482,6 +484,7 @@ impl Lowerer<'_> {
             name: name.clone(),
             args: args.iter().map(|a| self.lower_expr(a)).collect(),
             owner: None,
+            bound_trait: None,
         };
         // An adapter answers another iterator, so a sequence result is
         // materialised the way the eager spelling promises.
@@ -500,6 +503,7 @@ impl Lowerer<'_> {
             name: Ident::new("collect"),
             args: Vec::new(),
             owner: None,
+            bound_trait: None,
         })
     }
 

@@ -1251,9 +1251,10 @@ fn flat_print_kind(body: &Body, tcx: &TyCtxt, operand: &Operand) -> PrintKind {
                 }
                 TyKind::Dyn(_) => PrintKind::Unsupported("dyn Trait"),
                 TyKind::DynError => PrintKind::ErrorMessage,
-                TyKind::Param { .. } | TyKind::Alias { .. } | TyKind::Error => {
-                    PrintKind::Unsupported("opaque type")
-                }
+                TyKind::Param { .. }
+                | TyKind::Projection { .. }
+                | TyKind::Alias { .. }
+                | TyKind::Error => PrintKind::Unsupported("opaque type"),
                 TyKind::Nominal { .. } => unreachable!("nominal aliases are peeled above"),
             }
         }

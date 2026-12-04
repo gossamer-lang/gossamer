@@ -929,7 +929,7 @@ pub const STD_FUNCTION_SIGNATURES: &[StdFunctionSignature] = &[
     StdFunctionSignature {
         module_path: "std::database::sql",
         name: "register_native",
-        signature: "fn register_native(name: String, driver: database::sql::Driver) -> ()",
+        signature: "fn register_native<D: database::sql::Driver>(name: String, driver: D) -> ()",
     },
     StdFunctionSignature {
         module_path: "std::encoding::ascii85",
@@ -2019,12 +2019,22 @@ pub const STD_FUNCTION_SIGNATURES: &[StdFunctionSignature] = &[
     StdFunctionSignature {
         module_path: "std::io",
         name: "Copy",
-        signature: "fn Copy(dst: io::Writer, src: io::Reader) -> Result<i64, io::Error>",
+        signature: "fn Copy(dst: io::Writer, src: io::Reader) -> i64",
     },
     StdFunctionSignature {
         module_path: "std::io",
         name: "ReadAll",
         signature: "fn ReadAll(reader: io::Reader) -> Result<String, io::Error>",
+    },
+    StdFunctionSignature {
+        module_path: "std::io",
+        name: "copy",
+        signature: "fn copy(dst: io::Writer, src: io::Reader) -> i64",
+    },
+    StdFunctionSignature {
+        module_path: "std::io",
+        name: "read_all",
+        signature: "fn read_all(reader: io::Reader) -> Result<String, io::Error>",
     },
     StdFunctionSignature {
         module_path: "std::io",

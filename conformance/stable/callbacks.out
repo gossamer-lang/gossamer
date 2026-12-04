@@ -1,6 +1,6 @@
 callback=42
 std_fn=#[1.0, 2.0]
-trimmed=#["a", "b"]
+quoted=#["'a b'", "c"]
 method=#[1.0, 2.0]
 upper=#["HI", "YO"]
 len=#[2, 3]

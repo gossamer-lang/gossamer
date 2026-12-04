@@ -1307,7 +1307,13 @@ impl TypeChecker<'_> {
             // `Duration` / `Instant` hash as the `i64` they are at run time.
             Some(TyKind::Duration | TyKind::Instant) => true,
             // Unresolved / erased: don't reject what the checker can't see.
-            Some(TyKind::Alias { .. } | TyKind::Var(_) | TyKind::Param { .. } | TyKind::Error)
+            Some(
+                TyKind::Alias { .. }
+                | TyKind::Var(_)
+                | TyKind::Param { .. }
+                | TyKind::Projection { .. }
+                | TyKind::Error,
+            )
             | None => true,
         }
     }

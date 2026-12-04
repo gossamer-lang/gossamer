@@ -794,7 +794,7 @@ fn main() {
             if x > 5 { panic("find was eager") }
             x == 4
         })
-        |> |v| option::unwrap_or(v, -1)
+        |> |v| v.unwrap_or(-1)
     println("{found}")
 
     let once_sum = iter::once(41) |> iter::sum
@@ -803,10 +803,10 @@ fn main() {
     let product = (2..5) |> iter::product
     println("{product}")
 
-    let min_value = (4..7) |> iter::min |> |v| option::unwrap_or(v, -1)
+    let min_value = (4..7) |> iter::min |> |v| v.unwrap_or(-1)
     println("{min_value}")
 
-    let max_value = (4..7) |> iter::max |> |v| option::unwrap_or(v, -1)
+    let max_value = (4..7) |> iter::max |> |v| v.unwrap_or(-1)
     println("{max_value}")
 
     let enumerated = (3..6) |> iter::enumerate |> iter::collect

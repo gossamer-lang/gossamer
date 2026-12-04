@@ -37,7 +37,10 @@ is settled.
   the VM, and `gos run --native` on the native tier.
 - Each job has one spelling. A second one (`iter::map(xs, f)`, `max(a, b)`,
   `Vec::new()`, `Map::insert(m, k, v)`, `P { x: x }`, several `use` lines)
-  is a `GL0071`-`GL0078` warning, and `gos lint --fix` rewrites it.
+  is a `GL0071`-`GL0078` warning, and `gos lint --fix` rewrites it. A
+  std function removed as a second spelling (`strings::trim(s)`,
+  `option::map(o, f)`, `sort::binary_search(xs, t)`) is `GL0079`, an
+  error that `gos check --fix` rewrites into the method.
 
 ## 3. Cheat sheet
 
@@ -610,7 +613,8 @@ Discover signatures with `hover` / `gos doc std::<module>`. Areas:
   `image` (`image::decode(bytes)?` PNG / JPEG / GIF into an `Image` value;
   `img.pixel(x, y)`, `img.resize(w, h)?`, `img.encode_png()?`;
   `image::set_max_pixels(n)` bounds every image),
-  `testing`, `runtime`, `pprof`, `database::sql` (drivers via bindings),
+  `testing`, `runtime`, `pprof`, `database::sql` (a driver is a binding,
+  or a type implementing `sql::Driver` passed to `sql::register_native`),
   `ffi` (C types and strings for foreign calls).
 
 ```gossamer

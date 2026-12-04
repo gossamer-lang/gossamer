@@ -603,6 +603,7 @@ impl Lowerer<'_> {
                 name: Ident::new("len"),
                 args: Vec::new(),
                 owner: None,
+                bound_trait: None,
             },
         }
     }

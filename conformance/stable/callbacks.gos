@@ -9,7 +9,7 @@ fn apply(f: Fn(i64) -> i64, value: i64) -> i64 {
 fn main() {
     println("callback={}", apply(increment, 41))
     println("std_fn={:?}", #[1.0, -2.0].map(math::abs))
-    println("trimmed={:?}", #["  a  ", " b "].map(strings::trim))
+    println("quoted={:?}", #["a b", "c"].map(strings::shell_quote))
     println("method={:?}", #[1.0, -2.0].map(|v| v.abs()))
     println("upper={:?}", #["hi", "yo"].map(|v| v.to_uppercase()))
     println("len={:?}", #["ab", "cde"].map(|v| v.len()))

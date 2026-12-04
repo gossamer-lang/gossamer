@@ -15,6 +15,8 @@ pub struct TypeTable {
     entries: HashMap<NodeId, Ty>,
     #[serde(serialize_with = "gossamer_ast::ordered::map")]
     method_owners: HashMap<NodeId, String>,
+    #[serde(default, serialize_with = "gossamer_ast::ordered::map")]
+    method_traits: HashMap<NodeId, String>,
     #[serde(serialize_with = "gossamer_ast::ordered::map")]
     operator_methods: HashMap<NodeId, String>,
     #[serde(serialize_with = "gossamer_ast::ordered::map")]
@@ -72,6 +74,14 @@ impl TypeTable {
         self.method_owners.insert(node, owner);
     }
 
+    /// Records the trait a method call on a type-parameter receiver reaches
+    /// its method through, the bound that declares it. Such a receiver names
+    /// no `impl` block, and the trait's declaration is what says how the
+    /// method takes `self`.
+    pub fn insert_method_trait(&mut self, node: NodeId, trait_name: String) {
+        self.method_traits.insert(node, trait_name);
+    }
+
     /// Records that the method call whose receiver is `receiver` writes it:
     /// the method it resolves to takes `&mut self`, or is a built-in method
     /// that writes its receiver.
@@ -102,6 +112,13 @@ impl TypeTable {
     #[must_use]
     pub fn method_owner(&self, node: NodeId) -> Option<&str> {
         self.method_owners.get(&node).map(String::as_str)
+    }
+
+    /// The bound trait recorded for a method call on a type-parameter
+    /// receiver, if one was.
+    #[must_use]
+    pub fn method_trait(&self, node: NodeId) -> Option<&str> {
+        self.method_traits.get(&node).map(String::as_str)
     }
 
     /// Records the const generic arguments a call hands its callee, in the

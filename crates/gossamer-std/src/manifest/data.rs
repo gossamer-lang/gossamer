@@ -76,12 +76,17 @@ pub const DATABASE_SQL: StdModule = StdModule {
         StdItem {
             name: "Driver",
             kind: StdItemKind::Trait,
-            doc: "Host-side database driver contract. Rust bindings register implementations before the Gossamer program starts.",
+            doc: "A driver written in Gossamer. Associated types `Conn`, `Stmt`, and `Rows`; required `open`, `prepare`, `execute` (answers an `ExecResult`), `query`, `columns`, and `next_row`. `close`, `close_stmt`, `close_rows`, and `ping` default to doing nothing; `begin(&mut conn, IsolationLevel)`, `commit`, `rollback`, `set_busy_timeout`, `copy_in`, `copy_out`, `listen`, `unlisten`, and `poll_notification` default to an error saying the driver does not support them. A statement carries what it needs from its connection. Drivers written in Rust register through the runtime's own trait instead.",
         },
         StdItem {
             name: "register_native",
             kind: StdItemKind::Function,
-            doc: "Registers a Gossamer-native driver under its canonical name. The driver must provide the SQL dispatch surface used by the runtime.",
+            doc: "`register_native(name, driver)` registers a value implementing `Driver` under `name`, which `open` then reaches. Its connections, statements, and result sets are kept apart, so a slow call on one does not hold up the others; an error a driver answers is reported as `sql: driver NAME: MESSAGE`.",
+        },
+        StdItem {
+            name: "ExecResult",
+            kind: StdItemKind::Type,
+            doc: "What `Driver::execute` answers: `rows_affected`, and `last_insert_id` (`None` by default) for the row id the statement assigned.",
         },
         StdItem {
             name: "drivers",
@@ -96,12 +101,12 @@ pub const DATABASE_SQL: StdModule = StdModule {
         StdItem {
             name: "Conn",
             kind: StdItemKind::Type,
-            doc: "Open database connection. `prepare`, `execute`, `query`, `query_each`, `begin`, `begin_with`, `ping`, `set_busy_timeout`, `interrupt`, `copy_in`, `copy_out`, `listen`, `unlisten`, `poll_notification`, `close` (closing sweeps any cursors still open on the connection). `copy_*`, `listen`, `unlisten`, and `poll_notification` answer an error on a driver without them.",
+            doc: "Open database connection. `prepare`, `execute`, `query`, `query_each`, `begin`, `begin_with`, `ping`, `set_busy_timeout`, `interrupt`, `copy_in`, `copy_out`, `listen`, `unlisten`, `poll_notification`, `last_insert_id`, `close` (closing sweeps any cursors still open on the connection). `last_insert_id` answers the row id the most recent execute on the connection assigned, through it or a statement or transaction on it, and `None` once an execute assigns none. `copy_*`, `listen`, `unlisten`, and `poll_notification` answer an error on a driver without them.",
         },
         StdItem {
             name: "Tx",
             kind: StdItemKind::Type,
-            doc: "Active transaction. `commit`, `rollback`, `execute`, `execute_params`, `query`, `savepoint`, `release_savepoint`, `rollback_to_savepoint`.",
+            doc: "Active transaction. `commit`, `rollback`, `execute`, `execute_params`, `query`, `savepoint`, `release_savepoint`, `rollback_to_savepoint`, and `last_insert_id`, the connection's.",
         },
         StdItem {
             name: "Stmt",

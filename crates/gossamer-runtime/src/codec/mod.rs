@@ -12,6 +12,7 @@ pub mod archive;
 pub mod ascii85;
 pub mod base32;
 pub mod base64;
+pub mod chunked;
 pub mod compress;
 pub mod csv;
 pub mod hex;

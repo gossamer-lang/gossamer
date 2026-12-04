@@ -1,0 +1,70 @@
+// Stable expressions: functions answering values, `?` on `Result` and
+// `Option`, the `|>` pipe with bare and closure steps, wrapping arithmetic
+// and its compound forms, interpolated strings with format specs, and
+// triple-quoted strings.
+
+use std::errors
+
+fn double(n: i64) -> i64 { n * 2 }
+
+fn add(a: i64, b: i64) -> i64 { a + b }
+
+fn fact(n: i64) -> i64 {
+    if n <= 1 {
+        return 1
+    }
+    n * fact(n - 1)
+}
+
+fn parse_sum(a: String, b: String) -> Result<i64, errors::Error> {
+    let x = a.to_i64().ok_or(errors::new(f"not a number: {a}"))?
+    let y = b.to_i64().ok_or(errors::new(f"not a number: {b}"))?
+    Ok(x + y)
+}
+
+fn first_char_upper(s: String) -> Option<char> {
+    let c = s.chars().next()?
+    Some(c.to_ascii_uppercase())
+}
+
+fn main() {
+    println(f"{double(4)} {fact(10)}")
+    println(f"{parse_sum("40", "2")} {parse_sum("4", "x")}")
+    println(f"{first_char_upper("gossamer"):?} {first_char_upper(""):?}")
+
+    let piped = 3 |> double |> |v| add(10, v) |> |v| v * v
+    println(f"pipe: {piped}")
+    let shout = "  quiet  ".trim().to_uppercase() |> |s| s + "!"
+    println(shout)
+
+    let big: u8 = 250
+    let wrapped = big +% 10
+    let below: u8 = 3
+    let under = below -% 5
+    let product: i32 = 2_000_000_000
+    let spun = product *% 3
+    let mut acc: u8 = 200
+    acc +%= 100
+    acc *%= 2
+    acc -%= 250
+    println(f"wrapping: {wrapped} {under} {spun} {acc}")
+
+    let name = "gossamer"
+    let items = #[1.5, 2.25, 3.0]
+    println(f"{name} has {name.len()} letters, {items.len()} items")
+    println(f"[{name:>10}] [{name:<10}] [{42:08}] [{255:x}] [{3.14159:.2}] [{-7:+}]")
+    println(f"{{literal braces}} {items[1] * 2.0:.1}")
+
+    let block = """
+    first line
+      indented
+    last line
+    """
+    println(block)
+    let label = "report"
+    let report = f"""
+    {label}:
+      total {items.len()}
+    """
+    println(report)
+}

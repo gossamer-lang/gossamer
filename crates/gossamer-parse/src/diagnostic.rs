@@ -216,7 +216,11 @@ pub enum ParseError {
     },
     /// An opaque alias was written `type X = new T`.
     #[error("an opaque alias is written `newtype X = T`")]
-    OpaqueAliasSpelling,
+    OpaqueAliasSpelling {
+        /// The text replacing everything from `type` through `new`:
+        /// `newtype X =` with the name and generics as written.
+        rewrite: String,
+    },
     /// A `Display` implementation declared the rendering as `to_string`.
     #[error("the `Display` contract is `fn fmt`")]
     DisplayContractMethod,
@@ -657,9 +661,9 @@ impl ParseError {
             ParseError::ModDeclSemicolon => Some(drop("the `;`")),
             ParseError::DisplayContractMethod => Some(write("fmt")),
             ParseError::CallableTypeSpelling { .. } => Some(write("Fn")),
-            ParseError::OpaqueAliasSpelling => Some((
-                "drop `new` and write `newtype` in place of `type`".to_string(),
-                String::new(),
+            ParseError::OpaqueAliasSpelling { rewrite } => Some((
+                "write `newtype` in place of `type` and drop `new`".to_string(),
+                rewrite.clone(),
             )),
             ParseError::ArgumentLabelSeparator { name } => {
                 Some((format!("write `{name}:`"), ":".to_string()))
@@ -1136,7 +1140,7 @@ impl ParseError {
                         .to_string(),
                 ),
             ),
-            ParseError::OpaqueAliasSpelling => (
+            ParseError::OpaqueAliasSpelling { .. } => (
                 "GP0047",
                 "an opaque alias is written `newtype X = T`".to_string(),
                 Some(

@@ -235,6 +235,36 @@ pub(super) fn shape_char_to_cl_type(c: char, ptr_ty: ir::Type) -> Option<ir::Typ
     })
 }
 
+/// Defines thunk `thunk_id` from `func` and records its frame. The runtime
+/// calls a callable through its thunk, and a fault the body raises unwinds
+/// through the thunk back to that call, so the unwinder has to know its frame.
+fn define_thunk(
+    module: &mut dyn Module,
+    intrinsics: &mut IntrinsicContext,
+    thunk_id: FuncId,
+    func: Function,
+    static_name: &str,
+) -> Result<()> {
+    let mut ctx = Context::for_function(func);
+    module
+        .define_function(thunk_id, &mut ctx)
+        .map_err(|e| anyhow!("define {static_name}: {e}"))?;
+    let code = ctx
+        .compiled_code()
+        .ok_or_else(|| anyhow!("define {static_name}: Cranelift returned no compiled code"))?;
+    intrinsics
+        .thunk_frames
+        .push(crate::jit_frames::FunctionFrames {
+            id: thunk_id,
+            name: std::sync::Arc::from(""),
+            code_len: code.code_info().total_size,
+            unwind: code.create_unwind_info(module.isa()).ok().flatten(),
+            positions: Vec::new(),
+            spans: Vec::new(),
+        });
+    Ok(())
+}
+
 pub(super) fn define_shape_thunk(
     module: &mut dyn Module,
     intrinsics: &mut IntrinsicContext,
@@ -365,10 +395,7 @@ pub(super) fn define_shape_thunk(
         builder.seal_all_blocks();
         builder.finalize(module.target_config());
     }
-    let mut ctx = Context::for_function(func);
-    module
-        .define_function(thunk_id, &mut ctx)
-        .map_err(|e| anyhow!("define {static_name}: {e}"))?;
+    define_thunk(module, intrinsics, thunk_id, func, static_name)?;
     Ok(thunk_id)
 }
 
@@ -416,6 +443,7 @@ pub(super) fn collect_fn_addr_targets(bodies: &[Body]) -> HashSet<String> {
 /// the runtime reads. Its address is what `gos_fn_addr` hands over there.
 pub(super) fn emit_cabi_vector_return_thunk(
     module: &mut dyn Module,
+    intrinsics: &mut IntrinsicContext,
     body_id: FuncId,
     body_name: &str,
 ) -> Result<FuncId> {
@@ -452,10 +480,7 @@ pub(super) fn emit_cabi_vector_return_thunk(
         builder.seal_all_blocks();
         builder.finalize(module.target_config());
     }
-    let mut ctx = Context::for_function(func);
-    module
-        .define_function(thunk_id, &mut ctx)
-        .map_err(|e| anyhow!("define {static_name}: {e}"))?;
+    define_thunk(module, intrinsics, thunk_id, func, static_name)?;
     Ok(thunk_id)
 }
 
@@ -520,10 +545,7 @@ pub(super) fn emit_sret_address_thunk(
         builder.seal_all_blocks();
         builder.finalize(module.target_config());
     }
-    let mut ctx = Context::for_function(func);
-    module
-        .define_function(thunk_id, &mut ctx)
-        .map_err(|e| anyhow!("define {static_name}: {e}"))?;
+    define_thunk(module, intrinsics, thunk_id, func, static_name)?;
     Ok(thunk_id)
 }
 

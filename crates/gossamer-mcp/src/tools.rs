@@ -285,11 +285,11 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "feature_status",
-        description: "What is actually known about every language feature and stdlib item: \
-                      a lifecycle status derived from evidence, not declared, plus the \
-                      tier-parity record behind it. `unproven` means no fixture exercises \
-                      the surface - nothing is claimed about it, which is different from \
-                      `experimental`, a judgment someone made. Use it before relying on an API.",
+        description: "What is known about every language feature and stdlib item: its \
+                      lifecycle status (`stable` is frozen for the toolchain line, \
+                      `experimental` may still change, `deprecated` names its replacement) \
+                      plus the tier-parity record and fixtures behind it. Use it before \
+                      relying on an API.",
         args: &[
             Arg {
                 name: "filter",

@@ -161,7 +161,7 @@ fn aot_strconv_format_i64() {
         r#"
 use std::strconv
 fn main() {
-    println("s={}", strconv::format_i64(123))
+    println("s={}", 123.to_string())
 }
 "#,
         "s=123\n",
@@ -175,7 +175,7 @@ fn aot_strconv_format_f64() {
         r#"
 use std::strconv
 fn main() {
-    println("s={}", strconv::format_f64(2.5))
+    println("s={}", 2.5.to_string())
 }
 "#,
         "s=2.5\n",
@@ -208,7 +208,7 @@ fn aot_strings_trim() {
         r#"
 use std::strings
 fn main() {
-    println("[{}]", strings::trim("  hi  "))
+    println("[{}]", "  hi  ".trim())
 }
 "#,
         "[hi]\n",
@@ -222,7 +222,7 @@ fn aot_strings_split() {
         r#"
 use std::strings
 fn main() {
-    let xs = strings::split("a,b,c", ",")
+    let xs = "a,b,c".split(",")
     println("n={}", xs.len())
 }
 "#,
@@ -237,7 +237,7 @@ fn aot_strings_to_upper() {
         r#"
 use std::strings
 fn main() {
-    println("{}", strings::to_uppercase("hi"))
+    println("{}", "hi".to_uppercase())
 }
 "#,
         "HI\n",
@@ -251,7 +251,7 @@ fn aot_strings_to_lower() {
         r#"
 use std::strings
 fn main() {
-    println("{}", strings::to_lowercase("HI"))
+    println("{}", "HI".to_lowercase())
 }
 "#,
         "hi\n",
@@ -265,7 +265,7 @@ fn aot_strings_contains() {
         r#"
 use std::strings
 fn main() {
-    println("b={}", strings::contains("hello", "ell"))
+    println("b={}", "hello".contains("ell"))
 }
 "#,
         "b=true\n",
@@ -279,7 +279,7 @@ fn aot_strings_replace() {
         r#"
 use std::strings
 fn main() {
-    println("{}", strings::replace("aaa", "a", "b"))
+    println("{}", "aaa".replace("a", "b"))
 }
 "#,
         "bbb\n",
@@ -293,7 +293,7 @@ fn aot_strings_starts_with() {
         r#"
 use std::strings
 fn main() {
-    println("b={}", strings::starts_with("hello", "he"))
+    println("b={}", "hello".starts_with("he"))
 }
 "#,
         "b=true\n",
@@ -307,7 +307,7 @@ fn aot_strings_ends_with() {
         r#"
 use std::strings
 fn main() {
-    println("b={}", strings::ends_with("hello", "lo"))
+    println("b={}", "hello".ends_with("lo"))
 }
 "#,
         "b=true\n",
@@ -321,7 +321,7 @@ fn aot_strings_lines() {
         r#"
 use std::strings
 fn main() {
-    let xs = strings::lines("a\nb\nc")
+    let xs = "a\nb\nc".lines()
     println("n={}", xs.len())
 }
 "#,
@@ -336,7 +336,7 @@ fn aot_strings_find() {
         r#"
 use std::strings
 fn main() {
-    if let Some(i) = strings::find("hello", "ll") {
+    if let Some(i) = "hello".find("ll") {
         println("i={}", i)
     }
 }
@@ -352,7 +352,7 @@ fn aot_strings_repeat() {
         r#"
 use std::strings
 fn main() {
-    println("{}", strings::repeat("ab", 3))
+    println("{}", "ab".repeat(3))
 }
 "#,
         "ababab\n",
@@ -366,7 +366,7 @@ fn aot_strings_trim_start() {
         r#"
 use std::strings
 fn main() {
-    println("[{}]", strings::trim_start("  hi"))
+    println("[{}]", "  hi".trim_start())
 }
 "#,
         "[hi]\n",
@@ -380,7 +380,7 @@ fn aot_strings_trim_end() {
         r#"
 use std::strings
 fn main() {
-    println("[{}]", strings::trim_end("hi  "))
+    println("[{}]", "hi  ".trim_end())
 }
 "#,
         "[hi]\n",
@@ -623,7 +623,7 @@ fn aot_option_map() {
 use std::option
 fn main() {
     let o = Some(2)
-    let m = o |> |v| option::map(v, |n| n + 1)
+    let m = o |> |v| v.map(|n| n + 1)
     if let Some(v) = m { println("v={}", v) }
 }
 "#,
@@ -640,7 +640,7 @@ use std::result
 use std::errors
 fn main() {
     let r: Result<i64, errors::Error> = Ok(2)
-    let m = r |> |v| result::map(v, |n| n + 1)
+    let m = r |> |v| v.map(|n| n + 1)
     if let Ok(v) = m { println("v={}", v) }
 }
 "#,

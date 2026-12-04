@@ -80,6 +80,10 @@ static LAST_NOTIFICATION: Mutex<Option<HashMap<i64, Notification>>> = Mutex::new
 /// Bytes produced by the most recent `copy_out_run`, keyed by
 /// connection handle, until `copy_out_take` claims them.
 static COPY_OUT_SLOTS: Mutex<Option<HashMap<i64, Vec<u8>>>> = Mutex::new(None);
+/// The id the most recent execute on each connection assigned to a new row,
+/// keyed by connection handle. Every execute replaces the entry, so one that
+/// assigned no id leaves none.
+static LAST_INSERT_IDS: Mutex<Option<HashMap<i64, i64>>> = Mutex::new(None);
 
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
@@ -103,6 +107,38 @@ pub fn sql_take_last_error() -> String {
 fn fail(msg: impl Into<String>) -> i64 {
     sql_set_last_error(msg);
     -1
+}
+
+/// Records what the execute that just ran on connection `conn` assigned.
+fn record_last_insert_id(conn: i64, id: Option<i64>) {
+    let mut guard = LAST_INSERT_IDS.lock();
+    let ids = guard.get_or_insert_with(HashMap::new);
+    match id {
+        Some(id) => {
+            ids.insert(conn, id);
+        }
+        None => {
+            ids.remove(&conn);
+        }
+    }
+}
+
+/// The id the most recent execute on connection `conn` assigned, if any.
+pub fn sql_conn_last_insert_id(conn: i64) -> Option<i64> {
+    LAST_INSERT_IDS
+        .lock()
+        .as_ref()
+        .and_then(|ids| ids.get(&conn).copied())
+}
+
+/// The id the most recent execute on the connection transaction `tx` runs on
+/// assigned, if any.
+pub fn sql_tx_last_insert_id(tx: i64) -> Option<i64> {
+    let conn = TX_HANDLES
+        .lock()
+        .as_ref()
+        .and_then(|txs| txs.get(&tx).map(|entry| entry.conn))?;
+    sql_conn_last_insert_id(conn)
 }
 
 /// One row resolved from a `RowsImpl::next_row`. Carries the column
@@ -375,27 +411,25 @@ fn params_take(handle: i64) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// Takes (consumes) a bound parameter list by handle. Exposed so the
-/// interpreter's native-driver path can hand the params to a
-/// `native_facade_*` op (the Rust-driver shims consume the list
-/// internally).
-pub fn params_take_public(handle: i64) -> Vec<Value> {
-    params_take(handle)
-}
-
 /// Prepares + executes `sql` with the bound parameter list (consumed).
 /// Returns rows affected, or -1 on error.
 pub fn sql_conn_execute_params(handle: i64, sql: &str, params_handle: i64) -> i64 {
     let params = params_take(params_handle);
     let sql = sql.to_string();
-    match conn_run(handle, "sql-conn-execute", move |c| match c.prepare(&sql) {
-        Ok(mut stmt) => match stmt.execute(&params) {
-            Ok(n) => n as i64,
-            Err(e) => fail(e.to_string()),
-        },
-        Err(e) => fail(e.to_string()),
-    }) {
-        Ok(n) => n,
+    let ran = conn_run(handle, "sql-conn-execute", move |c| {
+        let mut stmt = c.prepare(&sql)?;
+        let n = stmt.execute(&params)?;
+        Ok::<_, Error>((n as i64, stmt.last_insert_id()))
+    });
+    match ran {
+        Ok(Ok((n, id))) => {
+            record_last_insert_id(handle, id);
+            n
+        }
+        Ok(Err(e)) => {
+            record_last_insert_id(handle, None);
+            fail(e.to_string())
+        }
         Err(e) => fail(e),
     }
 }
@@ -484,6 +518,7 @@ pub fn sql_conn_close(handle: i64) -> i64 {
     };
     sweep_conn_cursors(handle);
     sweep_conn_children(handle);
+    record_last_insert_id(handle, None);
     match crate::sched_global::run_blocking("sql-conn-close", move || {
         let mut conn = conn;
         let result = conn.close();
@@ -719,6 +754,7 @@ pub fn sql_tx_execute(handle: i64, sql: &str) -> i64 {
         Ok(n) => n as i64,
         Err(e) => fail(e.to_string()),
     };
+    record_last_insert_id(tx.conn, if n < 0 { None } else { tx.tx.last_insert_id() });
     tx_reinsert(handle, tx);
     n
 }
@@ -765,6 +801,12 @@ pub fn sql_tx_execute_params(handle: i64, sql: &str, params_handle: i64) -> i64 
         Ok(n) => n as i64,
         Err(e) => fail(e.to_string()),
     };
+    let id = if n < 0 {
+        None
+    } else {
+        entry.tx.last_insert_id()
+    };
+    record_last_insert_id(entry.conn, id);
     tx_reinsert(handle, entry);
     n
 }
@@ -808,6 +850,12 @@ pub fn sql_stmt_execute(handle: i64, params_handle: i64) -> i64 {
         Ok(n) => n as i64,
         Err(e) => fail(e.to_string()),
     };
+    let id = if n < 0 {
+        None
+    } else {
+        entry.stmt.last_insert_id()
+    };
+    record_last_insert_id(entry.conn, id);
     stmt_reinsert(handle, entry);
     n
 }
@@ -1216,6 +1264,33 @@ pub extern "C" fn gos_rt_sql_conn_close(handle: i64) -> i64 {
 
 /// Advances `rows` and returns a Row handle, 0 on end-of-set, -1 on
 /// error.
+/// 1 when the most recent execute on connection `handle` assigned a row id,
+/// else 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn gos_rt_sql_conn_has_last_insert_id(handle: i64) -> i64 {
+    i64::from(sql_conn_last_insert_id(handle).is_some())
+}
+
+/// The row id the most recent execute on connection `handle` assigned, or 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn gos_rt_sql_conn_last_insert_id(handle: i64) -> i64 {
+    sql_conn_last_insert_id(handle).unwrap_or(0)
+}
+
+/// 1 when the most recent execute on transaction `handle`'s connection
+/// assigned a row id, else 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn gos_rt_sql_tx_has_last_insert_id(handle: i64) -> i64 {
+    i64::from(sql_tx_last_insert_id(handle).is_some())
+}
+
+/// The row id the most recent execute on transaction `handle`'s connection
+/// assigned, or 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn gos_rt_sql_tx_last_insert_id(handle: i64) -> i64 {
+    sql_tx_last_insert_id(handle).unwrap_or(0)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_sql_rows_next_row(handle: i64) -> i64 {
     sql_rows_next_row(handle)
@@ -1697,6 +1772,7 @@ struct Slot {
     notif_payload: String,
     notif_pid: i64,
     notif_present: bool,
+    last_insert_id: Option<i64>,
 }
 
 static SQL_NATIVE_SLOTS: Mutex<Option<HashMap<i64, Slot>>> = Mutex::new(None);
@@ -1758,6 +1834,7 @@ fn slot_set_inputs(token: i64, inputs: SlotInputs<'_>) {
         s.notif_payload.clear();
         s.notif_pid = 0;
         s.notif_present = false;
+        s.last_insert_id = None;
     });
 }
 
@@ -1782,6 +1859,11 @@ fn slot_take_row(token: i64) -> Option<Vec<Value>> {
             None
         }
     })
+}
+
+/// Drains the id an execute op reported assigning.
+fn slot_take_last_insert_id(token: i64) -> Option<i64> {
+    slot_with(token, |s| s.last_insert_id.take())
 }
 
 /// Drains a slot's emitted bytes (copy-out).
@@ -1877,13 +1959,9 @@ pub fn native_set_error(h: i64, msg: &str) {
     slot_with(h, |s| s.error = msg.to_string());
 }
 
-/// Rewrites the message a failed op left under `h` as the error of driver
-/// `name`, the form the compiled tier reports for every native driver.
-pub fn native_qualify_error(h: i64, name: &str) {
-    slot_with(h, |s| {
-        let message = std::mem::take(&mut s.error);
-        s.error = Error::driver(name, message).to_string();
-    });
+/// Reports the id the execute op running under `h` assigned to a new row.
+pub fn native_set_last_insert_id(h: i64, id: i64) {
+    slot_with(h, |s| s.last_insert_id = Some(id));
 }
 
 pub fn native_emit_bytes(h: i64, data: &[u8]) {
@@ -1973,76 +2051,66 @@ pub fn native_value_blob_of(handle: i64) -> Vec<u8> {
     }
 }
 
-// --- connection-handle stash (the one retained Gossamer value) ------
-//
-// The goroutine-per-connection design needs one Gossamer value per
-// token: the connection's command `Sender`, represented as its i64
-// handle. The channel itself is kept alive by the connection
-// goroutine, which owns the matching `Receiver` as a local for its
-// whole lifetime; this stash holds the `Sender` handle so the
-// stateless `dispatch` can route a command to the owning connection.
-// The stash is cleared on the CLOSE op, after which the goroutine
-// drains and exits and the channel is reclaimed.
-
-static SQL_NATIVE_CONN_HANDLE: Mutex<Option<HashMap<i64, i64>>> = Mutex::new(None);
-
-/// Stashes one Gossamer value (its i64 representation) under token `h`.
-pub fn native_set_handle(h: i64, value: i64) {
-    let mut guard = SQL_NATIVE_CONN_HANDLE.lock();
-    guard.get_or_insert_with(HashMap::new).insert(h, value);
-}
-
-/// Returns the value stashed under `h` (0 if none). The driver
-/// annotates the i64 back to its `Sender<Command>` at the call site.
-pub fn native_handle(h: i64) -> i64 {
-    let guard = SQL_NATIVE_CONN_HANDLE.lock();
-    guard.as_ref().and_then(|m| m.get(&h).copied()).unwrap_or(0)
-}
-
-/// Forgets the stashed handle under `h`. Called from the CLOSE adapter
-/// and slot teardown; the goroutine that observes the closed command
-/// channel then exits.
-fn native_drop_handle(h: i64) {
-    let mut guard = SQL_NATIVE_CONN_HANDLE.lock();
-    if let Some(map) = guard.as_mut() {
-        map.remove(&h);
-    }
-}
-
 // --- compiled-tier adapter -----------------------------------------
 
-/// A transmuted `gos_fn_addr("<Type>::dispatch")` plus the driver's
-/// env pointer. The driver is a ZST whose `dispatch` never reads
-/// `self`, so the env pointer dangling after `register` returns is
-/// harmless; `call` only crosses the op code and token.
-#[derive(Clone, Copy)]
-struct Dispatcher {
-    env: usize,
-    fn_addr: usize,
+/// Runs one op of a driver written in Gossamer: the `Fn(i64, i64) -> i64`
+/// closure the injected `sql::register_native` builds around the driver's
+/// adapter.
+#[derive(Clone)]
+enum Dispatcher {
+    /// A compiled closure environment the registry holds a share of for the
+    /// process. Registration marks it shared, so every count reached through
+    /// it is atomic, and the closure keeps its mutable state in `MutexCell`s,
+    /// which is what lets connections on any thread call it.
+    Compiled(usize),
+    /// A closure the host runs, the bytecode VM's.
+    Host(HostDispatch),
 }
 
-// SAFETY: `fn_addr` is a code address, and `env` is either a stateless
-// driver's never-read address or a counted copy of the driver that the
-// registry owns for the process, marked shared so its children count
-// atomically; `dispatch` only reads it.
-unsafe impl Send for Dispatcher {}
-// SAFETY: as for `Send`: every thread only reads the driver, and its counts
-// are atomic.
-unsafe impl Sync for Dispatcher {}
+/// How a host runs a driver's dispatch closure: the op code and token in,
+/// the op's result out (`< 0` when it failed, its message left in the slot).
+pub type HostDispatch = Arc<dyn Fn(i64, i64) -> i64 + Send + Sync>;
 
-type DispatchFn = unsafe extern "C-unwind" fn(env: *mut u8, op: i64, h: i64) -> i64;
+type DispatchFn = unsafe extern "C-unwind" fn(env: *const u8, op: i64, h: i64) -> i64;
 
 impl Dispatcher {
+    /// Runs op `op` on token `h`. The driver keeps what its ops build (open
+    /// connections, prepared statements, result sets) past the frame that
+    /// asked, so the op runs with that frame's regions set aside. A driver is
+    /// a boundary, as an HTTP handler is: a panic inside an op is that op's
+    /// error, its message left in the slot, while a `process::exit` still
+    /// ends the program.
     fn call(&self, op: i64, h: i64) -> i64 {
-        // SAFETY: `fn_addr` came from `gos_fn_addr("<Type>::dispatch")`
-        // at the user's `sql::register_native` call site; the signature
-        // matches the compiled `dispatch(&self, op, h) -> i64` ABI.
-        let f: DispatchFn = unsafe {
-            std::mem::transmute::<*const (), DispatchFn>(crate::c_abi::code_address(self.fn_addr))
-        };
-        // SAFETY: `f` is the driver's compiled `dispatch`, and `env` the driver value the
-        // registry keeps alive for the program.
-        unsafe { f(self.env as *mut u8, op, h) }
+        super::rc::without_regions(|| {
+            match super::par::run_deferred(|| self.dispatch(op, h)) {
+                Ok(rc) => rc,
+                Err(fault) => {
+                    // The op runs below a runtime call that cannot unwind, so
+                    // an exit ends the program here.
+                    if let Some(code) = fault.exit {
+                        super::panic::exit_now(code);
+                    }
+                    native_set_error(h, &format!("{}{}", fault.prefix, fault.text));
+                    -1
+                }
+            }
+        })
+    }
+
+    fn dispatch(&self, op: i64, h: i64) -> i64 {
+        match self {
+            Self::Compiled(env) => {
+                let env = *env as *const u8;
+                // SAFETY: the environment's first word is its closure's code,
+                // compiled as `extern "C" fn(env, i64, i64) -> i64` for an
+                // `Fn(i64, i64) -> i64`, and the registry's share keeps it live.
+                unsafe {
+                    let f: DispatchFn = std::mem::transmute(env.cast::<*const ()>().read());
+                    f(env, op, h)
+                }
+            }
+            Self::Host(dispatch) => dispatch(op, h),
+        }
     }
 }
 
@@ -2073,7 +2141,7 @@ impl Driver for GossamerDriver {
         }
         Ok(Box::new(GossamerConnection {
             name: self.name.clone(),
-            disp: self.disp,
+            disp: self.disp.clone(),
             token,
         }))
     }
@@ -2112,8 +2180,9 @@ impl ConnectionImpl for GossamerConnection {
         })?;
         Ok(Box::new(GossamerStatement {
             name: self.name.clone(),
-            disp: self.disp,
+            disp: self.disp.clone(),
             token: stmt_token,
+            last_insert_id: None,
         }))
     }
 
@@ -2136,8 +2205,9 @@ impl ConnectionImpl for GossamerConnection {
         })?;
         Ok(Box::new(GossamerTransaction {
             name: self.name.clone(),
-            disp: self.disp,
+            disp: self.disp.clone(),
             token: tx_token,
+            last_insert_id: None,
         }))
     }
 
@@ -2223,7 +2293,6 @@ impl ConnectionImpl for GossamerConnection {
     fn close(&mut self) -> Result<(), Error> {
         slot_set_inputs(self.token, SlotInputs::default());
         let r = dispatch_result(&self.name, &self.disp, op::CLOSE, self.token).map(|_| ());
-        native_drop_handle(self.token);
         slot_remove(self.token);
         r
     }
@@ -2233,6 +2302,7 @@ struct GossamerStatement {
     name: String,
     disp: Dispatcher,
     token: i64,
+    last_insert_id: Option<i64>,
 }
 
 impl StatementImpl for GossamerStatement {
@@ -2244,7 +2314,13 @@ impl StatementImpl for GossamerStatement {
                 ..Default::default()
             },
         );
-        dispatch_result(&self.name, &self.disp, op::STMT_EXECUTE, self.token).map(|n| n as u64)
+        let n = dispatch_result(&self.name, &self.disp, op::STMT_EXECUTE, self.token);
+        self.last_insert_id = slot_take_last_insert_id(self.token);
+        n.map(|n| n as u64)
+    }
+
+    fn last_insert_id(&self) -> Option<i64> {
+        self.last_insert_id
     }
 
     fn query(&mut self, params: &[Value]) -> Result<Box<dyn RowsImpl>, Error> {
@@ -2272,7 +2348,7 @@ impl StatementImpl for GossamerStatement {
         let columns = slot_take_columns(rows_token);
         Ok(Box::new(GossamerRows {
             name: self.name.clone(),
-            disp: self.disp,
+            disp: self.disp.clone(),
             token: rows_token,
             columns,
         }))
@@ -2322,6 +2398,7 @@ struct GossamerTransaction {
     name: String,
     disp: Dispatcher,
     token: i64,
+    last_insert_id: Option<i64>,
 }
 
 impl TransactionImpl for GossamerTransaction {
@@ -2347,7 +2424,9 @@ impl TransactionImpl for GossamerTransaction {
                 ..Default::default()
             },
         );
-        dispatch_result(&self.name, &self.disp, op::TX_EXECUTE, self.token).map(|n| n as u64)
+        let n = dispatch_result(&self.name, &self.disp, op::TX_EXECUTE, self.token);
+        self.last_insert_id = slot_take_last_insert_id(self.token);
+        n.map(|n| n as u64)
     }
 
     fn execute_params(&mut self, sql: &str, params: &[Value]) -> Result<u64, Error> {
@@ -2359,7 +2438,13 @@ impl TransactionImpl for GossamerTransaction {
                 ..Default::default()
             },
         );
-        dispatch_result(&self.name, &self.disp, op::TX_EXECUTE_PARAMS, self.token).map(|n| n as u64)
+        let n = dispatch_result(&self.name, &self.disp, op::TX_EXECUTE_PARAMS, self.token);
+        self.last_insert_id = slot_take_last_insert_id(self.token);
+        n.map(|n| n as u64)
+    }
+
+    fn last_insert_id(&self) -> Option<i64> {
+        self.last_insert_id
     }
 
     fn query_params(&mut self, sql: &str, params: &[Value]) -> Result<Box<dyn RowsImpl>, Error> {
@@ -2388,7 +2473,7 @@ impl TransactionImpl for GossamerTransaction {
         let columns = slot_take_columns(rows_token);
         Ok(Box::new(GossamerRows {
             name: self.name.clone(),
-            disp: self.disp,
+            disp: self.disp.clone(),
             token: rows_token,
             columns,
         }))
@@ -2405,415 +2490,47 @@ fn iso_code(iso: IsolationLevel) -> i64 {
     }
 }
 
-// --- interpreter-tier facade helpers -------------------------------
-//
-// The compiled tier dispatches through the `GossamerDriver` adapter
-// above (fn-addr transmute). The interpreter cannot transmute a code
-// address, so it dispatches through `NativeDispatch::call_fn` inside
-// its own sql builtins and drives the same slots through these
-// `pub` helpers, parameterized by a dispatch closure
-// (`Fn(op, token) -> i64`). The slot orchestration is identical to the
-// compiled adapter; only the call mechanism differs.
-
-/// Tracks a native result-set cursor on the interpreter tier: the
-/// emitted column names and the most recent Row handle (cursor
-/// semantics - advancing frees the previous Row).
-struct NativeRows {
-    columns: Vec<String>,
-    current_row: i64,
-}
-
-static NATIVE_ROWS: Mutex<Option<HashMap<i64, NativeRows>>> = Mutex::new(None);
-
-fn native_record_error(token: i64) -> i64 {
-    sql_set_last_error(slot_take_error(token));
-    -1
-}
-
-/// OPEN op: returns a fresh connection token, or -1 (message set).
-pub fn native_facade_open(url: &str, dispatch: impl Fn(i64, i64) -> i64) -> i64 {
-    let token = next_handle();
-    slot_set_inputs(
-        token,
-        SlotInputs {
-            url,
-            ..Default::default()
-        },
-    );
-    if dispatch(op::OPEN, token) < 0 {
-        let rc = native_record_error(token);
-        slot_remove(token);
-        return rc;
-    }
-    token
-}
-
-/// PREPARE op: returns a fresh statement token, or -1.
-pub fn native_facade_prepare(conn: i64, sql: &str, dispatch: impl Fn(i64, i64) -> i64) -> i64 {
-    let stmt = next_handle();
-    slot_set_inputs(
-        stmt,
-        SlotInputs {
-            sql,
-            parent: conn,
-            ..Default::default()
-        },
-    );
-    if dispatch(op::PREPARE, stmt) < 0 {
-        let rc = native_record_error(stmt);
-        slot_remove(stmt);
-        return rc;
-    }
-    stmt
-}
-
-/// BEGIN_WITH op: returns a fresh transaction token, or -1.
-pub fn native_facade_begin(conn: i64, iso: i64, dispatch: impl Fn(i64, i64) -> i64) -> i64 {
-    let tx = next_handle();
-    slot_set_inputs(
-        tx,
-        SlotInputs {
-            parent: conn,
-            iso,
-            ..Default::default()
-        },
-    );
-    if dispatch(op::BEGIN_WITH, tx) < 0 {
-        let rc = native_record_error(tx);
-        slot_remove(tx);
-        return rc;
-    }
-    tx
-}
-
-/// A no-input scalar op (PING / INTERRUPT) returning the dispatch
-/// result, or -1 (message set).
-pub fn native_facade_scalar(token: i64, op: i64, dispatch: impl Fn(i64, i64) -> i64) -> i64 {
-    slot_set_inputs(token, SlotInputs::default());
-    let rc = dispatch(op, token);
-    if rc < 0 {
-        native_record_error(token)
-    } else {
-        rc
-    }
-}
-
-/// SET_BUSY_TIMEOUT op.
-pub fn native_facade_set_busy_timeout(
-    conn: i64,
-    ms: i64,
-    dispatch: impl Fn(i64, i64) -> i64,
-) -> i64 {
-    slot_set_inputs(
-        conn,
-        SlotInputs {
-            timeout: ms,
-            ..Default::default()
-        },
-    );
-    let rc = dispatch(op::SET_BUSY_TIMEOUT, conn);
-    if rc < 0 {
-        native_record_error(conn)
-    } else {
-        rc
-    }
-}
-
-/// STMT_EXECUTE / TX_EXECUTE op family for a statement-or-tx token
-/// carrying bound params. Returns rows affected, or -1.
-pub fn native_facade_execute(
-    token: i64,
-    op: i64,
-    sql: &str,
-    params: Vec<Value>,
-    dispatch: impl Fn(i64, i64) -> i64,
-) -> i64 {
-    slot_set_inputs(
-        token,
-        SlotInputs {
-            sql,
-            params,
-            ..Default::default()
-        },
-    );
-    let rc = dispatch(op, token);
-    if rc < 0 {
-        native_record_error(token)
-    } else {
-        rc
-    }
-}
-
-/// STMT_QUERY / TX_QUERY_PARAMS op: dispatches the query, captures the
-/// emitted columns under a fresh rows token, and returns that token
-/// (registered in the native-rows registry), or -1.
-pub fn native_facade_query(
-    token: i64,
-    op: i64,
-    sql: &str,
-    params: Vec<Value>,
-    dispatch: impl Fn(i64, i64) -> i64,
-) -> i64 {
-    let rows = next_handle();
-    slot_set_inputs(
-        token,
-        SlotInputs {
-            sql,
-            params,
-            out_handle: rows,
-            ..Default::default()
-        },
-    );
-    slot_set_inputs(
-        rows,
-        SlotInputs {
-            parent: token,
-            ..Default::default()
-        },
-    );
-    if dispatch(op, token) < 0 {
-        let rc = native_record_error(token);
-        slot_remove(rows);
-        return rc;
-    }
-    let columns = slot_take_columns(rows);
-    NATIVE_ROWS.lock().get_or_insert_with(HashMap::new).insert(
-        rows,
-        NativeRows {
-            columns,
-            current_row: 0,
-        },
-    );
-    rows
-}
-
-/// ROWS_NEXT op: advances the native cursor, registering the row in
-/// the shared Row registry. Returns a Row handle, 0 on end-of-set, or
-/// -1. Mirrors `sql_rows_next_row`'s cursor semantics.
-pub fn native_facade_rows_next(rows: i64, dispatch: impl Fn(i64, i64) -> i64) -> i64 {
-    let Some(columns) = NATIVE_ROWS
-        .lock()
-        .as_ref()
-        .and_then(|m| m.get(&rows))
-        .map(|nr| nr.columns.clone())
-    else {
-        sql_set_last_error(INVALID_ROWS);
-        return -1;
-    };
-    slot_with(rows, |s| {
-        s.row.clear();
-        s.row_present = false;
-        s.error.clear();
-    });
-    if dispatch(op::ROWS_NEXT, rows) < 0 {
-        return native_record_error(rows);
-    }
-    let prev = NATIVE_ROWS
-        .lock()
-        .as_ref()
-        .and_then(|m| m.get(&rows))
-        .map_or(0, |nr| nr.current_row);
-    let Some(values) = slot_take_row(rows) else {
-        row_unregister(prev);
-        native_rows_drop(rows, &dispatch);
-        return 0;
-    };
-    row_unregister(prev);
-    let row = row_register(Row { values, columns });
-    if let Some(map) = NATIVE_ROWS.lock().as_mut()
-        && let Some(nr) = map.get_mut(&rows)
-    {
-        nr.current_row = row;
-    }
-    row
-}
-
-/// Comma-joined column names for a native rows token.
-pub fn native_facade_rows_columns(rows: i64) -> String {
-    let guard = NATIVE_ROWS.lock();
-    guard
-        .as_ref()
-        .and_then(|m| m.get(&rows))
-        .map(|nr| nr.columns.join(","))
-        .unwrap_or_default()
-}
-
-/// True when `token` names a live native result-set cursor.
-pub fn native_is_rows(token: i64) -> bool {
-    NATIVE_ROWS
-        .lock()
-        .as_ref()
-        .is_some_and(|m| m.contains_key(&token))
-}
-
-fn native_rows_drop(rows: i64, dispatch: &impl Fn(i64, i64) -> i64) {
-    let entry = NATIVE_ROWS.lock().as_mut().and_then(|m| m.remove(&rows));
-    if let Some(nr) = entry {
-        row_unregister(nr.current_row);
-    }
-    slot_set_inputs(rows, SlotInputs::default());
-    let _ = dispatch(op::ROWS_CLOSE, rows);
-    slot_remove(rows);
-}
-
-/// ROWS_CLOSE op: releases a native cursor (idempotent, returns 0).
-pub fn native_facade_rows_close(rows: i64, dispatch: impl Fn(i64, i64) -> i64) -> i64 {
-    if native_is_rows(rows) {
-        native_rows_drop(rows, &dispatch);
-    }
-    0
-}
-
-/// STMT_CLOSE op: releases a native statement (idempotent, returns 0).
-pub fn native_facade_stmt_close(stmt: i64, dispatch: impl Fn(i64, i64) -> i64) -> i64 {
-    slot_set_inputs(stmt, SlotInputs::default());
-    let _ = dispatch(op::STMT_CLOSE, stmt);
-    slot_remove(stmt);
-    0
-}
-
-/// COMMIT / ROLLBACK op: finalizes and releases a native transaction.
-pub fn native_facade_tx_finish(tx: i64, op: i64, dispatch: impl Fn(i64, i64) -> i64) -> i64 {
-    slot_set_inputs(tx, SlotInputs::default());
-    let rc = dispatch(op, tx);
-    let out = if rc < 0 { native_record_error(tx) } else { rc };
-    slot_remove(tx);
-    out
-}
-
-/// CLOSE op: closes a native connection, dropping its stashed handle
-/// and slot. Returns 0, or -1.
-pub fn native_facade_close(conn: i64, dispatch: impl Fn(i64, i64) -> i64) -> i64 {
-    slot_set_inputs(conn, SlotInputs::default());
-    let rc = dispatch(op::CLOSE, conn);
-    let out = if rc < 0 {
-        native_record_error(conn)
-    } else {
-        rc
-    };
-    native_drop_handle(conn);
-    slot_remove(conn);
-    out
-}
-
-/// COPY_IN op.
-pub fn native_facade_copy_in(
-    conn: i64,
-    sql: &str,
-    data: Vec<u8>,
-    dispatch: impl Fn(i64, i64) -> i64,
-) -> i64 {
-    slot_set_inputs(
-        conn,
-        SlotInputs {
-            sql,
-            data,
-            ..Default::default()
-        },
-    );
-    let rc = dispatch(op::COPY_IN, conn);
-    if rc < 0 {
-        native_record_error(conn)
-    } else {
-        rc
-    }
-}
-
-/// COPY_OUT op: runs the copy and stores the emitted bytes in the
-/// connection's copy-out slot for `sql_copy_out_take`. Returns the
-/// byte count, or -1.
-pub fn native_facade_copy_out(conn: i64, sql: &str, dispatch: impl Fn(i64, i64) -> i64) -> i64 {
-    slot_set_inputs(
-        conn,
-        SlotInputs {
-            sql,
-            ..Default::default()
-        },
-    );
-    if dispatch(op::COPY_OUT, conn) < 0 {
-        return native_record_error(conn);
-    }
-    let bytes = slot_take_bytes(conn);
-    let n = bytes.len() as i64;
-    sql_copy_out_store(conn, bytes);
-    n
-}
-
-/// LISTEN / UNLISTEN op.
-pub fn native_facade_listen(
-    conn: i64,
-    op: i64,
-    channel: &str,
-    dispatch: impl Fn(i64, i64) -> i64,
-) -> i64 {
-    slot_set_inputs(
-        conn,
-        SlotInputs {
-            channel,
-            ..Default::default()
-        },
-    );
-    let rc = dispatch(op, conn);
-    if rc < 0 {
-        native_record_error(conn)
-    } else {
-        rc
-    }
-}
-
-/// POLL_NOTIFICATION op: 1 when one arrived (stored for the
-/// `sql_notification_*` getters), 0 on none, -1 on error.
-pub fn native_facade_poll_notification(
-    conn: i64,
-    timeout_ms: i64,
-    dispatch: impl Fn(i64, i64) -> i64,
-) -> i64 {
-    slot_set_inputs(
-        conn,
-        SlotInputs {
-            timeout: timeout_ms,
-            ..Default::default()
-        },
-    );
-    if dispatch(op::POLL_NOTIFICATION, conn) < 0 {
-        return native_record_error(conn);
-    }
-    match slot_take_notification(conn) {
-        Some(n) => {
-            let mut guard = LAST_NOTIFICATION.lock();
-            guard.get_or_insert_with(HashMap::new).insert(conn, n);
-            1
-        }
-        None => 0,
-    }
-}
-
-/// Builds and registers a `.gos` driver (compiled tier). `name` is the
-/// driver name for `sql::open`; `env`/`fn_addr` are the driver value's
-/// env pointer and the address of its `dispatch` method.
+/// Registers driver `name`, whose ops run through the `Fn(i64, i64) -> i64`
+/// closure environment `env`.
 ///
 /// # Safety
 ///
-/// `env` is a driver value that stays live for the process, and `fn_addr` the
-/// entry address of its compiled `dispatch` method.
-pub unsafe fn register_native_driver(name: &str, env: usize, fn_addr: usize) {
+/// `env` is a live closure environment of an `Fn(i64, i64) -> i64`.
+pub unsafe fn register_dispatch_driver(name: &str, env: *mut u8) {
+    // SAFETY: `env` is a live counted environment (contract); the registry
+    // keeps this share for the process, and connections on other threads
+    // call through it, so its counts become atomic.
+    unsafe {
+        super::rc::gos_rt_rc_retain(env);
+        super::rc::gos_rt_rc_mark_shared(env);
+    }
     crate::sql::register(Arc::new(GossamerDriver {
         name: name.to_string(),
-        disp: Dispatcher { env, fn_addr },
+        disp: Dispatcher::Compiled(env as usize),
     }));
 }
 
-/// `sql::register_native(name, driver)` (compiled tier). The MIR
-/// lowerer passes the driver value's env pointer and the address of
-/// `<Type>::dispatch`.
+/// Registers driver `name`, whose ops a host runs through `dispatch`: how the
+/// bytecode VM registers a driver written in Gossamer, so its connections are
+/// the same handles compiled code reaches.
+pub fn register_host_driver(name: &str, dispatch: HostDispatch) {
+    crate::sql::register(Arc::new(GossamerDriver {
+        name: name.to_string(),
+        disp: Dispatcher::Host(dispatch),
+    }));
+}
+
+/// `sql::register_native(name, driver)` on the compiled tiers: the injected
+/// wrapper hands over the closure that runs the driver's ops.
+///
+/// # Safety
+///
+/// `name` is a Gossamer string and `env` a live closure environment of an
+/// `Fn(i64, i64) -> i64`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_sql_register_native(
-    name: *const c_char,
-    env: *mut u8,
-    fn_addr: i64,
-) {
+pub unsafe extern "C" fn gos_rt_sql_register_dispatch(name: *const c_char, env: *mut u8) {
     // SAFETY: this function's contract is the one the callee states.
-    unsafe { register_native_driver(&c_str_to_string(name), env as usize, fn_addr as usize) };
+    unsafe { register_dispatch_driver(&c_str_to_string(name), env) };
 }
 
 // --- native_* C-ABI shims (compiled tier) --------------------------
@@ -2915,13 +2632,8 @@ pub unsafe extern "C" fn gos_rt_sql_native_set_notification(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gos_rt_sql_native_set_handle(h: i64, value: i64) {
-    native_set_handle(h, value);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gos_rt_sql_native_handle(h: i64) -> i64 {
-    native_handle(h)
+pub extern "C" fn gos_rt_sql_native_set_last_insert_id(h: i64, id: i64) {
+    native_set_last_insert_id(h, id);
 }
 
 #[unsafe(no_mangle)]
@@ -3278,85 +2990,79 @@ mod tests {
         assert_eq!(sql_conn_close(conn), 0);
     }
 
-    /// Drives the native-driver facade helpers with a closure standing
-    /// in for a `.gos` driver's `dispatch`, exercising the shared slot
-    /// orchestration both tiers run (the compiled adapter transmutes a
-    /// fn-addr; the interp re-enters the VM; both land here). A trivial
-    /// driver: STMT_QUERY emits one column under the rows token, the
-    /// first ROWS_NEXT yields one Text row, the next ends the set.
+    /// A driver registered through a host dispatch runs on the same handles
+    /// as every other driver: a query emits one column, the first advance
+    /// yields one Text row, the next ends the set.
     #[test]
-    fn native_facade_drives_a_one_row_cursor() {
+    fn host_driver_drives_a_one_row_cursor() {
         let _guard = ERROR_SLOT_LOCK.lock();
-        let pending = std::cell::Cell::new(false);
-        let dispatch = |op: i64, h: i64| -> i64 {
-            match op {
-                op::OPEN | op::PREPARE | op::STMT_CLOSE | op::ROWS_CLOSE | op::CLOSE => 0,
-                op::STMT_QUERY => {
-                    let rows = native_out_handle(h);
-                    native_push_column(rows, "greeting");
-                    pending.set(true);
-                    0
-                }
-                op::ROWS_NEXT => {
-                    if pending.get() {
-                        native_push_value(h, native_value_text("hello"));
-                        native_row_ready(h);
-                        pending.set(false);
+        let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let armed = Arc::clone(&pending);
+        register_host_driver(
+            "host-cursor",
+            Arc::new(move |op: i64, h: i64| -> i64 {
+                use std::sync::atomic::Ordering;
+                match op {
+                    op::OPEN | op::PREPARE | op::STMT_CLOSE | op::ROWS_CLOSE | op::CLOSE => 0,
+                    op::STMT_QUERY => {
+                        native_push_column(native_out_handle(h), "greeting");
+                        armed.store(true, Ordering::SeqCst);
+                        0
                     }
-                    0
+                    op::ROWS_NEXT => {
+                        if armed.swap(false, Ordering::SeqCst) {
+                            native_push_value(h, native_value_text("hello"));
+                            native_row_ready(h);
+                        }
+                        0
+                    }
+                    _ => {
+                        native_set_error(h, "unsupported op");
+                        -1
+                    }
                 }
-                _ => {
-                    native_set_error(h, "unsupported op");
-                    -1
-                }
-            }
-        };
-
-        let conn = native_facade_open("memory://x", dispatch);
-        assert!(conn > 0, "open: {}", sql_take_last_error());
-        let stmt = native_facade_prepare(conn, "SELECT greeting", dispatch);
-        assert!(stmt > 0);
-        let rows = native_facade_query(
-            stmt,
-            op::STMT_QUERY,
-            "SELECT greeting",
-            Vec::new(),
-            dispatch,
+            }),
         );
-        assert!(rows > 0);
-        assert_eq!(native_facade_rows_columns(rows), "greeting");
+        let conn = sql_open_handle("host-cursor", "memory://x");
+        assert!(conn > 0, "open: {}", sql_take_last_error());
+        let stmt = sql_conn_prepare(conn, "SELECT greeting");
+        assert!(stmt > 0, "prepare: {}", sql_take_last_error());
+        let rows = sql_stmt_query(stmt, sql_params_new());
+        assert!(rows > 0, "query: {}", sql_take_last_error());
+        assert_eq!(sql_rows_columns_joined(rows), "greeting");
 
-        let row = native_facade_rows_next(rows, dispatch);
+        let row = sql_rows_next_row(rows);
         assert!(row > 0, "first advance yields a row");
         assert_eq!(sql_row_get_text(row, "greeting"), "hello");
         assert_eq!(sql_row_kind(row, "greeting"), 4, "Text column");
 
-        assert_eq!(
-            native_facade_rows_next(rows, dispatch),
-            0,
-            "second advance ends the set"
-        );
+        assert_eq!(sql_rows_next_row(rows), 0, "second advance ends the set");
         assert!(stale(row), "end-of-set releases the final row");
+        assert!(!pending.load(std::sync::atomic::Ordering::SeqCst));
 
-        assert_eq!(native_facade_stmt_close(stmt, dispatch), 0);
-        assert_eq!(native_facade_close(conn, dispatch), 0);
+        assert_eq!(sql_stmt_close(stmt), 0);
+        assert_eq!(sql_conn_close(conn), 0);
     }
 
-    /// A `< 0` dispatch return surfaces the driver's slot error message
-    /// through `sql_take_last_error`, the sentinel convention both tiers
-    /// share.
+    /// A `< 0` dispatch return surfaces the driver's slot message, named by
+    /// the driver, through `sql_take_last_error`.
     #[test]
-    fn native_facade_open_reports_driver_error() {
+    fn host_driver_open_reports_driver_error() {
         let _guard = ERROR_SLOT_LOCK.lock();
-        let dispatch = |op: i64, h: i64| -> i64 {
-            if op == op::OPEN {
-                native_set_error(h, "connection refused");
-                return -1;
-            }
-            0
-        };
-        let conn = native_facade_open("memory://x", dispatch);
-        assert_eq!(conn, -1);
-        assert!(sql_take_last_error().contains("connection refused"));
+        register_host_driver(
+            "host-refuse",
+            Arc::new(|op: i64, h: i64| -> i64 {
+                if op == op::OPEN {
+                    native_set_error(h, "connection refused");
+                    return -1;
+                }
+                0
+            }),
+        );
+        assert!(sql_open_handle("host-refuse", "memory://x") < 0);
+        assert_eq!(
+            sql_take_last_error(),
+            "sql: driver host-refuse: connection refused"
+        );
     }
 }

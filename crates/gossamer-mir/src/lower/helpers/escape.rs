@@ -270,8 +270,19 @@ impl<'a> LoopEligibility<'a> {
     /// its loop in a region frees nothing and only pays two `arena_push`/
     /// `arena_pop` calls per iteration - exactly the "purely-scalar body must
     /// not be wrapped" case this analysis exists to avoid.
+    ///
+    /// An `Option` or `Result` is carried inline as two words, so it lives on
+    /// the heap only through its payload: a heap payload, or one that is
+    /// itself two words wide and so boxed (`Option<Option<T>>`, `Option<i128>`).
     fn is_alloc_ty(&self, ty: Ty) -> bool {
         match self.tcx.kind_of(ty) {
+            TyKind::Adt { substs, .. } if self.tcx.is_carrier(ty) => {
+                substs.types().into_iter().any(|payload| {
+                    self.is_alloc_ty(payload)
+                        || self.tcx.is_two_word_value(payload)
+                        || self.tcx.is_wide_int(payload)
+                })
+            }
             TyKind::Adt { .. }
             | TyKind::Vec(_)
             | TyKind::Slice(_)

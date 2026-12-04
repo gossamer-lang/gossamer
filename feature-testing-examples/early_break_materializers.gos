@@ -46,7 +46,7 @@ fn first_full_match() -> String {
 
 fn first_split_field() -> String {
     let mut field = ""
-    for part in strings::split("k1:k2:k3:k4", ":") {
+    for part in "k1:k2:k3:k4".split(":") {
         field = part
         break
     }

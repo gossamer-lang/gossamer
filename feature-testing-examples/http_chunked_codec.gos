@@ -1,0 +1,19 @@
+// Chunked transfer encoding round-trips any body, an empty one included,
+// decoding reads the data out of frames a peer wrote, and a malformed body
+// decodes to nothing.
+
+use std::http::chunked
+
+fn main() {
+    for body in ["hello, chunked world", "", "line one\r\nline two"] {
+        let framed = chunked::encode(body)
+        let back = chunked::decode(framed)
+        println(f"{body.len()} -> {framed.len()} -> {back == body}")
+    }
+    let wire = "5\r\nhello\r\n7\r\n, world\r\n0\r\n\r\n"
+    println(chunked::decode(wire))
+    println(f"{chunked::encode("abc"):?}")
+    for bad in ["zz\r\nhi\r\n0\r\n\r\n", "9\r\nhi\r\n0\r\n\r\n", "2\r\nhi\r\n"] {
+        println(f"{chunked::decode(bad):?}")
+    }
+}

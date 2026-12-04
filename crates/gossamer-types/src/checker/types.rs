@@ -822,8 +822,15 @@ impl TypeChecker<'_> {
         // The last two segments carry the projection, so a module-qualified
         // `inner::Holder::Item` reads the same as a bare `Holder::Item`.
         let count = path.segments.len();
-        let base = path.segments.get(count.checked_sub(2)?)?.name.name.clone();
+        let mut base = path.segments.get(count.checked_sub(2)?)?.name.name.clone();
         let name = path.segments.last()?.name.name.clone();
+        // A trait signature re-read for a call through a bound reads `Self`
+        // as the receiver's parameter.
+        if base == "Self"
+            && let Some(alias) = self.self_param_alias.clone()
+        {
+            base = alias;
+        }
         let is_param = self.current_generic_scope.contains_key(&base);
         let is_self = base == "Self";
         if !is_param
@@ -910,6 +917,21 @@ impl TypeChecker<'_> {
             }
         }
         if let Some(trait_name) = ambiguous_in {
+            // Through a type parameter the projection stays one: the
+            // instantiation names the impl that pins it.
+            if is_param
+                && let Some((idx, param_name)) = self.current_generic_scope.get(base).cloned()
+            {
+                let base = self.tcx.intern(TyKind::Param {
+                    idx,
+                    name: param_name,
+                });
+                return self.tcx.intern(TyKind::Projection {
+                    base,
+                    trait_name: trait_name.into(),
+                    name: name.into(),
+                });
+            }
             if self_is_abstract || !report {
                 return self.tcx.error_ty();
             }

@@ -451,7 +451,10 @@ impl<'tcx> FnBuilder<'tcx> {
         let ty = self.unwrap_ref(ty);
         match self.tcx.kind(ty) {
             None => true,
-            Some(kind) => matches!(kind, TyKind::Var(_) | TyKind::Param { .. } | TyKind::Error),
+            Some(kind) => matches!(
+                kind,
+                TyKind::Var(_) | TyKind::Param { .. } | TyKind::Projection { .. } | TyKind::Error
+            ),
         }
     }
 

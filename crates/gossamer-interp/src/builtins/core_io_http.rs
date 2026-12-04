@@ -364,8 +364,8 @@ fn builtin_io_read_all(args: &[Value]) -> RuntimeResult<Value> {
             buf.shrink_to_fit();
             Ok(ok_variant(Value::String(buf.into())))
         }
-        Ok(Err(e)) => Ok(err_variant(format!("io::ReadAll: {e}"))),
-        Err(e) => Ok(err_variant(format!("io::ReadAll: {e}"))),
+        Ok(Err(e)) => Ok(err_variant(format!("io::read_all: {e}"))),
+        Err(e) => Ok(err_variant(format!("io::read_all: {e}"))),
     }
 }
 

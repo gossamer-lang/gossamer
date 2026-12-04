@@ -1,0 +1,92 @@
+// A method called on a value whose type is a generic parameter reaches it
+// through the parameter's bound. The trait's declaration says how the
+// method takes `self`: a `&mut self` method writes back, including the
+// trait's default body, and an `&self` one does not. A method of the same
+// name on a type outside the trait is never what the call reaches, whatever
+// its arity or receiver.
+
+trait Counter {
+    fn bump(&mut self, by: i64) -> i64
+    fn twice(&mut self) -> i64 {
+        self.bump(1)
+        self.bump(1)
+    }
+    fn label(&self) -> String { "counter" }
+}
+
+trait Shape {
+    fn make(&self, n: i64, k: i64) -> i64
+}
+
+struct Tally { n: i64 }
+struct Steps { n: i64, log: Vec<i64> }
+struct Square { side: i64 }
+
+impl Counter for Tally {
+    fn bump(&mut self, by: i64) -> i64 {
+        self.n += by
+        self.n
+    }
+}
+
+impl Counter for Steps {
+    fn bump(&mut self, by: i64) -> i64 {
+        self.n += by * 10
+        self.log.push(self.n)
+        self.n
+    }
+    fn twice(&mut self) -> i64 {
+        self.bump(2)
+    }
+}
+
+impl Shape for Square {
+    fn make(&self, n: i64, k: i64) -> i64 { n * self.side + k }
+}
+
+// The same names, outside both traits.
+struct Gauge { v: i64 }
+impl Gauge {
+    fn bump(&mut self, a: i64, b: i64) -> i64 { a + b }
+    fn label(&self, suffix: String) -> String { f"gauge{suffix}" }
+    fn make(&mut self, n: i64) -> i64 { n }
+}
+
+struct Holder<C: Counter> { c: C }
+
+impl<C: Counter> Holder<C> {
+    fn run(&mut self) -> i64 {
+        self.c.bump(3)
+        self.c.twice()
+    }
+    fn name(&self) -> String { self.c.label() }
+}
+
+struct Maker<S: Shape> { shape: S }
+
+impl<S: Shape> Maker<S> {
+    fn make(&self, n: i64) -> i64 {
+        self.make_on(n)
+    }
+    fn make_on(&self, n: i64) -> i64 {
+        self.shape.make(n, 1)
+    }
+}
+
+fn drive<C: Counter>(mut c: C) -> (i64, C) {
+    let n = c.twice()
+    (n, c)
+}
+
+fn main() {
+    let mut a = Holder { c: Tally { n: 0 } }
+    println(f"tally {a.run()} {a.c.n} {a.name()}")
+    let mut b = Holder { c: Steps { n: 0, log: #[] } }
+    println(f"steps {b.run()} {b.c.n} {b.c.log} {b.name()}")
+    let n, t = drive(Tally { n: 5 })
+    println(f"drive {n} {t.n}")
+    let m = Maker { shape: Square { side: 3 } }
+    println(f"make {m.make(5)}")
+    let mut g = Gauge { v: 1 }
+    println(f"gauge {g.bump(1, 2)} {g.label("!")} {g.make(4)} {g.v}")
+}

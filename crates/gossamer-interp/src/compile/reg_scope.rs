@@ -543,7 +543,11 @@ mod tests {
             HashMap::new(),
         );
         let consts = ConstValues::new();
-        let (muts, impls, statics) = (HashSet::new(), HashSet::new(), HashSet::new());
+        let (muts, impls, statics) = (
+            super::MutSelfMethods::default(),
+            HashSet::new(),
+            HashSet::new(),
+        );
         let mut builder = FnBuilder::new(
             "region", &tcx, &layouts, &wrappers, &inline, &shareable, &tys, &consts, &muts, &impls,
             &statics, None, None,

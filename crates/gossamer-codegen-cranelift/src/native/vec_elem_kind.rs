@@ -174,8 +174,5 @@ pub(super) fn vec_elem_bytes_from_dest(
 /// Byte stride of a single element of element type `ty`, the one every
 /// tier lays a `Vec` out with.
 fn elem_bytes_of_ty(tcx: &TyCtxt, ty: Ty) -> i64 {
-    i64::from(
-        tcx.vec_scalar_elem_bytes(ty)
-            .unwrap_or_else(|| tcx.slot_bytes(ty)),
-    )
+    i64::from(tcx.vec_elem_stride(ty))
 }

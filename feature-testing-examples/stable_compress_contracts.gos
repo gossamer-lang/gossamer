@@ -1,0 +1,25 @@
+// Each compression format round-trips, refuses bytes it did not write, and
+// stops at its limit instead of inflating past it.
+
+use std::compress::{bzip2, flate, gzip, zlib, zstd}
+
+fn main() {
+    let text = "the quick brown fox jumps over the lazy dog ".repeat(40)
+    let data = text.bytes()
+    let garbage: Vec<u8> = #[1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let g = gzip::encode(data, 6)
+    let z = zlib::compress(data, 6)
+    let f = flate::compress(data, 6)
+    let b = bzip2::compress(data, 6)
+    let s = zstd::encode(data)
+    for packed in [g, z, f, b, s] {
+        println(f"{packed.is_ok()} {packed.map(|bytes| bytes.len() < data.len()).unwrap_or(false)}")
+    }
+    println(f"{gzip::decode(gzip::encode(data, 6).unwrap_or(#[])).map(|d| d == data).unwrap_or(false)}")
+    println(f"{zlib::decompress(zlib::compress(data, 6).unwrap_or(#[])).map(|d| d == data).unwrap_or(false)}")
+    println(f"{flate::decompress(flate::compress(data, 6).unwrap_or(#[])).map(|d| d == data).unwrap_or(false)}")
+    println(f"{bzip2::decompress(bzip2::compress(data, 6).unwrap_or(#[])).map(|d| d == data).unwrap_or(false)}")
+    println(f"{zstd::decode(zstd::encode(data).unwrap_or(#[])).map(|d| d == data).unwrap_or(false)}")
+    println(f"{gzip::decode(garbage).is_err()} {zlib::decompress(garbage).is_err()} {flate::decompress(garbage).is_err()} {bzip2::decompress(garbage).is_err()} {zstd::decode(garbage).is_err()}")
+    println(f"{gzip::decode_limited(gzip::encode(data, 6).unwrap_or(#[]), 16).is_err()}")
+}

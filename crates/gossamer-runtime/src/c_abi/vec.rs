@@ -1920,6 +1920,20 @@ pub unsafe extern "C" fn gos_rt_vec_mark_shared(v: *mut GosVec) {
                     unsafe { crate::c_abi::rc::gos_rt_rc_mark_shared(child) };
                 }
             }
+            vec_elem_kind::MAP | vec_elem_kind::SET if stride == 8 => {
+                let kind = if vec.elem_kind == vec_elem_kind::MAP {
+                    Kind::Map
+                } else {
+                    Kind::Set
+                };
+                for index in 0..len {
+                    // SAFETY: `index` is below the vec's length.
+                    let child = unsafe { slot_read_word(vec.ptr.add(index * stride)) };
+                    // SAFETY: a non-null element of a `MAP` / `SET` vec is a live table of that
+                    // kind, and `mark_shared` accepts null.
+                    unsafe { kind_ops::mark_shared(kind, child) };
+                }
+            }
             vec_elem_kind::STRING | vec_elem_kind::RC_ENUM | vec_elem_kind::VEC if stride == 8 => {
                 for index in 0..len {
                     // SAFETY: `index` is below the vec's length.
@@ -1978,6 +1992,10 @@ pub(crate) fn rc_trace_enabled() -> bool {
 /// Bump a non-region `GosVec`'s strong count by one (the header-RC
 /// counterpart of `gos_rt_str_retain` for nested-vec children).
 pub(crate) unsafe fn vec_retain_header(v: *mut GosVec) {
+    // A count at `u16::MAX` stays there: `saturating_add` keeps it, and
+    // `vec_release_count` never takes it down, so a header with more holders
+    // than the count holds outlives them all rather than being freed under
+    // one of them.
     if v.is_null() {
         return;
     }
@@ -3442,9 +3460,36 @@ pub fn vec_rc_atomic(v: &GosVec) -> &std::sync::atomic::AtomicU16 {
     &v.rc
 }
 
-/// Strong refcount of a non-region Vec, stored in the `rc` atomic field.
-/// A Vec aliased > 65535 times is unreachable; the count saturates rather than
-/// wrapping. Region Vecs ignore this (they are freed wholesale at region pop).
+/// Takes one share off `v`'s count and answers the count it had, or `None`
+/// when the count is saturated at `u16::MAX`: a header more holders retained
+/// than the count can hold is never reclaimed, since the count no longer says
+/// how many remain. Answers 0, leaving the count at 0, for a header released
+/// once too often. The decrement is `Release`, as an `Arc` drop's is.
+pub fn vec_release_count(v: &GosVec) -> Option<u16> {
+    let atomic = vec_rc_atomic(v);
+    let mut current = atomic.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        if current == u16::MAX {
+            return None;
+        }
+        if current == 0 {
+            return Some(0);
+        }
+        match atomic.compare_exchange_weak(
+            current,
+            current - 1,
+            std::sync::atomic::Ordering::Release,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return Some(current),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Strong refcount of a non-region Vec, stored in the `rc` atomic field. It
+/// saturates at `u16::MAX`, where it stays ([`vec_release_count`]). Region
+/// Vecs ignore it (they are freed wholesale at region pop).
 #[inline]
 pub fn vec_rc(v: &GosVec) -> u16 {
     vec_rc_atomic(v).load(std::sync::atomic::Ordering::Relaxed)
@@ -5006,11 +5051,10 @@ pub unsafe extern "C" fn gos_rt_vec_pack_tuples(v: *mut GosVec, desc: *const u8)
         // SAFETY: `desc` addresses a `DESC_PACKED` descriptor: its tag, word
         // count, leaf count, then three bytes per leaf (contract).
         let (words, leaves) = unsafe { (usize::from(*desc.add(1)), usize::from(*desc.add(2))) };
-        let packed = words * 8;
         let word_layout = leaves * 8;
         // SAFETY: `v` is non-null (checked above) and live (contract).
         let src = unsafe { &*v };
-        if src.elem_bytes as usize != word_layout || packed == word_layout {
+        if src.elem_bytes as usize != word_layout {
             return;
         }
         let layout: Vec<(usize, usize)> = (0..leaves)
@@ -5026,6 +5070,18 @@ pub unsafe extern "C" fn gos_rt_vec_pack_tuples(v: *mut GosVec, desc: *const u8)
                 )
             })
             .collect();
+        let end = layout
+            .iter()
+            .map(|(offset, width)| offset + width)
+            .max()
+            .unwrap_or(0);
+        let packed = gossamer_abi::packed_elem_stride(
+            u32::try_from(end).unwrap_or(u32::MAX),
+            u32::try_from(words).unwrap_or(u32::MAX),
+        ) as usize;
+        if packed == word_layout {
+            return;
+        }
         let len = src.len.max(0);
         let kind = if packed <= 8 {
             vec_elem_kind::AGGR_FLAT

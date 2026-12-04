@@ -258,6 +258,12 @@ pub trait StatementImpl: Send {
     fn execute(&mut self, params: &[Value]) -> Result<u64, Error>;
     /// Runs the statement and returns rows.
     fn query(&mut self, params: &[Value]) -> Result<Box<dyn RowsImpl>, Error>;
+    /// The id the most recent successful [`Self::execute`] assigned to a
+    /// new row, or `None` when it assigned none or the driver does not
+    /// report one.
+    fn last_insert_id(&self) -> Option<i64> {
+        None
+    }
 }
 
 /// Transaction trait.
@@ -279,6 +285,12 @@ pub trait TransactionImpl: Send {
     /// unsupported.
     fn query_params(&mut self, _sql: &str, _params: &[Value]) -> Result<Box<dyn RowsImpl>, Error> {
         Err(unsupported("query_params in a transaction"))
+    }
+    /// The id the most recent successful [`Self::execute`] or
+    /// [`Self::execute_params`] assigned to a new row, or `None` when it
+    /// assigned none or the driver does not report one.
+    fn last_insert_id(&self) -> Option<i64> {
+        None
     }
     /// Creates a savepoint named `name` inside this transaction.
     /// Default implementation runs `SAVEPOINT name` as raw SQL.

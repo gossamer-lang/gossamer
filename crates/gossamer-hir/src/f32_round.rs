@@ -214,6 +214,7 @@ impl Rounder<'_> {
                 name,
                 args,
                 owner: None,
+                ..
             } => {
                 let Some((op, by)) = reduction(name.name.as_str(), args.len()) else {
                     return;
@@ -360,6 +361,7 @@ impl Rounder<'_> {
                 name: Ident::new("map"),
                 args: vec![callback],
                 owner: None,
+                bound_trait: None,
             },
         }
     }

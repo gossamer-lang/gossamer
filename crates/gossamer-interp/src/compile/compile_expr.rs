@@ -454,6 +454,7 @@ impl<'tcx> FnBuilder<'tcx> {
                 name,
                 args,
                 owner,
+                bound_trait,
             } => {
                 if let Some(call) = self.dispatched_method_call(expr, receiver, args) {
                     return self.compile_expr_ex(&call);
@@ -511,7 +512,13 @@ impl<'tcx> FnBuilder<'tcx> {
                         }
                     }
                 }
-                let reg = self.compile_method_call(receiver, name, args, owner.as_ref())?;
+                let reg = self.compile_method_call(
+                    receiver,
+                    name,
+                    args,
+                    owner.as_ref(),
+                    bound_trait.as_deref(),
+                )?;
                 Ok(TypedReg {
                     reg,
                     kind: RegKind::Value,
@@ -703,6 +710,7 @@ impl<'tcx> FnBuilder<'tcx> {
                 name,
                 args,
                 owner,
+                bound_trait,
             } => {
                 if let Some(call) = self.dispatched_method_call(expr, receiver, args) {
                     return self.compile_expr(&call);
@@ -736,7 +744,13 @@ impl<'tcx> FnBuilder<'tcx> {
                 {
                     return Ok(self.compile_struct_unary(&bname, "try_from", receiver)?.reg);
                 }
-                self.compile_method_call(receiver, name, args, owner.as_ref())
+                self.compile_method_call(
+                    receiver,
+                    name,
+                    args,
+                    owner.as_ref(),
+                    bound_trait.as_deref(),
+                )
             }
             // Native indexed read.
             HirExprKind::Index { base, index } => {

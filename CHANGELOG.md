@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.88.0 - Typed SQL drivers, Stable standard library modules, and packed layouts
+
+- `gos feature-status` has three statuses: Stable, Experimental, and Deprecated. `--check` fails when a feature has no test program, when a Stable module has an untested function or no test of its errors, and when a Stable language feature has no conformance program.
+- Now Stable in the standard library: `encoding::hex`, `base64`, `base32`, `ascii85`, `pem`, and `binary`; `hash::adler32`, `crc32`, `crc32c`, and `fnv`; `crypto::sha256`, `sha384`, `sha512`, `sha3_256`, `sha3_512`, `blake3`, `subtle`, `hmac`, `aead`, `ed25519`, and `kdf`; `compress::gzip`, `zlib`, `flate`, `bzip2`, and `zstd`; `math::bits`; `utf8`, `utf16`, `unicode`, and `uuid`; `errors`, `regex`, `context`, and `fmt`; `collections::ordered` and `collections::parallel`; and `env` and `path`.
+- Now Stable in the language: `let`, `let mut`, `if`, `if let`, `while let`, `for`, `loop`, `break`, `continue`, `fn`, `?`, `match`, `struct`, `enum`, `trait`, `impl`, `type` aliases, visibility, `|>`, the wrapping operators, `f"..."`, and `"""` strings.
+- Standard library functions that duplicate a method or another function are removed. Using one is error `GL0079`, and `gos check --fix` rewrites it (`strings::trim(s)` becomes `s.trim()`). Removed: the `std::strings` functions that have a `String` method, all of `std::option`, `std::result`, and `std::sort` (`binary_search` and `partition_point` are now `Vec` methods), `strconv::format_i64` and `format_f64`, `bits::count_ones`, `count_zeros`, `leading_zeros`, and `trailing_zeros`, `bufio::read_lines_of`, `read_to_string`, and `split_whitespace`, and the `math::big` functions an operator or method now covers.
+- New methods on `big::Int` (`abs`, `pow`, `gcd`, `lcm`, `cmp`, `to_hex`, `to_i64`, `is_zero`, `is_positive`, `is_negative`) and `big::Uint` (`pow`, `pow_mod`, `bit_len`, `to_hex`, `to_u64`, `is_zero`). `big::int_div` and `int_rem` stay, since they return an error on division by zero where `/` and `%` panic.
+- New `xs.partition_point(x)`: the number of elements less than `x` in a sorted `Vec`, array, or slice.
+- `io::ReadAll` and `io::Copy` are renamed `io::read_all` and `io::copy`, and `io::copy` is declared to return the byte count it always returned. The unimplemented `io::BufReader` and `io::BufWriter` are removed; use `bufio::Reader` and `bufio::Writer`.
+- Internal helpers (`json::__parse_with`, `runtime::cohort_push`, `time::__sleep_ns`, and others) no longer appear in `gos doc`, the docs, completion, or `gos feature-status`.
+- `gos check --fix` applies the fixes that work even when others in the file fail, and repeats until nothing is left to fix.
+- `gos check --fix` rewrites `type Name = new Repr` to `newtype Name = Repr`; it produced a plain alias.
+- A closure passed to `filter`, `map`, or another eager method can read a `&mut` parameter without losing writes made through it. Compiled programs also read the right value instead of freed memory.
+- A `Vec` with more than 65535 holders is no longer freed while still in use.
+- `to_string()` on `big::Int` and `big::Uint` works; it failed at run time on the VM and failed to link natively.
+- `binary_search` on a `Vec` of structs or enums uses the type's ordering; it compared memory addresses.
+- `chunked::encode("")` writes one terminating chunk instead of two, and every tier decodes chunked bodies the same way.
+- A SQL driver written in Gossamer implements `sql::Driver`, with its own `Conn`, `Stmt`, and `Rows` types, and registers with `sql::register_native(name, driver)`. An op the driver leaves out answers an error naming it, and a panic inside an op is that op's error (`sql: driver NAME: panic: ..`), with the connection still usable. The `dispatch` method, the op codes, and the `sql::native_*` and `sql::value_*` helpers are gone.
+- `sql::ExecResult` carries the row id an execute assigned, and `Conn::last_insert_id()` and `Tx::last_insert_id()` answer the one the most recent execute on the connection assigned, on any driver that reports one.
+- Under `gos run`, `savepoint`, `release_savepoint`, and `rollback_to_savepoint` on a transaction of a SQL driver written in Gossamer run through the driver, as they do in a compiled program, instead of failing as an invalid transaction.
+- Under `gos run`, a method called on a value whose type is a generic parameter reaches the method its bound declares, and writes `self` back only when the trait takes `&mut self`; a method of the same name on an unrelated type no longer runs instead.
+- A type implementing a standard library trait by its path (`impl sql::Driver for T`) gets the trait's default methods on every tier.
+- A trait bound written with a module path on a struct, enum, or trait (`struct Pool<D: sql::Driver>`) finds the trait's associated types.
+- Generic code can use a trait's associated type through a bound (`D::Conn`) when several types implement the trait; it was rejected as ambiguous (`GT0061`). Programs with two SQL drivers, or none, build again.
+- Native: an `Option` or `Result` holding a struct no longer allocates.
+- Native: a loop that builds an `Option` or `Result` of a number (`n.checked_add(step)`) no longer sets up a memory region on every iteration.
+- Native: a `Vec` of small structs or tuples stores each element at its real size, so a four-byte pixel takes four bytes and a `(u8, u8)` two.
+- Native: `Some(value)` stored in a field of a recursive enum no longer reads freed memory later.
+- Native: the `Err` value of a `Result<T, T>` local reads back correctly; it read the `Ok` slot.
+- In a compiled program, a struct with no fields stored in a map from inside a closure is copied in, instead of the map holding an address in a frame that has returned.
+- In a compiled program, goroutines sharing one `MutexCell` of a map or vector of structs no longer corrupt memory.
+- In a compiled program, what a SQL driver written in Gossamer or a binding callback builds and keeps is no longer freed when the function whose call reached it returns.
+- A struct or enum variant with no fields prints as `Name {}` instead of `Name {  }`.
+- Joining a child spawned after its cohort was cancelled answers what the child returned, instead of an error, on every tier.
+- In a compiled program, a `process::exit` inside a closure the runtime calls back (a `sort_by` comparator, a `MutexCell` update) ends the program with its status instead of failing as `GX0015`.
+- Under `gos run`, a panic or `process::exit` inside a JIT-compiled closure the runtime calls back unwinds or exits as it does elsewhere, instead of aborting the process.
+
 ## 0.87.4 - Faster swaps and loops, barrier and printing fixes
 
 - A swap written as `a, b = b, a` moves its values instead of copying the vectors or maps it swaps, on every tier.

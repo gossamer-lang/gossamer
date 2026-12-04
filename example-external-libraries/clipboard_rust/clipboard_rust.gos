@@ -32,11 +32,11 @@ fn read_previous() -> String {
             } else {
                 text
             }
-        },
+        }
         Err(e) => {
             eprintln("{e}")
             "(clipboard unavailable)"
-        },
+        }
     }
 }
 
@@ -45,7 +45,7 @@ fn main() {
 
     let words = env::args()
     if words.len() > 0 {
-        let message = strings::join(words, " ")
+        let message = words.join(" ")
         if let Err(e) = set_text(message) {
             eprintln("{e}")
         }

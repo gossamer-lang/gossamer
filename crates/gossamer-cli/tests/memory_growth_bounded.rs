@@ -1459,11 +1459,11 @@ fn main() {
             total += 1
         }
         total += measured(reply) + reply.unwrap_or(\"fallback\").len()
-        if check(i) |> result::err |> option::is_some {
+        if check(i).err().is_some() {
             total += 1
         }
         let spot = located(i)
-        match spot |> |v| result::map(v, |p: Point| p.x) {
+        match spot.map(|p: Point| p.x) {
             Ok(v) => total += v,
             Err(e) => total += e.message().len(),
         }
@@ -1471,7 +1471,7 @@ fn main() {
             Ok(v) => total += v,
             Err(e) => total += e.to_string().len(),
         }
-        match spot |> |v| result::or_else(v, |_e: errors::Error| Ok(Point { x: 2, y: 2 })) {
+        match spot.or_else(|_e: errors::Error| Ok(Point { x: 2, y: 2 })) {
             Ok(p) => total += p.x,
             Err(_) => total += 9,
         }
@@ -1713,7 +1713,7 @@ fn split_results_release_their_pieces() {
     std::fs::write(
         &source,
         "
-use std::{env, strings}
+use std::env
 
 fn main() {
     let n = env::args().first().unwrap_or(\"1\").to_i64().unwrap_or(1)
@@ -1721,8 +1721,8 @@ fn main() {
     let mut total = 0
     for _ in 0..n {
         total += text.split_whitespace().len()
-        total += strings::splitn(text, 4, \" \").len()
-        total += strings::split(text, \" \").len()
+        total += text.splitn(4, \" \").len()
+        total += text.split(\" \").len()
     }
     println(\"{}\", total)
 }
@@ -2216,5 +2216,77 @@ fn main() -> Result<(), errors::Error> {
             "peak {kb} KiB is past 1.3x the {pixel_kb} KiB of pixels (release={release})"
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Gates the packed element layout of a vector of small structs: four million
+/// four-byte pixels with their capacity reserved take 16 MiB at their own
+/// width and 32 MiB at a word each, so the release binary's peak stays under
+/// a cap between the two.
+#[test]
+fn compiled_vec_of_byte_structs_stores_each_at_its_own_width() {
+    if !gnu_time_available() {
+        return;
+    }
+    let dir = env::temp_dir().join(format!("gos-packed-px-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("px.gos");
+    std::fs::write(
+        &source,
+        "
+struct Px {
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+}
+
+fn main() {
+    let n = 4_000_000
+    let mut pixels: Vec<Px> = Vec::with_capacity(n)
+    for i in 0..n {
+        pixels.push(Px { r: i as% u8, g: (i / 3) as% u8, b: 7, a: 255 })
+    }
+    let mut sum = 0
+    for p in pixels { sum += p.r as i64 + p.g as i64 }
+    println(sum)
+}
+",
+    )
+    .unwrap();
+    let build = Command::new(gos_bin())
+        .arg("build")
+        .arg("--release")
+        .arg(&source)
+        .output()
+        .expect("spawn gos build");
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let bin = dir
+        .join("target")
+        .join("release")
+        .join(format!("px{}", std::env::consts::EXE_SUFFIX));
+    let out = Command::new("/usr/bin/time")
+        .arg("-v")
+        .arg(&bin)
+        .output()
+        .expect("spawn /usr/bin/time");
+    assert!(
+        out.status.success(),
+        "binary failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1019978155");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let kb = parse_max_rss_kb(&stderr)
+        .unwrap_or_else(|| panic!("could not parse Maximum resident set size:\n{stderr}"));
+    let cap_kb = 24 * 1024;
+    assert!(
+        kb < cap_kb,
+        "RSS {kb} KiB exceeded {cap_kb} KiB: a four-byte struct takes a word per vector element"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

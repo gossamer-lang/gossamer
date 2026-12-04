@@ -1,0 +1,98 @@
+// A struct or tuple of scalars whose fields end inside a word sits in a
+// vector at its own width (a four-byte pixel takes four bytes, a pair of
+// bytes two), and reads, writes, and every vector operation see the same
+// values as with one word per element.
+
+use std::{encoding::json, errors}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Px {
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+}
+
+#[derive(Debug, PartialEq)]
+struct Cell {
+    kind: u8
+    open: bool
+    weight: u16
+}
+
+struct Grid {
+    cells: Vec<Cell>
+    name: String
+}
+
+fn px(v: i64) -> Px {
+    Px { r: v as% u8, g: (v * 3) as% u8, b: (v * 7) as% u8, a: 255 }
+}
+
+fn brighten(p: &mut Px) {
+    p.r = p.r.saturating_add(10)
+}
+
+fn fill(window: &mut [Px], value: Px) {
+    for i in 0..window.len() {
+        window[i] = value
+    }
+}
+
+fn total(xs: [Px]) -> i64 {
+    let mut t = 0
+    for p in xs { t += p.r as i64 + p.g as i64 + p.b as i64 + p.a as i64 }
+    t
+}
+
+fn main() -> Result<(), errors::Error> {
+    let mut v: Vec<Px> = #[]
+    for i in 0..10 { v.push(px(i)) }
+    println(f"{v.len()} {v[0]} {v[9]}")
+    v[2].g = 99
+    v[3] = Px { r: 1, g: 2, b: 3, a: 4 }
+    brighten(&mut v[4])
+    println(f"{v[2].g} {v[3]} {v[4].r} {v[5].r}")
+    fill(&mut v[6..8], Px { r: 0, g: 0, b: 0, a: 0 })
+    println(f"{v[5]} {v[6]} {v[7]} {v[8]}")
+    let last = v.pop()
+    v.insert(0, Px { r: 200, g: 201, b: 202, a: 203 })?
+    let removed = v.remove(1)?
+    v.swap(0, 1)
+    println(f"{last:?} {removed} {v[0]} {v[1]} {v.len()}")
+    let mut sorted = v.clone()
+    sorted.sort()
+    sorted.sort_by_key(|p| p.g)
+    println(f"{sorted.map(|p| p.g)}")
+    println(f"{v.contains(Px { r: 1, g: 2, b: 3, a: 4 })} {v == v.clone()} {total(v)} {total(v[1..3])}")
+    let reds = v.iter().filter(|p| p.r > 3).map(|p| p.r as i64).sum()
+    let collected: Vec<Px> = (0..4).map(|i| px(i * 2)).collect()
+    println(f"{reds} {collected}")
+    v.reverse()
+    v.retain(|p| p.a == 255)
+    v.extend(collected)
+    println(f"{v.len()} {v.first():?} {v.last():?}")
+    let text = json::encode(v)?
+    let back = json::decode::<Vec<Px>>(text)?
+    println(f"{back == v} {text.len()}")
+    let mut cells: Vec<Cell> = #[]
+    for i in 0..6 { cells.push(Cell { kind: (i % 3) as% u8, open: i % 2 == 0, weight: (i * 1000) as% u16 }) }
+    cells[1].open = true
+    cells[2].weight +%= 70_000 as% u16
+    let g = Grid { cells, name: "g" }
+    let open = g.cells.filter(|c| c.open).len()
+    println(f"{g.name} {open} {g.cells[2].weight} {g.cells}")
+    let mut by_kind: Map<u8, Vec<Cell>> = {}
+    for c in g.cells { by_kind.or_insert(c.kind, #[]).push(c) }
+    println(f"{by_kind[0].len()} {by_kind[1][0]} {by_kind[2].map(|c| c.weight)}")
+    let mut pairs: Vec<(u8, u8)> = #[]
+    for i in 0..5 { pairs.push((i as% u8, (i * i) as% u8)) }
+    pairs[1] = (9, 9)
+    let bytes: Vec<u8> = #[1, 2, 3]
+    let zipped: Vec<(u8, u8)> = bytes.iter().zip(#[4u8, 5, 6].iter()).collect()
+    println(f"{pairs} {pairs[1].0} {zipped} {zipped[2].1}")
+    let nested: Vec<Vec<Px>> = #[#[px(1), px(2)], #[px(3)]]
+    let doubled = v.par_map(|p| p.r as i64 * 2).sum()
+    println(f"{nested[0][1]} {nested[1].len()} {doubled}")
+    Ok(())
+}

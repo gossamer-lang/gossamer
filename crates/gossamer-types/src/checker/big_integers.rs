@@ -1,7 +1,9 @@
 //! Operators on `math::big::Int` and `math::big::Uint`.
 
 use super::{BinaryOp, Expr, Span, Ty, TypeChecker, TypeError, UnaryOp};
-use crate::big_integers::{big_int_operator, big_uint_operator, is_comparison};
+use crate::big_integers::{
+    big_int_operator, big_method_function, big_uint_operator, is_comparison,
+};
 
 impl TypeChecker<'_> {
     /// Types a binary operator with a `math::big` integer operand: both sides
@@ -101,5 +103,47 @@ impl TypeChecker<'_> {
             span,
         );
         Some(self.tcx.error_ty())
+    }
+
+    /// Types a method call on a big integer that a `math::big` function
+    /// computes, from that function's signature with the receiver as its
+    /// first parameter. `None` when the receiver is no big integer or the
+    /// method is none of theirs.
+    pub(super) fn check_big_integer_method(
+        &mut self,
+        method: &str,
+        receiver_ty: Ty,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        let resolved = self.infer.resolve(self.tcx, receiver_ty);
+        let signed = self.tcx.big_integer_signed(resolved)?;
+        let function = big_method_function(signed, method)?;
+        let shape = crate::stdlib_signatures::function_shape_for_path(&["math", "big"], function)?;
+        let params = shape.params.get(1..).unwrap_or(&[]);
+        if params.len() != args.len() {
+            self.emit(
+                TypeError::CallArityMismatch {
+                    callee: method.to_string(),
+                    expected: params.len(),
+                    found: args.len(),
+                },
+                span,
+            );
+            for arg in args {
+                self.check_expr(arg);
+            }
+            return Some(self.tcx.error_ty());
+        }
+        for (param, arg) in params.iter().zip(args) {
+            let arg_ty = self.check_expr(arg);
+            if let Some(expected) = self.stdlib_signature_arg_ty(param.ty) {
+                self.unify(expected, arg_ty, arg.span);
+            }
+        }
+        Some(
+            self.stdlib_signature_return_ty(&["math", "big"], function)
+                .unwrap_or_else(|| self.tcx.error_ty()),
+        )
     }
 }

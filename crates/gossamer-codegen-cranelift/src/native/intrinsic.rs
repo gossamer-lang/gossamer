@@ -191,6 +191,9 @@ pub(super) struct IntrinsicContext {
     /// return. `gos_fn_addr` hands the wrapper's address over in place of the
     /// body's own.
     pub(super) cabi_callbacks: HashMap<String, FuncId>,
+    /// The frames of the thunks defined so far, for the registry the unwinder
+    /// reads.
+    pub(super) thunk_frames: Vec<crate::jit_frames::FunctionFrames>,
     /// Mirror of `function_ids_by_def` so `Operand::FnRef { def }`
     /// operands in non-call position (`let f = fib; f(5)`) can be
     /// materialised as function-pointer values.
@@ -292,6 +295,7 @@ impl IntrinsicContext {
             functions: HashMap::new(),
             functions_by_def: HashMap::new(),
             cabi_callbacks: HashMap::new(),
+            thunk_frames: Vec::new(),
             sret_slots_by_name: HashMap::new(),
             sret_slots_by_def: HashMap::new(),
             ref_params_by_name: HashMap::new(),

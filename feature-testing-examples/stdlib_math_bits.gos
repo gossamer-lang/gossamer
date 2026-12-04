@@ -3,10 +3,10 @@
 use std::math
 
 fn main() {
-    println("{}", math::bits::count_ones(255))
-    println("{}", math::bits::count_zeros(255))
-    println("{}", math::bits::leading_zeros(1))
-    println("{}", math::bits::trailing_zeros(8))
+    println("{}", 255u64.count_ones())
+    println("{}", 255u64.count_zeros())
+    println("{}", 1u64.leading_zeros())
+    println("{}", 8u64.trailing_zeros())
     println("{}", math::bits::reverse_bytes(1))
     println("{}", math::bits::len(255))
     println("{}", math::bits::rotate_left(1, 4))
