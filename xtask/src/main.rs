@@ -681,7 +681,7 @@ fn render_stdlib_page(modules: &[StdModule]) -> String {
     writeln!(out).unwrap();
     writeln!(out, "| Module | Items | Summary |").unwrap();
     writeln!(out, "|--------|------:|---------|").unwrap();
-    let mut sorted: Vec<&StdModule> = modules.iter().collect();
+    let mut sorted: Vec<&StdModule> = modules.iter().filter(|m| !m.is_retired()).collect();
     sorted.sort_by_key(|m| m.path);
     for module in &sorted {
         writeln!(
@@ -689,7 +689,7 @@ fn render_stdlib_page(modules: &[StdModule]) -> String {
             "| [`{path}`](#{anchor}) | {count} | {summary} |",
             path = module.path,
             anchor = module_anchor(module.path),
-            count = module.items.len(),
+            count = module.public_items().count(),
             summary = module.summary,
         )
         .unwrap();
@@ -710,14 +710,14 @@ fn write_module_section(out: &mut String, module: &StdModule) {
     writeln!(out).unwrap();
     writeln!(out, "{}", module.summary).unwrap();
     writeln!(out).unwrap();
-    if module.items.is_empty() {
+    let mut items: Vec<&gossamer_std::StdItem> = module.public_items().collect();
+    if items.is_empty() {
         writeln!(out, "*No items exported yet.*").unwrap();
         writeln!(out).unwrap();
         return;
     }
     writeln!(out, "| Item | Kind | Doc |").unwrap();
     writeln!(out, "|------|------|-----|").unwrap();
-    let mut items: Vec<&gossamer_std::StdItem> = module.items.iter().collect();
     items.sort_by_key(|i| (kind_rank(i.kind), i.name));
     for item in items {
         writeln!(
@@ -977,14 +977,14 @@ const STDLIB_SUPPORT: &[StdlibSupport] = &[
         Coverage::Full,
         Coverage::Full,
         Coverage::Full,
-        "split, trim, contains, find, replace, to_lower, to_upper, starts_with, ends_with.",
+        "shell_split, shell_quote, shell_join, and the byte-offset searches byte_find, byte_rfind, byte_offset, char_index.",
     ),
     item(
         "std::strconv",
         Coverage::Full,
         Coverage::Full,
         Coverage::Full,
-        "parse_i64, parse_u64, parse_f64, parse_bool, format_i64, format_f64.",
+        "parse_i64, parse_u64, parse_f64, parse_bool, radix parsing and formatting, quote, unquote.",
     ),
     item(
         "std::collections",
@@ -1148,13 +1148,6 @@ const STDLIB_SUPPORT: &[StdlibSupport] = &[
         "constant_time_eq.",
     ),
     item(
-        "std::sort",
-        Coverage::Full,
-        Coverage::Full,
-        Coverage::Full,
-        "sort, sort_stable, binary_search.",
-    ),
-    item(
         "std::utf8",
         Coverage::Full,
         Coverage::Full,
@@ -1262,7 +1255,10 @@ fn render_stdlib_coverage_page(items: &[StdlibSupport]) -> String {
         "|--------|-----------|------:|-----------------|-------------------|---------------|-------|"
     )
     .unwrap();
-    for module in gossamer_std::manifest::ALL_MODULES {
+    for module in gossamer_std::manifest::ALL_MODULES
+        .iter()
+        .filter(|module| !module.is_retired())
+    {
         let status = gossamer_std::manifest::feature_status::lookup(module.path)
             .map_or("experimental", |entry| entry.status.tag());
         if let Some(entry) = items.iter().find(|entry| entry.path == module.path) {
@@ -1271,7 +1267,7 @@ fn render_stdlib_coverage_page(items: &[StdlibSupport]) -> String {
                 "| `{}` | {} | {} | {} | {} | {} | {} |",
                 module.path,
                 status,
-                module.items.len(),
+                module.public_items().count(),
                 entry.interp.label(),
                 entry.compiled.label(),
                 entry.tested.label(),
@@ -1284,7 +1280,7 @@ fn render_stdlib_coverage_page(items: &[StdlibSupport]) -> String {
                 "| `{}` | {} | {} | none | none | none | No module-level evidence record. |",
                 module.path,
                 status,
-                module.items.len(),
+                module.public_items().count(),
             )
             .unwrap();
         }

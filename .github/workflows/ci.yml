@@ -543,9 +543,21 @@ jobs:
           prefix-key: v4
           shared-key: debug
           save-if: false
+      # The pages of a release in progress live on the docs branch named
+      # for its version until the release reaches main; main has them after.
+      - name: Pick the gossamer-docs branch of this version
+        id: docs
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          ref=main
+          if git ls-remote --exit-code --heads https://github.com/gossamer-lang/gossamer-docs "dev-$version" >/dev/null; then
+            ref="dev-$version"
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
           repository: gossamer-lang/gossamer-docs
+          ref: ${{ steps.docs.outputs.ref }}
           path: gossamer-docs
       - name: Build gos
         id: build
