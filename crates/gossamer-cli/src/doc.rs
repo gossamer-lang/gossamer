@@ -67,7 +67,7 @@ fn api_table(module_path: &str) -> String {
         .iter()
         .filter(|m| m.path == module_path)
     {
-        for item in module.items {
+        for item in module.public_items() {
             if !items.iter().any(|seen| seen.name == item.name) {
                 items.push(item);
             }
@@ -377,7 +377,10 @@ pub(crate) fn cmd_doc_std(query: &str) -> Result<()> {
     use gossamer_std::registry;
 
     if query == "std" {
-        let modules = registry::modules();
+        let modules: Vec<_> = registry::modules()
+            .iter()
+            .filter(|module| !module.is_retired())
+            .collect();
         outln!("# Standard library ({} modules)", modules.len());
         for module in modules {
             outln!("- {} - {}", module.path, module.summary);
@@ -389,7 +392,7 @@ pub(crate) fn cmd_doc_std(query: &str) -> Result<()> {
 
     if let Some(module) = registry::module(query) {
         outln!("# {} - {}", module.path, module.summary);
-        for item in module.items {
+        for item in module.public_items() {
             outln!(
                 "- {} {}::{} - {}",
                 item_kind_tag(item.kind),
@@ -433,7 +436,7 @@ pub(crate) fn cmd_doc_std(query: &str) -> Result<()> {
     let prefix = format!("{query}::");
     let nested: Vec<_> = registry::modules()
         .iter()
-        .filter(|module| module.path.starts_with(&prefix))
+        .filter(|module| module.path.starts_with(&prefix) && !module.is_retired())
         .collect();
     if !nested.is_empty() {
         outln!("# {query} ({} modules)", nested.len());

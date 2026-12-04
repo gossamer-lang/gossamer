@@ -1,0 +1,14 @@
+8 3628800
+Ok(42) Err(not a number: x)
+Some('G') None
+pipe: 256
+QUIET!
+wrapping: 4 254 1705032704 94
+gossamer has 8 letters, 3 items
+[  gossamer] [gossamer  ] [00000042] [ff] [3.14] [-7]
+{literal braces} 4.5
+first line
+  indented
+last line
+report:
+  total 3

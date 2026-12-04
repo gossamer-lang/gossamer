@@ -3896,21 +3896,30 @@ fn assoc_type_default_applies_when_the_impl_omits_it() {
 }
 
 #[test]
-fn assoc_type_equality_constraint_pins_an_ambiguous_projection() {
+fn assoc_type_projection_through_a_bound_resolves_per_instantiation() {
     let source = "trait Source { type Item\n    fn take(&self) -> Self::Item }\n\
          struct A { v: i64 }\n\
          struct B { s: String }\n\
          impl Source for A { type Item = i64\n    fn take(&self) -> Self::Item { self.v } }\n\
          impl Source for B { type Item = String\n    fn take(&self) -> Self::Item { self.s } }\n";
-    let ambiguous = run(&format!(
-        "{source}fn pick<T: Source>(x: T) -> T::Item {{ x.take() }}\n"
+    // Two impls supply `Item`, so `T::Item` stays a projection in the body
+    // and each call reaches its own impl's type.
+    let generic = run(&format!(
+        "{source}fn pick<T: Source>(x: T) -> T::Item {{ x.take() }}\n\
+         fn main() {{\n    let n: i64 = pick(A {{ v: 1 }}) + 1\n    let s: String = pick(B {{ s: \"x\" }})\n}}\n"
+    ));
+    assert!(generic.diagnostics.is_empty(), "{:?}", generic.diagnostics);
+    let mismatched = run(&format!(
+        "{source}fn pick<T: Source>(x: T) -> T::Item {{ x.take() }}\n\
+         fn main() {{\n    let n: i64 = pick(B {{ s: \"x\" }})\n}}\n"
     ));
     assert!(
-        ambiguous.diagnostics.iter().any(
-            |d| matches!(&d.error, TypeError::AmbiguousAssocItem { name, .. } if name == "Item")
-        ),
+        mismatched
+            .diagnostics
+            .iter()
+            .any(|d| matches!(&d.error, TypeError::TypeMismatch { .. })),
         "{:?}",
-        ambiguous.diagnostics
+        mismatched.diagnostics
     );
     let pinned = run(&format!(
         "{source}fn pick<T: Source<Item = i64>>(x: T) -> T::Item {{ x.take() + 1 }}\n"

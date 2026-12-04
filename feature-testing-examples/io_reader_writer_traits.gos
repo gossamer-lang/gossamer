@@ -1,0 +1,46 @@
+// A program type implements `io::Reader` and `io::Writer` as it implements a
+// trait of its own, and generic code reaches it through those bounds.
+
+use std::io
+
+struct Lines {
+    rest: Vec<String>
+}
+
+impl io::Reader for Lines {
+    fn read_line(&mut self) -> Option<String> {
+        if self.rest.is_empty() {
+            return None
+        }
+        Some(self.rest.remove(0).unwrap_or(""))
+    }
+}
+
+struct Sink {
+    text: String
+    writes: i64
+}
+
+impl io::Writer for Sink {
+    fn write(&mut self, text: String) -> i64 {
+        self.text += text
+        self.writes += 1
+        text.len()
+    }
+}
+
+fn copy_lines<R: io::Reader, W: io::Writer>(from: &mut R, to: &mut W) -> i64 {
+    let mut total = 0
+    while let Some(line) = from.read_line() {
+        total += to.write(line + "\n")
+    }
+    total
+}
+
+fn main() {
+    let mut source = Lines { rest: #["alpha", "beta", "gamma"] }
+    let mut sink = Sink { text: "", writes: 0 }
+    let bytes = copy_lines(&mut source, &mut sink)
+    print(sink.text)
+    println(f"{bytes} bytes in {sink.writes} writes, {source.rest.len()} left")
+}

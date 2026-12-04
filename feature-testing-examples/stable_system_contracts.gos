@@ -1,0 +1,33 @@
+// The Stable system and numeric modules answer their documented values and,
+// where an input has no answer, say so: a missing directory, a missing file,
+// an unparsable time or pattern, an empty sample, an empty choice, a broken
+// surrogate pair.
+
+use std::{env, errors, fs, math, math::rand, path, regex, time, unicode, utf16, utf8}
+
+fn main() -> Result<(), errors::Error> {
+    println(f"{env::set_current_dir("/no/such/directory/anywhere").is_err()}")
+    println(f"{fs::read_to_string("/no/such/file/anywhere").is_err()}")
+    let space: fs::DiskSpace = fs::disk_space(".")?
+    println(f"{space.total >= space.free} {space.free >= space.available} {space.total > 0}")
+    println(f"{fs::disk_space("/no/such/path/anywhere").is_err()}")
+    println(f"{path::prefixes("a/b/c")} {path::unique_prefixes("a/b\na/c\nd")}")
+    println(f"{path::file_name("a/b.txt"):?} {path::file_name("/"):?}")
+    let stamp: time::SystemTime = time::parse_rfc3339("2026-12-03T10:00:00Z")?
+    println(f"{time::format_rfc3339(stamp)} {time::parse_rfc3339("yesterday").is_err()}")
+    println(f"{time::parse("%Y-%m-%d", "2026-13-45").is_err()}")
+    println(f"{regex::new("a(b").is_err()} {regex::new("a(b)").is_ok()}")
+    let empty: Vec<f64> = #[]
+    println(f"{math::mean(empty):?} {math::mean(#[1.0, 2.0, 6.0]):?}")
+    println(f"{math::asin(1.0):.4} {math::acos(1.0):.4} {math::atan(1.0):.4} {math::log(8.0, 2.0):.4}")
+    println(f"{math::LOG2_E:.4} {math::LOG10_E:.4} {math::MAX_F64 > 1e300} {math::MIN_POSITIVE_F64 > 0.0}")
+    let rng = rand::from_os()?
+    let none: Vec<i64> = #[]
+    println(f"{rand::choose(rng, none):?} {rand::choose(rng, #[7]):?}")
+    println(f"{utf16::decode_surrogate_pair(0xD83D, 0xDE00):?} {utf16::decode_surrogate_pair(0x0041, 0x0042):?}")
+    let no_errors: Vec<errors::Error> = #[]
+    println(f"{errors::join(no_errors).is_none()} {errors::join(#[errors::new("a"), errors::new("b")]).is_some()}")
+    println(f"{unicode::is_nfkc("abc")} {unicode::is_nfkd("\u{FB01}")}")
+    println(f"{utf8::decode_rune("é!".bytes())} {utf8::decode_last_rune("!é".bytes())}")
+    Ok(())
+}

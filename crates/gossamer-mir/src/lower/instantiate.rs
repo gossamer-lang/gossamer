@@ -131,6 +131,7 @@ fn map_expr(expr: &mut HirExpr, map: &mut impl Instantiation) {
             name,
             args,
             owner,
+            ..
         } => {
             let template = receiver.ty;
             map_expr(receiver, map);

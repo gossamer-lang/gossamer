@@ -66,7 +66,12 @@ impl Level {
 /// Lints the default registry enables at `deny`: their findings are never
 /// what the code means, so a program that holds one is refused unless an
 /// item's `#[lint(allow(..))]` or `#[lint(warn(..))]` says otherwise.
-pub const DENY_BY_DEFAULT: &[&str] = &["signed_remainder", "unjoined_task"];
+pub const DENY_BY_DEFAULT: &[&str] = &["signed_remainder", "unjoined_task", "removed_std_item"];
+
+/// Lints whose findings are refused whatever a registry or a
+/// `#[lint(..)]` attribute says: a removed std item has no meaning left to
+/// keep, only a replacement to write.
+pub const ALWAYS_DENY: &[&str] = &["removed_std_item"];
 
 /// Registry mapping lint IDs to levels. The default registry has
 /// every day-one lint enabled at `warn`, and [`DENY_BY_DEFAULT`] at `deny`.
@@ -101,6 +106,9 @@ impl Registry {
 
     /// Overrides the level for `id`.
     pub fn set(&mut self, id: &'static str, level: Level) {
+        if ALWAYS_DENY.contains(&id) {
+            return;
+        }
         self.levels.insert(id, level);
     }
 
@@ -202,6 +210,7 @@ pub const DAY_ONE_LINTS: &[&str] = &[
     "counter_insert",
     "field_shorthand",
     "split_imports",
+    "removed_std_item",
     // Type-aware: reported from the checked program through [`leveled`].
     "unjoined_task",
     "lossy_cast",
@@ -230,7 +239,21 @@ pub const TYPED_LINTS: &[&str] = &[
     "day_duration",
     "undeclared_return_value",
     "option_rendered",
+    "removed_std_item",
 ];
+
+/// The calls and references of removed std items in `sf`, for the front end
+/// to report at the level [`ALWAYS_DENY`] fixes. The help names the
+/// replacement; `gos check --fix` writes it through [`fixes`], which has the
+/// source text to respell each call.
+#[must_use]
+pub fn removed_std_items(sf: &SourceFile) -> Vec<Finding> {
+    one_way::find("removed_std_item", sf, "")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|found| (found.span, found.message, Some(found.help)))
+        .collect()
+}
 
 /// Runs every enabled lint over `source_file` (parsed from `src`) and
 /// returns their diagnostics in deterministic order (lint code asc,
@@ -315,6 +338,9 @@ struct LintScope {
 
 /// The level the innermost enclosing item sets for `id`, when one does.
 fn scoped_level(scopes: &[LintScope], id: &str, span: Span) -> Option<Level> {
+    if ALWAYS_DENY.contains(&id) {
+        return Some(Level::Deny);
+    }
     scopes
         .iter()
         .filter(|scope| {
@@ -468,6 +494,7 @@ pub fn lint_code(id: &str) -> Code {
         "counter_insert" => Code("GL0076"),
         "field_shorthand" => Code("GL0077"),
         "split_imports" => Code("GL0078"),
+        "removed_std_item" => Code("GL0079"),
         "non_camel_case_types" => Code("GL0057"),
         "non_snake_case" => Code("GL0058"),
         "non_upper_case_globals" => Code("GL0059"),

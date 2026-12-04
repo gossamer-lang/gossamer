@@ -1,0 +1,128 @@
+// An `Option` or `Result` whose payload is a struct or a by-value enum is
+// held in a local as its discriminant beside the payload, with no heap copy.
+// Each shape below reads back what it was built from: a payload stored into a
+// field of a heap value, both arms of a `Result<T, T>`, counted fields
+// crossing returns and `?`, and a scalar `Option` answered on every turn of a
+// loop.
+
+use std::errors
+
+struct Pt {
+    x: i64
+    label: String
+}
+
+enum Tok {
+    Word(String)
+    Num(i64)
+}
+
+enum Node {
+    Leaf(i64)
+    Child(Option<Node>)
+    Named { name: String, tok: Option<Tok>, at: Option<Pt> }
+}
+
+fn named(name: String, tok: Tok, at: Pt) -> Node {
+    Node::Named { name: name, tok: Some(tok), at: Some(at) }
+}
+
+fn either(p: Pt, ok: bool) -> Result<Pt, Pt> {
+    if ok { Ok(p) } else { Err(p) }
+}
+
+fn side(t: Tok, ok: bool) -> Result<Tok, Tok> {
+    if ok { Ok(t) } else { Err(t) }
+}
+
+fn parse(s: String) -> Result<Pt, errors::Error> {
+    let n = s.to_i64().ok_or(errors::new(f"not a number: {s}"))?
+    Ok(Pt { x: n, label: f"n{n}" })
+}
+
+fn total(xs: [String]) -> Result<i64, errors::Error> {
+    let mut sum = 0
+    for s in xs {
+        let p = parse(s)?
+        sum += p.x + p.label.len()
+    }
+    Ok(sum)
+}
+
+fn find(i: i64) -> Option<Pt> {
+    if i % 4 == 0 { None } else { Some(Pt { x: i, label: f"p{i}" }) }
+}
+
+fn churn(n: i64) -> i64 {
+    let mut keep: Vec<Option<Pt>> = #[]
+    for i in 0..n {
+        keep.push(Some(Pt { x: i * 1000, label: f"junk{i}" }))
+    }
+    keep.len()
+}
+
+fn show(n: Node) -> String {
+    match n {
+        Node::Leaf(v) => f"leaf {v}"
+        Node::Child(c) => match c {
+            Some(inner) => "child " + show(inner)
+            None => "child none"
+        }
+        Node::Named { name, tok, at } => {
+            let t = match tok {
+                Some(Tok::Word(w)) => w
+                Some(Tok::Num(k)) => f"{k}"
+                None => "-"
+            }
+            let a = match at {
+                Some(p) => f"{p.x}/{p.label}"
+                None => "-"
+            }
+            f"{name} {t} {a}"
+        }
+    }
+}
+
+fn steps(limit: i64, step: i64) -> i64 {
+    let mut n = 0
+    let mut count = 0
+    while n < limit {
+        n = match n.checked_add(step) {
+            Some(x) => x
+            None => break
+        }
+        count += 1
+    }
+    count
+}
+
+fn main() {
+    let nodes = #[named(f"a{1}", Tok::Word(f"w{2}"), Pt { x: 3, label: f"l{3}" }), named("b", Tok::Num(5), Pt { x: 6, label: "six" }), Node::Child(Some(named("c", Tok::Word("deep"), Pt { x: 7, label: "seven" })))]
+    for round in 0..2 {
+        let _ = churn(150 + round)
+        for n in nodes {
+            println(show(n))
+        }
+    }
+    for ok in [true, false] {
+        match either(Pt { x: 9, label: f"e{9}" }, ok) {
+            Ok(p) => println(f"ok {p.x} {p.label}")
+            Err(p) => println(f"err {p.x} {p.label}")
+        }
+        match side(Tok::Word(f"s{ok}"), ok) {
+            Ok(Tok::Word(w)) => println(f"ok word {w}")
+            Err(Tok::Word(w)) => println(f"err word {w}")
+            Ok(Tok::Num(k)) | Err(Tok::Num(k)) => println(f"num {k}")
+        }
+    }
+    println(f"{total(["1", "22", "333"])} {total(["4", "five"])}")
+    let mut sum = 0
+    let mut labels = 0
+    for i in 0..1000 {
+        if let Some(p) = find(i) {
+            sum += p.x
+            labels += p.label.len()
+        }
+    }
+    println(f"{sum} {labels} {steps(1000, 7)} {steps(i64::MAX - 2, i64::MAX / 3)}")
+}

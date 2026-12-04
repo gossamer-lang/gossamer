@@ -1131,6 +1131,7 @@ fn param_count(tcx: &TyCtxt, body: &Body) -> usize {
     fn visit(tcx: &TyCtxt, ty: Ty, highest: &mut usize) {
         match tcx.kind_of(ty) {
             TyKind::Param { idx, .. } => *highest = (*highest).max(idx.0 as usize + 1),
+            TyKind::Projection { base, .. } => visit(tcx, *base, highest),
             TyKind::Ref { inner, .. }
             | TyKind::Vec(inner)
             | TyKind::Slice(inner)

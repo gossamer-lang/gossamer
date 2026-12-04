@@ -798,7 +798,7 @@ enum Command {
         /// Optional glob filter on the qualified path (`std::http::*`).
         #[arg(long)]
         filter: Option<String>,
-        /// Optional status filter (`stable` / `shipped` / `experimental` / `planned` / `removed`).
+        /// Optional status filter (`stable` / `experimental` / `deprecated`).
         #[arg(long)]
         status: Option<String>,
         /// Override the JSON sidecar path. Defaults to
@@ -1652,7 +1652,7 @@ fn dispatch_feature_status(
         .ok_or_else(|| anyhow::anyhow!("unknown --format: {format} (table|json|markdown)"))?;
     let status = match status {
         Some(tag) => Some(gossamer_std::manifest::Status::parse(tag).ok_or_else(|| {
-            anyhow::anyhow!("unknown --status: {tag} (stable|shipped|experimental|planned|removed)")
+            anyhow::anyhow!("unknown --status: {tag} (stable|experimental|deprecated)")
         })?),
         None => None,
     };

@@ -20,6 +20,11 @@ use crate::naming;
 /// Dispatches on the lint id and returns the findings from that
 /// specific pass. Used by [`crate::run`].
 pub(crate) fn run_lint(id: &str, sf: &SourceFile, src: &str) -> Vec<Finding> {
+    // The front end reports these for every command that compiles the
+    // program ([`crate::removed_std_items`]); here they would be reported twice.
+    if crate::ALWAYS_DENY.contains(&id) {
+        return Vec::new();
+    }
     if let Some(found) = crate::one_way::find(id, sf, src) {
         return found
             .into_iter()

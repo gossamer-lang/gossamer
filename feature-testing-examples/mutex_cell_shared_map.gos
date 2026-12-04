@@ -1,0 +1,56 @@
+// Goroutines that share one `sync::MutexCell<Map<i64, S>>` and take values
+// out and put them back reach the same map and the same struct values. The
+// cell's value is published to every goroutine, so each update counts what
+// it shares with the value it replaces atomically, and nothing is freed
+// while another goroutine still holds it.
+
+use std::sync::MutexCell
+
+struct S { serial: i64, tag: String }
+
+fn take(cell: MutexCell<Map<i64, S>>, k: i64) -> Option<S> {
+    let mut out = None
+    cell.update(|mut m| {
+        out = m.remove(k)
+        m
+    })
+    out
+}
+
+fn put(cell: MutexCell<Map<i64, S>>, k: i64, v: S) -> () {
+    cell.update(|mut m| {
+        m[k] = v
+        m
+    })
+}
+
+fn work(cell: MutexCell<Map<i64, S>>, base: i64) -> i64 {
+    let mut done = 0
+    for i in 0..3000 {
+        let k = base + i
+        put(cell, k, S { serial: i, tag: f"t{i}" })
+        if let Some(s) = take(cell, k) && s.tag == f"t{i}" {
+            done += s.serial - i + 1
+        }
+        if i % 100 == 0 {
+            put(cell, k, S { serial: i, tag: "kept" })
+        }
+    }
+    done
+}
+
+fn main() {
+    let cell: MutexCell<Map<i64, S>> = MutexCell::new({})
+    let _ = cohort {
+        let a = spawn(|| work(cell, 0))
+        let b = spawn(|| work(cell, 100000))
+        let c = spawn(|| work(cell, 200000))
+        println(f"{a.join().unwrap_or(-1)} {b.join().unwrap_or(-1)} {c.join().unwrap_or(-1)}")
+    }
+    let held = cell.get()
+    let mut kept = 0
+    for (k, v) in held {
+        if v.tag == "kept" { kept += 1 }
+    }
+    println(f"kept {kept} of {held.len()}")
+}

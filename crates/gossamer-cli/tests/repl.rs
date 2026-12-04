@@ -1973,9 +1973,9 @@ fn repl_constructs_unit_and_empty_named_structs_with_unit_like_syntax() {
          bare_empty\n",
     );
     assert!(out.success, "REPL should remain live: {}", out.stderr);
-    assert!(out.stdout.contains("Unit {  }"), "{}", out.stdout);
-    assert!(out.stdout.contains("Unit {  }"), "{}", out.stdout);
-    assert!(out.stdout.contains("Empty {  }"), "{}", out.stdout);
+    assert!(out.stdout.contains("Unit {}"), "{}", out.stdout);
+    assert!(out.stdout.contains("Unit {}"), "{}", out.stdout);
+    assert!(out.stdout.contains("Empty {}"), "{}", out.stdout);
     assert!(
         out.stderr
             .contains("struct `Unit` must be constructed with braces"),

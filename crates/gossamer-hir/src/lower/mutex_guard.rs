@@ -100,6 +100,7 @@ impl Lowerer<'_> {
                 name: Ident::new("unlock"),
                 args: Vec::new(),
                 owner: Some(Ident::new(GUARD_TYPE)),
+                bound_trait: None,
             },
         };
         let defer = HirStmt {

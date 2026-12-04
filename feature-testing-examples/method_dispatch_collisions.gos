@@ -15,5 +15,5 @@ fn main() {
     println("{}", s.contains("wor"))  // String contains: true
     println("{}", v.contains("b"))   // Vec contains: true
     println("{}", v.join(","))        // Vec<String> join -> a,b,c
-    println("{}", strings::join(v, "/"))
+    println("{}", v.join("/"))
 }

@@ -4,5 +4,6 @@
 #![forbid(unsafe_code)]
 
 pub mod json;
+pub mod retired_std;
 pub mod text;
 pub mod xml;

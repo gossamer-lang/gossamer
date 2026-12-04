@@ -72,15 +72,6 @@ pub(crate) fn install_database_sql(globals: &mut Vec<(&'static str, Value)>) {
         ("__gos_sql_row_get_text_raw", builtin_sql_row_get_text_raw),
         ("__gos_sql_row_get_blob_raw", builtin_sql_row_get_blob_raw),
         ("__gos_sql_row_width_raw", builtin_sql_row_width_raw),
-        ("__gos_sql_tx_savepoint_raw", builtin_sql_tx_savepoint_raw),
-        (
-            "__gos_sql_tx_release_savepoint_raw",
-            builtin_sql_tx_release_savepoint_raw,
-        ),
-        (
-            "__gos_sql_tx_rollback_to_savepoint_raw",
-            builtin_sql_tx_rollback_to_savepoint_raw,
-        ),
         (
             "__gos_sql_conn_copy_out_take_raw",
             builtin_sql_conn_copy_out_take_raw,
@@ -237,27 +228,6 @@ fn builtin_sql_row_get_blob_raw(args: &[Value]) -> RuntimeResult<Value> {
 
 fn builtin_sql_row_width_raw(args: &[Value]) -> RuntimeResult<Value> {
     Ok(Value::Int(sql_core::sql_row_width(arg_i64(args, 0))))
-}
-
-fn builtin_sql_tx_savepoint_raw(args: &[Value]) -> RuntimeResult<Value> {
-    Ok(Value::Int(sql_core::sql_tx_savepoint(
-        arg_i64(args, 0),
-        &arg_str(args, 1),
-    )))
-}
-
-fn builtin_sql_tx_release_savepoint_raw(args: &[Value]) -> RuntimeResult<Value> {
-    Ok(Value::Int(sql_core::sql_tx_release_savepoint(
-        arg_i64(args, 0),
-        &arg_str(args, 1),
-    )))
-}
-
-fn builtin_sql_tx_rollback_to_savepoint_raw(args: &[Value]) -> RuntimeResult<Value> {
-    Ok(Value::Int(sql_core::sql_tx_rollback_to_savepoint(
-        arg_i64(args, 0),
-        &arg_str(args, 1),
-    )))
 }
 
 fn builtin_sql_conn_copy_out_take_raw(args: &[Value]) -> RuntimeResult<Value> {

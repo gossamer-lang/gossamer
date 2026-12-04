@@ -12,58 +12,58 @@ use std::{errors, iter, option, result}
 fn result_family() {
     let ok: Result<i64, errors::Error> = Ok(2)
     let bad: Result<i64, errors::Error> = Err(errors::new("boom"))
-    let mapped = ok |> |v| result::map(v, |x: i64| x * 3) |> |v| result::unwrap_or(v, 0)
+    let mapped = ok |> |v| v.map(|x: i64| x * 3) |> |v| v.unwrap_or(0)
     let remapped = bad
-        |> |v| result::map_err(v, |e: errors::Error| errors::wrap(e, "outer"))
-        |> |v| result::unwrap_or_else(v, |e: errors::Error| {
+        |> |v| v.map_err(|e: errors::Error| errors::wrap(e, "outer"))
+        |> |v| v.unwrap_or_else(|e: errors::Error| {
             println("result map_err+unwrap_or_else {e}")
         })
     let _ = remapped
-    let chained = ok |> |v| result::and_then(v, |x: i64| Ok(x + 10)) |> |v| result::unwrap_or(v, 0)
-    let recovered = bad |> |v| result::or_else(v, |_e: errors::Error| Ok(7)) |> |v| result::unwrap_or(v, 0)
+    let chained = ok |> |v| v.and_then(|x: i64| Ok(x + 10)) |> |v| v.unwrap_or(0)
+    let recovered = bad |> |v| v.or_else(|_e: errors::Error| Ok(7)) |> |v| v.unwrap_or(0)
     println("result map {mapped} and_then {chained} or_else {recovered}")
-    let some_ok = ok |> result::ok
-    let some_err = bad |> result::err
+    let some_ok = ok.ok()
+    let some_err = bad.err()
     println(
         "result ok_some {} err_some {} is_ok {} is_err {}"
-        some_ok |> option::is_some
-        some_err |> option::is_some
-        ok |> result::is_ok
-        bad |> result::is_err
+        some_ok.is_some()
+        some_err.is_some()
+        ok.is_ok()
+        bad.is_err()
     )
 }
 
 fn option_family() {
     let a: Option<i64> = Some(3)
     let none: Option<i64> = None
-    let mapped = a |> |v| option::map(v, |x: i64| x + 1) |> |v| option::unwrap_or(v, 0)
-    let chained = a |> |v| option::and_then(v, |x: i64| if x > 1 { Some(x * 10) } else { None })
-        |> |v| option::unwrap_or(v, 0)
-    let kept = a |> |v| option::filter(v, |x: i64| x % 2 != 0) |> |v| option::unwrap_or(v, 0)
-    let ored = none |> |v| option::or(v, Some(5)) |> |v| option::unwrap_or(v, 0)
-    let lazy = none |> |v| option::or_else(v, || Some(6)) |> |v| option::unwrap_or(v, 0)
-    let fallback = none |> |v| option::unwrap_or_else(v, || 9)
+    let mapped = a |> |v| v.map(|x: i64| x + 1) |> |v| v.unwrap_or(0)
+    let chained = a |> |v| v.and_then(|x: i64| if x > 1 { Some(x * 10) } else { None })
+        |> |v| v.unwrap_or(0)
+    let kept = a |> |v| v.filter(|x: i64| x % 2 != 0) |> |v| v.unwrap_or(0)
+    let ored = none |> |v| v.or(Some(5)) |> |v| v.unwrap_or(0)
+    let lazy = none |> |v| v.or_else(|| Some(6)) |> |v| v.unwrap_or(0)
+    let fallback = none |> |v| v.unwrap_or_else(|| 9)
     println("option map {mapped} and_then {chained} filter {kept} or {ored} or_else {lazy} unwrap_or_else {fallback}")
-    let direct = a |> option::unwrap
-    let expected = a |> |v| option::expect(v, "present")
-    let err_default = none |> |v| option::ok_or(v, 12) |> |v| result::unwrap_or(v, 99)
-    let lazy_err_default = none |> |v| option::ok_or_else(v, || 14) |> |v| result::unwrap_or(v, 99)
+    let direct = a.unwrap()
+    let expected = a |> |v| v.expect("present")
+    let err_default = none |> |v| v.ok_or(12) |> |v| v.unwrap_or(99)
+    let lazy_err_default = none |> |v| v.ok_or_else(|| 14) |> |v| v.unwrap_or(99)
     println("option unwrap {direct} expect {expected} ok_or {err_default} ok_or_else {lazy_err_default}")
-    let pair = a |> |v| option::zip(v, Some(4))
+    let pair = a |> |v| v.zip(Some(4))
     let nested: Option<Option<i64>> = Some(Some(8))
-    let flat = nested |> option::flatten |> |v| option::unwrap_or(v, 0)
+    let flat = nested.flatten() |> |v| v.unwrap_or(0)
     let mut zip_sum = 0
     if let Some((x, y)) = pair {
         zip_sum = x + y
     }
     let mut iter_count = 0
-    for _v in a |> option::iter {
+    for _v in a.iter() {
         iter_count += 1
     }
     println(
         "option zip {zip_sum} flatten {flat} iter {iter_count} is_some {} is_none {}"
-        a |> option::is_some
-        none |> option::is_none
+        a.is_some()
+        none.is_none()
     )
 }
 
@@ -90,7 +90,7 @@ fn iter_transforms() {
 fn iter_reductions() {
     let xs = #[1, 2, 3, 4]
     let folded = xs |> |v| iter::fold(v, 100, |acc: i64, x: i64| acc + x)
-    let reduced = xs |> |v| iter::reduce(v, |a: i64, b: i64| a * b) |> |v| option::unwrap_or(v, 0)
+    let reduced = xs |> |v| iter::reduce(v, |a: i64, b: i64| a * b) |> |v| v.unwrap_or(0)
     let sq = xs |> |v| iter::sum_by(v, |x: i64| x * x)
     let prod = #[2, 3] |> |v| iter::product_by(v, |x: i64| x + 1)
     let parity_counts = xs |> |v| iter::count_by(v, |x: i64| x % 2)
@@ -109,10 +109,10 @@ fn iter_reductions() {
 
 fn iter_searches() {
     let xs = #[3, 1, 4, 1, 5]
-    let found = xs |> |v| iter::find(v, |x: i64| x > 3) |> |v| option::unwrap_or(v, 0)
-    let pos = xs |> |v| iter::position(v, |x: i64| x == 4) |> |v| option::unwrap_or(v, 0 - 1)
+    let found = xs |> |v| iter::find(v, |x: i64| x > 3) |> |v| v.unwrap_or(0)
+    let pos = xs |> |v| iter::position(v, |x: i64| x == 4) |> |v| v.unwrap_or(0 - 1)
     let fmapped = xs |> |v| iter::find_map(v, |x: i64| if x > 3 { Some(x * 100) } else { None })
-        |> |v| option::unwrap_or(v, 0)
+        |> |v| v.unwrap_or(0)
     println("iter find {found} position {pos} find_map {fmapped}")
     let prefix = xs |> |v| iter::take_while(v, |x: i64| x >= 1)
     let mut take_sum = 0
@@ -131,10 +131,10 @@ fn iter_orderings() {
         "iter sort_by {} {} {} sort_by_key {} {} {}"
         asc[0], asc[1], asc[2], by_key[0], by_key[1], by_key[2]
     )
-    let lo = xs |> |v| iter::min_by(v, |a: i64, b: i64| a - b) |> |v| option::unwrap_or(v, 0)
-    let hi = xs |> |v| iter::max_by(v, |a: i64, b: i64| a - b) |> |v| option::unwrap_or(v, 0)
-    let lo_key = xs |> |v| iter::min_by_key(v, |x: i64| 0 - x) |> |v| option::unwrap_or(v, 0)
-    let hi_key = xs |> |v| iter::max_by_key(v, |x: i64| 0 - x) |> |v| option::unwrap_or(v, 0)
+    let lo = xs |> |v| iter::min_by(v, |a: i64, b: i64| a - b) |> |v| v.unwrap_or(0)
+    let hi = xs |> |v| iter::max_by(v, |a: i64, b: i64| a - b) |> |v| v.unwrap_or(0)
+    let lo_key = xs |> |v| iter::min_by_key(v, |x: i64| 0 - x) |> |v| v.unwrap_or(0)
+    let hi_key = xs |> |v| iter::max_by_key(v, |x: i64| 0 - x) |> |v| v.unwrap_or(0)
     println("iter min_by {lo} max_by {hi} min_by_key {lo_key} max_by_key {hi_key}")
 }
 

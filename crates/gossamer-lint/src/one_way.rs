@@ -85,11 +85,13 @@ pub(crate) fn find(id: &str, sf: &SourceFile, src: &str) -> Option<Vec<Respellin
         "counter_insert" => Kind::CounterInsert,
         "field_shorthand" => Kind::FieldShorthand,
         "split_imports" => return Some(split_imports(sf, src)),
+        "removed_std_item" => Kind::RemovedStdItem,
         _ => return None,
     };
     let mut finder = Finder {
         kind,
         src,
+        std_paths: std_path_bindings(sf),
         bindings: StdBindings::of(sf),
         declared: declared_names(sf),
         reported: Vec::new(),
@@ -108,6 +110,7 @@ enum Kind {
     QualifiedMethodCall,
     CounterInsert,
     FieldShorthand,
+    RemovedStdItem,
 }
 
 /// The local names a file's imports bind to the std modules these lints
@@ -213,6 +216,9 @@ fn declared_names(sf: &SourceFile) -> HashSet<String> {
 struct Finder<'a> {
     kind: Kind,
     src: &'a str,
+    /// Each name the file's `use std::..` imports bind, with the std path it
+    /// names.
+    std_paths: Vec<(String, String)>,
     bindings: StdBindings,
     declared: HashSet<String>,
     /// Spans already reported, whose insides a rewrite of the whole covers.
@@ -265,12 +271,17 @@ impl Finder<'_> {
     /// spelling when it has one, else its own text, parenthesised where a
     /// method call cannot follow it directly.
     fn receiver(&self, expr: &Expr) -> String {
-        if let Some(rewritten) = self.iter_rewrite(expr) {
+        if !self.src.is_empty()
+            && let Some(rewritten) = self.iter_rewrite(expr)
+        {
             return rewritten;
         }
-        let own = text(self.src, expr.span);
+        if let Some(rewritten) = self.removed_rewrite(expr) {
+            return rewritten;
+        }
+        let own = self.expr_text(expr);
         if is_postfix_operand(expr) {
-            own.to_string()
+            own
         } else {
             format!("({own})")
         }
@@ -278,9 +289,24 @@ impl Finder<'_> {
 
     fn args_text(&self, args: &[Expr]) -> String {
         args.iter()
-            .map(|arg| text(self.src, arg.span).to_string())
+            .map(|arg| {
+                self.removed_rewrite(arg)
+                    .unwrap_or_else(|| self.expr_text(arg))
+            })
             .collect::<Vec<_>>()
             .join(", ")
+    }
+
+    /// `expr` as the source spells it, or as the printer renders it when the
+    /// pass runs without the source text.
+    fn expr_text(&self, expr: &Expr) -> String {
+        if self.src.is_empty() {
+            let mut printer = gossamer_ast::Printer::new();
+            printer.print_expr(expr);
+            printer.finish()
+        } else {
+            text(self.src, expr.span).to_string()
+        }
     }
 
     /// The `iter::` function a path names, when it names one through the
@@ -756,9 +782,186 @@ impl Visitor for Finder<'_> {
             Kind::EmptyCollectionNew => self.check_empty_new(expr),
             Kind::QualifiedMethodCall => self.check_qualified(expr),
             Kind::FieldShorthand => self.check_field_shorthand(expr),
+            Kind::RemovedStdItem => self.check_removed(expr),
             Kind::CounterInsert => {}
         }
         walk_expr(self, expr);
+    }
+}
+
+/// Each name a file's `use std::..` declarations bind, with the full std path
+/// it names: `use std::{strings, option::map as omap}` binds `strings` to
+/// `std::strings` and `omap` to `std::option::map`.
+fn std_path_bindings(sf: &SourceFile) -> Vec<(String, String)> {
+    let mut out = vec![("std".to_string(), "std".to_string())];
+    for decl in &sf.uses {
+        let UseTarget::Module(path) = &decl.target else {
+            continue;
+        };
+        let base: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
+        if base.first() != Some(&"std") {
+            continue;
+        }
+        if let Some(entries) = &decl.list {
+            for entry in entries {
+                let mut full = base.clone();
+                full.extend(entry.prefix.iter().map(|s| s.name.as_str()));
+                full.push(entry.name.name.as_str());
+                let bound = entry.alias.as_ref().unwrap_or(&entry.name);
+                out.push((bound.name.clone(), full.join("::")));
+            }
+        } else {
+            let bound = decl
+                .alias
+                .as_ref()
+                .map(|a| a.name.clone())
+                .or_else(|| base.last().map(|last| (*last).to_string()));
+            if let Some(bound) = bound {
+                out.push((bound, base.join("::")));
+            }
+        }
+    }
+    out
+}
+
+impl Finder<'_> {
+    /// The full std path `path` names through the file's imports, or `None`
+    /// for a path that does not start at a std import.
+    fn std_path(&self, path: &gossamer_ast::PathExpr) -> Option<String> {
+        let (head, rest) = path.segments.split_first()?;
+        let (_, base) = self
+            .std_paths
+            .iter()
+            .find(|(name, _)| *name == head.name.name)?;
+        if self.declared.contains(head.name.name.as_str()) && base != "std" {
+            return None;
+        }
+        let mut full = base.clone();
+        for segment in rest {
+            full.push_str("::");
+            full.push_str(&segment.name.name);
+        }
+        Some(full)
+    }
+
+    /// A call or a reference naming a [`gossamer_core::retired_std::RETIRED_ITEMS`]
+    /// entry, with the call respelled as its replacement.
+    fn check_removed(&mut self, expr: &Expr) {
+        // `x |> retired` passes `x` as the one argument.
+        let piped;
+        let (path, args) = match &expr.kind {
+            ExprKind::Call { callee, args } => match &callee.kind {
+                ExprKind::Path(path) => (path, Some(args.as_slice())),
+                _ => return,
+            },
+            ExprKind::Binary {
+                op: BinaryOp::PipeGt,
+                lhs,
+                rhs,
+            } => match &rhs.kind {
+                ExprKind::Path(path) => {
+                    piped = [(**lhs).clone()];
+                    (path, Some(&piped[..]))
+                }
+                _ => return,
+            },
+            ExprKind::Path(path) => (path, None),
+            _ => return,
+        };
+        let Some(full) = self.std_path(path) else {
+            return;
+        };
+        let Some(retired) = gossamer_core::retired_std::retired_item(&full) else {
+            return;
+        };
+        let short = full.strip_prefix("std::").unwrap_or(&full);
+        let rewritten = args.and_then(|args| self.respell(retired, args));
+        let help = rewritten.as_ref().map_or_else(
+            || replacement_shape(retired),
+            |text| format!("write `{text}`"),
+        );
+        // A fix edits the source text, so a pass without it offers none.
+        let fix = rewritten.filter(|_| !self.src.is_empty());
+        self.report(
+            expr.span,
+            format!("`{short}` was removed: it is a second spelling of another"),
+            help,
+            fix,
+        );
+    }
+
+    /// The replacement spelling of `expr` when it is a call of a removed std
+    /// item, so a removed call nested in another is respelled with it.
+    fn removed_rewrite(&self, expr: &Expr) -> Option<String> {
+        if self.kind != Kind::RemovedStdItem {
+            return None;
+        }
+        let (path, args): (&gossamer_ast::PathExpr, Vec<Expr>) = match &expr.kind {
+            ExprKind::Call { callee, args } => match &callee.kind {
+                ExprKind::Path(path) => (path, args.clone()),
+                _ => return None,
+            },
+            ExprKind::Binary {
+                op: BinaryOp::PipeGt,
+                lhs,
+                rhs,
+            } => match &rhs.kind {
+                ExprKind::Path(path) => (path, vec![(**lhs).clone()]),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let retired = gossamer_core::retired_std::retired_item(&self.std_path(path)?)?;
+        let text = self.respell(retired, &args)?;
+        Some(text)
+    }
+
+    /// `retired`'s rewrite with the call's arguments in place of `$0`,
+    /// `$rest`, and `$all`; `None` when the rewrite needs a first argument the
+    /// call lacks, or names a module the file does not import.
+    fn respell(
+        &self,
+        retired: &gossamer_core::retired_std::RetiredItem,
+        args: &[Expr],
+    ) -> Option<String> {
+        let template = retired.rewrite;
+        let first = match args.first() {
+            Some(first) => match (&first.kind, retired.receiver_ty) {
+                (ExprKind::Literal(Literal::Int(_)), Some(ty))
+                    if self
+                        .expr_text(first)
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == '_') =>
+                {
+                    format!("{}{ty}", self.expr_text(first))
+                }
+                _ => self.receiver(first),
+            },
+            None if template.contains("$0") => return None,
+            None => String::new(),
+        };
+        let rest = self.args_text(args.get(1..).unwrap_or(&[]));
+        let all = self.args_text(args);
+        let template = self.bound_template(template)?;
+        Some(
+            template
+                .replace("$rest", &rest)
+                .replace("$all", &all)
+                .replace("$0", &first),
+        )
+    }
+
+    /// `template` with a leading `std::module::` path written through the
+    /// name the file binds that module to; `None` when the file binds it to
+    /// none, since a rewrite cannot add the import it would need.
+    fn bound_template(&self, template: &str) -> Option<String> {
+        if !template.starts_with("std::") {
+            return Some(template.to_string());
+        }
+        let call_path = template.split('(').next().unwrap_or(template);
+        let (module, item) = call_path.rsplit_once("::")?;
+        let (name, _) = self.std_paths.iter().find(|(_, path)| path == module)?;
+        Some(format!("{name}::{item}{}", &template[call_path.len()..]))
     }
 }
 
@@ -889,4 +1092,22 @@ fn group_close(src: &str, after: u32) -> Option<u32> {
     let rest = src.get(after as usize..)?;
     let close = rest.find('}')?;
     u32::try_from(after as usize + close + 1).ok()
+}
+
+/// The help naming `retired`'s replacement when no call of it can be
+/// respelled: a bare reference, or a module the file does not import.
+fn replacement_shape(retired: &gossamer_core::retired_std::RetiredItem) -> String {
+    let shape = retired
+        .rewrite
+        .replace("$rest", "..")
+        .replace("$all", "..")
+        .replace("std::", "");
+    if shape.contains("$0") {
+        format!(
+            "pass a closure calling its replacement: `|x| {}`",
+            shape.replace("$0", "x")
+        )
+    } else {
+        format!("call its replacement, `{shape}`")
+    }
 }

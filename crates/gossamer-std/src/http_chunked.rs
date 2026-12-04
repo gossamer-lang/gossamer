@@ -377,33 +377,20 @@ impl<W: Write> Write for ChunkedWriter<W> {
     }
 }
 
-/// One-shot encode helper: wraps `payload` in chunked
-/// transfer-encoding bytes. Emits exactly one data chunk plus
-/// the terminating zero-chunk, suitable for `Transfer-Encoding:
-/// chunked` HTTP/1.1 bodies. The Gossamer surface bridges to
-/// this rather than to the streaming `ChunkedWriter` because
-/// the Gossamer language doesn't expose `Write` traits.
+/// One-shot encode helper: `payload` framed as a chunked body, one data
+/// chunk then the last chunk ([`gossamer_runtime::codec::chunked::encode`],
+/// which every tier uses).
 #[must_use]
 pub fn encode_one(payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 32);
-    let header = format!("{:x}\r\n", payload.len());
-    out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(payload);
-    out.extend_from_slice(b"\r\n0\r\n\r\n");
-    out
+    gossamer_runtime::codec::chunked::encode(payload)
 }
 
-/// One-shot decode helper: parses a complete chunked body
-/// (including the terminating zero-chunk) and returns the
-/// concatenated payload bytes. Trailers, if any, are discarded
-/// - callers needing them should use `ChunkedReader` directly.
+/// One-shot decode helper: the data of a complete chunked body, chunk
+/// extensions and trailers skipped
+/// ([`gossamer_runtime::codec::chunked::decode`], which every tier uses).
 pub fn decode_all(payload: &[u8]) -> io::Result<Vec<u8>> {
-    use std::io::Read;
-    let cursor = std::io::BufReader::new(payload);
-    let mut reader = ChunkedReader::new(cursor);
-    let mut out = Vec::with_capacity(payload.len());
-    reader.read_to_end(&mut out)?;
-    Ok(out)
+    gossamer_runtime::codec::chunked::decode(payload)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed chunked body"))
 }
 
 impl<W: Write> Drop for ChunkedWriter<W> {

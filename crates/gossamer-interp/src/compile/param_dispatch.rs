@@ -360,6 +360,7 @@ fn sites(decl: &HirFn, tcx: &TyCtxt) -> Vec<Site> {
             name,
             args,
             owner,
+            ..
         } => {
             // The impl the checker resolved the call to, or else the one the
             // receiver's own type names, which is the impl a method call on
@@ -399,6 +400,7 @@ fn param_positions(template: &HirFn, tcx: &TyCtxt) -> usize {
     fn visit_ty(tcx: &TyCtxt, ty: Ty, highest: &mut usize) {
         match tcx.kind_of(ty) {
             TyKind::Param { idx, .. } => *highest = (*highest).max(idx.0 as usize + 1),
+            TyKind::Projection { base, .. } => visit_ty(tcx, *base, highest),
             TyKind::Ref { inner, .. }
             | TyKind::Vec(inner)
             | TyKind::Slice(inner)
@@ -530,7 +532,7 @@ fn computes_on_param(decl: &HirFn, tcx: &TyCtxt) -> bool {
 /// Whether `ty` names a type parameter anywhere in its structure.
 pub(crate) fn mentions_param(tcx: &TyCtxt, ty: Ty) -> bool {
     match tcx.kind_of(ty) {
-        TyKind::Param { .. } => true,
+        TyKind::Param { .. } | TyKind::Projection { .. } => true,
         TyKind::Ref { inner, .. }
         | TyKind::Vec(inner)
         | TyKind::Slice(inner)

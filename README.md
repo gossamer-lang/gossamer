@@ -254,7 +254,7 @@ with a receiver already chains, and the method chain is the shorter
 spelling - the two mix freely:
 
 ```gossamer
-use std::{iter, strings}
+use std::strings
 
 fn double(x: i64) -> i64 { x * 2 }
 fn add(a: i64, b: i64) -> i64 { a + b }
@@ -268,11 +268,10 @@ fn main() {
     println(f"arithmetic: {n}")
 
     // A method chain is an ordinary operand, so it can feed a pipe.
-    let words = "  Hello  World  ".to_lowercase()
-        |> strings::split_whitespace
-        |> iter::count
+    let quoted = "  Hello  World  ".trim().to_lowercase()
+        |> strings::shell_quote
 
-    println(f"words: {words}")
+    println(f"quoted: {quoted}")
 }
 ```
 

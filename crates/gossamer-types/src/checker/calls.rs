@@ -1009,6 +1009,10 @@ impl TypeChecker<'_> {
             if let Some((def, vars, _)) = &inst {
                 self.check_trait_bounds(*def, vars, callee.span);
                 self.check_descriptor_arguments(*def, args);
+                // The arguments have fixed the call's type variables, so a
+                // projection in the result reaches the impl that pins it.
+                let output = self.deep_resolve(sig.output);
+                sig.output = output;
             }
             return Some(sig.output);
         }

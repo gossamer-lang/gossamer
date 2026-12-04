@@ -506,22 +506,64 @@ fn apply_suggestions(
         }
     }
 
-    let current = crate::paths::read_source(file)?;
-    let lint_fixes = lint_fixes_for(file, &current);
-    if !lint_fixes.is_empty() {
-        let candidate = gossamer_lint::apply_fixes(&current, &lint_fixes);
-        if candidate != current {
-            let baseline = recheck(file);
-            fs::write(file, &candidate).map_err(|e| friendly_io_error(e, file))?;
-            if recheck(file) <= baseline {
-                applied += lint_fixes.len();
-                *edited.entry(file.to_path_buf()).or_default() += lint_fixes.len();
-            } else {
-                fs::write(file, &current).map_err(|e| friendly_io_error(e, file))?;
-            }
+    // A rewrite can carry another fixable call inside it, written as it
+    // stood (a removed call in a closure passed to a removed call), so the
+    // fixes repeat until a pass changes nothing.
+    loop {
+        let current = crate::paths::read_source(file)?;
+        let lint_fixes = lint_fixes_for(file, &current);
+        if lint_fixes.is_empty() {
+            break;
         }
+        let candidate = gossamer_lint::apply_fixes(&current, &lint_fixes);
+        if candidate == current {
+            break;
+        }
+        let baseline = recheck(file);
+        fs::write(file, &candidate).map_err(|e| friendly_io_error(e, file))?;
+        let kept = if recheck(file) <= baseline {
+            lint_fixes.len()
+        } else {
+            // One rewrite that does not fit where it lands sinks the
+            // batch; each of the others still stands on its own.
+            fs::write(file, &current).map_err(|e| friendly_io_error(e, file))?;
+            apply_lint_fixes_one_by_one(file)?
+        };
+        if kept == 0 {
+            break;
+        }
+        applied += kept;
+        *edited.entry(file.to_path_buf()).or_default() += kept;
     }
     Ok(applied)
+}
+
+/// Applies the lint fixes of `file` one at a time, keeping each that does
+/// not make the file check worse, and answers how many were kept. Fixes are
+/// recomputed after each kept one, since an edit moves the spans after it.
+fn apply_lint_fixes_one_by_one(file: &Path) -> Result<usize> {
+    let mut kept = 0;
+    let mut skip = 0;
+    loop {
+        let current = crate::paths::read_source(file)?;
+        let fixes = lint_fixes_for(file, &current);
+        let Some(fix) = fixes.get(skip) else {
+            return Ok(kept);
+        };
+        let candidate = gossamer_lint::apply_fixes(&current, std::slice::from_ref(fix));
+        if candidate == current {
+            skip += 1;
+            continue;
+        }
+        let baseline = recheck(file);
+        fs::write(file, &candidate).map_err(|e| friendly_io_error(e, file))?;
+        if recheck(file) <= baseline {
+            kept += 1;
+        } else {
+            fs::write(file, &current).map_err(|e| friendly_io_error(e, file))?;
+            skip += 1;
+        }
+    }
 }
 
 /// `path` written the way the caller named the unit: relative to the

@@ -1008,7 +1008,7 @@ impl<'a> Builder<'a> {
         self.emit_assign(
             Place::local(elem_bytes),
             Rvalue::Use(Operand::Const(ConstValue::Int(i128::from(
-                self.type_slot_bytes(pair_ty).max(1),
+                self.elem_bytes_of(pair_ty).max(1),
             )))),
             span,
         );
@@ -1185,7 +1185,7 @@ impl<'a> Builder<'a> {
         self.emit_assign(
             Place::local(elem_bytes),
             Rvalue::Use(Operand::Const(ConstValue::Int(i128::from(
-                self.type_slot_bytes(pair_ty).max(1),
+                self.elem_bytes_of(pair_ty).max(1),
             )))),
             span,
         );

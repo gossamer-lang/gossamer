@@ -12,17 +12,17 @@ fn ok_float() -> Result<f64, String> { Ok(2.5) }
 fn err_float() -> Result<f64, String> { Err("nope") }
 
 fn main() {
-    println("{}", ok_int() |> |v| result::unwrap_or(v, -1))
-    println("{}", err_int() |> |v| result::unwrap_or(v, -1))
-    println("{}", ok_str() |> |v| result::unwrap_or(v, "fallback"))
-    println("{}", err_str() |> |v| result::unwrap_or(v, "fallback"))
-    println("{}", ok_float() |> |v| result::unwrap_or(v, 0.5))
-    println("{}", err_float() |> |v| result::unwrap_or(v, 0.5))
+    println("{}", ok_int() |> |v| v.unwrap_or(-1))
+    println("{}", err_int() |> |v| v.unwrap_or(-1))
+    println("{}", ok_str() |> |v| v.unwrap_or("fallback"))
+    println("{}", err_str() |> |v| v.unwrap_or("fallback"))
+    println("{}", ok_float() |> |v| v.unwrap_or(0.5))
+    println("{}", err_float() |> |v| v.unwrap_or(0.5))
 
-    let direct = result::unwrap_or(err_int(), 7)
+    let direct = err_int().unwrap_or(7)
     println("{}", direct)
 
-    let bound = ok_str() |> |v| result::unwrap_or(v, "unused")
+    let bound = ok_str() |> |v| v.unwrap_or("unused")
     let twice = bound + "!"
     println("{}", twice)
 }

@@ -29,8 +29,8 @@ fn main() {
     println(total([Some(1), None, Some(5), Some(7)]))
 
     let text = "alpha\nbeta\ngamma"
-    let lines = text |> strings::lines
+    let lines = text.lines()
     println(lines.len())
-    text |> strings::lines |> |v| iter::for_each(v, |line| println(f"line {line}"))
-    println(text |> strings::to_uppercase |> strings::trim)
+    text.lines() |> |v| iter::for_each(v, |line| println(f"line {line}"))
+    println(text.to_uppercase().trim())
 }

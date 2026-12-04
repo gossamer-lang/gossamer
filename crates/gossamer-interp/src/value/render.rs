@@ -725,6 +725,10 @@ fn repr_struct(name: &str, fields: &[(&'static str, Value)]) -> String {
             .join(", ");
         return format!("{name}({fields})");
     }
+    // A struct with no fields reads as it is written, `Name {}`.
+    if fields.is_empty() {
+        return format!("{name} {{}}");
+    }
     format!(
         "{name} {{ {} }}",
         fields
@@ -933,6 +937,10 @@ fn write_struct(
             out.write_str(&uint_aware_field(name, ident, value))?;
         }
         return out.write_str(")");
+    }
+    // A struct with no fields reads as it is written, `Name {}`.
+    if fields.is_empty() {
+        return out.write_str(" {}");
     }
     out.write_str(" { ")?;
     for (i, (ident, value)) in fields.iter().enumerate() {

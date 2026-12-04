@@ -94,6 +94,11 @@ pub struct TyCtxt {
     kinds: Vec<TyKind>,
     #[serde(serialize_with = "gossamer_ast::ordered::map_by_value")]
     index: HashMap<TyKind, Ty>,
+    /// Each impl's associated types, by the name its self type is filed
+    /// under and the item's name: the impl's self type as written (its own
+    /// parameters in place) and the associated type in terms of them.
+    #[serde(default, serialize_with = "gossamer_ast::ordered::map")]
+    impl_assoc_types: HashMap<(String, String), (Ty, Ty)>,
     primitives: Primitives,
     #[serde(serialize_with = "gossamer_ast::ordered::map")]
     struct_fields: HashMap<gossamer_resolve::DefId, Vec<Ty>>,
@@ -217,6 +222,10 @@ pub struct TyCtxt {
     /// enum values are, so code compiled to run beside it passes them as is.
     #[serde(default)]
     enums_on_heap: bool,
+    /// Whether every body takes and answers `Option` / `Result` in the boxed
+    /// form the bytecode VM passes, since the VM may enter any of them.
+    #[serde(default)]
+    carriers_boxed_at_calls: bool,
     /// The tuple each `Option` / `Result` over a by-value enum is held as
     /// in a body, mapped to the carrier type it stands for.
     #[serde(serialize_with = "gossamer_ast::ordered::map")]
@@ -697,10 +706,16 @@ impl TyCtxt {
     /// two words, a discriminant and a payload.
     #[must_use]
     pub fn is_two_word_value(&self, ty: Ty) -> bool {
+        self.is_carrier(ty) || self.is_inline_enum_ty(ty)
+    }
+
+    /// Whether `ty` is an `Option` or a `Result`.
+    #[must_use]
+    pub fn is_carrier(&self, ty: Ty) -> bool {
         matches!(
             self.kind_of(ty),
             TyKind::Adt { def, .. } if def.local == u32::MAX || def.local == u32::MAX - 1
-        ) || self.is_inline_enum_ty(ty)
+        )
     }
 
     /// Whether `ty` is a struct or tuple with no fields, whose value carries
@@ -1508,6 +1523,44 @@ impl TyCtxt {
         })
     }
 
+    /// Records that the impl for `self_ty`, filed under `owner`, supplies
+    /// associated type `name` as `ty`.
+    pub fn record_impl_assoc_type(&mut self, owner: &str, name: &str, self_ty: Ty, ty: Ty) {
+        self.impl_assoc_types
+            .insert((owner.to_string(), name.to_string()), (self_ty, ty));
+    }
+
+    /// The associated type `name` the impl for `owner` supplies, with the
+    /// impl's own parameters bound to `base`'s type arguments; `None` when no
+    /// impl filed under `owner` supplies it.
+    pub fn impl_assoc_type(&mut self, owner: &str, name: &str, base: Ty) -> Option<Ty> {
+        let (template, ty) = *self
+            .impl_assoc_types
+            .get(&(owner.to_string(), name.to_string()))?;
+        let bound: Vec<(u32, Ty)> = match (self.kind_of(template), self.kind_of(base)) {
+            (TyKind::Adt { substs: params, .. }, TyKind::Adt { substs: args, .. }) => params
+                .types()
+                .into_iter()
+                .zip(args.types())
+                .filter_map(|(param, arg)| match self.kind_of(param) {
+                    TyKind::Param { idx, .. } => Some((idx.as_u32(), arg)),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let len = bound
+            .iter()
+            .map(|(idx, _)| *idx as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let mut subst_tys = vec![None; len];
+        for (idx, arg) in bound {
+            subst_tys[idx as usize] = Some(arg);
+        }
+        Some(crate::instantiate::subst_param_ty(self, ty, &subst_tys))
+    }
+
     /// Whether `ty` names a generic parameter anywhere in its structure.
     #[must_use]
     pub fn ty_contains_param(&self, ty: Ty) -> bool {
@@ -1519,7 +1572,7 @@ impl TyCtxt {
             })
         };
         match self.kind_of(ty) {
-            TyKind::Param { .. } => true,
+            TyKind::Param { .. } | TyKind::Projection { .. } => true,
             TyKind::Ref { inner, .. }
             | TyKind::Vec(inner)
             | TyKind::Slice(inner)
@@ -1743,6 +1796,38 @@ impl TyCtxt {
             TyKind::Tuple(_) | TyKind::Array { .. } | TyKind::Adt { .. } => None,
             _ => Some(8),
         }
+    }
+
+    /// The byte stride of one element of a `Vec<elem>`, as every tier lays
+    /// the vector out.
+    #[must_use]
+    pub fn vec_elem_stride(&self, elem: Ty) -> u32 {
+        self.vec_scalar_elem_bytes(elem)
+            .or_else(|| self.packed_elem_bytes(elem))
+            .unwrap_or_else(|| self.slot_bytes(elem))
+    }
+
+    /// The bytes a packed struct or tuple of scalars takes as a `Vec`
+    /// element when its fields end inside a word
+    /// ([`gossamer_abi::packed_elem_stride`]). `None` for a value that fills
+    /// its words.
+    ///
+    /// A value is still whole words in a register, a local, a field, or an
+    /// array; only a vector's elements sit closer together.
+    #[must_use]
+    pub fn packed_elem_bytes(&self, ty: Ty) -> Option<u32> {
+        if !self.scalar_leaves_only(ty) {
+            return None;
+        }
+        let layout = self.packed_layout(ty)?;
+        let end = layout
+            .field_offsets
+            .iter()
+            .zip(&layout.field_bytes)
+            .map(|(offset, bytes)| offset + bytes)
+            .max()?;
+        let bytes = gossamer_abi::packed_elem_stride(end, layout.size / 8);
+        (bytes < 8).then_some(bytes)
     }
 
     /// The bytes a value of the fieldless enum `ty` takes in storage: its
@@ -1987,6 +2072,21 @@ impl TyCtxt {
         !self.enums_on_heap
     }
 
+    /// Keeps the boxed `Option` / `Result` at the parameters and return of
+    /// every body lowered after this call: the form the bytecode VM passes
+    /// and expects when it enters compiled code. Bodies still hold their
+    /// own carriers flat.
+    pub fn keep_carriers_boxed_at_calls(&mut self) {
+        self.carriers_boxed_at_calls = true;
+    }
+
+    /// Whether bodies may take and answer flattened carriers; see
+    /// [`Self::keep_carriers_boxed_at_calls`].
+    #[must_use]
+    pub fn flat_carrier_calls(&self) -> bool {
+        !self.carriers_boxed_at_calls
+    }
+
     /// Registers a user enum (by `DefId.local`) as inline-able - its values
     /// are the 2-word by-value `i128` representation.
     pub fn register_inline_enum_def(&mut self, def_local: u32) {
@@ -2032,9 +2132,26 @@ impl TyCtxt {
         }
     }
 
+    /// Whether `ty` is a struct a body holds by value: one with fields and
+    /// no `impl Drop`, whose values are shared handles instead.
+    #[must_use]
+    pub fn is_by_value_struct(&self, ty: Ty) -> bool {
+        match self.kind_of(ty) {
+            TyKind::Adt { def, substs } => {
+                def.local < u32::MAX - 16
+                    && !self.is_drop_type(*def)
+                    && self.enum_variant_tys(*def).is_none()
+                    && self
+                        .adt_field_tys(*def, substs)
+                        .is_some_and(|fields| !fields.is_empty())
+            }
+            _ => false,
+        }
+    }
+
     /// The tuple a body holds the carrier `carrier` as, when its payload is
-    /// a by-value enum: the discriminant, then the `Ok` / `Some` payload,
-    /// then (for a `Result`) the `Err` payload.
+    /// a by-value enum or struct: the discriminant, then the `Ok` / `Some`
+    /// payload, then (for a `Result`) the `Err` payload.
     pub fn flat_carrier_ty(&mut self, carrier: Ty) -> Option<Ty> {
         let TyKind::Adt { def, substs } = self.kind(carrier)?.clone() else {
             return None;
@@ -2045,9 +2162,10 @@ impl TyCtxt {
         let payloads = substs.types();
         let arms = if def.local == u32::MAX { 2 } else { 1 };
         if payloads.len() < arms
-            || !payloads[..arms]
-                .iter()
-                .any(|p| self.is_flat_enum_ty(self.peel_nominal(*p)))
+            || !payloads[..arms].iter().any(|p| {
+                let p = self.peel_nominal(*p);
+                self.is_flat_enum_ty(p) || self.is_by_value_struct(p)
+            })
         {
             return None;
         }

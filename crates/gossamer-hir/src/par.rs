@@ -490,6 +490,7 @@ impl Desugarer<'_> {
                     name: Ident::new("collect"),
                     args: Vec::new(),
                     owner: None,
+                    bound_trait: None,
                 },
             );
             (collected, vec_ty)
@@ -1123,6 +1124,7 @@ impl Desugarer<'_> {
                 name: Ident::new("push"),
                 args: vec![value],
                 owner: None,
+                bound_trait: None,
             },
         );
         self.expr_stmt(push, span)
@@ -1137,6 +1139,7 @@ impl Desugarer<'_> {
                 name: Ident::new(name),
                 args: Vec::new(),
                 owner: None,
+                bound_trait: None,
             },
         )
     }

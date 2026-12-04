@@ -29,7 +29,7 @@ fn main() {
         Err(e) => println(f"inf: {e}")
     }
     println(f"to_f64 {third.to_f64()} {r("1/10").to_f64()} {Rational::from_f64(1e-310).unwrap().to_f64():e} {r("2/3").to_f64() * 3.0}")
-    let big_ratio = Rational::new(big::int_pow(big::int_from_i64(10), 400), big::int_from_i64(3))
+    let big_ratio = Rational::new(big::int_from_i64(10).pow(400), big::int_from_i64(3))
     println(f"huge {big_ratio.to_f64()} {(-big_ratio).to_f64()} tiny {big_ratio.recip().to_f64()}")
     let tie = Rational::new(big::int_from_str("9007199254740993").unwrap(), big::int_from_i64(1))
     println(f"tie {tie.to_f64() == 9007199254740992.0}")

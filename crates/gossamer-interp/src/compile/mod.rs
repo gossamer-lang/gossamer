@@ -183,6 +183,7 @@ pub(crate) fn is_writeback_pointee(tcx: &TyCtxt, ty: Ty) -> bool {
                 | TyKind::HashMap { .. }
                 | TyKind::Adt { .. }
                 | TyKind::Param { .. }
+                | TyKind::Projection { .. }
         )
     )
 }
@@ -290,7 +291,51 @@ impl ConstValues {
 /// the compiled tiers pass. The bytecode compiler reconstructs the
 /// `Type::method` key from the receiver's resolved type at each call
 /// site and consults this set to decide whether the writeback fires.
-pub(crate) type MutSelfMethods = std::collections::HashSet<String>;
+///
+/// A receiver whose type is a parameter names no `impl` block, so for it the
+/// trait the call goes through decides: [`Self::trait_takes_mut_self`] reads
+/// the trait's own declaration, and [`Self::implementors`] the blocks that
+/// implement it.
+#[derive(Debug, Default)]
+pub struct MutSelfMethods {
+    methods: std::collections::HashSet<String>,
+    trait_methods: std::collections::HashSet<(String, String)>,
+    implements: std::collections::HashMap<String, String>,
+}
+
+impl std::ops::Deref for MutSelfMethods {
+    type Target = std::collections::HashSet<String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.methods
+    }
+}
+
+impl MutSelfMethods {
+    /// Whether trait `trait_name` declares `method` with a `&mut self`
+    /// receiver.
+    pub(crate) fn trait_takes_mut_self(&self, trait_name: &str, method: &str) -> bool {
+        self.trait_methods
+            .contains(&(trait_name.to_string(), method.to_string()))
+    }
+
+    /// The `Type::method` keys of the `&mut self` methods that implement
+    /// `method` of trait `trait_name`.
+    pub(crate) fn implementors<'a>(
+        &'a self,
+        trait_name: &'a str,
+        method: &'a str,
+    ) -> impl Iterator<Item = &'a String> + 'a {
+        let suffix = format!("::{method}");
+        self.methods.iter().filter(move |key| {
+            key.ends_with(&suffix)
+                && self
+                    .implements
+                    .get(*key)
+                    .is_some_and(|implemented| implemented == trait_name)
+        })
+    }
+}
 
 /// Every name under which an `impl` or `trait` block's method is filed in
 /// [`FnParamTypes`] - the bare `method`, `Type::method`, and both of those
@@ -361,18 +406,32 @@ pub fn collect_mut_statics(
 /// every method whose first parameter is a `&mut self` receiver. Built
 /// once at load time and threaded into [`compile_fn`].
 pub fn collect_mut_self_methods(program: &gossamer_hir::HirProgram) -> MutSelfMethods {
-    let mut out = MutSelfMethods::new();
+    let mut out = MutSelfMethods::default();
     for item in &program.items {
-        let gossamer_hir::HirItemKind::Impl(decl) = &item.kind else {
-            continue;
-        };
-        let Some(type_name) = &decl.self_name else {
-            continue;
-        };
-        for method in &decl.methods {
-            if method_has_mut_self(method) {
-                out.insert(format!("{}::{}", type_name.name, method.name.name));
+        match &item.kind {
+            gossamer_hir::HirItemKind::Impl(decl) => {
+                let Some(type_name) = &decl.self_name else {
+                    continue;
+                };
+                for method in &decl.methods {
+                    if method_has_mut_self(method) {
+                        let key = format!("{}::{}", type_name.name, method.name.name);
+                        if let Some(trait_name) = &decl.trait_name {
+                            out.implements.insert(key.clone(), trait_name.name.clone());
+                        }
+                        out.methods.insert(key);
+                    }
+                }
             }
+            gossamer_hir::HirItemKind::Trait(decl) => {
+                for method in &decl.methods {
+                    if method_has_mut_self(method) {
+                        out.trait_methods
+                            .insert((decl.name.name.clone(), method.name.name.clone()));
+                    }
+                }
+            }
+            _ => {}
         }
     }
     out

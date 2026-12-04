@@ -380,6 +380,15 @@ pub fn lint_explanation(id: &str) -> Option<&'static str> {
             passes 100 columns. Imports separated by a comment, or under a\n\
             `#[cfg(..)]`, are left as written. `gos check --fix` merges them."
         }
+        "removed_std_item" => {
+            "A call of a std item that was removed because it is a second\n\
+            spelling of another: `strings::trim(s)` is `s.trim()`,\n\
+            `option::map(o, f)` is `o.map(f)`, `bits::count_ones(x)` is\n\
+            `x.count_ones()`, `bufio::read_to_string(p)` is\n\
+            `fs::read_to_string(p)`. The language keeps one spelling per job.\n\
+            The finding is an error no attribute lowers; `gos check --fix`\n\
+            rewrites each call."
+        }
         "day_duration" => {
             "A whole number of days, as a `Duration`, added to or taken from a\n\
             `time::Time`: `t + Duration::from_secs(86_400)`. A `Duration` is\n\

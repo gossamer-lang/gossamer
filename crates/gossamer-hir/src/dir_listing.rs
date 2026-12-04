@@ -254,6 +254,7 @@ impl<'a> Scan<'a> {
             | TyKind::Dyn(_)
             | TyKind::Var(_)
             | TyKind::Param { .. }
+            | TyKind::Projection { .. }
             | TyKind::Error => false,
         };
         self.holds.insert(ty, answer);

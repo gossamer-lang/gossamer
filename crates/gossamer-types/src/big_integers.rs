@@ -41,6 +41,41 @@ pub fn big_uint_operator(op: BinaryOp) -> Option<&'static str> {
     })
 }
 
+/// The `math::big` function a method on a big integer calls with the
+/// receiver as its first argument: `a.abs()` is `int_abs(a)` on an `Int`,
+/// `u.bit_len()` is `uint_bit_len(u)` on a `Uint`. `None` for a method big
+/// integers do not have.
+#[must_use]
+pub fn big_method_function(signed: bool, method: &str) -> Option<&'static str> {
+    Some(if signed {
+        match method {
+            "abs" => "int_abs",
+            "cmp" => "int_cmp",
+            "gcd" => "int_gcd",
+            "is_negative" => "int_is_negative",
+            "is_positive" => "int_is_positive",
+            "is_zero" => "int_is_zero",
+            "lcm" => "int_lcm",
+            "pow" => "int_pow",
+            "to_hex" => "int_to_hex",
+            "to_i64" => "int_to_i64",
+            "to_string" => "int_to_str",
+            _ => return None,
+        }
+    } else {
+        match method {
+            "bit_len" => "uint_bit_len",
+            "is_zero" => "uint_is_zero",
+            "pow" => "uint_pow",
+            "pow_mod" => "uint_pow_mod",
+            "to_hex" => "uint_to_hex",
+            "to_string" => "uint_to_str",
+            "to_u64" => "uint_to_u64",
+            _ => return None,
+        }
+    })
+}
+
 /// The binary operator a compound assignment applies, or `None` for plain
 /// `=`.
 #[must_use]

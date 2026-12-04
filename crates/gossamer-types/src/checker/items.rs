@@ -827,7 +827,7 @@ impl TypeChecker<'_> {
         receiver_ty: Ty,
         field_name: &str,
     ) -> Result<Ty, TypeError> {
-        let resolved = self.infer.resolve(self.tcx, receiver_ty);
+        let resolved = self.infer.normalize(self.tcx, receiver_ty);
         let mut cur = resolved;
         loop {
             match self.tcx.kind_of(cur).clone() {
@@ -1453,6 +1453,10 @@ impl TypeChecker<'_> {
                     .collect();
                 self.trait_method_params
                     .insert((trait_name.clone(), fn_decl.name.name.clone()), params);
+                self.trait_method_decls.insert(
+                    (trait_name.clone(), fn_decl.name.name.clone()),
+                    fn_decl.clone(),
+                );
                 self.trait_method_ret
                     .insert((trait_name.clone(), fn_decl.name.name.clone()), ret);
                 if let Some(assoc) = fn_decl.ret.as_ref().and_then(self_assoc_projection) {
@@ -1680,8 +1684,17 @@ impl TypeChecker<'_> {
                     let init = self.check_expr_expecting(value, Expectation::HasType(annotated));
                     self.unify(annotated, init, value.span);
                 }
-                ImplItem::Type { ty, .. } => {
-                    self.type_from_ast(ty);
+                ImplItem::Type { name, ty, .. } => {
+                    // Recorded in the impl's own generic scope, so a projection
+                    // through a parameter resolves against this impl with the
+                    // instantiation's type arguments in place of its own.
+                    let scope = self.enter_generic_scope(&decl.generics);
+                    let resolved = self.type_from_ast(ty);
+                    self.leave_generic_scope(scope);
+                    if let Some(owner) = self.current_self_ty_name.clone() {
+                        self.tcx
+                            .record_impl_assoc_type(&owner, &name.name, self_ty, resolved);
+                    }
                 }
             }
         }

@@ -2602,8 +2602,10 @@ fn prepare_jit(
     // The VM's own bytecode comes from the unlifted `program`, so the
     // rewrite happens on a private copy.
     let lifted = gossamer_hir::lift_closures(program, &mut jit_tcx);
-    // The VM's enum values are heap nodes the JIT reads in place.
+    // The VM's enum values are heap nodes the JIT reads in place, and the VM
+    // enters any compiled body with its carriers boxed.
     jit_tcx.keep_enums_on_heap();
+    jit_tcx.keep_carriers_boxed_at_calls();
     let mut bodies = gossamer_mir::lower_program(&lifted, &mut jit_tcx);
     bodies.retain(|body| !slice_pattern_bodies.contains(body.name.as_str()));
     // Drop what no entry reaches before the passes that are paid per

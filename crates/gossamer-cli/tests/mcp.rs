@@ -276,7 +276,7 @@ fn feature_status_and_stdlib_doc_are_reachable_as_tools() {
 
     let text = client.call_tool("doc", "{\"file\":\"std::strings\"}");
     assert!(
-        text.contains("std::strings::trim"),
+        text.contains("std::strings::shell_split"),
         "stdlib doc output: {text}"
     );
 

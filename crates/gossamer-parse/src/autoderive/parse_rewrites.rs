@@ -247,6 +247,9 @@ pub fn parse_with_autoderive_from(
     // `parse_source_file` and are unaffected.
     diags.extend(crate::entry_main::synthesize_entry_main(&mut sf));
     rewrite_tuple_struct_ctors(&mut sf);
+    // An impl of an injected stdlib trait names it by its public path, and
+    // the trait's default methods are found by the name it is declared with.
+    resolve_impl_trait_refs(&mut sf);
     materialize_trait_defaults(&mut sf);
     rewrite_trait_qualified_calls(&mut sf);
     initialize_heap_mut_statics(&mut sf);
@@ -743,41 +746,12 @@ const MANGLED_STDLIB_NAMES: &[(&str, &str, &str)] = &[
     ("sql", "pool_open", "__gos_sql_pool_open"),
     ("sql", "pool_open_with", "__gos_sql_pool_open_with"),
     ("sql", "migrate_up", "__gos_sql_migrate_up"),
-    // Gossamer-native driver dispatch: `register_native` captures
-    // the driver's env + dispatch fn-address (custom MIR lowering,
-    // hooked on the mangled leaf name); the `native_*` /
-    // `value_*` helpers are the side-channel a `.gos` driver reads
-    // and writes through.
+    // A driver written in Gossamer implements `sql::Driver`;
+    // `register_native` wraps it in the adapter that speaks the runtime's
+    // op protocol.
+    ("sql", "Driver", "__gos_sql_Driver"),
+    ("sql", "ExecResult", "__gos_sql_ExecResult"),
     ("sql", "register_native", "__gos_sql_register_native"),
-    ("sql", "native_url", "__gos_sql_native_url"),
-    ("sql", "native_sql", "__gos_sql_native_sql"),
-    ("sql", "native_parent", "__gos_sql_native_parent"),
-    ("sql", "native_out_handle", "__gos_sql_native_out_handle"),
-    ("sql", "native_iso", "__gos_sql_native_iso"),
-    ("sql", "native_timeout", "__gos_sql_native_timeout"),
-    ("sql", "native_channel", "__gos_sql_native_channel"),
-    ("sql", "native_param_count", "__gos_sql_native_param_count"),
-    ("sql", "native_param", "__gos_sql_native_param"),
-    ("sql", "native_data", "__gos_sql_native_data"),
-    ("sql", "native_push_column", "__gos_sql_native_push_column"),
-    ("sql", "native_push_value", "__gos_sql_native_push_value"),
-    ("sql", "native_row_ready", "__gos_sql_native_row_ready"),
-    ("sql", "native_set_error", "__gos_sql_native_set_error"),
-    ("sql", "native_emit_bytes", "__gos_sql_native_emit_bytes"),
-    ("sql", "native_set_notification", "__gos_sql_native_set_notification"),
-    ("sql", "native_set_handle", "__gos_sql_native_set_handle"),
-    ("sql", "native_handle", "__gos_sql_native_handle"),
-    ("sql", "value_null", "__gos_sql_native_value_null"),
-    ("sql", "value_bool", "__gos_sql_native_value_bool"),
-    ("sql", "value_int", "__gos_sql_native_value_int"),
-    ("sql", "value_float", "__gos_sql_native_value_float"),
-    ("sql", "value_text", "__gos_sql_native_value_text"),
-    ("sql", "value_blob", "__gos_sql_native_value_blob"),
-    ("sql", "value_kind", "__gos_sql_native_value_kind"),
-    ("sql", "value_int_of", "__gos_sql_native_value_int_of"),
-    ("sql", "value_float_of", "__gos_sql_native_value_float_of"),
-    ("sql", "value_text_of", "__gos_sql_native_value_text_of"),
-    ("sql", "value_blob_of", "__gos_sql_native_value_blob_of"),
     // Channel-returning timer: `time::after(d)` fires on a goroutine that
     // sleeps then sends, so the result is usable in `select` / `while let`.
     ("time", "after", "__gos_time_after"),

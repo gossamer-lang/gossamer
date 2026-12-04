@@ -1,0 +1,103 @@
+// Stable control flow: bindings, conditionals, every loop form with labels
+// and values, and `match` over or-patterns, ranges, guards, `@` bindings, and
+// slices.
+
+fn classify(n: i64) -> String {
+    match n {
+        0 => "zero"
+        1 | 2 | 3 => "small"
+        4..=9 => "digit"
+        x if x < 0 => "negative"
+        big @ 10..=99 => f"two digits ({big})"
+        _ => "large"
+    }
+}
+
+fn describe(xs: [i64]) -> String {
+    match xs {
+        [] => "empty"
+        [only] => f"one: {only}"
+        [first, .., last] => f"from {first} to {last}"
+    }
+}
+
+fn first_even(xs: [i64]) -> Option<i64> {
+    for x in xs {
+        if x % 2 == 0 {
+            return Some(x)
+        }
+    }
+    None
+}
+
+fn main() {
+    let fixed = 3
+    let mut counter = 0
+    counter += fixed
+    if counter > 2 {
+        println("if: above two")
+    } else if counter == 2 {
+        println("if: two")
+    } else {
+        println("if: below two")
+    }
+    let parity = if counter % 2 == 0 { "even" } else { "odd" }
+    println(f"if expression: {parity}")
+
+    if let Some(e) = first_even([3, 5, 8, 9]) {
+        println(f"if let: {e}")
+    }
+    if let Some(e) = first_even([1, 3]) && e > 0 {
+        println("unreachable")
+    } else {
+        println("if let else: no even")
+    }
+
+    let mut stack = #[1, 2, 3]
+    while let Some(top) = stack.pop() {
+        print(f"{top} ")
+    }
+    println("")
+
+    let mut total = 0
+    for i in 0..10 {
+        if i % 3 == 0 {
+            continue
+        }
+        if i > 7 {
+            break
+        }
+        total += i
+    }
+    println(f"for/continue/break: {total}")
+
+    let mut n = 1
+    let found = loop {
+        n *= 3
+        if n > 50 {
+            break n
+        }
+    }
+    println(f"loop value: {found}")
+
+    let mut pairs = 0
+    'outer: for a in 1..5 {
+        for b in 1..5 {
+            if b > a {
+                continue 'outer
+            }
+            if a * b > 6 {
+                break 'outer
+            }
+            pairs += 1
+        }
+    }
+    println(f"labeled: {pairs}")
+
+    for v in [0, 2, 7, -4, 42, 1000] {
+        println(f"match {v}: {classify(v)}")
+    }
+    println(describe([]))
+    println(describe([5]))
+    println(describe([1, 2, 3, 4]))
+}

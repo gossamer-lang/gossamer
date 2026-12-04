@@ -1,0 +1,40 @@
+// A closure handed to an eager sequence method may read a `&mut` parameter.
+// Writes through the parameter before and after that call reach the
+// caller's value, and the closure reads what was written before it ran.
+
+struct Model {
+    activity: Map<String, i64>
+    waits: Vec<(i64, String)>
+    limit: i64
+}
+
+fn refresh(m: &mut Model) {
+    let mut seen: Map<String, i64> = {}
+    seen["tab-1"] = 1
+    m.activity = seen
+    let closed = m.waits.filter(|w| !m.activity.contains_key(w.1))
+    println(f"refresh inside: {m.activity.len()} closed {closed.len()}")
+}
+
+fn direct(m: &mut Model) {
+    m.activity["tab-2"] = 2
+    let open = m.waits.filter(|w| m.activity.contains_key(w.1)).len()
+    println(f"direct inside: {m.activity.len()} open {open}")
+}
+
+fn bound(m: &mut Model) {
+    m.limit = 5
+    let under = m.waits.map(|w| w.0).filter(|n| n < m.limit).len()
+    m.limit += under
+    println(f"bound inside: {m.limit} under {under}")
+}
+
+fn main() {
+    let mut m = Model { activity: {}, waits: #[(1, "tab-1"), (4, "tab-2"), (9, "tab-3")], limit: 0 }
+    refresh(&mut m)
+    println(f"after refresh: {m.activity.len()}")
+    direct(&mut m)
+    println(f"after direct: {m.activity.len()}")
+    bound(&mut m)
+    println(f"after bound: {m.limit}")
+}

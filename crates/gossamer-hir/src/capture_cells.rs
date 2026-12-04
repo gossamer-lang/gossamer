@@ -432,7 +432,11 @@ impl CellPass<'_> {
                 .map(|(expr, _)| expr.ty),
             ..Uses::default()
         };
-        let handle = uses.ty.is_some_and(|ty| self.shared_by_handle(ty));
+        // A reference reaches its referent from every copy, as a handle
+        // reaches its container, so a write through it needs no cell either.
+        let handle = uses.ty.is_some_and(|ty| {
+            self.shared_by_handle(ty) || matches!(self.tcx.kind_of(ty), TyKind::Ref { .. })
+        });
         for (expr, closure_depth) in occurrences {
             self.note_use(expr, name, handle, closure_depth, &mut uses);
         }
@@ -452,8 +456,9 @@ impl CellPass<'_> {
         if closure_depth > 0 && is_name(expr, name) {
             uses.captured = true;
         }
-        // A container is shared by its handle, so only rebinding it, or
-        // lending `&mut` to it, is a write a closure must see.
+        // A container is shared by its handle and a reference by its
+        // referent, so only rebinding one, or lending `&mut` to it, is a
+        // write a closure must see.
         let rooted = |place: &HirExpr| {
             if handle {
                 is_name(place, name)
@@ -992,6 +997,7 @@ fn refill_cell(
                     name: Ident::new(method),
                     args,
                     owner: None,
+                    bound_trait: None,
                 },
             },
             has_semi: true,

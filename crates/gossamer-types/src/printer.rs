@@ -147,6 +147,11 @@ fn write_kind(tcx: &TyCtxt, kind: &TyKind, out: &mut String) {
             let _ = write!(out, "?{}", vid.as_u32());
         }
         TyKind::Param { name, .. } => out.push_str(name),
+        TyKind::Projection { base, name, .. } => {
+            write_ty(tcx, *base, out);
+            out.push_str("::");
+            out.push_str(name);
+        }
         TyKind::Error => out.push_str("<error>"),
     }
 }

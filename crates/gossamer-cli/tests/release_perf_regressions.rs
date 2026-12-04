@@ -377,13 +377,13 @@ fn scalar_and_stdlib_string_answers_are_released() {
     let binary = build_release(
         "stdlib_string_release",
         r#"
-use std::{encoding::base64, encoding::hex, env, net::url, path, strconv, strings, uuid}
+use std::{encoding::base64, encoding::hex, env, net::url, path, uuid}
 let n: i64 = env::args()[0].to_i64().unwrap_or(1000)
 let mut total: i64 = 0
 for i in 0..n {
     total += 'x'.to_string().len()
-    total += strconv::format_i64(i).len()
-    total += strconv::format_f64(1.5).len()
+    total += i.to_string().len()
+    total += 1.5.to_string().len()
     total += base64::encode("abc".as_bytes()).len()
     total += hex::encode("abc".as_bytes()).len()
     total += path::join("a", "b").len()
@@ -391,7 +391,7 @@ for i in 0..n {
     total += url::query_escape("a b").len()
     total += format("{:>8}", i).len()
     total += format("{:x}", i).len()
-    total += strings::join(#["a", "b"], ",").len()
+    total += #["a", "b"].join(",").len()
     total += #[1, 2, 3].to_string().len()
     total += (1, 2).to_string().len()
 }

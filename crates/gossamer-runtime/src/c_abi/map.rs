@@ -4166,8 +4166,9 @@ pub unsafe extern "C" fn gos_rt_vec_free(v: *mut GosVec) {
         // a shipped tier) could reclaim a buffer while a peer's store is still
         // in flight.
         // SAFETY: `v` is a handle from compiled code, checked non-null above and live for the whole call.
-        let old_rc = crate::c_abi::vec::vec_rc_atomic(unsafe { &*v })
-            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        let Some(old_rc) = crate::c_abi::vec::vec_release_count(unsafe { &*v }) else {
+            return;
+        };
         if crate::c_abi::vec::rc_trace_enabled() {
             eprintln!("VFREE   v={v:p} old_rc={old_rc}");
         }

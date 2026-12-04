@@ -43,7 +43,7 @@ fn main() {
     let reg = metrics::Registry::new()
     reg.register(c)
     reg.register(g)
-    println("{}", strings::contains(reg.render(), "hits 3"))
+    println("{}", reg.render().contains("hits 3"))
 
     let mut m = sync::Map::new()
     m.insert("k", "v")

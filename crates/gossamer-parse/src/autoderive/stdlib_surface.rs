@@ -531,6 +531,8 @@ mod struct_surface {
         fn visit_item(&mut self, item: &mut gossamer_ast::Item) {
             let name = inline_module_name(item);
             self.module.extend(name.clone());
+            let imported = self.scopes.wrappers_in(&self.module);
+            super::for_each_item_bound(item, &mut |path| bare_import_type(path, imported));
             walk_item_mut(self, item);
             if name.is_some() {
                 self.module.pop();
@@ -647,47 +649,132 @@ pub fn rewrite_stdlib_struct_surface(sf: &mut SourceFile) {
     }
 }
 
-/// Collapses the stdlib traits an item names outside type position: the
-/// trait an `impl` implements, and the bounds of its own and its methods'
-/// generic parameters and `where` clauses (`impl os::fd::Descriptor for T`,
-/// `fn f<D: os::fd::Descriptor>`).
+/// Spells the trait every `impl` implements as the injected stdlib declares
+/// it (`impl sql::Driver for T` names `__gos_sql_Driver`), for a pass that
+/// matches an impl to its trait by name before the full rewrite runs.
+pub(crate) fn resolve_impl_trait_refs(sf: &mut SourceFile) {
+    fn walk(items: &mut [gossamer_ast::Item], module: &mut Vec<String>, scopes: &ImportScopes) {
+        for item in items {
+            match &mut item.kind {
+                gossamer_ast::ItemKind::Impl(decl) => {
+                    if let Some(bound) = &mut decl.trait_ref {
+                        collapse_type(&mut bound.path, scopes.modules_in(module));
+                        bare_import_type(&mut bound.path, scopes.wrappers_in(module));
+                    }
+                }
+                gossamer_ast::ItemKind::Mod(decl) => {
+                    if let gossamer_ast::ModBody::Inline(inner) = &mut decl.body {
+                        module.push(decl.name.name.clone());
+                        walk(inner, module, scopes);
+                        module.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let scopes = ImportScopes::of(sf);
+    walk(&mut sf.items, &mut Vec::new(), &scopes);
+}
+
+/// Defines a walk that calls `f` on every trait path an item names outside
+/// type position: the trait an `impl` implements or a struct or enum lists, a
+/// trait's supertraits and associated-type bounds, and the bounds of every
+/// generic parameter and `where` clause of the item and its functions. One
+/// definition gives the shared and the mutable walk.
+macro_rules! item_bound_walk {
+    ($name:ident, $($mut_:ident)?) => {
+        fn $name(
+            item: &$($mut_)? gossamer_ast::Item,
+            f: &mut dyn FnMut(&$($mut_)? gossamer_ast::Path),
+        ) {
+            fn bounds_of(
+                generics: &$($mut_)? gossamer_ast::Generics,
+                where_clause: &$($mut_)? gossamer_ast::WhereClause,
+                f: &mut dyn FnMut(&$($mut_)? gossamer_ast::Path),
+            ) {
+                for param in &$($mut_)? generics.params {
+                    if let gossamer_ast::GenericParam::Type { bounds, .. } = param {
+                        for bound in bounds {
+                            f(&$($mut_)? bound.path);
+                        }
+                    }
+                }
+                for predicate in &$($mut_)? where_clause.predicates {
+                    for bound in &$($mut_)? predicate.bounds {
+                        f(&$($mut_)? bound.path);
+                    }
+                }
+            }
+            fn members(
+                items: &$($mut_)? [gossamer_ast::ImplItem],
+                f: &mut dyn FnMut(&$($mut_)? gossamer_ast::Path),
+            ) {
+                for member in items {
+                    if let gossamer_ast::ImplItem::Fn(decl) = member {
+                        bounds_of(&$($mut_)? decl.generics, &$($mut_)? decl.where_clause, f);
+                    }
+                }
+            }
+            fn listed(
+                traits: &$($mut_)? [gossamer_ast::TraitBound],
+                f: &mut dyn FnMut(&$($mut_)? gossamer_ast::Path),
+            ) {
+                for bound in traits {
+                    f(&$($mut_)? bound.path);
+                }
+            }
+            match &$($mut_)? item.kind {
+                gossamer_ast::ItemKind::Impl(decl) => {
+                    if let Some(bound) = &$($mut_)? decl.trait_ref {
+                        f(&$($mut_)? bound.path);
+                    }
+                    bounds_of(&$($mut_)? decl.generics, &$($mut_)? decl.where_clause, f);
+                    members(&$($mut_)? decl.items, f);
+                }
+                gossamer_ast::ItemKind::Fn(decl) => {
+                    bounds_of(&$($mut_)? decl.generics, &$($mut_)? decl.where_clause, f);
+                }
+                gossamer_ast::ItemKind::Struct(decl) => {
+                    bounds_of(&$($mut_)? decl.generics, &$($mut_)? decl.where_clause, f);
+                    listed(&$($mut_)? decl.traits, f);
+                    members(&$($mut_)? decl.items, f);
+                }
+                gossamer_ast::ItemKind::Enum(decl) => {
+                    bounds_of(&$($mut_)? decl.generics, &$($mut_)? decl.where_clause, f);
+                    listed(&$($mut_)? decl.traits, f);
+                    members(&$($mut_)? decl.items, f);
+                }
+                gossamer_ast::ItemKind::Trait(decl) => {
+                    bounds_of(&$($mut_)? decl.generics, &$($mut_)? decl.where_clause, f);
+                    listed(&$($mut_)? decl.supertraits, f);
+                    for member in &$($mut_)? decl.items {
+                        match member {
+                            gossamer_ast::TraitItem::Fn(decl) => {
+                                bounds_of(&$($mut_)? decl.generics, &$($mut_)? decl.where_clause, f);
+                            }
+                            gossamer_ast::TraitItem::Type { bounds, .. } => listed(bounds, f),
+                            gossamer_ast::TraitItem::Const { .. } => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+}
+
+item_bound_walk!(for_each_item_bound, mut);
+item_bound_walk!(each_item_bound,);
+
+/// Collapses the stdlib traits an item names outside type position
+/// (`impl os::fd::Descriptor for T`, `fn f<D: os::fd::Descriptor>`,
+/// `struct Pool<D: sql::Driver>`).
 fn collapse_item_bounds(
     item: &mut gossamer_ast::Item,
     scope: &std::collections::HashMap<String, String>,
 ) {
-    fn bounds_of(
-        generics: &mut gossamer_ast::Generics,
-        where_clause: &mut gossamer_ast::WhereClause,
-        scope: &std::collections::HashMap<String, String>,
-    ) {
-        for param in &mut generics.params {
-            if let gossamer_ast::GenericParam::Type { bounds, .. } = param {
-                for bound in bounds {
-                    collapse_type(&mut bound.path, scope);
-                }
-            }
-        }
-        for predicate in &mut where_clause.predicates {
-            for bound in &mut predicate.bounds {
-                collapse_type(&mut bound.path, scope);
-            }
-        }
-    }
-    match &mut item.kind {
-        gossamer_ast::ItemKind::Impl(decl) => {
-            if let Some(bound) = &mut decl.trait_ref {
-                collapse_type(&mut bound.path, scope);
-            }
-            bounds_of(&mut decl.generics, &mut decl.where_clause, scope);
-            for member in &mut decl.items {
-                if let gossamer_ast::ImplItem::Fn(f) = member {
-                    bounds_of(&mut f.generics, &mut f.where_clause, scope);
-                }
-            }
-        }
-        gossamer_ast::ItemKind::Fn(f) => bounds_of(&mut f.generics, &mut f.where_clause, scope),
-        _ => {}
-    }
+    for_each_item_bound(item, &mut |path| collapse_type(path, scope));
 }
 
 /// The name each trait path `item` names outside type position becomes once
@@ -696,43 +783,12 @@ fn item_bound_names(
     item: &gossamer_ast::Item,
     scope: &std::collections::HashMap<String, String>,
 ) -> Vec<String> {
-    fn collapsed(
-        bound: &gossamer_ast::TraitBound,
-        scope: &std::collections::HashMap<String, String>,
-    ) -> Option<String> {
-        let mut path = bound.path.clone();
-        collapse_type(&mut path, scope);
-        path.segments.first().map(|segment| segment.name.name.clone())
-    }
-    fn bounds_of(
-        generics: &gossamer_ast::Generics,
-        where_clause: &gossamer_ast::WhereClause,
-        scope: &std::collections::HashMap<String, String>,
-        out: &mut Vec<String>,
-    ) {
-        for param in &generics.params {
-            if let gossamer_ast::GenericParam::Type { bounds, .. } = param {
-                out.extend(bounds.iter().filter_map(|b| collapsed(b, scope)));
-            }
-        }
-        for predicate in &where_clause.predicates {
-            out.extend(predicate.bounds.iter().filter_map(|b| collapsed(b, scope)));
-        }
-    }
     let mut out = Vec::new();
-    match &item.kind {
-        gossamer_ast::ItemKind::Impl(decl) => {
-            out.extend(decl.trait_ref.as_ref().and_then(|b| collapsed(b, scope)));
-            bounds_of(&decl.generics, &decl.where_clause, scope, &mut out);
-            for member in &decl.items {
-                if let gossamer_ast::ImplItem::Fn(f) = member {
-                    bounds_of(&f.generics, &f.where_clause, scope, &mut out);
-                }
-            }
-        }
-        gossamer_ast::ItemKind::Fn(f) => bounds_of(&f.generics, &f.where_clause, scope, &mut out),
-        _ => {}
-    }
+    each_item_bound(item, &mut |path| {
+        let mut path = path.clone();
+        collapse_type(&mut path, scope);
+        out.extend(path.segments.first().map(|segment| segment.name.name.clone()));
+    });
     out
 }
 

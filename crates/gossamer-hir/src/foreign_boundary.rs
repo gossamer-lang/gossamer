@@ -2368,6 +2368,7 @@ impl Boundary<'_> {
                 name: Ident::new(name),
                 args,
                 owner: None,
+                bound_trait: None,
             },
         )
     }

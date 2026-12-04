@@ -78,11 +78,11 @@ fn main() {
 
     let doc = json::parse("{\"owner\": null, \"replicas\": 3}").unwrap()
     println(f"{json::get(doc, "owner").is_some_and(json::is_null)} {json::get(doc, "x").is_some_and(json::is_null)}")
-    println(f"{option::is_some_and(some, |n| n == 7)} {option::is_none_or(none, |n| n == 7)}")
-    println(f"{option::map_or(none, 5, |n| n + 1)} {option::map_or_else(some, || 0, |n| n + 1)}")
-    println(f"{result::is_ok_and(ok, |n| n > 0)} {result::is_err_and(ok, |e| e.len() > 0)}")
-    println(f"{result::map_or(err, -1, |n| n)} {result::map_or_else(err, |e| e.len(), |n| n)}")
-    let doubled = some |> |o| option::map_or(o, 0, |n| n * 2)
+    println(f"{some.is_some_and(|n| n == 7)} {none.is_none_or(|n| n == 7)}")
+    println(f"{none.map_or(5, |n| n + 1)} {some.map_or_else(|| 0, |n| n + 1)}")
+    println(f"{ok.is_ok_and(|n| n > 0)} {ok.is_err_and(|e| e.len() > 0)}")
+    println(f"{err.map_or(-1, |n| n)} {err.map_or_else(|e| e.len(), |n| n)}")
+    let doubled = some |> |o| o.map_or(0, |n| n * 2)
     println(f"{doubled}")
     let mut seen = 0
     let counted = some.is_some_and(|n| {

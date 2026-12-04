@@ -1,0 +1,27 @@
+// A failed child cancels its cohort, and cancellation is cooperative: a child
+// spawned afterwards still runs to its own end, and joining it answers what
+// it returned, on every tier.
+
+use std::sync::AtomicI64
+
+static RAN: AtomicI64 = AtomicI64::new(0)
+
+fn finish(n: i64) -> i64 {
+    RAN.fetch_add(1)
+    n
+}
+
+fn fail() -> i64 {
+    if RAN.load() >= 0 { panic("first child failed") }
+    0
+}
+
+fn main() {
+    let result = cohort {
+        let first = spawn(|| fail())
+        println(f"first: {first.join():?}")
+        let second = spawn(|| finish(7))
+        println(f"second: {second.join():?}")
+    }
+    println(f"cohort: {result:?}, finished children: {RAN.load()}")
+}

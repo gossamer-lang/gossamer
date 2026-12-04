@@ -1,0 +1,16 @@
+// A `process::exit` inside a closure the runtime calls back ends the program
+// with its status on every tier, after the pending `defer`s of the frames that
+// reached the call.
+
+use std::process
+
+fn main() {
+    defer println("deferred ran")
+    println("sorting")
+    let mut xs = #[3, 1, 2]
+    xs.sort_by(|a, b| {
+        if a + b > 0 { process::exit(3) }
+        a.cmp(b)
+    })
+    println("not reached")
+}
