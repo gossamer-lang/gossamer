@@ -140,8 +140,8 @@ impl http::Handler for App {
             "qlen={} plen={} starts={} has={} blen={}",
             r.query.len(),
             r.path.len(),
-            strings::starts_with(q, "k="),
-            strings::contains(q, "n=2"),
+            q.starts_with("k="),
+            q.contains("n=2"),
             r.body.len(),
         )
         http::Response::text(200, line)
@@ -1425,5 +1425,30 @@ fn main() {
 }
 "#,
         "not found\n",
+    );
+}
+
+/// A vector more closures hold than its header's count can record is never
+/// released while any holder remains: the count stays at its maximum, so the
+/// release build neither frees it under a live closure nor releases a count
+/// already at zero.
+#[test]
+fn release_vec_held_past_its_count_is_never_freed_early() {
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../feature-testing-examples/vec_header_count_saturation.gos"),
+    )
+    .expect("read the saturation fixture");
+    let prog = build_release("vec_count_saturation", &source);
+    let out = Command::new(&prog.bin)
+        .env("GOS_RC_DEBUG", "1")
+        .output()
+        .expect("run binary");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stdout, "36 8 2000\n", "stderr: {stderr}");
+    assert!(
+        !stderr.contains("count was already zero"),
+        "a release reached a zero count:\n{stderr}"
     );
 }

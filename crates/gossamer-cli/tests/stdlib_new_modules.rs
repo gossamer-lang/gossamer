@@ -387,9 +387,9 @@ fn math_bits_count_ones_and_len() {
         r#"
 use std::math
 fn main() {
-    println("{}", math::bits::count_ones(255))
+    println("{}", 255.count_ones())
     println("{}", math::bits::len(8))
-    println("{}", math::bits::leading_zeros(1))
+    println("{}", 1.leading_zeros())
 }
 "#,
         "8\n4\n63",
@@ -448,8 +448,8 @@ fn strings_contains_and_split_whitespace() {
         r#"
 use std::strings
 fn main() {
-    println("{}", strings::contains("café", "é"))
-    let fs = strings::split_whitespace("  hello   world  ")
+    println("{}", "café".contains("é"))
+    let fs = "  hello   world  ".split_whitespace()
     println("{}", fs.len())
 }
 "#,
@@ -464,8 +464,8 @@ fn strings_equal_fold() {
         r#"
 use std::strings
 fn main() {
-    println("{}", strings::equal_fold("Hello", "hello"))
-    println("{}", strings::equal_fold("Go", "Python"))
+    println("{}", "Hello".equal_fold("hello"))
+    println("{}", "Go".equal_fold("Python"))
 }
 "#,
         "true\nfalse",
@@ -1441,7 +1441,7 @@ fn main() {
     match result {
         Ok(node) => {
             let re_encoded = encoding::xml::encode(node).unwrap()
-            let has_root = strings::contains(re_encoded, "root")
+            let has_root = re_encoded.contains("root")
             println("{}", has_root)
         }
         Err(e) => println("err: {}", e),
@@ -1525,9 +1525,9 @@ use std::math
 fn main() {
     let a = math::big::int_from_i64(1000000000)
     let b = math::big::int_from_i64(1000000000)
-    let c = math::big::int_mul(a, b)
+    let c = (a * b)
     println("{}", c)
-    let d = math::big::int_add(c, math::big::int_from_i64(1))
+    let d = c + math::big::int_from_i64(1)
     println("{}", d)
 }
 "#,
@@ -1560,7 +1560,7 @@ fn main() {
     let base = math::big::uint_from_u64(2)
     let exp = math::big::uint_from_u64(10)
     let modulus = math::big::uint_from_u64(1000)
-    let result = math::big::uint_pow_mod(base, exp, modulus)
+    let result = base.pow_mod(exp, modulus)
     println("{}", result)
 }
 "#,

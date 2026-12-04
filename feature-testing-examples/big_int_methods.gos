@@ -1,0 +1,21 @@
+// Big integers answer their arithmetic through operators and the rest
+// through methods; the constructors, `factorial`, and the checked division
+// and remainder are functions. A division by zero answers an error.
+
+use std::{errors, math::big}
+
+fn main() -> Result<(), errors::Error> {
+    let a = big::int_from_str("-123456789012345678901234567890")?
+    let b = big::int_from_i64(97)
+    println(f"{a + b} {a - b} {a * b} {-a}")
+    println(f"{big::int_div(a, b)?} {big::int_rem(a, b)?} {big::int_div(a, big::int_from_i64(0)).is_err()}")
+    println(f"{a.abs()} {b.pow(5)} {a.gcd(b)} {b.lcm(big::int_from_i64(6))} {b.to_hex()}")
+    println(f"{a.to_i64():?} {b.to_i64():?} {a.is_zero()} {a.is_positive()} {a.is_negative()} {a.cmp(b)} {b.cmp(b)}")
+    println(f"{a.to_string().len()} {a < b} {a == -(-a)}")
+    let u = big::uint_from_str("340282366920938463463374607431768211456")?
+    let v = big::uint_from_u64(65_537)
+    println(f"{u + v} {u * v} {big::factorial(25)}")
+    println(f"{u.to_hex()} {v.to_u64():?} {u.to_u64():?} {u.is_zero()} {v.pow(3)} {v.pow_mod(v, big::uint_from_u64(1_000_007))} {u.bit_len()} {u.to_string().len()}")
+    println(f"{big::int_from_str("12x").is_err()} {big::uint_from_str("-1").is_err()}")
+    Ok(())
+}

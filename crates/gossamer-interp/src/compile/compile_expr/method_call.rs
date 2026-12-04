@@ -10,6 +10,7 @@ impl<'tcx> FnBuilder<'tcx> {
         name: &Ident,
         args: &[HirExpr],
         owner: Option<&Ident>,
+        bound_trait: Option<&Ident>,
     ) -> RuntimeResult<Reg> {
         // `(*r).m(..)` names the place `r` refers to, as `r.m(..)` does: a
         // method reaches through the reference itself, so a write the method
@@ -20,7 +21,7 @@ impl<'tcx> FnBuilder<'tcx> {
         } = &receiver.kind
             && matches!(self.tcx.kind(operand.ty), Some(TyKind::Ref { .. }))
         {
-            return self.compile_method_call(operand, name, args, owner);
+            return self.compile_method_call(operand, name, args, owner, bound_trait);
         }
         if name.name == "downgrade" && args.is_empty() {
             return self.compile_downgrade(receiver);
@@ -60,7 +61,7 @@ impl<'tcx> FnBuilder<'tcx> {
         // stateful `obj.advance()` depend on. Tried first so a user
         // struct whose `&mut self` method shadows a builtin name (`pop`,
         // `swap`, `insert`) routes to the user method.
-        if let Some(reg) = self.try_compile_mut_self_method(receiver, name, args)? {
+        if let Some(reg) = self.try_compile_mut_self_method(receiver, name, args, bound_trait)? {
             return Ok(reg);
         }
         if let Some(reg) = self.try_compile_window_method(receiver, name, args, owner)? {
@@ -86,7 +87,7 @@ impl<'tcx> FnBuilder<'tcx> {
                     },
                 );
             }
-            return self.compile_method_call(receiver, name, &hoisted, owner);
+            return self.compile_method_call(receiver, name, &hoisted, owner, bound_trait);
         }
         // `xs.join(sep)` renders each element the way `{}` does, so an
         // element type that supplies its own rendering answers through that
@@ -761,7 +762,16 @@ impl<'tcx> FnBuilder<'tcx> {
                 // method surface, so the guess is confined to receivers whose
                 // type is genuinely open.
                 .or_else(|| {
-                    self.ty_is_unresolved(resolved_receiver_ty)
+                    // A receiver bound by a trait reaches the method through
+                    // that trait, so the value in hand picks the body: its
+                    // type's own or the trait's default, never another
+                    // type's method of the same name.
+                    let through_bound = bound_trait.is_some()
+                        && matches!(
+                            self.tcx.kind(resolved_receiver_ty),
+                            Some(TyKind::Param { .. })
+                        );
+                    (self.ty_is_unresolved(resolved_receiver_ty) && !through_bound)
                         .then(|| self.sole_impl_method(&name.name))
                         .flatten()
                 }),
@@ -856,6 +866,7 @@ impl<'tcx> FnBuilder<'tcx> {
                     name: entry_name,
                     args: entry_args,
                     owner: None,
+                    ..
                 } if entry_name.name.as_str() == "or_insert" && entry_args.len() == 2 => {
                     let map_reg = self.compile_expr(map_expr)?;
                     let key_reg = self.compile_expr(&entry_args[0])?;
@@ -954,12 +965,32 @@ impl<'tcx> FnBuilder<'tcx> {
         receiver: &HirExpr,
         name: &Ident,
         args: &[HirExpr],
+        bound_trait: Option<&Ident>,
     ) -> RuntimeResult<Option<Reg>> {
         let place = peel_ref_wrappers_expr(receiver);
         // Direct locals, fields, and indexed elements rooted at locals are
         // writable places. Temporaries remain values and receive no writeback.
         if !self.place_root_is_local(place) {
             return Ok(None);
+        }
+        // A receiver whose type is a parameter reaches the method through the
+        // bound trait the checker named. The trait's declaration says whether
+        // `self` is written back, and the value in hand picks the body, its
+        // own or the trait's default; a method of that name on a type outside
+        // the trait is never a candidate.
+        if let Some(trait_name) = bound_trait
+            && matches!(
+                self.tcx.kind(self.unwrap_ref(place.ty)),
+                Some(TyKind::Param { .. })
+            )
+        {
+            if !self
+                .method_muts
+                .trait_takes_mut_self(&trait_name.name, &name.name)
+            {
+                return Ok(None);
+            }
+            return self.compile_mut_self_call(place, name, args, None);
         }
         let qual = self
             .impl_target_names(place.ty)
@@ -999,6 +1030,19 @@ impl<'tcx> FnBuilder<'tcx> {
         if qual.is_none() && !dynamic {
             return Ok(None);
         }
+        self.compile_mut_self_call(place, name, args, qual)
+    }
+
+    /// Calls `&mut self` method `name` on writeback place `place` through the
+    /// cell protocol: the `qual` body when one is known, otherwise the one the
+    /// receiver's value names at run time.
+    fn compile_mut_self_call(
+        &mut self,
+        place: &HirExpr,
+        name: &Ident,
+        args: &[HirExpr],
+        qual: Option<String>,
+    ) -> RuntimeResult<Option<Reg>> {
         let total = args.len() + 1;
         let argc = u16::try_from(total).map_err(|_| RuntimeError::Arity {
             expected: u16::MAX as usize,
@@ -1280,7 +1324,7 @@ impl FnBuilder<'_> {
                 def: None,
             },
         };
-        let result = self.compile_method_call(&local, name, args, owner);
+        let result = self.compile_method_call(&local, name, args, owner, None);
         self.pop_scope();
         let result = result?;
         self.splice_window(&base, &range, window)?;

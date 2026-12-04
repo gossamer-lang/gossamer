@@ -122,7 +122,7 @@ pub unsafe extern "C" fn gos_rt_io_read_all(reader: *const GosStream) -> i128 {
 
 fn read_all_error(message: String) -> i128 {
     let err =
-        crate::c_abi::errors::error_new_from_bytes(format!("io::ReadAll: {message}").as_bytes());
+        crate::c_abi::errors::error_new_from_bytes(format!("io::read_all: {message}").as_bytes());
     gos_rt_result_new(1, err as i64)
 }
 

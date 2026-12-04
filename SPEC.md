@@ -10,21 +10,23 @@
 
 ## 0. Contract status
 
-This document distinguishes four active lifecycle levels:
+This document distinguishes three lifecycle levels:
 
 - **Stable**: a feature named Stable by `gos feature-status` has a
   compatibility commitment under §17. Stable language syntax and semantics in
-  this document are normative for the active edition.
-- **Shipped**: the feature is included in release artifacts and documented,
-  but is not yet protected by the Stable compatibility commitment.
-- **Experimental**: the syntax or API is implemented enough to be exposed,
-  but may change incompatibly, gain limits, or be withdrawn in a later
-  release. Experimental APIs are not part of the compatibility promise.
-- **Planned**: documentation of an intended direction only. Planned surface
-  has no implementation or compatibility commitment.
+  this document are normative. A Stable entry runs on every tier, and every
+  item a Stable module exports is exercised by a fixture.
+- **Experimental**: the syntax or API is implemented on every tier and
+  documented, but may change incompatibly or gain limits in a later release.
+  Experimental APIs are not part of the compatibility promise.
+- **Deprecated**: the entry still works, and a lint names its replacement,
+  which `gos check --fix` applies. Removing a Deprecated entry needs a new
+  major version.
 
-`Removed` entries are retained as historical records so tooling can explain a
-withdrawn path. They are not active surface.
+Every entry `gos feature-status` lists is exercised by at least one fixture;
+`gos feature-status --check` fails on an entry no program runs. Withdrawn
+surface is not listed: a removed spelling keeps a diagnostic naming its
+replacement instead, and the declined features are listed in §17.5.
 
 The generated `gos feature-status` registry is authoritative for the status
 of individual language and standard-library entries. This specification is
@@ -33,9 +35,9 @@ silently promote a manifest entry merely because it is documented here.
 
 Standard-library modules default to Experimental unless the `gos feature-status`
 registry marks them Stable. Network protocols, databases, templates,
-archive formats, process launching, and platform drivers remain Experimental
-regardless of examples elsewhere in this document. In particular, compatibility
-aliases do not become Stable merely because they remain wired.
+archive formats, process launching, and platform drivers are not promoted to
+Stable without a section of this document of their own. In particular,
+compatibility aliases do not become Stable merely because they remain wired.
 
 ---
 
@@ -84,9 +86,10 @@ The language is designed so that:
   a chain of named stages, not as a `for` loop building up a `let
   mut` accumulator. `for` loops keep their place for side-effects
   and complex state; transformations should compose. Every stdlib free
-  function takes its data first, so `strings::split(s, ",")` reads as
-  the `s.split(",")` it stands for, and a `|>` step names the slot the
-  value fills so `x |> |v| f(a, b, v)` reads as `f(a, b, x)`. Sequence
+  function takes its data first, so `strings::shell_quote(word)` reads
+  in the order a method would, and a `|>` step names the slot the
+  value fills so `x |> |v| f(a, b, v)` reads as `f(a, b, x)`. A free
+  function that only restated a method was removed (GL0079). Sequence
   transformations are written one way, as method chains:
   `xs.filter(p).map(f).sum()`.
 - A single pass over the source file classifies it into tokens.
@@ -373,7 +376,7 @@ So:
 
 ```
 let s = read_file(path)?
-&s |> strings::lines |> |v| v.for_each(handle)           // two statements
+s.lines() |> |v| v.for_each(handle)                      // two statements
 let n = values
     |> sum
     |> |v| v * 2                                           // one pipeline
@@ -2278,7 +2281,7 @@ Examples:
 
 ```
 // The slot is named, so a step reads the same for any callee.
-text |> |v| strings::slice(v, 1, 3)
+text |> |v| strings::shell_quote(v)
 name |> |v| format("hello {}", v) |> println
 
 // A bare callable needs no closure.
@@ -2294,8 +2297,8 @@ let total = (1..=100).filter(|n| n % 2 == 0).map(|n| n * n).sum()
 
 **Argument-order convention.** Every stdlib free function takes the
 value it transforms as its **first** positional parameter, so a free call
-reads as the method it stands for: `strings::split(s, ",")` beside
-`s.split(",")`. A call written with the
+reads in the order a method would: `strings::shell_split(line)`,
+`hash::crc32::checksum(bytes)`. A call written with the
 data in the trailing slot reports `GR0021` and still means what it did,
 so the rest of the body is diagnosed on its own terms.
 
@@ -2882,7 +2885,7 @@ Memory is reclaimed deterministically, without a tracing collector:
 - **Out of memory.** A buffer larger than the machine can back - physical
   memory plus swap on Linux, the commit limit on Windows - panics with
   `out of memory: cannot allocate N bytes` where it is asked for
-  (`#[x; n]`, `Vec::with_capacity(n)`, `strings::repeat`, a growing `push`),
+  (`#[x; n]`, `Vec::with_capacity(n)`, `s.repeat(n)`, a growing `push`),
   on every tier, rather than being mapped lazily and killed once filled.
 - **Value aggregates.** Structs, tuples, and arrays are
   heap-allocated at construction and freed by the compile-time drop
@@ -3664,56 +3667,39 @@ let squares = [1, 2, 3, 4]
 let total = squares |> iter::sum
 ```
 
-### 10.4a `std::option`
+### 10.4a `Option` and `Result` methods
 
-Free-function chaining surface for `Option<T>`. Every entry takes the
-option first, so the free form reads as the method it mirrors.
-
-- `map(opt, f) -> Option<U>`.
-- `and_then(opt, f) -> Option<U>` - flat-map.
-- `filter(opt, p) -> Option<T>`.
-- `unwrap_or(opt, v) -> T`, `unwrap_or_else(opt, f) -> T`.
-- `or(opt, alt) -> Option<T>` / `or_else(opt, f) -> Option<T>`.
-- `iter(opt) -> Vec<T>`.
-- `is_some(opt) -> bool`, `is_none(opt) -> bool`.
-- `is_some_and(opt, p) -> bool`, `is_none_or(opt, p) -> bool`.
-- `map_or(opt, default, f) -> U`, `map_or_else(opt, default_fn, f) -> U`.
-- `flatten(opt: Option<Option<T>>) -> Option<T>`.
-- `zip(opt, other) -> Option<(T, U)>`.
-
-The same surface is mirrored as methods on `Option<T>` for the
-Rust-style call form (`opt.map(f)`, `opt.unwrap_or(0)`). Pick the
-form that fits the surrounding code; don't mix in one chain.
-
-### 10.4b `std::result`
-
-Free-function chaining surface for `Result<T, E>`. Every entry takes
-the result first, so the free form reads as the method it mirrors.
-
-- `map(r, f) -> Result<U, E>`.
-- `map_err(r, f) -> Result<T, F>`.
-- `and_then(r, f) -> Result<U, E>` - flat-map.
-- `or_else(r, f) -> Result<T, F>`.
-- `unwrap_or(r, v) -> T`, `unwrap_or_else(r, f) -> T`.
-- `ok(r) -> Option<T>`, `err(r) -> Option<E>`.
-- `is_ok(r) -> bool`, `is_err(r) -> bool`.
-- `is_ok_and(r, p) -> bool`, `is_err_and(r, p) -> bool`.
-- `map_or(r, default, f) -> U`, `map_or_else(r, on_err, f) -> U`.
+`Option<T>` and `Result<T, E>` are chained through their methods:
+`map`, `and_then`, `filter`, `unwrap_or`, `unwrap_or_else`, `or`,
+`or_else`, `iter`, `is_some`, `is_none`, `is_some_and`, `is_none_or`,
+`map_or`, `map_or_else`, `flatten`, and `zip` on an `Option`; `map`,
+`map_err`, `and_then`, `or_else`, `unwrap_or`, `unwrap_or_else`, `ok`,
+`err`, `is_ok`, `is_err`, `is_ok_and`, `is_err_and`, `map_or`, and
+`map_or_else` on a `Result`. The `std::option` and `std::result` free
+functions that restated these were removed: a call of one is `GL0079`, an
+error `gos check --fix` rewrites into the method.
 
 The `?` operator (§4.5) remains the right tool for short-circuit
-propagation; `result::map` / `result::and_then` are for in-pipeline
-transformation when the chain doesn't return from the enclosing fn.
+propagation; the methods are for transformation when the chain does not
+return from the enclosing function.
 
 ### 10.5 `std::strings`
 
-- Split, join, trim, contains, replace, find, lines, chars, bytes,
-  to_lowercase, to_uppercase, starts_with, ends_with, repeat.
+Text is transformed through `String` methods: split, join, trim, contains,
+replace, find, lines, chars, bytes, to_lowercase, to_uppercase,
+starts_with, ends_with, repeat, and the rest. `std::strings` keeps the
+functions with no method twin: `shell_split`, `shell_quote`, `shell_join`,
+`byte_find`, `byte_rfind`, `byte_offset`, and `char_index`. A call of a
+removed twin (`strings::trim(s)`) is `GL0079`, rewritten to `s.trim()` by
+`gos check --fix`.
 
 ### 10.6 `std::strconv`
 
-- `parse_i64(s: &String) -> Result<i64, ParseError>`
-- `parse_f64`, `parse_bool`, etc.
-- Formatting via `fmt::format!`.
+- `parse_i64(s: String) -> Result<i64, ParseError>`, and `parse_u64`,
+  `parse_f64`, `parse_bool`, `parse_i64_radix`, whose error says why the
+  text did not parse; `s.to_i64()` and its twins answer an `Option`.
+- `format_i64_radix`, `quote`, and `unquote`. A number is formatted with
+  `n.to_string()` or `f"{n}"`.
 
 ### 10.7 `std::collections`
 
@@ -4742,8 +4728,10 @@ holds its values traverses through its own methods (`xs.map(f)`, `xs.sum()`).
 - Adding an optional field, method, error variant, or capability to an
   Experimental entry is not a Stable compatibility guarantee.
 - Removing, renaming, or weakening a Stable entry requires a new major
-  version or a documented compatibility shim that keeps the old spelling
-  working.
+  version. A Stable entry being replaced is first Deprecated: it keeps
+  working, and a lint names the replacement, which `gos check --fix` applies.
+- A Stable module's every manifest item is called by a fixture that runs on
+  every tier, and at least one fixture asserts one of its error paths.
 - A module's status is not inherited by undocumented implementation helpers;
   only manifest-listed paths are public contracts.
 

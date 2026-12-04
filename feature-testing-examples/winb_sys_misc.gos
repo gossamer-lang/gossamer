@@ -20,7 +20,7 @@ fn main() {
         "one\ttwo\nthree", "single"
     ]
     for c in cases {
-        let parts = bufio::split_whitespace(c)
+        let parts = c.split_whitespace()
         println("ws({}) n={} joined=[{}]", c, parts.len(), parts.join("|"))
     }
 

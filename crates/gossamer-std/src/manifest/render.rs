@@ -71,24 +71,17 @@ use super::*;
 
 /// Renders one stdlib module as a Markdown page (Python-style
 /// per-module reference). Used by `gos doc --emit-stdlib`. The
-/// page carries a lifecycle marker only when the module is experimental.
-/// Routine availability data belongs in `gos feature-status`, not in the
+/// page carries a lifecycle marker unless the module is stable. Routine
+/// availability data belongs in `gos feature-status`, not in the
 /// user-facing reference.
 #[must_use]
 pub fn render_module_markdown(module: &StdModule) -> String {
     let mut out = String::with_capacity(1024);
     out.push_str(&format!("# `{}`\n\n", module.path));
-    // The reported status, not the authored one: a surface no fixture
-    // exercises reads `unproven` here, so a page cannot claim more than
-    // the evidence behind it.
-    if let Some(entry) = super::feature_status::lookup(module.path) {
-        let derived = super::feature_status::derived_status(module.path, entry.status);
-        if matches!(
-            derived,
-            super::feature_status::Status::Experimental | super::feature_status::Status::Unproven
-        ) {
-            out.push_str(&format!("Status: {}\n\n", derived.tag()));
-        }
+    if let Some(entry) = super::feature_status::lookup(module.path)
+        && entry.status != super::feature_status::Status::Stable
+    {
+        out.push_str(&format!("Status: {}\n\n", entry.status.tag()));
     }
     out.push_str(&format!("{}\n\n", module.summary));
     out
@@ -113,7 +106,7 @@ this index is regenerated from `manifest::ALL_MODULES` by \
     out.push_str("|---|---|\n");
     use std::collections::BTreeSet;
     let mut seen: BTreeSet<&str> = BTreeSet::new();
-    let mut sorted: Vec<&StdModule> = ALL_MODULES.iter().collect();
+    let mut sorted: Vec<&StdModule> = ALL_MODULES.iter().filter(|m| !m.is_retired()).collect();
     sorted.sort_by_key(|m| m.path);
     for m in sorted {
         if !seen.insert(m.path) {
@@ -206,7 +199,9 @@ pub fn render_all_language_docs() -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     out.push(("index".to_string(), render_language_index_markdown()));
     for entry in super::feature_status::FEATURE_STATUS {
-        if !entry.path.starts_with("lang::") {
+        // The built-in trait page is rendered from the checker's own trait
+        // catalogue, so the two cannot disagree about which traits exist.
+        if !entry.path.starts_with("lang::") || entry.path == "lang::builtin_traits" {
             continue;
         }
         out.push((language_slug(entry.path), render_language_markdown(entry)));
@@ -228,12 +223,12 @@ pub fn render_all_docs() -> Vec<(String, String)> {
     // Group items by module path, preserving insertion order.
     let mut order: Vec<&'static str> = Vec::new();
     let mut merged: BTreeMap<&'static str, (String, Vec<&'static StdItem>)> = BTreeMap::new();
-    for m in ALL_MODULES {
+    for m in ALL_MODULES.iter().filter(|m| !m.is_retired()) {
         let entry = merged.entry(m.path).or_insert_with(|| {
             order.push(m.path);
             (m.summary.to_string(), Vec::new())
         });
-        for item in m.items {
+        for item in m.public_items() {
             // Dedupe by item name within the merged set.
             if !entry.1.iter().any(|i| i.name == item.name) {
                 entry.1.push(item);
@@ -304,13 +299,13 @@ mod tests {
     }
 
     #[test]
-    fn module_pages_do_not_advertise_shipped_status() {
+    fn module_pages_name_a_status_short_of_stable() {
         let module = crate::registry::StdModule {
             path: "std::process",
             summary: "Process support.",
             items: &[],
         };
         let page = super::render_module_markdown(&module);
-        assert!(!page.contains("Status: shipped"));
+        assert!(page.contains("Status: experimental"), "{page}");
     }
 }

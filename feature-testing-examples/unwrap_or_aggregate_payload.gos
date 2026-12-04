@@ -50,10 +50,10 @@ fn method_forms(i: i64) -> i64 {
 }
 
 fn free_forms(i: i64) -> i64 {
-    let ok = result::unwrap_or(load(i * 3 + 2), fallback(i))
-    let err = result::unwrap_or(load(i * 3), fallback(i))
-    let opt = option::unwrap_or(pick(i), fallback(i))
-    let lazy = option::unwrap_or_else(pick(i + 1), || fallback(i + 2))
+    let ok = load(i * 3 + 2).unwrap_or(fallback(i))
+    let err = load(i * 3).unwrap_or(fallback(i))
+    let opt = pick(i).unwrap_or(fallback(i))
+    let lazy = pick(i + 1).unwrap_or_else(|| fallback(i + 2))
     weigh(ok) + weigh(err) + weigh(opt) + weigh(lazy)
 }
 

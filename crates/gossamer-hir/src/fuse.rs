@@ -1262,6 +1262,7 @@ impl Fuser<'_> {
                 name: Ident::new("next"),
                 args: Vec::new(),
                 owner: None,
+                bound_trait: None,
             },
         );
         let match_expr = self.match_some(next_call, (some_pat, body), (none_pat, brk), span);
@@ -1771,6 +1772,7 @@ impl Fuser<'_> {
                         name: Ident::new("byte_at"),
                         args: vec![index],
                         owner: None,
+                        bound_trait: None,
                     },
                 );
                 self.expr(
@@ -1809,6 +1811,7 @@ impl Fuser<'_> {
                 name: Ident::new(name),
                 args: Vec::new(),
                 owner: None,
+                bound_trait: None,
             },
         )
     }
@@ -2103,6 +2106,7 @@ impl Fuser<'_> {
                 name: Ident::new("reserve"),
                 args: vec![read],
                 owner: None,
+                bound_trait: None,
             },
         );
         let reserve = self.expr_stmt(reserve, span);
@@ -2127,6 +2131,7 @@ impl Fuser<'_> {
                 name: Ident::new(method),
                 args: vec![rhs],
                 owner: None,
+                bound_trait: None,
             },
         )
     }
@@ -2168,6 +2173,7 @@ impl Fuser<'_> {
                 name: Ident::new("len"),
                 args: Vec::new(),
                 owner: None,
+                bound_trait: None,
             },
         )
     }
@@ -2225,6 +2231,7 @@ impl Fuser<'_> {
                         name: Ident::new("push"),
                         args: vec![elem],
                         owner: None,
+                        bound_trait: None,
                     },
                 );
                 vec![self.expr_stmt(push, span)]

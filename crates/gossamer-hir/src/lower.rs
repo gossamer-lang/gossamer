@@ -3,9 +3,9 @@
 #![forbid(unsafe_code)]
 
 use gossamer_ast::{
-    AssignOp, BINARY_SEARCH_PREFIX, BinaryOp as AstBinOp, Block as AstBlock,
-    ClosureParam as AstClosureParam, Expr as AstExpr, ExprKind as AstExprKind, Ident,
-    Item as AstItem, ItemKind as AstItemKind, Literal as AstLiteral, MatchArm, NodeId,
+    AssignOp, BINARY_SEARCH_PREFIX, BINARY_SEARCH_RESULT_PREFIX, BinaryOp as AstBinOp,
+    Block as AstBlock, ClosureParam as AstClosureParam, Expr as AstExpr, ExprKind as AstExprKind,
+    Ident, Item as AstItem, ItemKind as AstItemKind, Literal as AstLiteral, MatchArm, NodeId,
     PARTITION_POINT_PREFIX, STRUCTURAL_COMPARATOR_PREFIX, SourceFile, Stmt as AstStmt,
     StmtKind as AstStmtKind, Type as AstType, USER_COMPARATOR_PREFIX, UnaryOp,
 };
@@ -917,6 +917,7 @@ impl Lowerer<'_> {
             name: Ident::new("collect"),
             args: Vec::new(),
             owner: None,
+            bound_trait: None,
         };
         if ret.is_some() {
             *ret = Some(vec_ty);
@@ -972,6 +973,14 @@ impl Lowerer<'_> {
     /// The `impl` block a method call resolves to, as the checker recorded it.
     fn method_owner_of(&self, node: NodeId) -> Option<Ident> {
         self.table.method_owner(node).map(Ident::new)
+    }
+
+    /// The bound trait the checker resolved a method call on a type-parameter
+    /// receiver through, by its last path segment.
+    fn method_trait_of(&self, node: NodeId) -> Option<Box<Ident>> {
+        self.table
+            .method_trait(node)
+            .map(|name| Box::new(Ident::new(name.rsplit("::").next().unwrap_or(name))))
     }
 
     /// The annotation's type when it resolved to a concrete one, else the
@@ -1163,6 +1172,46 @@ impl Lowerer<'_> {
         }
     }
 
+    /// `xs.binary_search(t)` or `xs.partition_point(t)` over a sequence of
+    /// structs or enums, as a call of the search the type's comparator runs:
+    /// the user's `cmp` when the source writes one, the field-by-field order
+    /// otherwise. A word compare would order the elements by address.
+    fn lower_sequence_order_method(&mut self, expr: &AstExpr) -> Option<HirExpr> {
+        let AstExprKind::MethodCall {
+            receiver,
+            name,
+            args,
+            ..
+        } = &expr.kind
+        else {
+            return None;
+        };
+        let prefix = match (name.name.as_str(), args.len()) {
+            ("binary_search", 1) => BINARY_SEARCH_RESULT_PREFIX,
+            ("partition_point", 1) => PARTITION_POINT_PREFIX,
+            _ => return None,
+        };
+        let (symbol, _) = self
+            .element_comparator(receiver.id, USER_COMPARATOR_PREFIX)
+            .or_else(|| self.element_comparator(receiver.id, STRUCTURAL_COMPARATOR_PREFIX))?;
+        let helper = format!("{prefix}{symbol}");
+        let callee = self.free_path(&[&helper], expr.span);
+        let lowered = vec![self.lower_expr(receiver), self.lower_expr(&args[0])];
+        let ty = self
+            .table
+            .get(expr.id)
+            .unwrap_or_else(|| self.tcx.error_ty());
+        Some(HirExpr {
+            id: self.fresh(),
+            span: expr.span,
+            ty,
+            kind: HirExprKind::Call {
+                callee: Box::new(callee),
+                args: lowered,
+            },
+        })
+    }
+
     /// `{:?}` of a `String` or `char` renders it in the spelling that builds
     /// it, so each such argument of the `__debug` channel is quoted first. A
     /// `DynValue` argument renders through the channel's own `DynValue`
@@ -1319,6 +1368,13 @@ impl Lowerer<'_> {
         }
         if let Some(rendered) = self.lower_template_render(expr) {
             return rendered;
+        }
+        if let Some(call) = self
+            .lower_big_method(expr)
+            .or_else(|| self.lower_sequence_order_method(expr))
+            .or_else(|| self.lower_partition_point(expr))
+        {
+            return call;
         }
         if let Some(shared) = self.lower_mutex_cell_payload(expr) {
             return shared;
@@ -1483,6 +1539,7 @@ impl Lowerer<'_> {
                             name: method,
                             args,
                             owner: None,
+                            bound_trait: None,
                         };
                     }
                     // `{:+}` signs a number and leaves any other value as it
@@ -1558,6 +1615,7 @@ impl Lowerer<'_> {
                             name: Ident::new("collect"),
                             args: Vec::new(),
                             owner: None,
+                            bound_trait: None,
                         },
                     };
                     return HirExprKind::MethodCall {
@@ -1565,6 +1623,7 @@ impl Lowerer<'_> {
                         name: name.clone(),
                         args: vec![self.lower_expr(separator)],
                         owner: None,
+                        bound_trait: None,
                     };
                 }
                 if name.name == "try_into"
@@ -1678,6 +1737,7 @@ impl Lowerer<'_> {
                             name: name.clone(),
                             args: Vec::new(),
                             owner: None,
+                            bound_trait: None,
                         },
                     };
                     return HirExprKind::Cast {
@@ -1732,9 +1792,11 @@ impl Lowerer<'_> {
                         name: Ident::new(by),
                         args: vec![cmp],
                         owner: None,
+                        bound_trait: None,
                     };
                 }
                 let owner = self.method_owner_of(expr.id);
+                let bound_trait = self.method_trait_of(expr.id);
                 let mut args: Vec<HirExpr> = args.iter().map(|a| self.lower_expr(a)).collect();
                 if name.name == "flat_map"
                     && let [callback] = args.as_mut_slice()
@@ -1747,6 +1809,7 @@ impl Lowerer<'_> {
                     name: name.clone(),
                     args,
                     owner,
+                    bound_trait,
                 }
             }
             AstExprKind::FieldAccess { receiver, field } => self.lower_field(receiver, field),
@@ -2047,11 +2110,13 @@ impl Lowerer<'_> {
                 new_args.push(piped);
                 self.append_const_generic_args(rhs.id, &mut new_args, rhs.span);
                 let owner = self.method_owner_of(rhs.id);
+                let bound_trait = self.method_trait_of(rhs.id);
                 HirExprKind::MethodCall {
                     receiver: Box::new(self.lower_method_receiver(receiver, name.name.as_str())),
                     name: name.clone(),
                     args: new_args,
                     owner,
+                    bound_trait,
                 }
             }
             AstExprKind::Closure { params, ret, body } if params.len() == 1 => {
@@ -3388,6 +3453,7 @@ impl Lowerer<'_> {
                     name: gossamer_ast::Ident::new("clone"),
                     args: Vec::new(),
                     owner: None,
+                    bound_trait: None,
                 },
             };
         }
@@ -3774,6 +3840,7 @@ fn wrapping_call(method: &str, receiver: HirExpr, arg: HirExpr) -> HirExprKind {
         },
         args: vec![arg],
         owner: None,
+        bound_trait: None,
     }
 }
 

@@ -1681,6 +1681,7 @@ impl<'a> Builder<'a> {
                 | TyKind::Var(_)
                 | TyKind::Error
                 | TyKind::Param { .. }
+                | TyKind::Projection { .. }
         )
     }
 
@@ -2657,6 +2658,7 @@ impl<'a> Builder<'a> {
     pub(crate) fn elem_bytes_of(&self, ty: Ty) -> u32 {
         self.tcx
             .vec_scalar_elem_bytes(ty)
+            .or_else(|| self.tcx.packed_elem_bytes(ty))
             .unwrap_or_else(|| self.type_slot_bytes(ty))
     }
 

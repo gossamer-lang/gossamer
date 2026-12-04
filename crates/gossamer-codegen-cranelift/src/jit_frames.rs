@@ -27,6 +27,7 @@ pub struct JitFrame {
 }
 
 /// What compiling one function recorded for the registry.
+#[derive(Clone)]
 pub(crate) struct FunctionFrames {
     pub(crate) id: cranelift_module::FuncId,
     pub(crate) name: Arc<str>,

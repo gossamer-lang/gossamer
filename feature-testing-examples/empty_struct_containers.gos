@@ -1,0 +1,65 @@
+// A struct with no fields still crosses calls, closures, and containers as a
+// value of its own. Stored in a map through a closure, lent as `&mut` on the
+// way, it is copied in like any other struct, so the map never holds an
+// address in a frame that has returned. It prints as it is written,
+// `Empty {}`, as does a variant with no fields.
+
+use std::{errors, sync::MutexCell}
+
+struct Empty { }
+struct One { n: i64 }
+struct Bare
+enum Shape { Dot, Blank { }, Sized { n: i64 } }
+
+fn touch(e: &mut Empty) -> Result<(), errors::Error> {
+    Err(errors::new("untouched"))
+}
+
+fn take(cell: MutexCell<Map<i64, Empty>>, k: i64) -> Option<Empty> {
+    let mut out = None
+    cell.update(|mut m| {
+        out = m.remove(k)
+        m
+    })
+    out
+}
+
+fn put(cell: MutexCell<Map<i64, Empty>>, k: i64, v: Empty) -> () {
+    cell.update(|mut m| {
+        m[k] = v
+        m
+    })
+}
+
+fn step(cell: MutexCell<Map<i64, Empty>>) -> i64 {
+    let Some(mut e) = take(cell, 1) else { return -2 }
+    let r = touch(&mut e)
+    put(cell, 1, e)
+    match r {
+        Ok(()) => 0
+        Err(_) => -1
+    }
+}
+
+fn keep(m: Map<i64, Empty>, k: i64, v: Empty) -> Map<i64, Empty> {
+    let mut copy = m
+    copy[k] = v
+    copy
+}
+
+fn main() {
+    let cell: MutexCell<Map<i64, Empty>> = MutexCell::new({})
+    put(cell, 1, Empty { })
+    for i in 0..3 {
+        println(f"round {i} {step(cell)}")
+    }
+    println(f"held {cell.get().len()}")
+    let mut m: Map<i64, Empty> = {}
+    for i in 0..4 {
+        m = keep(m, i, Empty { })
+    }
+    let ones: Map<i64, One> = { 1: One { n: 7 } }
+    println(f"kept {m.len()} {ones[1].n} {m[2]}")
+    let shapes: Vec<Shape> = #[Shape::Dot, Shape::Blank { }, Shape::Sized { n: 2 }]
+    println(f"{shapes} {Bare} {Empty { }:?}")
+}

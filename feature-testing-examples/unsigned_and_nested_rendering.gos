@@ -38,8 +38,8 @@ fn main() {
     cast.sort()
     println("cast sort {:?}", cast)
     println("binary_search {:?} {:?}", words.binary_search(big), words.binary_search(5 as u64))
-    println("sort::binary_search {:?} partition_point {}", sort::binary_search(words, mid), sort::partition_point(words, mid))
-    println("sort_stable {:?}", sort::sort_stable(#[big, one]))
+    println("sort::binary_search {:?} partition_point {}", words.binary_search(mid).ok(), words.partition_point(mid))
+    println("sort_stable {:?}", ({ let mut sorted = #[big, one]; sorted.sort(); sorted }))
 
     let mut pairs = #[(big, 1), (one, 2), (mid, 3)]
     pairs.sort()

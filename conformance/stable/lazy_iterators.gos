@@ -44,7 +44,7 @@ fn main() {
             if x > 5 { panic("find was eager") }
             x == 4
         })
-        |> |v| option::unwrap_or(v, -1)
+        |> |v| v.unwrap_or(-1)
     println("{found}")
 
     let borrowed = #[1, 2, 3, 4]

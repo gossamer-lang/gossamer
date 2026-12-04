@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 const ALLOWLIST: &[(&str, &str, &str)] = &[
     (
         "binding_callback.rs",
-        "invoke_closure",
+        "invoke_closure_here",
         "a native Rust binding passes a callback's string argument as a C string it owns",
     ),
     (

@@ -213,6 +213,12 @@ pub fn typed_lints(
         &registry,
         cycles,
     ));
+    out.extend(gossamer_lint::leveled(
+        "removed_std_item",
+        sf,
+        &registry,
+        gossamer_lint::removed_std_items(sf),
+    ));
     out.extend(signed_remainders(sf, resolutions, table, tcx, &registry));
     out.extend(float_and_task_lints(sf, resolutions, table, tcx, &registry));
     let split_updates = crate::find_split_cell_updates(sf, resolutions, table, tcx)

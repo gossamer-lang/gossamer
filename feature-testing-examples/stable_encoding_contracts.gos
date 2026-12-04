@@ -1,0 +1,34 @@
+// Every encoding a Stable module carries round-trips, and each decoder
+// refuses input its encoder would never write, answering an error naming the
+// problem instead of guessing.
+
+use std::{encoding::{ascii85, base32, base64, binary, hex, pem}, errors}
+
+fn shown(r: Result<Vec<u8>, errors::Error>) -> String {
+    match r {
+        Ok(bytes) => f"ok {bytes}"
+        Err(e) => f"err {e.message().len() > 0}"
+    }
+}
+
+fn main() -> Result<(), errors::Error> {
+    let data: Vec<u8> = #[0, 1, 2, 250, 255]
+    println(f"{base32::encode(data)} {base32::encode_string("hi")}")
+    println(f"{base32::decode(base32::encode(data))?} {base32::decode_string(base32::encode_string("hi"))?}")
+    println(f"{binary::get_u16_le(#[0x34, 0x12])?} {binary::get_u64_le(#[1, 0, 0, 0, 0, 0, 0, 0])?}")
+    for bad in [
+        hex::decode("0g")
+        hex::decode("abc")
+        base64::decode("a$==")
+        base32::decode("1!")
+        ascii85::decode("<~zz~>v")
+    ] {
+        println(shown(bad))
+    }
+    println(f"{binary::get_u16_le(#[1]).is_err()} {binary::get_u64_le(#[1, 2, 3]).is_err()}")
+    match pem::decode("not a pem block") {
+        Ok(_) => println("pem ok")
+        Err(e) => println(f"pem err {e.message().len() > 0}")
+    }
+    Ok(())
+}

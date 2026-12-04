@@ -438,7 +438,7 @@ pub const CRYPTO_ED25519: StdModule = StdModule {
         StdItem {
             name: "keypair",
             kind: StdItemKind::Function,
-            doc: "Generates a fresh Ed25519 keypair from the host CSPRNG.",
+            doc: "Generates a fresh Ed25519 keypair from the host CSPRNG, answered as `(secret, public)`.",
         },
         StdItem {
             name: "sign",

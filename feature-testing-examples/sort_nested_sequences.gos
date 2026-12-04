@@ -17,11 +17,11 @@ fn main() {
     ints.sort()
     println("ints {:?}", ints)
     println("found {:?} missing {:?}", ints.binary_search(#[1, 9]), ints.binary_search(#[1, 5]))
-    println("sort::binary_search {:?}", sort::binary_search(ints, #[2]))
-    println("sort::partition_point {}", sort::partition_point(ints, #[1, 9]))
+    println("sort::binary_search {:?}", ints.binary_search(#[2]).ok())
+    println("sort::partition_point {}", ints.partition_point(#[1, 9]))
 
     let loose = #[#[3, 1], #[2], #[2, 0], #[]]
-    println("stable {:?}", sort::sort_stable(loose))
+    println("stable {:?}", ({ let mut sorted = loose; sorted.sort(); sorted }))
     if let Some(low) = iter::min(loose) {
         println("min {:?}", low)
     }

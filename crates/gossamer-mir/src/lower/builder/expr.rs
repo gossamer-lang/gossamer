@@ -334,6 +334,7 @@ impl<'a> Builder<'a> {
                 name,
                 args,
                 owner,
+                ..
             } => self.lower_method_call(receiver, name, args, expr.ty, expr.span, owner.as_ref()),
             HirExprKind::Select { arms } => {
                 // Real multiplexing via the runtime select builder. The arms

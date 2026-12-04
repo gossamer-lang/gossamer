@@ -95,7 +95,7 @@ fn fixtures(root: String) -> Vec<String> {
             }
         }
     }
-    sort::sort_stable(files)
+    ({ let mut sorted = files; sorted.sort(); sorted })
 }
 
 /// `text`'s lines as a sorted multiset, which is what the two runs are
@@ -105,7 +105,7 @@ fn sorted_lines(text: String) -> Vec<String> {
     for line in text.lines() {
         lines.push(line)
     }
-    sort::sort_stable(lines)
+    ({ let mut sorted = lines; sorted.sort(); sorted })
 }
 
 /// The `<` / `>` report for two sorted multisets, capped at 20 lines.
@@ -257,7 +257,7 @@ fn main() {
 
     if !divergences.is_empty() {
         eprintln("JIT-vs-VM divergences:")
-        for report in sort::sort_stable(divergences) {
+        for report in ({ let mut sorted = divergences; sorted.sort(); sorted }) {
             eprintln("{}", report)
         }
         process::exit(1)

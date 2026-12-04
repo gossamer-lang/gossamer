@@ -103,13 +103,21 @@ pub(crate) fn code_address(addr: usize) -> *const () {
 /// internal check of its own: it has no value to answer either, and one
 /// made up would read as a success or an ordinary error, so it ends the
 /// program as `GX0015`. Invalid input is the shim's to answer as an `Err`,
-/// never through a panic. A shim that raises a fault the program can contain
-/// is `extern "C-unwind"` and uses `ffi_entry_passthrough!`.
+/// never through a panic. A `process::exit` raised inside the body cannot
+/// unwind out either, so it ends the program with its status here. A shim that
+/// raises a fault the program can contain is `extern "C-unwind"` and uses
+/// `ffi_entry_passthrough!`.
 macro_rules! ffi_entry {
     ($body:block) => {{
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body));
         match result {
             Ok(v) => v,
+            Err(payload) if payload.is::<gossamer_coro::GosExit>() => {
+                let code = payload
+                    .downcast_ref::<gossamer_coro::GosExit>()
+                    .map_or(0, |exit| exit.0);
+                $crate::c_abi::panic::exit_now(code)
+            }
             Err(payload) if payload.is::<gossamer_coro::GosPanic>() => {
                 let text = payload
                     .downcast_ref::<gossamer_coro::GosPanic>()
@@ -126,14 +134,17 @@ macro_rules! ffi_entry {
 /// A handler-dispatch shim sits between the server loop and Gossamer code,
 /// and a panicking handler is the server's to report - it answers 500 and
 /// names the request. Catching the fault here would replace that answer, so
-/// a Gossamer panic is re-raised and only a fault raised by the shim itself
-/// ends the program.
+/// a Gossamer panic or `process::exit` is re-raised and only a fault raised by
+/// the shim itself ends the program.
 macro_rules! ffi_entry_passthrough {
     ($body:block) => {{
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body));
         match result {
             Ok(v) => v,
-            Err(payload) if payload.is::<gossamer_coro::GosPanic>() => {
+            Err(payload)
+                if payload.is::<gossamer_coro::GosPanic>()
+                    || payload.is::<gossamer_coro::GosExit>() =>
+            {
                 std::panic::resume_unwind(payload)
             }
             Err(payload) => $crate::c_abi::runtime_fault(&*payload),

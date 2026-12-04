@@ -1,71 +1,55 @@
-// Gossamer-native SQL driver dispatch (sql::register_native).
+// A SQL driver written in Gossamer (sql::Driver + sql::register_native).
 //
-// A trivial in-memory `.gos` driver registers itself as a
-// std::database::sql driver, then is driven through the full
-// Conn/Stmt/Rows facade, and refuses one url, whose error names the
-// driver on every tier. The driver is a stateless struct with one
-// method, `dispatch(self, op, h) -> i64`; all complex data flows
-// through the sql::native_* side-channel helpers keyed by the token
-// `h`. This must produce byte-identical output on the bytecode VM
-// (gos), the Cranelift JIT, and the LLVM AOT tier (gos build /
-// gos build --release).
+// A trivial in-memory driver implements `sql::Driver`, registers itself as a
+// std::database::sql driver, and is driven through the Conn/Stmt/Rows facade.
+// It refuses one url, and the error names the driver on every tier. A
+// query's result set carries its own cursor, so the driver keeps no global
+// state. This must produce byte-identical output on the bytecode VM (gos),
+// the Cranelift JIT, and the LLVM AOT tier (gos build / gos build --release).
 
 use std::database::sql
 use std::errors
 
-// Op codes shared with the runtime (gossamer-runtime c_abi::sql).
-const OP_OPEN: i64 = 0
-const OP_CLOSE: i64 = 1
-const OP_PREPARE: i64 = 2
-const OP_STMT_QUERY: i64 = 4
-const OP_STMT_CLOSE: i64 = 5
-const OP_ROWS_NEXT: i64 = 6
-const OP_ROWS_CLOSE: i64 = 7
-
-// The cursor is one-shot: STMT_QUERY arms it, the first ROWS_NEXT
-// yields a row, the next marks end-of-set. A scalar static mut is a
-// real shared global on every tier.
-static mut ROW_PENDING: bool = false
+struct FakeConn { }
+struct FakeStmt { }
+struct FakeRows { pending: bool }
 
 struct FakeDriver { }
 
-impl FakeDriver {
-    fn dispatch(&self, op: i64, h: i64) -> i64 {
-        if op == OP_OPEN {
-            if sql::native_url(h) == "refuse://" {
-                sql::native_set_error(h, "connection refused")
-                return -1
-            }
-            return 0
+impl sql::Driver for FakeDriver {
+    type Conn = FakeConn
+    type Stmt = FakeStmt
+    type Rows = FakeRows
+
+    fn open(&self, url: String) -> Result<FakeConn, errors::Error> {
+        if url == "refuse://" {
+            return Err(errors::new("connection refused"))
         }
-        if op == OP_PREPARE {
-            return 0
+        Ok(FakeConn { })
+    }
+
+    fn prepare(&self, conn: &mut FakeConn, sql: String) -> Result<FakeStmt, errors::Error> {
+        Ok(FakeStmt { })
+    }
+
+    fn execute(&self, stmt: &mut FakeStmt, params: Vec<sql::Value>) -> Result<sql::ExecResult, errors::Error> {
+        Err(errors::new("fake driver: execute is not supported"))
+    }
+
+    fn query(&self, stmt: &mut FakeStmt, params: Vec<sql::Value>) -> Result<FakeRows, errors::Error> {
+        Ok(FakeRows { pending: true })
+    }
+
+    fn columns(&self, rows: FakeRows) -> Vec<String> {
+        #["greeting"]
+    }
+
+    fn next_row(&self, rows: &mut FakeRows) -> Result<Option<Vec<sql::Value>>, errors::Error> {
+        if !rows.pending {
+            return Ok(None)
         }
-        if op == OP_STMT_QUERY {
-            let rows = sql::native_out_handle(h)
-            sql::native_push_column(rows, "greeting")
-            unsafe { ROW_PENDING = true }
-            return 0
-        }
-        if op == OP_ROWS_NEXT {
-            if unsafe { ROW_PENDING } {
-                sql::native_push_value(h, sql::value_text("hello, native driver"))
-                sql::native_row_ready(h)
-                unsafe { ROW_PENDING = false }
-            }
-            return 0
-        }
-        if op == OP_CLOSE {
-            return 0
-        }
-        if op == OP_STMT_CLOSE {
-            return 0
-        }
-        if op == OP_ROWS_CLOSE {
-            return 0
-        }
-        sql::native_set_error(h, "fake driver: unsupported op")
-        -1
+        rows.pending = false
+        Ok(Some(#[sql::Value::Text("hello, native driver")]))
     }
 }
 

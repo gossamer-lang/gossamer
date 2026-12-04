@@ -289,7 +289,7 @@ fn complete_at(
             if prefix.starts_with(word) {
                 out.push(prefix.to_string());
             }
-            for item in module.items {
+            for item in module.public_items() {
                 let qualified = format!("{prefix}::{}", item.name);
                 if qualified.starts_with(word) {
                     out.push(qualified);
@@ -675,11 +675,11 @@ mod repl_helper_tests {
 
     #[test]
     fn qualified_path_completes_member() {
-        let (start, cands) = complete_at("println(strings::jo", 19, &HashMap::new(), &[]);
+        let (start, cands) = complete_at("println(strings::shell_q", 24, &HashMap::new(), &[]);
         assert_eq!(start, 8);
         assert!(
-            cands.iter().any(|c| c == "strings::join"),
-            "expected strings::join in {cands:?}"
+            cands.iter().any(|c| c == "strings::shell_quote"),
+            "expected strings::shell_quote in {cands:?}"
         );
         // A qualified word must not pull in keyword candidates.
         assert!(cands.iter().all(|c| c.contains("::")));

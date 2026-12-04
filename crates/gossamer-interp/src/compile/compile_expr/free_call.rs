@@ -106,6 +106,7 @@ impl<'tcx> FnBuilder<'tcx> {
                 method,
                 method_args,
                 None,
+                None,
             );
         }
         // Qualified `Map` / `Set` mutators carry the same implicit
@@ -138,6 +139,7 @@ impl<'tcx> FnBuilder<'tcx> {
                 peel_ref_wrappers_expr(receiver),
                 method,
                 method_args,
+                None,
                 None,
             );
         }

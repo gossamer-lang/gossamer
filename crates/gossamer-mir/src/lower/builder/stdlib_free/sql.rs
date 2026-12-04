@@ -62,6 +62,22 @@ impl<'a> Builder<'a> {
                 "gos_rt_sql_conn_begin_with",
                 self.tcx.int_ty(gossamer_types::IntTy::I64),
             ),
+            "__gos_sql_conn_has_last_insert_id_raw" => (
+                "gos_rt_sql_conn_has_last_insert_id",
+                self.tcx.int_ty(gossamer_types::IntTy::I64),
+            ),
+            "__gos_sql_conn_last_insert_id_raw" => (
+                "gos_rt_sql_conn_last_insert_id",
+                self.tcx.int_ty(gossamer_types::IntTy::I64),
+            ),
+            "__gos_sql_tx_has_last_insert_id_raw" => (
+                "gos_rt_sql_tx_has_last_insert_id",
+                self.tcx.int_ty(gossamer_types::IntTy::I64),
+            ),
+            "__gos_sql_tx_last_insert_id_raw" => (
+                "gos_rt_sql_tx_last_insert_id",
+                self.tcx.int_ty(gossamer_types::IntTy::I64),
+            ),
             "__gos_sql_conn_ping_raw" => (
                 "gos_rt_sql_conn_ping",
                 self.tcx.int_ty(gossamer_types::IntTy::I64),
@@ -301,11 +317,9 @@ impl<'a> Builder<'a> {
             "__gos_sql_native_set_notification" => {
                 ("gos_rt_sql_native_set_notification", self.tcx.unit())
             }
-            "__gos_sql_native_set_handle" => ("gos_rt_sql_native_set_handle", self.tcx.unit()),
-            "__gos_sql_native_handle" => (
-                "gos_rt_sql_native_handle",
-                self.tcx.int_ty(gossamer_types::IntTy::I64),
-            ),
+            "__gos_sql_native_set_last_insert_id" => {
+                ("gos_rt_sql_native_set_last_insert_id", self.tcx.unit())
+            }
             "__gos_sql_native_value_null" => (
                 "gos_rt_sql_native_value_null",
                 self.tcx.int_ty(gossamer_types::IntTy::I64),

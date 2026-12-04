@@ -206,3 +206,80 @@ fn a_line_leading_operator_moves_to_the_end_of_the_line_above() {
     );
     let _ = std::fs::remove_dir_all(file.parent().unwrap());
 }
+
+/// The old opaque-alias spelling rewrites to `newtype`, never to the
+/// transparent `type X = T` that dropping `new` alone would leave.
+#[test]
+fn an_opaque_alias_spelled_with_new_becomes_a_newtype() {
+    let file = case(
+        "newtype",
+        "type Meters<T> = new f64\n\nfn main() {\n    let m: Meters<i64> = 2.5.into()\n    println(f\"{m}\")\n}\n",
+    );
+    let report = run_fix(&file);
+    assert!(report.contains("fix: 1 edit"), "report was: {report}");
+    let after = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        after.starts_with("newtype Meters<T> = f64\n"),
+        "after: {after}"
+    );
+    let _ = std::fs::remove_dir_all(file.parent().unwrap());
+}
+
+/// Every group of removed std spellings is refused with GL0079, and
+/// `gos check --fix` rewrites each call into one that compiles and answers the
+/// same: methods of the first argument, operators, and items under another
+/// name.
+#[test]
+fn removed_std_spellings_are_rewritten_into_their_replacements() {
+    let source = r#"use std::{bufio, errors, fs, math::bits, math::big, option, result, sort, strconv, strings}
+
+fn main() -> Result<(), errors::Error> {
+    let words = strings::split(strings::trim("  a b  "), " ")
+    let o: Option<i64> = Some(3)
+    let r: Result<i64, String> = Ok(4)
+    println(f"{words} {option::map(o, |v| v + 1):?} {result::is_ok(r)} {strconv::format_i64(7)}")
+    println(f"{bits::count_ones(255)} {sort::sort_stable(#[3, 1, 2])} {sort::binary_search(#[1, 3, 5], 3):?} {sort::partition_point(#[1, 3, 5], 4)}")
+    let a = big::int_from_i64(-6)
+    let b = big::int_from_i64(4)
+    println(f"{big::int_add(a, b)} {big::int_abs(a)} {big::int_gcd(a, b)} {big::int_cmp(a, b)} {big::int_to_str(big::int_pow(b, 3))}")
+    fs::write("lines.txt", "x\ny\n".bytes())?
+    println(f"{bufio::read_to_string("lines.txt")?.len()}")
+    Ok(())
+}
+"#;
+    let file = case("removed", source);
+    let refused = Command::new(gos_bin())
+        .arg("check")
+        .arg(&file)
+        .output()
+        .expect("spawn gos check");
+    let refused = String::from_utf8_lossy(&refused.stderr).to_string();
+    assert!(refused.contains("error[GL0079]"), "{refused}");
+    let report = run_fix(&file);
+    assert!(report.contains("check: ok"), "report was: {report}");
+    let after = std::fs::read_to_string(&file).unwrap();
+    for gone in [
+        "strings::",
+        "option::map",
+        "result::is_ok",
+        "bits::",
+        "sort::",
+        "big::int_add",
+        "bufio::",
+    ] {
+        assert!(!after.contains(gone), "{gone} left in:\n{after}");
+    }
+    let run = Command::new(gos_bin())
+        .arg("run")
+        .arg(&file)
+        .current_dir(file.parent().unwrap())
+        .output()
+        .expect("spawn gos run");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "#[\"a\", \"b\"] Some(4) true 7\n8 #[1, 2, 3] Some(1) 2\n-2 6 2 -1 64\n4\n",
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let _ = std::fs::remove_dir_all(file.parent().unwrap());
+}

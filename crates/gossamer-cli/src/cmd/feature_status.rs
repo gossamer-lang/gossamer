@@ -1,5 +1,5 @@
 //! `gos feature-status` - prints every language / stdlib feature
-//! with its lifecycle stage (stable, shipped, experimental, planned, removed)
+//! with its lifecycle stage (stable, experimental, deprecated)
 //! plus optional per-tier test status read from a JSON sidecar.
 //!
 //! The lifecycle data is the single source of truth in
@@ -12,12 +12,12 @@
 //! binary so an installed `gos` with no repository behind it still
 //! reports what the walk proved.
 //!
-//! `--check` enforces the CI gate: every `Stable` item must have an
-//! all-tiers-pass record in the JSON sidecar. Given `--docs-root` (the
-//! `docs/` directory of a gossamer-docs checkout), it also requires a
-//! doc page on disk (`<root>/stdlib/<slug>.md` or
-//! `<root>/language/<slug>.md`) for every `Stable`, `Shipped` and
-//! `Experimental` item; `Planned` and `Removed` items aren't gated.
+//! `--check` enforces the CI gate: every item needs a fixture that
+//! exercises it, every `Stable` item an all-tiers-pass record in the JSON
+//! sidecar, and any record an item has must pass on every tier. Given
+//! `--docs-root` (the `docs/` directory of a gossamer-docs checkout), it
+//! also requires a doc page on disk (`<root>/stdlib/<slug>.md` or
+//! `<root>/language/<slug>.md`) for every item.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -109,7 +109,7 @@ pub struct FeatureStatusOpts {
     pub check: bool,
     /// Optional glob narrowing the displayed entries (`std::http::*`).
     pub filter: Option<String>,
-    /// Optional status filter (`stable` / `shipped` / `experimental` / `planned` / `removed`).
+    /// Optional status filter (`stable` / `experimental` / `deprecated`).
     pub status: Option<Status>,
     /// Override for the JSON sidecar path (defaults to
     /// `target/debug/.feature-status.json`).
@@ -159,11 +159,8 @@ pub fn run(opts: FeatureStatusOpts) -> Result<()> {
 fn collect_entries(opts: &FeatureStatusOpts) -> Vec<FeatureStatus> {
     let mut out: Vec<FeatureStatus> = feature_status::all_entries()
         .into_iter()
-        // Filtered on the status the table reports, not the one that was
-        // authored: selecting `experimental` must not return rows the
-        // same command renders as `unproven`.
         .filter(|e| match opts.status {
-            Some(s) => derived_status_of(e) == s,
+            Some(s) => e.status == s,
             None => true,
         })
         .filter(|e| match opts.filter.as_deref() {
@@ -194,7 +191,7 @@ fn collect_item_entries(opts: &FeatureStatusOpts) -> Vec<FeatureStatus> {
             doc: record.doc,
         })
         .filter(|e| match opts.status {
-            Some(s) => derived_status_of(e) == s,
+            Some(s) => e.status == s,
             None => true,
         })
         .filter(|e| match opts.filter.as_deref() {
@@ -204,11 +201,6 @@ fn collect_item_entries(opts: &FeatureStatusOpts) -> Vec<FeatureStatus> {
         .collect();
     out.sort_by(|a, b| a.path.cmp(b.path));
     out
-}
-
-/// Status reported for `entry`, reduced to what evidence supports.
-fn derived_status_of(entry: &FeatureStatus) -> Status {
-    feature_status::derived_status(entry.path, entry.status)
 }
 
 /// Reads the JSON sidecar produced by
@@ -324,11 +316,8 @@ struct Row {
 }
 
 impl Row {
-    /// Status to report: the authored label reduced by what evidence
-    /// supports. Reading `entry.status` directly would print the claim
-    /// rather than what is known.
     fn status(&self) -> Status {
-        feature_status::derived_status(self.entry.path, self.entry.status)
+        self.entry.status
     }
 }
 
@@ -500,42 +489,22 @@ fn check_mode(
     let mut failures: Vec<String> = Vec::new();
     let missing_page = |path: &str| docs_root.filter(|root| doc_page_for(path, root).is_none());
     for entry in entries {
-        match entry.status {
-            Status::Stable => {
-                if let Some(root) = missing_page(entry.path) {
-                    failures.push(format!(
-                        "{}: stable item missing doc page under {}",
-                        entry.path,
-                        root.display(),
-                    ));
-                }
-                match tier_record(tiers, entry.path) {
-                    Some(t) if t.all_pass() => {}
-                    Some(_) => failures.push(format!(
-                        "{}: stable item failed at least one tier in test sidecar",
-                        entry.path,
-                    )),
-                    None => failures.push(format!(
-                        "{}: stable item missing tier-parity test (no sidecar entry)",
-                        entry.path,
-                    )),
-                }
-            }
-            // A declined feature still carries a doc page: the page is
-            // where the decision and its alternative are written down.
-            // `Unproven` is a documented surface too - it is only the
-            // evidence that is missing, not the description.
-            Status::Shipped | Status::Experimental | Status::Declined | Status::Unproven => {
-                if let Some(root) = missing_page(entry.path) {
-                    failures.push(format!(
-                        "{}: {} item missing doc page under {}",
-                        entry.path,
-                        entry.status.tag(),
-                        root.display(),
-                    ));
-                }
-            }
-            Status::Planned | Status::Removed => {}
+        // A label is a statement of intent: a surface no program runs has
+        // nothing behind it, whatever it is labelled.
+        if !feature_status::has_evidence(entry.path) {
+            failures.push(format!(
+                "{}: no fixture exercises this {} surface",
+                entry.path,
+                entry.status.tag(),
+            ));
+        }
+        if let Some(root) = missing_page(entry.path) {
+            failures.push(format!(
+                "{}: {} item missing doc page under {}",
+                entry.path,
+                entry.status.tag(),
+                root.display(),
+            ));
         }
         // An item may not claim a tier no fixture ran it on. This is the
         // gate that keeps the ledger from drifting back into restating
@@ -547,26 +516,25 @@ fn check_mode(
                 entry.path, evidence.supported_tiers,
             ));
         }
-        // A surface reported as settled must have a fixture that proves
-        // it on every tier. `Unproven` is exempt - it is the label for
-        // exactly this absence.
-        let derived = feature_status::derived_status(entry.path, entry.status);
-        if matches!(derived, Status::Stable | Status::Shipped)
-            && !feature_status::is_tooling(entry.path)
-        {
-            match tier_record(tiers, entry.path) {
-                Some(t) if t.all_pass() => {}
-                Some(_) => failures.push(format!(
-                    "{}: reported {} but failed at least one tier",
-                    entry.path,
-                    derived.tag(),
-                )),
-                None => failures.push(format!(
-                    "{}: reported {} with no tier-parity record",
-                    entry.path,
-                    derived.tag(),
-                )),
-            }
+        if entry.status == Status::Stable {
+            failures.extend(stable_contract_gaps(entry.path, &evidence));
+        }
+        if feature_status::is_tooling(entry.path) {
+            continue;
+        }
+        // Every surface runs on every tier; a stable one must show it.
+        match (tier_record(tiers, entry.path), entry.status) {
+            (Some(t), _) if t.all_pass() => {}
+            (Some(_), status) => failures.push(format!(
+                "{}: {} item failed at least one tier in test sidecar",
+                entry.path,
+                status.tag(),
+            )),
+            (None, Status::Stable) => failures.push(format!(
+                "{}: stable item missing tier-parity test (no sidecar entry)",
+                entry.path,
+            )),
+            (None, Status::Experimental | Status::Deprecated) => {}
         }
     }
     if failures.is_empty() {
@@ -581,6 +549,47 @@ fn check_mode(
             failures.len(),
         ))
     }
+}
+
+/// What a Stable row lacks of its contract: a stdlib module with an item no
+/// fixture calls, or a row with no fixture asserting one of its error paths.
+fn stable_contract_gaps(path: &str, evidence: &feature_status::ItemEvidence) -> Vec<String> {
+    let mut gaps = Vec::new();
+    if let Some(module) = gossamer_std::registry::module(path) {
+        for item in module.public_items() {
+            let item_path = format!("{path}::{}", item.name);
+            if !feature_status::item_called(&item_path) {
+                gaps.push(format!(
+                    "{item_path}: item of a stable module no fixture calls"
+                ));
+            }
+        }
+    }
+    if path.starts_with("lang::") && feature_status::conformance_programs(path).is_empty() {
+        gaps.push(format!(
+            "{path}: stable language row names no conformance/stable program"
+        ));
+    }
+    if module_has_error_path(path) && evidence.negative_tests.is_empty() {
+        gaps.push(format!(
+            "{path}: stable module names no fixture asserting an error path"
+        ));
+    }
+    gaps
+}
+
+/// Whether some function of the stdlib module `path` can fail: it answers a
+/// `Result` or an `Option`. A module whose every function answers for every
+/// input (a digest, a checksum) has no error path a fixture could assert.
+fn module_has_error_path(path: &str) -> bool {
+    gossamer_types::stdlib_signatures::STD_FUNCTION_SIGNATURES
+        .iter()
+        .filter(|row| row.module_path == path)
+        .filter_map(|row| gossamer_types::stdlib_signatures::parse_signature(row.signature))
+        .any(|shape| {
+            let answer = shape.return_ty.trim_start();
+            answer.starts_with("Result<") || answer.starts_with("Option<")
+        })
 }
 
 /// Minimal glob matcher: supports `*` for any number of characters
@@ -913,56 +922,42 @@ mod tests {
     }
 
     /// The JSON row carries the same evidence the table does: the status
-    /// the ledger derives, and tiers only a fixture can put there.
+    /// and tiers only a fixture can put there.
     #[test]
     fn json_output_includes_item_evidence_fields() {
         // A language construct earns its tiers from the fixtures that contain
         // it, the way a module earns them from the fixtures that import it.
-        let derived = feature_status::derived_status("lang::if", Status::Shipped);
-        let evidence = feature_status::item_evidence("lang::if", derived);
+        let evidence = feature_status::item_evidence("lang::if", Status::Experimental);
         let mut output = String::new();
         output.push_str(&json_string(evidence.status.tag()));
         json_string_array(
             &mut output,
             evidence.supported_tiers.iter().map(|tier| tier.tag()),
         );
-        assert_eq!(output, "\"shipped\"[\"vm\",\"cranelift\",\"llvm\"]");
+        assert_eq!(output, "\"experimental\"[\"vm\",\"cranelift\",\"llvm\"]");
         assert_eq!(evidence.doc_path.as_deref(), Some("language/if.md"));
         assert!(!evidence.positive_tests.is_empty());
 
         // A construct no line scan can name uniquely earns its tiers from the
         // one fixture written to exercise it, pinned by name rather than by a
         // pattern that would also match something else.
-        let pinned = feature_status::item_evidence(
-            "lang::callback_shorthand",
-            feature_status::derived_status("lang::callback_shorthand", Status::Shipped),
-        );
+        let pinned =
+            feature_status::item_evidence("lang::callback_shorthand", Status::Experimental);
         let mut pinned_out = String::new();
-        pinned_out.push_str(&json_string(pinned.status.tag()));
         json_string_array(
             &mut pinned_out,
             pinned.supported_tiers.iter().map(|tier| tier.tag()),
         );
-        assert_eq!(pinned_out, "\"shipped\"[\"vm\",\"cranelift\",\"llvm\"]");
+        assert_eq!(pinned_out, "[\"vm\",\"cranelift\",\"llvm\"]");
         assert!(!pinned.positive_tests.is_empty());
 
-        // A surface no fixture exercises - a module shipped without one -
-        // reads `unproven`, which is not a judgment the way `experimental`
-        // is, and claims no tier.
-        let unproven = feature_status::item_evidence(
-            "std::unexercised",
-            feature_status::derived_status("std::unexercised", Status::Shipped),
-        );
-        let mut bare = String::new();
-        bare.push_str(&json_string(unproven.status.tag()));
-        json_string_array(
-            &mut bare,
-            unproven.supported_tiers.iter().map(|tier| tier.tag()),
-        );
-        assert_eq!(bare, "\"unproven\"[]");
-        assert!(!unproven.known_limits.is_empty());
+        // A surface no fixture exercises claims no tier.
+        let bare = feature_status::item_evidence("std::unexercised", Status::Experimental);
+        assert!(bare.supported_tiers.is_empty());
+        assert!(!feature_status::has_evidence("std::unexercised"));
 
-        let covered = feature_status::item_evidence("std::fs::read_to_string", Status::Shipped);
+        let covered =
+            feature_status::item_evidence("std::fs::read_to_string", Status::Experimental);
         let mut tiers = String::new();
         json_string_array(&mut tiers, covered.supported_tiers.iter().map(|t| t.tag()));
         assert_eq!(tiers, "[\"vm\",\"cranelift\",\"llvm\"]");
@@ -970,7 +965,7 @@ mod tests {
     }
 
     #[test]
-    fn check_mode_passes_when_shipped_have_tests_and_docs() {
+    fn check_mode_passes_when_stable_has_tests_and_docs() {
         let tmp = tempdir();
         let docs = tmp.join("docs");
         fs::create_dir_all(docs.join("language")).unwrap();
@@ -980,7 +975,7 @@ mod tests {
             status: Status::Stable,
             doc: "Conditional expression.",
         };
-        fs::write(docs.join("language/if.md"), "Status: shipped\n").unwrap();
+        fs::write(docs.join("language/if.md"), "Status: stable\n").unwrap();
         let mut tiers = BTreeMap::new();
         tiers.insert(
             "lang::if".to_string(),
@@ -994,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn check_mode_fails_when_shipped_missing_doc() {
+    fn check_mode_fails_when_stable_missing_doc() {
         let tmp = tempdir();
         let docs = tmp.join("docs");
         fs::create_dir_all(docs.join("language")).unwrap();
@@ -1017,11 +1012,11 @@ mod tests {
     }
 
     #[test]
-    fn check_mode_fails_when_shipped_missing_test() {
+    fn check_mode_fails_when_stable_missing_test() {
         let tmp = tempdir();
         let docs = tmp.join("docs");
         fs::create_dir_all(docs.join("language")).unwrap();
-        fs::write(docs.join("language/match.md"), "Status: shipped\n").unwrap();
+        fs::write(docs.join("language/match.md"), "Status: stable\n").unwrap();
         let entry = FeatureStatus {
             path: "lang::match",
             status: Status::Stable,
@@ -1033,17 +1028,50 @@ mod tests {
     }
 
     #[test]
-    fn check_mode_skips_planned_items() {
+    fn check_mode_fails_on_a_surface_no_fixture_exercises() {
+        let tmp = tempdir();
+        let docs = tmp.join("docs");
+        fs::create_dir_all(docs.join("stdlib")).unwrap();
+        fs::write(docs.join("stdlib/unexercised.md"), "Status: experimental\n").unwrap();
+        let entry = FeatureStatus {
+            path: "std::unexercised",
+            status: Status::Experimental,
+            doc: "",
+        };
+        let err = check_mode(&[entry], &BTreeMap::new(), Some(&docs)).unwrap_err();
+        assert!(err.to_string().contains("feature-status check failed"));
+    }
+
+    #[test]
+    fn check_mode_passes_an_exercised_experimental_item_without_a_sidecar_row() {
         let tmp = tempdir();
         let docs = tmp.join("docs");
         fs::create_dir_all(docs.join("language")).unwrap();
+        fs::write(docs.join("language/if.md"), "Status: experimental\n").unwrap();
         let entry = FeatureStatus {
-            path: "lang::async_await",
-            status: Status::Planned,
+            path: "lang::if",
+            status: Status::Experimental,
             doc: "",
         };
-        let tiers = BTreeMap::new();
-        check_mode(&[entry], &tiers, Some(&docs)).expect("planned items skipped");
+        check_mode(&[entry], &BTreeMap::new(), Some(&docs)).expect("ok");
+    }
+
+    #[test]
+    fn a_stable_module_needs_every_item_called_and_an_error_path() {
+        let evidence = feature_status::item_evidence("std::net", Status::Stable);
+        let gaps = stable_contract_gaps("std::net", &evidence);
+        assert!(
+            gaps.iter().any(|gap| gap.starts_with("std::net::Mx:")),
+            "{gaps:?}"
+        );
+        assert!(
+            gaps.iter().any(|gap| gap.contains("error path")),
+            "{gaps:?}"
+        );
+        assert!(
+            !gaps.iter().any(|gap| gap.starts_with("std::net::lookup:")),
+            "{gaps:?}"
+        );
     }
 
     #[test]

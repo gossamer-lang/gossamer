@@ -478,6 +478,16 @@ pub const REGISTRY: &[(&str, &str)] = &[
             `#[cfg(..)]`, are left as written. `gos check --fix` merges them.",
     ),
     (
+        "GL0079",
+        "A call of a std item that was removed because it is a second\n\
+            spelling of another: `strings::trim(s)` is `s.trim()`,\n\
+            `option::map(o, f)` is `o.map(f)`, `bits::count_ones(x)` is\n\
+            `x.count_ones()`, `bufio::read_to_string(p)` is\n\
+            `fs::read_to_string(p)`. The language keeps one spelling per job.\n\
+            The finding is an error no attribute lowers; `gos check --fix`\n\
+            rewrites each call.",
+    ),
+    (
         "GM0001",
         "Generic monomorphization received a type substitution that the\n\
                      compiler does not yet support - typically a generic parameter\n\
@@ -716,7 +726,7 @@ pub const REGISTRY: &[(&str, &str)] = &[
             left. The pipe composes free functions; a step that writes other\n\
             arguments is a closure whose parameter is that slot, as in\n\
             `x |> |v| f(a, v)`. No argument order is assumed, so a data-first\n\
-            callee such as `|v| strings::split(v, sep)` reads the same as a\n\
+            callee such as `|v| fs::write(v, bytes)` reads the same as a\n\
             data-last one. `--fix` puts the parameter in the trailing slot,\n\
             which a data-first callee does not want, so confirm the slot is\n\
             the one the call needs.",
@@ -1564,7 +1574,7 @@ pub const REGISTRY: &[(&str, &str)] = &[
     (
         "GT0066",
         "`.into()` was written between two types with no conversion\n\
-                     behind it. An opaque alias (`type Id = new i64`) converts\n\
+                     behind it. A newtype (`newtype Id = i64`) converts\n\
                      to and from its own representation for free, because the\n\
                      two share one runtime value. A fixed array converts into\n\
                      the `Vec` of its element. Any other pair - including two\n\

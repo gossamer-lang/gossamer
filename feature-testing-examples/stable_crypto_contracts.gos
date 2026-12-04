@@ -1,0 +1,32 @@
+// Every MAC and digest of the Stable crypto modules answers its fixed
+// width, a tag verifies only against its own key and message, and sealing,
+// signing, and key derivation refuse a wrong key, a forged message, or a
+// length they cannot produce.
+
+use std::crypto::{aead, ed25519, hmac, kdf, sha384}
+
+fn main() {
+    let key = "k".bytes()
+    let msg = "message".bytes()
+    println(f"{hmac::sha384_mac(key, msg).len()} {hmac::sha3_256_mac(key, msg).len()} {hmac::sha3_512_mac(key, msg).len()}")
+    println(f"{hmac::sha512_hex(key, msg).len()} {hmac::sha3_512_hex(key, msg).len()} {sha384::digest(msg).len()}")
+    let tag = hmac::sha256_mac(key, msg)
+    let tag3 = hmac::sha3_256_mac(key, msg)
+    let tag5 = hmac::sha3_512_mac(key, msg)
+    println(f"{hmac::verify_sha256(key, msg, tag)} {hmac::verify_sha256("other".bytes(), msg, tag)}")
+    println(f"{hmac::verify_sha3_256(key, msg, tag3)} {hmac::verify_sha3_256(key, "forged".bytes(), tag3)}")
+    println(f"{hmac::verify_sha3_512(key, msg, tag5)} {hmac::verify_sha3_512(key, msg, tag3)}")
+    let aead_key: Vec<u8> = #[7u8; 32]
+    let nonce: Vec<u8> = #[1u8; 12]
+    let sealed = aead::chacha20_poly1305_seal(aead_key, nonce, msg, #[]).unwrap_or(#[])
+    let opened = aead::chacha20_poly1305_open(aead_key, nonce, sealed, #[])
+    let wrong = aead::chacha20_poly1305_open(#[8u8; 32], nonce, sealed, #[])
+    let short_key = aead::chacha20_poly1305_seal(#[1u8; 5], nonce, msg, #[])
+    println(f"{opened.map(|d| d == msg).unwrap_or(false)} {wrong.is_err()} {short_key.is_err()}")
+    let secret, public = ed25519::keypair().unwrap_or((#[], #[]))
+    let signature = ed25519::sign(secret, msg).unwrap_or(#[])
+    println(f"{ed25519::verify(public, msg, signature).is_ok()} {ed25519::verify(public, "forged".bytes(), signature).is_err()} {ed25519::sign(#[1u8; 3], msg).is_err()}")
+    let okm = kdf::hkdf_sha256(key, "salt".bytes(), "info".bytes(), 42)
+    let too_long = kdf::hkdf_sha256(key, "salt".bytes(), "info".bytes(), 255 * 32 + 1)
+    println(f"{okm.map(|k| k.len()).unwrap_or(0)} {too_long.is_err()}")
+}

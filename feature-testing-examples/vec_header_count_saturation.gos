@@ -1,0 +1,21 @@
+// A vector held by more closures than its header's count can record keeps
+// its contents for as long as any of them lives: the count stays at its
+// maximum instead of reaching zero while holders remain.
+
+fn main() {
+    let row = #[1, 2, 3, 4, 5, 6, 7, 8]
+    let mut fs = #[]
+    for _ in 0..70_000 {
+        fs.push(|| row.len())
+    }
+    fs.truncate(1)
+    let mut junk = #[]
+    for i in 0..2000 {
+        junk.push(#[i, i, i, i, i, i, i, i])
+    }
+    let mut total = 0
+    for x in row {
+        total += x
+    }
+    println(f"{total} {fs[0]()} {junk.len()}")
+}

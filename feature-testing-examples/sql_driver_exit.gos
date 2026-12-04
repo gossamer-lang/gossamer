@@ -1,0 +1,54 @@
+// A `process::exit` inside an op of a SQL driver written in Gossamer ends the
+// program with its status on every tier.
+
+use std::{database::sql, errors, process}
+
+struct Conn { }
+struct Stmt { }
+struct Rows { }
+struct Quitter { }
+
+impl sql::Driver for Quitter {
+    type Conn = Conn
+    type Stmt = Stmt
+    type Rows = Rows
+
+    fn open(&self, url: String) -> Result<Conn, errors::Error> {
+        Ok(Conn { })
+    }
+
+    fn prepare(&self, conn: &mut Conn, sql: String) -> Result<Stmt, errors::Error> {
+        if sql == "QUIT" {
+            println("the driver exits")
+            process::exit(4)
+        }
+        Ok(Stmt { })
+    }
+
+    fn execute(&self, stmt: &mut Stmt, params: Vec<sql::Value>) -> Result<sql::ExecResult, errors::Error> {
+        Ok(sql::ExecResult { rows_affected: 1 })
+    }
+
+    fn query(&self, stmt: &mut Stmt, params: Vec<sql::Value>) -> Result<Rows, errors::Error> {
+        Ok(Rows { })
+    }
+
+    fn columns(&self, rows: Rows) -> Vec<String> {
+        #[]
+    }
+
+    fn next_row(&self, rows: &mut Rows) -> Result<Option<Vec<sql::Value>>, errors::Error> {
+        Ok(None)
+    }
+}
+
+fn main() {
+    sql::register_native("quitter", Quitter { })
+    let Ok(mut db) = sql::open("quitter", "q://") else { return }
+    match db.execute("INSERT", []) {
+        Ok(n) => println(f"inserted {n}")
+        Err(e) => println(f"insert: {e}")
+    }
+    let _ = db.execute("QUIT", [])
+    println("not reached")
+}

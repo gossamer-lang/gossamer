@@ -110,6 +110,7 @@ impl Lowerer<'_> {
                             name: Ident::new(method),
                             args: vec![y],
                             owner: None,
+                            bound_trait: None,
                         },
                     ),
                     LaneOp::Shift(op) => {
@@ -173,6 +174,7 @@ impl Lowerer<'_> {
                         name: Ident::new("__gos_wrapping_sub"),
                         args: vec![x],
                         owner: None,
+                        bound_trait: None,
                     },
                 )
             }
@@ -830,6 +832,7 @@ impl Lowerer<'_> {
                 name: Ident::new(method),
                 args: vec![b],
                 owner: None,
+                bound_trait: None,
             },
         )
     }
@@ -1191,6 +1194,7 @@ impl Lowerer<'_> {
                 name: Ident::new("len"),
                 args: Vec::new(),
                 owner: None,
+                bound_trait: None,
             },
         );
         let len_name = self.simd_temp("len");
@@ -1555,6 +1559,7 @@ impl Lowerer<'_> {
                     name: Ident::new("__gos_wrapping_add"),
                     args: vec![b],
                     owner: None,
+                    bound_trait: None,
                 },
             ),
             "reduce_min" => self.lane_min_max(a, b, elem, float, true, span),
@@ -1869,6 +1874,7 @@ impl Lowerer<'_> {
                 name: Ident::new("__gos_wrapping_sub"),
                 args: vec![a.clone()],
                 owner: None,
+                bound_trait: None,
             },
         );
         self.hir_if(negative, negated, a, elem, span)
@@ -1989,6 +1995,7 @@ impl Lowerer<'_> {
                             name: Ident::new("len"),
                             args: Vec::new(),
                             owner: None,
+                            bound_trait: None,
                         },
                     ));
                 }

@@ -17,14 +17,8 @@ pub fn subst_param_ty(tcx: &mut TyCtxt, ty: Ty, subst_tys: &[Option<Ty>]) -> Ty 
             let inner = subst_param_ty(tcx, inner, subst_tys);
             tcx.intern(TyKind::Ref { inner, mutability })
         }
-        TyKind::Vec(elem) => {
-            let elem = subst_param_ty(tcx, elem, subst_tys);
-            tcx.intern(TyKind::Vec(elem))
-        }
-        TyKind::Slice(elem) => {
-            let elem = subst_param_ty(tcx, elem, subst_tys);
-            tcx.intern(TyKind::Slice(elem))
-        }
+        TyKind::Vec(elem) => subst_elem(tcx, elem, subst_tys, TyKind::Vec),
+        TyKind::Slice(elem) => subst_elem(tcx, elem, subst_tys, TyKind::Slice),
         TyKind::Array { elem, len } => {
             let elem = subst_param_ty(tcx, elem, subst_tys);
             tcx.intern(TyKind::Array { elem, len })
@@ -49,29 +43,14 @@ pub fn subst_param_ty(tcx: &mut TyCtxt, ty: Ty, subst_tys: &[Option<Ty>]) -> Ty 
                 ordered,
             })
         }
-        TyKind::Iterator(elem) => {
-            let elem = subst_param_ty(tcx, elem, subst_tys);
-            tcx.intern(TyKind::Iterator(elem))
-        }
-        TyKind::Range(elem) => {
-            let elem = subst_param_ty(tcx, elem, subst_tys);
-            tcx.intern(TyKind::Range(elem))
-        }
+        TyKind::Iterator(elem) => subst_elem(tcx, elem, subst_tys, TyKind::Iterator),
+        TyKind::Range(elem) => subst_elem(tcx, elem, subst_tys, TyKind::Range),
         // A channel endpoint and a join handle name the payload they carry,
         // and the send, receive, and join lowering picks its value
         // representation from that payload type.
-        TyKind::Sender(elem) => {
-            let elem = subst_param_ty(tcx, elem, subst_tys);
-            tcx.intern(TyKind::Sender(elem))
-        }
-        TyKind::Receiver(elem) => {
-            let elem = subst_param_ty(tcx, elem, subst_tys);
-            tcx.intern(TyKind::Receiver(elem))
-        }
-        TyKind::JoinHandle(elem) => {
-            let elem = subst_param_ty(tcx, elem, subst_tys);
-            tcx.intern(TyKind::JoinHandle(elem))
-        }
+        TyKind::Sender(elem) => subst_elem(tcx, elem, subst_tys, TyKind::Sender),
+        TyKind::Receiver(elem) => subst_elem(tcx, elem, subst_tys, TyKind::Receiver),
+        TyKind::JoinHandle(elem) => subst_elem(tcx, elem, subst_tys, TyKind::JoinHandle),
         // A callable parameter carries the template's parameters inside
         // its signature, and the compiled tiers build the call from that
         // signature: an unsubstituted `Fn(T) -> T` on an `f64`
@@ -100,8 +79,49 @@ pub fn subst_param_ty(tcx: &mut TyCtxt, ty: Ty, subst_tys: &[Option<Ty>]) -> Ty 
             let substs = subst_param_substs(tcx, &substs, subst_tys);
             tcx.intern(TyKind::FnDef { def, substs })
         }
+        // A projection resolves once its base is a type an impl is filed
+        // under; until then it stays a projection on the substituted base.
+        TyKind::Projection {
+            base,
+            trait_name,
+            name,
+        } => subst_projection(tcx, base, trait_name, name, subst_tys),
         _ => ty,
     }
+}
+
+/// `wrap` around `elem` with the instantiation's types substituted into it.
+fn subst_elem(tcx: &mut TyCtxt, elem: Ty, subst_tys: &[Option<Ty>], wrap: fn(Ty) -> TyKind) -> Ty {
+    let elem = subst_param_ty(tcx, elem, subst_tys);
+    tcx.intern(wrap(elem))
+}
+
+/// The projection `base::name` of `trait_name` with the instantiation's types
+/// substituted into `base`: the impl's type once `base` is one an impl is
+/// filed under, otherwise still a projection on the substituted base.
+fn subst_projection(
+    tcx: &mut TyCtxt,
+    base: Ty,
+    trait_name: Box<str>,
+    name: Box<str>,
+    subst_tys: &[Option<Ty>],
+) -> Ty {
+    let base = subst_param_ty(tcx, base, subst_tys);
+    let owner = if tcx.ty_contains_param(base) {
+        None
+    } else {
+        crate::printer::impl_owner_name(tcx, base)
+    };
+    if let Some(owner) = owner
+        && let Some(resolved) = tcx.impl_assoc_type(&owner, &name, base)
+    {
+        return resolved;
+    }
+    tcx.intern(TyKind::Projection {
+        base,
+        trait_name,
+        name,
+    })
 }
 
 /// [`subst_param_ty`] over every type argument of `substs`.

@@ -52,8 +52,11 @@ fn install_io_builtins(globals: &mut Vec<(&'static str, Value)>) {
         "io::Stream::read_to_string",
         builtin("io::Stream::read_to_string", builtin_stream_read_to_string),
     ));
-    // io::ReadAll(reader) / io::Copy(dst, src) helpers for moving
-    // bytes around the fd-shaped stream values.
+    // io::read_all(reader) / io::copy(dst, src) helpers for moving
+    // bytes around the fd-shaped stream values. `ReadAll` and `Copy` are
+    // their retired spellings, which still resolve.
+    globals.push(("io::read_all", builtin("io::read_all", builtin_io_read_all)));
+    globals.push(("io::copy", builtin("io::copy", builtin_io_copy)));
     globals.push(("io::ReadAll", builtin("io::ReadAll", builtin_io_read_all)));
     globals.push(("io::Copy", builtin("io::Copy", builtin_io_copy)));
     globals.push(("eprintln", builtin("eprintln", builtin_eprintln)));

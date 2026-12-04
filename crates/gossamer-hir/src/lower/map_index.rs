@@ -541,6 +541,7 @@ impl Lowerer<'_> {
                 name: Ident::new("get"),
                 args: vec![k_for_get],
                 owner: None,
+                bound_trait: None,
             },
         };
         let default_callee = HirExpr {
@@ -586,6 +587,7 @@ impl Lowerer<'_> {
                 name: Ident::new("insert"),
                 args: vec![k, v],
                 owner: None,
+                bound_trait: None,
             },
         }
     }
@@ -719,6 +721,7 @@ impl Lowerer<'_> {
                 name: Ident::new(name),
                 args,
                 owner: None,
+                bound_trait: None,
             },
         }
     }
@@ -958,6 +961,7 @@ impl Lowerer<'_> {
                 },
                 args,
                 owner: None,
+                bound_trait: None,
             },
         }
     }
@@ -1039,6 +1043,7 @@ impl Lowerer<'_> {
                 },
                 args: vec![key, default],
                 owner: None,
+                bound_trait: None,
             },
         })
     }
@@ -1251,6 +1256,7 @@ impl Lowerer<'_> {
                 },
                 args: vec![key],
                 owner: None,
+                bound_trait: None,
             },
         };
         Some(HirExpr {
@@ -1264,6 +1270,7 @@ impl Lowerer<'_> {
                 },
                 args: vec![default],
                 owner: None,
+                bound_trait: None,
             },
         })
     }
@@ -1426,6 +1433,7 @@ impl Lowerer<'_> {
                 name: name.clone(),
                 args: args.iter().map(|a| self.lower_expr(a)).collect(),
                 owner: None,
+                bound_trait: None,
             },
             AstExprKind::Assign { op, value, .. } => {
                 let value = self.lower_expr(value);

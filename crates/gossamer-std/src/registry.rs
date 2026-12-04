@@ -116,6 +116,58 @@ pub fn item(qualified: &str) -> Option<(&'static StdModule, &'static StdItem)> {
         .map(|i| (module, i))
 }
 
+/// Manifest items the compiler, the runtime, or the test harness reach and a
+/// program does not spell: lowering targets and harness hooks. They stay in
+/// the manifest so the tiers resolve them, and stay out of `gos doc`, the
+/// docs site, completion, and the status ledger.
+pub const INTERNAL_ITEMS: &[&str] = &[
+    "std::encoding::json::__parse_with",
+    "std::encoding::yaml::__parse_with",
+    "std::http::__serve_tls_live",
+    "std::runtime::cohort_join",
+    "std::runtime::cohort_pop",
+    "std::runtime::cohort_push",
+    "std::runtime::scheduler_stats_json",
+    "std::testing::wait_for_scheduler_idle",
+    "std::time::__sleep_ns",
+    "std::time::__sleep_ns_ctx",
+];
+
+pub use gossamer_core::retired_std::{RETIRED_ITEMS, RetiredItem, retired_item};
+
+/// Whether `name` in the module at `module_path` is an [`INTERNAL_ITEMS`]
+/// entry.
+#[must_use]
+pub fn is_internal(module_path: &str, name: &str) -> bool {
+    INTERNAL_ITEMS.iter().any(|path| {
+        path.strip_suffix(name)
+            .and_then(|head| head.strip_suffix("::"))
+            .is_some_and(|head| head == module_path)
+    })
+}
+
+impl StdModule {
+    /// Whether every item of the module is retired, so the module itself
+    /// leaves every listing: `std::sort`, whose searches are `Vec` methods.
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        !self.items.is_empty()
+            && self
+                .items
+                .iter()
+                .all(|item| retired_item(&format!("{}::{}", self.path, item.name)).is_some())
+    }
+
+    /// The items a program spells: every item but the [`INTERNAL_ITEMS`] and
+    /// the [`RETIRED_ITEMS`].
+    pub fn public_items(&self) -> impl Iterator<Item = &'static StdItem> + '_ {
+        self.items.iter().filter(move |item| {
+            !is_internal(self.path, item.name)
+                && retired_item(&format!("{}::{}", self.path, item.name)).is_none()
+        })
+    }
+}
+
 /// Returns one flattened metadata record for every manifest item.
 ///
 /// The vector is sorted by canonical item path and contains no aliases.
@@ -125,7 +177,7 @@ pub fn item(qualified: &str) -> Option<(&'static StdModule, &'static StdItem)> {
 pub fn item_records() -> Vec<StdItemRecord> {
     let mut out = Vec::new();
     for module in modules() {
-        for item in module.items {
+        for item in module.public_items() {
             let path = format!("{}::{}", module.path, item.name);
             let status = crate::manifest::feature_status::item_status(&path);
             out.push(StdItemRecord {
@@ -151,7 +203,10 @@ mod tests {
     #[test]
     fn item_records_are_sorted_unique_and_complete() {
         let records = item_records();
-        let manifest_count: usize = modules().iter().map(|module| module.items.len()).sum();
+        let manifest_count: usize = modules()
+            .iter()
+            .map(|module| module.public_items().count())
+            .sum();
         assert_eq!(
             records.len(),
             manifest_count,
@@ -163,6 +218,40 @@ mod tests {
                 .all(|window| window[0].path < window[1].path),
             "item records must be sorted by canonical path"
         );
+    }
+
+    #[test]
+    fn every_internal_item_names_a_manifest_item_and_stays_out_of_the_records() {
+        let records = item_records();
+        for path in INTERNAL_ITEMS {
+            assert!(item(path).is_some(), "{path} is not a manifest item");
+            assert!(
+                records.iter().all(|record| record.path != *path),
+                "{path} is listed publicly"
+            );
+        }
+    }
+
+    #[test]
+    fn every_retired_item_names_a_manifest_item_and_stays_out_of_the_records() {
+        let records = item_records();
+        for retired in RETIRED_ITEMS {
+            assert!(
+                item(retired.path).is_some(),
+                "{} is not a manifest item",
+                retired.path
+            );
+            assert!(
+                records.iter().all(|record| record.path != retired.path),
+                "{} is listed publicly",
+                retired.path
+            );
+            assert!(
+                !retired.rewrite.is_empty(),
+                "{} names no replacement",
+                retired.path
+            );
+        }
     }
 
     #[test]

@@ -1,0 +1,337 @@
+// A SQL driver written in Gossamer through `sql::Driver`: an in-memory
+// ledger of names. It covers execute and the id it reports through
+// `last_insert_id`, transactions that commit, roll back, and take a
+// savepoint, `ping`, an error from each op, a panic inside an op (the op's
+// error, leaving the connection usable), an op the driver leaves to the
+// trait's default, two connections working at once, and generic code
+// bounded by `sql::Driver`. Every tier prints the same lines.
+
+use std::{database::sql, errors, sync::MutexCell}
+
+struct Table { names: Vec<String> }
+struct Session { in_tx: bool, pending: Vec<String> }
+
+struct LedgerConn { table: MutexCell<Table>, session: MutexCell<Session>, label: String }
+struct LedgerStmt { table: MutexCell<Table>, session: MutexCell<Session>, sql: String }
+struct LedgerRows { names: Vec<String>, next: i64, broken: bool }
+
+struct Ledger { table: MutexCell<Table> }
+
+fn param_text(params: Vec<sql::Value>, i: i64) -> Result<String, errors::Error> {
+    match params.get(i) {
+        Some(sql::Value::Text(s)) => Ok(s)
+        _ => Err(errors::new(f"parameter {i} is not text"))
+    }
+}
+
+impl sql::Driver for Ledger {
+    type Conn = LedgerConn
+    type Stmt = LedgerStmt
+    type Rows = LedgerRows
+
+    fn open(&self, url: String) -> Result<LedgerConn, errors::Error> {
+        if url == "ledger://refuse" {
+            return Err(errors::new("connection refused"))
+        }
+        Ok(LedgerConn {
+            table: self.table
+            session: MutexCell::new(Session { in_tx: false, pending: #[] })
+            label: url
+        })
+    }
+
+    fn prepare(&self, conn: &mut LedgerConn, sql: String) -> Result<LedgerStmt, errors::Error> {
+        if sql == "" {
+            return Err(errors::new("empty statement"))
+        }
+        if sql == "PANIC" {
+            panic("the ledger tripped over itself")
+        }
+        Ok(LedgerStmt { table: conn.table, session: conn.session, sql })
+    }
+
+    fn execute(&self, stmt: &mut LedgerStmt, params: Vec<sql::Value>) -> Result<sql::ExecResult, errors::Error> {
+        if stmt.sql.starts_with("SAVEPOINT") {
+            return Ok(sql::ExecResult { rows_affected: 0 })
+        }
+        if stmt.sql == "DELETE ALL" {
+            let mut removed = 0
+            stmt.table.update(|mut t| {
+                removed = t.names.len()
+                t.names = #[]
+                t
+            })
+            return Ok(sql::ExecResult { rows_affected: removed })
+        }
+        let name = if stmt.sql == "INSERT ?" { param_text(params, 0)? } else { stmt.sql.trim_start_matches("INSERT ") }
+        if name == "boom" {
+            return Err(errors::new("constraint failed"))
+        }
+        let mut id = 0
+        let in_tx = stmt.session.get().in_tx
+        if in_tx {
+            let committed = stmt.table.get().names.len()
+            stmt.session.update(|mut s| {
+                s.pending.push(name)
+                id = committed + s.pending.len()
+                s
+            })
+        } else {
+            stmt.table.update(|mut t| {
+                t.names.push(name)
+                id = t.names.len()
+                t
+            })
+        }
+        Ok(sql::ExecResult { rows_affected: 1, last_insert_id: Some(id) })
+    }
+
+    fn query(&self, stmt: &mut LedgerStmt, params: Vec<sql::Value>) -> Result<LedgerRows, errors::Error> {
+        if stmt.sql == "SELECT bad" {
+            return Err(errors::new("no such table"))
+        }
+        let mut names = stmt.table.get().names
+        let session = stmt.session.get()
+        if session.in_tx {
+            for name in session.pending { names.push(name) }
+        }
+        Ok(LedgerRows { names, next: 0, broken: stmt.sql == "SELECT broken" })
+    }
+
+    fn columns(&self, rows: LedgerRows) -> Vec<String> {
+        #["id", "name"]
+    }
+
+    fn next_row(&self, rows: &mut LedgerRows) -> Result<Option<Vec<sql::Value>>, errors::Error> {
+        if rows.broken {
+            return Err(errors::new("lost the cursor"))
+        }
+        if rows.next >= rows.names.len() {
+            return Ok(None)
+        }
+        let name = rows.names[rows.next]
+        rows.next += 1
+        Ok(Some(#[sql::Value::Int(rows.next), sql::Value::Text(name)]))
+    }
+
+    fn begin(&self, conn: &mut LedgerConn, iso: sql::IsolationLevel) -> Result<(), errors::Error> {
+        if conn.session.get().in_tx {
+            return Err(errors::new("a transaction is already open"))
+        }
+        conn.session.update(|mut s| {
+            s.in_tx = true
+            s
+        })
+        Ok(())
+    }
+
+    fn commit(&self, conn: &mut LedgerConn) -> Result<(), errors::Error> {
+        let mut moved: Vec<String> = #[]
+        conn.session.update(|mut s| {
+            moved = s.pending
+            s.pending = #[]
+            s.in_tx = false
+            s
+        })
+        if moved.contains("veto") {
+            return Err(errors::new("commit vetoed"))
+        }
+        conn.table.update(|mut t| {
+            for name in moved { t.names.push(name) }
+            t
+        })
+        Ok(())
+    }
+
+    fn rollback(&self, conn: &mut LedgerConn) -> Result<(), errors::Error> {
+        conn.session.update(|mut s| {
+            s.pending = #[]
+            s.in_tx = false
+            s
+        })
+        Ok(())
+    }
+
+    fn ping(&self, conn: &mut LedgerConn) -> Result<(), errors::Error> {
+        if conn.label == "ledger://flaky" {
+            return Err(errors::new("ping failed"))
+        }
+        Ok(())
+    }
+}
+
+/// A driver waiting to be registered, generic over any `sql::Driver`.
+struct Pending<D: sql::Driver> {
+    name: String
+    driver: D
+}
+
+fn install<D: sql::Driver>(pending: Pending<D>) {
+    sql::register_native(pending.name, pending.driver)
+}
+
+fn names(db: &mut sql::Conn) -> Result<String, errors::Error> {
+    let mut out: Vec<String> = #[]
+    let mut rows = db.query("SELECT", [])?
+    while let Some(row) = rows.next_row()? {
+        out.push(f"{row.get_i64("id")?}:{row.get_text("name")?}")
+    }
+    rows.close()?
+    Ok(out.join(" "))
+}
+
+fn report(label: String, outcome: Result<i64, errors::Error>) {
+    match outcome {
+        Ok(n) => println(f"{label}: ok {n}")
+        Err(e) => println(f"{label}: {e}")
+    }
+}
+
+fn executes(db: &mut sql::Conn) -> Result<(), errors::Error> {
+    println(f"fresh id: {db.last_insert_id():?}")
+    println(f"insert ada: {db.execute("INSERT ada", [])?} row, id {db.last_insert_id():?}")
+    let mut stmt = db.prepare("INSERT ?")?
+    println(f"insert bob: {stmt.execute([sql::Value::Text("bob")])?} row, id {db.last_insert_id():?}")
+    println(f"insert cy: {stmt.execute([sql::Value::Text("cy")])?} row, id {db.last_insert_id():?}")
+    stmt.close()
+    println(f"rows: {names(db)?}")
+    Ok(())
+}
+
+fn transactions(db: &mut sql::Conn) -> Result<(), errors::Error> {
+    let mut tx = db.begin()?
+    println(f"tx insert dee: {tx.execute("INSERT dee")?}, id {tx.last_insert_id():?}")
+    tx.savepoint("half")?
+    println(f"tx insert eve: {tx.execute_params("INSERT ?", [sql::Value::Text("eve")])?}, id {tx.last_insert_id():?}")
+    let mut seen: Vec<String> = #[]
+    let mut rows = tx.query("SELECT", [])?
+    while let Some(row) = rows.next_row()? {
+        seen.push(row.get_text("name")?)
+    }
+    rows.close()?
+    println(f"inside: {seen.join(",")}")
+    tx.commit()?
+    println(f"after commit: {names(db)?}")
+
+    let mut undone = db.begin_with(sql::IsolationLevel::Serializable)?
+    let _ = undone.execute("INSERT fay")?
+    undone.rollback()?
+    println(f"after rollback: {names(db)?}")
+    Ok(())
+}
+
+fn errors_from_each_op() {
+    match sql::open("ledger", "ledger://refuse") {
+        Ok(_) => println("open: opened")
+        Err(e) => println(f"open: {e}")
+    }
+    let Ok(mut db) = sql::open("ledger", "ledger://errors") else {
+        println("open failed")
+        return
+    }
+    match db.prepare("") {
+        Ok(_) => println("prepare: prepared")
+        Err(e) => println(f"prepare: {e}")
+    }
+    report("execute", db.execute("INSERT boom", []))
+    println(f"failed execute id: {db.last_insert_id():?}")
+    match db.query("SELECT bad", []) {
+        Ok(_) => println("query: answered")
+        Err(e) => println(f"query: {e}")
+    }
+    match db.query("SELECT broken", []) {
+        Ok(mut rows) => {
+            match rows.next_row() {
+                Ok(_) => println("next_row: advanced")
+                Err(e) => println(f"next_row: {e}")
+            }
+            match rows.close() {
+                Ok(()) => println("close after a failed advance: ok")
+                Err(e) => println(f"close after a failed advance: {e}")
+            }
+        }
+        Err(e) => println(f"query broken: {e}")
+    }
+    match db.begin() {
+        Ok(mut tx) => {
+            match db.begin() {
+                Ok(_) => println("begin: nested")
+                Err(e) => println(f"begin: {e}")
+            }
+            let _ = tx.execute("INSERT veto")
+            match tx.commit() {
+                Ok(()) => println("commit: committed")
+                Err(e) => println(f"commit: {e}")
+            }
+        }
+        Err(e) => println(f"begin: {e}")
+    }
+    match db.copy_out("COPY ledger TO STDOUT") {
+        Ok(_) => println("copy_out: copied")
+        Err(e) => println(f"copy_out: {e}")
+    }
+    report("a panicking op", db.execute("PANIC", []))
+    report("the same connection afterwards", db.execute("INSERT after", []))
+    let _ = db.close()
+
+    let Ok(mut flaky) = sql::open("ledger", "ledger://flaky") else { return }
+    match flaky.ping() {
+        Ok(()) => println("ping: answered")
+        Err(e) => println(f"ping: {e}")
+    }
+    let _ = flaky.close()
+}
+
+fn fill(mut db: sql::Conn, names: [String]) -> i64 {
+    let mut written = 0
+    for name in names {
+        if db.execute(f"INSERT {name}", []).is_ok() { written += 1 }
+    }
+    written
+}
+
+fn two_at_once() -> Result<(), errors::Error> {
+    let mut a = sql::open("ledger", "ledger://a")?
+    let mut b = sql::open("ledger", "ledger://b")?
+    a.execute("DELETE ALL", [])?
+    cohort {
+        let left = spawn(|| fill(a, ["a1", "a2", "a3"]))
+        let right = spawn(|| fill(b, ["b1", "b2", "b3"]))
+        println(f"written: {left.join().unwrap_or(-1)} and {right.join().unwrap_or(-1)}")
+    }?
+    let mut seen: Vec<String> = #[]
+    let mut rows = a.query("SELECT", [])?
+    while let Some(row) = rows.next_row()? {
+        seen.push(row.get_text("name")?)
+    }
+    rows.close()?
+    seen.sort()
+    println(f"both connections wrote: {seen.join(",")}")
+    a.ping()?
+    b.ping()?
+    a.close()?
+    b.close()?
+    Ok(())
+}
+
+fn run() -> Result<(), errors::Error> {
+    install(Pending { name: "ledger", driver: Ledger { table: MutexCell::new(Table { names: #[] }) } })
+    println(f"drivers include ledger: {sql::drivers().contains("ledger")}")
+    let mut db = sql::open("ledger", "ledger://main")?
+    db.ping()?
+    executes(&mut db)?
+    transactions(&mut db)?
+    report("clear", db.execute("DELETE ALL", []))
+    println(f"id after a delete: {db.last_insert_id():?}")
+    db.close()?
+    errors_from_each_op()
+    two_at_once()?
+    Ok(())
+}
+
+fn main() {
+    match run() {
+        Ok(()) => println("done")
+        Err(e) => println(f"error: {e}")
+    }
+}

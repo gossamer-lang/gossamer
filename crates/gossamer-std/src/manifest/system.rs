@@ -937,6 +937,16 @@ pub const IO: StdModule = StdModule {
             doc: "Copies all bytes from src to dst; returns the byte count.",
         },
         StdItem {
+            name: "read_all",
+            kind: StdItemKind::Function,
+            doc: "Drains a reader to a `String`, answering the I/O error that stopped it.",
+        },
+        StdItem {
+            name: "copy",
+            kind: StdItemKind::Function,
+            doc: "Copies every byte of `src` into `dst` and answers the byte count.",
+        },
+        StdItem {
             name: "Error",
             kind: StdItemKind::Type,
             doc: "Errors raised by I/O operations.",

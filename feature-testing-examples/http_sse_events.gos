@@ -1,0 +1,12 @@
+// Server-Sent Events blocks render as the text/event-stream wire format: an
+// event with its type, data, and id, a keepalive comment, and a retry hint.
+
+use std::http::sse
+
+fn main() {
+    print(sse::encode_event("update", "{\"n\": 1}", "7"))
+    print(sse::encode_event("", "plain", ""))
+    print(sse::encode_comment("keepalive"))
+    print(sse::encode_retry(2500))
+    println(f"{sse::encode_event("tick", "a\nb", "8"):?}")
+}

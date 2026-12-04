@@ -89,7 +89,7 @@ fn subdirectories(parent: String) -> Vec<String> {
             names.push(entry.name)
         }
     }
-    sort::sort_stable(names)
+    ({ let mut sorted = names; sorted.sort(); sorted })
 }
 
 /// What a child printed, or "" when it could not be run.

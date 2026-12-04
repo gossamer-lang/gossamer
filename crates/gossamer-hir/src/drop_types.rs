@@ -710,6 +710,7 @@ impl DropPass<'_> {
                 name: Ident::new("unwrap"),
                 args: Vec::new(),
                 owner: None,
+                bound_trait: None,
             },
         };
         self.block(stmts, Some(unwrapped), value_ty, span)

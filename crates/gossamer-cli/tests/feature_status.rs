@@ -47,7 +47,7 @@ fn table_output_contains_known_items() {
     assert!(stdout.contains("std::fmt"), "missing std::fmt: {stdout}");
     assert!(stdout.contains("lang::if_let"), "missing lang::if_let");
     assert!(stdout.contains("Status"), "header missing");
-    assert!(stdout.contains("shipped"), "shipped tag missing");
+    assert!(stdout.contains("experimental"), "experimental tag missing");
 }
 
 #[test]
@@ -122,17 +122,18 @@ fn status_filter_narrows_to_one_lifecycle_stage() {
 }
 
 #[test]
-fn check_mode_passes_when_shipped_item_has_docs_without_tier_evidence() {
+fn check_mode_passes_when_experimental_item_has_docs_and_a_passing_record() {
     let tmp = scratch("ok");
     let docs = tmp.join("docs");
     fs::create_dir_all(docs.join("language")).unwrap();
     fs::create_dir_all(docs.join("stdlib")).unwrap();
 
-    // Shipped means available and documented. The tier record beside it is
-    // what the ledger already knows; this checks the docs requirement, so the
-    // record is present and passing and the doc page is what varies.
+    // Experimental means implemented on every tier and documented. The tier
+    // record beside it is what the ledger already knows; this checks the docs
+    // requirement, so the record is present and passing and the doc page is
+    // what varies.
     let sidecar = tmp.join("sidecar.json");
-    fs::write(docs.join("language/if_let.md"), "Status: shipped\n").unwrap();
+    fs::write(docs.join("language/if_let.md"), "Status: experimental\n").unwrap();
     fs::write(
         &sidecar,
         "[{\"name\":\"lang::if_let\",\"tiers\":         {\"vm\":\"pass\",\"cranelift\":\"pass\",\"llvm\":\"pass\"}}]\n",
@@ -159,11 +160,11 @@ fn check_mode_passes_when_shipped_item_has_docs_without_tier_evidence() {
 }
 
 #[test]
-fn check_mode_passes_when_shipped_lacks_tier_evidence() {
-    let tmp = scratch("shipped-no-tier-evidence");
+fn check_mode_passes_when_experimental_item_has_a_passing_record() {
+    let tmp = scratch("experimental-passing-record");
     let docs = tmp.join("docs");
     fs::create_dir_all(docs.join("language")).unwrap();
-    fs::write(docs.join("language/match.md"), "Status: shipped\n").unwrap();
+    fs::write(docs.join("language/match.md"), "Status: experimental\n").unwrap();
 
     let sidecar = tmp.join("sidecar.json");
     fs::write(
@@ -184,12 +185,12 @@ fn check_mode_passes_when_shipped_lacks_tier_evidence() {
     ]);
     assert_eq!(
         code, 0,
-        "shipped item should require docs, not Stable evidence: stdout={stdout} stderr={stderr}"
+        "experimental item should require docs, not Stable evidence: stdout={stdout} stderr={stderr}"
     );
 }
 
 #[test]
-fn check_mode_fails_when_shipped_lacks_doc_page() {
+fn check_mode_fails_when_experimental_lacks_doc_page() {
     let tmp = scratch("missing-doc");
     let docs = tmp.join("docs");
     fs::create_dir_all(docs.join("language")).unwrap();
@@ -269,7 +270,7 @@ fn the_parity_walk_records_module_rows_a_feature_row_can_join() {
     let dir = scratch("module-rows");
     fs::write(
         dir.join("uses_strings.gos"),
-        "use std::strings\n\nfn main() {\n    println(\"{}\", strings::trim(\"  x  \"))\n}\n",
+        "use std::strings\n\nfn main() {\n    println(\"{}\", strings::shell_quote(\"x y\"))\n}\n",
     )
     .expect("write fixture");
 
@@ -500,7 +501,7 @@ fn items_mode_reports_one_row_per_export_with_inherited_evidence() {
         .expect("spawn gos feature-status --items");
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("std::strings::trim"), "{text}");
+    assert!(text.contains("std::strings::shell_quote"), "{text}");
     assert!(
         !text.contains("\nstd::strings  "),
         "the module row must not appear in item mode: {text}"

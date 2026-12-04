@@ -1155,6 +1155,13 @@ struct TypeChecker<'a> {
     /// depends on the receiver, so a call resolves it against the
     /// receiver's own impl or bound rather than once at declaration.
     trait_method_ret_assoc: HashMap<(String, String), String>,
+    /// Each trait method's declaration, keyed by trait and method, so a call
+    /// through a bound re-reads its signature with `Self` standing for the
+    /// receiver's parameter.
+    trait_method_decls: HashMap<(String, String), gossamer_ast::FnDecl>,
+    /// The type parameter `Self` stands for while a trait method's signature
+    /// is re-read for a call through that parameter's bound.
+    self_param_alias: Option<String>,
     /// Whether a trait method declares `&mut self`, keyed by trait and method.
     trait_method_requires_mut: HashMap<(String, String), bool>,
     /// Per-parameter trait bounds of the function currently being checked,
@@ -1503,6 +1510,8 @@ impl<'a> TypeChecker<'a> {
             trait_method_ret: HashMap::new(),
             trait_method_params: HashMap::new(),
             trait_method_ret_assoc: HashMap::new(),
+            trait_method_decls: HashMap::new(),
+            self_param_alias: None,
             trait_method_requires_mut: HashMap::new(),
             current_param_bounds: Vec::new(),
             current_generic_scope: HashMap::new(),
@@ -2667,7 +2676,7 @@ impl<'a> TypeChecker<'a> {
         }
         seen.push(ty);
         match self.tcx.kind(ty) {
-            Some(TyKind::Param { .. }) => true,
+            Some(TyKind::Param { .. } | TyKind::Projection { .. }) => true,
             Some(
                 TyKind::Vec(inner)
                 | TyKind::Slice(inner)
@@ -2900,6 +2909,22 @@ impl<'a> TypeChecker<'a> {
         let kind = self.tcx.kind_of(ty).clone();
         match kind {
             TyKind::Param { idx, .. } => substs.get(idx.0 as usize).copied().unwrap_or(ty),
+            TyKind::Projection {
+                base,
+                trait_name,
+                name,
+            } => {
+                let new_base = self.subst_generics_in_ty(base, substs, const_substs);
+                if new_base == base {
+                    return ty;
+                }
+                let projected = self.tcx.intern(TyKind::Projection {
+                    base: new_base,
+                    trait_name,
+                    name,
+                });
+                self.infer.normalize(self.tcx, projected)
+            }
             TyKind::Ref { inner, mutability } => {
                 let new_inner = self.subst_generics_in_ty(inner, substs, const_substs);
                 if new_inner == inner {
@@ -3172,33 +3197,39 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// `resolved`, a callable type of signature `sig`, with its parameter and
+    /// result types resolved through; `wrap` rebuilds the callable kind.
+    fn deep_resolve_sig(&mut self, resolved: Ty, sig: &FnSig, wrap: fn(FnSig) -> TyKind) -> Ty {
+        let output = self.deep_resolve(sig.output);
+        let inputs: Vec<Ty> = sig.inputs.iter().map(|&t| self.deep_resolve(t)).collect();
+        if output == sig.output && inputs == sig.inputs {
+            resolved
+        } else {
+            self.tcx.intern(wrap(FnSig { inputs, output }))
+        }
+    }
+
     fn deep_resolve(&mut self, ty: Ty) -> Ty {
-        let resolved = self.infer.resolve(self.tcx, ty);
+        let resolved = self.infer.normalize(self.tcx, ty);
         match self.tcx.kind_of(resolved).clone() {
-            TyKind::FnPtr(sig) => {
-                let out = self.deep_resolve(sig.output);
-                let inputs: Vec<Ty> = sig.inputs.iter().map(|&t| self.deep_resolve(t)).collect();
-                if out != sig.output || inputs != sig.inputs {
-                    self.tcx.intern(TyKind::FnPtr(FnSig {
-                        inputs,
-                        output: out,
-                    }))
-                } else {
-                    resolved
+            TyKind::Projection {
+                base,
+                trait_name,
+                name,
+            } => {
+                let new_base = self.deep_resolve(base);
+                if new_base == base {
+                    return resolved;
                 }
+                let projected = self.tcx.intern(TyKind::Projection {
+                    base: new_base,
+                    trait_name,
+                    name,
+                });
+                self.infer.normalize(self.tcx, projected)
             }
-            TyKind::FnTrait(sig) => {
-                let out = self.deep_resolve(sig.output);
-                let inputs: Vec<Ty> = sig.inputs.iter().map(|&t| self.deep_resolve(t)).collect();
-                if out != sig.output || inputs != sig.inputs {
-                    self.tcx.intern(TyKind::FnTrait(FnSig {
-                        inputs,
-                        output: out,
-                    }))
-                } else {
-                    resolved
-                }
-            }
+            TyKind::FnPtr(sig) => self.deep_resolve_sig(resolved, &sig, TyKind::FnPtr),
+            TyKind::FnTrait(sig) => self.deep_resolve_sig(resolved, &sig, TyKind::FnTrait),
             // Recurse into generic arguments / element types so a
             // `Triple<?4, ?5, ?6>` whose inference vars unified to
             // `<i64, String, f64>` is recorded as the concrete
@@ -4828,7 +4859,8 @@ fn kind_is_concrete(checker: &TypeChecker<'_>, kind: &TyKind) -> bool {
         | TyKind::JsonValue
         | TyKind::DynValue
         | TyKind::DynError
-        | TyKind::Param { .. } => true,
+        | TyKind::Param { .. }
+        | TyKind::Projection { .. } => true,
         TyKind::Tuple(parts) => parts.iter().all(|t| checker.is_concrete(*t)),
         TyKind::Array { elem, .. }
         | TyKind::Simd { elem, .. }

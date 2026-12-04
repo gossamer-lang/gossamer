@@ -1,0 +1,85 @@
+// Stable type declarations: struct field defaults and methods in the body,
+// trait lists, tuple structs, enums with payloads, recursion, and declared
+// discriminants, traits with default methods, standalone `impl` blocks,
+// transparent type aliases, and the three visibilities.
+
+type Score = i64
+type Pair<A> = (A, A)
+
+pub trait Shape {
+    fn area(&self) -> f64
+    fn describe(&self) -> String {
+        f"area {self.area():.1}"
+    }
+}
+
+trait Named {
+    fn name(&self) -> String
+}
+
+pub struct Rect: Shape {
+    w: f64
+    h: f64 = 1.0
+
+    fn area(&self) -> f64 { self.w * self.h }
+
+    pub(package) fn square(side: f64) -> Rect { Rect { w: side, h: side } }
+
+    fn grow(&mut self, by: f64) {
+        self.w += by
+        self.h += by
+    }
+}
+
+impl Named for Rect {
+    fn name(&self) -> String { "rect" }
+}
+
+struct Meters(f64)
+
+enum Status {
+    Ok = 200
+    NotFound = 404
+    Teapot = 418
+}
+
+enum Expr {
+    Num(i64)
+    Neg(Expr)
+    Add { left: Expr, right: Expr }
+}
+
+impl Expr {
+    fn eval(&self) -> i64 {
+        match self {
+            Expr::Num(n) => n
+            Expr::Neg(inner) => -inner.eval()
+            Expr::Add { left, right } => left.eval() + right.eval()
+        }
+    }
+}
+
+fn total(scores: [Score]) -> Score {
+    let mut sum: Score = 0
+    for s in scores { sum += s }
+    sum
+}
+
+fn swap<A>(p: Pair<A>) -> Pair<A> {
+    let a, b = p
+    (b, a)
+}
+
+fn main() {
+    let r = Rect { w: 2.0 }
+    println(f"{r.w} {r.h} {r.area()} {r.describe()} {r.name()}")
+    let mut s = Rect::square(3.0)
+    s.grow(1.0)
+    println(f"{s.area()} {s.describe()}")
+    let m = Meters(2.5)
+    println(f"{m.0}")
+    println(f"{Status::Ok as i64} {Status::NotFound as i64} {Status::Teapot as i64}")
+    let e = Expr::Add { left: Expr::Num(7), right: Expr::Neg(Expr::Add { left: Expr::Num(2), right: Expr::Num(3) }) }
+    println(f"{e.eval()}")
+    println(f"{total([10, 20, 12])} {swap((1, 2))}")
+}

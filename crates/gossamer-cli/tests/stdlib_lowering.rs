@@ -148,7 +148,7 @@ use std::math
 fn main() {
     println("{}", math::big::factorial(10))
     let a = math::big::int_from_i64(1000000000)
-    let p = math::big::int_mul(a, math::big::int_from_i64(1000000000))
+    let p = a * math::big::int_from_i64(1000000000)
     println("{}", p)
 }
 "#,
@@ -299,7 +299,7 @@ fn parse(s: String) -> Result<i64, errors::Error> {
     Err(errors::new("nope"))
 }
 fn main() {
-    let v = parse("x") |> |v| result::unwrap_or_else(v, |e| { let _ = e
+    let v = parse("x") |> |v| v.unwrap_or_else(|e| { let _ = e
  -1 })
     println("{}", v)
 }

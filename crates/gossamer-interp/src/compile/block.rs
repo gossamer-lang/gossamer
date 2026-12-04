@@ -303,7 +303,7 @@ mod elide_unit_load_tests {
         let method_muts = if mut_self {
             super::collect_mut_self_methods(&program)
         } else {
-            HashSet::new()
+            super::MutSelfMethods::default()
         };
         let chunk = super::compile_fn(
             &decl,

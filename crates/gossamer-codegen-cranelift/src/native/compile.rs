@@ -787,7 +787,7 @@ pub(crate) fn lower_program_full(
             if !returns_carrier {
                 continue;
             }
-            let thunk_id = emit_cabi_vector_return_thunk(module, id, &name)?;
+            let thunk_id = emit_cabi_vector_return_thunk(module, &mut intrinsics, id, &name)?;
             intrinsics.cabi_callbacks.insert(name, thunk_id);
         }
     }
@@ -1067,6 +1067,7 @@ pub(crate) fn lower_program_full(
     }
 
     frames.extend(catching_thunks.take_frames());
+    frames.append(&mut intrinsics.thunk_frames);
     Ok(LoweredProgram {
         function_ids_by_name,
         emitted_code_bytes,

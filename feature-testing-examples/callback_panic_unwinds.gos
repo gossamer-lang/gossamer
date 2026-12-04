@@ -1,0 +1,50 @@
+// A panic inside a closure the runtime calls back - a `sort_by` comparator, a
+// `MutexCell` update, an iterator adapter - unwinds through the runtime to
+// the goroutine that made the call, as one raised directly does, on every
+// tier. The update leaves the cell's value as it was.
+
+use std::sync::MutexCell
+
+fn sort_until_large(limit: i64) -> i64 {
+    let mut xs = #[5, 1, 4, 2, 3]
+    xs.sort_by(|a, b| {
+        if a + b > limit { panic(f"comparator saw {a} and {b}") }
+        a.cmp(b)
+    })
+    xs.len()
+}
+
+fn bump_until(cell: MutexCell<i64>, limit: i64) -> i64 {
+    cell.update(|v| {
+        if v >= limit { panic(f"cell reached {v}") }
+        v + 1
+    })
+}
+
+fn total_until(limit: i64) -> i64 {
+    (1..10).map(|i| {
+        if i > limit { panic(f"adapter reached {i}") }
+        i
+    }).sum()
+}
+
+fn attempt(label: String, work: Fn() -> i64) {
+    let _ = cohort {
+        let outcome = spawn(|| work()).join()
+        match outcome {
+            Ok(n) => println(f"{label}: {n}")
+            Err(e) => println(f"{label} panicked: {e}")
+        }
+    }
+}
+
+fn main() {
+    let cell = MutexCell::new(0)
+    attempt("sort", || sort_until_large(100))
+    attempt("sort", || sort_until_large(6))
+    attempt("update", || bump_until(cell, 5))
+    attempt("update", || bump_until(cell, 1))
+    attempt("sum", || total_until(20))
+    attempt("sum", || total_until(3))
+    println(f"cell after the failed update: {cell.get()}")
+}
