@@ -231,7 +231,12 @@ fn project_relative(path: &str) -> String {
         .find(|dir| dir.join("project.toml").is_file())
         && let Ok(inside) = file.strip_prefix(root)
     {
-        return inside.to_string_lossy().into_owned();
+        // `/` between the parts, so a report reads the same on every platform.
+        return inside
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
     }
     own_name()
 }
@@ -253,6 +258,17 @@ pub fn is_closure_frame_name(name: &str) -> bool {
 #[cfg(test)]
 mod source_map_tests {
     use super::*;
+
+    #[test]
+    fn a_file_in_a_project_is_reported_by_its_slash_separated_path_inside_it() {
+        let root = std::env::temp_dir().join(format!("gos-report-path-{}", std::process::id()));
+        let file = root.join("src").join("a").join("b.gos");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(root.join("project.toml"), "").unwrap();
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(report_path(&file.to_string_lossy()), "src/a/b.gos");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_file_in_no_project_is_reported_by_its_name() {

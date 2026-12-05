@@ -409,10 +409,13 @@ static LIVE_MUTATION_WATCHES: std::sync::atomic::AtomicUsize =
 
 /// A borrowed iterator's claim that mutations of its source are counted while
 /// it lives. A vector is mutated only by the thread that holds it, which also
-/// built any iterator borrowing it, so that thread sees its own claim.
+/// built any iterator borrowing it, so that thread sees its own claim. Lazy
+/// iterators, its only holders, are not built for wasm.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub(crate) struct MutationWatch(());
 
+#[cfg(not(target_arch = "wasm32"))]
 impl MutationWatch {
     /// Starts counting mutations; taken before the iterator stamps its source.
     pub(crate) fn start() -> Self {
@@ -421,6 +424,7 @@ impl MutationWatch {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for MutationWatch {
     fn drop(&mut self) {
         LIVE_MUTATION_WATCHES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
