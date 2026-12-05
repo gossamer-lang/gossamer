@@ -1,0 +1,35 @@
+// A call that holds `&mut` to an element of a binding a closure captures runs
+// as before when nothing uses the binding during the call: the closure runs
+// before or after it, the other arguments are read before it starts, and a
+// closure the call runs that leaves the binding alone runs as usual.
+
+struct Hooks {
+    note: Fn() -> i64
+}
+
+fn push_twice(row: &mut Vec<i64>, n: i64, hooks: Hooks) -> i64 {
+    row.push(n)
+    row.push((hooks.note)())
+    row.len()
+}
+
+fn bump(row: &mut Vec<i64>) {
+    row[0] += 1
+}
+
+fn main() {
+    let mut grid = #[#[1], #[2], #[3]]
+    let other = #[10, 20]
+    let peek = || grid.len()
+    println(f"before {peek()}")
+    let hooks = Hooks { note: || other.len() }
+    let n = push_twice(&mut grid[0], grid.len(), hooks)
+    println(f"{n} {grid}")
+    let total = || grid.map(|r| r.len()).sum()
+    for i in 0..grid.len() {
+        bump(&mut grid[i])
+    }
+    grid[2].push(30)
+    grid[1].sort()
+    println(f"after {peek()} {total()} {grid}")
+}

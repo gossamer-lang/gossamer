@@ -142,6 +142,59 @@ fn builtin_windows_disjoint(args: &[Value]) -> RuntimeResult<Value> {
     }
 }
 
+/// The address that names a binding for the exclusive-access marks: the
+/// capture cell of a binding a closure captures, or the vector a binding
+/// holds; zero for a value that is neither.
+fn vec_identity(value: &Value) -> usize {
+    match value {
+        Value::CaptureCell(cell) => Arc::as_ptr(cell) as usize,
+        Value::CapturePlace(place) if place.steps.is_empty() => Arc::as_ptr(&place.cell) as usize,
+        Value::MutCell(cell) => vec_identity(&cell.lock()),
+        Value::Array(v) => Arc::as_ptr(v) as usize,
+        Value::FloatArray(v) => Arc::as_ptr(v) as usize,
+        Value::IntArray(v) => Arc::as_ptr(v) as usize,
+        Value::ByteArray(v) => Arc::as_ptr(v) as usize,
+        Value::InlineByteArray(v) => Arc::as_ptr(v) as usize,
+        Value::ByteVec(v) => Arc::as_ptr(v) as usize,
+        Value::FloatVec(v) => Arc::as_ptr(v) as usize,
+        Value::CharVec(v) => Arc::as_ptr(v) as usize,
+        Value::BoolVec(v) => Arc::as_ptr(v) as usize,
+        _ => 0,
+    }
+}
+
+/// `__gos_vec_excl_begin(v)`: marks `v` held while a call holds `&mut` to one
+/// of its elements, answering the key `__gos_vec_excl_end` clears.
+fn builtin_vec_excl_begin(args: &[Value]) -> RuntimeResult<Value> {
+    let key = args.first().map_or(0, vec_identity);
+    gossamer_runtime::c_abi::exclusive::begin(key);
+    Ok(Value::Int(key as i64))
+}
+
+/// `__gos_vec_excl_end(key)`: clears the mark `__gos_vec_excl_begin` set.
+fn builtin_vec_excl_end(args: &[Value]) -> RuntimeResult<Value> {
+    if let Some(Value::Int(key)) = args.first() {
+        gossamer_runtime::c_abi::exclusive::end(*key as usize);
+    }
+    Ok(Value::Unit)
+}
+
+/// `__gos_vec_excl_check(v, name)`: stops the program, as the compiled tiers
+/// do, when a call holds an element of `v`.
+fn builtin_vec_excl_check(args: &[Value]) -> RuntimeResult<Value> {
+    let key = args.first().map_or(0, vec_identity);
+    if !gossamer_runtime::c_abi::exclusive::is_held(key) {
+        return Ok(Value::Unit);
+    }
+    let name = match args.get(1) {
+        Some(Value::String(name)) => name.as_str().to_string(),
+        _ => String::new(),
+    };
+    Err(RuntimeError::Panic(
+        gossamer_runtime::c_abi::exclusive::conflict_message(&name),
+    ))
+}
+
 /// `__gos_par_chunks(window, size, f)`: hands each `size`-element chunk of the
 /// window to `f` with its index, in index order, and writes each chunk back.
 /// The callback is pure apart from its chunk, so running the chunks in order

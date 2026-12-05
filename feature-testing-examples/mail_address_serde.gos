@@ -1,0 +1,27 @@
+// `net::mail::Address` encodes and decodes like a struct of two strings,
+// alone, in a `Vec`, and in an `Option`, through JSON, YAML, and TOML, on
+// every tier.
+use std::{encoding::{json, toml, yaml}, errors, net::mail, net::mail::Address}
+
+struct Message {
+    from: Vec<Address>
+    reply: Option<Address>
+    to: mail::Address
+}
+
+fn main() -> Result<(), errors::Error> {
+    let m = Message {
+        from: #[Address { name: "Ada", email: "ada@example.com" }]
+        reply: None
+        to: mail::parse_address("Bob <bob@example.com>")?
+    }
+    let text = json::encode(m)?
+    println(text)
+    let back = json::decode::<Message>(text)?
+    println(f"json: {back.from[0]} -> {back.to} {back.reply:?}")
+    let from_yaml = yaml::decode::<Message>(yaml::encode(m)?)?
+    println(f"yaml: {from_yaml.from[0]} -> {from_yaml.to}")
+    let from_toml = toml::decode::<Message>(toml::encode(m)?)?
+    println(f"toml: {from_toml.from[0]} -> {from_toml.to}")
+    Ok(())
+}

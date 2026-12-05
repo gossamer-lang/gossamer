@@ -57,13 +57,41 @@ pub fn write_json_tree_float(out: &mut Vec<u8>, f: f64) {
         out.extend_from_slice(b"null");
         return;
     }
-    let mut text = FloatText::new();
-    let shown = f64_display(f, &mut text);
-    out.extend_from_slice(shown);
-    // `f64_display` writes plain decimals, so a whole value is exactly one
+    // `Display` writes plain decimals, so a whole value is exactly one
     // written without a point.
-    if !shown.contains(&b'.') {
+    if !push_f64_display(out, f) {
         out.extend_from_slice(b".0");
+    }
+}
+
+/// Appends the [`f64_display`] text of a finite `value` to `out`, answering
+/// whether it holds a decimal point.
+fn push_f64_display(out: &mut Vec<u8>, value: f64) -> bool {
+    if value == 0.0 {
+        out.extend_from_slice(if value.is_sign_negative() {
+            b"-0"
+        } else {
+            b"0"
+        });
+        return false;
+    }
+    let mut shortest = zmij::Buffer::new();
+    let signed = shortest.format_finite(value).as_bytes();
+    match spelling(value, signed) {
+        Spelling::Shortest { len, point } => {
+            out.extend_from_slice(&signed[..len]);
+            point
+        }
+        Spelling::Plain(plain) => {
+            plain.lay_out(|piece| out.extend_from_slice(piece));
+            plain.has_point()
+        }
+        Spelling::Core => {
+            let mut long = String::new();
+            let shown = display_through_core(value, &mut long);
+            out.extend_from_slice(shown);
+            shown.contains(&b'.')
+        }
     }
 }
 
@@ -128,9 +156,83 @@ pub fn f64_display(value: f64, out: &mut FloatText) -> &[u8] {
         long,
     } = out;
     let signed = shortest.format_finite(value).as_bytes();
-    if let Some(kept) = plain_shortest_len(value, signed) {
-        return &signed[..kept];
+    match spelling(value, signed) {
+        Spelling::Shortest { len, .. } => &signed[..len],
+        Spelling::Plain(plain) => {
+            let mut len = 0usize;
+            plain.lay_out(|piece| {
+                buf[len..len + piece.len()].copy_from_slice(piece);
+                len += piece.len();
+            });
+            &buf[..len]
+        }
+        Spelling::Core => display_through_core(value, long),
     }
+}
+
+/// How `Display` spells a nonzero finite value, given the shortest
+/// formatter's text for it.
+enum Spelling {
+    /// The first `len` bytes of the shortest text, which hold a decimal
+    /// point when `point` says so.
+    Shortest { len: usize, point: bool },
+    /// The shortest digits laid out as a plain decimal.
+    Plain(PlainDigits),
+    /// Only the core formatter's text: a layout longer than
+    /// [`FLOAT_LAYOUT_CAP`], or digits that may sit on a tie.
+    Core,
+}
+
+/// Significant digits and where the decimal point falls relative to the first
+/// of them, for a layout that fits [`FLOAT_LAYOUT_CAP`].
+struct PlainDigits {
+    negative: bool,
+    digits: [u8; 20],
+    count: usize,
+    point: i32,
+}
+
+/// Enough `0`s for any padding a layout within [`FLOAT_LAYOUT_CAP`] needs.
+const ZEROS: [u8; FLOAT_LAYOUT_CAP] = [b'0'; FLOAT_LAYOUT_CAP];
+
+impl PlainDigits {
+    /// Hands the layout to `put` piece by piece, in order.
+    fn lay_out(&self, mut put: impl FnMut(&[u8])) {
+        if self.negative {
+            put(b"-");
+        }
+        let digits = &self.digits[..self.count];
+        match usize::try_from(self.point) {
+            Err(_) | Ok(0) => {
+                put(b"0.");
+                put(&ZEROS[..self.point.unsigned_abs() as usize]);
+                put(digits);
+            }
+            Ok(whole) if whole >= self.count => {
+                put(digits);
+                put(&ZEROS[..whole - self.count]);
+            }
+            Ok(whole) => {
+                put(&digits[..whole]);
+                put(b".");
+                put(&digits[whole..]);
+            }
+        }
+    }
+
+    /// Whether the layout holds a decimal point.
+    fn has_point(&self) -> bool {
+        usize::try_from(self.point).map_or(true, |whole| whole < self.count)
+    }
+}
+
+/// How `Display` spells the nonzero finite `value` whose shortest formatter
+/// text is `signed`.
+fn spelling(value: f64, signed: &[u8]) -> Spelling {
+    if let Some((len, point)) = plain_shortest_len(value, signed) {
+        return Spelling::Shortest { len, point };
+    }
+    let negative = value.is_sign_negative();
     let text = &signed[usize::from(negative)..];
     let mut digits = [0u8; 20];
     let (count, point) = shortest_digits(text, &mut digits);
@@ -140,40 +242,14 @@ pub fn f64_display(value: f64, out: &mut FloatText) -> &[u8] {
         Ok(_) => count + 1,
     };
     if width + 1 > FLOAT_LAYOUT_CAP || may_sit_on_a_tie(value.abs(), &digits[..count], point) {
-        return display_through_core(value, long);
+        return Spelling::Core;
     }
-    let mut len = 0usize;
-    if negative {
-        buf[len] = b'-';
-        len += 1;
-    }
-    let digits = &digits[..count];
-    if point <= 0 {
-        let zeros = point.unsigned_abs() as usize;
-        buf[len] = b'0';
-        buf[len + 1] = b'.';
-        len += 2;
-        buf[len..len + zeros].fill(b'0');
-        len += zeros;
-        buf[len..len + count].copy_from_slice(digits);
-        len += count;
-    } else {
-        let whole = point as usize;
-        if whole >= count {
-            buf[len..len + count].copy_from_slice(digits);
-            len += count;
-            buf[len..len + whole - count].fill(b'0');
-            len += whole - count;
-        } else {
-            buf[len..len + whole].copy_from_slice(&digits[..whole]);
-            len += whole;
-            buf[len] = b'.';
-            len += 1;
-            buf[len..len + count - whole].copy_from_slice(&digits[whole..]);
-            len += count - whole;
-        }
-    }
-    &buf[..len]
+    Spelling::Plain(PlainDigits {
+        negative,
+        digits,
+        count,
+        point,
+    })
 }
 
 /// Canonical `{:?}` rendering of a float: always recoverable as a float, so
@@ -390,22 +466,24 @@ fn may_sit_on_a_tie(value: f64, digits: &[u8], point: i32) -> bool {
 }
 
 /// How much of `text`, the shortest formatter's rendering of a nonzero finite
-/// `value`, is already `Display`'s text: all of a plain decimal, or an
-/// integer's without its `.0`, when its digits cannot sit on a tie. `None`
-/// for an exponent form or a possible tie.
-fn plain_shortest_len(value: f64, text: &[u8]) -> Option<usize> {
-    if text.contains(&b'e') {
-        return None;
-    }
+/// `value`, is already `Display`'s text, and whether that part holds a
+/// decimal point: all of a plain decimal, or an integer's without its `.0`,
+/// when its digits cannot sit on a tie. `None` for an exponent form or a
+/// possible tie. Each byte is read once: an exponent follows the digits after
+/// the point, so only those are searched for one.
+fn plain_shortest_len(value: f64, text: &[u8]) -> Option<(usize, bool)> {
     let dot = text.iter().position(|&b| b == b'.')?;
     let fraction = &text[dot + 1..];
+    if fraction.contains(&b'e') {
+        return None;
+    }
     if fraction == b"0" {
         // An integer below 2^53 is exact, so no digit past its own decides it.
-        return (value.abs() < 9_007_199_254_740_992.0).then_some(dot);
+        return (value.abs() < 9_007_199_254_740_992.0).then_some((dot, false));
     }
     // `mantissa * 2^exp2` with `mantissa` odd ends `-exp2` places past the
     // point, and a tie ends exactly one place past the shortest digits.
-    (odd_mantissa_exponent(value) != -(fraction.len() as i32 + 1)).then_some(text.len())
+    (odd_mantissa_exponent(value) != -(fraction.len() as i32 + 1)).then_some((text.len(), true))
 }
 
 /// `exp2` in `value == mantissa * 2^exp2` with `mantissa` odd, for a nonzero
@@ -433,7 +511,7 @@ fn display_through_core(value: f64, long: &mut String) -> &[u8] {
 
 #[cfg(test)]
 mod float_display_tests {
-    use super::{FloatText, f64_display};
+    use super::{FloatText, f64_display, write_json_tree_float};
 
     // Miri interprets every formatted value; a few hundred still reach each
     // branch of the layout and the tie check.
@@ -448,6 +526,21 @@ mod float_display_tests {
             std::str::from_utf8(got).unwrap(),
             format!("{x}"),
             "bits {:#x}",
+            x.to_bits()
+        );
+        let mut json = Vec::new();
+        write_json_tree_float(&mut json, x);
+        let expected = if !x.is_finite() {
+            String::from("null")
+        } else if format!("{x}").contains('.') {
+            format!("{x}")
+        } else {
+            format!("{x}.0")
+        };
+        assert_eq!(
+            std::str::from_utf8(&json).unwrap(),
+            expected,
+            "json bits {:#x}",
             x.to_bits()
         );
     }

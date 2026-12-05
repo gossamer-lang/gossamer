@@ -29,6 +29,9 @@ fn main() {
     let mut xs = #[Decimal::parse("1.1").unwrap(), Decimal::parse("-2").unwrap(), Decimal::parse("0.05").unwrap()]
     xs.sort()
     println(xs)
-    println(Decimal::parse("1e3"))
+    match Decimal::parse("1e3") {
+        Ok(d) => println(d)
+        Err(e) => println(f"error: {e}")
+    }
     println(Decimal::parse("0.25").unwrap().to_f64())
 }

@@ -40,7 +40,7 @@ fn main() {
     ps.sort()
     println(ps)
     println(Point { x: 1, y: 2 } < Point { x: 1, y: 3 })
-    println(ps.iter().max())
+    println("{:?}", ps.iter().max())
     let levels = #[Level::High, Level::Mid(2), Level::Low, Level::Mid(1)]
     let mut sorted = levels.clone()
     sorted.sort()
@@ -54,7 +54,7 @@ fn main() {
     for (k, v) in by_point {
         println(f"{k.x} {v}")
     }
-    println(smallest(#[Point { x: 5, y: 5 }, Point { x: 0, y: 7 }]))
+    println("{:?}", smallest(#[Point { x: 5, y: 5 }, Point { x: 0, y: 7 }]))
     let tags = #[Tag { name: "b" }, Tag { name: "a" }]
     let mut names = tags.map(|t| t.name)
     names.sort()

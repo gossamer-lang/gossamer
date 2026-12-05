@@ -265,6 +265,16 @@ fn method_kept_args<'a>(kept: &'a HashMap<String, Vec<bool>>, name: &str) -> Opt
     kept.get(name)
 }
 
+/// Whether the built-in method `name` only calls the closure it is given,
+/// while it writes the receiver, and keeps none of its arguments: an ordering
+/// key or comparator, a value maker, a chunk callback.
+fn calls_without_keeping(name: &str) -> bool {
+    matches!(
+        name,
+        "sort_by" | "sort_by_key" | "resize_with" | "par_chunks_mut"
+    )
+}
+
 /// The bindings a pattern introduces.
 fn pattern_bindings(pattern: &Pattern, out: &mut Vec<NodeId>) {
     struct Bindings<'a>(&'a mut Vec<NodeId>);
@@ -287,6 +297,16 @@ struct Named<'a> {
 
 impl Visitor for Named<'_> {
     fn visit_expr(&mut self, expr: &Expr) {
+        // A binding that is called hands on what the call answers, not
+        // itself: `self.items.push(make())` keeps no `make`.
+        if let ExprKind::Call { callee, args } = &expr.kind
+            && matches!(callee.kind, ExprKind::Path(_))
+        {
+            for arg in args {
+                self.visit_expr(arg);
+            }
+            return;
+        }
         if let ExprKind::Path(_) = &expr.kind
             && let Some(Resolution::Local(binding)) = self.resolutions.get(expr.id)
         {
@@ -452,6 +472,7 @@ impl Visitor for Finder<'_> {
                 ..
             } => {
                 if self.table.writes_receiver(receiver.id)
+                    && !calls_without_keeping(&name.name)
                     && let Some(binding) = self.root(receiver)
                 {
                     let kept = method_kept_args(&self.kept_args, &name.name);

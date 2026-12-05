@@ -1,0 +1,16 @@
+// A closure argument that captures a binding while another argument of the
+// same call holds `&mut` to one of its elements is rejected before the
+// program runs (GT0153), as is a mutating method on an element whose closure
+// argument captures the binding.
+
+fn grow_then_write(row: &mut Vec<i64>, grow: Fn()) {
+    grow()
+    row.push(7)
+}
+
+fn main() {
+    let mut grid = #[#[1], #[2]]
+    grow_then_write(&mut grid[0], || { for _ in 0..1000 { grid.push(#[9]) } })
+    grid[0].sort_by_key(|x| x - grid.len())
+    println(f"{grid[0]} {grid.len()}")
+}

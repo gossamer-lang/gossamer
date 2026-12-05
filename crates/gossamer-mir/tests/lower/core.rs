@@ -2432,7 +2432,7 @@ fn map_container_values_keep_handle_ownership_when_copy_metadata_exists() {
     for (ty, expected) in [
         (map, Some("gos_rt_map_set_map_values")),
         (vector, Some("gos_rt_map_set_vec_values")),
-        (bytes, None),
+        (bytes, Some("gos_rt_map_set_vec_values")),
     ] {
         tcx.register_aggr_copy_meta(ty, "copy_meta_for_other_context");
         assert_eq!(gossamer_mir::map_value_owner_marker(&tcx, ty), expected);

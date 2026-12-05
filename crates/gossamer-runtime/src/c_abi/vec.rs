@@ -19,6 +19,7 @@ use super::*;
 use kind_ops::{self, Kind};
 
 pub(crate) mod mapped;
+mod side;
 
 /// A vector returned on one branch remains this frame's on other branches.
 ///
@@ -219,15 +220,13 @@ pub struct GosVec {
     /// replaces, so `ptr` stays at offset 24 and the layout is unchanged.
     pub rc: std::sync::atomic::AtomicU16,
     pub ptr: SyncRawPtr<u8>,
-    /// Guarded-aggregate element metadata. Primitive Vecs keep this null, so
-    /// their common path carries no separately allocated ownership state.
-    pub elem_meta: SyncRawPtr<i64>,
-    /// The vector's lazily allocated side record: its aggregate-owned
-    /// element layout, and the identity and mutation count a borrowed
-    /// iterator checks. Null until something needs one, which most vectors
-    /// never do, so the header stays small.
-    pub owner: SyncRawPtr<VecOwner>,
 }
+
+// The header is one 32-byte allocator block on the 64-bit targets compiled
+// code runs on. What only some vectors need (guarded element meta, the owner
+// record) lives in their side record, see [`VEC_SIDE_FLAG`].
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<GosVec>() == 32);
 
 /// ABI-versioned side record of a Vec: the layout of aggregate-owned
 /// elements, and the allocation identity and structural mutation count a lazy
@@ -243,23 +242,13 @@ pub struct VecOwner {
     kind: u16,
     destructor: u32,
     /// Advanced by every structural mutation; compiled code that grows or
-    /// shrinks a vector inline advances it at
-    /// [`gossamer_abi::VEC_OWNER_MUTATION_GENERATION_OFFSET`].
+    /// shrinks a vector inline advances it through
+    /// [`gos_rt_vec_note_mutation`].
     mutation_generation: u64,
     /// Unique allocation identity, taken when the record is made.
     generation: u64,
     slot_children: Option<Box<[VecSlotChild]>>,
 }
-
-const _: () = assert!(
-    std::mem::offset_of!(VecOwner, mutation_generation) as u64
-        == gossamer_abi::VEC_OWNER_MUTATION_GENERATION_OFFSET
-);
-// Compiled code, which reads the header at these offsets, targets 64-bit
-// platforms only; a 32-bit build (the wasm runtime the VM runs on) lays the
-// pointers out narrower and is never read inline.
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::offset_of!(GosVec, owner) as u64 == gossamer_abi::VEC_OWNER_OFFSET);
 
 const ABI_OWNER_VERSION: u16 = 1;
 const ABI_OWNER_KIND_VEC: u16 = 1;
@@ -291,7 +280,7 @@ fn next_vec_generation() -> u64 {
     })
 }
 
-fn new_vec_owner() -> SyncRawPtr<VecOwner> {
+fn new_vec_owner() -> *mut VecOwner {
     let owner = Box::new(VecOwner {
         abi_version: ABI_OWNER_VERSION,
         kind: ABI_OWNER_KIND_VEC,
@@ -305,7 +294,7 @@ fn new_vec_owner() -> SyncRawPtr<VecOwner> {
         // SAFETY: `owner` is the block `Box::into_raw` just returned.
         unsafe { allocator_usable_bytes(owner.cast(), std::mem::size_of::<VecOwner>()) }
     });
-    SyncRawPtr::new(owner)
+    owner
 }
 
 /// Allocation capacity returned by the allocator that owns runtime Vec
@@ -349,14 +338,29 @@ unsafe fn buffer_usable_bytes(data: *const u8, bytes: usize) -> usize {
     unsafe { allocator_usable_bytes(data, bytes) }
 }
 
+/// The side record of `v`, if it has one.
+#[inline]
+fn vec_side(v: &GosVec) -> Option<side::Side> {
+    if vec_flags(v) & VEC_SIDE_FLAG == 0 {
+        return None;
+    }
+    side::get(std::ptr::from_ref(v) as usize)
+}
+
 #[inline]
 fn vec_owner(v: &GosVec) -> Option<&VecOwner> {
-    let owner = v.owner.as_ptr();
+    record_owner(v, vec_side(v)?)
+}
+
+/// The owner record `record`, the side record of `v`, names.
+#[inline]
+fn record_owner(_v: &GosVec, record: side::Side) -> Option<&VecOwner> {
+    let owner = record.owner;
     if owner.is_null() {
         return None;
     }
-    // SAFETY: a non-region Vec owner is created with its header and reclaimed
-    // only after the header's last release.
+    // SAFETY: an owner record lives until the header owning it is freed, and
+    // a window naming its parent's record lives no longer than the parent.
     let owner = unsafe { &*owner };
     (owner.abi_version == ABI_OWNER_VERSION
         && owner.kind == ABI_OWNER_KIND_VEC
@@ -396,6 +400,37 @@ pub(crate) fn track_vec_mutations(v: &mut GosVec) {
     ensure_vec_owner(v);
 }
 
+/// Borrowed iterators alive in the process. Each stamps the mutation
+/// generation of its source when it starts, so a mutation made while none is
+/// alive is one no iterator can tell from the stamp it will take, and needs no
+/// count.
+static LIVE_MUTATION_WATCHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// A borrowed iterator's claim that mutations of its source are counted while
+/// it lives. A vector is mutated only by the thread that holds it, which also
+/// built any iterator borrowing it, so that thread sees its own claim. Lazy
+/// iterators, its only holders, are not built for wasm.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) struct MutationWatch(());
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MutationWatch {
+    /// Starts counting mutations; taken before the iterator stamps its source.
+    pub(crate) fn start() -> Self {
+        LIVE_MUTATION_WATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for MutationWatch {
+    fn drop(&mut self) {
+        LIVE_MUTATION_WATCHES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Mark a structural mutation of a live Vec header.
 #[inline]
 pub(crate) fn bump_vec_mutation_generation(v: &mut GosVec) {
@@ -405,6 +440,9 @@ pub(crate) fn bump_vec_mutation_generation(v: &mut GosVec) {
 /// Mark `count` structural mutations of a live Vec header at once.
 #[inline]
 pub(crate) fn advance_vec_mutation_generation(v: &mut GosVec, count: u64) {
+    if LIVE_MUTATION_WATCHES.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
     if let Some(owner) = vec_owner_mut(v) {
         owner.mutation_generation = owner.mutation_generation.wrapping_add(count);
     }
@@ -412,7 +450,7 @@ pub(crate) fn advance_vec_mutation_generation(v: &mut GosVec, count: u64) {
 
 #[inline]
 fn vec_owner_mut(v: &mut GosVec) -> Option<&mut VecOwner> {
-    let owner = v.owner.as_ptr();
+    let owner = vec_side(v)?.owner;
     if owner.is_null() {
         return None;
     }
@@ -428,20 +466,78 @@ fn vec_owner_mut(v: &mut GosVec) -> Option<&mut VecOwner> {
 /// holds generation and guarded metadata directly, so this allocation is only
 /// paid by Vecs that need a dynamic slot-child layout.
 fn ensure_vec_owner(v: &mut GosVec) -> &mut VecOwner {
-    if v.owner.is_null() {
-        v.owner = new_vec_owner();
+    if vec_owner(v).is_none() {
+        let owner = new_vec_owner();
+        side::update(std::ptr::from_ref(v) as usize, |record| {
+            record.owner = owner;
+            record.owns_owner = true;
+        });
+        v.region_flag
+            .fetch_or(VEC_SIDE_FLAG, std::sync::atomic::Ordering::Relaxed);
     }
     vec_owner_mut(v).expect("fresh Vec owner must use the current ABI")
 }
 
-pub(crate) unsafe fn drop_vec_owner(v: &mut GosVec) {
-    let owner = v.owner.as_ptr();
-    if owner.is_null() {
+/// Removes `v`'s side record as its header goes, freeing the owner record it
+/// owns.
+///
+/// # Safety
+///
+/// `v` is a header being freed, held alone.
+pub(crate) unsafe fn drop_vec_side(v: &mut GosVec) {
+    if vec_flags(v) & VEC_SIDE_FLAG == 0 {
         return;
     }
-    v.owner = SyncRawPtr::NULL;
-    // SAFETY: final Vec release owns the carrier exactly once.
-    drop(unsafe { Box::from_raw(owner) });
+    v.region_flag
+        .fetch_and(!VEC_SIDE_FLAG, std::sync::atomic::Ordering::Relaxed);
+    if let Some(record) = side::remove(std::ptr::from_ref(v) as usize)
+        && record.owns_owner
+        && !record.owner.is_null()
+    {
+        // SAFETY: the record owned this owner, boxed by `new_vec_owner`, and
+        // is removed here once.
+        drop(unsafe { Box::from_raw(record.owner) });
+    }
+}
+
+/// A side record copied from one header for a stand-in header on the stack
+/// (one describing a buffer the real header is leaving), removed when the
+/// stand-in goes. It names the real header's records without owning them.
+struct BorrowedSide(usize);
+
+impl BorrowedSide {
+    fn new(stand_in: &GosVec, from: &GosVec) -> Option<Self> {
+        let record = vec_side(from)?;
+        let at = std::ptr::from_ref(stand_in) as usize;
+        side::update(at, |r| {
+            *r = side::Side {
+                owns_owner: false,
+                ..record
+            };
+        });
+        Some(Self(at))
+    }
+}
+
+impl Drop for BorrowedSide {
+    fn drop(&mut self) {
+        side::remove(self.0);
+    }
+}
+
+/// Records a structural mutation of the vector at `v`, for compiled code
+/// that grows or shrinks one inline and finds `VEC_SIDE_FLAG` set.
+///
+/// # Safety
+///
+/// `v` is a live `Vec` the caller is writing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_vec_note_mutation(v: *mut GosVec) {
+    if v.is_null() {
+        return;
+    }
+    // SAFETY: `v` is live and written by this caller (contract).
+    bump_vec_mutation_generation(unsafe { &mut *v });
 }
 
 /// `region_flag` bit marking a GosVec (and its backing buffer) as
@@ -457,21 +553,27 @@ const VEC_REGION_FLAG: u8 = 1;
 /// a split vec; an inline vec's buffer is freed with the header block.
 const VEC_SPLIT_FLAG: u8 = 2;
 
-/// `region_flag` bit marking a mutable window: a compact header whose `ptr`
-/// points into another vec's buffer. The window owns its header only; the
-/// elements, the buffer, and the shared `owner` metadata stay the parent's.
-const VEC_WINDOW_FLAG: u8 = 4;
+/// `region_flag` bit marking a header with a side record (see the `side`
+/// module): guarded element meta, or an owner record. Compiled code tests it
+/// before recording a mutation.
+pub(crate) const VEC_SIDE_FLAG: u8 = gossamer_abi::VEC_SIDE_FLAG;
 
 /// Header was allocated as `Box<GosVec>` without an unused inline buffer.
 const VEC_COMPACT_HEADER_FLAG: u8 = 8;
 
-/// `region_flag` bit marking a borrowing view whose header lives in its
-/// caller's stack frame: it owns neither its header nor its buffer, so
-/// `gos_rt_vec_free` leaves it alone.
+/// `region_flag` bit marking a view of another vector's storage. Alone, a
+/// borrowing view whose header lives in its caller's stack frame: it owns
+/// neither its header nor its buffer, so `gos_rt_vec_free` leaves it alone.
+/// With [`VEC_COMPACT_HEADER_FLAG`], a mutable window: a compact header whose
+/// `ptr` points into another vec's buffer, which owns its header only; the
+/// elements, the buffer, and the side record stay the parent's.
 const VEC_FRAME_FLAG: u8 = 16;
 
+/// The flags of a window header (see [`VEC_FRAME_FLAG`]).
+const VEC_WINDOW_FLAGS: u8 = VEC_FRAME_FLAG | VEC_COMPACT_HEADER_FLAG;
+
 /// `region_flag` bit marking a read-only view of a string's bytes: a compact
-/// header whose `ptr` points into the string body `elem_meta` names. The view
+/// header whose `ptr` is the string's body. The view
 /// owns its header and a share of that string, which keeps the bytes alive;
 /// compiled code builds one only for a `Vec<u8>` it never writes.
 const VEC_STR_VIEW_FLAG: u8 = 32;
@@ -685,8 +787,6 @@ pub(crate) unsafe fn vec_share(src: *const GosVec) -> Option<*mut GosVec> {
         ),
         rc: std::sync::atomic::AtomicU16::new(1),
         ptr: s.ptr,
-        elem_meta: SyncRawPtr::NULL,
-        owner: SyncRawPtr::NULL,
     }));
     crate::c_abi::ledger::vec_inline_alloc(std::mem::size_of::<GosVec>(), || {
         // SAFETY: `out` is the block `Box::into_raw` just returned.
@@ -767,9 +867,8 @@ unsafe fn vec_separate(v: *mut GosVec) {
         region_flag: std::sync::atomic::AtomicU8::new(vec_flags(vec)),
         rc: std::sync::atomic::AtomicU16::new(1),
         ptr: old,
-        elem_meta: vec.elem_meta,
-        owner: SyncRawPtr(vec.owner.0),
     };
+    let _side = BorrowedSide::new(&shared, vec);
     // SAFETY: `v` is live and written by this caller alone.
     unsafe { (*v).ptr = SyncRawPtr::new(buf) };
     // SAFETY: `v` is live; the flags are read afresh after the write above.
@@ -840,8 +939,6 @@ pub(crate) fn alloc_box_vec(elem_bytes: u32, elem_kind: u8, cap: i64, len: i64) 
             region_flag: std::sync::atomic::AtomicU8::new(flag | VEC_COMPACT_HEADER_FLAG),
             rc: std::sync::atomic::AtomicU16::new(1),
             ptr: init_ptr,
-            elem_meta: SyncRawPtr::NULL,
-            owner: SyncRawPtr::NULL,
         });
         let boxed_ptr = Box::into_raw(boxed);
         crate::c_abi::ledger::vec_inline_alloc(std::mem::size_of::<GosVec>(), || {
@@ -873,8 +970,6 @@ pub(crate) fn alloc_box_vec(elem_bytes: u32, elem_kind: u8, cap: i64, len: i64) 
             region_flag: std::sync::atomic::AtomicU8::new(flag),
             rc: std::sync::atomic::AtomicU16::new(1),
             ptr: init_ptr,
-            elem_meta: SyncRawPtr::NULL,
-            owner: SyncRawPtr::NULL,
         },
         buf: [0u64; INLINE_BUF_WORDS],
     });
@@ -994,8 +1089,6 @@ fn alloc_tail_vec_with_cap(
             region_flag: std::sync::atomic::AtomicU8::new(VEC_TAIL_FLAG),
             rc: std::sync::atomic::AtomicU16::new(1),
             ptr: SyncRawPtr::new(block.add(TAIL_PREFIX_BYTES)),
-            elem_meta: SyncRawPtr::NULL,
-            owner: SyncRawPtr::NULL,
         });
         block
             .add(std::mem::size_of::<GosVec>())
@@ -1129,9 +1222,9 @@ pub(crate) fn vec_is_str_view(v: &GosVec) -> bool {
 /// # Safety
 /// `v` is a string view whose last reference the caller gives up.
 pub(crate) unsafe fn free_str_view(v: *mut GosVec) {
-    // SAFETY: `v` is a live string view (contract), and `elem_meta` names the string it holds a
-    // share of.
-    let text = unsafe { (*v).elem_meta.as_ptr() }.cast::<std::ffi::c_char>();
+    // SAFETY: `v` is a live string view (contract), whose `ptr` is the body of the string it
+    // holds a share of.
+    let text = unsafe { (*v).ptr.as_ptr() }.cast::<std::ffi::c_char>();
     // SAFETY: the view holds one share of `text`, given back here.
     unsafe { crate::c_abi::string::gos_rt_str_free(text) };
     // SAFETY: a string view's header is the compact `Box<GosVec>` `gos_rt_str_as_bytes_view`
@@ -1163,8 +1256,6 @@ pub unsafe extern "C" fn gos_rt_str_as_bytes_view(s: *const std::ffi::c_char) ->
             ),
             rc: std::sync::atomic::AtomicU16::new(1),
             ptr: SyncRawPtr::new(s.cast::<u8>().cast_mut()),
-            elem_meta: SyncRawPtr::new(s.cast::<i64>().cast_mut()),
-            owner: SyncRawPtr::NULL,
         }));
         crate::c_abi::ledger::vec_inline_alloc(std::mem::size_of::<GosVec>(), || {
             // SAFETY: `view` is the block `Box::into_raw` just returned.
@@ -1289,7 +1380,7 @@ pub unsafe extern "C" fn gos_rt_vec_fill_range_unchecked(
 /// True when this header is a mutable window into another vec's buffer.
 #[inline]
 pub(crate) fn vec_is_window(v: &GosVec) -> bool {
-    vec_flags(v) & VEC_WINDOW_FLAG != 0
+    vec_flags(v) & VEC_WINDOW_FLAGS == VEC_WINDOW_FLAGS
 }
 
 /// The `[lo, hi)` a range names over `len` elements, clamped as a range read
@@ -1370,62 +1461,27 @@ pub unsafe extern "C" fn gos_rt_vec_window(v: *mut GosVec, lo: i64, hi: i64) -> 
             cap: hi - lo,
             elem_bytes: parent.elem_bytes,
             elem_kind: parent.elem_kind,
-            region_flag: std::sync::atomic::AtomicU8::new(
-                VEC_COMPACT_HEADER_FLAG | VEC_WINDOW_FLAG,
-            ),
+            region_flag: std::sync::atomic::AtomicU8::new(VEC_WINDOW_FLAGS),
             rc: std::sync::atomic::AtomicU16::new(1),
             ptr,
-            elem_meta: parent.elem_meta,
-            owner: SyncRawPtr::new(parent.owner.as_ptr()),
         }));
+        if let Some(record) = vec_side(parent) {
+            side::update(window as usize, |r| {
+                *r = side::Side {
+                    owns_owner: false,
+                    ..record
+                };
+            });
+            // SAFETY: `window` is the header just made, not yet shared.
+            unsafe { &(*window).region_flag }
+                .fetch_or(VEC_SIDE_FLAG, std::sync::atomic::Ordering::Relaxed);
+        }
         crate::c_abi::ledger::vec_inline_alloc(std::mem::size_of::<GosVec>(), || {
             // SAFETY: `window` is the block `Box::into_raw` just returned.
             unsafe { allocator_usable_bytes(window.cast(), std::mem::size_of::<GosVec>()) }
         });
         window
     })
-}
-
-pub(crate) unsafe fn consume_byte_vec<R>(v: *mut GosVec, f: impl FnOnce(&[u8]) -> R) -> R {
-    // SAFETY: this `unsafe fn`'s caller passes `v` a live `Vec<u8>` it hands over, not otherwise
-    // accessed.
-    let vec = unsafe { &mut *v };
-    let bytes = if vec.elem_bytes == 1 && vec.len > 0 && !vec.ptr.is_null() {
-        // SAFETY: a byte vec holds `len` initialised bytes at its non-null `ptr` (checked above).
-        unsafe { std::slice::from_raw_parts(vec.ptr.as_ptr(), vec.len as usize) }
-    } else {
-        &[]
-    };
-    let result = f(bytes);
-    let _ = u32::try_from(bytes.len()).unwrap_or_else(|_| {
-        crate::c_abi::panic::panic_text("byte vector is too large to store");
-    });
-    // A container that keeps the BYTES rather than the handle needs no share
-    // of the vector at all, so none is given back here: the caller's own
-    // release, at the end of the scope that built the value, is the only one.
-    result
-}
-
-pub(crate) unsafe fn consume_byte_vec_preserving_source<R>(
-    v: *mut GosVec,
-    f: impl FnOnce(&[u8]) -> R,
-) -> R {
-    // SAFETY: this `unsafe fn`'s caller passes `v` a live `Vec<u8>`, not otherwise accessed
-    // during the call.
-    let vec = unsafe { &mut *v };
-    let bytes = if vec.elem_bytes == 1 && vec.len > 0 && !vec.ptr.is_null() {
-        // SAFETY: a byte vec holds `len` initialised bytes at its non-null `ptr` (checked above).
-        unsafe { std::slice::from_raw_parts(vec.ptr.as_ptr(), vec.len as usize) }
-    } else {
-        &[]
-    };
-    let result = f(bytes);
-    let _ = u32::try_from(bytes.len()).unwrap_or_else(|_| {
-        crate::c_abi::panic::panic_text("byte vector is too large to store");
-    });
-    // As above: the bytes are what the container keeps, so the source's own
-    // holders are the only ones, and this takes none of their shares.
-    result
 }
 
 /// Allocate a GosVec header from the active region if one is open (so it is
@@ -1468,8 +1524,6 @@ pub(crate) fn alloc_vec_with_capacity(elem_bytes: u32, elem_kind: u8, cap: i64) 
             region_flag: std::sync::atomic::AtomicU8::new(0),
             rc: std::sync::atomic::AtomicU16::new(0),
             ptr: SyncRawPtr::NULL,
-            elem_meta: SyncRawPtr::NULL,
-            owner: SyncRawPtr::NULL,
         })
     };
     if !v.is_null() && cap > 0 {
@@ -1487,12 +1541,14 @@ pub(crate) unsafe fn vec_elem_meta(v: *const GosVec) -> *const i64 {
         return std::ptr::null();
     }
     // SAFETY: callers only query live Vec headers.
-    // SAFETY: callers only query live Vec headers.
-    unsafe { (*v).elem_meta.as_const_ptr() }
+    vec_side(unsafe { &*v }).map_or(std::ptr::null(), |record| record.elem_meta)
 }
 
 /// One owned heap child inside each element slot of an
-/// [`vec_elem_kind::AGGR_OWNED`] vec.
+/// [`vec_elem_kind::AGGR_OWNED`] vec. Laid out as one entry of a slot layout
+/// blob (`[count, (gate, disc_word, word, kind) * count]`, four words), so a
+/// blob's entries read as these on a 64-bit little-endian target.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VecSlotChild {
     /// Discriminant value under which the child word holds a live
@@ -1605,7 +1661,17 @@ pub(crate) unsafe fn vec_retain_slot_children(v: *const GosVec, slot: *mut u8) {
     let Some(children) = vec_slot_children(unsafe { &*v }) else {
         return;
     };
-    // SAFETY: `slot` is an element of `v`, laid out as its slot children describe.
+    // SAFETY: `slot` is an element of `v`, laid out as its record says (caller).
+    unsafe { retain_slot_children(children, slot) };
+}
+
+/// [`vec_retain_slot_children`] for an element laid out as `children` say.
+///
+/// # Safety
+/// `slot` is an element laid out as `children` describe, which now shares
+/// its children.
+unsafe fn retain_slot_children(children: &[VecSlotChild], slot: *mut u8) {
+    // SAFETY: `slot` is laid out as `children` describe (caller).
     unsafe {
         visit_slot_child_words(slot, children, |word, child, kind| match kind {
             vec_elem_kind::STRING => crate::c_abi::string::gos_rt_str_retain(child.cast()),
@@ -1669,7 +1735,34 @@ pub unsafe extern "C-unwind" fn gos_rt_vec_borrow_arr(
 
 /// True when this header is a borrowing view in its caller's stack frame.
 pub(crate) fn vec_is_frame(v: &GosVec) -> bool {
-    vec_flags(v) & VEC_FRAME_FLAG != 0
+    vec_flags(v) & VEC_WINDOW_FLAGS == VEC_FRAME_FLAG
+}
+
+/// The flags that tell whether a release of a header has anything to free.
+const VEC_FREE_SHAPE_FLAGS: u8 = VEC_REGION_FLAG | VEC_WINDOW_FLAGS;
+
+/// Bit `n` is set when a header whose shape flags are `n` has nothing to free:
+/// a region header, freed with its region, or a view whose header sits in its
+/// caller's frame.
+const VEC_FREES_NOTHING_SHAPES: u32 = {
+    assert!(VEC_FREE_SHAPE_FLAGS < 32);
+    let mut shapes = 0u32;
+    let mut flags = 0u8;
+    while flags < 32 {
+        if flags & VEC_REGION_FLAG != 0 || flags & VEC_WINDOW_FLAGS == VEC_FRAME_FLAG {
+            shapes |= 1 << flags;
+        }
+        flags += 1;
+    }
+    shapes
+};
+
+/// Whether a release of `v` has nothing to free: a region header or a view in
+/// its caller's frame. One read of the flags and one bit test answer both.
+#[inline]
+pub(crate) fn vec_frees_nothing(v: &GosVec) -> bool {
+    let shape = vec_flags(v) & VEC_FREE_SHAPE_FLAGS;
+    VEC_FREES_NOTHING_SHAPES >> shape & 1 != 0
 }
 
 /// Builds in `header` a borrowing view over `len` elements of `stride` bytes
@@ -1700,8 +1793,6 @@ unsafe fn init_frame_view(
             region_flag: std::sync::atomic::AtomicU8::new(VEC_FRAME_FLAG),
             rc: std::sync::atomic::AtomicU16::new(1),
             ptr: SyncRawPtr::new(data.cast_mut()),
-            elem_meta: SyncRawPtr::NULL,
-            owner: SyncRawPtr::NULL,
         });
     }
     header
@@ -1733,7 +1824,17 @@ pub(crate) unsafe fn vec_release_slot_children(v: *const GosVec, slot: *const u8
     let Some(children) = vec_slot_children(unsafe { &*v }) else {
         return;
     };
-    // SAFETY: `slot` is an element of `v` whose child shares it holds, given back here.
+    // SAFETY: `slot` is an element of `v`, laid out as its record says (caller).
+    unsafe { release_slot_children(children, slot) };
+}
+
+/// [`vec_release_slot_children`] for an element laid out as `children` say.
+///
+/// # Safety
+/// `slot` is an element laid out as `children` describe, whose child shares
+/// it holds and gives back here.
+unsafe fn release_slot_children(children: &[VecSlotChild], slot: *const u8) {
+    // SAFETY: `slot` is laid out as `children` describe (caller).
     unsafe {
         visit_slot_children(slot, children, |child, kind| match kind {
             vec_elem_kind::STRING => crate::c_abi::string::gos_rt_str_free_typed(child.cast()),
@@ -1777,47 +1878,144 @@ pub(crate) unsafe fn vec_release_slot_children(v: *const GosVec, slot: *const u8
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn gos_rt_vec_set_slots(v: *mut GosVec, idx: i64, slots: *const u8) {
     ffi_entry_passthrough!({
-        // SAFETY: `v` is this shim's vector, null or live, which it writes.
-        unsafe { crate::c_abi::vec::vec_unshare(v) };
-        if v.is_null() {
-            crate::c_abi::panic::panic_oob_text("vec index", idx, 0);
-        }
-        // SAFETY: `v` is non-null (checked above) and this shim's live `Vec` argument, not
-        // otherwise accessed during the call (C-ABI contract).
-        let vec = unsafe { &mut *v };
-        if idx < 0 || idx >= vec.len {
-            crate::c_abi::panic::panic_oob_text("vec index", idx, vec.len);
-        }
-        let stride = vec.elem_bytes as usize;
-        if slots.is_null() || vec.ptr.is_null() || stride == 0 {
-            return;
-        }
-        let kind = vec.elem_kind;
-        // SAFETY: `vec` is a live `Vec` (a reference).
-        let meta = unsafe { vec_elem_meta(vec) };
-        // SAFETY: `idx` is below the vec's length (checked above), so the element lies inside its
-        // buffer.
-        let destination = unsafe { vec.ptr.as_ptr().add(idx as usize * stride) };
-        // SAFETY: `destination` is the element being overwritten, whose child shares it held.
-        unsafe {
-            match kind {
-                vec_elem_kind::AGGR_OWNED => vec_release_slot_children(vec, destination),
-                vec_elem_kind::AGGR_GUARDED if !meta.is_null() => {
-                    crate::c_abi::rc::gos_rt_aggr_release_children(destination, meta);
-                }
-                _ => {}
-            }
-            crate::c_abi::string::copy_small_bytes(slots, destination, stride);
-            match kind {
-                vec_elem_kind::AGGR_OWNED => vec_retain_slot_children(vec, destination),
-                vec_elem_kind::AGGR_GUARDED if !meta.is_null() => {
-                    crate::c_abi::rc::gos_rt_aggr_retain_children(destination, meta);
-                }
-                _ if vec_is_region(vec) => vec_hold_slot_children(vec, destination),
-                _ => {}
-            }
-        }
+        // SAFETY: the C-ABI contract of this shim is `vec_set_slots`'s.
+        unsafe { vec_set_slots(v, idx, slots, None) };
     });
+}
+
+/// [`gos_rt_vec_set_slots`] for an element whose slot children the static
+/// layout blob `layout` describes (`[count, (gate, disc_word, word, kind) *
+/// count]`, the blob [`gos_rt_vec_set_slot_children`] takes). A vector holding
+/// such elements reads them from the blob rather than from its side record.
+///
+/// # Safety
+/// As [`gos_rt_vec_set_slots`]; `layout` is null or a static layout blob that
+/// describes the element type of `v`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_vec_set_slots_owned(
+    v: *mut GosVec,
+    idx: i64,
+    slots: *const u8,
+    layout: *const i64,
+) {
+    ffi_entry_passthrough!({
+        // SAFETY: `layout` is null or a static layout blob (contract).
+        let children = unsafe { layout_slot_children(layout) };
+        // SAFETY: the C-ABI contract of this shim is `vec_set_slots`'s.
+        unsafe { vec_set_slots(v, idx, slots, children) };
+    });
+}
+
+/// The slot children a layout blob names, read in place: its entries are
+/// [`VecSlotChild`]s on a 64-bit little-endian target, whose `kind` is the low
+/// byte of its word. `None` for a null blob.
+///
+/// # Safety
+/// `layout` is null or a static layout blob, which lives as long as the
+/// program.
+#[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+unsafe fn layout_slot_children(layout: *const i64) -> Option<&'static [VecSlotChild]> {
+    const _: () = assert!(std::mem::size_of::<VecSlotChild>() == 4 * 8);
+    if layout.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null blob starts with its count (contract).
+    let count = usize::try_from(unsafe { *layout }).ok()?;
+    // SAFETY: the blob holds `count` four-word entries after its count, laid out as
+    // `VecSlotChild` on this target, each word a valid value of its field.
+    Some(unsafe { std::slice::from_raw_parts(layout.add(1).cast::<VecSlotChild>(), count) })
+}
+
+/// [`layout_slot_children`] where a blob's entries are not laid out as
+/// [`VecSlotChild`]s: a store reads its vector's side record instead.
+///
+/// # Safety
+/// None: the blob is not read.
+#[cfg(not(all(target_pointer_width = "64", target_endian = "little")))]
+unsafe fn layout_slot_children(_layout: *const i64) -> Option<&'static [VecSlotChild]> {
+    None
+}
+
+/// The element store both shims share. `layout` names the slot children of an
+/// owned-children element when the caller has them, so the vector's side
+/// record is not read for them. Inlined into each shim, which settles which
+/// source the walks read.
+///
+/// # Safety
+/// `v` is null or a live `Vec`, and `slots` addresses one element of its
+/// width; `layout`, when given, describes the element type of `v`.
+#[allow(
+    clippy::inline_always,
+    reason = "each shim settles `layout`, which only a copy of the body per shim folds"
+)]
+#[inline(always)]
+unsafe fn vec_set_slots(
+    v: *mut GosVec,
+    idx: i64,
+    slots: *const u8,
+    layout: Option<&[VecSlotChild]>,
+) {
+    // SAFETY: `v` is the vector being written, null or live (contract).
+    unsafe { crate::c_abi::vec::vec_unshare(v) };
+    if v.is_null() {
+        crate::c_abi::panic::panic_oob_text("vec index", idx, 0);
+    }
+    // SAFETY: `v` is non-null (checked above) and this shim's live `Vec` argument, not
+    // otherwise accessed during the call (C-ABI contract).
+    let vec = unsafe { &mut *v };
+    if idx < 0 || idx >= vec.len {
+        crate::c_abi::panic::panic_oob_text("vec index", idx, vec.len);
+    }
+    let stride = vec.elem_bytes as usize;
+    if slots.is_null() || vec.ptr.is_null() || stride == 0 {
+        return;
+    }
+    let kind = vec.elem_kind;
+    // One read of the side record serves both the release and the retain,
+    // and an owned-children element whose layout the caller has needs none.
+    let record = match (kind, layout) {
+        (vec_elem_kind::AGGR_OWNED, Some(_)) => None,
+        (vec_elem_kind::AGGR_OWNED | vec_elem_kind::AGGR_GUARDED, _) => vec_side(vec),
+        _ => None,
+    };
+    let meta = record.map_or(std::ptr::null(), |r| r.elem_meta);
+    let children = match (kind, layout, record) {
+        (vec_elem_kind::AGGR_OWNED, Some(layout), _) => Some(layout),
+        (vec_elem_kind::AGGR_OWNED, None, Some(record)) => {
+            record_owner(vec, record).and_then(|owner| owner.slot_children.as_deref())
+        }
+        _ => None,
+    };
+    // SAFETY: `idx` is below the vec's length (checked above), so the element lies inside its
+    // buffer.
+    let destination = unsafe { vec.ptr.as_ptr().add(idx as usize * stride) };
+    // SAFETY: `destination` is the element being overwritten, whose child shares it held.
+    unsafe {
+        match kind {
+            vec_elem_kind::AGGR_OWNED => {
+                if let Some(children) = children {
+                    release_slot_children(children, destination);
+                }
+            }
+            vec_elem_kind::AGGR_GUARDED if !meta.is_null() => {
+                crate::c_abi::rc::gos_rt_aggr_release_children(destination, meta);
+            }
+            _ => {}
+        }
+        crate::c_abi::string::copy_small_bytes(slots, destination, stride);
+        match kind {
+            vec_elem_kind::AGGR_OWNED => {
+                if let Some(children) = children {
+                    retain_slot_children(children, destination);
+                }
+            }
+            vec_elem_kind::AGGR_GUARDED if !meta.is_null() => {
+                crate::c_abi::rc::gos_rt_aggr_retain_children(destination, meta);
+            }
+            _ if vec_is_region(vec) => vec_hold_slot_children(vec, destination),
+            _ => {}
+        }
+    }
 }
 
 /// Release the owned children of every element of an `AGGR_OWNED`
@@ -2224,8 +2422,10 @@ unsafe fn adopt_slot_children(src: *const GosVec, out: *mut GosVec, children: &[
     // `&mut GosVec` across that call: doing so violates Stacked Borrows
     // when the clone path later reads its fields. A vector taking a
     // buffer of its own already carries the layout `src` reads it from.
-    // SAFETY: `out` is a live `Vec` (this `unsafe fn`'s caller).
-    let installed = !s.owner.is_null() && unsafe { (*out).owner.as_ptr() } == s.owner.as_ptr();
+    let source_owner = vec_side(s).map_or(std::ptr::null_mut(), |record| record.owner);
+    let installed = !source_owner.is_null()
+        // SAFETY: `out` is a live `Vec` (this `unsafe fn`'s caller).
+        && unsafe { vec_side(&*out) }.is_some_and(|record| record.owner == source_owner);
     if !installed {
         // SAFETY: this function's contract covers `out`.
         unsafe { vec_own_slot_children(out, children.into()) };
@@ -2681,7 +2881,11 @@ pub unsafe extern "C" fn gos_rt_vec_set_elem_meta(v: *mut GosVec, meta: *const i
     }
     vec.elem_kind = vec_elem_kind::AGGR_GUARDED;
     vec_move_to_buffer(vec);
-    vec.elem_meta = SyncRawPtr::from_const(meta);
+    side::update(std::ptr::from_ref(vec) as usize, |record| {
+        record.elem_meta = meta;
+    });
+    vec.region_flag
+        .fetch_or(VEC_SIDE_FLAG, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Tags `v` as an [`vec_elem_kind::AGGR_OWNED`] vec carrying inline
@@ -2735,16 +2939,23 @@ pub unsafe extern "C" fn gos_rt_vec_set_slot_children(v: *mut GosVec, meta: *con
 /// frees it without a walk, so no path releases an element's children one by
 /// one. The side record goes when the region does.
 fn record_region_slot_children(vec: &mut GosVec, children: Box<[VecSlotChild]>) {
-    unsafe fn drop_owner(owner: *mut u8) {
-        // SAFETY: `owner` is the region vec's side record, boxed by `new_vec_owner` and
-        // dropped once, at its region's pop.
-        drop(unsafe { Box::from_raw(owner.cast::<VecOwner>()) });
+    unsafe fn drop_side(header: *mut u8) {
+        // The header's region storage may be gone by now; only its address
+        // keys the record.
+        if let Some(record) = side::remove(header as usize)
+            && record.owns_owner
+            && !record.owner.is_null()
+        {
+            // SAFETY: the region vec's owner record, boxed by `new_vec_owner`
+            // and dropped once, at its region's pop.
+            drop(unsafe { Box::from_raw(record.owner) });
+        }
     }
-    let fresh = vec.owner.is_null();
+    let fresh = vec_owner(vec).is_none();
     ensure_vec_owner(vec).slot_children = Some(children);
     if fresh {
-        let header = std::ptr::from_ref(vec).cast::<u8>();
-        crate::c_abi::rc::region_give_back_with(header, vec.owner.as_ptr().cast(), drop_owner);
+        let header = std::ptr::from_mut(vec).cast::<u8>();
+        crate::c_abi::rc::region_give_back_with(header, header, drop_side);
     }
 }
 
@@ -2910,10 +3121,7 @@ pub unsafe extern "C" fn gos_rt_vec_share_elements(v: *mut GosVec) {
             vec_elem_kind::AGGR_GUARDED => {
                 // SAFETY: the guarded meta was recorded for this element type.
                 unsafe {
-                    crate::c_abi::rc::gos_rt_aggr_retain_children(
-                        slot,
-                        vec.elem_meta.as_const_ptr(),
-                    );
+                    crate::c_abi::rc::gos_rt_aggr_retain_children(slot, vec_elem_meta(v));
                 }
             }
             _ => return,
@@ -2980,8 +3188,6 @@ pub fn begin_bytes_view(data: *mut u8, len: usize) -> *mut GosVec {
         region_flag: std::sync::atomic::AtomicU8::new(VEC_REGION_FLAG),
         rc: std::sync::atomic::AtomicU16::new(1),
         ptr: SyncRawPtr::new(data),
-        elem_meta: SyncRawPtr::NULL,
-        owner: SyncRawPtr::NULL,
     }))
 }
 
@@ -3513,8 +3719,6 @@ pub extern "C" fn gos_rt_vec_new(elem_bytes: u32) -> *mut GosVec {
                 region_flag: std::sync::atomic::AtomicU8::new(0),
                 rc: std::sync::atomic::AtomicU16::new(0),
                 ptr: SyncRawPtr::NULL,
-                elem_meta: SyncRawPtr::NULL,
-                owner: SyncRawPtr::NULL,
             })
         }
     })
@@ -3571,8 +3775,6 @@ pub extern "C" fn gos_rt_vec_new_typed(elem_bytes: u32, elem_kind: u8) -> *mut G
                 region_flag: std::sync::atomic::AtomicU8::new(0),
                 rc: std::sync::atomic::AtomicU16::new(0),
                 ptr: SyncRawPtr::NULL,
-                elem_meta: SyncRawPtr::NULL,
-                owner: SyncRawPtr::NULL,
             })
         }
     })
@@ -4105,7 +4307,9 @@ unsafe fn vec_push_word(v: *mut GosVec, value: i64) {
         unsafe { gos_rt_vec_push(v, bytes.as_ptr()) };
         return;
     }
-    bump_vec_mutation_generation(vec);
+    // A push changes no element a borrowed iterator has read, and its new
+    // length is what that iterator checks; only a shrink can bring the
+    // length back, and every shrink counts a mutation.
     if vec.len == vec.cap {
         // SAFETY: `vec` is this shim's live `Vec`, not otherwise accessed during the call.
         unsafe { vec_reserve_to(vec, vec.len.saturating_add(1), Reserve::Geometric) };
@@ -4633,7 +4837,9 @@ unsafe fn vec_push_elem(v: *mut GosVec, elem: *const u8, take: bool) {
     }
     // SAFETY: `v` is a handle from compiled code, checked non-null above and live for the whole call.
     let vec = unsafe { &mut *v };
-    bump_vec_mutation_generation(vec);
+    // A push changes no element a borrowed iterator has read, and its new
+    // length is what that iterator checks; only a shrink can bring the
+    // length back, and every shrink counts a mutation.
     if vec.len == vec.cap {
         // Grow geometrically (cap -> max(4, cap*2)).
         // SAFETY: `vec` is this shim's live `Vec`, not otherwise accessed during the call.
@@ -4843,6 +5049,20 @@ pub(crate) unsafe fn vec_elem_bytes_eq(a: *const GosVec, i: i64, b: *const GosVe
     let pb = unsafe { bv.ptr.add((j as usize) * stride) };
     // SAFETY: `pa` and `pb` each address one `stride`-byte element.
     unsafe { std::slice::from_raw_parts(pa, stride) == std::slice::from_raw_parts(pb, stride) }
+}
+
+/// Element `idx` of `v` as a word holding a share of its own: the element word
+/// with the share a copy of it takes.
+///
+/// # Safety
+///
+/// `v` is a live `Vec` and `idx` is below its length.
+pub(crate) unsafe fn vec_elem_owned_word(v: *const GosVec, idx: i64) -> i64 {
+    // SAFETY: `v` is live and `idx` below its length (contract).
+    unsafe {
+        vec_retain_elem_at_for_copy(v, idx);
+        vec_elem_load_i64(&*v, idx)
+    }
 }
 
 unsafe fn vec_retain_elem_at_for_copy(v: *const GosVec, idx: i64) -> bool {

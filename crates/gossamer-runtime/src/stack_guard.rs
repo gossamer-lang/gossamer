@@ -8,7 +8,9 @@
 //!
 //! [`install_stack_guard`] fixes that on Unix by installing an
 //! alternate signal stack via `sigaltstack(2)` and a
-//! `SA_ONSTACK | SA_SIGINFO` SIGSEGV handler. The handler checks
+//! `SA_ONSTACK | SA_SIGINFO` handler for SIGSEGV and SIGBUS (macOS
+//! reports an access to a guard page, mapped `PROT_NONE`, as SIGBUS;
+//! Linux as SIGSEGV). The handler checks
 //! the faulting address against the calling thread's known stack
 //! bounds; if the fault is within a guard-page-sized neighbourhood
 //! of the stack bottom it prints a structured stack-overflow
@@ -21,16 +23,17 @@
 //! allocator holds, which takes minutes and leaves the process
 //! unkillable while it runs.
 //!
-//! On Windows the same job is done by `SetThreadStackGuarantee` +
-//! `SetUnhandledExceptionFilter`, which fires on
-//! `EXCEPTION_STACK_OVERFLOW` from within a 64 KiB reserved tail
-//! that the kernel keeps available for the filter to execute on.
-//! Hard CPU faults (access violations) inside JIT-compiled code are
-//! named by a first-chance vectored exception handler instead: JIT
-//! code carries no Windows unwind metadata, so the SEH stack walk
-//! fails before the unhandled filter is reached, but a vectored
-//! handler runs before any dispatch and reports the faulting body,
-//! fault address, and instruction pointer.
+//! On Windows `SetThreadStackGuarantee` keeps a 64 KiB tail of the
+//! stack available while an `EXCEPTION_STACK_OVERFLOW` is dispatched,
+//! and a first-chance vectored exception handler reports the overflow
+//! from that tail. A vectored handler runs before any frame-based
+//! dispatch, so it is reached whatever code overflowed: JIT-compiled
+//! code carries no Windows unwind metadata, and the SEH stack walk
+//! that would reach the unhandled-exception filter fails at its
+//! frames. The same handler names the faulting body, fault address,
+//! and instruction pointer of a hard CPU fault (an access violation);
+//! the unhandled filter stays as the report for faults no vectored
+//! handler saw.
 //!
 //! Every entry point in this module is async-signal-safe: the
 //! Unix handler touches only the `libc::write` syscall, `itoa` on
@@ -248,10 +251,8 @@ mod unix {
         static INSTALLED: Cell<bool> = const { Cell::new(false) };
     }
 
-    // The `sigaction(SIGSEGV, ...)` installation is process-wide;
-    // we only want to do it once. `sigaltstack` separately needs
-    // running on every thread.
-    static ACTION_INSTALLED: AtomicBool = AtomicBool::new(false);
+    // The `sigaction` installation is process-wide; we only want to do
+    // it once. `sigaltstack` separately needs running on every thread.
     static ACTION_ONCE: Once = Once::new();
     // Read once at installation: the handler cannot read the environment.
     static KEEP_CORE_DUMP: AtomicBool = AtomicBool::new(false);
@@ -445,16 +446,16 @@ mod unix {
             // we care about below.
             let mut action: libc::sigaction = unsafe { MaybeUninit::zeroed().assume_init() };
             action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESTART;
-            action.sa_sigaction = sigsegv_handler as *const () as usize;
+            action.sa_sigaction = fault_handler as *const () as usize;
             // SAFETY: `action.sa_mask` is a field of the local `action`, a writable `sigset_t`.
             unsafe { libc::sigemptyset(&raw mut action.sa_mask) };
-            // SAFETY: `action` is fully initialised; passing null
-            // for the old action is the standard "don't care"
-            // call.
-            let rc =
-                unsafe { libc::sigaction(libc::SIGSEGV, &raw const action, std::ptr::null_mut()) };
-            if rc == 0 {
-                ACTION_INSTALLED.store(true, Ordering::Release);
+            // A guard page reached past the end of a stack raises SIGSEGV
+            // on Linux and FreeBSD and SIGBUS on macOS; both get the one
+            // handler, which re-raises whichever signal it does not report.
+            for signal in [libc::SIGSEGV, libc::SIGBUS] {
+                // SAFETY: `action` is fully initialised; passing null for
+                // the old action is the standard "don't care" call.
+                let _ = unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) };
             }
         });
     }
@@ -656,9 +657,9 @@ mod unix {
 
     /// # Safety
     ///
-    /// Called only by the kernel as the SIGSEGV handler: `info` is null or the
+    /// Called only by the kernel as the SIGSEGV / SIGBUS handler: `info` is null or the
     /// `siginfo_t` it delivers.
-    unsafe extern "C" fn sigsegv_handler(
+    pub(super) unsafe extern "C" fn fault_handler(
         sig: libc::c_int,
         info: *mut libc::siginfo_t,
         _ctx: *mut libc::c_void,
@@ -697,7 +698,7 @@ mod unix {
             skip_core_dump();
         }
         // Restore the default disposition and re-raise so the original
-        // SIGSEGV is observed.
+        // signal is observed.
         propagate_signal(sig);
     }
 
@@ -955,12 +956,11 @@ mod windows {
         });
     }
 
-    /// First-chance vectored handler. Names the JIT body (and the fault
-    /// code / address / instruction pointer) for a hard CPU fault, then
-    /// lets the exception continue so the process still terminates with
-    /// its original code. Stack overflow is deferred to the unhandled
-    /// filter, which runs in the reserved tail; a vectored handler would
-    /// execute on the already-exhausted stack.
+    /// First-chance vectored handler. Reports a stack overflow as
+    /// `GX0008` and exits 101, running in the guaranteed tail of the
+    /// overflowed stack. Names the JIT body (and the fault code / address /
+    /// instruction pointer) for a hard CPU fault, then lets the exception
+    /// continue so the process still terminates with its original code.
     unsafe extern "system" fn vectored_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         if info.is_null() {
             return EXCEPTION_CONTINUE_SEARCH;
@@ -974,15 +974,17 @@ mod windows {
         // SAFETY: `record` is non-null (checked above), the exception record the OS passes for
         // the fault.
         let code = unsafe { (*record).ExceptionCode };
+        if code == EXCEPTION_STACK_OVERFLOW {
+            report_overflow_and_exit();
+        }
         // Only hard CPU faults are reported. Rust panics, C++ exceptions
         // and breakpoints are also first-chance exceptions but are
-        // handled by the runtime, so naming them would be noise. Stack
-        // overflow is left to the reserved-tail unhandled filter.
+        // handled by the runtime, so naming them would be noise.
         let report = code == EXCEPTION_ACCESS_VIOLATION
             || code == EXCEPTION_ILLEGAL_INSTRUCTION
             || code == EXCEPTION_IN_PAGE_ERROR
             || code == EXCEPTION_INT_DIVIDE_BY_ZERO;
-        if !report || code == EXCEPTION_STACK_OVERFLOW {
+        if !report {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         // SAFETY: `record` is non-null (guarded); its fields are valid
@@ -1042,14 +1044,18 @@ mod windows {
             }
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        // Write a single short line via the C runtime's stderr
-        // handle. Using `eprintln!` here is unsafe (panic crossing
-        // an FFI boundary inside an SEH handler); the message
-        // length is fixed so a raw WriteFile call is enough.
-        write_message();
-        // Exit with the fault status the other tiers report rather than
-        // aborting: a diagnosed overflow is not a crash. `ExitProcess`
-        // is the SEH-safe counterpart of `_exit`.
+        report_overflow_and_exit()
+    }
+
+    /// Writes the `GX0008` report once and ends the process with the status
+    /// the other tiers report. SEH-safe: an atomic swap, a raw `WriteFile`
+    /// of a fixed message (`eprintln!` could panic across the handler's FFI
+    /// boundary), and `ExitProcess`, the SEH-safe counterpart of `_exit`: a
+    /// diagnosed overflow is not a crash.
+    fn report_overflow_and_exit() -> ! {
+        if !FAULT_REPORTED.swap(true, Ordering::SeqCst) {
+            write_message();
+        }
         // SAFETY: ExitProcess is callable from any thread and does not
         // return.
         unsafe { windows_sys::Win32::System::Threading::ExitProcess(101) }
@@ -1166,5 +1172,29 @@ mod tests {
         // and a redundant ThreadStackGuarantee call on Windows;
         // neither path should panic.
         install_stack_guard();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore)] // Miri has no signals
+    fn guard_page_signals_reach_the_fault_handler() {
+        if std::env::var_os("ASAN_OPTIONS").is_some() {
+            return;
+        }
+        install_stack_guard();
+        for signal in [libc::SIGSEGV, libc::SIGBUS] {
+            // SAFETY: zero is valid initial storage for the descriptor the
+            // query fills; a null new action changes nothing.
+            let current = unsafe {
+                let mut current: libc::sigaction = std::mem::MaybeUninit::zeroed().assume_init();
+                libc::sigaction(signal, std::ptr::null(), &raw mut current);
+                current
+            };
+            assert_eq!(
+                current.sa_sigaction,
+                unix::fault_handler as *const () as usize,
+                "signal {signal} is not handled by the stack guard"
+            );
+        }
     }
 }

@@ -251,8 +251,8 @@ fn wait_until_cancelled() -> Result<(), errors::Error> {
 }
 
 fn main() {
-    println(f"read {read_until_cancelled()}")
-    println(f"signal {wait_until_cancelled()}")
+    println(f"read {read_until_cancelled():?}")
+    println(f"signal {wait_until_cancelled():?}")
 }
 "#;
 

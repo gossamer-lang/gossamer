@@ -235,11 +235,11 @@ fn run() -> Result<(), errors::Error> {
     }
     cohort {
         let h = spawn(|| { m.lock(); m.unlock(); 7 })
-        println(f"second: {h.join()}")
+        println(f"second: {h.join():?}")
     }
 }
 
-fn main() { println(f"{run()}") }
+fn main() { println(f"{run():?}") }
 "#;
     for tier in TIERS {
         let out = gos_run_on(tier, src, None, &[]);

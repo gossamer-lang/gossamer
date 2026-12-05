@@ -517,8 +517,7 @@ fn enforce_mir_backend_invariants(bodies: &[Body], tcx: &TyCtxt) -> anyhow::Resu
     }
 }
 
-/// The file name the toolchain registers its generated text under.
-pub const GENERATED_FILE: &str = "<generated>";
+pub use gossamer_lex::GENERATED_FILE;
 
 /// Hands the native backend where each line of `file` begins and which file
 /// each assembled region of it was read from, so a MIR span resolves to the
@@ -538,10 +537,7 @@ pub fn register_source_positions(unit_name: &str, map: &SourceMap, file: FileId)
             positions.add_generated_region(region.start, region.end, path);
             continue;
         }
-        let name = std::path::Path::new(path).file_name().map_or_else(
-            || path.to_string(),
-            |base| base.to_string_lossy().into_owned(),
-        );
+        let name = gossamer_lex::report_path(path);
         positions.add_region(
             region.start,
             region.end,

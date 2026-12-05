@@ -38,7 +38,7 @@ fn run(source: &str) -> std::process::Output {
 #[test]
 fn vec_insert_returns_result_without_replacing_the_receiver() {
     let output = run(
-        "fn main() {\n    let mut values: Vec<i64> = Vec::from([1, 2, 3])\n    println(values.insert(1, 9))\n    println(values)\n    println(values.insert(99, 8).is_err())\n    println(values)\n    values.swap(0, 3)\n    println(values)\n}\n",
+        "fn main() {\n    let mut values: Vec<i64> = Vec::from([1, 2, 3])\n    println(\"{:?}\", values.insert(1, 9))\n    println(values)\n    println(values.insert(99, 8).is_err())\n    println(values)\n    values.swap(0, 3)\n    println(values)\n}\n",
     );
     assert!(
         output.status.success(),
@@ -54,7 +54,7 @@ fn vec_insert_returns_result_without_replacing_the_receiver() {
 #[test]
 fn map_insert_and_collection_from_follow_rust_shaped_contracts() {
     let output = run(
-        "use std::collections::{Map, Set, BTreeSet}\n\nfn main() {\n    let mut map: Map<String, i64> = Map::new()\n    println(map.len())\n    println(map.insert(\"a\", 1))\n    println(map.insert(\"a\", 2))\n    println(map.get(\"a\"))\n    println(map.remove(\"a\"))\n    println(map.remove(\"a\"))\n    let made = {\"x\": 3, \"y\": 4}\n    println(made.len())\n    let b = {}\n    println(b.len())\n    let also: Map<String, i64> = Map::from([(\"z\", 5)])\n    println(also.get(\"z\"))\n    let empty: Map<String, i64> = {}\n    println(empty.len())\n    let set: Set<i64> = Set::from([1, 2, 2, 3])\n    println(set.len())\n    let ordered: BTreeSet<i64> = BTreeSet::from([3, 1, 2, 1])\n    println(ordered.len())\n    println(ordered.to_vec())\n    let also_ordered: BTreeSet<i64> = BTreeSet::from([4, 4, 5])\n    println(also_ordered.to_vec())\n}\n",
+        "use std::collections::{Map, Set, BTreeSet}\n\nfn main() {\n    let mut map: Map<String, i64> = Map::new()\n    println(map.len())\n    println(\"{:?}\", map.insert(\"a\", 1))\n    println(\"{:?}\", map.insert(\"a\", 2))\n    println(\"{:?}\", map.get(\"a\"))\n    println(\"{:?}\", map.remove(\"a\"))\n    println(\"{:?}\", map.remove(\"a\"))\n    let made = {\"x\": 3, \"y\": 4}\n    println(made.len())\n    let b = {}\n    println(b.len())\n    let also: Map<String, i64> = Map::from([(\"z\", 5)])\n    println(\"{:?}\", also.get(\"z\"))\n    let empty: Map<String, i64> = {}\n    println(empty.len())\n    let set: Set<i64> = Set::from([1, 2, 2, 3])\n    println(set.len())\n    let ordered: BTreeSet<i64> = BTreeSet::from([3, 1, 2, 1])\n    println(ordered.len())\n    println(ordered.to_vec())\n    let also_ordered: BTreeSet<i64> = BTreeSet::from([4, 4, 5])\n    println(also_ordered.to_vec())\n}\n",
     );
     assert!(
         output.status.success(),
@@ -70,7 +70,7 @@ fn map_insert_and_collection_from_follow_rust_shaped_contracts() {
 #[test]
 fn option_method_dispatch_matches_the_single_option_surface() {
     let output = run(
-        "fn main() {\n    let present: Option<i64> = Some(12)\n    let absent: Option<i64> = None\n    println(present.and_then(|value| Some(value + 1)))\n    println(present.filter(|value| value > 10))\n    println(Some(present).flatten())\n    println(absent.is_none())\n    println(present.is_some())\n    println(present.iter())\n    println(absent.iter())\n    println(present.map(|value| value * 2))\n    println(absent.or(Some(4)))\n    println(absent.or_else(|| Some(5)))\n    println(absent.unwrap_or(6))\n    println(absent.unwrap_or_else(|| 7))\n    println(present.zip(Some(3)))\n}\n",
+        "fn main() {\n    let present: Option<i64> = Some(12)\n    let absent: Option<i64> = None\n    println(\"{:?}\", present.and_then(|value| Some(value + 1)))\n    println(\"{:?}\", present.filter(|value| value > 10))\n    println(\"{:?}\", Some(present).flatten())\n    println(absent.is_none())\n    println(present.is_some())\n    println(present.iter())\n    println(absent.iter())\n    println(\"{:?}\", present.map(|value| value * 2))\n    println(\"{:?}\", absent.or(Some(4)))\n    println(\"{:?}\", absent.or_else(|| Some(5)))\n    println(absent.unwrap_or(6))\n    println(absent.unwrap_or_else(|| 7))\n    println(\"{:?}\", present.zip(Some(3)))\n}\n",
     );
     assert!(
         output.status.success(),

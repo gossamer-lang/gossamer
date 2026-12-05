@@ -1111,7 +1111,7 @@ fn lazy_pipeline_allocates_only_its_collected_vec_on_llvm() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "12\n");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("VEC ALLOC STATS: inline=2 split=1 owner=0 region=0 requested_bytes=128"),
+        stderr.contains("VEC ALLOC STATS: inline=2 split=1 owner=0 region=0 requested_bytes=96"),
         "expected the process bootstrap Vec plus the collected Vec (header and buffer), got:\n{stderr}"
     );
     let _ = std::fs::remove_dir_all(&dir);

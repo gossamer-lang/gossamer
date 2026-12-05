@@ -492,6 +492,21 @@ pub const STD_FUNCTION_SIGNATURES: &[StdFunctionSignature] = &[
         signature: "fn public_key_pem(secret_pem: String) -> Result<String, errors::Error>",
     },
     StdFunctionSignature {
+        module_path: "std::crypto::xwing",
+        name: "keypair",
+        signature: "fn keypair() -> Result<(Vec<u8>, Vec<u8>), errors::Error>",
+    },
+    StdFunctionSignature {
+        module_path: "std::crypto::xwing",
+        name: "encapsulate",
+        signature: "fn encapsulate(encapsulation_key: Vec<u8>) -> Result<(Vec<u8>, xwing::SharedSecret), errors::Error>",
+    },
+    StdFunctionSignature {
+        module_path: "std::crypto::xwing",
+        name: "decapsulate",
+        signature: "fn decapsulate(decapsulation_key: Vec<u8>, ciphertext: Vec<u8>) -> Result<xwing::SharedSecret, errors::Error>",
+    },
+    StdFunctionSignature {
         module_path: "std::crypto::x509",
         name: "self_signed",
         signature: "fn self_signed(common_name: String, dns_names: Vec<String>, days: i64 = 365, is_ca: bool = false, client: bool = false, extensions: Vec<x509::Extension> = #[]) -> Result<(String, String), errors::Error>",
@@ -1869,7 +1884,7 @@ pub const STD_FUNCTION_SIGNATURES: &[StdFunctionSignature] = &[
     StdFunctionSignature {
         module_path: "std::http::cookie",
         name: "parse_cookie_header",
-        signature: "fn parse_cookie_header(header: String) -> Vec<http::cookie::Cookie>",
+        signature: "fn parse_cookie_header(header: String) -> Vec<(String, String)>",
     },
     StdFunctionSignature {
         module_path: "std::http::cookie",
@@ -1904,7 +1919,12 @@ pub const STD_FUNCTION_SIGNATURES: &[StdFunctionSignature] = &[
     StdFunctionSignature {
         module_path: "std::http::multipart",
         name: "parse",
-        signature: "fn parse(request: http::Request) -> Result<http::multipart::Form, errors::Error>",
+        signature: "fn parse(body: [u8], boundary: String) -> Vec<http::multipart::Part>",
+    },
+    StdFunctionSignature {
+        module_path: "std::http::multipart",
+        name: "boundary",
+        signature: "fn boundary(content_type: String) -> String",
     },
     StdFunctionSignature {
         module_path: "std::http::native_client",

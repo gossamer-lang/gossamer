@@ -375,12 +375,6 @@ pub struct HttpsTransport {
 impl HttpsTransport {
     /// Constructs a transport configured with the bundled Mozilla
     /// root CA store.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `rustls::crypto::ring::default_provider().install_default()`
-    /// has already been called with a different provider; gossamer
-    /// installs `ring` unconditionally.
     #[must_use]
     pub fn new_mozilla_roots() -> Self {
         Self::new_mozilla_roots_with_insecure(false)
@@ -395,10 +389,9 @@ impl HttpsTransport {
     }
 
     fn new_mozilla_roots_with_insecure(allow_insecure: bool) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = ClientConfig::builder()
+        let config = crate::tls_provider::client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         Self {

@@ -3,9 +3,9 @@ source: crates/gossamer-diagnostics/tests/snapshots.rs
 expression: rendered
 ---
 --- plain ---
-error[GT0067]: A `for` loop's subject was a `Result` or an `Option`. Neither is a - here
+error[GT0067]: A `for` loop's subject is not a sequence. A `Result` or an `Option` - here
 --- framed ---
-error[GT0067]: A `for` loop's subject was a `Result` or an `Option`. Neither is a
+error[GT0067]: A `for` loop's subject is not a sequence. A `Result` or an `Option`
   --> snap.gos:2:5
      2 |     let x = 1
        |     ^^^^^

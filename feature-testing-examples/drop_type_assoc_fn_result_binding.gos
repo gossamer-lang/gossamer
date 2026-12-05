@@ -1,0 +1,45 @@
+// A value of a type with `impl Drop` answered in a `Result` by an associated
+// function, bound by `if let Ok(h)` and passed on by value, keeps its own
+// share: the `Result` is released after the binding without freeing what the
+// binding still uses, and `drop` runs once, on every tier.
+use std::{encoding::json, errors, sync::AtomicI64}
+
+static DROPS: AtomicI64 = AtomicI64::new(0)
+
+struct H {
+    id: i64
+}
+
+fn raw(x: i64) -> Result<i64, errors::Error> { Ok(x + 1) }
+
+impl H {
+    fn parse(x: i64) -> Result<H, errors::Error> {
+        let id = raw(x)?
+        Ok(H { id })
+    }
+}
+
+impl Drop for H {
+    fn drop(&mut self) {
+        let _ = DROPS.fetch_add(1)
+    }
+}
+
+struct Page {
+    title: String
+}
+
+fn use_it(h: H, data: Result<String, errors::Error>) -> Result<String, errors::Error> {
+    Ok(f"{h.id} {data?}")
+}
+
+fn main() {
+    if let Ok(h) = H::parse(1) {
+        println(use_it(h, json::encode(Page { title: "hi" })).unwrap_or("x"))
+    }
+    match H::parse(2) {
+        Ok(h) => println(use_it(h, json::encode(Page { title: "there" })).unwrap_or("x"))
+        Err(e) => println(f"{e}")
+    }
+    println(f"drops {DROPS.load()}")
+}

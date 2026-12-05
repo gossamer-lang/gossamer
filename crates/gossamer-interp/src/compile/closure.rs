@@ -29,7 +29,7 @@ impl<'tcx> FnBuilder<'tcx> {
         // A binding that shares a global helper's name is captured like any
         // other name; only the helper itself resolves through `vm.globals`.
         let shadowed =
-            gossamer_hir::shadowed_global_names(|name| self.lookup_local(name).is_some());
+            gossamer_hir::shadowed_global_names(body, |name| self.lookup_local(name).is_some());
         let free = collect_free_vars(body, &bound, &shadowed);
 
         // Capture only free vars that are live enclosing locals; the rest

@@ -1,0 +1,11 @@
+// Grid construction with a repeat literal, then one pass over every cell.
+fn main() {
+    let w = 1000
+    let h = 2000
+    let mut total = 0
+    for round in 0..5 {
+        let grid = #[#[round; w]; h]
+        total += grid[h - 1][w - 1] + grid.len()
+    }
+    println(total)
+}

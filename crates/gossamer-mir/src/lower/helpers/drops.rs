@@ -1329,6 +1329,9 @@ fn answers_borrowed_element(name: &str) -> bool {
             | "gos_rt_vec_get_opt"
             | "gos_rt_vec_first"
             | "gos_rt_vec_last"
+            | "gos_rt_bheap_peek_elem"
+            | "gos_rt_deque_peek_front"
+            | "gos_rt_deque_peek_back"
             // The upgrade's fresh strong reference is pinned by the shadow
             // local `gos_rt_weak_opt_payload` answers, so the carrier's
             // payload is a view of what that handle already owns.
@@ -2803,8 +2806,13 @@ pub(crate) fn insert_rc_releases(
                     && (place.local.0 as usize) < n_locals
                     && !enum_arg_is_borrowed(args)
                     && carrier_is_frame_owned(args)
+                    // A carrier that is a copy of another (a named binding of
+                    // a call's answer) keeps its payload and releases it
+                    // itself, so a copy of the payload owns nothing.
                     && !matches!(args.first(), Some(Operand::Copy(c))
-                        if (c.local.0 as usize) < n_locals && extracted_twice[c.local.0 as usize]) =>
+                        if (c.local.0 as usize) < n_locals
+                            && (extracted_twice[c.local.0 as usize]
+                                || copy_target[c.local.0 as usize])) =>
                 {
                     payload_src[place.local.0 as usize] = true;
                 }
@@ -3254,7 +3262,30 @@ pub(crate) fn insert_rc_releases(
     // not an owner, so the share it took from the temporary is never given
     // back - a leak that only shows once the value is stored somewhere that
     // counts shares.
+    //
+    // A local defined at more than one place (the value an `if` or `match`
+    // answers, filled by each arm) takes its value from several sources, and
+    // only the one this copy reads hands its share over, so the transfer
+    // applies to a local with a single defining copy.
     {
+        let mut definitions = vec![0usize; n_locals];
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                if let StatementKind::Assign { place, rvalue } = &stmt.kind
+                    && place.projection.is_empty()
+                    && (place.local.0 as usize) < n_locals
+                    && !matches!(rvalue, Rvalue::Use(Operand::Const(_)))
+                {
+                    definitions[place.local.0 as usize] += 1;
+                }
+            }
+            if let Terminator::Call { destination, .. } = &block.terminator
+                && destination.projection.is_empty()
+                && (destination.local.0 as usize) < n_locals
+            {
+                definitions[destination.local.0 as usize] += 1;
+            }
+        }
         let mut changed = true;
         while changed {
             changed = false;
@@ -3264,6 +3295,7 @@ pub(crate) fn insert_rc_releases(
                         && place.projection.is_empty()
                         && (place.local.0 as usize) < n_locals
                         && !owned[place.local.0 as usize]
+                        && definitions[place.local.0 as usize] == 1
                         && let Rvalue::Use(Operand::Copy(src)) = rvalue
                         && src.projection.is_empty()
                         && (src.local.0 as usize) < n_locals
@@ -3993,7 +4025,8 @@ pub(crate) fn insert_rc_releases(
             let hands_over = match callee {
                 Operand::FnRef { .. } => true,
                 Operand::Const(ConstValue::Str(name)) => {
-                    name.starts_with("gos_rt_chan_recv")
+                    callees.is_program_fn(name)
+                        || name.starts_with("gos_rt_chan_recv")
                         || name.starts_with("gos_rt_chan_try_recv")
                         || name.starts_with("gos_rt_map_pop")
                 }
@@ -5730,6 +5763,7 @@ fn mints_owned_node(name: &str) -> bool {
             | "gos_rt_rwlock_new"
             | "gos_rt_sync_map_new"
             | "gos_rt_mutex_cell_new"
+            | "gos_rt_mutex_cell_box_new"
             | "gos_rt_runtime_guard_new"
             | "gos_rt_mutex_new"
             | "gos_rt_once_new"

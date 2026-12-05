@@ -1875,13 +1875,13 @@ fn set_result(r: &mut Result<i64, String>) {
 fn main() {
     let mut pair = Some((0, 0))
     set_pair(&mut pair)
-    println("{}", pair)
+    println("{:?}", pair)
     let mut scalar = Some(0)
     set_scalar(&mut scalar)
-    println("{}", scalar)
+    println("{:?}", scalar)
     let mut answer: Result<i64, String> = Ok(0)
     set_result(&mut answer)
-    println("{}", answer)
+    println("{:?}", answer)
 }
 "#;
     let dir = fresh_dir("option_deref_write");
@@ -2081,7 +2081,7 @@ fn main() {
         r.push(Value::Path(f"/request/{i}"))
         let t = r.first().and_then(|v| text(v))
         let again = text(r[0]).unwrap_or("gone")
-        if t != Some(again) { println(f"{i}: {t} vs {again}") }
+        if t != Some(again) { println(f"{i}: {t:?} vs {again}") }
     }
     println("done")
 }
@@ -2187,7 +2187,7 @@ fn main() {
     println(f"{a} {s} {s:?} {s.to_string()}")
     let v = #[a, json::parse("3").unwrap(), s]
     println(f"{v} {v:?}")
-    println(f"{Some(a)} {(a, 1)} {Some(s)}")
+    println(f"{Some(a):?} {(a, 1)} {Some(s):?}")
     println(f"{Holder { value: a, n: 1 }} {Holder { value: s, n: 2 }:?}")
 }
 "#;

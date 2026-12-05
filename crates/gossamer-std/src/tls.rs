@@ -161,7 +161,7 @@ impl ClientConfig {
 /// certificate chain and matching private key. No client-cert
 /// verification.
 pub fn server_config(cert: CertKey) -> Result<ServerConfig, Error> {
-    install_ring_provider();
+    install_provider();
     let certs = read_certs(&cert.cert_pem).map_err(|e| wrap_err("cert parse", e))?;
     if certs.is_empty() {
         return Err(Error::new(
@@ -169,7 +169,7 @@ pub fn server_config(cert: CertKey) -> Result<ServerConfig, Error> {
         ));
     }
     let key = read_private_key(&cert.key_pem).map_err(|e| wrap_err("key parse", e))?;
-    let config = RustlsServerConfig::builder()
+    let config = gossamer_runtime::tls_provider::server_builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| wrap_err("build server config", e))?;
@@ -186,7 +186,7 @@ pub fn server_config_with_client_auth(
     cert: CertKey,
     client_ca_pem: &[u8],
 ) -> Result<ServerConfig, Error> {
-    install_ring_provider();
+    install_provider();
     let certs = read_certs(&cert.cert_pem).map_err(|e| wrap_err("cert parse", e))?;
     if certs.is_empty() {
         return Err(Error::new(
@@ -208,7 +208,7 @@ pub fn server_config_with_client_auth(
     let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
         .build()
         .map_err(|e| wrap_err("client verifier", e))?;
-    let config = RustlsServerConfig::builder()
+    let config = gossamer_runtime::tls_provider::server_builder()
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)
         .map_err(|e| wrap_err("build server config", e))?;
@@ -232,7 +232,7 @@ pub fn server_config_with_client_auth_and_crls(
     client_ca_pem: &[u8],
     client_crl_pem: &[u8],
 ) -> Result<ServerConfig, Error> {
-    install_ring_provider();
+    install_provider();
     let certs = read_certs(&cert.cert_pem).map_err(|e| wrap_err("cert parse", e))?;
     if certs.is_empty() {
         return Err(Error::new(
@@ -252,7 +252,7 @@ pub fn server_config_with_client_auth_and_crls(
         .enforce_revocation_expiration()
         .build()
         .map_err(|e| wrap_err("client verifier", e))?;
-    let config = RustlsServerConfig::builder()
+    let config = gossamer_runtime::tls_provider::server_builder()
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)
         .map_err(|e| wrap_err("build server config", e))?;
@@ -276,10 +276,10 @@ pub fn server_with_alpn(config: ServerConfig, protocols: &[&[u8]]) -> ServerConf
 /// Produces a client-side TLS configuration pinned to the bundled
 /// Mozilla root certificate store.
 pub fn client_config() -> Result<ClientConfig, Error> {
-    install_ring_provider();
+    install_provider();
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
+    let config = gossamer_runtime::tls_provider::client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(ClientConfig {
@@ -298,7 +298,7 @@ pub fn client_config_with_certificate(
     cert: CertKey,
     extra_roots_pem: Option<&[u8]>,
 ) -> Result<ClientConfig, Error> {
-    install_ring_provider();
+    install_provider();
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(pem) = extra_roots_pem {
@@ -313,7 +313,7 @@ pub fn client_config_with_certificate(
         ));
     }
     let key = read_private_key(&cert.key_pem).map_err(|e| wrap_err("client key parse", e))?;
-    let config = rustls::ClientConfig::builder()
+    let config = gossamer_runtime::tls_provider::client_builder()
         .with_root_certificates(roots)
         .with_client_auth_cert(certs, key)
         .map_err(|e| wrap_err("build client config", e))?;
@@ -340,7 +340,7 @@ pub fn client_config_with_crls(
     extra_roots_pem: Option<&[u8]>,
     server_crl_pem: &[u8],
 ) -> Result<ClientConfig, Error> {
-    install_ring_provider();
+    install_provider();
     let roots = client_roots(extra_roots_pem)?;
     let crls = read_crls(server_crl_pem).map_err(|e| wrap_err("server crl", e))?;
     if crls.is_empty() {
@@ -353,7 +353,7 @@ pub fn client_config_with_crls(
         .enforce_revocation_expiration()
         .build()
         .map_err(|e| wrap_err("server verifier", e))?;
-    let config = rustls::ClientConfig::builder()
+    let config = gossamer_runtime::tls_provider::client_builder()
         .with_webpki_verifier(verifier)
         .with_no_client_auth();
     Ok(ClientConfig {
@@ -380,8 +380,8 @@ pub fn client_with_alpn(config: ClientConfig, protocols: &[&[u8]]) -> ClientConf
     }
 }
 
-fn install_ring_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+fn install_provider() {
+    gossamer_runtime::tls_provider::install_default();
 }
 
 fn wrap_err(context: &str, error: impl std::fmt::Display) -> Error {
@@ -518,7 +518,7 @@ mod tests {
             )
             .is_err()
         );
-        let server = RustlsServerConfig::builder()
+        let server = gossamer_runtime::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![CertificateDer::from(server_cert.der().to_vec())],
@@ -541,6 +541,52 @@ mod tests {
         tls.write_all(&[0xA5]).unwrap();
         tls.flush().unwrap();
         join.join().unwrap();
+    }
+
+    #[test]
+    fn a_handshake_between_std_configs_agrees_on_the_post_quantum_hybrid() {
+        use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+        use rustls::{ClientConnection, NamedGroup};
+
+        let mut ca_params = CertificateParams::new(vec!["test-ca.invalid".to_owned()]).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
+        let identity = |name: &str| {
+            let key = KeyPair::generate().unwrap();
+            let cert = CertificateParams::new(vec![name.to_owned()])
+                .unwrap()
+                .signed_by(&key, &ca)
+                .unwrap();
+            CertKey {
+                cert_pem: cert.pem().into_bytes(),
+                key_pem: key.serialize_pem().into_bytes(),
+            }
+        };
+        let server = server_config(identity("localhost")).unwrap();
+        let client =
+            client_config_with_certificate(identity("client"), Some(ca.pem().as_bytes())).unwrap();
+
+        let mut server_conn = server.new_connection().unwrap();
+        let mut client_conn: ClientConnection = client.new_connection("localhost").unwrap();
+        while client_conn.is_handshaking() || server_conn.is_handshaking() {
+            let mut wire = Vec::new();
+            client_conn.write_tls(&mut wire).unwrap();
+            server_conn.read_tls(&mut wire.as_slice()).unwrap();
+            server_conn.process_new_packets().unwrap();
+            wire.clear();
+            server_conn.write_tls(&mut wire).unwrap();
+            client_conn.read_tls(&mut wire.as_slice()).unwrap();
+            client_conn.process_new_packets().unwrap();
+        }
+        for group in [
+            client_conn.negotiated_key_exchange_group(),
+            server_conn.negotiated_key_exchange_group(),
+        ] {
+            assert_eq!(
+                group.map(rustls::crypto::SupportedKxGroup::name),
+                Some(NamedGroup::X25519MLKEM768)
+            );
+        }
     }
 
     #[test]

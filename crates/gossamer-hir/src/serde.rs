@@ -1176,45 +1176,27 @@ impl Gen<'_> {
     }
 
     /// A `String`-keyed map as an object, its keys in byte order so the text
-    /// is the same on every tier. Every tier answers such a map's `keys()` in
-    /// that order already, so the walk takes them as they come.
+    /// is the same on every tier. The runtime walks the map's own entries: the
+    /// keys are written from the map and never become values of their own.
     fn encode_map(&mut self, out: &mut Emit, value: HirExpr, ty: Ty, value_ty: Ty, span: Span) {
         let i64_ty = self.tcx.int_ty(IntTy::I64);
         let unit = self.tcx.unit();
-        let string_ty = self.tcx.string_ty();
-        let names_ty = self.tcx.intern(TyKind::Vec(string_ty));
         let map = self.hold(out, "map", ty, value, span);
-        let names = self.fresh("keys");
-        let receiver = map.clone();
-        let all = self.method(receiver, "keys", Vec::new(), names_ty, span);
-        out.stmt(self.let_stmt(&names, false, names_ty, all, span));
-        let count = self.fresh("n");
-        let receiver = self.local(&names, names_ty, span);
-        let len = self.method(receiver, "len", Vec::new(), i64_ty, span);
-        out.stmt(self.let_stmt(&count, false, i64_ty, len, span));
         out.raw("{");
+        let count = self.fresh("n");
+        let w = self.local(WRITER, i64_ty, span);
+        let begin = self.step("wr_map_begin", vec![w, map.clone()], i64_ty, span);
+        out.stmt(self.let_stmt(&count, false, i64_ty, begin, span));
         let index = self.fresh("i");
         let zero = self.int_lit(0, i64_ty, span);
         out.stmt(self.let_stmt(&index, true, i64_ty, zero, span));
         let mut body = Emit::default();
-        let key = self.fresh("key");
-        let receiver = self.local(&names, names_ty, span);
-        let at = self.local(&index, i64_ty, span);
-        let name = self.index(receiver, at, string_ty, span);
-        body.stmt(self.let_stmt(&key, false, string_ty, name, span));
+        // An entry whose key the map no longer holds answers `None`, having
+        // written nothing.
         let w = self.local(WRITER, i64_ty, span);
         let at = self.local(&index, i64_ty, span);
-        let separator = self.step("wr_sep", vec![w, at], unit, span);
-        body.stmt(self.expr_stmt(separator, span));
-        let name = self.local(&key, string_ty, span);
-        self.write_step(&mut body, "wr_str", name, span);
-        body.raw(":");
-        // A map read by key answers an `Option`; every key came from the map,
-        // so the `None` arm never runs.
-        let receiver = map.clone();
-        let name = self.local(&key, string_ty, span);
         let option_ty = self.option_ty(value_ty);
-        let entry = self.method(receiver, "get", vec![name], option_ty, span);
+        let entry = self.step("wr_map_entry", vec![w, map, at], option_ty, span);
         let payload = self.fresh("x");
         let mut some = Emit::default();
         let payload_value = self.local(&payload, value_ty, span);
@@ -1228,6 +1210,9 @@ impl Gen<'_> {
         body.stmt(self.increment(&index, span));
         let body = self.finish(body, span);
         out.stmt(self.while_below(&index, &count, body, span));
+        let w = self.local(WRITER, i64_ty, span);
+        let end = self.step("wr_map_end", vec![w], unit, span);
+        out.stmt(self.expr_stmt(end, span));
         out.raw("}");
     }
 
@@ -2704,7 +2689,7 @@ impl Gen<'_> {
     }
 
     /// The statements an [`Emit`] gathered, each run of raw text written by
-    /// one `wr_raw` step.
+    /// one `wr_raw` step that is handed the text's byte length.
     fn finish(&mut self, emit: Emit, span: Span) -> Vec<HirStmt> {
         let i64_ty = self.tcx.int_ty(IntTy::I64);
         let unit = self.tcx.unit();
@@ -2714,8 +2699,10 @@ impl Gen<'_> {
                 Piece::Stmt(stmt) => stmts.push(*stmt),
                 Piece::Raw(text) => {
                     let w = self.local(WRITER, i64_ty, span);
+                    let len = i64::try_from(text.len()).unwrap_or(i64::MAX);
+                    let len = self.int_lit(len, i64_ty, span);
                     let text = self.string_lit(&text, span);
-                    let call = self.step("wr_raw", vec![w, text], unit, span);
+                    let call = self.step("wr_raw", vec![w, text, len], unit, span);
                     stmts.push(self.expr_stmt(call, span));
                 }
             }

@@ -651,8 +651,13 @@ pub(crate) fn builtin_fs_open_options_open(args: &[Value]) -> RuntimeResult<Valu
     let Some(opts) = fetch_open_options_handle(id) else {
         return Ok(err_variant("OpenOptions::open: stale handle"));
     };
-    let open = std_open_options(&opts.lock());
-    match gossamer_runtime::sched_global::run_blocking("fs-open-options", move || open.open(path)) {
+    let (open, read, append) = {
+        let opts = opts.lock();
+        (std_open_options(&opts), opts.read, opts.append)
+    };
+    match gossamer_runtime::sched_global::run_blocking("fs-open-options", move || {
+        gossamer_runtime::file_lock::open(&open, read, append, path)
+    }) {
         Ok(Ok(file)) => Ok(ok_variant(insert_file_handle(file))),
         Ok(Err(e)) => Ok(err_variant(classify_io_error(&e, &path_context))),
         Err(e) => Ok(err_variant(e)),

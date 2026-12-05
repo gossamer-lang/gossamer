@@ -1082,6 +1082,18 @@ impl Rewriter<'_, '_> {
 
     /// `rvalue` with every flattened carrier it names whole boxed first.
     fn box_operands(&mut self, rvalue: Rvalue, span: gossamer_lex::Span) -> Rvalue {
+        // A release marker names the carrier it gives back. The flat tuple is
+        // that carrier, so the marker keeps it: a boxed copy would take shares
+        // of its own and leave the tuple's shares held until it is next
+        // written.
+        if let Rvalue::CallIntrinsic { name, .. } = &rvalue
+            && matches!(
+                *name,
+                crate::lower::RELEASE_TEMP_MARKER | crate::lower::RELEASE_BINDING_MARKER
+            )
+        {
+            return rvalue;
+        }
         let mut rvalue = rvalue;
         let mut mentions: Vec<Local> = Vec::new();
         rvalue_operands(&rvalue, &mut |op| {

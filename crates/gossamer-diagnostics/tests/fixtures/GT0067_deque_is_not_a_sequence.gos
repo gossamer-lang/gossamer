@@ -1,0 +1,6 @@
+// ERROR: GT0067
+fn main() {
+    let mut q = Deque::new()
+    q.push_back(1)
+    for x in q { println(x) }
+}

@@ -1065,7 +1065,7 @@ fn free_built_field(kind: NativeFieldKind, word: i64, high: i64, ownership: Buil
             | NativeFieldKind::VecEnum(_)
             | NativeFieldKind::VecStrEnumTuple(_)
             | NativeFieldKind::Struct(_)
-            | NativeFieldKind::Atomic(_)
+            | NativeFieldKind::SyncHandle(_)
             | NativeFieldKind::VecStr
             | NativeFieldKind::BoxedStruct(_)
             | NativeFieldKind::VecStruct(_)
@@ -1416,16 +1416,14 @@ fn build_native_struct(
                 };
                 word
             }
-            // The VM value keeps its share of the cell for the whole call, so
-            // the body borrows the handle.
-            (NativeFieldKind::Atomic(offset), atomic) => {
-                let Some(cell) = crate::stdlib_builtins::atomic_cell::<
-                    crate::stdlib_builtins::RtAtomic,
-                >(atomic, atomic_type_name(*offset)) else {
+            // The VM value keeps its share of the object for the whole call,
+            // so the body borrows the handle.
+            (NativeFieldKind::SyncHandle(offset), handle) => {
+                let Some(word) = sync_handle_word(*offset, handle) else {
                     free_native_struct_slots(&slots, &shape);
                     return None;
                 };
-                cell.word()
+                word
             }
             (NativeFieldKind::Enum(sidx), value) => {
                 let Some(word) = fieldless_enum_word(*sidx, value) else {
@@ -1445,6 +1443,34 @@ fn build_native_struct(
     }
     Some(NativeStructBacking { slots, shape })
 }
+
+/// The handle word of the `sync` object `value` holds, for a body that
+/// borrows it while the value keeps its share.
+fn sync_handle_word(offset: u32, value: &Value) -> Option<i64> {
+    if offset == MUTEX_HANDLE_OFFSET {
+        return crate::stdlib_builtins::sync::mutex_of(value).map(|lock| lock.word());
+    }
+    crate::stdlib_builtins::atomic_cell::<crate::stdlib_builtins::RtAtomic>(
+        value,
+        atomic_type_name(offset),
+    )
+    .map(|cell| cell.word())
+}
+
+/// A VM value holding a share of its own of the `sync` object compiled code
+/// holds as `word`.
+fn sync_handle_value(offset: u32, word: i64) -> Value {
+    if offset == MUTEX_HANDLE_OFFSET {
+        return crate::stdlib_builtins::sync::RtMutex::adopt(word)
+            .map_or(Value::Unit, crate::stdlib_builtins::sync::mutex_handle);
+    }
+    crate::stdlib_builtins::RtAtomic::adopt(word).map_or(Value::Unit, |cell| {
+        crate::stdlib_builtins::atomic_handle(atomic_type_name(offset), cell)
+    })
+}
+
+/// The handle offset of `sync::Mutex`.
+const MUTEX_HANDLE_OFFSET: u32 = 50;
 
 /// The VM handle name of the atomic type at handle offset `offset`.
 fn atomic_type_name(offset: u32) -> &'static str {
@@ -1568,10 +1594,7 @@ fn read_native_struct(ptr: i64, shape: &NativeStructShape) -> Value {
                     .map_or(Value::Unit, |child| {
                         read_nested_struct(slots, place.offset, &child)
                     }),
-                NativeFieldKind::Atomic(offset) => crate::stdlib_builtins::RtAtomic::adopt(word)
-                    .map_or(Value::Unit, |cell| {
-                        crate::stdlib_builtins::atomic_handle(atomic_type_name(*offset), cell)
-                    }),
+                NativeFieldKind::SyncHandle(offset) => sync_handle_value(*offset, word),
                 NativeFieldKind::Enum(sidx) => fieldless_enum_value(*sidx, word),
                 // Struct shapes hold scalars, strings, nested scalar structs,
                 // fieldless enums, and atomics only.
@@ -1650,7 +1673,7 @@ fn free_native_enum(ptr: i64, shape: &crate::value::NativeEnumShape) {
                 | NativeFieldKind::Bool
                 | NativeFieldKind::Char
                 | NativeFieldKind::Struct(_)
-                | NativeFieldKind::Atomic(_)
+                | NativeFieldKind::SyncHandle(_)
                 | NativeFieldKind::VecStr
                 | NativeFieldKind::BoxedStruct(_)
                 | NativeFieldKind::VecStruct(_)
@@ -2679,6 +2702,7 @@ macro_rules! call_through {
             | JitKind::NativeVecNarrow(_)
             | JitKind::NativeVecVecI64
             | JitKind::U8VecHandle
+            | JitKind::MutexHandle
             | JitKind::BytesView => {
                 unreachable!("native aggregate returns are canonicalized to I64")
             }
@@ -4130,6 +4154,11 @@ pub(crate) fn prepare(jit: std::sync::Arc<JitFn>) -> Option<Prepared> {
             trace_prepare_fail(&jit.name, "U8Vec return not marshalled");
             return None;
         }
+        // A lock a body answers stays with bytecode, which keeps its share.
+        JitKind::MutexHandle => {
+            trace_prepare_fail(&jit.name, "Mutex return not marshalled");
+            return None;
+        }
         // `Vec<Vec<i64>>` returns re-wrap through `invoke_prepared_native`.
         JitKind::NativeVecVecI64 => (JitKind::I64, None, Some(JitKind::NativeVecVecI64), None),
         // Struct returns use the same structural-return ABI as tuples: the
@@ -4188,6 +4217,7 @@ pub(crate) fn prepare(jit: std::sync::Arc<JitFn>) -> Option<Prepared> {
                     | JitKind::BytesView
                     | JitKind::NativeVecVecI64
                     | JitKind::U8VecHandle
+                    | JitKind::MutexHandle
                     | JitKind::StructPtr(_)
                     | JitKind::ArrayBlockPtr(..)
                     | JitKind::Carrier(_)
@@ -4323,6 +4353,7 @@ pub(crate) fn invoke_prepared(p: &Prepared, args: &[Value], graph_cache: &GraphC
                 | JitKind::BytesView
                 | JitKind::NativeVecVecI64
                 | JitKind::U8VecHandle
+                | JitKind::MutexHandle
                 | JitKind::StructPtr(_)
                 | JitKind::ArrayBlockPtr(..)
                 | JitKind::ResultEnumPtr(_)
@@ -4594,6 +4625,15 @@ fn invoke_prepared_native(p: &Prepared, args: &[Value], graph_cache: &GraphCache
                 natives.push((*kind, ptr, None));
                 u8vec_writebacks.push((ptr, value.clone()));
                 Slot::I(ptr)
+            }
+            // The caller's value keeps its share of the lock for the whole
+            // call, so the body borrows the handle.
+            JitKind::MutexHandle => {
+                let Some(lock) = crate::stdlib_builtins::sync::mutex_of(value) else {
+                    free_in_flight(&natives, &built_enums, &str_cells);
+                    return Dispatch::Fallback;
+                };
+                Slot::I(lock.word())
             }
             JitKind::EnumPtr(idx) => match value {
                 // Already native (e.g. a prior native call's handle): the VM

@@ -1,0 +1,65 @@
+// A map whose values are `Vec<u8>` keeps them in one compact byte store; every
+// operation reads and writes them as it does for any other value, on every
+// tier: keys, values, iteration, lookups, defaults, removal, replacement, and
+// printing.
+fn by_string() {
+    let mut m: Map<String, Vec<u8>> = {}
+    m.insert("a", #[1u8, 2u8])
+    m.insert("b", #[3u8])
+    m.insert("c", #[])
+    let mut ks = m.keys()
+    ks.sort()
+    println(ks)
+    let mut total = 0
+    for (k, v) in m.iter() {
+        total += v.len()
+        if k == "a" { println(f"a holds {v}") }
+    }
+    for (k, v) in m {
+        if k == "b" { println(f"b holds {v}") }
+    }
+    println(total)
+    println(m.get_or("a", #[9u8]))
+    println(m.get_or("z", #[9u8]))
+    println(m["b"])
+    println(m.contains_key("c"))
+    let mut vals = m.values()
+    vals.sort_by_key(|v| v.len())
+    println(vals)
+    m.insert("a", #[5u8, 6u8, 7u8])
+    println(m["a"])
+    let mut copy = m["a"]
+    copy.push(8)
+    println(f"{copy} {m["a"]}")
+    println("{:?}", m.remove("b"))
+    println(m.len())
+    m["a"].push(9)
+    m["a"][0] = 1
+    m.or_insert("q", #[]).push(4)
+    println(f"{m["a"]} {m["q"]}")
+    let single: Map<String, Vec<u8>> = { "x": #[42u8] }
+    println(single)
+}
+
+fn by_int() {
+    let mut n: Map<i64, Vec<u8>> = {}
+    n.insert(1, #[7u8])
+    n.insert(2, #[8u8, 9u8])
+    println(n.get_or(2, #[]))
+    println(n.get_or(3, #[0u8]))
+    let mut ks = n.keys()
+    ks.sort()
+    println(ks)
+    let mut sum = 0
+    for (k, v) in n {
+        sum += k * v.len()
+    }
+    println(sum)
+    let one: Map<i64, Vec<u8>> = { 1: #[7u8] }
+    println(one)
+}
+
+fn main() {
+    by_string()
+    by_int()
+}

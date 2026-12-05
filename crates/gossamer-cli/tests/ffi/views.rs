@@ -29,7 +29,7 @@ fn a_view_reads_and_writes_foreign_memory_in_place() {
             r#"
 fn main() {
     let view = unsafe { ffi::View::new(samples_buffer(), 8) }
-    println(f"{view.len()} {view.get(0)} {view[7]}")
+    println(f"{view.len()} {view.get(0):?} {view[7]}")
     view.set(0, 10.0)
     println(unsafe { samples_total() })
     let tail = view.slice(6, 8)
@@ -79,15 +79,15 @@ fn atomics_change_a_foreign_integer() {
         "views-atomics",
         &fixture_program(&format!(
             "{DECLS}{}",
-            r"
+            r#"
 fn main() {
     let p = unsafe { counter_address() }
     unsafe { ffi::atomic_store(p, 5) }
     println(unsafe { ffi::atomic_fetch_add(p, 3) })
     println(unsafe { counter_value() })
     println(unsafe { ffi::atomic_swap(p, 100) })
-    println(unsafe { ffi::atomic_compare_exchange(p, 100, 7) })
-    println(unsafe { ffi::atomic_compare_exchange(p, 100, 9) })
+    println("{:?}", unsafe { ffi::atomic_compare_exchange(p, 100, 7) })
+    println("{:?}", unsafe { ffi::atomic_compare_exchange(p, 100, 9) })
     println(unsafe { ffi::atomic_fetch_sub(p, 2) })
     println(unsafe { ffi::atomic_fetch_or(p, 8) })
     println(unsafe { ffi::atomic_load(p) })
@@ -95,7 +95,7 @@ fn main() {
     unsafe { ffi::write(p, 42) }
     println(unsafe { counter_value() })
 }
-"
+"#
         )),
     );
     project.expect_everywhere("5\n8\n8\nOk(100)\nErr(7)\n7\n5\n13\n13\n42");

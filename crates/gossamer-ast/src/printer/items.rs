@@ -279,7 +279,8 @@ impl Printer {
         }
     }
 
-    fn print_where_clause(&mut self, clause: &WhereClause) {
+    /// Prints a `where` clause after a leading space, or nothing when it is empty.
+    pub fn print_where_clause(&mut self, clause: &WhereClause) {
         if clause.is_empty() {
             return;
         }

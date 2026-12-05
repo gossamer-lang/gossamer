@@ -796,12 +796,20 @@ fn test_units(resolved: &PathBuf) -> Result<Vec<PathBuf>> {
         && crate::paths::project_root_for_entry(&resolved.join("project.toml")).is_some()
         && let Ok(entry) = crate::paths::resolve_project_entry(resolved)
     {
-        let mut units = vec![entry];
+        let mut units = vec![entry.clone()];
         // An integration test under `tests/` is its own program, not part of
-        // the package's module tree, so it stays its own unit.
+        // the package's module tree, so it stays its own unit; a project
+        // under `tests/` is one unit rooted at its entry, as a package is.
         let integration = resolved.join("tests");
         if integration.is_dir() {
-            units.extend(collect_lint_targets(&integration)?);
+            for file in collect_lint_targets(&integration)? {
+                let unit = crate::paths::enclosing_project_entry(&file)
+                    .filter(|project| *project != entry && project.starts_with(&integration))
+                    .unwrap_or(file);
+                if !units.contains(&unit) {
+                    units.push(unit);
+                }
+            }
         }
         return Ok(units);
     }
@@ -841,18 +849,29 @@ fn discover_tests(file: &Path) -> Result<Vec<TestSpec>> {
 /// project being tested - a path dependency's source, inlined by the
 /// bundler. Empty when the whole unit is the project's own.
 fn foreign_regions(unit: &crate::paths::EntryUnit) -> Vec<(u32, u32)> {
-    let Some(root) = unit
+    // A project's entry owns the project's whole tree. Any other file, such
+    // as an integration test beside the package, owns its own folder only:
+    // the package it reaches runs its tests as a unit of its own.
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    let project = unit
         .entry
-        .parent()
-        .and_then(|src| crate::paths::project_root_for_entry(&src.join("project.toml")))
-        .or_else(|| {
-            unit.entry
-                .parent()
-                .and_then(std::path::Path::parent)
-                .map(std::path::Path::to_path_buf)
-        })
-    else {
-        return Vec::new();
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join("project.toml").is_file());
+    let root = match project {
+        Some(dir)
+            if crate::paths::resolve_project_entry(dir)
+                .is_ok_and(|entry| same(&entry, &unit.entry)) =>
+        {
+            dir.to_path_buf()
+        }
+        _ => match unit.entry.parent() {
+            Some(dir) => dir.to_path_buf(),
+            None => return Vec::new(),
+        },
     };
     unit.origins
         .iter()

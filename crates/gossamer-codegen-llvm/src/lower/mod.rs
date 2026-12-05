@@ -229,6 +229,9 @@ pub(crate) struct Lowerer<'a> {
     /// their slots hold: each one's storage is read-only data, never built in
     /// the frame.
     pub(crate) const_tables: std::collections::HashMap<Local, Vec<u64>>,
+    /// Struct locals holding their source's address in place of a copy
+    /// (see `node_aliases`).
+    pub(crate) node_aliases: std::collections::HashSet<Local>,
 }
 
 /// Byte width of a return value an aggregate-returning body writes into
@@ -535,12 +538,6 @@ fn llvm_vec_elem_kind_from_local(body: &Body, tcx: &TyCtxt, dest_local: Local) -
     }
 }
 
-/// Per-element slot byte width for a `Vec<T>` / `Slice<T>` destination
-/// local, mirroring the MIR builder's `elem_bytes_of` so a bare
-/// `Vec::new()` (which carries no element-width argument) allocates the
-/// same stride a `[]` literal of the same type does. Returns `None`
-/// when the destination is not a statically-known vec/slice, so the
-/// caller keeps its scalar default.
 /// The element stride an element type settles on its own, matching what
 /// [`llvm_vec_elem_bytes_from_local`] writes into a vector's header when the
 /// vector is built. `None` for an element type that settles nothing - an
@@ -583,6 +580,12 @@ fn llvm_elem_bytes(tcx: &TyCtxt, elem: Ty) -> i64 {
     i64::from(tcx.vec_elem_stride(elem))
 }
 
+/// Per-element slot byte width for a `Vec<T>` / `Slice<T>` destination
+/// local, mirroring the MIR builder's `elem_bytes_of` so a bare
+/// `Vec::new()` (which carries no element-width argument) allocates the
+/// same stride a `[]` literal of the same type does. Returns `None`
+/// when the destination is not a statically-known vec/slice, so the
+/// caller keeps its scalar default.
 fn llvm_vec_elem_bytes_from_local(body: &Body, tcx: &TyCtxt, dest_local: Local) -> Option<i64> {
     let ty = body.local_ty(dest_local);
     let inner = match tcx.kind(ty) {
@@ -613,6 +616,7 @@ mod emit_aggregate;
 mod emit_misc;
 mod foreign;
 mod misc;
+mod node_aliases;
 mod operand;
 mod rvalue;
 mod setup;

@@ -335,6 +335,24 @@ impl<'a> Lowerer<'a> {
         place: &Place,
         rvalue: &Rvalue,
     ) -> Result<(), BuildError> {
+        // A struct local holding its source's address takes the source's.
+        if place.projection.is_empty()
+            && self.node_aliases.contains(&place.local)
+            && let Rvalue::Use(Operand::Copy(source)) = rvalue
+        {
+            let address = if source.projection.is_empty() {
+                local_slot(source.local)
+            } else {
+                self.lower_place_address(source)
+            };
+            writeln!(
+                self.out,
+                "  store ptr {address}, ptr {slot}",
+                slot = local_slot(place.local)
+            )
+            .unwrap();
+            return Ok(());
+        }
         // The entry probe's value is read only by the switch the pads hang
         // off, which lowers to its default.
         if let Rvalue::CallIntrinsic {

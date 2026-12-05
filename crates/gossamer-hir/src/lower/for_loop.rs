@@ -224,6 +224,29 @@ impl Lowerer<'_> {
                     bound_trait: None,
                 },
             };
+        } else if let Some(gossamer_types::TyKind::HashMap { key, value, .. }) =
+            self.tcx.kind(iter_referent).cloned()
+            && !matches!(pattern.kind, gossamer_ast::PatternKind::Tuple(_))
+        {
+            // A map walked under one binding hands it each `(key, value)`
+            // pair whole: the pair cursor `iter()` answers, which the bare
+            // walk stands for.
+            let pair = self
+                .tcx
+                .intern(gossamer_types::TyKind::Tuple(vec![key, value]));
+            let cursor_ty = self.tcx.intern(gossamer_types::TyKind::Iterator(pair));
+            iter_expr = HirExpr {
+                id: self.fresh(),
+                span: iter_expr.span,
+                ty: cursor_ty,
+                kind: HirExprKind::MethodCall {
+                    receiver: Box::new(iter_expr),
+                    name: Ident::new("iter"),
+                    args: Vec::new(),
+                    owner: None,
+                    bound_trait: None,
+                },
+            };
         } else if let HirExprKind::Range { start, .. } = &mut iter_expr.kind
             && start.is_none()
         {

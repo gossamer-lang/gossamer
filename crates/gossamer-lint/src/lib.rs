@@ -218,11 +218,11 @@ pub const DAY_ONE_LINTS: &[&str] = &[
     "signed_remainder",
     "split_cell_update",
     "mutex_around_cell",
+    "panic_under_lock",
     "day_duration",
     "unwrap_used",
     // Type-aware findings the checker itself makes while inferring.
     "undeclared_return_value",
-    "option_rendered",
 ];
 
 /// Lints whose findings need the checked program's types. The syntax-only
@@ -236,9 +236,9 @@ pub const TYPED_LINTS: &[&str] = &[
     "signed_remainder",
     "split_cell_update",
     "mutex_around_cell",
+    "panic_under_lock",
     "day_duration",
     "undeclared_return_value",
-    "option_rendered",
     "removed_std_item",
 ];
 
@@ -485,7 +485,6 @@ pub fn lint_code(id: &str) -> Code {
         "unwrap_used" => Code("GL0068"),
         "day_duration" => Code("GL0069"),
         "undeclared_return_value" => Code("GL0055"),
-        "option_rendered" => Code("GL0067"),
         "iter_function" => Code("GL0071"),
         "min_max_function" => Code("GL0072"),
         "json_alias" => Code("GL0073"),
@@ -495,6 +494,7 @@ pub fn lint_code(id: &str) -> Code {
         "field_shorthand" => Code("GL0077"),
         "split_imports" => Code("GL0078"),
         "removed_std_item" => Code("GL0079"),
+        "panic_under_lock" => Code("GL0080"),
         "non_camel_case_types" => Code("GL0057"),
         "non_snake_case" => Code("GL0058"),
         "non_upper_case_globals" => Code("GL0059"),

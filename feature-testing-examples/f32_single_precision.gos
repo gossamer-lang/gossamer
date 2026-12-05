@@ -2,8 +2,7 @@
 // precision on every tier: each operation rounds to the nearest `f32`, and
 // its text is the shortest that reads back as the single-precision value.
 
-use std::collections::Deque
-use std::encoding::json
+use {std::collections::Deque, std::encoding::json}
 
 const TENTH: f32 = 0.1
 
@@ -61,7 +60,7 @@ fn containers() {
     println("{:?} {:?} {:?} {:?}", o, o, r, #[Some(0.1f32)])
     let mut m = { "k": 0.1f32 }
     m.insert("j", 2.5)
-    let mut im: Map<i64, f32> = Map::new()
+    let mut im: Map<i64, f32> = {}
     im.insert(3, 0.9)
     println("{:?} {:?} {:?}", m, im, im.values())
     let vv: Vec<Vec<f32>> = #[#[0.1], #[0.2, 0.3]]
@@ -95,10 +94,10 @@ fn reductions() {
 fn encoding() {
     let p = Pt { x: 0.1, y: 0.1, v: #[0.2, 1.5], o: Some(0.3) }
     println("{}", json::encode(p).unwrap())
-    println("{}", to_json::<Pt>(p))
+    println("{:?}", json::encode::<Pt>(p))
     let f: f32 = 0.1
     println("{} {}", json::encode(f).unwrap(), json::encode(#[f]).unwrap())
-    match from_json::<Pt>("{\"x\": 0.1, \"y\": 0.1, \"v\": [0.2], \"o\": 0.7}") {
+    match json::decode::<Pt>("{\"x\": 0.1, \"y\": 0.1, \"v\": [0.2], \"o\": 0.7}") {
         Ok(q) => println("{} {} {}", q.x as f64, (q.x + 0.2 - 0.3).abs() < 1e-6, q.o.unwrap_or(0.0) as f64)
         Err(e) => println("err {}", e)
     }

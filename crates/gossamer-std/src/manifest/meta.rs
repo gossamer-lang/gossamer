@@ -218,11 +218,6 @@ pub const FLAG: StdModule = StdModule {
     summary: "Batteries-included CLI argument parsing.",
     items: &[
         StdItem {
-            name: "Value",
-            kind: StdItemKind::Type,
-            doc: "Parsed command-line flag value.",
-        },
-        StdItem {
             name: "Set",
             kind: StdItemKind::Type,
             doc: "Flag definition + parsing set.",
@@ -265,26 +260,6 @@ pub const SLOG: StdModule = StdModule {
     summary: "Structured, levelled logging.",
     items: &[
         StdItem {
-            name: "Logger",
-            kind: StdItemKind::Type,
-            doc: "Logger handle.",
-        },
-        StdItem {
-            name: "Field",
-            kind: StdItemKind::Type,
-            doc: "Key/value pair threaded through a logger.",
-        },
-        StdItem {
-            name: "TextHandler",
-            kind: StdItemKind::Type,
-            doc: "Line-oriented handler.",
-        },
-        StdItem {
-            name: "JsonHandler",
-            kind: StdItemKind::Type,
-            doc: "JSON-lines handler.",
-        },
-        StdItem {
             name: "info",
             kind: StdItemKind::Function,
             doc: "Logs a JSON record at INFO level. Trailing args are key/value pairs.",
@@ -311,11 +286,6 @@ pub const TESTING: StdModule = StdModule {
     path: "std::testing",
     summary: "Assertions and sub-test harness helpers.",
     items: &[
-        StdItem {
-            name: "Runner",
-            kind: StdItemKind::Type,
-            doc: "Sub-test collector.",
-        },
         StdItem {
             name: "check",
             kind: StdItemKind::Function,
@@ -595,11 +565,6 @@ pub const METRICS: StdModule = StdModule {
             name: "Histogram",
             kind: StdItemKind::Type,
             doc: "Bucketed observation histogram with sum and count.",
-        },
-        StdItem {
-            name: "Metric",
-            kind: StdItemKind::Type,
-            doc: "Enum holding any of the three primitives for registry storage.",
         },
         StdItem {
             name: "Registry",

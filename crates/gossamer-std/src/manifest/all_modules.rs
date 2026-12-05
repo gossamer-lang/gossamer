@@ -124,6 +124,7 @@ pub const ALL_MODULES: &[StdModule] = &[
     CRYPTO_SHA384,
     CRYPTO_ECDH,
     CRYPTO_MLKEM,
+    CRYPTO_XWING,
     CRYPTO_RSA,
     CRYPTO_BLAKE3,
     CRYPTO_AEAD,

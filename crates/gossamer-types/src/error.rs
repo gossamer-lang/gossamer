@@ -238,7 +238,6 @@ impl TypeDiagnostic {
     pub const fn advisory_lint(&self) -> Option<&'static str> {
         match self.error {
             TypeError::UndeclaredReturnValue { .. } => Some("undeclared_return_value"),
-            TypeError::OptionRendered { .. } => Some("option_rendered"),
             _ => None,
         }
     }
@@ -689,6 +688,16 @@ pub enum TypeError {
         name: String,
         /// How to take the value, for the help line.
         taken: &'static str,
+    },
+    /// A `for` loop whose subject is a type with no elements to walk: one
+    /// that answers no `next`, such as a `Deque` or a struct that does not
+    /// implement `Iterator`.
+    #[error("`{ty}` is not a sequence - a `for` loop cannot walk it")]
+    NotASequence {
+        /// The subject's type.
+        ty: String,
+        /// What to write instead, for the help line.
+        instead: String,
     },
     /// An expression, type, or pattern nested past the type-checker's
     /// hard recursion limit. Emitted on adversarial input that
@@ -1329,6 +1338,14 @@ pub enum TypeError {
         /// What is wrong with it.
         reason: String,
     },
+    /// A standard-library name written as a type that is not one: a
+    /// constant (`math::PI`), or a name the documentation lists that no
+    /// value a program holds can have.
+    #[error("`{name}` is not a type")]
+    StdItemNotAType {
+        /// The name, with its module path.
+        name: String,
+    },
     /// An index of a `Vec`, a slice, an array, or a `String` is not an
     /// integer.
     #[error("an index is an integer, and this one is `{ty}`")]
@@ -1465,14 +1482,21 @@ pub enum TypeError {
         /// Whether the container is a `BTreeMap` / `BTreeSet`.
         ordered: bool,
     },
-    /// An `Option` is rendered through `{}` among other text, where absence
-    /// may be surprising in the resulting text.
-    #[error(
-        "an `Option<{inner}>` is rendered with `{{}}` among other text; when it is `None`, the output contains `None`"
-    )]
-    OptionRendered {
-        /// The payload type, as rendered.
-        inner: String,
+    /// An `Option` or a `Result` rendered with `{}`, `println(x)`, or
+    /// `to_string()`, which have no text for one.
+    #[error("{}", carrier_displayed_message(ty, callee.as_deref()))]
+    CarrierDisplayed {
+        /// The type, as rendered.
+        ty: String,
+        /// The generic function that renders it, when a call makes that
+        /// function's type parameter the `Option` or `Result`.
+        callee: Option<String>,
+        /// Where the generic function renders it.
+        rendered_at: Option<Span>,
+        /// Where an insertion renders the value with `{:?}`, and the text
+        /// inserted, when no type inside the value has an `impl Display` of
+        /// its own.
+        fix_at: Option<(u32, String)>,
     },
     /// A `static mut` is read or written outside an `unsafe { }` block.
     /// Every goroutine reaches the one cell with no lock, so the access site
@@ -1503,6 +1527,20 @@ pub enum TypeError {
         /// Root binding being borrowed again.
         root: String,
         /// Earlier named mutable-reference binding.
+        borrower: String,
+    },
+    /// A call hands out `&mut` to an element of a binding and, in the same
+    /// call, something that uses that binding while the callee holds the
+    /// element: a closure that captures it, or another `&mut` into it.
+    #[error(
+        "`{root}` is used by {borrower} while `&mut {place}` holds an element of it for the call"
+    )]
+    ExclusiveAccessConflict {
+        /// Root binding the element belongs to.
+        root: String,
+        /// The `&mut` place as written.
+        place: String,
+        /// What else in the call uses the root.
         borrower: String,
     },
     /// A reference was placed in storage or crossed a boundary where the
@@ -1676,6 +1714,7 @@ impl TypeError {
             Self::DiscardedResult => "discarded-result",
             Self::DiscardedMustUse { .. } => "discarded-must-use",
             Self::IterableWrapper { .. } => "iterable-wrapper",
+            Self::NotASequence { .. } => "not-a-sequence",
             Self::RecursionLimit { .. } => "recursion-limit",
             Self::CyclicTypeAlias { .. } => "cyclic-type-alias",
             Self::UnsupportedDerive { .. } => "unsupported-derive",
@@ -1698,7 +1737,7 @@ impl TypeError {
             Self::DuplicateMethod { .. } => "duplicate-method",
             Self::Foreign(foreign) => foreign.tag(),
             Self::UndeclaredReturnValue { .. } => "undeclared-return-value",
-            Self::OptionRendered { .. } => "option-rendered",
+            Self::CarrierDisplayed { .. } => "carrier-displayed",
             Self::RangeBorrow { .. } => "range-borrow",
             Self::UnknownAssocItem { .. } => "unknown-assoc-item",
             Self::AmbiguousAssocItem { .. } => "ambiguous-assoc-item",
@@ -1744,6 +1783,7 @@ impl TypeError {
             Self::NegativeConstIndex { .. } => "negative-const-index",
             Self::IndexNotInteger { .. } => "index-not-integer",
             Self::InvalidDiscriminant { .. } => "invalid-discriminant",
+            Self::StdItemNotAType { .. } => "std-item-not-a-type",
             Self::ConstArithmetic { .. } => "const-arithmetic",
             Self::UnreachableCode => "unreachable-code",
             Self::DuplicateLiteralKey { .. } => "duplicate-literal-key",
@@ -1759,6 +1799,7 @@ impl TypeError {
             Self::PrecisionOnNonNumber { .. } => "precision-on-non-number",
             Self::MutableReferenceToImmutable { .. } => "mutable-reference-to-immutable",
             Self::MutableReferenceConflict { .. } => "mutable-reference-conflict",
+            Self::ExclusiveAccessConflict { .. } => "exclusive-access-conflict",
             Self::ReferenceEscapeUnsupported { .. } => "reference-escape-unsupported",
             Self::BorrowedPlaceConflict { .. } => "borrowed-place-conflict",
             Self::ReferencePatternAggregateUnsupported { .. } => {
@@ -1840,7 +1881,7 @@ impl TypeError {
             Self::UnknownField { .. } => "GT0006",
             Self::DiscardedResult => "GT0007",
             Self::DiscardedMustUse { .. } => "GT0064",
-            Self::IterableWrapper { .. } => "GT0067",
+            Self::IterableWrapper { .. } | Self::NotASequence { .. } => "GT0067",
             Self::RecursionLimit { .. } => "GT0008",
             Self::CyclicTypeAlias { .. } => "GT0024",
             Self::UnsupportedDerive { .. } => "GT0025",
@@ -1868,7 +1909,7 @@ impl TypeError {
             Self::ImplItemNotInTrait { .. } => "GT0072",
             Self::ConflictingTraitImpl { .. } => "GT0073",
             Self::UndeclaredReturnValue { .. } => "GL0055",
-            Self::OptionRendered { .. } => "GL0067",
+            Self::CarrierDisplayed { .. } => "GT0152",
             Self::RangeBorrow { .. } => "GT0075",
             Self::UnknownAssocItem { .. } => "GT0060",
             Self::AmbiguousAssocItem { .. } => "GT0061",
@@ -1891,6 +1932,7 @@ impl TypeError {
             Self::EnumReprTooNarrow { .. } => "GT0081",
             Self::MutableReferenceToImmutable { .. } => "GT0032",
             Self::MutableReferenceConflict { .. } => "GT0043",
+            Self::ExclusiveAccessConflict { .. } => "GT0153",
             Self::ReferenceEscapeUnsupported { .. } => "GT0052",
             Self::BorrowedPlaceConflict { .. } => "GT0053",
             Self::ReferencePatternAggregateUnsupported { .. } => "GT0054",
@@ -1923,6 +1965,7 @@ impl TypeError {
             Self::NegativeConstIndex { .. } => "GT0148",
             Self::IndexNotInteger { .. } => "GT0149",
             Self::InvalidDiscriminant { .. } => "GT0150",
+            Self::StdItemNotAType { .. } => "GT0151",
         }
     }
 }
@@ -2365,6 +2408,14 @@ impl TypeDiagnostic {
                     .with_note("`#[must_use]` marks a value whose whole point is the value")
                     .with_help("bind it with `let`, consume it, or discard it explicitly with `let _ = <expr>`");
             }
+            TypeError::NotASequence { instead, .. } => {
+                out = out
+                    .with_note(
+                        "a `for` loop walks a sequence, a map, a set, a range, or a value \
+                         whose type implements `Iterator`",
+                    )
+                    .with_help(instead.clone());
+            }
             TypeError::IterableWrapper { name, taken } => {
                 out = out
                     .with_note(format!(
@@ -2533,12 +2584,13 @@ impl TypeDiagnostic {
                          to a `&mut [T]` parameter to write through it"
                     ));
             }
-            TypeError::OptionRendered { .. } => {
-                out = out.with_help(
-                    "choose the text to show when the value is missing: use `v.unwrap_or(..)`, \
-                         `if let Some(x) = v`, or `match v`; use `{v:?}` to print the explicit \
-                         `Some(...)` or `None` form",
-                );
+            TypeError::CarrierDisplayed {
+                ty,
+                rendered_at,
+                fix_at,
+                ..
+            } => {
+                out = carrier_displayed_notes(out, self.span, ty, *rendered_at, fix_at.as_ref());
             }
             TypeError::UndeclaredReturnValue { name, found } => {
                 out = out.with_help(format!(
@@ -2937,6 +2989,11 @@ impl TypeDiagnostic {
                     ));
                 let _ = wrapper;
             }
+            TypeError::StdItemNotAType { .. } => {
+                out = out.with_help(
+                    "write the type the value has; `gos explain GT0151` lists the common ones",
+                );
+            }
             TypeError::UserIndexWrite { ty, target } => {
                 out = out.with_help(format!(
                     "write the field `index` reads from (`{target}.items[i] = v`), or give \
@@ -3008,6 +3065,9 @@ impl TypeDiagnostic {
                         "end or narrow `{borrower}` before borrowing `{root}` mutably again"
                     ))
                     .with_note("named mutable references are exclusive for their lexical scope");
+            }
+            TypeError::ExclusiveAccessConflict { root, .. } => {
+                out = exclusive_access_help(out, root);
             }
             TypeError::ReferenceEscapeUnsupported { .. } => {
                 out = out
@@ -3397,6 +3457,21 @@ fn deref_write_help(name: &str) -> String {
     } else {
         format!("write `{name}` directly, or declare it `&mut T` and pass `&mut` at the call site")
     }
+}
+
+/// The help and note an [`TypeError::ExclusiveAccessConflict`] carries.
+fn exclusive_access_help(
+    out: gossamer_diagnostics::Diagnostic,
+    root: &str,
+) -> gossamer_diagnostics::Diagnostic {
+    out.with_help(format!(
+        "read what the call needs from `{root}` into a binding before the call, \
+         or pass the element and the rest of `{root}` in separate calls"
+    ))
+    .with_note(
+        "while a call holds `&mut` to an element, nothing else may use the binding the \
+         element belongs to",
+    )
 }
 
 #[cfg(test)]
@@ -3882,6 +3957,53 @@ fn no_conversion_help(
                             "an opaque alias converts to and from its own representation with `.into()`; every other pair needs a `From` impl"
                                 .to_string(),
                         );
+    }
+    out
+}
+
+fn carrier_displayed_message(ty: &str, callee: Option<&str>) -> String {
+    match callee {
+        Some(callee) => format!(
+            "this call makes `{callee}` render `{ty}` with `{{}}`, which has no text for it"
+        ),
+        None => format!("`{ty}` has no `{{}}` text"),
+    }
+}
+
+/// The help, the rendering site, and the `{:?}` fix of a `CarrierDisplayed`
+/// error.
+fn carrier_displayed_notes(
+    mut out: gossamer_diagnostics::Diagnostic,
+    span: Span,
+    ty: &str,
+    rendered_at: Option<Span>,
+    fix_at: Option<&(u32, String)>,
+) -> gossamer_diagnostics::Diagnostic {
+    use gossamer_diagnostics::Location;
+    let (shown, unwrap) = if ty.starts_with("Result") {
+        (
+            "`Ok(..)` or `Err(..)`",
+            "`match v`, `v?`, or `v.unwrap_or(..)`",
+        )
+    } else {
+        (
+            "`Some(..)` or `None`",
+            "`v.unwrap_or(..)`, `if let Some(x) = v`, or `match v`",
+        )
+    };
+    out = out.with_help(format!(
+        "take the value out first with {unwrap}, or write `{{v:?}}` to show {shown}"
+    ));
+    if let Some(at) = rendered_at {
+        out = out.with_secondary(Location::new(at.file, at), "rendered with `{}` here");
+    }
+    if let Some((at, text)) = fix_at {
+        let point = Span::new(span.file, *at, *at);
+        out = out.with_suggestion(gossamer_diagnostics::Suggestion::replacement(
+            Location::new(span.file, point),
+            format!("show {shown} with `{{:?}}`"),
+            text.clone(),
+        ));
     }
     out
 }

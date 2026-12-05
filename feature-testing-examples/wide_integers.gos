@@ -68,41 +68,41 @@ fn main() {
     println(min)
     println(max)
     println(f"{170141183460469231731687303715884105727i128:x}")
-    println(5i128.checked_add(170141183460469231731687303715884105727))
+    println("{:?}", 5i128.checked_add(170141183460469231731687303715884105727))
 
     let mut xs: Vec<i128> = #[6, 100000000000000000002, -9, min]
     xs.push(1)
     xs.insert(0, 100000000000000000001).unwrap()
     println(xs)
-    println(xs.pop())
+    println("{:?}", xs.pop())
     xs.sort()
     println(xs)
     xs.sort_by(|p, q| q.cmp(p))
     println(xs)
     println(xs.iter().fold(0i128, |acc, v| acc +% v))
-    println(xs.iter().max_by_key(|v| v.abs_diff(0)))
+    println("{:?}", xs.iter().max_by_key(|v| v.abs_diff(0)))
     println(xs.map(|v| v / 3))
     println(xs.filter(|v| *v > 7))
     println(xs.contains(min))
 
     let k: i128 = 1000000000000000000000
     println(apply(|v| v + k, 5))
-    println(half(100000000000000000000))
-    println(half(7))
+    println("{:?}", half(100000000000000000000))
+    println("{:?}", half(7))
 
-    let mut m: Map<i128, u128> = Map::new()
+    let mut m: Map<i128, u128> = {}
     m[min] = 1
     m[7] = max
     m[7] -= 5
     println(m[min])
     println(m[7])
-    println(m.get(8))
+    println("{:?}", m.get(8))
     let mut tree: BTreeMap<i128, i64> = BTreeMap::new()
     tree.insert(min, 1)
     tree.insert(5, 2)
     tree.insert(-5, 3)
     for (key, v) in tree { println(f"{key} {v}") }
-    let mut seen: Set<u128> = Set::new()
+    let mut seen: Set<u128> = #{}
     seen.insert(max)
     seen.insert(max)
     println(seen.len())
@@ -116,8 +116,8 @@ fn main() {
     println(text)
     println(json::decode::<Account>(text).unwrap())
     println(json::decode::<Account>("{\"id\": \"12\", \"cents\": 7}").unwrap())
-    println("123456789012345678901234567890".to_i128())
-    println("-5".to_u128())
+    println("{:?}", "123456789012345678901234567890".to_i128())
+    println("{:?}", "-5".to_u128())
     println(max.to_string().len())
     for n in #[min, -1, 0, 7, (1 << 100)] {
         println(f"{sign(n)} {size((n as% u128) >> 64)}")
