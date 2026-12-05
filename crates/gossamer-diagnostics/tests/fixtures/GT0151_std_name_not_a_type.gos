@@ -1,0 +1,8 @@
+// ERROR: GT0151
+use std::math
+
+fn area(r: math::PI) -> f64 { 1.0 }
+
+fn main() {
+    println(area(2.0))
+}

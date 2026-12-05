@@ -123,22 +123,108 @@ unsafe fn with_writer_state(w: i64, f: impl FnOnce(&mut SerdeWriter)) {
     f(writer);
 }
 
-/// A typed writer: the text written so far, and the first float written that
-/// JSON has no number for.
+/// A typed writer: the text written so far, the first float written that
+/// JSON has no number for, and the keys of the maps the walk is inside.
 #[derive(Debug, Default)]
 pub struct SerdeWriter {
     /// The text, after the string header a finished writer's text keeps.
     pub bytes: Vec<u8>,
     /// The first NaN or infinity a `json::encode` walk wrote as `null`.
     pub non_finite: Option<f64>,
+    maps: MapWalks,
+}
+
+/// The keys of every map a walk has begun and not ended, innermost last, kept
+/// across walks so a map written after the first reuses their storage.
+#[derive(Debug, Default)]
+struct MapWalks {
+    /// Every key's bytes, one after another.
+    keys: Vec<u8>,
+    /// Each key's range in `keys`, in byte order within its map.
+    spans: Vec<(usize, usize)>,
+    /// Per open map, its first span and whether a member has been written.
+    levels: Vec<(usize, bool)>,
 }
 
 impl SerdeWriter {
+    /// A writer appending to `bytes`.
+    #[must_use]
+    pub fn with_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            non_finite: None,
+            maps: MapWalks::default(),
+        }
+    }
+
     /// Notes `value` when JSON has no number for it.
     pub fn note_float(&mut self, value: f64) {
         if !value.is_finite() && self.non_finite.is_none() {
             self.non_finite = Some(value);
         }
+    }
+
+    /// Begins a walk of a map with these keys, answering how many it has. The
+    /// keys are copied and put in byte order, the order `keys()` answers on
+    /// every tier, so the map is free to change while the walk reads it.
+    pub fn begin_map<'a>(&mut self, keys: impl IntoIterator<Item = &'a [u8]>) -> usize {
+        let walks = &mut self.maps;
+        let first = walks.spans.len();
+        for key in keys {
+            let start = walks.keys.len();
+            walks.keys.extend_from_slice(key);
+            walks.spans.push((start, walks.keys.len()));
+        }
+        let text = &walks.keys;
+        walks.spans[first..].sort_unstable_by(|a, b| text[a.0..a.1].cmp(&text[b.0..b.1]));
+        walks.levels.push((first, false));
+        walks.spans.len() - first
+    }
+
+    /// The key at `index` of the innermost map walk.
+    #[must_use]
+    pub fn map_key(&self, index: usize) -> &[u8] {
+        let walks = &self.maps;
+        let Some(&(first, _)) = walks.levels.last() else {
+            return &[];
+        };
+        match walks.spans.get(first + index) {
+            Some(&(start, end)) => &walks.keys[start..end],
+            None => &[],
+        }
+    }
+
+    /// Writes the member key at `index` of the innermost map walk, quoted and
+    /// escaped as `json::encode` writes a string, after the `,` that follows
+    /// a member already written, and before its `:`.
+    pub fn write_map_key(&mut self, index: usize) {
+        let walks = &mut self.maps;
+        let Some((first, written)) = walks.levels.last_mut() else {
+            return;
+        };
+        let Some(&(start, end)) = walks.spans.get(*first + index) else {
+            return;
+        };
+        if std::mem::replace(written, true) {
+            self.bytes.push(b',');
+        }
+        self.bytes.push(b'"');
+        super::json_escape::json_escape_into(&walks.keys[start..end], &mut self.bytes);
+        self.bytes.extend_from_slice(b"\":");
+    }
+
+    /// Ends the innermost map walk.
+    pub fn end_map(&mut self) {
+        let walks = &mut self.maps;
+        let Some((first, _)) = walks.levels.pop() else {
+            return;
+        };
+        let start = walks
+            .spans
+            .get(first)
+            .map_or(walks.keys.len(), |span| span.0);
+        walks.keys.truncate(start);
+        walks.spans.truncate(first);
     }
 }
 
@@ -640,10 +726,7 @@ pub extern "C" fn gos_rt_serde_wr_new() -> i64 {
     ffi_entry!({
         let mut bytes = Vec::<u8>::with_capacity(SERDE_WRITER_CAPACITY);
         bytes.resize(WRITER_PREFIX, 0);
-        Box::into_raw(Box::new(SerdeWriter {
-            bytes,
-            non_finite: None,
-        })) as i64
+        Box::into_raw(Box::new(SerdeWriter::with_bytes(bytes))) as i64
     })
 }
 
@@ -733,15 +816,103 @@ unsafe fn finish_json(w: i64, pretty: bool) -> i128 {
     super::result::gos_rt_result_new(0, text as i64)
 }
 
-/// Appends `text` as it is: punctuation and the keys the compiler spelled.
+/// Appends the first `len` bytes of `text` as they are: punctuation and the
+/// keys the compiler spelled, `len` being the literal's byte length.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_serde_wr_raw(w: i64, text: *const c_char) {
+pub unsafe extern "C" fn gos_rt_serde_wr_raw(w: i64, text: *const c_char, len: i64) {
     ffi_entry!({
-        // SAFETY: `text` is this shim's String argument, appended byte for
-        // byte, so its encoding is the compiler's literal's own.
-        let text = unsafe { super::string::gos_str_arg_bytes(text) };
+        let Ok(len) = usize::try_from(len) else {
+            return;
+        };
+        if text.is_null() || len == 0 {
+            return;
+        }
+        // SAFETY: `text` is the compiler's literal, whose body holds at least
+        // `len` bytes.
+        let text = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), len) };
         // SAFETY: `w` is this shim's writer handle.
         unsafe { with_writer(w, |out| out.extend_from_slice(text)) };
+    });
+}
+
+/// Appends a `String` the walk computed, as it is.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_serde_wr_text(w: i64, text: *const c_char) {
+    ffi_entry!({
+        // SAFETY: `text` is this shim's String argument, null or live.
+        let text = unsafe { gos_str_arg_bytes(text) };
+        // SAFETY: `w` is this shim's writer handle.
+        unsafe { with_writer(w, |out| out.extend_from_slice(text)) };
+    });
+}
+
+/// Begins a walk of a `String`-keyed map's members in key byte order,
+/// answering how many it has. [`gos_rt_serde_wr_map_entry`] reads each and
+/// [`gos_rt_serde_wr_map_end`] ends the walk.
+///
+/// # Safety
+///
+/// `w` is a live writer handle and `m` a null or live map.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_serde_wr_map_begin(w: i64, m: *const super::map::GosMap) -> i64 {
+    ffi_entry!({
+        let mut count = 0;
+        // SAFETY: `w` is this shim's writer handle and `m` its map, null or live.
+        unsafe {
+            with_writer_state(w, |writer| {
+                count = super::map::with_str_keys(m, |keys| writer.begin_map(keys));
+            });
+        }
+        i64::try_from(count).unwrap_or(0)
+    })
+}
+
+/// The member at `index` of the map walk [`gos_rt_serde_wr_map_begin`]
+/// began over `m`: its value as `m.get(key)` answers it, after writing the
+/// member's key and `:`. A key the map no longer holds answers `None` and
+/// writes nothing.
+///
+/// # Safety
+///
+/// `w` is a live writer handle and `m` the live map its walk began over.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_serde_wr_map_entry(
+    w: i64,
+    m: *const super::map::GosMap,
+    index: i64,
+) -> i128 {
+    ffi_entry!({
+        let mut value = None;
+        if !m.is_null() {
+            let index = index_arg(index);
+            // SAFETY: `w` is this shim's writer handle and `m`, non-null (checked
+            // above), the live map its walk began over.
+            unsafe {
+                with_writer_state(w, |writer| {
+                    value = super::map::map_get_str_value(&*m, writer.map_key(index));
+                    if value.is_some() {
+                        writer.write_map_key(index);
+                    }
+                });
+            }
+        }
+        match value {
+            Some(word) => super::result::gos_rt_result_new(0, word),
+            None => super::result::gos_rt_result_new(1, 0),
+        }
+    })
+}
+
+/// Ends the map walk [`gos_rt_serde_wr_map_begin`] began last.
+///
+/// # Safety
+///
+/// `w` is a live writer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_serde_wr_map_end(w: i64) {
+    ffi_entry!({
+        // SAFETY: `w` is this shim's writer handle.
+        unsafe { with_writer_state(w, SerdeWriter::end_map) };
     });
 }
 

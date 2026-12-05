@@ -331,6 +331,22 @@ impl<'a> Builder<'a> {
             }
             return Some(self.emit_rt_call(&symbol, locals, ty, span));
         }
+        // The exclusive-access marks and checks the HIR places around a call
+        // that holds `&mut` to an element are calls to the runtime entries
+        // of the same names.
+        if let HirExprKind::Path {
+            segments,
+            def: None,
+        } = &callee.kind
+            && let [only] = segments.as_slice()
+            && let Some(tail) = only.name.strip_prefix("__gos_vec_excl_")
+        {
+            let mut locals = Vec::with_capacity(args.len());
+            for arg in args {
+                locals.push(self.lower_expr(arg)?);
+            }
+            return Some(self.emit_rt_call(&format!("gos_rt_vec_excl_{tail}"), locals, ty, span));
+        }
         // A callee the resolver bound to a program function is that
         // function, whatever its path spells: a user module may declare
         // `json::render` or `fs::read`, and the standard library's lowering
@@ -1200,6 +1216,21 @@ impl<'a> Builder<'a> {
         // nothing, so none of its parameters is assumed read-only.
         // A generic callee's answer is read against this call's own type
         // arguments.
+        // The parameters the callee only reads and never carries into its
+        // answer: an argument there is the caller's for the whole call.
+        let callee_param_reads_only: Option<Vec<bool>> = match &callee.kind {
+            HirExprKind::Path { def: Some(def), .. } => {
+                self.fn_param_shareable.get(def).map(|shares| {
+                    let type_args =
+                        crate::monomorph::subst_type_arguments(&self.substs_of(callee.ty));
+                    shares
+                        .iter()
+                        .map(|share| share.holds(self.tcx, &type_args))
+                        .collect()
+                })
+            }
+            _ => None,
+        };
         let callee_param_shareable: Option<Vec<bool>> = match &callee.kind {
             HirExprKind::Path { def: Some(def), .. } => {
                 self.fn_param_shareable.get(def).map(|shares| {
@@ -1374,6 +1405,17 @@ impl<'a> Builder<'a> {
                     None => self.lower_expr(arg)?,
                 },
             };
+            if read_window.is_none()
+                && matches!(&arg.kind, HirExprKind::MethodCall { name, args, .. }
+                    if args.is_empty() && matches!(name.name.as_str(), "as_bytes" | "bytes"))
+                && self.param_reads_only(
+                    callee_param_tys.as_deref(),
+                    callee_param_reads_only.as_deref(),
+                    idx,
+                )
+            {
+                self.view_string_bytes_result(local);
+            }
             if let Some(place_local) = reload_target {
                 mut_ref_reloads.push(ArgWriteback::Rebind {
                     local: place_local,
@@ -2115,6 +2157,52 @@ impl Builder<'_> {
             span,
         );
         value
+    }
+
+    /// Whether the callee's parameter `idx` only reads its argument and lets
+    /// nothing keep it past the call: a shared `[T]` view by its type, a
+    /// by-value sequence by the callee's own analysis.
+    fn param_reads_only(
+        &self,
+        param_tys: Option<&[Ty]>,
+        reads_only: Option<&[bool]>,
+        idx: usize,
+    ) -> bool {
+        let Some(ty) = param_tys.and_then(|tys| tys.get(idx)) else {
+            return false;
+        };
+        match self.tcx.kind_of(*ty) {
+            TyKind::Ref {
+                mutability: gossamer_types::Mutbl::Not,
+                inner,
+            } => matches!(self.tcx.kind_of(*inner), TyKind::Slice(_) | TyKind::Vec(_)),
+            TyKind::Slice(_) | TyKind::Vec(_) => {
+                reads_only.and_then(|flags| flags.get(idx).copied()) == Some(true)
+            }
+            _ => false,
+        }
+    }
+
+    /// Makes `local`, when a call just answered it as a copy of a string's
+    /// bytes, a view of those bytes instead. The caller holds it only as an
+    /// argument to a parameter the callee reads and does not keep, and a
+    /// string never changes, so the view and the copy read the same bytes.
+    fn view_string_bytes_result(&mut self, local: Local) {
+        for block in self.blocks.iter_mut().rev() {
+            if let Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(name)),
+                destination,
+                ..
+            } = &mut block.terminator
+                && destination.local == local
+                && destination.projection.is_empty()
+            {
+                if name == "gos_rt_str_as_bytes" {
+                    *name = "gos_rt_str_as_bytes_view".to_string();
+                }
+                return;
+            }
+        }
     }
 
     /// A by-value `seq[lo..hi]` argument the callee only reads, lowered as a

@@ -1,0 +1,14 @@
+// A copy of a grid shares its rows until one is written: writing one row of
+// the copy leaves every other row shared.
+fn main() {
+    let w = 500
+    let h = 2000
+    let grid = #[#[1; w]; h]
+    let mut total = 0
+    for round in 0..200 {
+        let mut copy = grid
+        copy[round % h][0] = round
+        total += copy[round % h][0] + grid[round % h][0]
+    }
+    println(total)
+}

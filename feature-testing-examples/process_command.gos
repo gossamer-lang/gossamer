@@ -1,8 +1,7 @@
 // process::Command: arguments, an added environment variable, separate
 // stdout and stderr, exit codes, a piped stdin, a timeout, and a kill.
 // `sort` and the platform shell exist on Linux, macOS, and Windows.
-use std::process
-use std::process::{Command, Stdio}
+use {std::process, std::process::{Command, Stdio}}
 
 #[cfg(target_family = "windows")]
 fn shell(script: String) -> Command {
@@ -62,7 +61,7 @@ fn main() {
     match sleeper().spawn() {
         Ok(child) => {
             let early = child.wait_timeout(50)
-            println(f"running: {early}")
+            println(f"running: {early:?}")
             println(f"killed: {child.kill()} {child.wait().is_ok()}")
         }
         Err(e) => println(f"sleeper error: {e}")

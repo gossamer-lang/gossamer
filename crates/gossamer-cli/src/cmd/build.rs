@@ -79,6 +79,10 @@ pub(crate) enum Purpose {
 /// Set on a build `gos run` starts, which builds for the run.
 pub(crate) const RUN_BUILD: &str = "GOS_RUN_BUILD";
 
+/// The file a build for a run writes the program's warnings to, so each run
+/// of the executable prints them.
+pub(crate) const RUN_WARNINGS: &str = "GOS_RUN_WARNINGS";
+
 impl Purpose {
     /// The purpose of the build this process makes.
     pub(crate) fn of_this_build() -> Self {
@@ -1128,6 +1132,14 @@ fn validate_source(
     for diag in &outcome.warnings {
         eprintln!("{}", gossamer_diagnostics::render(diag, &map, render_opts));
     }
+    if let Some(path) = std::env::var_os(RUN_WARNINGS) {
+        let mut text = String::new();
+        for diag in &outcome.warnings {
+            text.push_str(&gossamer_diagnostics::render(diag, &map, render_opts));
+            text.push('\n');
+        }
+        let _ = std::fs::write(path, text);
+    }
     if !outcome.diagnostics.is_empty() {
         for diag in &outcome.diagnostics {
             eprintln!("{}", gossamer_diagnostics::render(diag, &map, render_opts));
@@ -1143,10 +1155,7 @@ fn validate_source(
     // the source map does not outlive the frontend, so hand over the compact
     // line table first.
     gossamer_driver::register_source_positions(
-        &file.file_name().map_or_else(
-            || file.to_string_lossy().into_owned(),
-            |base| base.to_string_lossy().into_owned(),
-        ),
+        &gossamer_lex::report_path(&file.to_string_lossy()),
         &map,
         file_id,
     );

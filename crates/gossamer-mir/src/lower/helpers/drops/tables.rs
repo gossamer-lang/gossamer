@@ -1139,16 +1139,35 @@ pub(crate) fn insert_drops_at_returns(
         for block in &body.blocks {
             if let Terminator::Call {
                 callee,
+                args,
                 destination,
                 ..
             } = &block.terminator
                 && destination.projection.is_empty()
                 && (destination.local.0 as usize) < fresh.len()
             {
-                let borrowed = matches!(
+                // The payload unwrapped out of a carrier that views a
+                // container's element stays the container's, as the
+                // `inferred_free` rule above reads it.
+                let unwraps_viewed_element = matches!(
                     callee,
-                    Operand::Const(ConstValue::Str(s)) if returns_borrowed_pointer(s.as_str())
+                    Operand::Const(ConstValue::Str(s))
+                        if matches!(
+                            s.as_str(),
+                            "gos_rt_option_unwrap" | "gos_rt_result_unwrap" | "gos_rt_option_expect"
+                                | "gos_rt_result_expect"
+                        )
+                ) && matches!(
+                    args.first(),
+                    Some(Operand::Copy(c))
+                        if c.projection.is_empty()
+                            && borrowed_carrier.get(c.local.0 as usize).copied().unwrap_or(false)
                 );
+                let borrowed = unwraps_viewed_element
+                    || matches!(
+                        callee,
+                        Operand::Const(ConstValue::Str(s)) if returns_borrowed_pointer(s.as_str())
+                    );
                 if !borrowed {
                     // A constructor the reclaim table names answers its own
                     // free whatever the destination's type says: an opaque

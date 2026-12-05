@@ -1312,14 +1312,6 @@ impl<'a> Lowerer<'a> {
                         let kind = |ty| match self.tcx.kind_of(ty) {
                             TyKind::Int(_) => Some(0),
                             TyKind::String => Some(1),
-                            TyKind::Vec(elem) | TyKind::Slice(elem)
-                                if matches!(
-                                    self.tcx.kind_of(*elem),
-                                    TyKind::Int(gossamer_types::IntTy::U8)
-                                ) =>
-                            {
-                                Some(2)
-                            }
                             _ => None,
                         };
                         Some((kind(*key)?, kind(*value)?))
@@ -1578,14 +1570,6 @@ impl<'a> Lowerer<'a> {
                 | TyKind::Instant,
             ) => Some(0),
             Some(TyKind::String) => Some(1),
-            Some(TyKind::Vec(elem) | TyKind::Slice(elem))
-                if matches!(
-                    self.tcx.kind(*elem),
-                    Some(TyKind::Int(gossamer_types::IntTy::U8))
-                ) =>
-            {
-                Some(2)
-            }
             // Any other container, and a JSON value, rides as the handle word
             // its constructor answered, the way `insert` stores one.
             Some(

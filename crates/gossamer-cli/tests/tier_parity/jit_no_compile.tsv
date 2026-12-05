@@ -70,7 +70,6 @@ feature-testing-examples/io_stream_methods_typed.gos	bytecode-only local
 feature-testing-examples/map_channel_ownership.gos	cross-goroutine
 feature-testing-examples/map_table_values_owned.gos	entry shape
 feature-testing-examples/mutex_poison_recovery.gos	cross-goroutine
-feature-testing-examples/mutex_vs_channel_counter.gos	cross-goroutine
 feature-testing-examples/net_read_into.gos	bytecode-only local
 feature-testing-examples/net_tcp_echo.gos	bytecode-only local
 feature-testing-examples/net_tcp_read_deadline.gos	bytecode-only local

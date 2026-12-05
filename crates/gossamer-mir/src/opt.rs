@@ -19,6 +19,7 @@ include!("opt/payload_views.rs");
 include!("opt/byte_append_loops.rs");
 include!("opt/range_copy_loops.rs");
 include!("opt/csv_tables.rs");
+include!("opt/slot_layouts.rs");
 include!("opt/field_count_loops.rs");
 include!("opt/pop_into.rs");
 include!("opt/exit_releases.rs");

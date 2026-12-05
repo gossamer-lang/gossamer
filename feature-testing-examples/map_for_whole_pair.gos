@@ -1,0 +1,33 @@
+// A map walked under one binding hands it each `(key, value)` pair whole,
+// the same pairs `iter()` answers, on every tier and for both map kinds.
+
+fn main() {
+    let scores = { "ada": 3, "bo": 5 }
+    let mut names = #[]
+    for entry in scores {
+        let name, score = entry
+        names.push(f"{name}={score}")
+    }
+    names.sort()
+    println(names.join(" "))
+
+    let mut ordered = BTreeMap::new()
+    ordered.insert(2, "two")
+    ordered.insert(1, "one")
+    for pair in ordered {
+        println(pair)
+        println(pair.1.len())
+    }
+
+    let mut counts = BTreeMap::new()
+    counts.insert(1, 10)
+    counts.insert(2, 20)
+    for pair in counts {
+        counts.insert(pair.0 + 10, pair.1 + 1)
+    }
+    println(counts)
+
+    let mut seen = 0
+    for _ in ordered { seen += 1 }
+    println(seen)
+}

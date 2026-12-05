@@ -54,12 +54,12 @@ fn main() {
         println("walk {}", describe(one))
     }
 
-    let mut counts: Map<Direction, i64> = Map::new()
+    let mut counts: Map<Direction, i64> = {}
     counts.inc(Direction::East)
     counts.inc(Direction::East)
     counts.inc(Direction::West)
-    println("{}", counts.get(Direction::East))
-    println("{}", counts.get(Direction::West))
+    println("{:?}", counts.get(Direction::East))
+    println("{:?}", counts.get(Direction::West))
 
     println("{}", Wide::C)
     let pair = (Direction::South, Level::Info)

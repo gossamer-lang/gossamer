@@ -1,0 +1,10 @@
+// ERROR: GT0153
+fn apply(row: &mut Vec<i64>, f: Fn() -> i64) {
+    row.push(f())
+}
+
+fn main() {
+    let mut grid = #[#[1], #[2]]
+    apply(&mut grid[0], || grid.len())
+    println(grid[0].len())
+}

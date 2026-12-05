@@ -29,7 +29,7 @@ fn first_char_upper(s: String) -> Option<char> {
 
 fn main() {
     println(f"{double(4)} {fact(10)}")
-    println(f"{parse_sum("40", "2")} {parse_sum("4", "x")}")
+    println(f"{parse_sum("40", "2"):?} {parse_sum("4", "x"):?}")
     println(f"{first_char_upper("gossamer"):?} {first_char_upper(""):?}")
 
     let piped = 3 |> double |> |v| add(10, v) |> |v| v * v

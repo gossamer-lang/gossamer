@@ -1,0 +1,73 @@
+// A `sync::Mutex` is one lock on every tier: a compiled function that takes
+// one, alone or in a struct, waits while another goroutine holds it, refuses
+// an unlock of a lock its goroutine does not hold, and a second lock by its
+// own holder is reported as a deadlock, under `gos run` and natively alike.
+// Each function is called once before the call under test, so a JIT that
+// compiles on the second call runs that one natively.
+use {std::sync::{AtomicI64, Mutex}, std::time::{Duration, sleep}}
+
+struct Guarded {
+    lock: Mutex
+    hits: AtomicI64
+}
+
+fn add_under(m: Mutex, n: i64) -> i64 {
+    let mut total = 0
+    for i in 0..n {
+        m.lock()
+        total += i
+        m.unlock()
+    }
+    total
+}
+
+fn touch(g: Guarded) -> i64 {
+    g.lock.lock()
+    let hits = g.hits.fetch_add(1)
+    g.lock.unlock()
+    hits
+}
+
+fn release(m: Mutex) {
+    m.unlock()
+}
+
+fn lock_again(m: Mutex, twice: bool) {
+    m.lock()
+    if twice {
+        m.lock()
+    }
+    m.unlock()
+}
+
+fn main() {
+    let m = Mutex::new()
+    println(f"warm: {add_under(m, 3)}")
+    m.lock()
+    let worker = spawn(|| add_under(m, 1000))
+    // The worker reaches the lock while `main` holds it, and waits.
+    sleep(Duration::from_millis(20))
+    m.unlock()
+    println(f"worker: {worker.join():?}")
+
+    let g = Guarded { lock: Mutex::new(), hits: AtomicI64::new(0) }
+    touch(g)
+    g.lock.lock()
+    let toucher = spawn(|| touch(g))
+    sleep(Duration::from_millis(20))
+    g.lock.unlock()
+    println(f"struct: {toucher.join():?} {g.hits.load()}")
+
+    m.lock()
+    release(m)
+    m.lock()
+    let other = spawn(|| {
+        release(m)
+        1
+    })
+    println(f"other goroutine: {other.join():?}")
+    m.unlock()
+
+    lock_again(m, false)
+    lock_again(m, true)
+}

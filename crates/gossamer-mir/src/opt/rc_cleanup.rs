@@ -1225,6 +1225,12 @@ impl CalleeParams {
         }
     }
 
+    /// Whether `name` names one of the program's own lowered functions (an
+    /// associated function is called by name rather than as a `FnRef`).
+    pub(crate) fn is_program_fn(&self, name: &str) -> bool {
+        self.mut_params.contains_key(name)
+    }
+
     /// Whether `callee`'s parameter `index` is `&mut`, or `None` when the
     /// callee's body is not in the table.
     fn param_is_mut(&self, callee: &Operand, index: usize) -> Option<bool> {

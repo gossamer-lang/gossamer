@@ -1277,15 +1277,15 @@ fn assert_release_build_rejects(name: &str, body: &str, code: &str) {
 fn release_build_computes_and_prints_128_bit_integers() {
     assert_release_stdout_eq(
         "wide_ints",
-        r"
+        r#"
 fn main() {
     let n: i128 = -170141183460469231731687303715884105728
     let u: u128 = 340282366920938463463374607431768211455
     println(n)
     println(u / 3)
-    println(n.checked_sub(1))
+    println(f"{n.checked_sub(1):?}")
 }
-",
+"#,
         "-170141183460469231731687303715884105728\n113427455640312821154458202477256070485\nNone\n",
     );
 }
@@ -1451,4 +1451,130 @@ fn release_vec_held_past_its_count_is_never_freed_early() {
         !stderr.contains("count was already zero"),
         "a release reached a zero count:\n{stderr}"
     );
+}
+
+/// A pop from a copy of a nested vector, which shares the original's buffer
+/// until it writes, gives the copy a buffer of its own first: the row it hands
+/// out is the copy's, and releasing it leaves the original's rows alone.
+#[test]
+fn release_pop_from_a_shared_copy_takes_the_copys_own_row() {
+    let prog = build_release(
+        "vec_pop_shared_copy",
+        r#"
+fn main() {
+    let parent = #[#[1], #[2, 2]]
+    let mut copy = parent
+    let last = copy.pop().unwrap()
+    copy[0].push(5)
+    let mut other = parent
+    other.pop()
+    println(f"{copy} {last} {parent} {other}")
+}
+"#,
+    );
+    let out = Command::new(&prog.bin)
+        .env("GOS_RC_DEBUG", "1")
+        .output()
+        .expect("run binary");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stdout, "#[#[1, 5]] #[2, 2] #[#[1], #[2, 2]] #[#[1]]\n",
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("count was already zero"),
+        "a release reached a zero count:\n{stderr}"
+    );
+}
+
+/// `peek` on a heap or a deque answers an element the container still holds,
+/// so releasing the answer leaves the container's own share alone.
+#[test]
+fn release_peek_answers_an_element_the_container_keeps() {
+    let prog = build_release(
+        "container_peek_borrow",
+        r#"
+fn main() {
+    let mut heap = MinHeap::new()
+    heap.push(#[5, 5])
+    let mut queue = Deque::new()
+    queue.push_back(#[1, 2])
+    queue.push_back(#[3])
+    let top = heap.peek()
+    println(f"{top:?} {queue.peek_front():?} {queue.peek_back():?} {heap.len()}")
+}
+"#,
+    );
+    let out = Command::new(&prog.bin)
+        .env("GOS_RC_DEBUG", "1")
+        .output()
+        .expect("run binary");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stdout, "Some(#[5, 5]) Some(#[1, 2]) Some(#[3]) 1\n",
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("count was already zero"),
+        "a release reached a zero count:\n{stderr}"
+    );
+}
+
+/// A value read back from an `impl Drop` type's field, the payload of a named
+/// `Result` binding, and the value an `if` answers from a moved payload in one
+/// arm and a new vector in the other are each released once.
+#[test]
+fn release_payload_reads_and_joins_release_each_vector_once() {
+    let prog = build_release(
+        "payload_reads_and_joins",
+        r#"
+use std::crypto::ecdsa
+use std::encoding::hex
+
+struct Folder {
+    data: Map<String, i64>
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {}
+}
+
+fn decoded() -> Result<Vec<u8>, String> {
+    Ok(#[1u8, 2u8])
+}
+
+fn main() {
+    let f = Folder { data: { "x": 1 } }
+    let keys = f.data.keys()
+    let h = decoded()
+    let bytes = h.unwrap()
+    let d = hex::decode("0102")
+    let more = { d.unwrap() }
+    let secret, _ = ecdsa::keypair_pem().unwrap()
+    let mut signed = 0
+    for side in #["a", "b"] {
+        let der = if side == "a" { ecdsa::sign_pem(secret, #[1u8]).unwrap() } else { #[] }
+        if der.len() > 0 {
+            signed += 1
+        }
+    }
+    println(f"{keys} {bytes} {more} {signed}")
+}
+"#,
+    );
+    let out = Command::new(&prog.bin)
+        .env("GOS_RC_DEBUG", "1")
+        .env("GOS_LEAK_LEDGER", "1")
+        .output()
+        .expect("run binary");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stdout, "#[\"x\"] #[1, 2] #[1, 2] 1\n", "stderr: {stderr}");
+    assert!(
+        !stderr.contains("count was already zero"),
+        "a release reached a zero count:\n{stderr}"
+    );
+    assert!(stderr.contains("vec=0 "), "a vector stayed live:\n{stderr}");
 }

@@ -3,8 +3,7 @@
 // decode, `next` answers a `json::Value`, a value may span many read chunks,
 // and a value the file cuts off, or one that does not parse, is an `Err`
 // naming the byte it began at.
-use std::encoding::json
-use std::fs
+use {std::encoding::json, std::fs}
 
 struct Event { kind: String, n: i64 }
 
@@ -40,13 +39,13 @@ fn main() {
     let items = json::get(doc, "items").unwrap()
     let last = json::at(items, 29999).unwrap()
     println(f"items {json::as_array(items).unwrap().len()} last {json::get(last, "id").unwrap()} tag {json::get(last, "tag").unwrap()}")
-    println(f"after {long.next()} at {long.offset()} then {long.next()}")
+    println(f"after {long.next():?} at {long.offset()} then {long.next():?}")
     fs::write(path, "{\"a\": 1} {\"b\": [1, 2".bytes()).unwrap()
     let mut cut = json::Decoder::new(fs::File::open(path).unwrap())
-    println(cut.next())
-    println(cut.next())
+    println("{:?}", cut.next())
+    println("{:?}", cut.next())
     fs::write(path, "{\"a\": } 7".bytes()).unwrap()
     let mut bad = json::Decoder::new(fs::File::open(path).unwrap())
-    println(bad.next())
-    println(bad.next())
+    println("{:?}", bad.next())
+    println("{:?}", bad.next())
 }

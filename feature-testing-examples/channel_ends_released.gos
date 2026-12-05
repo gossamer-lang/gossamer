@@ -3,8 +3,7 @@
 // when the last receiver goes is released the same way. The last sender
 // going closes the channel, so a receive drains what was sent and then
 // answers `None`.
-use std::errors
-use std::sync::{channel, MutexCell}
+use {std::errors, std::sync::{channel, MutexCell}}
 
 fn produce(tx: Sender<i64>, from: i64) {
     for i in from..from + 3 {
@@ -49,7 +48,7 @@ fn main() {
 
     let room, held = channel(1)
     println(f"try_send with room {room.try_send(1)} when full {room.try_send(2)}")
-    println(f"{held.recv()}")
+    println(f"{held.recv():?}")
 
     let bounded = {
         let tx, rx = channel(1)
@@ -72,5 +71,5 @@ fn main() {
     println(f"drained {count} values, total {total}")
 
     let lone, waiting = channel::<i64>()
-    println(f"{waiting.recv()}")
+    println(f"{waiting.recv():?}")
 }

@@ -102,6 +102,9 @@ pub(crate) fn returns_borrowed_pointer(name: &str) -> bool {
             | "gos_rt_vec_get_ptr"
             | "gos_rt_vec_first"
             | "gos_rt_vec_last"
+            | "gos_rt_bheap_peek_elem"
+            | "gos_rt_deque_peek_front"
+            | "gos_rt_deque_peek_back"
             // `m.or_insert(k, default)` / `m.get_or(k, default)` on a
             // Vec-valued map hand back a borrow of the map's stored
             // value (like Rust's `&mut V`), not an owned vec. The map

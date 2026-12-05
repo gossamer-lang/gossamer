@@ -70,7 +70,7 @@ fn main() {
         Ok(s) => println(f"{s.note:?} {json::encode(s).unwrap()}")
         Err(e) => println(f"error: {e}")
     }
-    println(f"{json::decode::<Units>("\"si\"")} {json::encode::<Units>(Units::Imperial)}")
+    println(f"{json::decode::<Units>("\"si\""):?} {json::encode::<Units>(Units::Imperial):?}")
     let drawing = "{\"shapes\": [{\"type\": \"Circle\", \"r\": 2}, {\"side\": 3, \"type\": \"Square\"}, {\"type\": \"Empty\"}]}"
     match json::decode::<Drawing>(drawing) {
         Ok(d) => println(json::encode(d).unwrap())

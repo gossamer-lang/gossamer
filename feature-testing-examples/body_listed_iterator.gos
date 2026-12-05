@@ -1,0 +1,30 @@
+// A struct that lists `Iterator` in its body works in `for` and gains the
+// adapters, as one with a standalone `impl Iterator` does.
+
+struct Countdown: Iterator {
+    left: i64
+    type Item = i64
+    fn next(&mut self) -> Option<i64> {
+        if self.left == 0 { return None }
+        self.left -= 1
+        Some(self.left)
+    }
+}
+
+struct Cycle<T>: Iterator {
+    items: Vec<T>
+    at: i64 = 0
+    type Item = T
+    fn next(&mut self) -> Option<T> {
+        if self.at >= self.items.len() { return None }
+        self.at += 1
+        Some(self.items[self.at - 1])
+    }
+}
+
+fn main() {
+    for n in (Countdown { left: 3 }) { println(n) }
+    println((Countdown { left: 5 }).map(|n| n * 10).sum())
+    let words = (Cycle { items: #["a", "b", "c"] }).filter(|w| w != "b").collect()
+    println(words)
+}

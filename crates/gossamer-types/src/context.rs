@@ -2382,7 +2382,7 @@ impl TyCtxt {
             || self
                 .kinds
                 .iter()
-                .any(|kind| matches!(kind, TyKind::Adt { def, .. } if def.local == u32::MAX - 49))
+                .any(|kind| matches!(kind, TyKind::Adt { def, .. } if scoped_handle(def.local)))
     }
 
     /// Whether `def` is a struct with an `impl Drop`.
@@ -2393,9 +2393,10 @@ impl TyCtxt {
 
     /// Returns true when a binding of `ty` lives to the end of the block that
     /// binds it rather than to its last use: a value that holds a
-    /// `runtime::Guard` or a value of a type with `impl Drop`, directly or
-    /// through a collection, an `Option`, a tuple, or a field, whose release
-    /// runs a cleanup the program relies on running at scope end.
+    /// `runtime::Guard`, an `fs::File` (whose release closes the file and its
+    /// locks), or a value of a type with `impl Drop`, directly or through a
+    /// collection, an `Option`, a tuple, or a field, whose release the
+    /// program relies on happening at scope end.
     #[must_use]
     pub fn is_scope_bound(&self, ty: Ty) -> bool {
         self.holds_cleanup(ty, &mut Vec::new())
@@ -2410,7 +2411,7 @@ impl TyCtxt {
         };
         match kind {
             TyKind::Adt { def, substs } => {
-                if def.local == u32::MAX - 49 || self.drop_types.contains(def) {
+                if scoped_handle(def.local) || self.drop_types.contains(def) {
                     return true;
                 }
                 seen.push(ty);
@@ -2493,4 +2494,12 @@ impl TyCtxt {
                 Some(TyKind::FnTrait(_) | TyKind::Closure { .. } | TyKind::DynError)
             )
     }
+}
+
+/// Whether the std handle whose sentinel def is `local` lives to the end of
+/// its block: `runtime::Guard` and `fs::File`.
+fn scoped_handle(local: u32) -> bool {
+    const FS_FILE: u32 = u32::MAX - 44;
+    const RUNTIME_GUARD: u32 = u32::MAX - 49;
+    matches!(local, FS_FILE | RUNTIME_GUARD)
 }

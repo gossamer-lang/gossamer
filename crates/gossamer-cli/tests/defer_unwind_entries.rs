@@ -49,7 +49,7 @@ fn main() {
         }
         v
     }, 5))
-    println("{}", h.join())
+    println("{:?}", h.join())
     println("{}", guarded(#[4, 5], "pair"))
 }
 "#;

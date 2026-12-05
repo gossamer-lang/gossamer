@@ -71,12 +71,7 @@ impl Vm {
                 .as_ref()
                 .and_then(|locations| locations.get(&span).copied())
         });
-        CallStackFrame {
-            function: frame.function.to_string(),
-            file: location.map(|location| location.file.to_string()),
-            line: location.map(|location| location.line),
-            column: location.map(|location| location.column),
-        }
+        call_stack_frame(frame.function.to_string(), location)
     }
 
     /// Keeps the JIT frames a fault is being raised in, outermost first, for
@@ -121,13 +116,9 @@ impl Vm {
     /// positions for frames whose bytecode was compiled with a source map.
     #[must_use]
     pub fn call_stack_frames(&self) -> Vec<CallStackFrame> {
-        let rendered =
-            |function: &str, location: Option<crate::bytecode::SourceLocation>| CallStackFrame {
-                function: source_function_name(function).to_string(),
-                file: location.map(|location| location.file.to_string()),
-                line: location.map(|location| location.line),
-                column: location.map(|location| location.column),
-            };
+        let rendered = |function: &str, location: Option<crate::bytecode::SourceLocation>| {
+            call_stack_frame(source_function_name(function).to_string(), location)
+        };
         let mut frames = Vec::new();
         for frame in self.call_stack.borrow().iter() {
             // A frame still running reads its position now; a finished or
@@ -530,6 +521,11 @@ impl Vm {
                                     stack.pop();
                                 }
                             }
+                            // The returning frame is gone, and with it what
+                            // its bindings held: cleanups that queued run
+                            // before the caller goes on, as they do when a
+                            // suspended caller resumes above.
+                            crate::stdlib_builtins::guard::run_pending_cleanups(self);
                             return Ok(value);
                         }
                         crate::vm::run::RunControl::TailCall {
@@ -1162,6 +1158,12 @@ impl Drop for ActiveVm {
     }
 }
 
+/// Whether a VM runs on this thread: its program's main thread or one of its
+/// goroutines.
+pub(crate) fn vm_active_here() -> bool {
+    !ACTIVE_VM.with(std::cell::Cell::get).is_null()
+}
+
 /// Runs `body` with the VM active on this thread, or answers `None` when no
 /// VM is running here.
 pub(crate) fn with_active_vm<R>(body: impl FnOnce(&Vm) -> R) -> Option<R> {
@@ -1229,11 +1231,13 @@ extern "C" fn render_active_vm_trace() -> *mut std::ffi::c_char {
         }
         out.push_str("    at ");
         out.push_str(&frame.function);
-        if let (Some(file), Some(line)) = (&frame.file, frame.line) {
-            match frame.column {
-                Some(column) => out.push_str(&format!(" ({file}:{line}:{column})")),
-                None => out.push_str(&format!(" ({file}:{line})")),
+        match (&frame.file, frame.line, frame.column) {
+            (Some(file), Some(line), Some(column)) => {
+                out.push_str(&format!(" ({file}:{line}:{column})"));
             }
+            (Some(file), Some(line), None) => out.push_str(&format!(" ({file}:{line})")),
+            (Some(file), None, _) => out.push_str(&format!(" ({file})")),
+            (None, ..) => {}
         }
         if repeats > 1 {
             out.push_str(&format!(" x{repeats}"));
@@ -1272,5 +1276,28 @@ fn end_program_if_fatal(vm: &Vm, result: &RuntimeResult<Value>) {
 /// The name the source gives the function a chunk runs: a chunk compiled for
 /// one instantiation of a generic function registers as `name$inst$..`.
 fn source_function_name(chunk: &str) -> &str {
-    chunk.split_once("$inst$").map_or(chunk, |(name, _)| name)
+    let name = chunk.split_once("$inst$").map_or(chunk, |(name, _)| name);
+    if gossamer_lex::is_closure_frame_name(name) {
+        gossamer_lex::CLOSURE_FRAME
+    } else {
+        name
+    }
+}
+
+/// A trace frame for `function` at `location`. Line and column 0 mean the
+/// position has no line, as in generated text, and leave both unset.
+fn call_stack_frame(
+    function: String,
+    location: Option<crate::bytecode::SourceLocation>,
+) -> CallStackFrame {
+    CallStackFrame {
+        function,
+        file: location.map(|location| gossamer_lex::report_path(location.file)),
+        line: location
+            .map(|location| location.line)
+            .filter(|line| *line != 0),
+        column: location
+            .map(|location| location.column)
+            .filter(|column| *column != 0),
+    }
 }

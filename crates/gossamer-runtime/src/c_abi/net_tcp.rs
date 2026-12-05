@@ -312,12 +312,7 @@ fn tls_clone(h: i64) -> Option<Arc<Mutex<TlsStream>>> {
 static TLS_CLIENT_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    // ring always supports the default protocol versions; the only
-    // error path is a provider missing them, which cannot happen here.
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("ring provider supports default protocol versions")
+    let config = crate::tls_provider::client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     Arc::new(config)
@@ -442,10 +437,8 @@ unsafe fn start_tls_with(h: i64, host: *const c_char, config: Arc<rustls::Client
 /// `sslmode=require`); handshake signatures are still checked against
 /// the presented key, only chain and hostname verification are skipped.
 static TLS_CLIENT_CONFIG_INSECURE: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .expect("ring provider supports default protocol versions")
+    let provider = crate::tls_provider::provider();
+    let config = crate::tls_provider::client_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoCertVerify(provider)))
         .with_no_client_auth();
@@ -502,10 +495,7 @@ fn tls_config_identity(
     }
     let key =
         PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| format!("parse client key: {e}"))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("protocol versions: {e}"))?
+    let config = crate::tls_provider::client_builder()
         .with_root_certificates(roots)
         .with_client_auth_cert(certs, key)
         .map_err(|e| format!("client identity: {e}"))?;
@@ -527,10 +517,7 @@ fn ca_roots(ca_pem: &[u8]) -> Result<RootCertStore, String> {
 
 fn tls_config_ca(ca_pem: &[u8]) -> Result<Arc<rustls::ClientConfig>, String> {
     let roots = ca_roots(ca_pem)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("ring provider supports default protocol versions")
+    let config = crate::tls_provider::client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(config))
@@ -789,7 +776,10 @@ pub unsafe extern "C" fn gos_rt_tcp_stream_read_into(h: i64, buf: *mut GosVec, m
             return tcp_err("TcpStream::read_into: stale handle");
         };
         // SAFETY: `buf` is a handle from compiled code, checked non-null above and live for the whole call.
-        unsafe { (*buf).len = read as i64 };
+        unsafe {
+            (*buf).len = read as i64;
+            crate::c_abi::vec::bump_vec_mutation_generation(&mut *buf);
+        }
         super::result::gos_rt_result_new(0, read as i64)
     })
 }

@@ -296,12 +296,18 @@ renders them. A placeholder with no expression (`{}`, `{:.2}`) is
 is `GP0065`. `f"x is: {x}"` is the value `format("x is: {x}")` answers, on
 every tier.
 
-An `Option` rendered with `{}` among other text, in an interpolated string or
-a template, is the warning `GL0067`: `f"hello, {name}"` with `name: None` reads
-`hello, None`. Say what a missing value reads as (`name.unwrap_or("guest")`,
-an `if let`, a `match`), or write `{name:?}` where the `Some(..)` / `None`
-spelling is the text meant. An `Option` that is the whole output
-(`println(opt)`, `f"{opt}"`) reads as itself and is not flagged.
+An `Option` or a `Result` has no `{}` text: rendering one with `{}` (in an
+interpolated string or a template), with `println(opt)`, or with
+`opt.to_string()` is the error `GT0152`, since `f"hello, {name}"` with
+`name: None` would read `hello, None`. Say what a missing value reads as
+(`name.unwrap_or("guest")`, an `if let`, a `match`, `?`), or write
+`{name:?}` where the `Some(..)` / `None` spelling is the text meant;
+`gos check --fix` writes it when no type inside the value has an
+`impl Display` of its own. A generic function that renders its type
+parameter with `{}` is checked at each call, and the call that makes the
+parameter an `Option` or a `Result` is the error. An `Option` inside a
+collection, a tuple, or a struct renders in the spelling that builds it
+(`#[Some(1), None]`).
 
 A precision spec `.N` reads the value it formats: a float shows `N` digits
 after the point, an integer of any width shows its exact digits followed by

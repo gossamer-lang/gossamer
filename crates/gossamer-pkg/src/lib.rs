@@ -77,6 +77,8 @@ pub mod signing;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tar;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod tls_provider;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod transport;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod version;

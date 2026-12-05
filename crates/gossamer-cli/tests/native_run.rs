@@ -224,3 +224,32 @@ fn a_program_that_does_not_check_reports_its_errors_and_does_not_run() {
     assert!(stderr.contains("error"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_native_run_prints_the_programs_warnings_as_the_vm_does() {
+    let dir = scratch("warnings");
+    let cache = dir.join("cache");
+    let file = dir.join("warn.gos");
+    std::fs::write(
+        &file,
+        "fn main() {\n    let n = 300 / 2\n    println(n as u8)\n}\n",
+    )
+    .expect("write program");
+    let vm = Command::new(gos_bin())
+        .args(["run"])
+        .arg(&file)
+        .env("XDG_CACHE_HOME", &cache)
+        .output()
+        .expect("spawn gos run");
+    assert_eq!(String::from_utf8_lossy(&vm.stdout).trim(), "150");
+    let vm_stderr = String::from_utf8_lossy(&vm.stderr).into_owned();
+    assert!(vm_stderr.contains("warning[GL0062]"), "{vm_stderr}");
+    // The first run builds and the second reuses the build; both print the
+    // warning the VM prints.
+    for _ in 0..2 {
+        let native = run(&file, &cache, &[]);
+        assert_eq!(stdout_of(&native), "150");
+        assert_eq!(String::from_utf8_lossy(&native.stderr), vm_stderr);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

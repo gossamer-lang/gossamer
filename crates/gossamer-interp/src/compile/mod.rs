@@ -1119,11 +1119,19 @@ pub(crate) fn resolve_source_location(
 ) -> crate::bytecode::SourceLocation {
     // A position in an assembled unit names the file its bytes came from.
     let (file, offset) = map.origin_of(span.file, span.start);
-    let line_col = map.line_col(file, offset);
+    let name = map.file_name(file);
+    // Generated text differs from program to program, so a position in it
+    // is reported by its file alone, as the native tier reports it.
+    let (line, column) = if name == gossamer_lex::GENERATED_FILE {
+        (0, 0)
+    } else {
+        let line_col = map.line_col(file, offset);
+        (line_col.line, line_col.column)
+    };
     crate::bytecode::SourceLocation {
-        file: crate::value::intern_type_name(map.file_name(file)),
-        line: line_col.line,
-        column: line_col.column,
+        file: crate::value::intern_type_name(name),
+        line,
+        column,
     }
 }
 

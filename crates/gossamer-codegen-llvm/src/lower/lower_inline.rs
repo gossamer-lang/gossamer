@@ -563,6 +563,7 @@ impl<'a> Lowerer<'a> {
         writeln!(self.out, "  br i1 {packed}, label %{ok_b}, label %{bad_b}").unwrap();
         let cold_start = self.out.len();
         writeln!(self.out, "{bad_b}:").unwrap();
+        self.emit_panic_site_line();
         declare_rt(&mut self.runtime_refs, "gos_rt_panic");
         let (label, _) = self
             .strings
@@ -899,6 +900,8 @@ impl<'a> Lowerer<'a> {
         let cold_start = self.out.len();
         declare_rt(&mut self.runtime_refs, "gos_rt_vec_get_ptr");
         writeln!(self.out, "{slow}:").unwrap();
+        // The call reports an index outside the vector.
+        self.emit_panic_site_line();
         let called = self.fresh();
         writeln!(
             self.out,
@@ -1604,6 +1607,7 @@ impl<'a> Lowerer<'a> {
         // header the call might have changed.
         let cold_start = self.out.len();
         writeln!(self.out, "{invalid}:").unwrap();
+        self.emit_panic_site_line();
         declare_rt(&mut self.runtime_refs, "gos_rt_vec_swap_safe");
         writeln!(
             self.out,
@@ -3093,6 +3097,8 @@ impl<'a> Lowerer<'a> {
         writeln!(self.out, "  br label %{cont}").unwrap();
         let cold_start = self.out.len();
         writeln!(self.out, "{slow}:").unwrap();
+        // Growing can report a capacity past the address space.
+        self.emit_panic_site_line();
         let elem_ty = match elem_kind {
             DequePushElem::Slots => "ptr",
             DequePushElem::Word => "i64",
@@ -3481,6 +3487,8 @@ impl<'a> Lowerer<'a> {
         writeln!(self.out, "  br label %{cont}").unwrap();
         let cold_start = self.out.len();
         writeln!(self.out, "{slow}:").unwrap();
+        // The shim reports an index outside the vector.
+        self.emit_panic_site_line();
         writeln!(
             self.out,
             "  call void @{shim}(ptr {vec_ptr}, i64 {i}, i64 {j})"
@@ -3509,38 +3517,57 @@ impl<'a> Lowerer<'a> {
     /// has; a vector without one has no iterator to tell. Answers the label
     /// of the block the bump ends in.
     pub(crate) fn emit_vec_mutation_bump(&mut self, vec_ptr: &str) -> String {
-        let owner_addr = self.fresh();
+        let flag_addr = self.fresh();
         writeln!(
             self.out,
-            "  {owner_addr} = getelementptr i8, ptr {vec_ptr}, i64 {}",
-            gossamer_abi::VEC_OWNER_OFFSET
+            "  {flag_addr} = getelementptr i8, ptr {vec_ptr}, i64 {}",
+            gossamer_abi::VEC_FLAGS_OFFSET
         )
         .unwrap();
-        let owner = self.fresh();
+        // A copy on another thread may set the shared flag while this header
+        // is read, so the read is atomic; it needs no ordering, since the side
+        // bit is this vector's owner's to change.
+        let flags = self.fresh();
         writeln!(
             self.out,
-            "  {owner} = load ptr, ptr {owner_addr}{TBAA_HEADER}"
+            "  {flags} = load atomic i8, ptr {flag_addr} unordered, align 1"
+        )
+        .unwrap();
+        let side = self.fresh();
+        writeln!(
+            self.out,
+            "  {side} = and i8 {flags}, {}",
+            gossamer_abi::VEC_SIDE_FLAG
         )
         .unwrap();
         let watched = self.fresh();
-        writeln!(self.out, "  {watched} = icmp ne ptr {owner}, null").unwrap();
+        writeln!(self.out, "  {watched} = icmp ne i8 {side}, 0").unwrap();
         let bump = self.fresh_label("vec_mutation_bump");
         let done = self.fresh_label("vec_mutation_done");
         writeln!(self.out, "  br i1 {watched}, label %{bump}, label %{done}").unwrap();
+        let cold_start = self.out.len();
         writeln!(self.out, "{bump}:").unwrap();
-        let addr = self.fresh();
-        writeln!(
-            self.out,
-            "  {addr} = getelementptr i8, ptr {owner}, i64 {}",
-            gossamer_abi::VEC_OWNER_MUTATION_GENERATION_OFFSET
-        )
-        .unwrap();
-        let cur = self.fresh();
-        writeln!(self.out, "  {cur} = load i64, ptr {addr}").unwrap();
-        let next = self.fresh();
-        writeln!(self.out, "  {next} = add i64 {cur}, 1").unwrap();
-        writeln!(self.out, "  store i64 {next}, ptr {addr}").unwrap();
+        super::declare_rt(&mut self.runtime_refs, "gos_rt_vec_note_mutation");
+        if crate::emit::target_has_preserve_most() {
+            // A plain call clobbers every caller-saved register, so a loop
+            // that grows a vector would spill around the check on its hot
+            // path; the slow path saves only what its own call needs.
+            self.runtime_refs
+                .insert(VEC_NOTE_MUTATION_SLOW_PATH.to_string());
+            writeln!(
+                self.out,
+                "  call preserve_mostcc void @gos_vec_note_mutation_slow_path(ptr {vec_ptr}) cold nounwind"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.out,
+                "  call void @gos_rt_vec_note_mutation(ptr {vec_ptr})"
+            )
+            .unwrap();
+        }
         writeln!(self.out, "  br label %{done}").unwrap();
+        self.mark_cold(cold_start);
         writeln!(self.out, "{done}:").unwrap();
         done
     }
@@ -3626,6 +3653,8 @@ impl<'a> Lowerer<'a> {
         writeln!(self.out, "  br label %{cont}").unwrap();
         let cold_start = self.out.len();
         writeln!(self.out, "{slow}:").unwrap();
+        // Growing can report a capacity past the address space.
+        self.emit_panic_site_line();
         writeln!(
             self.out,
             "  call void @gos_rt_vec_push(ptr {vec_ptr}, ptr {val_addr})"
@@ -4098,6 +4127,8 @@ impl<'a> Lowerer<'a> {
         writeln!(self.out, "  br label %{loaded_b}").unwrap();
         writeln!(self.out, "{loaded_b}:").unwrap();
         writeln!(self.out, "  store i64 {len1}, ptr {vec_ptr}{TBAA_HEADER}").unwrap();
+        // A shrink is what a borrowed iterator cannot tell from its length.
+        let popped_b = self.emit_vec_mutation_bump(&vec_ptr);
         let payload128 = self.fresh();
         writeln!(self.out, "  {payload128} = zext i64 {payload} to i128").unwrap();
         let packed_some = self.fresh();
@@ -4111,7 +4142,7 @@ impl<'a> Lowerer<'a> {
         let packed = self.fresh();
         writeln!(
             self.out,
-            "  {packed} = phi i128 [ {packed_some}, %{loaded_b} ], [ 1, %{none} ]"
+            "  {packed} = phi i128 [ {packed_some}, %{popped_b} ], [ 1, %{none} ]"
         )
         .unwrap();
         let slot = local_slot(destination.local);
@@ -4637,3 +4668,8 @@ impl<'a> Lowerer<'a> {
 /// function around the runtime's separation of a shared buffer, which catches
 /// every panic and so never unwinds.
 const VEC_UNSHARE_SLOW_PATH: &str = "define internal preserve_mostcc void @gos_vec_unshare_slow_path(ptr %v) cold noinline nounwind {\n  call void @gos_rt_vec_unshare(ptr %v)\n  ret void\n}";
+
+/// The cold slow path of a mutation count, kept out of line under the
+/// `preserve_most` convention so the loop around it spills nothing; the
+/// runtime call it makes only advances a count, and never unwinds.
+const VEC_NOTE_MUTATION_SLOW_PATH: &str = "define internal preserve_mostcc void @gos_vec_note_mutation_slow_path(ptr %v) cold noinline nounwind {\n  call void @gos_rt_vec_note_mutation(ptr %v)\n  ret void\n}";

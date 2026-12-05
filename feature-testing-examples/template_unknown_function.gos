@@ -1,0 +1,23 @@
+// A pipeline naming a function the template engine does not define is a
+// parse error naming the function, its line, and its column, in text and
+// HTML templates alike, on every tier.
+use std::{html, text}
+
+struct Page {
+    title: String
+}
+
+fn main() {
+    match text::template::Template::parse("<h1>{{ .title | uper }}</h1>") {
+        Ok(_) => println("text: parsed")
+        Err(e) => println(f"text: {e}")
+    }
+    match html::template::Template::parse("<p>\n{{if .title}}{{ .title | nope }}{{end}}</p>") {
+        Ok(_) => println("html: parsed")
+        Err(e) => println(f"html: {e}")
+    }
+    match text::template::Template::parse("{{ .title | upper }}") {
+        Ok(t) => println(f"known: {t.render(Page { title: "hi" }).unwrap_or("render failed")}")
+        Err(e) => println(f"known: {e}")
+    }
+}

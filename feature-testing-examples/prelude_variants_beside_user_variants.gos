@@ -68,6 +68,6 @@ fn main() {
     println(reply(Reply::Some(4)))
     println(reply(Reply::Ok))
     println(reply(Reply::Err("x")))
-    println(f"{parse("12")} {parse("q")}")
+    println(f"{parse("12"):?} {parse("q"):?}")
     println(f"{imported_nones(10)} {user_somes(5)}")
 }

@@ -1051,7 +1051,7 @@ pub(crate) fn lower_program_full(
         if let Some(body) = bodies_by_name.get(name.as_str()) {
             frames.push(crate::jit_frames::FunctionFrames {
                 id,
-                name: std::sync::Arc::from(name.as_str()),
+                name: std::sync::Arc::from(gossamer_mir::report_name(name.as_str(), tcx)),
                 code_len,
                 unwind: code.create_unwind_info(module.isa()).ok().flatten(),
                 positions: code

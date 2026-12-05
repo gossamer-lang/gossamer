@@ -1,0 +1,14 @@
+// One million small rows: peak RSS is dominated by the per-row header and
+// its buffer.
+fn main() {
+    let n = 1_000_000
+    let mut rows: Vec<Vec<i64>> = Vec::with_capacity(n)
+    for i in 0..n {
+        rows.push(#[i, i + 1])
+    }
+    let mut total = 0
+    for row in rows {
+        total += row[1]
+    }
+    println(total)
+}

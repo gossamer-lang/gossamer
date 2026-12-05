@@ -20,7 +20,8 @@ const SOURCE_VISIBLE_VIA_REWRITE: &[&str] = &[
     "collections::BitSet",
     "encoding::json::Decoder",
     "json::Decoder",
-    // `ECDH_WRAPPERS` / `MLKEM_WRAPPERS` / `SHARED_SECRET_WRAPPERS`: key
+    // `ECDH_WRAPPERS` / `MLKEM_WRAPPERS` / `XWING_WRAPPERS` /
+    // `SHARED_SECRET_WRAPPERS`: key
     // agreement and encapsulation answering a `SharedSecret` written in
     // Gossamer over the runtime's leaves.
     "crypto::ecdh::SharedSecret",
@@ -51,6 +52,14 @@ const SOURCE_VISIBLE_VIA_REWRITE: &[&str] = &[
     "mlkem::encapsulate_768",
     "mlkem::keypair_1024",
     "mlkem::keypair_768",
+    "crypto::xwing::SharedSecret",
+    "crypto::xwing::decapsulate",
+    "crypto::xwing::encapsulate",
+    "crypto::xwing::keypair",
+    "xwing::SharedSecret",
+    "xwing::decapsulate",
+    "xwing::encapsulate",
+    "xwing::keypair",
     // `X509_WRAPPERS`: certificate extensions, a struct written in Gossamer
     // over the runtime's JSON leaf.
     "crypto::x509::Extension",
@@ -371,12 +380,15 @@ fn registry_members_match_manifest() {
 /// run). The resolver never sees these names - the rewrite fires before
 /// resolution - so the three-segment phantom gate cannot reject them.
 const MANIFEST_IMPL_VIA_REWRITE: &[&str] = &[
+    // `MULTIPART_WRAPPERS`: the boundary of a Content-Type header, read in
+    // Gossamer.
+    "http::multipart::boundary",
     // `MAIL_WRAPPERS`: Gossamer wrappers decoding the JSON the runtime
     // parser's `__gos_*_raw` leaves answer.
     "net::mail::parse_address",
     "net::mail::parse_address_list",
-    // `ECDH_WRAPPERS` / `MLKEM_WRAPPERS`: wrap the runtime leaves' bytes in a
-    // `SharedSecret`.
+    // `ECDH_WRAPPERS` / `MLKEM_WRAPPERS` / `XWING_WRAPPERS`: wrap the runtime
+    // leaves' bytes in a `SharedSecret`.
     "crypto::ecdh::p256",
     "crypto::ecdh::p256_keypair",
     "crypto::ecdh::p384",
@@ -389,6 +401,9 @@ const MANIFEST_IMPL_VIA_REWRITE: &[&str] = &[
     "crypto::mlkem::encapsulate_768",
     "crypto::mlkem::keypair_1024",
     "crypto::mlkem::keypair_768",
+    "crypto::xwing::decapsulate",
+    "crypto::xwing::encapsulate",
+    "crypto::xwing::keypair",
     // `X509_WRAPPERS`: issuance takes `extensions:` through Gossamer
     // wrappers over the `__gos_x509_*_raw` leaves.
     "crypto::x509::extensions",

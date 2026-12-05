@@ -96,11 +96,6 @@ pub const NET_URL: StdModule = StdModule {
     summary: "Network URL parsing and component escaping; never use filesystem-path rules.",
     items: &[
         StdItem {
-            name: "Url",
-            kind: StdItemKind::Type,
-            doc: "Parsed URL.",
-        },
-        StdItem {
             name: "query_escape",
             kind: StdItemKind::Function,
             doc: "Percent-encodes a query parameter.",

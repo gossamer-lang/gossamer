@@ -1,0 +1,56 @@
+// A value of a type with `impl Drop` stored through a closure's capture: an
+// `Option`, a `Map`, and a `MutexCell::update`. Each value's `drop` runs once,
+// the same on every tier.
+use std::sync::{AtomicI64, MutexCell}
+
+static DROPS: AtomicI64 = AtomicI64::new(0)
+
+struct Folder {
+    path: String
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = DROPS.fetch_add(1)
+    }
+}
+
+fn fill_option() -> String {
+    let mut found: Option<Folder> = None
+    let fill = || {
+        found = Some(Folder { path: "opt" })
+    }
+    fill()
+    match found {
+        Some(folder) => folder.path
+        None => "none"
+    }
+}
+
+fn fill_map() -> i64 {
+    let mut folders: Map<String, Folder> = {}
+    let fill = || {
+        folders.insert("a", Folder { path: "a" })
+        folders.insert("b", Folder { path: "b" })
+    }
+    fill()
+    folders.len()
+}
+
+fn fill_cell() -> i64 {
+    let registry: MutexCell<Map<String, Folder>> = MutexCell::new({})
+    registry.update(|mut folders| {
+        folders.insert("c", Folder { path: "c" })
+        folders
+    })
+    registry.with(|folders| folders.len())
+}
+
+fn main() {
+    println(f"option {fill_option()}")
+    println(f"drops {DROPS.load()}")
+    println(f"map {fill_map()}")
+    println(f"drops {DROPS.load()}")
+    println(f"cell {fill_cell()}")
+    println(f"drops {DROPS.load()}")
+}

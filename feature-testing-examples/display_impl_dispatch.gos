@@ -65,11 +65,11 @@ fn main() {
     println("{}", tags.join(", "))
     println("{}", tags)
 
-    println("{}", Some(Tagged { id: 6 }))
+    println("{}", #[Some(Tagged { id: 6 })])
     println("{}", (Tagged { id: 7 }, 8))
     println("{}", Holder { tag: Tagged { id: 9 }, count: 10 })
 
-    let mut byname: Map<String, Tagged> = Map::new()
+    let mut byname: Map<String, Tagged> = {}
     byname.insert("a", Tagged { id: 11 })
     println("{}", byname)
 

@@ -55,6 +55,11 @@ pub struct SourceFile {
     /// synthetic import although their span is the program's own text.
     #[serde(default)]
     pub desugared_paths: Vec<NodeId>,
+    /// Each value a plain `{}` placeholder or a lone `println(x)` argument
+    /// renders, keyed by the value expression's id, with the byte offset and
+    /// the text whose insertion there renders it with `{:?}` instead.
+    #[serde(default)]
+    pub display_placeholders: std::collections::BTreeMap<NodeId, (u32, String)>,
 }
 
 /// One `name: value` argument label at a call site.
@@ -89,6 +94,7 @@ impl SourceFile {
             program_end: None,
             named_args: std::collections::HashMap::new(),
             desugared_paths: Vec::new(),
+            display_placeholders: std::collections::BTreeMap::new(),
         }
     }
 }

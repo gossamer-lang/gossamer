@@ -321,19 +321,19 @@ fn builtin_serde_rd_tagged(args: &[Value]) -> RuntimeResult<Value> {
     Ok(Value::Int(i64::try_from(chosen).unwrap_or(0)))
 }
 
+fn new_writer() -> gossamer_runtime::c_abi::typed_serde::SerdeWriter {
+    gossamer_runtime::c_abi::typed_serde::SerdeWriter::with_bytes(Vec::with_capacity(
+        gossamer_runtime::c_abi::typed_serde::SERDE_WRITER_CAPACITY,
+    ))
+}
+
 fn builtin_serde_wr_new(_args: &[Value]) -> RuntimeResult<Value> {
     let mut handles = SERDE_HANDLES.lock();
     let slot = if let Some(free) = handles.writers.iter().position(Option::is_none) {
-        handles.writers[free] = Some(gossamer_runtime::c_abi::typed_serde::SerdeWriter {
-            bytes: Vec::with_capacity(gossamer_runtime::c_abi::typed_serde::SERDE_WRITER_CAPACITY),
-            non_finite: None,
-        });
+        handles.writers[free] = Some(new_writer());
         free
     } else {
-        handles.writers.push(Some(gossamer_runtime::c_abi::typed_serde::SerdeWriter {
-            bytes: Vec::with_capacity(gossamer_runtime::c_abi::typed_serde::SERDE_WRITER_CAPACITY),
-            non_finite: None,
-        }));
+        handles.writers.push(Some(new_writer()));
         handles.writers.len() - 1
     };
     Ok(serde_handle(slot))
@@ -425,14 +425,61 @@ fn builtin_serde_wr_finish_toml(args: &[Value]) -> RuntimeResult<Value> {
 }
 
 fn builtin_serde_wr_raw(args: &[Value]) -> RuntimeResult<Value> {
-    let text = serde_text(args, 1).to_owned();
+    let text = serde_text(args, 1);
+    with_writer(args, |out| out.extend_from_slice(text.as_bytes()));
+    Ok(Value::Unit)
+}
+
+fn builtin_serde_wr_text(args: &[Value]) -> RuntimeResult<Value> {
+    let text = serde_text(args, 1);
     with_writer(args, |out| out.extend_from_slice(text.as_bytes()));
     Ok(Value::Unit)
 }
 
 fn builtin_serde_wr_key(args: &[Value]) -> RuntimeResult<Value> {
-    let text = serde_text(args, 1).to_owned();
+    let text = serde_text(args, 1);
     with_writer(args, |out| json_std::typed::write_key(out, text.as_bytes()));
+    Ok(Value::Unit)
+}
+
+/// `wr_map_begin(w, m)`: the map's keys, in the order `keys()` answers them,
+/// held by the writer for the walk.
+fn builtin_serde_wr_map_begin(args: &[Value]) -> RuntimeResult<Value> {
+    let keys = match args.get(1) {
+        Some(map) => builtin_map_keys(std::slice::from_ref(map))?,
+        None => Value::Unit,
+    };
+    let mut count = 0;
+    with_writer_state(args, |writer| {
+        let texts: &[Value] = match &keys {
+            Value::Array(keys) => keys,
+            _ => &[],
+        };
+        count = writer.begin_map(texts.iter().map(|key| as_str(key).unwrap_or("").as_bytes()));
+    });
+    Ok(Value::Int(i64::try_from(count).unwrap_or(0)))
+}
+
+/// `wr_map_entry(w, m, i)`: `m.get(key)` for the walk's key at `i`, writing
+/// the key and `:` when the map holds it.
+fn builtin_serde_wr_map_entry(args: &[Value]) -> RuntimeResult<Value> {
+    let index = serde_index(args, 2);
+    let mut key = None;
+    with_writer_state(args, |writer| {
+        key = Some(SmolStr::from(&*String::from_utf8_lossy(writer.map_key(index))));
+    });
+    let (Some(map), Some(key)) = (args.get(1), key) else {
+        return Ok(none_variant());
+    };
+    let value = builtin_map_get(&[map.clone(), Value::String(key)])?;
+    if !matches!(&value, Value::Variant(variant) if variant.name == "None") {
+        with_writer_state(args, |writer| writer.write_map_key(index));
+    }
+    Ok(value)
+}
+
+fn builtin_serde_wr_map_end(args: &[Value]) -> RuntimeResult<Value> {
+    with_writer_state(args, gossamer_runtime::c_abi::typed_serde::SerdeWriter::end_map);
     Ok(Value::Unit)
 }
 
@@ -558,7 +605,7 @@ fn builtin_serde_wr_char(args: &[Value]) -> RuntimeResult<Value> {
 }
 
 fn builtin_serde_wr_str(args: &[Value]) -> RuntimeResult<Value> {
-    let text = serde_text(args, 1).to_owned();
+    let text = serde_text(args, 1);
     with_writer(args, |out| {
         out.push(b'"');
         gossamer_runtime::c_abi::json_escape::json_escape_into(text.as_bytes(), out);
@@ -634,9 +681,13 @@ const SERDE_BUILTINS: &[(&str, SerdeBuiltin)] = &[
     ("__gos_serde_wr_json", builtin_serde_wr_json),
     ("__gos_serde_wr_key", builtin_serde_wr_key),
     ("__gos_serde_wr_new", builtin_serde_wr_new),
+    ("__gos_serde_wr_map_begin", builtin_serde_wr_map_begin),
+    ("__gos_serde_wr_map_end", builtin_serde_wr_map_end),
+    ("__gos_serde_wr_map_entry", builtin_serde_wr_map_entry),
     ("__gos_serde_wr_raw", builtin_serde_wr_raw),
     ("__gos_serde_wr_sep", builtin_serde_wr_sep),
     ("__gos_serde_wr_str", builtin_serde_wr_str),
+    ("__gos_serde_wr_text", builtin_serde_wr_text),
     ("__gos_serde_wr_u128", builtin_serde_wr_u128),
     ("__gos_serde_wr_u64", builtin_serde_wr_u64),
 ];

@@ -3,8 +3,7 @@
 // reads the same values: literals, field reads and writes, destructuring
 // loops, zip and unzip, map iteration, sorting, hashing and ordering as map
 // and set keys, serde, channels, deques, heaps, and `&mut` to an element.
-use std::encoding::json
-use std::sync::channel
+use {std::encoding::json, std::sync::channel}
 
 fn swap(p: (i32, i32)) -> (i32, i32) { (p.1, p.0) }
 
@@ -42,14 +41,14 @@ fn main() {
     println(f"{sorted} {sorted.contains((1, -2))} {sorted == zipped}")
     sorted.sort_by_key(|p| p.1)
     println(sorted)
-    let mut m: Map<i32, u8> = Map::new()
+    let mut m: Map<i32, u8> = {}
     m[5] = 1
     m[-3] = 2
     let mut es: Vec<(i32, u8)> = m.iter().collect()
     es.sort()
     println(es)
     for (k, v) in m { if k < 0 { println(f"{k} {v}") } }
-    let mut counts: Map<(u8, u8), i64> = Map::new()
+    let mut counts: Map<(u8, u8), i64> = {}
     counts.inc((1, 2))
     counts.inc((1, 2))
     println(counts)
@@ -61,7 +60,7 @@ fn main() {
     println(f"{text} {back == ps}")
     let a: Option<i32> = Some(4)
     let b: Option<i32> = Some(-4)
-    println(a.zip(b))
+    println("{:?}", a.zip(b))
     let firsts: Vec<i32> = ps.map(|p| p.0)
     println(firsts)
     let cs: Vec<(char, char)> = #[('a', 'b'), ('c', 'd')]
@@ -75,7 +74,7 @@ fn main() {
     let mut h = MinHeap::new()
     h.push((3 as i32, 1 as i32))
     h.push((1 as i32, 9 as i32))
-    println(h.pop())
+    println("{:?}", h.pop())
     more()
     println(churn(50))
 }
@@ -96,7 +95,7 @@ fn more() {
     println(z)
     let a, b = z.unzip()
     println(f"{a} {b}")
-    let mut m: Map<i32, i32> = Map::new()
+    let mut m: Map<i32, i32> = {}
     m[1] = -1
     m[2] = -2
     let mut es: Vec<(i32, i32)> = m.iter().collect()
@@ -129,7 +128,7 @@ fn more() {
     let mut t: (i32, i32) = (1, 2)
     bump32(&mut t.1)
     println(t)
-    let mut hs: Map<(i32, i32), Vec<i64>> = Map::new()
+    let mut hs: Map<(i32, i32), Vec<i64>> = {}
     hs[(1, 2)] = #[1]
     hs[(1, 2)].push(2)
     println(hs)
@@ -141,7 +140,7 @@ fn more() {
     let opt: Option<(i32, i32)> = Some((4, 5))
     if let Some((x, y)) = opt { println(x + y) }
     let found = ps.find(|p| p.1 > 10)
-    println(found)
+    println("{:?}", found)
     let pos = ps.position(|p| p.0 == 6)
-    println(pos)
+    println("{:?}", pos)
 }

@@ -17,9 +17,9 @@ fn total(xs: [Option<i64>]) -> i64 {
 fn main() {
     let present: Option<i64> = Some(12)
     let absent: Option<i64> = None
-    println(Some(present).flatten())
+    println("{:?}", Some(present).flatten())
     let nested: Option<Option<String>> = Some(Some("deep"))
-    println(nested.flatten())
+    println("{:?}", nested.flatten())
     println(present.iter())
     println(absent.iter())
     let named: Option<String> = Some("kiwi")
@@ -31,6 +31,6 @@ fn main() {
     let text = "alpha\nbeta\ngamma"
     let lines = text.lines()
     println(lines.len())
-    text.lines() |> |v| iter::for_each(v, |line| println(f"line {line}"))
+    text.lines().for_each(|line| println(f"line {line}"))
     println(text.to_uppercase().trim())
 }

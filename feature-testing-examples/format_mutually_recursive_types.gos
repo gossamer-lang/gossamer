@@ -69,7 +69,7 @@ fn main() {
     let many = #[Expr::Lit(4), Expr::Star]
     println("{}", many)
     println("{:?}", many)
-    println("{}", Some(Chain::Link(9, Chain::End)))
+    println("{:?}", Some(Chain::Link(9, Chain::End)))
 
     // The walks run hot, so the tree the rendering reads is the tree the
     // traversal answers for on every tier.

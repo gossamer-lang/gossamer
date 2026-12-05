@@ -177,7 +177,7 @@ fn a_written_cmp_reaches_the_sites_that_can_read_it() {
             (
                 "a sequence orders on demand, through the type's own cmp",
                 &format!(
-                    "{ordered}fn main() {{ let mut v = #[P {{ x: 1 }}]\n v.sort()\n println(\"{{}}\", v.min()) }}\n"
+                    "{ordered}fn main() {{ let mut v = #[P {{ x: 1 }}]\n v.sort()\n println(\"{{:?}}\", v.min()) }}\n"
                 ),
                 Expect::Accept,
             ),
@@ -239,7 +239,7 @@ fn a_value_with_no_order_is_never_ordered() {
             ),
             (
                 "the least of a sequence of JSON values is not defined",
-                "use std::encoding::json\nfn main() { let v = #[json::parse(\"2\").unwrap()]\n println(\"{}\", v.min()) }\n",
+                "use std::encoding::json\nfn main() { let v = #[json::parse(\"2\").unwrap()]\n println(\"{:?}\", v.min()) }\n",
                 Expect::Reject("GT0123"),
             ),
             (

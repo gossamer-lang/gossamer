@@ -2,8 +2,7 @@
 // against the argument types that render, plus the template shapes that
 // decide how a line is assembled.
 
-use std::collections::{BTreeMap, BTreeSet, Deque, MaxHeap, MinHeap, Queue, Stack}
-use std::errors
+use {std::collections::{BTreeMap, BTreeSet, Deque, MaxHeap, MinHeap, Queue, Stack}, std::errors}
 
 struct Account { owner: String, balance: i64 }
 struct Wrapper(i64, f64)
@@ -94,8 +93,8 @@ fn main() {
     println("{} {:?}", queue, queue)
     println("{} {:?}", stack, stack)
     println("{} {:?}", minh, maxh)
-    println("{} {:?}", some, none)
-    println("{} {:?}", ok, err)
+    println("{:?} {:?}", some, none)
+    println("{:?} {:?}", ok, err)
     println("{} {:?}", dyn_value, dyn_value)
     println("{}", wrapped)
     println("{}", wrapped.message())
@@ -110,7 +109,7 @@ fn main() {
     println("{} {:?}", tagged, tagged)
     println("{} {:?}", marked, marked)
     println("{} {:?}", #[tagged], #[marked])
-    println("{} {:?}", Some(tagged), Some(marked))
+    println("{} {:?}", #[Some(tagged)], Some(marked))
     println("{} {:?}", (tagged, 1), (marked, 1))
 
     // ---- template shapes

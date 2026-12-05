@@ -1,0 +1,26 @@
+// A function with a `defer` pops a heap of structs: the pop lowered inline
+// branches to a call that the defer turns into an `invoke`, and the `phi` that
+// joins the two paths names the block the call resumes in.
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Node {
+    cost: i64
+    id: i64
+}
+
+fn drain(n: i64) -> i64 {
+    defer println("done")
+    let mut heap = MinHeap::new()
+    for i in 0..n {
+        heap.push(Node { cost: (i * 7) % 5, id: i })
+    }
+    let mut total = 0
+    while let Some(node) = heap.pop() {
+        total += node.cost * node.id
+    }
+    total
+}
+
+fn main() {
+    println(drain(10))
+}

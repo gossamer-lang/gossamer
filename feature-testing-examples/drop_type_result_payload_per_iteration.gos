@@ -1,0 +1,69 @@
+// A Drop value taken out of a function's Result with `?` is dropped at the
+// end of the loop iteration that took it, before the next iteration starts,
+// on every tier.
+
+use std::errors
+
+enum V { Null, Int(i64), Text(String) }
+
+struct C {
+    h: i64
+}
+
+impl Drop for C {
+    fn drop(&mut self) { println(f"drop {self.h}") }
+}
+
+struct R {
+    h: i64
+    c: Option<C> = None
+}
+
+fn raw(h: i64, sql: String, p: i64) -> i64 { h + sql.len() + p }
+
+fn bind(params: [V]) -> i64 {
+    let mut n = 0
+    for v in params {
+        match v {
+            V::Null => n += 1
+            V::Int(k) => n += k
+            V::Text(s) => n += s.len()
+        }
+    }
+    n
+}
+
+impl C {
+    fn query(&mut self, sql: String, params: [V]) -> Result<R, errors::Error> {
+        let h = raw(self.h, sql, bind(params))
+        if h < 0 { return Err(errors::new("bad")) }
+        Ok(R { h, c: Some(*self) })
+    }
+}
+
+struct P {
+    n: i64
+}
+
+impl P {
+    fn acquire(&self, i: i64) -> Result<C, errors::Error> { Ok(C { h: i }) }
+}
+
+fn run() -> Result<(), errors::Error> {
+    let pool = P { n: 0 }
+    for i in 0..3 {
+        println(f"top {i}")
+        let mut db = pool.acquire(i)?
+        let mut rows = db.query("SELECT", [])?
+        println(f"{i}: queried")
+    }
+    println("loop done")
+    Ok(())
+}
+
+fn main() {
+    match run() {
+        Ok(()) => println("done")
+        Err(e) => println("error: {}", e)
+    }
+}

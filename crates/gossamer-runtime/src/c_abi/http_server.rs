@@ -982,7 +982,7 @@ fn build_server_config_from_pem(
 ) -> Result<std::sync::Arc<rustls::ServerConfig>, String> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls_provider::install_default();
     let certs = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("parse certificate PEM: {e}"))?;
@@ -993,7 +993,7 @@ fn build_server_config_from_pem(
         .next()
         .ok_or_else(|| "no private key in PEM".to_string())?
         .map_err(|e| format!("parse key PEM: {e}"))?;
-    let config = rustls::ServerConfig::builder()
+    let config = crate::tls_provider::server_builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("build server config: {e}"))?;

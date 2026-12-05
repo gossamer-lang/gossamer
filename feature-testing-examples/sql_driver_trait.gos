@@ -99,7 +99,7 @@ impl sql::Driver for Ledger {
     }
 
     fn columns(&self, rows: LedgerRows) -> Vec<String> {
-        #["id", "name"]
+        #["id", "name", "odd"]
     }
 
     fn next_row(&self, rows: &mut LedgerRows) -> Result<Option<Vec<sql::Value>>, errors::Error> {
@@ -111,7 +111,7 @@ impl sql::Driver for Ledger {
         }
         let name = rows.names[rows.next]
         rows.next += 1
-        Ok(Some(#[sql::Value::Int(rows.next), sql::Value::Text(name)]))
+        Ok(Some(#[sql::Value::Int(rows.next), sql::Value::Text(name), sql::Value::Bool(rows.next % 2 != 0)]))
     }
 
     fn begin(&self, conn: &mut LedgerConn, iso: sql::IsolationLevel) -> Result<(), errors::Error> {
@@ -174,7 +174,7 @@ fn names(db: &mut sql::Conn) -> Result<String, errors::Error> {
     let mut out: Vec<String> = #[]
     let mut rows = db.query("SELECT", [])?
     while let Some(row) = rows.next_row()? {
-        out.push(f"{row.get_i64("id")?}:{row.get_text("name")?}")
+        out.push(f"{row.get_i64("id")?}:{row.get_text("name")?}:{row.get_bool("odd")?}")
     }
     rows.close()?
     Ok(out.join(" "))

@@ -277,6 +277,7 @@ pub mod desc_format;
 pub mod dynamic;
 pub mod encoding;
 pub mod errors;
+pub mod exclusive;
 pub mod exec;
 pub mod exit_hooks;
 pub mod fd;

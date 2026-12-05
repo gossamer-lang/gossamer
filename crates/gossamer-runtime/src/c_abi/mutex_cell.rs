@@ -3,12 +3,10 @@
 //! Runtime support for `std::sync::MutexCell` - a value one goroutine
 //! publishes and any number reach under a lock.
 //!
-//! The handle is an opaque heap `Box<GosMutexCell>`; compiled tiers carry
-//! the pointer as an `i64`, and the MIR receiver-kind dispatch tags a
-//! constructor result `sync::MutexCell` so method calls route here. The
-//! handle outlives every goroutine that captured it and is never freed,
-//! matching the other long-lived synchronisation handles (`sync::Map`,
-//! `sync::Once`, `sync::RwLock`).
+//! The handle is a counted managed node; compiled tiers carry the pointer as
+//! an `i64`, and the MIR receiver-kind dispatch tags a constructor result
+//! `sync::MutexCell` so method calls route here. When its last reference
+//! goes, it gives back its share of a boxed value.
 //!
 //! The guarded payload is one word: a scalar, or the handle a `String`,
 //! `Vec`, `Map`, or `Set` is carried by. Every read and every write goes
@@ -55,6 +53,20 @@ pub struct GosMutexCell {
     /// Goroutine that most recently published an update, so the race
     /// detector records a happens-before edge into the next reader.
     last_release_gid: AtomicI64,
+    /// Whether the guarded word is a boxed value (a `Vec` holding it) the
+    /// cell holds a share of, rather than a scalar.
+    boxed: bool,
+}
+
+impl Drop for GosMutexCell {
+    fn drop(&mut self) {
+        if self.boxed {
+            let value = *self.inner.get_mut();
+            // SAFETY: the cell's last reference is going, and the share of
+            // the boxed value it held goes with it.
+            unsafe { super::map::gos_rt_vec_free(value as *mut super::vec::GosVec) };
+        }
+    }
 }
 
 super::rc::managed_handle!(GosMutexCell);
@@ -80,6 +92,7 @@ pub extern "C" fn gos_rt_mutex_cell_new(value: i64) -> *mut GosMutexCell {
         super::rc::alloc_managed(GosMutexCell {
             inner: parking_lot::Mutex::new(value),
             last_release_gid: AtomicI64::new(-1),
+            boxed: false,
         })
     })
 }
@@ -209,6 +222,7 @@ pub unsafe extern "C" fn gos_rt_mutex_cell_box_new(
         super::rc::alloc_managed(GosMutexCell {
             inner: parking_lot::Mutex::new(boxed as i64),
             last_release_gid: AtomicI64::new(-1),
+            boxed: true,
         })
     })
 }

@@ -45,7 +45,6 @@ pub use descriptor::{
     element_render_descriptor, json_descriptor, ordering_descriptor, render_descriptor,
     repl_render_descriptor,
 };
-pub(crate) use native::native_vec_struct_to_array;
 pub use native::{
     NativeEnumOwner, NativeEnumShape, NativeFieldKind, NativeFieldPlacement, NativeStructShape,
     NativeVariantShape, native_enum_disc, native_enum_field, native_enum_field_consume,
@@ -54,6 +53,7 @@ pub use native::{
     registry_stats_for_test,
 };
 use native::{RegistryEntry, register_heap, take_heap};
+pub(crate) use native::{is_sync_handle_def, native_vec_struct_to_array};
 use render::repr_value;
 pub use render::uint_leaves;
 pub(crate) use render::{
@@ -2170,6 +2170,10 @@ fn call_builtin_with_cells(
     args: Vec<Value>,
     builtin: impl FnOnce(&[Value]) -> RuntimeResult<Value>,
 ) -> (RuntimeResult<Value>, Vec<Value>) {
+    if builtin_names_a_binding(name) {
+        let answer = builtin(&args);
+        return (answer, args);
+    }
     if !builtin_writes_through_mut_ref(name) {
         let args = unwrap_mut_cells(args);
         let answer = builtin(&args);
@@ -2201,6 +2205,12 @@ fn call_builtin_with_cells(
         }
     }
     (answer, args)
+}
+
+/// Whether the builtin `name` takes a binding's cell itself, as the identity
+/// of the binding rather than as the value it holds.
+fn builtin_names_a_binding(name: &str) -> bool {
+    matches!(name, "__gos_vec_excl_begin" | "__gos_vec_excl_check")
 }
 
 /// Whether the builtin `name` mutates through a `&mut` parameter.

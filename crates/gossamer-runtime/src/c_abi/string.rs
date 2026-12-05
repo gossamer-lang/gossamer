@@ -1337,6 +1337,13 @@ pub(crate) fn alloc_ascii_cstring(bytes: &[u8]) -> *mut c_char {
 /// from within its content.
 #[inline]
 pub(crate) unsafe fn alloc_slice_cstring(source: *const c_char, bytes: &[u8]) -> *mut c_char {
+    // One ASCII byte is valid text whatever the source holds, so it is the
+    // static string for that byte.
+    if let [byte] = bytes
+        && let Some(literal) = ascii_string(*byte)
+    {
+        return literal;
+    }
     // SAFETY: this `unsafe fn`'s caller passes `source` null or live, which the probe accepts.
     if unsafe { typed_str_is_ascii(source) } {
         return alloc_ascii_cstring(bytes);

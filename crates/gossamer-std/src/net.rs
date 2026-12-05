@@ -714,10 +714,7 @@ fn tls_client_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("ring provider supports default protocol versions")
+        let config = gossamer_runtime::tls_provider::client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         Arc::new(config)
@@ -731,10 +728,8 @@ fn tls_client_config() -> Arc<rustls::ClientConfig> {
 /// against the presented key but skips chain and hostname checks.
 fn tls_client_config_insecure() -> Arc<rustls::ClientConfig> {
     static CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .expect("ring provider supports default protocol versions")
+        let provider = gossamer_runtime::tls_provider::provider();
+        let config = gossamer_runtime::tls_provider::client_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertVerify(provider)))
             .with_no_client_auth();
@@ -760,10 +755,7 @@ fn tls_client_config_identity(
     }
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
         .map_err(|e| fail(format!("parse client key: {e}")))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| fail(format!("protocol versions: {e}")))?
+    let config = gossamer_runtime::tls_provider::client_builder()
         .with_root_certificates(roots)
         .with_client_auth_cert(certs, key)
         .map_err(|e| fail(format!("client identity: {e}")))?;
@@ -775,10 +767,7 @@ fn tls_client_config_identity(
 /// public roots (PostgreSQL `sslmode=verify-full` against a private CA).
 fn tls_client_config_ca(ca_pem: &[u8]) -> Result<Arc<rustls::ClientConfig>, IoError> {
     let roots = ca_root_store(ca_pem)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("ring provider supports default protocol versions")
+    let config = gossamer_runtime::tls_provider::client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(config))

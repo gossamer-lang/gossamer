@@ -93,7 +93,7 @@ fn par_reduce_is_deterministic_at_every_worker_count_too() {
 #[test]
 fn par_min_and_par_max_answer_none_for_an_empty_input() {
     let out = on_every_tier(
-        "fn main() { let xs: Vec<i64> = #[]\n println(\"{} {}\", xs.par_min(), xs.par_max()) }",
+        "fn main() { let xs: Vec<i64> = #[]\n println(\"{:?} {:?}\", xs.par_min(), xs.par_max()) }",
     );
     assert_eq!(out, "None None");
 }

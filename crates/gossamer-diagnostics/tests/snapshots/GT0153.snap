@@ -1,0 +1,13 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+assertion_line: 86
+expression: rendered
+---
+--- plain ---
+error[GT0153]: A call passes `&mut` to an element of a binding (`&mut grid[i]`, - here
+--- framed ---
+error[GT0153]: A call passes `&mut` to an element of a binding (`&mut grid[i]`,
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here
