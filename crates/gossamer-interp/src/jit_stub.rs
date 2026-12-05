@@ -83,6 +83,8 @@ pub enum JitKind {
     NativeVecVecI64,
     /// `U8Vec` byte-buffer handle, marshalled by copy-in / copy-back.
     U8VecHandle,
+    /// A `sync::Mutex` parameter: the runtime lock the VM value shares.
+    MutexHandle,
     /// A 2-element tuple RETURN of scalars / heap enums; payload is the
     /// per-element decode kind. Return-only.
     TupleReturn(TupleElems),
