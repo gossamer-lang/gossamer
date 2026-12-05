@@ -583,9 +583,14 @@ pub unsafe extern "C" fn gos_rt_fs_open_options_open(h: i64, path: *const c_char
         };
         // SAFETY: `path` is a String argument from compiled code, null or a live string body for the whole call.
         let p = unsafe { crate::c_abi::gos_str_arg_string(path) };
-        let open = apply_open_options(&opts.lock());
+        let (open, read, append) = {
+            let opts = opts.lock();
+            (apply_open_options(&opts), opts.read, opts.append)
+        };
         let context = p.clone();
-        match crate::sched_global::run_blocking("fs-open-options", move || open.open(p)) {
+        match crate::sched_global::run_blocking("fs-open-options", move || {
+            crate::file_lock::open(&open, read, append, p)
+        }) {
             Ok(Ok(file)) => gos_rt_result_new(0, insert_file(file)),
             Ok(Err(e)) => fs_io_err(&e, &context),
             Err(e) => fs_err(&e),
