@@ -1,0 +1,60 @@
+// `json::encode` of a `String`-keyed map walks the map's own entries in key
+// byte order, whatever its values hold, writes every key escaped as a string
+// is, and leaves the map as it was, so the program reads every entry after.
+use std::encoding::{json, toml, yaml}
+
+struct Point {
+    x: f64
+    y: f64
+}
+
+struct Blob {
+    data: Map<String, Vec<u8>>
+}
+
+struct Holder {
+    name: String
+    tags: Map<String, (i64, bool)>
+    empty: Map<String, i64>
+}
+
+fn main() {
+    let ints = { "b": 2, "a": 1, "ab": 3, "": 0, "B": 4 }
+    let floats = { "half": 0.5, "whole": 3.0, "tiny": 1e-7, "big": 1e21 }
+    let texts = { "q\"uote": "a\\b", "tag<": "</script>", "é": "ü", "\u{1}": "\t" }
+    let flags = { "yes": true, "no": false }
+    let lists = { "one": #[1], "two": #[2, 3], "none": #[] }
+    let bytes: Map<String, Vec<u8>> = { "b": #[2, 3], "a": #[1] }
+    let points = { "p": Point { x: 1.5, y: -2.0 }, "o": Point { x: 0.0, y: 0.0 } }
+    let pairs = { "1": (1, true), "2": (-7, false) }
+    let options = { "some": Some(4), "none": None }
+    let nested = { "outer": { "z": { "k": 1 }, "a": {} }, "e": {} }
+    let holders = #[
+        Holder { name: "first", tags: { "x": (1, true) }, empty: {} }
+        Holder { name: "second", tags: { "y": (2, false), "w": (3, true) }, empty: {} }
+    ]
+    for _ in 0..2 {
+        println(json::encode(ints).unwrap())
+        println(json::encode(floats).unwrap())
+        println(json::encode(texts).unwrap())
+        println(json::encode(flags).unwrap())
+        println(json::encode(lists).unwrap())
+        println(json::encode(Blob { data: bytes }).unwrap())
+        println(json::encode(points).unwrap())
+        println(json::encode(pairs).unwrap())
+        println(json::encode(options).unwrap())
+        println(json::encode(nested).unwrap())
+        println(json::encode(holders).unwrap())
+    }
+    let missing: Option<i64> = None
+    println(json::encode(#[Some(4), None]).unwrap())
+    println(json::encode((1, Some("x"), missing)).unwrap())
+    println(json::encode((1, None)).unwrap())
+    println(yaml::encode(#[Some(1), None]).unwrap())
+    println(json::encode_pretty(nested).unwrap())
+    println(yaml::encode(pairs).unwrap())
+    println(toml::encode(ints).unwrap())
+    println(f"{ints["ab"]} {floats["big"]} {texts["é"]} {lists["two"]} {bytes["b"]}")
+    println(f"{points["p"].y} {pairs["2"].0} {options["some"]:?} {nested["outer"]["z"]["k"]}")
+    println(f"{holders[1].tags["w"].1} {holders[0].name}")
+}

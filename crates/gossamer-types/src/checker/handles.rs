@@ -35,7 +35,7 @@ pub(super) fn stdlib_handle_by_path(segments: &[&str]) -> Option<(u32, &'static 
     let last = *segments.last()?;
     let written = segments.strip_prefix(&["std"]).unwrap_or(segments);
     PURE_HANDLES.iter().find_map(|(offset, name, ctors)| {
-        let (module, tail) = name.split_once("::")?;
+        let (module, tail) = name.rsplit_once("::")?;
         if tail != last {
             return None;
         }

@@ -20,12 +20,12 @@ fn main() {
     for v in #[0, 255, 256, -1, 7] {
         println(narrow(v))
     }
-    println(f"{to_i8(-128)} {to_i8(-129)} {to_i8(127)} {to_i8(128)}")
+    println(f"{to_i8(-128):?} {to_i8(-129):?} {to_i8(127):?} {to_i8(128):?}")
     let big: u64 = 18_446_744_073_709_551_615
     let as_i64: Result<i64, errors::Error> = big.try_into()
     let small: u8 = 200
     let widened: Result<i64, errors::Error> = small.try_into()
     let neg: i32 = -5
     let unsigned: Result<u64, errors::Error> = neg.try_into()
-    println(f"{as_i64.is_err()} {widened} {unsigned.is_err()}")
+    println(f"{as_i64.is_err()} {widened:?} {unsigned.is_err()}")
 }

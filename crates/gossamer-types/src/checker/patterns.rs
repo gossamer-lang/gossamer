@@ -138,98 +138,10 @@ impl TypeChecker<'_> {
         // the method's receiver - `.iter()` and friends always
         // produce the receiver's element type, regardless of which
         // wrapper they technically return.
-        let derived = {
-            let starting = self.infer.resolve(self.tcx, iter_ty);
-            let is_var = matches!(self.tcx.kind(starting), Some(TyKind::Var(_)));
-            let starting = if is_var {
-                // Only `.iter()` / `.into_iter()` produce the receiver's
-                // element type. Other methods (`m.get_or(k, d)`,
-                // `m.values()`) return a different shape, so falling back to
-                // the receiver there would derive the wrong element type.
-                if let ExprKind::MethodCall { receiver, name, .. } = &iter.kind
-                    && matches!(name.name.as_str(), "iter" | "into_iter")
-                {
-                    let recv_ty = self.check_expr(receiver);
-                    self.infer.resolve(self.tcx, recv_ty)
-                } else {
-                    starting
-                }
-            } else {
-                starting
-            };
-            let mut cur = starting;
-            loop {
-                match self.tcx.kind_of(cur).clone() {
-                    TyKind::Ref { inner, mutability } => {
-                        // Resolve the referent first: a `&mut` to a container
-                        // whose element type is still being inferred would
-                        // otherwise read as an opaque variable and leave the
-                        // loop binding untyped.
-                        let inner = self.infer.resolve(self.tcx, inner);
-                        match self.tcx.kind_of(inner).clone() {
-                            TyKind::Array { elem, .. }
-                            | TyKind::Slice(elem)
-                            | TyKind::Vec(elem) => {
-                                // A shared borrow yields the same element binding
-                                // the owned sequence does; only `&mut` keeps the
-                                // reference, which is what carries a write through
-                                // to the source.
-                                if mutability == crate::Mutbl::Not {
-                                    break Some(elem);
-                                }
-                                break Some(self.tcx.intern(TyKind::Ref {
-                                    mutability,
-                                    inner: elem,
-                                }));
-                            }
-                            TyKind::Tuple(elems) => {
-                                let Some(elem) = elems.first().copied() else {
-                                    break None;
-                                };
-                                break Some(self.tcx.intern(TyKind::Ref {
-                                    mutability,
-                                    inner: elem,
-                                }));
-                            }
-                            _ => cur = inner,
-                        }
-                    }
-                    TyKind::Array { elem, .. }
-                    | TyKind::Slice(elem)
-                    | TyKind::Vec(elem)
-                    | TyKind::Iterator(elem)
-                    | TyKind::Range(elem) => {
-                        break Some(elem);
-                    }
-                    TyKind::String => break Some(self.tcx.char_ty()),
-                    // A `Set` / `BTreeSet` walked directly yields its elements,
-                    // the same values its `iter()` cursor hands over.
-                    TyKind::Adt { def, substs }
-                        if matches!(def.local, HASH_SET_DEF_LOCAL | BTREE_SET_DEF_LOCAL) =>
-                    {
-                        let Some(elem) = substs.types().first().copied() else {
-                            break None;
-                        };
-                        break Some(self.infer.resolve(self.tcx, elem));
-                    }
-                    // A map walked directly yields the same `(key, value)`
-                    // pair its `iter()` cursor does, so a bare `for (k, v) in
-                    // m` binds the map's own key and value types.
-                    TyKind::HashMap { key, value, .. } => {
-                        let key = self.infer.resolve(self.tcx, key);
-                        let value = self.infer.resolve(self.tcx, value);
-                        break Some(self.tcx.intern(TyKind::Tuple(vec![key, value])));
-                    }
-                    TyKind::Tuple(elems) => {
-                        let Some(elem) = elems.first().copied() else {
-                            break None;
-                        };
-                        break Some(elem);
-                    }
-                    _ => break None,
-                }
-            }
-        };
+        let derived = self.for_element_ty(iter, iter_ty);
+        if derived.is_none() {
+            self.reject_non_sequence_iteration(iter_ty, iter.span);
+        }
         let pat_ty = match derived {
             Some(t) => {
                 let p = self.type_of_pattern(pattern);
@@ -373,6 +285,139 @@ impl TypeChecker<'_> {
         };
         let name = name.to_string();
         self.emit(TypeError::IterableWrapper { name, taken }, span);
+    }
+
+    /// The type a `for` loop over `iter` binds each turn, when its type names
+    /// one: a sequence's element, a range's integer, a map's `(key, value)`
+    /// pair, a set's element, or a string's `char`.
+    fn for_element_ty(&mut self, iter: &Expr, iter_ty: Ty) -> Option<Ty> {
+        let starting = self.infer.resolve(self.tcx, iter_ty);
+        let is_var = matches!(self.tcx.kind(starting), Some(TyKind::Var(_)));
+        let starting = if is_var {
+            // Only `.iter()` / `.into_iter()` produce the receiver's
+            // element type. Other methods (`m.get_or(k, d)`,
+            // `m.values()`) return a different shape, so falling back to
+            // the receiver there would derive the wrong element type.
+            if let ExprKind::MethodCall { receiver, name, .. } = &iter.kind
+                && matches!(name.name.as_str(), "iter" | "into_iter")
+            {
+                let recv_ty = self.check_expr(receiver);
+                self.infer.resolve(self.tcx, recv_ty)
+            } else {
+                starting
+            }
+        } else {
+            starting
+        };
+        let mut cur = starting;
+        loop {
+            match self.tcx.kind_of(cur).clone() {
+                TyKind::Ref { inner, mutability } => {
+                    // Resolve the referent first: a `&mut` to a container
+                    // whose element type is still being inferred would
+                    // otherwise read as an opaque variable and leave the
+                    // loop binding untyped.
+                    let inner = self.infer.resolve(self.tcx, inner);
+                    match self.tcx.kind_of(inner).clone() {
+                        TyKind::Array { elem, .. } | TyKind::Slice(elem) | TyKind::Vec(elem) => {
+                            // A shared borrow yields the same element binding
+                            // the owned sequence does; only `&mut` keeps the
+                            // reference, which is what carries a write through
+                            // to the source.
+                            if mutability == crate::Mutbl::Not {
+                                break Some(elem);
+                            }
+                            break Some(self.tcx.intern(TyKind::Ref {
+                                mutability,
+                                inner: elem,
+                            }));
+                        }
+                        TyKind::Tuple(elems) => {
+                            let Some(elem) = elems.first().copied() else {
+                                break None;
+                            };
+                            break Some(self.tcx.intern(TyKind::Ref {
+                                mutability,
+                                inner: elem,
+                            }));
+                        }
+                        _ => cur = inner,
+                    }
+                }
+                TyKind::Array { elem, .. }
+                | TyKind::Slice(elem)
+                | TyKind::Vec(elem)
+                | TyKind::Iterator(elem)
+                | TyKind::Range(elem) => {
+                    break Some(elem);
+                }
+                TyKind::String => break Some(self.tcx.char_ty()),
+                // A `Set` / `BTreeSet` walked directly yields its elements,
+                // the same values its `iter()` cursor hands over.
+                TyKind::Adt { def, substs }
+                    if matches!(def.local, HASH_SET_DEF_LOCAL | BTREE_SET_DEF_LOCAL) =>
+                {
+                    let Some(elem) = substs.types().first().copied() else {
+                        break None;
+                    };
+                    break Some(self.infer.resolve(self.tcx, elem));
+                }
+                // A map walked directly yields the same `(key, value)`
+                // pair its `iter()` cursor does, so a bare `for (k, v) in
+                // m` binds the map's own key and value types.
+                TyKind::HashMap { key, value, .. } => {
+                    let key = self.infer.resolve(self.tcx, key);
+                    let value = self.infer.resolve(self.tcx, value);
+                    break Some(self.tcx.intern(TyKind::Tuple(vec![key, value])));
+                }
+                TyKind::Tuple(elems) => {
+                    let Some(elem) = elems.first().copied() else {
+                        break None;
+                    };
+                    break Some(elem);
+                }
+                _ => break None,
+            }
+        }
+    }
+
+    /// Reports GT0067 for a `for` over a nominal type that answers no `next`:
+    /// the loop advances such a value through `next`, so without one it has
+    /// nothing to walk. `Result` and `Option` have their own report.
+    fn reject_non_sequence_iteration(&mut self, ty: Ty, span: Span) {
+        let mut resolved = self.infer.resolve(self.tcx, ty);
+        while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(resolved) {
+            resolved = self.infer.resolve(self.tcx, *inner);
+        }
+        let Some(TyKind::Adt { def, .. }) = self.tcx.kind(resolved) else {
+            return;
+        };
+        let def = *def;
+        if matches!(def.local, RESULT_DEF_LOCAL | OPTION_DEF_LOCAL)
+            || self.adt_method_names(def).iter().any(|m| m == "next")
+        {
+            return;
+        }
+        let instead = match def.local {
+            VEC_DEQUE_DEF_LOCAL => {
+                "take its elements in turn: `while let Some(x) = q.pop_front() { .. }`".to_string()
+            }
+            VEC_QUEUE_DEF_LOCAL
+            | VEC_STACK_DEF_LOCAL
+            | BINARY_HEAP_DEF_LOCAL
+            | MIN_HEAP_DEF_LOCAL => {
+                "take its elements in turn: `while let Some(x) = q.pop() { .. }`".to_string()
+            }
+            _ => {
+                let name = self.render_public_ty(resolved);
+                format!(
+                    "implement `Iterator` for `{name}` (`type Item = ..` and \
+                     `fn next(&mut self) -> Option<Self::Item>`), or walk one of its fields"
+                )
+            }
+        };
+        let ty = self.render_public_ty(resolved);
+        self.emit(TypeError::NotASequence { ty, instead }, span);
     }
 
     /// Whether `ty` resolves to `()`, a value nothing loses by dropping.

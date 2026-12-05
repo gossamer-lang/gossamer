@@ -107,6 +107,14 @@ pub fn lower_source_file(
     crate::dir_listing::drop_unread_dir_metadata(&mut program, lowerer.tcx);
     crate::par::desugar_parallel_adapters(&mut program, &mut *lowerer.tcx, &mut lowerer.ids);
     crate::fuse::fuse_iter_pipelines(&mut program, &mut *lowerer.tcx, &mut lowerer.ids);
+    // Before cleanup points and capture cells, so the bindings it reads a
+    // marked call's arguments into are released like any other, and a binding
+    // a closure captures reaches its checks through its cell.
+    crate::exclusive_access::guard_exclusive_access(
+        &mut program,
+        &mut *lowerer.tcx,
+        &mut lowerer.ids,
+    );
     // Before capture cells, so a binding a closure captures and writes is
     // released through its cell.
     crate::cleanup_points::insert_cleanup_points(&mut program, &mut *lowerer.tcx, &mut lowerer.ids);

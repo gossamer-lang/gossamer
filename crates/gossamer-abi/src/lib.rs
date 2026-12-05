@@ -29,14 +29,12 @@ pub mod types;
 /// target, and room to spare on a 32-bit one.
 pub const VEC_HEADER_BYTES: usize = 64;
 
-/// Byte offset in a `GosVec` header of the pointer to its side record, null
-/// for a vector that has none, on the 64-bit targets compiled code runs on.
-pub const VEC_OWNER_OFFSET: u64 = 40;
+/// Byte offset in a `GosVec` header of its flag byte.
+pub const VEC_FLAGS_OFFSET: u64 = 21;
 
-/// Byte offset in a vector's side record of its structural mutation count,
-/// which code that grows or shrinks a vector inline advances when the record
-/// exists.
-pub const VEC_OWNER_MUTATION_GENERATION_OFFSET: u64 = 8;
+/// The flag-byte bit of a `GosVec` header with a side record: code that grows
+/// or shrinks a vector inline calls `gos_rt_vec_note_mutation` when it is set.
+pub const VEC_SIDE_FLAG: u8 = 4;
 
 /// The element kinds `gos_rt_vec_settle_narrow` takes: how a one-word element
 /// narrows to the width its element type packs to.
@@ -353,7 +351,10 @@ pub mod check_fail {
 /// reference-count meta blob, paired with that argument's position. The MIR
 /// names the blob by its symbol in a string constant, and a back end passes
 /// the blob's address there rather than the text.
-pub const META_SYMBOL_ARGS: &[(&str, usize)] = &[("gos_rt_lazy_iter_map_carrier", 2)];
+pub const META_SYMBOL_ARGS: &[(&str, usize)] = &[
+    ("gos_rt_lazy_iter_map_carrier", 2),
+    ("gos_rt_vec_set_slots_owned", 3),
+];
 
 /// The position of `name`'s meta-blob argument. See [`META_SYMBOL_ARGS`].
 #[must_use]

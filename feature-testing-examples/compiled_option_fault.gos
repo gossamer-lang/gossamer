@@ -21,6 +21,6 @@ fn main() {
     m.lock()
     m.unlock()
     defer println("main defer ran")
-    println("{}", find(#[1, 2, 3], 2))
-    println("{}", find(#[1, -2, 3], 3))
+    println("{:?}", find(#[1, 2, 3], 2))
+    println("{:?}", find(#[1, -2, 3], 3))
 }

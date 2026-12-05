@@ -67,5 +67,5 @@ fn main() {
     let mut ks: Set<K> = #{}
     ks.insert(K::B(3))
     println(f"{tuples:?} {ordered:?} {ints:?} {ks:?} {ks.contains(K::B(3))}")
-    println(none)
+    println("{:?}", none)
 }

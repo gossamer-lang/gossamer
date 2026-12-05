@@ -123,6 +123,8 @@ impl TypeChecker<'_> {
         self.collect_signatures(&source.items);
         // A file-level `#![allow(unused_result)]` covers every item in it.
         self.unused_result_allowed = source.attrs.allows("unused_result");
+        self.display_placeholders
+            .clone_from(&source.display_placeholders);
         for item in &source.items {
             self.check_item(item);
         }
@@ -137,7 +139,7 @@ impl TypeChecker<'_> {
         self.check_deferred_hash_keys();
         self.check_deferred_orders();
         self.check_deferred_const_exprs();
-        self.check_deferred_rendered_options();
+        self.check_deferred_displayed();
         self.check_deferred_into_conversions();
         self.check_deferred_try_into_conversions();
         self.check_deferred_try_conversions();
@@ -151,6 +153,7 @@ impl TypeChecker<'_> {
         self.check_deferred_arith_operands();
         self.check_deferred_shift_amounts();
         self.check_deferred_mutating_receivers();
+        self.check_element_receiver_borrows();
         self.check_deferred_private_fields();
         self.check_deferred_field_receivers();
         self.check_deferred_structural();
@@ -947,6 +950,10 @@ struct TypeChecker<'a> {
     /// defaulting. Their place capability is stable and can be checked once
     /// the receiver type selects the actual method.
     deferred_mutating_receivers: Vec<DeferredMutatingReceiver>,
+    /// Method calls on an element (`grid[i].f(..)`) with a closure argument
+    /// that captures the element's binding, reported once every receiver's
+    /// method is known and only where the method writes its receiver.
+    element_receiver_borrows: Vec<(NodeId, String, TypeError, Span)>,
     /// Field accesses whose receiver was still an inference variable when
     /// the access was checked, re-examined once inference has settled.
     deferred_private_fields: Vec<(Ty, String, Span, Vec<String>)>,
@@ -1058,9 +1065,27 @@ struct TypeChecker<'a> {
     /// Values of immutable bindings a constant initializes, keyed by the
     /// binding's node.
     local_int_consts: HashMap<NodeId, i128>,
-    /// Values `{}` placeholders render, with the placeholder's span, checked
-    /// for an `Option` once inference settles (GL0067).
-    deferred_rendered_options: Vec<(NodeId, Span)>,
+    /// Values `{}` renders, checked for an `Option` or a `Result` once
+    /// inference settles.
+    deferred_displayed: Vec<rendered_options::Displayed>,
+    /// Where an insertion renders each plain `{}` value with `{:?}`, and the
+    /// text inserted, by the value's node.
+    display_placeholders: std::collections::BTreeMap<NodeId, (u32, String)>,
+    /// The type parameters each generic function or method renders with
+    /// `{}`, by parameter index, with where it renders them.
+    displayed_params: HashMap<rendered_options::DisplayOwner, Vec<(u32, Span)>>,
+    /// How a call of each method of a generic `impl` fills its type
+    /// parameters, by the type and the method's name.
+    method_param_sources: HashMap<(DefId, String), rendered_options::MethodParamSources>,
+    /// Each call of a generic function: the callee, the variables its type
+    /// parameters take, the call's span, and the function making the call.
+    generic_instances: Vec<rendered_options::GenericInstance>,
+    /// The function or method whose body is being checked.
+    current_fn_def: Option<rendered_options::DisplayOwner>,
+    /// Types with an `impl Display` of their own, by definition.
+    display_impl_defs: HashSet<DefId>,
+    /// Each function's name as written, by definition.
+    fn_def_names: HashMap<DefId, String>,
     /// Types whose `impl` writes their own `eq`, by definition.
     custom_eq_defs: HashSet<DefId>,
     /// Types whose `impl` writes their own `cmp`, by definition.
@@ -1457,6 +1482,7 @@ impl<'a> TypeChecker<'a> {
             deferred_structural: Vec::new(),
             deferred_projections: Vec::new(),
             deferred_mutating_receivers: Vec::new(),
+            element_receiver_borrows: Vec::new(),
             deferred_private_fields: Vec::new(),
             deferred_field_receivers: Vec::new(),
             unannotated_closure_params: Vec::new(),
@@ -1488,7 +1514,14 @@ impl<'a> TypeChecker<'a> {
             deferred_hash_keys: Vec::new(),
             local_int_consts: HashMap::new(),
             custom_eq_defs: HashSet::new(),
-            deferred_rendered_options: Vec::new(),
+            deferred_displayed: Vec::new(),
+            display_placeholders: std::collections::BTreeMap::new(),
+            displayed_params: HashMap::new(),
+            method_param_sources: HashMap::new(),
+            generic_instances: Vec::new(),
+            current_fn_def: None,
+            display_impl_defs: HashSet::new(),
+            fn_def_names: HashMap::new(),
             custom_cmp_defs: HashSet::new(),
             deferred_const_exprs: Vec::new(),
             reported_const_faults: HashSet::new(),
@@ -2425,6 +2458,11 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         self.note_comparison_impl(&trait_name, decl);
+        if trait_name == "Display"
+            && let Some(Resolution::Def { def, .. }) = self.resolutions.get(decl.self_ty.id)
+        {
+            self.display_impl_defs.insert(def);
+        }
         // The key is the name a dispatch identifies the receiver by, so two
         // blocks it cannot separate collide here; the message names what the
         // block was written for, which is what the reader is looking at.

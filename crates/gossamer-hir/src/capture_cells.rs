@@ -67,7 +67,7 @@ pub(crate) fn insert_capture_cells(
 
 /// Names of the methods some `impl` or trait declares with a `&mut self`
 /// receiver, whose calls write the receiver.
-fn mut_self_method_names(program: &HirProgram) -> HashSet<String> {
+pub(crate) fn mut_self_method_names(program: &HirProgram) -> HashSet<String> {
     let mut names = HashSet::new();
     let mut note = |decl: &HirFn| {
         // A `&mut self` receiver lowers to a `mut self` binding.
@@ -129,7 +129,7 @@ fn is_name(expr: &HirExpr, name: &str) -> bool {
 
 /// The local a place expression is rooted at, through fields, tuple fields,
 /// and indices.
-fn place_root(place: &HirExpr) -> Option<&str> {
+pub(crate) fn place_root(place: &HirExpr) -> Option<&str> {
     match &place.kind {
         HirExprKind::Path {
             segments,
@@ -144,7 +144,7 @@ fn place_root(place: &HirExpr) -> Option<&str> {
 
 /// Whether `expr` is a call to the prelude `spawn` whose first argument is
 /// a closure.
-fn is_spawn_of_closure(expr: &HirExpr) -> bool {
+pub(crate) fn is_spawn_of_closure(expr: &HirExpr) -> bool {
     let HirExprKind::Call { callee, args } = &expr.kind else {
         return false;
     };
@@ -825,7 +825,11 @@ fn scan_expr<'a>(expr: &'a HirExpr, name: &str, depth: u32, on: &mut impl FnMut(
 /// Calls `on` with every expression in `expr` whose free names are not
 /// bound in it: each bound set of `bound`, or by a `let`, parameter, or
 /// pattern inside it.
-fn scan_free(expr: &HirExpr, bound: &HashSet<String>, on: &mut impl FnMut(&HirExpr, u32)) {
+pub(crate) fn scan_free(
+    expr: &HirExpr,
+    bound: &HashSet<String>,
+    on: &mut impl FnMut(&HirExpr, u32),
+) {
     if let HirExprKind::Path {
         segments,
         def: None,

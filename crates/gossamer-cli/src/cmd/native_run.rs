@@ -53,6 +53,7 @@ pub(crate) fn run(
     // a current build skips.
     let reports = crate::cmd::build::compile_reports_requested();
     if release.current && !reports {
+        print_saved_warnings(&dir);
         return Err(start(&release.path, label, forwarded));
     }
     let debug_dir = dir.join("debug");
@@ -70,6 +71,7 @@ pub(crate) fn run(
         return Ok(NotNative::Library);
     }
     build_in_background(entry, &dir, &release.key);
+    print_saved_warnings(&debug_dir);
     Err(start(&debug.path, label, forwarded))
 }
 
@@ -130,8 +132,28 @@ fn build_command(entry: &Path, dir: &Path, release: bool) -> Result<Command> {
         .arg("--out-dir")
         .arg(dir)
         .arg(entry)
-        .env(crate::cmd::build::RUN_BUILD, "1");
+        .env(crate::cmd::build::RUN_BUILD, "1")
+        .env(crate::cmd::build::RUN_WARNINGS, warnings_file(dir));
     Ok(command)
+}
+
+/// Where a build for a run keeps the program's warnings, which every run of
+/// its executable prints, as a run on the VM does.
+fn warnings_file(dir: &Path) -> std::path::PathBuf {
+    dir.join("warnings.txt")
+}
+
+/// Prints the warnings the build in `dir` found, ahead of the program's own
+/// output.
+fn print_saved_warnings(dir: &Path) {
+    if let Ok(text) = std::fs::read(warnings_file(dir))
+        && !text.is_empty()
+    {
+        use std::io::Write as _;
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(&text);
+        let _ = stderr.flush();
+    }
 }
 
 /// Why this host cannot link a native program, or `None` when it can.

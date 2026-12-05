@@ -411,11 +411,14 @@ pub fn render_active_panic_trace() -> String {
         if !frame.file.is_empty() {
             out.push_str(" (");
             out.push_str(frame.file.as_str());
-            out.push(':');
-            out.push_str(&frame.line.to_string());
-            if frame.column != 0 {
+            // Line 0 is a position with no line, such as generated text.
+            if frame.line != 0 {
                 out.push(':');
-                out.push_str(&frame.column.to_string());
+                out.push_str(&frame.line.to_string());
+                if frame.column != 0 {
+                    out.push(':');
+                    out.push_str(&frame.column.to_string());
+                }
             }
             out.push(')');
         }

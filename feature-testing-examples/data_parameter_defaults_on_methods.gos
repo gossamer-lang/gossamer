@@ -85,10 +85,10 @@ fn main() {
         println(b.go())
         println(a.go(mode: Mode::Slow))
         println(a.speak())
-        println(first(#[3, 4]))
+        println("{:?}", first(#[3, 4]))
         let empty: Vec<String> = #[]
-        println(first(empty))
-        println(first(#["x"], fallback: Some("y")))
+        println("{:?}", first(empty))
+        println("{:?}", first(#["x"], fallback: Some("y")))
         println(table())
     }
 }

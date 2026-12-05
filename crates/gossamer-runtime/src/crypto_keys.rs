@@ -370,10 +370,16 @@ pub enum KemSet {
     MlKem768,
     /// ML-KEM-1024.
     MlKem1024,
+    /// X-Wing: ML-KEM-768 and X25519 combined (draft-connolly-cfrg-xwing-kem),
+    /// so a secret stays safe while either half holds.
+    XWing,
 }
 
+/// The selector naming [`KemSet::XWing`]: X-Wing's HPKE KEM identifier.
+pub const XWING_SELECTOR: i64 = 0x647a;
+
 impl KemSet {
-    /// The set a raw-leaf selector names: 768 or 1024.
+    /// The set a raw-leaf selector names: 768, 1024, or [`XWING_SELECTOR`].
     ///
     /// # Errors
     /// Any other selector.
@@ -381,32 +387,40 @@ impl KemSet {
         match selector {
             768 => Ok(Self::MlKem768),
             1024 => Ok(Self::MlKem1024),
+            XWING_SELECTOR => Ok(Self::XWing),
             other => Err(format!("mlkem: no parameter set ML-KEM-{other}")),
         }
     }
 }
 
-/// A fresh ML-KEM keypair as `(decapsulation key, encapsulation key)`. The
+/// A fresh keypair as `(decapsulation key, encapsulation key)`. An ML-KEM
 /// decapsulation key is its 64-byte seed `d || z`, the form FIPS 203 §7.1
-/// recommends keeping.
+/// recommends keeping; an X-Wing one is its 32-byte seed.
 ///
 /// # Errors
 /// The OS random source failed.
 pub fn kem_keypair(set: KemSet) -> Result<(Vec<u8>, Vec<u8>), String> {
     use ml_kem::KeyExport;
-    let mut seed = ml_kem::Seed::default();
-    getrandom::fill(&mut seed).map_err(|e| format!("mlkem: OS random source: {e}"))?;
-    let ek = match set {
-        KemSet::MlKem768 => ml_kem::DecapsulationKey768::from_seed(seed)
-            .encapsulation_key()
-            .to_bytes()
-            .to_vec(),
-        KemSet::MlKem1024 => ml_kem::DecapsulationKey1024::from_seed(seed)
-            .encapsulation_key()
-            .to_bytes()
-            .to_vec(),
-    };
-    Ok((seed.to_vec(), ek))
+    macro_rules! ml_kem_keypair {
+        ($key:ty) => {{
+            let mut seed = ml_kem::Seed::default();
+            getrandom::fill(&mut seed).map_err(|e| format!("mlkem: OS random source: {e}"))?;
+            let ek = <$key>::from_seed(seed)
+                .encapsulation_key()
+                .to_bytes()
+                .to_vec();
+            Ok((seed.to_vec(), ek))
+        }};
+    }
+    match set {
+        KemSet::MlKem768 => ml_kem_keypair!(ml_kem::DecapsulationKey768),
+        KemSet::MlKem1024 => ml_kem_keypair!(ml_kem::DecapsulationKey1024),
+        KemSet::XWing => {
+            let mut seed = [0u8; 32];
+            getrandom::fill(&mut seed).map_err(|e| format!("xwing: OS random source: {e}"))?;
+            Ok((seed.to_vec(), xwing::expand(&seed).encapsulation_key()))
+        }
+    }
 }
 
 /// A shared secret encapsulated to the holder of `encapsulation_key`, as
@@ -438,6 +452,11 @@ pub fn kem_encapsulate(
     match set {
         KemSet::MlKem768 => encapsulate!(ml_kem::EncapsulationKey768, 1184),
         KemSet::MlKem1024 => encapsulate!(ml_kem::EncapsulationKey1024, 1568),
+        KemSet::XWing => {
+            let mut eseed = [0u8; 64];
+            getrandom::fill(&mut eseed).map_err(|e| format!("xwing: OS random source: {e}"))?;
+            xwing::encapsulate(encapsulation_key, &eseed)
+        }
     }
 }
 
@@ -447,21 +466,21 @@ pub fn kem_encapsulate(
 /// requires, so a peer learns nothing from the failure.
 ///
 /// # Errors
-/// A seed that is not 64 bytes, or a ciphertext of the wrong length.
+/// A seed or a ciphertext of the wrong length for `set`.
 pub fn kem_decapsulate(
     set: KemSet,
     decapsulation_key: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, String> {
     use ml_kem::Decapsulate;
-    let seed = ml_kem::Seed::try_from(decapsulation_key).map_err(|_| {
-        format!(
-            "mlkem: a decapsulation key is the 64-byte seed, not {} bytes",
-            decapsulation_key.len()
-        )
-    })?;
     macro_rules! decapsulate {
         ($key:ty, $ct:ty, $len:expr) => {{
+            let seed = ml_kem::Seed::try_from(decapsulation_key).map_err(|_| {
+                format!(
+                    "mlkem: a decapsulation key is the 64-byte seed, not {} bytes",
+                    decapsulation_key.len()
+                )
+            })?;
             let ct = <$ct>::try_from(ciphertext).map_err(|_| {
                 format!(
                     "mlkem: an {} ciphertext is {} bytes, not {}",
@@ -488,6 +507,7 @@ pub fn kem_decapsulate(
                 1568
             )
         }
+        KemSet::XWing => xwing::decapsulate(decapsulation_key, ciphertext),
     }
 }
 
@@ -496,7 +516,126 @@ impl KemSet {
         match self {
             Self::MlKem768 => "ML-KEM-768",
             Self::MlKem1024 => "ML-KEM-1024",
+            Self::XWing => "X-Wing",
         }
+    }
+}
+
+/// X-Wing as draft-connolly-cfrg-xwing-kem specifies it: the decapsulation
+/// key is a 32-byte seed that SHAKE256 expands into an ML-KEM-768 seed and an
+/// X25519 secret, and the shared secret is SHA3-256 over both halves' secrets,
+/// the X25519 ciphertext and public key, and the label `\.//^\`.
+mod xwing {
+    use ml_kem::{Decapsulate, KeyExport};
+    use sha3::Digest;
+    use sha3::digest::{ExtendableOutput, Update, XofReader};
+
+    const LABEL: &[u8] = b"\\.//^\\";
+    const ML_KEM_EK: usize = 1184;
+    const ML_KEM_CT: usize = 1088;
+    pub(super) const ENCAPSULATION_KEY: usize = ML_KEM_EK + 32;
+    pub(super) const CIPHERTEXT: usize = ML_KEM_CT + 32;
+
+    pub(super) struct Expanded {
+        ml_kem: ml_kem::DecapsulationKey768,
+        x25519: x25519_dalek::StaticSecret,
+        x25519_public: [u8; 32],
+    }
+
+    impl Expanded {
+        pub(super) fn encapsulation_key(&self) -> Vec<u8> {
+            let mut ek = self.ml_kem.encapsulation_key().to_bytes().to_vec();
+            ek.extend_from_slice(&self.x25519_public);
+            ek
+        }
+    }
+
+    pub(super) fn expand(seed: &[u8; 32]) -> Expanded {
+        let mut shake = sha3::Shake256::default();
+        shake.update(seed);
+        let mut expanded = [0u8; 96];
+        shake.finalize_xof().read(&mut expanded);
+        let mut ml_kem_seed = ml_kem::Seed::default();
+        ml_kem_seed.copy_from_slice(&expanded[..64]);
+        let mut x25519 = [0u8; 32];
+        x25519.copy_from_slice(&expanded[64..]);
+        let x25519 = x25519_dalek::StaticSecret::from(x25519);
+        let x25519_public = x25519_dalek::PublicKey::from(&x25519).to_bytes();
+        Expanded {
+            ml_kem: ml_kem::DecapsulationKey768::from_seed(ml_kem_seed),
+            x25519,
+            x25519_public,
+        }
+    }
+
+    fn combine(ml_kem: &[u8], x25519: &[u8], ct_x: &[u8], pk_x: &[u8]) -> Vec<u8> {
+        let mut hash = sha3::Sha3_256::new();
+        for part in [ml_kem, x25519, ct_x, pk_x, LABEL] {
+            Digest::update(&mut hash, part);
+        }
+        hash.finalize().to_vec()
+    }
+
+    /// `(ciphertext, shared secret)` for `encapsulation_key`, from the 64
+    /// random bytes `eseed`.
+    pub(super) fn encapsulate(
+        encapsulation_key: &[u8],
+        eseed: &[u8; 64],
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        if encapsulation_key.len() != ENCAPSULATION_KEY {
+            return Err(format!(
+                "xwing: an encapsulation key is {ENCAPSULATION_KEY} bytes, not {}",
+                encapsulation_key.len()
+            ));
+        }
+        let (pk_m, pk_x) = encapsulation_key.split_at(ML_KEM_EK);
+        let key_bytes = ml_kem::array::Array::try_from(pk_m)
+            .map_err(|_| "xwing: not a valid encapsulation key".to_string())?;
+        let ml_kem_key = ml_kem::EncapsulationKey768::new(&key_bytes)
+            .map_err(|_| "xwing: not a valid encapsulation key".to_string())?;
+        let mut ephemeral = [0u8; 32];
+        ephemeral.copy_from_slice(&eseed[32..]);
+        let ephemeral = x25519_dalek::StaticSecret::from(ephemeral);
+        let ct_x = x25519_dalek::PublicKey::from(&ephemeral).to_bytes();
+        let mut peer = [0u8; 32];
+        peer.copy_from_slice(pk_x);
+        let ss_x = ephemeral.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
+        let mut m = ml_kem::B32::default();
+        m.copy_from_slice(&eseed[..32]);
+        let (ct_m, ss_m) = ml_kem_key.encapsulate_deterministic(&m);
+        let secret = combine(&ss_m, ss_x.as_bytes(), &ct_x, pk_x);
+        let mut ciphertext = ct_m.to_vec();
+        ciphertext.extend_from_slice(&ct_x);
+        Ok((ciphertext, secret))
+    }
+
+    /// The shared secret `ciphertext` carries for the holder of `seed`. A
+    /// tampered ciphertext answers an unrelated secret, as ML-KEM's implicit
+    /// rejection does.
+    pub(super) fn decapsulate(seed: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        let seed: &[u8; 32] = seed.try_into().map_err(|_| {
+            format!(
+                "xwing: a decapsulation key is the 32-byte seed, not {} bytes",
+                seed.len()
+            )
+        })?;
+        if ciphertext.len() != CIPHERTEXT {
+            return Err(format!(
+                "xwing: a ciphertext is {CIPHERTEXT} bytes, not {}",
+                ciphertext.len()
+            ));
+        }
+        let key = expand(seed);
+        let (ct_m, ct_x) = ciphertext.split_at(ML_KEM_CT);
+        let ct_m = ml_kem::ml_kem_768::Ciphertext::try_from(ct_m)
+            .map_err(|_| "xwing: not a valid ciphertext".to_string())?;
+        let ss_m = key.ml_kem.decapsulate(&ct_m);
+        let mut peer = [0u8; 32];
+        peer.copy_from_slice(ct_x);
+        let ss_x = key
+            .x25519
+            .diffie_hellman(&x25519_dalek::PublicKey::from(peer));
+        Ok(combine(&ss_m, ss_x.as_bytes(), ct_x, &key.x25519_public))
     }
 }
 
@@ -993,6 +1132,53 @@ mod tests {
     }
 
     #[test]
+    fn x_wing_round_trips_and_matches_the_draft_vectors() {
+        let (dk, ek) = kem_keypair(KemSet::XWing).unwrap();
+        assert_eq!((dk.len(), ek.len()), (32, xwing::ENCAPSULATION_KEY));
+        let (ct, sent) = kem_encapsulate(KemSet::XWing, &ek).unwrap();
+        assert_eq!(ct.len(), xwing::CIPHERTEXT);
+        assert_eq!(kem_decapsulate(KemSet::XWing, &dk, &ct).unwrap(), sent);
+
+        let mut tampered = ct.clone();
+        tampered[0] ^= 1;
+        assert_ne!(
+            kem_decapsulate(KemSet::XWing, &dk, &tampered).unwrap(),
+            sent
+        );
+        assert!(
+            kem_encapsulate(KemSet::XWing, &ek[1..])
+                .unwrap_err()
+                .contains("1216 bytes")
+        );
+        assert!(
+            kem_decapsulate(KemSet::XWing, &dk, &ct[1..])
+                .unwrap_err()
+                .contains("1120 bytes")
+        );
+        assert!(
+            kem_decapsulate(KemSet::XWing, &ek, &ct)
+                .unwrap_err()
+                .contains("32-byte seed")
+        );
+
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/xwing_draft10.json")).unwrap();
+        for v in vectors.as_array().unwrap() {
+            let seed: [u8; 32] = unhex(v["seed"].as_str().unwrap()).try_into().unwrap();
+            let pk = unhex(v["pk"].as_str().unwrap());
+            assert_eq!(xwing::expand(&seed).encapsulation_key(), pk);
+            let eseed: [u8; 64] = unhex(v["eseed"].as_str().unwrap()).try_into().unwrap();
+            let (ct, ss) = xwing::encapsulate(&pk, &eseed).unwrap();
+            assert_eq!(hex(&ct), v["ct"].as_str().unwrap());
+            assert_eq!(hex(&ss), v["ss"].as_str().unwrap());
+            assert_eq!(
+                hex(&xwing::decapsulate(&seed, &ct).unwrap()),
+                v["ss"].as_str().unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn ml_kem_round_trips_and_matches_the_nist_acvp_vectors() {
         let vectors: serde_json::Value =
             serde_json::from_str(include_str!("../testdata/mlkem_acvp.json")).unwrap();
@@ -1026,6 +1212,7 @@ mod tests {
                     .to_bytes()
                     .to_vec()
                 }
+                KemSet::XWing => unreachable!("the loop walks the ML-KEM sets"),
             };
             assert_eq!(
                 hex(&sha256(&derived_ek)),
@@ -1052,6 +1239,7 @@ mod tests {
                     let (c, k) = key.encapsulate_deterministic(&m);
                     (c.to_vec(), k.to_vec())
                 }
+                KemSet::XWing => unreachable!("the loop walks the ML-KEM sets"),
             };
             assert_eq!(hex(&k), enc["k"].as_str().unwrap().to_lowercase());
             assert_eq!(hex(&sha256(&c)), enc["c_sha256"].as_str().unwrap());

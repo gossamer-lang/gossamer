@@ -73,6 +73,10 @@ pub struct Parser<'src> {
     /// Path expressions this parser wrote while desugaring, moved into
     /// [`gossamer_ast::SourceFile::desugared_paths`].
     pub(crate) desugared_paths: Vec<gossamer_ast::NodeId>,
+    /// Where `:?` goes in each plain `{}` placeholder, moved into
+    /// [`gossamer_ast::SourceFile::display_placeholders`].
+    pub(crate) display_placeholders:
+        std::collections::BTreeMap<gossamer_ast::NodeId, (u32, String)>,
     /// Token position at which a newline was last accepted as a list
     /// separator. A comma is consumed and so always advances the parser; a
     /// newline is not a token, so accepting the same one twice would let a
@@ -150,6 +154,7 @@ impl<'src> Parser<'src> {
             mod_stack: Vec::new(),
             named_args: std::collections::HashMap::new(),
             desugared_paths: Vec::new(),
+            display_placeholders: std::collections::BTreeMap::new(),
             newline_separator_at: None,
         }
     }

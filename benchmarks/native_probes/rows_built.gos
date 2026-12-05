@@ -1,0 +1,28 @@
+// Rows grown in place inside the grid, and rows built in a local and then
+// assigned to their slot (the BFS frontier shape).
+fn main() {
+    let h = 2000
+    let w = 200
+    let mut grid: Vec<Vec<i64>> = #[]
+    for _ in 0..h {
+        grid.push(#[])
+    }
+    for y in 0..h {
+        for x in 0..w {
+            grid[y].push(x * y)
+        }
+    }
+    let mut built: Vec<Vec<i64>> = #[#[]; h]
+    for y in 0..h {
+        let mut row: Vec<i64> = Vec::with_capacity(w)
+        for x in 0..w {
+            row.push(x + y)
+        }
+        built[y] = row
+    }
+    let mut total = 0
+    for y in 0..h {
+        total += grid[y][w - 1] + built[y][0]
+    }
+    println(total)
+}

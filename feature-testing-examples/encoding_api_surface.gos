@@ -10,8 +10,7 @@
 // `None`. A binding's type names the target of an untyped `json::decode`.
 // Bit-identical on the VM, Cranelift, and LLVM tiers.
 
-use std::encoding::{json, toml, xml, yaml}
-use std::errors
+use {std::encoding::{json, toml, xml, yaml}, std::errors}
 
 struct Limits {
     max: u64
@@ -47,7 +46,7 @@ fn main() -> Result<(), errors::Error> {
     let t: Server = toml::decode("name = \"y\"\nport = 2\nratio = 1.5\n[limits]\nmax = 9\nmin = 0\n")?
     println(f"{t.name} {t.limits.max}")
     println(f"{yaml::decode::<Server>("name: [").is_err()} {toml::decode::<Server>("name = ").is_err()}")
-    println(f"{toml::encode::<Vec<i64>>(#[1])}")
+    println(f"{toml::encode::<Vec<i64>>(#[1]):?}")
 
     let v = json::to_value(s)?
     println(f"{json::pointer(v, "/limits/max"):?} {json::to_value(#[1, 2])?}")
@@ -64,7 +63,7 @@ fn main() -> Result<(), errors::Error> {
     print(toml::from_json_text("{\"z\":1,\"a\":\"x\"}")?)
     println(toml::to_json_text("z = 1\na = 2\n")?)
     let doc = toml::parse("b = 1\na = [true]\n")?
-    println(f"{json::keys(doc)}")
+    println(f"{json::keys(doc):?}")
     print(toml::encode(doc)?)
     let docs = yaml::parse_all("a: 1\n---\nb: 2\n")?
     print(yaml::encode_all(docs)?)

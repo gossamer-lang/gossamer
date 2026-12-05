@@ -731,6 +731,15 @@ fn install_module_builtins(globals: &mut Vec<(&'static str, Value)>) {
         "__gos_windows_disjoint",
         builtin("__gos_windows_disjoint", builtin_windows_disjoint),
     ));
+    globals.push((
+        "__gos_vec_excl_begin",
+        builtin("__gos_vec_excl_begin", builtin_vec_excl_begin),
+    ));
+    globals.push(("__gos_vec_excl_end", builtin("__gos_vec_excl_end", builtin_vec_excl_end)));
+    globals.push((
+        "__gos_vec_excl_check",
+        builtin("__gos_vec_excl_check", builtin_vec_excl_check),
+    ));
     globals.push(("__gos_process_run_raw", builtin("__gos_process_run_raw", builtin_process_run_raw)));
     globals.push((
         "__gos_process_run_in_raw",
@@ -1046,9 +1055,6 @@ fn install_module_builtins(globals: &mut Vec<(&'static str, Value)>) {
 }
 
 fn install_flag_builtins(globals: &mut Vec<(&'static str, Value)>) {
-    globals.push(("flag::Value::Int", Value::variant("Int", Vec::new())));
-    globals.push(("flag::Value::Str", Value::variant("Str", Vec::new())));
-    globals.push(("flag::Value::Bool", Value::variant("Bool", Vec::new())));
     globals.push(("flag::parse", builtin("flag::parse", builtin_flag_parse)));
     globals.push((
         "FlagMap::get",

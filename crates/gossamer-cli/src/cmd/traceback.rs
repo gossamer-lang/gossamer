@@ -36,7 +36,10 @@ pub(crate) fn render_call_stack(stack: &[gossamer_interp::CallStackFrame]) -> St
             (Some(file), Some(line), None) => {
                 let _ = write!(rendered, " ({file}:{line})");
             }
-            _ => {}
+            (Some(file), None, _) => {
+                let _ = write!(rendered, " ({file})");
+            }
+            (None, ..) => {}
         }
         if repeats > 1 {
             let _ = write!(rendered, " x{repeats}");

@@ -18,9 +18,9 @@ fn main() {
     m.insert("a", 1)
     m.insert("b", 2)
     println(m.keys())
-    println(m.insert("a", 10))
+    println("{:?}", m.insert("a", 10))
     println(m.entries())
-    println(m.remove("c"))
+    println("{:?}", m.remove("c"))
     println(f"{m.keys()} {m.get("b"):?} {m.get("z"):?} {m.len()} {m.contains_key("a")}")
     println(tally(#["z", "y", "z", "x", "y", "z"]).entries())
 

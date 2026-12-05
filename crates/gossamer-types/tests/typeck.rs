@@ -5499,6 +5499,62 @@ fn main() {
 }
 
 #[test]
+fn lossy_cast_reads_the_range_a_guard_leaves() {
+    let source = "const LIMIT: i64 = 255
+
+fn guarded(v: i64) -> u8 {
+    if v < 0 || v > 255 { return 0 }
+    v as u8
+}
+
+fn branched(v: i64) -> u8 {
+    if v >= 0 && v <= LIMIT { v as u8 } else { 0 }
+}
+
+fn contained(v: i64) -> u8 {
+    if (0..256).contains(v) { return v as u8 }
+    if !(v < 0) { panic(\"too big\") }
+    v as u8
+}
+
+fn unguarded(v: i64) -> u8 {
+    v as u8
+}
+
+fn half_guarded(v: i64) -> u8 {
+    if v > 255 { return 0 }
+    v as u8
+}
+
+fn changed(v: i64) -> u8 {
+    let mut w = v
+    if w < 0 || w > 255 { return 0 }
+    w += 1
+    w as u8
+}
+
+fn shadowed(v: i64) -> u8 {
+    if v < 0 || v > 255 { return 0 }
+    let v = v * 1000
+    v as u8
+}
+
+fn not_leaving(v: i64) -> u8 {
+    if v < 0 || v > 255 { println(\"out of range\") }
+    v as u8
+}
+
+fn ranged() -> Vec<u8> {
+    let mut all = #[]
+    for i in 0..256 { all.push(i as u8) }
+    for j in 0..=256 { all.push(j as u8) }
+    all
+}
+";
+    assert_eq!(lossy_cast_lines(source), vec![15, 19, 24, 31, 37, 42, 48]);
+}
+
+#[test]
 fn integer_bounds_fold_as_constants() {
     for (source, faults) in [
         ("fn main() { println(i64::MAX + 1) }\n", true),
@@ -5525,6 +5581,12 @@ fn closure_self_cycle_reports_only_a_closure_stored_in_what_it_captures() {
     callback: Option<Fn() -> i64>
 }
 
+impl Obj {
+    fn add_from(&mut self, make: Fn() -> i64) {
+        self.items.push(make())
+    }
+}
+
 fn main() {
     let mut o = Obj { payload: [0u8; 4], k: 1, items: #[1, 2], callback: None }
     o.callback = Some(|| o.payload.len())
@@ -5540,6 +5602,9 @@ fn main() {
     })
     let other = Obj { payload: [0u8; 4], k: 2, items: #[], callback: None }
     o.callback = Some(|| other.k)
+    o.items.sort_by_key(|x| x - o.items.len())
+    o.items.resize_with(4, || o.items.len())
+    o.add_from(|| o.k)
     println(o.k)
 }
 ";
@@ -5555,7 +5620,7 @@ fn main() {
         .iter()
         .map(|cycle| source[..cycle.span.start as usize].lines().count())
         .collect();
-    assert_eq!(lines, vec![10, 12, 14]);
+    assert_eq!(lines, vec![16, 18, 20]);
 }
 
 #[test]
@@ -6227,4 +6292,182 @@ fn a_guard_on_a_mut_binding_holds_until_the_binding_is_written() {
         })
         .collect();
     assert_eq!(lines, vec![15, 25, 35], "{:?}", checks.fatal);
+}
+
+#[test]
+fn panic_under_lock_reports_a_panic_between_two_cells_writes() {
+    let source = "use std::sync::{Mutex, MutexCell}
+
+struct Totals {
+    debits: i64
+    credits: i64
+}
+
+fn updated(lock: Mutex, debits: MutexCell<i64>, credits: MutexCell<i64>) {
+    let guard = lock.lock()
+    debits.update(|d| d + 50)
+    if debits.get() > 100 { panic(\"crash\") }
+    credits.update(|c| c + 50)
+}
+
+fn set(lock: Mutex, debits: MutexCell<i64>, credits: MutexCell<i64>) {
+    let guard = lock.lock()
+    debits.set(50)
+    assert(debits.get() < 100)
+    credits.set(50)
+}
+
+fn unlocked_first(lock: Mutex, debits: MutexCell<i64>, credits: MutexCell<i64>) {
+    let guard = lock.lock()
+    debits.update(|d| d + 50)
+    if debits.get() > 100 { debits.update(|d| d - 50); guard.unlock(); panic(\"crash\") }
+    credits.update(|c| c + 50)
+}
+
+fn before_any_write(lock: Mutex, debits: MutexCell<i64>, credits: MutexCell<i64>) {
+    let guard = lock.lock()
+    if debits.get() > 100 { panic(\"crash\") }
+    debits.update(|d| d + 50)
+    credits.update(|c| c + 50)
+}
+
+fn one_cell(lock: Mutex, debits: MutexCell<i64>) {
+    let guard = lock.lock()
+    debits.update(|d| d + 50)
+    if debits.get() > 100 { panic(\"crash\") }
+    debits.update(|d| d + 1)
+}
+
+fn one_struct(lock: Mutex, totals: MutexCell<Totals>) {
+    let guard = lock.lock()
+    totals.update(|t| Totals { debits: t.debits + 50, credits: t.credits })
+    if totals.get().debits > 100 { panic(\"crash\") }
+    totals.update(|t| Totals { debits: t.debits, credits: t.credits + 50 })
+}
+
+fn main() {}
+";
+    let mut map = SourceMap::new();
+    let file = map.add_file("test.gos", source.to_string());
+    let (mut sf, parse_diags) = parse_source_file(source, file);
+    assert!(parse_diags.is_empty(), "parse errors: {parse_diags:?}");
+    let (mut resolutions, _) = resolve_source_file(&sf);
+    let _ = gossamer_types::normalize_caller_side_spellings(&mut sf, &mut resolutions);
+    let mut tcx = TyCtxt::new();
+    let (table, _) = typecheck_source_file(&sf, &resolutions, &mut tcx);
+    let found: Vec<(usize, String, String, String)> =
+        gossamer_types::find_panics_under_lock(&sf, &resolutions, &table, &tcx)
+            .into_iter()
+            .map(|found| {
+                let line = source[..found.span.start as usize].lines().count();
+                (line, found.mutex, found.changed, found.unchanged)
+            })
+            .collect();
+    let lock = |line: usize| {
+        (
+            line,
+            "lock".to_string(),
+            "debits".to_string(),
+            "credits".to_string(),
+        )
+    };
+    assert_eq!(found, vec![lock(11), lock(18)]);
+}
+
+#[test]
+fn rendering_an_option_is_reported_at_each_generic_call_that_makes_one() {
+    let source = "struct W<T> {
+    v: T
+}
+
+impl<T> W<T> {
+    fn show(&self) -> String { f\"<{self.v}>\" }
+}
+
+fn show<T>(x: T) -> String { f\"<{x}>\" }
+
+fn relay<U>(y: U) -> String { show(y) }
+
+fn main() {
+    let n: Option<i64> = Some(1)
+    println(show(5))
+    println(show(n))
+    println(relay(n))
+    println(W { v: 2 }.show())
+    println(W { v: n }.show())
+    println(f\"{n}\")
+    println(#[n])
+}
+";
+    let mut map = SourceMap::new();
+    let file = map.add_file("test.gos", source.to_string());
+    let (mut sf, parse_diags) = parse_source_file(source, file);
+    assert!(parse_diags.is_empty(), "parse errors: {parse_diags:?}");
+    let (mut resolutions, _) = resolve_source_file(&sf);
+    let _ = gossamer_types::normalize_caller_side_spellings(&mut sf, &mut resolutions);
+    let mut tcx = TyCtxt::new();
+    let (_, diags) = typecheck_source_file(&sf, &resolutions, &mut tcx);
+    let mut lines: Vec<usize> = diags
+        .iter()
+        .filter(|diag| diag.error.code() == "GT0152")
+        .map(|diag| source[..diag.span.start as usize].lines().count())
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, vec![16, 17, 19, 20], "{diags:?}");
+}
+
+fn exclusive_conflicts(source: &str) -> Vec<String> {
+    run(source)
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.error, TypeError::ExclusiveAccessConflict { .. }))
+        .map(|d| d.error.to_string())
+        .collect()
+}
+
+const GROW_THEN_WRITE: &str =
+    "fn grow_then_write(row: &mut Vec<i64>, grow: Fn()) {\n    grow()\n    row.push(7)\n}\n";
+
+#[test]
+fn a_closure_capturing_the_binding_of_a_borrowed_element_is_rejected() {
+    let found = exclusive_conflicts(&format!(
+        "{GROW_THEN_WRITE}fn main() {{\n    let mut grid = #[#[1], #[2]]\n    grow_then_write(&mut grid[0], || grid.push(#[9]))\n}}\n"
+    ));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("`grid`") && found[0].contains("&mut grid[...]"),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_closure_bound_earlier_capturing_the_binding_is_rejected() {
+    let found = exclusive_conflicts(&format!(
+        "{GROW_THEN_WRITE}fn main() {{\n    let mut grid = #[#[1], #[2]]\n    let grow = || grid.truncate(1)\n    grow_then_write(&mut grid[1], grow)\n}}\n"
+    ));
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[test]
+fn a_mutating_method_on_an_element_with_a_capturing_closure_is_rejected() {
+    let found = exclusive_conflicts(
+        "fn main() {\n    let mut grid = #[#[1, 2], #[3]]\n    grid[0].sort_by_key(|x| x - grid.len())\n}\n",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[test]
+fn a_mut_self_method_on_an_element_with_a_capturing_closure_is_rejected() {
+    let found = exclusive_conflicts(
+        "struct Row {\n    cells: Vec<i64>\n}\nimpl Row {\n    fn grow(&mut self, more: Fn() -> i64) {\n        self.cells.push(more())\n    }\n}\nfn main() {\n    let mut rows = #[Row { cells: #[1] }]\n    rows[0].grow(|| rows.len())\n}\n",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[test]
+fn values_read_before_the_call_and_whole_binding_borrows_stay_legal() {
+    let found = exclusive_conflicts(&format!(
+        "{GROW_THEN_WRITE}fn push_len(row: &mut Vec<i64>, n: i64) {{\n    row.push(n)\n}}\nfn whole(all: &mut Vec<Vec<i64>>, look: Fn() -> i64) -> i64 {{\n    all.push(#[look()])\n    look()\n}}\nfn main() {{\n    let mut grid = #[#[1], #[2]]\n    push_len(&mut grid[0], grid.len())\n    let other = #[0]\n    grow_then_write(&mut grid[1], || println(other))\n    println(whole(&mut grid, || 5))\n    let rows = grid[0].map(|x| x + grid.len())\n    println(f\"{{grid}} {{rows}}\")\n}}\n"
+    ));
+    assert!(found.is_empty(), "{found:?}");
 }

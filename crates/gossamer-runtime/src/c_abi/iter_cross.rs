@@ -369,9 +369,11 @@ unsafe fn find_impl(env: *const u8, v: *const GosVec, pass: ElemPass) -> i64 {
             return match pass {
                 // SAFETY: `v` is live and `i` is in range.
                 ElemPass::Ptr => (unsafe { gos_rt_vec_get_ptr(v, i) }) as usize as i64,
+                // The caller owns the element it is answered, as the payload of the
+                // `Option` it builds.
                 // SAFETY: `v` is live (this module's helper contract) and `i` is below its
                 // length.
-                _ => unsafe { gos_rt_vec_get_i64(v, i) },
+                _ => unsafe { crate::c_abi::vec::vec_elem_owned_word(v, i) },
             };
         }
     }

@@ -2,8 +2,7 @@
 // callable a binding keeps from one call answers a later one. Each round
 // prints the same lines, so a tier that leaks a shape per call grows with the
 // round count the first argument names while its output stays the same.
-use std::env
-use wire_probe
+use {std::env, wire_probe}
 
 struct Probe { name: String, score: f64, on: bool, count: i64 }
 
@@ -27,10 +26,10 @@ fn round(i: i64) {
     println(f"{wire_probe::grid(3):?}")
     println(f"{wire_probe::maybe_int(i):?} {wire_probe::maybe_int(0):?}")
     println(f"{wire_probe::maybe_text(i):?} {wire_probe::maybe_text(0):?}")
-    println(f"{wire_probe::maybe_float(i)}")
+    println(f"{wire_probe::maybe_float(i):?}")
     println(f"{wire_probe::maybe_words(2):?}")
-    println(f"{wire_probe::parse("42")} {wire_probe::parse("x").is_err()}")
-    println(f"{wire_probe::parse_float("2.5")}")
+    println(f"{wire_probe::parse("42"):?} {wire_probe::parse("x").is_err()}")
+    println(f"{wire_probe::parse_float("2.5"):?}")
     match wire_probe::split("") {
         Ok(parts) => println(f"parts {parts:?}")
         Err(e) => println(f"error {e}")

@@ -1508,6 +1508,7 @@ impl TypeChecker<'_> {
         self.user_fn_names.insert(decl.name.name.clone());
         let sig = self.fn_sig_of(decl);
         if let Some(def) = self.resolutions.definition_of(node) {
+            self.fn_def_names.insert(def, decl.name.name.clone());
             if decl.extern_abi.is_some() {
                 self.foreign_fns.insert(def, decl.name.name.clone());
             }
@@ -1677,7 +1678,10 @@ impl TypeChecker<'_> {
             match impl_item {
                 ImplItem::Fn(fn_decl) => {
                     self.reject_method_export(fn_decl);
+                    let owner = self.note_method_param_sources(decl, fn_decl);
+                    let prior = std::mem::replace(&mut self.current_fn_def, owner);
                     self.check_fn(fn_decl);
+                    self.current_fn_def = prior;
                 }
                 ImplItem::Const { ty, value, .. } => {
                     let annotated = self.type_from_ast(ty);
@@ -1763,7 +1767,14 @@ impl TypeChecker<'_> {
             ItemKind::Fn(decl) if decl.extern_abi.is_some() => self.check_foreign_decl(item, decl),
             ItemKind::Fn(decl) => {
                 self.check_export_decl(decl);
+                let prior = std::mem::replace(
+                    &mut self.current_fn_def,
+                    self.resolutions
+                        .definition_of(item.id)
+                        .map(super::rendered_options::DisplayOwner::Fn),
+                );
                 self.check_fn(decl);
+                self.current_fn_def = prior;
             }
             ItemKind::Impl(decl) => self.check_impl(decl),
             ItemKind::Trait(decl) => self.check_trait(decl),

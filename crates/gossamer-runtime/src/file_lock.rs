@@ -121,6 +121,36 @@ impl HeldLocks {
     }
 }
 
+/// Opens `path` as `options` describe, `read` and `append` being the access
+/// they ask for, as a file that can take locks wherever the system allows it.
+///
+/// Windows takes a lock only on a handle that may read or write the file's
+/// data, and an append-only handle may do neither, while a Unix descriptor
+/// locks whatever its access. So on Windows an append-only open also asks to
+/// read where the file grants it: the handle still writes only at the end.
+/// Where reading is refused, the file opens as asked and a lock on it reports
+/// the refusal.
+///
+/// # Errors
+/// The system refused the open.
+pub fn open(
+    options: &std::fs::OpenOptions,
+    read: bool,
+    append: bool,
+    path: impl AsRef<std::path::Path>,
+) -> std::io::Result<std::fs::File> {
+    let path = path.as_ref();
+    if cfg!(windows) && append && !read {
+        let mut lockable = options.clone();
+        lockable.read(true);
+        match lockable.open(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+            opened => return opened,
+        }
+    }
+    options.open(path)
+}
+
 fn release(owner: usize, file: &std::fs::File, span: Span) -> std::io::Result<()> {
     match span {
         Span::Whole => sys::unlock_whole(file),
@@ -644,6 +674,25 @@ mod tests {
         assert!(held_b.try_lock(&b, Span::Whole, true).unwrap());
         held_b.close(b);
         held_a.close(a);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn append_only_files_lock_exclude_each_other_and_release_on_close() {
+        let path =
+            std::env::temp_dir().join(format!("gossamer-file-lock-append-{}", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        let open_append = || open(&options, false, true, &path).unwrap();
+        let (first, held_first) = (open_append(), HeldLocks::default());
+        assert!(held_first.try_lock(&first, Span::Whole, true).unwrap());
+        let (second, held_second) = (open_append(), HeldLocks::default());
+        assert!(!held_second.try_lock(&second, Span::Whole, true).unwrap());
+        assert!(!held_second.try_lock(&second, Span::Whole, false).unwrap());
+        held_first.close(first);
+        assert!(held_second.try_lock(&second, Span::Whole, true).unwrap());
+        held_second.close(second);
         std::fs::remove_file(path).unwrap();
     }
 

@@ -101,7 +101,7 @@ pub const DATABASE_SQL: StdModule = StdModule {
         StdItem {
             name: "Conn",
             kind: StdItemKind::Type,
-            doc: "Open database connection. `prepare`, `execute`, `query`, `query_each`, `begin`, `begin_with`, `ping`, `set_busy_timeout`, `interrupt`, `copy_in`, `copy_out`, `listen`, `unlisten`, `poll_notification`, `last_insert_id`, `close` (closing sweeps any cursors still open on the connection). `last_insert_id` answers the row id the most recent execute on the connection assigned, through it or a statement or transaction on it, and `None` once an execute assigns none. `copy_*`, `listen`, `unlisten`, and `poll_notification` answer an error on a driver without them.",
+            doc: "Open database connection. `prepare`, `execute`, `query`, `query_each`, `begin`, `begin_with`, `ping`, `set_busy_timeout`, `interrupt`, `copy_in`, `copy_out`, `listen`, `unlisten`, `poll_notification`, `last_insert_id`, `close` (closing sweeps any cursors still open on the connection). A connection closes when its last reference goes, and the `Rows`, `Tx`, and `Stmt` made from it keep it open while they are in use. `last_insert_id` answers the row id the most recent execute on the connection assigned, through it or a statement or transaction on it, and `None` once an execute assigns none. `copy_*`, `listen`, `unlisten`, and `poll_notification` answer an error on a driver without them.",
         },
         StdItem {
             name: "Tx",
@@ -141,17 +141,7 @@ pub const DATABASE_SQL: StdModule = StdModule {
         StdItem {
             name: "Pool",
             kind: StdItemKind::Type,
-            doc: "Connection pool from `pool_open` / `pool_open_with`. `acquire` (blocks up to the acquire timeout), `live`, `idle`, `close_idle`. Cheap to clone.",
-        },
-        StdItem {
-            name: "PoolConfig",
-            kind: StdItemKind::Type,
-            doc: "Pool tuning: `min`, `max`, `idle_timeout`, `max_lifetime`, `acquire_timeout`, `statement_cache`. Fluent `with_*` builders.",
-        },
-        StdItem {
-            name: "PooledConn",
-            kind: StdItemKind::Type,
-            doc: "Connection checked out from a `Pool`; returned on drop.",
+            doc: "Connection pool from `pool_open` / `pool_open_with`. `acquire` (blocks up to the acquire timeout) answers a `Conn` that goes back to the pool at `close()` or when its last reference goes; `live`, `idle`, `close_idle`. Cheap to clone.",
         },
         StdItem {
             name: "Select",

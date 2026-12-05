@@ -533,6 +533,8 @@ pub mod safe_spawn;
 pub mod sampler;
 pub mod sched;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod tls_provider;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod tls_server;
 // The process-global scheduler singleton ties together OS worker
 // threads and a mio netpoller. The wasm playground links a

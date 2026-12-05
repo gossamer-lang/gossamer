@@ -507,9 +507,12 @@ fn helper_value_null(_args: &[Value]) -> RuntimeResult<Value> {
 }
 
 fn helper_value_bool(args: &[Value]) -> RuntimeResult<Value> {
-    Ok(Value::Int(sql_core::native_value_bool(
-        arg_i64(args, 0) != 0,
-    )))
+    // The wrapper hands over a Gossamer `bool`.
+    let truth = match args.first() {
+        Some(Value::Bool(b)) => *b,
+        _ => arg_i64(args, 0) != 0,
+    };
+    Ok(Value::Int(sql_core::native_value_bool(truth)))
 }
 
 fn helper_value_int(args: &[Value]) -> RuntimeResult<Value> {

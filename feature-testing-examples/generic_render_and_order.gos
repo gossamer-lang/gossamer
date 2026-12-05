@@ -56,7 +56,7 @@ fn main() {
     println(p)
     println(f"{p:?}")
     println(#[p])
-    println(Some(Pair { a: 2, v: 'c' }))
+    println("{:?}", Some(Pair { a: 2, v: 'c' }))
     println(Pair { a: 3, v: 7 })
     println(Pair { a: 4, v: Inner { k: 9 } })
     println(Pair { a: 5, v: #["a", "b"] })

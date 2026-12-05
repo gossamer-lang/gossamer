@@ -83,6 +83,7 @@
   {"name":"std::crypto::sha512","tiers":{"vm":"pass","cranelift":"pass","llvm":"pass"}},
   {"name":"std::crypto::subtle","tiers":{"vm":"pass","cranelift":"pass","llvm":"pass"}},
   {"name":"std::crypto::x509","tiers":{"vm":"pass","cranelift":"pass","llvm":"pass"}},
+  {"name":"std::crypto::xwing","tiers":{"vm":"pass","cranelift":"pass","llvm":"pass"}},
   {"name":"std::database::sql","tiers":{"vm":"pass","cranelift":"pass","llvm":"pass"}},
   {"name":"std::encoding::ascii85","tiers":{"vm":"pass","cranelift":"pass","llvm":"pass"}},
   {"name":"std::encoding::base32","tiers":{"vm":"pass","cranelift":"pass","llvm":"pass"}},

@@ -459,31 +459,80 @@ pub(crate) fn builtin_atomic_bool_cas(args: &[Value]) -> RuntimeResult<Value> {
     Ok(Value::Bool(ok))
 }
 
-pub(crate) fn builtin_mutex_new(_args: &[Value]) -> RuntimeResult<Value> {
-    Ok(crate::value::state_handle(
-        "sync::Mutex",
-        "__mutex",
-        Arc::new(MutexCell::default()),
-    ))
+/// The runtime's lock, which the VM and compiled bodies share: the VM value
+/// holds one share of it.
+pub(crate) struct RtMutex {
+    handle: std::ptr::NonNull<gossamer_runtime::c_abi::mutex::GosMutex>,
 }
 
-pub(crate) fn mutex_of(value: &Value) -> Option<Arc<MutexCell>> {
+// SAFETY: the handle names a runtime lock, built for use from every thread;
+// the share this value holds is released once, on drop.
+unsafe impl Send for RtMutex {}
+// SAFETY: as above; shared access goes through the lock's own synchronisation.
+unsafe impl Sync for RtMutex {}
+
+impl RtMutex {
+    fn new() -> Option<RtMutex> {
+        let raw = gossamer_runtime::c_abi::mutex::gos_rt_mutex_new();
+        std::ptr::NonNull::new(raw).map(|handle| RtMutex { handle })
+    }
+
+    /// Takes a share of the lock compiled code answered as `word`.
+    pub(crate) fn adopt(word: i64) -> Option<RtMutex> {
+        let handle =
+            std::ptr::NonNull::new(word as usize as *mut gossamer_runtime::c_abi::mutex::GosMutex)?;
+        // SAFETY: `word` is a live runtime lock a native body holds.
+        unsafe { gossamer_runtime::c_abi::gos_rt_rc_retain(handle.as_ptr().cast()) };
+        Some(RtMutex { handle })
+    }
+
+    /// The handle word compiled code receives for this lock.
+    pub(crate) fn word(&self) -> i64 {
+        self.handle.as_ptr() as usize as i64
+    }
+
+    fn lock(&self) -> &gossamer_runtime::c_abi::mutex::GosMutex {
+        // SAFETY: the share this value holds keeps the lock alive.
+        unsafe { self.handle.as_ref() }
+    }
+}
+
+impl Drop for RtMutex {
+    fn drop(&mut self) {
+        // SAFETY: releases the one share `new` or `adopt` took.
+        unsafe { gossamer_runtime::c_abi::gos_rt_rc_release(self.handle.as_ptr().cast()) };
+    }
+}
+
+/// The VM value of a `sync::Mutex` over `lock`.
+pub(crate) fn mutex_handle(lock: RtMutex) -> Value {
+    crate::value::state_handle("sync::Mutex", "__mutex", Arc::new(lock))
+}
+
+pub(crate) fn builtin_mutex_new(_args: &[Value]) -> RuntimeResult<Value> {
+    RtMutex::new()
+        .map(mutex_handle)
+        .ok_or_else(|| crate::value::RuntimeError::Panic("Mutex::new: out of memory".to_string()))
+}
+
+pub(crate) fn mutex_of(value: &Value) -> Option<Arc<RtMutex>> {
     crate::value::handle_state(value, "sync::Mutex", "__mutex")
 }
 
 /// Takes the mutex for the calling goroutine and answers the acquisition's
 /// generation. A poisoned mutex is released again and the call panics.
-fn take_mutex(cell: &crate::stdlib_builtins::set::MutexCell) -> RuntimeResult<i64> {
+fn take_mutex(cell: &RtMutex) -> RuntimeResult<i64> {
+    use gossamer_runtime::c_abi::mutex;
     // A held mutex stays held on the browser build: the goroutine that
     // would unlock it has already run to completion.
-    if !gossamer_runtime::platform::CAN_BLOCK && cell.would_block() {
+    if !gossamer_runtime::platform::CAN_BLOCK && mutex::would_block(cell.lock()) {
         return Err(crate::value::RuntimeError::WouldNeverWake("Mutex::lock"));
     }
-    match cell.lock() {
+    match mutex::lock(cell.lock()) {
         Ok(generation) => Ok(generation),
-        Err(None) => Err(crate::value::deadlock_error("Mutex::lock")),
-        Err(Some(cause)) => Err(crate::value::RuntimeError::Panic(
-            gossamer_runtime::c_abi::mutex::poisoned_message(&cause),
+        Err(mutex::LockFailure::Deadlock) => Err(crate::value::deadlock_error("Mutex::lock")),
+        Err(mutex::LockFailure::Poisoned(cause)) => Err(crate::value::RuntimeError::Panic(
+            mutex::poisoned_message(&cause),
         )),
     }
 }
@@ -503,27 +552,62 @@ pub(crate) fn builtin_mutex_acquire(args: &[Value]) -> RuntimeResult<Value> {
 }
 
 pub(crate) fn builtin_mutex_unlock(args: &[Value]) -> RuntimeResult<Value> {
-    if let Some(cell) = args.first().and_then(mutex_of) {
-        if cell.held_generation().is_none() {
-            return Err(crate::value::RuntimeError::Panic(
-                gossamer_runtime::c_abi::mutex::NOT_HELD_MESSAGE.to_string(),
-            ));
-        }
-        cell.unlock();
+    if let Some(cell) = args.first().and_then(mutex_of)
+        && !gossamer_runtime::c_abi::mutex::unlock(cell.lock())
+    {
+        return Err(crate::value::RuntimeError::Panic(
+            gossamer_runtime::c_abi::mutex::NOT_HELD_MESSAGE.to_string(),
+        ));
     }
     Ok(Value::Unit)
 }
 
 pub(crate) fn builtin_mutex_release(args: &[Value]) -> RuntimeResult<Value> {
-    let generation = args.get(1).and_then(value_to_int);
-    if let Some(cell) = args.first().and_then(mutex_of)
-        && cell
-            .held_generation()
-            .is_some_and(|held| Some(held) == generation)
-    {
-        cell.unlock();
+    if let (Some(cell), Some(generation)) = (
+        args.first().and_then(mutex_of),
+        args.get(1).and_then(value_to_int),
+    ) {
+        gossamer_runtime::c_abi::mutex::release_generation(cell.lock(), generation);
     }
     Ok(Value::Unit)
+}
+
+thread_local! {
+    /// This thread's lock waits, outermost first.
+    static LOCK_WAITS: std::cell::RefCell<Vec<crate::vm::goroutine::ChannelWait>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// This thread's id in the runtime's lock records.
+    static LOCK_THREAD_ID: u64 = {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    };
+}
+
+/// Registers this tier's threads with the runtime's lock: a thread a VM runs
+/// on (the program's main thread, or a goroutine's) is a goroutine of its
+/// own, and its waits count toward the VM's deadlock check. Any other thread
+/// keeps the runtime's own handling.
+pub(crate) fn register_lock_host() {
+    use gossamer_runtime::c_abi::mutex::{ForeignLockHost, set_foreign_lock_host};
+    set_foreign_lock_host(ForeignLockHost {
+        thread_id: || crate::vm::vm_active_here().then(|| LOCK_THREAD_ID.with(|id| *id)),
+        enter_wait: || {
+            let wait = crate::vm::goroutine::ChannelWait::enter_ignoring_cancellation(
+                "Mutex::lock",
+                || {
+                    crate::stdlib_builtins::context::deadline_pending()
+                        || crate::stdlib_builtins::cohort::deadline_pending()
+                },
+            );
+            wait.map(|wait| LOCK_WAITS.with(|waits| waits.borrow_mut().push(wait)))
+                .is_some()
+        },
+        leave_wait: || {
+            LOCK_WAITS.with(|waits| waits.borrow_mut().pop());
+        },
+        handoff: crate::vm::goroutine::adjust_pending_handoffs,
+        unwinding_panic: crate::vm::run::unwinding_panic,
+    });
 }
 
 pub(crate) fn builtin_once_new(_args: &[Value]) -> RuntimeResult<Value> {

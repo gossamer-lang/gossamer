@@ -1,10 +1,12 @@
 // `std::sync::Map` and other standard handles reached through `use`: the
 // imported name is the handle, never a prelude type sharing its bare name.
 
-use std::sync::{Map, Mutex, RwLock, WaitGroup}
-use std::sync::Map as Registry
-use std::sync::WaitGroup as Group
-use std::time::Duration
+use {
+    std::sync::{Map, Mutex, RwLock, WaitGroup}
+    std::sync::Map as Registry
+    std::sync::WaitGroup as Group
+    std::time::Duration
+}
 
 fn fill(m: Map, worker: i64) {
     for i in 0..25 {
@@ -21,7 +23,7 @@ fn main() {
     }
     println(done.is_ok())
     println(m.len())
-    println(m.get("w2-7"))
+    println("{:?}", m.get("w2-7"))
     println(m.contains_key("w3-24"))
     m.remove("w0-0")
     let mut keys = m.keys()
@@ -44,7 +46,7 @@ fn main() {
     group.add(1)
     group.done()
     group.wait()
-    println(names.get("one"))
+    println("{:?}", names.get("one"))
     let plain = { "k": 1 }
     println(plain)
 }

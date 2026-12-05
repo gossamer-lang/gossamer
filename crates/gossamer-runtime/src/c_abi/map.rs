@@ -339,8 +339,6 @@ enum MapStorage {
     /// the `Bytes` byte-erased fallback.
     StrI64(Table<ByteKey, i64>),
     StrStr(Table<ByteKey, Box<[u8]>>),
-    StrBytes(StrBytesStorage),
-    I64Bytes(I64BytesStorage),
     I64Str(Table<i64, Box<[u8]>>),
     Bytes(Table<ByteKey, Box<[u8]>>),
     /// Struct / aggregate keys: the key is the flat content bytes of the
@@ -374,8 +372,6 @@ impl MapStorage {
             Self::I64I64(t) => t.len(),
             Self::StrI64(t) | Self::SkeyVal { entries: t, .. } => t.len(),
             Self::StrStr(t) | Self::Bytes(t) => t.len(),
-            Self::StrBytes(t) => t.entries.len(),
-            Self::I64Bytes(t) => t.entries.len(),
             Self::I64Str(t) => t.len(),
             Self::EkeyVal { entries } => entries.len(),
         }
@@ -387,7 +383,6 @@ impl MapStorage {
         match self {
             Self::I64I64(t) => t.rank(&key, inclusive),
             Self::I64Str(t) => t.rank(&key, inclusive),
-            Self::I64Bytes(t) => t.entries.rank(&key, inclusive),
             _ => 0,
         }
     }
@@ -399,7 +394,6 @@ impl MapStorage {
         match self {
             Self::StrI64(t) | Self::SkeyVal { entries: t, .. } => t.rank(key, inclusive),
             Self::StrStr(t) | Self::Bytes(t) => t.rank(key, inclusive),
-            Self::StrBytes(t) => t.entries.rank(key, inclusive),
             Self::EkeyVal { entries } => entries.rank(key, inclusive),
             _ => 0,
         }
@@ -450,36 +444,6 @@ impl MapStorage {
                     }
                 }),
             },
-            Self::I64Bytes(t) => {
-                let mut out = I64BytesStorage::with_capacity(0);
-                out.entries = t.entries.empty_like();
-                for key in t.entries.keys_between(lo, hi) {
-                    let bytes = if take {
-                        t.remove(key)
-                    } else {
-                        t.get(key).map(<[u8]>::to_vec)
-                    };
-                    if let Some(bytes) = bytes {
-                        out.insert(key, &bytes);
-                    }
-                }
-                Self::I64Bytes(out)
-            }
-            Self::StrBytes(t) => {
-                let mut out = StrBytesStorage::with_capacity(0);
-                out.entries = t.entries.empty_like();
-                for key in t.entries.keys_between(lo, hi) {
-                    let bytes = if take {
-                        t.remove(key.as_slice())
-                    } else {
-                        t.get(key.as_slice()).map(<[u8]>::to_vec)
-                    };
-                    if let Some(bytes) = bytes {
-                        out.insert(key.as_slice(), &bytes);
-                    }
-                }
-                Self::StrBytes(out)
-            }
         }
     }
 
@@ -490,10 +454,8 @@ impl MapStorage {
             Self::Empty => {}
             Self::I64I64(t) => *t = Table::for_order(map.word_order()),
             Self::I64Str(t) => *t = Table::for_order(map.word_order()),
-            Self::I64Bytes(t) => t.entries = Table::for_order(map.word_order()),
             Self::StrI64(t) => *t = Table::for_order(map.byte_order()),
             Self::StrStr(t) | Self::Bytes(t) => *t = Table::for_order(map.byte_order()),
-            Self::StrBytes(t) => t.entries = Table::for_order(map.byte_order()),
             Self::SkeyVal { entries, desc } => *entries = Table::for_order(map.skey_order(desc)),
             Self::EkeyVal { entries } => *entries = Table::for_order(map.byte_order()),
         }
@@ -514,209 +476,6 @@ struct EnumEntry {
 unsafe impl Send for EnumEntry {}
 // SAFETY: as for `Send`: the map's lock serialises every access to `key_node`.
 unsafe impl Sync for EnumEntry {}
-
-#[derive(Clone)]
-struct I64BytesStorage {
-    entries: Table<i64, u64>,
-    data: Vec<u8>,
-    live_bytes: usize,
-    reserve_entries: usize,
-}
-
-impl I64BytesStorage {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            entries: Table::with_capacity(cap),
-            data: Vec::new(),
-            live_bytes: 0,
-            reserve_entries: cap,
-        }
-    }
-
-    fn span(start: usize, len: usize) -> u64 {
-        StrBytesStorage::span(start, len)
-    }
-
-    fn bounds(span: u64) -> (usize, usize) {
-        StrBytesStorage::bounds(span)
-    }
-
-    fn get(&self, key: i64) -> Option<&[u8]> {
-        let (start, len) = Self::bounds(*self.entries.get(&key)?);
-        self.data.get(start..start + len)
-    }
-
-    fn contains_key(&self, key: i64) -> bool {
-        self.entries.contains_key(&key)
-    }
-
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn entries_vec(&self) -> Vec<(i64, &[u8])> {
-        self.entries
-            .iter()
-            .map(|(key, span)| {
-                let (start, len) = Self::bounds(*span);
-                (*key, &self.data[start..start + len])
-            })
-            .collect()
-    }
-
-    fn insert(&mut self, key: i64, value: &[u8]) -> bool {
-        if self.data.capacity() == 0 && !value.is_empty() {
-            let requested = self.reserve_entries.saturating_mul(value.len());
-            let _ = self.data.try_reserve_exact(requested);
-        }
-        let start = self.data.len();
-        self.data.extend_from_slice(value);
-        let span = Self::span(start, value.len());
-        if let Some(old) = self.entries.get_mut(&key) {
-            self.live_bytes -= Self::bounds(*old).1;
-            *old = span;
-            self.live_bytes += value.len();
-            self.compact_if_needed();
-            return false;
-        }
-        self.entries.insert(key, span);
-        self.live_bytes += value.len();
-        self.compact_if_needed();
-        true
-    }
-
-    fn remove(&mut self, key: i64) -> Option<Vec<u8>> {
-        let span = self.entries.remove(&key)?;
-        let (start, len) = Self::bounds(span);
-        let value = self.data[start..start + len].to_vec();
-        self.live_bytes -= len;
-        self.compact_if_needed();
-        Some(value)
-    }
-
-    fn compact_if_needed(&mut self) {
-        if self.data.len() <= self.live_bytes.saturating_mul(2).max(4096) {
-            return;
-        }
-        let mut compact = Vec::with_capacity(self.live_bytes);
-        for span in self.entries.values_mut() {
-            let (start, len) = Self::bounds(*span);
-            let next = compact.len();
-            compact.extend_from_slice(&self.data[start..start + len]);
-            *span = Self::span(next, len);
-        }
-        self.data = compact;
-    }
-}
-
-#[derive(Clone)]
-struct StrBytesStorage {
-    entries: Table<ByteKey, u64>,
-    data: Vec<u8>,
-    live_bytes: usize,
-    reserve_entries: usize,
-}
-
-impl StrBytesStorage {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            entries: Table::with_capacity(cap),
-            data: Vec::new(),
-            live_bytes: 0,
-            reserve_entries: cap,
-        }
-    }
-
-    fn span(start: usize, len: usize) -> u64 {
-        ((start as u64) << 32) | len as u64
-    }
-
-    fn bounds(span: u64) -> (usize, usize) {
-        ((span >> 32) as usize, span as u32 as usize)
-    }
-
-    fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        let (start, len) = Self::bounds(*self.entries.get(ByteKeyRef::new(key))?);
-        self.data.get(start..start + len)
-    }
-
-    fn contains_key(&self, key: &[u8]) -> bool {
-        self.entries.contains_key(ByteKeyRef::new(key))
-    }
-
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        self.entries.iter().map(|(key, span)| {
-            let (start, len) = Self::bounds(*span);
-            (key.as_slice(), &self.data[start..start + len])
-        })
-    }
-
-    fn insert(&mut self, key: &[u8], value: &[u8]) -> bool {
-        // `HashMap::with_capacity` promises that the requested entry count
-        // can be populated without repeated table growth. Apply the same
-        // principle to compact byte values once their actual width is known.
-        // This avoids repeatedly copying the entire contiguous value arena.
-        if self.data.capacity() == 0 && !value.is_empty() {
-            let requested = self.reserve_entries.saturating_mul(value.len());
-            let _ = self.data.try_reserve_exact(requested);
-        }
-        let start = self.data.len();
-        self.data.extend_from_slice(value);
-        let span = Self::span(start, value.len());
-        if let Some(old) = self.entries.get_mut(ByteKeyRef::new(key)) {
-            self.live_bytes -= Self::bounds(*old).1;
-            *old = span;
-            self.live_bytes += value.len();
-            self.compact_if_needed();
-            return false;
-        }
-        self.entries
-            .insert(crate::c_abi::string::boxed_bytes(key).into(), span);
-        self.live_bytes += value.len();
-        self.compact_if_needed();
-        true
-    }
-
-    fn remove(&mut self, key: &[u8]) -> Option<Vec<u8>> {
-        let span = self.entries.remove(ByteKeyRef::new(key))?;
-        let (start, len) = Self::bounds(span);
-        let value = self.data[start..start + len].to_vec();
-        self.live_bytes -= len;
-        self.compact_if_needed();
-        Some(value)
-    }
-
-    fn compact_if_needed(&mut self) {
-        if self.data.len() <= self.live_bytes.saturating_mul(2).max(4096) {
-            return;
-        }
-        let mut compact = Vec::with_capacity(self.live_bytes);
-        for span in self.entries.values_mut() {
-            let (start, len) = Self::bounds(*span);
-            let next = compact.len();
-            compact.extend_from_slice(&self.data[start..start + len]);
-            *span = Self::span(next, len);
-        }
-        self.data = compact;
-    }
-}
-
-unsafe fn byte_vec_from_slice(bytes: &[u8]) -> *mut GosVec {
-    let out = crate::c_abi::vec::gos_rt_vec_with_capacity(1, bytes.len() as i64);
-    if !bytes.is_empty() {
-        // SAFETY: `out` is the fresh byte vec made above with capacity `bytes.len()`, so the copy
-        // and the new length stay inside its buffer.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*out).ptr.as_ptr(), bytes.len());
-            (*out).len = bytes.len() as i64;
-        }
-    }
-    out
-}
 
 /// One entry of a map, in the shape a comparison reads it: the key and value
 /// each as the word they are stored as, or as their bytes.
@@ -808,12 +567,6 @@ unsafe fn map_entry_parts(
         MapStorage::I64Str(inner) => inner
             .iter()
             .map(|(k, v)| (EntryPart::Word(*k), bytes(v)))
-            .collect(),
-        MapStorage::StrBytes(inner) => inner.iter().map(|(k, v)| (bytes(k), bytes(v))).collect(),
-        MapStorage::I64Bytes(inner) => inner
-            .entries
-            .keys()
-            .filter_map(|k| inner.get(*k).map(|v| (EntryPart::Word(*k), bytes(v))))
             .collect(),
         MapStorage::SkeyVal { entries, .. } => entries
             .iter()
@@ -970,8 +723,6 @@ pub extern "C-unwind" fn gos_rt_map_new_with_capacity_typed(
             (1, 0) => MapStorage::StrI64(Table::with_capacity(cap)),
             (0, 1) => MapStorage::I64Str(Table::with_capacity(cap)),
             (1, 1) => MapStorage::StrStr(Table::with_capacity(cap)),
-            (0, 2) => MapStorage::I64Bytes(I64BytesStorage::with_capacity(cap)),
-            (1, 2) => MapStorage::StrBytes(StrBytesStorage::with_capacity(cap)),
             _ => MapStorage::Empty,
         };
         crate::c_abi::ledger::map_inc();
@@ -1082,6 +833,7 @@ pub unsafe extern "C" fn gos_rt_map_get_or_i64(m: *const GosMap, key: i64, defau
 /// `gos_rt_map_get_or_i64` but hashes the key via the same UTF-8
 /// byte slice the `_str_i64` insert path uses, so an `insert(k, v)`
 /// followed by `get_or(k, d)` round-trips.
+#[inline]
 unsafe fn map_get_or_str_i64_impl(m: *const GosMap, key: *const c_char, default: i64) -> i64 {
     ffi_entry!({
         if m.is_null() || key.is_null() {
@@ -1242,19 +994,6 @@ pub unsafe extern "C" fn gos_rt_map_insert_i64_i64(m: *mut GosMap, key: i64, val
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &mut *m };
         let mut storage = map.storage.lock();
-        if let MapStorage::I64Bytes(inner) = &mut *storage {
-            let vec = val as usize as *mut GosVec;
-            if vec.is_null() {
-                return;
-            }
-            // SAFETY: `vec` is non-null (checked above) and is the `Vec<u8>` value this insert
-            // consumes (C-ABI contract).
-            if unsafe { crate::c_abi::vec::consume_byte_vec(vec, |bytes| inner.insert(key, bytes)) }
-            {
-                map.len_cache += 1;
-            }
-            return;
-        }
         if matches!(*storage, MapStorage::Empty) {
             *storage = MapStorage::I64I64(Table::for_order(map.word_order()));
         }
@@ -1807,11 +1546,6 @@ pub unsafe extern "C" fn gos_rt_map_get_i64_opt(m: *const GosMap, key: i64) -> i
         let storage = map.storage.lock();
         let payload: Option<i64> = match &*storage {
             MapStorage::I64I64(inner) => inner.get(&key).copied(),
-            MapStorage::I64Bytes(inner) => inner
-                .get(key)
-                // SAFETY: `bs` is the entry's own byte buffer, live while the storage lock is
-                // held.
-                .map(|bs| unsafe { byte_vec_from_slice(bs) } as i64),
             MapStorage::I64Str(inner) => inner.get(&key).map(|bs| alloc_cstring(bs) as i64),
             _ => None,
         };
@@ -1840,7 +1574,6 @@ pub unsafe extern "C" fn gos_rt_map_contains_key_i64(m: *const GosMap, key: i64)
         let storage = map.storage.lock();
         match &*storage {
             MapStorage::I64I64(inner) => inner.contains_key(&key),
-            MapStorage::I64Bytes(inner) => inner.contains_key(key),
             MapStorage::I64Str(inner) => inner.contains_key(&key),
             _ => false,
         }
@@ -1869,7 +1602,6 @@ pub unsafe extern "C" fn gos_rt_map_remove_i64(m: *mut GosMap, key: i64) -> bool
                 }
                 None => false,
             },
-            MapStorage::I64Bytes(inner) => inner.remove(key).is_some(),
             MapStorage::I64Str(inner) => inner.remove(&key).is_some(),
             _ => false,
         };
@@ -1880,6 +1612,7 @@ pub unsafe extern "C" fn gos_rt_map_remove_i64(m: *mut GosMap, key: i64) -> bool
     })
 }
 
+#[inline]
 unsafe fn map_insert_str_i64_impl(m: *mut GosMap, key: *const c_char, val: i64, typed_key: bool) {
     ffi_entry!({
         if m.is_null() || key.is_null() {
@@ -1892,34 +1625,6 @@ unsafe fn map_insert_str_i64_impl(m: *mut GosMap, key: *const c_char, val: i64, 
         // SAFETY: this `unsafe fn`'s caller passes `key` live; non-null, checked above.
         let key_bytes = unsafe { crate::c_abi::gos_str_arg_bytes(key) };
         let mut storage = map.storage.lock();
-        if let MapStorage::StrBytes(inner) = &mut *storage {
-            let vec = val as usize as *mut GosVec;
-            if vec.is_null() {
-                return;
-            }
-            // SAFETY: `vec` is non-null (checked above) and is the `Vec<u8>` value this consuming
-            // insert received (C-ABI contract).
-            let inserted = unsafe {
-                crate::c_abi::vec::consume_byte_vec_preserving_source(vec, |bytes| {
-                    inner.insert(key_bytes, bytes)
-                })
-            };
-            if inserted {
-                crate::c_abi::ledger::map_str_key_copy(key_bytes.len());
-                map.len_cache += 1;
-            }
-            drop(storage);
-            if typed_key {
-                // SAFETY: `key` arrived as a consuming-call argument, so this call owns the share
-                // it releases (C-ABI contract).
-                unsafe { crate::c_abi::string::consume_moved_string_typed(key.cast_mut()) };
-            } else {
-                // SAFETY: `key` arrived as a consuming-call argument, so this call owns the share
-                // it releases (C-ABI contract).
-                unsafe { crate::c_abi::string::consume_moved_string(key.cast_mut()) };
-            }
-            return;
-        }
         if matches!(*storage, MapStorage::Empty) {
             *storage = MapStorage::StrI64(Table::for_order(map.byte_order()));
         }
@@ -1997,6 +1702,7 @@ pub unsafe extern "C" fn gos_rt_map_insert_typed_str_i64(
     unsafe { map_insert_str_i64_impl(m, key, val, true) };
 }
 
+#[inline]
 unsafe fn map_get_str_i64_impl(m: *const GosMap, key: *const c_char) -> i64 {
     ffi_entry!({
         if m.is_null() || key.is_null() {
@@ -2034,7 +1740,13 @@ pub unsafe extern "C" fn gos_rt_map_get_typed_str_i64(m: *const GosMap, key: *co
 
 /// `m.get(k) -> Option<V>` for a string-keyed map. Same `*mut GosResult`
 /// layout as [`gos_rt_map_get_i64_opt`]: 8-byte payload, MIR pin
-/// recovers V from the call's `Option<V>` substs.
+/// recovers V from the call's `Option<V>` substs. Inlined into each entry
+/// point, as one frame with the lookup it wraps.
+#[allow(
+    clippy::inline_always,
+    reason = "a `get` is one frame around the lookup in each entry point that answers it"
+)]
+#[inline(always)]
 unsafe fn map_get_str_opt_impl(m: *const GosMap, key: *const c_char) -> i128 {
     ffi_entry!({
         if m.is_null() || key.is_null() {
@@ -2054,34 +1766,64 @@ unsafe fn map_get_str_opt_impl(m: *const GosMap, key: *const c_char) -> i128 {
 ///
 /// # Safety
 /// `map` is a live map no other thread mutates during the call.
+#[inline]
 unsafe fn map_get_str_opt_bytes(map: &GosMap, key_bytes: &[u8]) -> i128 {
-    {
-        let storage = map.storage.lock();
-        let payload: Option<i64> = match &*storage {
-            MapStorage::StrI64(inner) => inner.get(ByteKeyRef::new(key_bytes)).copied(),
-            MapStorage::StrStr(inner) | MapStorage::Bytes(inner) => inner
-                .get(ByteKeyRef::new(key_bytes))
-                .map(|bs| alloc_cstring(bs) as i64),
-            MapStorage::StrBytes(inner) => inner
-                .get(key_bytes)
-                // SAFETY: `bs` is the entry's own byte buffer, live while the storage lock is
-                // held.
-                .map(|bs| unsafe { byte_vec_from_slice(bs) } as i64),
-            _ => None,
-        };
-        // Handing out a copy-blob value (Vec / struct handle) shares
-        // ownership with the caller: retain so the map's later drop
-        // and the caller's drop are balanced. Gated like the i64/i64
-        // get path; the StrStr/Bytes arms allocate a fresh c-string
-        // and are not blob-values.
-        let shares = matches!(&*storage, MapStorage::StrI64(_));
-        match payload {
-            // SAFETY: `v` is a value the map owns; the caller's holder receives a share of its
-            // own.
-            Some(v) if shares => unsafe { gos_rt_result_new(0, lend_owned_value(map, v)) },
-            Some(v) => gos_rt_result_new(0, v),
-            None => gos_rt_result_new(1, 0),
+    // SAFETY: this `unsafe fn`'s caller's contract.
+    match unsafe { map_get_str_value(map, key_bytes) } {
+        Some(v) => gos_rt_result_new(0, v),
+        None => gos_rt_result_new(1, 0),
+    }
+}
+
+/// The value word `get` answers in its `Some` for the key `key_bytes` of a
+/// string-keyed map: a share of a counted value, a fresh copy of a string or
+/// byte value, or the scalar itself.
+///
+/// # Safety
+/// `map` is a live map.
+pub(crate) unsafe fn map_get_str_value(map: &GosMap, key_bytes: &[u8]) -> Option<i64> {
+    let storage = map.storage.lock();
+    let payload: Option<i64> = match &*storage {
+        MapStorage::StrI64(inner) => inner.get(ByteKeyRef::new(key_bytes)).copied(),
+        MapStorage::StrStr(inner) | MapStorage::Bytes(inner) => inner
+            .get(ByteKeyRef::new(key_bytes))
+            .map(|bs| alloc_cstring(bs) as i64),
+        _ => None,
+    };
+    // Handing out a copy-blob value (Vec / struct handle) shares ownership
+    // with the caller: retain so the map's later drop and the caller's drop
+    // are balanced. The StrStr/Bytes arms allocate a fresh c-string and are
+    // not blob-values.
+    let shares = matches!(&*storage, MapStorage::StrI64(_));
+    let v = payload?;
+    if !shares {
+        return Some(v);
+    }
+    // SAFETY: `v` is a value the map owns; the caller's holder receives a share of its own.
+    Some(unsafe { lend_owned_value(map, v) })
+}
+
+/// Calls `f` with the keys of a string-keyed map, read under its lock, in no
+/// particular order. A map holding other keys has none to give.
+///
+/// # Safety
+/// `m` is null or a live map.
+pub(crate) unsafe fn with_str_keys<R>(
+    m: *const GosMap,
+    f: impl FnOnce(&mut dyn Iterator<Item = &[u8]>) -> R,
+) -> R {
+    if m.is_null() {
+        return f(&mut std::iter::empty());
+    }
+    // SAFETY: `m` is non-null (checked above) and live by this function's contract.
+    let map = unsafe { &*m };
+    let storage = map.storage.lock();
+    match &*storage {
+        MapStorage::StrI64(inner) => f(&mut inner.keys().map(ByteKey::as_slice)),
+        MapStorage::StrStr(inner) | MapStorage::Bytes(inner) => {
+            f(&mut inner.keys().map(ByteKey::as_slice))
         }
+        _ => f(&mut std::iter::empty()),
     }
 }
 
@@ -2175,6 +1917,13 @@ pub unsafe extern "C" fn gos_rt_map_get_str_str(
     })
 }
 
+// A string-keyed `contains_key` is the probe a dictionary loop makes per
+// input byte, and a call left out of line costs it a frame on every probe.
+#[allow(
+    clippy::inline_always,
+    reason = "measured: the per-probe call frame outweighs the hash on short keys"
+)]
+#[inline(always)]
 unsafe fn map_contains_key_str_impl(m: *const GosMap, key: *const c_char) -> bool {
     ffi_entry!({
         if m.is_null() || key.is_null() {
@@ -2190,13 +1939,17 @@ unsafe fn map_contains_key_str_impl(m: *const GosMap, key: *const c_char) -> boo
 }
 
 /// `contains_key` on a string-keyed map, by the key's bytes.
+#[allow(
+    clippy::inline_always,
+    reason = "measured: the per-probe call frame outweighs the hash on short keys"
+)]
+#[inline(always)]
 fn map_contains_key_str_bytes(map: &GosMap, key_bytes: &[u8]) -> bool {
     crate::c_abi::ledger::map_str_probe();
     let storage = map.storage.lock();
     match &*storage {
         MapStorage::StrI64(inner) => inner.contains_key(ByteKeyRef::new(key_bytes)),
         MapStorage::StrStr(inner) => inner.contains_key(ByteKeyRef::new(key_bytes)),
-        MapStorage::StrBytes(inner) => inner.contains_key(key_bytes),
         _ => false,
     }
 }
@@ -2218,6 +1971,7 @@ pub unsafe extern "C" fn gos_rt_map_contains_key_typed_str(
     unsafe { map_contains_key_str_impl(m, key) }
 }
 
+#[inline]
 unsafe fn map_remove_str_impl(m: *mut GosMap, key: *const c_char) -> bool {
     ffi_entry!({
         if m.is_null() || key.is_null() {
@@ -2243,7 +1997,6 @@ unsafe fn map_remove_str_impl(m: *mut GosMap, key: *const c_char) -> bool {
                 None => false,
             },
             MapStorage::StrStr(inner) => inner.remove(ByteKeyRef::new(key_bytes)).is_some(),
-            MapStorage::StrBytes(inner) => inner.remove(key_bytes).is_some(),
             _ => false,
         };
         if removed {
@@ -3326,10 +3079,8 @@ pub unsafe extern "C-unwind" fn gos_rt_map_format_tagged(
         let entries = match &*storage {
             MapStorage::Empty => 0,
             MapStorage::I64I64(inner) => inner.len(),
-            MapStorage::I64Bytes(inner) => inner.len(),
             MapStorage::StrI64(inner) => inner.len(),
             MapStorage::StrStr(inner) => inner.len(),
-            MapStorage::StrBytes(inner) => inner.len(),
             MapStorage::I64Str(inner) => inner.len(),
             MapStorage::Bytes(inner) => inner.len(),
             MapStorage::SkeyVal { entries, .. } => entries.len(),
@@ -3421,33 +3172,6 @@ pub unsafe extern "C-unwind" fn gos_rt_map_format_tagged(
                 }
                 for (k, v) in entries {
                     push_entry(&mut out, &mut first, &format_key(k), &quote_key(v));
-                }
-            }
-            MapStorage::I64Bytes(inner) => {
-                let mut entries = inner.entries_vec();
-                if !inner.entries.is_ordered() {
-                    entries.sort_unstable_by_key(|(k, _)| key_order(*k));
-                }
-                for (k, v) in entries {
-                    let value = format!(
-                        "[{}]",
-                        v.iter().map(u8::to_string).collect::<Vec<_>>().join(", ")
-                    );
-                    push_entry(&mut out, &mut first, &format_key(k), &value);
-                }
-            }
-            MapStorage::StrBytes(inner) => {
-                let mut entries: Vec<(&[u8], &[u8])> = inner.iter().collect();
-                if !inner.entries.is_ordered() {
-                    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-                }
-                for (k, v) in entries {
-                    let key = quote_key(k);
-                    let value = format!(
-                        "[{}]",
-                        v.iter().map(u8::to_string).collect::<Vec<_>>().join(", ")
-                    );
-                    push_entry(&mut out, &mut first, &key, &value);
                 }
             }
             MapStorage::Empty
@@ -3793,8 +3517,6 @@ fn clone_map_storage(storage: &MapStorage, value_owner: u8) -> MapStorage {
             }
         }
         MapStorage::StrStr(m) => MapStorage::StrStr(m.clone()),
-        MapStorage::StrBytes(s) => MapStorage::StrBytes(s.clone()),
-        MapStorage::I64Bytes(s) => MapStorage::I64Bytes(s.clone()),
         MapStorage::I64Str(m) => MapStorage::I64Str(m.clone()),
         MapStorage::Bytes(m) => MapStorage::Bytes(m.clone()),
         MapStorage::EkeyVal { entries } => {
@@ -4147,14 +3869,10 @@ pub unsafe extern "C" fn gos_rt_vec_free(v: *mut GosVec) {
         // Region-allocated vecs (header + buffer in arena slabs) are freed
         // wholesale at `arena_pop` - never individually. Touching them here
         // via `Box::from_raw` / `Vec::from_raw_parts` would corrupt the
-        // global allocator (the memory isn't its).
+        // global allocator (the memory isn't its). A view whose header sits in
+        // its caller's frame owns nothing to free either.
         // SAFETY: `v` is a handle from compiled code, checked non-null above and live for the whole call.
-        if crate::c_abi::vec::vec_is_region(unsafe { &*v }) {
-            return;
-        }
-        // A view whose header sits in its caller's frame owns nothing to free.
-        // SAFETY: as above.
-        if crate::c_abi::vec::vec_is_frame(unsafe { &*v }) {
+        if crate::c_abi::vec::vec_frees_nothing(unsafe { &*v }) {
             return;
         }
         // RC: atomic decrement. Reclaim only when this thread held the last
@@ -4200,6 +3918,8 @@ pub unsafe extern "C" fn gos_rt_vec_free(v: *mut GosVec) {
         // metadata belong to the vec it aliases.
         // SAFETY: `v` is a handle from compiled code, checked non-null above and live for the whole call.
         if crate::c_abi::vec::vec_is_window(unsafe { &*v }) {
+            // SAFETY: the window is held alone here; its side record names its parent's.
+            unsafe { crate::c_abi::vec::drop_vec_side(&mut *v) };
             // SAFETY: a window header is the compact `Box<GosVec>` `gos_rt_vec_window` made,
             // freed only here.
             drop(unsafe { Box::from_raw(v) });
@@ -4223,13 +3943,11 @@ pub unsafe extern "C" fn gos_rt_vec_free(v: *mut GosVec) {
         // SAFETY: this was the header's last reference, and its buffer is
         // released with it.
         unsafe { vec_release_buffer(boxed) };
-        // Drop any lazily allocated aggregate-owned slot metadata after the
-        // deep-free walk and before the header block. Metadata is owned by
-        // the header itself, never an address-keyed side table. Pass the
-        // `Box`'s own borrow, not the raw `v`, so the read of `elem_kind`
-        // stays under the Box's exclusive ownership.
+        // The side record goes after the deep-free walk, which reads the
+        // element layout from it, and before the header block, so the address
+        // never finds a record once the allocator hands it out again.
         // SAFETY: `v` is the vec being freed, held alone here.
-        unsafe { crate::c_abi::vec::drop_vec_owner(&mut *v) };
+        unsafe { crate::c_abi::vec::drop_vec_side(&mut *v) };
         // Reconstruct the owning box now that the self-referential walk is
         // done, so its drop reclaims the header block (and any inline buffer).
         if tail_header {
@@ -6009,15 +5727,12 @@ unsafe fn map_keys_vec_ordered(m: *const GosMap, order: KeyOrder) -> *mut GosVec
         let map = unsafe { &*m };
         let storage = map.storage.lock();
         match &*storage {
-            MapStorage::I64I64(_) | MapStorage::I64Bytes(_) | MapStorage::I64Str(_) => {
+            MapStorage::I64I64(_) | MapStorage::I64Str(_) => {
                 drop(storage);
                 // SAFETY: this `unsafe fn`'s caller passes `m` null or live.
                 unsafe { map_keys_ordered(m, order) }
             }
-            MapStorage::StrI64(_)
-            | MapStorage::StrStr(_)
-            | MapStorage::StrBytes(_)
-            | MapStorage::Bytes(_) => {
+            MapStorage::StrI64(_) | MapStorage::StrStr(_) | MapStorage::Bytes(_) => {
                 drop(storage);
                 // SAFETY: this `unsafe fn`'s caller passes `m` live; non-null, checked above.
                 unsafe { gos_rt_map_keys_str(m) }
@@ -6107,58 +5822,10 @@ unsafe fn map_values_vec_ordered(m: *const GosMap, order: KeyOrder) -> *mut GosV
                 // SAFETY: this `unsafe fn`'s caller passes `m` null or live.
                 unsafe { map_values_ordered(m, order) }
             }
-            MapStorage::I64Bytes(inner) => {
-                let mut entries = inner.entries_vec();
-                if !inner.entries.is_ordered() {
-                    entries.sort_unstable_by_key(|(key, _)| order.for_map(map).rank(*key));
-                }
-                let values: Vec<*mut GosVec> = entries
-                    .into_iter()
-                    // SAFETY: `value` is the entry's own byte buffer.
-                    .map(|(_, value)| unsafe { byte_vec_from_slice(value) })
-                    .collect();
-                drop(storage);
-                let out = {
-                    crate::c_abi::vec::gos_rt_vec_with_capacity_typed(
-                        8,
-                        values.len() as i64,
-                        vec_elem_kind::VEC,
-                    )
-                };
-                for value in values {
-                    // SAFETY: `out` is the live vec made above, and `value` one 8-byte element.
-                    unsafe { gos_rt_vec_push(out, (&raw const value).cast()) };
-                }
-                out
-            }
             MapStorage::StrStr(_) | MapStorage::I64Str(_) | MapStorage::Bytes(_) => {
                 drop(storage);
                 // SAFETY: this `unsafe fn`'s caller passes `m` null or live.
                 unsafe { map_values_str_ordered(m, order) }
-            }
-            MapStorage::StrBytes(inner) => {
-                let mut entries: Vec<(&[u8], &[u8])> = inner.iter().collect();
-                if !inner.entries.is_ordered() {
-                    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-                }
-                let values: Vec<*mut GosVec> = entries
-                    .into_iter()
-                    // SAFETY: `value` is the entry's own byte buffer.
-                    .map(|(_, value)| unsafe { byte_vec_from_slice(value) })
-                    .collect();
-                drop(storage);
-                let out = {
-                    crate::c_abi::vec::gos_rt_vec_with_capacity_typed(
-                        8,
-                        values.len() as i64,
-                        vec_elem_kind::VEC,
-                    )
-                };
-                for value in values {
-                    // SAFETY: `out` is the live vec made above, and `value` one 8-byte element.
-                    unsafe { gos_rt_vec_push(out, (&raw const value).cast()) };
-                }
-                out
             }
             // Struct/tuple-keyed maps store i64 values just like `I64I64`;
             // route them through the i64 snapshot so `m.values()` / `for v in
@@ -6187,10 +5854,6 @@ pub unsafe extern "C" fn gos_rt_map_pop_i64(m: *mut GosMap, key: i64) -> i128 {
         let mut storage = map.storage.lock();
         let popped: Option<i64> = match &mut *storage {
             MapStorage::I64I64(inner) => inner.remove(&key),
-            MapStorage::I64Bytes(inner) => inner
-                .remove(key)
-                // SAFETY: `bs` is the removed entry's byte buffer.
-                .map(|bs| unsafe { byte_vec_from_slice(bs.as_slice()) } as i64),
             MapStorage::I64Str(inner) => inner.remove(&key).map(|bs| {
                 let cstr = alloc_cstring(&bs);
                 cstr as i64
@@ -6230,10 +5893,6 @@ unsafe fn map_pop_str_impl(m: *mut GosMap, key: *const c_char) -> i128 {
                     cstr as i64
                 })
             }
-            MapStorage::StrBytes(inner) => inner
-                .remove(key_bytes)
-                // SAFETY: `bs` is the removed entry's byte buffer.
-                .map(|bs| unsafe { byte_vec_from_slice(bs.as_slice()) } as i64),
             _ => None,
         };
         if popped.is_some() {
@@ -7077,53 +6736,6 @@ mod map_iter_tests {
             assert_eq!(gos_rt_map_len(m), 1);
             let probe = crate::c_abi::string::test_gos_str("alpha");
             assert_eq!(gos_rt_map_get_or_str_i64(m, probe, -1), 7);
-            gos_rt_map_free(m);
-        }
-    }
-
-    #[test]
-    fn typed_byte_values_use_compact_storage_across_map_operations() {
-        // SAFETY: every pointer argument is a value this test built above and still holds live; a
-        // null one is accepted by the callee.
-        unsafe {
-            let m = gos_rt_map_new_with_capacity_typed(1, 2, 4);
-            let first = byte_vec_from_slice(&[1, 2, 3]);
-            gos_rt_map_insert_str_i64(m, crate::c_abi::string::test_gos_str("alpha"), first as i64);
-            let replacement = byte_vec_from_slice(&[4, 5]);
-            gos_rt_map_insert_str_i64(
-                m,
-                crate::c_abi::string::test_gos_str("alpha"),
-                replacement as i64,
-            );
-
-            assert_eq!(gos_rt_map_len(m), 1);
-            assert!(gos_rt_map_contains_key_str(
-                m,
-                crate::c_abi::string::test_gos_str("alpha")
-            ));
-            {
-                let storage = (*m).storage.lock();
-                let MapStorage::StrBytes(inner) = &*storage else {
-                    panic!("expected compact byte-vector map storage");
-                };
-                assert_eq!(inner.get(b"alpha".as_slice()), Some(&[4, 5][..]));
-            }
-
-            let values = gos_rt_map_values_vec(m);
-            assert_eq!(gos_rt_vec_len(values), 1);
-            let value = *(gos_rt_vec_get_ptr(values, 0) as *const *mut GosVec);
-            assert_eq!(gos_rt_vec_len(value), 2);
-            assert_eq!(
-                std::slice::from_raw_parts((*value).ptr.as_ptr(), 2),
-                &[4, 5]
-            );
-            gos_rt_vec_free(values);
-
-            assert!(gos_rt_map_remove_str(
-                m,
-                crate::c_abi::string::test_gos_str("alpha")
-            ));
-            assert_eq!(gos_rt_map_len(m), 0);
             gos_rt_map_free(m);
         }
     }

@@ -32,7 +32,7 @@ pub const SPLIT_CELL_UPDATE_LINT: &str = "split_cell_update";
 pub struct SplitCellUpdate {
     /// The `set` call.
     pub span: Span,
-    /// The handle as written, `counter` or `self.hits`.
+    /// The name of the cell, such as `counter` or `self.hits`.
     pub handle: String,
     /// The read that feeds the write: `get` or `with`.
     pub read: String,
@@ -149,7 +149,8 @@ impl Visitor for ReadSearch<'_, '_> {
     }
 }
 
-/// The handle as the source spells it: a path, or a field path below one.
+/// The name of a cell or mutex as it appears in the code, such as `counter`
+/// or `self.hits`.
 fn handle_text(expr: &Expr) -> String {
     match &expr.kind {
         ExprKind::Path(path) => path
@@ -174,9 +175,9 @@ pub const MUTEX_AROUND_CELL_LINT: &str = "mutex_around_cell";
 pub struct MutexAroundCell {
     /// The `lock()` call that opens the section.
     pub span: Span,
-    /// The mutex as written.
+    /// The name of the mutex, such as `lock`.
     pub mutex: String,
-    /// The first cell the section calls, as written.
+    /// The name of the first cell used in the section.
     pub cell: String,
 }
 
@@ -335,6 +336,189 @@ impl Visitor for SectionFinder<'_> {
             };
             if let Some((mutex, span)) = lock {
                 self.check_section(block, at, mutex, span);
+            }
+        }
+        walk_block(self, block);
+    }
+}
+
+/// The lint a panic between two cells' writes under one `Mutex` belongs to.
+pub const PANIC_UNDER_LOCK_LINT: &str = "panic_under_lock";
+
+/// A panic that can run while a `sync::Mutex` is held, after one
+/// `sync::MutexCell` was written and before another is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanicUnderLock {
+    /// Where the panic is.
+    pub span: Span,
+    /// The name of the mutex, such as `lock`.
+    pub mutex: String,
+    /// The name of the cell written before the panic.
+    pub changed: String,
+    /// The name of the cell written after the panic.
+    pub unchanged: String,
+}
+
+/// Every panic-family call (`panic`, `unreachable`, `assert`, `assert_eq`)
+/// in a `Mutex` section of `sf` that runs after a write (`update` or `set`)
+/// to one `MutexCell` and before the section writes a different one. The
+/// panic leaves the first value changed and the second not, and poisons the
+/// lock; a panic after the section's `unlock()` is not reported.
+#[must_use]
+pub fn find_panics_under_lock(
+    sf: &SourceFile,
+    resolutions: &Resolutions,
+    table: &TypeTable,
+    tcx: &TyCtxt,
+) -> Vec<PanicUnderLock> {
+    let mut finder = PanicFinder {
+        sections: SectionFinder {
+            cells: Finder {
+                resolutions,
+                table,
+                tcx,
+                out: Vec::new(),
+            },
+            out: Vec::new(),
+        },
+        out: Vec::new(),
+    };
+    finder.visit_source_file(sf);
+    finder.out
+}
+
+struct PanicFinder<'a> {
+    sections: SectionFinder<'a>,
+    out: Vec<PanicUnderLock>,
+}
+
+/// One step inside a locked section, in the order the code runs.
+enum Event {
+    /// A cell is written. Holds the cell's identity and its name.
+    Write(String, String),
+    /// A call that panics.
+    Panic(Span),
+    /// The lock is released.
+    Unlock,
+}
+
+/// Lists the steps of a locked section in order.
+struct Events<'f, 'a> {
+    finder: &'f SectionFinder<'a>,
+    /// The values whose `unlock()` ends the section: the mutex, and its
+    /// guard if one was bound.
+    releases: Vec<String>,
+    out: Vec<Event>,
+}
+
+impl Visitor for Events<'_, '_> {
+    fn visit_expr(&mut self, expr: &Expr) {
+        walk_expr(self, expr);
+        match &expr.kind {
+            ExprKind::MethodCall { receiver, name, .. } => match name.name.as_str() {
+                "update" | "set" if self.finder.cells.is_cell(receiver) => {
+                    if let Some(key) = self.finder.cells.handle_key(receiver) {
+                        self.out.push(Event::Write(key, handle_text(receiver)));
+                    }
+                }
+                "unlock"
+                    if self
+                        .finder
+                        .cells
+                        .handle_key(receiver)
+                        .is_some_and(|key| self.releases.contains(&key)) =>
+                {
+                    self.out.push(Event::Unlock);
+                }
+                _ => {}
+            },
+            ExprKind::Call { callee, .. } => {
+                if let ExprKind::Path(path) = &callee.kind
+                    && path.segments.last().is_some_and(|segment| {
+                        matches!(
+                            segment.name.name.as_str(),
+                            "panic" | "unreachable" | "assert" | "assert_eq"
+                        )
+                    })
+                {
+                    self.out.push(Event::Panic(expr.span));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl PanicFinder<'_> {
+    fn check_section(&mut self, block: &Block, at: usize, mutex: &Expr, guard: Option<String>) {
+        let mut releases: Vec<String> = self.sections.cells.handle_key(mutex).into_iter().collect();
+        releases.extend(guard);
+        let mut events = Events {
+            finder: &self.sections,
+            releases,
+            out: Vec::new(),
+        };
+        for stmt in &block.stmts[at + 1..] {
+            events.visit_stmt(stmt);
+        }
+        if let Some(tail) = &block.tail {
+            events.visit_expr(tail);
+        }
+        let events = events.out;
+        let mut written: Vec<(String, String)> = Vec::new();
+        for (i, event) in events.iter().enumerate() {
+            match event {
+                Event::Unlock => break,
+                Event::Write(key, text) => {
+                    if !written.iter().any(|(k, _)| k == key) {
+                        written.push((key.clone(), text.clone()));
+                    }
+                }
+                Event::Panic(span) => {
+                    let Some((_, changed)) = written.first() else {
+                        continue;
+                    };
+                    let later = events[i + 1..].iter().find_map(|event| match event {
+                        Event::Write(key, text) if !written.iter().any(|(k, _)| k == key) => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    });
+                    if let Some(unchanged) = later {
+                        self.out.push(PanicUnderLock {
+                            span: *span,
+                            mutex: handle_text(mutex),
+                            changed: changed.clone(),
+                            unchanged,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Visitor for PanicFinder<'_> {
+    fn visit_block(&mut self, block: &Block) {
+        for (at, stmt) in block.stmts.iter().enumerate() {
+            let lock = match &stmt.kind {
+                StmtKind::Let {
+                    pattern,
+                    init: Some(init),
+                    ..
+                } => self.sections.locked(init).map(|mutex| {
+                    // Each use of the guard refers back to this binding.
+                    let guard = matches!(&pattern.kind, gossamer_ast::PatternKind::Ident { .. })
+                        .then(|| format!("{:?}", gossamer_resolve::Resolution::Local(pattern.id)));
+                    (mutex, guard)
+                }),
+                StmtKind::Expr { expr, .. } => {
+                    self.sections.locked(expr).map(|mutex| (mutex, None))
+                }
+                _ => None,
+            };
+            if let Some((mutex, guard)) = lock {
+                self.check_section(block, at, mutex, guard);
             }
         }
         walk_block(self, block);

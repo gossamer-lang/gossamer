@@ -795,7 +795,15 @@ impl<'a> Lowerer<'a> {
         } else if is_aggregate(self.tcx, dest_ty_mir) {
             let as_ptr = self.fresh();
             writeln!(self.out, "  {as_ptr} = inttoptr i64 {word} to ptr").unwrap();
-            if let Some(slots) = slot_count(self.tcx, dest_ty_mir) {
+            if destination.projection.is_empty() && self.node_aliases.contains(&destination.local) {
+                // The payload stays where it is: the local holds its address.
+                writeln!(
+                    self.out,
+                    "  store ptr {as_ptr}, ptr {slot}",
+                    slot = local_slot(destination.local)
+                )
+                .unwrap();
+            } else if let Some(slots) = slot_count(self.tcx, dest_ty_mir) {
                 // A payload of no words (an empty struct) has no box behind
                 // its word, and nothing to copy.
                 if slots > 0 {

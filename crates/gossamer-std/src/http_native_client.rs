@@ -425,10 +425,10 @@ pub fn default_tls_config() -> Arc<RustlsClientConfig> {
 static DEFAULT_TLS_CONFIG: LazyLock<Arc<RustlsClientConfig>> = LazyLock::new(|| {
     // The ring provider is installed lazily; same shape as the
     // server-side path in `crate::tls`.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    gossamer_runtime::tls_provider::install_default();
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = RustlsClientConfig::builder()
+    let cfg = gossamer_runtime::tls_provider::client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     Arc::new(cfg)
@@ -827,7 +827,7 @@ mod tests {
     // or to refuse it (error path).
 
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    use rustls::{ServerConfig as RustlsServerConfig, ServerConnection, StreamOwned};
+    use rustls::{ServerConnection, StreamOwned};
 
     fn gen_localhost_cert() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
@@ -842,8 +842,8 @@ mod tests {
         key: PrivateKeyDer<'static>,
         body: &'static [u8],
     ) -> (u16, thread::JoinHandle<()>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let server_cfg = RustlsServerConfig::builder()
+        gossamer_runtime::tls_provider::install_default();
+        let server_cfg = gossamer_runtime::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(chain, key)
             .expect("tls server cfg");
@@ -902,11 +902,11 @@ mod tests {
 
         // Trust only the freshly-generated cert. Pinning via a
         // custom root store means no real CA is involved.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        gossamer_runtime::tls_provider::install_default();
         let mut roots = RootCertStore::empty();
         roots.add(server_cert).expect("root add");
         let cfg = Arc::new(
-            RustlsClientConfig::builder()
+            gossamer_runtime::tls_provider::client_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );

@@ -225,6 +225,40 @@ fn an_opaque_alias_spelled_with_new_becomes_a_newtype() {
     let _ = std::fs::remove_dir_all(file.parent().unwrap());
 }
 
+/// A retired std type is refused once with GL0079 where it is written, as a
+/// type and as the head of a path, with no other error, and `gos check --fix`
+/// writes its replacement.
+#[test]
+fn a_removed_std_type_is_reported_once_and_rewritten() {
+    let source = r#"use std::{bufio, fs, io}
+
+fn open(path: String) -> Option<io::BufReader> {
+    let file = fs::File::open(path).ok()?
+    Some(io::BufReader::new(file))
+}
+
+fn main() {
+    println(open("missing.txt").is_none())
+}
+"#;
+    let file = case("removed_type", source);
+    let refused = Command::new(gos_bin())
+        .arg("check")
+        .arg(&file)
+        .output()
+        .expect("spawn gos check");
+    let refused = String::from_utf8_lossy(&refused.stderr).to_string();
+    assert_eq!(refused.matches("error[GL0079]").count(), 2, "{refused}");
+    assert_eq!(refused.matches("error[").count(), 2, "{refused}");
+    let report = run_fix(&file);
+    assert!(report.contains("check: ok"), "report was: {report}");
+    let after = std::fs::read_to_string(&file).unwrap();
+    assert!(!after.contains("BufReader"), "left in:\n{after}");
+    assert!(after.contains("Option<bufio::Reader>"), "{after}");
+    assert!(after.contains("bufio::Reader::new(file)"), "{after}");
+    let _ = std::fs::remove_dir_all(file.parent().unwrap());
+}
+
 /// Every group of removed std spellings is refused with GL0079, and
 /// `gos check --fix` rewrites each call into one that compiles and answers the
 /// same: methods of the first argument, operators, and items under another

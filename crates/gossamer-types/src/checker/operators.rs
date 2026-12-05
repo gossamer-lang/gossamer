@@ -2124,16 +2124,19 @@ impl TypeChecker<'_> {
     }
 
     /// Rejects a call whose arguments reach one referent twice while a
-    /// `&mut` argument holds it: a second `&mut` of the same root, or a
-    /// closure that captures the root of a window (`&mut xs[a..b]`), which
-    /// the callee works on apart from the sequence until it returns. A
-    /// closure that captures the root of any other `&mut` argument reads the
-    /// binding's current value and its writes reach it, as the callee's do.
+    /// `&mut` argument holds it: a second `&mut` of the same root, a closure
+    /// that captures the root of a window (`&mut xs[a..b]`), which the callee
+    /// works on apart from the sequence until it returns, or a closure that
+    /// captures the root of an element (`&mut grid[i]`), which the callee
+    /// holds alone for the call. A closure that captures a whole binding
+    /// passed as `&mut` reads its current value, and its writes reach it, as
+    /// the callee's do.
     pub(super) fn check_overlapping_mutable_call_args(&mut self, args: &[Expr]) {
         let mut borrowed: Vec<PlacePath> = Vec::new();
         let mut windows: std::collections::HashMap<String, Option<String>> =
             std::collections::HashMap::new();
         let mut window_roots: HashSet<String> = HashSet::new();
+        let mut elements: Vec<(String, String)> = Vec::new();
         for arg in args {
             let ExprKind::Unary {
                 op: UnaryOp::RefMut,
@@ -2151,6 +2154,8 @@ impl TypeChecker<'_> {
             let window = window_place_key(operand);
             if window.is_some() {
                 window_roots.insert(root.clone());
+            } else if place.steps.contains(&PlaceStep::Element) {
+                elements.push((root.clone(), Self::place_display(operand)));
             }
             let first_window = windows
                 .entry(root.clone())
@@ -2174,6 +2179,87 @@ impl TypeChecker<'_> {
                     TypeError::MutableReferenceConflict { root, borrower },
                     arg.span,
                 );
+            }
+        }
+        self.check_element_borrow_captures(&elements, args);
+    }
+
+    /// Rejects a closure argument that captures a binding while another
+    /// argument of the same call hands out `&mut` to one of its elements
+    /// (`elements`: root and place text): the closure could read, write, or
+    /// resize the binding while the callee holds the element.
+    fn check_element_borrow_captures(&mut self, elements: &[(String, String)], args: &[Expr]) {
+        for (error, span) in self.element_borrow_conflicts(elements, args) {
+            self.emit(error, span);
+        }
+    }
+
+    /// The conflicts [`Self::check_element_borrow_captures`] reports.
+    fn element_borrow_conflicts(
+        &self,
+        elements: &[(String, String)],
+        args: &[Expr],
+    ) -> Vec<(TypeError, gossamer_lex::Span)> {
+        if elements.is_empty() {
+            return Vec::new();
+        }
+        let roots: HashSet<String> = elements.iter().map(|(root, _)| root.clone()).collect();
+        let mut out = Vec::new();
+        for arg in args {
+            let Some((root, borrower)) = self.closure_alias_of(arg, &roots) else {
+                continue;
+            };
+            let Some((_, place)) = elements.iter().find(|(r, _)| *r == root) else {
+                continue;
+            };
+            let place = place.clone();
+            out.push((
+                TypeError::ExclusiveAccessConflict {
+                    root,
+                    place,
+                    borrower,
+                },
+                arg.span,
+            ));
+        }
+        out
+    }
+
+    /// Notes a method call on an element (`grid[i].f(..)`) whose closure
+    /// argument captures the element's binding. Whether the method writes its
+    /// receiver, and so holds the element as a `&mut` would, is known only
+    /// once every method resolves; [`Self::check_element_receiver_borrows`]
+    /// reports the ones that do.
+    pub(super) fn check_receiver_element_borrow(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) {
+        let Some(place) = PlacePath::of(receiver) else {
+            return;
+        };
+        if !place.steps.contains(&PlaceStep::Element) || window_place_key(receiver).is_some() {
+            return;
+        }
+        let elements = [(place.root, Self::place_display(receiver))];
+        for (error, span) in self.element_borrow_conflicts(&elements, args) {
+            self.element_receiver_borrows
+                .push((receiver.id, method.to_string(), error, span));
+        }
+    }
+
+    /// Reports each call [`Self::check_receiver_element_borrow`] noted whose
+    /// method writes its receiver.
+    pub(super) fn check_element_receiver_borrows(&mut self) {
+        for (receiver, method, error, span) in std::mem::take(&mut self.element_receiver_borrows) {
+            let writes = self.table.writes_receiver(receiver)
+                || self
+                    .table
+                    .get(receiver)
+                    .is_some_and(|ty| self.method_requires_mut_receiver(ty, &method));
+            if writes {
+                self.emit(error, span);
             }
         }
     }

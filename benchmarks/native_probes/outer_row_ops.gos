@@ -1,0 +1,20 @@
+// Outer `sort`, `swap`, and `remove(0)` over rows move row headers, not the
+// cells they hold.
+fn main() {
+    let n = 20_000
+    let mut rows: Vec<Vec<i64>> = #[]
+    for i in 0..n {
+        rows.push(#[(i * 7919) % n, i])
+    }
+    rows.sort()
+    for i in 0..n / 2 {
+        rows.swap(i, n - 1 - i)
+    }
+    let mut removed = 0
+    for _ in 0..2000 {
+        if let Ok(row) = rows.remove(0) {
+            removed += row[1]
+        }
+    }
+    println(f"{rows.len()} {removed}")
+}

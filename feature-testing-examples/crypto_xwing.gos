@@ -1,0 +1,34 @@
+// X-Wing hybrid key encapsulation (ML-KEM-768 with X25519): both sides agree
+// on one secret, keys and ciphertexts have their fixed sizes, a tampered
+// ciphertext answers an unrelated secret, and malformed keys and ciphertexts
+// are errors, the same on every tier.
+use std::{crypto::xwing, errors}
+
+fn main() -> Result<(), errors::Error> {
+    let dk, ek = xwing::keypair()?
+    let ciphertext, sent = xwing::encapsulate(ek)?
+    let received = xwing::decapsulate(dk, ciphertext)?
+    let k_sent = sent.hkdf_sha256(#[], "session".bytes(), 32)?
+    let k_received = received.hkdf_sha256(#[], "session".bytes(), 32)?
+    println(f"dk {dk.len()}, ek {ek.len()}, ciphertext {ciphertext.len()}, agree {k_sent == k_received}")
+    println(f"secret {sent.raw_bytes().len()} bytes, printed as {sent}")
+
+    let mut tampered = ciphertext
+    tampered[0] ^= 1
+    let other = xwing::decapsulate(dk, tampered)?
+    println(f"tampered agrees: {other.raw_bytes() == sent.raw_bytes()}")
+
+    match xwing::encapsulate(ek[0..32].to_vec()) {
+        Ok(_) => println("short key accepted")
+        Err(e) => println(f"short key: {e}")
+    }
+    match xwing::decapsulate(dk, ciphertext[0..100].to_vec()) {
+        Ok(_) => println("short ciphertext accepted")
+        Err(e) => println(f"short ciphertext: {e}")
+    }
+    match xwing::decapsulate(ek, ciphertext) {
+        Ok(_) => println("long seed accepted")
+        Err(e) => println(f"wrong seed: {e}")
+    }
+    Ok(())
+}

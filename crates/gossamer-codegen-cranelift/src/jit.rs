@@ -214,6 +214,9 @@ pub enum JitKind {
     /// native buffer for the call and copies the (mutated) bytes back
     /// afterwards. Integer register class.
     U8VecHandle,
+    /// A `sync::Mutex` parameter: the runtime lock the VM value holds a share
+    /// of, lent for the call. Integer register class.
+    MutexHandle,
     /// A 2-element tuple RETURN whose elements are scalars / heap enums (the
     /// common `(Node, i64)` / `(i64, i64)` "build" shape). The compiled tier
     /// returns it as a pointer to a `gos_rt_aggr_alloc` block of two 8-byte
@@ -2760,6 +2763,10 @@ fn jit_local_ty_needs_bytecode_inner(
         // A `sync` atomic is the runtime's cell on both tiers: the VM holds a
         // share of the same `GosAtomicI64` a native body updates.
         TyKind::Adt { def, .. } if (u32::MAX - 57..=u32::MAX - 54).contains(&def.local) => false,
+        // A `sync::Mutex` is the runtime's lock on both tiers: the VM value
+        // holds a share of the `GosMutex` a native body locks, and the lock
+        // counts a VM thread's wait toward the VM's deadlock check.
+        TyKind::Adt { def, .. } if def.local == u32::MAX - 50 => false,
         // A runtime container's handle is the same one word on both tiers,
         // and every operation on it lowers to the `gos_rt_*` call the AOT
         // backend emits, so a body that builds and consumes one internally
@@ -2917,17 +2924,14 @@ fn is_cross_goroutine_rt(name: &str) -> bool {
         "gos_rt_join",
         "gos_rt_chan_",
         "gos_rt_wg_",
-        "gos_rt_mutex_",
         "gos_rt_rwlock_",
         "gos_rt_once_",
         "gos_rt_barrier_",
         "gos_rt_sync_",
     ];
-    // A `MutexCell`'s shims share `Mutex`'s prefix but not its registry:
-    // the cell's handle is the runtime's own, the same to native code and
-    // the VM.
-    !name.starts_with("gos_rt_mutex_cell_")
-        && FAMILIES.iter().any(|prefix| name.starts_with(prefix))
+    // A `Mutex` and a `MutexCell` are the runtime's own handles, the same to
+    // native code and the VM, so their shims are not in the list.
+    FAMILIES.iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// Interprocedural fixpoint computing, per JIT-compiled body, whether its
@@ -3544,6 +3548,8 @@ fn ty_to_kind(
         // `signal::Notifier` is the runtime registry's index, an `Int` on
         // the bytecode tier.
         TyKind::Adt { def, .. } if def.local == u32::MAX - 17 => Some(JitKind::I64),
+        // A `sync::Mutex`: the runtime lock the VM value holds a share of.
+        TyKind::Adt { def, .. } if def.local == u32::MAX - 50 => Some(JitKind::MutexHandle),
         // Heap enums with a registered VM-side shape cross as native
         // tagged pointers; the body works on the compiled-tier
         // representation directly (zero conversion).
@@ -3623,10 +3629,12 @@ fn ty_to_kind(
         TyKind::Vec(elem) | TyKind::Slice(elem) => sequence_kind(tcx, *elem, struct_shapes),
         // `U8Vec` (prelude sentinel `u32::MAX - 20`): a byte-buffer handle.
         // The trampoline copies its bytes through a fresh native `GosU8Vec`
-        // and copies the mutations back. Other prelude handles (Mutex,
-        // WaitGroup, I64Vec) are cross-goroutine shared state and stay on
-        // bytecode (no `JitKind`), so they fall through below; an atomic
-        // crosses as a field of a struct shape, whose handle both tiers share.
+        // and copies the mutations back. Other prelude handles (WaitGroup,
+        // I64Vec) are cross-goroutine shared state the VM keeps in its own
+        // registry and stay on bytecode (no `JitKind`), so they fall through
+        // below. A `Mutex` (above) and an atomic are the runtime's own objects,
+        // which both tiers share: a `Mutex` crosses as a parameter, and either
+        // crosses as a field of a struct shape.
         TyKind::Adt { def, .. } if def.local == u32::MAX - 20 => Some(JitKind::U8VecHandle),
         // A tuple of two to four scalars / heap enums is marshalled as a tuple
         // RETURN (the `(Node, i64)` / `(i64, i64)` constructor shape). Every

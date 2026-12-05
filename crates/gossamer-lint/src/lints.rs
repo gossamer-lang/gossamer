@@ -877,7 +877,7 @@ fn lint_unchecked_result(sf: &SourceFile) -> Vec<Finding> {
                 if matches!(&pattern.kind, PatternKind::Wildcard) && returns_result(init) {
                     out.push((
                         stmt.span,
-                        "`Result` discarded with `let _`".to_string(),
+                        format!("`Result` of `{}` discarded with `let _`", quoted_expr(init)),
                         Some("handle the `Err` explicitly or propagate with `?`".to_string()),
                     ));
                 }
@@ -971,8 +971,10 @@ fn lint_panic_in_main(sf: &SourceFile) -> Vec<Finding> {
                             if last_path_seg(path) == Some("panic") {
                                 out.push((
                                     expr.span,
-                                    "`panic` inside `main` aborts without a clean exit code"
-                                        .to_string(),
+                                    format!(
+                                        "`{}` inside `main` aborts without a clean exit code",
+                                        quoted_expr(expr)
+                                    ),
                                     Some(
                                         "return a `Result` or use `std::process::exit`".to_string(),
                                     ),
@@ -999,7 +1001,10 @@ fn lint_unwrap_used(sf: &SourceFile) -> Vec<Finding> {
             {
                 out.push((
                     expr.span,
-                    "`.unwrap()` can panic when the value is `None` or `Err`".to_string(),
+                    format!(
+                        "`{}` can panic when the value is `None` or `Err`",
+                        quoted_expr(expr)
+                    ),
                     Some(
                         "handle the missing value or error with `match`, `if let`, or `?`; \
                          use `.unwrap_or(..)` for a fallback, or `.expect(\"reason\")` for an intentional panic"
@@ -1010,6 +1015,22 @@ fn lint_unwrap_used(sf: &SourceFile) -> Vec<Finding> {
         });
     });
     out
+}
+
+/// `expr` as a message quotes it: its source spelling, shortened from the
+/// front when long, so two findings on one line kind tell their sites apart.
+pub(crate) fn quoted_expr(expr: &Expr) -> String {
+    const LONGEST: usize = 60;
+    let mut printer = gossamer_ast::Printer::new();
+    printer.print_expr(expr);
+    let text = printer.finish();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= LONGEST {
+        return text;
+    }
+    let tail: String = chars[chars.len() - (LONGEST - 2)..].iter().collect();
+    format!("..{tail}")
 }
 
 /// Byte ranges of every closure body inside `expr`.
@@ -1091,7 +1112,7 @@ fn lint_self_assignment(sf: &SourceFile) -> Vec<Finding> {
                 if path_eq(place, value) {
                     out.push((
                         expr.span,
-                        "assignment to self is a no-op".to_string(),
+                        format!("assigning `{}` to itself is a no-op", quoted_expr(place)),
                         Some("remove the statement".to_string()),
                     ));
                 }
@@ -1124,7 +1145,7 @@ fn lint_no_effect_statement(sf: &SourceFile) -> Vec<Finding> {
                 if computes_without_effect(expr) {
                     out.push((
                         expr.span,
-                        "this expression's value is not used".to_string(),
+                        format!("the value of `{}` is not used", quoted_expr(expr)),
                         Some("bind it, or join it to the line above".to_string()),
                     ));
                 }
@@ -1514,7 +1535,10 @@ fn lint_self_compare(sf: &SourceFile) -> Vec<Finding> {
             if path_text(lhs_path) == path_text(rhs_path) {
                 out.push((
                     expr.span,
-                    "comparing a value to itself - the result is a constant".to_string(),
+                    format!(
+                        "comparing `{}` to itself - the result is a constant",
+                        path_text(lhs_path)
+                    ),
                     Some(
                         "use the constant `true` / `false` directly if that is what you meant"
                             .to_string(),
@@ -2454,8 +2478,10 @@ fn lint_consecutive_assignment(sf: &SourceFile, src: &str) -> Vec<Finding> {
             if spans_equal_text(src, e1.span, e2.span) {
                 out.push((
                     stmts[i + 1].span,
-                    "two back-to-back assignments to the same place - the first one is dead"
-                        .to_string(),
+                    format!(
+                        "two back-to-back assignments to `{}` - the first one is dead",
+                        path_text(p1_path)
+                    ),
                     Some("drop the earlier assignment or consolidate the logic".to_string()),
                 ));
             }

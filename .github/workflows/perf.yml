@@ -188,6 +188,16 @@ jobs:
           # Struct + field arithmetic: generic struct instantiation
           [[ -f examples/generic_struct.gos ]] && measure_process generic_struct "$GOS" run examples/generic_struct.gos
 
+          # Native probes of nested-vector layout: each is built once, then
+          # the binary alone is measured, so the RSS column is the program's
+          # own and not the compiler's.
+          mkdir -p .perf/probes
+          for probe in benchmarks/native_probes/*.gos; do
+            name=$(basename "$probe" .gos)
+            "$GOS" build --release "$probe" --out-dir .perf/probes >/dev/null
+            measure_process "native_$name" ".perf/probes/$name"
+          done
+
       - name: Compare against baseline
         shell: bash
         run: |

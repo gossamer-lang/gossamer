@@ -1485,7 +1485,8 @@ fn build_agent(config: &ClientConfig) -> ureq::Agent {
         .http_status_as_error(false)
         .timeout_global(Some(std::time::Duration::from_millis(config.timeout_ms)))
         .max_redirects(config.max_redirects)
-        .user_agent(concat!("gossamer/", env!("CARGO_PKG_VERSION")));
+        .user_agent(concat!("gossamer/", env!("CARGO_PKG_VERSION")))
+        .tls_config(crate::tls_provider::ureq_tls_builder().build());
     if let Some(proxy_url) = &config.proxy {
         // A malformed proxy URL drops to a direct connection rather
         // than panicking; the interp tier surfaces the parse error at
@@ -2305,6 +2306,7 @@ pub unsafe extern "C" fn gos_rt_http_stream(
         let agent = ureq::config::Config::builder()
             .http_status_as_error(false)
             .timeout_connect(Some(std::time::Duration::from_secs(30)))
+            .tls_config(crate::tls_provider::ureq_tls_builder().build())
             .build()
             .new_agent();
         let mut builder = ureq::http::Request::builder()

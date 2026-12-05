@@ -230,7 +230,7 @@ fn main() {
         copy[1] = "a"
         copy
     })
-    println(f"{m.get().get(1)}")
+    println(f"{m.get().get(1).unwrap_or("")}")
 }
 "#;
     let codes = codes(source);

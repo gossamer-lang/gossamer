@@ -1,0 +1,77 @@
+// A pooled connection goes back to its pool when its last reference goes,
+// without `close()`: a pool of one serves a loop of acquires, and a
+// connection a one-line query takes stays open while its rows are read, on
+// every tier.
+
+use {std::database::sql, std::errors}
+
+struct FakeConn { }
+struct FakeStmt { }
+struct FakeRows { pending: bool }
+
+struct FakeDriver { }
+
+impl sql::Driver for FakeDriver {
+    type Conn = FakeConn
+    type Stmt = FakeStmt
+    type Rows = FakeRows
+
+    fn open(&self, url: String) -> Result<FakeConn, errors::Error> {
+        if url == "refuse://" {
+            return Err(errors::new("connection refused"))
+        }
+        Ok(FakeConn { })
+    }
+
+    fn prepare(&self, conn: &mut FakeConn, sql: String) -> Result<FakeStmt, errors::Error> {
+        Ok(FakeStmt { })
+    }
+
+    fn execute(&self, stmt: &mut FakeStmt, params: Vec<sql::Value>) -> Result<sql::ExecResult, errors::Error> {
+        Err(errors::new("fake driver: execute is not supported"))
+    }
+
+    fn query(&self, stmt: &mut FakeStmt, params: Vec<sql::Value>) -> Result<FakeRows, errors::Error> {
+        Ok(FakeRows { pending: true })
+    }
+
+    fn columns(&self, rows: FakeRows) -> Vec<String> {
+        #["greeting"]
+    }
+
+    fn next_row(&self, rows: &mut FakeRows) -> Result<Option<Vec<sql::Value>>, errors::Error> {
+        if !rows.pending {
+            return Ok(None)
+        }
+        rows.pending = false
+        Ok(Some(#[sql::Value::Text("hello, native driver")]))
+    }
+}
+
+fn run() -> Result<(), errors::Error> {
+    sql::register_native("fake", FakeDriver { })
+    // One connection, and a short wait for it: each acquire below gets the
+    // connection the one before gave back when it went out of scope.
+    let pool = sql::pool_open_with("fake", "memory://x", 0, 1, 500, 60_000, 60_000)?
+    for i in 0..3 {
+        let mut db = pool.acquire()?
+        let mut rows = db.query("SELECT greeting", [])?
+        while let Some(row) = rows.next_row()? {
+            println(f"{i}: {row.get_text("greeting")?}")
+        }
+    }
+    // A connection a one-line query takes stays open while its rows do.
+    let mut rows = pool.acquire()?.query("SELECT greeting", [])?
+    while let Some(row) = rows.next_row()? {
+        println(f"one line: {row.get_text("greeting")?}")
+    }
+    println(f"live {pool.live()} idle {pool.idle()}")
+    Ok(())
+}
+
+fn main() {
+    match run() {
+        Ok(()) => println("done")
+        Err(e) => println("error: {}", e)
+    }
+}

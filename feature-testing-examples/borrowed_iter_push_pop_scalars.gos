@@ -1,0 +1,18 @@
+// A borrowed iterator notices its vector changed even when a push and a pop
+// bring the length back: the pop counts a mutation. Stops with the same
+// message on every tier.
+
+fn walk(xs: Vec<i64>) -> i64 {
+    let mut ys = xs
+    let mut it = ys.iter()
+    let first = it.next().unwrap()
+    println(f"saw {first}")
+    ys.push(first * 10)
+    ys.pop()
+    println(f"length {ys.len()}")
+    first + it.next().unwrap()
+}
+
+fn main() {
+    println(walk(#[1, 2, 3]))
+}

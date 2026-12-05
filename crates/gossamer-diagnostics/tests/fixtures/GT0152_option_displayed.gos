@@ -1,0 +1,9 @@
+// ERROR: GT0152
+fn find(id: i64) -> Option<String> {
+    if id == 1 { Some("alice") } else { None }
+}
+
+fn main() {
+    let name = find(2)
+    println(f"hello, {name}")
+}

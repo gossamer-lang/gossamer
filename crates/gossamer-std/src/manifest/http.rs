@@ -138,21 +138,6 @@ pub const HTTP: StdModule = StdModule {
             doc: "HTTP response value returned from a handler.",
         },
         StdItem {
-            name: "Method",
-            kind: StdItemKind::Type,
-            doc: "HTTP method enumeration.",
-        },
-        StdItem {
-            name: "StatusCode",
-            kind: StdItemKind::Type,
-            doc: "HTTP status code.",
-        },
-        StdItem {
-            name: "Headers",
-            kind: StdItemKind::Type,
-            doc: "Case-insensitive header map.",
-        },
-        StdItem {
             name: "Server",
             kind: StdItemKind::Type,
             doc: "A configured server. `http::serve(addr, handler)` keeps every default; build a `Server` when a deployment needs its own budgets, its bound address read back, or a shutdown it drives. Setters chain and answer the server: `read_header_timeout_ms`, `read_body_timeout_ms`, `write_timeout_ms`, `idle_timeout_ms`, `request_timeout_ms`, `max_header_bytes`, `max_body_bytes`, `max_connections`, `server_name`. Then `listen(addr) -> Result<(), Error>` binds - so `addr() -> String` reads back a port-0 assignment before `serve(handler)` blocks - and `shutdown(deadline_ms) -> bool` stops accepting and waits for in-flight requests, answering whether the drain finished.",
@@ -244,44 +229,14 @@ pub const HTTP: StdModule = StdModule {
             doc: "Chunked-body HTTP/2 handler: serve(Request, StreamingResponseWriter) -> Result.",
         },
         StdItem {
-            name: "StreamingResponseWriter",
-            kind: StdItemKind::Type,
-            doc: "Streaming HTTP/2 response writer; set_status / header / write_chunk / finish.",
-        },
-        StdItem {
             name: "Http2Config",
             kind: StdItemKind::Type,
             doc: "Per-connection HTTP/2 tuning (window sizes, max concurrent streams, frame caps).",
         },
         StdItem {
-            name: "Http2ServerHandle",
-            kind: StdItemKind::Type,
-            doc: "Handle to a running HTTP/2 connection for shutdown / in-flight counts.",
-        },
-        StdItem {
-            name: "Http2Error",
-            kind: StdItemKind::Type,
-            doc: "HTTP/2 server error: Io, Protocol, Handler.",
-        },
-        StdItem {
             name: "serve_h2c",
             kind: StdItemKind::Function,
             doc: "Bind a plain-TCP listener and serve h2c (HTTP/2 cleartext).",
-        },
-        StdItem {
-            name: "Trailers",
-            kind: StdItemKind::Type,
-            doc: "HTTP/2 trailing HEADERS (alias for Headers) - used by `ResponseWriter::write_trailers` and `Request::trailers`.",
-        },
-        StdItem {
-            name: "PushOptions",
-            kind: StdItemKind::Type,
-            doc: "Prioritization knobs for `ResponseWriter::push_promise` (weight, depends_on, exclusive).",
-        },
-        StdItem {
-            name: "PushStream",
-            kind: StdItemKind::Type,
-            doc: "Server-initiated push stream returned by `ResponseWriter::push_promise`. Supports send_head / write / write_trailers / end.",
         },
     ],
 };
@@ -331,11 +286,6 @@ pub const HTTP_MIDDLEWARE: StdModule = StdModule {
             name: "Handler",
             kind: StdItemKind::Trait,
             doc: "Anything serving (Request, Params) -> Response.",
-        },
-        StdItem {
-            name: "Chain",
-            kind: StdItemKind::Type,
-            doc: "Helper for composing middleware in a single value.",
         },
         StdItem {
             name: "new_request_id",
@@ -497,11 +447,6 @@ pub const HTTP_PROXY: StdModule = StdModule {
             doc: "Reverse-proxy handler (Rust-side).",
         },
         StdItem {
-            name: "Director",
-            kind: StdItemKind::Type,
-            doc: "Fn(&mut Request) request mutator (Rust-side).",
-        },
-        StdItem {
             name: "forward",
             kind: StdItemKind::Function,
             doc: "One-shot upstream forward: `(url, method, body) -> Result<Response, Error>`. Interp tier.",
@@ -517,16 +462,6 @@ pub const HTTP_WEBSOCKET: StdModule = StdModule {
             name: "Conn",
             kind: StdItemKind::Type,
             doc: "An open connection, from `connect` or handed to a `serve` handler's `fn handle(&self, ws: Conn)`. Every copy shares the one connection, which closes at `close` or with the last copy.",
-        },
-        StdItem {
-            name: "WebSocket",
-            kind: StdItemKind::Type,
-            doc: "Accepted WebSocket connection (Rust-side framing).",
-        },
-        StdItem {
-            name: "Message",
-            kind: StdItemKind::Type,
-            doc: "Text / Binary / Ping / Pong / Close.",
         },
         StdItem {
             name: "accept",
@@ -586,16 +521,6 @@ pub const HTTP_SSE: StdModule = StdModule {
     summary: "Server-Sent Events (text/event-stream) emitter with heartbeat ticks and retry hint.",
     items: &[
         StdItem {
-            name: "Stream",
-            kind: StdItemKind::Type,
-            doc: "Active SSE stream - handler writes events through it (Rust-side).",
-        },
-        StdItem {
-            name: "Event",
-            kind: StdItemKind::Type,
-            doc: "One SSE event (id, event, data, retry).",
-        },
-        StdItem {
             name: "encode_event",
             kind: StdItemKind::Function,
             doc: "Render one event block as a string: `(event, data, id) -> String`. Available in interp + compiled.",
@@ -645,11 +570,6 @@ pub const HTTP_NATIVE_CLIENT: StdModule = StdModule {
     summary: "Goroutine-driven HTTP/1.1 client over std::net (no ureq, no blocking pool).",
     items: &[
         StdItem {
-            name: "Client",
-            kind: StdItemKind::Type,
-            doc: "Native h1 client (Rust-side; full builder surface).",
-        },
-        StdItem {
             name: "Error",
             kind: StdItemKind::Type,
             doc: "Connect / Tls / Http / Redirect / Timeout / Io.",
@@ -679,32 +599,17 @@ pub const HTTP_NATIVE_CLIENT: StdModule = StdModule {
 
 pub const HTTP_COOKIE: StdModule = StdModule {
     path: "std::http::cookie",
-    summary: "RFC 6265 cookie parser and Set-Cookie builder.",
+    summary: "RFC 6265 Cookie header parsing and Set-Cookie values.",
     items: &[
-        StdItem {
-            name: "Cookie",
-            kind: StdItemKind::Type,
-            doc: "Parsed cookie with name, value, and Set-Cookie attributes.",
-        },
-        StdItem {
-            name: "CookieBuilder",
-            kind: StdItemKind::Type,
-            doc: "Fluent builder for Set-Cookie response headers.",
-        },
-        StdItem {
-            name: "SameSite",
-            kind: StdItemKind::Type,
-            doc: "SameSite attribute: Strict / Lax / None.",
-        },
         StdItem {
             name: "parse_cookie_header",
             kind: StdItemKind::Function,
-            doc: "Parse a Cookie request header into (name, value) pairs.",
+            doc: "`parse_cookie_header(header: String) -> Vec<(String, String)>` - the (name, value) pairs of a Cookie request header.",
         },
         StdItem {
             name: "serialize",
             kind: StdItemKind::Function,
-            doc: "Render a Cookie as a Set-Cookie header value.",
+            doc: "`serialize(name: String, value: String) -> String` - the Set-Cookie header value for one cookie.",
         },
     ],
 };
@@ -712,18 +617,11 @@ pub const HTTP_COOKIE: StdModule = StdModule {
 pub const HTTP_FORM: StdModule = StdModule {
     path: "std::http::form",
     summary: "application/x-www-form-urlencoded parser and builder.",
-    items: &[
-        StdItem {
-            name: "Form",
-            kind: StdItemKind::Type,
-            doc: "Parsed url-encoded body, queryable by field name.",
-        },
-        StdItem {
-            name: "FormBuilder",
-            kind: StdItemKind::Type,
-            doc: "Builder for url-encoded request bodies.",
-        },
-    ],
+    items: &[StdItem {
+        name: "Form",
+        kind: StdItemKind::Type,
+        doc: "Parsed url-encoded body, queryable by field name.",
+    }],
 };
 
 pub const HTTP_HEALTH: StdModule = StdModule {
@@ -734,32 +632,22 @@ pub const HTTP_HEALTH: StdModule = StdModule {
 
 pub const HTTP_MULTIPART: StdModule = StdModule {
     path: "std::http::multipart",
-    summary: "RFC 7578 multipart/form-data streaming parser.",
+    summary: "RFC 7578 multipart/form-data parser.",
     items: &[
-        StdItem {
-            name: "Config",
-            kind: StdItemKind::Type,
-            doc: "Per-form size, part-count, and disk-spill limits.",
-        },
         StdItem {
             name: "Part",
             kind: StdItemKind::Type,
             doc: "One field or file entry from a multipart body.",
         },
         StdItem {
-            name: "PartData",
-            kind: StdItemKind::Type,
-            doc: "In-memory bytes or spilled-to-disk path for a part.",
-        },
-        StdItem {
-            name: "Form",
-            kind: StdItemKind::Type,
-            doc: "Parsed multipart envelope: fields + file parts.",
-        },
-        StdItem {
             name: "parse",
             kind: StdItemKind::Function,
-            doc: "Stream-parse from any Read source into a Form.",
+            doc: "`parse(body: [u8], boundary: String) -> Vec<Part>` - the parts of a multipart body, each with its `name`, `filename`, `content_type`, and `content`.",
+        },
+        StdItem {
+            name: "boundary",
+            kind: StdItemKind::Function,
+            doc: "`boundary(content_type: String) -> String` - the boundary a multipart Content-Type header names, for `parse`.",
         },
     ],
 };

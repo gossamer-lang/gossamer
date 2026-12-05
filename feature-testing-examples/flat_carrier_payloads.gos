@@ -24,7 +24,7 @@ enum Node {
 }
 
 fn named(name: String, tok: Tok, at: Pt) -> Node {
-    Node::Named { name: name, tok: Some(tok), at: Some(at) }
+    Node::Named { name, tok: Some(tok), at: Some(at) }
 }
 
 fn either(p: Pt, ok: bool) -> Result<Pt, Pt> {
@@ -115,7 +115,7 @@ fn main() {
             Ok(Tok::Num(k)) | Err(Tok::Num(k)) => println(f"num {k}")
         }
     }
-    println(f"{total(["1", "22", "333"])} {total(["4", "five"])}")
+    println(f"{total(["1", "22", "333"]):?} {total(["4", "five"]):?}")
     let mut sum = 0
     let mut labels = 0
     for i in 0..1000 {

@@ -50,6 +50,12 @@ fn run(path: &PathBuf, deny_warnings: bool, explain: Option<&str>, fix: bool) ->
         .iter()
         .map(|file| std::path::absolute(file).unwrap_or_else(|_| file.clone()))
         .collect();
+    // Every finding names a file the way it was given, whichever pass made it.
+    let given: Vec<(PathBuf, String)> = linted
+        .iter()
+        .cloned()
+        .zip(files.iter().map(|file| file.to_string_lossy().into_owned()))
+        .collect();
     for file in files {
         let source = read_source(&file)?;
         let mut map = gossamer_lex::SourceMap::new();
@@ -103,7 +109,7 @@ fn run(path: &PathBuf, deny_warnings: bool, explain: Option<&str>, fix: bool) ->
         return Ok(());
     }
     for entry in unit_entries(&linted) {
-        for diag in typed_lint_diagnostics(&entry, &linted, deny_warnings, render_opts) {
+        for diag in typed_lint_diagnostics(&entry, &given, deny_warnings, render_opts) {
             eprintln!("{}", diag.0);
             if diag.1 {
                 errors += 1;
@@ -138,13 +144,15 @@ fn unit_entries(files: &[PathBuf]) -> BTreeSet<PathBuf> {
 
 /// The findings of the lints that read types (`gossamer_lint::TYPED_LINTS`)
 /// over the unit `entry` bundles, rendered, for the spans that come from one
-/// of the `linted` files. Each is paired with whether it counts as an error.
+/// of the `linted` files (absolute path, and the spelling the command was
+/// given, which the finding names). Each is paired with whether it counts as
+/// an error.
 /// A unit that cannot be assembled reports nothing here: its files were
 /// already linted for syntax, and `gos check` names what keeps it from
 /// building.
 fn typed_lint_diagnostics(
     entry: &Path,
-    linted: &[PathBuf],
+    linted: &[(PathBuf, String)],
     deny_warnings: bool,
     render_opts: gossamer_diagnostics::RenderOptions,
 ) -> Vec<(String, bool)> {
@@ -159,6 +167,16 @@ fn typed_lint_diagnostics(
     crate::paths::register_unit_origins(&mut map, file_id, &unit.entry, &unit.origins);
     crate::paths::register_generated_tail(&mut map, file_id, prepared.generated_len);
     let outcome = gossamer_driver::check_frontend_with_program(&source, file_id, prepared.program);
+    let mut linted_ids = Vec::new();
+    for id in map.file_ids() {
+        if let Some((_, given)) = linted
+            .iter()
+            .find(|(absolute, _)| absolute.as_path() == Path::new(map.file_name(id)))
+        {
+            linted_ids.push(id);
+            map.rename_file(id, given.clone());
+        }
+    }
     let typed_codes: Vec<&str> = gossamer_lint::TYPED_LINTS
         .iter()
         .map(|id| gossamer_lint::lint_code(id).as_str())
@@ -172,8 +190,7 @@ fn typed_lint_diagnostics(
             continue;
         };
         let (origin, _) = map.origin_of(label.location.span.file, label.location.span.start);
-        let origin = Path::new(map.file_name(origin));
-        if !linted.iter().any(|file| file == origin) {
+        if !linted_ids.contains(&origin) {
             continue;
         }
         let mut diag = diag;

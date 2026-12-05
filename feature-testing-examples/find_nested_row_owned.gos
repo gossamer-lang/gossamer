@@ -1,0 +1,20 @@
+// `iter().find` over a `Vec<Vec<T>>` answers a row the program owns, so
+// dropping the answer leaves the outer vector's row as it was.
+
+fn first_long(g: Vec<Vec<i64>>) -> i64 {
+    match g.iter().find(|r| r.len() > 1) {
+        Some(r) => r.len()
+        None => 0
+    }
+}
+
+fn main() {
+    let mut g = #[#[1], #[2, 3], #[4, 5, 6]]
+    for _ in 0..3 {
+        println(first_long(g))
+    }
+    let more: Vec<i64> = #[7, 8, 9, 10]
+    g.push(more)
+    let found = g.iter().find(|r| r.len() == 4)
+    println(f"{found:?} {g}")
+}

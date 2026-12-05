@@ -1345,6 +1345,21 @@ pub fn template_of(name: &str) -> Option<Template<'_>> {
         .map(Template::Function)
 }
 
+/// The name a stack trace gives the body `name`: a specialisation reports
+/// the generic function or method it was made from, so a trace reads the
+/// same on every tier.
+#[must_use]
+pub fn report_name<'a>(name: &'a str, tcx: &'a TyCtxt) -> &'a str {
+    if gossamer_lex::is_closure_frame_name(name) {
+        return gossamer_lex::CLOSURE_FRAME;
+    }
+    match template_of(name) {
+        Some(Template::Method(base)) => base,
+        Some(Template::Function(def)) => tcx.generic_fn_name(def).unwrap_or(name),
+        None => name,
+    }
+}
+
 /// Mangled name of a generic method instantiation. Methods carry no `DefId`,
 /// so the name keys the specialisation: the base `Type::method` name plus the
 /// interned id of each concrete type argument (equal types share an id, so a

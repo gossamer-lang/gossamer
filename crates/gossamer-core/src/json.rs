@@ -443,7 +443,30 @@ pub fn tape_duplicate_key(source: &str, tape: &Tape) -> Option<(String, usize)> 
     let mut first: Option<(String, usize)> = None;
     let mut seen: std::collections::HashSet<std::borrow::Cow<'_, str>> =
         std::collections::HashSet::new();
-    let mut keys: Vec<TapeNode> = Vec::new();
+    let bytes = source.as_bytes();
+    let raw = |n: TapeNode| &bytes[n.start as usize..n.end() as usize];
+    // A key's first eight bytes, quote included, read as one word, with its
+    // length in the top bits: two keys written alike have the same
+    // fingerprint, so the bytes of two keys are compared only when theirs
+    // agree.
+    let fingerprint = |n: TapeNode| -> u64 {
+        let (start, len) = (n.start as usize, (n.end() - n.start) as usize);
+        let rest = &bytes[start..];
+        let head = match rest.first_chunk::<8>() {
+            Some(eight) => u64::from_le_bytes(*eight),
+            None => rest
+                .iter()
+                .rev()
+                .fold(0, |word, &b| (word << 8) | u64::from(b)),
+        };
+        let kept = if len >= 8 {
+            head
+        } else {
+            head & ((1 << (8 * len)) - 1)
+        };
+        kept ^ (len as u64).rotate_right(16)
+    };
+    let mut keys: Vec<(u64, TapeNode)> = Vec::new();
     for &object in &tape.objects {
         let members = tape.count(object);
         if members < 2 {
@@ -453,25 +476,26 @@ pub fn tape_duplicate_key(source: &str, tape: &Tape) -> Option<(String, usize)> 
         let mut repeated = None;
         if members <= PAIRWISE {
             keys.clear();
+            let mut escaped = false;
             for _ in 0..members {
                 let node = tape.node(key);
+                let print = fingerprint(node);
                 // Two keys without an escape are equal exactly when their
-                // spans are; a key with one is compared as it reads.
-                let raw = |n: TapeNode| &source.as_bytes()[n.start as usize..n.end() as usize];
-                let same = keys.iter().any(|&earlier| {
-                    match (
-                        earlier.kind() == TapeKind::StrEscaped,
-                        node.kind() == TapeKind::StrEscaped,
-                    ) {
-                        (false, false) => raw(earlier) == raw(node),
-                        _ => key_text(earlier) == key_text(node),
-                    }
-                });
+                // spans are; once a key with one is met, keys are compared as
+                // they read.
+                escaped |= node.kind() == TapeKind::StrEscaped;
+                let same = if escaped {
+                    repeats_as_read(&key_text, &keys, node)
+                } else {
+                    keys.iter().any(|&(earlier_print, earlier)| {
+                        earlier_print == print && raw(earlier) == raw(node)
+                    })
+                };
                 if same {
                     repeated = Some(node);
                     break;
                 }
-                keys.push(node);
+                keys.push((print, node));
                 key = tape.extent(key + 1);
             }
         } else {
@@ -495,6 +519,20 @@ pub fn tape_duplicate_key(source: &str, tape: &Tape) -> Option<(String, usize)> 
         }
     }
     first
+}
+
+/// Whether `node` reads as one of `keys`, comparing each key as it reads
+/// with its escapes undone. Kept out of line: a document's keys almost never
+/// hold an escape.
+#[cold]
+#[inline(never)]
+fn repeats_as_read<'a>(
+    key_text: &impl Fn(TapeNode) -> std::borrow::Cow<'a, str>,
+    keys: &[(u64, TapeNode)],
+    node: TapeNode,
+) -> bool {
+    let text = key_text(node);
+    keys.iter().any(|&(_, earlier)| key_text(earlier) == text)
 }
 
 /// Whether an object of `source`, a document [`validate`] accepted into
@@ -1349,6 +1387,42 @@ mod tests {
         let error = parse_to_tape(text.as_bytes(), DuplicateKeys::Error).unwrap_err();
         assert_eq!(error.to_string(), "duplicate key `k` at 1:24");
         assert!(parse_to_tape(text.as_bytes(), DuplicateKeys::UseLast).is_ok());
+    }
+
+    #[test]
+    fn the_tape_names_the_repeated_key_the_parser_names() {
+        let mut long = String::new();
+        for i in 0..20 {
+            long.push_str(&format!("\"key{i:02}\": {i}, "));
+        }
+        for text in [
+            r#"{"abcdefghij": 1, "abcdefghik": 2}"#,
+            r#"{"abcdefghij": 1, "abcdefghij": 2}"#,
+            r#"{"abcdefgh": 1, "abcdefghi": 2, "abcdefgh": 3}"#,
+            r#"{"a": 1, "\u0061": 2}"#,
+            r#"{"ab": 1, "a\u0062": 2, "x": 3}"#,
+            r#"{"x\n": 1, "x\u000a": 2}"#,
+            r#"{"": 1, "": 2}"#,
+            r#"{"b":1,"a":2}"#,
+            r#"{"a":1,"a":2}"#,
+            r#"{"abcdef":1,"abcdef":2}"#,
+            r#"{"abcdefg": 1, "abcdefh": 2, "abcdefg": 3}"#,
+            r#"{"q": {"z": 1, "z": 2}, "q": 3}"#,
+            &format!("{{{long}\"key07\": 0}}"),
+            &format!("{{{long}\"key20\": 0}}"),
+        ] {
+            let tape = parse_to_tape(text.as_bytes(), DuplicateKeys::UseLast);
+            let (source, Some(tape)) = tape.unwrap() else {
+                panic!("no tape for {text}");
+            };
+            let expected = parse(text).err().map(|error| error.to_string());
+            let found = super::tape_duplicate_key(source, &tape).map(|(key, at)| {
+                let mut parser = super::Parser::new(source);
+                parser.cursor = at;
+                parser.error(format!("duplicate key `{key}`")).to_string()
+            });
+            assert_eq!(found, expected, "{text}");
+        }
     }
 
     #[test]

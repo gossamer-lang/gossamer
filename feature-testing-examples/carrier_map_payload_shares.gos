@@ -22,14 +22,14 @@ fn main() {
     let mut out = #[]
     for t in ["", "xy"] {
         let r = parse(t).map(|p| p.a)
-        out.push(f"{r}")
+        out.push(f"{r:?}")
         let o = find(t).map(|p| p.b)
-        out.push(f"{o}")
+        out.push(f"{o:?}")
         let e = fail(t).map(|p| (p.a, p.b))
         out.push(f"{e.is_err()}")
         let kept = parse(t)
         let again = kept.map(|p| p.b.len())
-        out.push(f"{kept.is_ok()} {again}")
+        out.push(f"{kept.is_ok()} {again:?}")
     }
     println(f"{out}")
 }

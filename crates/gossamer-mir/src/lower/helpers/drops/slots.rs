@@ -410,12 +410,17 @@ pub(crate) fn elem_ownership(
 /// carries no unconditional RC child pointer (in which case the copy-blob
 /// `AGGR_GUARDED` path, if any, applies instead). Blob layout:
 /// `[count, (gate, disc_word, word, kind) * count]`.
+/// The symbol of the slot-children layout blob of a vector of `elem`.
+pub(crate) fn slot_children_symbol(elem: gossamer_types::Ty) -> String {
+    format!("gos_rc_slotchildren_{}", elem.as_u32())
+}
+
 pub(super) fn ensure_slot_children_meta(
     tcx: &mut gossamer_types::TyCtxt,
     elem: gossamer_types::Ty,
 ) -> Option<String> {
     let children = owned_slot_children(tcx, elem)?;
-    let symbol = format!("gos_rc_slotchildren_{}", elem.as_u32());
+    let symbol = slot_children_symbol(elem);
     let mut blob = Vec::with_capacity(1 + children.len() * 4);
     blob.push(children.len() as i64);
     for (gate, disc_word, word, kind) in &children {
@@ -470,7 +475,7 @@ pub(crate) fn owned_slot_children(
 }
 
 /// The runtime marker naming how a map holding `value` values owns them, or
-/// `None` for values it stores as plain words or bytes. The one answer the
+/// `None` for values it stores as plain words. The one answer the
 /// construction pass and every backend's map literal read.
 #[must_use]
 pub fn map_value_owner_marker(
@@ -486,13 +491,7 @@ pub fn map_value_owner_marker(
         return Some("gos_rt_map_set_weak_values");
     }
     match tcx.kind_of(value) {
-        // A byte sequence is stored as the bytes themselves - the insert copies
-        // them out and the entry owns no handle - so tagging the map as holding
-        // vec shares would release something no entry holds.
-        TyKind::Vec(elem) | TyKind::Slice(elem) => {
-            let bytes = matches!(tcx.kind_of(*elem), TyKind::Int(gossamer_types::IntTy::U8));
-            return (!bytes).then_some("gos_rt_map_set_vec_values");
-        }
+        TyKind::Vec(_) | TyKind::Slice(_) => return Some("gos_rt_map_set_vec_values"),
         // A table carries no reference count, so each entry owns a copy.
         TyKind::HashMap { .. } => return Some("gos_rt_map_set_map_values"),
         _ => {}

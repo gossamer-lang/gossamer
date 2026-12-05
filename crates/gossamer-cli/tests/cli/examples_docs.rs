@@ -411,39 +411,29 @@ fn main() {
 ";
 
 #[test]
-fn lint_reports_an_option_rendered_among_text_at_its_attribute_level() {
-    let fixture = write_fixture("lintoptionrendered", OPTION_AMONG_TEXT);
-    let lint = |extra: &[&str]| {
+fn an_option_rendered_is_refused_and_fix_writes_debug() {
+    let fixture = write_fixture("checkoptionrendered", OPTION_AMONG_TEXT);
+    let check = |extra: &[&str]| {
         Command::new(gos_bin())
-            .arg("lint")
+            .arg("check")
             .args(extra)
             .arg(&fixture)
             .output()
-            .expect("spawn lint")
+            .expect("spawn check")
     };
-    let out = lint(&[]);
+    let out = check(&[]);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "a warning does not fail lint: {stderr}");
-    assert!(stderr.contains("warning[GL0067]"), "lint reports GL0067: {stderr}");
-    let denied = lint(&["--deny-warnings"]);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("error[GT0152]"), "check reports GT0152: {stderr}");
+    let fixed = check(&["--fix"]);
     assert!(
-        !denied.status.success(),
-        "--deny-warnings makes GL0067 an error: {}",
-        String::from_utf8_lossy(&denied.stderr)
+        fixed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fixed.stderr)
     );
-    let allowed = write_fixture(
-        "lintoptionallowed",
-        &format!("#![lint(allow(option_rendered))]\n{OPTION_AMONG_TEXT}"),
-    );
-    let out = Command::new(gos_bin())
-        .arg("lint")
-        .arg(&allowed)
-        .output()
-        .expect("spawn lint");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!stderr.contains("GL0067"), "the allow attribute silences GL0067: {stderr}");
+    let text = std::fs::read_to_string(&fixture).expect("read fixed program");
+    assert!(text.contains("println(f\"hello, {name:?}\")"), "{text}");
     let _ = std::fs::remove_file(&fixture);
-    let _ = std::fs::remove_file(&allowed);
 }
 
 #[test]
@@ -461,14 +451,17 @@ fn an_option_field_in_a_synthesized_display_is_not_reported() {
             .expect("spawn gos");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{command}: {stderr}");
-        assert!(!stderr.contains("GL0067"), "{command} reports no GL0067: {stderr}");
+        assert!(!stderr.contains("GT0152"), "{command} reports no GT0152: {stderr}");
     }
     let _ = std::fs::remove_file(&fixture);
 }
 
 #[test]
 fn build_reports_front_end_warnings() {
-    let fixture = write_fixture("buildoptionrendered", OPTION_AMONG_TEXT);
+    let fixture = write_fixture(
+        "buildtaildiscarded",
+        "fn helper() { 5 }\n\nfn main() {\n    helper()\n}\n",
+    );
     let out_dir = fixture.with_extension("out");
     let out = Command::new(gos_bin())
         .arg("build")
@@ -479,7 +472,7 @@ fn build_reports_front_end_warnings() {
         .expect("spawn build");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "a warning does not fail the build: {stderr}");
-    assert!(stderr.contains("warning[GL0067]"), "build reports GL0067: {stderr}");
+    assert!(stderr.contains("warning[GL0055]"), "build reports GL0055: {stderr}");
     let _ = std::fs::remove_file(&fixture);
     let _ = std::fs::remove_dir_all(&out_dir);
 }
@@ -1055,4 +1048,35 @@ fn a_writer_still_open_when_the_program_ends_reaches_its_file() {
         }
     }
     let _ = std::fs::remove_file(&fixture);
+}
+
+/// Every finding in a run names its file as the command was given it,
+/// whether a syntax lint (`GL0068`) or a type-aware one (`GL0062`) made it,
+/// on `gos lint`, `gos check`, and `gos build` alike.
+#[test]
+fn every_finding_names_a_relative_path_as_given() {
+    let dir = std::env::temp_dir().join(format!("gos-lint-paths-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).expect("create scratch dir");
+    std::fs::write(
+        dir.join("sub").join("g.gos"),
+        "use std::env\nfn main() {\n    let v = env::args()[0].to_i64().unwrap()\n    let b = v as u8\n    println(f\"{b}\")\n}\n",
+    )
+    .expect("write program");
+    for command in [&["lint"][..], &["check"], &["build", "--out-dir", "out"]] {
+        let out = Command::new(gos_bin())
+            .current_dir(&dir)
+            .env("GOSSAMER_CACHE_DIR", dir.join("cache"))
+            .args(command)
+            .arg("sub/g.gos")
+            .output()
+            .expect("spawn gos");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("--> sub/g.gos:4:13"), "{command:?}: {stderr}");
+        if command[0] != "build" {
+            assert!(stderr.contains("--> sub/g.gos:3:13"), "{command:?}: {stderr}");
+        }
+        assert!(!stderr.contains(&*dir.to_string_lossy()), "{command:?}: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

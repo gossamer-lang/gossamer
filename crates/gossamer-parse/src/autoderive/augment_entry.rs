@@ -98,6 +98,49 @@ fn wrappers_with_their_methods(source: String) -> Wrappers {
     }
 }
 
+/// The serde impls of the program's types. A field the program types with a
+/// stdlib struct (`mail::Address`) names the injected struct, which
+/// serializes as the program's own structs do; the wrapper declares that
+/// struct's own codecs.
+fn program_serde(
+    parsed: &gossamer_ast::SourceFile,
+    wrappers: Option<&gossamer_ast::SourceFile>,
+) -> String {
+    let Some(wrappers) = wrappers else {
+        return synthesize_serde_impls(parsed);
+    };
+    let mut surface = parsed.clone();
+    rewrite_stdlib_struct_surface(&mut surface);
+    surface.items.extend(
+        wrappers
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.kind,
+                    gossamer_ast::ItemKind::Struct(_) | gossamer_ast::ItemKind::Enum(_)
+                )
+            })
+            .cloned(),
+    );
+    synthesize_program_serde_impls(&surface)
+}
+
+/// The derived impls of the program's types. A field the program types
+/// `fs::DirInfo` names the injected struct the surface rewrite gives it, so
+/// the derives read the rewritten spelling.
+fn program_derives(parsed: &gossamer_ast::SourceFile, admitted: &AdmittedTypes) -> String {
+    if admitted.formattable.is_empty()
+        && admitted.comparable.is_empty()
+        && admitted.orderable.is_empty()
+    {
+        return synthesize_derive_impls(parsed);
+    }
+    let mut surface = parsed.clone();
+    rewrite_stdlib_struct_surface(&mut surface);
+    synthesize_derive_impls_with(&surface, admitted).0
+}
+
 fn augment(source: &str) -> Augmented {
     // The `codegen(..)` splice's `comptime fn` backer.
     let validators = synthesize_validators(source);
@@ -152,20 +195,14 @@ fn augment(source: &str) -> Augmented {
                 && !item.attrs.has_word(gossamer_ast::FOREIGN_TYPE_ATTR)
         });
         let parsed = &*tree;
-        let serde = synthesize_serde_impls(parsed);
+        // A field the program types with a stdlib struct (`mail::Address`)
+        // names the injected struct, which serializes as the program's own
+        // structs do; the wrapper declares that struct's own codecs.
+        let serde = program_serde(parsed, wrapper_tree.as_ref());
         // A field the program types `fs::DirInfo` names the injected struct
         // the surface rewrite gives it, so the derives read the rewritten
         // spelling.
-        let mut derives = if stdlib_admitted.formattable.is_empty()
-            && stdlib_admitted.comparable.is_empty()
-            && stdlib_admitted.orderable.is_empty()
-        {
-            synthesize_derive_impls(parsed)
-        } else {
-            let mut surface = parsed.clone();
-            rewrite_stdlib_struct_surface(&mut surface);
-            synthesize_derive_impls_with(&surface, &stdlib_admitted).0
-        };
+        let mut derives = program_derives(parsed, &stdlib_admitted);
         let mut trees = vec![(parsed, source)];
         trees.extend(wrapper_tree.as_ref().map(|tree| (tree, wrapper_source.as_str())));
         derives.push_str(&synthesize_iterator_adapters(&trees));

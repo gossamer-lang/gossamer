@@ -114,7 +114,7 @@ mod gfx {
             Profile::Compat => "compat",
             Profile::Es => "es",
         }
-        f"{title} {p} {size.w}x{size.h} at {at.w},{at.h} {parent} {samples} {tags.len()} {pair} {f(21)} {limit}"
+        f"{title} {p} {size.w}x{size.h} at {at.w},{at.h} {parent:?} {samples:?} {tags.len()} {pair} {f(21)} {limit}"
     }
 }
 
@@ -220,10 +220,10 @@ fn main() {
     println(b.go())
     println(a.go(mode: Mode::Slow))
     println(a.speak())
-    println(first(#[3, 4]))
+    println("{:?}", first(#[3, 4]))
     let empty: Vec<String> = #[]
-    println(first(empty))
-    println(first(#["x"], fallback: Some("y")))
+    println("{:?}", first(empty))
+    println("{:?}", first(#["x"], fallback: Some("y")))
     println(table())
 }
 "#;

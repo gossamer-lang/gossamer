@@ -23,7 +23,7 @@ println(f"8.8.8.8 private: {netip::is_private("8.8.8.8")}")
 
 // Canonical form collapses the long v6 shape.
 let n = netip::normalize("2001:0db8:0000:0000:0000:0000:0000:0001")
-println(f"normalize: {n}")
+println(f"normalize: {n:?}")
 
 // Split + compose round-trip.
 let host = netip::host_of("127.0.0.1:8080")

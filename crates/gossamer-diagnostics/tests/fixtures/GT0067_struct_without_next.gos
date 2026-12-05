@@ -1,0 +1,9 @@
+// ERROR: GT0067
+struct Bag {
+    items: Vec<i64>
+}
+
+fn main() {
+    let bag = Bag { items: #[1, 2] }
+    for x in bag { println(x) }
+}

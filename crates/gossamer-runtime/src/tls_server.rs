@@ -173,7 +173,7 @@ impl ResolvesServerCert for SniResolver {
 }
 
 fn build(spec: &ServerSpec) -> Result<Arc<ServerConfig>, String> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls_provider::install_default();
     let resolver = SniResolver {
         default: certified_key(&spec.cert_pem, &spec.key_pem)?,
         by_name: spec
@@ -186,7 +186,7 @@ fn build(spec: &ServerSpec) -> Result<Arc<ServerConfig>, String> {
             })
             .collect::<Result<_, _>>()?,
     };
-    let builder = ServerConfig::builder();
+    let builder = crate::tls_provider::server_builder();
     let builder = match &spec.client_ca_pem {
         None => builder.with_no_client_auth(),
         Some(ca_pem) => {

@@ -1187,7 +1187,7 @@ pub(crate) const DIRECT_BYTECODE_CALL_DEPTH: usize = 128;
 pub const VM_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 mod call_dispatch;
-pub(crate) use call_dispatch::with_active_vm;
+pub(crate) use call_dispatch::{vm_active_here, with_active_vm};
 pub(crate) mod goroutine;
 mod lifecycle;
 mod native_dispatch;

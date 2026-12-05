@@ -98,6 +98,16 @@ impl SourceMap {
         &self.files[file.0 as usize].name
     }
 
+    /// Every registered file, in registration order.
+    pub fn file_ids(&self) -> impl Iterator<Item = FileId> + use<> {
+        (0..u32::try_from(self.files.len()).expect("too many source files")).map(FileId)
+    }
+
+    /// Changes the display name of `file`.
+    pub fn rename_file(&mut self, file: FileId, name: impl Into<String>) {
+        self.files[file.0 as usize].name = name.into();
+    }
+
     /// Returns the full source text of `file`.
     #[must_use]
     pub fn source(&self, file: FileId) -> &str {
@@ -175,9 +185,98 @@ impl SourceMap {
     }
 }
 
+/// The file name the toolchain registers its generated text under. A
+/// position in it has no line a reader could open, so a trace names the file
+/// alone.
+pub const GENERATED_FILE: &str = "<generated>";
+
+/// The name a panic report gives the source file `path`: its path inside the
+/// project holding it (`src/main.gos`), so a report reads the same on every
+/// tier and a built binary carries no path of the machine that built it, or
+/// the file's name for a file in no project.
+#[must_use]
+pub fn report_path(path: &str) -> String {
+    thread_local! {
+        // A deep recursion's report names one or two files thousands of
+        // times; each is looked up on disk once.
+        static NAMES: std::cell::RefCell<std::collections::HashMap<String, String>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(name) = NAMES.with(|names| names.borrow().get(path).cloned()) {
+        return name;
+    }
+    let name = project_relative(path);
+    NAMES.with(|names| names.borrow_mut().insert(path.to_string(), name.clone()));
+    name
+}
+
+fn project_relative(path: &str) -> String {
+    let given = std::path::Path::new(path);
+    let own_name = || {
+        given.file_name().map_or_else(
+            || path.to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        )
+    };
+    let file = if given.is_absolute() {
+        given.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(given)
+    } else {
+        return own_name();
+    };
+    if let Some(root) = file
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join("project.toml").is_file())
+        && let Ok(inside) = file.strip_prefix(root)
+    {
+        // `/` between the parts, so a report reads the same on every platform.
+        return inside
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+    }
+    own_name()
+}
+
+/// The name a stack trace gives a closure's frame on every tier.
+pub const CLOSURE_FRAME: &str = "{closure}";
+
+/// Whether `name` is the internal name of a closure body: the VM's
+/// `__closure` chunk, or a lifted `__closure_N.parent`.
+#[must_use]
+pub fn is_closure_frame_name(name: &str) -> bool {
+    name == "__closure"
+        || name.strip_prefix("__closure_").is_some_and(|rest| {
+            rest.split_once('.')
+                .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
 #[cfg(test)]
 mod source_map_tests {
     use super::*;
+
+    #[test]
+    fn a_file_in_a_project_is_reported_by_its_slash_separated_path_inside_it() {
+        let root = std::env::temp_dir().join(format!("gos-report-path-{}", std::process::id()));
+        let file = root.join("src").join("a").join("b.gos");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(root.join("project.toml"), "").unwrap();
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(report_path(&file.to_string_lossy()), "src/a/b.gos");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_in_no_project_is_reported_by_its_name() {
+        assert_eq!(
+            report_path("/no-such-root-for-gossamer/a/prog.gos"),
+            "prog.gos"
+        );
+    }
 
     #[test]
     fn a_position_in_an_assembled_region_resolves_to_its_origin_file() {

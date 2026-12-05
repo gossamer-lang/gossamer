@@ -570,7 +570,8 @@ fn connect_calls(text: &str, plan: &UnwindPlan) -> Option<Connected> {
             out.insert_str(at + "\nentry:\n".len(), &alloca);
         }
     }
-    // A predecessor named by a `phi` is the block its terminator is in.
+    // A predecessor named by a `phi` is the block its terminator is in. The
+    // lowerers write an incoming pair as `[v, %label]` or `[ v, %label ]`.
     let renamed: HashMap<&String, &String> = last_segment
         .iter()
         .filter(|(label, last)| label != last)
@@ -583,8 +584,10 @@ fn connect_calls(text: &str, plan: &UnwindPlan) -> Option<Connected> {
             if line.contains(" = phi ") {
                 let mut rewritten = line.to_string();
                 for (label, last) in &renamed {
-                    rewritten =
-                        rewritten.replace(&format!(", %{label} ]"), &format!(", %{last} ]"));
+                    for close in [" ]", "]"] {
+                        rewritten = rewritten
+                            .replace(&format!(", %{label}{close}"), &format!(", %{last}{close}"));
+                    }
                 }
                 fixed.push_str(&rewritten);
             } else {
@@ -604,6 +607,30 @@ fn connect_calls(text: &str, plan: &UnwindPlan) -> Option<Connected> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phi_naming_a_split_block_names_the_block_its_call_resumes_in() {
+        let plan = UnwindPlan {
+            probe: gossamer_mir::Local(0),
+            cleanup_pad: 1,
+            note_pad: 2,
+            pad_code: HashSet::from([1, 2]),
+            entry: PadEntry::Landing,
+        };
+        let text = "bb0:\n  br i1 %c, label %fast, label %slow\nfast:\n  br label %join\nslow:\n  %r = call i64 @gos_rt_pop(ptr %h)\n  br label %join\njoin:\n  %a = phi i64 [0, %fast], [%r, %slow]\n  %b = phi i64 [ 0, %fast ], [ %r, %slow ]\n";
+        let connected = connect_calls(text, &plan).expect("connects");
+        assert!(
+            connected.text.contains("[%r, %inv.0]"),
+            "{}",
+            connected.text
+        );
+        assert!(
+            connected.text.contains("[ %r, %inv.0 ]"),
+            "{}",
+            connected.text
+        );
+        assert!(!connected.text.contains("%slow]") && !connected.text.contains("%slow ]"));
+    }
 
     #[test]
     fn a_call_line_splits_into_its_parts() {
