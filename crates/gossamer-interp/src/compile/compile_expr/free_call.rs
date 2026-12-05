@@ -470,11 +470,32 @@ impl<'tcx> FnBuilder<'tcx> {
                 this.compile_expr(arg)
             },
         )?;
-        let arg_regs = self.finish_args(args, pending, &mut takes)?;
+        let mut arg_regs = self.finish_args(args, pending, &mut takes)?;
+        // An exclusive-access mark and its check name a binding. A binding a
+        // closure captures lives in a box the closure shares (`__cell_x[0]`),
+        // and the box's capture cell is what every write keeps, while the
+        // vector it holds is replaced by a copy at a write that finds it shared.
+        let mut named_cell = false;
+        if (Self::callee_is_named(callee, "__gos_vec_excl_begin")
+            || Self::callee_is_named(callee, "__gos_vec_excl_check"))
+            && let Some(first) = arg_regs.first_mut()
+            && let Some(cell) = args.first().and_then(|arg| self.binding_cell(arg))
+        {
+            *first = cell;
+            named_cell = true;
+        }
         for (i, arg_reg) in arg_regs.iter().enumerate() {
             let slot = args_start
                 .checked_add(u16::try_from(i).unwrap())
                 .expect("register overflow");
+            // The cell stays the binding's: the call takes a second handle on it.
+            if named_cell && i == 0 {
+                self.emit(Op::Move {
+                    dst: slot,
+                    src: *arg_reg,
+                });
+                continue;
+            }
             // Move-on-last-use: when the argument is a consumable local
             // whose home register we are reading directly, or a fresh
             // result nothing else reads, hand the value over instead of
@@ -1569,9 +1590,9 @@ impl<'tcx> FnBuilder<'tcx> {
     /// reading argument against the live binding.
     pub(super) fn mut_arg_move_safe(args: &[HirExpr], self_idx: usize, name: &str) -> bool {
         let bound: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let shadowed: std::collections::HashSet<String> =
-            gossamer_hir::shadowed_global_names(|candidate| candidate == name);
         args.iter().enumerate().all(|(j, other)| {
+            let shadowed =
+                gossamer_hir::shadowed_global_names(other, |candidate| candidate == name);
             j == self_idx
                 || !gossamer_hir::collect_free_vars(other, &bound, &shadowed)
                     .iter()
@@ -1644,6 +1665,23 @@ impl<'tcx> FnBuilder<'tcx> {
     /// after the call. The plain-local-Vec case is handled separately by
     /// [`Self::mut_ref_arg_home`]; everything that isn't a write-through
     /// place (a temporary, a deref of a call result) returns `None`.
+    /// The capture cell backing the binding `arg` names, directly or as the
+    /// box a closure shares it through (`__cell_x[0]`).
+    fn binding_cell(&self, arg: &HirExpr) -> Option<Reg> {
+        let path = match &arg.kind {
+            HirExprKind::Index { base, .. } => base,
+            _ => arg,
+        };
+        let HirExprKind::Path { segments, .. } = &path.kind else {
+            return None;
+        };
+        let [segment] = segments.as_slice() else {
+            return None;
+        };
+        let typed = self.lookup_local(&segment.name)?;
+        self.capture_cell_for(typed.reg)
+    }
+
     pub(super) fn mut_ref_writeback_place<'a>(
         tcx: &TyCtxt,
         arg: &'a HirExpr,

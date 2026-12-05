@@ -1,0 +1,17 @@
+// As borrowed_iter_push_pop_scalars.gos, with string elements, whose push and
+// pop go through the runtime.
+
+fn walk(xs: Vec<String>) -> i64 {
+    let mut ys = xs
+    let mut it = ys.iter()
+    let first = it.next().unwrap()
+    println(f"saw {first}")
+    ys.push(first + "!")
+    ys.pop()
+    println(f"length {ys.len()}")
+    first.len() + it.next().unwrap().len()
+}
+
+fn main() {
+    println(walk(#["a", "bb", "ccc"]))
+}

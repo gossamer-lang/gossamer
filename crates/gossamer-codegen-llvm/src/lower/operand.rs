@@ -254,6 +254,12 @@ impl<'a> Lowerer<'a> {
     /// stack slot (or a dereferenced pointer).
     pub(crate) fn lower_place_address(&mut self, place: &Place) -> String {
         let mut current = local_slot(place.local);
+        // A struct local holding its source's address reads that source.
+        if self.node_aliases.contains(&place.local) {
+            let source = self.fresh();
+            writeln!(self.out, "  {source} = load ptr, ptr {current}").unwrap();
+            current = source;
+        }
         let mut current_ty = self.body.local_ty(place.local);
         // If the root local is a reference (`&[Body; 5]`) or a
         // runtime-managed pointer (Vec, Slice, String,

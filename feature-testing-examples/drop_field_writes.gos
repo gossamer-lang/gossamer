@@ -61,12 +61,12 @@ fn main() {
         ledger.add(amount)
     }
     println(f"after adds: {ledger.entries} total {ledger.total}")
-    println(f"undo: {ledger.undo()}")
+    println(f"undo: {ledger.undo():?}")
     ledger.entries[0] = 6
     ledger.total += 1
     ledger.label = "ledger"
     println(f"edited: {ledger.entries} total {ledger.total} label {ledger.label}")
-    println(f"parsed: {ledger.add_parsed("4")}, refused: {ledger.add_parsed("x")}")
+    println(f"parsed: {ledger.add_parsed("4"):?}, refused: {ledger.add_parsed("x"):?}")
     println(f"total now {ledger.total}")
 
     let mut cell: Vec<i64> = #[]

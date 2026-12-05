@@ -25,7 +25,7 @@ fn main() -> Result<(), errors::Error> {
     s.listen("127.0.0.1:0")?
     println(s.addr())
     let served = s.serve(hello)
-    println(f"serve returned: {served}")
+    println(f"serve returned: {served:?}")
     Ok(())
 }
 "#;

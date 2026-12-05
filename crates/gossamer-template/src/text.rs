@@ -342,13 +342,23 @@ pub enum MissingKey {
     Empty,
 }
 
-/// Parses a template source.
+/// Parses a template source whose pipelines call only the built-in
+/// functions ([`FuncMap::defaults`]); a pipeline naming any other function
+/// is a parse error naming it, its line, and its column.
 pub fn parse(source: &str) -> Result<Template, Error> {
+    parse_with_funcs(source, &FuncMap::new())
+}
+
+/// [`parse`] for a template rendered with `funcs` as well as the built-in
+/// functions.
+pub fn parse_with_funcs(source: &str, funcs: &FuncMap) -> Result<Template, Error> {
+    let defaults = FuncMap::defaults();
+    let known = |name: &str| funcs.get(name).is_some() || defaults.get(name).is_some();
     let tokens = tokenize(source);
     let mut iter = tokens.into_iter().peekable();
     let mut defines = std::collections::HashMap::new();
-    let nodes =
-        parse_block(&mut iter, false, &mut defines).map_err(|(at, e)| locate(source, at, e))?;
+    let nodes = parse_block(&mut iter, false, &mut defines, &known)
+        .map_err(|(at, e)| locate(source, at, e))?;
     if let Some(Token::Action { at, .. }) = iter.peek() {
         return Err(locate(
             source,
@@ -487,7 +497,7 @@ pub fn render(source: &str, data: &Value) -> Result<String, Error> {
 
 /// Convenience renderer with a [`FuncMap`].
 pub fn render_with_funcs(source: &str, data: &Value, funcs: &FuncMap) -> Result<String, Error> {
-    let tpl = parse(source)?;
+    let tpl = parse_with_funcs(source, funcs)?;
     tpl.render_with_funcs(data, funcs)
 }
 
@@ -625,6 +635,7 @@ fn parse_block<I>(
     tokens: &mut std::iter::Peekable<I>,
     inside_block: bool,
     defines: &mut std::collections::HashMap<String, Vec<Node>>,
+    known: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<Node>, (usize, Error)>
 where
     I: Iterator<Item = Token>,
@@ -653,12 +664,12 @@ where
                 }
                 if let Some(rest) = trimmed.strip_prefix("if ") {
                     let cond = rest.trim().to_string();
-                    let then_body = parse_block(tokens, true, defines)?;
+                    let then_body = parse_block(tokens, true, defines, known)?;
                     let mut else_body = Vec::new();
                     if let Some(Token::Action { body, .. }) = tokens.peek() {
                         if body.trim() == "else" {
                             tokens.next();
-                            else_body = parse_block(tokens, true, defines)?;
+                            else_body = parse_block(tokens, true, defines, known)?;
                         }
                     }
                     let closer = tokens.next();
@@ -673,7 +684,7 @@ where
                     });
                 } else if let Some(rest) = trimmed.strip_prefix("range ") {
                     let path = rest.trim().to_string();
-                    let body = parse_block(tokens, true, defines)?;
+                    let body = parse_block(tokens, true, defines, known)?;
                     let closer = tokens.next();
                     match closer {
                         Some(Token::Action { body, .. }) if body.trim() == "end" => {}
@@ -684,12 +695,12 @@ where
                     nodes.push(Node::Range { path, body });
                 } else if let Some(rest) = trimmed.strip_prefix("with ") {
                     let path = rest.trim().to_string();
-                    let then_body = parse_block(tokens, true, defines)?;
+                    let then_body = parse_block(tokens, true, defines, known)?;
                     let mut else_body = Vec::new();
                     if let Some(Token::Action { body, .. }) = tokens.peek() {
                         if body.trim() == "else" {
                             tokens.next();
-                            else_body = parse_block(tokens, true, defines)?;
+                            else_body = parse_block(tokens, true, defines, known)?;
                         }
                     }
                     match tokens.next() {
@@ -703,7 +714,7 @@ where
                     });
                 } else if let Some(rest) = trimmed.strip_prefix("define ") {
                     let name = unquote(rest.trim());
-                    let body = parse_block(tokens, true, defines)?;
+                    let body = parse_block(tokens, true, defines, known)?;
                     match tokens.next() {
                         Some(Token::Action { body, .. }) if body.trim() == "end" => {}
                         _ => {
@@ -733,7 +744,14 @@ where
                         ),
                     ));
                 } else {
-                    nodes.push(Node::Substitute(parse_pipeline(trimmed)));
+                    let pipeline = parse_pipeline(trimmed);
+                    if let Some(stage) = pipeline.stages.iter().find(|stage| !known(&stage.func)) {
+                        return Err((
+                            at,
+                            Error::Parse(format!("function {:?} not defined", stage.func)),
+                        ));
+                    }
+                    nodes.push(Node::Substitute(pipeline));
                 }
             }
         }
@@ -1064,18 +1082,33 @@ mod tests {
             let s = args.first().map(Value::to_text).unwrap_or_default();
             Ok(Value::String(format!("{s}!")))
         });
-        let tpl = parse("{{ .name | exclaim }}").unwrap();
+        let tpl = parse_with_funcs("{{ .name | exclaim }}", &fm).unwrap();
         let data = map(&[("name", Value::String("hi".into()))]);
         let out = tpl.render_with_funcs(&data, &fm).unwrap();
         assert_eq!(out, "hi!");
     }
 
     #[test]
-    fn unknown_function_errors() {
-        let tpl = parse("{{ .x | not_a_real_func }}").unwrap();
-        let data = map(&[("x", Value::String("v".into()))]);
-        let err = tpl.render(&data).unwrap_err();
-        assert!(matches!(err, Error::Parse(_)));
+    fn an_unknown_function_is_a_parse_error_naming_it_and_its_place() {
+        let err = parse("<h1>\n  {{ .x | not_a_real_func }}</h1>").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            Error::At {
+                line: 2,
+                column: 3,
+                message: "function \"not_a_real_func\" not defined".to_string(),
+            }
+            .to_string()
+        );
+        for nested in [
+            "{{if .ok}}{{ .x | nope }}{{end}}",
+            "{{range .xs}}{{ . | nope }}{{end}}",
+            "{{with .x}}{{else}}{{ .y | nope }}{{end}}",
+            "{{define \"t\"}}{{ .x | nope }}{{end}}",
+        ] {
+            assert!(parse(nested).is_err(), "{nested}");
+        }
+        assert!(parse("{{ .x | upper | trim }}").is_ok());
     }
 
     #[test]

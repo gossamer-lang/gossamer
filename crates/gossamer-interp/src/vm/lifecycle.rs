@@ -3513,12 +3513,10 @@ fn build_native_struct_shapes(
                 TyKind::Vec(elem) if matches!(tcx.kind_of(*elem), TyKind::Int(IntTy::U8)) => {
                     Field::Kind(NativeFieldKind::VecU8)
                 }
-                // `sync::AtomicI64` / `I32` / `U64` / `Bool`: the runtime cell
-                // both tiers share.
-                TyKind::Adt { def: inner, .. }
-                    if (u32::MAX - 57..=u32::MAX - 54).contains(&inner.local) =>
-                {
-                    Field::Kind(NativeFieldKind::Atomic(u32::MAX - inner.local))
+                // A `sync` atomic or `Mutex`: the runtime object both tiers
+                // share.
+                TyKind::Adt { def: inner, .. } if crate::value::is_sync_handle_def(inner.local) => {
+                    Field::Kind(NativeFieldKind::SyncHandle(u32::MAX - inner.local))
                 }
                 TyKind::Adt { def: inner, .. }
                     if inner.local != *def_local && nested.contains(&inner.local) =>
@@ -3722,9 +3720,9 @@ fn build_generic_struct_shapes(
                     TyKind::Char => (NativeFieldKind::Char, 1),
                     TyKind::String => (NativeFieldKind::Str, 1),
                     TyKind::Adt { def: inner, .. }
-                        if (u32::MAX - 57..=u32::MAX - 54).contains(&inner.local) =>
+                        if crate::value::is_sync_handle_def(inner.local) =>
                     {
-                        (NativeFieldKind::Atomic(u32::MAX - inner.local), 1)
+                        (NativeFieldKind::SyncHandle(u32::MAX - inner.local), 1)
                     }
                     TyKind::Adt { .. } => {
                         let nested = struct_shapes

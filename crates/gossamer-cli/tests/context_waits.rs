@@ -20,7 +20,7 @@ fn main() {
         time::sleep(time::Duration::from_millis(20))
         ctx.cancel()
     })
-    println(f"{rx.recv_ctx(ctx)}")
+    println(f"{rx.recv_ctx(ctx):?}")
     let group_ctx = context::Context::with_cancel(context::Context::background())
     let wg = sync::WaitGroup::new()
     wg.add(1)

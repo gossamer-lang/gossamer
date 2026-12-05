@@ -10,8 +10,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use gossamer_ast::printer::Printer;
 use gossamer_ast::{ImplDecl, ImplItem, Item, ItemKind, ModBody, NodeId, SourceFile, TypeKind};
-use gossamer_lex::{Keyword, Lexer, Punct, SourceMap, TokenKind};
 
 /// Name of the module an iterator's methods are emitted under when the
 /// iterator is declared inside a module; [`splice_iterator_methods`] moves
@@ -649,7 +649,7 @@ fn user_iterator(
             _ => None,
         })
         .or_else(|| next_payload(decl, source))?;
-    let (generics, where_clause) = header_text(item, decl, source)?;
+    let (generics, self_ty, where_clause) = header_text(decl);
     let defined = flat
         .iter()
         .filter(|(other_module, _)| other_module == module)
@@ -672,7 +672,7 @@ fn user_iterator(
     Some(UserIterator {
         module: module.to_string(),
         generics,
-        self_ty: slice(source, decl.self_ty.span),
+        self_ty,
         where_clause,
         item: item_ty,
         defined,
@@ -698,44 +698,20 @@ fn next_payload(decl: &ImplDecl, source: &str) -> Option<String> {
     }
 }
 
-/// The written `<..>` parameter list after `impl` and the `where` clause
-/// between the self type and the body, as source text.
-fn header_text(item: &Item, decl: &ImplDecl, source: &str) -> Option<(String, String)> {
-    let start = item.span.start as usize;
-    let self_start = decl.self_ty.span.start as usize;
-    let self_end = decl.self_ty.span.end as usize;
-    let generics = if decl.generics.is_empty() {
-        String::new()
-    } else {
-        let head = source.get(start..self_start)?;
-        let open = head.find('<')?;
-        let close = matching_angle(&head[open..])?;
-        head[open..open + close].to_string()
+/// The `<..>` parameter list after `impl`, the self type, and the `where`
+/// clause, rendered from the declaration: an impl a type's body lists its
+/// traits in has no source text of its own to slice.
+fn header_text(decl: &ImplDecl) -> (String, String, String) {
+    let render = |print: &dyn Fn(&mut Printer)| {
+        let mut printer = Printer::new();
+        print(&mut printer);
+        printer.finish().trim().to_string()
     };
-    let tail = source.get(self_end..)?;
-    let brace = tail.find('{')?;
-    Some((generics, tail[..brace].trim().to_string()))
-}
-
-/// Length of the `<..>` list `text` opens, through its closing `>`.
-fn matching_angle(text: &str) -> Option<usize> {
-    let mut map = SourceMap::new();
-    let file = map.add_file("<iterator-header>", String::new());
-    let mut lexer = Lexer::new(text, file);
-    let mut depth = 0i32;
-    loop {
-        let token = lexer.next_token();
-        match token.kind {
-            TokenKind::Punct(Punct::Lt) => depth += 1,
-            TokenKind::Punct(Punct::Gt) => depth -= 1,
-            TokenKind::Punct(Punct::ShiftR) => depth -= 2,
-            TokenKind::Keyword(Keyword::For) | TokenKind::Eof => return None,
-            _ => {}
-        }
-        if depth <= 0 {
-            return Some(token.span.end as usize);
-        }
-    }
+    (
+        render(&|p| p.print_generics(&decl.generics)),
+        render(&|p| p.print_type(&decl.self_ty)),
+        render(&|p| p.print_where_clause(&decl.where_clause)),
+    )
 }
 
 fn type_head(ty: &gossamer_ast::Type) -> Option<&str> {
@@ -1042,12 +1018,19 @@ mod tests {
     }
 
     #[test]
-    fn matching_angle_skips_arrows_inside_bounds() {
-        let text = "<I: Iterator<Item = A>, F: Fn(A) -> B, A, B> Iterator for X";
-        let end = matching_angle(text);
-        assert_eq!(
-            end.map(|n| &text[..n]),
-            Some("<I: Iterator<Item = A>, F: Fn(A) -> B, A, B>")
-        );
+    fn header_text_renders_bounds_self_type_and_where_clause() {
+        let source = "impl<I: Iterator<Item = A>, A> Iterator for X<I, A> \
+                      where A: Ord { type Item = A\n fn next(&mut self) -> Option<A> { None } }";
+        let mut map = gossamer_lex::SourceMap::new();
+        let file = map.add_file("header.gos", source.to_string());
+        let (sf, diagnostics) = crate::parse_source_file(source, file);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let ItemKind::Impl(decl) = &sf.items[0].kind else {
+            panic!("expected an impl");
+        };
+        let (generics, self_ty, where_clause) = header_text(decl);
+        assert_eq!(generics, "<I: Iterator<Item = A>, A>");
+        assert_eq!(self_ty, "X<I, A>");
+        assert_eq!(where_clause, "where A: Ord");
     }
 }

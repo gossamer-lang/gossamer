@@ -1,0 +1,39 @@
+// A binding holding an `fs::File` lives to the end of its block, so a lock
+// it holds stays held there, in `main` and in other functions alike, on every
+// tier. A file in a block that ends releases its lock.
+use std::fs
+
+fn lock(path: String) -> Result<fs::File, String> {
+    let f = fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.message())?
+    match f.try_lock_exclusive() {
+        Ok(true) => Ok(f)
+        Ok(false) => Err("held")
+        Err(e) => Err(e.message())
+    }
+}
+
+struct Holder {
+    lock: Option<fs::File>
+}
+
+fn in_function(path: String) -> Result<(), String> {
+    let _first = Holder { lock: Some(lock(path)?) }
+    let second = lock(path)
+    println(f"function: {if second.is_ok() { "taken" } else { "refused" }}")
+    Ok(())
+}
+
+fn main() {
+    let dir = fs::TempDir::new("gos-file-scope").unwrap_or_else(|e| panic(e.message()))
+    let path = f"{dir.path()}/scope.lock"
+    let _ = in_function(path)
+    let _held = Holder { lock: Some(lock(path).unwrap_or_else(|e| panic(e))) }
+    let again = lock(path)
+    println(f"main: {if again.is_ok() { "taken" } else { "refused" }}")
+    let after = {
+        let _inner = lock(f"{dir.path()}/inner.lock")
+        1
+    }
+    let relock = lock(f"{dir.path()}/inner.lock")
+    println(f"after block: {if relock.is_ok() { "taken" } else { "refused" }} {after}")
+}

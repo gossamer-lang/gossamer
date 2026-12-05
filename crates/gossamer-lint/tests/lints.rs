@@ -737,3 +737,22 @@ fn split_imports_fires_on_adjacent_uses_and_not_on_one_group() {
         "GL0078"
     ));
 }
+
+#[test]
+fn unwrap_findings_name_the_expression_they_flag() {
+    let diags = lint(
+        "fn sum(xs: Vec<String>) -> i64 {\n    let mut total = 0\n    for x in xs { total += x.to_i64().unwrap() }\n    total\n}\n\nfn run() -> Option<i64> { Some(1) }\n\nfn main() {\n    println(sum(#[\"1\"]))\n    println(run().unwrap())\n}\n",
+    );
+    let titles: Vec<&str> = diags
+        .iter()
+        .filter(|d| d.code.as_str() == "GL0068")
+        .map(|d| d.title.as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        vec![
+            "`x.to_i64().unwrap()` can panic when the value is `None` or `Err`",
+            "`run().unwrap()` can panic when the value is `None` or `Err`",
+        ]
+    );
+}

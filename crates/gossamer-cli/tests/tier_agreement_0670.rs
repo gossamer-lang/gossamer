@@ -104,7 +104,7 @@ fn integer_methods_named_only_inside_an_interpolation_are_available() {
         r#"fn main() {
     let a: i64 = 7
     let u: u8 = 10
-    println(f"{a.saturating_sub(10)} {a.checked_add(1)} {u.saturating_sub(20)} {u.abs_diff(30)}")
+    println(f"{a.saturating_sub(10)} {a.checked_add(1):?} {u.saturating_sub(20)} {u.abs_diff(30)}")
 }
 "#,
         "-3 Some(8) 0 20\n",

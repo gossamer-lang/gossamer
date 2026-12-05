@@ -146,6 +146,12 @@ mod size_assertions {
 // Native enum handles (JIT interop).
 // ---------------------------------------------------------------
 
+/// Whether the type with definition `local` is a `sync` object the VM value
+/// and compiled code share: `Mutex` (handle offset 50) or an atomic (54-57).
+pub(crate) fn is_sync_handle_def(local: u32) -> bool {
+    local == u32::MAX - 50 || (u32::MAX - 57..=u32::MAX - 54).contains(&local)
+}
+
 /// Field classification for one positional payload slot of a native
 /// enum variant, used to convert raw payload words into [`Value`]s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,10 +185,11 @@ pub enum NativeFieldKind {
     /// field's offset; the index is its entry in the struct shape table. It
     /// owns nothing, so it needs no release.
     Struct(u32),
-    /// A `sync` atomic: the slot is the runtime cell's handle, shared by the
-    /// VM value and compiled code. The number is the type's handle offset
-    /// (54 `AtomicI64`, 55 `AtomicI32`, 56 `AtomicU64`, 57 `AtomicBool`).
-    Atomic(u32),
+    /// A `sync` atomic or `Mutex`: the slot is the runtime object's handle,
+    /// shared by the VM value and compiled code. The number is the type's
+    /// handle offset (50 `Mutex`, 54 `AtomicI64`, 55 `AtomicI32`, 56
+    /// `AtomicU64`, 57 `AtomicBool`).
+    SyncHandle(u32),
     /// A `Vec<String>` variant field: the slot holds a `*mut GosVec` of
     /// string bodies the vector owns, which the node's meta releases.
     VecStr,
@@ -343,7 +350,7 @@ fn release_native_enum_tree(ptr: usize, shape: &NativeEnumShape) {
                     | NativeFieldKind::VecF64
                     | NativeFieldKind::VecU8
                     | NativeFieldKind::Struct(_)
-                    | NativeFieldKind::Atomic(_)
+                    | NativeFieldKind::SyncHandle(_)
                     | NativeFieldKind::I64
                     | NativeFieldKind::F64
                     | NativeFieldKind::Bool
@@ -545,7 +552,7 @@ fn free_exclusive_enum_tree(root_ptr: usize, root_shape: Arc<NativeEnumShape>) {
                 | NativeFieldKind::Bool
                 | NativeFieldKind::Char
                 | NativeFieldKind::Struct(_)
-                | NativeFieldKind::Atomic(_) => {}
+                | NativeFieldKind::SyncHandle(_) => {}
             }
         }
     }
@@ -783,9 +790,9 @@ pub fn native_enum_field(owner: &NativeEnumOwner, idx: usize) -> Value {
             _ => Value::Unit,
         },
         NativeFieldKind::VecStruct(sidx) => native_vec_struct_to_array(word, *sidx),
-        // Enum shapes never name an atomic field or a scalar vector, which
-        // only struct shapes hold.
-        NativeFieldKind::Atomic(_)
+        // Enum shapes never name a sync handle field or a scalar vector,
+        // which only struct shapes hold.
+        NativeFieldKind::SyncHandle(_)
         | NativeFieldKind::VecI64
         | NativeFieldKind::VecF64
         | NativeFieldKind::VecU8 => Value::Unit,

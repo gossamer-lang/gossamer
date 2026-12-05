@@ -328,20 +328,41 @@ const SYNTHETIC_GLOBAL_NAMES: &[&str] = &[
 ];
 
 /// Prefixes of the helpers the parser and the HIR lowerer call by name - the
-/// format-spec renderers (`__fmt_radix`, `__fmt_pad`, ..) and the renderers
+/// format-spec renderers (`__fmt_radix`, `__fmt_pad`, ..), the renderers
 /// and wrappers under `__gos_` (`__gos_debug_quote`, `__gos_f32_display`,
-/// ..). Both namespaces are the compiler's own.
-const SYNTHETIC_GLOBAL_PREFIXES: &[&str] = &["__fmt_", "__gos_"];
+/// ..), and the constructors of types with `impl Drop` (`__drop_new_N`).
+/// These namespaces are the compiler's own; a local it names under one of
+/// them is captured when the enclosing scope binds it (see
+/// [`shadowed_global_names`]).
+const SYNTHETIC_GLOBAL_PREFIXES: &[&str] = &["__fmt_", "__gos_", "__drop_"];
 
-/// The global-helper names `is_bound` reports as bindings, in the shape
-/// [`collect_free_vars`] and its typed counterpart expect.
+/// The names `expr` reads that look like global helpers (an exact helper
+/// name, or one under a helper prefix such as `__gos_`) but that `is_bound`
+/// reports as bindings of the enclosing scope, in the shape
+/// [`collect_free_vars`] and its typed counterpart expect. The compiler names
+/// some of its own locals under a helper prefix (a map entry's key, a
+/// destructured tuple), and a closure reading one captures it.
 #[must_use]
-pub fn shadowed_global_names(is_bound: impl Fn(&str) -> bool) -> HashSet<String> {
-    SYNTHETIC_GLOBAL_NAMES
-        .iter()
-        .filter(|name| is_bound(name))
-        .map(|name| (*name).to_string())
-        .collect()
+pub fn shadowed_global_names(expr: &HirExpr, is_bound: impl Fn(&str) -> bool) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut visit = |e: &HirExpr| {
+        if let HirExprKind::Path { segments, def, .. } = &e.kind
+            && def.is_none()
+            && let [only] = segments.as_slice()
+            && is_synthetic_global(&only.name, &HashSet::<String>::new())
+            && is_bound(&only.name)
+        {
+            out.insert(only.name.clone());
+        }
+    };
+    walk_all(expr, &mut visit);
+    out
+}
+
+/// Calls `f` on `expr` and every expression below it.
+fn walk_all<'a>(expr: &'a HirExpr, f: &mut impl FnMut(&'a HirExpr)) {
+    f(expr);
+    crate::tree::for_each_child_expr(expr, &mut |child| walk_all(child, f));
 }
 
 /// Whether `name` reaches a global helper rather than a binding. `shadowed`
@@ -434,8 +455,10 @@ impl Lifter<'_> {
 
     /// The global-helper names an enclosing binding shadows, which a closure
     /// captures like any other name.
-    fn shadowed_globals(&self) -> HashSet<String> {
-        shadowed_global_names(|name| self.scopes.iter().any(|scope| scope.contains(name)))
+    fn shadowed_globals(&self, body: &HirExpr) -> HashSet<String> {
+        shadowed_global_names(body, |name| {
+            self.scopes.iter().any(|scope| scope.contains(name))
+        })
     }
 
     /// Names a closure by the item it is written in and its place among that
@@ -627,7 +650,7 @@ impl Lifter<'_> {
             for param in params {
                 collect_pattern_names(&param.pattern, &mut bound);
             }
-            let shadowed = self.shadowed_globals();
+            let shadowed = self.shadowed_globals(body);
             if is_closed(body, &bound, &shadowed) {
                 let lifted_name = self.lift_closed(params, *ret, body, expr.span);
                 expr.kind = HirExprKind::Path {

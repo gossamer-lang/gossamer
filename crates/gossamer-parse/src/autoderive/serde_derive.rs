@@ -69,6 +69,19 @@ fn kind_is_emittable(kind: &FieldKind, emittable: &HashSet<String>) -> bool {
 /// types. Returns the generated source, empty when no call names a type.
 #[must_use]
 pub fn synthesize_serde_impls(parsed: &SourceFile) -> String {
+    serde_impls(parsed, |_| true)
+}
+
+/// [`synthesize_serde_impls`] for a program tree that also carries the
+/// injected stdlib structs, so a program field of one classifies: stubs are
+/// declared for the program's own types only, since the injected source
+/// declares its structs' codecs itself.
+#[must_use]
+pub fn synthesize_program_serde_impls(parsed: &SourceFile) -> String {
+    serde_impls(parsed, |symbol| !symbol.starts_with("__gos_"))
+}
+
+fn serde_impls(parsed: &SourceFile, declares: impl Fn(&str) -> bool) -> String {
     let named = named_serde_symbols(parsed);
     if named.is_empty() {
         return String::new();
@@ -80,7 +93,7 @@ pub fn synthesize_serde_impls(parsed: &SourceFile) -> String {
     let emittable = settle_emittable(&classified);
     let mut out = String::new();
     for (ty, _) in &classified {
-        if emittable.contains(&ty.symbol) && named.contains(&ty.symbol) {
+        if emittable.contains(&ty.symbol) && named.contains(&ty.symbol) && declares(&ty.symbol) {
             emit_stubs(&mut out, ty);
         }
     }

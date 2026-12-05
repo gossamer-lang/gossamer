@@ -96,7 +96,7 @@ fn a_process_group_is_signalled_whole() {
 
 fn main() {
     let leader = Command::new("sh").args(#["-c", "sleep 30 & sleep 30; wait"]).new_process_group().spawn().unwrap()
-    println(f"running: {leader.wait_timeout(100).unwrap()}")
+    println(f"running: {leader.wait_timeout(100).unwrap():?}")
     leader.kill_group(9).unwrap()
     println(f"ended: {leader.wait().unwrap()}")
 }
@@ -151,7 +151,7 @@ fn main() {
     // Whole words: Windows `sort` takes a few bytes of text for UTF-16.
     child.write_stdin("pear\napple\nmango\n")
     child.close_stdin()
-    println(f"{child.read_line()} {child.read_line()} {child.read_line()} {child.read_line()} {child.id() > 0}")
+    println(f"{child.read_line():?} {child.read_line():?} {child.read_line():?} {child.read_line():?} {child.id() > 0}")
     println(f"{child.wait().unwrap()}")
 }
 "#,

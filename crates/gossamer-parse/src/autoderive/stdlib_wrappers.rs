@@ -172,7 +172,10 @@ fn synthesize_stdlib_wrappers(source: &str, parsed: Option<&SourceFile>) -> Stri
     let wants_mlkem = item_imported(MLKEM_WRAPPERS)
         || (["keypair_768", "encapsulate_768", "decapsulate_768", "keypair_1024", "encapsulate_1024", "decapsulate_1024"].iter().any(|item| mentions_module_item(source, "mlkem", item))
             && from_std("mlkem"));
-    if wants_ecdh || wants_mlkem || item_imported(SHARED_SECRET_WRAPPERS) {
+    let wants_xwing = item_imported(XWING_WRAPPERS)
+        || (["keypair", "encapsulate", "decapsulate"].iter().any(|item| mentions_module_item(source, "xwing", item))
+            && from_std("xwing"));
+    if wants_ecdh || wants_mlkem || wants_xwing || item_imported(SHARED_SECRET_WRAPPERS) {
         stdlib_wrappers.push_str(SHARED_SECRET_WRAPPERS);
     }
     if wants_ecdh {
@@ -180,6 +183,9 @@ fn synthesize_stdlib_wrappers(source: &str, parsed: Option<&SourceFile>) -> Stri
     }
     if wants_mlkem {
         stdlib_wrappers.push_str(MLKEM_WRAPPERS);
+    }
+    if wants_xwing {
+        stdlib_wrappers.push_str(XWING_WRAPPERS);
     }
     // The two template modules share the leaf name `template`, so both come in
     // whichever one the program reaches.
@@ -1390,7 +1396,8 @@ impl Iterator for __gos_netip_PrefixAddresses {
 }
 "#;
 
-/// `crypto::ecdh::SharedSecret` / `crypto::mlkem::SharedSecret`: the secret a
+/// `crypto::ecdh::SharedSecret` / `crypto::mlkem::SharedSecret` /
+/// `crypto::xwing::SharedSecret`: the secret a
 /// key agreement or an encapsulation produces. Its main path is a key derived
 /// through HKDF; the bytes themselves come only through `raw_bytes()`, and
 /// printing one shows no bytes.
@@ -1484,6 +1491,24 @@ fn __gos_mlkem_encapsulate_1024(encapsulation_key: Vec<u8>) -> Result<(Vec<u8>, 
 
 fn __gos_mlkem_decapsulate_1024(decapsulation_key: Vec<u8>, ciphertext: Vec<u8>) -> Result<__gos_crypto_SharedSecret, errors::Error> {
     Ok(__gos_crypto_SharedSecret { __bytes: __gos_mlkem_decapsulate_raw(1024, decapsulation_key, ciphertext)? })
+}
+";
+
+/// `crypto::xwing`: X-Wing (ML-KEM-768 with X25519) over the ML-KEM leaves,
+/// whose selector `0x647a` names it. A decapsulation key is its 32-byte seed.
+const XWING_WRAPPERS: &str = r"
+fn __gos_xwing_keypair() -> Result<(Vec<u8>, Vec<u8>), errors::Error> {
+    let decapsulation_key, encapsulation_key = __gos_mlkem_keypair_raw(0x647a)?
+    Ok((decapsulation_key, encapsulation_key))
+}
+
+fn __gos_xwing_encapsulate(encapsulation_key: Vec<u8>) -> Result<(Vec<u8>, __gos_crypto_SharedSecret), errors::Error> {
+    let ciphertext, secret = __gos_mlkem_encapsulate_raw(0x647a, encapsulation_key)?
+    Ok((ciphertext, __gos_crypto_SharedSecret { __bytes: secret }))
+}
+
+fn __gos_xwing_decapsulate(decapsulation_key: Vec<u8>, ciphertext: Vec<u8>) -> Result<__gos_crypto_SharedSecret, errors::Error> {
+    Ok(__gos_crypto_SharedSecret { __bytes: __gos_mlkem_decapsulate_raw(0x647a, decapsulation_key, ciphertext)? })
 }
 ";
 
@@ -3772,10 +3797,15 @@ const SQL_WRAPPERS: &str = r#"
 enum __gos_sql_Value { Null, Bool(bool), Int(i64), Float(f64), Text(String), Blob(Vec<u8>) }
 enum __gos_sql_IsolationLevel { Default, ReadUncommitted, ReadCommitted, RepeatableRead, Serializable }
 struct __gos_sql_Conn { __handle: i64 }
-struct __gos_sql_Rows { __handle: i64 }
+impl Drop for __gos_sql_Conn {
+    fn drop(&mut self) {
+        let _ = __gos_sql_conn_close_raw(self.__handle)
+    }
+}
+struct __gos_sql_Rows { __handle: i64, __conn: Option<__gos_sql_Conn> = None }
 struct __gos_sql_Row { __handle: i64 }
-struct __gos_sql_Tx { __handle: i64 }
-struct __gos_sql_Stmt { __handle: i64 }
+struct __gos_sql_Tx { __handle: i64, __conn: Option<__gos_sql_Conn> = None }
+struct __gos_sql_Stmt { __handle: i64, __conn: Option<__gos_sql_Conn> = None }
 struct __gos_sql_Pool { __handle: i64 }
 struct __gos_sql_Notification { channel: String, payload: String, process_id: i64 }
 struct __gos_sql_Select { table: String, cols: Vec<String>, wheres: Vec<String>, binds: Vec<__gos_sql_Value>, order: String, lim: i64, off: i64 }
@@ -3819,7 +3849,7 @@ impl __gos_sql_Conn {
     fn query(&mut self, sql: String, params: [__gos_sql_Value]) -> Result<__gos_sql_Rows, errors::Error> {
         let h = __gos_sql_conn_query_raw(self.__handle, sql, __gos_sql_bind(params))
         if h < 0 { return Err(__gos_sql_err()) }
-        Ok(__gos_sql_Rows { __handle: h })
+        Ok(__gos_sql_Rows { __handle: h, __conn: Some(*self) })
     }
     fn query_each(&mut self, sql: String, params: [__gos_sql_Value], f: Fn(__gos_sql_Row)) -> Result<(), errors::Error> {
         let h = __gos_sql_conn_query_raw(self.__handle, sql, __gos_sql_bind(params))
@@ -3836,7 +3866,7 @@ impl __gos_sql_Conn {
     fn begin(&mut self) -> Result<__gos_sql_Tx, errors::Error> {
         let h = __gos_sql_conn_begin_raw(self.__handle)
         if h < 0 { return Err(__gos_sql_err()) }
-        Ok(__gos_sql_Tx { __handle: h })
+        Ok(__gos_sql_Tx { __handle: h, __conn: Some(*self) })
     }
     fn begin_with(&mut self, iso: __gos_sql_IsolationLevel) -> Result<__gos_sql_Tx, errors::Error> {
         let code = match iso {
@@ -3848,7 +3878,7 @@ impl __gos_sql_Conn {
         }
         let h = __gos_sql_conn_begin_with_raw(self.__handle, code)
         if h < 0 { return Err(__gos_sql_err()) }
-        Ok(__gos_sql_Tx { __handle: h })
+        Ok(__gos_sql_Tx { __handle: h, __conn: Some(*self) })
     }
     fn ping(&mut self) -> Result<(), errors::Error> {
         if __gos_sql_conn_ping_raw(self.__handle) < 0 { return Err(__gos_sql_err()) }
@@ -3864,7 +3894,7 @@ impl __gos_sql_Conn {
     fn prepare(&mut self, sql: String) -> Result<__gos_sql_Stmt, errors::Error> {
         let h = __gos_sql_conn_prepare_raw(self.__handle, sql)
         if h < 0 { return Err(__gos_sql_err()) }
-        Ok(__gos_sql_Stmt { __handle: h })
+        Ok(__gos_sql_Stmt { __handle: h, __conn: Some(*self) })
     }
     fn copy_in(&mut self, sql: String, data: [u8]) -> Result<i64, errors::Error> {
         let n = __gos_sql_conn_copy_in_raw(self.__handle, sql, data)
@@ -3911,7 +3941,7 @@ impl __gos_sql_Stmt {
     fn query(&mut self, params: [__gos_sql_Value]) -> Result<__gos_sql_Rows, errors::Error> {
         let h = __gos_sql_stmt_query_raw(self.__handle, __gos_sql_bind(params))
         if h < 0 { return Err(__gos_sql_err()) }
-        Ok(__gos_sql_Rows { __handle: h })
+        Ok(__gos_sql_Rows { __handle: h, __conn: self.__conn })
     }
     fn close(&mut self) {
         let _ = __gos_sql_stmt_close_raw(self.__handle)
@@ -4170,7 +4200,7 @@ impl __gos_sql_Tx {
     fn query(&mut self, sql: String, params: [__gos_sql_Value]) -> Result<__gos_sql_Rows, errors::Error> {
         let h = __gos_sql_tx_query_params_raw(self.__handle, sql, __gos_sql_bind(params))
         if h < 0 { return Err(__gos_sql_err()) }
-        Ok(__gos_sql_Rows { __handle: h })
+        Ok(__gos_sql_Rows { __handle: h, __conn: self.__conn })
     }
     fn savepoint(&mut self, name: String) -> Result<(), errors::Error> {
         if __gos_sql_tx_savepoint_raw(self.__handle, name) < 0 { return Err(__gos_sql_err()) }

@@ -62,10 +62,10 @@ fn a_panic_in_a_sibling_module_names_that_file_and_line() {
         .unwrap_or_else(|| panic!("no artifact path in: {stdout}"));
     let native = Command::new(&binary).output().expect("run the artifact");
     let native_stderr = String::from_utf8_lossy(&native.stderr).into_owned();
-    assert!(
-        native_stderr.contains("  call stack (outermost first):\n    at main (main.gos:5:13)\n    at util::pick (util.gos:5:5)\n"),
-        "{native_stderr}"
-    );
+    // Both tiers name each file by its path inside the project.
+    let stack = "  call stack (outermost first):\n    at main (src/main.gos:5:13)\n    at util::pick (src/util.gos:5:5)\n";
+    assert!(native_stderr.contains(stack), "{native_stderr}");
+    assert!(vm_stderr.contains(stack), "{vm_stderr}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

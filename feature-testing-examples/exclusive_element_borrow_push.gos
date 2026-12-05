@@ -1,0 +1,20 @@
+// A closure the call reaches through a struct, which the checker cannot see,
+// that grows the binding while the call holds one of its elements stops the
+// program with the same message on every tier.
+
+struct Hooks {
+    grow: Fn()
+}
+
+fn grow_then_write(row: &mut Vec<i64>, hooks: Hooks) {
+    (hooks.grow)()
+    row.push(7)
+}
+
+fn main() {
+    let mut grid = #[#[1], #[2]]
+    let hooks = Hooks { grow: || { for _ in 0..1000 { grid.push(#[9]) } } }
+    println("start")
+    grow_then_write(&mut grid[0], hooks)
+    println(f"not reached {grid.len()}")
+}

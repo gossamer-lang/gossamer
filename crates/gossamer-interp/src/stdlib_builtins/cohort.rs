@@ -758,6 +758,8 @@ pub fn open_root() {
     // JIT-compiled bodies call the runtime's signal and descriptor waits,
     // which ask this tier whether the caller's cohort is cancelled.
     gossamer_runtime::c_abi::cohort::set_foreign_cohort_probe(current_is_cancelled);
+    // They also take the runtime's locks, which count this tier's waits.
+    crate::stdlib_builtins::sync::register_lock_host();
     if current_cohort() != 0 {
         return;
     }

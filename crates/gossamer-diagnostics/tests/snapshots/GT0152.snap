@@ -1,0 +1,13 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+assertion_line: 86
+expression: rendered
+---
+--- plain ---
+error[GT0152]: An `Option` or a `Result` rendered as text: a `{}` placeholder, - here
+--- framed ---
+error[GT0152]: An `Option` or a `Result` rendered as text: a `{}` placeholder,
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

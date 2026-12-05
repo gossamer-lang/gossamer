@@ -80,7 +80,7 @@ pub(crate) fn require_prepared_dependencies(entry: &Path) -> Result<()> {
     use gossamer_pkg::bundle::Unprepared;
     let missing = gossamer_pkg::bundle::unprepared_dependencies(entry);
     if missing.is_empty() {
-        return Ok(());
+        return require_accepted_dependencies(entry);
     }
     let lines: Vec<String> = missing
         .iter()
@@ -114,6 +114,31 @@ pub(crate) fn require_prepared_dependencies(entry: &Path) -> Result<()> {
     };
     Err(anyhow!(
         "dependencies are missing:\n{}{fetch}",
+        lines.join("\n")
+    ))
+}
+
+/// Refuses a program with a dependency whose own `project.toml` this
+/// toolchain refuses (a `gossamer-version` it does not meet, a key it does
+/// not know), naming the dependency and the reason, before anything compiles.
+fn require_accepted_dependencies(entry: &Path) -> Result<()> {
+    let refused = gossamer_pkg::bundle::refused_dependencies(entry);
+    if refused.is_empty() {
+        return Ok(());
+    }
+    let lines: Vec<String> = refused
+        .iter()
+        .map(|dependency| {
+            format!(
+                "  {} ({}): {}",
+                dependency.name,
+                dependency.manifest.display(),
+                dependency.reason
+            )
+        })
+        .collect();
+    Err(anyhow!(
+        "a dependency cannot be used with this toolchain:\n{}",
         lines.join("\n")
     ))
 }

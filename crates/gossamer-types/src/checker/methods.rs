@@ -608,6 +608,11 @@ impl TypeChecker<'_> {
         let method = site.method;
         let span = site.call_span;
         let ty = self.check_method_call_inner(site, receiver, args, expected);
+        self.check_receiver_element_borrow(receiver, method, args);
+        if method == "to_string" && args.is_empty() {
+            self.note_displayed_node(receiver.id, span);
+        }
+        self.note_method_instance(receiver, method, args, span);
         self.check_by_value_argument_aliases(args);
         self.note_method_order(method, receiver, args, span);
         ty

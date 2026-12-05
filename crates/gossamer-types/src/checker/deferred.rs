@@ -142,10 +142,16 @@ impl TypeChecker<'_> {
             return;
         }
         let resolved = self.infer.resolve(self.tcx, body_ty);
-        if !self.ty_is_returnable_value(resolved) {
-            return;
-        }
-        let found = self.render_public_ty(resolved);
+        // The body is checked whole, so a literal tail nothing constrained has
+        // the type its literal defaults to.
+        let found = match self.tcx.kind(resolved).cloned() {
+            Some(TyKind::Var(vid)) if self.infer.is_unresolved_integer_var(vid) => {
+                "i64".to_string()
+            }
+            Some(TyKind::Var(vid)) if self.infer.is_unresolved_float_var(vid) => "f64".to_string(),
+            _ if self.ty_is_returnable_value(resolved) => self.render_public_ty(resolved),
+            _ => return,
+        };
         self.emit(
             TypeError::UndeclaredReturnValue {
                 name: decl.name.name.clone(),
@@ -1600,15 +1606,23 @@ impl TypeChecker<'_> {
     }
 
     pub(super) fn check_call(&mut self, callee: &Expr, args: &[Expr], expected: Expectation) -> Ty {
-        // A value that is the whole output reads as itself; one rendered among
-        // other text reads as part of a sentence.
+        // `{}` renders each value of a concatenation, and a spec renders the
+        // value it formats; a precision on an `Option` has its own error.
         if let ExprKind::Path(path) = &callee.kind
             && let [segment] = path.segments.as_slice()
-            && segment.name.name == "__concat"
-            && args.len() > 1
         {
-            for arg in args {
-                self.note_rendered_option(arg.id, arg.span);
+            match segment.name.name.as_str() {
+                "__concat" => {
+                    for arg in args {
+                        self.note_displayed_node(arg.id, arg.span);
+                    }
+                }
+                "__fmt_pad" | "__fmt_radix" | "__fmt_upper" => {
+                    if let Some(arg) = args.first() {
+                        self.note_displayed_node(arg.id, arg.span);
+                    }
+                }
+                _ => {}
             }
         }
         if let (ExprKind::Path(path), [source]) = (&callee.kind, args)
@@ -1637,6 +1651,15 @@ impl TypeChecker<'_> {
             None => self.check_call_args(callee, callee_ty, args, arg_expectations.as_deref()),
         };
         self.check_mutating_qualified_call(callee, args);
+        // A method call written `Type::method(receiver, ..)`: the receiver is
+        // the first argument, reported only if the method writes it.
+        if let (ExprKind::Path(path), Some((receiver, rest))) = (&callee.kind, args.split_first())
+            && path.segments.len() >= 2
+            && let Some(method) = path.segments.last()
+        {
+            let method = method.name.name.clone();
+            self.check_receiver_element_borrow(receiver, &method, rest);
+        }
         self.check_by_value_argument_aliases(args);
         self.record_qualified_method_const_generic_args(callee, &arg_tys);
         self.check_exponent_placeholder(callee, args);

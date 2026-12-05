@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.89.0 - Post-quantum TLS, smaller vectors, exclusive element access, and stricter types
+
+- New `crypto::xwing`: post-quantum hybrid key exchange (X-Wing, ML-KEM-768 combined with X25519), which stays secret while either half holds. `keypair()`, `encapsulate(key)`, and `decapsulate(key, ciphertext)` answer a `SharedSecret`.
+- TLS offers and prefers the post-quantum hybrid X25519MLKEM768: `http::serve_tls*`, `http::get` and the other clients, `net::TcpStream::start_tls*`, and `gos fetch` and `gos publish`.
+- The docs of `hash::crc32`, `crc32c`, `adler32`, and `fnv` say they catch accidental changes, not tampering, and `crypto::ed25519` names ML-DSA for signatures that must stay valid for decades.
+- Native: a `Vec` header takes 32 bytes instead of 48, so every vector, and every row of a nested vector, uses 16 bytes less.
+- Panic reports and `runtime::backtrace()` name each file by its path inside its project (`src/main.gos`), and a file in no project by its name, on every tier. Native reports gave only the file name, and `gos run` the absolute path.
+- Native: an index or capacity check made inline (`swap` out of range, a `push` past the largest capacity) reports its own line, not the line of the last call before it.
+- `gos run --native` prints the program's warnings, as `gos run` does, each time it runs.
+- `for` over a `Deque`, `Queue`, `Stack`, `MaxHeap`, `MinHeap`, or a struct that does not implement `Iterator` is `GT0067`. The loop ran zero times on the VM and failed to build natively.
+- Native: `for pair in m` over a `Map` or `BTreeMap`, binding each `(key, value)` pair whole, hands the body the pair. It read garbage or stopped with a hard fault.
+- A struct or enum that lists `Iterator` in its body (`struct Countdown: Iterator { .. }`) gains the iterator adapters and works in `for`; its program failed to compile.
+- Native: a borrowed iterator over a vector stops with its "structurally mutated" panic when a `pop` brings the vector back to the length it had, as the VM and JIT do.
+- `s.as_bytes()` passed to a `[u8]` parameter, or to one the callee only reads, hands over the string's own bytes instead of a copy.
+- `GL0055` reports a function with no return type whose body ends in a number literal (`fn helper() { 5 }`), naming `-> i64` or `-> f64`; a tail whose type was only its literal's default went unreported.
+- `GL0068` names the call it flags (`` `x.to_i64().unwrap()` can panic .. ``), and so do the lints for a discarded `Result`, a `panic` in `main`, an unused value, a self-assignment, a self-comparison, and a dead assignment, so two findings on different code read differently.
+- `GL0062` no longer flags a cast whose value an earlier check keeps in range: `v as u8` after `if v < 0 || v > 255 { return }`, inside `if (0..256).contains(v)`, under `if v >= 0 && v <= 255`, or in `for v in 0..256`.
+- `gos test .` runs each test once: a project under `tests/` runs as one unit, and a loose integration test under `tests/` no longer runs the package's own tests again.
+- `gos lint` names each file as it was given in every finding; the lints that read types gave the absolute path.
+- New lint `GL0080`: a panic while a `sync::Mutex` is held, after one `MutexCell` was written and before another is, which leaves the first changed and the second not. It is quiet for a panic after the guard's `unlock()`.
+- Under `gos run`, a `sql::Value::Bool(true)` a driver written in Gossamer answers in a row reads as `true`; it read as `false`.
+- Writing a map entry through an index on a field of a type with `impl Drop` (`f.data[k] = v`, also through `&mut` and through a struct holding one) works on every tier; it failed with GX0002 under `gos run` and did not build natively.
+- Native: a value of a type with `impl Drop` (a `Template`, for one) answered in a `Result` by an associated function and bound by `if let Ok(t)` or a `match` arm no longer has its fields freed while the binding still uses them, which could crash the program at exit.
+- Native: a closure that stores a value of a type with `impl Drop` into a binding it captures (`found = Some(Folder { .. })`, `m.insert(k, Folder { .. })`) no longer crashes.
+- Native: a `MutexCell` holding a string, vector, map, or struct frees it when the cell goes. It was never freed, so a value with `impl Drop` inside one never ran `drop`.
+- Under `gos run`, `drop` runs when the call that released the value returns, as it does natively, not at the next closure call.
+- Under `gos run`, the JIT compiles functions and closures that use a `sync::Mutex`, including one passed in or held in a struct field: the bytecode tier and compiled code share one lock, so a wait, a refused `unlock()`, and a deadlock report are the same in either. Such functions always ran on the bytecode tier.
+- Native: `unlock()` of a `Mutex` from a goroutine that does not hold it panics in that goroutine, as under `gos run`. The first goroutine `main` spawned counted as `main`, so its `unlock()` released `main`'s lock.
+- A dependency's own module named like a stdlib module (`use crate::sql`) keeps its meaning inside the dependency when the program imports that stdlib module (`use std::database::sql`).
+- A binding holding an `fs::File` lives to the end of its block on every tier, as one holding a value with `impl Drop` does, so a lock it holds stays held there. `gos run` released it at its last use in `main`.
+- A struct with a field of a stdlib struct type (`net::mail::Address`, alone, in a `Vec`, or in an `Option`) encodes and decodes through `json`, `yaml`, and `toml`; it was refused with `GP0022`.
+- `Template::parse` refuses a pipeline that calls a function the template engine does not define, naming the function, its line, and its column, in `text::template` and `html::template` alike. It was accepted.
+- A `sql::Conn` goes back to its `Pool` when its last reference goes, without `close()`, and the `Rows`, `Tx`, and `Stmt` made from it keep it open while they are in use.
+- Native: a value with `impl Drop` taken out of a function's `Result` with `?` is dropped at the end of its block. It was dropped when the next call wrote the same temporary, so in a loop it lasted into the next iteration.
+- A dependency whose `gossamer-version` this toolchain does not meet is refused before anything compiles, naming the dependency, by `gos check`, `run`, `build`, and `test`. It was left out of the program, whose uses of it then failed with `GX0002`.
+- Native: a vector taken out of a named `Result` binding with `unwrap` (`let h = f(); let v = h.unwrap()`), a vector an `if` or `match` answers from a payload in one arm and a new vector in another, `peek` on a `MinHeap`, `MaxHeap`, or `Deque` of vectors, and a vector read from a field of a type with `impl Drop` (`f.data.keys()`) are each released once. Each was released twice, which could free a vector still in use.
+- A closure's frame in a panic report reads `{closure}` on every tier; `gos run` and native builds named it differently.
+- Panic reports under `gos run` name a generic function the JIT inlined by its source name (`add`), not the name of its specialisation, and a frame in code the compiler derived reads `(<generated>)` on every tier, without a line.
+- An `Option` or a `Result` rendered as text is the error `GT0152`: a `{}` placeholder, `println(opt)`, `format("{}", opt)`, `opt.to_string()`, or a generic function whose `{x}` renders one, reported at the call that makes its type parameter one. `gos check --fix` writes `{x:?}` when no type inside the value has an `impl Display` of its own. An `Option` inside a collection or a struct keeps printing as it is built. The `GL0067` warning is removed.
+- `GL0079` reports the removed `io::BufReader` and `io::BufWriter` where they are written as a type or before a path (`io::BufReader::new`), and `gos check --fix` writes `bufio::Reader` and `bufio::Writer`. A program naming one was told only that `io::BufReader` has no `new`.
+- New error `GT0151`: a standard-library name written as a type that is not one, such as the constant `math::PI`. Such an annotation accepted a value of any type.
+- `io::Stream`, `http::websocket::Conn`, `time::SystemTime`, `os::signal::Signal`, `yaml::Value`, `sync::Channel<T>`, and the `http::middleware` configuration types, written as annotations, are the types their values have. They accepted a value of any type, and the middleware configuration constructors answered an unchecked value; they answer `String`.
+- `gos doc` no longer lists 34 types from the runtime's internal Rust API that no program can name or hold, such as `sql::PooledConn`, `http::Method`, and `slog::Logger`. It lists `multipart::boundary`, and shows the arguments and results `multipart::parse` and the `cookie` functions really take and answer.
+- `http::cookie::parse_cookie_header` answers a `Vec<(String, String)>` the checker knows, so a mismatched use is an error; `gos run` printed it as an array (`[..]`).
+- `json::encode`, `json::encode_pretty`, `yaml::encode`, and `toml::encode` write an `Option` held in a `Vec`, a tuple, or a map as its value, or `null` for `None`, on every tier: `json::encode(#[Some(4), None])` is `[4,null]`. Natively, and under `gos run` where the JIT compiled the call, each was written as `null`, and a `Vec` or tuple holding one as `null` whole.
+- A map whose values are `Vec<u8>` (`Map<String, Vec<u8>>`, `Map<i64, Vec<u8>>`) works on every tier as any other map of vectors: compiled code gave an empty `keys()`, skipped its entries in a `for` loop, answered the default from `get_or`, failed `or_insert`, printed it as `{}` or `{1: [7]}`, and `json::encode` of a struct holding one wrote `{}`.
+- `json::encode` writes a `String`-keyed map's members straight from the map, without first building a list of its keys and a string for each, and writes each float in one pass over its digits.
+- `json::parse` looks for a repeated key by comparing one word made of each key's length and first bytes, and reads a key's bytes only when two of those words match.
+- New error `GT0153`: while a call holds `&mut` to an element of a binding (`f(&mut grid[i], ..)`, or a method that changes `grid[i]` in place), the same call may not pass a closure that captures the binding, or a second `&mut` into it. A plain argument such as `grid.len()` is read before the call starts and is allowed.
+- A closure that uses such a binding while the call holds one of its elements, reached in a way the checker cannot see (a closure stored in a struct, or passed through a parameter), stops the program with the same message on every tier. The VM wrote the element back after the call, panicking when the closure had shortened the binding, and native code wrote into a detached element.
+- `GL0063` no longer reports a closure handed to `sort_by`, `sort_by_key`, `resize_with`, or `par_chunks_mut`, or to a method that keeps only what the closure answers (`self.items.push(make())`).
+- Native: a function with a `defer` that pops a heap of structs (`while let Some(n) = heap.pop()`) builds; it failed with an LLVM error naming a `phi` node.
+- Native: `iter().find` on a `Vec<Vec<T>>` answers a row of the program's own. Dropping the answer took a share away from the outer vector's row, which could free the row while the outer vector still held it.
+
 ## 0.88.0 - Typed SQL drivers, Stable standard library modules, and packed layouts
 
 - `gos feature-status` has three statuses: Stable, Experimental, and Deprecated. `--check` fails when a feature has no test program, when a Stable module has an untested function or no test of its errors, and when a Stable language feature has no conformance program.

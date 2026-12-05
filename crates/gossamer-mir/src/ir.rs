@@ -152,7 +152,7 @@ pub struct BasicBlock {
 /// and where the call is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineFrame {
-    /// The inlined callee.
+    /// The inlined callee, by the name a stack trace gives it.
     pub function: String,
     /// Where the call is written, in the function it was inlined into.
     pub call: Span,

@@ -5,15 +5,14 @@
 // re-encoded bytes must be identical across the VM, Cranelift, and
 // LLVM tiers.
 
-use std::encoding
-use std::strings
+use {std::encoding, std::strings}
 
 fn main() {
     let src = "<note id=\"7\"><to>Tove</to><from>Jani</from><body>Don't &lt;forget&gt; me</body><empty/></note>"
     match encoding::xml::parse(src) {
         Ok(node) => {
             println("{:?}", node.get("name"))
-            println("{}", node.get("children").unwrap().at(0))
+            println("{:?}", node.get("children").unwrap().at(0))
             let out = encoding::xml::encode(node).unwrap_or("")
             println("{}", out)
             println("has_body={}", out.contains("<body>"))

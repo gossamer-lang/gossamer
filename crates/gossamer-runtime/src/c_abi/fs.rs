@@ -2103,6 +2103,7 @@ unsafe fn read_at_into_vec(
     // SAFETY: this `unsafe fn`'s caller passes `v` as a live `GosVec` nothing else reads.
     let vec = unsafe { &mut *v };
     vec.len = 0;
+    crate::c_abi::vec::bump_vec_mutation_generation(vec);
     if len == 0 {
         return Ok(0);
     }

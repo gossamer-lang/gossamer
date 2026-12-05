@@ -243,6 +243,7 @@ pub fn typed_lints(
         split_updates,
     ));
     out.extend(mutex_around_cells(sf, resolutions, table, tcx, &registry));
+    out.extend(panics_under_lock(sf, resolutions, table, tcx, &registry));
     let day_durations = crate::find_day_durations(sf, table, tcx)
         .into_iter()
         .map(|found| {
@@ -306,6 +307,32 @@ fn mutex_around_cells(
         })
         .collect();
     gossamer_lint::leveled(crate::MUTEX_AROUND_CELL_LINT, sf, registry, sections)
+}
+
+/// `GL0080`: a panic under a `Mutex` between two cells' writes.
+fn panics_under_lock(
+    sf: &SourceFile,
+    resolutions: &Resolutions,
+    table: &TypeTable,
+    tcx: &TyCtxt,
+    registry: &gossamer_lint::Registry,
+) -> Vec<Diagnostic> {
+    let found = crate::find_panics_under_lock(sf, resolutions, table, tcx)
+        .into_iter()
+        .map(|found| {
+            let (mutex, changed, unchanged) = (found.mutex, found.changed, found.unchanged);
+            (
+                found.span,
+                format!(
+                    "a panic while `{mutex}` is held leaves `{changed}` changed and `{unchanged}` not"
+                ),
+                Some(format!(
+                    "keep both values in one `MutexCell` of a struct and change them in one `update`, which stores nothing when its closure panics; or release `{mutex}` before the panic"
+                )),
+            )
+        })
+        .collect();
+    gossamer_lint::leveled(crate::PANIC_UNDER_LOCK_LINT, sf, registry, found)
 }
 
 /// The checker's own advisory findings, at the levels `registry` gives

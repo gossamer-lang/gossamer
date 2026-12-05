@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use gossamer_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use gossamer_ast::visitor::{Visitor, walk_expr, walk_stmt, walk_type};
 use gossamer_ast::{
     BinaryOp, Expr, ExprKind, ItemKind, Literal, PatternKind, SourceFile, Stmt, StmtKind, UseTarget,
 };
@@ -787,6 +787,13 @@ impl Visitor for Finder<'_> {
         }
         walk_expr(self, expr);
     }
+
+    fn visit_type(&mut self, ty: &gossamer_ast::Type) {
+        if self.kind == Kind::RemovedStdItem {
+            self.check_removed_type(ty);
+        }
+        walk_type(self, ty);
+    }
 }
 
 /// Each name a file's `use std::..` declarations bind, with the full std path
@@ -828,20 +835,102 @@ impl Finder<'_> {
     /// The full std path `path` names through the file's imports, or `None`
     /// for a path that does not start at a std import.
     fn std_path(&self, path: &gossamer_ast::PathExpr) -> Option<String> {
-        let (head, rest) = path.segments.split_first()?;
-        let (_, base) = self
-            .std_paths
-            .iter()
-            .find(|(name, _)| *name == head.name.name)?;
-        if self.declared.contains(head.name.name.as_str()) && base != "std" {
+        let names: Vec<&str> = path.segments.iter().map(|s| s.name.name.as_str()).collect();
+        self.std_names_path(&names)
+    }
+
+    /// The full std path the written segments `names` name through the
+    /// file's imports, or `None` when they do not start at a std import.
+    fn std_names_path(&self, names: &[&str]) -> Option<String> {
+        let (head, rest) = names.split_first()?;
+        let (_, base) = self.std_paths.iter().find(|(name, _)| name == head)?;
+        if self.declared.contains(*head) && base != "std" {
             return None;
         }
         let mut full = base.clone();
         for segment in rest {
             full.push_str("::");
-            full.push_str(&segment.name.name);
+            full.push_str(segment);
         }
         Some(full)
+    }
+
+    /// The retired std type the written segments name, and its replacement
+    /// spelled through the file's imports (`None` when the file imports no
+    /// name for it). A retired type's rewrite is a path, not a call.
+    fn retired_type(
+        &self,
+        names: &[&str],
+    ) -> Option<(
+        &'static gossamer_core::retired_std::RetiredItem,
+        Option<String>,
+    )> {
+        let retired = gossamer_core::retired_std::retired_item(&self.std_names_path(names)?)?;
+        if retired.rewrite.contains('(') {
+            return None;
+        }
+        Some((retired, self.bound_template(retired.rewrite)))
+    }
+
+    /// A type written as a retired std type: `io::BufReader` in a parameter,
+    /// a field, or a return type.
+    fn check_removed_type(&mut self, ty: &gossamer_ast::Type) {
+        let gossamer_ast::TypeKind::Path(path) = &ty.kind else {
+            return;
+        };
+        let names: Vec<&str> = path.segments.iter().map(|s| s.name.name.as_str()).collect();
+        let Some((retired, replacement)) = self.retired_type(&names) else {
+            return;
+        };
+        let generic = path.segments.iter().any(|s| !s.generics.is_empty());
+        let fix = replacement
+            .clone()
+            .filter(|_| !generic && !self.src.is_empty());
+        self.report_retired_type(ty.span, retired, replacement, fix);
+    }
+
+    /// A path through a retired std type, as `io::BufReader::new`.
+    fn check_removed_type_prefix(&mut self, span: Span, path: &gossamer_ast::PathExpr) {
+        let names: Vec<&str> = path.segments.iter().map(|s| s.name.name.as_str()).collect();
+        for len in 2..names.len() {
+            let Some((retired, replacement)) = self.retired_type(&names[..len]) else {
+                continue;
+            };
+            let generic = path.segments.iter().any(|s| !s.generics.is_empty());
+            let fix = replacement
+                .as_ref()
+                .filter(|_| !generic && !self.src.is_empty())
+                .map(|base| format!("{base}::{}", names[len..].join("::")));
+            self.report_retired_type(span, retired, replacement, fix);
+            return;
+        }
+    }
+
+    fn report_retired_type(
+        &mut self,
+        span: Span,
+        retired: &gossamer_core::retired_std::RetiredItem,
+        replacement: Option<String>,
+        fix: Option<String>,
+    ) {
+        let short = retired.path.strip_prefix("std::").unwrap_or(retired.path);
+        let help = replacement.map_or_else(
+            || {
+                let module = retired.rewrite.rsplit_once("::").map_or("", |(m, _)| m);
+                let name = retired
+                    .rewrite
+                    .strip_prefix("std::")
+                    .unwrap_or(retired.rewrite);
+                format!("write `{name}` after `use {module}`")
+            },
+            |text| format!("write `{text}`"),
+        );
+        self.report(
+            span,
+            format!("`{short}` was removed: it is a second spelling of another"),
+            help,
+            fix,
+        );
     }
 
     /// A call or a reference naming a [`gossamer_core::retired_std::RETIRED_ITEMS`]
@@ -865,7 +954,10 @@ impl Finder<'_> {
                 }
                 _ => return,
             },
-            ExprKind::Path(path) => (path, None),
+            ExprKind::Path(path) => {
+                self.check_removed_type_prefix(expr.span, path);
+                (path, None)
+            }
             _ => return,
         };
         let Some(full) = self.std_path(path) else {

@@ -3,8 +3,7 @@
 // `defer` is released, and a panic a deferred expression raises while
 // another unwinds becomes a note on the first.
 
-use std::errors
-use std::sync
+use {std::errors, std::sync}
 
 fn risky(m: sync::Mutex, n: i64) -> i64 {
     m.lock()
@@ -76,22 +75,22 @@ fn run() -> Result<(), errors::Error> {
         let a = spawn(|| risky(ma, 1))
         let b = spawn(|| risky(mb, 2))
         let c = spawn(|| risky(mc, 3))
-        println("{} {} {}", a.join(), b.join(), c.join())
+        println("{:?} {:?} {:?}", a.join(), b.join(), c.join())
         let d = spawn(|| noisy())
-        println("{}", d.join())
+        println("{:?}", d.join())
         let e = spawn(|| middle(10))
-        println("{}", e.join())
+        println("{:?}", e.join())
     }
 }
 
 fn main() {
     println("{}", checksum(#[1, 2, 3], 100))
-    println("{}", run())
+    println("{:?}", run())
     let m = sync::Mutex::new()
     let h = spawn(|| risky(m, 2))
-    println("{}", h.join())
+    println("{:?}", h.join())
     let g = spawn(|| guarded(#[1, 2, 3]))
-    println("{}", g.join())
+    println("{:?}", g.join())
     // The panic that unwound through `risky` released the lock and poisoned
     // it, so a later locker panics naming that panic.
     let retry = spawn(|| {
@@ -99,7 +98,7 @@ fn main() {
         m.unlock()
         "took the lock"
     })
-    println("{}", retry.join())
+    println("{:?}", retry.join())
     let mut log = #[]
     defer println("main defer saw {:?}", log)
     for i in 0..10 {

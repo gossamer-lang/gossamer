@@ -196,12 +196,14 @@ impl<T: AsRef<str>> TypedReader<T> {
         self.push(None, Segment::None);
     }
 
+    #[inline]
     fn text(&self) -> &str {
         self.text.as_ref()
     }
 
     /// Whether a read has failed.
     #[must_use]
+    #[inline]
     pub fn failed(&self) -> bool {
         self.error.is_some()
     }
@@ -941,12 +943,14 @@ impl<T: AsRef<str>> TypedReader<T> {
         }
     }
 
+    #[inline]
     fn top(&self) -> &Frame {
         // `over` and `rejected` push the root frame, and `leave` never steps
         // out of it.
         self.frames[..self.depth].last().unwrap_or(&ROOT_ABSENT)
     }
 
+    #[inline]
     fn top_mut(&mut self) -> &mut Frame {
         if self.depth == 0 {
             self.push(None, Segment::None);
@@ -954,6 +958,7 @@ impl<T: AsRef<str>> TypedReader<T> {
         &mut self.frames[self.depth - 1]
     }
 
+    #[inline]
     fn push(&mut self, node: Option<usize>, segment: Segment) {
         if let Some(frame) = self.frames.get_mut(self.depth) {
             frame.node = node;
@@ -977,10 +982,12 @@ impl<T: AsRef<str>> TypedReader<T> {
         });
     }
 
+    #[inline]
     fn node(&self) -> Option<usize> {
         self.top().node
     }
 
+    #[inline]
     fn kind(&self) -> Kind {
         if self.failed() {
             return Kind::Null;
@@ -991,6 +998,7 @@ impl<T: AsRef<str>> TypedReader<T> {
         kind_at(self.text().as_bytes(), node)
     }
 
+    #[inline]
     fn object_start(&self) -> Option<usize> {
         (self.kind() == Kind::Object).then(|| self.node()).flatten()
     }

@@ -224,7 +224,7 @@ pub const CRYPTO_SHA384: StdModule = StdModule {
 
 pub const CRYPTO_ECDH: StdModule = StdModule {
     path: "std::crypto::ecdh",
-    summary: "Key agreement over X25519 (RFC 7748), P-256, and P-384 with static or ephemeral keys, answering a `SharedSecret` meant for HKDF.",
+    summary: "Key agreement over X25519 (RFC 7748), P-256, and P-384 with static or ephemeral keys, answering a `SharedSecret` meant for HKDF. A future quantum computer could recover a secret agreed this way from a recorded exchange; `crypto::xwing` agrees one that stays secret.",
     items: &[
         StdItem {
             name: "x25519_keypair",
@@ -266,7 +266,7 @@ pub const CRYPTO_ECDH: StdModule = StdModule {
 
 pub const CRYPTO_MLKEM: StdModule = StdModule {
     path: "std::crypto::mlkem",
-    summary: "ML-KEM-768 and ML-KEM-1024 key encapsulation (FIPS 203), answering a `SharedSecret` meant for HKDF.",
+    summary: "ML-KEM-768 and ML-KEM-1024 key encapsulation (FIPS 203), answering a `SharedSecret` meant for HKDF. For a key exchange, `crypto::xwing` combines ML-KEM-768 with X25519.",
     items: &[
         StdItem {
             name: "keypair_768",
@@ -276,7 +276,7 @@ pub const CRYPTO_MLKEM: StdModule = StdModule {
         StdItem {
             name: "encapsulate_768",
             kind: StdItemKind::Function,
-            doc: "`encapsulate_768(encapsulation_key) -> Result<(Vec<u8>, SharedSecret), errors::Error>`: a shared secret for the key's holder and the ciphertext that carries it. Combine it with an X25519 secret through HKDF for a hybrid exchange.",
+            doc: "`encapsulate_768(encapsulation_key) -> Result<(Vec<u8>, SharedSecret), errors::Error>`: a shared secret for the key's holder and the ciphertext that carries it. `crypto::xwing` combines ML-KEM-768 with X25519 for a hybrid exchange.",
         },
         StdItem {
             name: "decapsulate_768",
@@ -291,12 +291,39 @@ pub const CRYPTO_MLKEM: StdModule = StdModule {
         StdItem {
             name: "encapsulate_1024",
             kind: StdItemKind::Function,
-            doc: "`encapsulate_1024(encapsulation_key) -> Result<(Vec<u8>, SharedSecret), errors::Error>`: a shared secret for the key's holder and the ciphertext that carries it. Combine it with an X25519 secret through HKDF for a hybrid exchange.",
+            doc: "`encapsulate_1024(encapsulation_key) -> Result<(Vec<u8>, SharedSecret), errors::Error>`: a shared secret for the key's holder and the ciphertext that carries it. `crypto::xwing` combines ML-KEM-768 with X25519 for a hybrid exchange.",
         },
         StdItem {
             name: "decapsulate_1024",
             kind: StdItemKind::Function,
             doc: "`decapsulate_1024(decapsulation_key, ciphertext) -> Result<SharedSecret, errors::Error>`: the secret the ciphertext carries. A tampered ciphertext answers an unrelated secret, not an error (FIPS 203 implicit rejection).",
+        },
+        StdItem {
+            name: "SharedSecret",
+            kind: StdItemKind::Type,
+            doc: "A secret a key agreement or an encapsulation produced: `hkdf_sha256(salt, info, length)?` and `hkdf_sha384(salt, info, length)?` derive keys from it, and `raw_bytes()` answers the bytes for a protocol that needs them. Printing one shows no bytes.",
+        },
+    ],
+};
+
+pub const CRYPTO_XWING: StdModule = StdModule {
+    path: "std::crypto::xwing",
+    summary: "Post-quantum hybrid key encapsulation: X-Wing, ML-KEM-768 combined with X25519, secure while either holds. The way to agree a key that must stay secret against a future quantum computer.",
+    items: &[
+        StdItem {
+            name: "keypair",
+            kind: StdItemKind::Function,
+            doc: "`keypair() -> Result<(Vec<u8>, Vec<u8>), errors::Error>`: a fresh keypair `(decapsulation key, encapsulation key)`. The decapsulation key is its 32-byte seed; the 1216-byte encapsulation key is the one to publish.",
+        },
+        StdItem {
+            name: "encapsulate",
+            kind: StdItemKind::Function,
+            doc: "`encapsulate(encapsulation_key) -> Result<(Vec<u8>, SharedSecret), errors::Error>`: a shared secret for the key's holder and the 1120-byte ciphertext that carries it. A key that is not 1216 bytes, or not a valid ML-KEM-768 key, is an `Err`.",
+        },
+        StdItem {
+            name: "decapsulate",
+            kind: StdItemKind::Function,
+            doc: "`decapsulate(decapsulation_key, ciphertext) -> Result<SharedSecret, errors::Error>`: the secret the ciphertext carries. A key or ciphertext of the wrong length is an `Err`; a tampered ciphertext answers an unrelated secret, not an error, so a peer learns nothing from the failure.",
         },
         StdItem {
             name: "SharedSecret",
@@ -433,7 +460,7 @@ pub const CRYPTO_AEAD: StdModule = StdModule {
 
 pub const CRYPTO_ED25519: StdModule = StdModule {
     path: "std::crypto::ed25519",
-    summary: "Ed25519 digital signatures.",
+    summary: "Ed25519 digital signatures. A classical signature, sound today; a large quantum computer could forge one, so a signature that must stay valid for decades calls for ML-DSA (FIPS 204), which std does not offer yet.",
     items: &[
         StdItem {
             name: "keypair",
@@ -651,7 +678,7 @@ pub const CRYPTO_KDF: StdModule = StdModule {
 
 pub const HASH_FNV: StdModule = StdModule {
     path: "std::hash::fnv",
-    summary: "FNV-1a non-cryptographic hash (32-bit, 64-bit).",
+    summary: "FNV-1a non-cryptographic hash (32-bit, 64-bit). It spreads keys and catches accidental changes; anyone can craft input with a chosen hash, so it proves nothing about tampering (use `crypto::hmac`).",
     items: &[
         StdItem {
             name: "hash32",
@@ -673,7 +700,7 @@ pub const HASH_FNV: StdModule = StdModule {
 
 pub const HASH_CRC32: StdModule = StdModule {
     path: "std::hash::crc32",
-    summary: "CRC-32 (IEEE) checksums.",
+    summary: "CRC-32 (IEEE) checksums. They catch accidental corruption; anyone can change data and its checksum together, so they prove nothing about tampering (use `crypto::hmac`).",
     items: &[
         StdItem {
             name: "checksum",
@@ -701,7 +728,7 @@ pub const HASH_CRC32: StdModule = StdModule {
 
 pub const HASH_CRC32C: StdModule = StdModule {
     path: "std::hash::crc32c",
-    summary: "CRC-32C (Castagnoli) checksums, computed with the CPU's CRC instruction where there is one.",
+    summary: "CRC-32C (Castagnoli) checksums, computed with the CPU's CRC instruction where there is one. They catch accidental corruption; anyone can change data and its checksum together, so they prove nothing about tampering (use `crypto::hmac`).",
     items: &[
         StdItem {
             name: "checksum",
@@ -729,7 +756,7 @@ pub const HASH_CRC32C: StdModule = StdModule {
 
 pub const HASH_ADLER32: StdModule = StdModule {
     path: "std::hash::adler32",
-    summary: "Adler-32 checksums.",
+    summary: "Adler-32 checksums. They catch accidental corruption; anyone can change data and its checksum together, so they prove nothing about tampering (use `crypto::hmac`).",
     items: &[
         StdItem {
             name: "checksum",

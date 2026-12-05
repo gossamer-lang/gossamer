@@ -20,15 +20,15 @@ fn main() {
     println(toml::encode::<Server>(s, sort: true).unwrap_or("toml failed"))
 
     let big = Limits { max: 18446744073709551615, min: 0 }
-    println(f"{yaml::to_yaml::<Limits>(big)}")
-    println(f"{toml::to_toml::<Limits>(big)}")
-    println(f"{yaml::from_yaml::<Limits>("max: 18446744073709551615\nmin: 1\n")}")
+    println(f"{yaml::to_yaml::<Limits>(big):?}")
+    println(f"{toml::to_toml::<Limits>(big):?}")
+    println(f"{yaml::from_yaml::<Limits>("max: 18446744073709551615\nmin: 1\n"):?}")
 
     let doc = json::parse("{\"g\":18446744073709551615}").unwrap()
-    println(f"{yaml::encode(doc)}")
-    println(f"{yaml::from_json_text("{\"z\":1,\"a\":null}")}")
-    println(f"{toml::from_json_text("{\"z\":1,\"a\":null}")}")
-    println(f"{toml::from_json_text("{\"z\":1,\"a\":2}")}")
+    println(f"{yaml::encode(doc):?}")
+    println(f"{yaml::from_json_text("{\"z\":1,\"a\":null}"):?}")
+    println(f"{toml::from_json_text("{\"z\":1,\"a\":null}"):?}")
+    println(f"{toml::from_json_text("{\"z\":1,\"a\":2}"):?}")
 
     let docs = yaml::parse_all("b: 1\na: [x, 2.5]\n---\nc: 18446744073709551615\n").unwrap()
     for d in docs {

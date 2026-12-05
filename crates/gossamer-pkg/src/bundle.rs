@@ -274,6 +274,66 @@ pub fn unprepared_dependencies(entry: &Path) -> Vec<Unprepared> {
     missing
 }
 
+/// A dependency on disk whose own manifest this toolchain refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedDependency {
+    /// The dependency's key in the manifest that declares it.
+    pub name: String,
+    /// The dependency's `project.toml`.
+    pub manifest: PathBuf,
+    /// Why the manifest is refused, such as the toolchain version it requires.
+    pub reason: String,
+}
+
+/// The dependencies `entry`'s program declares, at any depth, that are on
+/// disk but whose `project.toml` this toolchain refuses, each named once.
+/// Such a package is left out of the program, so its refusal is the error to
+/// report rather than the names its absence leaves unbound.
+#[must_use]
+pub fn refused_dependencies(entry: &Path) -> Vec<RefusedDependency> {
+    let root = project_root_of(entry);
+    let mut dirs = vec![root.clone()];
+    dirs.extend(path_dependency_roots(entry).into_iter().map(|(_, dir)| dir));
+    let mut refused: Vec<RefusedDependency> = Vec::new();
+    for dir in dirs {
+        let Ok(text) = fs::read_to_string(dir.join("project.toml")) else {
+            continue;
+        };
+        let Ok(manifest) = Manifest::parse(&text) else {
+            continue;
+        };
+        for (key, spec) in &manifest.dependencies {
+            let optional = manifest
+                .dependency_features
+                .get(key)
+                .is_some_and(|chosen| chosen.optional);
+            if optional && !crate::features::optional_dependency_included(key) {
+                continue;
+            }
+            let Some(target) = dependency_path(spec).map_or_else(
+                || prepared_dependency_root(&root, &dir, key, spec),
+                |rel| Some(dir.join(rel)),
+            ) else {
+                continue;
+            };
+            let path = lexically_normalized(&target.join("project.toml"));
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if let Err(err) = Manifest::parse(&text)
+                && !refused.iter().any(|known| known.manifest == path)
+            {
+                refused.push(RefusedDependency {
+                    name: key.clone(),
+                    manifest: path,
+                    reason: err.to_string(),
+                });
+            }
+        }
+    }
+    refused
+}
+
 /// The directory of the project `entry` belongs to: the one holding the
 /// `project.toml` beside `entry` or one level up, else `entry`'s own
 /// directory.

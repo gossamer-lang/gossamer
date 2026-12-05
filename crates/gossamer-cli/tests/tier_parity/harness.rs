@@ -99,7 +99,7 @@ struct Spec {
     stdin: &'static [u8],
     /// Stdout is non-deterministic; compare line multisets only.
     nondeterministic: bool,
-    /// Allow non-zero exit (must still match across tiers).
+    /// Allow non-zero exit, which must still match across tiers.
     allow_nonzero: bool,
     /// Skip parity entirely; the VM still has to run cleanly.
     skip_parity: Option<&'static str>,
@@ -112,6 +112,9 @@ struct Spec {
     /// HTTP-server fixture: spawn, wait for the address it announces,
     /// send a probe, kill, compare the probe response across tiers.
     server: Option<ServerFixture>,
+    /// Text every tier's stderr must hold, for a fixture whose point is the
+    /// message it stops with.
+    stderr_contains: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -131,8 +134,17 @@ const fn spec(path: &'static str) -> Spec {
         skip_all: None,
         skip_debug_aot: None,
         server: None,
+        stderr_contains: None,
     }
 }
+
+/// The stop a borrowed iterator over a vector changed under it ends in.
+const STRUCTURALLY_MUTATED: &str = "borrowed Vec source was structurally mutated during iteration";
+
+/// The stop every exclusive-access fixture's overlap ends in, on every tier.
+const OVERLAPPING_GRID: &str = "overlapping access to `grid`: a call holds `&mut` to one of its \
+                                elements, so nothing else may use `grid` until that call returns \
+                                (GT0153)";
 
 const SPECS: &[Spec] = &[
     // --- examples/ ---
@@ -1564,6 +1576,27 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/fs_file_lock_exclusion.gos"),
     spec("feature-testing-examples/json_encode_nested_maps.gos"),
     spec("feature-testing-examples/crypto_keys.gos"),
+    spec("feature-testing-examples/crypto_xwing.gos"),
+    spec("feature-testing-examples/drop_type_map_index_write.gos"),
+    spec("feature-testing-examples/drop_type_closure_capture_store.gos"),
+    spec("feature-testing-examples/mutex_unlock_other_goroutine.gos"),
+    // A compiled function and the VM share one lock: a wait, a refused
+    // unlock, and a deadlock each run in compiled code under the JIT.
+    Spec {
+        allow_nonzero: true,
+        stderr_contains: Some(
+            "all goroutines are asleep - deadlock! (Mutex::lock can never complete)",
+        ),
+        ..spec("feature-testing-examples/mutex_shared_with_compiled_code.gos")
+    },
+    spec("feature-testing-examples/fs_file_binding_scope.gos"),
+    spec("feature-testing-examples/mail_address_serde.gos"),
+    spec("feature-testing-examples/template_unknown_function.gos"),
+    spec("feature-testing-examples/drop_type_assoc_fn_result_binding.gos"),
+    spec("feature-testing-examples/sql_pool_returns_on_drop.gos"),
+    spec("feature-testing-examples/drop_type_result_payload_per_iteration.gos"),
+    spec("feature-testing-examples/cow_fresh_vector_sharing_paths.gos"),
+    spec("feature-testing-examples/map_byte_values.gos"),
     spec("feature-testing-examples/crypto_x509_keys.gos"),
     spec("feature-testing-examples/netip_prefix.gos"),
     spec("feature-testing-examples/mut_whole_struct_arguments.gos"),
@@ -2631,6 +2664,56 @@ const SPECS: &[Spec] = &[
         skip_all: Some("rejected at check: stream and child methods answer their declared types"),
         ..spec("feature-testing-examples/stream_method_types_rejected.gos")
     },
+    // While a call holds `&mut` to an element, nothing else may use the
+    // binding: a closure the call can only reach at run time stops the
+    // program with one message on every tier.
+    spec("feature-testing-examples/defer_with_heap_pop.gos"),
+    spec("feature-testing-examples/exclusive_element_borrow_ok.gos"),
+    Spec {
+        allow_nonzero: true,
+        stderr_contains: Some(OVERLAPPING_GRID),
+        ..spec("feature-testing-examples/exclusive_element_borrow_push.gos")
+    },
+    Spec {
+        allow_nonzero: true,
+        stderr_contains: Some(OVERLAPPING_GRID),
+        ..spec("feature-testing-examples/exclusive_element_borrow_truncate.gos")
+    },
+    Spec {
+        allow_nonzero: true,
+        stderr_contains: Some(OVERLAPPING_GRID),
+        ..spec("feature-testing-examples/exclusive_element_borrow_sort.gos")
+    },
+    Spec {
+        allow_nonzero: true,
+        stderr_contains: Some(OVERLAPPING_GRID),
+        ..spec("feature-testing-examples/exclusive_element_borrow_swap.gos")
+    },
+    Spec {
+        allow_nonzero: true,
+        stderr_contains: Some(OVERLAPPING_GRID),
+        ..spec("feature-testing-examples/exclusive_element_borrow_reassign.gos")
+    },
+    Spec {
+        skip_all: Some(
+            "rejected at check: GT0153, a closure argument captures the binding of a borrowed element",
+        ),
+        ..spec("feature-testing-examples/exclusive_element_borrow_rejected.gos")
+    },
+    spec("feature-testing-examples/json_encode_map_walk.gos"),
+    spec("feature-testing-examples/find_nested_row_owned.gos"),
+    spec("feature-testing-examples/map_for_whole_pair.gos"),
+    spec("feature-testing-examples/body_listed_iterator.gos"),
+    Spec {
+        allow_nonzero: true,
+        stderr_contains: Some(STRUCTURALLY_MUTATED),
+        ..spec("feature-testing-examples/borrowed_iter_push_pop_scalars.gos")
+    },
+    Spec {
+        allow_nonzero: true,
+        stderr_contains: Some(STRUCTURALLY_MUTATED),
+        ..spec("feature-testing-examples/borrowed_iter_push_pop_strings.gos")
+    },
 ];
 
 const DEDICATED_FEATURE_TESTING_EXAMPLES: &[&str] = &[
@@ -3302,6 +3385,18 @@ fn stdout_matches(a: &str, b: &str, nondeterministic: bool) -> bool {
 }
 
 fn divergence(spec: &Spec, lhs: (Tier, &Run), rhs: (Tier, &Run)) -> Option<String> {
+    if let Some(text) = spec.stderr_contains
+        && let Some((tier, run)) = [lhs, rhs]
+            .into_iter()
+            .find(|(_, run)| !run.stderr.contains(text))
+    {
+        return Some(format!(
+            "{path}: {t} stderr lacks {text:?}\n\n--- per-tier execution report ---\n{report}",
+            path = spec.path,
+            t = tier.label(),
+            report = tier_report(tier.label(), run),
+        ));
+    }
     if !stdout_matches(&lhs.1.stdout, &rhs.1.stdout, spec.nondeterministic) {
         return Some(format!(
             "{path}: stdout diverged between {a} and {b}\n  {a}: {astdout:?}\n  {b}: {bstdout:?}\n\n--- per-tier execution report ---\n{report}",
@@ -3313,7 +3408,7 @@ fn divergence(spec: &Spec, lhs: (Tier, &Run), rhs: (Tier, &Run)) -> Option<Strin
             report = tier_report(lhs.0.label(), lhs.1) + "\n" + &tier_report(rhs.0.label(), rhs.1),
         ));
     }
-    if !spec.allow_nonzero && lhs.1.code != rhs.1.code {
+    if lhs.1.code != rhs.1.code {
         return Some(format!(
             "{path}: exit code diverged: {a}={ac:?} {b}={bc:?}\n\n--- per-tier execution report ---\n{report}",
             path = spec.path,

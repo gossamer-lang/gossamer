@@ -1,0 +1,17 @@
+// ERROR: GL0080
+
+use std::sync::{Mutex, MutexCell}
+
+fn post(lock: Mutex, debits: MutexCell<i64>, credits: MutexCell<i64>) {
+    let guard = lock.lock()
+    debits.update(|d| d + 50)
+    if debits.get() > 100 { panic("crash mid-update") }
+    credits.update(|c| c + 50)
+}
+
+fn main() {
+    let debits = MutexCell::new(0)
+    let credits = MutexCell::new(0)
+    post(Mutex::new(), debits, credits)
+    println(f"{debits.get()} {credits.get()}")
+}

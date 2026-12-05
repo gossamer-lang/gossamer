@@ -527,6 +527,7 @@ impl TypeChecker<'_> {
         arg_tys: &[Ty],
     ) -> FnSig {
         let n = vars.len();
+        self.note_fn_instance(def, vars, callee.span);
         let const_mask = self.fn_generic_const_mask_of(def);
         // Infer each const generic from the array argument whose length
         // names it (`sum_arr([1, 2, 3])` => N = 3), so the substituted
@@ -1621,6 +1622,10 @@ impl TypeChecker<'_> {
         let [.., module, ty, member] = names.as_slice() else {
             return None;
         };
+        // A retired type is reported once, with its replacement, by GL0079.
+        if gossamer_core::retired_std::retired_item(&format!("std::{module}::{ty}")).is_some() {
+            return Some(self.tcx.error_ty());
+        }
         if !ty.starts_with(|c: char| c.is_ascii_uppercase())
             || gossamer_resolve::STDLIB_MODULES
                 .binary_search(&module.as_str())

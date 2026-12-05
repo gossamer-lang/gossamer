@@ -19,15 +19,15 @@ fn render(r: Reading, sort: bool) -> String {
 fn main() {
     let text = "{\"current\": {\"temperature\": 12.5, \"weather_descriptions\": [\"Partly cloudy\"]}, \"a/b\": {\"~k\": 1}, \"list\": [10, 20]}"
     let doc = json::parse(text).unwrap()
-    println(f"{json::pointer(doc, "/current/temperature").and_then(json::as_f64)}")
-    println(f"{json::pointer(doc, "/current/weather_descriptions/0").and_then(json::as_str)}")
-    println(f"{doc.pointer("/a~1b/~0k")}")
+    println(f"{json::pointer(doc, "/current/temperature").and_then(json::as_f64):?}")
+    println(f"{json::pointer(doc, "/current/weather_descriptions/0").and_then(json::as_str):?}")
+    println(f"{doc.pointer("/a~1b/~0k"):?}")
     println(f"{json::pointer(doc, "/list/1"):?} {json::pointer(doc, "/list/01"):?} {json::pointer(doc, "/list/-"):?} {json::pointer(doc, "/list/5"):?}")
     println(f"{json::pointer(doc, "current"):?} {json::pointer(doc, "/missing/x"):?}")
     for (key, value) in json::entries(doc).unwrap() {
         println(f"{key} = {value}")
     }
-    println(f"{json::entries(json::parse("[1]").unwrap())}")
+    println(f"{json::entries(json::parse("[1]").unwrap()):?}")
 
     let reading = Reading { zone: "north", value: 1.0, at: 7 }
     println(json::encode(reading).unwrap())

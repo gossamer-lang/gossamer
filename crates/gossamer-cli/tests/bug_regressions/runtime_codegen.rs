@@ -1405,9 +1405,9 @@ fn wrapped() -> Result<S, errors::Error> {
 fn main() {
     let a = direct()
     let b = wrapped()
-    println("display {a}")
+    println("display {a:?}")
     println("debug {a:?}")
-    println("chain {b}")
+    println("chain {b:?}")
 }
 "#;
     let dir = fresh_dir("error_display_struct_result");

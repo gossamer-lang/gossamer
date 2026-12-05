@@ -111,21 +111,26 @@ fn vec_prefix_is_pinned_and_primitive_vec_needs_no_owner_carrier() {
     assert_eq!(std::mem::offset_of!(GosVec, cap), 8);
     assert_eq!(std::mem::offset_of!(GosVec, elem_bytes), 16);
     assert_eq!(std::mem::offset_of!(GosVec, elem_kind), 20);
-    assert_eq!(std::mem::offset_of!(GosVec, ptr), 24);
-    assert_eq!(std::mem::offset_of!(GosVec, elem_meta), 32);
     assert_eq!(
-        std::mem::offset_of!(GosVec, owner) as u64,
-        gossamer_abi::VEC_OWNER_OFFSET
+        std::mem::offset_of!(GosVec, region_flag) as u64,
+        gossamer_abi::VEC_FLAGS_OFFSET
     );
-    assert_eq!(std::mem::size_of::<GosVec>(), 48);
+    assert_eq!(std::mem::offset_of!(GosVec, ptr), 24);
+    assert_eq!(std::mem::size_of::<GosVec>(), 32);
 
     // SAFETY: every pointer argument is a value this test built above and still holds live; a
     // null one is accepted by the callee.
     unsafe {
         let v = gos_rt_vec_new(8);
-        assert!(
-            (*v).owner.is_null(),
+        assert_eq!(
+            vec_owner_generation(&*v),
+            0,
             "primitive Vecs must not allocate optional ownership metadata"
+        );
+        assert_eq!(
+            (*v).region_flag.load(std::sync::atomic::Ordering::Relaxed)
+                & gossamer_abi::VEC_SIDE_FLAG,
+            0
         );
         gos_rt_vec_free(v);
     }

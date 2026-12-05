@@ -1,0 +1,25 @@
+// A closure reached through a struct, which the checker cannot see, that
+// changes the binding while a call holds one of its elements stops the
+// program with the same message on every tier, here through a second call
+// the holding call hands the element to.
+
+struct Hooks {
+    change: Fn()
+}
+
+fn run_then_write(row: &mut Vec<i64>, hooks: Hooks) {
+    (hooks.change)()
+    row.push(7)
+}
+
+fn pass_along(row: &mut Vec<i64>, hooks: Hooks) {
+    run_then_write(row, hooks)
+}
+
+fn main() {
+    let mut grid = #[#[1], #[2, 2]]
+    let hooks = Hooks { change: || grid = #[] }
+    println("start")
+    pass_along(&mut grid[1], hooks)
+    println(f"not reached {grid}")
+}

@@ -185,7 +185,7 @@ impl Gen<'_> {
         let writer = self.step("wr_new", Vec::new(), i64_ty, span);
         out.stmt(self.let_stmt(WRITER, false, i64_ty, writer, span));
         let w = self.local(WRITER, i64_ty, span);
-        let raw = self.step("wr_raw", vec![w, text], unit, span);
+        let raw = self.step("wr_text", vec![w, text], unit, span);
         out.stmt(self.expr_stmt(raw, span));
         let w = self.local(WRITER, i64_ty, span);
         let finished = self.step(finish, vec![w], expr.ty, span);
@@ -344,7 +344,18 @@ impl Gen<'_> {
                 reach.unsupported |= values.unsupported || values.needs_walk;
             }
             TyKind::Adt { def, substs } if def.local == u32::MAX || def.local == u32::MAX - 1 => {
+                // The tree takes an `Option`'s payload without its type, so the
+                // walk writes one: `Some(x)` as `x`, `None` as `null`.
+                let option = def.local == u32::MAX - 1;
+                if option {
+                    reach.needs_walk = true;
+                }
                 for payload in substs.types() {
+                    // A payload type inference left open has no value of its
+                    // own: only `None` holds it, and the walk writes `null`.
+                    if option && matches!(self.tcx.kind_of(payload), TyKind::Var(_)) {
+                        continue;
+                    }
                     self.render_reach(payload, on_walk, reach);
                 }
             }
@@ -404,7 +415,7 @@ impl Gen<'_> {
                 let string_ty = self.tcx.string_ty();
                 let text =
                     self.call_path(&["json", "encode"], vec![value.clone()], string_ty, span);
-                self.write_step(out, "wr_raw", text, span);
+                self.write_step(out, "wr_text", text, span);
                 true
             }
             TyKind::Adt { def, substs } if def.local == u32::MAX => {

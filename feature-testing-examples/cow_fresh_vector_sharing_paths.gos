@@ -1,0 +1,81 @@
+// A vector a function builds is copied before it is written along every path
+// that shares it, so each copy keeps the values it had, on every tier. A
+// vector nothing shares is written in place.
+use std::sync::channel
+
+struct Holder {
+    data: Vec<i64>
+}
+
+fn keep(xs: Vec<i64>) -> Vec<i64> { xs }
+
+fn built() -> Vec<i64> {
+    let mut xs: Vec<i64> = #[0; 3]
+    for i in 0..3 { xs[i] = i + 1 }
+    xs
+}
+
+fn assigned() {
+    let mut xs: Vec<i64> = #[0; 3]
+    let copy = xs
+    xs[0] = 9
+    println(f"assigned {copy} {xs}")
+}
+
+fn argument() {
+    let mut xs: Vec<i64> = Vec::with_capacity(3)
+    xs.push(1)
+    xs.push(2)
+    let copy = keep(xs)
+    xs[0] = 9
+    println(f"argument {copy} {xs}")
+}
+
+fn captured() {
+    let mut xs: Vec<i64> = #[1; 3]
+    let read = || xs.len()
+    let copy = xs
+    xs[1] = 9
+    println(f"captured {copy} {xs} {read()}")
+}
+
+fn spawned() {
+    let mut xs: Vec<i64> = #[2; 3]
+    let _ = cohort {
+        let task = spawn(|| xs)
+        xs[2] = 9
+        let Ok(copy) = task.join() else { return }
+        println(f"spawned {copy} {xs}")
+    }
+}
+
+fn sent() {
+    let mut xs: Vec<i64> = #[3; 3]
+    let tx, rx = channel(1)
+    tx.send(xs)
+    xs[0] = 9
+    let Some(copy) = rx.recv() else { return }
+    println(f"sent {copy} {xs}")
+}
+
+fn stored() {
+    let mut xs: Vec<i64> = #[4; 3]
+    let h = Holder { data: xs }
+    let mut rows: Vec<Vec<i64>> = #[]
+    rows.push(xs)
+    xs[0] = 9
+    println(f"stored {h.data} {rows[0]} {xs}")
+}
+
+fn main() {
+    let mut b = built()
+    let copy = b
+    b[0] = 7
+    println(f"returned {copy} {b}")
+    assigned()
+    argument()
+    captured()
+    spawned()
+    sent()
+    stored()
+}

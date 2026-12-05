@@ -79,7 +79,7 @@ fn main() {
     println("{}", boths)
     println("{:?}", boths)
 
-    println("{}", Some(Both { id: 7 }))
+    println("{}", #[Some(Both { id: 7 })])
     println("{:?}", Some(Both { id: 7 }))
     println("{}", (Both { id: 8 }, 9))
     println("{:?}", (Both { id: 8 }, 9))

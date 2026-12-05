@@ -31,6 +31,8 @@ thiserror = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 rustls-pki-types = "1"
+# ML-KEM-768 for the X25519MLKEM768 TLS group every TLS endpoint offers.
+ml-kem = { version = "=0.3.4", features = ["getrandom"] }
 sha2 = { workspace = true }
 webpki-roots = "1"
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "rand_core", "hazmat"] }

@@ -11,10 +11,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use gossamer_ast::visitor::{Visitor, walk_expr};
-use gossamer_ast::{BinaryOp, Expr, ExprKind, ItemKind, Literal, SourceFile, UnaryOp};
+use gossamer_ast::visitor::{Visitor, walk_expr, walk_pattern};
+use gossamer_ast::{
+    BinaryOp, Block, Expr, ExprKind, ItemKind, Literal, Pattern, PatternKind, RangeKind,
+    SourceFile, StmtKind, UnaryOp,
+};
 use gossamer_lex::Span;
 
 use crate::context::TyCtxt;
@@ -42,10 +45,124 @@ pub fn find_lossy_casts(sf: &SourceFile, table: &TypeTable, tcx: &TyCtxt) -> Vec
         table,
         tcx,
         consts: literal_consts(sf),
+        statics: static_names(sf),
+        stable: None,
+        params: Vec::new(),
+        facts: HashMap::new(),
         out: Vec::new(),
     };
     finder.visit_source_file(sf);
     finder.out
+}
+
+/// The file's top-level statics, whose values can change between a check
+/// and a cast.
+fn static_names(sf: &SourceFile) -> HashSet<String> {
+    sf.items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Static(decl) => Some(decl.name.name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The names in a function body whose value cannot change once bound: bound
+/// at most once in the body (a parameter is bound outside it), never assigned,
+/// and never lent as `&mut`. A condition on one of them still holds wherever
+/// it is known to have been true.
+fn stable_names(body: &Expr, params: &[String], statics: &HashSet<String>) -> HashSet<String> {
+    #[derive(Default)]
+    struct Uses {
+        bound: HashMap<String, u32>,
+        mentioned: HashSet<String>,
+        changed: HashSet<String>,
+    }
+    impl Visitor for Uses {
+        fn visit_pattern(&mut self, pattern: &Pattern) {
+            if let PatternKind::Ident { name, .. } = &pattern.kind {
+                *self.bound.entry(name.name.clone()).or_default() += 1;
+            }
+            walk_pattern(self, pattern);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match &expr.kind {
+                ExprKind::Path(_) => {
+                    if let Some(name) = single_name(expr) {
+                        self.mentioned.insert(name.to_string());
+                    }
+                }
+                ExprKind::Assign { place, .. } => {
+                    if let Some(name) = single_name(place) {
+                        self.changed.insert(name.to_string());
+                    }
+                }
+                ExprKind::Unary {
+                    op: UnaryOp::RefMut,
+                    operand,
+                } => {
+                    if let Some(name) = single_name(operand) {
+                        self.changed.insert(name.to_string());
+                    }
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut uses = Uses::default();
+    for param in params {
+        *uses.bound.entry(param.clone()).or_default() += 1;
+    }
+    uses.visit_expr(body);
+    uses.mentioned
+        .into_iter()
+        .filter(|name| {
+            uses.bound.get(name).copied().unwrap_or(0) <= 1
+                && !uses.changed.contains(name)
+                && !statics.contains(name)
+        })
+        .collect()
+}
+
+/// The name a one-segment path expression reads.
+fn single_name(expr: &Expr) -> Option<&str> {
+    let ExprKind::Path(path) = &expr.kind else {
+        return None;
+    };
+    match path.segments.as_slice() {
+        [segment] => Some(segment.name.name.as_str()),
+        _ => None,
+    }
+}
+
+/// Whether running `branch` never reaches its end: it returns, breaks,
+/// continues, or panics as its last step.
+fn always_leaves(branch: &Expr) -> bool {
+    let ExprKind::Block(block) = &branch.kind else {
+        return leaves(branch);
+    };
+    let last = block.tail.as_deref().or_else(|| {
+        block.stmts.last().and_then(|stmt| match &stmt.kind {
+            StmtKind::Expr { expr, .. } => Some(&**expr),
+            _ => None,
+        })
+    });
+    last.is_some_and(leaves)
+}
+
+fn leaves(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue { .. } => true,
+        ExprKind::Call { callee, .. } => matches!(
+            &callee.kind,
+            ExprKind::Path(path) if path.segments.last().is_some_and(|segment| {
+                matches!(segment.name.name.as_str(), "panic" | "unreachable" | "exit" | "abort")
+            })
+        ),
+        ExprKind::Block(_) => always_leaves(expr),
+        _ => false,
+    }
 }
 
 /// The greatest value of a range: an `i128`, or `u128::MAX`, the one bound
@@ -215,6 +332,16 @@ struct Finder<'a> {
     table: &'a TypeTable,
     tcx: &'a TyCtxt,
     consts: HashMap<String, i128>,
+    statics: HashSet<String>,
+    /// The stable names of the function body being walked (see
+    /// [`stable_names`]), `None` outside one.
+    stable: Option<HashSet<String>>,
+    /// Names the parameters visited since the last body bind, which a walk
+    /// reaches just before that function's body.
+    params: Vec<String>,
+    /// What the conditions around the walk's position say of stable names:
+    /// an inclusive lower and upper bound, either of which may be unknown.
+    facts: HashMap<String, (Option<i128>, Option<i128>)>,
     out: Vec<LossyCast>,
 }
 
@@ -246,6 +373,14 @@ impl Finder<'_> {
         if let Some(known) = self.named_constant(expr) {
             return known;
         }
+        let whole = match single_name(expr).and_then(|name| self.facts.get(name)) {
+            Some(&(lo, hi)) => {
+                let lo = lo.map_or(whole.0, |lo| lo.max(whole.0));
+                let hi = hi.map_or(whole.1, |hi| whole.1.min(Top::Value(hi)));
+                (lo, hi)
+            }
+            None => whole,
+        };
         let narrowed = match &expr.kind {
             ExprKind::Binary { op, lhs, rhs } => match op {
                 BinaryOp::BitAnd => literal_int(rhs)
@@ -545,6 +680,10 @@ pub fn cast_check(cast: &Expr, table: &TypeTable, tcx: &TyCtxt) -> Option<CastCh
         table,
         tcx,
         consts: HashMap::new(),
+        statics: HashSet::new(),
+        stable: None,
+        params: Vec::new(),
+        facts: HashMap::new(),
         out: Vec::new(),
     };
     finder.needed_check(cast, value).map(|(check, _, _)| check)
@@ -558,23 +697,261 @@ pub(crate) fn int_value_range(expr: &Expr, table: &TypeTable, tcx: &TyCtxt) -> O
         table,
         tcx,
         consts: HashMap::new(),
+        statics: HashSet::new(),
+        stable: None,
+        params: Vec::new(),
+        facts: HashMap::new(),
         out: Vec::new(),
     };
     let ty = finder.int_of(expr)?;
     Some(finder.value_range(expr, ty))
 }
 
+impl Finder<'_> {
+    /// The integer value of a bound in a condition: a literal or a named
+    /// constant of one value.
+    fn bound_value(&self, expr: &Expr) -> Option<i128> {
+        let expr = match &expr.kind {
+            ExprKind::Unary {
+                op: UnaryOp::RefShared,
+                operand,
+            } => operand,
+            _ => expr,
+        };
+        literal_int(expr).or_else(|| match self.named_constant(expr)? {
+            (lo, Top::Value(hi)) if lo == hi => Some(lo),
+            _ => None,
+        })
+    }
+
+    /// The stable name `expr` reads, if any.
+    fn stable_name<'e>(&self, expr: &'e Expr) -> Option<&'e str> {
+        let expr = match &expr.kind {
+            ExprKind::Unary {
+                op: UnaryOp::RefShared,
+                operand,
+            } => operand,
+            _ => expr,
+        };
+        let name = single_name(expr)?;
+        self.stable.as_ref()?.contains(name).then_some(name)
+    }
+
+    fn narrow(&mut self, name: &str, lo: Option<i128>, hi: Option<i128>) {
+        let fact = self.facts.entry(name.to_string()).or_insert((None, None));
+        if let Some(lo) = lo {
+            fact.0 = Some(fact.0.map_or(lo, |known| known.max(lo)));
+        }
+        if let Some(hi) = hi {
+            fact.1 = Some(fact.1.map_or(hi, |known| known.min(hi)));
+        }
+    }
+
+    /// Records what `cond` evaluating to `truth` says of stable names.
+    fn assume(&mut self, cond: &Expr, truth: bool) {
+        match &cond.kind {
+            ExprKind::Binary {
+                op: BinaryOp::And,
+                lhs,
+                rhs,
+            } if truth => {
+                self.assume(lhs, true);
+                self.assume(rhs, true);
+            }
+            ExprKind::Binary {
+                op: BinaryOp::Or,
+                lhs,
+                rhs,
+            } if !truth => {
+                self.assume(lhs, false);
+                self.assume(rhs, false);
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                operand,
+            } => self.assume(operand, !truth),
+            ExprKind::Binary { op, lhs, rhs } => {
+                let (name, op, value) = match (
+                    self.stable_name(lhs),
+                    self.bound_value(rhs),
+                    self.stable_name(rhs),
+                    self.bound_value(lhs),
+                ) {
+                    (Some(name), Some(value), _, _) => (name, *op, value),
+                    (_, _, Some(name), Some(value)) => {
+                        let flipped = match op {
+                            BinaryOp::Lt => BinaryOp::Gt,
+                            BinaryOp::Le => BinaryOp::Ge,
+                            BinaryOp::Gt => BinaryOp::Lt,
+                            BinaryOp::Ge => BinaryOp::Le,
+                            other => *other,
+                        };
+                        (name, flipped, value)
+                    }
+                    _ => return,
+                };
+                let op = if truth {
+                    op
+                } else {
+                    match op {
+                        BinaryOp::Lt => BinaryOp::Ge,
+                        BinaryOp::Le => BinaryOp::Gt,
+                        BinaryOp::Gt => BinaryOp::Le,
+                        BinaryOp::Ge => BinaryOp::Lt,
+                        BinaryOp::Eq => BinaryOp::Ne,
+                        BinaryOp::Ne => BinaryOp::Eq,
+                        _ => return,
+                    }
+                };
+                match op {
+                    BinaryOp::Lt => self.narrow(name, None, value.checked_sub(1)),
+                    BinaryOp::Le => self.narrow(name, None, Some(value)),
+                    BinaryOp::Gt => self.narrow(name, value.checked_add(1), None),
+                    BinaryOp::Ge => self.narrow(name, Some(value), None),
+                    BinaryOp::Eq => self.narrow(name, Some(value), Some(value)),
+                    _ => {}
+                }
+            }
+            ExprKind::MethodCall {
+                receiver,
+                name,
+                args,
+                ..
+            } if truth && name.name == "contains" && args.len() == 1 => {
+                let ExprKind::Range {
+                    start: Some(start),
+                    end: Some(end),
+                    kind,
+                } = &receiver.kind
+                else {
+                    return;
+                };
+                let (Some(value), Some(lo), Some(hi)) = (
+                    self.stable_name(&args[0]),
+                    self.bound_value(start),
+                    self.bound_value(end),
+                ) else {
+                    return;
+                };
+                let hi = match kind {
+                    RangeKind::Inclusive => Some(hi),
+                    RangeKind::Exclusive => hi.checked_sub(1),
+                };
+                self.narrow(value, Some(lo), hi);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Visitor for Finder<'_> {
     fn visit_expr(&mut self, expr: &Expr) {
-        if let ExprKind::Cast {
-            value,
-            wrapping: false,
-            ..
-        } = &expr.kind
-        {
-            self.check_cast(expr, value);
+        match &expr.kind {
+            ExprKind::Cast {
+                value,
+                wrapping: false,
+                ..
+            } => {
+                self.check_cast(expr, value);
+                walk_expr(self, expr);
+            }
+            // The outermost block is a function body (or a constant's value).
+            ExprKind::Block(_) if self.stable.is_none() => {
+                let params = std::mem::take(&mut self.params);
+                self.stable = Some(stable_names(expr, &params, &self.statics));
+                walk_expr(self, expr);
+                self.stable = None;
+                self.facts.clear();
+            }
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                self.visit_expr(condition);
+                let outside = self.facts.clone();
+                self.assume(condition, true);
+                self.visit_expr(then_branch);
+                self.facts.clone_from(&outside);
+                if let Some(else_branch) = else_branch {
+                    self.assume(condition, false);
+                    self.visit_expr(else_branch);
+                    self.facts = outside;
+                }
+            }
+            // `for i in lo..hi` keeps `i` within the range in its body.
+            ExprKind::For {
+                pattern,
+                iter,
+                body,
+                ..
+            } => {
+                self.visit_pattern(pattern);
+                self.visit_expr(iter);
+                let outside = self.facts.clone();
+                if let PatternKind::Ident { name, .. } = &pattern.kind
+                    && self
+                        .stable
+                        .as_ref()
+                        .is_some_and(|stable| stable.contains(&name.name))
+                    && let ExprKind::Range {
+                        start: Some(start),
+                        end: Some(end),
+                        kind,
+                    } = &iter.kind
+                    && let (Some(lo), Some(hi)) = (self.bound_value(start), self.bound_value(end))
+                {
+                    let hi = match kind {
+                        RangeKind::Inclusive => Some(hi),
+                        RangeKind::Exclusive => hi.checked_sub(1),
+                    };
+                    self.narrow(&name.name, Some(lo), hi);
+                }
+                self.visit_expr(body);
+                self.facts = outside;
+            }
+            ExprKind::While {
+                condition, body, ..
+            } => {
+                self.visit_expr(condition);
+                let outside = self.facts.clone();
+                self.assume(condition, true);
+                self.visit_expr(body);
+                self.facts = outside;
+            }
+            _ => walk_expr(self, expr),
         }
-        walk_expr(self, expr);
+    }
+
+    fn visit_pattern(&mut self, pattern: &Pattern) {
+        if self.stable.is_none()
+            && let PatternKind::Ident { name, .. } = &pattern.kind
+        {
+            self.params.push(name.name.clone());
+        }
+        walk_pattern(self, pattern);
+    }
+
+    fn visit_block(&mut self, block: &Block) {
+        let outside = self.facts.clone();
+        for stmt in &block.stmts {
+            self.visit_stmt(stmt);
+            // Past an `if` whose body always leaves, its condition is false.
+            if let StmtKind::Expr { expr, .. } = &stmt.kind
+                && let ExprKind::If {
+                    condition,
+                    then_branch,
+                    else_branch: None,
+                } = &expr.kind
+                && always_leaves(then_branch)
+            {
+                self.assume(condition, false);
+            }
+        }
+        if let Some(tail) = &block.tail {
+            self.visit_expr(tail);
+        }
+        self.facts = outside;
     }
 }
 

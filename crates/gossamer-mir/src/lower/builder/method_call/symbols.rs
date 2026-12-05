@@ -805,10 +805,6 @@ impl<'a> Builder<'a> {
                         Some(MapKeyKind::String) => Some("gos_rt_map_get_or_str_str"),
                         _ => Some("gos_rt_map_get_or_i64_str"),
                     },
-                    Some(MapValueKind::Bytes) => match self.hash_map_key_kind(receiver_ty) {
-                        Some(MapKeyKind::String) => Some("gos_rt_map_get_or_typed_str_i64"),
-                        _ => Some("gos_rt_map_get_or_i64"),
-                    },
                     _ => match self.hash_map_key_kind(receiver_ty) {
                         Some(MapKeyKind::String) => Some("gos_rt_map_get_or_typed_str_i64"),
                         _ => Some("gos_rt_map_get_or_i64"),
@@ -900,7 +896,6 @@ impl<'a> Builder<'a> {
                 }
                 TyKind::HashMap { .. } => match self.hash_map_value_kind(receiver_ty) {
                     Some(MapValueKind::String) => Some("gos_rt_map_values_str"),
-                    Some(MapValueKind::Bytes) => Some("gos_rt_map_values_vec"),
                     _ if self.map_keys_unsigned(receiver_ty) => Some("gos_rt_map_values_u64"),
                     _ => Some("gos_rt_map_values_i64"),
                 },

@@ -722,7 +722,49 @@ impl TypeChecker<'_> {
         if let Some((offset, name)) = stdlib_handle_by_path(&written) {
             return self.handle_annotation_ty(offset, name, path);
         }
+        if let Some(full) = std_item_path(&written) {
+            if let Some(ty) = self.std_type_by_value(&full, path) {
+                return ty;
+            }
+            // A retired type is reported once, with its replacement, by GL0079.
+            if gossamer_core::retired_std::retired_item(&format!("std::{full}")).is_none() {
+                self.emit(TypeError::StdItemNotAType { name: full }, span);
+            }
+            return self.tcx.error_ty();
+        }
         self.fresh()
+    }
+
+    /// The type a standard-library name written as a type stands for, when
+    /// the values a program holds under it have one: the type the calls that
+    /// make them answer.
+    fn std_type_by_value(&mut self, full: &str, path: &TypePath) -> Option<Ty> {
+        Some(match full {
+            "io::Stream" => self.io_stream_ty(),
+            "time::SystemTime" | "os::signal::Signal" => self.tcx.int_ty(IntTy::I64),
+            "encoding::yaml::Value" => self.tcx.json_value_ty(),
+            // A route handler's second parameter: the router's signature gives
+            // the value no type of its own, as it gives none to `_p` in a
+            // `|_r, _p|` handler, and the captures it holds are read from the
+            // request instead.
+            "http::router::Params" => self.fresh(),
+            // A middleware configuration is the text the middleware reads.
+            "http::middleware::CorsConfig"
+            | "http::middleware::HstsConfig"
+            | "http::middleware::SecurityHeaders"
+            | "http::middleware::CacheControl"
+            | "http::middleware::RateLimit" => self.tcx.string_ty(),
+            "sync::Channel" => {
+                let elem = match self.substs_from_ast(path).types().first() {
+                    Some(elem) => *elem,
+                    None => self.fresh(),
+                };
+                let sender = self.tcx.intern(TyKind::Sender(elem));
+                let receiver = self.tcx.intern(TyKind::Receiver(elem));
+                self.tcx.intern(TyKind::Tuple(vec![sender, receiver]))
+            }
+            _ => return None,
+        })
     }
 
     /// The full path of a single-segment type a `use` bound to a standard
@@ -1934,4 +1976,24 @@ impl TypeChecker<'_> {
             }
         }
     }
+}
+
+/// The full standard-library path of a written type path (`websocket::Conn`
+/// is `http::websocket::Conn`), when the path names an item the standard
+/// library exports.
+fn std_item_path(written: &[&str]) -> Option<String> {
+    let written = written.strip_prefix(&["std"]).unwrap_or(written);
+    if written.len() < 2 {
+        return None;
+    }
+    let joined = written.join("::");
+    if gossamer_resolve::is_stdlib_item_path(&joined) {
+        return Some(joined);
+    }
+    let suffix = format!("::{joined}");
+    let mut found = gossamer_resolve::STDLIB_MANIFEST_ITEMS
+        .iter()
+        .filter(|item| item.ends_with(&suffix));
+    let item = found.next()?;
+    found.next().is_none().then(|| (*item).to_string())
 }

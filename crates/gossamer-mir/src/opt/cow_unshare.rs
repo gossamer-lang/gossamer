@@ -58,11 +58,16 @@ const COW_VEC_WRITERS: &[(&str, usize)] = &[
     ("gos_rt_map_entries_into_u64", 1),
 ];
 
-/// The writers the backends may lower to inline stores, and the pushes, which
-/// LLVM appends inline into spare capacity: each is given its own buffer
+/// The writers the backends may lower to inline stores, the pops LLVM lowers
+/// to a length decrement and a load of the last element, and the pushes,
+/// which LLVM appends inline into spare capacity: each is given its own buffer
 /// before the call, and a push then calls the entry that does not check again.
 const COW_INLINE_WRITERS: &[&str] = &[
+    "gos_rt_vec_pop_into",
+    "gos_rt_vec_pop_opt",
     "gos_rt_vec_push",
+    "gos_rt_vec_push_owned",
+    "gos_rt_vec_push_take",
     "gos_rt_vec_set_i64",
     "gos_rt_vec_set_i64_unchecked",
     "gos_rt_vec_swap_i64",
@@ -120,7 +125,21 @@ fn cow_operand_local(op: &Operand) -> Option<Local> {
 fn unshare_written_vectors(body: &mut Body, tcx: &TyCtxt, effects: &ProgramEffects) {
     const OWNED_PUSH: &str = "gos_rt_vec_push_owned";
     let scan = cow_scan(body, tcx, effects);
-    let (sites, hoists) = cow_unshare_sites(body, tcx, effects, scan);
+    let (mut sites, mut hoists) = cow_unshare_sites(body, tcx, effects, scan);
+    let unshared = never_shared_vectors(body);
+    if !unshared.is_empty() {
+        for vecs in sites.values_mut() {
+            vecs.retain(|v| !unshared.contains(v));
+        }
+        sites.retain(|_, vecs| !vecs.is_empty());
+        for hoist in &mut hoists {
+            hoist.actions.retain(|action| {
+                !matches!(action, CowHoistAction::Unshare(place, _)
+                    if place.projection.is_empty() && unshared.contains(&place.local))
+            });
+        }
+        hoists.retain(|hoist| !hoist.actions.is_empty());
+    }
     cow_insert_unshares(body, tcx, sites);
     cow_apply_hoists(body, tcx, hoists);
     // Every push onto a local was checked above, or known to need no check.
@@ -144,6 +163,128 @@ fn unshare_written_vectors(body: &mut Body, tcx: &TyCtxt, effects: &ProgramEffec
             *callee = Operand::Const(ConstValue::Str(OWNED_PUSH.to_string()));
         }
     }
+}
+
+/// Vectors this body builds that no copy can share: each is defined once, by
+/// a constructor that answers a fresh vector, and is only read, written in
+/// place, measured, freed, or moved out as the body returns. A write to one
+/// needs no check that its buffer is its own.
+fn never_shared_vectors(body: &Body) -> HashSet<Local> {
+    let mut candidates: HashMap<Local, usize> = HashMap::new();
+    for block in &body.blocks {
+        if let Terminator::Call {
+            callee,
+            destination,
+            ..
+        } = &block.terminator
+            && destination.projection.is_empty()
+            && cow_call_name(callee).is_some_and(|name| FRESH_VEC_CTORS.contains(&name))
+        {
+            *candidates.entry(destination.local).or_insert(0) += 1;
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|&(v, defs)| defs == 1 && only_unsharing_uses(body, v))
+        .map(|(v, _)| v)
+        .collect()
+}
+
+/// Constructors that answer a vector no other value holds.
+const FRESH_VEC_CTORS: &[&str] = &[
+    "gos_rt_vec_new",
+    "gos_rt_vec_new_typed",
+    "gos_rt_vec_repeat_primitive",
+    "gos_rt_vec_with_capacity",
+    "gos_rt_vec_with_capacity_typed",
+];
+
+/// Whether argument `index` of the call `name` leaves the vector it is handed
+/// unshared: a read, a write in place, its length, or its free.
+fn keeps_unshared(name: &str, index: usize) -> bool {
+    COW_VEC_WRITERS
+        .iter()
+        .any(|(writer, at)| *writer == name && *at == index)
+        || (index == 0 && COW_ELEMENT_READS.contains(&name))
+        || (index == 0
+            && matches!(
+                name,
+                "gos_rt_len"
+                    | "gos_rt_vec_len"
+                    | "gos_rt_vec_is_empty"
+                    | "gos_rt_vec_capacity"
+                    | "gos_rt_vec_settle_narrow"
+                    | "gos_rt_vec_free"
+                    | "gos_rt_vec_free_unless_returned"
+                    | COW_UNSHARE
+            ))
+        || (name == "gos_rt_vec_free_unless_returned" && index == 1)
+}
+
+/// Whether every use of `v` in `body` leaves it unshared: the empty value a
+/// slot starts with, its one constructor, calls that keep it unshared, and a
+/// move into the return slot as the body returns.
+fn only_unsharing_uses(body: &Body, v: Local) -> bool {
+    let operands_keep = |args: &[Operand], name: Option<&str>| {
+        args.iter().enumerate().all(|(index, arg)| match arg {
+            Operand::Copy(place) if place.local == v => {
+                place.projection.is_empty() && name.is_some_and(|n| keeps_unshared(n, index))
+            }
+            _ => true,
+        })
+    };
+    for block in &body.blocks {
+        let returns = matches!(block.terminator, Terminator::Return);
+        for stmt in &block.stmts {
+            if !crate::opt::stmt_mentions_local(stmt, v) {
+                continue;
+            }
+            let fine = match &stmt.kind {
+                StatementKind::Assign {
+                    place,
+                    rvalue: Rvalue::CallIntrinsic { name, args },
+                } => place.local != v && operands_keep(args, Some(name)),
+                // The empty value a slot starts with shares nothing.
+                StatementKind::Assign {
+                    place,
+                    rvalue: Rvalue::Use(Operand::Const(_)),
+                } => place.local == v && place.projection.is_empty(),
+                StatementKind::Assign {
+                    place,
+                    rvalue: Rvalue::Use(Operand::Copy(source)),
+                } => {
+                    returns
+                        && place.local == Local::RETURN
+                        && place.projection.is_empty()
+                        && source.local == v
+                        && source.projection.is_empty()
+                }
+                _ => false,
+            };
+            if !fine {
+                return false;
+            }
+        }
+        if crate::opt::term_mentions_local(&block.terminator, v) {
+            let Terminator::Call {
+                callee,
+                args,
+                destination,
+                ..
+            } = &block.terminator
+            else {
+                return false;
+            };
+            let name = cow_call_name(callee);
+            let defines = destination.local == v;
+            if (defines && !name.is_some_and(|n| FRESH_VEC_CTORS.contains(&n)))
+                || !operands_keep(args, name)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The element reads, writes, and inline stores of a body.

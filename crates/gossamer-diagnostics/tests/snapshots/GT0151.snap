@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GT0151]: A standard-library name written as a type that is not one: a - here
+--- framed ---
+error[GT0151]: A standard-library name written as a type that is not one: a
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

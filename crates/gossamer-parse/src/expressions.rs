@@ -2909,16 +2909,18 @@ impl Parser<'_> {
                     }
                     let (start, end) = at(&placeholder.expr);
                     let value = self.parse_embedded_expr(start, end);
-                    let rendered = match (spec_text, &placeholder.spec) {
-                        (Some(spec), Some(range)) => {
-                            let (start, end) = at(range);
-                            self.render_through_spec(
-                                value,
-                                spec,
-                                Span::new(token.span.file, start, end),
-                            )
-                        }
-                        _ => value,
+                    let rendered = if let (Some(spec), Some(range)) = (spec_text, &placeholder.spec)
+                    {
+                        let (start, end) = at(range);
+                        self.render_through_spec(
+                            value,
+                            spec,
+                            Span::new(token.span.file, start, end),
+                        )
+                    } else {
+                        self.display_placeholders
+                            .insert(value.id, (end, ":?".to_string()));
+                        value
                     };
                     args.push(rendered);
                     if triple {
@@ -3142,6 +3144,8 @@ impl Parser<'_> {
             // template, which is the property the literal-only rule exists
             // to protect.
             if rest.is_empty() {
+                self.display_placeholders
+                    .insert(first.id, (first.span.start, "\"{:?}\", ".to_string()));
                 let rendered = self.alloc_function_call_expr("__concat", vec![first]);
                 return self.alloc_function_call(macro_name, vec![rendered]);
             }
@@ -3258,10 +3262,19 @@ impl Parser<'_> {
                 FormatSegment::Named(name) => {
                     let span = self.capture_span(first.span, &name, &mut cursor);
                     let expr = self.alloc_named_capture_expr(&name, span);
+                    if span != first.span {
+                        self.display_placeholders
+                            .insert(expr.id, (span.end, ":?".to_string()));
+                    }
                     concat_args.push(expr);
                 }
                 FormatSegment::Positional => {
+                    let at = self.positional_fix_point(first.span, &mut cursor);
                     if let Some(expr) = positional_iter.next() {
+                        if let Some(at) = at {
+                            self.display_placeholders
+                                .insert(expr.id, (at, ":?".to_string()));
+                        }
                         concat_args.push(expr);
                     }
                 }
@@ -3407,6 +3420,28 @@ impl Parser<'_> {
     /// order: the span of the name itself, so an editor's references and
     /// rename reach it. A `{{` escape is literal text, never a capture. The
     /// whole literal when the source spells the capture differently.
+    /// The offset just inside the next `{}` placeholder of the template at
+    /// `literal`, searched from `cursor`, skipping an escaped `{{}}`.
+    fn positional_fix_point(&self, literal: Span, cursor: &mut usize) -> Option<u32> {
+        let end = (literal.end as usize).min(self.source.len());
+        let bytes = self.source.as_bytes();
+        let mut from = (*cursor).max(literal.start as usize);
+        while let Some(offset) = self.source.get(from..end).and_then(|w| w.find("{}")) {
+            let open = from + offset;
+            let opening_braces = bytes[..=open]
+                .iter()
+                .rev()
+                .take_while(|b| **b == b'{')
+                .count();
+            if opening_braces % 2 == 1 {
+                *cursor = open + 2;
+                return u32::try_from(open + 1).ok();
+            }
+            from = open + 1;
+        }
+        None
+    }
+
     fn capture_span(&self, literal: Span, name: &str, cursor: &mut usize) -> Span {
         let end = (literal.end as usize).min(self.source.len());
         let bytes = self.source.as_bytes();

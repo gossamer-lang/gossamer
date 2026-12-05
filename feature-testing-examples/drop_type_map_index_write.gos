@@ -1,0 +1,30 @@
+// A map field of a type with `impl Drop` written through an index, directly,
+// through `&mut`, and through a plain struct holding the Drop value, on every
+// tier.
+struct Folder {
+    data: Map<String, i64>
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {}
+}
+
+struct Holder {
+    folder: Folder
+}
+
+fn put(f: &mut Folder, key: String, value: i64) {
+    f.data[key] = value
+}
+
+fn main() {
+    let mut f = Folder { data: {} }
+    f.data["x"] = 1
+    f.data["x"] += 10
+    put(&mut f, "y", 2)
+    let mut h = Holder { folder: Folder { data: {} } }
+    h.folder.data["z"] = 3
+    let mut keys = f.data.keys()
+    keys.sort()
+    println(f"{keys} {f.data["x"]} {f.data["y"]} {h.folder.data["z"]}")
+}

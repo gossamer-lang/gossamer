@@ -3138,9 +3138,8 @@ impl ClientBuilder {
             cfg = cfg.proxy(Some(proxy));
         }
 
+        let mut tls_builder = gossamer_runtime::tls_provider::ureq_tls_builder();
         if let Some(tls) = &self.tls {
-            let mut tls_builder =
-                ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::Rustls);
             if let Some(extra_pem) = tls.extra_roots_pem() {
                 let mut roots: Vec<ureq::tls::Certificate<'static>> = Vec::new();
                 let mut slice = extra_pem;
@@ -3166,8 +3165,8 @@ impl ClientBuilder {
                 let client_cert = ureq::tls::ClientCert::new_with_certs(&[cert], key);
                 tls_builder = tls_builder.client_cert(Some(client_cert));
             }
-            cfg = cfg.tls_config(tls_builder.build());
         }
+        cfg = cfg.tls_config(tls_builder.build());
 
         if !self.cookies {
             // ureq v3's cookie jar is on by default when the

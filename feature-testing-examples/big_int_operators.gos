@@ -1,8 +1,7 @@
 // `math::big::Int` takes the integer operators and comparisons, computed by
 // the `math::big` functions on every tier: no 64-bit overflow anywhere.
 
-use std::math::big
-use std::math::big::Int
+use {std::math::big, std::math::big::Int}
 
 fn factorial(n: i64) -> Int {
     let mut acc = big::int_from_i64(1)
@@ -26,6 +25,6 @@ fn main() {
     println(factorial(30))
     let u = big::uint_from_u64(5)
     println((u * u + u).to_string())
-    println(x.to_i64())
-    println(ten.to_i64())
+    println("{:?}", x.to_i64())
+    println("{:?}", ten.to_i64())
 }

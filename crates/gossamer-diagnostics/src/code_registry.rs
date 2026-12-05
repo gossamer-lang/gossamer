@@ -378,16 +378,6 @@ pub const REGISTRY: &[(&str, &str)] = &[
             lost. `counter.update(|n| n + 1)` holds the lock across both.",
     ),
     (
-        "GL0067",
-        "An `Option` is rendered with `{}` alongside other text, in an f-string\n\
-            or a `println` / `format` template. When the value is `None`, the\n\
-            output contains the word `None`; when it is present, it contains\n\
-            `Some(..)`. An `Option` printed by itself, as in `println(opt)`, is\n\
-            not flagged. Choose a user-facing value with `name.unwrap_or(\"guest\")`,\n\
-            `if let Some(n) = name`, or `match name`. Use `{name:?}` to show the\n\
-            explicit `Some(...)` or `None` form.",
-    ),
-    (
         "GL0068",
         "Calling `.unwrap()` can panic when the value is `None` or `Err`.\n\
             Handle the missing value or error with `match`, `if let`, or `?`;\n\
@@ -486,6 +476,16 @@ pub const REGISTRY: &[(&str, &str)] = &[
             `fs::read_to_string(p)`. The language keeps one spelling per job.\n\
             The finding is an error no attribute lowers; `gos check --fix`\n\
             rewrites each call.",
+    ),
+    (
+        "GL0080",
+        "A panic that can run while a `sync::Mutex` is held, after one\n\
+            `sync::MutexCell` was written and before the section writes another.\n\
+            The panic leaves the first value changed and the second not, and\n\
+            poisons the lock. Keep both values in one `MutexCell` of a struct\n\
+            and change them in one `update`, which stores nothing when its\n\
+            closure panics. A panic after the guard's `unlock()` is not\n\
+            reported.",
     ),
     (
         "GM0001",
@@ -1589,11 +1589,14 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ),
     (
         "GT0067",
-        "A `for` loop's subject was a `Result` or an `Option`. Neither is a\n\
-            sequence: it holds at most one value and carries no element type,\n\
-            so the loop binds nothing and its body runs zero times. Take the\n\
-            value out first - with `?`, a `match`, `if let Some(v) = ..`, or\n\
-            `unwrap_or(..)` - and iterate that.",
+        "A `for` loop's subject is not a sequence. A `Result` or an `Option`\n\
+            holds at most one value and carries no element type: take the value\n\
+            out first - with `?`, a `match`, `if let Some(v) = ..`, or\n\
+            `unwrap_or(..)` - and iterate that. A `Deque`, `Queue`, `Stack`,\n\
+            `MaxHeap`, or `MinHeap` is walked by taking its elements in turn:\n\
+            `while let Some(x) = q.pop() { .. }` (`pop_front` on a `Deque`). Any\n\
+            other type is walked through its `next`: implement `Iterator` for\n\
+            it, or loop over one of its fields.",
     ),
     (
         "GT0068",
@@ -2325,6 +2328,44 @@ pub const REGISTRY: &[(&str, &str)] = &[
             the variant to; a variant without one takes the value after the\n\
             variant before it, counting from 0. Give each variant a distinct\n\
             constant, or drop the discriminants and match on the variants.",
+    ),
+    (
+        "GT0151",
+        "A standard-library name written as a type that is not one: a\n\
+            constant such as `math::PI`, or a name from the runtime's own API\n\
+            that no Gossamer value has. Write the type the value has instead:\n\
+            `i64` for a signal or a `time::SystemTime`, `json::Value` for a\n\
+            parsed YAML document, `String` for a middleware configuration,\n\
+            and `(Sender<T>, Receiver<T>)` for a channel.",
+    ),
+    (
+        "GT0152",
+        "An `Option` or a `Result` rendered as text: a `{}` placeholder,\n\
+            `println(x)`, `format(\"{}\", x)`, or `x.to_string()`. Neither has text of\n\
+            its own, since `None` or `Err(..)` would print as those words in\n\
+            the middle of the output. Take the value out first with\n\
+            `x.unwrap_or(..)`, `if let Some(v) = x`, `match x`, or `x?`, or write\n\
+            `{x:?}` to show `Some(..)`, `None`, `Ok(..)`, or `Err(..)` on purpose;\n\
+            `gos check --fix` writes `{x:?}` when no type inside the value has an\n\
+            `impl Display` of its own. A value inside a collection or a struct\n\
+            keeps printing as it is built (`#[Some(1), None]`). A generic\n\
+            function that renders its type parameter with `{}` is checked at\n\
+            each call: the call that makes the parameter an `Option` or a\n\
+            `Result` is reported, with the line that renders it.",
+    ),
+    (
+        "GT0153",
+        "A call passes `&mut` to an element of a binding (`&mut grid[i]`,\n\
+            `&mut grid[i].cells`, a mutating method on `grid[i]`) and, in the\n\
+            same call, something that uses the binding while the callee holds\n\
+            the element: a closure argument that captures it, or another `&mut`\n\
+            into it. The element is the callee's alone until the call returns,\n\
+            so the binding may not be read, written, resized, or borrowed again\n\
+            through anything else during it. A plain argument such as\n\
+            `grid.len()` is read before the call starts and is allowed. Read what\n\
+            the call needs into a binding first, or split it into two calls. A\n\
+            use only execution can show, through a closure stored earlier,\n\
+            stops the program with the same message.",
     ),
     (
         "GX0001",

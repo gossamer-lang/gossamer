@@ -85,15 +85,40 @@ impl ImportScopes {
         let mut declared: std::collections::HashMap<Vec<String>, std::collections::HashSet<String>> =
             std::collections::HashMap::new();
         collect_declared_names(&sf.items, &mut Vec::new(), &mut declared);
+        // A dependency is its own package: its modules see its imports, never
+        // the program's.
+        let dependencies: std::collections::HashSet<&str> = sf
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                gossamer_ast::ItemKind::Mod(decl)
+                    if item.attrs.outer.iter().any(|attr| attr.is_named("dependency")) =>
+                {
+                    Some(decl.name.name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
         let mut modules = std::collections::HashMap::new();
         let mut wrappers = std::collections::HashMap::new();
         for (module, names) in &declared {
-            let mut bound = std_modules_bound_by(uses_in(sf, &[]));
-            let mut bare = wrapper_names_bound_by(uses_in(sf, &[]), names);
-            if !module.is_empty() {
+            let root: &[String] = match module.first() {
+                Some(first) if dependencies.contains(first.as_str()) => &module[..1],
+                _ => &[],
+            };
+            let mut bound = std_modules_bound_by(uses_in(sf, root));
+            let mut bare = wrapper_names_bound_by(uses_in(sf, root), names);
+            let mut own = names_bound_locally(uses_in(sf, root));
+            if module.as_slice() != root {
                 bound.extend(std_modules_bound_by(uses_in(sf, module)));
                 bare.extend(wrapper_names_bound_by(uses_in(sf, module), names));
+                own.extend(names_bound_locally(uses_in(sf, module)));
             }
+            // A name the module binds to something of its own (`use
+            // crate::sql`, a `mod sql`) is not the stdlib module.
+            own.extend(names.iter().cloned());
+            bound.retain(|name, _| !own.contains(name));
+            bare.retain(|name, _| !own.contains(name));
             modules.insert(module.clone(), bound);
             wrappers.insert(module.clone(), bare);
         }
@@ -115,6 +140,34 @@ impl ImportScopes {
             .get(module)
             .unwrap_or_else(|| EMPTY.get_or_init(std::collections::HashMap::new))
     }
+}
+
+/// The names `uses` bind to something outside the stdlib (`use crate::sql`,
+/// `use util::add`).
+fn names_bound_locally<'a>(
+    uses: impl Iterator<Item = &'a gossamer_ast::UseDecl>,
+) -> std::collections::HashSet<String> {
+    use gossamer_ast::UseTarget;
+
+    let mut out = std::collections::HashSet::new();
+    for decl in uses {
+        let UseTarget::Module(path) = &decl.target else {
+            continue;
+        };
+        if path.segments.first().map(|s| s.name.as_str()) == Some("std") {
+            continue;
+        }
+        if let Some(entries) = &decl.list {
+            for entry in entries {
+                let bound = entry.alias.as_ref().unwrap_or(&entry.name);
+                out.insert(bound.name.clone());
+            }
+        } else if let Some(last) = path.segments.last() {
+            let bound = decl.alias.as_ref().map_or(&last.name, |alias| &alias.name);
+            out.insert(bound.clone());
+        }
+    }
+    out
 }
 
 /// The `use` declarations written in `module` itself.
@@ -144,6 +197,9 @@ fn collect_declared_names(
                 names.insert(decl.name.name.clone());
             }
             ItemKind::Enum(decl) => {
+                names.insert(decl.name.name.clone());
+            }
+            ItemKind::Mod(decl) => {
                 names.insert(decl.name.name.clone());
             }
             _ => {}

@@ -5574,3 +5574,31 @@ fn grouped_std_imports_survive_a_typed_decode_in_a_later_module() {
     assert_eq!(code, Some(0), "native stderr: {err}");
     assert_eq!(out, "false 4\n");
 }
+
+/// A dependency's own module named like a stdlib module keeps its meaning
+/// inside the dependency when the program imports that stdlib module.
+#[test]
+fn a_dependency_module_named_like_std_keeps_its_meaning() {
+    let root = fresh_dir("dep-own-sql");
+    let dep = write_dep_project(
+        &root,
+        "dep",
+        "example.com/dep",
+        "use crate::sql\n\npub fn table_of() -> String {\n    let s = sql::Stmt::Insert { table: \"users\" }\n    match s {\n        sql::Stmt::Insert { table } => table\n    }\n}\n",
+    );
+    fs::create_dir_all(dep.join("sql")).unwrap();
+    fs::write(
+        dep.join("sql").join("mod.gos"),
+        "pub enum Stmt {\n    Insert { table: String }\n}\n",
+    )
+    .unwrap();
+    let app = write_app_project(
+        &root,
+        "dep = { path = \"../dep\" }\n",
+        "use std::database::sql\nuse dep\n\nfn main() {\n    println(dep::table_of())\n    println(sql::drivers().len())\n}\n",
+    );
+    let out = project_run_vm(&app);
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(out.2, Some(0), "stderr: {}", out.1);
+    assert_eq!(out.0.trim(), "users\n0");
+}

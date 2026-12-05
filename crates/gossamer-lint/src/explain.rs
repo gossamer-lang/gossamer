@@ -323,6 +323,16 @@ pub fn lint_explanation(id: &str) -> Option<&'static str> {
             `counter.update(|value| ..)` and drop the `Mutex`. A section that\n\
             also does other work, such as writing a file, is not reported."
         }
+        "panic_under_lock" => {
+            "A panic that can run while a `sync::Mutex` is held, after one\n\
+            `sync::MutexCell` was written and before the section writes another:\n\
+            `let g = lock.lock()`, `debits.update(..)`, a `panic(..)`, then\n\
+            `credits.update(..)`. The panic leaves `debits` changed and\n\
+            `credits` not, and poisons the lock. Keep both values in one\n\
+            `MutexCell` of a struct and change them in one `update`, which\n\
+            stores nothing when its closure panics. A panic after the guard's\n\
+            `unlock()`, or before any write, is not reported."
+        }
         "iter_function" => {
             "A call of a `std::iter` function that is the method of the same name on\n\
             its first argument: `iter::map(xs, f)` is `xs.map(f)`, and\n\
@@ -417,15 +427,6 @@ pub fn lint_explanation(id: &str) -> Option<&'static str> {
             body's tail expression produces is discarded and the caller reads\n\
             the unit the signature promises. Return it with `-> T`, or write\n\
             `-> ()` to say the discard is deliberate."
-        }
-        "option_rendered" => {
-            "An `Option` is rendered with `{}` alongside other text, in an f-string\n\
-            or a `println` / `format` template. When the value is `None`, the\n\
-            output contains the word `None`; when it is present, it contains\n\
-            `Some(..)`. An `Option` printed by itself, as in `println(opt)`, is\n\
-            not flagged. Choose a user-facing value with `name.unwrap_or(\"guest\")`,\n\
-            `if let Some(n) = name`, or `match name`. Use `{name:?}` to show the\n\
-            explicit `Some(...)` or `None` form."
         }
         "non_upper_case_globals" => {
             "A const or static whose name is not `SCREAMING_SNAKE_CASE`, as Rust\n\

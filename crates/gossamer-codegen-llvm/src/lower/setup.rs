@@ -105,6 +105,7 @@ impl<'a> Lowerer<'a> {
             address_taken: std::cell::OnceCell::new(),
             params_in_place: std::cell::OnceCell::new(),
             const_tables: gossamer_mir::constant_table_locals(body, tcx),
+            node_aliases: super::node_aliases::node_alias_locals(body, tcx),
         }
     }
 
@@ -628,6 +629,10 @@ impl<'a> Lowerer<'a> {
                 .unwrap();
                 continue;
             }
+            if self.node_aliases.contains(&Local(i as u32)) {
+                writeln!(self.out, "  {slot} = alloca ptr").unwrap();
+                continue;
+            }
             if is_aggregate(self.tcx, decl.ty) {
                 if let Some(bytes) = self.heap_spilled_local_bytes(Local(i as u32)) {
                     declare_rt(&mut self.runtime_refs, "gos_rt_aggr_alloc");
@@ -946,17 +951,7 @@ fn param_only_read(
     true
 }
 
-/// The name a panic report gives the body `name`: a specialisation reports
-/// the generic it was made from, as the VM does, and the report reads the
-/// same in every program.
+/// The name a panic report gives the body `name`.
 pub(super) fn frame_name<'a>(name: &'a str, tcx: &'a gossamer_types::TyCtxt) -> &'a str {
-    let template = name
-        .strip_prefix("fn#")
-        .and_then(|rest| rest.split_once("__mono__"))
-        .and_then(|(def, _)| def.parse().ok())
-        .and_then(|def| tcx.generic_fn_name(def))
-        .unwrap_or(name);
-    template
-        .split_once("$mono$")
-        .map_or(template, |(base, _)| base)
+    gossamer_mir::report_name(name, tcx)
 }

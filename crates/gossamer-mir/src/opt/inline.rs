@@ -423,7 +423,7 @@ fn inline_into_body(
             Local(orig_local_count + temp_idx)
         };
 
-        let site = call_site_chain(&body.blocks[bi], &callee_name);
+        let site = call_site_chain(&body.blocks[bi], &callee_name, tcx);
         let remapped = inlined_statements(&ic.stmts, &site, &remap);
 
         // Replace the Call terminator with Goto and splice statements.
@@ -706,7 +706,7 @@ fn splice_callee(
     continuation: BlockId,
     tcx: &TyCtxt,
 ) {
-    let site = call_site_chain(&body.blocks[call_block], &callee.name);
+    let site = call_site_chain(&body.blocks[call_block], &callee.name, tcx);
     let caller_locals = body.locals.clone();
     let caller_chain = body.blocks[call_block].terminator_inlined.clone();
     let base_local = body.locals.len() as u32;
@@ -822,15 +822,20 @@ fn param_binding(
 }
 
 /// The chain a callee's code carries once inlined at `call_block`'s call:
-/// the call block's own chain, then the call itself.
-fn call_site_chain(call_block: &BasicBlock, callee: &str) -> std::sync::Arc<[InlineFrame]> {
+/// the call block's own chain, then the call itself, named as a trace names
+/// the callee.
+fn call_site_chain(
+    call_block: &BasicBlock,
+    callee: &str,
+    tcx: &TyCtxt,
+) -> std::sync::Arc<[InlineFrame]> {
     let mut frames: Vec<InlineFrame> = call_block
         .terminator_inlined
         .as_deref()
         .map(<[InlineFrame]>::to_vec)
         .unwrap_or_default();
     frames.push(InlineFrame {
-        function: callee.to_string(),
+        function: crate::monomorph::report_name(callee, tcx).to_string(),
         call: call_block.terminator_span.unwrap_or(call_block.span),
     });
     frames.into()

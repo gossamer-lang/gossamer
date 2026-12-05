@@ -25,7 +25,7 @@ fn collection_text() {
     println("{}", #[1, 2].to_string())
     println("{}", { "a": 1 }.to_string())
     println("{}", #{ 1, 2 }.to_string())
-    println("{}", Some(1).to_string())
+    println("{}", #[Some(1), None].to_string())
     println("{}", #[Point { x: 1, y: 2 }].to_string())
 }
 

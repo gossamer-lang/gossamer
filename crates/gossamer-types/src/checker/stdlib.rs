@@ -2305,7 +2305,20 @@ impl TypeChecker<'_> {
         if matches!(module, ["time", "Instant"] | ["std", "time", "Instant"]) {
             return self.instant_fn_ret(last);
         }
-        None
+        self.middleware_config_ret(module)
+    }
+
+    /// A middleware configuration constructor answers the text the
+    /// middleware reads.
+    fn middleware_config_ret(&mut self, module: &[&str]) -> Option<Ty> {
+        let [.., "middleware", config] = module else {
+            return None;
+        };
+        matches!(
+            *config,
+            "CorsConfig" | "HstsConfig" | "SecurityHeaders" | "CacheControl" | "RateLimit"
+        )
+        .then(|| self.tcx.string_ty())
     }
 
     /// Reports an encode whose value's type is, or holds, a type parameter of

@@ -290,21 +290,6 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
         }
     }
 
-    /// The keys ranked `lo..hi` in an ordered table, in key order.
-    pub(crate) fn keys_between(&self, lo: usize, hi: usize) -> Vec<K> {
-        let Self::Tree(o) = self else {
-            return Vec::new();
-        };
-        let OrderedEntries(t, order) = &**o;
-        let mut cursor = Cursor::new(t, lo, hi);
-        std::iter::from_fn(|| {
-            cursor
-                .next(t, |a, b| a.table_cmp(b, order))
-                .map(|(k, _)| k.clone())
-        })
-        .collect()
-    }
-
     /// A table of the same order holding the entries ranked `lo..hi`: moved
     /// out of this one when `take`, copied with `copy` otherwise.
     pub(crate) fn window(

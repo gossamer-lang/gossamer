@@ -1,0 +1,29 @@
+// `unlock()` of a `Mutex` from a goroutine that does not hold it panics in
+// that goroutine, and the holder keeps the lock, on every tier; a static
+// mutex and a captured local one alike.
+use std::sync::Mutex
+
+static GATE: Mutex = Mutex::new()
+
+fn main() {
+    GATE.lock()
+    let other = spawn(|| {
+        GATE.unlock()
+        1
+    })
+    println(f"static: {other.join():?}")
+    GATE.unlock()
+    println("static: the holder unlocked it")
+
+    let gate = Mutex::new()
+    gate.lock()
+    let other = spawn(|| {
+        gate.unlock()
+        2
+    })
+    println(f"local: {other.join():?}")
+    gate.unlock()
+    gate.lock()
+    println("local: relocked by the holder")
+    gate.unlock()
+}

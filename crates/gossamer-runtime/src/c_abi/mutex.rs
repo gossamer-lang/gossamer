@@ -35,9 +35,8 @@ pub struct GosMutex {
     /// lock acquirer to record a happens-before edge into the race
     /// detector. `-1` means "never been locked".
     last_unlocker: AtomicI64,
-    /// Goroutine id of the current owner (the goroutine that took
-    /// the lock). `-1` means unlocked. Read by `unlock` to refuse
-    /// a cross-goroutine release.
+    /// Who holds the lock (see [`holder`]), or `-1` when it is unlocked.
+    /// Read by `unlock` to refuse a release from another goroutine.
     owner: AtomicI64,
     /// Counts acquisitions, so a guard releases only the hold it took.
     generation: AtomicI64,
@@ -57,6 +56,59 @@ struct MutexState {
     locked: bool,
     /// Goroutines parked waiting for the lock, in arrival order.
     parked: std::collections::VecDeque<crate::sched::Gid>,
+    /// Threads of a [`ForeignLockHost`] waiting on the condvar.
+    foreign_waiting: usize,
+    /// Released while a foreign thread waits and not yet retaken: counted by
+    /// the host as a pending handoff, so the woken waiter is not read as
+    /// asleep before it runs.
+    handoff: bool,
+}
+
+/// How a tier that runs goroutines on threads of its own (the bytecode
+/// tier, and the JIT-compiled bodies it calls) takes part in a lock: who
+/// holds it, how its waits are counted toward its deadlock check, and which
+/// panic is unwinding through a release.
+pub struct ForeignLockHost {
+    /// The calling thread's id in the host tier, or `None` for a thread the
+    /// host does not run.
+    pub thread_id: fn() -> Option<u64>,
+    /// Begins a wait for a lock; `false` when nothing left could release
+    /// it, which is a deadlock.
+    pub enter_wait: fn() -> bool,
+    /// Ends the wait `enter_wait` began.
+    pub leave_wait: fn(),
+    /// A released lock is (`true`) or is no longer (`false`) waiting to be
+    /// taken by a woken waiter.
+    pub handoff: fn(bool),
+    /// The panic unwinding through the calling thread, if any.
+    pub unwinding_panic: fn() -> Option<String>,
+}
+
+static FOREIGN_LOCK_HOST: std::sync::OnceLock<ForeignLockHost> = std::sync::OnceLock::new();
+
+/// Registers the tier whose threads take locks outside the scheduler. The
+/// first registration stands.
+pub fn set_foreign_lock_host(host: ForeignLockHost) {
+    let _ = FOREIGN_LOCK_HOST.set(host);
+}
+
+/// The host and the caller's id in it, when the caller is one of its
+/// threads rather than a scheduler goroutine.
+fn foreign_caller() -> Option<(&'static ForeignLockHost, u64)> {
+    if gossamer_coro::in_goroutine() {
+        return None;
+    }
+    let host = FOREIGN_LOCK_HOST.get()?;
+    Some((host, (host.thread_id)()?))
+}
+
+/// Why a lock was not taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockFailure {
+    /// Nothing left could release the lock.
+    Deadlock,
+    /// A holder panicked while holding it; the text is that panic.
+    Poisoned(String),
 }
 
 #[unsafe(no_mangle)]
@@ -75,13 +127,16 @@ pub extern "C" fn gos_rt_mutex_new() -> *mut GosMutex {
 }
 
 /// Takes `m`, waiting until it is free.
-fn acquire(m: &GosMutex) {
+fn acquire(m: &GosMutex) -> Result<(), LockFailure> {
+    if let Some((host, _)) = foreign_caller() {
+        return acquire_foreign(m, host);
+    }
     if gossamer_coro::in_goroutine() {
         loop {
             let mut state = m.state.lock();
             if !state.locked {
                 state.locked = true;
-                return;
+                return Ok(());
             }
             let mut guard = Some(state);
             crate::sched_global::park(crate::sched::ParkReason::Sync, |parker| {
@@ -95,7 +150,7 @@ fn acquire(m: &GosMutex) {
     let mut state = m.state.lock();
     if !state.locked {
         state.locked = true;
-        return;
+        return Ok(());
     }
     drop(state);
     // `main` waiting on a lock is waiting on the program's goroutines, so it
@@ -120,6 +175,29 @@ fn acquire(m: &GosMutex) {
     // check never reads the lock `main` now holds as the one it waits for.
     crate::sched_global::end_main_wait();
     drop(state);
+    Ok(())
+}
+
+/// [`acquire`] for a thread of the foreign tier: it waits on the condvar,
+/// and the host counts the wait toward its own deadlock check.
+fn acquire_foreign(m: &GosMutex, host: &ForeignLockHost) -> Result<(), LockFailure> {
+    let mut state = m.state.lock();
+    while state.locked {
+        state.foreign_waiting += 1;
+        if !(host.enter_wait)() {
+            state.foreign_waiting -= 1;
+            return Err(LockFailure::Deadlock);
+        }
+        m.released.wait(&mut state);
+        state.foreign_waiting -= 1;
+        (host.leave_wait)();
+    }
+    if state.handoff {
+        state.handoff = false;
+        (host.handoff)(false);
+    }
+    state.locked = true;
+    Ok(())
 }
 
 /// The panic text a `lock` of a poisoned mutex raises.
@@ -133,22 +211,82 @@ pub fn poisoned_message(cause: &str) -> String {
 /// The panic text an `unlock` of a mutex the caller does not hold raises.
 pub const NOT_HELD_MESSAGE: &str = "Mutex::unlock of a lock this goroutine does not hold";
 
+/// Who holds a lock: the calling goroutine's id plus one, or 0 for code
+/// running outside any goroutine (`main` before the scheduler runs it). The
+/// race detector's id reads 0 for both, so it cannot tell them apart.
+fn holder() -> i64 {
+    // A foreign thread's id is negative, below the `-1` of an unlocked mutex,
+    // so it never equals a goroutine's.
+    if let Some((_, id)) = foreign_caller() {
+        return -2 - i64::try_from(id).unwrap_or(i64::MAX - 2);
+    }
+    crate::sched_global::current_gid().map_or(0, |gid| i64::from(gid.as_u32()) + 1)
+}
+
 /// Takes `m` for the calling goroutine and answers the acquisition's
-/// generation; a poisoned mutex is released again and the call panics.
-fn take(m: &GosMutex) -> i64 {
-    acquire(m);
+/// generation. A poisoned mutex is released again.
+pub fn lock(m: &GosMutex) -> Result<i64, LockFailure> {
+    acquire(m)?;
     if m.is_poisoned.load(Ordering::Acquire) {
         let cause = m.poison.lock().clone().unwrap_or_default();
         release(m);
-        crate::c_abi::panic::panic_text(&poisoned_message(&cause));
+        return Err(LockFailure::Poisoned(cause));
     }
-    m.owner
-        .store(i64::from(crate::race::current_gid()), Ordering::Release);
+    m.owner.store(holder(), Ordering::Release);
     let from = m.last_unlocker.load(Ordering::Acquire);
     if from >= 0 {
         crate::race::record_sync(u32::try_from(from).unwrap_or(0), crate::race::current_gid());
     }
-    m.generation.fetch_add(1, Ordering::AcqRel) + 1
+    Ok(m.generation.fetch_add(1, Ordering::AcqRel) + 1)
+}
+
+/// [`lock`] for compiled code, where a failure is a panic of the calling
+/// goroutine.
+fn take(m: &GosMutex) -> i64 {
+    match lock(m) {
+        Ok(generation) => generation,
+        Err(LockFailure::Poisoned(cause)) => {
+            crate::c_abi::panic::panic_text(&poisoned_message(&cause))
+        }
+        Err(LockFailure::Deadlock) => {
+            crate::c_abi::panic::panic_text(&deadlock_message("Mutex::lock"))
+        }
+    }
+}
+
+/// The panic text of a lock nothing left can release.
+pub fn deadlock_message(op: &str) -> String {
+    format!("all goroutines are asleep - deadlock! ({op} can never complete)")
+}
+
+/// Whether a `lock` entered now would have to wait.
+pub fn would_block(m: &GosMutex) -> bool {
+    m.state.lock().locked
+}
+
+/// The generation of the calling goroutine's hold on `m`, if it holds it.
+pub fn held_generation(m: &GosMutex) -> Option<i64> {
+    (m.owner.load(Ordering::Acquire) == holder()).then(|| m.generation.load(Ordering::Acquire))
+}
+
+/// Releases the calling goroutine's hold on `m`; `false`, changing nothing,
+/// when it does not hold it.
+pub fn unlock(m: &GosMutex) -> bool {
+    if m.owner.load(Ordering::Acquire) != holder() {
+        return false;
+    }
+    give_up(m);
+    true
+}
+
+/// Releases the hold `generation` names when the calling goroutine still
+/// has it, and does nothing once that hold has been given up.
+pub fn release_generation(m: &GosMutex, generation: i64) {
+    if m.owner.load(Ordering::Acquire) == holder()
+        && m.generation.load(Ordering::Acquire) == generation
+    {
+        give_up(m);
+    }
 }
 
 /// Frees `m` and wakes the next waiter.
@@ -156,6 +294,13 @@ fn release(m: &GosMutex) {
     let mut state = m.state.lock();
     state.locked = false;
     let next = state.parked.pop_front();
+    if state.foreign_waiting > 0
+        && !state.handoff
+        && let Some(host) = FOREIGN_LOCK_HOST.get()
+    {
+        state.handoff = true;
+        (host.handoff)(true);
+    }
     drop(state);
     if let Some(gid) = next {
         crate::sched_global::unpark(gid);
@@ -165,8 +310,11 @@ fn release(m: &GosMutex) {
 
 /// Gives up the calling goroutine's hold on `m`, poisoning it when the
 /// release runs because a panic is unwinding.
-fn give_up(m: &GosMutex, me: i64) {
-    if let Some(cause) = crate::c_abi::panic::unwinding_panic() {
+fn give_up(m: &GosMutex) {
+    let me = i64::from(crate::race::current_gid());
+    let unwinding = crate::c_abi::panic::unwinding_panic()
+        .or_else(|| foreign_caller().and_then(|(host, _)| (host.unwinding_panic)()));
+    if let Some(cause) = unwinding {
         *m.poison.lock() = Some(cause);
         m.is_poisoned.store(true, Ordering::Release);
     }
@@ -193,12 +341,9 @@ pub unsafe extern "C-unwind" fn gos_rt_mutex_unlock(m: *mut GosMutex) {
         return;
     }
     // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
-    let m = unsafe { &*m };
-    let me = i64::from(crate::race::current_gid());
-    if m.owner.load(Ordering::Acquire) != me {
+    if !unlock(unsafe { &*m }) {
         crate::c_abi::panic::panic_text(NOT_HELD_MESSAGE);
     }
-    give_up(m, me);
 }
 
 /// `m.lock()` bound by `let`: takes the lock and answers the acquisition's
@@ -221,9 +366,5 @@ pub unsafe extern "C-unwind" fn gos_rt_mutex_release(m: *mut GosMutex, generatio
         return;
     }
     // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
-    let m = unsafe { &*m };
-    let me = i64::from(crate::race::current_gid());
-    if m.owner.load(Ordering::Acquire) == me && m.generation.load(Ordering::Acquire) == generation {
-        give_up(m, me);
-    }
+    release_generation(unsafe { &*m }, generation);
 }
