@@ -693,7 +693,7 @@ impl<'a> Builder<'a> {
     /// A constructor result is tracked by its runtime kind, but a handle
     /// arriving as a parameter has only its type to go on, and both spellings
     /// must reach the same lowering.
-    pub(super) fn ty_is_shared_handle(&self, ty: Ty) -> bool {
+    pub(crate) fn ty_is_shared_handle(&self, ty: Ty) -> bool {
         let mut cur = ty;
         while let TyKind::Ref { inner, .. } = self.tcx.kind_of(cur) {
             cur = *inner;

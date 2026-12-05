@@ -584,15 +584,22 @@ const VEC_STR_VIEW_FLAG: u8 = 32;
 pub(crate) const VEC_SHARED_FLAG: u8 = 128;
 
 /// `region_flag` bit marking a header allocated in one block with its
-/// element buffer: `[GosVec][tail size word][buffer]`. While the vec is not
-/// split, `ptr` addresses that buffer; a grow past it splits the vec like an
-/// inline one, and the tail is reclaimed with the header.
+/// element buffer: `[GosVec][buffer]` (with a size word between them where the
+/// allocator needs one, see [`TAIL_SIZE_WORD`]). While the vec is not split,
+/// `ptr` addresses that buffer; a grow past it splits the vec like an inline
+/// one, and the tail is reclaimed with the header.
 const VEC_TAIL_FLAG: u8 = 64;
 
-/// Bytes ahead of a tail buffer: the header and the word recording the
-/// buffer's size, which the free reads back because `cap` and `elem_bytes`
-/// may change once the buffer is no longer the vec's.
-const TAIL_PREFIX_BYTES: usize = std::mem::size_of::<GosVec>() + 8;
+/// Whether a tail block stores its buffer size after the header. mimalloc
+/// frees a block without its size, so those builds skip the word and small
+/// vecs fit a smaller size class. The other builds free through the system
+/// allocator, which needs the size, and `cap` and `elem_bytes` can change
+/// after a split, so they store it.
+const TAIL_SIZE_WORD: bool = cfg!(any(tsan, miri, fuzzing, target_arch = "wasm32"));
+
+/// Bytes ahead of a tail buffer: the header, and the size word where
+/// [`TAIL_SIZE_WORD`] keeps one.
+const TAIL_PREFIX_BYTES: usize = std::mem::size_of::<GosVec>() + if TAIL_SIZE_WORD { 8 } else { 0 };
 
 // A caller reserving a header in its own frame sizes and aligns the slot by
 // the ABI's figures.
@@ -1071,14 +1078,16 @@ fn alloc_tail_vec_with_cap(
     placement: &mut TailPlacement,
 ) -> *mut GosVec {
     let bytes = checked_buffer_bytes(cap.max(len).max(0) as usize, elem_bytes as usize);
-    if bytes == 0 || mapped::is_mapped(bytes) {
+    // The free path calls mi_free directly, so a tail block must never be
+    // large enough for the global allocator to map it.
+    if bytes == 0 || mapped::is_mapped(TAIL_PREFIX_BYTES + bytes) {
         return std::ptr::null_mut();
     }
     let layout = tail_layout(bytes);
     let block = placement.alloc(layout);
     crate::c_abi::ledger::vec_inc();
     let header = block.cast::<GosVec>();
-    // SAFETY: `block` holds `TAIL_PREFIX_BYTES + bytes` bytes: the header, the size word, and the
+    // SAFETY: `block` holds `TAIL_PREFIX_BYTES + bytes` bytes: the header, any size word, and the
     // buffer, each written here before the vec is handed out.
     unsafe {
         header.write(GosVec {
@@ -1090,10 +1099,12 @@ fn alloc_tail_vec_with_cap(
             rc: std::sync::atomic::AtomicU16::new(1),
             ptr: SyncRawPtr::new(block.add(TAIL_PREFIX_BYTES)),
         });
-        block
-            .add(std::mem::size_of::<GosVec>())
-            .cast::<u64>()
-            .write(bytes as u64);
+        if TAIL_SIZE_WORD {
+            block
+                .add(std::mem::size_of::<GosVec>())
+                .cast::<u64>()
+                .write(bytes as u64);
+        }
     }
     crate::c_abi::ledger::vec_inline_alloc(layout.size(), || {
         // SAFETY: `block` is the live block just allocated.
@@ -1171,15 +1182,24 @@ impl Drop for TailPlacement {
 /// gives up, with any split buffer already freed.
 pub(crate) unsafe fn free_tail_header(v: *mut GosVec) {
     let block = v.cast::<u8>();
-    // SAFETY: a tail header is followed by the word recording its buffer's size (contract).
-    let bytes = unsafe {
-        block
-            .add(std::mem::size_of::<GosVec>())
-            .cast::<u64>()
-            .read()
-    } as usize;
-    // SAFETY: `block` came from `std::alloc::alloc` with this same layout (contract).
-    unsafe { std::alloc::dealloc(block, tail_layout(bytes)) };
+    #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
+    // SAFETY: a tail block is a mimalloc block, never a mapping (see
+    // `alloc_tail_vec_with_cap`), whose last reference the caller gives up.
+    unsafe {
+        libmimalloc_sys::mi_free(block.cast());
+    }
+    #[cfg(any(tsan, miri, fuzzing, target_arch = "wasm32"))]
+    {
+        // SAFETY: a tail header is followed by the word recording its buffer's size (contract).
+        let bytes = unsafe {
+            block
+                .add(std::mem::size_of::<GosVec>())
+                .cast::<u64>()
+                .read()
+        } as usize;
+        // SAFETY: `block` came from `std::alloc::alloc` with this same layout (contract).
+        unsafe { std::alloc::dealloc(block, tail_layout(bytes)) };
+    }
 }
 
 /// A copy of `src` whose header and element buffer share one block, or a

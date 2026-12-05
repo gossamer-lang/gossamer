@@ -735,6 +735,90 @@ impl<'a> Builder<'a> {
         Some(self.lower_unit(span))
     }
 
+    /// Whether the comparator in `receiver.sort_by(closure)` cannot read the
+    /// vector being sorted. True when no capture names the receiver's root
+    /// local or holds a reference, closure, `Drop` struct, or `MutexCell`, and
+    /// the path from the root to the vector goes through none of those.
+    fn sort_comparator_cannot_reach(&self, receiver: &HirExpr, closure: &HirExpr) -> bool {
+        let HirExprKind::LiftedClosure { captures, .. } = &closure.kind else {
+            return false;
+        };
+        let mut cur = receiver;
+        let root = loop {
+            if self.ty_may_share_values(cur.ty) {
+                return false;
+            }
+            match &cur.kind {
+                HirExprKind::Path { segments, .. } => match segments.as_slice() {
+                    [only] if self.path_local(segments).is_some() => break only.name.clone(),
+                    _ => return false,
+                },
+                HirExprKind::Field { receiver, .. } | HirExprKind::TupleIndex { receiver, .. } => {
+                    cur = receiver;
+                }
+                HirExprKind::Index { base, .. } => cur = base,
+                _ => return false,
+            }
+        };
+        captures
+            .iter()
+            .all(|c| !mentions_name(c, &root) && !self.ty_may_share_values(c.ty))
+    }
+
+    /// Whether a value of `ty` may point at data another variable also points
+    /// at: a reference, a closure, a `Drop` struct, a `MutexCell`, or a type
+    /// containing one. Enums and opaque types count, since their fields are
+    /// not listed here.
+    fn ty_may_share_values(&self, ty: Ty) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        self.ty_may_share_values_in(ty, &mut seen)
+    }
+
+    fn ty_may_share_values_in(&self, ty: Ty, seen: &mut std::collections::HashSet<Ty>) -> bool {
+        use gossamer_types::TyKind;
+        if !seen.insert(ty) {
+            return false;
+        }
+        match self.tcx.kind_of(ty) {
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::String
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Unit
+            | TyKind::Never
+            | TyKind::Duration
+            | TyKind::Instant => false,
+            TyKind::Tuple(elems) => {
+                let elems = elems.clone();
+                elems
+                    .into_iter()
+                    .any(|t| self.ty_may_share_values_in(t, seen))
+            }
+            TyKind::Array { elem, .. } | TyKind::Slice(elem) | TyKind::Vec(elem) => {
+                let elem = *elem;
+                self.ty_may_share_values_in(elem, seen)
+            }
+            TyKind::HashMap { key, value, .. } => {
+                let (key, value) = (*key, *value);
+                self.ty_may_share_values_in(key, seen) || self.ty_may_share_values_in(value, seen)
+            }
+            TyKind::Adt { def, substs } => {
+                if self.tcx.is_drop_type(*def) || self.ty_is_shared_handle(ty) {
+                    return true;
+                }
+                let Some(fields) = self.tcx.adt_field_tys(*def, substs) else {
+                    return true;
+                };
+                let fields = fields.to_vec();
+                fields
+                    .into_iter()
+                    .any(|t| self.ty_may_share_values_in(t, seen))
+            }
+            _ => true,
+        }
+    }
+
     pub(crate) fn try_lower_sort_by(
         &mut self,
         receiver: &HirExpr,
@@ -829,10 +913,16 @@ impl<'a> Builder<'a> {
         let closure_local =
             self.coerce_to_fn_trait_if_needed(raw_closure_local, cmp_trait_ty, span);
         let unit_ty = self.tcx.unit();
-        let vec_helper = match (elem_is_aggregate, elem_is_float) {
-            (true, _) => "gos_rt_vec_sort_by_aggr",
-            (_, true) => "gos_rt_vec_sort_by_f64",
-            _ => "gos_rt_vec_sort_by_i64",
+        // A comparator that reads the vector must see it unsorted, so that
+        // case sorts a copy. Otherwise the vector is sorted in place.
+        let in_place = matches!(recv_kind, TyKind::Vec(_))
+            && self.sort_comparator_cannot_reach(receiver, closure_arg);
+        let vec_helper = match (elem_is_aggregate, elem_is_float, in_place) {
+            (true, _, _) => "gos_rt_vec_sort_by_aggr",
+            (_, true, true) => "gos_rt_vec_sort_by_f64_in_place",
+            (_, true, false) => "gos_rt_vec_sort_by_f64",
+            (_, false, true) => "gos_rt_vec_sort_by_i64_in_place",
+            (_, false, false) => "gos_rt_vec_sort_by_i64",
         };
         let arr_helper = match (elem_is_aggregate, elem_is_float) {
             (true, _) => "gos_rt_arr_sort_by_aggr",
@@ -1430,3 +1520,15 @@ mod combinators;
 mod elements;
 mod iterators;
 mod lazy_sources;
+
+/// Whether `expr` mentions the single-segment path `name` anywhere within it.
+fn mentions_name(expr: &HirExpr, name: &str) -> bool {
+    if let HirExprKind::Path { segments, .. } = &expr.kind
+        && matches!(segments.as_slice(), [only] if only.name == name)
+    {
+        return true;
+    }
+    let mut found = false;
+    gossamer_hir::for_each_child_expr(expr, &mut |child| found |= mentions_name(child, name));
+    found
+}
