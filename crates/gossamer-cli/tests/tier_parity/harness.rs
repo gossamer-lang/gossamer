@@ -1927,6 +1927,7 @@ const SPECS: &[Spec] = &[
     },
     spec("feature-testing-examples/slice_methods.gos"),
     spec("feature-testing-examples/slice_subslicing.gos"),
+    spec("feature-testing-examples/sort_by_comparator_reach.gos"),
     spec("feature-testing-examples/sort_with_closure.gos"),
     spec("feature-testing-examples/spawn_join.gos"),
     spec("feature-testing-examples/string_build.gos"),
