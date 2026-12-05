@@ -129,6 +129,10 @@ fn spawn_goroutine_thread<F: FnOnce() + Send + 'static>(
         .name(name.to_string())
         .stack_size(crate::vm::VM_THREAD_STACK_BYTES)
         .spawn(move || {
+            // The fault handler first, as on every thread that runs program
+            // code: a stack created after it keeps the overflow reserve it
+            // sets, which the overflow report runs in.
+            gossamer_runtime::stack_guard::install_stack_guard();
             // The goroutine's interpreter and JIT-compiled frames run on a
             // stack that grows to the goroutine limit, as a native goroutine's
             // does.

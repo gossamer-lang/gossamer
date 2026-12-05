@@ -13,6 +13,9 @@
 - Native: `for pair in m` over a `Map` or `BTreeMap`, binding each `(key, value)` pair whole, hands the body the pair. It read garbage or stopped with a hard fault.
 - A struct or enum that lists `Iterator` in its body (`struct Countdown: Iterator { .. }`) gains the iterator adapters and works in `for`; its program failed to compile.
 - Native: a borrowed iterator over a vector stops with its "structurally mutated" panic when a `pop` brings the vector back to the length it had, as the VM and JIT do.
+- Windows: recursion in JIT-compiled code that runs past its stack, on `main` or a goroutine, reports `GX0008` and exits 101, as every other tier does; `gos run` ended with an unexplained stack-overflow status.
+- macOS: the same recursion under `gos run`, and any compiled stack overflow, reports `GX0008` and exits 101 instead of dying of `SIGBUS`.
+- Windows: an `fs::File` opened append-only (`OpenOptions::new().append(true)`) takes `try_lock_exclusive` / `try_lock_shared` locks; each was refused as "permission denied".
 - `s.as_bytes()` passed to a `[u8]` parameter, or to one the callee only reads, hands over the string's own bytes instead of a copy.
 - `GL0055` reports a function with no return type whose body ends in a number literal (`fn helper() { 5 }`), naming `-> i64` or `-> f64`; a tail whose type was only its literal's default went unreported.
 - `GL0068` names the call it flags (`` `x.to_i64().unwrap()` can panic .. ``), and so do the lints for a discarded `Result`, a `panic` in `main`, an unused value, a self-assignment, a self-comparison, and a dead assignment, so two findings on different code read differently.
