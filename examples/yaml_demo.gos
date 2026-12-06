@@ -10,7 +10,7 @@
  *     gos run examples/yaml_demo.gos
  */
 
-use {std::encoding::{json, yaml}, std::errors}
+use std::encoding::{json, yaml}
 
 struct Step {
     name: String

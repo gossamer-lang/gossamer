@@ -20,11 +20,37 @@
  *     curl -i http://localhost:8080/users
  *     curl -i -X POST http://localhost:8080/users -d '{"name":"jane"}'
  *     curl -i 'http://localhost:8080/echo?msg=hi'
+ *     curl -i -X POST http://localhost:8080/echo -d 'hello'
  */
 
-use {std::env, std::http, std::http::router}
+use {std::env, std::encoding::json, std::errors, std::http, std::http::router}
 
 // --- Handlers - each is a one-job function ---
+
+struct User {
+    id: i64
+    name: String
+}
+
+struct Created {
+    created: bool
+    body: String
+}
+
+struct RequestShape {
+    method: String
+    path: String
+    query: String
+    body: String
+}
+
+/// A JSON response from an encoded body, or a 500 when encoding failed.
+fn json_response(status: i64, encoded: Result<String, errors::Error>) -> Result<http::Response, http::Error> {
+    match encoded {
+        Ok(text) => Ok(http::Response::json(status, text))
+        Err(e) => Ok(http::Response::text(500, f"encoding failed: {e}"))
+    }
+}
 
 fn index(_request: http::Request) -> Result<http::Response, http::Error> {
     Ok(http::Response::text(200, "Gossamer web server. Try /health, /users, /echo"))
@@ -35,28 +61,35 @@ fn health(_request: http::Request) -> Result<http::Response, http::Error> {
 }
 
 fn list_users(_request: http::Request) -> Result<http::Response, http::Error> {
-    Ok(http::Response::json(200, "[{\"id\":1,\"name\":\"ada\"},{\"id\":2,\"name\":\"grace\"}]"))
+    json_response(200, json::encode(#[User { id: 1, name: "ada" }, User { id: 2, name: "grace" }]))
 }
 
 fn create_user(request: http::Request) -> Result<http::Response, http::Error> {
-    Ok(http::Response::json(201, f"{{\"created\":true,\"body\":\"{request.body}\"}}"))
+    json_response(201, json::encode(Created { created: true, body: request.body }))
 }
 
-// Echoes the full request shape back as JSON. The integration
-// test (crates/gossamer-cli/tests/cli.rs) hits this endpoint.
+// Echoes the request back as JSON, for GET and POST alike. The integration
+// test (crates/gossamer-cli/tests/cli/examples_docs.rs) hits this endpoint.
 fn echo(request: http::Request) -> Result<http::Response, http::Error> {
-    let method = &request.method
-    let path = &request.path
-    let query = &request.query
-    let body = &request.body
-    Ok(http::Response::json(200
-        f"{{\"method\":\"{method}\",\"path\":\"{path}\",\"query\":\"{query}\",\"body\":\"{body}\"}}"))
+    let shape = RequestShape {
+        method: request.method
+        path: request.path
+        query: request.query
+        body: request.body
+    }
+    json_response(200, json::encode(shape))
 }
 
 fn main() -> Result<(), http::Error> {
     let server = http::Server::new()
     server.listen(env::args().first().unwrap_or("0.0.0.0:8080"))?
     println(f"listening on {server.addr()}")
-    router::Router::new().get("/", index).get("/health", health).get("/users", list_users).post("/users", create_user).get("/echo", echo)
-        |> |v| server.serve(v)
+    let routes = router::Router::new()
+        .get("/", index)
+        .get("/health", health)
+        .get("/users", list_users)
+        .post("/users", create_user)
+        .get("/echo", echo)
+        .post("/echo", echo)
+    server.serve(routes)
 }

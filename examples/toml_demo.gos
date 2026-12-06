@@ -10,7 +10,7 @@
  *     gos run examples/toml_demo.gos
  */
 
-use {std::encoding::{json, toml}, std::errors}
+use std::encoding::{json, toml}
 
 struct Database {
     url: String

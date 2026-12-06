@@ -410,6 +410,8 @@ pub(crate) fn run_with_opts(opts: TestOpts) -> Result<()> {
     let mut discovered: Vec<(PathBuf, TestSpec)> = Vec::new();
     let mut records: Vec<TestRecord> = Vec::new();
     let mut load_errors: Vec<String> = Vec::new();
+    // A file that failed to load is reported as such, not as one with no tests.
+    let mut unloaded: Vec<&PathBuf> = Vec::new();
     for file in &files {
         let tests = match discover_tests(file) {
             Ok(names) => names,
@@ -421,6 +423,7 @@ pub(crate) fn run_with_opts(opts: TestOpts) -> Result<()> {
                 // refusal explicitly.
                 eprintln!("error: {err}");
                 load_errors.push(format!("{}: {err}", file.display()));
+                unloaded.push(file);
                 continue;
             }
         };
@@ -449,6 +452,7 @@ pub(crate) fn run_with_opts(opts: TestOpts) -> Result<()> {
             if let Err(err) = validate_test_file(file) {
                 eprintln!("error: {err}");
                 load_errors.push(format!("{}: {err}", file.display()));
+                unloaded.push(file);
                 continue;
             }
         }
@@ -613,6 +617,7 @@ pub(crate) fn run_with_opts(opts: TestOpts) -> Result<()> {
     let empty_files = u32::try_from(
         files
             .iter()
+            .filter(|f| !unloaded.contains(f))
             .filter(|f| !records.iter().any(|r| r.file == f.to_string_lossy()))
             .count(),
     )

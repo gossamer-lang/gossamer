@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.89.2 - Lint fixes and refreshed examples
+
+- `GL0081`: a type written `str` is reported, since `String` is the one string type. `gos check --fix` writes `String`.
+- Lint messages quote code as you wrote it. An f-string showed as internal calls such as `panic(__concat(e))`.
+- `GL0017` no longer reports a `let ... else` followed by its binding, which has no shorter form.
+- `GL0008` no longer reports a `[weak x]` capture list as hiding the outer `x`.
+- `gos test` counts a file that fails to load as failed to load, not also as a file with no tests.
+- The examples use typed JSON, `std::lifecycle`, `assert` and `assert_eq`, and current std APIs, build no JSON by hand, and run without warnings. `http_client.gos` and `web_server.gos` agree on `POST /echo`, and the examples README lists every example.
+
 ## 0.89.1 - Faster copies, smaller vectors, and faster sorts
 
 - Linux x86_64 release builds copy and fill 65 to 2048 bytes with vector instructions, as fast as glibc.

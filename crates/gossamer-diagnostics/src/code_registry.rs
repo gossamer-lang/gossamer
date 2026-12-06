@@ -488,6 +488,11 @@ pub const REGISTRY: &[(&str, &str)] = &[
             reported.",
     ),
     (
+        "GL0081",
+        "A type written `str`. Gossamer has one string type, `String`, and\n\
+            `str` is another name for it. `gos check --fix` writes `String`.",
+    ),
+    (
         "GM0001",
         "Generic monomorphization received a type substitution that the\n\
                      compiler does not yet support - typically a generic parameter\n\

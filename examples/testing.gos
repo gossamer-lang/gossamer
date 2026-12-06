@@ -1,9 +1,10 @@
 /*
  * Unit testing / test framework basics.
  *
- * Gossamer recognises `#[test]`-annotated functions. `gos test`
- * discovers them, runs each, and reports pass/fail counts.
- * Assertions throw panics; a panicking test fails.
+ * `gos test` finds every `#[test]` function, runs it, and reports the
+ * counts. `assert` and `assert_eq` stop a test at its first failure. A
+ * test that answers `Result` fails when it returns `Err`, so `?` works in
+ * it. `std::testing` adds checks that render a diff on failure.
  *
  * Run:
  *     gos test examples/testing.gos
@@ -12,15 +13,15 @@
  *     gos test examples/
  */
 
-use std::errors
+use std::{errors, strconv}
 
 // The code under test. A tiny pure function.
-fn fibonacci(n: u64) -> u64 {
+fn fibonacci(n: i64) -> i64 {
     if n < 2 {
         return n
     }
-    let mut a: u64 = 0
-    let mut b: u64 = 1
+    let mut a = 0
+    let mut b = 1
     for _ in 1..n {
         let next = a + b
         a = b
@@ -29,13 +30,12 @@ fn fibonacci(n: u64) -> u64 {
     b
 }
 
-// A fallible helper used below to show `check_ok` integration.
+// A fallible helper for the tests below.
 fn parse_sequence(text: String) -> Result<Vec<u64>, errors::Error> {
     let mut out: Vec<u64> = #[]
     for piece in text.split(',') {
         let trimmed = piece.trim()
-        let n: u64 = trimmed.to_i64()
-            .ok_or_else(|| errors::new(f"bad number: {trimmed}"))? as u64
+        let n = strconv::parse_u64(trimmed).map_err(|e| errors::wrap(e, f"bad number: {trimmed}"))?
         out.push(n)
     }
     Ok(out)
@@ -47,45 +47,29 @@ mod tests {
 
     #[test]
     fn fibonacci_matches_first_ten_terms() {
-        /* `testing::check_eq` records the assertion with the test
-         * runner; no `.expect()` is needed for `gos test` to see a
-         * failure. Propagate with `?` only when a later assertion
-         * depends on this one passing. */
         let expected = #[0, 1, 1, 2, 3, 5, 8, 13, 21, 34]
-        for i in 0..10 {
-            let got = super::fibonacci(i as u64)
-            let want = expected[i]
-            let _ = testing::check_eq(got, want, f"fib({i})")
+        for (i, want) in expected.iter().enumerate() {
+            assert_eq(super::fibonacci(i), want, f"fib({i})")
         }
     }
 
     #[test]
     fn fibonacci_handles_big_input() {
-        let _ = testing::check(super::fibonacci(50) > 0, "50th fibonacci term is positive")
+        assert(super::fibonacci(50) > 0)
     }
 
     #[test]
-    fn parse_sequence_happy_path() {
-        /* `check_ok` keeps the unwrapping path because subsequent
-         * assertions inspect `values`. */
-        let values = testing::check_ok(
-            super::parse_sequence("1, 2, 3, 5")
-            "parse happy path"
-        ).expect("parse failed")
-        let _ = testing::check_eq(values.len(), 4, "parsed length matches input")
+    fn parse_sequence_happy_path() -> Result<(), errors::Error> {
+        let values = super::parse_sequence("1, 2, 3, 5")?
+        testing::check_eq(values, #[1, 2, 3, 5], "parsed values")?
+        Ok(())
     }
 
     #[test]
     fn parse_sequence_reports_bad_input() {
-        let result = super::parse_sequence("1, nope, 3")
-        match result {
-            Ok(_) => panic("expected failure")
-            Err(e) => {
-                let _ = testing::check(
-                    e.message().contains("bad number")
-                    "error surfaces the bad input"
-                ).expect("wrong message")
-            }
+        match super::parse_sequence("1, nope, 3") {
+            Ok(values) => panic(f"expected an error, parsed {values}")
+            Err(e) => assert(e.message().contains("bad number"), "error names the bad input")
         }
     }
 }
@@ -93,5 +77,5 @@ mod tests {
 // When run directly (not via `gos test`), demonstrate the
 // function so the example is still useful.
 for i in 0..8 {
-    println(f"fib({i}) = {fibonacci(i as u64)}")
+    println(f"fib({i}) = {fibonacci(i)}")
 }

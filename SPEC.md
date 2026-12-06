@@ -1380,7 +1380,7 @@ names it, or from an explicit turbofish (`zeros::<4>()`), and a call that
 gives it neither reports `GT0088`. A caller's own const parameter may
 supply a callee's (`fn outer<const M: usize>(xs: [i64; M]) -> i64 {
 sum(xs) }`). Inside the body `N` is a value of its declared type
-(`N as i64`) and a repeat count (`[0; N]`); the body may iterate the
+(`N`) and a repeat count (`[0; N]`); the body may iterate the
 parameter and read `xs.len()`, and a function may take more than one const
 parameter (`<const N: usize, const M: usize>`). A `-> [T; N]` result is a
 fixed `[T; k]` array at the call site.

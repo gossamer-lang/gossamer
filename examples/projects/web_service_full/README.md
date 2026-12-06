@@ -4,18 +4,17 @@ A complete, runnable HTTP service that exercises the production-stack
 shape end to end and behaves identically on every tier (bytecode VM,
 Cranelift JIT, LLVM AOT):
 
-- HTTP routing with path parameters via `std::http::router`
-- A notes API in CRUD shape (`GET`/`POST`/`DELETE`)
-- Structured JSON logging via `std::slog`
-- Signal-driven graceful shutdown via `std::os::signal`
-- Server-side HTML rendering (HTML-escaped) for the browser view
+- Routing with path parameters (`std::http::router`)
+- A JSON API over typed structs (`std::encoding::json`)
+- An HTML page from `src/notes.html`, embedded at build time and escaped by
+  context (`std::html::template`)
+- Structured JSON logging (`std::slog`)
+- Readiness and graceful shutdown on `SIGINT` / `SIGTERM` (`std::lifecycle`)
 
-The notes "store" is an in-memory seeded dataset. The language ships
-no in-the-box SQL driver - a driver is wired per project through the
-`[rust-bindings]` mechanism - so this example keeps the data in
-process to stay self-contained and runnable everywhere. Reads come
-from the seed; create/delete return the operation result the way a
-REST front end does.
+The notes live in a seeded in-memory list so the example runs anywhere. A
+real service would keep them in a database through `std::database::sql`.
+Reads come from the seed; create and delete answer the way a REST front end
+does.
 
 ## Endpoints
 
@@ -34,8 +33,8 @@ handler with `r.path_int("id") -> Option<i64>`.
 ## Running
 
 ```
-gos                    # bytecode VM
-gos build --release && ./web_service_full
+gos run src/main.gos            # VM and JIT
+gos run --native src/main.gos   # native build
 
 curl -i http://localhost:8080/health
 curl -i http://localhost:8080/notes
@@ -45,9 +44,8 @@ curl -i -X DELETE http://localhost:8080/notes/2
 curl -i http://localhost:8080/notes.html
 ```
 
-Structured logs are written to stderr as one JSON object per line.
-Press Ctrl-C (or send `SIGTERM`) to trigger the graceful-shutdown
-coordinator, which logs and exits cleanly.
+Structured logs go to stderr, one JSON object per line. Ctrl-C or `SIGTERM`
+logs the shutdown and exits cleanly.
 
 ## Testing
 
@@ -55,5 +53,5 @@ coordinator, which logs and exits cleanly.
 gos test
 ```
 
-The unit tests cover the seed lookup, the JSON encoder, the HTML
-escaper, and the request-body parser without binding a socket.
+The unit tests cover the seed lookup, JSON encoding and decoding, and the
+HTML page's escaping, without binding a socket.

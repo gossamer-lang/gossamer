@@ -14,7 +14,7 @@ fn above_threshold(v: f64) -> bool {
     v > THRESHOLD
 }
 
-fn greet(name: str) -> String {
+fn greet(name: String) -> String {
     format("{}, {}!", GREETING, name)
 }
 

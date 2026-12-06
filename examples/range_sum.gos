@@ -7,7 +7,7 @@
  */
 
 fn sum(xs: [i64]) -> i64 {
-    xs.sum_by(|n: i64| n)
+    xs.sum()
 }
 
 fn product(xs: [i64]) -> i64 {

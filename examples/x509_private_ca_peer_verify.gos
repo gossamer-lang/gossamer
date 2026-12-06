@@ -5,6 +5,27 @@
  * source-level check applies the same private roots, DNS/IP hostname, and
  * CRL policy before accepting that peer. Keep CRLs current: an absent,
  * malformed, expired, or incomplete CRL set is rejected.
+ *
+ * Run it in a directory holding the three files it reads. To make them with
+ * OpenSSL (a CA, a server certificate it signs, and the CA's empty CRL):
+ *
+ *     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+ *       -days 365 -subj "/CN=Example Private CA" -keyout ca.key \
+ *       -out private-roots.pem -addext "basicConstraints=critical,CA:TRUE" \
+ *       -addext "keyUsage=critical,keyCertSign,cRLSign"
+ *     openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+ *       -subj "/CN=api.internal.example" -keyout peer.key -out peer.csr
+ *     printf "subjectAltName=DNS:api.internal.example\nextendedKeyUsage=serverAuth\n" > peer.ext
+ *     openssl x509 -req -in peer.csr -CA private-roots.pem -CAkey ca.key \
+ *       -CAcreateserial -days 90 -extfile peer.ext -out peer-chain.pem
+ *     mkdir db && touch db/index.txt && echo 1000 > db/crlnumber
+ *     printf "[ca]\ndefault_ca = local\n[local]\ndatabase = db/index.txt\ncrlnumber = db/crlnumber\ndefault_md = sha256\ndefault_crl_days = 30\n" > ca.cnf
+ *     openssl ca -config ca.cnf -gencrl -keyfile ca.key -cert private-roots.pem \
+ *       -out private-ca.crl.pem
+ *     gos run x509_private_ca_peer_verify.gos
+ *
+ * After `openssl ca -config ca.cnf -keyfile ca.key -cert private-roots.pem
+ * -revoke peer-chain.pem` and a fresh CRL, the same run reports `Revoked`.
  */
 
 use std::{crypto, errors, fs}

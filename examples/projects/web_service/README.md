@@ -3,10 +3,9 @@
 A small multi-endpoint HTTP service laid out as a real Gossamer
 project (with a `project.toml`). Demonstrates:
 
-- An `http::Handler` impl that dispatches on `request.path()`.
-- Pure render helpers for each route - directly unit-testable
-  without spinning up a real socket.
-- `#[cfg(test)] mod tests` exercising every endpoint helper.
+- An `http::Handler` impl that dispatches on `request.path`.
+- Typed JSON bodies through `json::encode`.
+- `#[cfg(test)] mod tests` checking the bodies without a socket.
 
 ## Layout
 
@@ -15,7 +14,7 @@ web_service/
 ├── project.toml
 ├── README.md
 └── src/
-    └── main.gos     server bootstrap, routes, render helpers, tests
+    └── main.gos     server bootstrap, routes, JSON bodies, tests
 ```
 
 ## Run
