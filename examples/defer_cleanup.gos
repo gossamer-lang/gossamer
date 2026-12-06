@@ -41,7 +41,6 @@ per_iteration()
 
 #[cfg(test)]
 mod tests {
-    use std::testing
 
     #[test]
     fn defers_run_lifo_at_block_exit() {
@@ -53,8 +52,8 @@ mod tests {
             order.push(9) // runs immediately, inside the block
         }
         // Block exit ran the defers LIFO: [0, 9, 2, 1].
-        let _ = testing::check(order.len() == 4, "all four pushes recorded")
-        let _ = testing::check(
+        assert(order.len() == 4, "all four pushes recorded")
+        assert(
             order[0] == 0 && order[1] == 9 && order[2] == 2 && order[3] == 1
             "LIFO defer order at block exit"
         )
@@ -62,7 +61,7 @@ mod tests {
 
     #[test]
     fn defer_runs_on_early_return() {
-        let _ = testing::check(super::early_return(false) == 0, "early return still returns 0")
-        let _ = testing::check(super::early_return(true) == 42, "open path returns 42")
+        assert(super::early_return(false) == 0, "early return still returns 0")
+        assert(super::early_return(true) == 42, "open path returns 42")
     }
 }

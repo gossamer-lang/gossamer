@@ -3,13 +3,13 @@
 // same numbers on every machine.
 
 fn value(i: i64) -> i64 {
-    let mut h = i +% 2166136261
-    h = (h ^ (h >> 13)) *% 1274126177
-    (h ^ (h >> 16)) % 1000000
+    let mut h = i +% 2_166_136_261
+    h = (h ^ (h >> 13)) *% 1_274_126_177
+    (h ^ (h >> 16)) % 1_000_000
 }
 
 fn main() {
-    let xs = (0..5000000).par_map(value)
+    let xs = (0..5_000_000).par_map(value)
 
     println(f"sum: {xs.par_sum()}")
     println(f"min: {xs.par_min():?}")

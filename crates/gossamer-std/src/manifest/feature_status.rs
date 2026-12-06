@@ -14091,7 +14091,7 @@ pub const FEATURE_STATUS: &[FeatureStatus] = &[
     stable_lang("lang::impl", "Inherent and trait implementation blocks."),
     lang(
         "lang::generics",
-        "Type and const parameters on functions, impls, structs, and enums. A const parameter is a value inside the item that declares it (`N as i64`, `[0; N]`), taken from an array argument's length, a turbofish, an array field or payload, or the type the context expects.",
+        "Type and const parameters on functions, impls, structs, and enums. A const parameter is a value inside the item that declares it (`N`, `[0; N]`), taken from an array argument's length, a turbofish, an array field or payload, or the type the context expects.",
     ),
     stable_lang(
         "lang::wrapping_arithmetic",

@@ -9,7 +9,7 @@
  * original bytes back.
  */
 
-use {std::encoding, std::errors}
+use std::encoding
 
 let data = "Hello, Gossamer!"
 

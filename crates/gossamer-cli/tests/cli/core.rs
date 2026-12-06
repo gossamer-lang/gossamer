@@ -2300,3 +2300,20 @@ fn windows_subsystem_decides_the_pe_subsystem() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn gos_test_counts_a_file_that_fails_to_load_as_unloaded_not_empty() {
+    let file = common::source_file(
+        "fn f() -> u64 {\n    let n: i64 = 1\n    n\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert_eq(super::f(), 1) }\n}\n",
+    );
+    let out = Command::new(gos_bin())
+        .arg("test")
+        .arg(&file)
+        .output()
+        .expect("spawn gos test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a file that fails to load fails the run");
+    assert!(stdout.contains("0 with no tests"), "stdout: {stdout}");
+    assert!(stderr.contains("1 file failed to load"), "stderr: {stderr}");
+}

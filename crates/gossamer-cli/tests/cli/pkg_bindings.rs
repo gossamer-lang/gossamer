@@ -311,7 +311,7 @@ fn test_subcommand_with_no_args_walks_up_to_project_toml() {
 #[test]
 fn examples_web_service_project_tests_all_pass() {
     // The `examples/projects/web_service` project is the canonical
-    // multi-endpoint Gossamer service. Its render-helper unit tests
+    // multi-endpoint Gossamer service. Its JSON-body unit tests
     // double as a smoke test that `gos test` (no args) discovers and
     // runs the project's full `src/` tree.
     let project = examples_dir().join("projects").join("web_service");
@@ -333,12 +333,9 @@ fn examples_web_service_project_tests_all_pass() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     for tname in [
-        "health_returns_ok",
-        "users_returns_json_list_with_known_names",
-        "echo_wraps_query_in_json",
-        "echo_handles_empty_query",
-        "classify_routes_known_paths",
-        "classify_falls_back_to_not_found",
+        "users_encode_as_a_json_list",
+        "echo_wraps_the_query",
+        "echo_escapes_quotes",
     ] {
         assert!(
             stdout.contains(tname),
@@ -346,7 +343,7 @@ fn examples_web_service_project_tests_all_pass() {
         );
     }
     assert!(
-        stdout.contains("6 passed") && stdout.contains("0 failed"),
+        stdout.contains("3 passed") && stdout.contains("0 failed"),
         "expected full pass tally; stdout was:\n{stdout}"
     );
 }

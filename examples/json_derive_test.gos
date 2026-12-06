@@ -1,4 +1,9 @@
-use {std::encoding::json, std::errors}
+/*
+ * Typed JSON in a few lines: any struct encodes with `json::encode` and
+ * decodes with `json::decode::<T>`, with no derive to write.
+ */
+
+use std::encoding::json
 
 struct Config { port: i64, host: String, active: bool }
 

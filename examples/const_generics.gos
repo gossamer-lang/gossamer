@@ -1,7 +1,7 @@
 // Const generics in Gossamer.
 //
 // A `const N: usize` parameter is a value inside the item that declares it:
-// a function reads it (`N as i64`), builds a `[T; N]` from it (`[0; N]`), and
+// a function reads it (`N`), builds a `[T; N]` from it (`[0; N]`), and
 // takes it from an array argument's length or from a turbofish
 // (`zeros::<4>()`). A struct or an enum may take one too, a literal takes it
 // from the array field or payload that names it, and a method reads it.
@@ -23,7 +23,7 @@ fn zeros<const N: usize>() -> [i64; N] {
 }
 
 fn describe<const N: usize>(xs: [i64; N]) -> String {
-    f"{N as i64} values summing to {sum(xs)}"
+    f"{xs.len()} values summing to {sum(xs)}"
 }
 
 struct Ring<const N: usize> {
@@ -31,12 +31,12 @@ struct Ring<const N: usize> {
     head: i64
 
     fn capacity(&self) -> i64 {
-        N as i64
+        self.items.len()
     }
 
     fn push(&mut self, value: i64) {
         self.items[self.head] = value
-        self.head = (self.head + 1) % (N as i64)
+        self.head = (self.head + 1) % self.items.len()
     }
 }
 
