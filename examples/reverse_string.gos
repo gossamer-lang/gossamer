@@ -1,34 +1,31 @@
 /*
- * String reversal - by byte index.
+ * String reversal.
  *
- * Walks the input from the back, appending each byte to a new
- * `String`. The reversal helper returns a fresh value; the
- * caller binds with `let`. Works correctly for ASCII; for
- * multi-byte UTF-8 the byte-level reversal would shred glyphs,
- * so the doc strings call that out.
+ * `s.chars().rev()` walks a string's Unicode scalars from the back. A scalar
+ * is not always one visible character: a thumbs-up with a skin tone is two,
+ * and reversing scalars swaps them. Text a person reads is reversed by
+ * grapheme, with `unicode::graphemes`.
  */
 
-// Returns the rev sequence of byte codes. Treats input
-// as bytes - multi-byte UTF-8 would be split mid-codepoint.
-fn reverse_bytes(text: String) -> Vec<i64> {
-    text.as_bytes().iter().rev().map(|b| b as i64).collect()
+use std::unicode
+
+fn reverse(text: String) -> String {
+    text.chars().rev().collect()
+}
+
+fn reverse_graphemes(text: String) -> String {
+    unicode::graphemes(text).iter().rev().collect().join("")
 }
 
 fn is_palindrome(text: String) -> bool {
-    let bytes = text.as_bytes()
-    let n = bytes.len()
-    for i in 0..n / 2 {
-        if bytes[i] != bytes[n - 1 - i] { return false }
-    }
-    true
+    text == reverse(text)
 }
 
-let inputs = #["hello", "racecar", "Gossamer", "level"]
-for s in inputs {
-    let rev = reverse_bytes(s)
-    let label = if is_palindrome(s) { "palindrome" } else { "not palindrome" }
-    println(f"{s} rev-bytes={rev.len()} ({label})")
-    print("  codes:")
-    rev.for_each(|code: i64| print(f" {code}"))
-    println()
+for s in #["hello", "racecar", "Gossamer", "level", "héllo"] {
+    let label = if is_palindrome(s) { "palindrome" } else { "not a palindrome" }
+    println(f"{s} -> {reverse(s)} ({label})")
 }
+
+let thumbs = "ok 👍🏽"
+println(f"by scalar:   {reverse(thumbs)}")
+println(f"by grapheme: {reverse_graphemes(thumbs)}")

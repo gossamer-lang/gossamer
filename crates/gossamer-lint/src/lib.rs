@@ -209,6 +209,7 @@ pub const DAY_ONE_LINTS: &[&str] = &[
     "qualified_method_call",
     "counter_insert",
     "field_shorthand",
+    "str_type",
     "split_imports",
     "removed_std_item",
     // Type-aware: reported from the checked program through [`leveled`].
@@ -492,6 +493,7 @@ pub fn lint_code(id: &str) -> Code {
         "qualified_method_call" => Code("GL0075"),
         "counter_insert" => Code("GL0076"),
         "field_shorthand" => Code("GL0077"),
+        "str_type" => Code("GL0081"),
         "split_imports" => Code("GL0078"),
         "removed_std_item" => Code("GL0079"),
         "panic_under_lock" => Code("GL0080"),

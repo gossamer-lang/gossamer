@@ -22,7 +22,7 @@ fn shift_byte(b: i64, key: i64) -> i64 {
 }
 
 fn shift_codes(codes: [i64], key: i64) -> Vec<i64> {
-    codes.map(|c: i64| shift_byte(c, key))
+    codes.map(|c| shift_byte(c, key))
 }
 
 // "Hello, world!" as ASCII codes.

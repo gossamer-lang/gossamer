@@ -1,15 +1,20 @@
-use {std::{errors, image}, std::image::{Image, Rgba}}
+/*
+ * Images with std::image: build one, encode it as PNG and JPEG, and decode
+ * each back.
+ */
 
-fn png_width() -> Result<i64, errors::Error> {
+use std::{errors, image, image::{Image, Rgba}}
+
+fn main() -> Result<(), errors::Error> {
     let mut source = Image::filled(2, 1, Rgba { r: 255, g: 0, b: 0, a: 255 })?
     source.set_pixel(1, 0, Rgba { r: 0, g: 255, b: 0, a: 255 })
-    let decoded = image::decode(source.encode_png()?)?
-    Ok(decoded.width())
+    let Some(pixel) = source.pixel(1, 0) else {
+        return Err(errors::new("no pixel at (1, 0)"))
+    }
+    println(f"pixel (1, 0): {pixel}")
+    let png = image::decode(source.encode_png()?)?
+    println(f"PNG: {png.width()}x{png.height()}")
+    let jpeg = image::decode(source.encode_jpeg(quality: 90)?)?
+    println(f"JPEG: {jpeg.width()}x{jpeg.height()}")
+    Ok(())
 }
-
-println(png_width().unwrap())
-println(png_width().unwrap())
-let mut source = Image::filled(2, 1, Rgba { r: 255, g: 0, b: 0, a: 255 }).unwrap()
-source.set_pixel(1, 0, Rgba { r: 0, g: 255, b: 0, a: 255 })
-println(source.pixel(1, 0).unwrap())
-println(image::decode(source.encode_jpeg(quality: 90).unwrap()).unwrap().height())

@@ -756,3 +756,49 @@ fn unwrap_findings_name_the_expression_they_flag() {
         ]
     );
 }
+
+#[test]
+fn let_and_return_leaves_a_let_else_alone() {
+    let diags = lint(
+        "fn port(text: String) -> i64 {\n let Some(n) = text.to_i64() else {\n return 80\n }\n n\n}\n",
+    );
+    assert!(!has_code(&diags, "GL0017"), "{:?}", diags_codes(&diags));
+}
+
+#[test]
+fn let_and_return_fires_on_a_plain_let() {
+    let diags = lint("fn f() -> i64 {\n let n = 5i64\n n\n}\n");
+    assert!(has_code(&diags, "GL0017"), "{:?}", diags_codes(&diags));
+}
+
+#[test]
+fn lint_messages_quote_an_f_string_as_written() {
+    let diags = lint("fn main() {\n let e = 1i64\n panic(f\"{e}\")\n}\n");
+    let message = diags
+        .iter()
+        .find(|d| d.code.as_str() == "GL0011")
+        .map(|d| d.title.clone())
+        .unwrap_or_default();
+    assert!(message.contains("panic(f\"{e}\")"), "{message}");
+    assert!(!message.contains("__concat"), "{message}");
+}
+
+#[test]
+fn str_type_fires_on_a_type_written_str() {
+    let diags = lint("fn f(x: str) -> String {\n x\n}\n");
+    assert!(has_code(&diags, "GL0081"), "{:?}", diags_codes(&diags));
+}
+
+#[test]
+fn str_type_leaves_a_declared_str_alone() {
+    let diags = lint("struct str {}\n\nfn f(x: str) -> str {\n x\n}\n");
+    assert!(!has_code(&diags, "GL0081"), "{:?}", diags_codes(&diags));
+}
+
+#[test]
+fn shadowed_binding_leaves_a_weak_capture_list_alone() {
+    let diags = lint(
+        "struct B {\n n: i64\n f: Option<Fn() -> i64> = None\n}\n\nfn main() {\n let mut b = B { n: 3 }\n b.f = Some([weak b] || match b {\n Some(x) => x.n\n None => 0\n })\n}\n",
+    );
+    assert!(!has_code(&diags, "GL0008"), "{:?}", diags_codes(&diags));
+}

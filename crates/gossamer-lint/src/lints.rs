@@ -33,7 +33,7 @@ pub(crate) fn run_lint(id: &str, sf: &SourceFile, src: &str) -> Vec<Finding> {
     }
     match id {
         "unused_variable" => lint_unused_variable(sf),
-        "unwrap_used" => lint_unwrap_used(sf),
+        "unwrap_used" => lint_unwrap_used(sf, src),
         "unused_import" => lint_unused_import(sf),
         "unused_mut_variable" => lint_unused_mut_variable(sf),
         "needless_return" => lint_needless_return(sf),
@@ -41,15 +41,15 @@ pub(crate) fn run_lint(id: &str, sf: &SourceFile, src: &str) -> Vec<Finding> {
         "comparison_to_bool_literal" => lint_bool_cmp(sf),
         "single_match" => lint_single_match(sf),
         "shadowed_binding" => lint_shadowed_binding(sf),
-        "unchecked_result" => lint_unchecked_result(sf),
+        "unchecked_result" => lint_unchecked_result(sf, src),
         "empty_block" => lint_empty_block(sf),
-        "panic_in_main" => lint_panic_in_main(sf),
+        "panic_in_main" => lint_panic_in_main(sf, src),
         "redundant_clone" => lint_redundant_clone(sf),
         "double_negation" => lint_double_negation(sf),
-        "self_assignment" => lint_self_assignment(sf),
+        "self_assignment" => lint_self_assignment(sf, src),
         "todo_macro" => lint_todo_macro(sf, src),
         "i64_only_container_family" => lint_i64_only_container_family(sf),
-        "no_effect_statement" => lint_no_effect_statement(sf),
+        "no_effect_statement" => lint_no_effect_statement(sf, src),
         "restated_field_default" => crate::type_forms::restated_defaults(sf, src)
             .into_iter()
             .map(|found| {
@@ -794,9 +794,7 @@ impl gossamer_ast::visitor::Visitor for NestedShadows<'_> {
         if let StmtKind::Let { pattern, init, .. } = &stmt.kind
             && let Some((name, span, mutability)) = ident_name(pattern)
         {
-            let rebind = init
-                .as_ref()
-                .is_some_and(|init| expr_mentions_name(init, name));
+            let rebind = init.as_ref().is_some_and(|init| derives_from(init, name));
             let enclosing = self.scopes.len().saturating_sub(1);
             let hides_mutable = self.scopes[..enclosing].iter().any(|scope| {
                 scope
@@ -821,6 +819,13 @@ impl gossamer_ast::visitor::Visitor for NestedShadows<'_> {
     }
 }
 
+/// Whether a `let NAME = init` builds the new binding from the old one:
+/// `init` reads `NAME`, or the weak reference a `[weak NAME]` capture list
+/// keeps of it, which the parser names `__weak_NAME`.
+fn derives_from(init: &Expr, name: &str) -> bool {
+    expr_mentions_name(init, name) || expr_mentions_name(init, &format!("__weak_{name}"))
+}
+
 fn lint_shadowed_binding(sf: &SourceFile) -> Vec<Finding> {
     let mut out = Vec::new();
     each_fn_body(sf, |body| {
@@ -840,9 +845,7 @@ fn lint_shadowed_binding(sf: &SourceFile) -> Vec<Finding> {
                 if let Some((name, span, _)) = ident_name(pattern) {
                     // `let s = f(s)` derives the new binding from the old
                     // one, so the shadow is the point of the statement.
-                    let rebind = init
-                        .as_ref()
-                        .is_some_and(|init| expr_mentions_name(init, name));
+                    let rebind = init.as_ref().is_some_and(|init| derives_from(init, name));
                     if seen.contains_key(name) {
                         if !rebind {
                             out.push((
@@ -861,7 +864,7 @@ fn lint_shadowed_binding(sf: &SourceFile) -> Vec<Finding> {
     out
 }
 
-fn lint_unchecked_result(sf: &SourceFile) -> Vec<Finding> {
+fn lint_unchecked_result(sf: &SourceFile, src: &str) -> Vec<Finding> {
     let mut out = Vec::new();
     each_fn_body(sf, |body| {
         let Some(block) = as_block(body) else {
@@ -877,7 +880,10 @@ fn lint_unchecked_result(sf: &SourceFile) -> Vec<Finding> {
                 if matches!(&pattern.kind, PatternKind::Wildcard) && returns_result(init) {
                     out.push((
                         stmt.span,
-                        format!("`Result` of `{}` discarded with `let _`", quoted_expr(init)),
+                        format!(
+                            "`Result` of `{}` discarded with `let _`",
+                            quoted_expr(init, src)
+                        ),
                         Some("handle the `Err` explicitly or propagate with `?`".to_string()),
                     ));
                 }
@@ -943,7 +949,7 @@ fn lint_empty_block(sf: &SourceFile) -> Vec<Finding> {
     out
 }
 
-fn lint_panic_in_main(sf: &SourceFile) -> Vec<Finding> {
+fn lint_panic_in_main(sf: &SourceFile, src: &str) -> Vec<Finding> {
     let mut out = Vec::new();
     for item in &sf.items {
         if let ItemKind::Fn(decl) = &item.kind {
@@ -973,7 +979,7 @@ fn lint_panic_in_main(sf: &SourceFile) -> Vec<Finding> {
                                     expr.span,
                                     format!(
                                         "`{}` inside `main` aborts without a clean exit code",
-                                        quoted_expr(expr)
+                                        quoted_expr(expr, src)
                                     ),
                                     Some(
                                         "return a `Result` or use `std::process::exit`".to_string(),
@@ -991,7 +997,7 @@ fn lint_panic_in_main(sf: &SourceFile) -> Vec<Finding> {
 
 /// Flags `.unwrap()` calls because the syntax-only lint pass cannot prove
 /// that an `Option` is `Some` or a `Result` is `Ok` at the call site.
-fn lint_unwrap_used(sf: &SourceFile) -> Vec<Finding> {
+fn lint_unwrap_used(sf: &SourceFile, src: &str) -> Vec<Finding> {
     let mut out = Vec::new();
     each_fn_body(sf, |body| {
         walk_expr(body, &mut |expr| {
@@ -1003,7 +1009,7 @@ fn lint_unwrap_used(sf: &SourceFile) -> Vec<Finding> {
                     expr.span,
                     format!(
                         "`{}` can panic when the value is `None` or `Err`",
-                        quoted_expr(expr)
+                        quoted_expr(expr, src)
                     ),
                     Some(
                         "handle the missing value or error with `match`, `if let`, or `?`; \
@@ -1019,11 +1025,21 @@ fn lint_unwrap_used(sf: &SourceFile) -> Vec<Finding> {
 
 /// `expr` as a message quotes it: its source spelling, shortened from the
 /// front when long, so two findings on one line kind tell their sites apart.
-pub(crate) fn quoted_expr(expr: &Expr) -> String {
+/// `expr` as the source spells it, on one line and cut to its last 60
+/// characters. The parser lowers some forms (an f-string becomes internal
+/// calls), so the source text, not a reprint of the tree, is what the user
+/// recognises; a span outside `src` falls back to the reprint.
+pub(crate) fn quoted_expr(expr: &Expr, src: &str) -> String {
     const LONGEST: usize = 60;
-    let mut printer = gossamer_ast::Printer::new();
-    printer.print_expr(expr);
-    let text = printer.finish();
+    let written = src.get(expr.span.start as usize..expr.span.end as usize);
+    let text = match written {
+        Some(text) if !text.trim().is_empty() => text.to_string(),
+        _ => {
+            let mut printer = gossamer_ast::Printer::new();
+            printer.print_expr(expr);
+            printer.finish()
+        }
+    };
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= LONGEST {
@@ -1099,7 +1115,7 @@ fn lint_double_negation(sf: &SourceFile) -> Vec<Finding> {
     out
 }
 
-fn lint_self_assignment(sf: &SourceFile) -> Vec<Finding> {
+fn lint_self_assignment(sf: &SourceFile, src: &str) -> Vec<Finding> {
     let mut out = Vec::new();
     each_fn_body(sf, |body| {
         walk_expr(body, &mut |expr| {
@@ -1112,7 +1128,10 @@ fn lint_self_assignment(sf: &SourceFile) -> Vec<Finding> {
                 if path_eq(place, value) {
                     out.push((
                         expr.span,
-                        format!("assigning `{}` to itself is a no-op", quoted_expr(place)),
+                        format!(
+                            "assigning `{}` to itself is a no-op",
+                            quoted_expr(place, src)
+                        ),
                         Some("remove the statement".to_string()),
                     ));
                 }
@@ -1127,7 +1146,7 @@ fn lint_self_assignment(sf: &SourceFile) -> Vec<Finding> {
 /// A newline followed by `-`, `*` or `&` starts a new statement, so a
 /// continuation the writer meant as part of the line above becomes a
 /// stand-alone expression whose value nothing reads.
-fn lint_no_effect_statement(sf: &SourceFile) -> Vec<Finding> {
+fn lint_no_effect_statement(sf: &SourceFile, src: &str) -> Vec<Finding> {
     let mut out = Vec::new();
     each_fn_body(sf, |body| {
         walk_expr(body, &mut |expr| {
@@ -1145,7 +1164,7 @@ fn lint_no_effect_statement(sf: &SourceFile) -> Vec<Finding> {
                 if computes_without_effect(expr) {
                     out.push((
                         expr.span,
-                        format!("the value of `{}` is not used", quoted_expr(expr)),
+                        format!("the value of `{}` is not used", quoted_expr(expr, src)),
                         Some("bind it, or join it to the line above".to_string()),
                     ));
                 }
@@ -1353,6 +1372,13 @@ fn lint_bool_literal_in_condition(sf: &SourceFile) -> Vec<Finding> {
     out
 }
 
+/// Whether a `let` is the parser's lowering of `let PAT = e else { .. }`: its
+/// initializer is the generated `match`, which carries the written pattern's
+/// span, while a written initializer always lies apart from its pattern.
+fn is_let_else_desugar(pattern: &Pattern, init: &Expr) -> bool {
+    matches!(init.kind, ExprKind::Match { .. }) && init.span == pattern.span
+}
+
 fn lint_let_and_return(sf: &SourceFile) -> Vec<Finding> {
     let mut out = Vec::new();
     each_fn_body(sf, |body| {
@@ -1369,9 +1395,15 @@ fn lint_let_and_return(sf: &SourceFile) -> Vec<Finding> {
             let Some(last) = block.stmts.last() else {
                 return;
             };
-            let StmtKind::Let { pattern, .. } = &last.kind else {
+            let StmtKind::Let { pattern, init, .. } = &last.kind else {
                 return;
             };
+            if init
+                .as_deref()
+                .is_some_and(|init| is_let_else_desugar(pattern, init))
+            {
+                return;
+            }
             let PatternKind::Ident { name, .. } = &pattern.kind else {
                 return;
             };

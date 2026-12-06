@@ -22,23 +22,22 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use std::testing
     use super::add
 
     #[test]
     fn add_combines_two_positive_ints() {
-        let _ = testing::check_eq(add(2, 3), 5, "2 + 3 == 5")
+        assert_eq(add(2, 3), 5, "2 + 3 == 5")
     }
 
     #[test]
     fn add_handles_zero_identity() {
-        let _ = testing::check_eq(add(0, 42), 42, "0 + 42 == 42")
-        let _ = testing::check_eq(add(42, 0), 42, "42 + 0 == 42")
+        assert_eq(add(0, 42), 42, "0 + 42 == 42")
+        assert_eq(add(42, 0), 42, "42 + 0 == 42")
     }
 
     #[test]
     fn add_handles_negative_summands() {
-        let _ = testing::check_eq(add(-7, 7), 0, "-7 + 7 == 0")
-        let _ = testing::check_eq(add(-10, -5), -15, "-10 + -5 == -15")
+        assert_eq(add(-7, 7), 0, "-7 + 7 == 0")
+        assert_eq(add(-10, -5), -15, "-10 + -5 == -15")
     }
 }
