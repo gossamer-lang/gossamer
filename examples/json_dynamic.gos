@@ -10,7 +10,7 @@
  *     gos run examples/json_dynamic.gos
  */
 
-use {std::encoding::json, std::errors}
+use std::encoding::json
 
 let doc = json::parse("""
 {

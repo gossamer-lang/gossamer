@@ -84,6 +84,7 @@ pub(crate) fn find(id: &str, sf: &SourceFile, src: &str) -> Option<Vec<Respellin
         "qualified_method_call" => Kind::QualifiedMethodCall,
         "counter_insert" => Kind::CounterInsert,
         "field_shorthand" => Kind::FieldShorthand,
+        "str_type" => Kind::StrType,
         "split_imports" => return Some(split_imports(sf, src)),
         "removed_std_item" => Kind::RemovedStdItem,
         _ => return None,
@@ -110,6 +111,7 @@ enum Kind {
     QualifiedMethodCall,
     CounterInsert,
     FieldShorthand,
+    StrType,
     RemovedStdItem,
 }
 
@@ -783,14 +785,16 @@ impl Visitor for Finder<'_> {
             Kind::QualifiedMethodCall => self.check_qualified(expr),
             Kind::FieldShorthand => self.check_field_shorthand(expr),
             Kind::RemovedStdItem => self.check_removed(expr),
-            Kind::CounterInsert => {}
+            Kind::CounterInsert | Kind::StrType => {}
         }
         walk_expr(self, expr);
     }
 
     fn visit_type(&mut self, ty: &gossamer_ast::Type) {
-        if self.kind == Kind::RemovedStdItem {
-            self.check_removed_type(ty);
+        match self.kind {
+            Kind::RemovedStdItem => self.check_removed_type(ty),
+            Kind::StrType => self.check_str_type(ty),
+            _ => {}
         }
         walk_type(self, ty);
     }
@@ -874,6 +878,28 @@ impl Finder<'_> {
 
     /// A type written as a retired std type: `io::BufReader` in a parameter,
     /// a field, or a return type.
+    /// A type written `str`, the other name of `String`.
+    fn check_str_type(&mut self, ty: &gossamer_ast::Type) {
+        let gossamer_ast::TypeKind::Path(path) = &ty.kind else {
+            return;
+        };
+        let [segment] = path.segments.as_slice() else {
+            return;
+        };
+        if segment.name.name != "str"
+            || !segment.generics.is_empty()
+            || self.declared.contains("str")
+        {
+            return;
+        }
+        self.out.push(Respelling {
+            span: ty.span,
+            message: "`str` is another name for `String`".to_string(),
+            help: "write `String`, the one string type".to_string(),
+            replacement: Some("String".to_string()),
+        });
+    }
+
     fn check_removed_type(&mut self, ty: &gossamer_ast::Type) {
         let gossamer_ast::TypeKind::Path(path) = &ty.kind else {
             return;

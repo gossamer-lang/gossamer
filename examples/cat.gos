@@ -1,18 +1,22 @@
 /*
  * cat - concatenate files to stdout.
  *
- * Demonstrates grouped `use`, `Result` + `|>` pipeline style,
- * `result::map` for the ok-path, `result::unwrap_or_else` to
- * handle errors in the pipe, and `{name}` named-capture.
+ * Demonstrates grouped `use`, `?` inside a function that answers a
+ * `Result`, and reporting each failure without stopping the rest.
  *
  * Run:
  *     gos run examples/cat.gos examples/cat.gos
  */
 
-use std::{env, errors, fs, result}
+use std::{env, errors, fs}
 
-fn cat(f: String) -> Result<(), errors::Error> {
-    fs::read_to_string(f) |> |v| v.map(|s| print(s))
+fn cat(path: String) -> Result<(), errors::Error> {
+    print(fs::read_to_string(path)?)
+    Ok(())
 }
 
-env::args() |> |v| v.for_each(|f| cat(f) |> |v| v.unwrap_or_else(|e| eprintln(f"{f}: {e}")))
+for path in env::args() {
+    if let Err(e) = cat(path) {
+        eprintln(f"cat: {e}")
+    }
+}

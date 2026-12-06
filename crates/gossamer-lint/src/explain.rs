@@ -383,6 +383,10 @@ pub fn lint_explanation(id: &str) -> Option<&'static str> {
             written twice: `Point { x: x, y: y }`. The shorthand `Point { x, y }`\n\
             is the one spelling. `gos check --fix` rewrites each field."
         }
+        "str_type" => {
+            "A type written `str`. Gossamer has one string type, `String`, and\n\
+            `str` is another name for it. `gos check --fix` writes `String`."
+        }
         "split_imports" => {
             "A file whose imports are several `use` declarations side by side.\n\
             One `use { .. }` holds them all, which is the one layout:\n\
