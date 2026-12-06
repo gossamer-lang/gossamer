@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.90.0 - No shared references, faster moves, main return checks, and a deadlock warning
+
+- `&x` and `&T` are now errors everywhere, not only in parameters and arguments. Write `x` and `T`. `&mut` and `&self` are unchanged. (`GP0054`, `GP0055`)
+- `gos check --fix` removes the `&`, except where that would change the output: in `let b = &a`, if the code then changes `a` and uses `b`, `b` would keep the old value. Change those by hand.
+- `*x` is now an error unless `x` is a `&mut` reference. `gos check --fix` removes the `*`. (`GT0154`)
+- `let b = a` no longer copies or reference-counts the vectors and strings inside `a` when the code does not change or pass on `a` afterwards, so it is as fast as `let b = &a` was.
+- Walking a linked list stored in a local variable is no longer up to 10 times slower than walking one passed as a parameter.
+- `fn main` must return `()` or `Result<(), E>`. Call `process::exit(n)` to set the exit code. Native builds used to exit with the value `main` returned, while `gos run` ignored it. (`GT0156`)
+- `http::Request::path()` and `method()` are removed. Use the `path` and `method` fields. `gos check --fix` makes the change.
+- New `String` methods `to_i8`, `to_i16`, `to_i32`, `to_u8`, `to_u16`, `to_u32`, `to_u64`, and `to_f32`. They return `None` when the text is not a number or does not fit the type.
+- New `crypto::x509::revocation_list` creates a certificate revocation list (CRL) for a private CA.
+- New warning `GL0082` when two locks can be taken in opposite orders, for example in `transfer(a, b)` and `transfer(b, a)`. That can deadlock.
+- Generic bounds are now checked for numbers, `bool`, `char`, and `String`, and when one generic function calls another. Such code used to pass `gos check` and then fail when run.
+- Methods on `flag::Set` and the `http` types now check their arguments. A call with the wrong arguments used to compile.
+- Calling a method that does not exist on `http::Proxy`, `http::FileServer`, `http::websocket::Conn`, `io::MemoryStream`, `os::signal::Notifier`, or `runtime::Guard` is now an error. It used to pass `gos check` and fail when run.
+- A struct that contains itself directly, like `struct A { a: A }`, is now an error, because no value of it can be created. (`GT0155`)
+- Error messages name std types as you write them, like `process::Output`, not `__gos_process_Output`.
+- A `{` at the start of a line opens a block. After `let c = List::End`, such a block used to be read as a struct literal.
+- `gos check --fix` keeps the fixes that work when one fails, and applies fixes that a parse error was hiding in the same run.
+- `let mut &x` and `fn f(mut &x: T)` report one error instead of several.
+- Assigning to `self.x` in a `&self` method now suggests `&mut self`, not `let mut self`.
+- Reading a list node, enum, `Option`, or `Result` through a `&mut` reference, as in `rest = *next` or `c = *l`, no longer returns the wrong value or crashes in compiled code. This broke editing a linked list through `&mut`.
+- New warning `GL0083` when code assigns to a number that a `match` copied out of a `&mut` value, as in `Link(next, mut v) => v += 10`. The change never reached the list.
+- New errors with fixes for two `&mut` mistakes: `r = v` where `r` is a `&mut` (`GT0157`, write `*r = v`) and `&mut r` of such a binding (`GT0158`, pass `r`). Each used to give two or three unrelated errors.
+- Errors about assigning to an immutable binding now say what to do for bindings from patterns and from `match` on a `&mut` value.
+- `pprof::goroutine_profile()` names a closure `{closure}` on the VM, as the compiled tiers do.
+
 ## 0.89.2 - Lint fixes and refreshed examples
 
 - `GL0081`: a type written `str` is reported, since `String` is the one string type. `gos check --fix` writes `String`.

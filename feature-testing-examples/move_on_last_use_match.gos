@@ -50,7 +50,7 @@ fn bump(t: Tree) -> Tree {
 
 fn total(t: Tree) -> i64 {
     match t {
-        Tree::Leaf(n) => *n
+        Tree::Leaf(n) => n
         Tree::Node(kids) => {
             let mut sum: i64 = 0
             for k in kids {

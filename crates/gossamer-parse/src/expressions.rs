@@ -224,18 +224,11 @@ impl Parser<'_> {
                         lhs.span,
                     );
                 }
-                let rhs_amp = self.peek_span();
                 let rhs = if op == BinaryOp::PipeGt {
                     self.with_pipe_step(|p| p.parse_expr_with_prec(precedence, false))
                 } else {
                     self.parse_expr_with_prec(precedence, false)
                 };
-                // `a + &b` is the same operand as `a + b`: there is no
-                // shared-reference type for the operator to see, and an
-                // operand is read without copying either way. A migration
-                // that only rewrote argument position leaves these
-                // behind, and nothing else reports them.
-                let rhs = self.strip_shared_operand_reference(rhs, rhs_amp);
                 if op == BinaryOp::PipeGt {
                     lhs = self.validate_pipe_rhs(lhs, rhs);
                     continue;
@@ -455,19 +448,9 @@ impl Parser<'_> {
             return place;
         };
         self.bump();
-        let value_amp = self.peek_span();
         // The right side is a value, never a block, so `{}` there is a map.
         let value =
             self.with_empty_braces_as_maps(|p| p.parse_expr_with_prec(PREC_BELOW_ASSIGN, false));
-        // `acc += &frag` reads the same operand `acc += frag` does. A
-        // plain `=` is not the same question: its right side is a value,
-        // and a binding may hold a reference, so `reference = &b` rebinds
-        // one and keeps its sigil.
-        let value = if op == AssignOp::Assign {
-            value
-        } else {
-            self.strip_shared_operand_reference(value, value_amp)
-        };
         let span = self.join(place.span, value.span);
         let id = self.alloc_id();
         Expr::new(
@@ -549,6 +532,7 @@ impl Parser<'_> {
         }
         if let Some(prefix_op) = self.peek_unary_op() {
             let op_span = self.peek_span();
+            let line_start = self.newline_before_peek();
             self.bump();
             let mutability_consumed =
                 prefix_op == UnaryOp::RefShared && self.eat_keyword(Keyword::Mut);
@@ -557,6 +541,27 @@ impl Parser<'_> {
             } else {
                 prefix_op
             };
+            if actual_op == UnaryOp::RefShared && !self.in_synthesized_item() {
+                // There is no shared reference: a binding, an argument, and
+                // an operand all read the value without copying it, and
+                // `&mut` is the one reference. Dropping the `&` of a line
+                // that opens with `(` or `[` could join it to the line
+                // above as a call or an index, so that one carries no fix.
+                let joins = line_start
+                    && matches!(
+                        self.peek().kind,
+                        TokenKind::Punct(Punct::LParen | Punct::LBracket)
+                    );
+                self.record(
+                    if joins {
+                        ParseError::SharedReferenceJoins
+                    } else {
+                        ParseError::SharedReference
+                    },
+                    op_span,
+                );
+                return self.parse_prefix();
+            }
             let operand = self.parse_prefix();
             let span = self.join(op_span, operand.span);
             let id = self.alloc_id();
@@ -1029,10 +1034,6 @@ impl Parser<'_> {
         self.with_struct_literals_allowed(|p| {
             let mut args = Vec::new();
             let mut labels = Vec::new();
-            // Whether each element was separated from the next by a
-            // newline rather than a comma, which is what decides whether
-            // dropping a `&` can change the parse.
-            let mut newline_separated: Vec<bool> = Vec::new();
             while !p.at_punct(Punct::RParen) && !p.at_eof() {
                 if p.at_punct(Punct::DotDotDot) {
                     p.bump();
@@ -1068,81 +1069,16 @@ impl Parser<'_> {
                         span,
                     });
                 }
-                let amp = p.peek_span();
-                // Dropping this `&` joins the argument to the one before
-                // it when the two are separated by a newline and this one
-                // opens with `(`: `f(\n  &a\n  &(b)\n)` becomes
-                // `f(a(b))`, a different call with a different arity.
-                let joins_previous = !newline_separated.is_empty()
-                    && *newline_separated.last().unwrap_or(&false)
-                    && matches!(p.peek().kind, TokenKind::Punct(Punct::Amp))
-                    && matches!(p.peek_nth(1).kind, TokenKind::Punct(Punct::LParen));
-                let arg = p.parse_expr_no_assign();
-                args.push(p.strip_shared_argument_reference(arg, amp, joins_previous));
-                let comma = p.at_punct(Punct::Comma);
+                args.push(p.parse_expr_no_assign());
                 if !p.eat_list_separator() {
                     break;
                 }
-                newline_separated.push(!comma);
             }
             if !p.expect_punct(Punct::RParen, "to close the argument list") {
                 p.recover_to_close(Punct::LParen, Punct::RParen);
             }
             (args, labels)
         })
-    }
-
-    /// Drops the `&` of a shared reference written on a call argument.
-    /// No parameter is a shared reference any more, so the sigil names no
-    /// choice: the argument is passed without copying either way and the
-    /// callee cannot write through it. `amp` is the span of the `&`, so
-    /// the fix deletes exactly that.
-    /// `joins_previous` says that deleting the `&` would let this
-    /// argument bind as a call on the one before it, so the diagnostic
-    /// carries no automatic fix: `--fix` would otherwise rewrite the
-    /// program into a different one that still compiles.
-    pub(crate) fn strip_shared_argument_reference(
-        &mut self,
-        arg: Expr,
-        amp: Span,
-        joins_previous: bool,
-    ) -> Expr {
-        let ExprKind::Unary {
-            op: gossamer_ast::UnaryOp::RefShared,
-            operand,
-        } = arg.kind
-        else {
-            return arg;
-        };
-        if !self.in_synthesized_item() {
-            self.record(
-                if joins_previous {
-                    ParseError::SharedReferenceArgumentJoins
-                } else {
-                    ParseError::SharedReferenceArgument
-                },
-                amp,
-            );
-        }
-        *operand
-    }
-
-    /// Drops the `&` of a shared reference written on a binary operand,
-    /// which names no choice for the same reason it names none on an
-    /// argument: an operand is read without copying whatever its type,
-    /// and no operator writes through one.
-    fn strip_shared_operand_reference(&mut self, operand: Expr, amp: Span) -> Expr {
-        let ExprKind::Unary {
-            op: gossamer_ast::UnaryOp::RefShared,
-            operand: inner,
-        } = operand.kind
-        else {
-            return operand;
-        };
-        if !self.in_synthesized_item() {
-            self.record(ParseError::SharedReferenceArgument, amp);
-        }
-        *inner
     }
 
     /// Consumes a `name =` argument label when one starts here. `==` is a
@@ -2562,7 +2498,10 @@ impl Parser<'_> {
         if self.at_punct(Punct::Bang) {
             return self.parse_macro_tail(path);
         }
+        // A `{` that begins a line opens a block statement: an expression
+        // continues onto the next line only through a trailing operator.
         if self.at_punct(Punct::LBrace)
+            && !self.newline_before_peek()
             && !self.struct_literal_forbidden()
             && self.can_begin_struct_literal()
         {

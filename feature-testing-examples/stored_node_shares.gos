@@ -73,7 +73,7 @@ fn wrap_or_keep(flag: bool, seed: i64) -> Expr {
 
 fn eval(e: Expr) -> i64 {
     match e {
-        Expr::Lit(v) => *v
+        Expr::Lit(v) => v
         Expr::Add(a, b) => eval(a) +% eval(b)
         Expr::Mul(a, b) => eval(a) *% eval(b)
         Expr::Neg(a) => 0 -% eval(a)

@@ -739,6 +739,8 @@ fn handler_env_wrap_body(
         span,
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     }
 }
@@ -836,6 +838,8 @@ fn handler_ok_wrap_body(
         span,
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     }
 }
@@ -1506,6 +1510,7 @@ pub(crate) fn lower_fn(
         region_effects,
         effect_free_pair_keys,
     );
+    builder.body_writes = Some(crate::lower::builder::BodyWrites::of(&body.block));
     // A const generic array return (`-> [T; N]`) is carried as a runtime
     // GosVec exactly like the `[T; N]` parameter it is derived from, so the
     // return local takes the `Vec<T>` representation. Without this the body
@@ -1695,6 +1700,8 @@ pub(crate) fn lower_fn(
         span,
         shared_stores: builder.shared_stores,
         lent_slots: builder.lent_slots,
+        view_roots: builder.lent_copy_sources,
+        lent_copies: builder.lent_copies,
         address_params: Vec::new(),
     };
     crate::lower::carrier_ref::deref_carrier_reads(&mut body, builder.tcx);

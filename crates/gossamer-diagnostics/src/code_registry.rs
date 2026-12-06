@@ -493,6 +493,25 @@ pub const REGISTRY: &[(&str, &str)] = &[
             `str` is another name for it. `gos check --fix` writes `String`.",
     ),
     (
+        "GL0082",
+        "Two locks taken in opposite orders: one path holds `a` while it\n\
+            takes `b`, another holds `b` while it takes `a`, so two goroutines\n\
+            can each take their first lock and wait forever for the second.\n\
+            The orders are followed through calls to functions, with each\n\
+            parameter read as the argument passed. Take the locks in one order\n\
+            everywhere, or guard the state with one lock.",
+    ),
+    (
+        "GL0083",
+        "An assignment to a `mut` binding that a `match`, `if let`, or\n\
+            `while let` copied out of a `&mut` value. Matching on a `&mut`\n\
+            binds a list-shaped part as a `&mut` into the value, but a number,\n\
+            `bool`, or `char` as a copy. In `Link(next, mut v) => v += 10`,\n\
+            the list keeps its old number. To change the value, replace the\n\
+            part through the reference: `*node = Link(*next, v + 10)`. To\n\
+            change a local copy on purpose, write `let mut copy = v` first.",
+    ),
+    (
         "GM0001",
         "Generic monomorphization received a type substitution that the\n\
                      compiler does not yet support - typically a generic parameter\n\
@@ -830,22 +849,23 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ),
     (
         "GP0054",
-        "A parameter was declared with a shared reference type. An argument\n\
-            is passed without copying whatever its type, and a callee cannot\n\
-            write to the caller's variable unless the parameter says `&mut`,\n\
-            so `f(m: &Map)` and `f(m: Map)` have the same cost and the same\n\
-            guarantee. A sequence view is written `[T]`, and `&mut [T]` is\n\
-            the form that writes through. `--fix` drops the `&`.",
+        "A type was written as `&T`. Gossamer has no shared references, so\n\
+            write `T`. Passing a value does not copy it, and a function changes\n\
+            the caller's variable only through a `&mut T` parameter. For example,\n\
+            `fn f(m: &Map)` becomes `fn f(m: Map)`. `--fix` removes the `&`. On a\n\
+            `let`, it removes a `: &[T]` annotation, since a local cannot be a\n\
+            slice.",
     ),
     (
         "GP0055",
-        "A call argument or a binary operand was written as a shared\n\
-            reference. There is no shared-reference type left for the sigil\n\
-            to name: an argument and an operand are both read without\n\
-            copying either way, and a callee writes to the caller's variable\n\
-            only through a `&mut` parameter, which is spelled `&mut` at the\n\
-            call too. `--fix` drops the `&`, except where dropping it would\n\
-            let the argument bind as a call on the one before it.",
+        "An expression was written as `&x`. Gossamer has no shared\n\
+            references, so write `x`. `let b = a` and `f(a)` do not copy `a`, and\n\
+            `b` does not change when `a` does. A function changes the caller's\n\
+            variable only through `&mut`, written `f(&mut a)` at the call. `--fix`\n\
+            removes the `&` except in two cases. On a line that starts with `&(`\n\
+            or `&[`, removing it would join the line to the one above. In\n\
+            `let b = &a`, if the code then changes `a` and uses `b`, `b` would\n\
+            keep the old value, so that change is left to you.",
     ),
     (
         "GP0056",
@@ -1375,19 +1395,21 @@ pub const REGISTRY: &[(&str, &str)] = &[
     (
         "GT0030",
         "An assignment targeted a binding that was not declared `mut`.\n\
-                     `let` and parameter bindings are immutable by default, so a\n\
-                     place rooted at one cannot be written with `=` or a compound\n\
-                     `+=` / `-=` / ... . Declare it `let mut name` (or `mut name`\n\
-                     in the parameter list). Writing through a `&mut T` reference\n\
-                     stays allowed regardless of the pointer binding's own\n\
-                     mutability.",
+                     Bindings are immutable by default, so a place rooted at one\n\
+                     cannot be written with `=` or a compound `+=` / `-=` / ... .\n\
+                     Declare it `let mut name`, or `mut name` in a parameter list or\n\
+                     pattern. A number, `bool`, or `char` that a `match` takes out of\n\
+                     a `&mut` value is a copy, so `mut` would change only the copy:\n\
+                     replace the part that holds it through the reference instead.\n\
+                     Writing through a `&mut T` reference stays allowed regardless of\n\
+                     the pointer binding's own mutability.",
     ),
     (
         "GT0031",
-        "An assignment targeted a place through a shared `&T` reference.\n\
-                     Shared references permit reads but not writes, regardless of\n\
-                     whether the reference binding itself is declared `mut`. Create\n\
-                     the reference with `&mut` from a mutable place to write through it.",
+        "An assignment targeted a place reached through a read-only\n\
+            reference. Source code has no shared `&` (GP0055), so only a\n\
+            reference the toolchain makes is read-only; write through a\n\
+            `&mut` reference to a mutable place instead.",
     ),
     (
         "GT0032",
@@ -1470,7 +1492,11 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ),
     (
         "GT0049",
-        "A bare `[T]` names an unsized slice and cannot be stored as an owned local, field, parameter, or return value. Use `[T; N]` for an owned fixed-size array, `Vec<T>` for an owned growable sequence, or borrow a sequence as `&[T]` or `&mut [T]`.",
+        "A bare `[T]` names an unsized slice and cannot be stored as a local,\n\
+            field, or return value. A parameter takes `[T]` directly, and\n\
+            `&mut [T]` writes through to the sequence it views. For a local,\n\
+            drop the annotation, or write `[T; N]` for a fixed-size array or\n\
+            `Vec<T>` for a growable one.",
     ),
     (
         "GT0050",
@@ -1690,10 +1716,10 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ),
     (
         "GT0080",
-        "`String::parse` was called. The parse surface is `to_i64`,\n\
-            `to_f64`, and `to_bool`: each parses the whole string and answers\n\
-            an `Option<T>`. Add `.ok_or(..)` where a `Result` is wanted.\n\
-            `--fix` rewrites the call.",
+        "`String::parse` was called. The parse surface is one method per\n\
+            type, such as `to_i64`, `to_u8`, `to_f64`, and `to_bool`: each\n\
+            parses the whole string and returns an `Option<T>`. Add\n\
+            `.ok_or(..)` where a `Result` is wanted. `--fix` rewrites the call.",
     ),
     (
         "GT0081",
@@ -2371,6 +2397,38 @@ pub const REGISTRY: &[(&str, &str)] = &[
             the call needs into a binding first, or split it into two calls. A\n\
             use only execution can show, through a closure stored earlier,\n\
             stops the program with the same message.",
+    ),
+    (
+        "GT0154",
+        "`*` was used on a value, such as `*x` where `x` is a binding or a\n\
+            closure parameter. `*` only reads through a `&mut` reference. On a\n\
+            value it does nothing, so remove it. `--fix` removes the `*`.",
+    ),
+    (
+        "GT0155",
+        "A struct or enum contains itself with nothing in between, so every\n\
+            value of it would need another value of the same type and none can\n\
+            be built. Hold the inner value in an `Option`, a `Vec`, or an enum\n\
+            with a variant that does not contain it.",
+    ),
+    (
+        "GT0156",
+        "`fn main` returns something other than `()` or `Result<(), E>`.\n\
+            When `main` returns, the program exits with status 0, or 1 if it\n\
+            returned `Err`. To exit with another status, call `process::exit(n)`.",
+    ),
+    (
+        "GT0157",
+        "A value was assigned to a `&mut` reference binding, as in `r = v`\n\
+            where `r: &mut T`. Writing through the reference is `*r = v`, which\n\
+            replaces the value `r` refers to. Pointing `r` at another place is\n\
+            `r = &mut other`. `--fix` writes the `*`.",
+    ),
+    (
+        "GT0158",
+        "`&mut r` was written where `r` is already a `&mut` reference, such as\n\
+            a list tail bound by matching on a `&mut` list. Pass `r` itself.\n\
+            `--fix` drops the `&mut`.",
     ),
     (
         "GX0001",

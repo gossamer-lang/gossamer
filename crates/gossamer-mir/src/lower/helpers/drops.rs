@@ -1865,6 +1865,24 @@ pub(crate) fn insert_rc_releases(
     // reassignment that would otherwise fire for `L` must be suppressed - else
     // it double-frees. The reload itself takes no retain (its source is a
     // borrowed deref), so adding it here only cancels the spurious release.
+    // A copy-back's reference is the `&mut L` taken for the call; any other
+    // `L = *R` copies a value out of somewhere else and keeps its retain.
+    let referents: std::collections::HashMap<Local, Local> = body
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| match &stmt.kind {
+            StatementKind::Assign {
+                place: reference,
+                rvalue: Rvalue::Ref {
+                    place: referent, ..
+                },
+            } if reference.projection.is_empty() && referent.projection.is_empty() => {
+                Some((reference.local, referent.local))
+            }
+            _ => None,
+        })
+        .collect();
     for (bi, block) in body.blocks.iter().enumerate() {
         for (si, stmt) in block.stmts.iter().enumerate() {
             if let StatementKind::Assign {
@@ -1874,6 +1892,7 @@ pub(crate) fn insert_rc_releases(
                 && place.projection.is_empty()
                 && (src.local.0 as usize) < n_locals
                 && matches!(src.projection.as_slice(), [crate::ir::Projection::Deref])
+                && referents.get(&src.local) == Some(&place.local)
                 && matches!(
                     tcx.kind_of(body.locals[src.local.0 as usize].ty),
                     gossamer_types::TyKind::Ref { inner, .. }
@@ -2248,7 +2267,6 @@ pub(crate) fn insert_rc_releases(
         for i in 1..=(body.arity as usize).min(n_locals.saturating_sub(1)) {
             stable_param[i] = true;
         }
-        let mut view = vec![false; n_locals];
         let mut disqualified = vec![false; n_locals];
         let mut copy_edges: Vec<(usize, usize)> = Vec::new();
         for block in &body.blocks {
@@ -2352,26 +2370,64 @@ pub(crate) fn insert_rc_releases(
                 disqualified[i] = true;
             }
         }
-        // Seed from every `gos_enum_load` off a still-stable parameter, then
-        // let the view travel the copy edges that carry it.
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &(dest, src) in &copy_edges {
-                if disqualified[dest] || view[dest] {
-                    continue;
-                }
-                if (stable_param[src] || view[src]) && src != dest {
-                    view[dest] = true;
-                    changed = true;
+        // A local a walk starts from is as stable as a parameter once the
+        // body stops writing it: see `stable_local_roots`. It stays a root only
+        // while a cursor walks its children: some view of it is reassigned
+        // from a child loaded out of itself. Any other copy of it keeps the
+        // share, and the move, it had.
+        let mut roots = stable_local_roots(body, tcx);
+        let views_from = |roots: &[bool]| {
+            let mut stable = stable_param.clone();
+            for (i, root) in roots.iter().enumerate() {
+                stable[i] |= *root;
+            }
+            // Seed from every `gos_enum_load` off a still-stable parameter,
+            // then let the view travel the copy edges that carry it.
+            let mut view = vec![false; n_locals];
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &(dest, src) in &copy_edges {
+                    if disqualified[dest] || view[dest] {
+                        continue;
+                    }
+                    if (stable[src] || view[src]) && src != dest {
+                        view[dest] = true;
+                        changed = true;
+                    }
                 }
             }
-        }
-        for i in 0..n_locals {
-            view[i] = view[i] && !disqualified[i] && i > body.arity as usize;
-        }
-        view
+            for (i, v) in view.iter_mut().enumerate() {
+                *v = *v && !disqualified[i] && i > body.arity as usize;
+            }
+            view
+        };
+        let view = loop {
+            let view = views_from(&roots);
+            let mut dropped = false;
+            for h in 0..n_locals {
+                if roots[h] && !walks_a_cursor(h, &view, &copy_edges) {
+                    roots[h] = false;
+                    dropped = true;
+                }
+            }
+            if !dropped {
+                break view;
+            }
+        };
+        let used_roots: Vec<Local> = copy_edges
+            .iter()
+            .filter(|&&(dest, src)| roots[src] && view[dest])
+            .map(|&(_, src)| Local(src as u32))
+            .collect();
+        (view, used_roots)
     };
+    let (enum_child_borrow, view_roots) = enum_child_borrow;
+    for root in view_roots {
+        if !body.view_roots.contains(&root) {
+            body.view_roots.push(root);
+        }
+    }
 
     // Copies out of an extraction result that took no retain because they
     // move the value: `(block, statement, source)`. Move elision decides
@@ -4429,6 +4485,14 @@ pub(crate) fn insert_rc_releases(
         // frame releases every field, so a copy into it takes shares of its
         // own like any owned destination.
         let mut borrow = get_ptr_dest.clone();
+        // A lent copy reads the fields of a local that keeps them unchanged
+        // and alive (see `Body::lent_copies`); the escape checks below still
+        // give it counts of its own if it leaves the frame.
+        for copy in &body.lent_copies {
+            if let Some(flag) = borrow.get_mut(copy.0 as usize) {
+                *flag = true;
+            }
+        }
         borrow[Local::RETURN.0 as usize] = false;
         // A `mut` binding is a value of its own that the program writes, so
         // it is never a view of the element it was read from.
@@ -5801,3 +5865,154 @@ pub(crate) use region_shares::*;
 pub(crate) use scope_bound::*;
 pub(crate) use slots::*;
 pub(crate) use tables::*;
+
+/// Per local, whether it is an enum node the body stops writing before any
+/// view of its children exists, so a view taken from it lives as long as a
+/// view of a parameter does.
+///
+/// A seed is a copy of the local, or a child load out of it, into another
+/// local. Every statement that can run after a seed - later in its block, or
+/// in any block reachable from it - may mention the local only as another
+/// seed, a read of its discriminant, or its release in a returning block, and
+/// no terminator there may mention it. Writes that build the value before
+/// the walk are unrestricted. The local's own release is kept at the return
+/// sweep through [`Body::view_roots`].
+fn stable_local_roots(body: &Body, tcx: &TyCtxt) -> Vec<bool> {
+    let n_locals = body.locals.len();
+    let arity = body.arity as usize;
+    let seed_source = |stmt: &Statement| -> Option<usize> {
+        let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+            return None;
+        };
+        if !place.projection.is_empty() {
+            return None;
+        }
+        let src = match rvalue {
+            Rvalue::Use(Operand::Copy(src)) => src,
+            Rvalue::CallIntrinsic { name, args }
+                if matches!(
+                    *name,
+                    "gos_enum_load" | "gos_enum_slot_ptr" | "gos_enum_word_addr"
+                ) =>
+            {
+                match args.first() {
+                    Some(Operand::Copy(src)) => src,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        (src.projection.is_empty() && src.local != place.local).then_some(src.local.0 as usize)
+    };
+    let mut seeds: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_locals];
+    for (bi, block) in body.blocks.iter().enumerate() {
+        for (si, stmt) in block.stmts.iter().enumerate() {
+            if let Some(src) = seed_source(stmt)
+                && src > arity
+                && src < n_locals
+            {
+                seeds[src].push((bi, si));
+            }
+        }
+    }
+    let successors: Vec<Vec<usize>> = body
+        .blocks
+        .iter()
+        .map(|block| {
+            read_counts::block_successors(&block.terminator)
+                .into_iter()
+                .map(|b| b.as_u32() as usize)
+                .collect()
+        })
+        .collect();
+    let mut roots = vec![false; n_locals];
+    for (h, sites) in seeds.iter().enumerate() {
+        if sites.is_empty() || body.locals[h].region || !tcx.is_counted_node(body.locals[h].ty) {
+            continue;
+        }
+        let local = Local(h as u32);
+        // Blocks reachable from a seed's block through its terminator, and
+        // the first statement of each seed's own block that runs after it.
+        let mut reachable = vec![false; body.blocks.len()];
+        let mut queue: Vec<usize> = Vec::new();
+        for &(bi, _) in sites {
+            queue.extend(successors[bi].iter().copied());
+        }
+        while let Some(b) = queue.pop() {
+            if b < reachable.len() && !reachable[b] {
+                reachable[b] = true;
+                queue.extend(successors[b].iter().copied());
+            }
+        }
+        let after = |bi: usize, si: usize| {
+            reachable[bi] || sites.iter().any(|&(sb, ss)| sb == bi && si > ss)
+        };
+        let allowed = |block: &BasicBlock, stmt: &Statement| {
+            if seed_source(stmt) == Some(h) {
+                return true;
+            }
+            match &stmt.kind {
+                StatementKind::Assign {
+                    place,
+                    rvalue: Rvalue::CallIntrinsic { name, args },
+                } => {
+                    let on_local = matches!(
+                        args.as_slice(),
+                        [Operand::Copy(p)] if p.local == local && p.projection.is_empty()
+                    );
+                    place.local != local
+                        && on_local
+                        && (*name == "gos_enum_disc_tag"
+                            || (*name == "gos_rt_rc_release"
+                                && matches!(block.terminator, Terminator::Return)))
+                }
+                _ => false,
+            }
+        };
+        let stable = body.blocks.iter().enumerate().all(|(bi, block)| {
+            let statements_ok = block.stmts.iter().enumerate().all(|(si, stmt)| {
+                !after(bi, si)
+                    || !crate::opt::stmt_mentions_local(stmt, local)
+                    || allowed(block, stmt)
+            });
+            let terminator_ok = !reachable[bi] && !sites.iter().any(|&(sb, _)| sb == bi)
+                || !crate::opt::term_mentions_local(&block.terminator, local);
+            statements_ok && terminator_ok
+        });
+        roots[h] = stable;
+    }
+    roots
+}
+
+/// Whether the views reachable from `root` through `copy_edges` (each
+/// `(destination, source)`) contain a cycle: a cursor reassigned from a child
+/// loaded out of itself.
+fn walks_a_cursor(root: usize, view: &[bool], copy_edges: &[(usize, usize)]) -> bool {
+    let mut next: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for &(dest, src) in copy_edges {
+        if view.get(dest).copied().unwrap_or(false) {
+            next.entry(src).or_default().push(dest);
+        }
+    }
+    // Iterative depth-first search; `1` marks a node on the current path.
+    let mut state: std::collections::HashMap<usize, u8> = std::collections::HashMap::new();
+    let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+    state.insert(root, 1);
+    while let Some((node, at)) = stack.pop() {
+        let children = next.get(&node).map_or(&[][..], Vec::as_slice);
+        if let Some(&child) = children.get(at) {
+            stack.push((node, at + 1));
+            match state.get(&child) {
+                Some(1) => return true,
+                Some(_) => {}
+                None => {
+                    state.insert(child, 1);
+                    stack.push((child, 0));
+                }
+            }
+        } else {
+            state.insert(node, 2);
+        }
+    }
+    false
+}

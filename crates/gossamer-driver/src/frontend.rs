@@ -182,6 +182,7 @@ pub fn check_frontend_with_program(
     let phase_started = Instant::now();
     let (mut resolutions, resolve_diags) = resolve_source_file(&sf);
     let resolve = phase_started.elapsed();
+    gossamer_types::withhold_meaning_changing_fixes(&sf, &resolutions, source, &mut diagnostics);
 
     let mut tcx = TyCtxt::new();
     let mut clock = PhaseClock::new();

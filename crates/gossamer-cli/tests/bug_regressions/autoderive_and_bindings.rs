@@ -641,7 +641,7 @@ fn main() {
     let mut xs = Vec::from([3, 1, 2])
     xs.push(4)
     xs.sort()
-    for x in &xs { print("{} ", x) }
+    for x in xs { print("{} ", x) }
     println("")
 }
 "#;
@@ -682,7 +682,7 @@ fn main() {
         else if a.1 > b.1 { 1 }
         else { 0 }
     })
-    for x in &xs {
+    for x in xs {
         println("{}={}", x.0.clone(), x.1)
     }
 }
@@ -729,7 +729,7 @@ fn show(e: Expr) {
     match e {
         Expr::EColumn(t, c) => println("Col({}, {})", t.clone(), c.clone()),
         Expr::ELit(v) => match v {
-            Sv::SvInt(n) => println("Lit(Int({}))", *n),
+            Sv::SvInt(n) => println("Lit(Int({}))", n),
             Sv::SvText(s) => println("Lit(Text({}))", s.clone()),
             Sv::SvNull => println("Lit(Null)"),
         },
@@ -740,7 +740,7 @@ fn main() {
     xs.push(Expr::EColumn("t", "id"))
     xs.push(Expr::ELit(Sv::SvInt(42)))
     xs.push(Expr::ELit(Sv::SvText("hello")))
-    for e in &xs { show(e) }
+    for e in xs { show(e) }
 }
 "#;
     let dir = fresh_dir("vec_enum_for_loop");
@@ -779,7 +779,7 @@ fn main() {
     let mut xs: Vec<Projection> = Vec::from([])
     xs.push(Projection { a: 1, b: 2 })
     xs.push(Projection { a: 3, b: 4 })
-    for p in &xs {
+    for p in xs {
         println("a={} b={}", p.a, p.b)
     }
 }

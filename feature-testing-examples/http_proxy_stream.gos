@@ -18,9 +18,7 @@
 // by `http_proxy_stream_parity_across_tiers` in
 // crates/gossamer-cli/tests/tier_parity.rs.
 
-use std::http
-use std::process
-use std::time
+use {std::http, std::process, std::time}
 
 struct Upstream { }
 
@@ -41,7 +39,7 @@ impl http::Handler for Proxy {
     fn serve(&self, r: http::Request) -> Result<http::Response, http::Error> {
         match http::stream(r.method, "http://" + upstream_addr() + "/data", r.body, Vec::from([])) {
             Ok(up) => {
-                if r.path() == "/consumed" {
+                if r.path == "/consumed" {
                     let streamed = http::Response::stream(up.status, up.content_type, up)
                     if let Some(_) = up.next_chunk(64) {
                         return Ok(http::Response::text(500, "stream not consumed"))

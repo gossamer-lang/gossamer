@@ -3877,7 +3877,7 @@ impl Resolver {
             None => {
                 self.scopes
                     .top_mut()
-                    .shadow_value(&field.name.name, Binding::local(NodeId::DUMMY));
+                    .shadow_value(&field.name.name, Binding::local(field.id));
             }
         }
     }

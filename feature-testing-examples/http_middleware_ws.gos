@@ -15,17 +15,13 @@
 // `http_middleware_ws_parity_across_tiers` in
 // crates/gossamer-cli/tests/tier_parity.rs.
 
-use std::http
-use std::http::middleware
-use std::http::websocket
-use std::process
-use std::time
+use {std::http, std::http::middleware, std::http::websocket, std::process, std::time}
 
 fn header_of(headers: [(String, String)], want: String) -> String {
     let mut found = ""
     for (name, value) in headers {
         if name == want {
-            found = *value
+            found = value
         }
     }
     found

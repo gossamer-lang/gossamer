@@ -528,9 +528,103 @@ pub fn sign_csr(
     Ok(cert.pem())
 }
 
+/// A certificate revocation list the CA `ca_cert_pem` / `ca_key_pem` signs,
+/// naming each certificate in `revoked` and valid for `days`, as PEM. Its
+/// number is the issue time in nanoseconds, so a later list has a higher one.
+///
+/// # Errors
+/// A CA certificate or key that does not parse, a CA whose key usage does not
+/// allow signing revocation lists, a revoked certificate that does not parse
+/// or that another CA issued, or a validity under one day.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn revocation_list(
+    ca_cert_pem: &str,
+    ca_key_pem: &str,
+    revoked: &[String],
+    days: i64,
+) -> Result<String, String> {
+    use rcgen::{CertificateRevocationListParams, KeyIdMethod, RevokedCertParams, SerialNumber};
+    if days <= 0 {
+        return Err("x509: a revocation list must be valid for at least one day".to_string());
+    }
+    let issuer = issuer(ca_cert_pem, ca_key_pem)?;
+    let (_, ca_pem) = x509_parser::pem::parse_x509_pem(ca_cert_pem.as_bytes())
+        .map_err(|e| format!("x509: CA certificate: {e}"))?;
+    let ca = ca_pem
+        .parse_x509()
+        .map_err(|e| format!("x509: CA certificate: {e}"))?;
+    let now = time::OffsetDateTime::now_utc();
+    let mut revoked_certs = Vec::with_capacity(revoked.len());
+    for (index, pem) in revoked.iter().enumerate() {
+        let (_, parsed) = x509_parser::pem::parse_x509_pem(pem.as_bytes())
+            .map_err(|e| format!("x509: revoked certificate {index}: {e}"))?;
+        let cert = parsed
+            .parse_x509()
+            .map_err(|e| format!("x509: revoked certificate {index}: {e}"))?;
+        if cert.issuer().as_raw() != ca.subject().as_raw() {
+            return Err(format!(
+                "x509: revoked certificate {index} was not issued by this CA"
+            ));
+        }
+        revoked_certs.push(RevokedCertParams {
+            serial_number: SerialNumber::from_slice(cert.raw_serial()),
+            revocation_time: now,
+            reason_code: None,
+            invalidity_date: None,
+        });
+    }
+    let number = u64::try_from(now.unix_timestamp_nanos())
+        .map_err(|_| "x509: the clock is before 1970".to_string())?;
+    let params = CertificateRevocationListParams {
+        this_update: now,
+        next_update: now
+            .checked_add(time::Duration::days(days))
+            .ok_or_else(|| "x509: validity runs past the representable dates".to_string())?,
+        crl_number: SerialNumber::from(number),
+        issuing_distribution_point: None,
+        revoked_certs,
+        key_identifier_method: KeyIdMethod::Sha256,
+    };
+    let crl = params
+        .signed_by(&issuer)
+        .map_err(|e| format!("x509: {e}"))?;
+    crl.pem().map_err(|e| format!("x509: {e}"))
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // calls ring's C and assembly code, which Miri cannot run
+    fn revocation_list_names_each_revoked_serial_and_refuses_another_ca() {
+        let ca_use = CertUse {
+            is_ca: true,
+            client: false,
+        };
+        let leaf_use = CertUse {
+            is_ca: false,
+            client: false,
+        };
+        let (ca_cert, ca_key) = self_signed("Test Root", &[], 30, ca_use, &[]).unwrap();
+        let names = ["leaf.test".to_string()];
+        let (leaf, _) = issue(&ca_cert, &ca_key, "leaf", &names, 30, leaf_use, &[]).unwrap();
+        let crl = revocation_list(&ca_cert, &ca_key, std::slice::from_ref(&leaf), 7).unwrap();
+        let (_, crl_pem) = x509_parser::pem::parse_x509_pem(crl.as_bytes()).unwrap();
+        let (_, parsed) = x509_parser::parse_x509_crl(&crl_pem.contents).unwrap();
+        let (_, leaf_pem) = x509_parser::pem::parse_x509_pem(leaf.as_bytes()).unwrap();
+        let leaf_cert = leaf_pem.parse_x509().unwrap();
+        let serials: Vec<_> = parsed
+            .iter_revoked_certificates()
+            .map(|r| r.user_certificate.clone())
+            .collect();
+        assert_eq!(serials, vec![leaf_cert.serial.clone()]);
+
+        let (other_cert, other_key) = self_signed("Other Root", &[], 30, ca_use, &[]).unwrap();
+        let refused = revocation_list(&other_cert, &other_key, &[leaf], 7).unwrap_err();
+        assert!(refused.contains("not issued by this CA"), "{refused}");
+        assert!(revocation_list(&ca_cert, &ca_key, &[], 0).is_err());
+    }
 
     #[test]
     fn sha3_matches_the_fips_202_vectors() {

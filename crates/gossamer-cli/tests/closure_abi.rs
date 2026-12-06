@@ -334,8 +334,8 @@ fn main() {
     let mut nums = [-5, 3, -1, 2, -4]
     let factor = 1
     nums.sort_by(|a, b| {
-        let aa = if *a < 0 { -*a } else { *a } * factor
-        let bb = if *b < 0 { -*b } else { *b } * factor
+        let aa = if a < 0 { -a } else { a } * factor
+        let bb = if b < 0 { -b } else { b } * factor
         if aa < bb { -1 } else if aa > bb { 1 } else { 0 }
     })
     println("{:?}", nums)

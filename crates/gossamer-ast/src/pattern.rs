@@ -120,6 +120,14 @@ pub struct FieldPattern {
     pub name: Ident,
     /// Pattern for the field's value; `None` means shorthand (name binds itself).
     pub pattern: Option<Pattern>,
+    /// The node a shorthand binding is known by; `NodeId::DUMMY` when
+    /// `pattern` is written out.
+    #[serde(default = "dummy_node_id")]
+    pub id: NodeId,
+}
+
+fn dummy_node_id() -> NodeId {
+    NodeId::DUMMY
 }
 
 impl FieldPattern {
@@ -129,6 +137,7 @@ impl FieldPattern {
         Self {
             name: Ident::new(name),
             pattern: None,
+            id: NodeId::DUMMY,
         }
     }
 
@@ -138,6 +147,7 @@ impl FieldPattern {
         Self {
             name: Ident::new(name),
             pattern: Some(pattern),
+            id: NodeId::DUMMY,
         }
     }
 }

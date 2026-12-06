@@ -1,7 +1,7 @@
 // Working-set shapes that graph and list workloads are built from: a
 // pre-sized adjacency `Vec<Vec<i64>>` walked breadth-first through a `Vec`
 // used as a queue with a head index, a pre-sized `Map`, and a recursive enum
-// grown by rebinding in a loop then walked with a borrowed cursor.
+// grown by rebinding in a loop then walked with a cursor.
 
 use std::collections::Map
 
@@ -46,7 +46,7 @@ fn list_sum(n: i64) -> i64 {
     let mut head = ListNode::End
     for i in 0..n { head = ListNode::Link(head, i) }
     let mut total = 0
-    let mut cursor = &head
+    let mut cursor = head
     loop {
         match cursor {
             ListNode::Link(next, value) => {

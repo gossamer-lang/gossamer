@@ -784,14 +784,105 @@ impl TypeChecker<'_> {
         })
     }
 
-    pub(super) fn flag_set_method_ret(&mut self, method: &str, resolved: Ty) -> Option<Ty> {
-        let is_flag_set = match self.tcx.kind(resolved) {
+    /// Types a call on a `flag::Set` or an `http` handle and checks its
+    /// arguments, or `None` for any other receiver.
+    pub(super) fn std_handle_call(
+        &mut self,
+        method: &str,
+        resolved: Ty,
+        (args, arg_tys): (&[Expr], &[Ty]),
+        span: Span,
+    ) -> Option<Ty> {
+        if let Some(ty) = self.flag_set_method_ret(method, resolved) {
+            self.check_flag_set_args(method, args, arg_tys, span);
+            return Some(ty);
+        }
+        if self.is_flag_set(resolved) {
+            return Some(self.check_flag_set_call(method, resolved, args, arg_tys, span));
+        }
+        let ty = self.http_client_method_ret(method, resolved)?;
+        self.check_http_method_args(method, resolved, args, arg_tys, span);
+        Some(ty)
+    }
+
+    /// Whether `resolved` is a `flag::Set`.
+    pub(super) fn is_flag_set(&self, resolved: Ty) -> bool {
+        match self.tcx.kind(resolved) {
             Some(TyKind::Adt { def, .. }) => {
                 def.local == u32::MAX - 21 || self.tcx.def_name(*def) == Some("flag::Set")
             }
             _ => false,
+        }
+    }
+
+    /// The parameters of a `flag::Set` method, or `None` for a name it does
+    /// not answer.
+    fn flag_set_params(&mut self, method: &str) -> Option<Vec<Option<Ty>>> {
+        let s = Some(self.tcx.string_ty());
+        let default = match method {
+            "string" => s,
+            "int" => Some(self.tcx.int_ty(IntTy::I64)),
+            "uint" => Some(self.tcx.int_ty(IntTy::U64)),
+            "float" => Some(self.tcx.float_ty(FloatTy::F64)),
+            "bool" => Some(self.tcx.bool_ty()),
+            "duration" => Some(self.tcx.duration_ty()),
+            "string_list" => return Some(vec![s, s]),
+            "short" => return Some(vec![Some(self.tcx.int_ty(IntTy::I64))]),
+            "usage" => return Some(Vec::new()),
+            "parse" => {
+                let text = self.tcx.string_ty();
+                let list = self.tcx.intern(TyKind::Vec(text));
+                return Some(vec![Some(list)]);
+            }
+            _ => return None,
         };
-        if !is_flag_set || method != "parse" {
+        Some(vec![s, default, s])
+    }
+
+    /// Checks the arguments of a `flag::Set` method call.
+    pub(super) fn check_flag_set_args(
+        &mut self,
+        method: &str,
+        args: &[Expr],
+        arg_tys: &[Ty],
+        span: Span,
+    ) {
+        if let Some(params) = self.flag_set_params(method) {
+            self.check_handle_method_args(
+                format!("flag::Set::{method}"),
+                &params,
+                (args, arg_tys),
+                span,
+            );
+        }
+    }
+
+    /// Types a `flag::Set` method other than `parse`: a flag's cell, read
+    /// with `*` once `parse` has run, `usage`'s text, or `short`'s unit. A
+    /// name the set does not answer is GT0002.
+    pub(super) fn check_flag_set_call(
+        &mut self,
+        method: &str,
+        resolved: Ty,
+        args: &[Expr],
+        arg_tys: &[Ty],
+        span: Span,
+    ) -> Ty {
+        if self.flag_set_params(method).is_none() {
+            let error = self.unresolved_method("flag::Set".to_string(), method, resolved);
+            self.emit(error, span);
+            return self.tcx.error_ty();
+        }
+        self.check_flag_set_args(method, args, arg_tys, span);
+        match method {
+            "usage" => self.tcx.string_ty(),
+            "short" => self.tcx.unit(),
+            _ => self.fresh(),
+        }
+    }
+
+    pub(super) fn flag_set_method_ret(&mut self, method: &str, resolved: Ty) -> Option<Ty> {
+        if !self.is_flag_set(resolved) || method != "parse" {
             return None;
         }
         let s = self.tcx.string_ty();
@@ -1849,6 +1940,116 @@ impl TypeChecker<'_> {
         self.result_adt_ty(resp, err)
     }
 
+    /// Checks the arguments of a std handle method against `params`: their
+    /// count, then the type of each one a `Some` names. A `None` parameter
+    /// takes a value the call itself shapes (a router's handler).
+    pub(super) fn check_handle_method_args(
+        &mut self,
+        callee: String,
+        params: &[Option<Ty>],
+        (args, arg_tys): (&[Expr], &[Ty]),
+        span: Span,
+    ) {
+        if args.len() != params.len() {
+            self.emit(
+                TypeError::CallArityMismatch {
+                    callee,
+                    expected: params.len(),
+                    found: args.len(),
+                },
+                args.first().map_or(span, |arg| arg.span),
+            );
+            return;
+        }
+        for ((arg, arg_ty), param) in args.iter().zip(arg_tys).zip(params) {
+            if let Some(param) = param {
+                self.check_sig_param_arg(*param, *arg_ty, arg);
+            }
+        }
+    }
+
+    /// The parameters of an `http` handle method [`Self::http_client_method_ret`]
+    /// types, or `None` for a method it does not know.
+    fn http_method_params(&mut self, owner: &str, method: &str) -> Option<Vec<Option<Ty>>> {
+        let s = Some(self.tcx.string_ty());
+        let int = Some(self.tcx.int_ty(IntTy::I64));
+        let boolean = Some(self.tcx.bool_ty());
+        let byte = self.tcx.int_ty(IntTy::U8);
+        let bytes = Some(self.tcx.intern(TyKind::Vec(byte)));
+        let str_ty = self.tcx.string_ty();
+        let pair = self.tcx.intern(TyKind::Tuple(vec![str_ty, str_ty]));
+        let pairs = Some(self.tcx.intern(TyKind::Vec(pair)));
+        Some(match (owner, method) {
+            ("http::Client", "get" | "post" | "put" | "options" | "delete" | "head") => vec![s],
+            ("http::Client", "request") => vec![s, s, s, pairs],
+            ("http::Client", "request_bytes") => vec![s, s, bytes, pairs],
+            ("http::ClientBuilder", "max_redirects" | "timeout_ms") => vec![int],
+            ("http::ClientBuilder", "cookie_jar") => vec![boolean],
+            ("http::ClientBuilder", "proxy") => vec![s],
+            ("http::ClientBuilder", "build") => vec![],
+            ("http::Request", "header" | "set_value") => vec![s, s],
+            ("http::Request", "body") => vec![s],
+            ("http::Request", "send" | "basic_auth") => vec![],
+            (
+                "http::Request",
+                "path_value" | "value" | "form_value" | "path_int" | "path_float",
+            ) => {
+                vec![s]
+            }
+            ("http::ResponseStream", "write") => vec![s],
+            ("http::ResponseStream", "write_bytes") => vec![bytes],
+            ("http::ResponseStream", "close" | "is_open" | "next_line") => vec![],
+            ("http::ResponseStream", "next_chunk") => vec![int],
+            (
+                "http::Server",
+                "read_header_timeout_ms"
+                | "read_body_timeout_ms"
+                | "write_timeout_ms"
+                | "idle_timeout_ms"
+                | "max_header_bytes"
+                | "max_body_bytes"
+                | "max_connections"
+                | "request_timeout_ms",
+            ) => vec![int],
+            ("http::Server", "server_name" | "listen") => vec![s],
+            ("http::Server", "serve") => vec![None],
+            ("http::Server", "addr") => vec![],
+            ("http::Server", "shutdown") => vec![int],
+            ("http::Router", "get" | "post" | "put" | "delete" | "patch" | "head" | "options") => {
+                vec![s, None]
+            }
+            ("http::Router", "serve") => vec![None],
+            ("http::FileServer", "serve") | ("http::Proxy", "forward") => {
+                vec![Some(self.http_request_ty())]
+            }
+            ("Notifier", "wait" | "try_wait" | "stop") => vec![],
+            ("http::Response", "with_header") => vec![s, s],
+            ("http::Response", "bytes") => vec![],
+            _ => return None,
+        })
+    }
+
+    /// Checks the arguments of a call [`Self::http_client_method_ret`] typed.
+    pub(super) fn check_http_method_args(
+        &mut self,
+        method: &str,
+        resolved: Ty,
+        args: &[Expr],
+        arg_tys: &[Ty],
+        span: Span,
+    ) {
+        let Some(TyKind::Adt { def, .. }) = self.tcx.kind(resolved) else {
+            return;
+        };
+        let Some(owner) = self.tcx.def_name(*def).map(str::to_string) else {
+            return;
+        };
+        let Some(params) = self.http_method_params(&owner, method) else {
+            return;
+        };
+        self.check_handle_method_args(format!("{owner}::{method}"), &params, (args, arg_tys), span);
+    }
+
     pub(super) fn http_client_method_ret(&mut self, method: &str, resolved: Ty) -> Option<Ty> {
         let Some(TyKind::Adt { def, .. }) = self.tcx.kind(resolved) else {
             return None;
@@ -1938,6 +2139,13 @@ impl TypeChecker<'_> {
                     Some(self.http_router_ty())
                 }
                 "serve" => Some(self.result_response_error_ty()),
+                _ => None,
+            },
+            Some("http::FileServer") if method == "serve" => Some(self.result_response_error_ty()),
+            Some("http::Proxy") if method == "forward" => Some(self.result_response_error_ty()),
+            Some("Notifier") => match method {
+                "wait" | "try_wait" => Some(self.tcx.bool_ty()),
+                "stop" => Some(self.tcx.unit()),
                 _ => None,
             },
             Some("http::Response") => match method {

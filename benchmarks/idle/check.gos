@@ -43,7 +43,7 @@ fn repo_root() -> String {
 
 /// Milliseconds named by a `<seconds>.<hundredths>` reading.
 fn millis_of(seconds: String) -> Option<i64> {
-    let whole, fraction = seconds.split_once(".").unwrap_or((*seconds, "0"))
+    let whole, fraction = seconds.split_once(".").unwrap_or((seconds, "0"))
     let whole_ms = whole.to_i64()? * 1000
     let mut scaled = fraction
     while scaled.len() < 3 {

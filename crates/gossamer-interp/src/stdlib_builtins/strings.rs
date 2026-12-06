@@ -142,6 +142,14 @@ pub(crate) fn install_strings(globals: &mut Vec<(&'static str, Value)>) {
         ("to_u128", builtin_strings_to_u128),
         ("to_f64", builtin_strings_to_f64),
         ("to_bool", builtin_strings_to_bool),
+        ("to_i8", builtin_strings_to_i8),
+        ("to_i16", builtin_strings_to_i16),
+        ("to_i32", builtin_strings_to_i32),
+        ("to_u8", builtin_strings_to_u8),
+        ("to_u16", builtin_strings_to_u16),
+        ("to_u32", builtin_strings_to_u32),
+        ("to_u64", builtin_strings_to_u64),
+        ("to_f32", builtin_strings_to_f32),
         ("starts_with", builtin_strings_starts_with),
         ("ends_with", builtin_strings_ends_with),
         ("repeat", builtin_strings_repeat),
@@ -371,6 +379,76 @@ pub(crate) fn builtin_strings_to_f64(args: &[Value]) -> RuntimeResult<Value> {
         Ok(f) => Ok(some_variant(Value::Float(f))),
         Err(_) => Ok(none_variant()),
     }
+}
+
+/// `s.to_i8() -> Option<i8>`: strict full-string parse.
+pub(crate) fn builtin_strings_to_i8(args: &[Value]) -> RuntimeResult<Value> {
+    let text = args.first().and_then(as_str).unwrap_or("");
+    Ok(text.parse::<i8>().map_or_else(
+        |_| none_variant(),
+        |n| some_variant(Value::Int(i64::from(n))),
+    ))
+}
+
+/// `s.to_i16() -> Option<i16>`: strict full-string parse.
+pub(crate) fn builtin_strings_to_i16(args: &[Value]) -> RuntimeResult<Value> {
+    let text = args.first().and_then(as_str).unwrap_or("");
+    Ok(text.parse::<i16>().map_or_else(
+        |_| none_variant(),
+        |n| some_variant(Value::Int(i64::from(n))),
+    ))
+}
+
+/// `s.to_i32() -> Option<i32>`: strict full-string parse.
+pub(crate) fn builtin_strings_to_i32(args: &[Value]) -> RuntimeResult<Value> {
+    let text = args.first().and_then(as_str).unwrap_or("");
+    Ok(text.parse::<i32>().map_or_else(
+        |_| none_variant(),
+        |n| some_variant(Value::Int(i64::from(n))),
+    ))
+}
+
+/// `s.to_u8() -> Option<u8>`: strict full-string parse.
+pub(crate) fn builtin_strings_to_u8(args: &[Value]) -> RuntimeResult<Value> {
+    let text = args.first().and_then(as_str).unwrap_or("");
+    Ok(text.parse::<u8>().map_or_else(
+        |_| none_variant(),
+        |n| some_variant(Value::Int(i64::from(n))),
+    ))
+}
+
+/// `s.to_u16() -> Option<u16>`: strict full-string parse.
+pub(crate) fn builtin_strings_to_u16(args: &[Value]) -> RuntimeResult<Value> {
+    let text = args.first().and_then(as_str).unwrap_or("");
+    Ok(text.parse::<u16>().map_or_else(
+        |_| none_variant(),
+        |n| some_variant(Value::Int(i64::from(n))),
+    ))
+}
+
+/// `s.to_u32() -> Option<u32>`: strict full-string parse.
+pub(crate) fn builtin_strings_to_u32(args: &[Value]) -> RuntimeResult<Value> {
+    let text = args.first().and_then(as_str).unwrap_or("");
+    Ok(text.parse::<u32>().map_or_else(
+        |_| none_variant(),
+        |n| some_variant(Value::Int(i64::from(n))),
+    ))
+}
+
+/// `s.to_u64() -> Option<u64>`: strict full-string parse.
+pub(crate) fn builtin_strings_to_u64(args: &[Value]) -> RuntimeResult<Value> {
+    let text = args.first().and_then(as_str).unwrap_or("");
+    Ok(text.parse::<u64>().map_or_else(
+        |_| none_variant(),
+        |n| some_variant(Value::from_u128(u128::from(n))),
+    ))
+}
+
+/// `s.to_f32() -> Option<f32>`: strict full-string parse.
+pub(crate) fn builtin_strings_to_f32(args: &[Value]) -> RuntimeResult<Value> {
+    let text = args.first().and_then(as_str).unwrap_or("");
+    Ok(gossamer_runtime::float_parse::parse_f32(text)
+        .map_or_else(none_variant, |n| some_variant(Value::Float(f64::from(n)))))
 }
 
 /// `s.to_bool() -> Option<bool>`: accepts exactly `true` / `false`.

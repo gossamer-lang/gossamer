@@ -1258,6 +1258,7 @@ fn dispatch(
                 timings,
                 message_format,
                 fix,
+                fix_followup: false,
                 emit_frontend_blob,
             };
             cmd::check::dispatch(file, &options)

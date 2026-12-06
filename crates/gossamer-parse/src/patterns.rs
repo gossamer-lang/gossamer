@@ -218,6 +218,13 @@ impl Parser<'_> {
                 ),
                 token.span,
             );
+            // `mut &name`: past the `&`, the binding parses on, reported once.
+            if matches!(token.kind, TokenKind::Punct(Punct::Amp)) {
+                self.bump();
+                if matches!(self.peek().kind, TokenKind::Ident) {
+                    return self.parse_ident_pattern(mutability);
+                }
+            }
             return PatternKind::Error;
         }
         self.bump();
@@ -441,9 +448,15 @@ impl Parser<'_> {
             } else {
                 None
             };
+            let id = if pattern.is_none() {
+                self.alloc_id()
+            } else {
+                gossamer_ast::NodeId::DUMMY
+            };
             fields.push(FieldPattern {
                 name: Ident::new(name),
                 pattern,
+                id,
             });
             if !self.eat_list_separator() {
                 break;

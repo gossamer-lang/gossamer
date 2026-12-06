@@ -1,0 +1,9 @@
+// ERROR: GT0157
+
+enum ListNode { Link(ListNode, i64), End }
+
+fn truncate(l: &mut ListNode) {
+    l = ListNode::End
+}
+
+fn main() {}

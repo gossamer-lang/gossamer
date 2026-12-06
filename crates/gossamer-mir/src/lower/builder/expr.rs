@@ -1237,6 +1237,24 @@ impl<'a> Builder<'a> {
                     }
                     let mut_string_pointee = mutability == gossamer_types::Mutbl::Mut
                         && matches!(self.tcx.kind_of(pointee), gossamer_types::TyKind::String);
+                    // A `&mut` to an enum, `Option`, or `Result` is the address
+                    // of the slot holding it, so reading the value copies it out
+                    // of that slot.
+                    if mutability == gossamer_types::Mutbl::Mut
+                        && !scalar_pointee
+                        && !mut_string_pointee
+                        && self.mut_ref_takes_slot_address(pointee, pointee)
+                    {
+                        let dest = self.fresh(pointee);
+                        let mut place = Place::local(inner);
+                        place.projection.push(crate::ir::Projection::Deref);
+                        self.emit_assign(
+                            Place::local(dest),
+                            Rvalue::Use(Operand::Copy(place)),
+                            span,
+                        );
+                        return Some(dest);
+                    }
                     if scalar_pointee || mut_string_pointee {
                         let zero_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
                         let zero = self.fresh(zero_ty);

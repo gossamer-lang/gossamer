@@ -931,13 +931,10 @@ impl TypeChecker<'_> {
         if let Some(ty) = self.map_method_ret(method, &all_arg_tys, resolved, receiver.span) {
             return ty;
         }
-        if let Some(ty) = self.flag_set_method_ret(method, resolved) {
+        if let Some(ty) = self.std_handle_call(method, resolved, (args, &arg_tys), name_span) {
             return ty;
         }
         if let Some(ty) = self.mutex_cell_method_ret(method, resolved, args, receiver.span) {
-            return ty;
-        }
-        if let Some(ty) = self.http_client_method_ret(method, resolved) {
             return ty;
         }
         if let Some(ty) = self.handle_family_method_ret(method, args, &arg_tys, resolved, receiver)
@@ -1183,6 +1180,12 @@ impl TypeChecker<'_> {
             "http::ResponseStream",
             "http::Router",
             "http::Server",
+            "http::Proxy",
+            "http::FileServer",
+            "http::websocket::Conn",
+            "io::MemoryStream",
+            "Notifier",
+            "runtime::Guard",
         ];
         let Some(TyKind::Adt { def, .. }) = self.tcx.kind(resolved) else {
             return false;
@@ -1932,7 +1935,7 @@ impl TypeChecker<'_> {
     /// the receiver's method surface so the reader gets a did-you-mean.
     pub(super) fn unresolved_method(&self, ty: String, method: &str, resolved: Ty) -> TypeError {
         TypeError::UnresolvedMethod {
-            ty,
+            ty: crate::printer::public_type_name(&ty).into_owned(),
             name: self.written_method_name(method),
             available: self.known_method_names(resolved),
             field_of_same_name: self.adt_declares_field(resolved, method),
@@ -1985,7 +1988,7 @@ impl TypeChecker<'_> {
             };
         }
         TypeError::UnresolvedMethod {
-            ty,
+            ty: crate::printer::public_type_name(&ty).into_owned(),
             name: self.written_method_name(method),
             available,
             field_of_same_name: self.adt_declares_field(resolved, method),
@@ -2812,7 +2815,13 @@ impl TypeChecker<'_> {
     pub(super) fn emit_mutating_place_error(&mut self, place: PlaceMut, name: String, span: Span) {
         match place {
             PlaceMut::ImmutableBinding => {
-                self.emit(TypeError::AssignToImmutable { name }, span);
+                self.emit(
+                    TypeError::AssignToImmutable {
+                        name,
+                        match_copy: false,
+                    },
+                    span,
+                );
             }
             PlaceMut::SharedReference => {
                 self.emit(TypeError::AssignThroughSharedReference { name }, span);
@@ -3832,25 +3841,13 @@ impl TypeChecker<'_> {
                 self.option_adt_ty(i)
             }
             // Strict full-string parses: `"42".to_i64() -> Option<i64>`.
-            "to_i64" => {
-                let i = self.tcx.int_ty(IntTy::I64);
-                self.option_adt_ty(i)
-            }
-            "to_i128" => {
-                let i = self.tcx.int_ty(IntTy::I128);
-                self.option_adt_ty(i)
-            }
-            "to_u128" => {
-                let u = self.tcx.int_ty(IntTy::U128);
-                self.option_adt_ty(u)
-            }
-            "to_f64" => {
-                let f = self.tcx.float_ty(FloatTy::F64);
-                self.option_adt_ty(f)
-            }
-            "to_bool" => {
-                let b = self.tcx.bool_ty();
-                self.option_adt_ty(b)
+            method if Self::string_parse_payload(method).is_some() => {
+                let payload = match Self::string_parse_payload(method) {
+                    Some(Ok(int)) => self.tcx.int_ty(int),
+                    Some(Err(Some(float))) => self.tcx.float_ty(float),
+                    _ => self.tcx.bool_ty(),
+                };
+                self.option_adt_ty(payload)
             }
             "contains" | "contains_any" | "contains_rune" | "starts_with" | "ends_with"
             | "equal_fold" | "is_empty" => self.tcx.bool_ty(),
@@ -3913,6 +3910,27 @@ impl TypeChecker<'_> {
         }
     }
 
+    /// The payload of the `Option` a `String` parse method answers: an
+    /// integer width, a float width, or `Err(None)` for `to_bool`.
+    fn string_parse_payload(method: &str) -> Option<Result<IntTy, Option<FloatTy>>> {
+        Some(match method {
+            "to_i8" => Ok(IntTy::I8),
+            "to_i16" => Ok(IntTy::I16),
+            "to_i32" => Ok(IntTy::I32),
+            "to_i64" => Ok(IntTy::I64),
+            "to_i128" => Ok(IntTy::I128),
+            "to_u8" => Ok(IntTy::U8),
+            "to_u16" => Ok(IntTy::U16),
+            "to_u32" => Ok(IntTy::U32),
+            "to_u64" => Ok(IntTy::U64),
+            "to_u128" => Ok(IntTy::U128),
+            "to_f32" => Err(Some(FloatTy::F32)),
+            "to_f64" => Err(Some(FloatTy::F64)),
+            "to_bool" => Err(None),
+            _ => return None,
+        })
+    }
+
     pub(super) fn first_type_generic_arg(&mut self, generics: &[AstGenericArg]) -> Option<Ty> {
         generics.iter().find_map(|arg| match arg {
             AstGenericArg::Type(ty) => Some(self.type_from_ast(ty)),
@@ -3933,8 +3951,16 @@ impl TypeChecker<'_> {
             }
         });
         match payload.map(|ty| self.tcx.kind_of(ty)) {
+            Some(TyKind::Float(FloatTy::F32)) => "to_f32",
             Some(TyKind::Float(_)) => "to_f64",
             Some(TyKind::Bool) => "to_bool",
+            Some(TyKind::Int(IntTy::I8)) => "to_i8",
+            Some(TyKind::Int(IntTy::I16)) => "to_i16",
+            Some(TyKind::Int(IntTy::I32)) => "to_i32",
+            Some(TyKind::Int(IntTy::U8)) => "to_u8",
+            Some(TyKind::Int(IntTy::U16)) => "to_u16",
+            Some(TyKind::Int(IntTy::U32)) => "to_u32",
+            Some(TyKind::Int(IntTy::U64)) => "to_u64",
             Some(TyKind::Int(IntTy::I128)) => "to_i128",
             Some(TyKind::Int(IntTy::U128)) => "to_u128",
             _ => "to_i64",

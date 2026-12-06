@@ -13,7 +13,7 @@ fn case_overwrite() -> i64 {
         let mut a = Node { val: i, next: Some(first) }
         let second = Node { val: 2, next: None }
         a.next = Some(second)
-        if let Some(n) = &a.next {
+        if let Some(n) = a.next {
             total += n.val
         }
         i += 1
@@ -32,10 +32,10 @@ fn case_alias_after_overwrite() -> i64 {
         let saved = a.next
         let second = Node { val: 9, next: None }
         a.next = Some(second)
-        if let Some(s) = &saved {
+        if let Some(s) = saved {
             total += s.val
         }
-        if let Some(n) = &a.next {
+        if let Some(n) = a.next {
             total += n.val
         }
         i += 1

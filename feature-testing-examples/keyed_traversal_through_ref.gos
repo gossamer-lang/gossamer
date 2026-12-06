@@ -1,6 +1,6 @@
-// A traversal on a reference to a keyed collection walks the collection the
-// reference names: a `&Map` reads its pairs, and a `&Set` reaches the same
-// walk through the iterator `iter()` answers.
+// A traversal on a keyed collection passed as a parameter walks that
+// collection: a `Map` reads its pairs, and a `Set` reaches the same walk
+// through the iterator `iter()` answers.
 
 struct Tally { hits: i64 }
 
@@ -51,7 +51,7 @@ fn weigh_struct_values(m: Map<String, Weight>) -> String {
 fn main() {
     let m = { "a": 1, "b": 2 }
     let s = #{ 1, 2, 3 }
-    let mut tallies: Map<String, Tally> = Map::new()
+    let mut tallies: Map<String, Tally> = {}
     tallies.insert("x", Tally { hits: 1 })
     tallies.insert("y", Tally { hits: 3 })
 
@@ -59,17 +59,17 @@ fn main() {
     println("{}", read_set(s))
     println("{}", read_struct_values(tallies))
 
-    let mut weights: Map<String, Weight> = Map::new()
+    let mut weights: Map<String, Weight> = {}
     weights.insert("bolt", Weight { label: "bolt", parts: #["head", "thread"], grams: 12 })
     weights.insert("plate", Weight { label: "plate", parts: #["face"], grams: 30 })
     println("{}", weigh_struct_values(weights))
     println("after {} {}", weights.len(), weights.get("plate").unwrap().parts.len())
 
     // The same walks written on a local reference binding.
-    let mr = &m
-    let sr = &s
-    println("{}", read_map(*mr))
-    println("{}", read_set(*sr))
+    let mr = m
+    let sr = s
+    println("{}", read_map(mr))
+    println("{}", read_set(sr))
     println("ref find {:?}", mr.find(|(_, n)| n > 1))
-    println("deref find {:?}", (*mr).find(|(_, n)| n > 1))
+    println("deref find {:?}", mr.find(|(_, n)| n > 1))
 }

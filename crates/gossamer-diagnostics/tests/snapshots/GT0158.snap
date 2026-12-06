@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GT0158]: `&mut r` was written where `r` is already a `&mut` reference, such as - here
+--- framed ---
+error[GT0158]: `&mut r` was written where `r` is already a `&mut` reference, such as
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

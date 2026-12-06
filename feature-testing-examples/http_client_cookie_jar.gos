@@ -18,9 +18,7 @@
 // http_client_cookie_jar_parity_across_tiers in
 // crates/gossamer-cli/tests/tier_parity.rs.
 
-use std::http
-use std::process
-use std::time
+use {std::http, std::process, std::time}
 
 // Selected-header lookup through a borrowed header list - the same
 // shape http_request_headers.gos uses, which lowers identically on
@@ -29,7 +27,7 @@ fn header_of(headers: [(String, String)], want: String) -> String {
     let mut found = ""
     for (name, value) in headers {
         if name == want {
-            found = *value
+            found = value
         }
     }
     found

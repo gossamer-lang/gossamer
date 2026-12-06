@@ -40,7 +40,7 @@ fn make_map(x: i64) -> Result<Node, errors::Error> {
 fn weigh(n: Node) -> i64 {
     match n {
         Node::Nil => 1
-        Node::Num(v) => *v
+        Node::Num(v) => v
         Node::Txt(s) => s.len()
         Node::List(xs) => { let mut s = 0
             for x in xs { s += weigh(x) }

@@ -35,7 +35,7 @@ impl Store {
     }
 }
 
-// A free function taking the aggregate by shared reference reaches the same
+// A free function taking the aggregate as a parameter reaches the same
 // field through the same projection.
 fn rows_of(s: Store) -> Vec<i64> {
     s.rows

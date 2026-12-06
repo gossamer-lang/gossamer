@@ -24,11 +24,11 @@ fn half(n: i64) -> Option<i64> {
 }
 
 fn first_half(xs: [i64]) -> i64 {
-    // `else { continue }` inside a loop over a `&[i64]` slice parameter:
+    // `else { continue }` inside a loop over a `[i64]` slice parameter:
     // skip odd elements, bind and use the half of the first even one.
     let mut found = -1
     for x in xs {
-        let Some(h) = half(*x) else { continue }
+        let Some(h) = half(x) else { continue }
         found = h
         break
     }

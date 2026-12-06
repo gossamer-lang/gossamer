@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GT0155]: A struct or enum contains itself with nothing in between, so every - here
+--- framed ---
+error[GT0155]: A struct or enum contains itself with nothing in between, so every
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

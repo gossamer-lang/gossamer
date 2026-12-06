@@ -58,7 +58,7 @@ fn immutable_static_path_resolves_to_typed_constant() {
     let src = r#"
 static MAX_RETRIES: i64 = 5
 static THRESHOLD: f64 = 0.75
-static GREETING: &str = "hello"
+static GREETING: String = "hello"
 
 fn above_threshold(v: f64) -> bool {
     v > THRESHOLD
@@ -134,8 +134,8 @@ fn is_goos(s: String) -> bool {
 
 fn check() -> bool {
     let v = Vec::from(["bandwidth", "linux"])
-    let last = &v[v.len() - 1]
-    let found = is_goos(*last)
+    let last = v[v.len() - 1]
+    let found = is_goos(last)
     let mut sum = 0
     for i in 0..v.len() {
         sum = sum + i
@@ -437,10 +437,10 @@ fn main() {
     let xs: Vec<i64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].to_vec()
     let mut acc: i64 = 0
     for x in xs.iter() {
-        if *x % 3 == 0 {
+        if x % 3 == 0 {
             continue
         }
-        acc = acc + *x
+        acc = acc + x
     }
     println("acc={}", acc)
 }
@@ -471,7 +471,7 @@ fn main() {
 fn result_option_payload_literal_matches_correct_arm() {
     // `Ok(1)` / `Ok(2)` must route to different arms in both VM and compiled.
     let src = r#"
-fn classify(r: Result<i64, i64>) -> &str {
+fn classify(r: Result<i64, i64>) -> String {
     match r {
         Ok(1) => "one",
         Ok(2) => "two",
@@ -480,7 +480,7 @@ fn classify(r: Result<i64, i64>) -> &str {
     }
 }
 
-fn pick(o: Option<i64>) -> &str {
+fn pick(o: Option<i64>) -> String {
     match o {
         Some(10) => "ten",
         Some(20) => "twenty",
@@ -533,8 +533,8 @@ fn main() {
     -n
     println("post-neg")
 
-    let v = 42
-    let p = &v
+    let mut v = 42
+    let p = &mut v
     *p
     println("post-deref={}", *p)
 }
@@ -594,7 +594,7 @@ fn cmp(a: i64, b: i64) -> i64 { a - b }
 fn main() {
     let mut xs = [5, 2, 4, 1, 3].to_vec()
     xs.sort_by(cmp)
-    for x in xs.iter() { println("{}", *x) }
+    for x in xs.iter() { println("{}", x) }
 }
 "#;
     let dir = fresh_dir("llvm_sortby_named_fn");
@@ -1385,6 +1385,10 @@ fn main() {
         "native profile: {:?}",
         native.0
     );
+    // Both tiers name a closure's frame `{closure}`.
+    for out in [&run.0, &native.0] {
+        assert_eq!(out.matches("{closure}").count(), 3, "{out:?}");
+    }
 }
 
 /// An `errors::Error` shows its message through a `Result` whose `Ok` type

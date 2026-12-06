@@ -13,7 +13,7 @@ enum Rank {
 fn card_value(r: Rank) -> i64 {
     match r {
         Rank::Ace => 11
-        Rank::Number(n) => *n
+        Rank::Number(n) => n
         Rank::Jack | Rank::Queen | Rank::King => 10
     }
 }
@@ -51,15 +51,15 @@ enum Signal {
 // Or-pattern alternatives binding the same name into one shared slot.
 fn intensity(s: Signal) -> i64 {
     match s {
-        Signal::Red(n) | Signal::Green(n) => *n
-        Signal::Yellow(n) => *n + 1000
+        Signal::Red(n) | Signal::Green(n) => n
+        Signal::Yellow(n) => n + 1000
     }
 }
 
 // A binding or-pattern fronted by a guard that reads the shared binding.
 fn describe(s: Signal) -> String {
     match s {
-        Signal::Red(n) | Signal::Green(n) if *n > 0 => format("lit {}", n)
+        Signal::Red(n) | Signal::Green(n) if n > 0 => format("lit {}", n)
         Signal::Red(n) | Signal::Green(n) => format("dark {}", n)
         Signal::Yellow(n) => format("warn {}", n)
     }
@@ -73,8 +73,8 @@ enum Cell {
 // Binding or-pattern nested under an enclosing variant pattern.
 fn cell_intensity(c: Cell) -> i64 {
     match c {
-        Cell::Filled(Signal::Red(n)) | Cell::Filled(Signal::Green(n)) => *n
-        Cell::Filled(Signal::Yellow(n)) => *n + 1000
+        Cell::Filled(Signal::Red(n)) | Cell::Filled(Signal::Green(n)) => n
+        Cell::Filled(Signal::Yellow(n)) => n + 1000
         Cell::Blank => -1
     }
 }
