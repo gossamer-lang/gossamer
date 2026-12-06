@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.89.1 - Faster copies, smaller vectors, and faster sorts
+
+- Linux x86_64 release builds copy and fill 65 to 2048 bytes with vector instructions, as fast as glibc.
+- Native: a small `Vec` made with a known capacity, such as `Vec::with_capacity(8)`, uses 32 bytes less.
+- Native: `sort_by` sorts inside a Vec's buffer instead of a copy when the comparator does not read that Vec.
+
 ## 0.89.0 - Post-quantum TLS, smaller vectors, exclusive element access, and stricter types
 
 - New `crypto::xwing`: post-quantum hybrid key exchange (X-Wing, ML-KEM-768 combined with X25519), which stays secret while either half holds. `keypair()`, `encapsulate(key)`, and `decapsulate(key, ciphertext)` answer a `SharedSecret`.

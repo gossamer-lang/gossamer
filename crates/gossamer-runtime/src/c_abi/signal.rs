@@ -637,6 +637,84 @@ pub unsafe extern "C-unwind" fn gos_rt_vec_sort_by_f64(v: *mut GosVec, env: *con
     });
 }
 
+/// [`gos_rt_vec_sort_by_i64`] for a comparator that does not read `v`, so the
+/// sort can work in `v`'s buffer instead of a copy. Packed vectors fall back
+/// to [`gos_rt_vec_sort_by_i64`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_vec_sort_by_i64_in_place(v: *mut GosVec, env: *const u8) {
+    ffi_entry_passthrough!({
+        // SAFETY: `v` is this shim's vector, null or live, which it writes.
+        let Some(words) = (unsafe { word_slice_for_sort(v, env) }) else {
+            // SAFETY: forwarded from this shim's caller.
+            unsafe { gos_rt_vec_sort_by_i64(v, env) };
+            return;
+        };
+        // SAFETY: `env` is this shim's argument, live for the call (C-ABI contract) or null,
+        // which `sort_cmp_addr` accepts.
+        let Some(cmp_addr) = (unsafe { sort_cmp_addr(env) }) else {
+            return;
+        };
+        // SAFETY: as in `gos_rt_vec_sort_by_i64`.
+        let cmp: WordCmpFn = unsafe { std::mem::transmute(cmp_addr) };
+        // SAFETY: `cmp` is the comparator whose environment `env` is live for the call (C-ABI
+        // contract).
+        words.sort_by(|a, b| unsafe { cmp(env, *a, *b) }.cmp(&0));
+    });
+}
+
+/// [`gos_rt_vec_sort_by_f64`] for a comparator that does not read `v`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_vec_sort_by_f64_in_place(v: *mut GosVec, env: *const u8) {
+    ffi_entry_passthrough!({
+        // SAFETY: `v` is this shim's vector, null or live, which it writes.
+        let Some(words) = (unsafe { word_slice_for_sort(v, env) }) else {
+            // SAFETY: forwarded from this shim's caller.
+            unsafe { gos_rt_vec_sort_by_f64(v, env) };
+            return;
+        };
+        // SAFETY: `env` is this shim's argument, live for the call (C-ABI contract) or null,
+        // which `sort_cmp_addr` accepts.
+        let Some(cmp_addr) = (unsafe { sort_cmp_addr(env) }) else {
+            return;
+        };
+        // SAFETY: as in `gos_rt_vec_sort_by_f64`.
+        let cmp: FloatCmpFn = unsafe { std::mem::transmute(cmp_addr) };
+        words.sort_by(|a, b| {
+            let (a, b) = (f64::from_bits(*a as u64), f64::from_bits(*b as u64));
+            // SAFETY: `cmp` is the comparator whose environment `env` is live for the call (C-ABI
+            // contract).
+            unsafe { cmp(env, a, b) }.cmp(&0)
+        });
+    });
+}
+
+/// `v`'s elements as a mutable word slice, after unsharing its buffer.
+/// `None` when `v` is empty, packed, or has no comparator.
+///
+/// # Safety
+/// `v` is null or a live vec this call may write, and nothing else reads its
+/// buffer while the slice is in use.
+unsafe fn word_slice_for_sort<'a>(v: *mut GosVec, env: *const u8) -> Option<&'a mut [i64]> {
+    if v.is_null() || env.is_null() {
+        return None;
+    }
+    // SAFETY: `v` is live and non-null (contract, checked above).
+    let (len, elem_bytes) = unsafe { ((*v).len, (*v).elem_bytes) };
+    if elem_bytes != 8 || len <= 0 {
+        return None;
+    }
+    // SAFETY: `v` is live, and unsharing gives it a buffer no other vec uses.
+    unsafe { crate::c_abi::vec::vec_unshare(v) };
+    // SAFETY: `v` is live; unsharing keeps its length and stride.
+    let ptr = unsafe { (*v).ptr.as_ptr() }.cast::<i64>();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the buffer is unshared (above) and holds `len` words, which nothing
+    // else reads during the sort (contract).
+    Some(unsafe { std::slice::from_raw_parts_mut(ptr, len as usize) })
+}
+
 /// Sorts a fixed `f64` array in place, the array counterpart of
 /// [`gos_rt_vec_sort_by_f64`].
 #[unsafe(no_mangle)]

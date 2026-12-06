@@ -3,17 +3,296 @@
 //!
 //! musl's routines start every copy with `rep movsq` (and every fill with
 //! `rep stosq`), whose microcode startup dominates the short copies a
-//! program makes most: a string append, a struct move, a small key. Here a
-//! length up to 64 bytes is a handful of unaligned loads and stores, and a
-//! longer one is `rep movsb` / `rep stosb`, which the fast-string microcode
-//! of every current `x86_64` core runs at full width. musl compares one byte
-//! per step; here sixteen bytes compare per SSE2 instruction.
+//! program makes most: a string append, a struct move, a small key. Here up
+//! to 64 bytes is a few unaligned loads and stores, up to [`VECTOR_LOOP_MAX`]
+//! is a loop of 64-byte vector moves (AVX when available, else SSE2), and
+//! anything longer is `rep movsb` / `rep stosb`, which only pays off at that
+//! size. glibc splits the same way. musl compares one byte per step; here
+//! sixteen bytes compare per SSE2 instruction.
 //!
-//! The copy and fill bodies hold no loops, and the compare loop is made of
-//! vector intrinsics, so the optimiser has nothing to turn back into a call
-//! to the routine being defined.
+//! The copy and fill loops are inline assembly, and the compare loop is made
+//! of vector intrinsics, so the optimiser has nothing to turn back into a
+//! call to the routine being defined.
 
+use std::arch::x86_64::{__cpuid, __m128i, _mm_set1_epi8};
 use std::ptr::{read_unaligned, write_unaligned};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// The longest copy or fill made with a vector loop; longer ones use
+/// `rep movsb` / `rep stosb`.
+const VECTOR_LOOP_MAX: usize = 2048;
+
+/// Whether 256-bit AVX moves are available: the CPU has AVX and the OS saves
+/// its registers. Detected on first use and cached.
+fn avx_usable() -> bool {
+    const UNKNOWN: u8 = 0;
+    const NO: u8 = 1;
+    const YES: u8 = 2;
+    static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
+    match STATE.load(Ordering::Relaxed) {
+        NO => false,
+        YES => true,
+        _ => {
+            let usable = detect_avx();
+            STATE.store(if usable { YES } else { NO }, Ordering::Relaxed);
+            usable
+        }
+    }
+}
+
+/// CPUID leaf 1 reports AVX (ECX bit 28) and OSXSAVE (bit 27); XCR0 bits 1
+/// and 2 say the OS saves the SSE and AVX register state.
+fn detect_avx() -> bool {
+    let leaf = __cpuid(1);
+    if leaf.ecx & (1 << 27) == 0 || leaf.ecx & (1 << 28) == 0 {
+        return false;
+    }
+    let xcr0_low: u32;
+    // SAFETY: OSXSAVE is set (checked above), so XGETBV with ECX = 0 is
+    // allowed and reads XCR0.
+    unsafe {
+        std::arch::asm!(
+            "xgetbv",
+            in("ecx") 0u32,
+            out("eax") xcr0_low,
+            out("edx") _,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    xcr0_low & 0b110 == 0b110
+}
+
+/// Copies `64 < n` bytes front to back, 64 bytes per step with SSE2. The last
+/// 64 bytes are read before the first store, so `dst` may lie below `src`
+/// even where the ranges overlap.
+///
+/// # Safety
+/// `src` is readable and `dst` writable for `n > 64` bytes, and `dst` does
+/// not start inside `(src, src + n)`.
+#[inline]
+unsafe fn copy_forward_sse(dst: *mut u8, src: *const u8, n: usize) {
+    // SAFETY: every access lies in `[0, n)` of the two ranges, the unaligned
+    // moves carry no alignment requirement, and each step loads before it
+    // stores.
+    unsafe {
+        std::arch::asm!(
+            "movups xmm4, xmmword ptr [{src} + {n} - 64]",
+            "movups xmm5, xmmword ptr [{src} + {n} - 48]",
+            "movups xmm6, xmmword ptr [{src} + {n} - 32]",
+            "movups xmm7, xmmword ptr [{src} + {n} - 16]",
+            "lea {end}, [{dst} + {n} - 64]",
+            "2:",
+            "movups xmm0, xmmword ptr [{src}]",
+            "movups xmm1, xmmword ptr [{src} + 16]",
+            "movups xmm2, xmmword ptr [{src} + 32]",
+            "movups xmm3, xmmword ptr [{src} + 48]",
+            "movups xmmword ptr [{dst}], xmm0",
+            "movups xmmword ptr [{dst} + 16], xmm1",
+            "movups xmmword ptr [{dst} + 32], xmm2",
+            "movups xmmword ptr [{dst} + 48], xmm3",
+            "add {src}, 64",
+            "add {dst}, 64",
+            "cmp {dst}, {end}",
+            "jb 2b",
+            "movups xmmword ptr [{end}], xmm4",
+            "movups xmmword ptr [{end} + 16], xmm5",
+            "movups xmmword ptr [{end} + 32], xmm6",
+            "movups xmmword ptr [{end} + 48], xmm7",
+            src = inout(reg) src => _,
+            dst = inout(reg) dst => _,
+            n = in(reg) n,
+            end = out(reg) _,
+            out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
+            out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _,
+            options(nostack)
+        );
+    }
+}
+
+/// [`copy_forward_sse`] with 256-bit AVX moves.
+///
+/// # Safety
+/// As [`copy_forward_sse`], and AVX is usable ([`avx_usable`]).
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn copy_forward_avx(dst: *mut u8, src: *const u8, n: usize) {
+    // SAFETY: as in `copy_forward_sse`; the caller has checked AVX, and
+    // `vzeroupper` leaves the upper halves clean for SSE code that follows.
+    unsafe {
+        std::arch::asm!(
+            "vmovdqu ymm2, ymmword ptr [{src} + {n} - 64]",
+            "vmovdqu ymm3, ymmword ptr [{src} + {n} - 32]",
+            "lea {end}, [{dst} + {n} - 64]",
+            "2:",
+            "vmovdqu ymm0, ymmword ptr [{src}]",
+            "vmovdqu ymm1, ymmword ptr [{src} + 32]",
+            "vmovdqu ymmword ptr [{dst}], ymm0",
+            "vmovdqu ymmword ptr [{dst} + 32], ymm1",
+            "add {src}, 64",
+            "add {dst}, 64",
+            "cmp {dst}, {end}",
+            "jb 2b",
+            "vmovdqu ymmword ptr [{end}], ymm2",
+            "vmovdqu ymmword ptr [{end} + 32], ymm3",
+            "vzeroupper",
+            src = inout(reg) src => _,
+            dst = inout(reg) dst => _,
+            n = in(reg) n,
+            end = out(reg) _,
+            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+            options(nostack)
+        );
+    }
+}
+
+/// Copies `64 < n` bytes back to front, 64 bytes per step with SSE2. The
+/// first 64 bytes are read before the first store, so `dst` may lie above
+/// `src` inside its range.
+///
+/// # Safety
+/// `src` is readable and `dst` writable for `n > 64` bytes.
+#[inline]
+unsafe fn copy_backward_sse(dst: *mut u8, src: *const u8, n: usize) {
+    // SAFETY: every access lies in `[0, n)` of the two ranges, the unaligned
+    // moves carry no alignment requirement, and each step loads before it
+    // stores.
+    unsafe {
+        std::arch::asm!(
+            "movups xmm4, xmmword ptr [{src}]",
+            "movups xmm5, xmmword ptr [{src} + 16]",
+            "movups xmm6, xmmword ptr [{src} + 32]",
+            "movups xmm7, xmmword ptr [{src} + 48]",
+            "lea {s}, [{src} + {n} - 64]",
+            "lea {d}, [{dst} + {n} - 64]",
+            "2:",
+            "movups xmm0, xmmword ptr [{s}]",
+            "movups xmm1, xmmword ptr [{s} + 16]",
+            "movups xmm2, xmmword ptr [{s} + 32]",
+            "movups xmm3, xmmword ptr [{s} + 48]",
+            "movups xmmword ptr [{d}], xmm0",
+            "movups xmmword ptr [{d} + 16], xmm1",
+            "movups xmmword ptr [{d} + 32], xmm2",
+            "movups xmmword ptr [{d} + 48], xmm3",
+            "sub {s}, 64",
+            "sub {d}, 64",
+            "cmp {d}, {dst}",
+            "ja 2b",
+            "movups xmmword ptr [{dst}], xmm4",
+            "movups xmmword ptr [{dst} + 16], xmm5",
+            "movups xmmword ptr [{dst} + 32], xmm6",
+            "movups xmmword ptr [{dst} + 48], xmm7",
+            src = in(reg) src,
+            dst = in(reg) dst,
+            n = in(reg) n,
+            s = out(reg) _,
+            d = out(reg) _,
+            out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
+            out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _,
+            options(nostack)
+        );
+    }
+}
+
+/// [`copy_backward_sse`] with 256-bit AVX moves.
+///
+/// # Safety
+/// As [`copy_backward_sse`], and AVX is usable ([`avx_usable`]).
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn copy_backward_avx(dst: *mut u8, src: *const u8, n: usize) {
+    // SAFETY: as in `copy_backward_sse`; the caller has checked AVX, and
+    // `vzeroupper` leaves the upper halves clean for SSE code that follows.
+    unsafe {
+        std::arch::asm!(
+            "vmovdqu ymm2, ymmword ptr [{src}]",
+            "vmovdqu ymm3, ymmword ptr [{src} + 32]",
+            "lea {s}, [{src} + {n} - 64]",
+            "lea {d}, [{dst} + {n} - 64]",
+            "2:",
+            "vmovdqu ymm0, ymmword ptr [{s}]",
+            "vmovdqu ymm1, ymmword ptr [{s} + 32]",
+            "vmovdqu ymmword ptr [{d}], ymm0",
+            "vmovdqu ymmword ptr [{d} + 32], ymm1",
+            "sub {s}, 64",
+            "sub {d}, 64",
+            "cmp {d}, {dst}",
+            "ja 2b",
+            "vmovdqu ymmword ptr [{dst}], ymm2",
+            "vmovdqu ymmword ptr [{dst} + 32], ymm3",
+            "vzeroupper",
+            src = in(reg) src,
+            dst = in(reg) dst,
+            n = in(reg) n,
+            s = out(reg) _,
+            d = out(reg) _,
+            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+            options(nostack)
+        );
+    }
+}
+
+/// Stores `value` over `64 < n` bytes, 64 bytes per step with SSE2.
+///
+/// # Safety
+/// `dst` is writable for `n > 64` bytes.
+#[inline]
+unsafe fn fill_sse(dst: *mut u8, value: __m128i, n: usize) {
+    // SAFETY: every store lies in `[0, n)` of the range, and the unaligned
+    // moves carry no alignment requirement.
+    unsafe {
+        std::arch::asm!(
+            "lea {end}, [{dst} + {n} - 64]",
+            "2:",
+            "movups xmmword ptr [{dst}], {v}",
+            "movups xmmword ptr [{dst} + 16], {v}",
+            "movups xmmword ptr [{dst} + 32], {v}",
+            "movups xmmword ptr [{dst} + 48], {v}",
+            "add {dst}, 64",
+            "cmp {dst}, {end}",
+            "jb 2b",
+            "movups xmmword ptr [{end}], {v}",
+            "movups xmmword ptr [{end} + 16], {v}",
+            "movups xmmword ptr [{end} + 32], {v}",
+            "movups xmmword ptr [{end} + 48], {v}",
+            dst = inout(reg) dst => _,
+            n = in(reg) n,
+            end = out(reg) _,
+            v = in(xmm_reg) value,
+            options(nostack)
+        );
+    }
+}
+
+/// [`fill_sse`] with 256-bit AVX stores.
+///
+/// # Safety
+/// As [`fill_sse`], and AVX is usable ([`avx_usable`]).
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn fill_avx(dst: *mut u8, value: __m128i, n: usize) {
+    // SAFETY: as in `fill_sse`; the caller has checked AVX, and `vzeroupper`
+    // leaves the upper halves clean for SSE code that follows.
+    unsafe {
+        std::arch::asm!(
+            "vinsertf128 ymm0, ymm0, xmm0, 1",
+            "lea {end}, [{dst} + {n} - 64]",
+            "2:",
+            "vmovdqu ymmword ptr [{dst}], ymm0",
+            "vmovdqu ymmword ptr [{dst} + 32], ymm0",
+            "add {dst}, 64",
+            "cmp {dst}, {end}",
+            "jb 2b",
+            "vmovdqu ymmword ptr [{end}], ymm0",
+            "vmovdqu ymmword ptr [{end} + 32], ymm0",
+            "vzeroupper",
+            dst = inout(reg) dst => _,
+            n = in(reg) n,
+            end = out(reg) _,
+            inout("xmm0") value => _,
+            options(nostack)
+        );
+    }
+}
 
 /// Copies `n <= 64` bytes. Every load happens before the first store, so the
 /// two ranges may overlap in either direction.
@@ -112,6 +391,12 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, n: usize) {
     unsafe {
         if n <= 64 {
             copy_upto_64(dst, src, n);
+        } else if n <= VECTOR_LOOP_MAX {
+            if avx_usable() {
+                copy_forward_avx(dst, src, n);
+            } else {
+                copy_forward_sse(dst, src, n);
+            }
         } else {
             rep_movsb_forward(dst, src, n);
         }
@@ -127,11 +412,19 @@ pub(crate) unsafe fn copy_overlapping(dst: *mut u8, src: *const u8, n: usize) {
     // SAFETY: both ranges hold `n` bytes; the direction chosen below never reads
     // a byte after writing over it.
     unsafe {
+        // `dst` below `src` or past its end means a forward copy never reads
+        // a byte it has already overwritten.
+        let forward = (dst as usize).wrapping_sub(src as usize) >= n;
         if n <= 64 {
             copy_upto_64(dst, src, n);
-        } else if (dst as usize).wrapping_sub(src as usize) >= n {
-            // `dst` sits below `src` or past its end, so a forward copy never
-            // reads a byte it has already overwritten.
+        } else if n <= VECTOR_LOOP_MAX {
+            match (forward, avx_usable()) {
+                (true, true) => copy_forward_avx(dst, src, n),
+                (true, false) => copy_forward_sse(dst, src, n),
+                (false, true) => copy_backward_avx(dst, src, n),
+                (false, false) => copy_backward_sse(dst, src, n),
+            }
+        } else if forward {
             rep_movsb_forward(dst, src, n);
         } else {
             rep_movsb_backward(dst, src, n);
@@ -148,9 +441,17 @@ pub(crate) unsafe fn fill(dst: *mut u8, byte: u8, n: usize) {
     let v8 = u64::from(byte) * 0x0101_0101_0101_0101;
     let v16 = u128::from(v8) | (u128::from(v8) << 64);
     // SAFETY: every store lies in `[0, n)` of the range the caller vouches for,
-    // and `rep stosb` runs with the direction flag clear, as the ABI leaves it.
+    // the vector loops take `n > 64` as they require, and `rep stosb` runs with
+    // the direction flag clear, as the ABI leaves it.
     unsafe {
-        if n > 64 {
+        if n > 64 && n <= VECTOR_LOOP_MAX {
+            let value = _mm_set1_epi8(byte as i8);
+            if avx_usable() {
+                fill_avx(dst, value, n);
+            } else {
+                fill_sse(dst, value, n);
+            }
+        } else if n > 64 {
             std::arch::asm!(
                 "rep stosb",
                 inout("rcx") n => _,
@@ -378,12 +679,25 @@ mod tests {
         (0..SPAN * 2).map(|i| (i * 7 + 3) as u8).collect()
     }
 
+    /// Every length through the inline and vector-loop range, and lengths on
+    /// both sides of the `rep movsb` threshold.
+    fn lengths() -> impl Iterator<Item = usize> {
+        let max = super::VECTOR_LOOP_MAX;
+        (0..SPAN).chain([511, 512, 513, 1000, max - 1, max, max + 1, max + 300])
+    }
+
+    fn long_pattern() -> Vec<u8> {
+        (0..super::VECTOR_LOOP_MAX * 2 + 1024)
+            .map(|i| (i * 7 + 3) as u8)
+            .collect()
+    }
+
     #[test]
     fn copy_matches_a_byte_copy_at_every_length_and_offset() {
-        let src = pattern();
-        for n in 0..SPAN {
+        let src = long_pattern();
+        for n in lengths() {
             for offset in 0..8 {
-                let mut got = vec![0xAAu8; SPAN + 16];
+                let mut got = vec![0xAAu8; n + 16];
                 let mut want = got.clone();
                 // SAFETY: `got` holds `offset + n` bytes and `src` holds `3 + n`.
                 unsafe { super::copy(got.as_mut_ptr().add(offset), src.as_ptr().add(3), n) };
@@ -395,9 +709,9 @@ mod tests {
 
     #[test]
     fn copy_overlapping_matches_copy_within_in_both_directions() {
-        for n in 0..SPAN {
-            for shift in [1usize, 3, 8, 17, 40, 63, 64, 65, 200] {
-                let mut got = pattern();
+        for n in lengths() {
+            for shift in [1usize, 3, 8, 17, 40, 63, 64, 65, 200, 1500] {
+                let mut got = long_pattern();
                 let mut want = got.clone();
                 let base = got.as_mut_ptr();
                 // SAFETY: `got` holds `shift + n` bytes.
@@ -405,7 +719,7 @@ mod tests {
                 want.copy_within(0..n, shift);
                 assert_eq!(got, want, "forward overlap n={n} shift={shift}");
 
-                let mut got = pattern();
+                let mut got = long_pattern();
                 let mut want = got.clone();
                 let base = got.as_mut_ptr();
                 // SAFETY: `got` holds `shift + n` bytes.
@@ -418,9 +732,9 @@ mod tests {
 
     #[test]
     fn fill_matches_a_byte_fill_at_every_length_and_offset() {
-        for n in 0..SPAN {
+        for n in lengths() {
             for offset in 0..8 {
-                let mut got = vec![0x55u8; SPAN + 16];
+                let mut got = vec![0x55u8; n + 16];
                 let mut want = got.clone();
                 // SAFETY: `got` holds `offset + n` bytes.
                 unsafe { super::fill(got.as_mut_ptr().add(offset), 0xC3, n) };
@@ -428,5 +742,73 @@ mod tests {
                 assert_eq!(got, want, "n={n} offset={offset}");
             }
         }
+    }
+
+    /// Runs `check` with the SSE2 loops and, where the host has AVX, with the
+    /// AVX loops, so both are covered whichever one the dispatch picks.
+    fn each_loop_kind(check: impl Fn(bool)) {
+        check(false);
+        if super::avx_usable() {
+            check(true);
+        }
+    }
+
+    #[test]
+    fn vector_loops_copy_and_fill_like_byte_loops_with_and_without_avx() {
+        let src = long_pattern();
+        each_loop_kind(|avx| {
+            for n in (65..=super::VECTOR_LOOP_MAX)
+                .step_by(7)
+                .chain([65, 127, 128, 129])
+            {
+                for offset in [0usize, 1, 13] {
+                    let mut got = vec![0xAAu8; n + 32];
+                    let mut want = got.clone();
+                    let dst = got[offset..].as_mut_ptr();
+                    // SAFETY: `got` holds `offset + n` bytes, `src` holds `5 + n`,
+                    // `n > 64`, and AVX is used only where `avx_usable` says so.
+                    unsafe {
+                        if avx {
+                            super::copy_forward_avx(dst, src.as_ptr().add(5), n);
+                        } else {
+                            super::copy_forward_sse(dst, src.as_ptr().add(5), n);
+                        }
+                    }
+                    want[offset..offset + n].copy_from_slice(&src[5..5 + n]);
+                    assert_eq!(got, want, "forward avx={avx} n={n} offset={offset}");
+
+                    let mut got = long_pattern();
+                    let mut want = got.clone();
+                    let base = got.as_mut_ptr();
+                    // SAFETY: `got` holds `offset + 9 + n` bytes, `n > 64`, and AVX
+                    // is used only where `avx_usable` says so.
+                    unsafe {
+                        if avx {
+                            super::copy_backward_avx(base.add(offset + 9), base.add(offset), n);
+                        } else {
+                            super::copy_backward_sse(base.add(offset + 9), base.add(offset), n);
+                        }
+                    }
+                    want.copy_within(offset..offset + n, offset + 9);
+                    assert_eq!(got, want, "backward avx={avx} n={n} offset={offset}");
+
+                    let mut got = vec![0x55u8; n + 32];
+                    let mut want = got.clone();
+                    let dst = got[offset..].as_mut_ptr();
+                    // SAFETY: `got` holds `offset + n` bytes, `n > 64`, and AVX is
+                    // used only where `avx_usable` says so.
+                    unsafe {
+                        let value = std::arch::x86_64::_mm_set1_epi8(0x3C);
+                        if avx {
+                            super::fill_avx(dst, value, n);
+                        } else {
+                            super::fill_sse(dst, value, n);
+                        }
+                    }
+                    want[offset..offset + n].fill(0x3C);
+                    assert_eq!(got, want, "fill avx={avx} n={n} offset={offset}");
+                }
+            }
+        });
     }
 }
