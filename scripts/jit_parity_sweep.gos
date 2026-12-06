@@ -149,7 +149,7 @@ fn compare_one(
     file: String
     force_jit: bool
 ) -> Divergence {
-    let command = #[BOUND_SECONDS, *gos, "run", *file]
+    let command = #[BOUND_SECONDS, gos, "run", file]
     let vm = process::run_in(timeout, command, root, #[("GOS_JIT", "0")])
     let jit_env = if force_jit { #[("GOSSAMER_JIT_THRESHOLD", "1")] } else { #[] }
     let jit = process::run_in(timeout, command, root, jit_env)

@@ -75,6 +75,14 @@ pub struct Body {
     /// Locals built only to hand a runtime comparison a value's words by
     /// address. They own none of what those words name.
     pub lent_slots: Vec<Local>,
+    /// Locals whose enum children other locals view without a share of their
+    /// own. Each is kept until the body returns, since the views outlive any
+    /// mention of the local itself.
+    pub view_roots: Vec<Local>,
+    /// Struct or tuple locals copied whole from a local the body neither
+    /// writes nor uses whole afterwards. Each reads that local's fields
+    /// without counts of its own unless it escapes.
+    pub lent_copies: Vec<Local>,
     /// Parameters a caller passes as the address of their storage rather
     /// than by value; each backend loads them into the frame at entry.
     pub address_params: Vec<Local>,

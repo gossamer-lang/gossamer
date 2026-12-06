@@ -99,6 +99,8 @@ fn build_binop_main(op: BinOp, lhs: i64, rhs: i64) -> (Body, TyCtxt) {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     (body, tcx)
@@ -128,6 +130,8 @@ fn build_const_int_main(value: i64) -> (Body, TyCtxt) {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     (body, tcx)
@@ -178,6 +182,8 @@ fn build_integer_abs_main() -> (Body, TyCtxt) {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     (body, tcx)
@@ -242,6 +248,8 @@ fn build_vec_pop_main() -> (Body, TyCtxt) {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     (body, tcx)
@@ -311,6 +319,8 @@ fn build_chan_recv_option_main(try_recv: bool) -> (Body, TyCtxt) {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     (body, tcx)
@@ -381,6 +391,8 @@ fn build_vec_swap_main() -> (Body, TyCtxt) {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     (body, tcx)
@@ -448,6 +460,8 @@ fn build_string_map_capacity_main() -> (Body, TyCtxt) {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     (body, tcx)
@@ -699,6 +713,8 @@ fn large_fixed_array_local_spills_to_heap_storage() {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
 
@@ -766,6 +782,8 @@ fn fixed_u8_array_keeps_one_slot_per_element() {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
 
@@ -1046,6 +1064,8 @@ fn build_ffi_put_main(
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     (body, tcx)
@@ -1130,6 +1150,8 @@ fn build_ffi_scalar_main(
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     (body, tcx)
@@ -1229,6 +1251,8 @@ fn build_unit_intrinsic_main(helper: &'static str, args: Vec<Operand>) -> (Body,
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     (body, tcx)
@@ -1368,6 +1392,8 @@ fn build_byte_array_answer() -> (Vec<Body>, TyCtxt) {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     let main = Body {
@@ -1394,6 +1420,8 @@ fn build_byte_array_answer() -> (Vec<Body>, TyCtxt) {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     (vec![fill, main], tcx)
@@ -1461,6 +1489,8 @@ fn build_triple_param_call(args: Vec<Operand>) -> (Vec<Body>, TyCtxt) {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     let main = Body {
@@ -1487,6 +1517,8 @@ fn build_triple_param_call(args: Vec<Operand>) -> (Vec<Body>, TyCtxt) {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     (vec![first, main], tcx)
@@ -1580,6 +1612,8 @@ fn direct_call_passes_a_pointer_local_as_the_callees_word_parameter() {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     let callee = body(

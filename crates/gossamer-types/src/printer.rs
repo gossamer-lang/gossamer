@@ -37,6 +37,11 @@ pub fn stable_type_name(tcx: &TyCtxt, ty: Ty) -> Option<String> {
 /// `__gos_<module>_<Type>` is `module::Type`, and every other name is itself.
 #[must_use]
 pub fn public_type_name(name: &str) -> std::borrow::Cow<'_, str> {
+    // The notifier's handle type is registered under its bare name, which the
+    // compiled tiers dispatch on.
+    if name == "Notifier" {
+        return std::borrow::Cow::Borrowed("os::signal::Notifier");
+    }
     let Some(rest) = name.strip_prefix("__gos_") else {
         return std::borrow::Cow::Borrowed(name);
     };

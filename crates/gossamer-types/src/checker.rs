@@ -133,7 +133,9 @@ impl TypeChecker<'_> {
         self.infer.default_unresolved_float_vars(self.tcx);
         self.infer.default_unresolved_unit_vars(self.tcx);
         self.check_deferred_reference_storage();
+        self.check_buildable_types();
         self.check_deferred_adt_bounds();
+        self.check_deferred_call_bounds();
         self.check_deferred_type_mismatches();
         self.check_deferred_conversion_targets();
         self.check_deferred_hash_keys();
@@ -669,6 +671,11 @@ enum DeferredStructuralKind {
     Downgrade,
 }
 
+/// A generic type's arguments to check against its declared bounds once
+/// inference settles: the type, its arguments, where they were written, and
+/// the bounds in scope there for each enclosing generic parameter.
+type DeferredAdtBound = (gossamer_resolve::DefId, Vec<Ty>, Span, Vec<Vec<String>>);
+
 struct DeferredStructural {
     ty: Ty,
     span: Span,
@@ -748,6 +755,9 @@ struct TypeChecker<'a> {
     /// cannot be assigned to (GT0030).
     mut_scopes: Vec<HashMap<Box<str>, bool>>,
     binding_types: HashMap<NodeId, Ty>,
+    /// Bindings a `match` over a `&mut` value bound as copies (a number,
+    /// `bool`, or `char` payload), which writes cannot reach the value through.
+    match_copies: HashSet<NodeId>,
     /// Set while checking a body under `#[allow(unused_result)]`, the
     /// suppression SPEC §9 names for the discarded-value reports.
     unused_result_allowed: bool,
@@ -836,6 +846,8 @@ struct TypeChecker<'a> {
     export_symbols: HashMap<String, String>,
     /// Structs declared `#[repr(C)]`, which may cross the C boundary.
     repr_c_structs: HashSet<DefId>,
+    /// Every struct and enum declaration, for [`Self::check_buildable_types`].
+    declared_adts: Vec<(NodeId, String, gossamer_lex::Span)>,
     /// Every path naming a function item, with its span and spelling, for
     /// the check that each generic one's type arguments were inferred.
     fn_item_paths: Vec<(NodeId, Span, String)>,
@@ -1160,7 +1172,12 @@ struct TypeChecker<'a> {
     /// Construction sites of a generic user type, held until inference
     /// finishes so each argument is checked against the declaration's
     /// bounds at its final resolved type.
-    deferred_adt_bounds: Vec<(gossamer_resolve::DefId, Vec<Ty>, Span)>,
+    /// Constructions of bounded generic types, each with the bounds the
+    /// enclosing item declared for its own type parameters at that point.
+    deferred_adt_bounds: Vec<DeferredAdtBound>,
+    /// Call-site bounds whose argument type was still being inferred (an
+    /// integer literal before defaulting), checked once inference is done.
+    deferred_call_bounds: Vec<(Vec<String>, Ty, Span)>,
     /// Const generic parameters of generic functions, types, and impl methods.
     const_generics: ConstGenerics,
     /// Set of concrete type names implementing each trait, keyed by trait
@@ -1429,6 +1446,7 @@ impl<'a> TypeChecker<'a> {
             scopes: vec![HashMap::new()],
             mut_scopes: vec![HashMap::new()],
             binding_types: HashMap::new(),
+            match_copies: HashSet::new(),
             unused_result_allowed: false,
             must_use_fns: HashMap::new(),
             must_use_types: HashMap::new(),
@@ -1458,6 +1476,7 @@ impl<'a> TypeChecker<'a> {
             foreign_fns: HashMap::new(),
             export_symbols: HashMap::new(),
             repr_c_structs: HashSet::new(),
+            declared_adts: Vec::new(),
             fn_item_paths: Vec::new(),
             unsafe_depth: 0,
             suppressed: SuppressedReadChecks::default(),
@@ -1538,6 +1557,7 @@ impl<'a> TypeChecker<'a> {
             adt_param_bounds: HashMap::new(),
             user_type_defs: HashMap::new(),
             deferred_adt_bounds: Vec::new(),
+            deferred_call_bounds: Vec::new(),
             const_generics: ConstGenerics::default(),
             trait_impl_types: HashMap::new(),
             trait_method_ret: HashMap::new(),
@@ -2011,16 +2031,70 @@ impl<'a> TypeChecker<'a> {
         };
         for (i, var) in vars.iter().enumerate() {
             let resolved = self.infer.resolve(self.tcx, *var);
+            let wanted = bounds.get(i).cloned().unwrap_or_default();
+            let scope = self.current_param_bounds.clone();
+            if self.check_param_bounds(resolved, &wanted, &scope, span) {
+                continue;
+            }
+            if matches!(self.tcx.kind(resolved), Some(TyKind::Var(_))) {
+                if !wanted.is_empty() {
+                    self.deferred_call_bounds.push((wanted, *var, span));
+                }
+                continue;
+            }
             let Some(ty_name) = self.concrete_type_name(resolved) else {
                 continue;
             };
-            for bound in bounds.get(i).into_iter().flatten() {
+            for bound in &wanted {
                 if self.bound_is_satisfied(bound, &ty_name) {
                     continue;
                 }
                 self.report_unsatisfied_bound(bound, &ty_name, span);
             }
         }
+    }
+
+    /// Checks `wanted` against the bounds the enclosing item declares when
+    /// `ty` is one of its own type parameters, answering whether it was one.
+    /// A generic body may pass its parameter on only where its own bounds
+    /// cover the callee's: `fn f<U>(x: U) { g(x) }` cannot call
+    /// `g<T: Show>`, since `U` promises nothing.
+    fn check_param_bounds(
+        &mut self,
+        ty: Ty,
+        wanted: &[String],
+        scope: &[Vec<String>],
+        span: Span,
+    ) -> bool {
+        let mut t = ty;
+        while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(t) {
+            t = self.infer.resolve(self.tcx, *inner);
+        }
+        let Some(TyKind::Param { idx, name }) = self.tcx.kind(t) else {
+            return false;
+        };
+        let name = name.to_string();
+        let declared = scope.get(idx.0 as usize).cloned().unwrap_or_default();
+        let declared = self.with_supertraits(declared);
+        for bound in wanted {
+            if declared.iter().any(|have| same_trait(have, bound)) {
+                continue;
+            }
+            if known_builtin_trait(bound)
+                && !self.declared_trait_names.contains(bound.as_str())
+                && !builtin_trait_needs_impl(bound)
+            {
+                continue;
+            }
+            self.emit(
+                TypeError::TraitBoundNotSatisfied {
+                    ty: name.clone(),
+                    bound: crate::printer::public_type_name(bound).into_owned(),
+                },
+                span,
+            );
+        }
+        true
     }
 
     /// Records the declared bounds on a struct / enum's generic parameters,
@@ -2609,19 +2683,25 @@ impl<'a> TypeChecker<'a> {
         if substs.is_empty() || !self.adt_param_bounds.contains_key(&def) {
             return;
         }
-        self.deferred_adt_bounds.push((def, substs.to_vec(), span));
+        let scope = self.current_param_bounds.clone();
+        self.deferred_adt_bounds
+            .push((def, substs.to_vec(), span, scope));
     }
 
     /// Verifies every recorded construction of a bounded generic type
     /// against its declared bounds, once inference has pinned the
     /// arguments.
     fn check_deferred_adt_bounds(&mut self) {
-        for (def, substs, span) in std::mem::take(&mut self.deferred_adt_bounds) {
+        for (def, substs, span, scope) in std::mem::take(&mut self.deferred_adt_bounds) {
             let Some(bounds) = self.adt_param_bounds.get(&def).cloned() else {
                 continue;
             };
             for (i, arg) in substs.iter().enumerate() {
                 let resolved = self.infer.resolve(self.tcx, *arg);
+                let wanted = bounds.get(i).cloned().unwrap_or_default();
+                if self.check_param_bounds(resolved, &wanted, &scope, span) {
+                    continue;
+                }
                 let Some(ty_name) = self.concrete_type_name(resolved) else {
                     continue;
                 };
@@ -2629,6 +2709,22 @@ impl<'a> TypeChecker<'a> {
                     if self.bound_is_satisfied(bound, &ty_name) {
                         continue;
                     }
+                    self.report_unsatisfied_bound(bound, &ty_name, span);
+                }
+            }
+        }
+    }
+
+    /// Checks the call-site bounds deferred while their argument types were
+    /// still being inferred.
+    fn check_deferred_call_bounds(&mut self) {
+        for (wanted, ty, span) in std::mem::take(&mut self.deferred_call_bounds) {
+            let resolved = self.infer.resolve(self.tcx, ty);
+            let Some(ty_name) = self.concrete_type_name(resolved) else {
+                continue;
+            };
+            for bound in &wanted {
+                if !self.bound_is_satisfied(bound, &ty_name) {
                     self.report_unsatisfied_bound(bound, &ty_name, span);
                 }
             }
@@ -2677,14 +2773,23 @@ impl<'a> TypeChecker<'a> {
         {
             return true;
         }
+        // A primitive or built-in collection carries every built-in trait,
+        // operators included; a trait the program declares needs its impl.
+        if is_builtin_type_name(ty_name)
+            && known_builtin_trait(bound)
+            && !self.declared_trait_names.contains(bound)
+        {
+            return true;
+        }
         self.trait_impl_types
             .get(bound)
             .is_some_and(|types| types.contains(ty_name))
     }
 
-    /// Name of a concrete named type (`Dog`, `Cat`), peeling `&` / `&mut`.
-    /// `None` for inference variables, primitives, and structural types so
-    /// a bound check only fires on a definitely-named type.
+    /// Name of a concrete type as an `impl` names it (`Dog`, `i64`,
+    /// `String`, `Vec`), peeling `&mut`. `None` for inference variables and
+    /// structural types (tuples, arrays, callables), whose bounds are not
+    /// checked here.
     fn concrete_type_name(&self, ty: Ty) -> Option<String> {
         let mut t = ty;
         while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(t) {
@@ -2692,6 +2797,13 @@ impl<'a> TypeChecker<'a> {
         }
         match self.tcx.kind(t) {
             Some(TyKind::Adt { def, .. }) => self.tcx.def_name(*def).map(str::to_string),
+            Some(
+                TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::String,
+            ) => Some(crate::render_ty(self.tcx, t)),
+            Some(TyKind::Vec(_)) => Some("Vec".to_string()),
+            Some(TyKind::HashMap { ordered, .. }) => {
+                Some(if *ordered { "BTreeMap" } else { "Map" }.to_string())
+            }
             _ => None,
         }
     }
@@ -5421,6 +5533,38 @@ fn builtin_trait_required_methods() -> HashMap<String, Vec<String>> {
 
 /// Every trait name an `impl` header may legitimately name: the language's
 /// own built-ins plus the traits the standard library declares.
+/// Whether two bound names name one trait: `sql::Driver` and `Driver` do.
+fn same_trait(a: &str, b: &str) -> bool {
+    a.rsplit("::").next() == b.rsplit("::").next()
+}
+
+/// Whether `name` is how an `impl` names a primitive or a built-in
+/// collection.
+fn is_builtin_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "char"
+            | "String"
+            | "Vec"
+            | "Map"
+            | "BTreeMap"
+    )
+}
+
 fn known_builtin_trait(name: &str) -> bool {
     STDLIB_TRAIT_NAMES.contains(&name) || crate::builtin_traits::builtin_trait(name).is_some()
 }
@@ -5540,6 +5684,7 @@ mod foreign;
 mod guards;
 pub(crate) use guards::GUARD_TYPE;
 mod hash_keys;
+mod inhabited;
 mod items;
 mod methods;
 mod operators;
@@ -5611,12 +5756,20 @@ mod string_method_tests {
             "strip_prefix",
             "strip_suffix",
             "to_bool",
+            "to_f32",
             "to_f64",
             "to_i128",
+            "to_i16",
+            "to_i32",
             "to_i64",
+            "to_i8",
             "to_lowercase",
             "to_title",
             "to_u128",
+            "to_u16",
+            "to_u32",
+            "to_u64",
+            "to_u8",
             "to_uppercase",
             "trim",
             "trim_end",

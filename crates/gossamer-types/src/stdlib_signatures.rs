@@ -523,6 +523,11 @@ pub const STD_FUNCTION_SIGNATURES: &[StdFunctionSignature] = &[
     },
     StdFunctionSignature {
         module_path: "std::crypto::x509",
+        name: "revocation_list",
+        signature: "fn revocation_list(ca_cert_pem: String, ca_key_pem: String, revoked: Vec<String>, days: i64 = 7) -> Result<String, errors::Error>",
+    },
+    StdFunctionSignature {
+        module_path: "std::crypto::x509",
         name: "sign_csr",
         signature: "fn sign_csr(csr_pem: String, ca_cert_pem: String, ca_key_pem: String, days: i64 = 365, client: bool = false) -> Result<String, errors::Error>",
     },
@@ -3910,6 +3915,46 @@ pub const STD_FUNCTION_SIGNATURES: &[StdFunctionSignature] = &[
         module_path: "std::strings",
         name: "to_bool",
         signature: "fn to_bool(text: String) -> Option<bool>",
+    },
+    StdFunctionSignature {
+        module_path: "std::strings",
+        name: "to_i8",
+        signature: "fn to_i8(text: String) -> Option<i8>",
+    },
+    StdFunctionSignature {
+        module_path: "std::strings",
+        name: "to_i16",
+        signature: "fn to_i16(text: String) -> Option<i16>",
+    },
+    StdFunctionSignature {
+        module_path: "std::strings",
+        name: "to_i32",
+        signature: "fn to_i32(text: String) -> Option<i32>",
+    },
+    StdFunctionSignature {
+        module_path: "std::strings",
+        name: "to_u8",
+        signature: "fn to_u8(text: String) -> Option<u8>",
+    },
+    StdFunctionSignature {
+        module_path: "std::strings",
+        name: "to_u16",
+        signature: "fn to_u16(text: String) -> Option<u16>",
+    },
+    StdFunctionSignature {
+        module_path: "std::strings",
+        name: "to_u32",
+        signature: "fn to_u32(text: String) -> Option<u32>",
+    },
+    StdFunctionSignature {
+        module_path: "std::strings",
+        name: "to_u64",
+        signature: "fn to_u64(text: String) -> Option<u64>",
+    },
+    StdFunctionSignature {
+        module_path: "std::strings",
+        name: "to_f32",
+        signature: "fn to_f32(text: String) -> Option<f32>",
     },
     StdFunctionSignature {
         module_path: "std::strings",

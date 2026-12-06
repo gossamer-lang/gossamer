@@ -538,6 +538,30 @@ impl<'a> Builder<'a> {
                     substs,
                 })
             }
+            name @ ("gos_rt_str_to_i8_opt"
+            | "gos_rt_str_to_i16_opt"
+            | "gos_rt_str_to_i32_opt"
+            | "gos_rt_str_to_u8_opt"
+            | "gos_rt_str_to_u16_opt"
+            | "gos_rt_str_to_u32_opt"
+            | "gos_rt_str_to_u64_opt"
+            | "gos_rt_str_to_f32_opt") => {
+                let payload = match name {
+            "gos_rt_str_to_i8_opt" => self.tcx.int_ty(gossamer_types::IntTy::I8),
+            "gos_rt_str_to_i16_opt" => self.tcx.int_ty(gossamer_types::IntTy::I16),
+            "gos_rt_str_to_i32_opt" => self.tcx.int_ty(gossamer_types::IntTy::I32),
+            "gos_rt_str_to_u8_opt" => self.tcx.int_ty(gossamer_types::IntTy::U8),
+            "gos_rt_str_to_u16_opt" => self.tcx.int_ty(gossamer_types::IntTy::U16),
+            "gos_rt_str_to_u32_opt" => self.tcx.int_ty(gossamer_types::IntTy::U32),
+            "gos_rt_str_to_u64_opt" => self.tcx.int_ty(gossamer_types::IntTy::U64),
+                    _ => self.tcx.float_ty(gossamer_types::FloatTy::F32),
+                };
+                let substs = gossamer_types::Substs::from_types([payload]);
+                self.tcx.intern(gossamer_types::TyKind::Adt {
+                    def: gossamer_resolve::DefId::local(u32::MAX - 1),
+                    substs,
+                })
+            }
             // 0.7.0 string-surface returning Option<(String, String)>.
             "gos_rt_str_split_once" | "gos_rt_str_rsplit_once" => {
                 let s = self.tcx.string_ty();

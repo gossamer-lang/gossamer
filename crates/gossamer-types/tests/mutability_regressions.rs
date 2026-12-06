@@ -13,7 +13,6 @@ use gossamer_types::{TyCtxt, TypeDiagnostic, TypeError, typecheck_source_file};
 #[derive(Clone, Copy, Debug)]
 enum ExpectedError {
     ImmutableBinding,
-    SharedReference,
     MutableReferenceToImmutable,
     ExplicitMutableArgument,
     MutableReferenceConflict,
@@ -27,9 +26,6 @@ impl ExpectedError {
     fn matches(self, error: &TypeError) -> bool {
         match self {
             Self::ImmutableBinding => matches!(error, TypeError::AssignToImmutable { .. }),
-            Self::SharedReference => {
-                matches!(error, TypeError::AssignThroughSharedReference { .. })
-            }
             Self::MutableReferenceToImmutable => {
                 matches!(error, TypeError::MutableReferenceToImmutable { .. })
             }
@@ -55,7 +51,6 @@ impl ExpectedError {
     const fn code(self) -> &'static str {
         match self {
             Self::ImmutableBinding => "GT0030",
-            Self::SharedReference => "GT0031",
             Self::MutableReferenceToImmutable => "GT0032",
             Self::ExplicitMutableArgument => "GT0046",
             Self::MutableReferenceConflict => "GT0043",
@@ -166,23 +161,10 @@ fn references_cannot_escape_through_function_returns() {
 
 #[test]
 fn lexical_references_protect_their_source_places() {
-    for (name, source) in [
-        (
-            "shared reference blocks source mutation",
-            "fn main() { let mut values = [1, 2]\n let view = &values\n values[0] = 9\n println(\"{}\", view[0]) }",
-        ),
-        (
-            "mutable reference blocks source reads",
-            "fn main() { let mut values = [1, 2]\n let view = &mut values\n println(\"{}\", values[0])\n view[0] = 9 }",
-        ),
-    ] {
-        assert_rejected(name, source, ExpectedError::BorrowedPlaceConflict);
-    }
-
     assert_rejected(
-        "shared reference blocks mutable reference",
-        "fn main() { let mut values = [1, 2]\n let view = &values\n let writable = &mut values\n println(\"{} {}\", view[0], writable[0]) }",
-        ExpectedError::MutableReferenceConflict,
+        "mutable reference blocks source reads",
+        "fn main() { let mut values = [1, 2]\n let view = &mut values\n println(\"{}\", values[0])\n view[0] = 9 }",
+        ExpectedError::BorrowedPlaceConflict,
     );
 
     assert_accepted(
@@ -196,35 +178,31 @@ fn references_are_call_scoped_and_cannot_enter_owned_or_concurrent_storage() {
     for (name, source) in [
         (
             "reference field",
-            "struct Bad { value: &i64 }\nfn main() {}",
+            "struct Bad { value: &mut i64 }\nfn main() {}",
         ),
         (
             "reference nested in Vec parameter",
-            "fn bad(values: Vec<&i64>) {}\nfn main() {}",
+            "fn bad(values: Vec<&mut i64>) {}\nfn main() {}",
         ),
         (
             "reference nested in tuple local",
-            "fn main() { let value = 1\n let bad = (&value,) }",
+            "fn main() { let mut value = 1\n let bad = (&mut value,) }",
         ),
         (
             "reference inferred into channel storage",
-            "fn main() { let tx, rx = channel()\n let value = 1\n let view = &value\n tx.send(view)\n let _ = rx }",
+            "use std::sync::channel\nfn main() { let tx, rx = channel()\n let mut value = 1\n let view = &mut value\n tx.send(view)\n let _ = rx }",
         ),
         (
             "reference crosses a spawn boundary",
-            "fn see(value: i64) {}\nfn main() { let value = 1\n let view = &value\n spawn(|| see(view)) }",
+            "fn see(value: i64) {}\nfn main() { let mut value = 1\n let view = &mut value\n spawn(|| see(*view)) }",
         ),
         (
             "closure captures reference binding",
-            "fn main() { let value = 1\n let view = &value\n let bad = || *view\n let _ = bad() }",
+            "fn main() { let mut value = 1\n let view = &mut value\n let bad = || *view\n let _ = bad() }",
         ),
         (
             "closure returns reference",
-            "fn main() { let value = 1\n let bad = || &value\n let _ = bad() }",
-        ),
-        (
-            "named reference borrows temporary",
-            "fn main() { let bad = &[1, 2, 3]\n println(\"{}\", bad.len()) }",
+            "fn main() { let mut value = 1\n let bad = || &mut value\n let _ = bad() }",
         ),
     ] {
         assert_rejected(name, source, ExpectedError::ReferenceEscape);
@@ -343,11 +321,6 @@ fn mutable_windows_borrow_part_of_a_sequence() {
          fill(&mut v[1..3], 9)\n fill(&mut a[..2], 8)\n inner(&mut v)\n\
          v[0..3].sort()\n v[1..].reverse()\n\
          if true { let w = &mut v[0..2]\n w[0] = 5 }\n println(\"{} {}\", v, a) }",
-    );
-    assert_rejected(
-        "shared borrow of a range",
-        "fn main() { let v = #[1, 2]\n let view = &v[0..1]\n println(\"{}\", view) }",
-        ExpectedError::RangeBorrow,
     );
     assert_rejected(
         "mutable borrow of a string range",
@@ -525,76 +498,10 @@ fn mutable_reference_creation_requires_a_writable_place() {
             "struct Point { x: i64 }\nfn main() { let point = Point { x: 1 }\n let reference = &mut point.x }",
             ExpectedError::MutableReferenceToImmutable,
         ),
-        (
-            "shared-reference dereference",
-            "fn main() { let mut value = 1\n let shared = &value\n let reference = &mut *shared }",
-            ExpectedError::SharedReference,
-        ),
-        (
-            "shared-reference index",
-            "fn main() { let mut values = [1, 2]\n let shared = &values\n let reference = &mut shared[0] }",
-            ExpectedError::SharedReference,
-        ),
-        (
-            "shared-reference field",
-            "struct Point { x: i64 }\nfn main() { let mut point = Point { x: 1 }\n let shared = &point\n let reference = &mut shared.x }",
-            ExpectedError::SharedReference,
-        ),
-        (
-            "mutable outer reference cannot cross shared inner reference",
-            "fn main() { let values = [1, 2]\n let mut shared = &values\n let outer = &mut shared\n let reference = &mut outer[0] }",
-            ExpectedError::SharedReference,
-        ),
     ];
 
     for (name, source, expected) in cases {
         assert_rejected(name, source, expected);
-    }
-}
-
-#[test]
-fn shared_reference_in_any_auto_deref_layer_blocks_writes() {
-    let cases = [
-        (
-            "direct shared dereference",
-            "fn main() { let mut value = 1\n let shared = &value\n *shared = 2 }",
-        ),
-        (
-            "direct shared index",
-            "fn main() { let mut values = [1, 2]\n let shared = &values\n shared[0] = 9 }",
-        ),
-        (
-            "direct shared field",
-            "struct Point { x: i64 }\nfn main() { let mut point = Point { x: 1 }\n let shared = &point\n shared.x = 9 }",
-        ),
-        (
-            "mutable reference around shared array reference",
-            "fn main() { let values = [1, 2]\n let mut shared = &values\n let outer = &mut shared\n outer[0] = 9 }",
-        ),
-        (
-            "parenthesized shared-reference projection",
-            "fn main() { let values = [1, 2]\n let mut shared = &values\n let outer = &mut shared\n (*outer)[0] = 9 }",
-        ),
-        (
-            "explicit double dereference",
-            "fn main() { let values = [1, 2]\n let mut shared = &values\n let outer = &mut shared\n **outer = [9, 2] }",
-        ),
-        (
-            "three-layer mixed reference chain",
-            "fn main() { let values = [1, 2]\n let mut shared = &values\n let mut outer = &mut shared\n let third = &mut outer\n third[0] = 9 }",
-        ),
-        (
-            "mutable outer reference around shared struct reference",
-            "struct Point { x: i64 }\nfn main() { let point = Point { x: 1 }\n let mut shared = &point\n let outer = &mut shared\n outer.x = 9 }",
-        ),
-        (
-            "mutable outer reference around shared nested reference",
-            "struct Point { x: i64 }\nfn main() { let point = Point { x: 1 }\n let mut shared = &point\n let mut outer = &mut shared\n let third = &mut outer\n third.x = 9 }",
-        ),
-    ];
-
-    for (name, source) in cases {
-        assert_rejected(name, source, ExpectedError::SharedReference);
     }
 }
 
@@ -612,16 +519,6 @@ fn immutable_bindings_cannot_reach_mutation_through_calls() {
             ExpectedError::ImmutableBinding,
         ),
         (
-            "user mutable method through shared reference",
-            "struct Counter { value: i64 }\nimpl Counter { fn bump(&mut self) { self.value += 1 } }\nfn main() { let mut counter = Counter { value: 0 }\n let shared = &counter\n shared.bump() }",
-            ExpectedError::SharedReference,
-        ),
-        (
-            "user mutable method through mutable-then-shared chain",
-            "struct Counter { value: i64 }\nimpl Counter { fn bump(&mut self) { self.value += 1 } }\nfn main() { let counter = Counter { value: 0 }\n let mut shared = &counter\n let outer = &mut shared\n outer.bump() }",
-            ExpectedError::SharedReference,
-        ),
-        (
             "qualified user mutable method without a mutable argument",
             "struct Counter { value: i64 }\nimpl Counter { fn bump(&mut self) { self.value += 1 } }\nfn main() { let counter = Counter { value: 0 }\n Counter::bump(counter) }",
             ExpectedError::ExplicitMutableArgument,
@@ -630,11 +527,6 @@ fn immutable_bindings_cannot_reach_mutation_through_calls() {
             "Vec push on immutable binding",
             "fn main() { let values: Vec<i64> = [1, 2]\n values.push(3) }",
             ExpectedError::ImmutableBinding,
-        ),
-        (
-            "Vec push through shared reference",
-            "fn main() { let mut values: Vec<i64> = [1, 2]\n let shared = &values\n shared.push(3) }",
-            ExpectedError::SharedReference,
         ),
         (
             "String push_str on immutable binding",
@@ -647,19 +539,9 @@ fn immutable_bindings_cannot_reach_mutation_through_calls() {
             ExpectedError::ImmutableBinding,
         ),
         (
-            "built-in mutation through shared-reference chain",
-            "fn main() { let values: Vec<i64> = [1, 2]\n let mut shared = &values\n let outer = &mut shared\n outer.push(3) }",
-            ExpectedError::SharedReference,
-        ),
-        (
             "qualified Map mutation on immutable binding",
             "fn main() { let map: Map<i64, i64> = Map::new()\n Map::insert(map, 1, 2) }",
             ExpectedError::ImmutableBinding,
-        ),
-        (
-            "qualified Map mutation through shared reference",
-            "fn main() { let mut map: Map<i64, i64> = Map::new()\n let shared = &map\n Map::remove(shared, 1) }",
-            ExpectedError::SharedReference,
         ),
         (
             "Map inc on immutable binding",
@@ -915,8 +797,8 @@ fn mutable_places_and_reference_capabilities_remain_usable() {
 #[test]
 fn reference_slots_cannot_be_rebound_through_an_alias() {
     assert_rejected(
-        "mutable outer reference cannot rebind shared-reference slot",
-        "fn main() { let first = [1, 2]\n let second = [3, 4]\n let mut shared = &first\n let outer = &mut shared\n *outer = &second }",
+        "mutable outer reference cannot rebind a reference slot",
+        "fn main() { let mut first = [1, 2]\n let mut second = [3, 4]\n let mut r = &mut first\n let outer = &mut r\n *outer = &mut second }",
         ExpectedError::ReferenceEscape,
     );
 }
@@ -925,7 +807,7 @@ fn reference_slots_cannot_be_rebound_through_an_alias() {
 fn reference_cursor_cannot_rebind_to_a_shorter_lived_alias() {
     assert_rejected(
         "outer cursor cannot retain an inner local through its reference alias",
-        "fn main() { let outer = [1, 2]\n let mut cursor = &outer\n if true { let inner = [3, 4]\n let alias = &inner\n cursor = alias }\n let value = cursor[0] }",
+        "fn main() { let mut outer = [1, 2]\n let mut cursor = &mut outer\n if true { let mut inner = [3, 4]\n let alias = &mut inner\n cursor = alias }\n let value = cursor[0] }",
         ExpectedError::ReferenceEscape,
     );
 }

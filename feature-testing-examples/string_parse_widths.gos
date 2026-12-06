@@ -1,0 +1,45 @@
+// Strict string parses at every fixed width: a value outside the type's
+// range, a sign an unsigned type has no room for, and any stray character
+// answer None, the same on every tier.
+
+fn show<T>(parsed: Option<T>) -> String {
+    match parsed {
+        Some(value) => f"{value}"
+        None => "none"
+    }
+}
+
+fn main() {
+    for text in #["0", "127", "128", "-128", "-129", "+5", " 5", "", "x"] {
+        println(f"i8 {text:?}: {show(text.to_i8())}")
+    }
+    for text in #["32767", "32768", "-32768"] {
+        println(f"i16 {text:?}: {show(text.to_i16())}")
+    }
+    for text in #["2147483647", "2147483648", "-2147483648"] {
+        println(f"i32 {text:?}: {show(text.to_i32())}")
+    }
+    for text in #["255", "256", "-0", "-1"] {
+        println(f"u8 {text:?}: {show(text.to_u8())}")
+    }
+    for text in #["65535", "65536"] {
+        println(f"u16 {text:?}: {show(text.to_u16())}")
+    }
+    for text in #["4294967295", "4294967296"] {
+        println(f"u32 {text:?}: {show(text.to_u32())}")
+    }
+    for text in #["18446744073709551615", "18446744073709551616", "9223372036854775808"] {
+        println(f"u64 {text:?}: {show(text.to_u64())}")
+    }
+    for text in #["0.5", "1.25", "3.4028235e38", "1e39", "x"] {
+        println(f"f32 {text:?}: {show(text.to_f32())}")
+    }
+    let big = "18446744073709551615".to_u64().unwrap_or(0)
+    println(f"u64 max minus one: {big - 1}")
+    let small = "-128".to_i8().unwrap_or(0)
+    println(f"i8 min as i64: {small as i64}")
+    let tenth = "0.1".to_f32().unwrap_or(0.0)
+    println(f"f32 0.1 doubled: {tenth + tenth}")
+    let nan = "NaN".to_f32().unwrap_or(0.0)
+    println(f"f32 NaN is NaN: {nan.is_nan()}")
+}

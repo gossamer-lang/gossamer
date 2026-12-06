@@ -1291,6 +1291,8 @@ mod win64_abi_tests {
             span,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         }
     }
@@ -1341,6 +1343,8 @@ mod win64_abi_tests {
             span,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
         // Reaching the assertion is the point: an unguarded walk never returns.
@@ -1422,6 +1426,8 @@ mod win64_abi_tests {
             span,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         }
     }
@@ -1532,6 +1538,8 @@ mod win64_abi_tests {
             span,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
         let caller = Body {
@@ -1615,6 +1623,8 @@ mod win64_abi_tests {
             span,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
         vec![callback, caller]
@@ -1684,6 +1694,8 @@ mod win64_abi_tests {
             span,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         }
     }

@@ -3,9 +3,9 @@ source: crates/gossamer-diagnostics/tests/snapshots.rs
 expression: rendered
 ---
 --- plain ---
-error[GP0054]: A parameter was declared with a shared reference type. An argument - here
+error[GP0054]: A type was written as `&T`. Gossamer has no shared references, so - here
 --- framed ---
-error[GP0054]: A parameter was declared with a shared reference type. An argument
+error[GP0054]: A type was written as `&T`. Gossamer has no shared references, so
   --> snap.gos:2:5
      2 |     let x = 1
        |     ^^^^^

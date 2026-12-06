@@ -1,5 +1,5 @@
 // A tree walk reads each child out of the carrier that holds it: through a
-// method taking the node by shared reference, a function taking it by value, a
+// `&self` method on the node, a function taking it by value, a
 // `Result` payload, and a binding whose holder is cleared before it is read.
 
 struct Node {

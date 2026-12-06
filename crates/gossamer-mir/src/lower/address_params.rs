@@ -604,6 +604,8 @@ fn adapter_body(inner: &Body, name: &str, tcx: &mut TyCtxt) -> Body {
         span,
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     }
 }

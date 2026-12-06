@@ -18,15 +18,13 @@
 // `http_client_verbs_parity_across_tiers` in
 // crates/gossamer-cli/tests/tier_parity.rs.
 
-use std::http
-use std::process
-use std::time
+use {std::http, std::process, std::time}
 
 fn header_of(headers: [(String, String)], want: String) -> String {
     let mut found = ""
     for (name, value) in headers {
         if name == want {
-            found = *value
+            found = value
         }
     }
     found

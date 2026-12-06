@@ -169,6 +169,7 @@ impl gossamer_ast::VisitorMut for TupleCtorRewriter<'_> {
             .map(|(i, pat)| FieldPattern {
                 name: gossamer_ast::Ident::new(i.to_string()),
                 pattern: Some(pat),
+                id: gossamer_ast::NodeId::DUMMY,
             })
             .collect();
         p.kind = PatternKind::Struct {

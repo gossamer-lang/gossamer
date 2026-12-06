@@ -4,7 +4,7 @@
 
 static MAX_RETRIES: i64 = 5
 static THRESHOLD: f64 = 0.75
-static GREETING: &str = "hello"
+static GREETING: String = "hello"
 
 fn should_retry(attempt: i64) -> bool {
     attempt < MAX_RETRIES

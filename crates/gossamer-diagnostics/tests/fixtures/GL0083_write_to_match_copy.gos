@@ -1,0 +1,19 @@
+// ERROR: GL0083
+
+enum ListNode { Link(ListNode, i64), End }
+
+fn bump(l: &mut ListNode) {
+    match l {
+        ListNode::Link(next, mut v) => {
+            v += 10
+            bump(next)
+        }
+        ListNode::End => {}
+    }
+}
+
+fn main() {
+    let mut head = ListNode::Link(ListNode::End, 1)
+    bump(&mut head)
+    println(head)
+}

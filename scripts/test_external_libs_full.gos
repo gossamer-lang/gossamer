@@ -71,7 +71,7 @@ fn fail(message: String) {
 /// Runs one cell and checks every marker it must print.
 fn run_cell(gos: String, cell: Cell, cache: String) {
     println("=> {}", cell.label)
-    let environment = #[("XDG_CACHE_HOME", *cache)]
+    let environment = #[("XDG_CACHE_HOME", cache)]
     let outcome = process::run_in(gos, #["run", cell.entry], cell.project, environment)
     let output = match outcome {
         Ok(result) => format("{}{}", result.stdout, result.stderr)

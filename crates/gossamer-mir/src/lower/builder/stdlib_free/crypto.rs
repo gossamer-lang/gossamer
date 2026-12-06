@@ -379,6 +379,10 @@ impl<'a> Builder<'a> {
                 let tup = self.tcx.intern(gossamer_types::TyKind::Tuple(vec![s, s]));
                 self.result_of(tup)
             }),
+            "crypto::x509::revocation_list" | "x509::revocation_list" => (
+                "gos_rt_crypto_x509_revocation_list",
+                self.result_string_error_adt_ty(),
+            ),
             "crypto::x509::sign_csr" | "x509::sign_csr" => (
                 "gos_rt_crypto_x509_sign_csr",
                 self.result_string_error_adt_ty(),

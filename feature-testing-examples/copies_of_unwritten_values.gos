@@ -1,0 +1,90 @@
+// A copy of a value that nothing writes again shares it; every write after
+// the copy, through either name, still leaves the other as it was.
+struct Big {
+    items: Vec<i64>
+}
+
+struct Named {
+    items: Vec<i64>
+    label: String
+}
+
+fn keep(b: Named, into: &mut Vec<Named>) { into.push(b) }
+
+fn make() -> Named {
+    let mut big = Named { items: #[1], label: "made" }
+    big.items.push(2)
+    let view = big
+    view
+}
+
+fn pick(a: Named, b: Named) -> Named { if a.items.len() > 1 { a } else { b } }
+
+fn lent_copies() {
+    let mut big = Named { items: #[1], label: "a" }
+    big.items.push(2)
+    let view = big
+    let mut kept: Vec<Named> = #[]
+    keep(view, &mut kept)
+    kept[0].items.push(3)
+    let mut fields: Vec<Vec<i64>> = #[]
+    match view {
+        Named { items, .. } => fields.push(items)
+    }
+    fields.push(view.items)
+    fields[0].push(9)
+    let mut chosen = pick(view, Named { items: #[], label: "b" })
+    chosen.items.push(4)
+    let mut made = make()
+    made.items.push(5)
+    println(f"{view.items} {big.items} {kept[0].items} {fields} {chosen.items} {made.items}")
+    let mut total = 0
+    for i in 0..3 {
+        let mut fresh = Named { items: #[], label: f"n{i}" }
+        fresh.items.push(i)
+        let seen = fresh
+        total += seen.items.len() + seen.label.len()
+    }
+    println(total)
+}
+
+fn grow(mut b: Big) -> i64 {
+    b.items.push(7)
+    b.items.len()
+}
+
+fn extend(b: &mut Big) { b.items.push(8) }
+
+fn main() {
+    let mut big = Big { items: #[1] }
+    big.items.push(2)
+    let shared = big
+    let mut kept: Vec<Big> = #[]
+    kept.push(shared)
+    kept[0].items.push(3)
+    let mut own = shared
+    own.items.push(4)
+    println(f"{big.items} {shared.items} {kept[0].items} {own.items} {grow(shared)}")
+
+    let mut later = Big { items: #[1] }
+    let before = later
+    later.items[0] += 5
+    extend(&mut later)
+    println(f"{before.items} {later.items}")
+
+    let mut looped = Big { items: #[] }
+    let mut snapshots: Vec<Big> = #[]
+    for i in 0..3 {
+        looped.items.push(i)
+        let snap = looped
+        snapshots.push(snap)
+    }
+    println(f"{snapshots[0].items} {snapshots[2].items}")
+
+    let mut captured = Big { items: #[1] }
+    let add = |x: i64| captured.items.push(x)
+    let view = captured
+    add(9)
+    println(f"{view.items} {captured.items}")
+    lent_copies()
+}

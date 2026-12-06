@@ -42,7 +42,7 @@ fn build(d: i64) -> Tree {
 fn checksum(t: Tree) -> i64 {
     match t {
         Tree::Leaf => 1,
-        Tree::Node(v, l, r) => *v + checksum(l) + checksum(r),
+        Tree::Node(v, l, r) => v + checksum(l) + checksum(r),
     }
 }
 

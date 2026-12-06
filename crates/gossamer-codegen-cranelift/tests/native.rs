@@ -127,6 +127,8 @@ fn typed_iterator_main() -> (Body, TyCtxt) {
         span,
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     (body, tcx)
@@ -208,8 +210,15 @@ fn build_fixture(name: &str, source: &str) -> Fixture {
     fixture
 }
 
+/// Builds `source`, whose `fn main() -> i64` answers the exit status it is
+/// checked for, and runs it: the program's own `main` hands that value to
+/// `process::exit`, since an entry point returns `()` or a `Result`.
 fn assert_exit(name: &str, source: &str, code: i32) {
-    let fixture = build_fixture(name, source);
+    let source = format!(
+        "use std::process\n\n{}\nfn main() {{\n    process::exit(value())\n}}\n",
+        source.replacen("fn main() -> i64 {", "fn value() -> i64 {", 1)
+    );
+    let fixture = build_fixture(name, &source);
     let mut cmd = Command::new(&fixture.bin);
     let out = run_output(&mut cmd, &format!("run {name}"), RUN_TIMEOUT);
     assert_eq!(
@@ -339,10 +348,10 @@ fn gos_build_mut_reference_binding_rebinds_its_target() {
 }
 
 #[test]
-fn gos_build_shared_reference_rebinding_does_not_overwrite_the_old_referent() {
+fn gos_build_reference_rebinding_does_not_overwrite_the_old_referent() {
     assert_exit(
-        "shared_ref_rebind_literal",
-        "fn main() -> i64 {\n    let first = [1i64, 2i64]\n    let second = [2i64, 3i64]\n    let mut r = &first\n    r = &second\n    first[0i64] * 10i64 + first[1i64] + r[0i64] - 2i64\n}\n",
+        "ref_rebind_literal",
+        "fn main() -> i64 {\n    let mut first = [1i64, 2i64]\n    let mut second = [2i64, 3i64]\n    let mut r = &mut first\n    r = &mut second\n    first[0i64] * 10i64 + first[1i64] + r[0i64] - 2i64\n}\n",
         12,
     );
 }

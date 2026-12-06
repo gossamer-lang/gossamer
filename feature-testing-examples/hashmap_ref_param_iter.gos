@@ -1,8 +1,6 @@
-// Tier-parity coverage for iterating a Map reached through a `&Map`
-// function parameter. The compiled tiers materialise `m.iter()` into a real
-// `Vec<(K, V)>` only after peeling the `&` off the receiver type; without the
-// peel a `&Map` slipped through to the generic vec-iter path and read the
-// map handle as a `*mut GosVec` (garbage length / non-termination). Output
+// Tier-parity coverage for iterating a Map reached through a function
+// parameter. The compiled tiers materialise `m.iter()` into a real
+// `Vec<(K, V)>`, reading the receiver as a map handle, not a vector. Output
 // must be byte-identical across the VM, Cranelift, and LLVM tiers. Iteration
 // order is unobservable here: sums are order-independent and the dump is
 // sorted.

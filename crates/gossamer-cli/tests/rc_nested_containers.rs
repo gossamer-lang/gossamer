@@ -118,7 +118,7 @@ fn iterate_vec_of_enums_from_enum_payload() {
         r#"
 enum J { Int(i64), Arr(Vec<J>) }
 fn sz(j: J) -> i64 {
-    match j { J::Int(n) => *n, J::Arr(xs) => { let mut t = 0
+    match j { J::Int(n) => n, J::Arr(xs) => { let mut t = 0
  for x in xs { t += sz(x) }
  t } }
 }
@@ -149,7 +149,7 @@ fn vec_stored_into_returned_enum_survives() {
 enum J { Int(i64), Arr(Vec<J>), Obj(Vec<(String, J)>) }
 fn sumj(j: J) -> i64 {
     match j {
-        J::Int(n) => *n,
+        J::Int(n) => n,
         J::Arr(xs) => { let mut t = 0
  for x in xs { t += sumj(x) }
  t }
@@ -332,7 +332,7 @@ impl P {
 }
 fn cnt(j: J) -> i64 {
     match j {
-        J::Int(n) => *n,
+        J::Int(n) => n,
         J::Arr(xs) => { let mut t = 0
  for x in xs { t += cnt(x) }
  t }
@@ -372,7 +372,7 @@ fn transform(v: J) -> J {
     }
 }
 fn cnt(j: J) -> i64 {
-    match j { J::Int(n) => *n, J::Arr(xs) => { let mut t = 0
+    match j { J::Int(n) => n, J::Arr(xs) => { let mut t = 0
  for x in xs { t += cnt(x) }
  t } }
 }

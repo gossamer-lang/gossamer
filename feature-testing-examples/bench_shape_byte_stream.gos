@@ -1,6 +1,6 @@
 // Line-oriented byte streaming: a reused `U8Vec` line buffer filled from a
 // source string by wrapping byte offsets, flushed straight to stdout by
-// range, and read back as text. A cumulative `&[(i64, f64)]` table selects
+// range, and read back as text. A cumulative `[(i64, f64)]` table selects
 // each byte in the second pass, the shape a weighted sequence generator uses.
 
 const LINE_LEN: i64 = 12

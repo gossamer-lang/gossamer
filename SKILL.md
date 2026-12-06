@@ -92,11 +92,15 @@ about values.
   collection copies nothing a callee only reads, and the callee cannot change
   what the caller holds. A `mut` parameter writes the callee's own value.
   `&mut T` is the one form that writes back, and the call site spells it:
-  `extend(&mut items)`. Pass `coll`, never `&coll`: a shared `&` parameter
-  or argument is rejected (GP0054 / GP0055). While a call holds `&mut` to an
-  element (`f(&mut grid[i], ..)`, `grid[i].push(..)`), nothing else may use
-  `grid`: a closure argument capturing it is GT0153, and one only execution
+  `extend(&mut items)`. There is no shared reference: `&T` in a type is
+  GP0054 and `&x` in an expression is GP0055, and `*x` on a value is GT0154
+  (`*` reads only through `&mut`); `gos check --fix` drops each. While a
+  call holds `&mut` to an element (`f(&mut grid[i], ..)`,
+  `grid[i].push(..)`), nothing else may use `grid`: a closure argument capturing it is GT0153, and one only execution
   shows stops the program; `grid.len()` as an argument is read first and fine.
+  A `match` on a `&mut` value binds a list or struct part as a `&mut`
+  (`*next = ListNode::End` replaces it) and a number as a copy, so change a
+  node's number by replacing the node: `*node = Link(*next, v + 1)` (GL0083).
 - **Assignment gives a value of its own**: after `let b = a`, `b.push(3)`
   leaves `a` alone. `clone()` is only for a second value from one you still
   write. Passing a value twice needs no clone.
@@ -242,8 +246,10 @@ extend(&mut items)     // items is now #[1, 2, 1]
   GT0130: build new text (`s.replacen(old, new, 1)`). Neither is a
   grapheme cluster (`"👍🏽"` is two scalars): cut display text with
   `unicode::graphemes(s).take(n).join("")`.
-- `s.to_i64()` / `to_f64()` / `to_bool()` are strict parses answering an
-  `Option`. `String + String` copies; build long text with `+=` on a
+- `s.to_i64()`, `to_u8()`, `to_f32()`, `to_bool()`, and the rest of the
+  `to_<type>` family (every integer and float width) are strict parses
+  answering an `Option`: `None` for a value outside the type's range.
+  `String + String` copies; build long text with `+=` on a
   `String::with_capacity(n)` or a `bytes::Builder`.
 
 **Numbers**
@@ -306,9 +312,11 @@ extend(&mut items)     // items is now #[1, 2, 1]
   `min` / `max`, or keys a `BTreeMap` only with `#[derive(PartialOrd, Ord)]`
   (fields in declaration order) or an `impl Ord` writing `cmp` (GT0143;
   `gos check --fix` adds the derive). Recursive enums work
-  directly: `enum List { Cons(i64, List), Nil }`. Two enums may share a
-  variant name (`Conn::Ready`, `Job::Ready`); write `Enum::Variant` where a
-  bare name would be ambiguous (GR0009).
+  directly: `enum List { Cons(i64, List), Nil }`; a struct that contains
+  itself with no `Option`, collection, or such enum in between can never be
+  built (GT0155). Two enums may share a variant name (`Conn::Ready`,
+  `Job::Ready`); write `Enum::Variant` where a bare name would be ambiguous
+  (GR0009).
 - `#[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]`; `Clone`,
   `Hash`, `Copy`, `Display`, and serde are automatic, not derived.
   Conversions and operators are `impl From` / `TryFrom` / `Add` / `Mul` /
@@ -511,7 +519,9 @@ fn main() {
 - `let guard = m.lock()` holds a `sync::Mutex` to the end of the block and
   releases it at every exit (`return`, `?`, `break`, a panic);
   `guard.unlock()` releases it sooner, and a guard is used for nothing else
-  (GT0144). A bare `m.lock()` holds it until `m.unlock()`. A lock released
+  (GT0144). A bare `m.lock()` holds it until `m.unlock()`. Two locks taken
+  in opposite orders on two paths, followed through calls
+  (`transfer(a, b)` beside `transfer(b, a)`), are GL0082. A lock released
   while a panic unwinds is poisoned: every later `lock()` panics naming
   that panic, which is why state a lock protects belongs in a `MutexCell`.
 
@@ -611,9 +621,10 @@ Discover signatures with `hover` / `gos doc std::<module>`. Areas:
   (X25519 / P-256 / P-384), mlkem (768 / 1024), xwing (ML-KEM-768 with
   X25519: the key exchange that stays secret against a quantum computer),
   rsa (sign / verify, encrypt_oaep_sha256, generate), kdf (hkdf_sha256 /
-  sha384), x509 (self_signed, issue, csr, `extensions:`, PKCS#1 / SEC1 /
-  encrypted PKCS#8 import), password, rand}` (an ECDH, ML-KEM, or X-Wing
-  secret is a `SharedSecret` that prints redacted: derive keys with
+  sha384), x509 (self_signed, issue, csr, revocation_list, `extensions:`,
+  PKCS#1 / SEC1 / encrypted PKCS#8 import), password, rand}` (an ECDH,
+  ML-KEM, or X-Wing secret is a `SharedSecret` that prints redacted: derive
+  keys with
   `hkdf_sha256(..)`), `hash`, `uuid`, `compress`, `archive`, `metrics`, `slog`,
   `image` (`image::decode(bytes)?` PNG / JPEG / GIF into an `Image` value;
   `img.pixel(x, y)`, `img.resize(w, h)?`, `img.encode_png()?`;

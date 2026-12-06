@@ -16,3 +16,8 @@ target-*
 
 # Gossamer
 .gos-cache/
+
+# Test artifacts
+native-tests.tar.zst
+native-tests.tar.gz
+native-build-artifacts/

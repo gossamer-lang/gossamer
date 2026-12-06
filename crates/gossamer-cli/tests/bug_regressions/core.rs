@@ -1374,8 +1374,8 @@ fn count_upper(text: String) -> i64 {
 
 fn main() {
     println("{}", escape("abc"))
-    let owned = "aXbY"
-    let borrowed = &owned
+    let mut owned = "aXbY"
+    let borrowed = &mut owned
     let mut joined = ""
     for c in borrowed { joined += c.to_string() }
     println("{}", joined)

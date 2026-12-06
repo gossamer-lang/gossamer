@@ -9,8 +9,8 @@ enum Tree {
 
 fn sum(tree: Tree) -> i64 {
     match tree {
-        Tree::Leaf(v) => *v
-        Tree::Node(v, left, right) => *v + sum(left) + sum(right)
+        Tree::Leaf(v) => v
+        Tree::Node(v, left, right) => v + sum(left) + sum(right)
     }
 }
 
@@ -69,7 +69,7 @@ fn cons(v: i64, rest: List) -> List {
 fn list_sum(list: List) -> i64 {
     match list {
         List::Nil => 0
-        List::Cons(v, rest) => *v + list_sum(rest)
+        List::Cons(v, rest) => v + list_sum(rest)
     }
 }
 

@@ -27,6 +27,9 @@ pub(crate) struct CheckOptions {
     pub message_format: crate::cli::MessageFormat,
     /// Apply machine-applicable suggestions.
     pub fix: bool,
+    /// This `--fix` pass follows one whose suggestions landed, so it reports
+    /// only edits it makes.
+    pub fix_followup: bool,
     /// Where to write the frontend blob of an accepted unit.
     pub emit_frontend_blob: Option<PathBuf>,
 }
@@ -111,6 +114,7 @@ pub(crate) fn run(file: &Path, options: &CheckOptions) -> Result<()> {
         timings,
         message_format,
         fix,
+        fix_followup: _,
         ref emit_frontend_blob,
     } = *options;
     let unit = crate::paths::read_entry_unit(file)?;
@@ -134,10 +138,11 @@ pub(crate) fn run(file: &Path, options: &CheckOptions) -> Result<()> {
     let checked = check_unit(file, unit, options, colour, &mut transcript);
     transcript.replay();
     match checked? {
-        Checked::Rewritten => run(
+        Checked::Rewritten { again } => run(
             file,
             &CheckOptions {
-                fix: false,
+                fix: again,
+                fix_followup: again,
                 emit_frontend_blob: emit_frontend_blob.clone(),
                 ..*options
             },
@@ -202,8 +207,11 @@ enum Checked {
     /// The front end answered, with this many errors, after the comptime
     /// fold read `inputs`.
     Verdict { errors: usize, inputs: Vec<PathBuf> },
-    /// `--fix` rewrote the unit, which is checked afresh.
-    Rewritten,
+    /// `--fix` rewrote the unit, which is checked afresh. `again` is set when
+    /// a diagnostic's suggestion landed: that strictly lowered the unit's
+    /// parse errors or, with none, its errors, and the next pass can bring
+    /// suggestions the removed errors were hiding.
+    Rewritten { again: bool },
 }
 
 fn verdict_result(errors: usize) -> Result<()> {
@@ -251,6 +259,7 @@ fn check_unit(
         timings,
         message_format,
         fix,
+        fix_followup,
         ref emit_frontend_blob,
     } = *options;
     let user_source = unit.source;
@@ -284,7 +293,7 @@ fn check_unit(
         // carried the diagnostics. Naming only the entry leaves a reader
         // with no reason to look at the others.
         let mut edited: BTreeMap<PathBuf, usize> = BTreeMap::new();
-        let applied = apply_suggestions(
+        let (applied, suggested) = apply_suggestions(
             file,
             file_id,
             &map,
@@ -294,7 +303,9 @@ fn check_unit(
             &mut edited,
         )?;
         if edited.is_empty() {
-            transcript.out(format_args!("fix: 0 edit(s) applied"));
+            if !fix_followup {
+                transcript.out(format_args!("fix: 0 edit(s) applied"));
+            }
         } else {
             for (path, count) in &edited {
                 transcript.out(format_args!(
@@ -310,7 +321,7 @@ fn check_unit(
             }
             // The verdict belongs to the source as rewritten: what the edits
             // resolved is gone, and what remains is reported afresh.
-            return Ok(Checked::Rewritten);
+            return Ok(Checked::Rewritten { again: suggested });
         }
     }
     for diag in outcome.diagnostics.iter().chain(&outcome.warnings) {
@@ -409,9 +420,10 @@ fn emit_diag(
 }
 
 /// Applies the machine-applicable rewrites for `file` and returns how
-/// many landed: first the suggestions the diagnostics carry, then the
-/// lint fixes `gos lint --fix` would apply, each verified against a
-/// re-check of the whole unit.
+/// many landed, and whether any of them was a diagnostic's suggestion:
+/// first the suggestions the diagnostics carry, then the lint fixes
+/// `gos lint --fix` would apply, each verified against a re-check of the
+/// whole unit.
 ///
 /// The two sources are applied in rounds rather than merged. A lint fix
 /// is derived from what the source means, and a source that still holds
@@ -435,16 +447,17 @@ fn apply_suggestions(
     checked_source: &str,
     diagnostics: &[gossamer_diagnostics::Diagnostic],
     edited: &mut BTreeMap<PathBuf, usize>,
-) -> Result<usize> {
-    let safe_len = common_prefix_len(user_source, checked_source).min(user_source.len());
+) -> Result<(usize, bool)> {
+    let offsets = UserOffsets::new(user_source, checked_source);
     let mut applied = 0usize;
+    let mut suggested = false;
 
     let mut by_file: BTreeMap<PathBuf, Vec<gossamer_lint::Fix>> = BTreeMap::new();
     for suggestion in diagnostics.iter().flat_map(|diag| &diag.suggestions) {
-        let span = suggestion.location.span;
-        if span.end as usize > safe_len {
+        let checked = suggestion.location.span;
+        let Some(span) = offsets.map(checked) else {
             continue;
-        }
+        };
         let (start_file, start) = map.origin_of(unit, span.start);
         // The last byte says which file a non-empty span ends in; an
         // insertion has no bytes and sits where it starts.
@@ -490,6 +503,7 @@ fn apply_suggestions(
             };
             if better {
                 applied += edits;
+                suggested = true;
                 for (path, original) in &originals {
                     let fixes = by_file[path].len();
                     if fixes > 0
@@ -501,7 +515,14 @@ fn apply_suggestions(
                     }
                 }
             } else {
+                // One suggestion that does not fit where it lands sinks the
+                // batch; each of the others still stands on its own.
                 write_all(&originals)?;
+                for (path, kept) in apply_suggestions_one_by_one(file, &originals, &by_file)? {
+                    applied += kept;
+                    suggested = true;
+                    *edited.entry(path).or_default() += kept;
+                }
             }
         }
     }
@@ -535,7 +556,48 @@ fn apply_suggestions(
         applied += kept;
         *edited.entry(file.to_path_buf()).or_default() += kept;
     }
-    Ok(applied)
+    Ok((applied, suggested))
+}
+
+/// Applies the suggestions in `by_file` one at a time over `originals`,
+/// keeping each that leaves the unit of `file` checking better than before
+/// it, and answers how many were kept in each file. Every span addresses an
+/// original text, so each attempt applies the kept ones plus one more to it.
+fn apply_suggestions_one_by_one(
+    file: &Path,
+    originals: &[(PathBuf, String)],
+    by_file: &BTreeMap<PathBuf, Vec<gossamer_lint::Fix>>,
+) -> Result<BTreeMap<PathBuf, usize>> {
+    let mut best = recheck_codes(file);
+    let mut kept: BTreeMap<PathBuf, Vec<gossamer_lint::Fix>> = BTreeMap::new();
+    for (path, original) in originals {
+        let mut current = original.clone();
+        for fix in by_file.get(path).into_iter().flatten() {
+            let mut trial = kept.get(path).cloned().unwrap_or_default();
+            trial.push(fix.clone());
+            let candidate = gossamer_lint::apply_fixes(original, &trial);
+            if candidate == current {
+                continue;
+            }
+            fs::write(path, &candidate).map_err(|e| friendly_io_error(e, path))?;
+            let after = recheck_codes(file);
+            let better = match (&best, &after) {
+                (Some(best), Some(after)) => is_an_improvement(best, after),
+                _ => false,
+            };
+            if better {
+                kept.insert(path.clone(), trial);
+                best = after;
+                current = candidate;
+            } else {
+                fs::write(path, &current).map_err(|e| friendly_io_error(e, path))?;
+            }
+        }
+    }
+    Ok(kept
+        .into_iter()
+        .map(|(path, fixes)| (path, fixes.len()))
+        .collect())
 }
 
 /// Applies the lint fixes of `file` one at a time, keeping each that does
@@ -649,21 +711,28 @@ fn recheck_codes(file: &Path) -> Option<BTreeMap<String, usize>> {
 /// already reported, and that there are fewer of them. A source that does
 /// not parse reports nothing past its parse errors, so there only the parse
 /// errors were observed, and the later diagnostics a repair unmasks are
-/// ones the program already had.
+/// ones the program already had. While the program has errors, the batch is
+/// judged on those alone: dropping the `*` of `(*x).len()` leaves parentheses
+/// a lint reports, and the lint pass after the batch removes them.
 fn is_an_improvement(before: &BTreeMap<String, usize>, after: &BTreeMap<String, usize>) -> bool {
-    let parse_stage = |codes: &BTreeMap<String, usize>| -> BTreeMap<String, usize> {
+    let stage = |codes: &BTreeMap<String, usize>, keep: &dyn Fn(&str) -> bool| {
         codes
             .iter()
-            .filter(|(code, _)| code.starts_with("GP"))
+            .filter(|(code, _)| keep(code))
             .map(|(code, count)| (code.clone(), *count))
-            .collect()
+            .collect::<BTreeMap<String, usize>>()
     };
-    let (before_parse, after_parse) = (parse_stage(before), parse_stage(after));
-    if before_parse.is_empty() {
-        is_a_strict_submultiset(after, before)
-    } else {
-        is_a_strict_submultiset(&after_parse, &before_parse)
+    let is_parse = |code: &str| code.starts_with("GP");
+    let is_error = |code: &str| !code.starts_with("GL");
+    let (before_parse, after_parse) = (stage(before, &is_parse), stage(after, &is_parse));
+    if !before_parse.is_empty() {
+        return is_a_strict_submultiset(&after_parse, &before_parse);
     }
+    let (before_errors, after_errors) = (stage(before, &is_error), stage(after, &is_error));
+    if !before_errors.is_empty() {
+        return is_a_strict_submultiset(&after_errors, &before_errors);
+    }
+    is_a_strict_submultiset(after, before)
 }
 
 /// Whether `smaller` holds fewer diagnostics than `larger` and no code more
@@ -679,17 +748,72 @@ fn is_a_strict_submultiset(
             .all(|(code, count)| larger.get(code).is_some_and(|had| count <= had))
 }
 
-/// Byte length of the longest common prefix of `a` and `b`, rounded down
-/// to a character boundary so a span slice stays valid UTF-8.
-fn common_prefix_len(a: &str, b: &str) -> usize {
-    let mut len = a
-        .as_bytes()
-        .iter()
-        .zip(b.as_bytes())
-        .take_while(|(x, y)| x == y)
-        .count();
-    while len > 0 && !a.is_char_boundary(len) {
-        len -= 1;
+/// Maps a byte range of the checked source back to the user's source. The
+/// rewrites `prepare` makes touch a few lines each, so a range on lines the
+/// two sources share unchanged maps by line and column; a range on a
+/// rewritten line has no place in the user's file.
+struct UserOffsets {
+    checked_line_starts: Vec<usize>,
+    user_line_starts: Vec<usize>,
+    user_line_of: Vec<Option<usize>>,
+}
+
+impl UserOffsets {
+    fn new(user: &str, checked: &str) -> Self {
+        let diff = similar::TextDiff::from_lines(user, checked);
+        let checked_line_starts = line_starts(checked);
+        let mut user_line_of = vec![None; checked_line_starts.len()];
+        for op in diff.ops() {
+            if let similar::DiffOp::Equal {
+                old_index,
+                new_index,
+                len,
+            } = *op
+            {
+                for i in 0..len {
+                    if let Some(slot) = user_line_of.get_mut(new_index + i) {
+                        *slot = Some(old_index + i);
+                    }
+                }
+            }
+        }
+        Self {
+            checked_line_starts,
+            user_line_starts: line_starts(user),
+            user_line_of,
+        }
     }
-    len
+
+    fn map(&self, span: gossamer_lex::Span) -> Option<gossamer_lex::Span> {
+        let (start, end) = (span.start as usize, span.end as usize);
+        let first = self.line_of(start);
+        let last = self.line_of(if end > start { end - 1 } else { start });
+        let user_first = self.user_line_of.get(first).copied().flatten()?;
+        let user_last = self.user_line_of.get(last).copied().flatten()?;
+        if user_last.checked_sub(user_first)? != last - first {
+            return None;
+        }
+        let user_start =
+            self.user_line_starts.get(user_first)? + (start - self.checked_line_starts[first]);
+        let user_end =
+            self.user_line_starts.get(user_last)? + (end - self.checked_line_starts[last]);
+        Some(gossamer_lex::Span::new(
+            span.file,
+            u32::try_from(user_start).ok()?,
+            u32::try_from(user_end).ok()?,
+        ))
+    }
+
+    fn line_of(&self, offset: usize) -> usize {
+        self.checked_line_starts
+            .partition_point(|&start| start <= offset)
+            .saturating_sub(1)
+    }
+}
+
+/// The byte offset each line of `text` starts at.
+fn line_starts(text: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+        .collect()
 }

@@ -1,5 +1,5 @@
 // String methods with a `char` needle / pattern argument.
-// `s.contains('e')` and friends take a `&str` pattern the runtime
+// `s.contains('e')` and friends take a `String` pattern the runtime
 // reads as a c-string; a bare `char` must be coerced to a one-char
 // String before the call, on every tier. Exercises the method forms
 // across contains / find / replace / starts_with / ends_with /

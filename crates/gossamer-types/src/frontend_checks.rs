@@ -213,12 +213,7 @@ pub fn typed_lints(
         &registry,
         cycles,
     ));
-    out.extend(gossamer_lint::leveled(
-        "removed_std_item",
-        sf,
-        &registry,
-        gossamer_lint::removed_std_items(sf),
-    ));
+    out.extend(removed_std_items(sf, table, tcx, &registry));
     out.extend(signed_remainders(sf, resolutions, table, tcx, &registry));
     out.extend(float_and_task_lints(sf, resolutions, table, tcx, &registry));
     let split_updates = crate::find_split_cell_updates(sf, resolutions, table, tcx)
@@ -244,6 +239,7 @@ pub fn typed_lints(
     ));
     out.extend(mutex_around_cells(sf, resolutions, table, tcx, &registry));
     out.extend(panics_under_lock(sf, resolutions, table, tcx, &registry));
+    out.extend(match_copy_writes(sf, resolutions, table, tcx, &registry));
     let day_durations = crate::find_day_durations(sf, table, tcx)
         .into_iter()
         .map(|found| {
@@ -309,6 +305,32 @@ fn mutex_around_cells(
     gossamer_lint::leveled(crate::MUTEX_AROUND_CELL_LINT, sf, registry, sections)
 }
 
+/// `GL0083`: an assignment to a copy a `match` took out of a `&mut` value.
+fn match_copy_writes(
+    sf: &SourceFile,
+    resolutions: &Resolutions,
+    table: &TypeTable,
+    tcx: &TyCtxt,
+    registry: &gossamer_lint::Registry,
+) -> Vec<Diagnostic> {
+    let found = crate::find_match_copy_writes(sf, resolutions, table, tcx)
+        .into_iter()
+        .map(|found| {
+            let binding = found.binding;
+            (
+                found.span,
+                format!(
+                    "`{binding}` is a copy taken out of the `&mut` value being matched, so this change does not reach that value"
+                ),
+                Some(format!(
+                    "to change the value, replace the part that holds `{binding}` through the reference, such as `*node = Link(rest, {binding} + 1)`; to change a local copy on purpose, write `let mut copy = {binding}` first"
+                )),
+            )
+        })
+        .collect();
+    gossamer_lint::leveled(crate::MATCH_COPY_WRITE_LINT, sf, registry, found)
+}
+
 /// `GL0080`: a panic under a `Mutex` between two cells' writes.
 fn panics_under_lock(
     sf: &SourceFile,
@@ -332,7 +354,90 @@ fn panics_under_lock(
             )
         })
         .collect();
-    gossamer_lint::leveled(crate::PANIC_UNDER_LOCK_LINT, sf, registry, found)
+    let mut out = gossamer_lint::leveled(crate::PANIC_UNDER_LOCK_LINT, sf, registry, found);
+    for cycle in crate::find_lock_order_cycles(sf, resolutions, table, tcx) {
+        let order = cycle
+            .locks
+            .iter()
+            .map(|lock| format!("`{lock}`"))
+            .collect::<Vec<_>>()
+            .join(" then ");
+        let title = if cycle.locks.len() == 2 {
+            format!(
+                "`{}` and `{}` are locked in opposite orders: two goroutines can each take one and wait forever for the other",
+                cycle.locks[0], cycle.locks[1]
+            )
+        } else {
+            format!(
+                "locks taken in a cycle ({order} then `{}`): goroutines can each take one and wait forever for the next",
+                cycle.locks[0]
+            )
+        };
+        let first = format!(
+            "`{}` is held while `{}` is locked here",
+            cycle.locks[0],
+            cycle.locks.get(1).cloned().unwrap_or_default()
+        );
+        let finding = (
+            cycle.span,
+            title,
+            Some(
+                "take the locks in one order everywhere, or guard the state with one lock"
+                    .to_string(),
+            ),
+        );
+        out.extend(
+            gossamer_lint::leveled(crate::LOCK_ORDER_LINT, sf, registry, vec![finding])
+                .into_iter()
+                .map(|diag| {
+                    let diag = diag.with_note(first.clone());
+                    cycle.others.iter().fold(diag, |diag, (span, held, taken)| {
+                        diag.with_secondary(
+                            gossamer_diagnostics::Location::new(span.file, *span),
+                            format!("`{held}` is held while `{taken}` is locked here"),
+                        )
+                    })
+                }),
+        );
+    }
+    out
+}
+
+/// Uses of std items removed as a second spelling: paths, and calls of
+/// methods that read a field, each with the fix that reads the field.
+fn removed_std_items(
+    sf: &SourceFile,
+    table: &TypeTable,
+    tcx: &TyCtxt,
+    registry: &gossamer_lint::Registry,
+) -> Vec<Diagnostic> {
+    let mut out = gossamer_lint::leveled(
+        "removed_std_item",
+        sf,
+        registry,
+        gossamer_lint::removed_std_items(sf),
+    );
+    for call in crate::find_removed_method_calls(sf, table, tcx) {
+        let (owner, method) = (call.owner, call.method);
+        let finding = (
+            call.span,
+            format!("`{owner}::{method}()` was removed; read the `{method}` field"),
+            Some(format!("write `.{method}`, without the `()`")),
+        );
+        let location = gossamer_diagnostics::Location::new(call.parens.file, call.parens);
+        out.extend(
+            gossamer_lint::leveled("removed_std_item", sf, registry, vec![finding])
+                .into_iter()
+                .map(|diag| {
+                    diag.with_suggestion(gossamer_diagnostics::Suggestion::replacement(
+                        location,
+                        "drop the `()`".to_string(),
+                        String::new(),
+                    ))
+                }),
+        );
+    }
+    out
 }
 
 /// The checker's own advisory findings, at the levels `registry` gives

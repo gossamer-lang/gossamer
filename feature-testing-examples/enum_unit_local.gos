@@ -11,7 +11,7 @@ fn main() {
     let b = E::B
     let a = E::A(E::B, E::B)
     println("{} {}", classify(b), classify(a))
-    match &b {
+    match b {
         E::A(_, _) => println("wrong")
         E::B => println("B")
     }

@@ -1,6 +1,6 @@
 // `fs::write(path, Vec<u8>)` - the bytes-shaped variant
 // chosen by the dispatcher when the contents argument types as
-// `Vec<u8>` / `&[u8]`. The c-string-shaped helper would truncate
+// `Vec<u8>` / `[u8]`. The c-string-shaped helper would truncate
 // at the first NUL byte and silently corrupt binary writes
 // (image downloads, gzip bodies, etc.); routing through
 // `gos_rt_os_write_file_bytes_result` preserves every byte.

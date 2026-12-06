@@ -14,7 +14,7 @@ struct Store { base: i64 }
 
 impl Store {
     fn load(&self, key: String) -> Result<i64, errors::Error> {
-        if *key == "" {
+        if key == "" {
             return Err(errors::new("empty key"))
         }
         Ok(self.base + key.len())
