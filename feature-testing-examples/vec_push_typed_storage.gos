@@ -7,7 +7,7 @@
 fn sum(xs: [i64]) -> i64 {
     let mut acc = 0
     for n in xs {
-        acc += *n
+        acc += n
     }
     acc
 }
@@ -65,7 +65,7 @@ fn main() {
     println("fsum={:.2} f0={:.2}", fsum, f[0])
 
     // Float repeat with a runtime count.
-    let m = 100
+    let _m = 100
     let mut fr: Vec<f64> = Vec::from([1.25; 100])
     fr[10] = 2.5
     let mut frsum = 0.0

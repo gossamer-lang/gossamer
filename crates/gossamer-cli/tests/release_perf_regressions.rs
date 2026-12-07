@@ -1070,3 +1070,85 @@ fn main() {
          10000 rows={small}ms, 40000 rows={large}ms"
     );
 }
+
+/// Reference-count operations a run of `binary` with `args` records, one
+/// trace line each.
+fn rc_trace_lines(binary: &Path, args: &[&str]) -> usize {
+    let output = Command::new(binary)
+        .args(args)
+        .env("GOS_RC_TRACE", "1")
+        .output()
+        .expect("run release fixture");
+    assert!(
+        output.status.success(),
+        "fixture failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stderr).lines().count()
+}
+
+#[test]
+fn a_list_walk_over_a_local_does_no_reference_counting_per_step() {
+    // The same walk over a list held in a local and over a list passed as a
+    // parameter. The parameter walk does no reference counting per node; the
+    // local walk must not either, or each step pays a retain and a release.
+    let binary = build_release(
+        "list_walk",
+        r#"use std::env
+
+enum Words { Word(Words, String), End }
+
+fn build(n: i64) -> Words {
+    let mut head = Words::End
+    for i in 0..n { head = Words::Word(head, f"w{i}") }
+    head
+}
+
+fn walk(head: Words) -> i64 {
+    let mut total = 0
+    let mut cursor = head
+    loop {
+        match cursor {
+            Words::Word(next, text) => {
+                total += text.len()
+                cursor = next
+            }
+            Words::End => break,
+        }
+    }
+    total
+}
+
+fn main() {
+    let args = env::args()
+    let head = build(200)
+    let mut total = 0
+    if args[0] == "local" {
+        for _ in 0..50 {
+            let mut cursor = head
+            loop {
+                match cursor {
+                    Words::Word(next, text) => {
+                        total += text.len()
+                        cursor = next
+                    }
+                    Words::End => break,
+                }
+            }
+        }
+    } else {
+        for _ in 0..50 { total += walk(head) }
+    }
+    println(total)
+}
+"#,
+    );
+    let param = rc_trace_lines(&binary, &["param"]);
+    let local = rc_trace_lines(&binary, &["local"]);
+    // 200 nodes x 50 walks: a retain and a release per step would add 20,000.
+    assert_eq!(
+        local, param,
+        "local walk recorded {local} lines, parameter walk {param}"
+    );
+    assert!(param < 1_000, "parameter walk recorded {param} lines");
+}

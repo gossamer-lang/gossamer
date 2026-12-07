@@ -51,8 +51,8 @@ enum Tok { Plus(i64), Minus(i64), Times(i64) }
 
 fn classify(t: Tok) -> i64 {
     match t {
-        Tok::Plus(n) | Tok::Times(n) => *n,
-        Tok::Minus(n) => -*n,
+        Tok::Plus(n) | Tok::Times(n) => n,
+        Tok::Minus(n) => -n,
     }
 }
 
@@ -74,7 +74,7 @@ enum Wrap { Left(i64), Right(i64) }
 
 fn inner(o: Option<Wrap>) -> i64 {
     match o {
-        Some(Wrap::Left(x)) | Some(Wrap::Right(x)) => *x,
+        Some(Wrap::Left(x)) | Some(Wrap::Right(x)) => x,
         None => -1,
     }
 }
@@ -97,7 +97,7 @@ enum Tok { Plus(i64), Times(i64) }
 
 fn label(t: Tok) -> String {
     match t {
-        Tok::Plus(n) | Tok::Times(n) if *n > 0 => format("pos {}", n),
+        Tok::Plus(n) | Tok::Times(n) if n > 0 => format("pos {}", n),
         Tok::Plus(n) | Tok::Times(n) => format("nonpos {}", n),
     }
 }

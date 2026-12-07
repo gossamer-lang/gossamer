@@ -1,0 +1,61 @@
+// Reading and replacing list nodes through `&mut` references, including the
+// references a `match` on a `&mut` binds for a node's tail.
+enum ListNode { Link(ListNode, i64), End }
+
+fn tail_of(l: &mut ListNode) -> ListNode {
+    if let ListNode::Link(next, _) = l {
+        let rest = *next
+        return rest
+    }
+    ListNode::End
+}
+
+fn copy_of(l: &mut ListNode) -> ListNode {
+    let mut c = ListNode::End
+    c = *l
+    c
+}
+
+fn truncate(l: &mut ListNode) {
+    *l = ListNode::End
+}
+
+fn cut_after_first(l: &mut ListNode) {
+    match l {
+        ListNode::Link(next, _) => truncate(next)
+        ListNode::End => {}
+    }
+}
+
+fn bump(l: &mut ListNode) {
+    if let ListNode::Link(next, v) = l {
+        bump(next)
+        *l = ListNode::Link(*next, v + 10)
+    }
+}
+
+fn take(o: &mut Option<String>) -> Option<String> {
+    let mut c = None
+    c = *o
+    *o = None
+    c
+}
+
+fn main() {
+    let mut head = ListNode::End
+    for i in 0..3 { head = ListNode::Link(head, i) }
+    println(tail_of(&mut head))
+    println(copy_of(&mut head))
+    let mut rest = ListNode::End
+    if let ListNode::Link(next, _) = &mut head {
+        rest = *next
+    }
+    println(rest)
+    bump(&mut head)
+    println(head)
+    cut_after_first(&mut head)
+    println(head)
+    let mut o = Some("kept")
+    let got = take(&mut o)
+    println(f"{got:?} {o:?}")
+}

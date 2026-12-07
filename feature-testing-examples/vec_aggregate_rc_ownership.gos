@@ -42,20 +42,20 @@ fn build_projections() -> Vec<Projection> {
     ps
 }
 
-// Borrows the escaped vec and walks the heap enum field of each element.
+// Reads the escaped vec and walks the heap enum field of each element.
 fn describe(ps: [Projection]) -> i64 {
     let mut score = 0
     for p in ps {
-        match &p.expr {
+        match p.expr {
             Expr::EColumn(name) => { score += name.len() }
-            Expr::ELiteral(n) => { score += *n }
+            Expr::ELiteral(n) => { score += n }
             Expr::EWild => { score += 1 }
         }
     }
     score
 }
 
-// Group-by accumulation: the inner `for k in &keys` arm reads `key`,
+// Group-by accumulation: the inner `for k in keys` arm reads `key`,
 // the `else` arm pushes it. Exercises the hoist forward-liveness guard.
 fn group_counts(labels: [String]) -> i64 {
     let mut keys: Vec<String> = Vec::from([])
@@ -64,7 +64,7 @@ fn group_counts(labels: [String]) -> i64 {
         let key = format("k:{}|", label.clone())
         let mut idx: i64 = -1
         let mut i: i64 = 0
-        for k in &keys {
+        for k in keys {
             if k.clone() == key { idx = i }
             i += 1
         }
@@ -77,7 +77,7 @@ fn group_counts(labels: [String]) -> i64 {
     }
     let mut total = 0
     let mut i: i64 = 0
-    for k in &keys {
+    for k in keys {
         println("group {} = {}", k.clone(), counts[i])
         total += counts[i]
         i += 1

@@ -12,9 +12,7 @@
 // port, serialized under SERVER_PORT_LOCK by
 // `http_form_file_parity_across_tiers`.
 
-use std::http
-use std::process
-use std::time
+use {std::http, std::process, std::time}
 
 struct App { }
 

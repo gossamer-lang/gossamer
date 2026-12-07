@@ -19,8 +19,8 @@ fn tag(s: Shape) -> i64 {
 
 fn area(s: Shape) -> i64 {
     match s {
-        Rect(w, h) => *w * *h
-        Square(n) => *n * *n
+        Rect(w, h) => w * h
+        Square(n) => n * n
     }
 }
 
@@ -43,11 +43,11 @@ fn main() {
     shapes.sort_by_key_desc(|s| area(s))
     println("desc {}", shapes.iter().map(|s| area(s)).collect().join(" "))
 
-    let biggest = shapes |> |v| iter::max_by_key(v, |s| area(s))
+    let biggest = shapes.max_by_key(|s| area(s))
     if let Some(s) = biggest {
         println("max {}", area(s))
     }
-    let smallest = shapes |> |v| iter::min_by_key(v, |s| area(s))
+    let smallest = shapes.min_by_key(|s| area(s))
     if let Some(s) = smallest {
         println("min {}", area(s))
     }

@@ -55,7 +55,7 @@ println(f"{"kind":<4} {"size":>14} name")
 let mut files = 0
 let mut dirs = 0
 let mut total_bytes = 0
-for entry in &entries {
+for entry in entries {
     let kind = kind_tag(entry.is_dir, entry.is_file, entry.is_symlink)
     let size = if entry.is_file { entry.size } else { 0 }
     println(f"{kind:<4} {comma_size(size):>14} {entry.name}")

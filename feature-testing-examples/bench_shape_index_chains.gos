@@ -2,7 +2,7 @@
 // working sets built from fixed arrays: union-find path halving
 // (`parent[x] = parent[parent[x]]`), a `Vec<u8>` sieve written by stride,
 // fixed byte arrays copied into a kept `Vec<Vec<u8>>`, `Vec<[i64; N]>` rows,
-// and a pair of fixed arrays returned together and read back through `&[f64]`.
+// and a pair of fixed arrays returned together and read back through `[f64]`.
 
 fn union_find(n: i64) -> (i64, i64) {
     let mut parent: Vec<i64> = Vec::with_capacity(n)

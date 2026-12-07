@@ -20,8 +20,8 @@ fn main() {
     let parsed = parse()
     let mut px = #[0; 4]
     px.par_chunks_mut(2, |row, chunk| { chunk[0] = *samples })
-    let read = || if *verbose { *samples * 10 } else { 0 }
-    let nested = || { let inner = || f"{*name} {*ratio} {*verbose}"; inner() }
+    let read = || if verbose { samples * 10 } else { 0 }
+    let nested = || { let inner = || f"{name} {ratio} {verbose}"; inner() }
     println(f"{parsed} {px} {read()} {nested()}")
 }
 "#;

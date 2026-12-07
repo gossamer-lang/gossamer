@@ -533,9 +533,6 @@ fn repl_supports_reference_let_patterns_and_explains_invalid_syntax() {
         "let mut &d = m\n\
          let mut m = [1, 2, 3, 4]\n\
          let &mut d = m\n\
-         let value = 7\n\
-         let &shared = &value\n\
-         println(shared)\n\
          let mut value = 9\n\
          let &mut exclusive = &mut value\n\
          println(exclusive)\n",
@@ -554,8 +551,8 @@ fn repl_supports_reference_let_patterns_and_explains_invalid_syntax() {
         out.stderr
     );
     assert!(
-        out.stdout.contains("7\n9\n"),
-        "shared and mutable reference patterns should bind their inner values: {}",
+        out.stdout.contains("9\n"),
+        "a mutable reference pattern should bind its inner value: {}",
         out.stdout
     );
 }
@@ -700,23 +697,6 @@ fn repl_sequence_help_respects_type_and_receiver_capability() {
         "immutable fixed array",
         &["a.map"],
         &["a.push", "a.capacity", "a.sort", "a.swap"],
-    );
-
-    let shared_slice =
-        run_repl("let storage: [i64; 3] = #[1, 2, 3]\nlet values: &[i64] = &storage\n%e values\n");
-    assert!(shared_slice.success, "stderr: {}", shared_slice.stderr);
-    assert!(shared_slice.stdout.contains("values.len<T>(self: &[T])"));
-    assert_surface(
-        &shared_slice.stdout,
-        "shared slice",
-        &["values.map"],
-        &[
-            "values.clone",
-            "values.push",
-            "values.capacity",
-            "values.sort",
-            "values.swap",
-        ],
     );
 
     let mutable_slice = run_repl(
@@ -1409,9 +1389,9 @@ fn repl_mutable_assignment_persists_across_lines() {
 
 #[test]
 fn repl_rejects_rebinding_a_reference_with_its_referent() {
-    // `let mut` permits assigning a new `&[i64; 2]`, not replacing the
+    // `let mut` permits assigning a new `&mut [i64; 2]`, not replacing the
     // reference binding with a bare `[i64; 2]` value.
-    let out = run_repl("let source = [1, 2]\nlet mut x = &source\nx = [2, 3]\n");
+    let out = run_repl("let mut source = [1, 2]\nlet mut x = &mut source\nx = [2, 3]\n");
     assert!(out.success, "repl should exit zero; stderr: {}", out.stderr);
     assert!(
         out.stderr.contains("type mismatch"),
@@ -1420,7 +1400,7 @@ fn repl_rejects_rebinding_a_reference_with_its_referent() {
     );
     assert!(
         out.stderr
-            .contains("expected `&[i64; 2]`, found `[i64; 2]`"),
+            .contains("expected `&mut [i64; 2]`, found `[i64; 2]`"),
         "reference-rebinding mismatch did not preserve both types: {}",
         out.stderr
     );
@@ -1429,12 +1409,7 @@ fn repl_rejects_rebinding_a_reference_with_its_referent() {
 #[test]
 fn repl_reference_rebind_rejects_temporaries_without_mutating_named_referents() {
     let out = run_repl(
-        "let a = [1, 2]\n\
-         let b = [3, 4]\n\
-         let mut c = &a\n\
-         c = &b\n\
-         c = &[5, 6]\n\
-         let mut x = [10, 20]\n\
+        "let mut x = [10, 20]\n\
          let mut y = [30, 40]\n\
          let mut r = &mut x\n\
          r = &mut y\n\
@@ -1442,26 +1417,6 @@ fn repl_reference_rebind_rejects_temporaries_without_mutating_named_referents() 
          %bindings\n",
     );
     assert!(out.success, "repl should exit zero; stderr: {}", out.stderr);
-    assert!(
-        out.stdout.contains("a: [i64; 2] = [1, 2]"),
-        "immutable original binding changed or disappeared: {}",
-        out.stdout
-    );
-    assert!(
-        out.stdout.contains("b: [i64; 2] = [3, 4]"),
-        "immutable referent binding was overwritten by reference rebind: {}",
-        out.stdout
-    );
-    assert!(
-        out.stdout.contains("mut c: &[i64; 2] = &[3, 4]"),
-        "rejected temporary rebind did not preserve the named referent: {}",
-        out.stdout
-    );
-    assert!(
-        !out.stdout.contains("b: [i64; 2] = [5, 6]"),
-        "reference rebind leaked through and mutated immutable `b`: {}",
-        out.stdout
-    );
     assert!(
         out.stdout.contains("mut x: [i64; 2] = [10, 20]"),
         "mutable reference rebind changed the old named referent: {}",
@@ -1479,10 +1434,8 @@ fn repl_reference_rebind_rejects_temporaries_without_mutating_named_referents() 
     );
     assert!(
         out.stderr
-            .matches("reference cannot be rebound through an alias or from a temporary")
-            .count()
-            >= 2,
-        "temporary-backed reference rebinds were not rejected: {}",
+            .contains("reference cannot be rebound through an alias or from a temporary"),
+        "a temporary-backed reference rebind was not rejected: {}",
         out.stderr
     );
 }
@@ -1498,9 +1451,8 @@ fn repl_cannot_mutate_immutable_value_through_mutable_reference_chain() {
     );
     assert!(out.success, "repl should exit zero; stderr: {}", out.stderr);
     assert!(
-        out.stderr
-            .contains("cannot assign through shared reference `c`"),
-        "write must be rejected as a shared-reference violation: {}",
+        out.stderr.contains("GP0055"),
+        "a shared `&` must be rejected: {}",
         out.stderr
     );
     assert!(
@@ -1510,7 +1462,7 @@ fn repl_cannot_mutate_immutable_value_through_mutable_reference_chain() {
     );
     assert!(
         !out.stdout.contains("a: [i64; 2] = [0, 2]"),
-        "immutable source was modified despite GT0031: {}",
+        "immutable source was modified through the rejected alias chain: {}",
         out.stdout
     );
 }
@@ -1648,8 +1600,6 @@ fn repl_bindings_preserve_reference_and_destructured_types() {
     let out = run_repl(
         "struct Pair { left: i64, right: String }\n\
          let mut m = [1, 2, 3, 4]\n\
-         let shared_source = [5, 6]\n\
-         let shared = &shared_source\n\
          let mut n = [7, 8]\n\
          let exclusive = &mut n\n\
          let a, b = (9, \"ten\")\n\
@@ -1660,7 +1610,6 @@ fn repl_bindings_preserve_reference_and_destructured_types() {
     assert!(out.success, "repl should exit zero; stderr: {}", out.stderr);
     for expected in [
         "mut m: [i64; 4] = [1, 2, 3, 4]",
-        "shared: &[i64; 2] = &[5, 6]",
         "mut n: [i64; 2] = [7, 8]",
         "exclusive: &mut [i64; 2] = &mut [7, 8]",
         "a: i64 = 9",
@@ -2359,8 +2308,8 @@ fn repl_drop_ends_reference_lifetime_and_preserves_mutation() {
 fn repl_drop_cascades_dependent_references_without_internal_errors() {
     let out = run_repl(
         "let mut v = Vec::from([1, 2])\n\
-         let a = &mut v\n\
-         let b = &a\n\
+         let mut a = &mut v\n\
+         let b = &mut a\n\
          v[0]\n\
          %drop a\n\
          v[0]\n\
@@ -2385,7 +2334,7 @@ fn repl_drop_cascades_dependent_references_without_internal_errors() {
     );
     assert!(
         out.stdout.contains("mut v: Vec<i64> = #[1, 2]")
-            && !out.stdout.lines().any(|line| line.starts_with("a:"))
+            && !out.stdout.lines().any(|line| line.starts_with("mut a:"))
             && !out.stdout.lines().any(|line| line.starts_with("b:")),
         "`%bindings` should keep only the source binding: {}",
         out.stdout
@@ -2403,8 +2352,8 @@ fn repl_drop_cascades_dependent_references_without_internal_errors() {
 fn repl_drop_leaf_reference_keeps_source_locked_until_owner_drop() {
     let out = run_repl(
         "let mut v = Vec::from([1, 2])\n\
-         let a = &mut v\n\
-         let b = &a\n\
+         let mut a = &mut v\n\
+         let b = &mut a\n\
          %drop b\n\
          v[0]\n\
          %drop a\n\
@@ -2426,7 +2375,7 @@ fn repl_drop_leaf_reference_keeps_source_locked_until_owner_drop() {
     assert!(
         out.stdout.lines().any(|line| line == "1")
             && out.stdout.contains("mut v: Vec<i64> = #[1, 2]")
-            && !out.stdout.lines().any(|line| line.starts_with("a:"))
+            && !out.stdout.lines().any(|line| line.starts_with("mut a:"))
             && !out.stdout.lines().any(|line| line.starts_with("b:")),
         "`v` should become readable only after dropping `a`: {}",
         out.stdout
@@ -3902,12 +3851,12 @@ fn repl_rejects_the_retired_placeholder_forms() {
 #[test]
 fn repl_traverses_a_keyed_collection_through_a_reference() {
     let out = run_repl(
-        "let m = {\"a\": 1, \"b\": 2}\n\
-         let mr = &m\n\
+        "let mut m = {\"a\": 1, \"b\": 2}\n\
+         let mr = &mut m\n\
          mr.find(|(_, n)| n > 1)\n\
          (*mr).find(|(_, n)| n > 1)\n\
-         let s = #{1, 2, 3}\n\
-         let sr = &s\n\
+         let mut s = #{1, 2, 3}\n\
+         let sr = &mut s\n\
          sr.iter().find(|v| v > 1)\n\
          sr.len()\n",
     );
@@ -3915,12 +3864,12 @@ fn repl_traverses_a_keyed_collection_through_a_reference() {
     assert_eq!(
         out.stdout.matches("Some((\"b\", 2))").count(),
         2,
-        "a `&Map` walk answers what the dereferenced walk does: {}",
+        "a `&mut Map` walk answers what the dereferenced walk does: {}",
         out.stdout
     );
     assert!(
         out.stdout.contains("Some(2)"),
-        "a `&Set` walks through its iterator: {}",
+        "a `&mut Set` walks through its iterator: {}",
         out.stdout
     );
 }

@@ -75,7 +75,7 @@ fn numeric_of(e: Expr) -> i64 {
 
 fn narrow(e: Expr) -> Option<Expr> {
     match e {
-        Expr::Literal(n) => Some(Expr::Literal(*n))
+        Expr::Literal(n) => Some(Expr::Literal(n))
         _ => None
     }
 }
@@ -93,7 +93,7 @@ fn checksum(rounds: i64) -> i64 {
 // A loop-bearing body, so the same reads and writes run compiled as well as
 // interpreted.
 fn walk(rounds: i64) -> i64 {
-    let mut cache = Cache { pages: Map::new(), seen: Set::new(), hits: 0 }
+    let mut cache = Cache { pages: {}, seen: #{}, hits: 0 }
     let mut total = 0
     for i in 0..rounds {
         fill(&mut cache, i)
@@ -126,7 +126,7 @@ fn main() {
     println("absent {}", numeric_of(Expr::Wildcard))
 
     let mut store = Store {
-        cache: Cache { pages: Map::new(), seen: Set::new(), hits: 0 }
+        cache: Cache { pages: {}, seen: #{}, hits: 0 }
         name: "store"
     }
     println("load {} {}", store.load(1), store.load(2))

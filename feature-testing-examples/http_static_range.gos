@@ -14,13 +14,7 @@
 // `http_static_range_parity_across_tiers` in
 // crates/gossamer-cli/tests/tier_parity.rs.
 
-use std::env
-use std::fs
-use std::http
-use std::http::static_files
-use std::path
-use std::process
-use std::time
+use {std::env, std::fs, std::http, std::http::static_files, std::path, std::process, std::time}
 
 fn doc_root() -> String {
     path::join(env::temp_dir(), "gossamer_static_range_fixture")
@@ -37,7 +31,7 @@ fn header_of(headers: Vec<(String, String)>, want: String) -> String {
     let mut found = ""
     for (name, value) in headers {
         if name == want {
-            found = *value
+            found = value
         }
     }
     found

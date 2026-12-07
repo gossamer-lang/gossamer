@@ -1,0 +1,15 @@
+// ERROR: GL0082
+
+use std::sync::Mutex
+
+fn pair(first: Mutex, second: Mutex) {
+    let _f = first.lock()
+    let _s = second.lock()
+}
+
+fn main() {
+    let a = Mutex::new()
+    let b = Mutex::new()
+    pair(a, b)
+    pair(b, a)
+}

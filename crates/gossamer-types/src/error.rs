@@ -1179,12 +1179,46 @@ pub enum TypeError {
         /// The payload shape the data slot requires (`Option`/`Result`).
         shape: String,
     },
+    /// `r = value` where `r` is a `&mut` reference: the value it refers to
+    /// is replaced with `*r = value`.
+    #[error(
+        "`{name}` is a `&mut` reference; write `*{name} = ...` to replace the value it refers to"
+    )]
+    AssignToReference {
+        /// Name of the `&mut` binding.
+        name: String,
+    },
+    /// `&mut r` where `r` is already a `&mut` reference.
+    #[error("`{name}` is already a `&mut` reference; pass `{name}`")]
+    MutRefOfMutRef {
+        /// Name of the reference binding.
+        name: String,
+    },
     /// An assignment (`=` or a compound `+=` / ...) targets a binding
     /// that was not declared `mut`. `let`/parameter bindings are
     /// immutable by default; a place rooted at one cannot be written.
     #[error("cannot assign to immutable binding `{name}`")]
     AssignToImmutable {
         /// Name of the immutable root binding.
+        name: String,
+        /// The binding is a copy a `match` took out of a `&mut` value.
+        match_copy: bool,
+    },
+    /// `*x` read where `x` is a value, not a `&mut` reference, so the `*`
+    /// does nothing.
+    #[error("`{operand}` is a value, not a reference; drop the `*`")]
+    DerefOfValue {
+        /// The operand as written.
+        operand: String,
+    },
+    /// `fn main` declared a return type other than `()` or a `Result`.
+    #[error("`main` returns `()` or `Result<(), E>`; set the exit status with `process::exit(n)`")]
+    MainReturnType,
+    /// A struct or enum every value of which needs another value of the same
+    /// type, so none can be built.
+    #[error("`{name}` contains itself, so no value of it can be built")]
+    UnbuildableType {
+        /// The type's name.
         name: String,
     },
     /// `*x = v` where `x` is not a reference, so the write reaches no place.
@@ -1279,7 +1313,9 @@ pub enum TypeError {
     },
     /// `String::parse` was called. The strict `to_T()` family is the one
     /// parse surface, and it answers an `Option<T>`.
-    #[error("`parse` is not a string method; the parse family is `to_i64` / `to_f64` / `to_bool`")]
+    #[error(
+        "`parse` is not a string method; parse with the method for the type, such as `to_i64` or `to_f64`"
+    )]
     StringParseRetired {
         /// The `to_T()` spelling this site wants.
         suggestion: String,
@@ -1509,7 +1545,7 @@ pub enum TypeError {
     /// An assignment targets a place reached through a shared `&T`
     /// reference. The reference binding's own `mut` qualifier cannot make
     /// its referent writable.
-    #[error("cannot assign through shared reference `{name}`")]
+    #[error("cannot assign through read-only reference `{name}`")]
     AssignThroughSharedReference {
         /// Name of the shared reference at the root of the place.
         name: String,
@@ -1768,6 +1804,9 @@ impl TypeError {
             Self::QuestionMarkNoConversion { .. } => "question-mark-no-conversion",
             Self::BindingCallbackUntyped { .. } => "binding-callback-untyped",
             Self::ReferenceArgumentNeedsDeref { .. } => "reference-argument-needs-deref",
+            Self::DerefOfValue { .. } => "deref-of-value",
+            Self::UnbuildableType { .. } => "unbuildable-type",
+            Self::MainReturnType => "main-return-type",
             Self::DerefWriteToNonReference { .. } => "deref-write-to-non-reference",
             Self::EnumReprTooNarrow { .. } => "enum-repr-too-narrow",
             Self::JsonValuePatternUnsupported { .. } => "json-value-pattern-unsupported",
@@ -1798,6 +1837,8 @@ impl TypeError {
             Self::DropClone { .. } => "drop-clone",
             Self::PrecisionOnNonNumber { .. } => "precision-on-non-number",
             Self::MutableReferenceToImmutable { .. } => "mutable-reference-to-immutable",
+            Self::AssignToReference { .. } => "assign-to-reference",
+            Self::MutRefOfMutRef { .. } => "mut-ref-of-mut-ref",
             Self::MutableReferenceConflict { .. } => "mutable-reference-conflict",
             Self::ExclusiveAccessConflict { .. } => "exclusive-access-conflict",
             Self::ReferenceEscapeUnsupported { .. } => "reference-escape-unsupported",
@@ -1929,8 +1970,13 @@ impl TypeError {
             Self::StringParseRetired { .. } => "GT0080",
             Self::ReferenceArgumentNeedsDeref { .. } => "GT0082",
             Self::DerefWriteToNonReference { .. } => "GT0083",
+            Self::DerefOfValue { .. } => "GT0154",
+            Self::UnbuildableType { .. } => "GT0155",
+            Self::MainReturnType => "GT0156",
             Self::EnumReprTooNarrow { .. } => "GT0081",
             Self::MutableReferenceToImmutable { .. } => "GT0032",
+            Self::AssignToReference { .. } => "GT0157",
+            Self::MutRefOfMutRef { .. } => "GT0158",
             Self::MutableReferenceConflict { .. } => "GT0043",
             Self::ExclusiveAccessConflict { .. } => "GT0153",
             Self::ReferenceEscapeUnsupported { .. } => "GT0052",
@@ -2272,7 +2318,7 @@ impl TypeDiagnostic {
             TypeError::UnsizedSliceValue { .. } => {
                 out = out
                     .with_help(
-                        "borrow a sequence as `&[T]` or `&mut [T]`, or use `Vec<T>` for an owned growable sequence",
+                        "a parameter takes `[T]` directly; a local keeps the array or `Vec` it is given, so drop the annotation or write `[T; N]` or `Vec<T>`",
                     )
                     .with_note(
                         "`[T]` is an unsized view; `[T; N]` is an owned fixed-size array and `Vec<T>` is an owned growable collection",
@@ -2807,15 +2853,26 @@ impl TypeDiagnostic {
                          on the compiled tiers",
                     );
             }
-            TypeError::AssignToImmutable { name } => {
-                out = out
-                    .with_help(format!(
-                        "declare it mutable: `let mut {name} = ...` (or `mut {name}` in the \
-                         parameter list)"
-                    ))
-                    .with_note(
-                        "bindings are immutable by default; only a `mut` place can be assigned",
-                    );
+            TypeError::AssignToImmutable { name, match_copy } => {
+                let help = if *match_copy {
+                    format!(
+                        "`{name}` is a copy taken out of the `&mut` value being matched, so `mut` \
+                         would change only the copy; replace the part that holds `{name}` through \
+                         the reference instead, such as `*node = Link(rest, {name} + 1)`"
+                    )
+                } else if name == "self" {
+                    "take `&mut self` so the change reaches the caller, or `mut self` to \
+                     change a copy"
+                        .to_string()
+                } else {
+                    format!(
+                        "declare it mutable where it is bound: `let mut {name} = ...`, or \
+                         `mut {name}` in a parameter list or pattern"
+                    )
+                };
+                out = out.with_help(help).with_note(
+                    "bindings are immutable by default; only a `mut` place can be assigned",
+                );
             }
             TypeError::EnumReprTooNarrow { bits, count, .. } => {
                 let needed = gossamer_ast::EnumRepr::natural_bits(true, *count);
@@ -2829,6 +2886,20 @@ impl TypeDiagnostic {
                          in, so it cannot be widened silently",
                     );
                 let _ = bits;
+            }
+            TypeError::AssignToReference { name } => {
+                out = out.with_suggestion(gossamer_diagnostics::Suggestion::replacement(
+                    location,
+                    format!("write `*{name}`"),
+                    format!("*{name}"),
+                ));
+            }
+            TypeError::MutRefOfMutRef { name } => {
+                out = out.with_suggestion(gossamer_diagnostics::Suggestion::replacement(
+                    location,
+                    format!("pass `{name}`"),
+                    name.clone(),
+                ));
             }
             TypeError::ReferenceArgumentNeedsDeref { argument } => {
                 out = out
@@ -2966,8 +3037,9 @@ impl TypeDiagnostic {
                 out = out
                     .with_help(format!("write `{suggestion}()`"))
                     .with_note(
-                        "`to_i64` / `to_f64` / `to_bool` parse the whole string and answer \
-                         an `Option<T>`; add `.ok_or(..)` where a `Result` is wanted",
+                        "`to_i64`, `to_u8`, `to_f64`, `to_bool`, and the other `to_<type>` \
+                         methods parse the whole string and answer an `Option<T>`; add \
+                         `.ok_or(..)` where a `Result` is wanted",
                     )
                     .with_suggestion(gossamer_diagnostics::Suggestion::replacement(
                         location,
@@ -3038,6 +3110,26 @@ impl TypeDiagnostic {
                         "an assignment writes through a place; a literal, a call result, and \
                          any other temporary name none",
                     );
+            }
+            TypeError::MainReturnType => {
+                out = out.with_note(
+                    "when `main` returns, a returned `Err` exits 1 and anything else exits 0",
+                );
+            }
+            TypeError::UnbuildableType { .. } => {
+                out = out.with_note(
+                    "hold the inner value in an `Option`, a `Vec`, or an enum with a variant \
+                     that does not contain it",
+                );
+            }
+            TypeError::DerefOfValue { .. } => {
+                out = out
+                    .with_note("`*` reads through a `&mut` reference; on a value it does nothing")
+                    .with_suggestion(gossamer_diagnostics::Suggestion::replacement(
+                        location,
+                        "drop the `*`".to_string(),
+                        String::new(),
+                    ));
             }
             TypeError::DerefWriteToNonReference { name } => {
                 out = out.with_help(deref_write_help(name)).with_note(

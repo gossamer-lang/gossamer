@@ -65,7 +65,7 @@ fn assert_rejected(label: &str, body: &str, expected: &str) {
     );
 }
 
-const PRELUDE: &str = "    let plain = 7\n    let mut mutable = 8\n    let mut referenced_mutable = 9\n    let shared = &plain\n    let exclusive = &mut referenced_mutable";
+const PRELUDE: &str = "    let plain = 7\n    let mut mutable = 8\n    let mut referenced_mutable = 9\n    let exclusive = &mut referenced_mutable";
 
 #[test]
 fn plain_and_mutable_bindings_accept_every_well_typed_rhs_form() {
@@ -73,9 +73,7 @@ fn plain_and_mutable_bindings_accept_every_well_typed_rhs_form() {
         ("literal", "9"),
         ("immutable value", "plain"),
         ("mutable value", "mutable"),
-        ("shared borrow", "&plain"),
         ("mutable borrow", "&mut mutable"),
-        ("shared dereference", "*shared"),
         ("mutable dereference", "*exclusive"),
     ];
     for (rhs_label, rhs) in rhs_cases {
@@ -89,20 +87,27 @@ fn plain_and_mutable_bindings_accept_every_well_typed_rhs_form() {
 }
 
 #[test]
+fn a_shared_reference_or_a_dereferenced_value_is_rejected() {
+    assert_rejected(
+        "shared borrow",
+        &format!("{PRELUDE}\n    let value = &plain"),
+        "drop the `&`",
+    );
+    assert_rejected(
+        "dereference of a value",
+        &format!("{PRELUDE}\n    let value = *plain"),
+        "GT0154",
+    );
+}
+
+#[test]
 fn reference_patterns_require_the_exact_reference_mutability() {
-    for (label, rhs) in [("shared borrow", "&plain"), ("shared binding", "shared")] {
-        assert_accepted(
-            &format!("shared reference pattern from {label}"),
-            &format!("{PRELUDE}\n    let &value = {rhs}\n    let copy = value"),
-        );
-    }
     for (label, rhs) in [
         ("literal", "9"),
         ("plain value", "plain"),
         ("mutable value", "mutable"),
         ("mutable borrow", "&mut mutable"),
         ("mutable reference", "exclusive"),
-        ("shared dereference", "*shared"),
         ("mutable dereference", "*exclusive"),
     ] {
         assert_rejected(
@@ -125,9 +130,6 @@ fn reference_patterns_require_the_exact_reference_mutability() {
         ("literal", "9"),
         ("plain value", "plain"),
         ("mutable value", "mutable"),
-        ("shared borrow", "&plain"),
-        ("shared reference", "shared"),
-        ("shared dereference", "*shared"),
         ("mutable dereference", "*exclusive"),
     ] {
         assert_rejected(
@@ -141,8 +143,8 @@ fn reference_patterns_require_the_exact_reference_mutability() {
 #[test]
 fn borrowing_and_dereferencing_follow_the_referent_capability() {
     assert_accepted(
-        "shared and mutable borrows can be bound",
-        "    let plain = 1\n    let mut mutable = 2\n    let shared = &plain\n    let exclusive = &mut mutable\n    let a = *shared\n    let b = *exclusive",
+        "a mutable borrow can be bound and read",
+        "    let mut mutable = 2\n    let exclusive = &mut mutable\n    let b = *exclusive",
     );
     assert_rejected(
         "mutable borrow of immutable binding",
@@ -150,9 +152,9 @@ fn borrowing_and_dereferencing_follow_the_referent_capability() {
         "GT0032",
     );
     assert_rejected(
-        "write through shared reference",
-        "    let plain = 1\n    let shared = &plain\n    *shared = 2",
-        "GT0031",
+        "write through a value",
+        "    let plain = 1\n    *plain = 2",
+        "GT0083",
     );
     assert_accepted(
         "write through mutable reference",
@@ -172,13 +174,13 @@ fn assignment_places_distinguish_binding_mutability_from_reference_mutability() 
         "    let mut value = 1\n    value = 2",
     );
     assert_rejected(
-        "immutable shared-reference binding cannot be rebound",
-        "    let a = 1\n    let b = 2\n    let reference = &a\n    reference = &b",
+        "immutable reference binding cannot be rebound",
+        "    let mut a = 1\n    let mut b = 2\n    let reference = &mut a\n    reference = &mut b",
         "GT0030",
     );
     assert_accepted(
-        "mutable shared-reference binding can be rebound",
-        "    let a = 1\n    let b = 2\n    let mut reference = &a\n    reference = &b",
+        "mutable reference binding can be rebound",
+        "    let mut a = 1\n    let mut b = 2\n    let mut reference = &mut a\n    reference = &mut b",
     );
     assert_accepted(
         "immutable binding of mutable reference can write its referent",
@@ -210,9 +212,9 @@ fn destructuring_assignment_targets_follow_the_scalar_assignment_rules() {
         "GT0030",
     );
     assert_rejected(
-        "write through a shared reference element",
-        "    let plain = 1\n    let mut b = 2\n    let shared = &plain\n    *shared, b = (3, 4)",
-        "GT0031",
+        "write through a value element",
+        "    let plain = 1\n    let mut b = 2\n    *plain, b = (3, 4)",
+        "GT0083",
     );
     assert_rejected(
         "arity mismatch",
@@ -245,7 +247,7 @@ fn an_assignment_target_that_names_no_place_is_rejected() {
 fn invalid_mut_before_reference_pattern_spelling_is_rejected() {
     assert_rejected(
         "mut before shared reference pattern",
-        "    let value = 1\n    let mut &copy = &value",
+        "    let value = 1\n    let mut &copy = value",
         "a reference pattern is written `&mut name`, not `mut &name`",
     );
 }

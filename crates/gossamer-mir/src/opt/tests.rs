@@ -145,6 +145,8 @@ mod elision_tests {
             span: sp,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
 
@@ -220,6 +222,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
 
@@ -313,6 +317,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
         (body, tcx)
@@ -433,6 +439,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
         (body, tcx)
@@ -484,6 +492,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
         (body, tcx)
@@ -529,6 +539,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
 
@@ -627,6 +639,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
 
@@ -685,6 +699,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
 
@@ -751,6 +767,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
 
@@ -811,6 +829,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         }
     }
@@ -868,6 +888,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         }
     }
@@ -956,6 +978,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
         elide_borrowed_holder_rc(&mut body, &tcx, &crate::opt::CalleeParams::unknown());
@@ -1048,6 +1072,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         }
     }
@@ -1124,6 +1150,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         }
     }
@@ -1184,6 +1212,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         }
     }
@@ -1334,6 +1364,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         }
     }
@@ -1499,6 +1531,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         }
     }
@@ -1644,6 +1678,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         }
     }
@@ -1952,16 +1988,7 @@ mod elision_tests {
         let boolt = tcx.intern(gossamer_types::TyKind::Bool);
         // L0 ret(unit), L1 xs(slice), L2 bound, L3 counter, L4 cmp(bool),
         // L5 idx, L6 elem, L7 unit
-        let locals = vec![
-            decl(unit),
-            decl(slice),
-            decl(i64t),
-            decl(i64t),
-            decl(boolt),
-            decl(i64t),
-            decl(i64t),
-            decl(unit),
-        ];
+        let locals = [unit, slice, i64t, i64t, boolt, i64t, i64t, unit].map(decl).to_vec();
         let sp = span();
         let call = |callee: &str, args: Vec<Operand>, dst: u32, target: u32| Terminator::Call {
             callee: Operand::Const(ConstValue::Str(callee.to_string())),
@@ -2049,6 +2076,8 @@ mod elision_tests {
             span: sp,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         }
     }
@@ -2183,6 +2212,8 @@ mod elision_tests {
             span: sp,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
         local_branch_bounds_check_elim(&mut body, &tcx, &ProgramEffects::default());
@@ -2282,6 +2313,8 @@ mod elision_tests {
             span: sp,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
         local_branch_bounds_check_elim(&mut body, &tcx, &ProgramEffects::default());
@@ -2394,6 +2427,8 @@ mod elision_tests {
             span: sp,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
 
@@ -2504,6 +2539,8 @@ mod elision_tests {
             span: sp,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
 
@@ -2616,6 +2653,8 @@ mod elision_tests {
             span: sp,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
 
@@ -2733,6 +2772,8 @@ mod elision_tests {
             span: sp,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
 
@@ -2870,6 +2911,8 @@ mod elision_tests {
             span: sp,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         }
     }
@@ -2916,6 +2959,8 @@ mod elision_tests {
             span: sp,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
         assert!(loop_body_has_exactly_one_vec_push(
@@ -3055,6 +3100,8 @@ mod elision_tests {
             span: sp,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         }
     }
@@ -3090,6 +3137,8 @@ mod elision_tests {
             span: sp,
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         };
         let bound = Operand::Copy(Place::local(Local(1)));
@@ -3190,6 +3239,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         }
     }
@@ -3312,6 +3363,8 @@ mod elision_tests {
             span: span(),
             shared_stores: Vec::new(),
             lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
             address_params: Vec::new(),
         }
     }

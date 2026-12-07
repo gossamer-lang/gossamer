@@ -12874,6 +12874,7 @@ pub const CALLED_ITEMS: &[&str] = &[
     "std::crypto::x509::private_key_pkcs8",
     "std::crypto::x509::public_key_der",
     "std::crypto::x509::public_key_spki",
+    "std::crypto::x509::revocation_list",
     "std::crypto::x509::self_signed",
     "std::crypto::x509::sign_csr",
     "std::crypto::x509::verify_server_certificate_with_crls",

@@ -82,7 +82,7 @@ fn main() {
     println(xs.iter().fold(0i128, |acc, v| acc +% v))
     println("{:?}", xs.iter().max_by_key(|v| v.abs_diff(0)))
     println(xs.map(|v| v / 3))
-    println(xs.filter(|v| *v > 7))
+    println(xs.filter(|v| v > 7))
     println(xs.contains(min))
 
     let k: i128 = 1000000000000000000000

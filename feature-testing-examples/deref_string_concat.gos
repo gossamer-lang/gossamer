@@ -20,9 +20,9 @@ fn ser(v: Node, out: &mut String) {
     }
 }
 
-// String `==` and `+` where an operand is a `*p` deref of a `&String`.
+// String `==` and `+` where both operands are `String` parameters.
 fn eq_through_ref(a: String, b: String) -> bool {
-    *a == *b
+    a == b
 }
 
 fn main() {

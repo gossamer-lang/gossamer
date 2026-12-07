@@ -134,6 +134,7 @@ impl Parser<'_> {
     }
 
     fn parse_ref_type(&mut self) -> TypeKind {
+        let amp = self.peek_span();
         self.bump();
         if matches!(self.peek().kind, TokenKind::Label) {
             let span = self.peek_span();
@@ -146,6 +147,13 @@ impl Parser<'_> {
             Mutability::Immutable
         };
         let inner = self.parse_type();
+        // There is no shared reference type: a value is passed and read
+        // without copying, and `&mut T` is the one reference. A sequence
+        // parameter `[T]` gets its internal view from the parameter path.
+        if mutability == Mutability::Immutable && !self.in_synthesized_item() {
+            self.record(ParseError::SharedReferenceType, amp);
+            return inner.kind;
+        }
         TypeKind::Ref {
             mutability,
             inner: Box::new(inner),

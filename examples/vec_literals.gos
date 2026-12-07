@@ -20,7 +20,7 @@ fn total(values: Vec<i64>) -> i64 {
     values.iter().sum()
 }
 
-// A `&[T]` slice parameter accepts one too.
+// A `[T]` slice parameter accepts one too.
 fn count(items: [String]) -> i64 {
     items.len()
 }

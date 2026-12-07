@@ -1,54 +1,30 @@
 /*
- * Private-CA HTTPS peer verification.
+ * Private-CA HTTPS peer verification with a revocation list.
  *
  * A host TLS adapter obtains the peer's leaf-first certificate chain. This
- * source-level check applies the same private roots, DNS/IP hostname, and
- * CRL policy before accepting that peer. Keep CRLs current: an absent,
- * malformed, expired, or incomplete CRL set is rejected.
+ * check applies the private root, the hostname, and the CA's revocation list
+ * before accepting that peer. An absent, malformed, expired, or incomplete
+ * revocation list is rejected, so keep it current.
  *
- * Run it in a directory holding the three files it reads. To make them with
- * OpenSSL (a CA, a server certificate it signs, and the CA's empty CRL):
- *
- *     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
- *       -days 365 -subj "/CN=Example Private CA" -keyout ca.key \
- *       -out private-roots.pem -addext "basicConstraints=critical,CA:TRUE" \
- *       -addext "keyUsage=critical,keyCertSign,cRLSign"
- *     openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
- *       -subj "/CN=api.internal.example" -keyout peer.key -out peer.csr
- *     printf "subjectAltName=DNS:api.internal.example\nextendedKeyUsage=serverAuth\n" > peer.ext
- *     openssl x509 -req -in peer.csr -CA private-roots.pem -CAkey ca.key \
- *       -CAcreateserial -days 90 -extfile peer.ext -out peer-chain.pem
- *     mkdir db && touch db/index.txt && echo 1000 > db/crlnumber
- *     printf "[ca]\ndefault_ca = local\n[local]\ndatabase = db/index.txt\ncrlnumber = db/crlnumber\ndefault_md = sha256\ndefault_crl_days = 30\n" > ca.cnf
- *     openssl ca -config ca.cnf -gencrl -keyfile ca.key -cert private-roots.pem \
- *       -out private-ca.crl.pem
- *     gos run x509_private_ca_peer_verify.gos
- *
- * After `openssl ca -config ca.cnf -keyfile ca.key -cert private-roots.pem
- * -revoke peer-chain.pem` and a fresh CRL, the same run reports `Revoked`.
+ * The program makes its own CA and server certificate, accepts the server
+ * while the list is empty, then revokes it and is refused.
  */
 
-use std::{crypto, errors, fs}
-
-fn verify_private_https_peer(
-    chain_path: String
-    roots_path: String
-    crls_path: String
-    hostname: String
-) -> Result<(), errors::Error> {
-    let chain_pem = fs::read_to_string(chain_path)?
-    let roots_pem = fs::read_to_string(roots_path)?
-    let crls_pem = fs::read_to_string(crls_path)?
-    crypto::x509::verify_server_certificate_with_crls(chain_pem, roots_pem, hostname, crls_pem)
-}
+use std::{crypto::x509, errors}
 
 fn main() -> Result<(), errors::Error> {
-    verify_private_https_peer(
-        "peer-chain.pem"
-        "private-roots.pem"
-        "private-ca.crl.pem"
-        "api.internal.example"
-    )?
-    println("private HTTPS peer verified")
+    let host = "api.internal.example"
+    let ca_cert, ca_key = x509::self_signed("Example Private CA", #[], days: 365, is_ca: true)?
+    let server_cert, _server_key = x509::issue(ca_cert, ca_key, host, #[host], days: 90)?
+
+    let empty = x509::revocation_list(ca_cert, ca_key, #[], days: 7)?
+    x509::verify_server_certificate_with_crls(server_cert, ca_cert, host, empty)?
+    println("accepted while not revoked")
+
+    let revoked = x509::revocation_list(ca_cert, ca_key, #[server_cert], days: 7)?
+    match x509::verify_server_certificate_with_crls(server_cert, ca_cert, host, revoked) {
+        Ok(()) => println("accepted after revocation")
+        Err(e) => println(f"refused after revocation: {e}")
+    }
     Ok(())
 }

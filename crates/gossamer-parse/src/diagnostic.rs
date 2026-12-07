@@ -225,19 +225,18 @@ pub enum ParseError {
     #[error("the `Display` contract is `fn fmt`")]
     DisplayContractMethod,
     /// A parameter was declared with a shared reference type.
-    #[error("a parameter is `T` or `&mut T`; a shared `&` names no choice")]
-    SharedReferenceParameter,
-    /// A call argument or a binary operand was written as a shared
-    /// reference.
-    #[error("a shared `&` names no choice here; drop it")]
-    SharedReferenceArgument,
-    /// A shared `&` on an argument whose removal would let it bind as a
-    /// call on the argument before it. Reported without a fix.
-    #[error(
-        "a shared `&` names no choice here; drop it, and separate this argument \
-         from the one before it"
-    )]
-    SharedReferenceArgumentJoins,
+    #[error("a type is `T`, or `&mut T` for a parameter; drop the `&`")]
+    SharedReferenceType,
+    /// A `let` was annotated with a shared slice type, `&[T]`.
+    #[error("a local cannot be a slice; remove the type annotation")]
+    SharedSliceAnnotation,
+    /// An expression was written as a shared reference, `&value`.
+    #[error("there is no shared reference; drop the `&`")]
+    SharedReference,
+    /// A shared `&` opening a line with `(` or `[`, whose removal could join
+    /// the line to the one above. Reported without a fix.
+    #[error("there is no shared reference; drop the `&` and separate this from the line above")]
+    SharedReferenceJoins,
     /// `unsafe fn`, `unsafe impl`, or `unsafe trait` was written. Only an
     /// `unsafe { }` block grants anything: a call to a foreign function.
     #[error("`unsafe` grants nothing; drop it")]
@@ -654,9 +653,8 @@ impl ParseError {
             ParseError::VecMacroRetired => Some(("write `#[...]`".to_string(), "#".to_string())),
             ParseError::ExternFnDefinition => Some(write("#[export]")),
             ParseError::MacroSigilRetired { .. } => Some(drop("the `!`")),
-            ParseError::SharedReferenceArgument | ParseError::SharedReferenceParameter => {
-                Some(drop("the `&`"))
-            }
+            ParseError::SharedReference | ParseError::SharedReferenceType => Some(drop("the `&`")),
+            ParseError::SharedSliceAnnotation => Some(drop("the type annotation")),
             ParseError::UnsafeGrantsNothing => Some(drop("`unsafe`")),
             ParseError::ModDeclSemicolon => Some(drop("the `;`")),
             ParseError::DisplayContractMethod => Some(write("fmt")),
@@ -1091,34 +1089,39 @@ impl ParseError {
                         .to_string(),
                 ),
             ),
-            ParseError::SharedReferenceArgumentJoins => (
+            ParseError::SharedReferenceJoins => (
                 "GP0055",
-                "a shared `&` names no choice here; drop it, and separate this \
-                 argument from the one before it"
-                    .to_string(),
+                "drop the `&`, and separate this from the line above".to_string(),
                 Some(
-                    "this argument opens with `(` and a newline is all that separates \
-                     it from the one before, so deleting the `&` alone would let the \
-                     two bind as one call. Parenthesise the previous argument, or put \
-                     a comma between them, and then drop the sigil. `gos check --fix` \
-                     leaves this one alone for that reason"
+                    "this line opens with `(` or `[`, so deleting the `&` alone \
+                     would let it bind to the line above as a call or an index. \
+                     Add a comma or a parenthesis first. `gos check --fix` leaves \
+                     this one alone for that reason"
                         .to_string(),
                 ),
             ),
-            ParseError::SharedReferenceArgument => (
+            ParseError::SharedReference => (
                 "GP0055",
-                "a shared `&` names no choice here; drop it".to_string(),
+                "drop the `&`".to_string(),
                 Some(
-                    "there is no shared-reference type left for the sigil to name. An \
-                     argument and an operand are both read without copying either way, \
-                     and a callee writes to the caller's variable only through a \
-                     `&mut` parameter, which is spelled `&mut` at the call too"
+                    "Gossamer has no shared references. A binding, an argument, and \
+                     an operand all read the value without copying it, and a callee \
+                     writes to the caller's variable only through `&mut`"
                         .to_string(),
                 ),
             ),
-            ParseError::SharedReferenceParameter => (
+            ParseError::SharedSliceAnnotation => (
                 "GP0054",
-                "a parameter is `T` or `&mut T`; a shared `&` names no choice".to_string(),
+                "a local cannot be a slice; remove the type annotation".to_string(),
+                Some(
+                    "a local keeps the array or `Vec` it is given, so `let v = xs` needs no \
+                     annotation. A slice `[T]` is a parameter type"
+                        .to_string(),
+                ),
+            ),
+            ParseError::SharedReferenceType => (
+                "GP0054",
+                "a type is `T`, or `&mut T` for a parameter; drop the `&`".to_string(),
                 Some(
                     "an argument is passed without copying whatever its type, and a \
                      callee cannot write to the caller's variable unless the parameter \

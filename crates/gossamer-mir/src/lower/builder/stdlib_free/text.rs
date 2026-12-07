@@ -483,6 +483,38 @@ impl<'a> Builder<'a> {
             "strings::to_i64" => ("gos_rt_str_to_i64_opt", self.option_i64_adt_ty()),
             "strings::to_f64" => ("gos_rt_str_to_f64_opt", self.option_f64_adt_ty()),
             "strings::to_bool" => ("gos_rt_str_to_bool_opt", self.option_bool_adt_ty()),
+            "strings::to_i8" => {
+                let payload = self.tcx.int_ty(gossamer_types::IntTy::I8);
+                ("gos_rt_str_to_i8_opt", self.option_adt_of(payload))
+            }
+            "strings::to_i16" => {
+                let payload = self.tcx.int_ty(gossamer_types::IntTy::I16);
+                ("gos_rt_str_to_i16_opt", self.option_adt_of(payload))
+            }
+            "strings::to_i32" => {
+                let payload = self.tcx.int_ty(gossamer_types::IntTy::I32);
+                ("gos_rt_str_to_i32_opt", self.option_adt_of(payload))
+            }
+            "strings::to_u8" => {
+                let payload = self.tcx.int_ty(gossamer_types::IntTy::U8);
+                ("gos_rt_str_to_u8_opt", self.option_adt_of(payload))
+            }
+            "strings::to_u16" => {
+                let payload = self.tcx.int_ty(gossamer_types::IntTy::U16);
+                ("gos_rt_str_to_u16_opt", self.option_adt_of(payload))
+            }
+            "strings::to_u32" => {
+                let payload = self.tcx.int_ty(gossamer_types::IntTy::U32);
+                ("gos_rt_str_to_u32_opt", self.option_adt_of(payload))
+            }
+            "strings::to_u64" => {
+                let payload = self.tcx.int_ty(gossamer_types::IntTy::U64);
+                ("gos_rt_str_to_u64_opt", self.option_adt_of(payload))
+            }
+            "strings::to_f32" => {
+                let payload = self.tcx.float_ty(gossamer_types::FloatTy::F32);
+                ("gos_rt_str_to_f32_opt", self.option_adt_of(payload))
+            }
             "strings::byte_find" => ("gos_rt_str_byte_find", self.option_i64_adt_ty()),
             "strings::byte_rfind" => ("gos_rt_str_byte_rfind", self.option_i64_adt_ty()),
             "strings::byte_offset" => ("gos_rt_str_byte_offset", self.option_i64_adt_ty()),

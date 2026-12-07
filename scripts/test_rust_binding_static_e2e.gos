@@ -73,7 +73,7 @@ fn build_and_run(
 ) {
     println("=> {}", label)
     let _ = fs::remove_dir_all(path::join(project, "target"))
-    let environment = #[("XDG_CACHE_HOME", *cache)]
+    let environment = #[("XDG_CACHE_HOME", cache)]
     match process::run_in(gos, #["build", entry], project, environment) {
         Ok(result) => {
             print("{}", result.stdout)

@@ -720,25 +720,19 @@ fn function_boundaries_preserve_nominal_struct_identity() {
 }
 
 #[test]
-fn string_values_coerce_to_borrowed_str_only_at_non_escaping_boundaries() {
-    let checked = run("static GREETING: &str = \"hello\"\n\
-         fn take(value: str) {}\n\
+fn string_literals_fill_string_statics_parameters_and_returns() {
+    let checked = run("static GREETING: String = \"hello\"\n\
+         fn take(value: String) {}\n\
          fn main() { take(\"text\") }\n");
     assert!(
         checked.diagnostics.is_empty(),
-        "String to &str coercions must remain valid: {:?}",
+        "string literals fill String places: {:?}",
         checked.diagnostics
     );
 
     let static_return =
-        run("fn classify(value: bool) -> &str { if value { \"yes\" } else { \"no\" } }\n");
+        run("fn classify(value: bool) -> String { if value { \"yes\" } else { \"no\" } }\n");
     assert!(static_return.diagnostics.is_empty());
-
-    let escaped = run("fn bad() -> &str { let local = \"temporary\"\n &local }\n");
-    assert!(escaped.diagnostics.iter().any(|diagnostic| matches!(
-        diagnostic.error,
-        TypeError::ReferenceEscapeUnsupported { .. }
-    )));
 }
 
 #[test]
@@ -857,13 +851,6 @@ fn has_immutable_assign(checked: &Checked) -> bool {
         .any(|d| matches!(d.error, TypeError::AssignToImmutable { .. }))
 }
 
-fn has_shared_reference_assign(checked: &Checked) -> bool {
-    checked
-        .diagnostics
-        .iter()
-        .any(|d| matches!(d.error, TypeError::AssignThroughSharedReference { .. }))
-}
-
 fn has_mutable_reference_to_immutable(checked: &Checked) -> bool {
     checked
         .diagnostics
@@ -971,25 +958,10 @@ fn mutable_reference_respects_static_mutability() {
 }
 
 #[test]
-fn assignment_through_shared_reference_is_rejected_precisely() {
-    let checked = run("fn main() { let a = [1, 2]\n let mut d = &a\n d[0] = 0 }\n");
-    assert!(
-        has_shared_reference_assign(&checked),
-        "expected GT0031: {:?}",
-        checked.diagnostics
-    );
-    assert!(
-        !has_immutable_assign(&checked),
-        "shared-reference write must not be reported as GT0030: {:?}",
-        checked.diagnostics
-    );
-}
-
-#[test]
 fn mutable_reference_binding_cannot_be_rebound_to_its_referent() {
-    // `mut` permits rebinding `x`, but it does not erase the `&[i64; 2]`
+    // `mut` permits rebinding `x`, but it does not erase the `&mut [i64; 2]`
     // type inferred for that binding. A new reference is required.
-    let checked = run("fn main() { let mut x = &[1, 2]\n x = [2, 3] }\n");
+    let checked = run("fn main() { let mut a = [1, 2]\n let mut x = &mut a\n x = [2, 3] }\n");
     let ItemKind::Fn(decl) = &checked.source.items[0].kind else {
         panic!("expected fn");
     };
@@ -1043,16 +1015,16 @@ fn return_reference_mismatch_renders_public_referent_type() {
          println(\"{}\", value)\n\
          }\n\
          fn no_dangle() -> String {\n\
-         let s = String::from(\"hello\")\n\
-         &s\n\
+         let mut s = String::from(\"hello\")\n\
+         &mut s\n\
          }\n");
     assert!(
         checked.diagnostics.iter().any(|diagnostic| matches!(
             &diagnostic.error,
             TypeError::TypeMismatch { expected, found }
-                if expected == "String" && found == "&String"
+                if expected == "String" && found == "&mut String"
         )),
-        "expected String/&String mismatch, got {:?}",
+        "expected String/&mut String mismatch, got {:?}",
         checked.diagnostics
     );
     assert!(
@@ -1140,7 +1112,7 @@ fn contextual_integer_literals_must_fit_their_declared_width() {
 
 #[test]
 fn mutable_reference_binding_cannot_borrow_temporary_arrays() {
-    let checked = run("fn main() { let mut x = &[1, 2]\n x = &[2, 3] }\n");
+    let checked = run("fn main() { let mut a = [1, 2]\n let mut x = &mut a\n x = &mut [2, 3] }\n");
     assert!(checked.diagnostics.iter().any(|diagnostic| matches!(
         diagnostic.error,
         TypeError::ReferenceEscapeUnsupported { .. }
@@ -4374,25 +4346,9 @@ fn the_real_conversions_still_resolve() {
 /// the audit says so rather than letting the call reach a run-time
 /// unbound `into`.
 #[test]
-fn a_fixed_array_converts_into_a_vec_but_a_reference_to_one_does_not() {
+fn a_fixed_array_converts_into_a_vec() {
     let d = diagnostics_for("fn main() { let a = [1, 2, 3]\n let _v: Vec<i64> = a.into() }\n");
     assert!(d.is_empty(), "array into Vec must type clean: {d:?}");
-
-    let d = diagnostics_for(
-        "fn main() { let a = [1, 2, 3]\n let r = &a\n let _v: Vec<i64> = r.into() }\n",
-    );
-    assert!(
-        d.iter().any(|diag| matches!(
-            &diag.error,
-            TypeError::NoConversion {
-                from,
-                to,
-                borrowed_sequence: true,
-                fallible: false,
-            } if from == "&[i64; 3]" && to == "Vec<i64>"
-        )),
-        "a reference to the array should be pointed at `to_vec()`: {d:?}"
-    );
 }
 
 // ---------------------------------------------------------------
@@ -6470,4 +6426,117 @@ fn values_read_before_the_call_and_whole_binding_borrows_stay_legal() {
         "{GROW_THEN_WRITE}fn push_len(row: &mut Vec<i64>, n: i64) {{\n    row.push(n)\n}}\nfn whole(all: &mut Vec<Vec<i64>>, look: Fn() -> i64) -> i64 {{\n    all.push(#[look()])\n    look()\n}}\nfn main() {{\n    let mut grid = #[#[1], #[2]]\n    push_len(&mut grid[0], grid.len())\n    let other = #[0]\n    grow_then_write(&mut grid[1], || println(other))\n    println(whole(&mut grid, || 5))\n    let rows = grid[0].map(|x| x + grid.len())\n    println(f\"{{grid}} {{rows}}\")\n}}\n"
     ));
     assert!(found.is_empty(), "{found:?}");
+}
+
+fn reports_bound(source: &str, ty: &str, bound: &str) -> bool {
+    diagnostics_for(source).iter().any(|d| {
+        matches!(&d.error, TypeError::TraitBoundNotSatisfied { ty: t, bound: b } if t == ty && b == bound)
+    })
+}
+
+#[test]
+fn a_bound_is_checked_for_primitive_and_string_arguments() {
+    let show = "trait Show {\n fn show(&self) -> String\n}\n";
+    assert!(reports_bound(
+        &format!(
+            "{show}fn f<T: Show>(x: T) -> String {{ x.show() }}\nfn main() {{ println(f(5)) }}\n"
+        ),
+        "i64",
+        "Show"
+    ));
+    assert!(reports_bound(
+        &format!(
+            "{show}fn f<T>(x: T) -> String where T: Show {{ x.show() }}\nfn main() {{ println(f(\"s\")) }}\n"
+        ),
+        "String",
+        "Show"
+    ));
+    assert!(reports_bound(
+        &format!("{show}struct W<T: Show> {{ v: T }}\nfn main() {{ let w = W {{ v: 5 }} }}\n"),
+        "i64",
+        "Show"
+    ));
+    let implemented = format!(
+        "{show}impl Show for i64 {{ fn show(&self) -> String {{ \"i\" }} }}\nfn f<T: Show>(x: T) -> String {{ x.show() }}\nfn main() {{ println(f(5)) }}\n"
+    );
+    assert!(
+        diagnostics_for(&implemented).is_empty(),
+        "{:?}",
+        diagnostics_for(&implemented)
+    );
+}
+
+#[test]
+fn a_generic_passes_its_parameter_on_only_under_its_own_bounds() {
+    let show = "trait Show {\n fn show(&self) -> String\n}\n";
+    assert!(reports_bound(
+        &format!(
+            "{show}fn g<T: Show>(x: T) -> String {{ x.show() }}\nfn f<U>(x: U) -> String {{ g(x) }}\nfn main() {{}}\n"
+        ),
+        "U",
+        "Show"
+    ));
+    let bounded = format!(
+        "{show}fn g<T: Show>(x: T) -> String {{ x.show() }}\nfn f<U: Show>(x: U) -> String {{ g(x) }}\nfn main() {{}}\n"
+    );
+    assert!(
+        diagnostics_for(&bounded).is_empty(),
+        "{:?}",
+        diagnostics_for(&bounded)
+    );
+    let builtin = "fn g<T: Clone>(x: T) -> T { x }\nfn f<U>(x: U) -> U { g(x) }\nfn main() {}\n";
+    assert!(
+        diagnostics_for(builtin).is_empty(),
+        "{:?}",
+        diagnostics_for(builtin)
+    );
+}
+
+fn codes_of(source: &str) -> Vec<String> {
+    diagnostics_for(source)
+        .iter()
+        .map(|d| d.error.code().to_string())
+        .collect()
+}
+
+#[test]
+fn std_handle_methods_check_their_arguments() {
+    let http = "use std::http\nfn main() {\n let r = http::Client::new().get(\"u\")\n let a = r.header(\"one\")\n let b = r.body()\n let c = r.path_int(\"id\", 2)\n}\n";
+    assert_eq!(
+        codes_of(http).iter().filter(|c| *c == "GT0018").count(),
+        3,
+        "{:?}",
+        codes_of(http)
+    );
+    let flag = "use std::flag\nfn main() {\n let mut fs = flag::Set::new(\"x\")\n let a = fs.bool(\"v\")\n let b = fs.int(\"n\", 1, \"count\")\n let c = fs.no_such_flag(1)\n}\n";
+    let codes = codes_of(flag);
+    assert!(codes.contains(&"GT0018".to_string()), "{codes:?}");
+    assert!(codes.contains(&"GT0002".to_string()), "{codes:?}");
+    assert_eq!(codes.len(), 2, "{codes:?}");
+}
+
+#[test]
+fn std_handles_without_a_method_reject_unknown_names() {
+    let source = "use std::os::signal\nfn main() {\n let n = signal::on(signal::SIGINT)\n let a = n.try_wait()\n n.stop()\n let z = n.no_such_method()\n}\n";
+    let diagnostics = diagnostics_for(source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let message = diagnostics[0].error.to_string();
+    assert!(message.contains("os::signal::Notifier"), "{message}");
+}
+
+#[test]
+fn a_type_that_contains_itself_cannot_be_built() {
+    let bad = "struct A { a: A }\nstruct B { c: C }\nstruct C { b: B, n: i64 }\nenum E { One(E) }\nstruct W<X> { x: X }\nstruct D { w: W<D> }\nstruct Arr { xs: [Arr; 2] }\nfn main() {}\n";
+    assert_eq!(
+        codes_of(bad).iter().filter(|c| *c == "GT0155").count(),
+        6,
+        "{:?}",
+        codes_of(bad)
+    );
+    let good = "struct Node { next: Option<Node>, v: i64 }\nstruct Tree { kids: Vec<Tree> }\nenum List { Cons(i64, List), Nil }\nstruct W<X> { x: X }\nstruct Ok1 { w: W<i64> }\nstruct Z { xs: [Z; 0] }\nenum Never {}\nstruct G<T> { g: Option<G<T>>, t: T }\nfn main() {}\n";
+    assert!(
+        !codes_of(good).contains(&"GT0155".to_string()),
+        "{:?}",
+        codes_of(good)
+    );
 }

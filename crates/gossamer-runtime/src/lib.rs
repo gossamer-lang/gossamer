@@ -499,6 +499,7 @@ pub mod crypto_keys;
 pub mod dir_scan;
 pub mod file_lock;
 pub mod file_read;
+pub mod float_parse;
 pub mod fs_mode;
 pub mod fs_ops;
 pub mod http_status;

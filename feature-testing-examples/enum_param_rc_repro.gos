@@ -45,7 +45,7 @@ fn main() {
     let sel = Sel { binds: Vec::from([]) }.where_eq(V::I(95)).where_eq(V::T("alice"))
     let binds = sel.params()
     let _ = churn()
-    for v in &binds {
+    for v in binds {
         match v {
             V::Null => println("null")
             V::B(_) => println("bool")

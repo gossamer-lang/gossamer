@@ -2892,21 +2892,21 @@ mod tests {
     #[test]
     fn jit_hir_admission_conservatively_finds_user_call_graphs() {
         assert!(
-            !has_jit_eligible_fn(&hir_for_jit_admission("fn main() -> i64 { 42i64 }")),
+            !has_jit_eligible_fn(&hir_for_jit_admission("fn value() -> i64 { 42i64 }")),
             "straight-line programs must not retain JIT MIR state"
         );
         assert!(has_jit_eligible_fn(&hir_for_jit_admission(
-            "fn main() -> i64 { let mut n = 0i64\nwhile n < 2i64 { n += 1i64 }\nn }"
+            "fn value() -> i64 { let mut n = 0i64\nwhile n < 2i64 { n += 1i64 }\nn }"
         )));
         assert!(has_jit_eligible_fn(&hir_for_jit_admission(
-            "fn f(n: i64) -> i64 { if n == 0i64 { 0i64 } else { f(n - 1i64) } } fn main() -> i64 { f(2i64) }"
+            "fn f(n: i64) -> i64 { if n == 0i64 { 0i64 } else { f(n - 1i64) } } fn value() -> i64 { f(2i64) }"
         )));
         assert!(has_jit_eligible_fn(&hir_for_jit_admission(
-            "fn even(n: i64) -> bool { if n == 0i64 { true } else { odd(n - 1i64) } } fn odd(n: i64) -> bool { if n == 0i64 { false } else { even(n - 1i64) } } fn main() -> bool { even(4i64) }"
+            "fn even(n: i64) -> bool { if n == 0i64 { true } else { odd(n - 1i64) } } fn odd(n: i64) -> bool { if n == 0i64 { false } else { even(n - 1i64) } } fn value() -> bool { even(4i64) }"
         )));
         assert!(
             !has_jit_eligible_fn(&hir_for_jit_admission(
-                "fn main() -> i64 { let mut n = 0i64\nwhile n < 2i64 { n += 1i64 }\nlet xs: Vec<i64> = Vec::from([1i64])\nmatch xs { [x, ..] => x, _ => 0i64 } }"
+                "fn value() -> i64 { let mut n = 0i64\nwhile n < 2i64 { n += 1i64 }\nlet xs: Vec<i64> = Vec::from([1i64])\nmatch xs { [x, ..] => x, _ => 0i64 } }"
             )),
             "slice-pattern programs must stay on bytecode until native lowering preserves failed-arm control flow"
         );

@@ -172,6 +172,13 @@ pub(crate) struct Builder<'a> {
     pub(crate) param_locals: std::collections::HashSet<Local>,
     /// Locals a `let` with a single binding not declared `mut` introduced.
     pub(crate) immutable_let_locals: std::collections::HashSet<Local>,
+    /// Where the function body writes each binding; `None` for a body built
+    /// without it, which then treats every binding as written.
+    pub(crate) body_writes: Option<body_writes::BodyWrites>,
+    /// See [`crate::ir::Body::lent_copies`].
+    pub(crate) lent_copies: Vec<Local>,
+    /// The locals [`Self::lent_copies`] are copied from.
+    pub(crate) lent_copy_sources: Vec<Local>,
     /// Loop contexts visible at the current lowering point. The
     /// innermost loop is at the back. Each entry pairs the
     /// `continue`-target (the loop header) with the `break`-target
@@ -258,6 +265,8 @@ pub(crate) const fn int_to_str_symbol(int: gossamer_types::IntTy) -> &'static st
     }
 }
 
+mod body_writes;
+pub(crate) use body_writes::BodyWrites;
 mod ctrl;
 mod expr;
 mod flat_enum;

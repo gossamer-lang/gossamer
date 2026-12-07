@@ -3,9 +3,9 @@ source: crates/gossamer-diagnostics/tests/snapshots.rs
 expression: rendered
 ---
 --- plain ---
-error[GT0031]: An assignment targeted a place through a shared `&T` reference. - here
+error[GT0031]: An assignment targeted a place reached through a read-only - here
 --- framed ---
-error[GT0031]: An assignment targeted a place through a shared `&T` reference.
+error[GT0031]: An assignment targeted a place reached through a read-only
   --> snap.gos:2:5
      2 |     let x = 1
        |     ^^^^^

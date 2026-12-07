@@ -1350,8 +1350,8 @@ let s = #{
     #[test]
     fn unary_operators_hug_their_operand() {
         assert_eq!(
-            fmt("fn main() {\n    let x = - 1\n    let y = & x\n    let z = ! true\n}\n"),
-            "fn main() {\n    let x = -1\n    let y = &x\n    let z = !true\n}\n"
+            fmt("fn main() {\n    let x = - 1\n    let y = &mut x\n    let z = ! true\n}\n"),
+            "fn main() {\n    let x = -1\n    let y = &mut x\n    let z = !true\n}\n"
         );
     }
 

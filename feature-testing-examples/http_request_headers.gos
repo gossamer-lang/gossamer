@@ -17,9 +17,7 @@
 // by `http_request_headers_parity_across_tiers` in
 // crates/gossamer-cli/tests/tier_parity.rs.
 
-use std::http
-use std::process
-use std::time
+use {std::http, std::process, std::time}
 
 // Selected-header lookup through a borrowed header list - the
 // historical segfault shape (no native lowering existed for the
@@ -28,7 +26,7 @@ fn header_of(headers: [(String, String)], want: String) -> String {
     let mut found = ""
     for (name, value) in headers {
         if name == want {
-            found = *value
+            found = value
         }
     }
     found

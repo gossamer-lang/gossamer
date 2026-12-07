@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GL0082]: Two locks taken in opposite orders: one path holds `a` while it - here
+--- framed ---
+error[GL0082]: Two locks taken in opposite orders: one path holds `a` while it
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

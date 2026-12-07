@@ -554,6 +554,11 @@ pub const RETIRED_ITEMS: &[RetiredItem] = &[
         receiver_ty: None,
     },
     RetiredItem {
+        path: "std::strings::to_f32",
+        rewrite: "$0.to_f32($rest)",
+        receiver_ty: None,
+    },
+    RetiredItem {
         path: "std::strings::to_f64",
         rewrite: "$0.to_f64($rest)",
         receiver_ty: None,
@@ -564,8 +569,23 @@ pub const RETIRED_ITEMS: &[RetiredItem] = &[
         receiver_ty: None,
     },
     RetiredItem {
+        path: "std::strings::to_i16",
+        rewrite: "$0.to_i16($rest)",
+        receiver_ty: None,
+    },
+    RetiredItem {
+        path: "std::strings::to_i32",
+        rewrite: "$0.to_i32($rest)",
+        receiver_ty: None,
+    },
+    RetiredItem {
         path: "std::strings::to_i64",
         rewrite: "$0.to_i64($rest)",
+        receiver_ty: None,
+    },
+    RetiredItem {
+        path: "std::strings::to_i8",
+        rewrite: "$0.to_i8($rest)",
         receiver_ty: None,
     },
     RetiredItem {
@@ -581,6 +601,26 @@ pub const RETIRED_ITEMS: &[RetiredItem] = &[
     RetiredItem {
         path: "std::strings::to_u128",
         rewrite: "$0.to_u128($rest)",
+        receiver_ty: None,
+    },
+    RetiredItem {
+        path: "std::strings::to_u16",
+        rewrite: "$0.to_u16($rest)",
+        receiver_ty: None,
+    },
+    RetiredItem {
+        path: "std::strings::to_u32",
+        rewrite: "$0.to_u32($rest)",
+        receiver_ty: None,
+    },
+    RetiredItem {
+        path: "std::strings::to_u64",
+        rewrite: "$0.to_u64($rest)",
+        receiver_ty: None,
+    },
+    RetiredItem {
+        path: "std::strings::to_u8",
+        rewrite: "$0.to_u8($rest)",
         receiver_ty: None,
     },
     RetiredItem {

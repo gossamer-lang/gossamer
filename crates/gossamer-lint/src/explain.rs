@@ -333,6 +333,25 @@ pub fn lint_explanation(id: &str) -> Option<&'static str> {
             stores nothing when its closure panics. A panic after the guard's\n\
             `unlock()`, or before any write, is not reported."
         }
+        "write_to_match_copy" => {
+            "An assignment to a `mut` binding that a `match`, `if let`, or\n\
+            `while let` copied out of a `&mut` value. Matching on a `&mut`\n\
+            binds a list-shaped part as a `&mut` into the value, but a number,\n\
+            `bool`, or `char` as a copy. In `Link(next, mut v) => v += 10`,\n\
+            the list keeps its old number. To change the value, replace the\n\
+            part through the reference: `*node = Link(*next, v + 10)`. To\n\
+            change a local copy on purpose, write `let mut copy = v` first."
+        }
+        "lock_order" => {
+            "Two locks taken in opposite orders: one path holds `a` while it\n\
+            takes `b`, another holds `b` while it takes `a`. Two goroutines can\n\
+            each take their first lock and wait forever for the second. The\n\
+            orders are followed through calls, so `transfer(a, b)` beside\n\
+            `transfer(b, a)` is reported when `transfer` locks its first\n\
+            argument and then its second. Take the locks in one order\n\
+            everywhere, or guard the state with one lock. Calls through a\n\
+            method or a callable value are not followed."
+        }
         "iter_function" => {
             "A call of a `std::iter` function that is the method of the same name on\n\
             its first argument: `iter::map(xs, f)` is `xs.map(f)`, and\n\

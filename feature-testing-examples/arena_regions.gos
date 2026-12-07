@@ -25,7 +25,7 @@ fn build(depth: i64, seed: i64) -> Tree {
 
 fn sum(t: Tree) -> i64 {
     match t {
-        Tree::Leaf(v) => *v
+        Tree::Leaf(v) => v
         Tree::Node(l, r) => sum(l) + sum(r)
     }
 }

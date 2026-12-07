@@ -33,8 +33,11 @@ fn build(source: &str) -> Vec<gossamer_mir::Body> {
 
 #[test]
 fn integer_addition_lowers_to_binary_op_add() {
-    let bodies = build("fn main() -> i64 { 1i64 + 2i64 }\n");
-    let main = bodies.iter().find(|b| b.name == "main").expect("main body");
+    let bodies = build("fn value() -> i64 { 1i64 + 2i64 }\n");
+    let main = bodies
+        .iter()
+        .find(|b| b.name == "value")
+        .expect("value body");
     let has_add = main.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
         matches!(
             &s.kind,
@@ -49,8 +52,11 @@ fn integer_addition_lowers_to_binary_op_add() {
 
 #[test]
 fn cast_expression_preserves_rvalue_cast_node() {
-    let bodies = build("fn main() -> i64 { let n = 7i64\n n as i64 }\n");
-    let main = bodies.iter().find(|b| b.name == "main").expect("main body");
+    let bodies = build("fn value() -> i64 { let n = 7i64\n n as i64 }\n");
+    let main = bodies
+        .iter()
+        .find(|b| b.name == "value")
+        .expect("value body");
     let has_cast = main.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
         matches!(
             &s.kind,
@@ -68,8 +74,11 @@ fn cast_expression_preserves_rvalue_cast_node() {
 
 #[test]
 fn if_else_produces_switchint_on_bool_discriminant() {
-    let bodies = build("fn main() -> i64 { if true { 1i64 } else { 0i64 } }\n");
-    let main = bodies.iter().find(|b| b.name == "main").expect("main body");
+    let bodies = build("fn value() -> i64 { if true { 1i64 } else { 0i64 } }\n");
+    let main = bodies
+        .iter()
+        .find(|b| b.name == "value")
+        .expect("value body");
     let switch = main.blocks.iter().find_map(|b| match &b.terminator {
         Terminator::SwitchInt {
             discriminant,
@@ -119,8 +128,11 @@ fn while_loop_produces_conditional_back_edge_to_header() {
 #[test]
 fn match_on_int_produces_ordered_arms_in_switchint() {
     let bodies =
-        build("fn main() -> i64 { match 2i64 { 1i64 => 10i64, 2i64 => 20i64, _ => 30i64 } }\n");
-    let main = bodies.iter().find(|b| b.name == "main").expect("main body");
+        build("fn value() -> i64 { match 2i64 { 1i64 => 10i64, 2i64 => 20i64, _ => 30i64 } }\n");
+    let main = bodies
+        .iter()
+        .find(|b| b.name == "value")
+        .expect("value body");
     let switch = main.blocks.iter().find_map(|b| match &b.terminator {
         Terminator::SwitchInt { arms, .. } => Some(arms.clone()),
         _ => None,
@@ -132,8 +144,11 @@ fn match_on_int_produces_ordered_arms_in_switchint() {
 
 #[test]
 fn tuple_destructuring_produces_field_projection_reads() {
-    let bodies = build("fn main() -> i64 { let a, b = (11i64, 22i64)\n a + b }\n");
-    let main = bodies.iter().find(|b| b.name == "main").expect("main body");
+    let bodies = build("fn value() -> i64 { let a, b = (11i64, 22i64)\n a + b }\n");
+    let main = bodies
+        .iter()
+        .find(|b| b.name == "value")
+        .expect("value body");
     let field_reads: Vec<u32> = main
         .blocks
         .iter()
@@ -161,8 +176,11 @@ fn tuple_destructuring_produces_field_projection_reads() {
 
 #[test]
 fn array_index_produces_projection_index_with_local_offset() {
-    let bodies = build("fn main() -> i64 { let xs = [5i64, 7i64, 9i64]\n xs[1i64] }\n");
-    let main = bodies.iter().find(|b| b.name == "main").expect("main body");
+    let bodies = build("fn value() -> i64 { let xs = [5i64, 7i64, 9i64]\n xs[1i64] }\n");
+    let main = bodies
+        .iter()
+        .find(|b| b.name == "value")
+        .expect("value body");
     let has_index_proj = main.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
         matches!(
             &s.kind,
@@ -181,9 +199,12 @@ fn array_index_produces_projection_index_with_local_offset() {
 #[test]
 fn positional_struct_constructor_preserves_declaration_order() {
     let bodies = build(
-        "struct Pair { a: i64, b: i64 }\nfn main() -> i64 { let p = Pair { a: 3i64, b: 7i64 }\n p.a }\n",
+        "struct Pair { a: i64, b: i64 }\nfn value() -> i64 { let p = Pair { a: 3i64, b: 7i64 }\n p.a }\n",
     );
-    let main = bodies.iter().find(|b| b.name == "main").expect("main body");
+    let main = bodies
+        .iter()
+        .find(|b| b.name == "value")
+        .expect("value body");
     let operands = main
         .blocks
         .iter()
@@ -202,9 +223,12 @@ fn positional_struct_constructor_preserves_declaration_order() {
 #[test]
 fn for_range_produces_counter_loop_with_add_increment() {
     let bodies = build(
-        "fn main() -> i64 { let mut sum = 0i64\n for n in 0i64..3i64 { sum = sum + n } sum }\n",
+        "fn value() -> i64 { let mut sum = 0i64\n for n in 0i64..3i64 { sum = sum + n } sum }\n",
     );
-    let main = bodies.iter().find(|b| b.name == "main").expect("main body");
+    let main = bodies
+        .iter()
+        .find(|b| b.name == "value")
+        .expect("value body");
     let has_counter_add = main.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
         matches!(
             &s.kind,
@@ -223,8 +247,11 @@ fn for_range_produces_counter_loop_with_add_increment() {
 #[test]
 fn function_call_preserves_argument_order_in_terminator() {
     let bodies =
-        build("fn f(a: i64, b: i64) -> i64 { a + b }\nfn main() -> i64 { f(1i64, 2i64) }\n");
-    let main = bodies.iter().find(|b| b.name == "main").expect("main body");
+        build("fn f(a: i64, b: i64) -> i64 { a + b }\nfn value() -> i64 { f(1i64, 2i64) }\n");
+    let main = bodies
+        .iter()
+        .find(|b| b.name == "value")
+        .expect("value body");
     // The constants 1 and 2 are first assigned to temporaries;
     // the Call terminator then copies those temporaries in source
     // order. We verify the argument locals hold the expected
@@ -272,8 +299,11 @@ fn function_call_preserves_argument_order_in_terminator() {
 
 #[test]
 fn array_repeat_produces_rvalue_repeat_with_compile_time_count() {
-    let bodies = build("fn main() -> i64 { let xs = [42i64; 5i64]\n xs[0i64] }\n");
-    let main = bodies.iter().find(|b| b.name == "main").expect("main body");
+    let bodies = build("fn value() -> i64 { let xs = [42i64; 5i64]\n xs[0i64] }\n");
+    let main = bodies
+        .iter()
+        .find(|b| b.name == "value")
+        .expect("value body");
     let has_repeat = main.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
         matches!(
             &s.kind,
@@ -291,8 +321,11 @@ fn array_repeat_produces_rvalue_repeat_with_compile_time_count() {
 
 #[test]
 fn return_slot_is_assigned_before_return_terminator() {
-    let bodies = build("fn main() -> i64 { 42i64 }\n");
-    let main = bodies.iter().find(|b| b.name == "main").expect("main body");
+    let bodies = build("fn value() -> i64 { 42i64 }\n");
+    let main = bodies
+        .iter()
+        .find(|b| b.name == "value")
+        .expect("value body");
     let entry = main.block(BlockId::ENTRY);
     assert!(
         matches!(&entry.terminator, Terminator::Return),

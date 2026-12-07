@@ -34,11 +34,15 @@ mod frontend_checks;
 mod guard_uses;
 mod infer;
 pub mod instantiate;
+mod lock_order;
 mod lossy_casts;
+mod match_copy_writes;
 mod normalize;
 pub mod printer;
 pub mod purity;
+mod removed_methods;
 mod shadowed_mut;
+mod shared_reference_fixes;
 mod signed_remainders;
 mod split_cell_updates;
 pub mod std_fn_eta;
@@ -111,12 +115,16 @@ pub use frontend_checks::{
 };
 pub use guard_uses::check_guard_uses;
 pub use infer::{InferCtxt, UnifyError};
+pub use lock_order::{LOCK_ORDER_LINT, LockOrderCycle, find_lock_order_cycles};
 pub use lossy_casts::{
     CastCheck, LOSSY_CAST_LINT, LossyCast, cast_check, find_lossy_casts, float_to_int_check,
 };
+pub use match_copy_writes::{MATCH_COPY_WRITE_LINT, MatchCopyWrite, find_match_copy_writes};
 pub use normalize::normalize_caller_side_spellings;
 pub use printer::{public_type_name, render_public_ty, render_ty, stable_type_name};
+pub use removed_methods::{RemovedMethodCall, find_removed_method_calls};
 pub use shadowed_mut::{ShadowedMutDiagnostic, check_shadowed_mut};
+pub use shared_reference_fixes::withhold_meaning_changing_fixes;
 pub use signed_remainders::{SIGNED_REMAINDER_LINT, SignedRemainder, find_signed_remainders};
 pub use split_cell_updates::{
     MUTEX_AROUND_CELL_LINT, MutexAroundCell, PANIC_UNDER_LOCK_LINT, PanicUnderLock,

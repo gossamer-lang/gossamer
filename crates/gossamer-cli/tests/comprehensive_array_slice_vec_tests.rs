@@ -174,20 +174,21 @@ fn explicit_array_to_vec_conversions_are_accepted_and_execute() {
 }
 
 #[test]
-fn all_four_rust_unsizing_coercions_are_accepted() {
-    let gossamer = "    let array: [i64; 3] = [1, 2, 3];\n\
-        let array_slice: &[i64] = &array;\n\
-        let vector: Vec<i64> = Vec::from([4, 5, 6]);\n\
-        let vec_slice: &[i64] = &vector;\n\
-        let mut mutable_array: [i64; 3] = [7, 8, 9];\n\
+fn the_mutable_unsizing_coercions_are_accepted() {
+    let gossamer = "    let mut mutable_array: [i64; 3] = [7, 8, 9];\n\
         let mutable_array_slice: &mut [i64] = &mut mutable_array;\n\
         mutable_array_slice[0] = 10;\n\
         let mut mutable_vector: Vec<i64> = Vec::from([11, 12, 13]);\n\
         let mutable_vec_slice: &mut [i64] = &mut mutable_vector;\n\
         mutable_vec_slice[0] = 14;\n\
-        let _sum = array_slice[0] + vec_slice[0] + mutable_array_slice[0] + mutable_vec_slice[0];";
+        let _sum = mutable_array_slice[0] + mutable_vec_slice[0];";
     assert!(rust_accepts(gossamer), "Rust rejected the coercion oracle");
-    assert_accepted("all four slice-reference coercions", gossamer);
+    assert_accepted("the two mutable slice-reference coercions", gossamer);
+    assert_rejected(
+        "a shared slice reference",
+        "    let array = [1, 2, 3]\n    let array_slice: &[i64] = &array",
+        "drop the `&`",
+    );
 }
 
 #[test]
@@ -280,7 +281,7 @@ fn every_sequence_traverses_its_own_values() {
         assert_accepted(
             &format!("slice {method}"),
             &format!(
-                "let storage = #[1, 2, 3]\nlet values: &[i64] = &storage\nlet _ = values.{method}"
+                "fn walk(values: [i64]) {{\n    let _ = values.{method}\n}}\nwalk(#[1, 2, 3])"
             ),
         );
         assert_accepted(
@@ -324,9 +325,7 @@ fn every_cataloged_shared_sequence_method_typechecks_on_its_valid_receiver() {
         );
         assert_accepted(
             &format!("slice shared method {call}"),
-            &format!(
-                "let storage = #[1, 2, 3]\nlet values: &[i64] = &storage\nlet _result = {call}"
-            ),
+            &format!("fn read(values: [i64]) {{\n    let _result = {call}\n}}\nread(#[1, 2, 3])"),
         );
     }
 
@@ -410,12 +409,9 @@ fn array_slice_and_vec_execution_matches_vm_forced_jit_and_llvm_release() {
             grown.push(6)\n\
             grown.fill(3)\n\
             let mut total = fixed[0] + fixed[1]\n\
-            for value in &fixed { total += *value }\n\
-            {\n\
-                let shared: &[i64] = &grown\n\
-                total += shared[2]\n\
-                for value in shared { total += *value }\n\
-            }\n\
+            for value in fixed { total += value }\n\
+            total += grown[2]\n\
+            for value in grown { total += value }\n\
             let mut fixed_words = [\"a\", \"b\"]\n\
             {\n\
                 let word_view: &mut [String] = &mut fixed_words\n\

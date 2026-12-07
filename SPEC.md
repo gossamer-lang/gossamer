@@ -126,6 +126,8 @@ separated by a newline after expressions that do not continue on the next
 line, by a surrounding block delimiter (`{ ... }`), or by a semicolon between
 two statements on the same authored line. A semicolon is a separator, never a
 terminator: it is invalid before a newline, `}`, or end of input.
+A `{` that begins a line opens a block; a struct literal opens its brace on
+the line of its path (`Point {`).
 
 ### 2.1 Comments
 
@@ -232,11 +234,12 @@ closure takes a snapshot of each capture instead (§3.5).
 ,  ;  :  ?  #  @
 ```
 
-Unlike Rust, Gossamer does not use `&` to mean "borrow" - `&expr` takes
-a managed reference (see §4.3). As a prefix, `*expr` dereferences a
-managed reference (`&T -> T`); it works anywhere, not only inside an
-`unsafe` block. Regular method/field access auto-dereferences, so an
-explicit `*` is rarely needed.
+Unlike Rust, Gossamer does not use `&` to mean "borrow". `&mut expr` takes
+a writable reference to a place (see §4.3), and there is no shared
+`&expr` (`GP0055`). As a prefix, `*expr` reads through a `&mut` reference
+or a method's `self`; it works anywhere, not only inside an `unsafe`
+block, and on a value it is `GT0154`. Method and field access reach
+through a reference without a `*`.
 
 ### 2.6 Literals
 
@@ -800,20 +803,18 @@ row[0] = 7
   let something derived from it outlive the call; a callee that provably does
   neither reads the caller's storage, so the call costs nothing the value's
   length.
-- `&T` is a shared, non-owning lexical view. It cannot be null. It permits
-  reads but not writes to the source place. It is not a **parameter** type:
-  an argument is passed without copying whatever its type, so the sigil
-  names no choice there and reports `GP0054`, as a shared `&` written on an
-  argument reports `GP0055`. It remains a binding (`let view = &values`)
-  and a pattern.
+- There is no shared reference. `&T` in a type is `GP0054` and `&expr` is
+  `GP0055`, each with a fix that drops the `&`: an argument is passed
+  without copying whatever its type, and a binding already holds a value
+  of its own, so the sigil names no choice.
 - `&mut T` is an exclusive, non-owning lexical view. It requires a writable
   source place and writes through to that place. It is the one reference a
   parameter takes, and it is spelled `&mut` at the call site too. A
   reference reaching a parameter that takes the value is `GT0082`, with the
   `*x` rewrite: a reference names a value rather than being one.
 - `*` reaches the place a reference names. Over a value there is no such
-  place, so a write through one - `*x = v` where `x` is an `i64` - is
-  `GT0083`; the read is the value itself.
+  place: a write through one - `*x = v` where `x` is an `i64` - is
+  `GT0083`, and a read is `GT0154`, whose fix drops the `*`.
 - `[T]` is the sequence view a parameter names directly, and it accepts an
   array, a `Vec`, or another view. `&mut [T]` is the form that writes
   through to the sequence it views.
@@ -826,33 +827,39 @@ owning backing-allocation handle to every reference representation. A named
 reference may borrow only a stable named place. A direct call may borrow a
 temporary for the duration of that call. A reference cannot be returned,
 nested in an owned local, field, container, channel, or closure, or sent to a
-goroutine. The only reference return exception is a shared `&str` expression
-proved to consist entirely of static string literals. These rules are checked
-with GT0052. A closure written directly as the argument of an eager
+goroutine. These rules are checked with GT0052. A closure written directly as the argument of an eager
 sequence method (`map`, `filter`, `filter_map`, `flat_map`, `for_each`,
 `any`, `all`, `find`, `position`, `fold`, `reduce`, `count`, `partition`,
 `retain`, `sort_by`, `sort_by_key`, `min_by_key`, `max_by_key` on a `Vec`,
 array, or slice) runs before the method returns, so it may read a reference
 such as `&mut self`; it still may not return one.
 
-Shared and mutable named references remain active until their lexical scope
-ends. Any active reference prevents mutation through the source binding, and
-an active mutable reference also prevents reads through the source binding.
-Taking another mutable reference conflicts with either kind of active view.
-GT0053 reports these conflicts. This is intentionally lexical rather than
+A named `&mut` reference remains active until its lexical scope ends. While
+it is active, the source binding can be neither read nor written, and taking
+another `&mut` to the same place conflicts with it. GT0053 reports these
+conflicts. This is intentionally lexical rather than
 non-lexical: put a view in a smaller block when source access must resume.
 
 A mutable reference binding may be rebound directly to another stable named
 place; the lexical record moves to the new root. Rebinding through another
 reference or from a temporary is rejected.
 
-Reference patterns are available wherever patterns are accepted. `&p` matches
-a shared reference, `&mut p` matches a mutable reference, and each form removes
-one reference layer before matching `p`. The reference mutability must match
-exactly: `&p` does not match `&mut T`, and `&mut p` does not match `&T`.
+Reference patterns are available wherever patterns are accepted. `&mut p`
+matches a `&mut T` and `&p` the receiver of a `&self` method; each removes
+one reference layer before matching `p`, and the mutability must match
+exactly.
 Extracting through a reference pattern follows Gossamer's normal value-copy
 semantics. Scalars and aggregates are copied into independent values; the
 pattern does not create another alias to the referent.
+
+A `match`, `if let`, or `while let` on a `&mut` value binds each payload
+that holds a list, struct, string, or collection as a `&mut` into the
+value, and each number, `bool`, or `char` as a copy. `*next = ..` replaces
+a part in place; assigning to a copied number changes only the copy
+(`GL0083`), so a node's number changes by replacing the node through the
+reference: `*node = Link(*next, v + 1)`. Assigning a value to a `&mut`
+binding that is not `mut` is `GT0157` (write `*r = v`), and `&mut r` of
+such a binding is `GT0158` (pass `r`).
 
 Raw pointers (`*const T`, `*mut T`) are **not** part of the language
 today: the type spellings do not parse (`GP0001`), and there is no safe
@@ -861,7 +868,7 @@ or unsafe way to construct one in Gossamer source. A foreign function
 `ffi::Ptr<T>` (`Option<ffi::Ptr<T>>` where C may answer `NULL`), read and
 written inside `unsafe` through `ffi::read`, `ffi::write`, and `ffi::View`.
 
-`&T` and `&mut T` have implicit lexical lifetimes. A named reference remains
+`&mut T` has an implicit lexical lifetime. A named reference remains
 active from its declaration through the closing brace of that scope. Gossamer
 does not shorten this interval at the reference's last use, and safe code has
 no explicit lifetime annotations. Their safety comes from the restrictions
@@ -1021,8 +1028,15 @@ TypeItems  = ImplItem { newline ImplItem }
 
 Struct values are allocated inline when they are local variables, but
 may escape to the managed heap via escape analysis (any field mutation
-through a `&T`, any storage in a channel, any capture by a closure that
+through a `&mut T`, any storage in a channel, any capture by a closure that
 outlives the caller, etc.).
+
+A struct or enum that contains itself with nothing in between, directly or
+through other structs, tuples, and non-empty arrays (`struct A { a: A }`, or
+`A` holding a `B` that holds an `A`), has no value that can be built and is
+`GT0155`. An `Option`, a collection, or an enum variant that does not
+contain the type ends the chain: `struct Node { next: Option<Node> }` and
+`enum List { Cons(i64, List), Nil }` are fine.
 
 Example:
 
@@ -1666,7 +1680,6 @@ ExprList = Expr { "," Expr }
 - `let Point { x: a, y: b } = p` - renamed struct destructuring.
 - `let Nested { p: Point { x, y }, label } = n` - nested struct.
 - `let Shape::Pair(m, n) = s` - enum / tuple-struct variant.
-- `let &value = shared` - copy the value behind a shared reference.
 - `let &mut value = writable` - copy the value behind a mutable reference.
 - `let (A(g, _) | B(g)) = v` - or-pattern (alternatives must bind the
   same names).
@@ -1792,20 +1805,17 @@ A comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`), or comparisons joined by
 
 ### 4.3 Reference expressions
 
-`&expr` creates a managed reference. `&mut expr` creates a writable
-managed reference and requires `expr` to be a mutable place. Both refer
-to the source place rather than copying it: after `let r = &mut x`, a
-write through `r` is observable through `x`. A fresh temporary, such as
-`&mut [1, 2]`, is also a writable source place.
+`&mut expr` creates a writable reference and requires `expr` to be a
+mutable place. It refers to the source place rather than copying it:
+after `let r = &mut x`, a write through `r` is observable through `x`. A
+fresh temporary, such as `&mut [1, 2]`, is also a writable source place.
+`let r = &mut x` permits writes through `r` without permitting `r` itself
+to be rebound. There is no shared `&expr` (`GP0055`): a binding or an
+argument already reads the value without copying it.
 
-The reference capability is fixed by its type. `let mut r = &x` permits
-rebinding `r`, but `r` remains an `&T` and cannot write through a later
-target. `let r = &mut x` permits writes through `r` without permitting
-`r` itself to be rebound.
-
-`*expr` dereferences a managed reference (`&T -> T`); it is not
-restricted to `unsafe` and there are no raw pointers to dereference.
-Regular `&T -> T` dereference is also implicit at `.` and index
+`*expr` reads through a `&mut` reference (`&mut T -> T`); it is not
+restricted to `unsafe` and there are no raw pointers to dereference. On a
+value, `*` is `GT0154`. Dereference is also implicit at `.` and index
 operators, so an explicit `*` is rarely needed.
 
 ### 4.4 Control flow
@@ -2798,7 +2808,8 @@ The design assumes and protects decentralised distribution:
 ### 6.10 Entry point
 
 An executable program's entry is `fn main`, returning either `()` or
-`Result<(), E>`.
+`Result<(), E>`; any other return type is `GT0156`. A returned `Err` exits 1
+and anything else exits 0; `process::exit(n)` sets any other status.
 
 The entry file may omit the `fn main` wrapper and instead contain bare
 statements at file scope: the entry file is then **implicitly wrapped in
@@ -2960,33 +2971,25 @@ annotations, or non-lexical lifetime inference. It uses implicit lexical
 lifetimes instead: references are non-owning views and cannot escape the call
 or block that proves their source remains live.
 
-The checker enforces the full named-root rule for its supported reference
-shape. Any number of shared views may coexist. A mutable view is exclusive.
-While a shared view is active the source cannot be mutated. While a mutable
-view is active the source cannot be read, mutated, or borrowed again. The
-view itself remains the permitted access path. A reference ends only at its
-lexical scope boundary.
+The checker enforces the full named-root rule for `&mut`, the one
+reference form. A `&mut` view is exclusive: while it is active the source
+cannot be read, mutated, or referenced again, and the view itself is the
+permitted access path. A reference ends only at its lexical scope
+boundary.
 
 References cannot be stored in aggregates or containers, returned from user
 functions, captured by closures, sent through channels, or spawned.
 Inferred container and channel element types are checked after inference so an
 omitted annotation cannot bypass the rule. A direct call-scoped borrow remains
-valid, including array-to-slice and Vec-to-slice coercion. Static string
-literal returns are the sole exception because their backing bytes have
-process lifetime.
+valid, including array-to-slice and Vec-to-slice coercion.
 
 #### 7.5.1 What this means in practice
 
-- Use `&` to signal "I only read this" and `&mut` to signal "I write
-  through this." These markers gate writes and mutable-reference
-  creation, and select the mutating versus non-mutating method where
-  dispatch distinguishes them.
+- Use `&mut` to signal "I write through this." A value that is only read
+  is passed as itself; there is no shared `&` (`GP0055`).
 - Calls never infer mutable access from a parameter type. Pass a writable
   place as `&mut place`. A value already typed as `&mut T` can be forwarded
   directly to another `&mut T` parameter.
-- `let mut reference = &value` permits a direct `reference = &other` rebind;
-  it does not make either shared referent writable. Rebinding the reference
-  through an alias is rejected.
 - `let reference = &mut value` permits writing through `reference` without
   making the reference binding itself mutable.
 - References alias their source place on every tier. For example,
@@ -3096,8 +3099,8 @@ is published, and the spawning code's later writes never reach it. Runtime
 synchronization handles (`Sender`, `Receiver`, `MutexCell`, `Mutex`, ...) keep
 their documented shared-handle semantics.
 
-A spawned call may not capture or pass a `&T` or `&mut T`. The tracked
-`&`/`&mut` access markers are lexical write-intent markers (§7.5) and cannot be
+A spawned call may not capture or pass a `&mut T`. The tracked `&mut`
+access markers are lexical write-intent markers (§7.5) and cannot be
 carried across goroutine boundaries. Pass the underlying value (managed
 reference, or `Copy`) instead.
 
@@ -3211,8 +3214,9 @@ graph.
 `Sender::send` gives the receiver a value of its own, of any type a spawned
 closure may capture, and marks all its managed children shared. No ownership
 transfer is implied: the sender keeps its binding, and its later writes to it,
-through a method or a field, never reach the value the receiver reads. Sending a `&T` or `&mut T` on a channel is a compile error because a
-lexical view cannot cross a goroutine boundary.
+through a method or a field, never reach the value the receiver reads.
+Sending a `&mut T` on a channel is a compile error because a lexical view
+cannot cross a goroutine boundary.
 
 ### 8.3 Select
 
@@ -3703,7 +3707,8 @@ removed twin (`strings::trim(s)`) is `GL0079`, rewritten to `s.trim()` by
 
 - `parse_i64(s: String) -> Result<i64, ParseError>`, and `parse_u64`,
   `parse_f64`, `parse_bool`, `parse_i64_radix`, whose error says why the
-  text did not parse; `s.to_i64()` and its twins answer an `Option`.
+  text did not parse; `s.to_i64()` and the rest of the `to_<type>` family,
+  one per integer and float width, answer an `Option`.
 - `format_i64_radix`, `quote`, and `unquote`. A number is formatted with
   `n.to_string()` or `f"{n}"`.
 
@@ -3741,7 +3746,12 @@ removed twin (`strings::trim(s)`) is `GL0079`, rewritten to `s.trim()` by
   releases it sooner, and a release of a hold already given up does
   nothing. A guard is used for nothing but its `unlock()` (GT0144). A bare
   `m.lock()` statement holds the lock until `m.unlock()`, which panics in
-  a goroutine that does not hold it. A lock released while a panic unwinds
+  a goroutine that does not hold it. Two locks taken in opposite orders on
+  two paths, where a goroutine on each can hold one and wait for the
+  other, are `GL0082`; the orders are followed through calls to functions,
+  with each parameter read as its argument, so `transfer(a, b)` beside
+  `transfer(b, a)` is reported when `transfer` locks its first parameter
+  and then its second. A lock released while a panic unwinds
   is poisoned: every later `lock()` panics with `Mutex poisoned: a
   goroutine panicked while holding it: <message>; keep values that change
   together in a sync::MutexCell, whose update never poisons`, since what it
@@ -4860,11 +4870,10 @@ idiom, a new type-system theory, or machinery the reader cannot see.
    and `drop` runs once, when the last reference goes (§7.6). Rust moves a
    `Drop` value and drops it at its owner's scope end.
 4. No `Box<T>` / `Rc<T>` / `Arc<T>` - values are reference counted by the
-   runtime; a `&T` / `&mut T` is a lexical view that cannot cross a
-   goroutine boundary (§3.4).
-5. `&T` is a managed reference, not a borrow, and never a parameter type:
-   a parameter is `T` or `&mut T` (§3.4). `&T` and `&mut T` have the same
-   runtime; the distinction is a type-check-only aliasing hint.
+   runtime; a `&mut T` is a lexical view that cannot cross a goroutine
+   boundary (§3.4).
+5. No shared `&T`: a parameter is `T` or `&mut T`, and a binding holds a
+   value of its own (§3.4).
 6. No `async`/`await` - goroutines replace the entire async story.
 7. No user macros. The built-in call names are ordinary calls, spelled
    without a `!`.

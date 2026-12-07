@@ -135,7 +135,7 @@ struct App { }
 
 impl http::Handler for App {
     fn serve(&self, r: http::Request) -> http::Response {
-        let q = &r.query
+        let q = r.query
         let line = format(
             "qlen={} plen={} starts={} has={} blen={}",
             r.query.len(),
@@ -358,7 +358,7 @@ fn length(list: List) -> i64 {
 fn sum(list: List) -> i64 {
     match list {
         List::Nil => 0,
-        List::Cons(v, rest) => *v + sum(rest),
+        List::Cons(v, rest) => v + sum(rest),
     }
 }
 
@@ -723,7 +723,7 @@ fn main() {
     }
     let mut sum: i64 = 0
     for x in v.iter() {
-        sum = sum + *x
+        sum = sum + x
     }
     println("len={} sum={}", v.len(), sum)
 }
@@ -823,7 +823,7 @@ fn main() {
 
     let v = [10, 20, 30, 40]
     let mut iter_sum: i64 = 0
-    for x in v.iter() { iter_sum = iter_sum + *x }
+    for x in v.iter() { iter_sum = iter_sum + x }
 
     println("excl={} incl={} iter={}", excl, incl, iter_sum)
 }
@@ -984,7 +984,7 @@ fn release_match_guard_dispatches_through_chain() {
     assert_release_stdout_eq(
         "match_guard_chain",
         r#"
-fn classify(x: i64) -> &str {
+fn classify(x: i64) -> String {
     match x {
         1 | 2 => "small",
         n if n > 5 => "big",
@@ -1017,7 +1017,7 @@ fn release_iter_enumerate_yields_index_value_pairs() {
 fn main() {
     let v = [10, 20, 30, 40]
     for (idx, x) in v.iter().enumerate() {
-        println("idx={} x={}", idx, *x)
+        println("idx={} x={}", idx, x)
     }
 }
 "#,
@@ -1031,7 +1031,7 @@ fn release_result_option_payload_literal_match() {
     assert_release_stdout_eq(
         "payload_literal",
         r#"
-fn classify(r: Result<i64, i64>) -> &str {
+fn classify(r: Result<i64, i64>) -> String {
     match r {
         Ok(1) => "one",
         Ok(2) => "two",
@@ -1040,7 +1040,7 @@ fn classify(r: Result<i64, i64>) -> &str {
     }
 }
 
-fn pick(o: Option<i64>) -> &str {
+fn pick(o: Option<i64>) -> String {
     match o {
         Some(10) => "ten",
         Some(20) => "twenty",

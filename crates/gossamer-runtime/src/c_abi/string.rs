@@ -3343,6 +3343,158 @@ pub unsafe extern "C" fn gos_rt_str_to_f64_opt(s: *const c_char) -> i128 {
     })
 }
 
+/// `s.to_i8() -> Option<i8>`: strict full-string parse.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_str_to_i8_opt(s: *const c_char) -> i128 {
+    ffi_entry!({
+        if s.is_null() {
+            return gos_rt_result_new(1, 0);
+        }
+        // SAFETY: `s` is a String argument from compiled code, a live string body for the whole call.
+        let bytes = unsafe { gos_str_arg_bytes(s) };
+        match std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.parse::<i8>().ok())
+        {
+            Some(n) => gos_rt_result_new(0, i64::from(n)),
+            None => gos_rt_result_new(1, 0),
+        }
+    })
+}
+
+/// `s.to_i16() -> Option<i16>`: strict full-string parse.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_str_to_i16_opt(s: *const c_char) -> i128 {
+    ffi_entry!({
+        if s.is_null() {
+            return gos_rt_result_new(1, 0);
+        }
+        // SAFETY: `s` is a String argument from compiled code, a live string body for the whole call.
+        let bytes = unsafe { gos_str_arg_bytes(s) };
+        match std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.parse::<i16>().ok())
+        {
+            Some(n) => gos_rt_result_new(0, i64::from(n)),
+            None => gos_rt_result_new(1, 0),
+        }
+    })
+}
+
+/// `s.to_i32() -> Option<i32>`: strict full-string parse.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_str_to_i32_opt(s: *const c_char) -> i128 {
+    ffi_entry!({
+        if s.is_null() {
+            return gos_rt_result_new(1, 0);
+        }
+        // SAFETY: `s` is a String argument from compiled code, a live string body for the whole call.
+        let bytes = unsafe { gos_str_arg_bytes(s) };
+        match std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.parse::<i32>().ok())
+        {
+            Some(n) => gos_rt_result_new(0, i64::from(n)),
+            None => gos_rt_result_new(1, 0),
+        }
+    })
+}
+
+/// `s.to_u8() -> Option<u8>`: strict full-string parse.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_str_to_u8_opt(s: *const c_char) -> i128 {
+    ffi_entry!({
+        if s.is_null() {
+            return gos_rt_result_new(1, 0);
+        }
+        // SAFETY: `s` is a String argument from compiled code, a live string body for the whole call.
+        let bytes = unsafe { gos_str_arg_bytes(s) };
+        match std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.parse::<u8>().ok())
+        {
+            Some(n) => gos_rt_result_new(0, i64::from(n)),
+            None => gos_rt_result_new(1, 0),
+        }
+    })
+}
+
+/// `s.to_u16() -> Option<u16>`: strict full-string parse.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_str_to_u16_opt(s: *const c_char) -> i128 {
+    ffi_entry!({
+        if s.is_null() {
+            return gos_rt_result_new(1, 0);
+        }
+        // SAFETY: `s` is a String argument from compiled code, a live string body for the whole call.
+        let bytes = unsafe { gos_str_arg_bytes(s) };
+        match std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.parse::<u16>().ok())
+        {
+            Some(n) => gos_rt_result_new(0, i64::from(n)),
+            None => gos_rt_result_new(1, 0),
+        }
+    })
+}
+
+/// `s.to_u32() -> Option<u32>`: strict full-string parse.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_str_to_u32_opt(s: *const c_char) -> i128 {
+    ffi_entry!({
+        if s.is_null() {
+            return gos_rt_result_new(1, 0);
+        }
+        // SAFETY: `s` is a String argument from compiled code, a live string body for the whole call.
+        let bytes = unsafe { gos_str_arg_bytes(s) };
+        match std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.parse::<u32>().ok())
+        {
+            Some(n) => gos_rt_result_new(0, i64::from(n)),
+            None => gos_rt_result_new(1, 0),
+        }
+    })
+}
+
+/// `s.to_u64() -> Option<u64>`: strict full-string parse.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_str_to_u64_opt(s: *const c_char) -> i128 {
+    ffi_entry!({
+        if s.is_null() {
+            return gos_rt_result_new(1, 0);
+        }
+        // SAFETY: `s` is a String argument from compiled code, a live string body for the whole call.
+        let bytes = unsafe { gos_str_arg_bytes(s) };
+        match std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.parse::<u64>().ok())
+        {
+            Some(n) => gos_rt_result_new(0, n.cast_signed()),
+            None => gos_rt_result_new(1, 0),
+        }
+    })
+}
+
+/// `s.to_f32() -> Option<f32>`: strict full-string parse.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_str_to_f32_opt(s: *const c_char) -> i128 {
+    ffi_entry!({
+        if s.is_null() {
+            return gos_rt_result_new(1, 0);
+        }
+        // SAFETY: `s` is a String argument from compiled code, a live string body for the whole call.
+        let bytes = unsafe { gos_str_arg_bytes(s) };
+        match std::str::from_utf8(bytes)
+            .ok()
+            .and_then(crate::float_parse::parse_f32)
+        {
+            Some(n) => crate::c_abi::gos_rt_result_new_f64(0, f64::from(n)),
+            None => gos_rt_result_new(1, 0),
+        }
+    })
+}
+
 /// `s.to_bool() -> Option<bool>`: accepts exactly `true` / `false`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_str_to_bool_opt(s: *const c_char) -> i128 {

@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GT0154]: `*` was used on a value, such as `*x` where `x` is a binding or a - here
+--- framed ---
+error[GT0154]: `*` was used on a value, such as `*x` where `x` is a binding or a
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

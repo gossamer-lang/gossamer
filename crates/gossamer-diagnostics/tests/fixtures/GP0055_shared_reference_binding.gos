@@ -1,0 +1,6 @@
+// ERROR: GP0055
+fn main() {
+    let a = #[1, 2]
+    let b = &a
+    println(b)
+}
