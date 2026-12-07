@@ -91,10 +91,6 @@ over `typeInfo::<T>()` reflection generates native per-field code.
 
 Gossamer is built to extend simply via (synchronous) Rust.
 
-## Features unique to Gossamer
-
-Or at least - not a carbon copy by intent!
-
 **Default colorless structured concurrency**
 
 As of 0.51.0 - Gossamer supports and defaults to colorless yet structured concurrency.
