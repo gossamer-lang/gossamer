@@ -153,14 +153,14 @@ fn compile_command(command: Vec<String>) -> i64 {
 /// One measured run: the child's elapsed nanoseconds and its peak RSS
 /// in KiB, with the output checked against `expected` first.
 fn measured_run(command: Vec<String>, expected: String, rss_path: String) -> (i64, i64) {
-    let mut wrapped = #["/usr/bin/time", "-f", "%M", "-o", *rss_path]
+    let mut wrapped = #["/usr/bin/time", "-f", "%M", "-o", rss_path]
     for part in command {
         wrapped.push(part)
     }
     let started = time::monotonic_nanos()
     let output = must_run(wrapped)
     let elapsed = time::monotonic_nanos() - started
-    if output != *expected {
+    if output != expected {
         fail(format(
             "output mismatch for {}: expected {}, found {}"
             command.join(" ")

@@ -450,6 +450,10 @@ jobs:
           ' Cargo.toml)"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
+      # The VM is a fresh local guest each run, so its host key is new each
+      # time; record it without a log line per ssh call.
+      - name: Quiet ssh known-hosts notes for the FreeBSD VM
+        run: printf 'Host 127.0.0.1\n  LogLevel ERROR\n' | sudo tee /etc/ssh/ssh_config.d/freebsd-vm.conf
       - name: Build and package in FreeBSD
         uses: vmactions/freebsd-vm@v1
         with:

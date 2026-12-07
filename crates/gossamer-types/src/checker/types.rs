@@ -256,7 +256,7 @@ impl TypeChecker<'_> {
         {
             self.emit(
                 TypeError::TraitInTypePosition {
-                    name: last.name.name.clone(),
+                    name: crate::printer::public_type_name(&last.name.name).into_owned(),
                 },
                 span,
             );
@@ -1835,6 +1835,8 @@ impl TypeChecker<'_> {
         if let Some(pattern) = &field.pattern {
             self.bind_pattern(pattern, ty);
         } else {
+            self.binding_types.insert(field.id, ty);
+            self.table.insert(field.id, ty);
             self.bind_local(&field.name.name, ty);
             self.bind_local_mutability(&field.name.name, false);
         }

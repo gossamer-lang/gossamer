@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GT0157]: A value was assigned to a `&mut` reference binding, as in `r = v` - here
+--- framed ---
+error[GT0157]: A value was assigned to a `&mut` reference binding, as in `r = v`
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

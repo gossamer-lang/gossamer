@@ -523,6 +523,46 @@ pub const STRINGS: StdModule = StdModule {
             kind: StdItemKind::Function,
             doc: "Parses exactly `true` / `false` to Option<bool>.",
         },
+        StdItem {
+            name: "to_i8",
+            kind: StdItemKind::Function,
+            doc: "Strict full-string parse to Option<i8>.",
+        },
+        StdItem {
+            name: "to_i16",
+            kind: StdItemKind::Function,
+            doc: "Strict full-string parse to Option<i16>.",
+        },
+        StdItem {
+            name: "to_i32",
+            kind: StdItemKind::Function,
+            doc: "Strict full-string parse to Option<i32>.",
+        },
+        StdItem {
+            name: "to_u8",
+            kind: StdItemKind::Function,
+            doc: "Strict full-string parse to Option<u8>.",
+        },
+        StdItem {
+            name: "to_u16",
+            kind: StdItemKind::Function,
+            doc: "Strict full-string parse to Option<u16>.",
+        },
+        StdItem {
+            name: "to_u32",
+            kind: StdItemKind::Function,
+            doc: "Strict full-string parse to Option<u32>.",
+        },
+        StdItem {
+            name: "to_u64",
+            kind: StdItemKind::Function,
+            doc: "Strict full-string parse to Option<u64>.",
+        },
+        StdItem {
+            name: "to_f32",
+            kind: StdItemKind::Function,
+            doc: "Strict full-string parse to Option<f32>.",
+        },
     ],
 };
 

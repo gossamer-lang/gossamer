@@ -11,7 +11,7 @@ enum Expr {
 
 fn eval(e: Expr) -> i64 {
     match e {
-        Lit(n) => *n
+        Lit(n) => n
         Add(a, b) => eval(a) + eval(b)
     }
 }

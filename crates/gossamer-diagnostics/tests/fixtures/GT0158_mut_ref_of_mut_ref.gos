@@ -1,0 +1,11 @@
+// ERROR: GT0158
+
+enum ListNode { Link(ListNode, i64), End }
+
+fn walk(l: &mut ListNode) {
+    if let ListNode::Link(next, _) = l {
+        walk(&mut next)
+    }
+}
+
+fn main() {}

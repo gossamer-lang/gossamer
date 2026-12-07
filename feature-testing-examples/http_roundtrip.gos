@@ -15,16 +15,13 @@
 // SERVER_PORT_LOCK by `http_roundtrip_parity_across_tiers` in
 // crates/gossamer-cli/tests/tier_parity.rs.
 
-use std::encoding
-use std::http
-use std::process
-use std::time
+use {std::encoding, std::http, std::process, std::time}
 
 fn header_of(headers: Vec<(String, String)>, want: String) -> String {
     let mut found = ""
     for (name, value) in headers {
         if name.to_lowercase() == want {
-            found = *value
+            found = value
         }
     }
     found
@@ -34,7 +31,7 @@ struct Upstream { }
 
 impl http::Handler for Upstream {
     fn serve(&self, r: http::Request) -> Result<http::Response, http::Error> {
-        let path = r.path()
+        let path = r.path
         if path == "/echo-len" {
             let bytes = r.raw_body
             let mut sum = 0
@@ -66,7 +63,7 @@ struct Proxy { }
 
 impl http::Handler for Proxy {
     fn serve(&self, r: http::Request) -> Result<http::Response, http::Error> {
-        if r.path() == "/fwd" {
+        if r.path == "/fwd" {
             return match http::get("http://127.0.0.1:23908/data", Vec::from([])) {
                 Ok(up) => {
                     let tag = header_of(up.headers, "x-up")

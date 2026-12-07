@@ -1,4 +1,4 @@
-// Vec<Vec<i64>> JIT marshalling: a function taking `&[Vec<i64>]` is called in a
+// Vec<Vec<i64>> JIT marshalling: a function taking `[Vec<i64>]` is called in a
 // hot loop so it JIT-promotes; the marshalled native nested graph is built
 // once and reused via the Arc-identity cache across every call. Exercises
 // `g[i]` (inner-vec load) and `for nb in g[i]` (inner-vec iteration), the

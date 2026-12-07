@@ -4570,7 +4570,7 @@ fn __gos_http_header_lookup(headers: [(String, String)], name: String) -> String
     let target = name.to_lowercase()
     let mut found = ""
     for (k, v) in headers {
-        if k.to_lowercase() == target { found = *v }
+        if k.to_lowercase() == target { found = v }
     }
     found
 }
@@ -4596,20 +4596,20 @@ fn __gos_http_form_parse(body: String) -> __gos_http_form_Form {
 }
 fn __gos_http_form_get(form: __gos_http_form_Form, name: String) -> String {
     for (k, v) in form.pairs {
-        if k == *name { return v }
+        if k == name { return v }
     }
     ""
 }
 fn __gos_http_form_get_all(form: __gos_http_form_Form, name: String) -> Vec<String> {
     let mut out: Vec<String> = Vec::from([])
     for (k, v) in form.pairs {
-        if k == *name { out.push(v) }
+        if k == name { out.push(v) }
     }
     out
 }
 fn __gos_http_form_has(form: __gos_http_form_Form, name: String) -> bool {
     for (k, _v) in form.pairs {
-        if k == *name { return true }
+        if k == name { return true }
     }
     false
 }
@@ -4699,7 +4699,7 @@ fn __gos_http_request_form_file(r: http::Request, name: String) -> Option<__gos_
     if boundary == "" { return None }
     let parts = __gos_http_multipart_parse(r.raw_body, boundary)
     for p in parts {
-        if p.name == *name && p.filename != "" { return Some(p) }
+        if p.name == name && p.filename != "" { return Some(p) }
     }
     None
 }

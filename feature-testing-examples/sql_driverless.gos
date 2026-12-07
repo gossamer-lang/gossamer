@@ -2,8 +2,7 @@
 // queries, the unknown-driver error path through `?`, Value /
 // IsolationLevel construction and matching. Exercises the injected
 // real-struct wrappers identically on every tier.
-use std::database::sql
-use std::errors
+use {std::database::sql, std::errors}
 
 fn try_open() -> Result<i64, sql::Error> {
     let mut db = sql::open("nope", "host=x")?
@@ -59,7 +58,7 @@ fn main() {
     let vals = #[sql::Value::Int(7), sql::Value::Text("abc"), sql::Value::Null
         sql::Value::Bool(true), sql::Value::Float(1.5), sql::Value::Blob(Vec::from([1, 2, 3]))]
     println("vals: {}", vals.len())
-    for v in &vals {
+    for v in vals {
         println("{}", describe(v))
     }
     match sql::IsolationLevel::Serializable {

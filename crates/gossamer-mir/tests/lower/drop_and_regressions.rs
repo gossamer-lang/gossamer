@@ -2267,81 +2267,6 @@ fn path_prefixes_free_function_lowers_to_runtime_symbol() {
     );
 }
 
-#[test]
-fn rebindable_recursive_enum_borrow_has_distinct_non_owning_cursor_local() {
-    let source = r"
-enum ListNode { Link(ListNode, i64), End }
-
-fn walk(n: i64) -> i64 {
-    let mut head = ListNode::End
-    for i in 0..n { head = ListNode::Link(head, i) }
-    let mut count = 0
-    let mut cursor = &head
-    loop {
-        match cursor {
-            ListNode::Link(next, _) => { count += 1; cursor = next },
-            ListNode::End => break,
-        }
-    }
-    count
-}
-";
-    let (bodies, _) = build(source);
-    let body = bodies.iter().find(|body| body.name == "walk").expect("walk");
-    let named = |wanted: &str| {
-        body.locals
-            .iter()
-            .enumerate()
-            .find(|(_, local)| {
-                local
-                    .debug_name
-                    .as_ref()
-                    .is_some_and(|name| name.name.as_str() == wanted)
-            })
-            .map_or_else(
-                || panic!("missing local {wanted}"),
-                |(index, _)| Local(u32::try_from(index).unwrap()),
-            )
-    };
-    let head = named("head");
-    let cursor = named("cursor");
-    assert_ne!(head, cursor, "a rebindable borrow must not alias its owner slot");
-    assert!(body.blocks.iter().flat_map(|block| &block.stmts).any(|stmt| {
-        matches!(
-            &stmt.kind,
-            StatementKind::Assign {
-                place,
-                rvalue: Rvalue::Ref { place: borrowed, .. },
-            } if place.local == cursor && borrowed.local == head
-        )
-    }));
-    assert!(
-        body.blocks.iter().flat_map(|block| &block.stmts).all(|stmt| {
-            !matches!(
-                &stmt.kind,
-                StatementKind::Assign {
-                    rvalue: Rvalue::CallIntrinsic { name, args },
-                    ..
-                } if matches!(*name, "gos_rt_rc_retain" | "gos_rt_rc_release")
-                    && matches!(args.first(), Some(Operand::Copy(place)) if place.local == cursor)
-            )
-        }),
-        "the pointer-valued cursor is a borrow, not another strong owner"
-    );
-    assert!(
-        body.blocks.iter().flat_map(|block| &block.stmts).any(|stmt| {
-            matches!(
-                &stmt.kind,
-                StatementKind::Assign {
-                    rvalue: Rvalue::CallIntrinsic { name, args },
-                    ..
-                } if *name == "gos_rt_rc_release"
-                    && matches!(args.first(), Some(Operand::Copy(place)) if place.local == head)
-            )
-        }),
-        "the pinned owner must still be released at function exit"
-    );
-}
 
 /// Statement index of the first `name` intrinsic call in `block` whose
 /// first argument is `local`.
@@ -3519,4 +3444,203 @@ fn write(i: i64) -> i64 {
     };
     assert_eq!(tables("read"), 2);
     assert_eq!(tables("write"), 0);
+}
+
+fn rc_count_calls(body: &gossamer_mir::Body) -> usize {
+    body.blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter(|stmt| {
+            matches!(
+                &stmt.kind,
+                StatementKind::Assign {
+                    rvalue: Rvalue::CallIntrinsic { name, .. },
+                    ..
+                } if matches!(*name, "gos_rt_rc_retain" | "gos_rt_rc_release")
+            )
+        })
+        .count()
+}
+
+#[test]
+fn a_cursor_over_a_local_list_the_body_no_longer_writes_takes_no_shares() {
+    let source = r"
+enum ListNode { Link(ListNode, i64), End }
+
+fn walk(n: i64) -> i64 {
+    let mut head = ListNode::End
+    for i in 0..n { head = ListNode::Link(head, i) }
+    let mut count = 0
+    let mut cursor = head
+    loop {
+        match cursor {
+            ListNode::Link(next, _) => { count += 1; cursor = next },
+            ListNode::End => break,
+        }
+    }
+    count
+}
+";
+    let (bodies, _) = build(source);
+    let body = bodies.iter().find(|body| body.name == "walk").expect("walk");
+    // Only `head`'s own release at the return remains.
+    assert_eq!(rc_count_calls(body), 1, "{body:#?}");
+}
+
+#[test]
+fn a_cursor_over_a_local_list_rewritten_after_the_walk_keeps_its_shares() {
+    let source = r"
+enum ListNode { Link(ListNode, i64), End }
+
+fn walk(n: i64) -> i64 {
+    let mut head = ListNode::End
+    for i in 0..n { head = ListNode::Link(head, i) }
+    let mut count = 0
+    for _ in 0..2 {
+        let mut cursor = head
+        loop {
+            match cursor {
+                ListNode::Link(next, _) => { count += 1; cursor = next },
+                ListNode::End => break,
+            }
+        }
+        head = ListNode::Link(head, 0)
+    }
+    count
+}
+";
+    let (bodies, _) = build(source);
+    let body = bodies.iter().find(|body| body.name == "walk").expect("walk");
+    assert!(rc_count_calls(body) > 1, "{body:#?}");
+}
+
+fn vec_clone_calls(body: &gossamer_mir::Body) -> usize {
+    body.blocks
+        .iter()
+        .filter(|block| {
+            matches!(
+                &block.terminator,
+                Terminator::Call {
+                    callee: Operand::Const(ConstValue::Str(name)),
+                    ..
+                } if name == "gos_rt_vec_clone_field"
+            )
+        })
+        .count()
+}
+
+#[test]
+fn a_copy_of_a_binding_nothing_writes_again_shares_its_vectors() {
+    let source = r"
+struct Big { items: Vec<i64> }
+
+fn unwritten() -> i64 {
+    let mut big = Big { items: #[] }
+    big.items.push(1)
+    let view = big
+    view.items.len()
+}
+
+fn written_after() -> i64 {
+    let mut big = Big { items: #[] }
+    let view = big
+    big.items.push(1)
+    view.items.len()
+}
+
+fn written_in_a_loop() -> i64 {
+    let mut big = Big { items: #[] }
+    let mut total = 0
+    for i in 0..3 {
+        let view = big
+        total += view.items.len()
+        big.items.push(i)
+    }
+    total
+}
+
+fn written_by_a_closure() -> i64 {
+    let mut big = Big { items: #[] }
+    let add = |x: i64| big.items.push(x)
+    let view = big
+    add(1)
+    view.items.len()
+}
+";
+    let (bodies, _) = build(source);
+    let clones = |name: &str| {
+        let body = bodies.iter().find(|body| body.name == name).expect(name);
+        vec_clone_calls(body)
+    };
+    assert_eq!(clones("unwritten"), 0);
+    assert_eq!(clones("written_after"), 1);
+    assert_eq!(clones("written_in_a_loop"), 1);
+    assert_eq!(clones("written_by_a_closure"), 1);
+}
+
+fn field_retains_of(body: &gossamer_mir::Body, name: &str) -> usize {
+    let local = body
+        .locals
+        .iter()
+        .position(|decl| decl.debug_name.as_ref().is_some_and(|ident| ident.name == name))
+        .expect(name);
+    field_retains_at(body, local)
+}
+
+fn field_retains_at(body: &gossamer_mir::Body, local: usize) -> usize {
+    body.blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter(|stmt| {
+            matches!(
+                &stmt.kind,
+                StatementKind::Assign {
+                    rvalue: Rvalue::CallIntrinsic { name, args },
+                    ..
+                } if matches!(*name, "gos_rt_vec_retain" | "gos_rt_str_retain_typed")
+                    && matches!(args.first(), Some(Operand::Copy(place)) if place.local.0 as usize == local)
+            )
+        })
+        .count()
+}
+
+#[test]
+fn a_copy_of_a_local_nothing_writes_or_moves_again_takes_no_field_counts() {
+    let source = r#"
+struct Named { items: Vec<i64>, label: String }
+
+fn consume(n: Named) -> i64 { n.items.len() }
+
+fn lent() -> i64 {
+    let mut big = Named { items: #[], label: "a" }
+    big.items.push(1)
+    let view = big
+    let label = big.label
+    view.items.len() + view.label.len() + label.len()
+}
+
+fn source_used_whole() -> i64 {
+    let mut big = Named { items: #[], label: "a" }
+    big.items.push(1)
+    let view = big
+    consume(big) + view.items.len()
+}
+
+fn copy_escapes() -> Named {
+    let mut big = Named { items: #[], label: "a" }
+    big.items.push(1)
+    let view = big
+    view
+}
+"#;
+    let (bodies, _) = build(source);
+    let retains = |function: &str| {
+        let body = bodies.iter().find(|body| body.name == function).expect(function);
+        field_retains_of(body, "view")
+    };
+    assert_eq!(retains("lent"), 0);
+    assert!(retains("source_used_whole") > 0);
+    // A returned copy takes its counts as the return value.
+    let escapes = bodies.iter().find(|body| body.name == "copy_escapes").expect("copy_escapes");
+    assert!(field_retains_at(escapes, 0) > 0);
 }

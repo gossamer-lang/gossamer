@@ -1,6 +1,6 @@
 // A closure's parameter list is part of its type, so a call through a
 // closure value coerces its arguments the same way a call to a named
-// function does. A fixed-array argument reaching a `&[T]` parameter
+// function does. A fixed-array argument reaching a `[T]` parameter
 // becomes a borrowing view of that array; passing the flat buffer
 // instead hands the callee a header it never wrote (#219).
 //

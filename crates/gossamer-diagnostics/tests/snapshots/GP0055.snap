@@ -3,9 +3,9 @@ source: crates/gossamer-diagnostics/tests/snapshots.rs
 expression: rendered
 ---
 --- plain ---
-error[GP0055]: A call argument or a binary operand was written as a shared - here
+error[GP0055]: An expression was written as `&x`. Gossamer has no shared - here
 --- framed ---
-error[GP0055]: A call argument or a binary operand was written as a shared
+error[GP0055]: An expression was written as `&x`. Gossamer has no shared
   --> snap.gos:2:5
      2 |     let x = 1
        |     ^^^^^

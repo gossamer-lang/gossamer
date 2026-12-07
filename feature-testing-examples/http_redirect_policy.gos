@@ -13,15 +13,13 @@
 // by `http_redirect_policy_parity_across_tiers` in
 // crates/gossamer-cli/tests/tier_parity.rs.
 
-use std::http
-use std::process
-use std::time
+use {std::http, std::process, std::time}
 
 struct App { }
 
 impl http::Handler for App {
     fn serve(&self, r: http::Request) -> Result<http::Response, http::Error> {
-        let path = r.path()
+        let path = r.path
         if path == "/hop" {
             return Ok(http::Response::text(302, "redirecting").with_header("Location", "/data"))
         }

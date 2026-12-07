@@ -1101,7 +1101,7 @@ fn main() { }
 
 #[test]
 fn match_on_int_literal_lowers_to_switchint() {
-    let source = r"fn main() -> i64 {
+    let source = r"fn value() -> i64 {
     let n = 1i64
     match n {
         0i64 => 10i64,
@@ -1127,7 +1127,7 @@ fn optimise_preserves_match_result_local_across_blocks() {
     // Post-optimise each arm block must still write its const value
     // into the shared result local - a block-local dead-store-elim
     // would drop them because the only use is in a later join block.
-    let source = r"fn main() -> i64 {
+    let source = r"fn value() -> i64 {
     let n = 1i64
     match n {
         0i64 => 10i64,
@@ -1196,7 +1196,7 @@ fn match_with_guard_lowers_to_chained_branches() {
 
 #[test]
 fn tuple_destructuring_let_binds_each_element() {
-    let source = r"fn main() -> i64 {
+    let source = r"fn value() -> i64 {
     let a, b = (11i64, 22i64)
     a + b
 }
@@ -1247,7 +1247,7 @@ fn cast_expression_lowers_to_rvalue_cast() {
 
 #[test]
 fn array_repeat_lowers_to_rvalue_repeat() {
-    let source = r"fn main() -> i64 {
+    let source = r"fn value() -> i64 {
     let xs = [42i64; 3i64]
     xs[1i64]
 }
@@ -1347,7 +1347,7 @@ fn main() {
 fn monomorphise_emits_one_specialised_body_per_distinct_substitution() {
     let source = r"fn ident<T>(x: T) -> T { x }
 
-fn main() -> i64 {
+fn value() -> i64 {
     let a = ident::<i64>(10i64)
     let b = ident::<i64>(32i64)
     a + b
@@ -1380,7 +1380,7 @@ fn main() -> i64 {
 fn monomorphise_emits_distinct_bodies_for_distinct_type_arguments() {
     let source = r"fn first<T>(a: T, b: T) -> T { a }
 
-fn main() -> i64 {
+fn value() -> i64 {
     let i = first::<i64>(10i64, 20i64)
     let b = first::<bool>(true, false)
     if b { i } else { 0i64 }
@@ -1401,7 +1401,7 @@ fn main() -> i64 {
 
 #[test]
 fn for_loop_over_exclusive_range_lowers_to_counter_loop() {
-    let source = r"fn main() -> i64 {
+    let source = r"fn value() -> i64 {
     let mut sum = 0i64
     for n in 0i64..5i64 {
         sum = sum + n
@@ -1451,7 +1451,7 @@ fn for_loop_over_exclusive_range_lowers_to_counter_loop() {
 
 #[test]
 fn for_loop_over_array_literal_lowers_to_indexed_loop() {
-    let source = r"fn main() -> i64 {
+    let source = r"fn value() -> i64 {
     let mut sum = 0i64
     for x in [10i64, 20i64, 30i64] {
         sum = sum + x
@@ -1494,13 +1494,13 @@ fn struct_literal_lowers_to_aggregate_and_field_access_to_projection() {
     let source = r"
 struct Point { x: i64, y: i64 }
 
-fn main() -> i64 {
+fn value() -> i64 {
     let p = Point { x: 10i64, y: 32i64 }
     p.x + p.y
 }
 ";
     let (bodies, _) = build(source);
-    let body = bodies.iter().find(|b| b.name == "main").expect("main body");
+    let body = bodies.iter().find(|b| b.name == "value").expect("value body");
     let has_aggregate = body.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
         matches!(
             &s.kind,
@@ -1538,13 +1538,13 @@ fn struct_literal_respects_declaration_order_under_reordered_initialisers() {
     let source = r"
 struct Pair { a: i64, b: i64 }
 
-fn main() -> i64 {
+fn value() -> i64 {
     let p = Pair { a: 3i64, b: 7i64 }
     p.a
 }
 ";
     let (bodies, _) = build(source);
-    let body = bodies.iter().find(|b| b.name == "main").expect("main body");
+    let body = bodies.iter().find(|b| b.name == "value").expect("value body");
     // Find the aggregate statement and capture the operand order.
     let aggregate_operands = body
         .blocks
@@ -1593,7 +1593,7 @@ fn main() -> i64 {
 
 #[test]
 fn optimise_preserves_index_const_behind_projection_read() {
-    let source = r"fn main() -> i64 {
+    let source = r"fn value() -> i64 {
     let xs = [5i64, 7i64, 9i64]
     xs[2i64]
 }
@@ -1633,7 +1633,7 @@ fn monomorphise_rewrites_call_sites_to_reference_specialised_names() {
     // native backend can dispatch directly through `callees_by_name`.
     let source = r"fn first<T>(a: T, b: T) -> T { a }
 
-fn main() -> i64 {
+fn value() -> i64 {
     let x = first::<i64>(10i64, 20i64)
     let y = first::<i64>(30i64, 40i64)
     x + y
@@ -1653,7 +1653,7 @@ fn main() -> i64 {
         1,
         "two calls with identical substs should share one specialised body; got {mangled:?}"
     );
-    let main = bodies.iter().find(|b| b.name == "main").expect("main");
+    let main = bodies.iter().find(|b| b.name == "value").expect("value");
     // Both call sites name the specialised body directly. A call left as a
     // `FnRef` would run the template, whose locals are opaque parameter
     // slots rather than the instantiation's real types.
@@ -1683,7 +1683,7 @@ fn monomorphise_leaves_calls_to_non_generic_functions_untouched() {
     // substs, not by every Call terminator.
     let source = r"fn double(n: i64) -> i64 { n * 2i64 }
 
-fn main() -> i64 {
+fn value() -> i64 {
     double(21i64)
 }
 ";

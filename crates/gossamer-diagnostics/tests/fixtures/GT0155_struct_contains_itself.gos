@@ -1,0 +1,7 @@
+// ERROR: GT0155
+struct Node {
+    value: i64
+    next: Node
+}
+
+fn main() {}

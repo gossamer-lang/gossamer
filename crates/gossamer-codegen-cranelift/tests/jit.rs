@@ -64,6 +64,8 @@ fn jit_compiles_const_int_returning_body() {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     let artifact = compile_to_jit(
@@ -134,6 +136,8 @@ fn jit_compiles_simple_arithmetic_function() {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     let artifact = compile_to_jit(
@@ -201,6 +205,8 @@ fn detached_jit_preserves_float_abi() {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     let artifact = compile_to_jit(
@@ -277,6 +283,8 @@ fn jit_unresolved_qualified_call_aborts_compile_not_zero_stub() {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     let result = compile_to_jit(
@@ -338,6 +346,8 @@ fn jit_some_constructor_still_compiles_as_identity() {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     let artifact = compile_to_jit(
@@ -392,6 +402,8 @@ fn jit_artifact_drops_without_panic() {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
     let artifact = compile_to_jit(
@@ -437,6 +449,8 @@ fn detached_artifacts_can_be_repeatedly_called_and_reclaimed() {
         span: dummy_span(),
         shared_stores: Vec::new(),
         lent_slots: Vec::new(),
+        view_roots: Vec::new(),
+        lent_copies: Vec::new(),
         address_params: Vec::new(),
     };
 

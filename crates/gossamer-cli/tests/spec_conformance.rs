@@ -575,7 +575,7 @@ fn main() {
 }
 
 #[test]
-fn spec_7_5_shared_reference_rejects_writes() {
+fn spec_7_5_shared_reference_is_rejected() {
     let src = r"
 fn main() {
     let mut x = [1, 2]
@@ -583,9 +583,9 @@ fn main() {
     p[0] = 0
 }
 ";
-    let (ok, _stdout, stderr) = run_check("spec_7_5_shared_write", src);
-    assert!(!ok, "assignment through &T must be rejected");
-    assert!(stderr.contains("GT0031"), "expected GT0031, got: {stderr}");
+    let (ok, _stdout, stderr) = run_check("spec_7_5_shared_reference", src);
+    assert!(!ok, "a shared `&` must be rejected");
+    assert!(stderr.contains("GP0055"), "expected GP0055, got: {stderr}");
 }
 
 #[test]

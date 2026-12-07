@@ -1,5 +1,5 @@
 // String literal patterns in `match`.
-// A string scrutinee (`String` or `&String`) is matched against literal
+// A `String` scrutinee is matched against literal
 // arms; the compiler desugars the chain through `gos_rt_str_eq` so all
 // three tiers (VM, Cranelift JIT, LLVM AOT) produce identical output.
 

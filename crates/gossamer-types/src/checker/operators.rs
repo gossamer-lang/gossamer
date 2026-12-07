@@ -1169,21 +1169,40 @@ impl TypeChecker<'_> {
             UnaryOp::Not => self.check_not(operand, operand_ty, resolved, span),
             UnaryOp::Neg => self.check_neg(operand, operand_ty, resolved, span),
             UnaryOp::RefShared | UnaryOp::RefMut => {
-                self.check_reference_unary(op, operand, operand_ty)
+                self.check_reference_unary(op, operand, operand_ty, span)
             }
             UnaryOp::Deref => {
-                // `*x` strips a single `&T` / `&mut T` wrapper.
-                // For any other concrete operand shape the deref is
-                // an identity (matches the interp's behaviour on
-                // for-loop bound elements where the iterator hands
-                // back values rather than references). Without
-                // either pinning, downstream `println!("{}", *x)`
-                // dispatches via `TyKind::Var → StrPtr` and tries
-                // to dereference the value as a pointer - segv.
+                // `*x` strips one `&mut T` (or a `&self` receiver). Over a
+                // value whose type is known it does nothing and is
+                // reported; over a type still being inferred it stays an
+                // identity, so the operand keeps its type downstream.
                 let resolved = self.infer.resolve(self.tcx, operand_ty);
                 match self.tcx.kind(resolved) {
                     Some(TyKind::Ref { inner, .. }) => *inner,
-                    _ => operand_ty,
+                    Some(TyKind::Var(_) | TyKind::Error) | None => operand_ty,
+                    // A method's `self` is its receiver, written `*self` as
+                    // a `&self` or `&mut self` receiver is read.
+                    Some(_)
+                        if Self::place_root_name(operand).as_deref() == Some("self")
+                            && matches!(operand.kind, gossamer_ast::ExprKind::Path(_)) =>
+                    {
+                        operand_ty
+                    }
+                    Some(_) => {
+                        let mut printer = gossamer_ast::Printer::new();
+                        printer.print_expr(operand);
+                        // The `*` sits just before its operand; a parenthesised
+                        // `(*x)` widens the unary's own span to the `(`.
+                        let at = operand.span.start.saturating_sub(1).max(span.start);
+                        let star = Span::new(span.file, at, at + 1);
+                        self.emit(
+                            TypeError::DerefOfValue {
+                                operand: printer.finish(),
+                            },
+                            star,
+                        );
+                        operand_ty
+                    }
                 }
             }
         }
@@ -1194,10 +1213,32 @@ impl TypeChecker<'_> {
         op: UnaryOp,
         operand: &Expr,
         operand_ty: Ty,
+        span: Span,
     ) -> Ty {
         let root = Self::place_root_name(operand).unwrap_or_else(|| "value".to_string());
         if self.reject_range_borrow(op, operand) {
             return self.tcx.error_ty();
+        }
+        // `&mut r` of a binding that holds a `&mut` and is not itself `mut`
+        // cannot make a reference to it; the reference it holds is what the
+        // code means to pass. A `mut` binding may be referenced in turn.
+        if op == UnaryOp::RefMut
+            && let ExprKind::Path(path) = &operand.kind
+            && let [segment] = path.segments.as_slice()
+            && matches!(self.place_mutability(operand), PlaceMut::ImmutableBinding)
+        {
+            let resolved = self.infer.resolve(self.tcx, operand_ty);
+            if matches!(
+                self.tcx.kind(resolved),
+                Some(TyKind::Ref {
+                    mutability: Mutbl::Mut,
+                    ..
+                })
+            ) {
+                let name = segment.name.name.clone();
+                self.emit(TypeError::MutRefOfMutRef { name }, span);
+                return resolved;
+            }
         }
         let mutability = if op == UnaryOp::RefMut {
             let conflict = self
@@ -2114,6 +2155,50 @@ impl TypeChecker<'_> {
     /// Resolved reference mutability of `expr`, or `None` when its type is
     /// not a reference. Lets a write through a `&mut T` succeed regardless
     /// of the reference binding's own declared mutability.
+    /// Records the binding `id` when its type is a copy, not a reference.
+    fn record_match_copy(&mut self, id: NodeId) {
+        let copied = self.binding_types.get(&id).is_some_and(|ty| {
+            let resolved = self.infer.resolve(self.tcx, *ty);
+            !matches!(self.tcx.kind(resolved), Some(TyKind::Ref { .. }))
+        });
+        if copied {
+            self.match_copies.insert(id);
+        }
+    }
+
+    /// Records each binding in `pattern`, matched against a `&mut` value,
+    /// that holds a copy rather than a reference into the value.
+    fn record_match_copies(&mut self, pattern: &Pattern) {
+        match &pattern.kind {
+            PatternKind::Ident { subpattern, .. } => {
+                self.record_match_copy(pattern.id);
+                if let Some(subpattern) = subpattern {
+                    self.record_match_copies(subpattern);
+                }
+            }
+            PatternKind::TupleStruct { elems, .. } | PatternKind::Tuple(elems) => {
+                for elem in elems {
+                    self.record_match_copies(elem);
+                }
+            }
+            PatternKind::Struct { fields, .. } => {
+                for field in fields {
+                    if let Some(pattern) = &field.pattern {
+                        self.record_match_copies(pattern);
+                    } else {
+                        self.record_match_copy(field.id);
+                    }
+                }
+            }
+            PatternKind::Or(alternatives) => {
+                for alternative in alternatives {
+                    self.record_match_copies(alternative);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn expr_ref_mutbl(&self, expr: &Expr) -> Option<Mutbl> {
         let ty = self.table.get(expr.id)?;
         let resolved = self.infer.resolve(self.tcx, ty);
@@ -2667,7 +2752,20 @@ impl TypeChecker<'_> {
                     })
                 );
                 if !(in_static_init && is_static_def) {
-                    self.emit(TypeError::AssignToImmutable { name }, place.span);
+                    let mut root = place;
+                    while let ExprKind::FieldAccess { receiver, .. }
+                    | ExprKind::Index { base: receiver, .. } = &root.kind
+                    {
+                        root = receiver;
+                    }
+                    let match_copy = matches!(
+                        self.resolutions.get(root.id),
+                        Some(Resolution::Local(id)) if self.match_copies.contains(&id)
+                    );
+                    self.emit(
+                        TypeError::AssignToImmutable { name, match_copy },
+                        place.span,
+                    );
                 }
             }
             PlaceMut::SharedReference => {
@@ -2931,6 +3029,91 @@ impl TypeChecker<'_> {
         false
     }
 
+    /// `r = value` on a `&mut` binding that is not `mut`, so cannot be
+    /// pointed elsewhere, with a value rather than another reference on the
+    /// right, can only mean `*r = value`: replacing what `r` refers to. That
+    /// is reported with the `*r` fix; any other assignment to such a binding
+    /// has its value checked here and goes on as before.
+    fn check_value_assigned_to_reference(
+        &mut self,
+        place: &Expr,
+        value: &Expr,
+        place_ty: Ty,
+        op: gossamer_ast::AssignOp,
+    ) -> ReferenceAssign {
+        let ExprKind::Path(path) = &place.kind else {
+            return ReferenceAssign::NotReference;
+        };
+        let [segment] = path.segments.as_slice() else {
+            return ReferenceAssign::NotReference;
+        };
+        let Some(TyKind::Ref {
+            mutability: Mutbl::Mut,
+            inner,
+        }) = self
+            .tcx
+            .kind(self.infer.resolve(self.tcx, place_ty))
+            .cloned()
+        else {
+            return ReferenceAssign::NotReference;
+        };
+        if op != gossamer_ast::AssignOp::Assign
+            || !matches!(self.place_mutability(place), PlaceMut::ImmutableBinding)
+        {
+            return ReferenceAssign::NotReference;
+        }
+        let value_ty = self.check_expr(value);
+        let resolved_value = self.infer.resolve(self.tcx, value_ty);
+        if matches!(
+            self.tcx.kind(resolved_value),
+            Some(TyKind::Ref { .. } | TyKind::Var(_) | TyKind::Error)
+        ) {
+            return ReferenceAssign::Checked(value_ty);
+        }
+        self.unify(inner, value_ty, value.span);
+        self.emit(
+            TypeError::AssignToReference {
+                name: segment.name.name.clone(),
+            },
+            place.span,
+        );
+        ReferenceAssign::Reported
+    }
+
+    /// Checks the write to `place` and the type of `value` assigned to it, or
+    /// answers `None` once the assignment is reported whole.
+    fn check_assigned_value(
+        &mut self,
+        place: &Expr,
+        value: &Expr,
+        place_ty: Ty,
+        op: gossamer_ast::AssignOp,
+    ) -> Option<Ty> {
+        let checked = match self.check_value_assigned_to_reference(place, value, place_ty, op) {
+            ReferenceAssign::Reported => return None,
+            ReferenceAssign::Checked(value_ty) => Some(value_ty),
+            ReferenceAssign::NotReference => None,
+        };
+        self.check_write_target(place);
+        self.check_ffi_field_write(place);
+        if let Some(value_ty) = checked {
+            return Some(value_ty);
+        }
+        let place_resolved = self.infer.resolve(self.tcx, place_ty);
+        // A reference binding must be rebound with another reference. Do not
+        // pass its referent through as a literal-shaping expectation: doing so
+        // would allow `let mut r = &value; r = value` to discard the `&`.
+        // Other assignment destinations retain the expected-type flow that
+        // shapes `[2, 3]` as a Vec for a `Vec<i64>` slot.
+        Some(
+            if matches!(self.tcx.kind(place_resolved), Some(TyKind::Ref { .. })) {
+                self.check_expr(value)
+            } else {
+                self.check_expr_expecting(value, Expectation::HasType(place_ty))
+            },
+        )
+    }
+
     pub(super) fn check_assign(
         &mut self,
         place: &Expr,
@@ -2954,20 +3137,11 @@ impl TypeChecker<'_> {
         self.suppressed.borrow_read_conflict = true;
         let place_ty = self.check_expr(place);
         self.suppressed.borrow_read_conflict = previous_suppression;
-        self.check_write_target(place);
-        self.check_ffi_field_write(place);
+        let Some(mut value_ty) = self.check_assigned_value(place, value, place_ty, op) else {
+            return self.tcx.unit();
+        };
         let place_resolved = self.infer.resolve(self.tcx, place_ty);
         let place_is_reference = matches!(self.tcx.kind(place_resolved), Some(TyKind::Ref { .. }));
-        // A reference binding must be rebound with another reference. Do not
-        // pass its referent through as a literal-shaping expectation: doing so
-        // would allow `let mut r = &value; r = value` to discard the `&`.
-        // Other assignment destinations retain the expected-type flow that
-        // shapes `[2, 3]` as a Vec for a `Vec<i64>` slot.
-        let mut value_ty = if place_is_reference {
-            self.check_expr(value)
-        } else {
-            self.check_expr_expecting(value, Expectation::HasType(place_ty))
-        };
         // A map lookup-like method returns V, independently of the assignment
         // destination. When V is still inferred, feeding the destination
         // HashMap<K, V> expectation into `h = h.or_insert(k, default)` could
@@ -3287,6 +3461,15 @@ impl TypeChecker<'_> {
             self.unify(effective_scrut_ty, pat_ty, arm.pattern.span);
             self.bind_pattern(&arm.pattern, pat_ty);
             let resolved_scrut_ty = self.infer.resolve(self.tcx, scrut_ty);
+            if matches!(
+                self.tcx.kind(resolved_scrut_ty),
+                Some(TyKind::Ref {
+                    mutability: Mutbl::Mut,
+                    ..
+                })
+            ) {
+                self.record_match_copies(&arm.pattern);
+            }
             if matches!(self.tcx.kind(resolved_scrut_ty), Some(TyKind::Ref { .. }))
                 && let Some(scrutinee_binding) = Self::place_root_name(scrutinee)
             {
@@ -3883,4 +4066,15 @@ fn int_max(int: IntTy) -> i128 {
         IntTy::U32 => i128::from(u32::MAX),
         _ => i128::from(i64::MAX),
     }
+}
+
+/// What [`TypeChecker::check_value_assigned_to_reference`] did with an
+/// assignment.
+enum ReferenceAssign {
+    /// The place is not a `&mut` binding that is not `mut`.
+    NotReference,
+    /// The assignment was reported; nothing more to check.
+    Reported,
+    /// The value was checked and has this type.
+    Checked(Ty),
 }

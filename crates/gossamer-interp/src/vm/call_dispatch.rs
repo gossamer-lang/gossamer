@@ -841,7 +841,7 @@ impl Vm {
                     .iter()
                     .find_map(|entry| entry.location);
                 GoroutineOrigin {
-                    name: closure.chunk.name.to_string(),
+                    name: source_function_name(closure.chunk.name).to_string(),
                     file: site.map(|loc| loc.file.to_string()).unwrap_or_default(),
                     line: site.map_or(0, |loc| loc.line),
                 }

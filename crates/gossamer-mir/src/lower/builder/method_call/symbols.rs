@@ -261,6 +261,30 @@ impl<'a> Builder<'a> {
             "to_bool" if matches!(&receiver_kind_flat, TyKind::String) => {
                 Some("gos_rt_str_to_bool_opt")
             }
+            "to_i8" if matches!(&receiver_kind_flat, TyKind::String) => {
+                Some("gos_rt_str_to_i8_opt")
+            }
+            "to_i16" if matches!(&receiver_kind_flat, TyKind::String) => {
+                Some("gos_rt_str_to_i16_opt")
+            }
+            "to_i32" if matches!(&receiver_kind_flat, TyKind::String) => {
+                Some("gos_rt_str_to_i32_opt")
+            }
+            "to_u8" if matches!(&receiver_kind_flat, TyKind::String) => {
+                Some("gos_rt_str_to_u8_opt")
+            }
+            "to_u16" if matches!(&receiver_kind_flat, TyKind::String) => {
+                Some("gos_rt_str_to_u16_opt")
+            }
+            "to_u32" if matches!(&receiver_kind_flat, TyKind::String) => {
+                Some("gos_rt_str_to_u32_opt")
+            }
+            "to_u64" if matches!(&receiver_kind_flat, TyKind::String) => {
+                Some("gos_rt_str_to_u64_opt")
+            }
+            "to_f32" if matches!(&receiver_kind_flat, TyKind::String) => {
+                Some("gos_rt_str_to_f32_opt")
+            }
             "replace" => Some("gos_rt_str_replace"),
             "split" => Some("gos_rt_str_split"),
             // 0.7.0 string surface - split_once / rsplit_once return

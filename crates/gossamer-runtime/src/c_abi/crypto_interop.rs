@@ -404,6 +404,28 @@ pub unsafe extern "C" fn gos_rt_crypto_x509_csr(
     })
 }
 
+/// `crypto::x509::revocation_list(ca_cert_pem, ca_key_pem, revoked, days) -> Result<String, Error>`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_crypto_x509_revocation_list(
+    ca_cert_pem: *const c_char,
+    ca_key_pem: *const c_char,
+    revoked: *mut GosVec,
+    days: i64,
+) -> i128 {
+    ffi_entry!({
+        // SAFETY: `ca_cert_pem` is this shim's String argument (C-ABI contract).
+        let ca_cert_pem = unsafe { text(ca_cert_pem) };
+        // SAFETY: `ca_key_pem` is this shim's String argument (C-ABI contract).
+        let ca_key_pem = unsafe { text(ca_key_pem) };
+        // SAFETY: `revoked` is this shim's `Vec<String>` argument, live or null (C-ABI contract).
+        let revoked = unsafe { crate::c_abi::exec::argv_strings(revoked) };
+        match crate::crypto_interop::revocation_list(&ca_cert_pem, &ca_key_pem, &revoked, days) {
+            Ok(text) => gos_rt_result_new(0, super::alloc_cstring(text.as_bytes()) as i64),
+            Err(e) => interop_err(&e),
+        }
+    })
+}
+
 /// `crypto::x509::sign_csr(csr_pem, ca_cert_pem, ca_key_pem, days, client) -> Result<String, Error>`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_crypto_x509_sign_csr(

@@ -1,0 +1,8 @@
+// ERROR: GP0054
+fn label() -> &str {
+    "x"
+}
+
+fn main() {
+    println(label())
+}

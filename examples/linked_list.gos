@@ -26,7 +26,7 @@ fn length(list: List) -> i64 {
 fn sum(list: List) -> i64 {
     match list {
         List::Nil => 0
-        List::Cons(v, rest) => *v + sum(rest)
+        List::Cons(v, rest) => v + sum(rest)
     }
 }
 

@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GL0083]: An assignment to a `mut` binding that a `match`, `if let`, or - here
+--- framed ---
+error[GL0083]: An assignment to a `mut` binding that a `match`, `if let`, or
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

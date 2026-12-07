@@ -13,7 +13,7 @@ fn linked_list(n: i64) -> i64 {
 
     let mut checksum: i64 = 0
     let mut count: i64 = 0
-    let mut cursor = &head
+    let mut cursor = head
     while count <= n {
         match cursor {
             ListNode::Link(next, value) => {

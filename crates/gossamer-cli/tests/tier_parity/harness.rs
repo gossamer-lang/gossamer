@@ -1622,6 +1622,9 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/drop_field_writes.gos"),
     spec("feature-testing-examples/image_gif_resize.gos"),
     spec("feature-testing-examples/wide_integers.gos"),
+    spec("feature-testing-examples/string_parse_widths.gos"),
+    spec("feature-testing-examples/copies_of_unwritten_values.gos"),
+    spec("feature-testing-examples/list_edits_through_mut_ref.gos"),
     Spec {
         allow_nonzero: true,
         ..spec("feature-testing-examples/generic_arith_width.gos")

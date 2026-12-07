@@ -126,7 +126,12 @@ impl TypeChecker<'_> {
                 self.foreign_statics.insert(def, decl.name.name.clone());
             }
             match &item.kind {
-                ItemKind::Fn(decl) => self.register_fn_sig(item.id, decl, item.span),
+                ItemKind::Fn(decl) => {
+                    self.register_fn_sig(item.id, decl, item.span);
+                    if module_path.is_empty() && decl.name.name == "main" {
+                        self.check_main_return(item.id, decl);
+                    }
+                }
                 ItemKind::Impl(decl) => {
                     self.validate_declared_bounds(&decl.generics, &decl.where_clause, item.span);
                     self.collect_impl_signatures(decl, module_path);
@@ -156,11 +161,15 @@ impl TypeChecker<'_> {
                     self.validate_derives(&item.attrs, item.span);
                     self.validate_declared_bounds(&decl.generics, &decl.where_clause, item.span);
                     self.register_struct(item.id, decl, module_path);
+                    self.declared_adts
+                        .push((item.id, decl.name.name.clone(), item.span));
                 }
                 ItemKind::Enum(decl) => {
                     self.validate_derives(&item.attrs, item.span);
                     self.validate_declared_bounds(&decl.generics, &decl.where_clause, item.span);
                     self.register_enum(item.id, decl, item.span, module_path);
+                    self.declared_adts
+                        .push((item.id, decl.name.name.clone(), item.span));
                 }
                 ItemKind::Const(decl) => self.register_const(item.id, &decl.ty, &decl.value),
                 ItemKind::Static(decl) => {
@@ -1501,6 +1510,38 @@ impl TypeChecker<'_> {
         });
         if !duplicate {
             entry.push(inputs);
+        }
+    }
+
+    /// Reports a `main` that returns anything but `()` or a `Result`: the
+    /// exit status comes from `process::exit`, and only a returned `Err`
+    /// sets it otherwise.
+    /// Reports GT0156 when the program's `main` answers anything but `()` or
+    /// a `Result` whose `Ok` holds `()`, read through aliases.
+    fn check_main_return(&mut self, node: NodeId, decl: &FnDecl) {
+        let Some(ret) = &decl.ret else {
+            return;
+        };
+        let Some(output) = self
+            .resolutions
+            .definition_of(node)
+            .and_then(|def| self.fn_sigs.get(&def))
+            .map(|sig| sig.output)
+        else {
+            return;
+        };
+        let output = self.infer.resolve(self.tcx, output);
+        let allowed = match self.tcx.kind(output) {
+            Some(TyKind::Unit) => true,
+            Some(TyKind::Tuple(elems)) => elems.is_empty(),
+            Some(TyKind::Adt { def, substs }) if self.tcx.def_name(*def) == Some("Result") => {
+                let ok = substs.types().first().copied();
+                ok.is_some_and(|ok| self.is_unit_ty(ok))
+            }
+            _ => false,
+        };
+        if !allowed {
+            self.emit(TypeError::MainReturnType, ret.span);
         }
     }
 

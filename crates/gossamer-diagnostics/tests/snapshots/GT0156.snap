@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GT0156]: `fn main` returns something other than `()` or `Result<(), E>`. - here
+--- framed ---
+error[GT0156]: `fn main` returns something other than `()` or `Result<(), E>`.
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

@@ -402,9 +402,51 @@ impl<'a> Builder<'a> {
             }
             _ => true,
         };
-        !decl.mutable
-            && (self.param_locals.contains(&source) || self.immutable_let_locals.contains(&source))
-            && reference_ok
+        let declared_unwritable = !decl.mutable
+            && (self.param_locals.contains(&source) || self.immutable_let_locals.contains(&source));
+        // A `let mut` source the body never writes again after this point is
+        // as unwritable from here on.
+        let unwritten_from_here = self
+            .body_writes
+            .as_ref()
+            .is_some_and(|writes| !writes.written_after(&segment.name, init.span.end));
+        reference_ok && (declared_unwritable || unwritten_from_here)
+    }
+
+    /// Marks `copy`, a struct or tuple just copied whole from the local
+    /// `source`, as lent: it holds no counts of its own on the fields it
+    /// shares with `source`. That is sound when the body neither writes
+    /// `source` again nor uses it whole after this point, so `source` keeps
+    /// the fields unchanged and alive for as long as `copy` can read them.
+    /// RC insertion still gives `copy` counts of its own if `copy` escapes.
+    fn lend_copy(&mut self, init: &HirExpr, source: Local, copy: Local) {
+        let HirExprKind::Path {
+            segments,
+            def: None,
+        } = &init.kind
+        else {
+            return;
+        };
+        let [segment] = segments.as_slice() else {
+            return;
+        };
+        let Some(writes) = self.body_writes.as_ref() else {
+            return;
+        };
+        let at = init.span.end;
+        if writes.written_after(&segment.name, at)
+            || writes.used_whole_after(&segment.name, at, init.span.start)
+            || self.lookup_local(&segment.name) != Some(source)
+            || self.locals[source.0 as usize].region
+            || self.locals[copy.0 as usize].mutable
+            || !self.is_inline_aggregate_ty(self.locals[copy.0 as usize].ty)
+        {
+            return;
+        }
+        self.lent_copies.push(copy);
+        if !self.lent_copy_sources.contains(&source) {
+            self.lent_copy_sources.push(source);
+        }
     }
 
     /// The type a reference refers to, or `ty` itself: `*r` of a `&mut Vec`
@@ -1028,12 +1070,14 @@ impl<'a> Builder<'a> {
                             } else if self.shares_unwritable_source(init, value, pattern) {
                                 // Neither binding can be written, so both
                                 // read one value; RC insertion retains the
-                                // share the new binding holds.
+                                // share the new binding holds, unless the
+                                // copy is lent (see `Self::lend_copy`).
                                 self.emit_assign(
                                     Place::local(local),
                                     Rvalue::Use(Operand::Copy(Place::local(value))),
                                     stmt.span,
                                 );
+                                self.lend_copy(init, value, local);
                             } else if self.is_vec_like_ty(self.referent_ty(init_ty))
                                 && self.is_vec_like_ty(binding_ty)
                                 || matches!(

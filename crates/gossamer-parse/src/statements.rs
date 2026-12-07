@@ -188,11 +188,40 @@ impl Parser<'_> {
         }
     }
 
+    /// A `let` annotated `&[T]` has no annotation to keep: dropping the `&`
+    /// leaves `[T]`, which a local cannot hold. The GP0054 the type recorded
+    /// is replaced by one whose fix removes the whole annotation.
+    fn retarget_shared_slice_annotation(
+        &mut self,
+        before: usize,
+        colon: Span,
+        ty: &gossamer_ast::Type,
+    ) {
+        if !matches!(ty.kind, gossamer_ast::TypeKind::Slice(_))
+            || self.diagnostic_count() != before + 1
+        {
+            return;
+        }
+        let Some(last) = self.diagnostics.last() else {
+            return;
+        };
+        if !matches!(last.error, ParseError::SharedReferenceType) {
+            return;
+        }
+        self.diagnostics.pop();
+        let span = self.join(colon, ty.span);
+        self.record(ParseError::SharedSliceAnnotation, span);
+    }
+
     fn parse_let_stmt(&mut self) -> StmtKind {
         self.bump();
         let pattern = self.parse_let_pattern();
+        let colon = self.peek_span();
         let ty = if self.eat_punct(Punct::Colon) {
-            Some(self.parse_type())
+            let before = self.diagnostic_count();
+            let ty = self.parse_type();
+            self.retarget_shared_slice_annotation(before, colon, &ty);
+            Some(ty)
         } else {
             None
         };

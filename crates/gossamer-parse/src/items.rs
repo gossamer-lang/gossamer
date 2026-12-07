@@ -1374,7 +1374,7 @@ impl Parser<'_> {
             return ty;
         };
         if !self.in_synthesized_item() {
-            self.record(ParseError::SharedReferenceParameter, amp);
+            self.record(ParseError::SharedReferenceType, amp);
         }
         if matches!(inner.kind, TypeKind::Slice(_)) {
             return gossamer_ast::Type::new(

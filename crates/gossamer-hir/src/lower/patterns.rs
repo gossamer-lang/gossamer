@@ -121,6 +121,7 @@ impl Lowerer<'_> {
                     .map(|(i, elem)| AstFieldPat {
                         name: Ident::new(i.to_string()),
                         pattern: Some(elem.clone()),
+                        id: gossamer_ast::NodeId::DUMMY,
                     })
                     .collect();
                 self.lower_struct_pat(pattern.id, path, &fields, false)

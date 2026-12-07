@@ -27,17 +27,17 @@ fn direct() -> Node {
 
 fn main() {
     let out = make()
-    match &out {
+    match out {
         Node::Call(args) => println("call len = {} sum = {}", args.len(), args.iter().sum())
         _ => println("not a call")
     }
     let d = direct()
-    match &d {
+    match d {
         Node::Call(xs) => println("direct len = {} first = {}", xs.len(), xs[0])
         _ => println("not a call")
     }
     let leaf = ident(Node::Leaf(9))
-    match &leaf {
+    match leaf {
         Node::Leaf(v) => println("leaf = {v}")
         _ => println("not a leaf")
     }

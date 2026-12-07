@@ -582,6 +582,11 @@ pub const CRYPTO_X509: StdModule = StdModule {
             doc: "A certificate signing request and its fresh P-256 key, as `(csr_pem, key_pem)`.",
         },
         StdItem {
+            name: "revocation_list",
+            kind: StdItemKind::Function,
+            doc: "A certificate revocation list the CA signs, naming each certificate in `revoked` (PEM), valid for `days`.",
+        },
+        StdItem {
             name: "sign_csr",
             kind: StdItemKind::Function,
             doc: "The certificate a CA signs for a signing request, after checking the request's signature; it keeps the request's names and key.",

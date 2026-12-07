@@ -130,6 +130,10 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
+      # The VM is a fresh local guest each run, so its host key is new each
+      # time; record it without a log line per ssh call.
+      - name: Quiet ssh known-hosts notes for the FreeBSD VM
+        run: printf 'Host 127.0.0.1\n  LogLevel ERROR\n' | sudo tee /etc/ssh/ssh_config.d/freebsd-vm.conf
       - name: Build every shard's native test targets in FreeBSD
         uses: vmactions/freebsd-vm@v1
         with:
@@ -190,6 +194,10 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: native-tests-freebsd
+      # The VM is a fresh local guest each run, so its host key is new each
+      # time; record it without a log line per ssh call.
+      - name: Quiet ssh known-hosts notes for the FreeBSD VM
+        run: printf 'Host 127.0.0.1\n  LogLevel ERROR\n' | sudo tee /etc/ssh/ssh_config.d/freebsd-vm.conf
       - name: Run ${{ matrix.suites }} in FreeBSD
         uses: vmactions/freebsd-vm@v1
         env:
@@ -756,15 +764,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-zigbuild
-      - name: Install ld.lld + musl targets
-        run: |
-          # The macOS runner image pre-taps `aws/tap`, which Homebrew's tap
-          # trust check now refuses by default; untap it since this job has
-          # no use for it, rather than disabling the trust check globally.
-          brew untap aws/tap || true
-          brew install llvm@22
-          echo "$(brew --prefix llvm@22)/bin" >> "$GITHUB_PATH"
-          rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
+      - name: Install musl targets
+        run: rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
       - name: Build target runtime archives + gos
         # Bare `clang --target=...` has no musl sysroot on macOS, so it
         # can't find the target's libc headers (`string.h`, ...). `cargo

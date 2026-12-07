@@ -238,8 +238,11 @@ pub(crate) fn insert_early_releases(body: &mut Body, tcx: &gossamer_types::TyCtx
     // children, and that borrow's lifetime is invisible to the mention
     // analysis, so these locals' releases stay at the return sweep (see the
     // candidate match below).
+    // So are the roots other locals view the children of.
     let lenders = payload_lenders(body);
-    let lends = |local: Local| lenders.get(local.0 as usize).copied().unwrap_or(false);
+    let lends = |local: Local| {
+        lenders.get(local.0 as usize).copied().unwrap_or(false) || body.view_roots.contains(&local)
+    };
 
     let n_locals = body.locals.len();
     let n_blocks = body.blocks.len();

@@ -167,7 +167,7 @@ plan_general() {
     [ "$assigned" = "$shard" ]
   }
   notice() {
-    [ -n "$announce" ] && echo "::notice::$1" >&2
+    [ -n "$announce" ] && echo "$1" >&2
     return 0
   }
   for crate in gossamer-cli gossamer-codegen-cranelift; do

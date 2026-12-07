@@ -1,0 +1,90 @@
+name: Install LLVM 22
+description: >
+  Install LLVM 22's `opt` and `llc`, put them on PATH, and set GOS_LLVM_OPT and
+  GOS_LLC. 22 is the major `rustc` bundles, so the optimiser reads the runtime
+  archive's bitcode. Every OS pins it, because a runner image's own LLVM
+  changes major with the image.
+runs:
+  using: composite
+  steps:
+    - name: Install LLVM (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # `llvm.sh` is the LLVM project's own apt repository installer;
+        # Ubuntu's archive does not carry LLVM 22.
+        wget -qO "$RUNNER_TEMP/llvm.sh" https://apt.llvm.org/llvm.sh
+        sudo bash "$RUNNER_TEMP/llvm.sh" 22
+        echo "LLVM_22_BIN=/usr/lib/llvm-22/bin" >> "$GITHUB_ENV"
+    - name: Install LLVM (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      run: |
+        set -euo pipefail
+        # The runner image links another LLVM major. Unlink it so llvm@22
+        # links, and the clang and opt on PATH are the same major.
+        for formula in $(brew list --formula -1 | grep -E '^llvm(@[0-9]+)?$'); do
+          if [ "$formula" != llvm@22 ]; then brew unlink "$formula"; fi
+        done
+        brew install llvm@22
+        echo "LLVM_22_BIN=$(brew --prefix llvm@22)/bin" >> "$GITHUB_ENV"
+    # MSYS2 carries only its current LLVM, so Windows takes `opt` and `llc`
+    # from the LLVM release archive.
+    - name: Restore LLVM (Windows)
+      if: runner.os == 'Windows'
+      id: llvm-cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/llvm-22
+        key: llvm-22.1.8-x86_64-pc-windows-msvc-opt-llc
+    - name: Install LLVM (Windows)
+      if: runner.os == 'Windows' && steps.llvm-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        name=clang+llvm-22.1.8-x86_64-pc-windows-msvc
+        curl -fsSL -o llvm.tar.xz \
+          "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/$name.tar.xz"
+        mkdir -p llvm-22
+        tar -xJf llvm.tar.xz --strip-components=2 -C llvm-22 \
+          "$name/bin/opt.exe" "$name/bin/llc.exe"
+        rm llvm.tar.xz
+    # Branches restore main's entry, so their runs never evict it.
+    - name: Save LLVM (Windows)
+      if: >-
+        runner.os == 'Windows' && steps.llvm-cache.outputs.cache-hit != 'true' &&
+        github.ref == 'refs/heads/main'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ runner.temp }}/llvm-22
+        key: llvm-22.1.8-x86_64-pc-windows-msvc-opt-llc
+    - name: Select LLVM (Windows)
+      if: runner.os == 'Windows'
+      shell: bash
+      run: echo "LLVM_22_BIN=$(cygpath -w "$RUNNER_TEMP/llvm-22")" >> "$GITHUB_ENV"
+    - name: Check LLVM
+      shell: bash
+      run: |
+        set -euo pipefail
+        opt="$LLVM_22_BIN/opt"
+        llc="$LLVM_22_BIN/llc"
+        if [ "$RUNNER_OS" = Windows ]; then
+          opt="$LLVM_22_BIN\\opt.exe"
+          llc="$LLVM_22_BIN\\llc.exe"
+        fi
+        for tool in "$opt" "$llc"; do
+          version="$("$tool" --version)"
+          if ! grep -q "LLVM version 22\." <<<"$version"; then
+            echo "$tool is not LLVM 22:" >&2
+            echo "$version" >&2
+            exit 1
+          fi
+        done
+        echo "$LLVM_22_BIN" >> "$GITHUB_PATH"
+        echo "GOS_LLVM_OPT=$opt" >> "$GITHUB_ENV"
+        echo "GOS_LLC=$llc" >> "$GITHUB_ENV"

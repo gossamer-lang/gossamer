@@ -226,6 +226,7 @@ pub(crate) fn install_crypto_breadth(globals: &mut Vec<(&'static str, Value)>) {
     for (short, call) in [
         ("csr", builtin_interop_x509_csr as BuiltinFnPub),
         ("sign_csr", builtin_interop_x509_sign_csr),
+        ("revocation_list", builtin_interop_x509_revocation_list),
     ] {
         let q: &'static str = Box::leak(format!("crypto::x509::{short}").into_boxed_str());
         globals.push((q, crate::builtins::builtin_pub(q, call)));
@@ -840,6 +841,25 @@ pub(crate) fn builtin_interop_x509_csr(args: &[Value]) -> RuntimeResult<Value> {
                 Value::String(a.into()),
                 Value::String(b.into()),
             ]))),
+            Err(e) => err_variant(e),
+        },
+    )
+}
+
+/// `crypto::x509::revocation_list`.
+pub(crate) fn builtin_interop_x509_revocation_list(args: &[Value]) -> RuntimeResult<Value> {
+    let ca_cert_pem = args.first().and_then(as_str).unwrap_or("").to_string();
+    let ca_key_pem = args.get(1).and_then(as_str).unwrap_or("").to_string();
+    let revoked = interop_strings(args.get(2));
+    let days = args.get(3).and_then(value_to_int).unwrap_or(0);
+    Ok(
+        match gossamer_runtime::crypto_interop::revocation_list(
+            &ca_cert_pem,
+            &ca_key_pem,
+            &revoked,
+            days,
+        ) {
+            Ok(text) => ok_variant(Value::String(text.into())),
             Err(e) => err_variant(e),
         },
     )

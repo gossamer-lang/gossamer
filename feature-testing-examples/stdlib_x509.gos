@@ -18,4 +18,28 @@ fn main() {
         Ok(_) => println("missing_crl_rejected=false")
         Err(_) => println("missing_crl_rejected=true")
     }
+    revocation()
+}
+
+// A CA's revocation list accepts the server it issued until it names it.
+fn revocation() {
+    let host = "peer.test"
+    let Ok((ca_cert, ca_key)) = crypto::x509::self_signed("Parity CA", #[], days: 30, is_ca: true) else {
+        println("ca_err")
+        return
+    }
+    let Ok((leaf, _)) = crypto::x509::issue(ca_cert, ca_key, host, #[host], days: 30) else {
+        println("issue_err")
+        return
+    }
+    for revoked in #[#[], #[leaf]] {
+        let Ok(crl) = crypto::x509::revocation_list(ca_cert, ca_key, revoked, days: 7) else {
+            println("crl_err")
+            return
+        }
+        let accepted = crypto::x509::verify_server_certificate_with_crls(leaf, ca_cert, host, crl).is_ok()
+        println(f"revoked={revoked.len()} accepted={accepted}")
+    }
+    let refused = crypto::x509::revocation_list(ca_cert, ca_key, #[], days: 0).is_err()
+    println(f"zero_days_refused={refused}")
 }

@@ -1520,7 +1520,7 @@ fn build_subcommand_produces_runnable_output() {
     let dir = env::temp_dir().join(format!("gos-build-magic-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let source_path = dir.join("build_magic.gos");
-    std::fs::write(&source_path, "fn main() -> i64 { 42i64 }\n").unwrap();
+    std::fs::write(&source_path, "fn main() {}\n").unwrap();
     let out = Command::new(gos_bin())
         .arg("build")
         .arg(&source_path)
@@ -1862,7 +1862,7 @@ fn build_subcommand_accepts_known_target_triple_and_rejects_unknown() {
     let dir = env::temp_dir().join(format!("gos-build-cross-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let source_path = dir.join("cross.gos");
-    std::fs::write(&source_path, "fn main() -> i64 { 0i64 }\n").unwrap();
+    std::fs::write(&source_path, "fn main() {}\n").unwrap();
     // A registered Linux cross target is routed into the real build
     // path. Without a target runtime archive (and a cross linker) it
     // fails at link resolution with a clear message - never the
@@ -1926,7 +1926,7 @@ fn build_defaults_output_to_source_stem_without_extension() {
     let dir = env::temp_dir().join(format!("gos-build-default-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let source_path = dir.join("line_count.gos");
-    std::fs::write(&source_path, "fn main() -> i64 { 0i64 }\n").unwrap();
+    std::fs::write(&source_path, "fn main() {}\n").unwrap();
     let out = Command::new(gos_bin())
         .arg("build")
         .arg(&source_path)
@@ -1959,7 +1959,7 @@ fn build_honours_project_output_field_in_manifest() {
     )
     .unwrap();
     let source_path = dir.join("src/main.gos");
-    std::fs::write(&source_path, "fn main() -> i64 { 0i64 }\n").unwrap();
+    std::fs::write(&source_path, "fn main() {}\n").unwrap();
     let out = Command::new(gos_bin())
         .arg("build")
         .arg(&source_path)
@@ -2316,4 +2316,212 @@ fn gos_test_counts_a_file_that_fails_to_load_as_unloaded_not_empty() {
     assert!(!out.status.success(), "a file that fails to load fails the run");
     assert!(stdout.contains("0 with no tests"), "stdout: {stdout}");
     assert!(stderr.contains("1 file failed to load"), "stderr: {stderr}");
+}
+
+#[test]
+fn diagnostics_name_std_types_as_written() {
+    let out = common::gos_check_str(
+        "use std::{os, process}\n\nfn t(o: process::Output) -> i64 {\n    o.code()\n}\n\nfn d(x: os::fd::Descriptor) {}\n\nfn main() {}\n",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("`process::Output`"), "{stderr}");
+    assert!(!stderr.contains("__gos"), "{stderr}");
+}
+
+#[test]
+fn request_path_and_method_calls_are_removed_and_fixed_to_fields() {
+    let src = "use std::http\n\nfn handle(r: http::Request) -> String {\n    f\"{r.method()} {r.path()}\"\n}\n\nfn main() {}\n";
+    let out = common::gos_check_str(src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("error[GL0079]").count(), 2, "{stderr}");
+    let file = common::source_file(src);
+    let fixed = Command::new(gos_bin())
+        .args(["check", "--fix"])
+        .arg(&file)
+        .output()
+        .expect("spawn gos check --fix");
+    assert!(fixed.status.success(), "{}", String::from_utf8_lossy(&fixed.stderr));
+    let text = std::fs::read_to_string(&file).expect("read the fixed source");
+    assert!(text.contains("{r.method} {r.path}"), "{text}");
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn locks_taken_in_opposite_orders_through_calls_are_reported() {
+    let pair = "use std::sync::Mutex\n\nfn pair(first: Mutex, second: Mutex) {\n    let _f = first.lock()\n    let _s = second.lock()\n}\n\n";
+    let reversed = format!(
+        "{pair}fn main() {{\n    let a = Mutex::new()\n    let b = Mutex::new()\n    pair(a, b)\n    pair(b, a)\n}}\n"
+    );
+    let stderr = String::from_utf8_lossy(&common::gos_check_str(&reversed).stderr).into_owned();
+    assert_eq!(stderr.matches("warning[GL0082]").count(), 1, "{stderr}");
+    let cycle = format!(
+        "{pair}fn main() {{\n    let a = Mutex::new()\n    let b = Mutex::new()\n    let c = Mutex::new()\n    pair(a, b)\n    pair(b, c)\n    pair(c, a)\n}}\n"
+    );
+    let stderr = String::from_utf8_lossy(&common::gos_check_str(&cycle).stderr).into_owned();
+    assert_eq!(stderr.matches("warning[GL0082]").count(), 1, "{stderr}");
+    let same = format!(
+        "{pair}fn main() {{\n    let a = Mutex::new()\n    let b = Mutex::new()\n    pair(a, b)\n    pair(a, b)\n}}\n"
+    );
+    let stderr = String::from_utf8_lossy(&common::gos_check_str(&same).stderr).into_owned();
+    assert!(!stderr.contains("GL0082"), "{stderr}");
+    let released = "use std::sync::Mutex\n\nfn one(a: Mutex, b: Mutex) {\n    a.lock()\n    a.unlock()\n    b.lock()\n    b.unlock()\n}\n\nfn two(a: Mutex, b: Mutex) {\n    {\n        let _g = b.lock()\n    }\n    let _h = a.lock()\n}\n\nfn main() {\n    let a = Mutex::new()\n    let b = Mutex::new()\n    one(a, b)\n    two(a, b)\n}\n";
+    let stderr = String::from_utf8_lossy(&common::gos_check_str(released).stderr).into_owned();
+    assert!(!stderr.contains("GL0082"), "{stderr}");
+}
+
+#[test]
+fn a_misplaced_reference_pattern_is_reported_once() {
+    let out = common::gos_check_str(
+        "fn f(mut &x: i64) -> i64 { x }\n\nfn main() {\n    for mut &y in #[1] { println(y) }\n    println(f(1))\n}\n",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("error[").count(), 2, "{stderr}");
+    assert!(stderr.contains("not `mut &name`"), "{stderr}");
+}
+
+#[test]
+fn a_suggestion_that_does_not_fit_leaves_the_others_applied() {
+    let src = "use std::encoding::json\n\nfn main() {\n    println(json::valid(\"{}\"))\n    println(json::render(json::parse(\"[1]\").unwrap()))\n}\n";
+    let file = common::source_file(src);
+    let out = Command::new(gos_bin())
+        .args(["check", "--fix"])
+        .arg(&file)
+        .output()
+        .expect("spawn gos check --fix");
+    let text = std::fs::read_to_string(&file).expect("read the fixed source");
+    assert!(
+        text.contains("json::is_valid(\"{}\")"),
+        "{text}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("json::render("), "{text}");
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn fix_applies_the_suggestions_a_parse_error_was_hiding() {
+    let src = "fn f(v: Option<i64>) -> i64 {\n    match v {\n        Some(n) => *n,\n        None => 0,\n    }\n}\n\nfn main() {\n    println(f(&Some(1)))\n}\n";
+    let file = common::source_file(src);
+    let out = Command::new(gos_bin())
+        .args(["check", "--fix"])
+        .arg(&file)
+        .output()
+        .expect("spawn gos check --fix");
+    let text = std::fs::read_to_string(&file).expect("read the fixed source");
+    assert!(out.status.success(), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("f(Some(1))") && text.contains("=> n"), "{text}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("0 edit(s)"), "{stdout}");
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn fix_leaves_a_shared_reference_whose_source_changes_while_it_is_read() {
+    let changed = "fn main() {\n    let mut a = #[1, 2, 3]\n    let b = &a\n    a.push(4)\n    println(b)\n}\n";
+    let unchanged = "fn main() {\n    let mut a = #[1, 2, 3]\n    let b = &a\n    println(b)\n    let c = a.len()\n    println(c)\n}\n";
+    for (src, expect_fixed) in [(changed, false), (unchanged, true)] {
+        let file = common::source_file(src);
+        let out = Command::new(gos_bin())
+            .args(["check", "--fix"])
+            .arg(&file)
+            .output()
+            .expect("spawn gos check --fix");
+        let text = std::fs::read_to_string(&file).expect("read the source");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(text.contains("let b = a\n"), expect_fixed, "{text}\n{stderr}");
+        if !expect_fixed {
+            assert!(stderr.contains("not fixed automatically"), "{stderr}");
+        }
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[test]
+fn a_brace_that_begins_a_line_opens_a_block_after_a_path() {
+    let src = "enum List { Link(List, i64), End }\n\nfn main() {\n    let mut cursor = List::End\n    {\n        cursor = List::Link(List::End, 7)\n    }\n    match cursor {\n        List::Link(_, v) => println(v),\n        List::End => println(0),\n    }\n}\n";
+    let out = common::gos_check_str(src);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn main_answers_unit_or_a_result_of_unit_read_through_aliases() {
+    let refused = [
+        "fn main() -> i64 {\n    7\n}\n",
+        "fn main() -> Result<i64, String> {\n    Ok(5)\n}\n",
+    ];
+    for src in refused {
+        let out = common::gos_check_str(src);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("error[GT0156]"), "{src}\n{stderr}");
+    }
+    let accepted = [
+        "fn main() -> () {}\n",
+        "type R = Result<(), String>\n\nfn main() -> R {\n    Ok(())\n}\n",
+        "use std::errors\n\nfn main() -> Result<(), errors::Error> {\n    Ok(())\n}\n",
+        "mod inner {\n    pub fn main() -> i64 { 3 }\n}\n\nfn main() {\n    println(inner::main())\n}\n",
+    ];
+    for src in accepted {
+        let out = common::gos_check_str(src);
+        assert!(out.status.success(), "{src}\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
+fn assigning_through_a_read_only_self_suggests_mut_self() {
+    let out = common::gos_check_str(
+        "struct C {\n    n: i64\n\n    fn bump(&self) { self.n = 2 }\n}\n\nfn main() {\n    let c = C { n: 1 }\n    c.bump()\n}\n",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("error[GT0030]"), "{stderr}");
+    assert!(stderr.contains("`&mut self`"), "{stderr}");
+    assert!(!stderr.contains("let mut self"), "{stderr}");
+}
+
+#[test]
+fn a_write_to_a_copy_taken_out_of_a_mut_match_is_reported() {
+    let warned = common::gos_check_str(
+        "enum ListNode { Link(ListNode, i64), End }\n\nfn bump(l: &mut ListNode) {\n    match l {\n        ListNode::Link(next, mut v) => {\n            v += 10\n            bump(next)\n        }\n        ListNode::End => {}\n    }\n}\n\nfn main() {\n    let mut head = ListNode::Link(ListNode::End, 1)\n    bump(&mut head)\n    println(head)\n}\n",
+    );
+    let stderr = String::from_utf8_lossy(&warned.stderr);
+    assert!(stderr.contains("warning[GL0083]"), "{stderr}");
+    let refused = common::gos_check_str(
+        "enum Shape { Rect { w: i64, h: i64 }, Dot }\n\nfn widen(s: &mut Shape) {\n    if let Shape::Rect { w, .. } = s {\n        w += 1\n    }\n}\n\nfn main() {}\n",
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("error[GT0030]"), "{stderr}");
+    assert!(stderr.contains("is a copy taken out of the `&mut` value"), "{stderr}");
+    let owned = common::gos_check_str(
+        "enum ListNode { Link(ListNode, i64), End }\n\nfn total(l: ListNode) -> i64 {\n    match l {\n        ListNode::Link(next, mut v) => {\n            v += 1\n            v + total(next)\n        }\n        ListNode::End => 0,\n    }\n}\n\nfn main() {\n    println(total(ListNode::End))\n}\n",
+    );
+    let stderr = String::from_utf8_lossy(&owned.stderr);
+    assert!(!stderr.contains("GL0083"), "{stderr}");
+}
+
+#[test]
+fn fix_rewrites_a_value_assigned_to_a_reference_and_a_reference_to_a_reference() {
+    let src = "enum ListNode { Link(ListNode, i64), End }\n\nfn walk(l: &mut ListNode) {\n    if let ListNode::Link(next, _) = l {\n        walk(&mut  next)\n    }\n}\n\nfn truncate(l: &mut ListNode) {\n    l = ListNode::End\n}\n\nfn main() {\n    let mut head = ListNode::Link(ListNode::End, 1)\n    walk(&mut head)\n    truncate(&mut head)\n    println(head)\n}\n";
+    let out = common::gos_check_str(src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("error[").count(), 2, "{stderr}");
+    assert!(stderr.contains("error[GT0157]") && stderr.contains("error[GT0158]"), "{stderr}");
+    let file = common::source_file(src);
+    let fixed = Command::new(gos_bin())
+        .args(["check", "--fix"])
+        .arg(&file)
+        .output()
+        .expect("spawn gos check --fix");
+    assert!(fixed.status.success(), "{}", String::from_utf8_lossy(&fixed.stderr));
+    let text = std::fs::read_to_string(&file).expect("read the fixed source");
+    assert!(text.contains("walk(next)") && text.contains("*l = ListNode::End"), "{text}");
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -328,7 +328,7 @@ fn main() {
 }
 
 #[test]
-fn shared_reference_argument_does_not_consume_its_aliased_source() {
+fn an_argument_bound_from_another_binding_does_not_consume_its_source() {
     let output = run_vm_main(
         r#"
 fn first(a: [i64; 2]) -> i64 {
@@ -337,8 +337,8 @@ fn first(a: [i64; 2]) -> i64 {
 
 fn main() {
     let a = [1, 2]
-    let b = &a
-    let result = first(*b)
+    let b = a
+    let result = first(b)
     println("{a}")
     println("{result}")
 }

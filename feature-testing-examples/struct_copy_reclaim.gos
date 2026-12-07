@@ -29,14 +29,14 @@ fn case_two_slots() -> i64 {
     total
 }
 
-// Case 3: borrow into the chain - reads must not consume ownership.
+// Case 3: reads through the chain must not consume ownership.
 fn case_borrow() -> i64 {
     let mut total = 0
     let mut i = 0
     while i < 1000 {
         let inner = Node { val: i + 1, next: None }
         let a = Node { val: i, next: Some(inner) }
-        if let Some(nxt) = &a.next {
+        if let Some(nxt) = a.next {
             total += nxt.val
         }
         i += 1
@@ -55,7 +55,7 @@ fn case_return() -> i64 {
     let mut i = 0
     while i < 1000 {
         let n = make_chain(i)
-        if let Some(nxt) = &n.next {
+        if let Some(nxt) = n.next {
             total += nxt.val
         }
         i += 1
@@ -71,8 +71,8 @@ fn case_chain() -> i64 {
         let n3 = Node { val: 3, next: None }
         let n2 = Node { val: 2, next: Some(n3) }
         let n1 = Node { val: 1, next: Some(n2) }
-        if let Some(a) = &n1.next {
-            if let Some(b) = &a.next {
+        if let Some(a) = n1.next {
+            if let Some(b) = a.next {
                 total += b.val
             }
         }

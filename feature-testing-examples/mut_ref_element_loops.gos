@@ -1,7 +1,7 @@
 // Iterating a `&mut` sequence binds each element as a writable place: a
 // scalar is incremented through the binding, a heap element is mutated
 // through the pointer its slot holds, and an assignment replaces the slot.
-// A shared `&[T]` still binds by value. Identical on every tier.
+// A `[T]` parameter still binds by value. Identical on every tier.
 
 struct P { x: i64 }
 fn bump(xs: &mut [i64]) { for x in xs { *x += 1 } }

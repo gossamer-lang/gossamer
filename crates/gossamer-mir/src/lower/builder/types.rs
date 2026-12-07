@@ -114,6 +114,9 @@ impl<'a> Builder<'a> {
             local_define_layout: HashMap::new(),
             param_locals: std::collections::HashSet::new(),
             immutable_let_locals: std::collections::HashSet::new(),
+            body_writes: None,
+            lent_copies: Vec::new(),
+            lent_copy_sources: Vec::new(),
             loop_stack: Vec::new(),
             pending_loop_label: None,
             payload_defer_block: None,
@@ -1297,6 +1300,15 @@ impl<'a> Builder<'a> {
     pub(crate) fn option_f64_adt_ty(&mut self) -> Ty {
         let f = self.tcx.float_ty(gossamer_types::FloatTy::F64);
         let substs = gossamer_types::Substs::from_types([f]);
+        self.tcx.intern(gossamer_types::TyKind::Adt {
+            def: gossamer_resolve::DefId::local(u32::MAX - 1),
+            substs,
+        })
+    }
+
+    /// `Option<payload>`.
+    pub(crate) fn option_adt_of(&mut self, payload: Ty) -> Ty {
+        let substs = gossamer_types::Substs::from_types([payload]);
         self.tcx.intern(gossamer_types::TyKind::Adt {
             def: gossamer_resolve::DefId::local(u32::MAX - 1),
             substs,
