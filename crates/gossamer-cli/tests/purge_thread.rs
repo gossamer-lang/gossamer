@@ -12,7 +12,8 @@ fn gos_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_gos"))
 }
 
-/// Reports the process's thread count and whether the purger is among them.
+/// Reports the thread count, which counts a thread from its creation, and
+/// whether a thread named for the purger exists.
 const REPORT: &str = r#"
 fn threads() -> String {
     let status = fs::read_to_string("/proc/self/status").unwrap_or("")
@@ -64,11 +65,13 @@ fn build() -> i64 {
 }
 
 fn main() {
+    let before = threads().to_i64().unwrap_or(0)
     let mut n = 0
     for _ in 0..3 {
         n += build()
     }
-    println(f"built {n} purger {purger()}")
+    let after = threads().to_i64().unwrap_or(0)
+    println(f"built {n} started a thread {after > before}")
 }
 "#;
 
@@ -151,7 +154,7 @@ fn the_vm_starts_no_purger_for_a_program_that_frees_no_large_block() {
 fn freeing_a_large_string_starts_the_purger_on_every_tier() {
     let dir = scratch("large");
     let source = write_program(&dir, "large", LARGE);
-    let expected = "built 12582912 purger true";
+    let expected = "built 12582912 started a thread true";
     assert_eq!(run(&source, &["--no-jit"]), expected, "vm");
     assert_eq!(run(&source, &[]), expected, "vm + jit");
     for release in [false, true] {

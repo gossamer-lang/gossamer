@@ -19,17 +19,6 @@ fn resident_bytes() -> Option<usize> {
     Some(kib * 1024)
 }
 
-/// Whether a thread of this process is the runtime's purger.
-fn purger_running() -> bool {
-    std::fs::read_dir("/proc/self/task")
-        .expect("list this process's threads")
-        .filter_map(Result::ok)
-        .any(|task| {
-            std::fs::read_to_string(task.path().join("comm"))
-                .is_ok_and(|name| name.trim() == "gos-purge")
-        })
-}
-
 /// Waits up to ten purge delays, leaving room for a loaded machine, for
 /// resident memory to fall below `bound`; answers what it last read.
 fn settle_below(bound: usize, delay: std::time::Duration) -> usize {
@@ -44,8 +33,8 @@ fn settle_below(bound: usize, delay: std::time::Duration) -> usize {
 
 #[test]
 fn a_large_block_freed_before_an_idle_wait_leaves_resident_memory() {
-    // Resident memory and thread names come from `/proc`, which only Linux
-    // provides; elsewhere the test has nothing to measure and passes vacuously.
+    // Resident memory comes from `/proc`, which only Linux provides; elsewhere
+    // the test has nothing to measure and passes vacuously.
     let Some(before) = resident_bytes() else {
         return;
     };
@@ -54,7 +43,7 @@ fn a_large_block_freed_before_an_idle_wait_leaves_resident_memory() {
         return;
     }
     assert!(
-        !purger_running(),
+        !gossamer_runtime::memory_purger_running(),
         "a process that freed nothing runs a purger"
     );
 
@@ -66,7 +55,10 @@ fn a_large_block_freed_before_an_idle_wait_leaves_resident_memory() {
         "the block's pages were not touched"
     );
     drop(block);
-    assert!(purger_running(), "freeing a large block started no purger");
+    assert!(
+        gossamer_runtime::memory_purger_running(),
+        "freeing a large block started no purger"
+    );
     let now = settle_below(before + BLOCK / 2, delay);
     assert!(
         now < before + BLOCK / 2,
