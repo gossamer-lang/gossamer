@@ -42,13 +42,6 @@ static COPY_BLOB_ARENA_LO: AtomicUsize = AtomicUsize::new(COPY_BLOB_ARENA_BYTES.
 static COPY_BLOB_HEAP: std::sync::atomic::AtomicPtr<libmimalloc_sys::mi_heap_t> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
-#[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
-unsafe extern "C" {
-    // Exported by the mimalloc build `libmimalloc-sys` links; the binding
-    // crate declares the reservation calls but not this accessor.
-    fn mi_arena_area(arena_id: libmimalloc_sys::mi_arena_id_t, size: *mut usize) -> *mut u8;
-}
-
 /// Whether `p` lies in the copy-blob arena.
 #[inline]
 pub(super) fn in_copy_blob_arena(p: *const u8) -> bool {
@@ -123,7 +116,7 @@ fn copy_blob_heap_init() -> *mut libmimalloc_sys::mi_heap_t {
         }
         let mut size = 0usize;
         // SAFETY: `id` names the arena just reserved.
-        let start = unsafe { mi_arena_area(id, &raw mut size) };
+        let start = unsafe { libmimalloc_sys::mi_arena_area(id, &raw mut size) }.cast::<u8>();
         // The range test uses the constant span, so an arena of any other
         // size would misclassify addresses; such an arena is left unused.
         if start.is_null() || size != COPY_BLOB_ARENA_BYTES {

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.90.2 - mimalloc 3.4.5, and shared libraries load anywhere
+
+- Gossamer now builds mimalloc 3.4.5 from sources it carries, in place of the 3.3.2 copy it took from crates.io. That fixes a crash on the next allocation after a thread that used the allocator ends, a crash on Windows when a thread's first allocation shrinks a block another thread made, and crashes on macOS in a process that holds several copies of mimalloc, such as a host loading two Gossamer libraries.
+- A shared library built from a Gossamer `[lib]` can be loaded with `dlopen` after its host has started, as Python extensions, `ctypes`, and plugin hosts load them. It used to fail with "cannot allocate memory in static TLS block".
+- Programs no longer read uninitialized memory at startup, which valgrind reported for every program.
+
 ## 0.90.1 - No background thread at startup, and memory fixes
 
 - Programs no longer start a background thread when they launch. The thread that returns freed large blocks (1 MiB or more) to the system now starts the first time a program frees one. A program that never frees one stays on a single thread, so C libraries it calls, such as SDL, keep their faster single-threaded locking.

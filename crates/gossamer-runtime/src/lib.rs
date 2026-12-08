@@ -96,8 +96,10 @@ unsafe impl std::alloc::GlobalAlloc for SamplingAllocator {
             // SAFETY: every mimalloc block satisfies a word alignment.
             unsafe { libmimalloc_sys::mi_malloc(layout.size()) }.cast::<u8>()
         } else {
-            // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
-            unsafe { mimalloc::MiMalloc.alloc(layout) }
+            // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract, whose
+            // layout alignment is a power of two.
+            unsafe { libmimalloc_sys::mi_malloc_aligned(layout.size(), layout.align()) }
+                .cast::<u8>()
         };
         if !ptr.is_null() {
             crate::sampler::record_allocation(layout.size());
@@ -113,8 +115,9 @@ unsafe impl std::alloc::GlobalAlloc for SamplingAllocator {
             unsafe { crate::c_abi::vec::mapped::unmap_from_allocator(ptr) };
             return;
         }
-        // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract.
-        unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) }
+        // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract, so
+        // `ptr` is a live mimalloc block.
+        unsafe { libmimalloc_sys::mi_free(ptr.cast()) }
     }
 
     #[inline]
@@ -124,7 +127,8 @@ unsafe impl std::alloc::GlobalAlloc for SamplingAllocator {
             unsafe { libmimalloc_sys::mi_zalloc(layout.size()) }.cast::<u8>()
         } else {
             // SAFETY: the caller upholds the contract.
-            unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+            unsafe { libmimalloc_sys::mi_zalloc_aligned(layout.size(), layout.align()) }
+                .cast::<u8>()
         };
         if !ptr.is_null() {
             crate::sampler::record_allocation(layout.size());
@@ -157,8 +161,10 @@ unsafe impl std::alloc::GlobalAlloc for SamplingAllocator {
             // hands back satisfies a word alignment.
             unsafe { libmimalloc_sys::mi_realloc(ptr.cast(), new_size) }.cast::<u8>()
         } else {
-            // SAFETY: the caller upholds the contract.
-            unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) }
+            // SAFETY: the caller upholds the contract, so `ptr` is a live
+            // mimalloc block allocated with this alignment.
+            unsafe { libmimalloc_sys::mi_realloc_aligned(ptr.cast(), new_size, layout.align()) }
+                .cast::<u8>()
         };
         if !out.is_null() && new_size > layout.size() {
             crate::sampler::record_allocation(new_size - layout.size());
@@ -200,28 +206,24 @@ unsafe fn relocate(ptr: *mut u8, old_size: usize, new_size: usize, align: usize)
     out
 }
 
-// mimalloc's `mi_option_arena_eager_commit` (4), `mi_option_purge_delay`
-// (15), and `mi_option_allow_thp` (43) enum indices. The `libmimalloc-sys` binding
-// exposes only a curated subset of the option enum that omits these on the
-// v3 build, so they are pinned by value and guarded against a future mimalloc
-// enum shift by `allocator_tests` below.
+// The mimalloc options the runtime sets. `allocator_tests` below checks that
+// each still reports its documented default, which catches a mimalloc update
+// that renumbers them.
 #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
-const MI_OPTION_ARENA_EAGER_COMMIT: libmimalloc_sys::mi_option_t = 4;
+const MI_OPTION_ARENA_EAGER_COMMIT: libmimalloc_sys::mi_option_t =
+    libmimalloc_sys::mi_option_arena_eager_commit;
 #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
-const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = libmimalloc_sys::mi_option_purge_delay;
 #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
-const MI_OPTION_ALLOW_THP: libmimalloc_sys::mi_option_t = 43;
-// `mi_option_os_tag`: the Mach VM tag mimalloc gives the memory it maps on
-// macOS, pinned by value and guarded like the options above.
+const MI_OPTION_ALLOW_THP: libmimalloc_sys::mi_option_t = libmimalloc_sys::mi_option_allow_thp;
 #[cfg(all(
     any(test, target_os = "macos"),
     not(any(tsan, miri, fuzzing, target_arch = "wasm32"))
 ))]
-const MI_OPTION_OS_TAG: libmimalloc_sys::mi_option_t = 18;
-// `mi_option_arena_reserve`: the address space, in KiB, mimalloc reserves for
-// an arena. Pinned by value and guarded like the options above.
+const MI_OPTION_OS_TAG: libmimalloc_sys::mi_option_t = libmimalloc_sys::mi_option_os_tag;
 #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
-const MI_OPTION_ARENA_RESERVE: libmimalloc_sys::mi_option_t = 23;
+const MI_OPTION_ARENA_RESERVE: libmimalloc_sys::mi_option_t =
+    libmimalloc_sys::mi_option_arena_reserve;
 /// The first arena's reservation, in KiB: the smallest mimalloc makes, since it
 /// rounds every arena up to the request plus one 32 MiB chunk of headroom.
 /// Each run of eight later arenas reserves twice as much as the run before, so
@@ -346,13 +348,8 @@ fn configured_purge_delay() -> std::os::raw::c_long {
 /// match. Disabling it costs no measurable wall-clock on our workloads and
 /// keeps RSS proportional to the live set.
 ///
-/// `4`, `15`, and `43` are mimalloc's `mi_option_arena_eager_commit`,
-/// `mi_option_purge_delay`, and `mi_option_allow_thp`; the heap's macOS tag,
-/// option `18`, is set before `main` by `tag_heap_before_main`.
-/// The `libmimalloc-sys` binding exposes only a curated subset of the option
-/// enum on v3, so they are pinned by value and guarded against a future
-/// mimalloc enum shift by the `allocator_tests` unit tests below, which assert
-/// each index still reports its documented default.
+/// The heap's macOS tag, `mi_option_os_tag`, is set before `main` by
+/// `tag_heap_before_main`.
 pub fn init_process_allocator() {
     // Settle the instrumentation switches before any user code runs: the
     // recording hooks gate on the flag this arms, so a switch read later,
@@ -582,9 +579,8 @@ pub use value::{
 
 #[cfg(all(test, not(any(tsan, miri, fuzzing, target_arch = "wasm32"))))]
 mod allocator_tests {
-    /// Guards the `mi_option_purge_delay` (15) and `mi_option_allow_thp`
-    /// (43) enum indices that [`super::init_process_allocator`] pins by
-    /// value, since the `libmimalloc-sys` binding doesn't name them. The
+    /// Guards the option numbers [`super::init_process_allocator`] sets,
+    /// such as `mi_option_purge_delay` and `mi_option_allow_thp`. The
     /// documented defaults are 1000 ms and 1 (Android, the one platform
     /// defaulting `allow_thp` to 0, is not a target); if a mimalloc bump
     /// shifts the enum so either index names a different option, its
