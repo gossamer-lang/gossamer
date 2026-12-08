@@ -183,6 +183,11 @@ pub(crate) unsafe fn unmap_from_allocator(p: *mut u8) {
 static PURGER: parking_lot::Mutex<Option<(std::thread::Thread, u32)>> =
     parking_lot::const_mutex(None);
 
+/// Whether this process has started a purger.
+pub(crate) fn purger_running() -> bool {
+    running_purger().is_some()
+}
+
 /// The purger this process started, if it started one.
 fn running_purger() -> Option<std::thread::Thread> {
     let purger = PURGER.lock();
