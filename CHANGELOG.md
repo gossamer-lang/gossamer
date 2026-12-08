@@ -8,6 +8,7 @@
 - A loop that calls a function which itself loops and allocates on every turn no longer keeps all of those allocations until its own turn ends. Compiled programs could use hundreds of megabytes doing this.
 - A loop that makes a new `Vec` on every turn but hands it on only on its last turn now frees the others in compiled programs.
 - Calls with no arguments are now included when checking whether a loop's allocations can be freed together. A value kept by a function reached through such a call could be freed while still in use.
+- JSON handling takes serde_json 1.0.157's fixes for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
 
 ## 0.90.0 - No shared references, faster moves, main return checks, and a deadlock warning
 
