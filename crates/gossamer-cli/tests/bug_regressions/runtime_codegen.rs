@@ -2122,3 +2122,60 @@ fn main() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn or_insert_of_a_counted_value_keeps_its_own_share_across_tiers() {
+    let src = r#"
+enum K { A, B(i64) }
+
+fn show(k: K) -> i64 {
+    match k {
+        K::B(v) => v
+        K::A => -1
+    }
+}
+
+fn main() {
+    let mut kinds: Map<i64, K> = Map::new()
+    let first = show(kinds.or_insert(3, K::B(4)))
+    let mut lists: Map<i64, Vec<i64>> = Map::new()
+    let made = lists.or_insert(1, #[7, 8]).len()
+    let mut others = #[]
+    for i in 0..20000 {
+        others.push(K::B(100 + i))
+        others.push(K::B(i))
+    }
+    let again = show(kinds.or_insert(3, K::B(9)))
+    println(f"{first} {again} {show(kinds[3])} {made} {lists[1]} {others.len()}")
+}
+"#;
+    let expected = "4 4 4 2 #[7, 8] 40000\n";
+    let dir = fresh_dir("or_insert_counted_value");
+    let path = write_source(&dir, "or_insert_counted_value", src);
+
+    let vm = run_vm(&path);
+    assert_eq!(vm.2, Some(0), "vm stderr: {}", vm.1);
+    assert_eq!(vm.0, expected);
+
+    let jit = Command::new(gos_bin())
+        .arg("run")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gos run");
+    let jit = run_with_timeout(jit);
+    assert_eq!(jit.2, Some(0), "jit stderr: {}", jit.1);
+    assert_eq!(jit.0, expected);
+
+    for release in [false, true] {
+        let scratch = dir.join(if release { "release" } else { "debug" });
+        fs::create_dir_all(&scratch).unwrap();
+        let bin = build_native_with_flag(&path, &scratch, release).expect("native build");
+        let native = run_native(&bin);
+        assert_eq!(native.2, Some(0), "native stderr: {}", native.1);
+        assert_eq!(native.0, expected);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
