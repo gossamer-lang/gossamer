@@ -1657,10 +1657,8 @@ impl<'tcx> FnBuilder<'tcx> {
         args: &[HirExpr],
     ) -> RuntimeResult<bool> {
         // `(*r).push(..)` names the place `r` refers to, as `r.push(..)` does
-        // - the same normalization `compile_method_call` applies. Doing it
-        // here keeps the explicit-deref form on the in-place path instead of
-        // letting it fall through to the generic builtin that copies the
-        // whole vector per call.
+        // - the same normalization `compile_method_call` applies. Unwrap the
+        // deref here so both spellings reach the in-place fast path below.
         if let HirExprKind::Unary {
             op: HirUnaryOp::Deref,
             operand,
@@ -1687,11 +1685,9 @@ impl<'tcx> FnBuilder<'tcx> {
         // The receiver binding may be a `&mut` parameter (`out: &mut Vec<T>`):
         // inside the callee the parameter register holds the Vec value itself,
         // and the call site's write-back cell publishes it on return, so the
-        // in-place op applies exactly as it does to a local. Classify the
-        // shape behind the reference instead of rejecting every `&mut Vec`
-        // receiver - rejecting it leaves only the flat scalar-tagged locals on
-        // the in-place path and sends aggregate-element Vecs to the generic
-        // builtin, which copies the whole vector on every push.
+        // in-place op applies exactly as it does to a local. Peel the
+        // reference so the shape behind it selects the concrete-Vec fast
+        // path.
         let recv_ty = self.unwrap_ref(receiver.ty);
         if matches!(self.tcx.kind(recv_ty), Some(TyKind::Array { .. })) {
             return Ok(false);
