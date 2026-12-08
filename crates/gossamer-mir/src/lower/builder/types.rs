@@ -114,6 +114,7 @@ impl<'a> Builder<'a> {
             local_define_layout: HashMap::new(),
             param_locals: std::collections::HashSet::new(),
             immutable_let_locals: std::collections::HashSet::new(),
+            mutable_let_locals: std::collections::HashSet::new(),
             body_writes: None,
             lent_copies: Vec::new(),
             lent_copy_sources: Vec::new(),

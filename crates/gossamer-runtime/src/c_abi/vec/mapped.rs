@@ -140,85 +140,99 @@ pub(crate) fn try_map(bytes: usize, keep_tail: bool) -> Option<*mut u8> {
 }
 
 /// Frees a mapped buffer: into the cache while the allocator holds freed
-/// memory at all, back to the kernel otherwise.
+/// memory at all, back to the kernel otherwise. The first buffer that waits
+/// starts the purger that returns it once its delay expires.
 ///
 /// # Safety
 ///
 /// `p` is a live buffer [`map`] or [`remap`] answered, unused after the call.
 pub(crate) unsafe fn unmap(p: *mut u8) {
+    ensure_purger();
     // SAFETY: forwarded from the caller.
     if unsafe { cache_or_release(p) } {
-        ensure_purger(crate::allocator_purge_delay());
+        wake_purger();
     }
 }
 
-/// [`unmap`] for the process's global allocator, which makes no thread: a
-/// thread is not made from inside an allocation call, which may run in a
-/// forked child, during a thread's or the process's teardown, or under a lock
-/// the thread start needs. The mapping waits in the cache only while the
-/// standing purger is there to return it once its delay expires, and goes
-/// back to the kernel at once otherwise.
+/// [`unmap`] for the global allocator, out of line to keep the allocator's
+/// free small.
+///
+/// Starting the purger from inside an allocator call is safe: the thread start
+/// allocates only small blocks, so it never comes back here holding
+/// [`PURGER`]; it takes no lock an allocator caller can hold; during a thread's
+/// teardown it reads thread-locals through `try_with`; and a forked child
+/// starts its own purger. If the thread cannot start, as at process exit on
+/// Windows, the mapping is unmapped at once.
 ///
 /// # Safety
 ///
 /// As [`unmap`].
 #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
+#[cold]
+#[inline(never)]
 pub(crate) unsafe fn unmap_from_allocator(p: *mut u8) {
-    let Some(purger) = standing_purger() else {
-        // SAFETY: forwarded from the caller.
-        let (base, len) = unsafe { mapping_of(p) };
-        // SAFETY: `base` is a whole live mapping of `len` bytes, now unused.
-        unsafe { os::unmap(base, len) };
-        return;
-    };
     // SAFETY: forwarded from the caller.
-    if unsafe { cache_or_release(p) } {
+    unsafe { unmap(p) }
+}
+
+/// The thread that returns freed memory once its purge delay expires, and the
+/// id of the process that started it, since a forked child has none. It starts
+/// only when freed memory has to wait, so a program that never frees a large
+/// block stays single-threaded and the C libraries it calls keep their
+/// single-threaded locking.
+static PURGER: parking_lot::Mutex<Option<(std::thread::Thread, u32)>> =
+    parking_lot::const_mutex(None);
+
+/// The purger this process started, if it started one.
+fn running_purger() -> Option<std::thread::Thread> {
+    let purger = PURGER.lock();
+    let (thread, pid) = purger.as_ref()?;
+    (*pid == std::process::id()).then(|| thread.clone())
+}
+
+/// Starts the purger unless this process has one or freed memory waits for no
+/// delay.
+pub(crate) fn ensure_purger() {
+    if crate::allocator_purge_delay().is_zero() {
+        return;
+    }
+    let mut purger = PURGER.lock();
+    if purger
+        .as_ref()
+        .is_some_and(|(_, pid)| *pid == std::process::id())
+    {
+        return;
+    }
+    // The stack size is given so the start never reads `RUST_MIN_STACK`,
+    // which would take the environment's lock.
+    *purger = std::thread::Builder::new()
+        .name("gos-purge".to_string())
+        .stack_size(64 << 10)
+        .spawn(|| {
+            loop {
+                if pending() {
+                    std::thread::sleep(crate::allocator_purge_delay());
+                    crate::purge_expired_allocator_memory();
+                } else {
+                    // An unpark that comes before this park makes it return at once.
+                    std::thread::park();
+                }
+            }
+        })
+        .ok()
+        .map(|handle| (handle.thread().clone(), std::process::id()));
+}
+
+/// Wakes the purger to apply the delay to newly freed memory.
+pub(crate) fn wake_purger() {
+    if let Some(purger) = running_purger() {
         purger.unpark();
     }
 }
 
-/// The purger started at program startup, and the id of the process that
-/// started it: a forked child has no such thread.
-static STANDING_PURGER: std::sync::OnceLock<Option<(std::thread::Thread, u32)>> =
-    std::sync::OnceLock::new();
-
-/// Starts the thread that returns freed memory once its purge delay expires,
-/// parked while none waits, unless it runs or freed memory waits for no
-/// delay. Called where a thread can be made, at program startup: memory the
-/// global allocator frees can then wait in the cache, since waking a parked
-/// thread makes no allocation.
-pub(crate) fn start_standing_purger() {
-    if crate::allocator_purge_delay().is_zero() {
-        return;
-    }
-    STANDING_PURGER.get_or_init(|| {
-        std::thread::Builder::new()
-            .name("gos-purge".to_string())
-            .stack_size(64 << 10)
-            .spawn(|| {
-                loop {
-                    if pending() {
-                        std::thread::sleep(crate::allocator_purge_delay());
-                        crate::purge_expired_allocator_memory();
-                    } else {
-                        // An unpark that comes before this park makes it return at once.
-                        std::thread::park();
-                    }
-                }
-            })
-            .ok()
-            .map(|handle| (handle.thread().clone(), std::process::id()))
-    });
-}
-
-/// The standing purger, when this process started one.
-fn standing_purger() -> Option<&'static std::thread::Thread> {
-    let (thread, pid) = STANDING_PURGER.get()?.as_ref()?;
-    (*pid == std::process::id()).then_some(thread)
-}
-
 /// Puts the mapping of the buffer `p` in the cache, answering `true`, or
-/// returns it to the kernel at once when freed memory waits for no delay.
+/// returns it to the kernel at once when freed memory waits for no delay or
+/// no purger runs to return it later.
 ///
 /// # Safety
 ///
@@ -227,7 +241,7 @@ unsafe fn cache_or_release(p: *mut u8) -> bool {
     // SAFETY: forwarded from the caller.
     let (base, len) = unsafe { mapping_of(p) };
     let delay = crate::allocator_purge_delay();
-    if delay.is_zero() {
+    if delay.is_zero() || running_purger().is_none() {
         // SAFETY: `base` is a whole live mapping of `len` bytes, now unused.
         unsafe { os::unmap(base, len) };
         return false;
@@ -246,48 +260,6 @@ unsafe fn cache_or_release(p: *mut u8) -> bool {
 /// retiring arena slab.
 fn pending() -> bool {
     !CACHE.lock().is_empty() || crate::c_abi::rc::retiring_slabs_pending()
-}
-
-/// Whether a purger thread is running.
-static PURGER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Starts the thread that returns cached mappings once their delay expires,
-/// unless one is running. A process that frees a large buffer and then waits
-/// (on a sleep, a channel, or its input) makes no allocator call that would
-/// apply the delay, and the scheduler's watchdog runs only once goroutines
-/// do; this thread covers it, and exits once the cache is empty.
-pub(crate) fn ensure_purger(delay: std::time::Duration) {
-    use std::sync::atomic::Ordering;
-    if let Some(purger) = standing_purger() {
-        purger.unpark();
-        return;
-    }
-    if PURGER_RUNNING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let spawned = std::thread::Builder::new()
-        .name("gos-purge".to_string())
-        .stack_size(64 << 10)
-        .spawn(move || {
-            loop {
-                std::thread::sleep(delay);
-                crate::purge_expired_allocator_memory();
-                if pending() {
-                    continue;
-                }
-                PURGER_RUNNING.store(false, Ordering::Release);
-                // Memory freed between the check and the store saw a running
-                // purger and started none, so this one keeps going.
-                if !pending() || PURGER_RUNNING.swap(true, Ordering::AcqRel) {
-                    return;
-                }
-            }
-        });
-    if spawned.is_err() {
-        // Without a thread the cache still empties at the next large
-        // allocation or free, or from the watchdog.
-        PURGER_RUNNING.store(false, Ordering::Release);
-    }
 }
 
 /// Grows a mapped buffer to hold `new` bytes, keeping its first `old`.

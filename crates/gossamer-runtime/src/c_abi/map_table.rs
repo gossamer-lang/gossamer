@@ -208,6 +208,7 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
         }
     }
 
+    #[inline]
     pub(crate) fn remove<Q>(&mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,

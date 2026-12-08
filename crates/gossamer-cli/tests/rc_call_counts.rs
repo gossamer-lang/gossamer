@@ -187,7 +187,7 @@ fn aggregate_walk_rc_calls_are_pinned() {
                 "main",
                 RcCounts {
                     retain: 0,
-                    release: 4,
+                    release: 7,
                     clone: 0,
                 },
             ),
@@ -220,7 +220,7 @@ fn string_builder_rc_calls_are_pinned() {
                 "main",
                 RcCounts {
                     retain: 0,
-                    release: 5,
+                    release: 6,
                     clone: 0,
                 },
             ),

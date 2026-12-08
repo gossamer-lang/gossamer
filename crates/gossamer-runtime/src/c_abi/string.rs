@@ -1081,10 +1081,26 @@ fn string_body_alloc(layout: Layout) -> *mut u8 {
         return std::ptr::null_mut();
     }
     #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
-    if !crate::c_abi::vec::mapped::is_mapped(layout.size()) {
-        // SAFETY: `mi_malloc` accepts any size and answers null on failure.
-        return unsafe { libmimalloc_sys::mi_malloc(layout.size()).cast() };
+    {
+        if !crate::c_abi::vec::mapped::is_mapped(layout.size()) {
+            // SAFETY: `mi_malloc` accepts any size and answers null on failure.
+            return unsafe { libmimalloc_sys::mi_malloc(layout.size()).cast() };
+        }
+        large_string_body_alloc(layout)
     }
+    #[cfg(any(tsan, miri, fuzzing, target_arch = "wasm32"))]
+    // SAFETY: `layout` has a non-zero size (a string's header and terminator at least).
+    unsafe {
+        alloc(layout)
+    }
+}
+
+/// [`string_body_alloc`] for a body large enough to be mapped, out of line so
+/// the small-body path stays short.
+#[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
+#[cold]
+#[inline(never)]
+fn large_string_body_alloc(layout: Layout) -> *mut u8 {
     // SAFETY: `layout` has a non-zero size (a string's header and terminator at least).
     unsafe { alloc(layout) }
 }
@@ -1093,14 +1109,35 @@ fn string_body_alloc(layout: Layout) -> *mut u8 {
 #[inline]
 unsafe fn string_body_free(base: *mut u8, layout: Layout) {
     #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
-    if !crate::c_abi::vec::mapped::is_mapped(layout.size()) {
-        // SAFETY: this `unsafe fn`'s caller passes `base` a string allocation that nothing uses
-        // afterwards.
-        unsafe { libmimalloc_sys::mi_free(base.cast()) };
-        return;
+    {
+        if !crate::c_abi::vec::mapped::is_mapped(layout.size()) {
+            // SAFETY: this `unsafe fn`'s caller passes `base` a string allocation that nothing
+            // uses afterwards.
+            unsafe { libmimalloc_sys::mi_free(base.cast()) };
+            return;
+        }
+        // SAFETY: forwarded from this function's caller.
+        unsafe { large_string_body_free(base, layout) }
     }
-    // SAFETY: this `unsafe fn`'s caller passes `base` as a block of `layout`'s size class, not
-    // freed before; the global allocator tells its own mappings from mimalloc's blocks.
+    #[cfg(any(tsan, miri, fuzzing, target_arch = "wasm32"))]
+    // SAFETY: this `unsafe fn`'s caller passes `base` as a block of `layout`, not freed before.
+    unsafe {
+        dealloc(base, layout)
+    }
+}
+
+/// [`string_body_free`] for a body large enough to be mapped, out of line so
+/// the small-body path stays short.
+///
+/// # Safety
+///
+/// As [`string_body_free`].
+#[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
+#[cold]
+#[inline(never)]
+unsafe fn large_string_body_free(base: *mut u8, layout: Layout) {
+    // SAFETY: the caller passes `base` as a block of `layout`'s size class, not freed before;
+    // the global allocator tells its own mappings from mimalloc's blocks.
     unsafe { dealloc(base, layout) };
 }
 

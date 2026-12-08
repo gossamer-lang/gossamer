@@ -2381,24 +2381,30 @@ pub(crate) fn insert_rc_releases(
             for (i, root) in roots.iter().enumerate() {
                 stable[i] |= *root;
             }
-            // Seed from every `gos_enum_load` off a still-stable parameter,
-            // then let the view travel the copy edges that carry it.
+            // A view is a local whose every definition copies a still-stable
+            // parameter or root, or another view. A local also given a value
+            // of its own (`acc = make(acc)` in a loop) owns what it holds.
+            // Starting with every candidate and dropping any with another
+            // source keeps a cursor walk, whose copies form a cycle, a view.
+            let arity = body.arity as usize;
             let mut view = vec![false; n_locals];
+            for &(dest, src) in &copy_edges {
+                if src != dest && dest > arity && !disqualified[dest] {
+                    view[dest] = true;
+                }
+            }
             let mut changed = true;
             while changed {
                 changed = false;
                 for &(dest, src) in &copy_edges {
-                    if disqualified[dest] || view[dest] {
+                    if src == dest || !view[dest] {
                         continue;
                     }
-                    if (stable[src] || view[src]) && src != dest {
-                        view[dest] = true;
+                    if !(stable[src] || view[src]) {
+                        view[dest] = false;
                         changed = true;
                     }
                 }
-            }
-            for (i, v) in view.iter_mut().enumerate() {
-                *v = *v && !disqualified[i] && i > body.arity as usize;
             }
             view
         };
@@ -3594,12 +3600,18 @@ pub(crate) fn insert_rc_releases(
                 _ => Vec::new(),
             }
         };
-        let return_reachable_avoiding = |start: usize, avoid: usize| -> bool {
+        // Whether a path from `start` that avoids the block `avoid` reaches a
+        // Return or comes back to `again`, the assignment's block, which would
+        // overwrite the value before it was consumed.
+        let skips_consume = |start: usize, avoid: usize, again: usize| -> bool {
             let mut seen = vec![false; body.blocks.len()];
             let mut stack = vec![start];
             while let Some(b) = stack.pop() {
                 if b == avoid || b >= body.blocks.len() || seen[b] {
                     continue;
+                }
+                if b == again {
+                    return true;
                 }
                 seen[b] = true;
                 if matches!(body.blocks[b].terminator, Terminator::Return) {
@@ -3631,11 +3643,11 @@ pub(crate) fn insert_rc_releases(
                     return csi == usize::MAX || asi < csi;
                 }
                 // The assignment's block flows on through its successors;
-                // if a Return is reachable without entering the consuming
-                // block, a consume-skipping path exists.
+                // if a Return, or the assignment again, is reachable without
+                // entering the consuming block, a consume-skipping path exists.
                 !successors(abi)
                     .into_iter()
-                    .any(|s| return_reachable_avoiding(s, cbi))
+                    .any(|s| skips_consume(s, cbi, abi))
             });
             if !covered {
                 moved[i] = false;

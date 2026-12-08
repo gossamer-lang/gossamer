@@ -76,6 +76,10 @@ pub struct FnEffects {
     /// heap-only object (see `strands_heap_child`): run inside an arena
     /// region, the region's bulk free would drop that object unreleased.
     pub strands: bool,
+    /// The function, or one it calls, may run a loop that allocates on every
+    /// turn without a region of its own. Called inside an arena region, that
+    /// loop's temporaries stay in the region until it pops.
+    pub loop_garbage: bool,
     /// One entry per parameter; a method's receiver is the first.
     pub params: Vec<ParamEffects>,
 }
@@ -85,6 +89,7 @@ impl FnEffects {
         Self {
             escapes: true,
             strands: true,
+            loop_garbage: true,
             params: vec![ParamEffects::ALL; arity],
         }
     }
@@ -99,6 +104,7 @@ impl FnEffects {
     fn join(&mut self, other: &Self) {
         self.escapes |= other.escapes;
         self.strands |= other.strands;
+        self.loop_garbage |= other.loop_garbage;
         if self.params.len() < other.params.len() {
             self.params
                 .resize(other.params.len(), ParamEffects::default());
@@ -144,6 +150,20 @@ pub struct ProgramEffects {
 }
 
 impl ProgramEffects {
+    fn summary(&self, key: &Callee) -> Option<&FnEffects> {
+        match key {
+            Callee::Fn(def) => self.fns.get(def),
+            Callee::Method(key) => self.methods.get(key),
+        }
+    }
+
+    fn summary_mut(&mut self, key: &Callee) -> Option<&mut FnEffects> {
+        match key {
+            Callee::Fn(def) => self.fns.get_mut(def),
+            Callee::Method(key) => self.methods.get_mut(key),
+        }
+    }
+
     /// Whether `def` is a static holding heap storage, whose read compiled
     /// code takes a counted copy of.
     #[must_use]
@@ -406,7 +426,114 @@ pub fn collect_program_effects(program: &HirProgram, tcx: &TyCtxt) -> ProgramEff
             }
         }
     }
+    mark_loop_garbage(program, tcx, &mut out, &edges);
     out
+}
+
+/// Sets `loop_garbage` on every function that runs a loop the region analysis
+/// rejects, and on every caller of one. A loop calling such a function is
+/// rejected in turn, so the marks grow until they settle.
+fn mark_loop_garbage(
+    program: &HirProgram,
+    tcx: &TyCtxt,
+    out: &mut ProgramEffects,
+    edges: &[(Callee, Vec<Edge>)],
+) {
+    let mut bodies: Vec<(Callee, &HirFn)> = Vec::new();
+    for item in &program.items {
+        match &item.kind {
+            HirItemKind::Fn(f) if f.body.is_some() => {
+                if let Some(def) = item.def {
+                    bodies.push((Callee::Fn(def), f));
+                }
+            }
+            HirItemKind::Impl(imp) => {
+                for m in imp.methods.iter().filter(|m| m.body.is_some()) {
+                    bodies.push((Callee::Method(method_key(tcx, imp, m)), m));
+                }
+            }
+            HirItemKind::Trait(t) => {
+                for m in t.methods.iter().filter(|m| m.body.is_some()) {
+                    bodies.push((Callee::Method(default_method_key(m)), m));
+                }
+            }
+            _ => {}
+        }
+    }
+    loop {
+        let mut changed = false;
+        for (key, f) in &bodies {
+            if out.summary(key).is_some_and(|s| !s.loop_garbage) && runs_garbage_loop(tcx, out, f) {
+                if let Some(summary) = out.summary_mut(key) {
+                    summary.loop_garbage = true;
+                }
+                changed = true;
+            }
+        }
+        loop {
+            let mut grew = false;
+            for (caller, caller_edges) in edges {
+                if out.summary(caller).is_none_or(|s| s.loop_garbage) {
+                    continue;
+                }
+                if caller_edges
+                    .iter()
+                    .any(|edge| out.summary(&edge.callee).is_none_or(|s| s.loop_garbage))
+                {
+                    if let Some(summary) = out.summary_mut(caller) {
+                        summary.loop_garbage = true;
+                    }
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Whether `f` runs a loop that the region analysis, answering from
+/// `effects`, rejects: one that allocates on every turn without a region.
+fn runs_garbage_loop(tcx: &TyCtxt, effects: &ProgramEffects, f: &HirFn) -> bool {
+    let Some(body) = &f.body else {
+        return false;
+    };
+    let mut found = false;
+    gossamer_hir::for_each_child_expr_in_block(&body.block, &mut |e| {
+        found = found || garbage_loop_in(tcx, effects, e);
+    });
+    found
+}
+
+fn garbage_loop_in(tcx: &TyCtxt, effects: &ProgramEffects, e: &HirExpr) -> bool {
+    use super::escape::{LoopEligibility, RegionDecision};
+    let rejected = |body: &HirExpr| {
+        matches!(
+            LoopEligibility::new(tcx, effects).decide(body),
+            RegionDecision::Reject(..)
+        )
+    };
+    let own = match &e.kind {
+        HirExprKind::Loop { body, .. } => {
+            let shape = super::for_loop::detect_for_loop(body);
+            rejected(shape.as_ref().map_or(&**body, |s| s.body))
+        }
+        HirExprKind::While { body, .. } => rejected(body),
+        _ => false,
+    };
+    if own {
+        return true;
+    }
+    let mut found = false;
+    for_each_child_expr(e, &mut |child| {
+        found = found || garbage_loop_in(tcx, effects, child);
+    });
+    found
 }
 
 /// A call made with an argument that shares storage with some parameters.
@@ -415,6 +542,18 @@ struct Edge {
     callee: Callee,
     pos: usize,
     params: Vec<usize>,
+}
+
+impl Edge {
+    /// The call itself, whatever its arguments, so a callee's function-wide
+    /// effects reach the caller even through a call that passes nothing.
+    fn whole_call(callee: Callee) -> Self {
+        Self {
+            callee,
+            pos: usize::MAX,
+            params: Vec::new(),
+        }
+    }
 }
 
 struct ScanCtx<'a> {
@@ -657,6 +796,7 @@ fn scan_fn(ctx: &ScanCtx<'_>, f: &HirFn) -> (FnEffects, Vec<Edge>) {
         effects: FnEffects {
             escapes: false,
             strands: false,
+            loop_garbage: false,
             params: vec![ParamEffects::default(); f.params.len()],
         },
         edges: Vec::new(),
@@ -862,6 +1002,7 @@ impl FnScan<'_, '_> {
     fn call(&mut self, e: &HirExpr, callee: &HirExpr, args: &[HirExpr]) {
         match &callee.kind {
             HirExprKind::Path { def: Some(d), .. } if self.ctx.fn_defs.contains(d) => {
+                self.edges.push(Edge::whole_call(Callee::Fn(*d)));
                 for (pos, arg) in args.iter().enumerate() {
                     let params = self.shares(arg);
                     self.edges.push(Edge {
@@ -917,6 +1058,8 @@ impl FnScan<'_, '_> {
                 .chain(args.iter().map(|a| self.shares(a)))
                 .collect();
             for key in targets {
+                self.edges
+                    .push(Edge::whole_call(Callee::Method(key.clone())));
                 for (pos, params) in operands.iter().enumerate() {
                     self.edges.push(Edge {
                         callee: Callee::Method(key.clone()),
