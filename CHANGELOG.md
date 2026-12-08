@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.90.1 - No background thread at startup, and memory fixes
+
+- Programs no longer start a background thread when they launch. The thread that returns freed large blocks (1 MiB or more) to the system now starts the first time a program frees one. A program that never frees one stays on a single thread, so C libraries it calls, such as SDL, keep their faster single-threaded locking.
+- Integers in `f"..."` strings and `format` calls are turned into text faster.
+- A `Vec` taken out of a tuple with `let a, b = ...` inside a loop, bound again with `let c = b`, and returned no longer reaches the caller already freed. Compiled programs crashed or read garbage, and `gos run` could hang. This was new in 0.90.0.
+- A loop that calls a function which itself loops and allocates on every turn no longer keeps all of those allocations until its own turn ends. Compiled programs could use hundreds of megabytes doing this.
+- A loop that makes a new `Vec` on every turn but hands it on only on its last turn now frees the others in compiled programs.
+- Calls with no arguments are now included when checking whether a loop's allocations can be freed together. A value kept by a function reached through such a call could be freed while still in use.
+
 ## 0.90.0 - No shared references, faster moves, main return checks, and a deadlock warning
 
 - `&x` and `&T` are now errors everywhere, not only in parameters and arguments. Write `x` and `T`. `&mut` and `&self` are unchanged. (`GP0054`, `GP0055`)

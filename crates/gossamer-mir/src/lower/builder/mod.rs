@@ -172,6 +172,8 @@ pub(crate) struct Builder<'a> {
     pub(crate) param_locals: std::collections::HashSet<Local>,
     /// Locals a `let` with a single binding not declared `mut` introduced.
     pub(crate) immutable_let_locals: std::collections::HashSet<Local>,
+    /// Locals a `let` with a single binding declared `mut` introduced.
+    pub(crate) mutable_let_locals: std::collections::HashSet<Local>,
     /// Where the function body writes each binding; `None` for a body built
     /// without it, which then treats every binding as written.
     pub(crate) body_writes: Option<body_writes::BodyWrites>,
