@@ -991,12 +991,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cty"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b365fabc795046672053e29c954733ec3b05e4be654ab130fe8f1f94d7051f35"
-
-[[package]]
 name = "curve25519-dalek"
 version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1441,11 +1435,11 @@ dependencies = [
 
 [[package]]
 name = "gossamer-abi"
-version = "0.90.1"
+version = "0.90.2"
 
 [[package]]
 name = "gossamer-ast"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "gossamer-abi",
  "gossamer-lex",
@@ -1471,7 +1465,7 @@ version = "0.75.19"
 
 [[package]]
 name = "gossamer-binding-host"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "gossamer-binding-abi",
  "gossamer-codegen-cranelift",
@@ -1498,7 +1492,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-cli"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1551,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-codegen-cranelift"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "anyhow",
  "backtrace",
@@ -1582,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-codegen-llvm"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "anyhow",
  "gossamer-abi",
@@ -1600,14 +1594,14 @@ dependencies = [
 
 [[package]]
 name = "gossamer-core"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "gossamer-coro"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "corosensei",
  "libc",
@@ -1616,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-diagnostics"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "gossamer-ast",
  "gossamer-lex",
@@ -1629,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-driver"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1659,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-hir"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "gossamer-abi",
  "gossamer-ast",
@@ -1672,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-interp"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "gossamer-abi",
  "gossamer-ast",
@@ -1700,7 +1694,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-lex"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "insta",
  "serde",
@@ -1712,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-lint"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "gossamer-ast",
  "gossamer-core",
@@ -1723,7 +1717,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-lsp"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "gossamer-ast",
  "gossamer-diagnostics",
@@ -1743,15 +1737,22 @@ dependencies = [
 
 [[package]]
 name = "gossamer-mcp"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "gossamer-lsp",
  "gossamer-std",
 ]
 
 [[package]]
+name = "gossamer-mimalloc-sys"
+version = "0.90.2"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "gossamer-mir"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "gossamer-abi",
  "gossamer-ast",
@@ -1767,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-parse"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "gossamer-ast",
  "gossamer-diagnostics",
@@ -1780,7 +1781,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-pkg"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
@@ -1802,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-playground"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "console_error_panic_hook",
  "gossamer-ast",
@@ -1820,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-resolve"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "gossamer-ast",
  "gossamer-diagnostics",
@@ -1833,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-runtime"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
@@ -1854,6 +1855,7 @@ dependencies = [
  "gossamer-binding-abi",
  "gossamer-core",
  "gossamer-coro",
+ "gossamer-mimalloc-sys",
  "gossamer-pkg",
  "gossamer-template",
  "gossamer-ws",
@@ -1867,9 +1869,7 @@ dependencies = [
  "jiff-tzdb",
  "jpeg-encoder",
  "libc",
- "libmimalloc-sys",
  "md-5",
- "mimalloc",
  "mime",
  "mime_guess",
  "mio",
@@ -1929,14 +1929,14 @@ dependencies = [
 
 [[package]]
 name = "gossamer-sched"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "gossamer-runtime",
 ]
 
 [[package]]
 name = "gossamer-std"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -2011,7 +2011,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-template"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "serde_json",
  "thiserror 2.0.18",
@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-types"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "gossamer-abi",
  "gossamer-ast",
@@ -2036,7 +2036,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-ws"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "parking_lot",
  "thiserror 2.0.18",
@@ -2474,16 +2474,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
-name = "libmimalloc-sys"
-version = "0.1.49"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
-dependencies = [
- "cc",
- "cty",
-]
-
-[[package]]
 name = "linkme"
 version = "0.3.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2568,15 +2558,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1219ed1b7f229ee7104d281dd01d6802fe28bb6e95d292942c4daacdeb798c0"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "mimalloc"
-version = "0.1.52"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
-dependencies = [
- "libmimalloc-sys",
 ]
 
 [[package]]
@@ -4697,7 +4678,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.90.1"
+version = "0.90.2"
 dependencies = [
  "anyhow",
  "gossamer-ast",
