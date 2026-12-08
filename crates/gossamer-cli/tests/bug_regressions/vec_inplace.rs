@@ -1,8 +1,9 @@
 // Regression tests for in-place collection growth in the bytecode VM
 // (`gos run --no-jit`) and the default runner. Each test runs a small
-// Gossamer program and asserts its output; the run deadline in
-// `run_with_timeout` doubles as the performance guard where a fix
-// removed a per-call whole-collection copy.
+// Gossamer program and asserts its output. The run deadline in
+// `run_with_timeout` also guards performance: the in-place op keeps
+// these loops linear, while a per-call whole-vector copy does not
+// finish in time.
 
 fn run_vm_no_jit(src: &Path) -> (String, String, Option<i32>) {
     let child = Command::new(gos_bin())
@@ -18,8 +19,9 @@ fn run_vm_no_jit(src: &Path) -> (String, String, Option<i32>) {
 }
 
 /// Runs `src` on the default runner and on the bytecode VM, and asserts
-/// both print `expected` and exit cleanly. A quadratic run cannot finish
-/// inside `PER_RUN_TIMEOUT`, so the deadline is the performance assertion.
+/// both print `expected` and exit cleanly. Each loop grows its vector in
+/// place, so a per-call whole-vector copy cannot complete inside
+/// `PER_RUN_TIMEOUT`; the deadline is the performance assertion.
 fn assert_runs_on_both_tiers(src: &str, tag: &str, expected: &str) {
     let dir = fresh_dir(tag);
     let path = write_source(&dir, tag, src);
@@ -34,15 +36,12 @@ fn assert_runs_on_both_tiers(src: &str, tag: &str, expected: &str) {
 
 #[test]
 fn pushing_aggregate_elements_through_a_mut_vec_parameter_is_linear() {
-    // A `push` loop on a `&mut Vec<(f64, f64, f64)>` parameter reached the
-    // generic `push` builtin, which rebuilt the whole vector on every call
-    // (`copy_with_capacity`), so 400k pushes took minutes instead of
-    // milliseconds. The bytecode compiler classified the receiver by its
-    // *reference* type (`&mut Vec<T>`), which failed the concrete-Vec test;
-    // only the flat scalar-tagged locals (Vec<i64> / Vec<f64> parameters)
-    // were still admitted, so aggregate-element vectors fell back to the
-    // copying builtin. Peeling the reference restores the in-place
-    // `Op::VecPush`, which grows via `Arc::make_mut` in amortized O(1).
+    // `out.push(..)` on a `&mut Vec<T>` parameter compiles to the in-place
+    // `Op::VecPush`, which grows the receiver through `Arc::make_mut` in
+    // amortized O(1). The compiler peels the `&mut` off the receiver type
+    // before the concrete-Vec checks, so aggregate-element vectors such as
+    // `Vec<(f64, f64, f64)>` take the same in-place path as flat
+    // scalar-tagged locals; 400k pushes complete well inside the deadline.
     let src = r#"
 fn fill(n: i64, out: &mut Vec<(f64, f64, f64)>) {
     for i in 0..n {
@@ -74,12 +73,10 @@ fn main() {
 
 #[test]
 fn pushing_through_an_explicit_deref_mut_vec_parameter_is_linear() {
-    // `(*out).push(..)` names the same place `out.push(..)` does, and
-    // `compile_method_call` already normalizes it that way. The statement
-    // in-place path ran before that normalization, so the explicit-deref
-    // form fell through to the copying builtin and stayed quadratic.
-    // Normalizing the receiver at the top of the in-place path keeps both
-    // spellings on `Op::VecPush`.
+    // The explicit-deref spelling `(*out).push(..)` names the same place
+    // `out.push(..)` does. The statement in-place path normalizes the
+    // receiver first, so both spellings compile to `Op::VecPush` and run
+    // in linear time.
     let src = r#"
 fn fill(n: i64, out: &mut Vec<(f64, f64, f64)>) {
     for i in 0..n {
