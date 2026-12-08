@@ -1516,16 +1516,30 @@ impl<'a> Builder<'a> {
                     return Some(self.lower_string_unwrap_or(opt, fallback, dest_ty, span));
                 }
                 // A carrier payload is boxed, so its helper loads the two words
-                // back and takes the option first.
-                let nested = self.is_result_or_option_adt(dest_ty);
-                let helper = if nested {
+                // back. A counted payload takes the helper the method form uses,
+                // whose answer holds a share apart from the fallback's. These
+                // helpers take the option first.
+                let helper = if self.is_result_or_option_adt(dest_ty) {
                     "gos_rt_result_unwrap_or_carrier"
+                } else if matches!(
+                    self.tcx.kind_of(dest_ty),
+                    gossamer_types::TyKind::HashMap { .. }
+                ) {
+                    "gos_rt_result_unwrap_or_map"
+                } else if matches!(
+                    self.tcx.kind_of(dest_ty),
+                    gossamer_types::TyKind::Vec(_) | gossamer_types::TyKind::Slice(_)
+                ) {
+                    "gos_rt_result_unwrap_or_vec"
+                } else if self.tcx.is_counted_node(dest_ty) {
+                    "gos_rt_result_unwrap_or_node"
                 } else if matches!(self.tcx.kind_of(dest_ty), gossamer_types::TyKind::Float(_)) {
                     "gos_rt_option_default_f64"
                 } else {
                     "gos_rt_option_default_i64"
                 };
-                let call_args = if nested {
+                let option_first = helper.starts_with("gos_rt_result_unwrap_or");
+                let call_args = if option_first {
                     vec![
                         Operand::Copy(Place::local(opt)),
                         Operand::Copy(Place::local(fallback)),
