@@ -9,6 +9,7 @@
 - A loop that makes a new `Vec` on every turn but hands it on only on its last turn now frees the others in compiled programs.
 - Calls with no arguments are now included when checking whether a loop's allocations can be freed together. A value kept by a function reached through such a call could be freed while still in use.
 - JSON handling takes serde_json 1.0.157's fixes for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+- `m.or_insert(k, v)` on a map whose values are enums with data, `Vec`s, or `Map`s no longer frees `v` when it stores it. Compiled programs could crash, or later read another value from the map in its place.
 
 ## 0.90.0 - No shared references, faster moves, main return checks, and a deadlock warning
 
