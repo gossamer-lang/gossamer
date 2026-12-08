@@ -130,6 +130,7 @@ pub(crate) enum RegionReject {
     DeferGoOrItem,
     StrandedChild,
     StaticRead,
+    GarbageCallee,
 }
 
 impl RegionReject {
@@ -159,6 +160,9 @@ impl RegionReject {
             Self::DeferGoOrItem => "body contains a defer, go, or nested item",
             Self::StaticRead => {
                 "body reads a static holding heap storage, whose copy lives outside region storage"
+            }
+            Self::GarbageCallee => {
+                "body calls a function that runs a loop allocating on every turn without a region of its own, whose temporaries would pile up in this region"
             }
             Self::StrandedChild => {
                 "body builds a value that keeps a runtime handle (a set, deque, channel, lock, or file) inside region storage, which the bulk free would never release"
@@ -646,6 +650,9 @@ impl<'a> LoopEligibility<'a> {
                     if summary.strands {
                         self.reject_at(RegionReject::StrandedChild, Some(path_text(segments)));
                     }
+                    if summary.loop_garbage {
+                        self.reject_at(RegionReject::GarbageCallee, Some(path_text(segments)));
+                    }
                     for (pos, (arg, origin)) in args.iter().zip(&origins).enumerate() {
                         if *origin == Origin::Outer
                             && !is_copy_ty(self.tcx, arg.ty)
@@ -719,6 +726,9 @@ impl<'a> LoopEligibility<'a> {
             }
             if summary.strands {
                 self.reject_at(RegionReject::StrandedChild, detail());
+            }
+            if summary.loop_garbage {
+                self.reject_at(RegionReject::GarbageCallee, detail());
             }
             let operands = std::iter::once((receiver, recv_origin))
                 .chain(args.iter().zip(origins.iter().copied()));

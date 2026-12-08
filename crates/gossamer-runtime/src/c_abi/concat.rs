@@ -60,12 +60,10 @@ pub unsafe extern "C" fn gos_rt_concat_str(s: *const c_char) {
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_concat_i64(n: i64) {
     ffi_entry!({
-        use std::io::Write;
-        // `Vec<u8>` is an `io::Write` sink, so the digits format straight
-        // into the buffer with no intermediate `String` allocation.
-        CONCAT_BUF.with(|b| {
-            let _ = write!(&mut *b.borrow_mut(), "{n}");
-        });
+        // `itoa` formats into a stack buffer, without the `fmt` machinery.
+        let mut digits = itoa::Buffer::new();
+        let text = digits.format(n);
+        CONCAT_BUF.with(|b| b.borrow_mut().extend_from_slice(text.as_bytes()));
     });
 }
 
@@ -77,10 +75,9 @@ pub extern "C" fn gos_rt_concat_i64(n: i64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_concat_u64(n: u64) {
     ffi_entry!({
-        use std::io::Write;
-        CONCAT_BUF.with(|b| {
-            let _ = write!(&mut *b.borrow_mut(), "{n}");
-        });
+        let mut digits = itoa::Buffer::new();
+        let text = digits.format(n);
+        CONCAT_BUF.with(|b| b.borrow_mut().extend_from_slice(text.as_bytes()));
     });
 }
 
@@ -104,11 +101,9 @@ pub fn wide_from_words(lo: u64, hi: u64) -> u128 {
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_concat_i128(lo: u64, hi: u64) {
     ffi_entry!({
-        use std::io::Write;
-        let n = wide_from_words(lo, hi) as i128;
-        CONCAT_BUF.with(|b| {
-            let _ = write!(&mut *b.borrow_mut(), "{n}");
-        });
+        let mut digits = itoa::Buffer::new();
+        let text = digits.format(wide_from_words(lo, hi) as i128);
+        CONCAT_BUF.with(|b| b.borrow_mut().extend_from_slice(text.as_bytes()));
     });
 }
 
@@ -116,11 +111,9 @@ pub extern "C" fn gos_rt_concat_i128(lo: u64, hi: u64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_concat_u128(lo: u64, hi: u64) {
     ffi_entry!({
-        use std::io::Write;
-        let n = wide_from_words(lo, hi);
-        CONCAT_BUF.with(|b| {
-            let _ = write!(&mut *b.borrow_mut(), "{n}");
-        });
+        let mut digits = itoa::Buffer::new();
+        let text = digits.format(wide_from_words(lo, hi));
+        CONCAT_BUF.with(|b| b.borrow_mut().extend_from_slice(text.as_bytes()));
     });
 }
 

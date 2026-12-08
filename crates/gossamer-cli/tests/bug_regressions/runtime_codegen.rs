@@ -2047,3 +2047,78 @@ fn map_counter_overflow_panics_at_the_value_width() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn destructured_vec_shared_and_returned_from_a_loop_stays_alive_across_tiers() {
+    let src = r"
+fn make(i: i64) -> Vec<u8> {
+    let mut v: Vec<u8> = #[]
+    for k in 0..10 {
+        v.push((48 + k + i) as% u8)
+    }
+    v
+}
+
+fn pair(i: i64) -> (i64, Vec<u8>) {
+    (i, make(i))
+}
+
+fn eat(b: Vec<u8>) -> i64 {
+    b.len()
+}
+
+fn next(i: i64) -> Option<Vec<u8>> {
+    let mut n = 0
+    loop {
+        let tag, msg = pair(i + n)
+        n += tag - tag + 1
+        if n == 1 {
+            n += eat(msg)
+        } else if n > 20 {
+            let payload = msg
+            return Some(payload)
+        }
+    }
+}
+
+fn main() {
+    let mut total: Vec<u8> = #[]
+    for i in 0..3 {
+        if let Some(c) = next(i) {
+            total.extend(c)
+        }
+    }
+    println(total.len())
+    println(total[29])
+}
+";
+    let expected = "30\n79\n";
+    let dir = fresh_dir("destructured_vec_shared_and_returned");
+    let path = write_source(&dir, "destructured_vec_shared_and_returned", src);
+
+    let vm = run_vm(&path);
+    assert_eq!(vm.2, Some(0), "vm stderr: {}", vm.1);
+    assert_eq!(vm.0, expected);
+
+    let jit = Command::new(gos_bin())
+        .arg("run")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gos run");
+    let jit = run_with_timeout(jit);
+    assert_eq!(jit.2, Some(0), "jit stderr: {}", jit.1);
+    assert_eq!(jit.0, expected);
+
+    for release in [false, true] {
+        let scratch = dir.join(if release { "release" } else { "debug" });
+        fs::create_dir_all(&scratch).unwrap();
+        let bin = build_native_with_flag(&path, &scratch, release).expect("native build");
+        let native = run_native(&bin);
+        assert_eq!(native.2, Some(0), "native stderr: {}", native.1);
+        assert_eq!(native.0, expected);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
