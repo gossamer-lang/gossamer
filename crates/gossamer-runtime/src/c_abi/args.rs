@@ -242,7 +242,6 @@ fn runtime_init() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         configure_allocator();
-        crate::start_memory_purger();
         // Install the main-thread stack-overflow guard. A `gos build`
         // binary's `@main` is a bare `extern "C" fn` called straight from
         // libc, so rustc's `lang_start` guard is bypassed; without this a
@@ -271,7 +270,6 @@ fn runtime_init() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         configure_allocator();
-        crate::start_memory_purger();
         // Install the main-thread stack-overflow guard (Windows: a vectored
         // exception handler). See the unix arm for why the AOT `@main`
         // entry needs this that rustc's `lang_start` would otherwise provide.

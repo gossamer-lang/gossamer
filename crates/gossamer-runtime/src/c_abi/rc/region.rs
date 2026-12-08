@@ -1020,7 +1020,7 @@ unsafe fn retire_after_delay(base: *mut u8) {
     expire_retiring(&mut pending, delay);
     pending.push((base as usize, std::time::Instant::now()));
     drop(pending);
-    crate::c_abi::vec::ensure_memory_purger(delay);
+    crate::c_abi::vec::ensure_memory_purger();
 }
 
 /// Returns to the kernel each retiring slab whose delay has passed.

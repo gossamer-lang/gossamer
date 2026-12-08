@@ -405,11 +405,15 @@ impl<'a> Builder<'a> {
         let declared_unwritable = !decl.mutable
             && (self.param_locals.contains(&source) || self.immutable_let_locals.contains(&source));
         // A `let mut` source the body never writes again after this point is
-        // as unwritable from here on.
-        let unwritten_from_here = self
-            .body_writes
-            .as_ref()
-            .is_some_and(|writes| !writes.written_after(&segment.name, init.span.end));
+        // as unwritable from here on, and owned the way an immutable `let`
+        // is. A binding a pattern took out of a tuple, a struct, or a variant
+        // is owned through the value it came from, so a copy of it stays a
+        // copy.
+        let unwritten_from_here = self.mutable_let_locals.contains(&source)
+            && self
+                .body_writes
+                .as_ref()
+                .is_some_and(|writes| !writes.written_after(&segment.name, init.span.end));
         reference_ok && (declared_unwritable || unwritten_from_here)
     }
 
@@ -685,8 +689,14 @@ impl<'a> Builder<'a> {
         match &stmt.kind {
             HirStmtKind::Let { pattern, ty, init } => {
                 let local = self.push_local(*ty, param_name(pattern), param_mutable(pattern));
-                if matches!(pattern.kind, HirPatKind::Binding { mutable: false, .. }) {
-                    self.immutable_let_locals.insert(local);
+                match pattern.kind {
+                    HirPatKind::Binding { mutable: false, .. } => {
+                        self.immutable_let_locals.insert(local);
+                    }
+                    HirPatKind::Binding { mutable: true, .. } => {
+                        self.mutable_let_locals.insert(local);
+                    }
+                    _ => {}
                 }
                 // NOTE: do NOT bind the name yet. `let x = expr`
                 // must evaluate `expr` in the *outer* scope so a

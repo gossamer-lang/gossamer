@@ -3953,9 +3953,11 @@ pub(crate) fn purge_mapped_buffers() {
 }
 
 /// Starts the thread that applies the allocator's purge delay to freed
-/// memory the program holds outside the allocator, unless one is running.
-pub(crate) fn ensure_memory_purger(delay: std::time::Duration) {
-    mapped::ensure_purger(delay);
+/// memory the program holds outside the allocator, unless one is running, and
+/// wakes it.
+pub(crate) fn ensure_memory_purger() {
+    mapped::ensure_purger();
+    mapped::wake_purger();
 }
 
 /// Byte size of `count` elements of `elem_bytes` each. A Vec whose

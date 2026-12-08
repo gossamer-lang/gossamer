@@ -2290,3 +2290,95 @@ fn main() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A loop inside a region calls a function whose own loop allocates on every
+/// turn without a region of its own. The region must not cover that call, or
+/// every turn's temporaries stay in it until it pops: 600,000 kilobyte
+/// vectors held at once.
+#[test]
+fn callee_loop_garbage_does_not_pile_up_in_a_caller_region() {
+    if !gnu_time_available() {
+        return;
+    }
+    let dir = env::temp_dir().join(format!("gos-loopgarbage-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("loopgarbage.gos");
+    std::fs::write(
+        &source,
+        "
+fn make(i: i64) -> Vec<u8> {
+    let mut v: Vec<u8> = #[]
+    for k in 0..1000 {
+        v.push((k + i) as% u8)
+    }
+    v
+}
+
+fn next(i: i64) -> Option<Vec<u8>> {
+    let mut n = 0
+    loop {
+        let msg = make(i + n)
+        n += 1
+        if n > 200000 {
+            return Some(msg)
+        }
+    }
+}
+
+fn main() {
+    let mut total = 0
+    for i in 0..3 {
+        if let Some(c) = next(i) {
+            total += c.len()
+        }
+    }
+    println(f\"total = {total}\")
+}
+",
+    )
+    .unwrap();
+
+    for release in [false, true] {
+        let mut cmd = Command::new(gos_bin());
+        cmd.arg("build");
+        if release {
+            cmd.arg("--release");
+        }
+        let build = cmd.arg(&source).output().expect("spawn gos build");
+        assert!(
+            build.status.success(),
+            "build failed (release={release}): {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let profile = if release { "release" } else { "debug" };
+        let bin = dir
+            .join("target")
+            .join(profile)
+            .join(format!("loopgarbage{}", std::env::consts::EXE_SUFFIX));
+        let out = Command::new("/usr/bin/time")
+            .arg("-v")
+            .arg(&bin)
+            .output()
+            .expect("spawn /usr/bin/time");
+        assert!(
+            out.status.success(),
+            "binary failed (release={release}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("total = 3000"),
+            "unexpected output: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let kb = parse_max_rss_kb(&stderr)
+            .unwrap_or_else(|| panic!("could not parse Maximum resident set size:\n{stderr}"));
+        let cap_kb = 64 * 1024;
+        assert!(
+            kb < cap_kb,
+            "RSS {kb} KiB exceeded {cap_kb} KiB cap (release={release}); a callee loop's \
+             temporaries piled up in the caller's region"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
