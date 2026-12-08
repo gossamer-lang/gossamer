@@ -1,0 +1,36 @@
+[package]
+name = "gossamer-mimalloc-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0 AND MIT"
+repository.workspace = true
+authors.workspace = true
+description = "mimalloc v3.4.5, built from source, with the bindings the Gossamer runtime calls."
+links = "mimalloc"
+build = "build.rs"
+
+# The C sources under `src/c` are mimalloc v3.4.5, MIT-licensed
+# (`src/c/LICENSE`), with one upstream change from v3.6.1 applied: 66383f06,
+# which counts Linux NUMA nodes from the nodes present.
+# The runtime names this crate `libmimalloc_sys`.
+[lib]
+name = "libmimalloc_sys"
+path = "src/lib.rs"
+
+# Every item is a foreign declaration, so the workspace's `unsafe_code`
+# denial does not apply here.
+[lints.rust]
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+
+[features]
+# mimalloc's internal checks (`MI_DEBUG=3`), for diagnosing heap corruption.
+debug = []
+
+[build-dependencies]
+cc = "1"
