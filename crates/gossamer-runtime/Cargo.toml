@@ -150,12 +150,8 @@ md-5 = { version = "0.10", default-features = false, features = ["std"] }
 aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
 blake3 = { version = "1", default-features = false, features = ["std"] }
-mimalloc = "0.1"
-# Direct handle on the same native lib `mimalloc` links, with the
-# `extended` bindings so the runtime can set `mi_option_purge_delay`
-# (return freed pages to the OS promptly - see `configure_allocator`),
-# and the `arena` bindings for the exclusive arena copy blobs live in.
-libmimalloc-sys = { version = "0.1", features = ["extended", "arena"] }
+# mimalloc, built from the sources the crate carries, as `libmimalloc_sys`.
+gossamer-mimalloc-sys = { workspace = true }
 # Resolves the return addresses the heap and CPU profilers sample, which
 # std has no API for. A panic trace walks the stack through
 # `std::backtrace`, whose symbolizer every binary already links.

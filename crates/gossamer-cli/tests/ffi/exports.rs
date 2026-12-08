@@ -447,6 +447,86 @@ fn the_shared_library_exports_only_the_exported_symbols() {
     );
 }
 
+/// Loads the shared library on a thread that calls into it and then ends,
+/// then calls it from a second thread. The allocator inside the library first
+/// runs on the loading thread, so the second thread's calls run after that
+/// thread's teardown.
+#[cfg(unix)]
+const LOAD_ON_A_THREAD: &str = r#"#include <dlfcn.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef int64_t (*remember_fn)(int32_t);
+static remember_fn remember;
+
+static void *load(void *path) {
+    void *lib = dlopen((const char *)path, RTLD_NOW);
+    if (lib == NULL) {
+        fprintf(stderr, "%s\n", dlerror());
+        return NULL;
+    }
+    remember = (remember_fn)dlsym(lib, "gx_remember");
+    remember(0);
+    return NULL;
+}
+
+static void *use(void *out) {
+    int64_t n = 0;
+    for (int i = 1; i <= 1000; i++) {
+        n = remember(i);
+    }
+    *(int64_t *)out = n;
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    pthread_t loader;
+    pthread_create(&loader, NULL, load, argv[1]);
+    pthread_join(loader, NULL);
+    if (remember == NULL) {
+        return 2;
+    }
+    int64_t n = 0;
+    pthread_t user;
+    pthread_create(&user, NULL, use, &n);
+    pthread_join(user, NULL);
+    printf("%lld\n", (long long)n);
+    return 0;
+}
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_shared_library_loaded_on_a_thread_that_ends_serves_later_threads() {
+    let (dir, artifacts) = build_library("thread_load");
+    let source = dir.join("load_on_a_thread.c");
+    std::fs::write(&source, LOAD_ON_A_THREAD).expect("write the host");
+    let exe = dir.join("load_on_a_thread");
+    let mut cmd = c_compiler();
+    cmd.arg(&source).arg("-o").arg(&exe).arg("-lpthread");
+    if cfg!(target_os = "linux") {
+        cmd.arg("-ldl");
+    }
+    let out = cmd.output().expect("run the C compiler");
+    assert!(
+        out.status.success(),
+        "compiling the host failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = Command::new(&exe)
+        .arg(artifacts.shared())
+        .output()
+        .expect("run the host");
+    assert!(
+        run.status.success(),
+        "the host failed ({:?}):\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "1002\n");
+}
+
 #[test]
 fn a_library_root_with_main_is_refused() {
     let dir = library(
