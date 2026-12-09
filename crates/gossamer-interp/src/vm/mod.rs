@@ -1517,6 +1517,20 @@ fn index_get_consume(base: &mut Value, raw: i64) -> RuntimeResult<Value> {
     }
 }
 
+impl Drop for Vm {
+    fn drop(&mut self) {
+        // The last `Vm` holding the program's globals ends the program: its
+        // statics go now, while the runtime they release into is alive, not
+        // during the thread's teardown. A static's `Drop` does not run at the
+        // end of a program on any tier, so the cleanups their release queues
+        // are dropped unrun.
+        if let Some(globals) = Arc::get_mut(&mut self.globals) {
+            globals.clear();
+            crate::stdlib_builtins::guard::discard_pending_cleanups();
+        }
+    }
+}
+
 impl Vm {
     /// Builds the `TypeName::method` global-table key for a nominal receiver.
     /// Keys are VM-owned: a workload that creates many short-lived VMs no

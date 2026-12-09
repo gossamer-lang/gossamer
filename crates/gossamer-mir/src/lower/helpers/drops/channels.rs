@@ -682,6 +682,7 @@ pub(crate) fn own_carrier_payloads(
     // of its own right after the read.
     let mut views: Vec<(usize, Site)> = Vec::new();
     let aliases = bare_copies(body);
+    let scope_bound_bindings = super::scope_bound_binding_flags(body);
     // `(carrier, block, stmt)`: an aggregate built at that statement took a
     // share of the carrier's payload.
     let mut aggregate_shares: Vec<(usize, usize, usize)> = Vec::new();
@@ -858,6 +859,9 @@ pub(crate) fn own_carrier_payloads(
                         let moves_table = *name == "gos_rt_result_payload"
                             && place.projection.is_empty()
                             && table_payload_kind(tcx, body.locals[dest].ty).is_some();
+                        // A binding whose type holds a cleanup lives to the end
+                        // of its block, so its payload's binding takes a share
+                        // of its own and the carrier keeps the one it has.
                         if idx == 0
                             && *name == "gos_rt_result_payload"
                             && !moves_table
@@ -867,7 +871,8 @@ pub(crate) fn own_carrier_payloads(
                                     && (aliases.sourced[p.local.0 as usize]
                                         || aliases.target[p.local.0 as usize]
                                         || aliases.extracted_twice[p.local.0 as usize]
-                                        || is_param(p.local.0 as usize)))
+                                        || is_param(p.local.0 as usize)
+                                        || scope_bound_bindings[p.local.0 as usize]))
                         {
                             continue;
                         }

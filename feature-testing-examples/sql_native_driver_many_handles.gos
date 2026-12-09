@@ -1,0 +1,199 @@
+// A SQL driver written in Gossamer, used through many handles at once.
+//
+// The standard library keeps a driver's connections, statements, and result
+// sets by handle between calls. This opens more connections than it keeps
+// them apart by, queries them from several goroutines at once, holds
+// transactions open on some, and closes a connection whose transaction is
+// still open, so every handle a call names must reach its own value. One
+// driver keeps plain values and one keeps shared handles (`impl Drop`), which
+// the standard library hands back by reference.
+
+use std::database::sql
+use std::errors
+
+struct TallyConn { id: i64, prepared: i64 }
+struct TallyStmt { conn: i64, serial: i64 }
+struct TallyRows { left: i64, conn: i64, serial: i64 }
+
+struct TallyDriver {}
+
+impl sql::Driver for TallyDriver {
+    type Conn = TallyConn
+    type Stmt = TallyStmt
+    type Rows = TallyRows
+
+    fn open(&self, url: String) -> Result<TallyConn, errors::Error> {
+        let id = url.strip_prefix("tally://").unwrap_or("0").to_i64().unwrap_or(0)
+        Ok(TallyConn { id: id, prepared: 0 })
+    }
+
+    fn prepare(&self, conn: &mut TallyConn, sql: String) -> Result<TallyStmt, errors::Error> {
+        conn.prepared += 1
+        Ok(TallyStmt { conn: conn.id, serial: conn.prepared })
+    }
+
+    fn execute(&self, stmt: &mut TallyStmt, params: Vec<sql::Value>) -> Result<sql::ExecResult, errors::Error> {
+        Ok(sql::ExecResult { rows_affected: stmt.serial })
+    }
+
+    fn query(&self, stmt: &mut TallyStmt, params: Vec<sql::Value>) -> Result<TallyRows, errors::Error> {
+        Ok(TallyRows { left: 2, conn: stmt.conn, serial: stmt.serial })
+    }
+
+    fn columns(&self, rows: TallyRows) -> Vec<String> {
+        #["conn", "serial"]
+    }
+
+    fn next_row(&self, rows: &mut TallyRows) -> Result<Option<Vec<sql::Value>>, errors::Error> {
+        if rows.left == 0 {
+            return Ok(None)
+        }
+        rows.left -= 1
+        Ok(Some(#[sql::Value::Int(rows.conn), sql::Value::Int(rows.serial)]))
+    }
+
+    fn begin(&self, conn: &mut TallyConn, iso: sql::IsolationLevel) -> Result<(), errors::Error> {
+        Ok(())
+    }
+
+    fn commit(&self, conn: &mut TallyConn) -> Result<(), errors::Error> {
+        Ok(())
+    }
+}
+
+struct SharedConn { id: i64 }
+struct SharedStmt { conn: i64, text: String }
+struct SharedRows { left: i64, conn: i64, width: i64 }
+
+impl Drop for SharedConn {
+    fn drop(&mut self) {}
+}
+
+impl Drop for SharedStmt {
+    fn drop(&mut self) {}
+}
+
+impl Drop for SharedRows {
+    fn drop(&mut self) {}
+}
+
+struct SharedDriver {}
+
+impl sql::Driver for SharedDriver {
+    type Conn = SharedConn
+    type Stmt = SharedStmt
+    type Rows = SharedRows
+
+    fn open(&self, url: String) -> Result<SharedConn, errors::Error> {
+        let id = url.strip_prefix("shared://").unwrap_or("0").to_i64().unwrap_or(0)
+        Ok(SharedConn { id: id })
+    }
+
+    fn prepare(&self, conn: &mut SharedConn, sql: String) -> Result<SharedStmt, errors::Error> {
+        Ok(SharedStmt { conn: conn.id, text: sql })
+    }
+
+    fn execute(&self, stmt: &mut SharedStmt, params: Vec<sql::Value>) -> Result<sql::ExecResult, errors::Error> {
+        Ok(sql::ExecResult { rows_affected: 1 })
+    }
+
+    fn query(&self, stmt: &mut SharedStmt, params: Vec<sql::Value>) -> Result<SharedRows, errors::Error> {
+        Ok(SharedRows { left: 3, conn: stmt.conn, width: stmt.text.len() })
+    }
+
+    fn columns(&self, rows: SharedRows) -> Vec<String> {
+        #["conn", "serial"]
+    }
+
+    fn next_row(&self, rows: &mut SharedRows) -> Result<Option<Vec<sql::Value>>, errors::Error> {
+        if rows.left == 0 {
+            return Ok(None)
+        }
+        rows.left -= 1
+        Ok(Some(#[sql::Value::Int(rows.conn), sql::Value::Int(rows.width)]))
+    }
+}
+
+// The sum of every row's two columns over `rounds` queries on `db`.
+fn tally(db: &mut sql::Conn, rounds: i64) -> Result<i64, errors::Error> {
+    let mut sum = 0
+    for _ in 0..rounds {
+        let mut rows = db.query("SELECT conn, serial", [])?
+        while let Some(row) = rows.next_row()? {
+            sum += row.get_i64("conn")? * 1000 + row.get_i64("serial")?
+        }
+    }
+    Ok(sum)
+}
+
+// Queries connections `first`, `first + step`, ... below `count` of `driver`.
+fn worker(driver: String, first: i64, step: i64, count: i64) -> Result<i64, errors::Error> {
+    let mut sum = 0
+    let mut i = first
+    while i < count {
+        let mut db = sql::open(driver, f"{driver}://{i}")?
+        sum += tally(&mut db, 3)?
+        db.close()?
+        i += step
+    }
+    Ok(sum)
+}
+
+fn concurrent(driver: String, count: i64) -> Result<i64, errors::Error> {
+    let mut total = 0
+    cohort {
+        let mut handles = #[]
+        for w in 0..8 {
+            handles.push(spawn(|| worker(driver, w, 8, count)))
+        }
+        for h in handles {
+            total += h.join()??
+        }
+    }?
+    Ok(total)
+}
+
+fn run() -> Result<(), errors::Error> {
+    sql::register_native("tally", TallyDriver {})
+    sql::register_native("shared", SharedDriver {})
+
+    // More connections open at once than the store keeps apart by.
+    let mut open: Vec<sql::Conn> = #[]
+    for i in 0..150 {
+        open.push(sql::open("tally", f"tally://{i}")?)
+    }
+    let mut sum = 0
+    for i in 0..150 {
+        sum += tally(&mut open[i], 2)?
+    }
+    println("150 open connections, 2 queries each: {}", sum)
+
+    // Transactions open on every tenth; one is closed while its transaction
+    // is open, and the rest commit.
+    let mut txs: Vec<sql::Tx> = #[]
+    for i in 0..15 {
+        txs.push(open[i * 10].begin()?)
+    }
+    open[0].close()?
+    let mut committed = 0
+    for i in 1..15 {
+        let n = txs[i].execute_params("UPDATE t", [])?
+        committed += n
+        txs[i].commit()?
+    }
+    println("14 transactions committed, rows affected {}", committed)
+    for i in 1..150 {
+        open[i].close()?
+    }
+
+    println("8 goroutines over 200 plain connections: {}", concurrent("tally", 200)?)
+    println("8 goroutines over 200 shared-handle connections: {}", concurrent("shared", 200)?)
+    Ok(())
+}
+
+fn main() {
+    match run() {
+        Ok(()) => println("done")
+        Err(e) => println("error: {}", e)
+    }
+}

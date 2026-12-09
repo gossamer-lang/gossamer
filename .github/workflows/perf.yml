@@ -254,6 +254,55 @@ jobs:
           path: .perf/
           include-hidden-files: true
 
+  release-tier:
+    name: Release tier (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, xcode-27, windows-latest]
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: 1.95.0
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/install-llvm
+
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: rustup set profile minimal
+      # A Linux release build links static musl, as users get it. Its
+      # C deps build against musl-gcc, which hosted runners lack.
+      - if: runner.os == 'Linux'
+        run: rustup target add x86_64-unknown-linux-musl
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          prefix-key: v1-release-tier
+
+      - name: Resolve cargo binary (shim guard)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Homebrew's rustup on $PATH stands in when ~/.cargo/bin has none.
+          rustup_bin="$HOME/.cargo/bin/rustup"
+          [ -x "$rustup_bin" ] || rustup_bin="$(command -v rustup)"
+          resolved_cargo="$("$rustup_bin" which cargo)"
+          echo "CARGO_BIN=$resolved_cargo" >> "$GITHUB_ENV"
+
+      # Its own job: the test builds `gos` in the test profile, a second
+      # full compile beside the release build the native timing needs.
+      - name: Assert release profile wins on a paired native workload
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$CARGO_BIN" test -p gossamer-cli --test release_perf -- --nocapture
+
   # Cross-platform native-binary perf gate. The `perf` job above only times
   # `gos run FILE` execution on Linux; this one builds a `gos build --release` native binary
   # on all three Tier-1 platforms and times it, so an allocator/codegen
@@ -304,12 +353,6 @@ jobs:
         shell: bash
         run: |
           "$CARGO_BIN" build --release -p gossamer-cli
-
-      - name: Assert release profile wins on a paired native workload
-        shell: bash
-        run: |
-          set -euo pipefail
-          "$CARGO_BIN" test --release -p gossamer-cli --test release_perf -- --nocapture
 
       - name: Build + time native binary
         shell: bash

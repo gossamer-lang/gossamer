@@ -6703,3 +6703,108 @@ fn a_type_that_contains_itself_cannot_be_built() {
         codes_of(good)
     );
 }
+
+#[test]
+fn a_diagnostic_names_a_std_type_the_way_the_program_spells_it() {
+    let checks = augmented_unit_checks(
+        "use std::database::sql\n\
+         fn main() {\n\
+             let v = sql::Value::int(1)\n\
+             let w: sql::Value = 1\n\
+             let level = sql::IsolationLevel::Snapshotted\n\
+             let n = sql::Value::Null.weight()\n\
+             let c = sql::open(1, 2)\n\
+             match sql::Value::Null {\n\
+                 sql::Value::Intt(x) => println(f\"{x}\")\n\
+                 _ => {}\n\
+             }\n\
+         }\n",
+    );
+    let rendered: Vec<_> = checks.fatal.iter().chain(checks.advisory.iter()).collect();
+    assert!(rendered.len() >= 5, "{rendered:?}");
+    for d in &rendered {
+        let mut texts = vec![d.title.clone()];
+        texts.extend(d.helps.iter().cloned());
+        texts.extend(d.notes.iter().cloned());
+        texts.extend(d.labels.iter().filter_map(|l| l.message.clone()));
+        texts.extend(
+            d.suggestions
+                .iter()
+                .flat_map(|s| [s.message.clone(), s.replacement.clone()]),
+        );
+        for text in texts {
+            assert!(
+                !text.contains("__gos_"),
+                "an internal name reached the reader: {text}"
+            );
+        }
+    }
+    assert!(
+        rendered
+            .iter()
+            .any(|d| d.helps.iter().any(|h| h.contains("`sql::Value::Int`"))),
+        "{rendered:?}"
+    );
+}
+
+#[test]
+fn a_drop_type_is_told_apart_from_a_same_named_type_of_another_module() {
+    let checks = augmented_unit_checks(
+        "mod ast {\n\
+             pub enum Stmt {\n\
+                 Select\n\
+                 Insert\n\
+             }\n\
+             pub struct Conn {\n\
+                 pub id: i64\n\
+             }\n\
+         }\n\
+         pub struct Stmt {\n\
+             src: String\n\
+         }\n\
+         impl Drop for Stmt {\n\
+             fn drop(&mut self) {}\n\
+         }\n\
+         struct Conn {\n\
+             id: i64\n\
+         }\n\
+         impl Drop for Conn {\n\
+             fn drop(&mut self) {}\n\
+         }\n\
+         fn main() {\n\
+             let s = Stmt { src: \"x\" }\n\
+             let kind = ast::Stmt::Select\n\
+             let other = ast::Conn { id: 1 }\n\
+             let copy = other.clone()\n\
+             println(f\"{s.src} {kind} {copy.id}\")\n\
+         }\n",
+    );
+    let codes: Vec<&str> = checks.fatal.iter().map(|d| d.code.0).collect();
+    assert!(codes.is_empty(), "{:?}", checks.fatal);
+
+    let refused = augmented_unit_checks(
+        "enum Shape {\n\
+             Round\n\
+         }\n\
+         impl Drop for Shape {\n\
+             fn drop(&mut self) {}\n\
+         }\n\
+         struct File {\n\
+             fd: i64\n\
+         }\n\
+         impl Drop for File {\n\
+             fn drop(&mut self) {}\n\
+         }\n\
+         fn main() {\n\
+             let f = File { fd: 3 }\n\
+             let g = f.clone()\n\
+             println(f\"{g.fd}\")\n\
+         }\n",
+    );
+    let codes: Vec<&str> = refused.fatal.iter().map(|d| d.code.0).collect();
+    assert!(
+        codes.contains(&"GT0145") && codes.contains(&"GT0146"),
+        "{:?}",
+        refused.fatal
+    );
+}

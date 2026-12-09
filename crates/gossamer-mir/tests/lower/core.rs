@@ -157,6 +157,55 @@ fn main() {
     );
 }
 
+/// A handler wrapped in middleware, or served over h2c, is marked shared
+/// before it is wrapped: the server runs it through the wrapper on a
+/// goroutine per connection, as it runs a handler it is handed directly.
+#[test]
+fn a_wrapped_handler_is_marked_shared_before_the_middleware_takes_it() {
+    for (call, taker) in [
+        (
+            "let _ = http::serve(\"127.0.0.1:8080\", middleware::request_id(App { name: \"app\" }))",
+            "gos_rt_middleware_new_kind",
+        ),
+        (
+            "let _ = http::serve(\"127.0.0.1:8080\", middleware::tag(App { name: \"app\" }))",
+            "gos_rt_middleware_new",
+        ),
+        (
+            "let _ = http::serve_h2c(\"127.0.0.1:8080\", App { name: \"app\" })",
+            "gos_rt_http2_bind_and_run_h2c",
+        ),
+    ] {
+        let source = format!(
+            r"
+use std::http
+use std::http::middleware
+
+struct App {{ name: String }}
+
+impl http::Handler for App {{
+    fn serve(&self, _r: http::Request) -> http::Response {{
+        http::Response::text(200, self.name)
+    }}
+}}
+
+fn main() {{
+    {call}
+}}
+"
+        );
+        let (bodies, _) = build(&source);
+        let body = bodies.iter().find(|body| body.name == "main").expect("body");
+        let names = call_symbol_names(body);
+        let marked = names.iter().position(|name| name == "gos_rt_aggr_mark_shared_children");
+        let taken = names.iter().position(|name| name == taker);
+        assert!(
+            matches!((marked, taken), (Some(m), Some(t)) if m < t),
+            "the handler is marked shared before {taker} takes it: {names:?}"
+        );
+    }
+}
+
 #[test]
 fn padded_integer_formatting_avoids_an_intermediate_string() {
     let (bodies, _) = build(

@@ -377,6 +377,8 @@ impl<'a> Builder<'a> {
     /// it through `gos_rt_middleware_serve`.
     fn lower_middleware_wrap(&mut self, inner_expr: &HirExpr, span: Span) -> Option<Local> {
         let inner_local = self.lower_expr(inner_expr)?;
+        // The server runs the wrapped handler on a goroutine per connection.
+        self.mark_handler_shared(inner_local, span);
         let inner_serve = match self.local_runtime_kind.get(&inner_local).copied() {
             Some("http::Middleware") => "gos_rt_middleware_serve".to_string(),
             _ => {
@@ -423,6 +425,8 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> Option<Local> {
         let inner_local = self.lower_expr(inner_expr)?;
+        // The server runs the wrapped handler on a goroutine per connection.
+        self.mark_handler_shared(inner_local, span);
         let inner_serve = self.middleware_inner_serve(inner_local)?;
         let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
         let string_ty = self.tcx.string_ty();
@@ -1095,9 +1099,13 @@ impl<'a> Builder<'a> {
                         TyKind::Adt { def, .. } => self.tcx.struct_field_tys(*def).is_some(),
                         _ => false,
                     };
-                    !bound.contains(local) && held_by_value && self.tcx.is_scope_bound(ty)
+                    !bound.contains(local)
+                        && !self.given_back_temps.contains(local)
+                        && held_by_value
+                        && self.tcx.is_scope_bound(ty)
                 })
                 .collect();
+            self.given_back_temps.extend(temps.iter().copied());
             for temp in temps {
                 let unit = self.tcx.unit();
                 let out = self.fresh(unit);

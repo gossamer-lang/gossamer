@@ -4269,19 +4269,40 @@ const __gos_sql_OP_COPY_OUT: i64 = 18
 const __gos_sql_OP_LISTEN: i64 = 19
 const __gos_sql_OP_UNLISTEN: i64 = 20
 const __gos_sql_OP_POLL_NOTIFICATION: i64 = 21
-fn __gos_sql_take<T>(cell: sync::MutexCell<Map<i64, T>>, k: i64) -> Option<T> {
+const __gos_sql_SHARDS: i64 = 64
+/// A driver's live connections, statements, or result sets by handle, spread
+/// over shards each with its own lock. A call on one handle locks and copies
+/// only its shard, so calls on different handles neither wait on each other
+/// nor pay for how many others are open.
+struct __gos_sql_Store<T> {
+    shards: Vec<sync::MutexCell<Map<i64, T>>>
+}
+fn __gos_sql_store<T>() -> __gos_sql_Store<T> {
+    let mut shards: Vec<sync::MutexCell<Map<i64, T>>> = #[]
+    for _ in 0..__gos_sql_SHARDS {
+        shards.push(sync::MutexCell::new({}))
+    }
+    __gos_sql_Store { shards: shards }
+}
+fn __gos_sql_shard<T>(store: __gos_sql_Store<T>, k: i64) -> sync::MutexCell<Map<i64, T>> {
+    store.shards[k.rem_euclid(__gos_sql_SHARDS)]
+}
+fn __gos_sql_take<T>(store: __gos_sql_Store<T>, k: i64) -> Option<T> {
     let mut out = None
-    cell.update(|mut m| {
+    __gos_sql_shard(store, k).update(|mut m| {
         out = m.remove(k)
         m
     })
     out
 }
-fn __gos_sql_put<T>(cell: sync::MutexCell<Map<i64, T>>, k: i64, v: T) -> () {
-    cell.update(|mut m| {
+fn __gos_sql_put<T>(store: __gos_sql_Store<T>, k: i64, v: T) -> () {
+    __gos_sql_shard(store, k).update(|mut m| {
         m[k] = v
         m
     })
+}
+fn __gos_sql_find<T>(store: __gos_sql_Store<T>, k: i64) -> Option<T> {
+    __gos_sql_shard(store, k).with(|m| m.get(k))
 }
 fn __gos_sql_native_fail(h: i64, e: errors::Error) -> i64 {
     __gos_sql_native_set_error(h, f"{e}")
@@ -4331,11 +4352,11 @@ fn __gos_sql_isolation(code: i64) -> __gos_sql_IsolationLevel {
 /// not hold up the others and a failed one leaves it in place.
 struct __gos_sql_Adapter<D: __gos_sql_Driver> {
     driver: D
-    conns: sync::MutexCell<Map<i64, D::Conn>>
-    stmts: sync::MutexCell<Map<i64, D::Stmt>>
-    rows: sync::MutexCell<Map<i64, D::Rows>>
-    tx_conns: sync::MutexCell<Map<i64, i64>>
-    rows_stmts: sync::MutexCell<Map<i64, D::Stmt>>
+    conns: __gos_sql_Store<D::Conn>
+    stmts: __gos_sql_Store<D::Stmt>
+    rows: __gos_sql_Store<D::Rows>
+    tx_conns: __gos_sql_Store<i64>
+    rows_stmts: __gos_sql_Store<D::Stmt>
 }
 impl<D: __gos_sql_Driver> __gos_sql_Adapter<D> {
     fn dispatch(&self, op: i64, h: i64) -> i64 {
@@ -4365,8 +4386,10 @@ impl<D: __gos_sql_Driver> __gos_sql_Adapter<D> {
     }
     fn close(&self, h: i64) -> i64 {
         let mut ended: Vec<i64> = #[]
-        for (tx, conn) in self.tx_conns.get() {
-            if conn == h { ended.push(tx) }
+        for shard in self.tx_conns.shards {
+            for (tx, conn) in shard.get() {
+                if conn == h { ended.push(tx) }
+            }
         }
         for tx in ended { let _ = __gos_sql_take(self.tx_conns, tx) }
         let Some(conn) = __gos_sql_take(self.conns, h) else { return 0 }
@@ -4466,7 +4489,7 @@ impl<D: __gos_sql_Driver> __gos_sql_Adapter<D> {
         }
     }
     fn tx_conn(&self, h: i64) -> Result<i64, errors::Error> {
-        match self.tx_conns.get().get(h) {
+        match __gos_sql_find(self.tx_conns, h) {
             Some(c) => Ok(c)
             None => Err(errors::new("transaction is finished"))
         }
@@ -4550,11 +4573,11 @@ impl<D: __gos_sql_Driver> __gos_sql_Adapter<D> {
 fn __gos_sql_register_native<D: __gos_sql_Driver>(name: String, driver: D) {
     let adapter = __gos_sql_Adapter {
         driver,
-        conns: sync::MutexCell::new({}),
-        stmts: sync::MutexCell::new({}),
-        rows: sync::MutexCell::new({}),
-        tx_conns: sync::MutexCell::new({}),
-        rows_stmts: sync::MutexCell::new({}),
+        conns: __gos_sql_store(),
+        stmts: __gos_sql_store(),
+        rows: __gos_sql_store(),
+        tx_conns: __gos_sql_store(),
+        rows_stmts: __gos_sql_store(),
     }
     __gos_sql_register_dispatch_raw(name, |op: i64, h: i64| adapter.dispatch(op, h))
 }

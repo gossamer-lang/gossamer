@@ -907,3 +907,38 @@ fn matched_aggregate_payload_results_keep_independent_container_storage() {
         "heap enum container copies: 20 visits, source unchanged\n"
     );
 }
+
+/// A program's statics go with the last `Vm` holding them, and a static's
+/// `Drop` does not run at the end of a program, so nothing their release
+/// queues is left on the thread for the next program to run.
+#[test]
+fn a_finished_programs_statics_leave_no_cleanup_on_the_thread() {
+    let source = r#"
+use std::sync::{AtomicI64, MutexCell}
+
+struct Folder: Drop {
+    opened: AtomicI64
+
+    fn drop(&mut self) {
+        println("folder closed")
+    }
+}
+
+static FOLDERS: MutexCell<Map<String, Folder>> = MutexCell::new({})
+
+fn main() {
+    FOLDERS.update(|mut m| {
+        m["a"] = Folder { opened: AtomicI64::new(1) }
+        m
+    })
+    println("done")
+}
+"#;
+    assert_eq!(run_program(source), "done\n");
+    let next = Vm::new();
+    CAPTURED.with(|cell| cell.borrow_mut().clear());
+    let prev = set_stdout_writer(capture_writer);
+    gossamer_interp::run_pending_cleanups(&next);
+    set_stdout_writer(prev);
+    assert_eq!(CAPTURED.with(|cell| cell.borrow().clone()), "");
+}
