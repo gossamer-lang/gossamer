@@ -333,6 +333,12 @@ fn container_belongs_elsewhere(body: &Body, tcx: &gossamer_types::TyCtxt, place:
     }
     match stored_origin(body, tcx, place.local) {
         (StoredOrigin::Captured, ..) => true,
+        // A closure may answer storage its environment keeps (a field getter
+        // answers a copy-on-write clone of the field), so its answer's elements
+        // are that environment's too.
+        (StoredOrigin::Fresh, chain, _) => chain
+            .last()
+            .is_some_and(|origin| answered_by_closure_value(body, *origin)),
         (StoredOrigin::Place, _, Some(source)) => {
             source
                 .projection
@@ -343,6 +349,17 @@ fn container_belongs_elsewhere(body: &Body, tcx: &gossamer_types::TyCtxt, place:
         }
         _ => false,
     }
+}
+
+/// Whether `local` is defined by a call through a closure value.
+fn answered_by_closure_value(body: &Body, local: Local) -> bool {
+    body.blocks.iter().any(|block| {
+        matches!(&block.terminator, Terminator::Call {
+            callee: Operand::Copy(_),
+            destination,
+            ..
+        } if destination.local == local && destination.projection.is_empty())
+    })
 }
 
 /// Which stores a statement makes of a whole local, as operand positions.
