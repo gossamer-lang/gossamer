@@ -2042,6 +2042,11 @@ pub const STD_FUNCTION_SIGNATURES: &[StdFunctionSignature] = &[
         signature: "fn serve<H>(addr: String, handler: H) -> Result<(), errors::Error>",
     },
     StdFunctionSignature {
+        module_path: "std::http::websocket",
+        name: "upgrade",
+        signature: "fn upgrade<H>(request: http::Request, handler: H) -> Result<http::Response, errors::Error>",
+    },
+    StdFunctionSignature {
         module_path: "std::io",
         name: "Copy",
         signature: "fn Copy(dst: io::Writer, src: io::Reader) -> i64",

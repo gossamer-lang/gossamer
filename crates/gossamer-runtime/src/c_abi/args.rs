@@ -231,7 +231,7 @@ fn configure_allocator() {
 #[unsafe(link_section = ".init_array")]
 static CONFIGURE_ALLOCATOR_CTOR: extern "C" fn() = {
     extern "C" fn configure_allocator_early() {
-        crate::init_process_allocator();
+        crate::configure_allocator_options();
     }
     configure_allocator_early
 };

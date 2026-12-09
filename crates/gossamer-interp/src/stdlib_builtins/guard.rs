@@ -33,8 +33,12 @@ struct VmGuard {
 impl Drop for VmGuard {
     fn drop(&mut self) {
         if let Some(cleanup) = self.cleanup.get_mut().take() {
-            PENDING.with(|queue| queue.borrow_mut().push(cleanup));
-            ANY_PENDING.with(|flag| flag.set(true));
+            // A thread whose queue is already gone is ending, with no program
+            // left on it to run the cleanup.
+            let queued = PENDING.try_with(|queue| queue.borrow_mut().push(cleanup));
+            if queued.is_ok() {
+                ANY_PENDING.with(|flag| flag.set(true));
+            }
         }
     }
 }
@@ -73,9 +77,11 @@ pub fn take_cleanup_fault() -> Option<RuntimeError> {
 pub fn discard_pending_cleanups() {
     // Taken out before it drops: a cleanup's environment may hold a guard
     // whose release queues another.
-    let stale = PENDING.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+    let Ok(stale) = PENDING.try_with(|queue| std::mem::take(&mut *queue.borrow_mut())) else {
+        return;
+    };
     drop(stale);
-    PENDING.with(|queue| queue.borrow_mut().clear());
+    let _ = PENDING.try_with(|queue| queue.borrow_mut().clear());
     ANY_PENDING.with(|flag| flag.set(false));
 }
 

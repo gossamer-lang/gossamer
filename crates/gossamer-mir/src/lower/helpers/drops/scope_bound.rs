@@ -212,6 +212,22 @@ pub(crate) fn release_scope_bound_bindings(body: &mut Body, tcx: &gossamer_types
     }
 }
 
+/// Per local, whether it is a binding whose type holds a cleanup: one a
+/// binding release marker names, which lives to the end of its block.
+pub(crate) fn scope_bound_binding_flags(body: &Body) -> Vec<bool> {
+    let mut flags = vec![false; body.locals.len()];
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if let Some((local, true)) = marker_of(stmt)
+                && let Some(flag) = flags.get_mut(local.0 as usize)
+            {
+                *flag = true;
+            }
+        }
+    }
+    flags
+}
+
 /// The local a release marker names, and whether it is a binding's.
 fn marker_of(stmt: &Statement) -> Option<(Local, bool)> {
     match &stmt.kind {

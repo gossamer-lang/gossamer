@@ -583,9 +583,9 @@ impl<'a> Builder<'a> {
     /// and have to count their shares atomically. The mark runs here, on the
     /// thread that built the handler, before any connection exists. A closure
     /// is its environment, a counted node; a struct handler marks its counted
-    /// fields; a runtime handler (a router, a middleware) marks what it holds
-    /// when the handler it wraps is registered.
-    fn mark_handler_shared(&mut self, handler_local: Local, span: Span) {
+    /// fields; a runtime handler (a router, a middleware) was marked when the
+    /// handler it wraps was registered with it.
+    pub(crate) fn mark_handler_shared(&mut self, handler_local: Local, span: Span) {
         let handler_ty = self.locals[handler_local.0 as usize].ty;
         if self
             .local_runtime_kind
@@ -706,6 +706,31 @@ impl<'a> Builder<'a> {
         Some(dest)
     }
 
+    /// `websocket::upgrade(request, handler)` - answers the `101` handshake
+    /// and offers the request's connection to the handler's
+    /// `handle(&self, ws)` method, passed as for [`Self::lower_websocket_serve`].
+    pub(crate) fn lower_websocket_upgrade(
+        &mut self,
+        request_expr: &HirExpr,
+        handler_expr: &HirExpr,
+        span: Span,
+    ) -> Option<Local> {
+        let request_local = self.lower_expr(request_expr)?;
+        let handler_local = self.lower_expr(handler_expr)?;
+        let fn_addr_local = self.handler_fn_addr_local(handler_local, "handle", span)?;
+        let result_ty = self.result_response_error_adt_ty();
+        let dest = self.terminate_handler_dispatch(
+            "gos_rt_ws_upgrade",
+            &[request_local],
+            handler_local,
+            fn_addr_local,
+            HandlerReturn::Unit,
+            result_ty,
+            span,
+        );
+        Some(dest)
+    }
+
     pub(crate) fn lower_http2_bind_and_run_h2c(
         &mut self,
         addr_expr: &HirExpr,
@@ -718,6 +743,7 @@ impl<'a> Builder<'a> {
         let handler_ty = self.locals[handler_local.0 as usize].ty;
         let handler_struct = self.struct_name_of(handler_ty)?;
         let serve_fn_name = self.handler_dispatch_symbol(format!("{handler_struct}::serve"));
+        self.mark_handler_shared(handler_local, span);
         let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
         let fn_addr_local = self.fresh(i64_ty);
         self.emit_assign(

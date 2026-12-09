@@ -509,6 +509,29 @@ fn resolve_redirect(base: &str, loc: &str) -> Option<String> {
     }
 }
 
+/// Reads `reader` to its end, refusing a body past `max_body_bytes`; `what`
+/// names the read in an I/O error.
+fn read_to_end_within<R: Read>(
+    reader: &mut R,
+    max_body_bytes: usize,
+    what: &str,
+) -> Result<Vec<u8>, NativeError> {
+    let mut payload = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut tmp)
+            .map_err(|e| NativeError::Io(format!("{what}: {e}")))?;
+        if n == 0 {
+            return Ok(payload);
+        }
+        if payload.len() + n > max_body_bytes {
+            return Err(NativeError::BodyTooLarge(payload.len() + n));
+        }
+        payload.extend_from_slice(&tmp[..n]);
+    }
+}
+
 fn read_response<R: Read>(
     reader: &mut R,
     max_body_bytes: usize,
@@ -565,23 +588,14 @@ fn read_response<R: Read>(
         }
     }
 
-    // Body.
-    let body = if chunked {
+    // RFC 9112 §6.3: a 1xx, 204, or 304 response ends at its header section,
+    // whatever its headers say.
+    let bodiless = status_u16 < 200 || status_u16 == 204 || status_u16 == 304;
+    let body = if bodiless {
+        Vec::new()
+    } else if chunked {
         let mut decoder = crate::http_chunked::ChunkedReader::new(&mut buf);
-        let mut payload = Vec::new();
-        let mut tmp = [0u8; 8192];
-        loop {
-            let n = decoder
-                .read(&mut tmp)
-                .map_err(|e| NativeError::Io(format!("read chunked: {e}")))?;
-            if n == 0 {
-                break;
-            }
-            if payload.len() + n > max_body_bytes {
-                return Err(NativeError::BodyTooLarge(payload.len() + n));
-            }
-            payload.extend_from_slice(&tmp[..n]);
-        }
+        let payload = read_to_end_within(&mut decoder, max_body_bytes, "read chunked")?;
         for (k, v) in &decoder.trailers {
             headers.insert(k, v);
         }
@@ -595,22 +609,8 @@ fn read_response<R: Read>(
             .map_err(|e| NativeError::Io(format!("read body: {e}")))?;
         payload
     } else {
-        // No length info - read until EOF or limit.
-        let mut payload = Vec::new();
-        let mut tmp = [0u8; 8192];
-        loop {
-            let n = buf
-                .read(&mut tmp)
-                .map_err(|e| NativeError::Io(format!("read body: {e}")))?;
-            if n == 0 {
-                break;
-            }
-            if payload.len() + n > max_body_bytes {
-                return Err(NativeError::BodyTooLarge(payload.len() + n));
-            }
-            payload.extend_from_slice(&tmp[..n]);
-        }
-        payload
+        // No length info: the body runs to the end of the stream.
+        read_to_end_within(&mut buf, max_body_bytes, "read body")?
     };
 
     Ok(NativeResponse {

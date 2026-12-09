@@ -1,0 +1,75 @@
+// Map values of every ownership kind under struct, tuple, `u64`, and `String`
+// keys: reads, walks, replacements, and `or_insert` answer the same values
+// on every tier.
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct K { a: i64 }
+
+struct R {
+    rows: Vec<i64>
+    name: String
+}
+
+fn label(n: i64) -> String { f"v{n}" }
+
+fn fallible(n: i64) -> Result<i64, String> {
+    if n % 2 == 0 { Ok(n) } else { Err(f"bad{n}") }
+}
+
+fn measure(x: Result<i64, String>) -> i64 {
+    match x {
+        Ok(v) => v
+        Err(e) => e.byte_len()
+    }
+}
+
+fn main() {
+    let mut names: Map<K, String> = {}
+    for n in 1..6 { names[K { a: n }] = label(n) }
+    names[K { a: 2 }] = label(20)
+    let mut got = 0
+    for n in 0..7 {
+        if let Some(v) = names.get(K { a: n }) { got += v.byte_len() }
+    }
+    let mut pairs = 0
+    for (k, v) in names { pairs += k.a + v.byte_len() }
+    println(f"struct-string {got} {pairs} {names.values().map(|v| v.byte_len()).sum()}")
+
+    let mut opts: Map<K, Option<i64>> = {}
+    for n in 1..6 { opts[K { a: n }] = if n % 2 == 0 { Some(n) } else { None } }
+    opts[K { a: 2 }] = Some(20)
+    let firsts = (1..6).map(|n| opts[K { a: n }].unwrap_or(-1)).collect()
+    println(f"struct-option {firsts}")
+
+    let mut tuples: Map<(i64, i64), i64> = {}
+    for n in 1..4 { tuples[(n, n * 2)] = n * 3 }
+    let entries = tuples.iter().collect()
+    println(f"tuple-key {tuples.iter().map(|p| p.0.0 + p.0.1 + p.1).sum()} {entries.len()}")
+
+    let mut rows: Map<u64, Vec<i64>> = {}
+    rows[18_446_744_073_709_551_615] = #[1, 2]
+    rows[3] = #[5]
+    for (k, v) in rows { println(f"u64-key {k} {v.len()} {v[0]}") }
+    println(f"u64-values {rows.values()[0].len()} {rows.values()[1][1]}")
+
+    let mut results: Map<i64, Result<i64, String>> = {}
+    for n in 1..4 { results[n] = fallible(n) }
+    println(f"result {measure(results[1])} {results.iter().map(|p| p.0 + measure(p.1)).sum()}")
+
+    let mut by_id: Map<i64, String> = {}
+    let first = by_id.or_insert(4, label(4))
+    let again = by_id.or_insert(4, label(9))
+    let mut by_name: Map<String, String> = {}
+    by_name["k"] = label(1)
+    println(f"or-insert {first} {again} {by_name.or_insert("k", label(2))} {by_name.or_insert("j", label(3))}")
+
+    let mut tables: Map<i64, Map<String, i64>> = {}
+    tables[2] = { "a": 2 }
+    let old = tables.insert(2, { "a": 7 })
+    println(f"insert-old {match old { Some(t) => t["a"], None => -1 }} {tables[2]["a"]}")
+
+    let mut records: Map<K, R> = {}
+    for n in 1..4 { records[K { a: n }] = R { rows: #[n, n], name: label(n) } }
+    let total = records.values().map(|r| r.rows.len() + r.name.byte_len()).sum()
+    println(f"struct-values {total} {records.values()[0].name}")
+}

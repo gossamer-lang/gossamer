@@ -492,6 +492,9 @@ pub fn map_value_owner_marker(
     }
     match tcx.kind_of(value) {
         TyKind::Vec(_) | TyKind::Slice(_) => return Some("gos_rt_map_set_vec_values"),
+        // A string value kept as a word (under a struct or enum key) is owned
+        // entry by entry; a map whose storage keeps strings itself ignores it.
+        TyKind::String => return Some("gos_rt_map_set_str_values"),
         // A table carries no reference count, so each entry owns a copy.
         TyKind::HashMap { .. } => return Some("gos_rt_map_set_map_values"),
         _ => {}

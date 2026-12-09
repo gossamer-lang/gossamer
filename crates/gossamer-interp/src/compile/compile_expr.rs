@@ -1637,6 +1637,28 @@ impl<'tcx> FnBuilder<'tcx> {
                 self.compile_place_store(receiver, vec_reg)?;
                 Ok(true)
             }
+            ("truncate", 1) => {
+                let Some((root, path)) = self.compile_place_path(receiver, 1)? else {
+                    return Ok(false);
+                };
+                let len = self.compile_expr(&args[0])?;
+                let idx = u16::try_from(self.wide_ops.len()).expect("wide_ops index overflow");
+                self.wide_ops
+                    .push(crate::bytecode::WideOp::PlaceVecTruncate { root, path, len });
+                self.emit(Op::Wide { idx });
+                Ok(true)
+            }
+            ("extend" | "extend_from_slice", 1) => {
+                let Some((root, path)) = self.compile_place_path(receiver, 1)? else {
+                    return Ok(false);
+                };
+                let items = self.compile_expr(&args[0])?;
+                let idx = u16::try_from(self.wide_ops.len()).expect("wide_ops index overflow");
+                self.wide_ops
+                    .push(crate::bytecode::WideOp::PlaceVecExtend { root, path, items });
+                self.emit(Op::Wide { idx });
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -1656,6 +1678,17 @@ impl<'tcx> FnBuilder<'tcx> {
         name: &Ident,
         args: &[HirExpr],
     ) -> RuntimeResult<bool> {
+        // `(*r).push(..)` names the place `r` refers to, as `r.push(..)` does
+        // - the same normalization `compile_method_call` applies. Unwrap the
+        // deref here so both spellings reach the in-place fast path below.
+        if let HirExprKind::Unary {
+            op: HirUnaryOp::Deref,
+            operand,
+        } = &receiver.kind
+            && matches!(self.tcx.kind(operand.ty), Some(TyKind::Ref { .. }))
+        {
+            return self.try_compile_inplace_vec_stmt(operand, name, args);
+        }
         if !matches!(receiver.kind, HirExprKind::Path { .. }) {
             return self.try_compile_inplace_vec_place_stmt(receiver, name, args);
         }
@@ -1670,11 +1703,19 @@ impl<'tcx> FnBuilder<'tcx> {
         // storage, and an unresolved `Var` receiver (e.g. `String::new()`)
         // can be any of them - those keep the generic dispatch, which
         // selects the right builtin by the runtime value's type.
-        if matches!(self.tcx.kind(receiver.ty), Some(TyKind::Array { .. })) {
+        //
+        // The receiver binding may be a `&mut` parameter (`out: &mut Vec<T>`):
+        // inside the callee the parameter register holds the Vec value itself,
+        // and the call site's write-back cell publishes it on return, so the
+        // in-place op applies exactly as it does to a local. Peel the
+        // reference so the shape behind it selects the concrete-Vec fast
+        // path.
+        let recv_ty = self.unwrap_ref(receiver.ty);
+        if matches!(self.tcx.kind(recv_ty), Some(TyKind::Array { .. })) {
             return Ok(false);
         }
-        let is_concrete_vec = matches!(self.tcx.kind(receiver.ty), Some(TyKind::Vec(_)));
-        if matches!(self.tcx.kind(receiver.ty), Some(TyKind::HashMap { .. })) {
+        let is_concrete_vec = matches!(self.tcx.kind(recv_ty), Some(TyKind::Vec(_)));
+        if matches!(self.tcx.kind(recv_ty), Some(TyKind::HashMap { .. })) {
             return Ok(false);
         }
         let target_reg = match self.lookup_local(&seg.name) {
@@ -1729,6 +1770,22 @@ impl<'tcx> FnBuilder<'tcx> {
                     receiver: target_reg,
                     len,
                     fill,
+                });
+                Ok(true)
+            }
+            ("truncate", 1) => {
+                let len = self.compile_expr(&args[0])?;
+                self.emit(Op::VecTruncate {
+                    receiver: target_reg,
+                    len,
+                });
+                Ok(true)
+            }
+            ("extend" | "extend_from_slice", 1) => {
+                let items = self.compile_expr(&args[0])?;
+                self.emit(Op::VecExtend {
+                    receiver: target_reg,
+                    items,
                 });
                 Ok(true)
             }

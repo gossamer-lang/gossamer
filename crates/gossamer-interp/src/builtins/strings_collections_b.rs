@@ -284,7 +284,7 @@ fn builtin_clear(args: &[Value]) -> RuntimeResult<Value> {
     }
 }
 
-fn builtin_extend(args: &[Value]) -> RuntimeResult<Value> {
+pub(crate) fn builtin_extend(args: &[Value]) -> RuntimeResult<Value> {
     match args.first() {
         Some(Value::Array(parts)) => {
             let mut owned = crate::value::copy_with_capacity(parts);
@@ -364,7 +364,7 @@ fn builtin_extend(args: &[Value]) -> RuntimeResult<Value> {
     }
 }
 
-fn builtin_truncate(args: &[Value]) -> RuntimeResult<Value> {
+pub(crate) fn builtin_truncate(args: &[Value]) -> RuntimeResult<Value> {
     let cap = match args.get(1) {
         Some(Value::Int(n)) if *n >= 0 => *n as usize,
         Some(Value::Int(_)) => {
@@ -1590,16 +1590,60 @@ fn builtin_testing_check_eq(args: &[Value]) -> RuntimeResult<Value> {
     // `{:?}` (Debug) wraps strings in quotes so a failing
     // `"foo "` vs `"foo"` (trailing space) is visible. Bare
     // `Display` would render them identically.
+    let left = debug_text(&left)?;
+    let right = debug_text(&right)?;
     observe_assertion(
         ok,
-        format!("check_eq: {message}{location}: left={left:?}, right={right:?}"),
+        format!("check_eq: {message}{location}: left={left}, right={right}"),
     );
     if ok {
         Ok(ok_variant(Value::Unit))
     } else {
-        Ok(err_variant(format!(
-            "{message}: left={left:?}, right={right:?}"
-        )))
+        Ok(err_variant(format!("{message}: left={left}, right={right}")))
+    }
+}
+
+/// `testing::check_eq` as HIR lowers it: the comparison's outcome and both
+/// operands already rendered with `{:?}`.
+pub(crate) fn builtin_testing_check_eq_outcome(args: &[Value]) -> RuntimeResult<Value> {
+    let equal = matches!(args.first(), Some(Value::Bool(true)));
+    let text = |i: usize| args.get(i).and_then(as_str).unwrap_or_default().to_string();
+    let message = args.get(1).and_then(as_str).unwrap_or("check_eq failed");
+    let (left, right) = (text(2), text(3));
+    let location = current_assertion_location()
+        .map(|s| format!(" at {s}"))
+        .unwrap_or_default();
+    observe_assertion(
+        equal,
+        format!("check_eq: {message}{location}: left={left}, right={right}"),
+    );
+    if equal {
+        Ok(ok_variant(Value::Unit))
+    } else {
+        Ok(err_variant(format!("{message}: left={left}, right={right}")))
+    }
+}
+
+/// `testing::check_ok` of an `Ok`, as HIR lowers it.
+pub(crate) fn builtin_testing_check_ok_passed(_args: &[Value]) -> RuntimeResult<Value> {
+    observe_assertion(true, String::new());
+    Ok(Value::Unit)
+}
+
+/// `testing::check_ok` of an `Err` whose payload rendered as `args[1]`, as
+/// HIR lowers it.
+pub(crate) fn builtin_testing_check_ok_failed(args: &[Value]) -> RuntimeResult<Value> {
+    let message = args.first().and_then(as_str).unwrap_or("check_ok failed");
+    let error = args.get(1).and_then(as_str).unwrap_or_default();
+    observe_assertion(false, format!("check_ok: {message}: {error}"));
+    Ok(err_variant(format!("{message}: {error}")))
+}
+
+/// A value as `{:?}` writes it.
+fn debug_text(value: &Value) -> RuntimeResult<String> {
+    match builtin_debug(std::slice::from_ref(value))? {
+        Value::String(text) => Ok(text.to_string()),
+        other => Ok(other.to_string()),
     }
 }
 

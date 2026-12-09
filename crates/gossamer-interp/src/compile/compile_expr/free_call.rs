@@ -1502,7 +1502,7 @@ impl<'tcx> FnBuilder<'tcx> {
             // type gives them; one declaring a `u64` / `usize` key orders
             // unsigned, which only the described copy can say.
             ("keys" | "values" | "iter" | "to_vec", 0) if self.is_keyed_container(ty) => {
-                crate::value::ordering_descriptor(self.tcx, ty)
+                crate::value::keyed_walk_descriptor(self.tcx, ty)
             }
             _ => None,
         }

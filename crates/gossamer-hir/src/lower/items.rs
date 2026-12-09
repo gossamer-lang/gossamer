@@ -254,18 +254,20 @@ impl Lowerer<'_> {
     /// the caller reads; the checker reports the undeclared spelling as a
     /// lint.
     ///
-    /// A wrapper the front end synthesized around an expression - the REPL's
-    /// per-input entry point, the binding-type probe - answers that
-    /// expression by construction, and its caller reads the value back
-    /// rather than the signature. A tail that already answers a unit has no
-    /// value to discard and keeps its place.
+    /// A wrapper the REPL synthesized around an expression (`__irepl_*`: the
+    /// per-input entry point, the binding-type probe) answers that expression
+    /// by construction, and its caller reads the value back rather than the
+    /// signature. Every other function, the standard library's synthesized
+    /// ones included, drops the value its signature does not answer. A tail
+    /// that already answers a unit has no value to discard and keeps its
+    /// place.
     fn discard_undeclared_tail(
         &mut self,
         name: &str,
         ret: Option<gossamer_types::Ty>,
         block: &mut HirBlock,
     ) {
-        if name.starts_with("__") {
+        if name.starts_with("__irepl_") {
             return;
         }
         let answers_unit =

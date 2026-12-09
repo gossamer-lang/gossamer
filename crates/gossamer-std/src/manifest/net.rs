@@ -108,7 +108,7 @@ pub const NET_URL: StdModule = StdModule {
         StdItem {
             name: "path_escape",
             kind: StdItemKind::Function,
-            doc: "Percent-encodes a URL path segment.",
+            doc: "Percent-encodes a URL path: spaces become `%20`, and `/`, `:`, and `@` stay, so a whole path keeps its segments. A value placed inside one segment also needs its `/` escaped (`.replace(\"/\", \"%2F\")`).",
         },
         StdItem {
             name: "path_unescape",

@@ -45,6 +45,11 @@ const COMPILED_VIA_SPECIAL_MECHANISM: &[&str] = &[
     // the call and hand the JSON to a wrapper over the template registry.
     "html::template::render",
     "text::template::render",
+    // `check_eq` and `check_ok` are rewritten in HIR so each operand is
+    // compared and rendered by its own type before an internal leaf records
+    // the outcome.
+    "testing::check_eq",
+    "testing::check_ok",
     // Directory walks and process runs answer real structs, so their spellings
     // are rewritten to injected Gossamer wrappers (`stdlib_wrappers.rs`) that
     // fold the `__gos_*_raw` leaf each tier implements, rather than matching a

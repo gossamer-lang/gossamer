@@ -597,8 +597,12 @@ pub const VM_NATIVE_EXEMPT: &[(&str, &str)] = &[
         "the VM implements `net::TcpListener` / `TcpStream` in `stdlib_builtins/net.rs`",
     ),
     (
-        "gos_rt_testing_check_eq_i64",
-        "the VM records `testing::check_eq` through its testing builtins",
+        "gos_rt_test_*",
+        "the VM keeps the test tally in `builtins/runtime_state.rs`",
+    ),
+    (
+        "gos_rt_testing_*",
+        "the VM records `testing::check*` through its testing builtins",
     ),
     (
         "gos_rt_tuple_*",

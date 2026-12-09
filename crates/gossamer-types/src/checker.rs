@@ -560,6 +560,8 @@ const RESULT_METHODS: &[&str] = &[
     "unwrap_or",
     "unwrap_or_else",
     "expect",
+    "unwrap_err",
+    "expect_err",
     "map",
     "map_err",
     "and_then",
@@ -5682,6 +5684,7 @@ mod deferred;
 mod discarded_values;
 mod foreign;
 mod guards;
+pub(crate) use discarded_values::JSON_SET;
 pub(crate) use guards::GUARD_TYPE;
 mod hash_keys;
 mod inhabited;

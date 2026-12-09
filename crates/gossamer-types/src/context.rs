@@ -2226,19 +2226,13 @@ impl TyCtxt {
         ) {
             return false;
         }
-        // Opaque runtime-handle / heap-blob stdlib structs -
-        // `http::ResponseStream` (`u32::MAX - 4`) and `http::Response`
-        // (`- 5`). Each is a plain `Box`
-        // handle with no RC header, so `gos_rt_rc_release` on the whole
-        // local reads a non-existent header and corrupts the heap. They are
-        // never reference-counted: handle locals leak (process-teardown
-        // reclaim) exactly like `http::Client` / SQL handles. (`u32::MAX`
-        // Result / `- 1` Option already returned above; `- 6` Weak stays
-        // RC-managed via the weak helpers.)
+        // `http::ResponseStream` (`u32::MAX - 4`) is a heap blob with no RC
+        // header, so `gos_rt_rc_release` on it would read a header that is not
+        // there. (`u32::MAX` Result / `- 1` Option already returned above;
+        // `- 6` Weak stays RC-managed via the weak helpers.)
         if matches!(
             self.kind(ty),
-            Some(TyKind::Adt { def, .. })
-                if (u32::MAX - 5..=u32::MAX - 4).contains(&def.local)
+            Some(TyKind::Adt { def, .. }) if def.local == u32::MAX - 4
         ) {
             return false;
         }
@@ -2323,7 +2317,8 @@ impl TyCtxt {
 
     /// Returns true when `ty` is a stdlib handle the runtime allocates as a
     /// counted node and frees with its last share: a channel's `Sender` and
-    /// `Receiver`, a `JoinHandle`, `context::Context` (sentinel offset 11),
+    /// `Receiver`, a `JoinHandle`, `http::Response` (sentinel offset 5),
+    /// `context::Context` (11),
     /// the sockets `net::TcpStream` through `net::UnixListener` (12 to 16),
     /// `bytes::Builder` (27), `sync::Map` (34),
     /// `sync::RwLock` (35), `rand::Rng` (42), `fs::File` (44),
@@ -2339,7 +2334,7 @@ impl TyCtxt {
             Some(TyKind::Adt { def, .. }) => {
                 matches!(
                     u32::MAX - def.local,
-                    11..=16 | 26 | 27 | 34 | 35 | 42 | 44..=46 | 49 | 50..=57 | 62..=64
+                    5 | 11..=16 | 26 | 27 | 34 | 35 | 42 | 44..=46 | 49 | 50..=57 | 62..=64
                 )
             }
             _ => false,

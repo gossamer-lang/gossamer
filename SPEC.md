@@ -2497,6 +2497,14 @@ my-project/
 
 - The entry file (`src/main.gos`, or `src/lib.gos` for a library) is the
   project's root module.
+- A package may declare programs beside its library, each in a `[[bin]]`
+  table: `name`, and `path`, which defaults to `src/bin/<name>.gos`. Each
+  program is a root of its own: it reaches the package's library by the
+  library's name (`use kit`), and the other sources of its directory are its
+  modules, except another program's entry. `gos build` builds every program
+  into `target/{debug,release}/<name>`, `gos run --bin <name>` runs one (a
+  package with one program needs no flag), and `gos check` and `gos test`
+  cover each.
 - Every other `.gos` file directly in `src/` is a module of its own,
   named after the file: `src/math.gos` is `math`. Its items are reached
   from the root and from other files through a path or a `use`, never by
@@ -3841,7 +3849,9 @@ differences have a Stable contract.
   one-character string), `json::Value`, `Vec<T>`, `[T; N]` (exactly `N`
   elements), tuples (exactly their arity), `Option<T>`, `Map<String, V>`, and
   structs and enums of those, generic ones included (`Page<Item>`). A type
-  holding anything else is GT0124; a type parameter is GP0039. A `let` that
+  holding anything else is GT0124; a type parameter is GP0039, except in a
+  free function whose generic parameters are all types, which is
+  specialised per call site (below). A `let` that
   declares its type supplies the turbofish of `from_json` and
   `json::from_value` (`let w: Weather = json::from_value(v)?`).
 - Decoding ignores members a struct does not declare. A missing `Option`
@@ -3861,7 +3871,16 @@ differences have a Stable contract.
   `json::to_value(value)` answers the `json::Value` the text reads as.
   Each encoder writes through a walk generated for the value's concrete
   type, so an encode of a value whose type is, or holds, a type parameter of
-  the enclosing function is GT0126; encode where the type is concrete.
+  the enclosing function is GT0126; encode where the type is concrete, or
+  name the parameter, `json::encode::<T>(v)`.
+- A free function whose generic parameters are all types, and whose body
+  codes one of them through a typed serde turbofish (`json::decode::<T>`,
+  `json::encode::<T>`, `json::from_value::<T>`, and the YAML and TOML forms),
+  or calls another such function with one, is specialised per call site:
+  each call names every type in order (`decode::<User>(text)`,
+  `convert::<Order, Receipt>(text, f)`, in any module or package) and runs a
+  copy made for that list of types. A call without the turbofish is
+  GR0023.
 - YAML and TOML: `yaml::parse` / `toml::parse` answer a `json::Value`,
   `yaml::encode` / `toml::encode` write one, `yaml::parse_all` /
   `yaml::encode_all` read and write a multi-document stream, and
@@ -4487,7 +4506,13 @@ otherwise it is a compile error. `typeInfo::<T>()` reflects a type's shape
 at compile time as `[(String, String)]` - a named struct's fields, a tuple
 struct's positions, or an enum's variants and payloads, with the arguments
 substituted in for a generic instantiation - so a `comptime fn` can
-generate per-type code. A type with nothing to reflect is `GR0012`. The
+generate per-type code. A type with nothing to reflect is `GR0012`. A free
+function whose generic parameters are all types and that reflects one of them
+is specialised per call site, each call naming every type in a turbofish; a
+`comptime` region inside it folds
+into the function's one source text, so a region whose result differs between
+its instantiations is an error, while a `for` over `typeInfo::<T>()` unrolls
+per instantiation. The
 `regex::compile` / `sql::statement` calls check a literal argument while
 the program is parsed, failing the build on a pattern that does not compile
 (`GP0057`) or a malformed statement (`GP0058`), and answer the checked value:
@@ -4654,7 +4679,9 @@ package sources, and legacy build artifacts.
 - `gos remove ID` - remove a dependency entry.
 - `gos build` - compile the current project.
 - `gos run` - run the current project on the VM; `--native` builds and runs its native executable.
-- `gos test` - run the project's tests.
+- `gos test` - run the project's tests on the VM; `--native` builds each unit's
+  tests and doc tests into one native executable and runs them from it, each
+  test in a goroutine of its own, with the same report.
 - `gos fetch` - resolve and download (but do not build) all deps.
 - `gos update` - update deps within their declared ranges.
 - `gos tidy` - parse project sources, remove direct project dependencies not

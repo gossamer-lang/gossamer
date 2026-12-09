@@ -98,6 +98,7 @@ fn request_accessor_returns_path() {
         context: gossamer_std::context::Context::background(),
         trailers: None,
         peer_addr: String::new(),
+        upgrade: None,
     };
     assert_eq!(req.path(), "/a/b");
 }

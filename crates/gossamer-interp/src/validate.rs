@@ -949,6 +949,14 @@ pub(crate) fn validate_chunk(chunk: &FnChunk) -> Result<(), ValidationError> {
                 check_v(op_idx, len)?;
                 check_v(op_idx, fill)?;
             }
+            Op::VecTruncate { receiver, len } => {
+                check_v(op_idx, receiver)?;
+                check_v(op_idx, len)?;
+            }
+            Op::VecExtend { receiver, items } => {
+                check_v(op_idx, receiver)?;
+                check_v(op_idx, items)?;
+            }
             Op::StrAppend { receiver, value }
             | Op::StrPush {
                 receiver, value, ..
@@ -2207,6 +2215,8 @@ pub(crate) fn register_effects(
             len,
             fill,
         } => effect.v_reads.extend([receiver, len, fill]),
+        Op::VecTruncate { receiver, len } => effect.v_reads.extend([receiver, len]),
+        Op::VecExtend { receiver, items } => effect.v_reads.extend([receiver, items]),
         Op::StrConcatI64 {
             dst,
             prefix,
@@ -2550,6 +2560,14 @@ pub(crate) fn register_effects(
                 effect.v_reads.extend([*root, *len, *fill]);
                 effect.v_reads.extend(place_index_regs(path));
             }
+            WideOp::PlaceVecTruncate { root, path, len } => {
+                effect.v_reads.extend([*root, *len]);
+                effect.v_reads.extend(place_index_regs(path));
+            }
+            WideOp::PlaceVecExtend { root, path, items } => {
+                effect.v_reads.extend([*root, *items]);
+                effect.v_reads.extend(place_index_regs(path));
+            }
         },
         Op::ClearRegs { start, count } => add_v_span(&mut effect.v_clears, start, count),
     }
@@ -2585,6 +2603,8 @@ fn validate_wide_op(
         // Checked above.
         WideOp::PlaceSet { .. }
         | WideOp::PlaceVecResize { .. }
+        | WideOp::PlaceVecTruncate { .. }
+        | WideOp::PlaceVecExtend { .. }
         | WideOp::PlaceVecPush { .. }
         | WideOp::PlaceVecPop { .. }
         | WideOp::PlaceVecSwap { .. }
@@ -2692,6 +2712,8 @@ fn validate_place_wide_op(
             len,
             fill,
         } => (vec![*root, *len, *fill], path),
+        WideOp::PlaceVecTruncate { root, path, len } => (vec![*root, *len], path),
+        WideOp::PlaceVecExtend { root, path, items } => (vec![*root, *items], path),
         WideOp::PlaceVecPush { root, path, value } => (vec![*root, *value], path),
         WideOp::PlaceVecPop { dst, root, path } => (vec![*dst, *root], path),
         WideOp::PlaceVecSwap { root, path, a, b } => (vec![*root, *a, *b], path),

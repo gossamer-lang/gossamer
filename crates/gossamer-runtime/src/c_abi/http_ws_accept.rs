@@ -133,14 +133,14 @@ pub unsafe extern "C" fn gos_rt_ws_accept(req: *const GosHttpRequest) -> i128 {
             ("connection".to_string(), "Upgrade".to_string()),
             ("sec-websocket-accept".to_string(), token),
         ];
-        let resp = Box::into_raw(Box::new(GosHttpResponse {
+        let resp = crate::c_abi::http_client::response_handle(GosHttpResponse {
             status: 101,
             body: SyncRawPtr::new(alloc_cstring(b"")),
             headers,
             body_bytes: Some(Vec::new()),
             content_type: std::borrow::Cow::Borrowed(""),
             stream_handle: -1,
-        }));
+        });
         crate::c_abi::result::pack_result(0, resp as i64)
     })
 }

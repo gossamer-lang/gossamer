@@ -161,64 +161,45 @@ pub fn set_http_max_requests(n: u64) {
     HTTP_MAX_REQUESTS_OVERRIDE.store(n, Ordering::SeqCst);
 }
 
-thread_local! {
-    /// Per-thread counters and messages tracked by `testing::check*`
-    /// builtins; `gos test` resets them around each `#[test]` call
-    /// so assertions that fire without being `?`-propagated still
-    /// register as failures.
-    static TEST_TALLY: std::cell::RefCell<TestTally> =
-        const { std::cell::RefCell::new(TestTally::new()) };
-}
+/// Snapshot of `testing::check*` outcomes for the current test, kept by the
+/// runtime so compiled and bytecode frames count into one tally.
+pub use gossamer_runtime::c_abi::testing::TestTally;
 
-/// Snapshot of `testing::check*` outcomes for the current test.
-#[derive(Debug, Clone, Default)]
-pub struct TestTally {
-    /// Total `check*` calls observed since the last reset.
-    pub assertions: u32,
-    /// Subset of those that returned `Err`.
-    pub failures: u32,
-    /// First failure message, if any; later failures are still
-    /// counted but not recorded, on the assumption that the first is
-    /// usually the root cause.
-    pub first_failure: Option<String>,
-}
-
-impl TestTally {
-    /// Returns an empty tally.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            assertions: 0,
-            failures: 0,
-            first_failure: None,
-        }
-    }
-
-    fn observe(&mut self, ok: bool, message: impl Into<String>) {
-        self.assertions += 1;
-        if !ok {
-            self.failures += 1;
-            if self.first_failure.is_none() {
-                self.first_failure = Some(message.into());
-            }
-        }
-    }
-}
-
-/// Resets the current thread's test tally. Call this immediately
-/// before invoking a test function.
+/// Starts the current thread on a fresh test tally. Call this immediately
+/// before invoking a test function; a goroutine an earlier test left running
+/// keeps counting into that test's tally.
 pub fn reset_test_tally() {
-    TEST_TALLY.with(|cell| *cell.borrow_mut() = TestTally::new());
+    gossamer_runtime::c_abi::testing::begin_test_tally();
 }
 
-/// Returns a snapshot of the tally accumulated since the last reset.
+/// Returns the tally accumulated since the last reset or take, and starts
+/// it over.
 #[must_use]
 pub fn take_test_tally() -> TestTally {
-    TEST_TALLY.with(|cell| cell.replace(TestTally::new()))
+    gossamer_runtime::c_abi::testing::take_test_tally()
+}
+
+/// Counts an `assert` that held, in a test build only, as the compiled tiers
+/// do.
+fn note_held_assertion(name: &str) {
+    if gossamer_ast::cfg::test_cfg_enabled() {
+        observe_assertion(true, name.to_string());
+    }
+}
+
+/// `__gos_test_take_tally()`: the assertions, recorded failures, and first
+/// failure message (`""` when none) since the last take, which starts over.
+fn builtin_test_take_tally(_args: &[Value]) -> RuntimeResult<Value> {
+    let tally = take_test_tally();
+    Ok(Value::Tuple(Arc::from(vec![
+        Value::Int(i64::from(tally.assertions)),
+        Value::Int(i64::from(tally.failures)),
+        Value::String(SmolStr::from(tally.first_failure.unwrap_or_default())),
+    ])))
 }
 
 fn observe_assertion(ok: bool, message: String) {
-    TEST_TALLY.with(|cell| cell.borrow_mut().observe(ok, message));
+    gossamer_runtime::c_abi::testing::observe_assertion(ok, || message);
 }
 
 thread_local! {

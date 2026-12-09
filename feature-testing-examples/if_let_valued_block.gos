@@ -1,0 +1,30 @@
+// An `if let` with no final `else` whose block ends in a value drops the
+// value, as an `if` without `else` does: the chain answers `()`. Covers a
+// bare `if let`, a let-chain with a boolean clause, an `else if` with no
+// final `else`, an `else if let`, and a dropped heap value.
+
+fn bump(tag: String, n: i64) -> i64 {
+    println(f"{tag} {n}")
+    n + 1
+}
+
+fn shout(s: String) -> String {
+    s.to_uppercase() + "!"
+}
+
+fn main() {
+    let some: Option<i64> = Some(2)
+    let none: Option<i64> = None
+    let name: Option<String> = Some("wings")
+
+    if true { bump("if", 0) }
+    if let Some(n) = some { bump("if let", n) }
+    if let Some(n) = none { bump("never", n) }
+    if let Some(n) = some && n > 1 { bump("chain", n) }
+    if let Some(n) = some && n > 5 { bump("never", n) }
+    if let Some(n) = none { bump("never", n) } else if some.is_some() { bump("else if", 7) }
+    if let Some(n) = none { bump("never", n) } else if let Some(m) = some { bump("else if let", m) }
+    if let Some(s) = name { shout(s) }
+    if let Some(s) = name && s.len() > 3 { shout(s) }
+    println("done")
+}

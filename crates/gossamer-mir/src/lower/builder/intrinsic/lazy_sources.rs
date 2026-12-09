@@ -98,6 +98,26 @@ impl<'a> Builder<'a> {
         };
         let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
         let str_ty = self.tcx.string_ty();
+        // A content-keyed map whose values are boxed (an aggregate, or a
+        // two-word carrier) walks the pairs `m.iter()` builds: each value is
+        // copied out of its box into a pair the loop owns. A lookup per key
+        // would answer the box's address in place of the value.
+        if let Some((key, value)) = self.hash_map_kv_tys(recv_ty)
+            && (self.map_value_is_boxed_aggregate(value) || self.map_value_is_carrier(recv_ty))
+            && (self.is_aggregate_key(key)
+                || (self.struct_name_of(key).is_none() && self.ensure_enum_eq_desc(key).is_some()))
+        {
+            let pairs = self.materialize_hashmap_entries(receiver, recv_ty, span)?;
+            let pair_ty = self.tcx.intern(TyKind::Tuple(vec![key, value]));
+            return self.lower_for_vec_over_local(
+                pairs,
+                pair_ty,
+                for_loop.loop_pat,
+                for_loop.body,
+                span,
+                false,
+            );
+        }
         // An aggregate-keyed map stores its keys as flat content bytes under a
         // slot descriptor, so the snapshot rebuilds each key and the entry
         // lookup goes through the same content-keyed helper the inserts used.
@@ -147,27 +167,25 @@ impl<'a> Builder<'a> {
         let (key_ty, val_ty, keys_helper, get_or_helper) = {
             let key_kind = self.hash_map_key_kind(recv_ty);
             let value_kind = self.hash_map_value_kind(recv_ty);
+            // A scalar key binds as the type the map declares, which decides
+            // how it renders and compares (`u64` unsigned, `char` as text).
             let key_ty = match key_kind {
                 Some(MapKeyKind::String) => str_ty,
-                _ => i64_ty,
+                _ => self.hash_map_kv_tys(recv_ty).map_or(i64_ty, |(key, _)| key),
             };
             let val_ty = match value_kind {
                 Some(MapValueKind::String) => str_ty,
-                // A struct value is stored as a boxed pointer; bind `v`
-                // as a reference (a single box-pointer word) so field
-                // access derefs the box. Typing the binding as the
-                // by-value struct makes the drop pass treat the blob
-                // pointer as an inline struct and release its RC fields
-                // — a use-after-free (and on Windows a misaligned-RC
-                // crash) once the map's own share is later released.
-                // Non-struct aggregates keep the value type. Mirrors the
-                // `for v in m.values()` binding in
-                // [`try_lower_for_hashmap_iter`]'s sibling in ctrl.rs.
+                // A boxed value (a struct, tuple, fixed array, or enum stored
+                // by value) is stored as the box's address; bind `v` as a
+                // reference (a single box-pointer word) so a read derefs the
+                // box. Typed as the value itself, the drop pass would treat
+                // the box pointer as the value's own words and release its
+                // counted fields while the map still holds them.
                 Some(MapValueKind::Other) => {
                     let value_struct = self
                         .hash_map_kv_tys(recv_ty)
                         .map(|(_, v)| v)
-                        .filter(|v| self.struct_name_of(*v).is_some());
+                        .filter(|v| self.map_value_is_boxed_aggregate(*v));
                     match value_struct {
                         Some(v) => self.tcx.intern(TyKind::Ref {
                             mutability: gossamer_types::Mutbl::Not,
@@ -264,7 +282,10 @@ impl<'a> Builder<'a> {
             );
             entries
         } else {
-            let keys_vec_ty = self.tcx.intern(TyKind::Vec(key_ty));
+            // The runtime answers each scalar key as a word, which is
+            // converted to the declared key type as it is read.
+            let word_key_ty = if key_ty == str_ty { str_ty } else { i64_ty };
+            let keys_vec_ty = self.tcx.intern(TyKind::Vec(word_key_ty));
             let keys_vec = self.fresh(keys_vec_ty);
             let after_keys = self.new_block(span);
             self.terminate(Terminator::Call {
@@ -347,16 +368,29 @@ impl<'a> Builder<'a> {
             Rvalue::Use(Operand::Const(ConstValue::Int(0))),
             span,
         );
+        let key_word = if key_ty == str_ty || key_ty == i64_ty {
+            key_local
+        } else {
+            self.fresh(i64_ty)
+        };
         self.terminate(Terminator::Call {
             callee: Operand::Const(ConstValue::Str("gos_load".to_string())),
             args: vec![
                 Operand::Copy(Place::local(ptr_local)),
                 Operand::Copy(Place::local(zero_off)),
             ],
-            destination: Place::local(key_local),
+            destination: Place::local(key_word),
             target: Some(after_load),
         });
         self.set_current(after_load);
+        if key_word != key_local {
+            let key = self.emit_scalar_from_word(key_word, key_ty, span);
+            self.emit_assign(
+                Place::local(key_local),
+                Rvalue::Use(Operand::Copy(Place::local(key))),
+                span,
+            );
+        }
 
         let val_local = self.push_local(
             val_ty,
@@ -408,7 +442,7 @@ impl<'a> Builder<'a> {
                 callee: Operand::Const(ConstValue::Str(get_or_helper.to_string())),
                 args: vec![
                     Operand::Copy(Place::local(recv_local)),
-                    Operand::Copy(Place::local(key_local)),
+                    Operand::Copy(Place::local(key_word)),
                     Operand::Copy(Place::local(default_local)),
                 ],
                 destination: Place::local(val_local),
@@ -571,14 +605,11 @@ impl<'a> Builder<'a> {
 
         self.set_current(body_block);
         self.push_scope();
-        // A carrier key is a two-word value rather than a run of slots read
-        // in place, so the binding holds the element's words themselves. A
-        // sequence key's slot holds its handle, which is the value bound.
-        let handle_key = matches!(
-            self.tcx.kind_of(key_struct_ty),
-            TyKind::Vec(_) | TyKind::Slice(_)
-        );
-        let by_value = aggregate_keyed && (self.tcx.is_two_word_value(key_struct_ty) || handle_key);
+        // An aggregate key is copied out of the snapshot's slot into a value
+        // of its own: the body may use the key whole (store it, pair it, pass
+        // it on), which a binding naming the slot's address would hand on as
+        // the address.
+        let by_value = aggregate_keyed;
         let key_local = self.push_local(
             key_ref_ty,
             (!by_value)
@@ -640,14 +671,33 @@ impl<'a> Builder<'a> {
         if let Some((name, _)) = &val_binding {
             self.bind_local(&name.name, val_local);
         }
-        let after_val = self.new_block(span);
-        self.terminate(Terminator::Call {
-            callee: Operand::Const(ConstValue::Str("gos_rt_result_payload".to_string())),
-            args: vec![Operand::Copy(Place::local(entry))],
-            destination: Place::local(val_local),
-            target: Some(after_val),
+        // Bound the way `if let Some(v) = m.get(k)` binds: the payload is
+        // read in the `Some` arm, so the drop pass gives the binding the same
+        // ownership it gives that pattern's for every kind of value.
+        let disc = self.fresh(i64_ty);
+        self.emit_assign(
+            Place::local(disc),
+            Rvalue::CallIntrinsic {
+                name: "gos_rt_result_disc",
+                args: vec![Operand::Copy(Place::local(entry))],
+            },
+            span,
+        );
+        let some_block = self.new_block(span);
+        self.terminate(Terminator::SwitchInt {
+            discriminant: Operand::Copy(Place::local(disc)),
+            arms: vec![(0, some_block)],
+            default: step_block,
         });
-        self.set_current(after_val);
+        self.set_current(some_block);
+        self.emit_assign(
+            Place::local(val_local),
+            Rvalue::CallIntrinsic {
+                name: "gos_rt_result_payload",
+                args: vec![Operand::Copy(Place::local(entry))],
+            },
+            span,
+        );
 
         let regioned = self.begin_loop_region(for_loop.body, span);
         // `continue` jumps to the counter bump, `break` leaves the loop.
@@ -905,19 +955,22 @@ impl<'a> Builder<'a> {
             let recv = || vec![Operand::Copy(Place::local(recv_local))];
             let keys_ty = self.tcx.intern(TyKind::Vec(key));
             let keys = self.emit_combinator_call("gos_rt_map_keys_vec", recv(), keys_ty, span);
-            let (values_helper, stored_value) = if self.map_value_is_carrier(recv_ty) {
-                ("gos_rt_map_values_carrier", value)
-            } else if self.struct_name_of(value).is_some() {
+            let values = if self.map_value_is_carrier(recv_ty) {
+                let values_ty = self.tcx.intern(TyKind::Vec(value));
+                self.emit_combinator_call("gos_rt_map_values_carrier", recv(), values_ty, span)
+            } else if self.map_value_is_boxed_aggregate(value) {
                 let boxed = self.tcx.intern(TyKind::Ref {
                     mutability: gossamer_types::Mutbl::Not,
                     inner: value,
                 });
-                ("gos_rt_map_values_vec", boxed)
+                let boxed_ty = self.tcx.intern(TyKind::Vec(boxed));
+                let boxes =
+                    self.emit_combinator_call("gos_rt_map_values_vec", recv(), boxed_ty, span);
+                self.unbox_map_values(boxes, value, span)
             } else {
-                ("gos_rt_map_values_vec", value)
+                let values_ty = self.tcx.intern(TyKind::Vec(value));
+                self.emit_combinator_call("gos_rt_map_values_vec", recv(), values_ty, span)
             };
-            let values_ty = self.tcx.intern(TyKind::Vec(stored_value));
-            let values = self.emit_combinator_call(values_helper, recv(), values_ty, span);
             return Some(self.lower_zip_general(keys, values, key, value, span));
         }
         let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
@@ -928,20 +981,21 @@ impl<'a> Builder<'a> {
             && matches!(value_kind, Some(MapValueKind::String | MapValueKind::I64));
         let key_ty = match key_kind {
             Some(MapKeyKind::String) => str_ty,
-            _ => i64_ty,
+            _ => self.hash_map_kv_tys(recv_ty).map_or(i64_ty, |(key, _)| key),
         };
-        // A struct value is stored boxed, so the entry's word is the box's
-        // address. The materialised pair is an owned element - it outlives the
-        // walk that produced it and can be stored - so the struct is copied out
-        // of the box into the slot, and the vec's slot-children meta retains
-        // what the copy shares with the map's own value. The `for (k, v) in
-        // m.iter()` binding keeps the reference instead: it names the entry for
-        // the body's duration only.
+        // A boxed value (a struct, tuple, fixed array, or enum stored by value)
+        // is kept in a box of its own, so the entry's word is the box's address.
+        // The materialised pair is an owned element - it outlives the walk that
+        // produced it and can be stored - so the value is copied out of the box
+        // into the slot, and the vec's slot-children meta retains what the copy
+        // shares with the map's own value. The `for (k, v) in m.iter()` binding
+        // keeps the reference instead: it names the entry for the body's
+        // duration only.
         let struct_val_ty = match value_kind {
             Some(MapValueKind::Other) => self
                 .hash_map_kv_tys(recv_ty)
                 .map(|(_, v)| v)
-                .filter(|v| self.struct_name_of(*v).is_some()),
+                .filter(|v| self.map_value_is_boxed_aggregate(*v)),
             _ => None,
         };
         let val_ty = match (&value_kind, struct_val_ty) {
@@ -1041,8 +1095,10 @@ impl<'a> Builder<'a> {
             return Some(result_vec);
         }
 
-        // keys = m.keys() - a fresh real Vec<K> snapshot.
-        let keys_vec_ty = self.tcx.intern(TyKind::Vec(key_ty));
+        // keys = m.keys() - a snapshot of the keys as words, each converted to
+        // the declared key type as it is read.
+        let word_key_ty = if key_ty == str_ty { str_ty } else { i64_ty };
+        let keys_vec_ty = self.tcx.intern(TyKind::Vec(word_key_ty));
         let keys_vec = self.fresh(keys_vec_ty);
         let after_keys = self.new_block(span);
         self.terminate(Terminator::Call {
@@ -1126,7 +1182,7 @@ impl<'a> Builder<'a> {
             target: Some(after_ptr),
         });
         self.set_current(after_ptr);
-        let key_local = self.fresh(key_ty);
+        let key_word = self.fresh(word_key_ty);
         let zero_off = self.fresh(i64_ty);
         self.emit_assign(
             Place::local(zero_off),
@@ -1140,10 +1196,15 @@ impl<'a> Builder<'a> {
                 Operand::Copy(Place::local(ptr_local)),
                 Operand::Copy(Place::local(zero_off)),
             ],
-            destination: Place::local(key_local),
+            destination: Place::local(key_word),
             target: Some(after_load),
         });
         self.set_current(after_load);
+        let key_local = if word_key_ty == key_ty {
+            key_word
+        } else {
+            self.emit_scalar_from_word(key_word, key_ty, span)
+        };
 
         // val = m.get_or(key, default)
         let default_local = if val_ty == str_ty {
@@ -1169,15 +1230,15 @@ impl<'a> Builder<'a> {
             callee: Operand::Const(ConstValue::Str(get_or_helper.to_string())),
             args: vec![
                 Operand::Copy(Place::local(recv_local)),
-                Operand::Copy(Place::local(key_local)),
+                Operand::Copy(Place::local(key_word)),
                 Operand::Copy(Place::local(default_local)),
             ],
             destination: Place::local(val_local),
             target: Some(after_val),
         });
         self.set_current(after_val);
-        // The pair's slot holds the struct's own words, so read them through
-        // the box the entry named.
+        // The pair's slot holds the value's own words, so read them through the
+        // box the entry named.
         let val_local = if boxed_val_ty.is_some() {
             let copied = self.fresh(val_ty);
             self.emit_assign(

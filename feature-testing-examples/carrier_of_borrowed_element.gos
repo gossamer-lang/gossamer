@@ -1,0 +1,43 @@
+// A carrier built straight from an element of a vector the caller owns -
+// through a reference, a parameter, or a field of either - holds a copy of
+// its own, so the caller's vector keeps every element.
+
+use std::errors
+
+struct Rows {
+    rows: Vec<Vec<String>>
+    at: i64
+}
+
+fn next(rows: &mut Rows) -> Result<Option<Vec<String>>, errors::Error> {
+    if rows.at >= rows.rows.len() { return Ok(None) }
+    rows.at += 1
+    Ok(Some(rows.rows[rows.at - 1]))
+}
+
+fn first_of(rows: Rows) -> Option<Vec<String>> { Some(rows.rows[0]) }
+
+fn pick(rows: Vec<Vec<String>>, i: i64) -> Option<Vec<String>> { Some(rows[i]) }
+
+fn through(rows: &mut Vec<Vec<String>>, i: i64) -> Result<Vec<String>, errors::Error> {
+    Ok(rows[i])
+}
+
+fn main() {
+    let mut r = Rows { rows: #[#[f"a{1}"], #[f"b{2}", "c"]], at: 0 }
+    for _ in 0..3 {
+        match next(&mut r) {
+            Ok(Some(row)) => println(f"row {row}")
+            Ok(None) => println("done")
+            Err(e) => println(f"error {e}")
+        }
+    }
+    let copy = first_of(r)
+    let outer = #[#[f"x{3}"], #[f"y{4}"]]
+    for i in 0..2 {
+        if let Some(row) = pick(outer, i) { println(f"pick {row}") }
+    }
+    let mut grid = #[#[f"g{5}"]]
+    let got = through(&mut grid, 0).unwrap_or(#[])
+    println(f"{copy.unwrap_or(#[])} {got} {r.rows} {outer} {grid}")
+}

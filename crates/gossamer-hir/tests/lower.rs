@@ -447,3 +447,38 @@ fn a_drop_type_write_that_leaves_early_reads_and_replaces_its_field() {
         "a `?` inside the write cannot run inside an edit closure: {write}"
     );
 }
+
+#[test]
+fn a_synthesized_unit_function_drops_its_tail_value_and_a_repl_entry_keeps_it() {
+    let (program, _tcx) = lower(
+        "fn __gos_fill(m: Map<i64, i64>) -> () {\n    m.clone()\n}\n\n\
+         fn __irepl_0() {\n    1 + 2\n}\n\n\
+         fn main() {}\n",
+    );
+    let body = |name: &str| {
+        program
+            .items
+            .iter()
+            .find_map(|item| match &item.kind {
+                HirItemKind::Fn(f) if f.name.name == name => f.body.as_ref(),
+                _ => None,
+            })
+            .expect("function lowered")
+    };
+    let fill = body("__gos_fill");
+    assert!(
+        fill.block.tail.is_none(),
+        "the unit function's tail value is dropped"
+    );
+    assert!(
+        matches!(
+            fill.block.stmts.last().map(|s| &s.kind),
+            Some(HirStmtKind::Expr { .. })
+        ),
+        "the dropped tail runs as a statement"
+    );
+    assert!(
+        body("__irepl_0").block.tail.is_some(),
+        "a REPL entry answers its tail"
+    );
+}

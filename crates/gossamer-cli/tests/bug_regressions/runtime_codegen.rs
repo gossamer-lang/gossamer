@@ -2179,3 +2179,300 @@ fn main() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A `json::Value` a loop destructures out of a tuple element (`for (k, v) in
+/// members`) is the vector's, which reclaims it; the loop's binding takes no
+/// share of its own, kept or returned or stored, on every tier.
+#[test]
+fn json_value_destructured_from_a_tuple_element_is_the_vectors() {
+    let src = r#"
+use std::encoding::json
+
+struct Holder {
+    value: json::Value
+}
+
+fn obj(members: Vec<(String, json::Value)>) -> i64 {
+    let mut n = 0
+    for (k, _v) in members {
+        n += k.len()
+    }
+    n
+}
+
+fn first(members: Vec<(String, json::Value)>) -> json::Value {
+    for (_k, v) in members {
+        return v
+    }
+    json::Value::Null
+}
+
+fn hold(members: Vec<(String, json::Value)>) -> Vec<Holder> {
+    let mut out = Vec::new()
+    for (_k, v) in members {
+        out.push(Holder { value: v })
+    }
+    out
+}
+
+fn build(id: json::Value) -> Vec<(String, json::Value)> {
+    #[("id", id), ("x", json::Value::Int(1))]
+}
+
+fn main() {
+    let mut i = 0
+    while i < 200 {
+        let n = obj(build(json::Value::Null))
+        let f = first(build(json::Value::String("a")))
+        let h = hold(build(json::Value::Bool(true)))
+        if i == 199 {
+            println(f"{n} {f} {h.len()} {h[0].value} {h[1].value}")
+        }
+        i += 1
+    }
+}
+"#;
+    let expected = "3 a 2 true 1\n";
+    let dir = fresh_dir("json_tuple_element");
+    let path = write_source(&dir, "json_tuple_element", src);
+
+    let vm = run_vm(&path);
+    assert_eq!(vm.2, Some(0), "vm stderr: {}", vm.1);
+    assert_eq!(vm.0, expected);
+
+    let jit = Command::new(gos_bin())
+        .arg("run")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gos run");
+    let jit = run_with_timeout(jit);
+    assert_eq!(jit.2, Some(0), "jit stderr: {}", jit.1);
+    assert_eq!(jit.0, expected);
+
+    for release in [false, true] {
+        let scratch = dir.join(if release { "release" } else { "debug" });
+        fs::create_dir_all(&scratch).unwrap();
+        let bin = build_native_with_flag(&path, &scratch, release).expect("native build");
+        let native = run_native(&bin);
+        assert_eq!(native.2, Some(0), "native stderr: {}", native.1);
+        assert_eq!(native.0, expected);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `?` inside a closure stored in a struct field and called after the
+/// function that built it returned: the `Err` / `None` the desugar spells by
+/// name is a constructor, never a captured variable, on every tier.
+#[test]
+fn question_mark_in_a_stored_closure_captures_no_constructor() {
+    let src = r#"
+struct HttpError {
+    code: i64
+    text: String
+}
+
+struct Tool {
+    run: Fn(i64) -> Result<i64, HttpError>
+    named: Fn(i64) -> Result<String, String>
+    first: Fn(Vec<i64>) -> Option<i64>
+}
+
+fn fails(n: i64) -> Result<i64, String> {
+    if n > 0 { Err(f"bad {n}") } else { Ok(n) }
+}
+
+fn to_http(e: String) -> HttpError {
+    HttpError { code: 400, text: e }
+}
+
+fn make(prefix: String) -> Tool {
+    Tool {
+        run: |n| {
+            let v = fails(n).map_err(to_http)?
+            Ok(v + 1)
+        }
+        named: |n| {
+            let v = fails(n).map_err(|e| f"{prefix}: {e}")?
+            Ok(f"{prefix} {v}")
+        }
+        first: |xs| {
+            let head = xs.first()?
+            Some(head * 10)
+        }
+    }
+}
+
+fn main() {
+    let t = make("tool")
+    for n in [1, 0] {
+        match (t.run)(n) {
+            Ok(v) => println(f"run ok {v}")
+            Err(e) => println(f"run err {e.code} {e.text}")
+        }
+        match (t.named)(n) {
+            Ok(v) => println(f"named ok {v}")
+            Err(e) => println(f"named err {e}")
+        }
+    }
+    println(f"{(t.first)(#[4, 5]):?} {(t.first)(#[]):?}")
+}
+"#;
+    let expected = "run err 400 bad 1\nnamed err tool: bad 1\nrun ok 1\nnamed ok tool 0\nSome(40) None\n";
+    let dir = fresh_dir("stored_closure_question_mark");
+    let path = write_source(&dir, "stored_closure_question_mark", src);
+
+    let vm = run_vm(&path);
+    assert_eq!(vm.2, Some(0), "vm stderr: {}", vm.1);
+    assert_eq!(vm.0, expected);
+
+    let jit = Command::new(gos_bin())
+        .arg("run")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gos run");
+    let jit = run_with_timeout(jit);
+    assert_eq!(jit.2, Some(0), "jit stderr: {}", jit.1);
+    assert_eq!(jit.0, expected);
+
+    for release in [false, true] {
+        let scratch = dir.join(if release { "release" } else { "debug" });
+        fs::create_dir_all(&scratch).unwrap();
+        let bin = build_native_with_flag(&path, &scratch, release).expect("native build");
+        let native = run_native(&bin);
+        assert_eq!(native.2, Some(0), "native stderr: {}", native.1);
+        assert_eq!(native.0, expected);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A closure taking `&mut` of a two-word carrier (`|s| *s = None`, and the edit a drop type's field write runs through) writes through the address it is handed, on every tier.
+#[test]
+fn mut_carrier_closure_writes_through_its_address() {
+    let src = r#"
+struct Holder: Drop {
+    held: Option<String>
+    count: i64
+
+    fn drop(&mut self) {
+        println(f"drop {self.count}")
+    }
+}
+
+fn clear(h: &mut Holder) {
+    h.count = 2
+    h.held = None
+}
+
+fn main() {
+    let mut h = Holder { held: Some("x"), count: 1 }
+    clear(&mut h)
+    println(f"{h.held:?} {h.count}")
+    let mut slot: Option<String> = Some("y")
+    let reset: Fn(&mut Option<String>) = |s| *s = None
+    reset(&mut slot)
+    println(f"{slot:?}")
+}
+"#;
+    let expected = "None 2\nNone\ndrop 2\n";
+    let dir = fresh_dir("mut_carrier_closure_writes_through_its_address");
+    let path = write_source(&dir, "mut_carrier_closure_writes_through_its_address", src);
+
+    let vm = run_vm(&path);
+    assert_eq!(vm.2, Some(0), "vm stderr: {}", vm.1);
+    assert_eq!(vm.0, expected);
+
+    let jit = Command::new(gos_bin())
+        .arg("run")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gos run");
+    let jit = run_with_timeout(jit);
+    assert_eq!(jit.2, Some(0), "jit stderr: {}", jit.1);
+    assert_eq!(jit.0, expected);
+
+    for release in [false, true] {
+        let scratch = dir.join(if release { "release" } else { "debug" });
+        fs::create_dir_all(&scratch).unwrap();
+        let bin = build_native_with_flag(&path, &scratch, release).expect("native build");
+        let native = run_native(&bin);
+        assert_eq!(native.2, Some(0), "native stderr: {}", native.1);
+        assert_eq!(native.0, expected);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `response.body` stored in a struct and returned through `Ok(..)?` is a string of its own, alive after the response is gone, on every tier.
+#[test]
+fn response_body_in_a_struct_outlives_the_response() {
+    let src = r#"
+use std::http
+use std::errors
+
+struct Holder {
+    text: String
+}
+
+fn held() -> Holder {
+    let r = http::Response::text(201, "made")
+    Holder { text: r.body }
+}
+
+fn wrapped() -> Result<Holder, errors::Error> {
+    Ok(held())
+}
+
+fn run() -> Result<(), errors::Error> {
+    let mut churn: Vec<String> = #[]
+    let h = wrapped()?
+    for i in 0..50 {
+        churn.push(f"yyyy{i}")
+    }
+    println(f"[{h.text}]")
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        println(f"{e}")
+    }
+}
+"#;
+    let expected = "[made]\n";
+    let dir = fresh_dir("response_body_in_a_struct_outlives_the_response");
+    let path = write_source(&dir, "response_body_in_a_struct_outlives_the_response", src);
+
+    let vm = run_vm(&path);
+    assert_eq!(vm.2, Some(0), "vm stderr: {}", vm.1);
+    assert_eq!(vm.0, expected);
+
+    let jit = Command::new(gos_bin())
+        .arg("run")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gos run");
+    let jit = run_with_timeout(jit);
+    assert_eq!(jit.2, Some(0), "jit stderr: {}", jit.1);
+    assert_eq!(jit.0, expected);
+
+    for release in [false, true] {
+        let scratch = dir.join(if release { "release" } else { "debug" });
+        fs::create_dir_all(&scratch).unwrap();
+        let bin = build_native_with_flag(&path, &scratch, release).expect("native build");
+        let native = run_native(&bin);
+        assert_eq!(native.2, Some(0), "native stderr: {}", native.1);
+        assert_eq!(native.0, expected);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

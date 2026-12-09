@@ -16,6 +16,34 @@ pub struct TypeDiagnostic {
     pub span: Span,
 }
 
+/// The help GT0140 gives for dropping what `method` answers on `receiver`.
+fn discarded_value_help(method: &str, receiver: &str) -> String {
+    if method == crate::checker::JSON_SET {
+        let place = if receiver.is_empty() {
+            "value"
+        } else {
+            receiver
+        };
+        return format!(
+            "`json::set` answers the updated document and leaves `{place}` as it was: \
+             write `json::set(&mut {place}, ..)` to change `{place}` in place, or bind what \
+             it answers (`let next = json::set({place}, ..)`)"
+        );
+    }
+    if receiver.is_empty() {
+        format!(
+            "use what `{method}` answers: bind it (`let value = ..`), or pass it \
+             where it is needed"
+        )
+    } else {
+        format!(
+            "use what `{method}` answers: bind it (`let value = {receiver}.{method}(..)`), \
+             assign it back to a `let mut {receiver}` (`{receiver} = \
+             {receiver}.{method}(..)`), or pass it where it is needed"
+        )
+    }
+}
+
 /// The help and notes of the rules that refuse a construct whose meaning the
 /// source misstates: unreachable code, dropped comparisons, constant faults,
 /// repeated keys, unsynchronized statics, and key types whose `eq` a
@@ -29,18 +57,7 @@ fn refusal_help(
 ) -> gossamer_diagnostics::Diagnostic {
     match error {
         TypeError::DiscardedPureValue { method, receiver } => {
-            out = out.with_help(if receiver.is_empty() {
-                format!(
-                    "use what `{method}` answers: bind it (`let value = ..`), or pass it \
-                     where it is needed"
-                )
-            } else {
-                format!(
-                    "use what `{method}` answers: bind it (`let value = {receiver}.{method}(..)`), \
-                     assign it back to a `let mut {receiver}` (`{receiver} = \
-                     {receiver}.{method}(..)`), or pass it where it is needed"
-                )
-            });
+            out = out.with_help(discarded_value_help(method, receiver));
         }
         TypeError::BitwiseOnBool { op, logical } => {
             out = out.with_help(if op.ends_with('=') {
@@ -3238,8 +3255,35 @@ impl TypeDiagnostic {
                 );
             }
         }
-        out
+        spelled_as_written(out)
     }
+}
+
+/// `diagnostic` with every standard-library type and function the parser
+/// injected under an internal name (`__gos_sql_Value`) spelled as the program
+/// writes it (`sql::Value`), in its text and in the fixes it offers.
+fn spelled_as_written(
+    mut diagnostic: gossamer_diagnostics::Diagnostic,
+) -> gossamer_diagnostics::Diagnostic {
+    use gossamer_parse::autoderive::demangle_wrapper_names as spelled;
+    diagnostic.title = spelled(&diagnostic.title);
+    for label in &mut diagnostic.labels {
+        if let Some(message) = &mut label.message {
+            *message = spelled(message);
+        }
+    }
+    for text in diagnostic
+        .notes
+        .iter_mut()
+        .chain(diagnostic.helps.iter_mut())
+    {
+        *text = spelled(text);
+    }
+    for fix in &mut diagnostic.suggestions {
+        fix.message = spelled(&fix.message);
+        fix.replacement = spelled(&fix.replacement);
+    }
+    diagnostic
 }
 
 /// Attaches the GT0021 / GT0022 / GT0023 help + note. Split out of

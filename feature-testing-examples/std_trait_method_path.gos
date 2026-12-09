@@ -1,0 +1,33 @@
+// A standard-library trait's method called by its path dispatches as the
+// method call does, here with a program type that shares the trait's name.
+
+use std::http
+
+pub struct Handler {
+    prefix: String
+}
+
+impl http::Handler for Handler {
+    fn serve(&self, r: http::Request) -> http::Response {
+        http::Response::text(200, f"{self.prefix} {r.path}")
+    }
+}
+
+trait Greet {
+    fn greet(&self, name: String) -> String
+}
+
+struct Plain {}
+
+impl Greet for Plain {
+    fn greet(&self, name: String) -> String { f"hello {name}" }
+}
+
+fn main() {
+    let h = Handler { prefix: "saw" }
+    let r = http::Request { method: "GET", path: "/x" }
+    println(http::Handler::serve(h, r).body)
+    println(http::Handler::serve(h, http::Request { method: "GET", path: "/y" }).body)
+    println(h.serve(r).body)
+    println(Greet::greet(Plain {}, "path"))
+}

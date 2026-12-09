@@ -398,6 +398,7 @@ mod tests {
             context: Context::background(),
             trailers: None,
             peer_addr: String::new(),
+            upgrade: None,
         }
     }
 

@@ -1,0 +1,53 @@
+// A carrier constructor's turbofish names the arms its arguments leave open,
+// so the value reaches a generic function with its full type.
+
+use std::errors
+
+trait Arg {
+    fn value(self) -> i64
+}
+
+impl Arg for String {
+    fn value(self) -> i64 { self.len() }
+}
+
+impl<T: Arg> Arg for Option<T> {
+    fn value(self) -> i64 {
+        match self {
+            Some(v) => v.value()
+            None => -1
+        }
+    }
+}
+
+fn show<A: Arg>(a: A) -> i64 { a.value() }
+
+struct Db {
+    n: i64
+}
+
+fn atomic<R>(db: &mut Db, f: Fn(&mut Db) -> Result<R, errors::Error>) -> Result<R, errors::Error> {
+    let mut inner = Db { n: db.n }
+    let answer = f(&mut inner)
+    if answer.is_ok() { db.n = inner.n }
+    answer
+}
+
+fn bump(db: &mut Db) -> Result<i64, errors::Error> {
+    db.n += 1
+    Ok(db.n)
+}
+
+fn main() {
+    println(f"{show(None::<String>)} {show(Some::<String>("abc"))}")
+    let mut db = Db { n: 1 }
+    let failed = atomic(&mut db, |tx| {
+        let _ = bump(tx)?
+        Err::<i64, errors::Error>(errors::new("stop"))
+    })
+    let kept = atomic(&mut db, bump)
+    println(f"{failed.is_err()} {kept.unwrap_or(-1)} {db.n}")
+    let ok = Ok::<i64, String>(3)
+    let none = None::<f64>
+        println(f"{ok.unwrap_or(0)} {none.is_none()}")
+}

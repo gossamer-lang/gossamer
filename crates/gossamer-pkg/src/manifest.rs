@@ -46,10 +46,10 @@ pub struct Manifest {
     pub trusted_publishers: BTreeMap<String, String>,
     /// `[rust-bindings]` map keyed by Cargo crate name.
     pub rust_bindings: BTreeMap<String, RustBindingSpec>,
-    /// `[[bin]]` array-of-tables - explicit binary targets.
-    /// When empty, the implicit `main.gos` / `src/main.gos`
-    /// filesystem convention applies (with a deprecation
-    /// warning planned for 0.5).
+    /// `[[bin]]` array-of-tables: the programs the package builds beside its
+    /// library, each a unit of its own (see `crate::entry::bin_entries`).
+    /// When empty, the `main.gos` / `src/main.gos` convention names the
+    /// program.
     pub bins: Vec<BinTarget>,
     /// `[lib]` table - explicit library target. `None` means
     /// no library; the implicit `lib.gos` / `src/lib.gos`

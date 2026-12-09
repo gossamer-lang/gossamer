@@ -47,8 +47,9 @@ impl SerdeTargetRefusal {
                 format!("name the instantiation (`{op}::<Page<Item>>`), or hand-write `{op}`")
             }
             Self::TypeParameter => format!(
-                "call `{op}` where the type is concrete, or decode into `json::Value` and \
-                 convert with `json::from_value::<T>` there"
+                "write it in a free function, called with a turbofish naming each of its \
+                 types (`decode::<User>(text)`), which is specialised for the types it is \
+                 called with; or call `{op}` where the type is concrete"
             ),
             Self::Unsupported => format!("hand-write `{op}`; {dynamic}"),
         }

@@ -804,6 +804,17 @@ impl<'tcx> FnBuilder<'tcx> {
         let name_idx = self.global_idx(dispatch_name);
         let dst = self.alloc_reg();
         let cache_idx = self.alloc_cache_idx();
+        let replacement_writeback = match self.tcx.kind(resolved_receiver_ty) {
+            Some(TyKind::String | TyKind::Vec(_) | TyKind::Slice(_)) => true,
+            Some(TyKind::Array { .. }) => matches!(
+                name.name.as_str(),
+                "sort" | "sort_by" | "sort_by_key" | "reverse" | "swap" | "fill"
+            ),
+            _ => false,
+        };
+        let writes_back = !is_map_pop
+            && replacement_writeback
+            && Self::is_mutating_method_name(name.name.as_str());
         let call = self.emit(Op::MethodCall {
             dst,
             receiver: receiver_reg,
@@ -822,16 +833,7 @@ impl<'tcx> FnBuilder<'tcx> {
         // the result back through the place-store protocol so the
         // mutation persists - matching the compiled tiers, which mutate
         // the backing storage in place.
-        let replacement_writeback = match self.tcx.kind(resolved_receiver_ty) {
-            Some(TyKind::String | TyKind::Vec(_) | TyKind::Slice(_)) => true,
-            Some(TyKind::Array { .. }) => matches!(
-                name.name.as_str(),
-                "sort" | "sort_by" | "sort_by_key" | "reverse" | "swap" | "fill"
-            ),
-            _ => false,
-        };
-        if !is_map_pop && replacement_writeback && Self::is_mutating_method_name(name.name.as_str())
-        {
+        if writes_back {
             match &receiver.kind {
                 // A `static mut` receiver's storage is the shared cell, which
                 // the place store writes through. A read loads the cell into a

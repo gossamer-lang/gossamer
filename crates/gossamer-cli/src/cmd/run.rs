@@ -16,7 +16,6 @@ use anyhow::{Result, anyhow, bail};
 
 use crate::cmd::native_run::NotNative;
 use crate::loaders::{load_and_check_with_sf, profile_rss_stage};
-use crate::paths::resolve_entry_arg;
 
 static REPORT_TIMINGS: AtomicBool = AtomicBool::new(false);
 
@@ -41,8 +40,13 @@ fn timings_line(prepare: Duration, reused: bool, check: Duration, load: Duration
 /// Runs a source file through the bytecode VM, or natively when `native`
 /// asks for it, on the process main thread, where a native build runs `main`
 /// too.
-pub(crate) fn dispatch(path: Option<PathBuf>, args: &[String], native: bool) -> Result<()> {
-    let resolved = resolve_entry_arg(path)?;
+pub(crate) fn dispatch(
+    path: Option<PathBuf>,
+    bin: Option<&str>,
+    args: &[String],
+    native: bool,
+) -> Result<()> {
+    let resolved = crate::paths::resolve_program_entry(path, bin)?;
     crate::cmd::on_main_thread(|| run_file(&resolved, args, native))
 }
 

@@ -60,6 +60,10 @@ pub(crate) struct Builder<'a> {
     /// point after a statement gives back the temporaries from here on
     /// whose type holds a cleanup.
     pub(crate) statement_locals_start: usize,
+    /// Temporaries a cleanup point has already given back. A statement that
+    /// holds a block reaches the block's temporaries too, which the block's
+    /// own statements gave back at theirs.
+    pub(crate) given_back_temps: std::collections::HashSet<Local>,
     /// The local each `match` scrutinee was lowered into, by the scrutinee's
     /// HIR id, for the release of a temporary scrutinee an arm makes.
     pub(crate) temp_scrutinees: HashMap<u32, Local>,

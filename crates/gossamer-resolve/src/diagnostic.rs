@@ -277,10 +277,13 @@ pub enum ResolveError {
         /// The variant the name most likely misspells.
         variant: String,
     },
-    /// A call to a function that reflects its type parameter
-    /// (`for f in typeInfo::<T>()`) written without the turbofish that names
-    /// the type, so no specialisation of it exists.
-    #[error("`{name}` reflects its type parameter, so a call to it names the type")]
+    /// A call to a function specialised per type (one that reflects its type
+    /// parameter with `typeInfo::<T>()` or codes it through typed serde)
+    /// written without the turbofish that names the type, so no
+    /// specialisation of it exists.
+    #[error(
+        "`{name}` is specialised for each type it is called with, so a call to it names the type"
+    )]
     ReflectingCallWithoutType {
         /// The function as written.
         name: String,

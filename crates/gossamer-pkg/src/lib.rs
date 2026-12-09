@@ -90,7 +90,10 @@ pub use credentials::{Credential, CredentialStore, CredentialStoreError};
 #[cfg(not(target_arch = "wasm32"))]
 pub use edit::{add_registry, pin_to_resolved, remove, tidy};
 #[cfg(not(target_arch = "wasm32"))]
-pub use entry::{EntryError, enclosing_project_entry, resolve_project_entry};
+pub use entry::{
+    BinEntry, EntryError, bin_entries, bin_entry_for, enclosing_project_entry, has_library,
+    integration_test_root, resolve_project_entry,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use fetch::{FetchOptions, Fetcher, vendor};
 #[cfg(not(target_arch = "wasm32"))]

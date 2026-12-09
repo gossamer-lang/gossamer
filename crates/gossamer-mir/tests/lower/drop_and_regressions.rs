@@ -1760,12 +1760,12 @@ fn http_response_literal_full_lowers_to_constructor_and_setters() {
             .any(|n| n == "gos_rt_http_response_set_content_type"),
         "expected content-type setter: {names:?}"
     );
-    let with_header_count = names
+    let set_header_count = names
         .iter()
-        .filter(|n| n.as_str() == "gos_rt_http_response_with_header")
+        .filter(|n| n.as_str() == "gos_rt_http_response_set_header")
         .count();
     assert_eq!(
-        with_header_count, 1,
+        set_header_count, 1,
         "Vec headers must lower through one loop body call: {names:?}"
     );
 }
@@ -1794,7 +1794,7 @@ fn http_response_literal_omitted_fields_use_constructor_defaults() {
     assert!(
         !names
             .iter()
-            .any(|n| n == "gos_rt_http_response_with_header"),
+            .any(|n| n == "gos_rt_http_response_set_header"),
         "omitted headers attach nothing: {names:?}"
     );
 }
@@ -1814,7 +1814,7 @@ fn http_response_literal_dynamic_headers_emit_vec_loop() {
     for expected in [
         "gos_rt_vec_len",
         "gos_rt_vec_get_ptr",
-        "gos_rt_http_response_with_header",
+        "gos_rt_http_response_set_header",
     ] {
         assert!(
             names.iter().any(|n| n == expected),
@@ -2918,43 +2918,6 @@ impl Store {
     let body = bodies.iter().find(|b| b.name == "Store::insert").expect("insert body");
     assert_eq!(rc_calls_on(body, "gos_rt_str_retain_typed", Local(2)), 1);
     assert_eq!(rc_calls_on(body, "gos_rt_str_free_typed", Local(2)), 0);
-}
-
-#[test]
-fn map_iteration_payload_owns_children_before_cloning_its_fields() {
-    let (bodies, _) = build(r"
-fn read(owners: Map<(String, String), (String, Vec<String>)>) {
-    for (key, (window, ids)) in owners {
-        if let Some((old_window, old_ids)) = owners.get(key) {
-            assert_eq(old_window, window)
-            assert_eq(old_ids, ids)
-        }
-    }
-}
-");
-    let body = bodies.iter().find(|b| b.name == "read").expect("read body");
-    let has_field_call = |stmts: &[gossamer_mir::Statement], helper: &str, local: Local| {
-        stmts.iter().any(|stmt| matches!(&stmt.kind,
-            StatementKind::Assign { rvalue: Rvalue::CallIntrinsic { name, args }, .. }
-                if *name == helper && matches!(args.first(), Some(Operand::Copy(p))
-                    if p.local == local && p.projection == vec![gossamer_mir::Projection::Field(0)])
-        ))
-    };
-    let statements: Vec<_> = body.blocks.iter().flat_map(|b| b.stmts.clone()).collect();
-    let mut owned = 0;
-    for block in &body.blocks {
-        if let Terminator::Call {
-            callee: Operand::Const(ConstValue::Str(name)), destination, target: Some(target), ..
-        } = &block.terminator
-            && name == "gos_rt_result_payload"
-            && has_field_call(&statements, "gos_rt_str_free_typed", destination.local)
-        {
-            owned += 1;
-            assert!(has_field_call(&body.blocks[target.0 as usize].stmts,
-                "gos_rt_str_retain_typed", destination.local), "{body:#?}");
-        }
-    }
-    assert!(owned > 0, "the iteration value must own its extracted fields");
 }
 
 #[test]

@@ -249,7 +249,6 @@ impl CleanupPass<'_> {
         if let Some(tail) = block.tail.as_mut() {
             self.visit_expr(tail);
         }
-        self.keep_matched_carriers(block);
         // A binding the block answers leaves it as the block's value, so its
         // share goes with that value rather than ending at the block.
         if let Some(HirExpr {
@@ -520,62 +519,6 @@ impl CleanupPass<'_> {
             kind: HirStmtKind::Defer(body),
         }
     }
-}
-
-impl CleanupPass<'_> {
-    /// Drops the release of an `Option` / `Result` binding a later `match`
-    /// takes apart: the compiled tiers move its payload out where it is
-    /// matched, so the binding holds nothing to give back, and the bindings
-    /// the arms make hold the shares.
-    fn keep_matched_carriers(&mut self, block: &mut HirBlock) {
-        let mut released: Vec<(usize, String)> = Vec::new();
-        for (index, stmt) in block.stmts.iter().enumerate() {
-            if let HirStmtKind::Let { pattern, .. } = &stmt.kind
-                && let HirPatKind::Binding { name, .. } = &pattern.kind
-                && self.tcx.is_two_word_value(pattern.ty)
-                && self.holds(pattern.ty)
-            {
-                released.push((index, name.name.clone()));
-            }
-        }
-        for (index, name) in released {
-            let matched = block.stmts[index + 1..]
-                .iter()
-                .any(|stmt| stmt_matches_on(stmt, &name))
-                || block
-                    .tail
-                    .as_deref()
-                    .is_some_and(|tail| expr_matches_on(tail, &name));
-            if matched {
-                keep_answered_binding(&mut block.stmts, &name);
-            }
-        }
-    }
-}
-
-fn stmt_matches_on(stmt: &HirStmt, name: &str) -> bool {
-    match &stmt.kind {
-        HirStmtKind::Let {
-            init: Some(init), ..
-        } => expr_matches_on(init, name),
-        HirStmtKind::Expr { expr, .. } => expr_matches_on(expr, name),
-        _ => false,
-    }
-}
-
-/// Whether `expr` holds a `match` on the binding `name`.
-fn expr_matches_on(expr: &HirExpr, name: &str) -> bool {
-    if let HirExprKind::Match { scrutinee, .. } = &expr.kind
-        && matches!(&scrutinee.kind, HirExprKind::Path { segments, .. }
-            if matches!(segments.as_slice(), [only] if only.name == name))
-    {
-        return true;
-    }
-    let mut found = false;
-    for_each_child_expr(expr, &mut |child| {
-        found = found || expr_matches_on(child, name);
-    });
-    found
 }
 
 /// The binding `expr` answers as a whole, through blocks' tails.

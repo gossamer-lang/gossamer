@@ -2034,6 +2034,56 @@ impl Vm {
                                         );
                                         vec_resize_value(target, new_len as usize, fill_value)?;
                                     }
+                                    crate::bytecode::WideOp::PlaceVecTruncate {
+                                        root,
+                                        path,
+                                        len,
+                                    } => {
+                                        let keep = match &registers[*len as usize] {
+                                            Value::Int(n) if *n >= 0 => *n as usize,
+                                            Value::Int(_) => {
+                                                return Err(RuntimeError::Panic(
+                                                    "truncate: length must be non-negative"
+                                                        .to_string(),
+                                                ));
+                                            }
+                                            _ => {
+                                                return Err(RuntimeError::Type(
+                                                    "truncate: length must be an integer"
+                                                        .to_string(),
+                                                ));
+                                            }
+                                        };
+                                        let indices = place_indices(path, registers)?;
+                                        let target = place_mut(
+                                            &mut registers[*root as usize],
+                                            path,
+                                            &indices,
+                                            &chunk.consts,
+                                        )?;
+                                        crate::stdlib_builtins::iter::note_vec_structural_mutation(
+                                            target,
+                                        );
+                                        vec_truncate_value(target, keep)?;
+                                    }
+                                    crate::bytecode::WideOp::PlaceVecExtend {
+                                        root,
+                                        path,
+                                        items,
+                                    } => {
+                                        let items = registers[*items as usize].clone();
+                                        let indices = place_indices(path, registers)?;
+                                        let target = place_mut(
+                                            &mut registers[*root as usize],
+                                            path,
+                                            &indices,
+                                            &chunk.consts,
+                                        )?;
+                                        crate::stdlib_builtins::iter::note_vec_structural_mutation(
+                                            target,
+                                        );
+                                        vec_extend_value(target, items)?;
+                                    }
                                     crate::bytecode::WideOp::StrConcatPadI64 {
                                         dst,
                                         prefix,
@@ -2503,6 +2553,32 @@ impl Vm {
                                     new_len as usize,
                                     fill_value,
                                 )?;
+                            }
+                            Op::VecTruncate { receiver, len } => {
+                                let keep = match &registers[len as usize] {
+                                    Value::Int(n) if *n >= 0 => *n as usize,
+                                    Value::Int(_) => {
+                                        return Err(RuntimeError::Panic(
+                                            "truncate: length must be non-negative".to_string(),
+                                        ));
+                                    }
+                                    _ => {
+                                        return Err(RuntimeError::Type(
+                                            "truncate: length must be an integer".to_string(),
+                                        ));
+                                    }
+                                };
+                                crate::stdlib_builtins::iter::note_vec_structural_mutation(
+                                    &registers[receiver as usize],
+                                );
+                                vec_truncate_value(&mut registers[receiver as usize], keep)?;
+                            }
+                            Op::VecExtend { receiver, items } => {
+                                let items = registers[items as usize].clone();
+                                crate::stdlib_builtins::iter::note_vec_structural_mutation(
+                                    &registers[receiver as usize],
+                                );
+                                vec_extend_value(&mut registers[receiver as usize], items)?;
                             }
                             Op::StrAppend { receiver, value } => {
                                 // Read the RHS first (a cheap SmolStr clone: an Arc
@@ -5700,6 +5776,53 @@ pub(super) fn vec_resize_value(recv: &mut Value, new_len: usize, fill: Value) ->
         _ => {}
     }
     *recv = crate::builtins::builtin_resize(&[recv.clone(), Value::Int(new_len as i64), fill])?;
+    Ok(())
+}
+
+/// Shortens the vector `recv` holds to `keep` elements in its own storage;
+/// a representation without an in-place form goes through the builtin.
+pub(super) fn vec_truncate_value(recv: &mut Value, keep: usize) -> RuntimeResult<()> {
+    match recv {
+        Value::Array(items) => Arc::make_mut(items).truncate(keep),
+        Value::IntArray(data) => Arc::make_mut(data).truncate(keep),
+        Value::FloatVec(data) => Arc::make_mut(data).truncate(keep),
+        Value::CharVec(data) => Arc::make_mut(data).truncate(keep),
+        Value::BoolVec(data) => Arc::make_mut(data).truncate(keep),
+        Value::ByteVec(data) => Arc::make_mut(data).truncate(keep),
+        _ => {
+            *recv = crate::builtins::builtin_truncate(&[recv.clone(), Value::Int(keep as i64)])?;
+        }
+    }
+    Ok(())
+}
+
+/// Appends the elements of `items` to the vector `recv` holds in its own
+/// storage when both share a representation; any other pairing goes through
+/// the builtin, which settles the representation the result takes.
+pub(super) fn vec_extend_value(recv: &mut Value, items: Value) -> RuntimeResult<()> {
+    match (&mut *recv, &items) {
+        (Value::Array(dst), Value::Array(src)) if !dst.is_empty() => {
+            Arc::make_mut(dst).extend(src.iter().cloned());
+        }
+        (Value::IntArray(dst), Value::IntArray(src)) => {
+            Arc::make_mut(dst).extend_from_slice(src);
+        }
+        (Value::FloatVec(dst), Value::FloatVec(src)) => {
+            Arc::make_mut(dst).extend_from_slice(src);
+        }
+        (Value::CharVec(dst), Value::CharVec(src)) => {
+            Arc::make_mut(dst).extend_from_slice(src);
+        }
+        (Value::BoolVec(dst), Value::BoolVec(src)) => {
+            Arc::make_mut(dst).extend_from_slice(src);
+        }
+        (Value::ByteVec(dst), Value::ByteVec(src)) => {
+            Arc::make_mut(dst).extend_from_slice(src);
+        }
+        _ => {
+            *recv = crate::builtins::builtin_extend(&[recv.clone(), items])?;
+        }
+    }
     Ok(())
 }
 

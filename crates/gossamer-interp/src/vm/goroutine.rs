@@ -355,6 +355,11 @@ impl GoroutinePool {
     /// handle with identity `handle`, so [`run_queued_inline`] can find it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn spawn_joinable(pool: &Arc<Self>, handle: usize, task: GoroutineTask) {
+        let sink = gossamer_runtime::c_abi::testing::current_tally_sink();
+        let task: GoroutineTask = Box::new(move || {
+            let _tally = gossamer_runtime::c_abi::testing::enter_tally_sink(sink);
+            task();
+        });
         let mut inner = pool.inner.lock();
         // Publish the counter and task under the same mutex used by
         // `drain()`, so a drain cannot observe an empty program while a

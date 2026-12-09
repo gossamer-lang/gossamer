@@ -925,7 +925,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Emits a single runtime-helper call and returns its destination local.
-    fn emit_rt_call_local(
+    pub(crate) fn emit_rt_call_local(
         &mut self,
         rt_name: &str,
         args: Vec<Operand>,
@@ -951,7 +951,7 @@ impl<'a> Builder<'a> {
     /// `gos_rt_http_response_text_new(status, body)` →
     /// `gos_rt_http_response_set_body_bytes` (byte-array bodies) →
     /// `gos_rt_http_response_set_content_type` (explicit content_type) →
-    /// `gos_rt_http_response_with_header` per header pair (unrolled for
+    /// `gos_rt_http_response_set_header` per header pair (unrolled for
     /// literal arrays, a MIR-level loop for dynamic ones).
     ///
     /// Field subsets mirror the interp's `value_to_response`: every
@@ -1140,13 +1140,13 @@ impl<'a> Builder<'a> {
                         (k, v)
                     };
                     let _ = self.emit_rt_call_local(
-                        "gos_rt_http_response_with_header",
+                        "gos_rt_http_response_set_header",
                         vec![
                             Operand::Copy(Place::local(resp)),
                             Operand::Copy(Place::local(k)),
                             Operand::Copy(Place::local(v)),
                         ],
-                        i64_ty,
+                        unit_ty,
                         span,
                     );
                 }
@@ -1279,7 +1279,7 @@ impl<'a> Builder<'a> {
 
     /// Emits a counter loop over a `Vec<(String, String)>` of header
     /// pairs, attaching each to `resp` via
-    /// `gos_rt_http_response_with_header`. Same element-access recipe
+    /// `gos_rt_http_response_set_header`. Same element-access recipe
     /// as `lower_for_vec`'s tuple destructure: `gos_rt_vec_get_ptr`
     /// for the 16-byte slot, `gos_load` at word offsets 0 / 8 for the
     /// name / value c-strings (borrowed - `with_header` copies).
@@ -1352,14 +1352,15 @@ impl<'a> Builder<'a> {
         };
         let k = field_local(self, 0);
         let v = field_local(self, 8);
+        let unit_ty = self.tcx.unit();
         let _ = self.emit_rt_call_local(
-            "gos_rt_http_response_with_header",
+            "gos_rt_http_response_set_header",
             vec![
                 Operand::Copy(Place::local(resp)),
                 Operand::Copy(Place::local(k)),
                 Operand::Copy(Place::local(v)),
             ],
-            i64_ty,
+            unit_ty,
             span,
         );
         let one = self.fresh(i64_ty);

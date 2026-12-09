@@ -1357,6 +1357,7 @@ pub(super) fn lower_intrinsic_call_io_math(
         // map's death gives it back.
         "gos_rt_map_set_blob_values"
         | "gos_rt_map_set_vec_values"
+        | "gos_rt_map_set_str_values"
         | "gos_rt_map_set_map_values"
         | "gos_rt_map_set_set_values"
         | "gos_rt_map_set_deque_values"
@@ -1384,6 +1385,7 @@ pub(super) fn lower_intrinsic_call_io_math(
                 "gos_rt_map_set_deque_values" => "gos_rt_map_set_deque_values",
                 "gos_rt_map_set_heap_values" => "gos_rt_map_set_heap_values",
                 "gos_rt_map_set_weak_values" => "gos_rt_map_set_weak_values",
+                "gos_rt_map_set_str_values" => "gos_rt_map_set_str_values",
                 _ => "gos_rt_map_set_vec_values",
             };
             let f = intrinsics.extern_fn(module, sym, &[ptr_ty], &[])?;

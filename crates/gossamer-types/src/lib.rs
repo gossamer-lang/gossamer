@@ -47,6 +47,7 @@ mod signed_remainders;
 mod split_cell_updates;
 pub mod std_fn_eta;
 pub mod std_fn_values;
+pub mod std_trait_calls;
 pub mod stdlib_signatures;
 mod subst;
 mod table;

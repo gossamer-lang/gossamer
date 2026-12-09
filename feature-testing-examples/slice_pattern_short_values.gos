@@ -1,0 +1,31 @@
+// A slice pattern answers no match for a value of another length without
+// reading the elements it names.
+
+fn flag(rest: Vec<String>) -> String {
+    match rest {
+        [] => "none"
+        ["--wings", dir] => f"wings {dir}"
+        [first, .., last] if first == last => "same ends"
+        [_, ..tail] => f"{tail.len()} more"
+    }
+}
+
+fn ends(xs: [i64]) -> i64 {
+    match xs {
+        [a, b, c] => a + b + c
+        [.., y, z] => y * z
+        [x] => x
+        [] => 0
+    }
+}
+
+fn main() {
+    println(flag(#[]))
+    println(flag(#["--wings"]))
+    println(flag(#["--wings", "/opt/w"]))
+    println(flag(#["a", "b", "a"]))
+    println(flag(#["x", "y", "z", "w"]))
+    let args = #["prog", "new", "x"]
+    println(flag(args[1..].to_vec()))
+    println(f"{ends(#[])} {ends(#[4])} {ends(#[1, 2])} {ends(#[1, 2, 3])} {ends(#[1, 2, 3, 5])}")
+}

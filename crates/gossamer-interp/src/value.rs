@@ -32,6 +32,7 @@ use gossamer_runtime::{
 
 mod channel;
 mod descriptor;
+pub(crate) mod http_fields;
 mod native;
 mod render;
 mod smol_str;
@@ -42,8 +43,8 @@ pub use channel::{
     Channel, RecvOutcome, SelectWaiter, SendOutcome, deadlock_error, wake_all_channel_waiters,
 };
 pub use descriptor::{
-    element_render_descriptor, json_descriptor, ordering_descriptor, render_descriptor,
-    repl_render_descriptor,
+    element_render_descriptor, json_descriptor, keyed_walk_descriptor, ordering_descriptor,
+    render_descriptor, repl_render_descriptor,
 };
 pub use native::{
     NativeEnumOwner, NativeEnumShape, NativeFieldKind, NativeFieldPlacement, NativeStructShape,
@@ -1646,8 +1647,12 @@ impl Value {
     }
     /// Constructs a [`Value::Struct`].
     #[must_use]
-    pub fn struct_(name: impl AsRef<str>, fields: Vec<(&'static str, Value)>) -> Self {
-        Self::struct_with_tag(intern_type_tag(name.as_ref()), fields)
+    pub fn struct_(name: impl AsRef<str>, mut fields: Vec<(&'static str, Value)>) -> Self {
+        let name = name.as_ref();
+        if matches!(name, "http::Request" | "http::Response") {
+            http_fields::settle(name, &mut fields, None);
+        }
+        Self::struct_with_tag(intern_type_tag(name), fields)
     }
 
     /// Constructs a [`Value::Struct`] from an already-interned type tag.

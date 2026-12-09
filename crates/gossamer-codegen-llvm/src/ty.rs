@@ -66,12 +66,19 @@ pub(crate) fn render_ty(tcx: &TyCtxt, ty: Ty) -> String {
         // argument disagree at the call boundary.
         Some(TyKind::Adt { def, .. }) if is_bare_handle_def(def.local) => "i64".to_string(),
         Some(TyKind::String) => "ptr".to_string(),
-        // A reference to a 2-word by-value enum (`&Option` / `&Result` /
-        // `&InlineEnum`) carries the i128 value itself - the reference is
+        // A shared reference to a 2-word by-value enum (`&Option` / `&Result`
+        // / `&InlineEnum`) carries the i128 value itself - the reference is
         // transparent in this codegen. Rendering it as `ptr` would truncate
         // the aggregate to its low word at every call / field / return
-        // boundary, discarding the payload.
-        Some(TyKind::Ref { inner, .. }) if is_by_value_enum(tcx, *inner) => "i128".to_string(),
+        // boundary, discarding the payload. A `&mut` one is the address of
+        // the carrier's slot, one pointer word like every other reference:
+        // as an `i128` it would take a register pair, which AArch64 aligns
+        // to an even register, away from the word a pointer-shaped callee
+        // reads.
+        Some(TyKind::Ref {
+            inner,
+            mutability: gossamer_types::Mutbl::Not,
+        }) if is_by_value_enum(tcx, *inner) => "i128".to_string(),
         Some(TyKind::Ref { .. }) => "ptr".to_string(),
         Some(TyKind::FnPtr(_) | TyKind::FnDef { .. }) => "ptr".to_string(),
         Some(

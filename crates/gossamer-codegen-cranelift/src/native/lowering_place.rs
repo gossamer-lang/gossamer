@@ -287,6 +287,15 @@ pub(super) fn lower_place_address(
                 stride_slots = stride_slots_from_ty(tcx, current_ty).unwrap_or(1);
             }
             Projection::Deref => {
+                // A reference reached through a field or an element is the
+                // word that slot holds, so it is read out of the slot before
+                // the rules below, which take the reference itself.
+                if !current_is_loaded && matches!(tcx.kind_of(current_ty), TyKind::Ref { .. }) {
+                    current = builder
+                        .ins()
+                        .load(ptr_ty, MemFlagsData::trusted(), current, 0);
+                    current_is_loaded = true;
+                }
                 // `*ptr`: the local already holds a pointer; after
                 // this projection the address is just that pointer
                 // value. Subsequent Field/Index projections
