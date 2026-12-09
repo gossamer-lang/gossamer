@@ -3698,6 +3698,48 @@ pub(crate) fn insert_rc_releases(
     // Drop retains of immortal-by-construction constants.
     retain_sites.retain(|(_, _, l, _)| !const_init_only[l.0 as usize]);
     terminator_retains.retain(|(_, l)| !const_init_only[l.0 as usize]);
+    // A binding whose type holds a cleanup lives to the end of its block and
+    // keeps its share of the payload (see `own_carrier_payloads`), so the
+    // payload read out of it takes a share of its own when the frame gives it
+    // back, or a binding copied from it does.
+    let scope_bound_bindings = scope_bound_binding_flags(body);
+    let mut copied_to_owner = vec![false; n_locals];
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if let StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Copy(src)),
+            } = &stmt.kind
+                && place.projection.is_empty()
+                && src.projection.is_empty()
+                && (src.local.0 as usize) < n_locals
+                && owned.get(place.local.0 as usize).copied().unwrap_or(false)
+            {
+                copied_to_owner[src.local.0 as usize] = true;
+            }
+        }
+    }
+    for (block_idx, block) in body.blocks.iter().enumerate() {
+        for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
+            if let StatementKind::Assign {
+                place,
+                rvalue: Rvalue::CallIntrinsic { name, args },
+            } = &stmt.kind
+                && *name == "gos_rt_result_payload"
+                && place.projection.is_empty()
+                && (place.local.0 as usize) < n_locals
+                && (owned[place.local.0 as usize] || copied_to_owner[place.local.0 as usize])
+                && let Some(Operand::Copy(src)) = args.first()
+                && src.projection.is_empty()
+                && scope_bound_bindings
+                    .get(src.local.0 as usize)
+                    .copied()
+                    .unwrap_or(false)
+            {
+                retain_sites.push((block_idx, stmt_idx, place.local, 1));
+            }
+        }
+    }
     // A rebound `Vec` owner takes a share of each value copied into it and
     // gives back what it holds before every rebinding and at every return.
     // A copy that is the source's last whole-local read is a transfer

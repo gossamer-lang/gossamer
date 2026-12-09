@@ -1214,81 +1214,49 @@ pub(crate) fn insert_drops_at_returns(
     // after the copy, so it keeps a reclaim for every path that skips the move.
     let mut moved_sources: Vec<(usize, Local, Local, Local)> = Vec::new();
     {
-        let mut consume_reads = vec![0u32; body.locals.len()];
+        // The reads that can hand a local's allocation to another holder: a
+        // whole copy of it, an operand of an aggregate, a store into a heap
+        // slot, or a value a consuming call keeps. Any other read (`len`, a
+        // `clone`, a Gossamer callee, which borrows its parameters) leaves the
+        // allocation where it is, so a move after it still hands over the one
+        // owner the allocation has.
+        let mut handoff_reads = vec![0u32; body.locals.len()];
         for block in &body.blocks {
             for stmt in &block.stmts {
-                if let StatementKind::Assign { rvalue, .. } = &stmt.kind {
-                    match rvalue {
-                        Rvalue::Use(op)
-                        | Rvalue::UnaryOp { operand: op, .. }
-                        | Rvalue::Cast { operand: op, .. }
-                        | Rvalue::Repeat { value: op, .. } => {
-                            bump_op_read(&mut consume_reads, op);
+                match &stmt.kind {
+                    StatementKind::Assign {
+                        rvalue: Rvalue::Use(op),
+                        ..
+                    } => bump_op_read(&mut handoff_reads, op),
+                    StatementKind::Assign {
+                        rvalue: Rvalue::Aggregate { operands, .. },
+                        ..
+                    } => {
+                        for op in operands {
+                            bump_op_read(&mut handoff_reads, op);
                         }
-                        Rvalue::BinaryOp { lhs, rhs, .. } => {
-                            bump_op_read(&mut consume_reads, lhs);
-                            bump_op_read(&mut consume_reads, rhs);
-                        }
-                        Rvalue::Aggregate { operands, .. } => {
-                            for op in operands {
-                                bump_op_read(&mut consume_reads, op);
-                            }
-                        }
-                        // Tagging lazy state records how its elements are
-                        // owned on the state itself; it takes no share of the
-                        // handle and keeps no pointer to it, so it does not
-                        // stand between the state and the local a later move
-                        // hands it to.
-                        Rvalue::CallIntrinsic {
-                            name: "gos_rt_lazy_iter_set_elem_meta",
-                            ..
-                        } => {}
-                        Rvalue::CallIntrinsic { args, .. } => {
-                            for op in args {
-                                bump_op_read(&mut consume_reads, op);
-                            }
-                        }
-                        Rvalue::Len(p) | Rvalue::Ref { place: p, .. } => {
-                            bump_place_read(&mut consume_reads, p);
-                        }
-                        Rvalue::StaticLoad(_) => {}
                     }
+                    StatementKind::Assign {
+                        rvalue: Rvalue::CallIntrinsic { name, args },
+                        ..
+                    } if *name == "gos_store" => {
+                        if let Some(op) = args.get(2) {
+                            bump_op_read(&mut handoff_reads, op);
+                        }
+                    }
+                    _ => {}
                 }
             }
-            match &block.terminator {
-                Terminator::SwitchInt { discriminant, .. } => {
-                    bump_op_read(&mut consume_reads, discriminant);
+            if let Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(name)),
+                args,
+                ..
+            } = &block.terminator
+                && is_consuming_call(name)
+            {
+                for op in args.iter().skip(1) {
+                    bump_op_read(&mut handoff_reads, op);
                 }
-                Terminator::Call { callee, args, .. } => {
-                    bump_op_read(&mut consume_reads, callee);
-                    // An in-place append writes through the container it is
-                    // handed; it takes no share of it and keeps no pointer to
-                    // it, so it does not stand between the container and the
-                    // local a later move hands it to. Counting it would leave
-                    // `let v = #[a, b]` inside a loop non-transferable, and
-                    // the outer binding it is moved into would leak every
-                    // prior buffer.
-                    let in_place_container = matches!(
-                        callee,
-                        Operand::Const(ConstValue::Str(name))
-                            if appends_through_container(name.as_str())
-                                || borrows_vec_receiver(name.as_str())
-                    );
-                    for (idx, op) in args.iter().enumerate() {
-                        if in_place_container && idx == 0 {
-                            continue;
-                        }
-                        bump_op_read(&mut consume_reads, op);
-                    }
-                }
-                Terminator::Assert { cond, msg, .. } => {
-                    bump_op_read(&mut consume_reads, cond);
-                    for op in msg.operands() {
-                        bump_op_read(&mut consume_reads, op);
-                    }
-                }
-                Terminator::Drop { place, .. } => bump_place_read(&mut consume_reads, place),
-                _ => {}
             }
         }
         // A copy of a `!` value follows a call that never returns (`panic` in
@@ -1355,7 +1323,7 @@ pub(crate) fn insert_drops_at_returns(
             owner_ctor: &[Option<&'static str>],
             fresh_container_free: &[Option<&'static str>],
             sole_copy_source: &[Option<usize>],
-            consume_reads: &[u32],
+            handoff_reads: &[u32],
             arity: usize,
         ) -> Option<(usize, Vec<usize>)> {
             let mut hops = Vec::new();
@@ -1367,7 +1335,7 @@ pub(crate) fn insert_drops_at_returns(
                     return Some((current, hops));
                 }
                 let previous = sole_copy_source[current]?;
-                if previous <= arity || previous >= owner_ctor.len() || consume_reads[current] != 1
+                if previous <= arity || previous >= owner_ctor.len() || handoff_reads[current] != 1
                 {
                     return None;
                 }
@@ -1397,7 +1365,7 @@ pub(crate) fn insert_drops_at_returns(
                 &owner_ctor,
                 &fresh_container_free,
                 &sole_copy_source,
-                &consume_reads,
+                &handoff_reads,
                 arity,
             ) else {
                 return false;
@@ -1405,7 +1373,7 @@ pub(crate) fn insert_drops_at_returns(
             owner_ctor[origin]
                 .or(fresh_container_free[origin])
                 .is_some_and(transferable_by_move)
-                && consume_reads[origin] == 1
+                && handoff_reads[origin] == 1
                 && move_chain_is_last_use(body, site, s, origin, &hops)
         };
         // A rebound owner takes a share of what is copied into it, so a copy
@@ -1474,7 +1442,7 @@ pub(crate) fn insert_drops_at_returns(
                     &owner_ctor,
                     &fresh_container_free,
                     &sole_copy_source,
-                    &consume_reads,
+                    &handoff_reads,
                     arity,
                 ) else {
                     continue;
@@ -1489,7 +1457,7 @@ pub(crate) fn insert_drops_at_returns(
                 // must not be aliased into another holder. `dst` may only
                 // already own the same free (a prior constructor of the
                 // same kind, disqualified by pass 1's reassignment rule).
-                if consume_reads[origin] != 1 || aliased[d] {
+                if handoff_reads[origin] != 1 || aliased[d] {
                     continue;
                 }
                 if !move_chain_is_last_use(body, (bi, si), s, origin, &hops) {

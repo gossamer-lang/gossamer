@@ -1,0 +1,154 @@
+// A value with a cleanup handed through calls, carriers, and bindings runs
+// its cleanup once, when the last binding holding it leaves its block, on
+// every tier. Each checkpoint asserts how many cleanups have run.
+
+use std::{runtime, sync}
+
+static DROPS: sync::AtomicI64 = sync::AtomicI64::new(0)
+
+struct Res {
+    id: i64
+}
+
+impl Drop for Res {
+    fn drop(&mut self) {
+        let _ = DROPS.fetch_add(1)
+        println(f"  drop {self.id}")
+    }
+}
+
+struct Holder {
+    res: Res
+}
+
+fn keep(v: Res) -> Vec<Res> {
+    let mut out: Vec<Res> = #[]
+    out.push(v)
+    out
+}
+
+fn wrap(v: Res) -> Holder {
+    Holder { res: v }
+}
+
+fn some(v: Res) -> Option<Res> {
+    Some(v)
+}
+
+fn guard(name: String) -> runtime::Guard {
+    runtime::Guard::new(|| {
+        let _ = DROPS.fetch_add(1)
+        println(f"  guard {name}")
+    })
+}
+
+fn first(g: Option<runtime::Guard>) -> Option<runtime::Guard> {
+    if let Some(h) = g {
+        return Some(h)
+    }
+    None
+}
+
+fn look(g: Option<runtime::Guard>) -> bool {
+    g.is_some()
+}
+
+fn put(cell: sync::MutexCell<Map<i64, Res>>, k: i64, v: Res) -> () {
+    cell.update(|mut m| {
+        m[k] = v
+        m
+    })
+}
+
+fn take(cell: sync::MutexCell<Map<i64, Res>>, k: i64) -> Option<Res> {
+    let mut out: Option<Res> = None
+    cell.update(|mut m| {
+        out = m.remove(k)
+        m
+    })
+    out
+}
+
+fn check(at: String, want: i64) {
+    let got = DROPS.load()
+    assert_eq(got, want, f"{at}: {got} cleanups ran, {want} expected")
+    println(f"{at}: {got}")
+}
+
+fn main() {
+    {
+        let kept = keep(Res { id: 1 })
+        check("kept in a vec a call built", 0)
+        println(f"kept {kept[0].id}")
+    }
+    check("vec block ended", 1)
+    {
+        let held = wrap(Res { id: 2 })
+        check("held in a struct a call built", 1)
+        println(f"held {held.res.id}")
+    }
+    check("struct block ended", 2)
+    {
+        let o = some(Res { id: 3 })
+        if let Some(r) = o {
+            println(f"matched {r.id}")
+        }
+        check("matched option still bound", 2)
+    }
+    check("option block ended", 3)
+    for i in 0..2 {
+        let p = some(Res { id: 10 + i })
+        match p {
+            Some(x) => println(f"loop {x.id}")
+            None => {}
+        }
+        check("loop body end", 3 + i)
+    }
+    check("loop ended", 5)
+    {
+        let g = Some(guard("matched"))
+        if let Some(h) = g {
+            println("guard matched")
+        }
+        check("matched guard still bound", 5)
+    }
+    check("guard block ended", 6)
+    {
+        let r: Result<runtime::Guard, String> = Ok(guard("result"))
+        match r {
+            Ok(h) => println("result matched")
+            Err(e) => println(e)
+        }
+        check("matched result still bound", 6)
+    }
+    check("result block ended", 7)
+    {
+        let back = first(Some(guard("returned")))
+        check("guard handed back", 7)
+        println(f"returned {back.is_some()}")
+    }
+    check("returned guard block ended", 8)
+    {
+        let g = Some(guard("lent"))
+        let seen = look(g)
+        check("guard lent to a call", 8)
+        println(f"lent {seen}")
+    }
+    check("lent guard block ended", 9)
+    {
+        let cell: sync::MutexCell<Map<i64, Res>> = sync::MutexCell::new({})
+        put(cell, 1, Res { id: 20 })
+        let got = take(cell, 1)
+        check("taken out of a cell", 9)
+        let Some(mut res) = got else { return }
+        res.id += 1
+        put(cell, 1, res)
+        let again = take(cell, 1)
+        check("put back and taken again", 9)
+        if let Some(r) = again {
+            println(f"cell {r.id}")
+        }
+    }
+    check("cell block ended", 10)
+    println("end")
+}

@@ -63,6 +63,56 @@ fn allowance(name: &str) -> Allowance {
 /// (name, source). N is baked into each source, sized so a leak clears the cap.
 const SHAPES: &[(&str, &str)] = &[
     (
+        // Each `update` answers the map it stored, which the loop drops.
+        "mutex_cell_update_in_a_loop",
+        r#"
+use std::sync
+
+fn fill(cell: sync::MutexCell<Map<i64, String>>, n: i64) -> () {
+    for i in 0..n {
+        cell.update(|mut m| {
+            m[i % 16] = f"v{i}"
+            m
+        })
+    }
+}
+
+fn main() {
+    let cell: sync::MutexCell<Map<i64, String>> = sync::MutexCell::new({})
+    fill(cell, 20000)
+    for i in 0..20000 {
+        cell.update(|mut m| {
+            m[i % 16] = f"w{i}"
+            m
+        })
+    }
+    println(f"{cell.get().len()}")
+}
+"#,
+    ),
+    (
+        // A map a call answers, read and then moved on, in a loop.
+        "answered_map_read_then_moved",
+        r#"
+fn grow(mut m: Map<i64, String>, i: i64) -> Map<i64, String> {
+    m[i] = f"n{i}"
+    m
+}
+
+fn main() {
+    let mut total = 0
+    for i in 0..20000 {
+        let ans = grow({}, i)
+        let copy = ans.clone()
+        total += copy.len()
+        let kept = ans
+        total += kept.len()
+    }
+    println(f"{total}")
+}
+"#,
+    ),
+    (
         "map_values_under_struct_and_scalar_keys",
         r#"
 struct K { a: i64 }

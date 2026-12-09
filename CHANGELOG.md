@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.90.3
+## 0.91.0 - Native gos test, websocket::upgrade, [[bin]] programs, and generic typed serde
 
 - `json::Value::Int(..)` and the other `json::Value` constructors are the JSON value however the program or a dependency names an enum `Value`; with such an enum in a dependency (pgsql-gos has one) they were typed as it, a `GT0001`, or built it and failed to encode.
 - A standard-library trait's method called by its path (`http::Handler::serve(h, r)`) runs as the method call `h.serve(r)` on every tier; it was `GT0060`, or, beside a program type of the trait's name, a `GX0002` when the program ran.
@@ -37,6 +37,18 @@
 - `Ok(xs[i])` / `Some(rows.items[i])`, built from an element of a vector reached through a reference or a parameter, holds a copy of its own. It shared the element, which the caller then freed while the vector still held it.
 - A `sql::Driver` op run from a goroutine (a `#[test]` included) keeps that goroutine's stack, so an op that calls back into the program a few hundred times deep no longer reports a stack overflow.
 - Setting `GOS_ALLOC_PURGE_DELAY`, `MIMALLOC_ARENA_EAGER_COMMIT`, or `MIMALLOC_ARENA_RESERVE` no longer changes how a program lays out its memory: the allocator reads them before its first allocation.
+- A `gos run` program whose dependency keeps a value with `impl Drop` in a `static` ends cleanly. It finished its work, then aborted at exit with "cannot access a Thread Local Storage value during or after destruction".
+- Diagnostics name standard-library types and functions as a program writes them (`sql::Value`), never by their internal names.
+- A value with `impl Drop` that a function keeps and answers (pushed into a `Vec` it returns, `let kept = keep(Res { id: 1 })`) lives as long as the binding it lands in. A native build ran its `drop` as the call returned and then crashed reading it.
+- An `Option` or `Result` binding holding a value with a cleanup keeps it to the end of its block after an `if let` or `match` takes it apart, on every tier. The VM ran the cleanup when the arm ended, and a native build when the function returned.
+- An `Option<runtime::Guard>` passed to a function, or taken apart with `if let` and returned from one, runs its cleanup natively. It never ran.
+- A loop body's binding of an `Option` holding a value with a cleanup runs the cleanup at the end of each iteration natively, the last one included; the last ran when the function returned.
+- `cell.update(..)` on a `sync::MutexCell` of a map run in a loop frees the map each update answers in a native build. Every update kept a copy, so memory grew with the square of the number of updates.
+- A map a function answers, read and then moved to another binding inside a loop (`let ans = f(); let n = ans.len(); let kept = ans`), is freed each iteration in a native build; every iteration's map was kept.
+- A driver written in Gossamer keeps its connections, statements, and result sets in sharded stores, so calls on different handles no longer wait on one lock or grow with how many are open, and its calls no longer leak a map each.
+- A value with `impl Drop` a function takes out of a `sync::MutexCell` map (`cell.update(|mut m| { out = m.remove(k); m })`, then `out` returned) stays alive in a native build. It was dropped inside the function and then read after it was freed, which crashed or corrupted memory under repeated use.
+- `impl Drop` and `clone()` are checked against the type they name, so a drop type and another module's type of the same name are told apart: `impl Drop for Stmt` beside a module's `enum Stmt` was `GT0145`, and `clone()` of a module's `Conn` was `GT0146` when another `Conn` had `impl Drop`.
+- A struct handler wrapped in `http::middleware` (`middleware::request_id(app)`) or served with `http::serve_h2c` keeps what it holds intact under concurrent connections in a native build. Its strings and collections were counted without atomics on each connection's goroutine, so under load a server answered 404 for routes it had and then crashed.
 - A field written on an `http::Request` or `http::Response` (`req.path = "/a.css"`, `resp.status = 404`) takes effect natively, through a binding, a field, or a `&mut` reference, and changes that value alone. The write was dropped.
 - The fields of an `http::Request` or `http::Response` that follow another follow it on every tier: `query_pairs` is the parsed `query`, `raw_body` / `raw_bytes` the bytes of `body`, and `location` the `Location` header. A request literal on the VM also fills the fields it leaves out as the compiled tiers do; they read as empty.
 - `websocket::upgrade(request, handler)` turns the connection an `http::serve` (or `serve_tls`) handler is answering into a WebSocket: it answers the `101` response, and once the server writes it, `handler.handle(ws)` runs with the connection. The server's other connections go on serving HTTP, the `101` passes through middleware like any response, and a handler that answers another status in its place keeps the connection on HTTP.

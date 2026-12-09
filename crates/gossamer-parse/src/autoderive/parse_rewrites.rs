@@ -1039,7 +1039,8 @@ fn wrapper_type_methods(
 
 /// `text` with each injected stdlib name spelled as a program writes it
 /// (`time::CivilTime` for `__gos_time_CivilTime`).
-fn demangle_wrapper_names(text: &str) -> String {
+#[must_use]
+pub fn demangle_wrapper_names(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find("__gos_") {

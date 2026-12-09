@@ -78,6 +78,7 @@ impl<'a> Builder<'a> {
             scopes: vec![HashMap::new()],
             named_locals: std::collections::HashSet::new(),
             statement_locals_start: 0,
+            given_back_temps: std::collections::HashSet::new(),
             temp_scrutinees: HashMap::new(),
             reference_aliases: vec![HashMap::new()],
             fn_span: span,

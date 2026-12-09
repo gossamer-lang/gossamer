@@ -233,6 +233,38 @@ fn rebinds_at(block: &BasicBlock, si: usize, accounting: &impl Fn(&str) -> bool)
     .then_some(place.local)
 }
 
+/// Whether statement `si` of `block` moves `local` (or its `field`) whole into
+/// another local: a copy that the next mention of `local` follows by clearing
+/// the place it read. The local holds nothing after the move, so its value is
+/// the receiver's to give back.
+fn moved_out_at(block: &BasicBlock, si: usize, local: Local, field: Option<u32>) -> bool {
+    let held = Place {
+        local,
+        projection: field
+            .map(|field| vec![crate::ir::Projection::Field(field)])
+            .unwrap_or_default(),
+    };
+    let StatementKind::Assign {
+        place,
+        rvalue: Rvalue::Use(Operand::Copy(source)),
+    } = &block.stmts[si].kind
+    else {
+        return false;
+    };
+    if *source != held || place.local == local {
+        return false;
+    }
+    block.stmts[si + 1..]
+        .iter()
+        .find(|stmt| crate::opt::stmt_mentions_local(stmt, local))
+        .is_some_and(|stmt| {
+            matches!(&stmt.kind, StatementKind::Assign {
+                    place,
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::Int(0))),
+                } if *place == held)
+        })
+}
+
 pub(crate) fn insert_early_releases(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
     // Locals a payload read lends out of: the read borrows the value's
     // children, and that borrow's lifetime is invisible to the mention
@@ -248,6 +280,40 @@ pub(crate) fn insert_early_releases(body: &mut Body, tcx: &gossamer_types::TyCtx
     let n_blocks = body.blocks.len();
     if n_locals == 0 || n_blocks == 0 {
         return;
+    }
+    // Sequences an element is read out of: the reader takes its share of the
+    // element after the read, so the sequence gives its elements back no
+    // sooner than its block's end.
+    let mut elements_read = vec![false; n_locals];
+    {
+        let mut mark = |name: &str, args: &[Operand]| {
+            if (name.starts_with("gos_rt_vec_get") || super::answers_borrowed_element(name))
+                && let Some(Operand::Copy(p)) = args.first()
+                && p.projection.is_empty()
+                && let Some(flag) = elements_read.get_mut(p.local.0 as usize)
+            {
+                *flag = true;
+            }
+        };
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                if let StatementKind::Assign {
+                    rvalue: Rvalue::CallIntrinsic { name, args },
+                    ..
+                } = &stmt.kind
+                {
+                    mark(name, args);
+                }
+            }
+            if let Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(name)),
+                args,
+                ..
+            } = &block.terminator
+            {
+                mark(name, args);
+            }
+        }
     }
 
     // RELEASE-side accounting only. A retain READS its argument (it
@@ -346,6 +412,7 @@ pub(crate) fn insert_early_releases(body: &mut Body, tcx: &gossamer_types::TyCtx
                 // follows rather than when the frame returns.
                 "gos_rt_vec_free"
                     if !lends(p.local)
+                        && !elements_read[p.local.0 as usize]
                         && tcx.is_scope_bound(body.locals[p.local.0 as usize].ty) =>
                 {
                     "gos_rt_vec_free"
@@ -711,7 +778,9 @@ pub(crate) fn insert_early_releases(body: &mut Body, tcx: &gossamer_types::TyCtx
                 for &s in &succs[bi] {
                     inserts_at_head[s].push((*l, release, meta.clone(), *field));
                 }
-            } else if let Some(si) = m.last_stmt {
+            } else if let Some(si) = m.last_stmt
+                && !moved_out_at(&body.blocks[bi], si, *l, *field)
+            {
                 inserts_after_stmt[bi].push((si, *l, release, meta.clone(), *field));
             }
         }

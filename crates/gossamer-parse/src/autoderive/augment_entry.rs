@@ -154,11 +154,6 @@ fn augment(source: &str) -> Augmented {
     } else {
         SourceTokens::lexed(source, lexed)
     };
-    // `char` and integer methods written in Gossamer, for the names the
-    // program calls.
-    let mut primitive_surface = synthesize_primitive_surface(source, &tokens);
-    primitive_surface.push_str(&synthesize_format_helpers(source, &tokens));
-    primitive_surface.push_str(&synthesize_collect_helpers(source));
     // Stdlib structs (pem::Block, …) are real Gossamer structs +
     // wrapper functions injected here; the wrappers call leaf
     // `gos_rt_*` intrinsics that return tuples/bytes, so the same
@@ -174,6 +169,16 @@ fn augment(source: &str) -> Augmented {
         source,
         reading.as_ref().or(parsed.as_ref()),
     ));
+    // `char` and integer methods written in Gossamer, for the names the
+    // program and the stdlib wrappers it pulls in call.
+    let mut primitive_surface = if wrapper_source.is_empty() {
+        synthesize_primitive_surface(source, &tokens)
+    } else {
+        let both = format!("{source}\n{wrapper_source}");
+        synthesize_primitive_surface(&both, &SourceTokens::new(&both))
+    };
+    primitive_surface.push_str(&synthesize_format_helpers(source, &tokens));
+    primitive_surface.push_str(&synthesize_collect_helpers(source));
     let (serde, derives, type_info) = if source_may_need_ast_synthesis(&tokens) {
         // Synthesis reads item names, fields, and types out of the tree and
         // splices the result back as source. A tree built through error

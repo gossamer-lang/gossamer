@@ -19,9 +19,10 @@ fn main() {
 }
 "#;
 
-/// The allocator's `mmaps` and `commits` counts from the statistics it
-/// prints at exit when `MIMALLOC_SHOW_STATS` is set.
-fn os_calls(bin: &PathBuf, extra_env: &[(&str, &str)]) -> (String, Vec<String>) {
+/// The program's output, the allocator's `mmaps` and `commits` counts from
+/// the statistics it prints at exit when `MIMALLOC_SHOW_STATS` is set, and
+/// those statistics whole, for a failure to show.
+fn os_calls(bin: &PathBuf, extra_env: &[(&str, &str)]) -> (String, Vec<String>, String) {
     let mut cmd = Command::new(bin);
     cmd.env("MIMALLOC_SHOW_STATS", "1");
     for (key, value) in extra_env {
@@ -37,7 +38,11 @@ fn os_calls(bin: &PathBuf, extra_env: &[(&str, &str)]) -> (String, Vec<String>) 
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect();
     assert_eq!(counts.len(), 2, "no allocator statistics:\n{stderr}");
-    (String::from_utf8_lossy(&out.stdout).into_owned(), counts)
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        counts,
+        stderr.into_owned(),
+    )
 }
 
 #[test]
@@ -57,14 +62,20 @@ fn reading_the_purge_delay_from_the_environment_leaves_the_arenas_unchanged() {
         .join("release")
         .join(format!("words{}", std::env::consts::EXE_SUFFIX));
 
-    let (plain_out, plain) = os_calls(&bin, &[]);
+    let (plain_out, plain, plain_stats) = os_calls(&bin, &[]);
+    let (_, again, again_stats) = os_calls(&bin, &[]);
+    assert_eq!(
+        again, plain,
+        "two identical runs mapped memory differently, so the counts cannot \
+         show the variable's effect:\n{plain_stats}\n{again_stats}"
+    );
     // The default delay, so the setting itself changes nothing.
-    let (set_out, set) = os_calls(&bin, &[("GOS_ALLOC_PURGE_DELAY", "1000")]);
+    let (set_out, set, set_stats) = os_calls(&bin, &[("GOS_ALLOC_PURGE_DELAY", "1000")]);
     assert_eq!(plain_out.trim(), "5000");
     assert_eq!(set_out, plain_out);
     assert_eq!(
         set, plain,
-        "the variable changed how the allocator maps memory"
+        "the variable changed how the allocator maps memory:\n{plain_stats}\n{set_stats}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -178,6 +178,25 @@ impl<'a> Builder<'a> {
         true
     }
 
+    /// Re-points a call of one of the program's own functions at the binding
+    /// it initialises when the binding's type holds a cleanup. The binding is
+    /// then the answer's one holder, so the cleanup runs where the binding's
+    /// block ends, not where a temporary copy of the answer is next replaced.
+    fn try_rebind_scope_bound_call_result(&mut self, value: Local, binding: Local) -> bool {
+        let binding_ty = self.locals[binding.0 as usize].ty;
+        if self.named_locals.contains(&value)
+            || self.locals[value.0 as usize].ty != binding_ty
+            || !self.tcx.is_scope_bound(binding_ty)
+            || !self.is_fresh_user_call_result(value)
+        {
+            return false;
+        }
+        for block in &mut self.blocks {
+            rename_local_in_block(block, value, binding);
+        }
+        true
+    }
+
     fn try_rebind_ctor_call(&mut self, value: Local, binding: Local) -> bool {
         let Some(cur) = self.current else {
             return false;
@@ -1025,6 +1044,7 @@ impl<'a> Builder<'a> {
                         }
                         if !self.try_rebind_fresh_result(value, local)
                             && !self.try_rebind_ctor_call(value, local)
+                            && !self.try_rebind_scope_bound_call_result(value, local)
                         {
                             let init_ty = self.locals[value.0 as usize].ty;
                             let binding_ty = self.locals[local.0 as usize].ty;
