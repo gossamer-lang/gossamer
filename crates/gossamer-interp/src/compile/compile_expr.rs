@@ -1656,6 +1656,17 @@ impl<'tcx> FnBuilder<'tcx> {
         name: &Ident,
         args: &[HirExpr],
     ) -> RuntimeResult<bool> {
+        // `(*r).push(..)` names the place `r` refers to, as `r.push(..)` does
+        // - the same normalization `compile_method_call` applies. Unwrap the
+        // deref here so both spellings reach the in-place fast path below.
+        if let HirExprKind::Unary {
+            op: HirUnaryOp::Deref,
+            operand,
+        } = &receiver.kind
+            && matches!(self.tcx.kind(operand.ty), Some(TyKind::Ref { .. }))
+        {
+            return self.try_compile_inplace_vec_stmt(operand, name, args);
+        }
         if !matches!(receiver.kind, HirExprKind::Path { .. }) {
             return self.try_compile_inplace_vec_place_stmt(receiver, name, args);
         }
@@ -1670,11 +1681,19 @@ impl<'tcx> FnBuilder<'tcx> {
         // storage, and an unresolved `Var` receiver (e.g. `String::new()`)
         // can be any of them - those keep the generic dispatch, which
         // selects the right builtin by the runtime value's type.
-        if matches!(self.tcx.kind(receiver.ty), Some(TyKind::Array { .. })) {
+        //
+        // The receiver binding may be a `&mut` parameter (`out: &mut Vec<T>`):
+        // inside the callee the parameter register holds the Vec value itself,
+        // and the call site's write-back cell publishes it on return, so the
+        // in-place op applies exactly as it does to a local. Peel the
+        // reference so the shape behind it selects the concrete-Vec fast
+        // path.
+        let recv_ty = self.unwrap_ref(receiver.ty);
+        if matches!(self.tcx.kind(recv_ty), Some(TyKind::Array { .. })) {
             return Ok(false);
         }
-        let is_concrete_vec = matches!(self.tcx.kind(receiver.ty), Some(TyKind::Vec(_)));
-        if matches!(self.tcx.kind(receiver.ty), Some(TyKind::HashMap { .. })) {
+        let is_concrete_vec = matches!(self.tcx.kind(recv_ty), Some(TyKind::Vec(_)));
+        if matches!(self.tcx.kind(recv_ty), Some(TyKind::HashMap { .. })) {
             return Ok(false);
         }
         let target_reg = match self.lookup_local(&seg.name) {
