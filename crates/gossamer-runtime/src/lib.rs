@@ -335,20 +335,50 @@ fn configured_purge_delay() -> std::os::raw::c_long {
         }
         // SAFETY: as above, `value` is a live NUL-terminated string.
         let value = unsafe { std::ffi::CStr::from_ptr(value) };
-        value
-            .to_str()
-            .ok()
-            .and_then(|s| s.parse::<std::os::raw::c_long>().ok())
-            .unwrap_or(DEFAULT)
+        parse_purge_delay(value.to_bytes()).unwrap_or(DEFAULT)
     }
-    // Windows applies the options from `main`, after the allocator started.
-    #[cfg(not(unix))]
+    // Windows applies the options from `main`, after the allocator started,
+    // so an allocation here would commit memory the run without the variable
+    // never touches.
+    #[cfg(windows)]
     {
-        std::env::var("GOS_ALLOC_PURGE_DELAY")
-            .ok()
-            .and_then(|s| s.parse::<std::os::raw::c_long>().ok())
-            .unwrap_or(DEFAULT)
+        use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+        const NAME: [u16; 22] = {
+            let ascii = b"GOS_ALLOC_PURGE_DELAY\0";
+            let mut wide = [0u16; 22];
+            let mut i = 0;
+            while i < ascii.len() {
+                wide[i] = ascii[i] as u16;
+                i += 1;
+            }
+            wide
+        };
+        const WIDE_LEN: u32 = 32;
+        let mut wide = [0u16; WIDE_LEN as usize];
+        // SAFETY: `NAME` is NUL-terminated, and the buffer is writable for the
+        // length passed.
+        let len = unsafe { GetEnvironmentVariableW(NAME.as_ptr(), wide.as_mut_ptr(), WIDE_LEN) };
+        // A length past the buffer is the size the value would need, and no
+        // value that long is a delay.
+        let Some(wide) = wide.get(..len as usize) else {
+            return DEFAULT;
+        };
+        let mut ascii = [0u8; WIDE_LEN as usize];
+        for (byte, &unit) in ascii.iter_mut().zip(wide) {
+            *byte = u8::try_from(unit).unwrap_or(0);
+        }
+        parse_purge_delay(&ascii[..wide.len()]).unwrap_or(DEFAULT)
     }
+    #[cfg(not(any(unix, windows)))]
+    {
+        DEFAULT
+    }
+}
+
+/// The millisecond delay `text` spells, parsed without allocating.
+#[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
+fn parse_purge_delay(text: &[u8]) -> Option<std::os::raw::c_long> {
+    std::str::from_utf8(text).ok()?.parse().ok()
 }
 
 /// Configures the process allocator for a predictable memory footprint.
