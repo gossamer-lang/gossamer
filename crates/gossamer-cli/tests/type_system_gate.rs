@@ -671,10 +671,28 @@ fn refused_serde_targets_report_without_leaking_a_synthesized_name() {
             "GP0039",
         ),
         (
-            "type parameter",
+            "type parameter of a method",
+            "struct S {}\nimpl S { fn enc<T>(&self, v: T) -> String { to_json::<T>(v).unwrap_or(\"\") } }\n\
+             fn main() { let _ = S {}.enc(1) }",
+            "GP0039",
+        ),
+        (
+            "helper of two types called without them",
+            "fn enc<T, U>(v: T, _u: U) -> String { to_json::<T>(v).unwrap_or(\"\") }\n\
+             fn main() { let _ = enc(1, 2) }",
+            "GR0023",
+        ),
+        (
+            "helper reached through its module called without its type",
+            "mod h { pub fn enc<T>(v: T) -> String { to_json::<T>(v).unwrap_or(\"\") } }\n\
+             fn main() { let _ = h::enc(1) }",
+            "GR0023",
+        ),
+        (
+            "specialised helper called without its type",
             "fn enc<T>(v: T) -> String { to_json::<T>(v).unwrap_or(\"\") }\n\
              fn main() { let _ = enc(1) }",
-            "GP0039",
+            "GR0023",
         ),
         (
             "not a type",

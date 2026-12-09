@@ -706,6 +706,31 @@ impl<'a> Builder<'a> {
         Some(dest)
     }
 
+    /// `websocket::upgrade(request, handler)` - answers the `101` handshake
+    /// and offers the request's connection to the handler's
+    /// `handle(&self, ws)` method, passed as for [`Self::lower_websocket_serve`].
+    pub(crate) fn lower_websocket_upgrade(
+        &mut self,
+        request_expr: &HirExpr,
+        handler_expr: &HirExpr,
+        span: Span,
+    ) -> Option<Local> {
+        let request_local = self.lower_expr(request_expr)?;
+        let handler_local = self.lower_expr(handler_expr)?;
+        let fn_addr_local = self.handler_fn_addr_local(handler_local, "handle", span)?;
+        let result_ty = self.result_response_error_adt_ty();
+        let dest = self.terminate_handler_dispatch(
+            "gos_rt_ws_upgrade",
+            &[request_local],
+            handler_local,
+            fn_addr_local,
+            HandlerReturn::Unit,
+            result_ty,
+            span,
+        );
+        Some(dest)
+    }
+
     pub(crate) fn lower_http2_bind_and_run_h2c(
         &mut self,
         addr_expr: &HirExpr,

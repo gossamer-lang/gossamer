@@ -141,21 +141,14 @@ impl<'a> Builder<'a> {
                 "gos_rt_http_client_builder_new",
                 self.tcx.int_ty(gossamer_types::IntTy::I64),
             ),
-            "http::Response::text" => (
-                "gos_rt_http_response_text_new",
-                self.tcx.int_ty(gossamer_types::IntTy::I64),
-            ),
-            "http::Response::json" => (
-                "gos_rt_http_response_json_new",
-                self.tcx.int_ty(gossamer_types::IntTy::I64),
-            ),
+            "http::Response::text" => ("gos_rt_http_response_text_new", self.response_adt_ty()),
+            "http::Response::json" => ("gos_rt_http_response_json_new", self.response_adt_ty()),
             // `Response::stream(status, content_type, rs)` - the rs
             // argument is the 3-slot ResponseStream blob pointer
             // (same ptr shape `next_line` receives as receiver).
-            "http::Response::stream" | "Response::stream" => (
-                "gos_rt_http_response_stream_new",
-                self.tcx.int_ty(gossamer_types::IntTy::I64),
-            ),
+            "http::Response::stream" | "Response::stream" => {
+                ("gos_rt_http_response_stream_new", self.response_adt_ty())
+            }
             "http::serve" => {
                 let ty = self.result_unit_error_adt_ty();
                 ("gos_rt_http_serve", ty)

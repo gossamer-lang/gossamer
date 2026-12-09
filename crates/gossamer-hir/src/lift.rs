@@ -372,6 +372,12 @@ fn is_synthetic_global<H: std::hash::BuildHasher>(
     name: &str,
     shadowed: &HashSet<String, H>,
 ) -> bool {
+    // The prelude constructors a desugar spells by name (`?` builds
+    // `Err(e)`) name variants, which no binding can take: a single name in a
+    // pattern that resolves to a variant matches it rather than binding.
+    if matches!(name, "Ok" | "Err" | "Some" | "None") {
+        return true;
+    }
     if shadowed.contains(name) {
         return false;
     }

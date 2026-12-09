@@ -54,6 +54,45 @@ pub(crate) struct Cli {
     command: Option<Command>,
 }
 
+/// What a command line compiles against, for installing its project's
+/// `[rust-bindings]` before the command runs.
+#[derive(Debug, PartialEq)]
+pub(crate) enum BindingScope {
+    /// The command compiles nothing.
+    Nothing,
+    /// The project of the working directory.
+    WorkingDirectory,
+    /// The project of this file or directory.
+    Entry(PathBuf),
+}
+
+/// The scope `args` compiles in, read with the command line's own parser so
+/// that an option's value is never taken for a path: the program `gos run`
+/// or `gos build` starts (`--bin` included), or the path `check`, `doc`, or
+/// `test` names. A line that does not parse compiles nothing here; the
+/// command itself reports it.
+pub(crate) fn binding_scope(args: &[std::ffi::OsString]) -> BindingScope {
+    let Ok(cli) = Cli::try_parse_from(args) else {
+        return BindingScope::Nothing;
+    };
+    let named = |path: Option<PathBuf>| {
+        path.filter(|p| p.exists())
+            .map_or(BindingScope::WorkingDirectory, BindingScope::Entry)
+    };
+    match cli.command {
+        Some(Command::Run { file, bin, .. } | Command::Build { file, bin, .. }) => {
+            match crate::paths::resolve_program_entry(file.clone(), bin.as_deref()) {
+                Ok(entry) => BindingScope::Entry(entry),
+                Err(_) => named(file),
+            }
+        }
+        Some(Command::Check { file, .. } | Command::Doc { file, .. }) => named(file),
+        Some(Command::Test { path, .. }) => named(path),
+        Some(Command::Repl) | None => BindingScope::WorkingDirectory,
+        Some(_) => BindingScope::Nothing,
+    }
+}
+
 /// Subcommands accepted by the `gos` binary.
 #[derive(Debug, Subcommand)]
 enum Command {
@@ -65,11 +104,11 @@ enum Command {
     /// Run the full frontend (parse + resolve + typecheck + exhaustiveness).
     ///
     /// With no path: when a `project.toml` is reachable above the
-    /// current directory, every `.gos` under the project's `src/`
-    /// is checked.
+    /// current directory, the whole project is checked: its library, its
+    /// `[[bin]]` programs, and its integration tests under `tests/`.
     Check {
         /// Path to a `.gos` source file or a directory to walk.
-        /// Optional: defaults to the project's `src/` directory.
+        /// Optional: defaults to the whole project.
         file: Option<PathBuf>,
         /// Print per-stage wall-clock timings on success.
         #[arg(long)]
@@ -108,14 +147,19 @@ enum Command {
     },
     /// Execute a program by invoking its `main` function.
     ///
-    /// With no path, defaults to `<project-root>/src/main.gos` when a
-    /// `project.toml` is reachable. The file may use any extension.
+    /// With no path, runs the project's program: its only `[[bin]]`, the one
+    /// `--bin` names, or `<project-root>/src/main.gos` when it declares none.
+    /// The file may use any extension.
     #[command(trailing_var_arg = true)]
     Run {
-        /// Source-file path. Optional in a project. Shell completion offers
-        /// `.gos` files, but any existing file path is accepted.
+        /// Source-file path, or a project directory. Optional in a project.
+        /// Shell completion offers `.gos` files, but any existing file path is
+        /// accepted.
         #[arg(value_hint = ValueHint::FilePath)]
         file: Option<PathBuf>,
+        /// The `[[bin]]` program to run, by name.
+        #[arg(long, value_name = "NAME")]
+        bin: Option<String>,
         /// Disable the Cranelift JIT and use pure bytecode dispatch.
         #[arg(long)]
         no_jit: bool,
@@ -166,14 +210,18 @@ enum Command {
     },
     /// Compile the program to a native executable.
     ///
-    /// Output path: `project.output` from the manifest if set,
-    /// else the source stem beside the input file. With no path,
-    /// builds `<project-root>/src/main.gos`.
+    /// Output path: `target/{debug,release}/<name>` for a `[[bin]]` program;
+    /// otherwise `project.output` from the manifest if set, else the source
+    /// stem beside the input file. With no path, builds every `[[bin]]` the
+    /// project declares, or `<project-root>/src/main.gos` when it declares none.
     Build {
-        /// Source-file path. Optional: defaults to the project's
-        /// `src/main.gos`.
+        /// Source-file path, or a project directory. Optional: defaults to
+        /// the project's programs.
         #[arg(value_hint = ValueHint::FilePath)]
         file: Option<PathBuf>,
+        /// Build only the `[[bin]]` program of this name.
+        #[arg(long, value_name = "NAME")]
+        bin: Option<String>,
         /// Cross-compilation target triple (e.g. `aarch64-apple-darwin`).
         #[arg(long)]
         target: Option<String>,
@@ -428,11 +476,11 @@ enum Command {
     /// Reformat a source file using the AST pretty-printer.
     ///
     /// With no path: when a `project.toml` is reachable above the
-    /// current directory, every `.gos` under the project's `src/`
-    /// is formatted in place.
+    /// current directory, every `.gos` of the project is formatted in place,
+    /// outside `target/`, `vendor/`, and hidden folders.
     Fmt {
         /// Path to a `.gos` source file or a directory to walk.
-        /// Optional: defaults to the project's `src/` directory.
+        /// Optional: defaults to the whole project.
         file: Option<PathBuf>,
         /// Check whether the file is already formatted; exit 1 if not.
         #[arg(long)]
@@ -513,7 +561,7 @@ enum Command {
     /// runs just that file.
     Test {
         /// Path to a `.gos` source file or a directory to walk.
-        /// Optional: defaults to the project's `src/` directory.
+        /// Optional: defaults to the whole project.
         path: Option<PathBuf>,
         /// Run only tests whose name matches this regex.
         #[arg(long)]
@@ -579,6 +627,11 @@ enum Command {
         /// `--parallel` fixtures at a time.
         #[arg(long = "tier-parity")]
         tier_parity: bool,
+        /// Run the tests natively: each unit's tests build into one native
+        /// executable, as `gos build` makes a program, which runs them one at
+        /// a time and reports each as the VM run does.
+        #[arg(long, conflicts_with_all = ["race", "coverage", "tier_parity", "fuzz", "test_worker"])]
+        native: bool,
         /// Fuzz every `#[fuzz]` function instead of running `#[test]`
         /// discovery. A crash is minimised and written into the
         /// target's corpus, where plain `gos test` runs it as a
@@ -604,7 +657,7 @@ enum Command {
     /// benches just that file.
     Bench {
         /// Path to a `.gos` source file or a directory to walk.
-        /// Optional: defaults to the project's `src/` directory.
+        /// Optional: defaults to the whole project.
         path: Option<PathBuf>,
         /// Number of files to bench in parallel. Defaults to 1 so
         /// per-bench timings stay reproducible - two CPU-bound
@@ -618,7 +671,7 @@ enum Command {
     /// never references is not actionable, and a report full of those
     /// teaches a reader to skip it. `--all` lifts the filter.
     Audit {
-        /// Path inside the project. Defaults to the project's `src/`.
+        /// Path inside the project. Defaults to the whole project.
         file: Option<PathBuf>,
         /// Report every advisory affecting a resolved version, whether
         /// or not this project references an affected item.
@@ -636,7 +689,7 @@ enum Command {
     /// you wrote. Every rewrite is re-checked before it is kept.
     Fix {
         /// Path to a `.gos` source file or a directory to walk.
-        /// Optional: defaults to the project's `src/` directory.
+        /// Optional: defaults to the whole project.
         file: Option<PathBuf>,
         /// Apply only this rewriter. Defaults to all of them.
         #[arg(long, value_name = "ID")]
@@ -653,11 +706,11 @@ enum Command {
     /// source under a directory.
     ///
     /// With no path: when a `project.toml` is reachable above the
-    /// current directory, every `.gos` under the project's `src/`
-    /// is linted.
+    /// current directory, every `.gos` of the project is linted, outside
+    /// `target/`, `vendor/`, and hidden folders.
     Lint {
         /// Path to a `.gos` source file or a directory to walk.
-        /// Optional: defaults to the project's `src/` directory.
+        /// Optional: defaults to the whole project.
         path: Option<PathBuf>,
         /// Promote every lint hit to an error.
         #[arg(long)]
@@ -849,7 +902,7 @@ pub fn try_fast_run(args: &[std::ffi::OsString]) -> Option<ExitCode> {
         if parsed.no_jit {
             gossamer_interp::set_jit_disabled();
         }
-        cmd::run::dispatch(parsed.file, &parsed.forwarded, parsed.native)
+        cmd::run::dispatch(parsed.file, None, &parsed.forwarded, parsed.native)
     })();
     Some(match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -1272,6 +1325,7 @@ fn dispatch(
         Some(Command::Audit { file, all, format }) => cmd::audit_cmd::dispatch(file, all, &format),
         Some(Command::Run {
             file,
+            bin,
             no_jit,
             main_thread: _,
             locked,
@@ -1293,7 +1347,16 @@ fn dispatch(
                 Some((first, rest)) if first == "--" => rest,
                 _ => args.as_slice(),
             };
-            cmd::run::dispatch(file, args, native)
+            // `--bin` names the program, so a first word that is not a
+            // project directory is the program's first argument.
+            if bin.is_some()
+                && let Some(word) = file.as_ref().filter(|path| !path.is_dir())
+            {
+                let mut forwarded = vec![word.to_string_lossy().into_owned()];
+                forwarded.extend(args.iter().cloned());
+                return cmd::run::dispatch(None, bin.as_deref(), &forwarded, native);
+            }
+            cmd::run::dispatch(file, bin.as_deref(), args, native)
         }
         Some(Command::Watch {
             file,
@@ -1314,6 +1377,7 @@ fn dispatch(
         }),
         Some(Command::Build {
             file,
+            bin,
             target,
             release,
             pgo_collect,
@@ -1334,6 +1398,7 @@ fn dispatch(
             gossamer_codegen_llvm::set_strict_lowering(true);
             dispatch_build(
                 file,
+                bin.as_deref(),
                 target.as_deref(),
                 BuildFlags {
                     mode: if release {
@@ -1462,6 +1527,7 @@ fn dispatch(
             race,
             coverage,
             tier_parity,
+            native,
             fuzz,
             fuzz_time,
             report,
@@ -1494,6 +1560,7 @@ fn dispatch(
                 race,
                 coverage,
                 tier_parity,
+                native,
                 fuzz,
                 fuzz_time: fuzz_time
                     .as_deref()
@@ -1763,6 +1830,7 @@ struct BuildReports {
 
 fn dispatch_build(
     file: Option<PathBuf>,
+    bin: Option<&str>,
     target: Option<&str>,
     flags: BuildFlags,
     out_dir: Option<PathBuf>,
@@ -1776,6 +1844,7 @@ fn dispatch_build(
     }
     cmd::build::dispatch(cmd::build::BuildRequest {
         path: file,
+        bin,
         target,
         link: cmd::build::LinkOptions {
             release: flags.mode == BuildMode::Release,
@@ -1900,13 +1969,14 @@ mod tests {
             zsh.contains("Shell completion offers `.gos` files, but any existing file path is accepted:_gos_source_file_completions"),
             "{zsh}"
         );
-        assert!(
-            zsh.contains("src/main.gos`:_gos_source_file_completions"),
-            "{zsh}"
-        );
         // Bind on the completion function, not the whole help sentence:
         // the argument's documentation is prose and rewording it is not a
         // completion regression.
+        let build = zsh
+            .split_once("(build)\n")
+            .and_then(|(_, rest)| rest.split_once("\n;;"))
+            .map_or("", |(section, _)| section);
+        assert!(build.contains(":_gos_source_file_completions'"), "{zsh}");
         assert!(
             zsh.contains("Optional when using `--emit-stdlib`:_gos_doc_file_completions"),
             "{zsh}"

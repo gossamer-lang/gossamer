@@ -31,17 +31,51 @@ impl TypeChecker<'_> {
         }
     }
 
-    /// Emits GT0027 for a single `json::Value::X` constructor pattern,
-    /// recursing through or-patterns so every alternative is flagged.
+    /// Emits GT0027 for each `json::Value::X` constructor pattern in
+    /// `pattern`, at any depth: an alternative of an or-pattern, or one
+    /// nested in another pattern (`Some(json::Value::Int(_))`), is flagged.
     pub(super) fn reject_json_value_variant_pattern(&mut self, pattern: &Pattern) {
         let path = match &pattern.kind {
-            PatternKind::TupleStruct { path, .. }
-            | PatternKind::Path(path)
-            | PatternKind::Struct { path, .. } => Some(path),
-            PatternKind::Or(alts) => {
+            PatternKind::TupleStruct { path, elems } => {
+                for elem in elems {
+                    self.reject_json_value_variant_pattern(elem);
+                }
+                Some(path)
+            }
+            PatternKind::Struct { path, fields, .. } => {
+                for field in fields {
+                    if let Some(inner) = &field.pattern {
+                        self.reject_json_value_variant_pattern(inner);
+                    }
+                }
+                Some(path)
+            }
+            PatternKind::Path(path) => Some(path),
+            PatternKind::Or(alts) | PatternKind::Tuple(alts) => {
                 for alt in alts {
                     self.reject_json_value_variant_pattern(alt);
                 }
+                None
+            }
+            PatternKind::Slice {
+                prefix,
+                rest,
+                suffix,
+            } => {
+                for elem in prefix.iter().chain(suffix) {
+                    self.reject_json_value_variant_pattern(elem);
+                }
+                if let Some(rest) = rest {
+                    self.reject_json_value_variant_pattern(rest);
+                }
+                None
+            }
+            PatternKind::Ident {
+                subpattern: Some(inner),
+                ..
+            }
+            | PatternKind::Ref { inner, .. } => {
+                self.reject_json_value_variant_pattern(inner);
                 None
             }
             _ => None,
@@ -2110,7 +2144,15 @@ impl TypeChecker<'_> {
         // The empty arm is an `Option` whatever its payload turns out to be,
         // which is what lets a method on it type against that payload.
         if matches!(segments.as_slice(), ["None"] | ["Option", "None"]) {
-            let payload = self.fresh();
+            let generics = path
+                .segments
+                .last()
+                .map(|segment| segment.generics.clone())
+                .unwrap_or_default();
+            let payload = match self.turbofish_types(&generics).first() {
+                Some(named) => *named,
+                None => self.fresh(),
+            };
             return self.option_adt_ty(payload);
         }
         // `fs::SEEK_SET` / `SEEK_CUR` / `SEEK_END` name the `whence`

@@ -448,7 +448,7 @@ impl<'a> Builder<'a> {
 
     /// Emits `for counter in 0..len { body(counter) }` over a length the
     /// caller has read, leaving the current block after the loop.
-    fn emit_counted_loop(
+    pub(crate) fn emit_counted_loop(
         &mut self,
         len_local: Local,
         span: Span,

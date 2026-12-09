@@ -5003,9 +5003,9 @@ impl TypeChecker<'_> {
                 "result",
                 "map" | "map_err" | "and_then" | "or_else" | "unwrap_or" | "unwrap_or_else",
             ) => 2,
-            ("result", "expect" | "is_ok_and" | "is_err_and") => 2,
+            ("result", "expect" | "expect_err" | "is_ok_and" | "is_err_and") => 2,
             ("result", "map_or" | "map_or_else") => 3,
-            ("result", "ok" | "err" | "is_ok" | "is_err" | "unwrap") => 1,
+            ("result", "ok" | "err" | "is_ok" | "is_err" | "unwrap" | "unwrap_err") => 1,
             (
                 "option",
                 "map" | "and_then" | "filter" | "or" | "or_else" | "unwrap_or" | "unwrap_or_else"

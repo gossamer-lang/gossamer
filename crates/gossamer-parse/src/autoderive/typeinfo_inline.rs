@@ -621,14 +621,18 @@ fn fold_binary(
 /// renamed so the resolver reports the missing type there.
 pub fn specialize_inline_for_generics(sf: &mut SourceFile) {
     let index = ProgramIndex::build(sf);
-    let mut templates: HashMap<Vec<String>, String> = HashMap::new();
-    collect_reflecting_templates(&sf.items, &mut Vec::new(), &mut templates);
+    let templates = collect_reflecting_templates(&sf.items, &index);
     if templates.is_empty() {
         return;
     }
+    // A template's own body is rewritten in each of its copies, where its
+    // type parameter is concrete, never in the generic itself.
     let mut sites = TemplateSites::default();
     let mut module = Vec::new();
-    for_each_item_mut(&mut sf.items, &mut module, &mut |module, item| {
+    for_each_active_item_mut(&mut sf.items, &mut module, &mut |module, item| {
+        if is_template(module, item, &templates) {
+            return;
+        }
         let mut rewriter = TemplateCallRewriter {
             index: &index,
             templates: &templates,
@@ -641,25 +645,7 @@ pub fn specialize_inline_for_generics(sf: &mut SourceFile) {
     let mut ids = InlineForIds {
         next: sf.next_node_id,
     };
-    for (template, param) in &templates {
-        let (name, home) = template.split_last().expect("a template path names a function");
-        let Some(items) = module_items_mut(&mut sf.items, home) else {
-            continue;
-        };
-        let Some(position) = items.iter().position(|item| {
-            matches!(&item.kind, ItemKind::Fn(decl) if decl.name.name == *name && !decl.generics.params.is_empty())
-        }) else {
-            continue;
-        };
-        let item = items.remove(position);
-        let ItemKind::Fn(decl) = &item.kind else {
-            continue;
-        };
-        for (concrete, copy_name) in sites.copies.iter().filter(|(t, ..)| t == template).map(|(_, c, n)| (c, n)) {
-            let replacement = concrete.replacement(&mut ids, item.span);
-            items.push(specialize_template(&item, decl, param, &replacement, copy_name, &mut ids));
-        }
-    }
+    make_template_copies(sf, &index, &templates, &mut sites, &mut ids);
     for id in &sites.aliased {
         let (spelling, dependency) = index.root_spelling(id);
         let segments = spelling
@@ -708,12 +694,102 @@ pub fn specialize_inline_for_generics(sf: &mut SourceFile) {
     sf.next_node_id = ids.next;
 }
 
+/// Takes each template out of its module and puts beside it a copy per type
+/// its call sites name, rewriting the template calls inside each copy, which
+/// may ask for further copies.
+fn make_template_copies(
+    sf: &mut SourceFile,
+    index: &ProgramIndex,
+    templates: &HashMap<Vec<String>, Vec<String>>,
+    sites: &mut TemplateSites,
+    ids: &mut InlineForIds,
+) {
+    let mut generics: HashMap<Vec<String>, Item> = HashMap::new();
+    for template in templates.keys() {
+        let (name, home) = template.split_last().expect("a template path names a function");
+        let Some(items) = module_items_mut(&mut sf.items, home) else {
+            continue;
+        };
+        if let Some(position) = items.iter().position(|item| {
+            matches!(&item.kind, ItemKind::Fn(decl) if decl.name.name == *name && !decl.generics.params.is_empty())
+        }) {
+            generics.insert(template.clone(), items.remove(position));
+        }
+    }
+
+    // A copy can call further templates, now with a concrete type, so the
+    // copies are made from a worklist the rewriter keeps adding to.
+    let mut made = 0;
+    while let Some((template, args, copy_name)) = sites.copies.get(made).cloned() {
+        made += 1;
+        let Some(item) = generics.get(&template) else {
+            continue;
+        };
+        let ItemKind::Fn(decl) = &item.kind else {
+            continue;
+        };
+        let home = &template[..template.len() - 1];
+        let substitutions: Vec<(String, gossamer_ast::Type)> = templates[&template]
+            .iter()
+            .cloned()
+            .zip(args.iter().map(|arg| arg.replacement(ids, item.span)))
+            .collect();
+        let mut copy = specialize_template(item, decl, &substitutions, &copy_name, ids);
+        let mut rewriter = TemplateCallRewriter {
+            index,
+            templates,
+            module: home,
+            sites,
+        };
+        gossamer_ast::VisitorMut::visit_item(&mut rewriter, &mut copy);
+        if let Some(items) = module_items_mut(&mut sf.items, home) {
+            items.push(copy);
+        }
+    }
+}
+
+/// [`for_each_item_mut`] over the items this build compiles, skipping an
+/// inactive `#[cfg]` item and every item of an inactive module.
+fn for_each_active_item_mut(
+    items: &mut [Item],
+    module: &mut Vec<String>,
+    visit: &mut impl FnMut(&[String], &mut Item),
+) {
+    for item in items {
+        if !gossamer_ast::cfg::item_is_active(&item.attrs) {
+            continue;
+        }
+        if let ItemKind::Mod(decl) = &mut item.kind {
+            if let ModBody::Inline(inner) = &mut decl.body {
+                module.push(decl.name.name.clone());
+                for_each_active_item_mut(inner, module, visit);
+                module.pop();
+            }
+            continue;
+        }
+        visit(module, item);
+    }
+}
+
+/// Whether `item`, declared in `module`, is one of the generic templates.
+fn is_template(module: &[String], item: &Item, templates: &HashMap<Vec<String>, Vec<String>>) -> bool {
+    let ItemKind::Fn(decl) = &item.kind else {
+        return false;
+    };
+    if decl.generics.params.is_empty() {
+        return false;
+    }
+    let mut path = module.to_vec();
+    path.push(decl.name.name.clone());
+    templates.contains_key(&path)
+}
+
 /// Removes the imports that bind a reflecting template, which no longer
 /// exists once its copies are made; each call site imports its copy instead.
 fn drop_template_imports(
     sf: &mut SourceFile,
     index: &ProgramIndex,
-    templates: &HashMap<Vec<String>, String>,
+    templates: &HashMap<Vec<String>, Vec<String>>,
 ) {
     let names_template = |module: &[String], path: Vec<String>| {
         index
@@ -786,44 +862,80 @@ impl TemplateArg {
         }
     }
 }
-/// Every generic free function whose body reflects one of its own type
-/// parameters (`typeInfo::<T>()` in a field loop or as a value), by absolute
-/// path, with that parameter.
+/// Every generic free function that a call site must specialize, by absolute
+/// path, with its type parameters in order: one whose body reflects a type
+/// parameter (`typeInfo::<T>()` in a field loop or as a value), codes one
+/// through a typed serde turbofish (`json::decode::<T>`, `json::encode::<T>`,
+/// `json::from_value::<T>`, and the TOML and YAML forms), or calls another
+/// such function with one, so helpers built on one another specialize
+/// together.
 fn collect_reflecting_templates(
     items: &[Item],
-    module: &mut Vec<String>,
-    out: &mut HashMap<Vec<String>, String>,
-) {
-    use gossamer_ast::{GenericParam, Visitor};
-    for item in items {
-        match &item.kind {
-            ItemKind::Fn(decl) => {
-                let params: Vec<String> = decl
-                    .generics
-                    .params
-                    .iter()
-                    .filter_map(|p| match p {
-                        GenericParam::Type { name, .. } => Some(name.name.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                let [param] = params.as_slice() else {
-                    continue;
-                };
-                let Some(body) = &decl.body else { continue };
-                let mut probe = TemplateProbe { param, found: false };
-                probe.visit_expr(body);
-                if probe.found {
-                    let mut path = module.clone();
-                    path.push(decl.name.name.clone());
-                    out.insert(path, param.clone());
-                }
+    index: &ProgramIndex,
+) -> HashMap<Vec<String>, Vec<String>> {
+    use gossamer_ast::Visitor;
+    let mut candidates = Vec::new();
+    collect_type_generic_fns(items, &mut Vec::new(), &mut candidates);
+    let mut out = HashMap::new();
+    for (path, _, params, body) in &candidates {
+        let mut probe = TemplateProbe { params, found: false };
+        probe.visit_expr(body);
+        if probe.found {
+            out.insert(path.clone(), params.clone());
+        }
+    }
+    loop {
+        let mut added = false;
+        for (path, module, params, body) in &candidates {
+            if out.contains_key(path) {
+                continue;
             }
+            let mut probe = TemplateCallProbe {
+                index,
+                templates: &out,
+                module,
+                params,
+                found: false,
+            };
+            probe.visit_expr(body);
+            if probe.found {
+                out.insert(path.clone(), params.clone());
+                added = true;
+            }
+        }
+        if !added {
+            return out;
+        }
+    }
+}
+
+/// A generic free function a call site may specialize: its absolute path,
+/// its module, its type parameters in order, and its body.
+type TypeGenericFn<'a> = (Vec<String>, Vec<String>, Vec<String>, &'a gossamer_ast::expr::Expr);
+
+/// Every generic free function whose generic parameters are all types, in
+/// `items` and the inline modules they hold.
+fn collect_type_generic_fns<'a>(
+    items: &'a [Item],
+    module: &mut Vec<String>,
+    out: &mut Vec<TypeGenericFn<'a>>,
+) {
+    // An item this build does not compile, a `#[cfg(test)]` module's in a
+    // build without tests, names types that do not exist in it.
+    for item in items.iter().filter(|item| gossamer_ast::cfg::item_is_active(&item.attrs)) {
+        match &item.kind {
             ItemKind::Mod(decl) => {
                 if let ModBody::Inline(inner) = &decl.body {
                     module.push(decl.name.name.clone());
-                    collect_reflecting_templates(inner, module, out);
+                    collect_type_generic_fns(inner, module, out);
                     module.pop();
+                }
+            }
+            ItemKind::Fn(decl) => {
+                if let Some((params, body)) = type_generic_fn(item) {
+                    let mut path = module.clone();
+                    path.push(decl.name.name.clone());
+                    out.push((path, module.clone(), params, body));
                 }
             }
             _ => {}
@@ -831,9 +943,33 @@ fn collect_reflecting_templates(
     }
 }
 
-/// Finds a `typeInfo::<P>()` call on the type parameter `P`.
+/// The type parameters, in order, and the body of a generic free function
+/// whose generic parameters are all types, the shape a turbofish call site
+/// can specialize by naming each.
+fn type_generic_fn(item: &Item) -> Option<(Vec<String>, &gossamer_ast::expr::Expr)> {
+    use gossamer_ast::GenericParam;
+    let ItemKind::Fn(decl) = &item.kind else {
+        return None;
+    };
+    let params = decl
+        .generics
+        .params
+        .iter()
+        .map(|p| match p {
+            GenericParam::Type { name, .. } => Some(name.name.clone()),
+            _ => None,
+        })
+        .collect::<Option<Vec<String>>>()?;
+    if params.is_empty() {
+        return None;
+    }
+    Some((params, decl.body.as_ref()?))
+}
+
+/// Finds a `typeInfo::<P>()` call on one of the type parameters `P`, or a
+/// typed serde turbofish whose target names one.
 struct TemplateProbe<'a> {
-    param: &'a str,
+    params: &'a [String],
     found: bool,
 }
 
@@ -842,13 +978,81 @@ impl gossamer_ast::Visitor for TemplateProbe<'_> {
         if self.found {
             return;
         }
-        if typeinfo_call_type(e).is_some_and(|tp| {
-            matches!(tp.segments.as_slice(), [seg] if seg.name.name == self.param && seg.generics.is_empty())
-        }) {
+        let params: Vec<&str> = self.params.iter().map(String::as_str).collect();
+        let reflects = typeinfo_call_type(e).is_some_and(|tp| {
+            matches!(tp.segments.as_slice(), [seg] if params.contains(&seg.name.name.as_str()) && seg.generics.is_empty())
+        });
+        let codes = serde_turbofish_type(e)
+            .is_some_and(|ty| mentioned_type_param(ty, &params).is_some());
+        if reflects || codes {
             self.found = true;
             return;
         }
         gossamer_ast::visitor::walk_expr(self, e);
+    }
+}
+
+/// Finds a call to a known template whose turbofish names one of the type
+/// parameters `params` of the function being probed.
+struct TemplateCallProbe<'a> {
+    index: &'a ProgramIndex,
+    templates: &'a HashMap<Vec<String>, Vec<String>>,
+    module: &'a [String],
+    params: &'a [String],
+    found: bool,
+}
+
+impl gossamer_ast::Visitor for TemplateCallProbe<'_> {
+    fn visit_expr(&mut self, e: &gossamer_ast::expr::Expr) {
+        use gossamer_ast::expr::ExprKind;
+        if self.found {
+            return;
+        }
+        let params: Vec<&str> = self.params.iter().map(String::as_str).collect();
+        if let ExprKind::Call { callee, .. } = &e.kind
+            && let ExprKind::Path(path) = &callee.kind
+            && let Some(last) = path.segments.last()
+            && last.generics.iter().any(|arg| {
+                matches!(arg, GenericArg::Type(ty) if mentioned_type_param(ty, &params).is_some())
+            })
+        {
+            let names: Vec<String> = path.segments.iter().map(|s| s.name.name.clone()).collect();
+            if self
+                .index
+                .resolve(self.module, &names)
+                .is_some_and(|target| self.templates.contains_key(&target))
+            {
+                self.found = true;
+                return;
+            }
+        }
+        gossamer_ast::visitor::walk_expr(self, e);
+    }
+}
+
+/// The target type of a typed serde turbofish call (`json::decode::<T>(s)`,
+/// `json::encode::<T>(v)`, `json::from_value::<T>(v)`, `from_json::<T>(s)`,
+/// and the TOML and YAML forms).
+fn serde_turbofish_type(e: &gossamer_ast::expr::Expr) -> Option<&gossamer_ast::Type> {
+    use gossamer_ast::expr::ExprKind;
+    let ExprKind::Call { callee, .. } = &e.kind else {
+        return None;
+    };
+    let ExprKind::Path(path) = &callee.kind else {
+        return None;
+    };
+    let (qualified_op, seg_idx) = serde_call_op(&path.segments)?;
+    let seg = &path.segments[seg_idx];
+    let op = qualified_op.unwrap_or(seg.name.name.as_str());
+    if !matches!(
+        op,
+        "to_json" | "from_json" | "to_toml" | "from_toml" | "to_yaml" | "from_yaml" | "from_value"
+    ) {
+        return None;
+    }
+    match seg.generics.as_slice() {
+        [GenericArg::Type(ty)] => Some(ty),
+        _ => None,
     }
 }
 
@@ -882,8 +1086,8 @@ fn typeinfo_call_type(e: &gossamer_ast::expr::Expr) -> Option<&gossamer_ast::Typ
 /// What the call sites of reflecting templates ask for.
 #[derive(Default)]
 struct TemplateSites {
-    /// `(template, argument, copy name)`, one per distinct copy.
-    copies: Vec<(Vec<String>, TemplateArg, String)>,
+    /// `(template, arguments, copy name)`, one per distinct copy.
+    copies: Vec<(Vec<String>, Vec<TemplateArg>, String)>,
     /// Declared types a copy names through a root alias.
     aliased: std::collections::BTreeSet<Vec<String>>,
     /// `(module, path)` imports binding a copy where the generic was
@@ -895,7 +1099,7 @@ struct TemplateSites {
 /// copy for its turbofish type, recording the copies that need to exist.
 struct TemplateCallRewriter<'a> {
     index: &'a ProgramIndex,
-    templates: &'a HashMap<Vec<String>, String>,
+    templates: &'a HashMap<Vec<String>, Vec<String>>,
     module: &'a [String],
     sites: &'a mut TemplateSites,
 }
@@ -920,22 +1124,37 @@ impl gossamer_ast::VisitorMut for TemplateCallRewriter<'_> {
         let last = path.segments.last_mut().expect("a resolved path has a segment");
         let original = last.name.name.clone();
         let fn_name = template.last().expect("a template path names a function").clone();
-        let arg = match last.generics.as_slice() {
-            [] => {
-                // No type named, so no specialisation exists to call; the
-                // resolver reports the missing turbofish at this name.
-                last.name = gossamer_ast::Ident::new(format!(
-                    "{}{original}",
-                    gossamer_ast::common::REFLECTING_CALL_WITHOUT_TYPE_PREFIX
-                ));
-                return;
-            }
-            [GenericArg::Type(ty)] => self.template_arg(ty),
-            _ => return,
+        if last.generics.is_empty() {
+            // No type named, so no specialisation exists to call; the
+            // resolver reports the missing turbofish at this name.
+            last.name = gossamer_ast::Ident::new(format!(
+                "{}{original}",
+                gossamer_ast::common::REFLECTING_CALL_WITHOUT_TYPE_PREFIX
+            ));
+            return;
+        }
+        // A turbofish names every type parameter, in order; one that names
+        // fewer, or a const, is left for the checker to report.
+        if last.generics.len() != self.templates[&template].len() {
+            return;
+        }
+        let Some(args) = last
+            .generics
+            .iter()
+            .map(|arg| match arg {
+                GenericArg::Type(ty) => Some(self.template_arg(ty)),
+                GenericArg::Const(_) => None,
+            })
+            .collect::<Option<Vec<TemplateArg>>>()
+        else {
+            return;
         };
-        let copy_name = format!("__gos_inlinefor_{fn_name}_{}", mangle_ty(&arg.key()));
-        if let TemplateArg::Declared(id) = &arg {
-            self.sites.aliased.insert(id.clone());
+        let keys: Vec<String> = args.iter().map(|arg| mangle_ty(&arg.key())).collect();
+        let copy_name = format!("__gos_inlinefor_{fn_name}_{}", keys.join("__"));
+        for arg in &args {
+            if let TemplateArg::Declared(id) = arg {
+                self.sites.aliased.insert(id.clone());
+            }
         }
         if !self
             .sites
@@ -943,7 +1162,7 @@ impl gossamer_ast::VisitorMut for TemplateCallRewriter<'_> {
             .iter()
             .any(|(t, _, name)| *t == template && *name == copy_name)
         {
-            self.sites.copies.push((template.clone(), arg, copy_name.clone()));
+            self.sites.copies.push((template.clone(), args, copy_name.clone()));
         }
         last.name = gossamer_ast::Ident::new(copy_name.clone());
         last.generics.clear();
@@ -963,6 +1182,17 @@ impl TemplateCallRewriter<'_> {
             && tp.segments.iter().all(|seg| seg.generics.is_empty())
         {
             let names: Vec<String> = tp.segments.iter().map(|s| s.name.name.clone()).collect();
+            // Inside a copy the parameter reads as the root alias of a
+            // declared type, which keys the same copy as the type itself.
+            if let [only] = names.as_slice()
+                && let Some(id) = self
+                    .sites
+                    .aliased
+                    .iter()
+                    .find(|id| reflect_alias_name(id) == *only)
+            {
+                return TemplateArg::Declared(id.clone());
+            }
             if let Some(id) = self.index.resolve_type(self.module, &names) {
                 return TemplateArg::Declared(id);
             }
@@ -987,13 +1217,13 @@ impl TemplateCallRewriter<'_> {
     }
 }
 
-/// Builds one monomorphic copy of `decl`, named `copy_name`, with the type
-/// parameter `param` replaced by `replacement`, freshly numbered.
+/// Builds one monomorphic copy of `decl`, named `copy_name`, with each type
+/// parameter replaced by the type `substitutions` pairs it with, freshly
+/// numbered.
 fn specialize_template(
     item: &gossamer_ast::Item,
     decl: &gossamer_ast::FnDecl,
-    param: &str,
-    replacement: &gossamer_ast::Type,
+    substitutions: &[(String, gossamer_ast::Type)],
     copy_name: &str,
     ids: &mut InlineForIds,
 ) -> gossamer_ast::Item {
@@ -1003,7 +1233,7 @@ fn specialize_template(
     copy.name = Ident::new(copy_name);
     copy.generics = Generics { params: Vec::new() };
 
-    let mut sub = SubstTypeParam { param, replacement };
+    let mut sub = SubstTypeParam { substitutions };
     for p in &mut copy.params {
         if let FnParam::Typed { ty, .. } = p {
             sub.visit_type(ty);
@@ -1039,12 +1269,11 @@ fn specialize_template(
     )
 }
 
-/// Replaces the type parameter `param` with `replacement` throughout the
-/// visited types - including the `T` inside the body's `typeInfo::<T>()`
-/// turbofish, which the type walker reaches.
+/// Replaces each type parameter with the type `substitutions` pairs it with
+/// throughout the visited types - including the `T` inside the body's
+/// `typeInfo::<T>()` turbofish, which the type walker reaches.
 struct SubstTypeParam<'a> {
-    param: &'a str,
-    replacement: &'a gossamer_ast::Type,
+    substitutions: &'a [(String, gossamer_ast::Type)],
 }
 
 impl gossamer_ast::VisitorMut for SubstTypeParam<'_> {
@@ -1053,10 +1282,13 @@ impl gossamer_ast::VisitorMut for SubstTypeParam<'_> {
         gossamer_ast::visitor::walk_type_mut(self, ty);
         if let TypeKind::Path(tp) = &ty.kind
             && let [seg] = tp.segments.as_slice()
-            && seg.name.name == self.param
             && seg.generics.is_empty()
+            && let Some((_, replacement)) = self
+                .substitutions
+                .iter()
+                .find(|(param, _)| *param == seg.name.name)
         {
-            ty.kind = self.replacement.kind.clone();
+            ty.kind = replacement.kind.clone();
         }
     }
 }

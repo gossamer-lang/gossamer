@@ -169,6 +169,8 @@ pub(crate) struct TestOpts {
     /// `examples/` + `feature-testing-examples/`) and writes its
     /// per-tier outcome into a JSON sidecar driven by `report`.
     pub tier_parity: bool,
+    /// Run each unit's tests natively, from one executable per unit.
+    pub native: bool,
     /// Run the fuzz loop over `#[fuzz]` functions instead of `#[test]`
     /// discovery.
     pub fuzz: bool,
@@ -328,11 +330,45 @@ struct TestSpec {
     /// can be attributed to the file its bytes were written in.
     start: u32,
     function: String,
+    /// The inline modules from the unit root down to the function.
+    module: Vec<String>,
     name: String,
     args: Vec<gossamer_interp::Value>,
+    /// The `#[test_case(..)]` arguments as written, for a case.
+    case_source: Option<String>,
+    /// What the function answers, which decides how its outcome is read.
+    returns: TestReturn,
     ignored: bool,
     skipped: bool,
     timeout: Option<std::time::Duration>,
+}
+
+/// What a `#[test]` function answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestReturn {
+    /// Nothing: assertions and panics are its verdict.
+    Unit,
+    /// A `Result`, whose `Err` fails the test.
+    Result,
+    /// Another value, which is not read.
+    Other,
+}
+
+impl TestReturn {
+    fn of(decl: &gossamer_ast::FnDecl) -> Self {
+        match decl.ret.as_ref().map(|ty| &ty.kind) {
+            None | Some(gossamer_ast::TypeKind::Unit) => Self::Unit,
+            Some(gossamer_ast::TypeKind::Path(path))
+                if path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.name.name == "Result") =>
+            {
+                Self::Result
+            }
+            Some(_) => Self::Other,
+        }
+    }
 }
 
 /// Aggregate doc-test outcome for one compilation unit.
@@ -544,7 +580,24 @@ pub(crate) fn run_with_opts(opts: TestOpts) -> Result<()> {
         .any(|(_, tests)| tests.iter().any(|test| test.timeout.is_some()));
     let needs_isolation = !opts.worker
         && ((!opts.race && opts.coverage.is_none()) || opts.timeout.is_some() || has_test_timeout);
-    let collected: Vec<(PathBuf, Vec<TestRecord>)> = if needs_isolation {
+    let mut native_docs = None;
+    let collected: Vec<(PathBuf, Vec<TestRecord>)> = if opts.native {
+        let loaded: Vec<PathBuf> = files
+            .iter()
+            .filter(|file| !unloaded.contains(file))
+            .cloned()
+            .collect();
+        let ran = native::run(
+            &loaded,
+            &by_file_vec,
+            opts.timeout,
+            opts.fail_fast,
+            &style,
+            want_junit,
+        );
+        native_docs = Some(ran.docs);
+        ran.records
+    } else if needs_isolation {
         run_tests_isolated(
             &by_file_vec,
             opts.timeout,
@@ -573,7 +626,11 @@ pub(crate) fn run_with_opts(opts: TestOpts) -> Result<()> {
     for (_, recs) in collected {
         records.extend(recs);
     }
-    if !opts.worker {
+    if let Some(docs) = native_docs {
+        total_doc_passes += docs.passes;
+        total_doc_failures += docs.failures;
+        total_doc_assertions += docs.assertions;
+    } else if !opts.worker {
         for file in &files {
             let doc_summary = run_doc_tests_in_unit(file, &style);
             total_doc_passes += doc_summary.passes;
@@ -801,22 +858,7 @@ fn test_units(resolved: &PathBuf) -> Result<Vec<PathBuf>> {
         && crate::paths::project_root_for_entry(&resolved.join("project.toml")).is_some()
         && let Ok(entry) = crate::paths::resolve_project_entry(resolved)
     {
-        let mut units = vec![entry.clone()];
-        // An integration test under `tests/` is its own program, not part of
-        // the package's module tree, so it stays its own unit; a project
-        // under `tests/` is one unit rooted at its entry, as a package is.
-        let integration = resolved.join("tests");
-        if integration.is_dir() {
-            for file in collect_lint_targets(&integration)? {
-                let unit = crate::paths::enclosing_project_entry(&file)
-                    .filter(|project| *project != entry && project.starts_with(&integration))
-                    .unwrap_or(file);
-                if !units.contains(&unit) {
-                    units.push(unit);
-                }
-            }
-        }
-        return Ok(units);
+        return crate::paths::package_units(resolved, entry);
     }
     // A directory that is not itself a package may still hold several: each
     // one is a single unit rooted at its entry, exactly as above.
@@ -834,7 +876,7 @@ fn discover_tests(file: &Path) -> Result<Vec<TestSpec>> {
     let file_id = map.add_file(file.to_string_lossy().into_owned(), unit.source.clone());
     let (sf, _diags) = gossamer_parse::parse_source_file(&unit.source, file_id);
     let mut tests = Vec::new();
-    collect_test_metadata(&sf.items, &mut tests)?;
+    collect_test_metadata(&sf.items, &mut Vec::new(), &mut tests)?;
     // A test belongs to the project whose source declares it. The unit also
     // carries every path dependency's source inlined, so without this filter
     // a dependency's tests run again for each project that depends on it.
@@ -885,7 +927,11 @@ fn foreign_regions(unit: &crate::paths::EntryUnit) -> Vec<(u32, u32)> {
         .collect()
 }
 
-fn collect_test_metadata(items: &[gossamer_ast::Item], output: &mut Vec<TestSpec>) -> Result<()> {
+fn collect_test_metadata(
+    items: &[gossamer_ast::Item],
+    module: &mut Vec<String>,
+    output: &mut Vec<TestSpec>,
+) -> Result<()> {
     // An item its `#[cfg]` turns off is not in the program the tests run in.
     for item in items
         .iter()
@@ -922,11 +968,14 @@ fn collect_test_metadata(items: &[gossamer_ast::Item], output: &mut Vec<TestSpec
                     output.push(TestSpec {
                         start: item.span.start,
                         function: decl.name.name.clone(),
-                        name: suffix.map_or_else(
+                        module: module.clone(),
+                        name: suffix.as_ref().map_or_else(
                             || decl.name.name.clone(),
                             |suffix| format!("{}[{suffix}]", decl.name.name),
                         ),
                         args,
+                        case_source: suffix,
+                        returns: TestReturn::of(decl),
                         ignored: item_has_attr(item, "ignore"),
                         skipped: item_has_attr(item, "skip"),
                         timeout,
@@ -942,9 +991,12 @@ fn collect_test_metadata(items: &[gossamer_ast::Item], output: &mut Vec<TestSpec
                     }
                 }
             }
-            gossamer_ast::ItemKind::Mod(module) => {
-                if let gossamer_ast::ModBody::Inline(items) = &module.body {
-                    collect_test_metadata(items, output)?;
+            gossamer_ast::ItemKind::Mod(module_decl) => {
+                if let gossamer_ast::ModBody::Inline(items) = &module_decl.body {
+                    module.push(module_decl.name.name.clone());
+                    let collected = collect_test_metadata(items, module, output);
+                    module.pop();
+                    collected?;
                 }
             }
             _ => {}
@@ -1217,41 +1269,15 @@ fn run_tests_filtered_inner(
         } else {
             TestStatus::Failed
         };
-        let mut failure_message: Option<String> = None;
-        if !passed {
-            let mut reason = String::new();
-            if let Some(err) = panicked.as_deref() {
-                // A runtime fault already renders as `error[GX....]: panic: ..`.
-                if err.starts_with("error[") {
-                    reason.push_str(err);
-                } else {
-                    reason.push_str(&format!("panic: {err}"));
-                }
-            }
-            if let Some(err) = returned_err.as_deref() {
-                if !reason.is_empty() {
-                    reason.push_str(" · ");
-                }
-                reason.push_str(&format!("returned Err: {err}"));
-            }
-            if assertion_failure {
-                if !reason.is_empty() {
-                    reason.push_str(" · ");
-                }
-                reason.push_str(&format!("{} assertion(s) failed", tally.failures));
-                if let Some(first) = tally.first_failure.as_ref() {
-                    reason.push_str(" - ");
-                    reason.push_str(first);
-                }
-            }
-            if asserted_nothing {
-                if !reason.is_empty() {
-                    reason.push_str(" · ");
-                }
-                reason.push_str(NO_ASSERTIONS_REASON);
-            }
-            failure_message = Some(reason);
-        }
+        let failure_message = (!passed).then(|| {
+            failure_reason(&Verdict {
+                panicked: panicked.as_deref(),
+                returned_err: returned_err.as_deref(),
+                failures: tally.failures,
+                first_failure: tally.first_failure.as_deref(),
+                asserted_nothing,
+            })
+        });
         records.push(TestRecord {
             file: file.to_string_lossy().into_owned(),
             name: test.name.clone(),
@@ -1290,6 +1316,43 @@ fn run_tests_filtered_inner(
         }
     }
     records
+}
+
+/// What a test's run showed, from which its failure is described.
+struct Verdict<'a> {
+    panicked: Option<&'a str>,
+    returned_err: Option<&'a str>,
+    failures: u32,
+    first_failure: Option<&'a str>,
+    asserted_nothing: bool,
+}
+
+/// The reason a failed test failed, worded alike on every tier.
+fn failure_reason(verdict: &Verdict<'_>) -> String {
+    let mut parts = Vec::new();
+    if let Some(err) = verdict.panicked {
+        // A runtime fault already renders as `error[GX....]: panic: ..`.
+        if err.starts_with("error[") {
+            parts.push(err.to_string());
+        } else {
+            parts.push(format!("panic: {err}"));
+        }
+    }
+    if let Some(err) = verdict.returned_err {
+        parts.push(format!("returned Err: {err}"));
+    }
+    if verdict.failures > 0 {
+        let mut part = format!("{} assertion(s) failed", verdict.failures);
+        if let Some(first) = verdict.first_failure {
+            part.push_str(" - ");
+            part.push_str(first);
+        }
+        parts.push(part);
+    }
+    if verdict.asserted_nothing {
+        parts.push(NO_ASSERTIONS_REASON.to_string());
+    }
+    parts.join(" · ")
 }
 
 type FileQueue = std::sync::Arc<parking_lot::Mutex<Vec<(PathBuf, Vec<TestSpec>)>>>;
@@ -1427,7 +1490,10 @@ fn run_tests_isolated(
                         (Some(reason), true) => reason,
                         (Some(reason), false) => format!("{reason}\n{output}"),
                         (None, false) => output,
-                        (None, true) => "isolated test failed".to_string(),
+                        (None, true) => status.map_or_else(
+                            || "isolated test failed".to_string(),
+                            |status| format!("the test program ended during the test: {status}"),
+                        ),
                     }
                 }
             });
@@ -1631,7 +1697,7 @@ mod focused_tests {
         let file = map.add_file("cfg.gos".to_string(), source.to_string());
         let (parsed, _) = gossamer_parse::parse_source_file(source, file);
         let mut tests = Vec::new();
-        collect_test_metadata(&parsed.items, &mut tests).expect("metadata");
+        collect_test_metadata(&parsed.items, &mut Vec::new(), &mut tests).expect("metadata");
         let names: Vec<_> = tests.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["always"]);
     }
@@ -1730,8 +1796,46 @@ fn run_doc_tests_in_unit_inner(entry: &Path, style: &TestStyle) -> DocTestFileSu
     let Ok(unit) = crate::paths::read_entry_unit(entry) else {
         return summary;
     };
-    let spans = unit_spans_covering_entry(&unit);
-    let foreign = foreign_regions(&unit);
+    let (spans, placed) = unit_doc_tests(&unit);
+    for doc in &placed {
+        let outcome = run_one_doc_test(&unit, &spans, doc);
+        match outcome {
+            DocTestOutcome::Passed { assertions } => {
+                outln!("  {} doc-test {}", style.pass(), doc.doc.name);
+                summary.passes += 1;
+                summary.assertions += assertions;
+            }
+            DocTestOutcome::CompileFailed => {
+                outln!("  {} doc-test {} (compile)", style.fail(), doc.doc.name);
+                summary.failures += 1;
+            }
+            DocTestOutcome::Failed { reason, assertions } => {
+                outln!("  {} doc-test {}: {reason}", style.fail(), doc.doc.name);
+                summary.failures += 1;
+                summary.assertions += assertions;
+            }
+        }
+    }
+    summary
+}
+
+/// A doc test placed in its unit: the function it becomes, and where in the
+/// unit's source that function goes.
+struct PlacedDocTest {
+    doc: DocTest,
+    origin: PathBuf,
+    insert_at: usize,
+    function: String,
+}
+
+/// The unit's origin spans, covering the entry, and the doc tests of the
+/// project's own files, each placed where its file's text ends, inside its
+/// module.
+fn unit_doc_tests(
+    unit: &crate::paths::EntryUnit,
+) -> (Vec<gossamer_pkg::bundle::BundledSpan>, Vec<PlacedDocTest>) {
+    let spans = unit_spans_covering_entry(unit);
+    let foreign = foreign_regions(unit);
     let mut origins: Vec<PathBuf> = Vec::new();
     for span in &spans {
         let is_foreign = foreign
@@ -1741,12 +1845,11 @@ fn run_doc_tests_in_unit_inner(entry: &Path, style: &TestStyle) -> DocTestFileSu
             origins.push(span.origin.clone());
         }
     }
-    let mut ordinal = 0usize;
+    let mut placed = Vec::new();
     for origin in &origins {
         let Ok(text) = fs::read_to_string(origin) else {
             continue;
         };
-        // The fence goes where the file's own text ends, inside its module.
         let Some(insert_at) = spans
             .iter()
             .filter(|span| &span.origin == origin)
@@ -1761,28 +1864,16 @@ fn run_doc_tests_in_unit_inner(entry: &Path, style: &TestStyle) -> DocTestFileSu
             .display()
             .to_string();
         for doc in extract_doc_tests(&text, &display) {
-            let function = format!("__gos_doctest_{ordinal}");
-            ordinal += 1;
-            let outcome = run_one_doc_test(&unit, &spans, origin, insert_at, &doc, &function);
-            match outcome {
-                DocTestOutcome::Passed { assertions } => {
-                    outln!("  {} doc-test {}", style.pass(), doc.name);
-                    summary.passes += 1;
-                    summary.assertions += assertions;
-                }
-                DocTestOutcome::CompileFailed => {
-                    outln!("  {} doc-test {} (compile)", style.fail(), doc.name);
-                    summary.failures += 1;
-                }
-                DocTestOutcome::Failed { reason, assertions } => {
-                    outln!("  {} doc-test {}: {reason}", style.fail(), doc.name);
-                    summary.failures += 1;
-                    summary.assertions += assertions;
-                }
-            }
+            let function = format!("__gos_doctest_{}", placed.len());
+            placed.push(PlacedDocTest {
+                doc,
+                origin: origin.clone(),
+                insert_at,
+                function,
+            });
         }
     }
-    summary
+    (spans, placed)
 }
 
 enum DocTestOutcome {
@@ -1812,69 +1903,20 @@ fn unit_spans_covering_entry(
 fn run_one_doc_test(
     unit: &crate::paths::EntryUnit,
     spans: &[gossamer_pkg::bundle::BundledSpan],
-    origin: &Path,
-    insert_at: usize,
-    doc: &DocTest,
-    function: &str,
+    doc: &PlacedDocTest,
 ) -> DocTestOutcome {
-    let header = format!("\nfn {function}() {{\n");
-    let mut inserted = header.clone();
-    let mut fence_spans = Vec::with_capacity(doc.lines.len());
-    for (line, file_offset) in &doc.lines {
-        let start = insert_at + inserted.len();
-        inserted.push_str(line);
-        inserted.push('\n');
-        fence_spans.push(gossamer_pkg::bundle::BundledSpan {
-            start: u32::try_from(start).unwrap_or(u32::MAX),
-            end: u32::try_from(start + line.len()).unwrap_or(u32::MAX),
-            origin: origin.to_path_buf(),
-            origin_start: u32::try_from(*file_offset).unwrap_or(u32::MAX),
-        });
-    }
-    // A fence that declares its own `main` runs it.
-    if doc.lines.iter().any(|(line, _)| line.contains("fn main")) {
-        inserted.push_str("main()\n");
-    }
-    inserted.push_str("}\n");
-    let Some(insert_at) = unit.source.is_char_boundary(insert_at).then_some(insert_at) else {
-        return DocTestOutcome::CompileFailed;
-    };
-    let mut source = String::with_capacity(unit.source.len() + inserted.len());
-    source.push_str(&unit.source[..insert_at]);
-    source.push_str(&inserted);
-    source.push_str(&unit.source[insert_at..]);
-    let shift = u32::try_from(inserted.len()).unwrap_or(u32::MAX);
-    let at = u32::try_from(insert_at).unwrap_or(u32::MAX);
-    let mut regions: Vec<gossamer_pkg::bundle::BundledSpan> = spans
-        .iter()
-        .map(|span| {
-            let mut span = span.clone();
-            if span.start >= at {
-                span.start += shift;
-                span.end += shift;
-            }
-            span
-        })
-        .collect();
-    regions.extend(fence_spans);
-    let augmented = gossamer_parse::autoderive::augment_source(&source);
-    let generated_len = augmented.len().saturating_sub(source.len());
-    let mut map = gossamer_lex::SourceMap::new();
-    let file_id = map.add_file(unit.entry.to_string_lossy().into_owned(), augmented.clone());
-    register_region_origins(&mut map, file_id, &regions);
-    crate::paths::register_generated_tail(&mut map, file_id, generated_len);
-    let Ok((program, tcx)) = load_and_check(&augmented, file_id, &map, None) else {
+    let Some((program, tcx, map)) = check_doc_tests(unit, spans, &[doc]) else {
         return DocTestOutcome::CompileFailed;
     };
     let mut vm = gossamer_interp::Vm::new();
     vm.set_source_map(std::sync::Arc::new(map));
-    vm.set_entry_points(&[function.to_string()]);
+    vm.set_entry_points(std::slice::from_ref(&doc.function));
     if vm.load(&program, tcx, false).is_err() {
         return DocTestOutcome::CompileFailed;
     }
     vm.clear_source_map();
     gossamer_interp::reset_test_tally();
-    let result = vm.call(function, Vec::new());
+    let result = vm.call(&doc.function, Vec::new());
     let tally = gossamer_interp::take_test_tally();
     match result {
         Err(err) => DocTestOutcome::Failed {
@@ -1891,6 +1933,97 @@ fn run_one_doc_test(
             assertions: tally.assertions,
         },
     }
+}
+
+/// The unit with `docs` in it, checked: the program, its types, and the
+/// source map. `None` when it does not check.
+fn check_doc_tests(
+    unit: &crate::paths::EntryUnit,
+    spans: &[gossamer_pkg::bundle::BundledSpan],
+    docs: &[&PlacedDocTest],
+) -> Option<(
+    gossamer_hir::HirProgram,
+    gossamer_types::TyCtxt,
+    gossamer_lex::SourceMap,
+)> {
+    let (source, regions) = with_doc_tests(unit, spans, docs)?;
+    let augmented = gossamer_parse::autoderive::augment_source(&source);
+    let generated_len = augmented.len().saturating_sub(source.len());
+    let mut map = gossamer_lex::SourceMap::new();
+    let file_id = map.add_file(unit.entry.to_string_lossy().into_owned(), augmented.clone());
+    register_region_origins(&mut map, file_id, &regions);
+    crate::paths::register_generated_tail(&mut map, file_id, generated_len);
+    let (program, tcx) = load_and_check(&augmented, file_id, &map, None).ok()?;
+    Some((program, tcx, map))
+}
+
+/// `unit`'s source with each of `docs` inserted as the function it becomes,
+/// and the regions that map the result back to the files it came from.
+/// `None` when a doc test's place is not on a character boundary.
+fn with_doc_tests(
+    unit: &crate::paths::EntryUnit,
+    spans: &[gossamer_pkg::bundle::BundledSpan],
+    docs: &[&PlacedDocTest],
+) -> Option<(String, Vec<gossamer_pkg::bundle::BundledSpan>)> {
+    let mut ordered: Vec<&PlacedDocTest> = docs.to_vec();
+    ordered.sort_by_key(|doc| doc.insert_at);
+    let mut source = String::with_capacity(unit.source.len());
+    let mut fences = Vec::new();
+    // Where each insertion went in the unit's own offsets, and its length.
+    let mut insertions: Vec<(u32, u32)> = Vec::new();
+    let mut copied = 0;
+    for doc in ordered {
+        let at = doc.insert_at;
+        if !unit.source.is_char_boundary(at) {
+            return None;
+        }
+        source.push_str(&unit.source[copied..at]);
+        copied = at;
+        let start = source.len();
+        source.push_str(&format!("\nfn {}() {{\n", doc.function));
+        for (line, file_offset) in &doc.doc.lines {
+            let line_start = source.len();
+            source.push_str(line);
+            source.push('\n');
+            fences.push(gossamer_pkg::bundle::BundledSpan {
+                start: u32::try_from(line_start).unwrap_or(u32::MAX),
+                end: u32::try_from(line_start + line.len()).unwrap_or(u32::MAX),
+                origin: doc.origin.clone(),
+                origin_start: u32::try_from(*file_offset).unwrap_or(u32::MAX),
+            });
+        }
+        // A fence that declares its own `main` runs it.
+        if doc
+            .doc
+            .lines
+            .iter()
+            .any(|(line, _)| line.contains("fn main"))
+        {
+            source.push_str("main()\n");
+        }
+        source.push_str("}\n");
+        insertions.push((
+            u32::try_from(at).unwrap_or(u32::MAX),
+            u32::try_from(source.len() - start).unwrap_or(u32::MAX),
+        ));
+    }
+    source.push_str(&unit.source[copied..]);
+    let mut regions: Vec<gossamer_pkg::bundle::BundledSpan> = spans
+        .iter()
+        .map(|span| {
+            let shift: u32 = insertions
+                .iter()
+                .filter(|(at, _)| span.start >= *at)
+                .map(|(_, len)| len)
+                .sum();
+            let mut span = span.clone();
+            span.start += shift;
+            span.end += shift;
+            span
+        })
+        .collect();
+    regions.extend(fences);
+    Some((source, regions))
 }
 
 /// Records which file each region of an assembled unit was read from, every
@@ -1983,6 +2116,8 @@ fn extract_doc_tests(source: &str, display: &str) -> Vec<DocTest> {
 /// the LLVM-compiled binary, capturing per-tier outcomes and
 /// (optionally) writing the JSON sidecar that
 /// `gos feature-status` reads.
+mod native;
+
 pub(crate) mod tier_parity {
     use std::collections::BTreeMap;
     use std::fs;

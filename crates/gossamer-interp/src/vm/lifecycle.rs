@@ -2576,7 +2576,6 @@ fn prepare_jit(
     source_map: Option<Arc<gossamer_lex::SourceMap>>,
 ) -> PreparedJit {
     let mut jit_tcx = tcx;
-    let slice_pattern_bodies = jit_slice_pattern_body_names(&program);
     let (mut struct_shapes, mut struct_shape_handles) =
         build_native_struct_shapes(&program, &jit_tcx, None);
     let (shapes, enum_shape_handles) = build_native_enum_shapes(&program, &jit_tcx, &struct_shapes);
@@ -2607,7 +2606,6 @@ fn prepare_jit(
     jit_tcx.keep_enums_on_heap();
     jit_tcx.keep_carriers_boxed_at_calls();
     let mut bodies = gossamer_mir::lower_program(&lifted, &mut jit_tcx);
-    bodies.retain(|body| !slice_pattern_bodies.contains(body.name.as_str()));
     // Drop what no entry reaches before the passes that are paid per
     // body run over it. The snapshot exists to promote hot bodies, and
     // a body no entry reaches is never entered, so this changes how

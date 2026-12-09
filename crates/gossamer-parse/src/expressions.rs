@@ -1866,12 +1866,21 @@ impl Parser<'_> {
     /// chain. A written `else` is deep-cloned with fresh node ids so each
     /// site is an independent subtree; a missing `else` yields unit.
     fn make_chain_else(&mut self, template: Option<&Expr>) -> Expr {
-        if let Some(expr) = template {
-            self.clone_with_fresh_ids(expr)
-        } else {
+        let Some(expr) = template else {
             let span = self.last_span();
-            Expr::new(self.alloc_id(), span, ExprKind::Block(Block::empty()))
+            let mut block = Block::empty();
+            block.kind = gossamer_ast::BlockKind::ElseLess;
+            return Expr::new(self.alloc_id(), span, ExprKind::Block(block));
+        };
+        let chain = self.clone_with_fresh_ids(expr);
+        if !ends_without_else(&chain) {
+            return chain;
         }
+        let span = chain.span;
+        let mut block = Block::empty();
+        block.tail = Some(Box::new(chain));
+        block.kind = gossamer_ast::BlockKind::ElseLess;
+        Expr::new(self.alloc_id(), span, ExprKind::Block(block))
     }
 
     /// Builds an unlabelled `break` for a `while` chain's failure edge.
@@ -3673,6 +3682,25 @@ impl VisitorMut for ReassignIds<'_> {
 /// Returns `true` for patterns that always match, so a `let` clause
 /// using them binds unconditionally and lowers to a plain binding with
 /// no failure edge.
+/// Whether an `else if` chain written after an `if let` ends with no final
+/// `else`, so some path through it runs no branch.
+fn ends_without_else(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::If {
+            else_branch: None, ..
+        } => true,
+        ExprKind::If {
+            else_branch: Some(next),
+            ..
+        } => ends_without_else(next),
+        ExprKind::Match { arms, .. } => arms
+            .last()
+            .is_some_and(|arm| matches!(&arm.body.kind, ExprKind::Block(b) if b.is_else_less())),
+        ExprKind::Block(block) => block.is_else_less(),
+        _ => false,
+    }
+}
+
 fn is_irrefutable_binding(pattern: &Pattern) -> bool {
     match &pattern.kind {
         PatternKind::Wildcard => true,

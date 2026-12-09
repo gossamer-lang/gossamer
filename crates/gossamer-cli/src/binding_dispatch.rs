@@ -13,27 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, anyhow};
 use gossamer_binding_host::Signatures;
 
-/// The subcommands that compile or run the project, and so need its
-/// bindings.
-const BINDING_SUBCOMMANDS: &[&str] = &["build", "check", "doc", "repl", "run", "test"];
-
-fn first_subcommand(args: &[OsString]) -> Option<String> {
-    positionals(args).into_iter().next()
-}
-
-/// The arguments that are neither options nor the value `--features` takes.
-fn positionals(args: &[OsString]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut words = args.iter().skip(1).map(|arg| arg.to_string_lossy());
-    while let Some(word) = words.next() {
-        if word == "--features" {
-            words.next();
-        } else if !word.starts_with('-') {
-            out.push(word.into_owned());
-        }
-    }
-    out
-}
+use crate::cli::{BindingScope, binding_scope};
 
 /// The features the command line asks for, read as the parser will read them:
 /// the bindings build with the Cargo features they turn on, before the
@@ -61,27 +41,15 @@ fn feature_request(args: &[OsString]) -> gossamer_pkg::features::FeatureRequest 
     request
 }
 
-/// The path the subcommand names, when its first positional names something
-/// on disk; otherwise the subcommand works on the working directory.
-fn entry_arg(args: &[OsString]) -> Option<PathBuf> {
-    let candidate = PathBuf::from(positionals(args).into_iter().nth(1)?);
-    candidate.exists().then_some(candidate)
-}
-
 /// Installs the bindings of the project `args` names, when its subcommand
 /// compiles or runs it. Answers the number of binding modules installed.
 pub fn install_for_args(args: &[OsString]) -> Result<usize> {
-    let Some(subcommand) = first_subcommand(args) else {
-        return Ok(0);
+    let project = match binding_scope(args) {
+        BindingScope::Nothing => return Ok(0),
+        BindingScope::WorkingDirectory => crate::paths::project_context(),
+        BindingScope::Entry(entry) => crate::paths::project_context_for_entry(&entry),
     };
-    if !BINDING_SUBCOMMANDS.contains(&subcommand.as_str()) {
-        return Ok(0);
-    }
     crate::paths::set_feature_request(feature_request(args));
-    let project = match entry_arg(args) {
-        Some(entry) => crate::paths::project_context_for_entry(&entry),
-        None => crate::paths::project_context(),
-    };
     install_for_project(&project)
 }
 
@@ -153,8 +121,8 @@ mod tests {
         parts.iter().map(|s| OsString::from(*s)).collect()
     }
 
-    /// `gos run path/to/src/main.gos` and `gos build path/to/src/main.gos`
-    /// name the same program, so both take the manifest beside it.
+    /// `gos run path/to/src/main.gos` and `gos build DIR` name their project,
+    /// and a command naming nothing uses the working directory's.
     #[test]
     fn the_entry_argument_names_the_project() {
         let root = std::env::temp_dir().join(format!("gos-binding-entry-{}", std::process::id()));
@@ -163,26 +131,71 @@ mod tests {
         std::fs::write(src.join("main.gos"), "fn main() {}\n").expect("entry");
         let entry = src.join("main.gos");
         assert_eq!(
-            entry_arg(&argv(&["gos", "run", entry.to_str().expect("utf-8 path")])).as_deref(),
-            Some(entry.as_path()),
+            binding_scope(&argv(&["gos", "run", entry.to_str().expect("utf-8 path")])),
+            BindingScope::Entry(entry.clone()),
         );
         assert_eq!(
-            entry_arg(&argv(&["gos", "build", root.to_str().expect("utf-8 path")])).as_deref(),
-            Some(root.as_path()),
+            binding_scope(&argv(&["gos", "check", root.to_str().expect("utf-8 path")])),
+            BindingScope::Entry(root.clone()),
         );
-        assert_eq!(entry_arg(&argv(&["gos", "run"])), None);
-        assert_eq!(entry_arg(&argv(&["gos", "build", "--release"])), None);
-        assert_eq!(entry_arg(&argv(&["gos", "run", "no-such-file.gos"])), None);
+        assert_eq!(
+            binding_scope(&argv(&["gos", "test"])),
+            BindingScope::WorkingDirectory
+        );
+        assert_eq!(
+            binding_scope(&argv(&["gos", "check", "no-such-file.gos"])),
+            BindingScope::WorkingDirectory
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// An option's value, `--bin`'s or a global one's before the subcommand,
+    /// is never read as the entry, so `gos run --bin tool DIR` from another
+    /// folder installs the bindings of `DIR`'s project.
     #[test]
-    fn first_subcommand_skips_flags() {
-        assert_eq!(
-            first_subcommand(&argv(&["gos", "--quiet", "build", "x.gos"])).as_deref(),
-            Some("build")
+    fn an_option_s_value_is_never_taken_for_the_entry() {
+        let root = std::env::temp_dir().join(format!("gos-binding-bin-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src/bin")).expect("scratch project");
+        std::fs::write(
+            root.join("project.toml"),
+            "[project]\nid = \"example.com/kit\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"tool\"\n",
+        )
+        .expect("manifest");
+        std::fs::write(root.join("src/bin/tool.gos"), "fn main() {}\n").expect("program");
+        let dir = root.to_str().expect("utf-8 path");
+        let program = |args: &[&str]| match binding_scope(&argv(args)) {
+            BindingScope::Entry(entry) => Some(entry),
+            BindingScope::WorkingDirectory | BindingScope::Nothing => None,
+        };
+        let expected = root.join("src/bin/tool.gos");
+        assert!(
+            program(&["gos", "run", "--bin", "tool", dir])
+                .is_some_and(|e| e.ends_with("src/bin/tool.gos"))
         );
-        assert!(first_subcommand(&argv(&["gos"])).is_none());
+        assert!(
+            program(&[
+                "gos",
+                "--features",
+                "x",
+                "run",
+                "--bin",
+                "tool",
+                dir,
+                "new",
+                "demo"
+            ])
+            .is_some_and(|e| e.ends_with("src/bin/tool.gos"))
+        );
+        assert!(expected.is_file());
+        assert!(matches!(
+            binding_scope(&argv(&["gos", "run"])),
+            BindingScope::WorkingDirectory
+        ));
+        assert!(matches!(
+            binding_scope(&argv(&["gos", "fmt", "x.gos"])),
+            BindingScope::Nothing
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1,0 +1,62 @@
+use std::testing
+
+struct Point {
+    x: i64
+    y: i64
+}
+
+fn parse(text: String) -> Result<i64, String> {
+    match text.to_i64() {
+        Some(n) => Ok(n)
+        None => Err(f"not a number: {text}")
+    }
+}
+
+fn report(label: String) {
+    let assertions, failures, first = __gos_test_take_tally()
+    println(f"{label}: {assertions} checked, {failures} failed, first: {first:?}")
+}
+
+fn main() {
+    report("start")
+
+    let held = testing::check(1 + 1 == 2, "sum")
+    println(f"check held: {held.is_ok()}")
+    let missed = testing::check(1 > 2, "order")
+    match missed {
+        Ok(_) => println("check missed: no error")
+        Err(e) => println(f"check missed: {e}")
+    }
+    report("check")
+
+    let same = testing::check_eq("a", "a", "text")
+    println(f"check_eq same: {same.is_ok()}")
+    let apart = testing::check_eq(Point { x: 1, y: 2 }, Point { x: 1, y: 3 }, "point")
+    if let Err(e) = apart {
+        println(f"check_eq apart: {e}")
+    }
+    let lists = testing::check_eq(#[1, 2], #[1, 2, 3], "lists")
+    if let Err(e) = lists {
+        println(f"check_eq lists: {e}")
+    }
+    report("check_eq")
+
+    let value = testing::check_ok(parse("42"), "parse")
+    match value {
+        Ok(n) => println(f"check_ok value: {n + 1}")
+        Err(e) => println(f"check_ok value: unexpected {e}")
+    }
+    let failed = testing::check_ok(parse("forty"), "parse")
+    if let Err(e) = failed {
+        println(f"check_ok failed: {e}")
+    }
+    report("check_ok")
+
+    let worker = spawn(|| {
+        let _ = testing::check(true, "in goroutine")
+        let _ = testing::check_eq(3, 4, "goroutine sum")
+    })
+    let _ = worker.join()
+    report("goroutine")
+    report("empty")
+}

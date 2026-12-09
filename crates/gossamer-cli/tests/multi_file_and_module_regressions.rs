@@ -5602,3 +5602,116 @@ fn a_dependency_module_named_like_std_keeps_its_meaning() {
     assert_eq!(out.2, Some(0), "stderr: {}", out.1);
     assert_eq!(out.0.trim(), "users\n0");
 }
+
+#[test]
+fn a_const_pattern_matches_the_constant_its_path_names() {
+    // Two modules of a dependency declare `NAME` with different types; a
+    // pattern names one by its module path, by `crate::`, by an import, and
+    // through the dependency's alias, and each matches that constant's value.
+    let dir = write_project(
+        "const-pattern-paths",
+        "example.com/constpat",
+        &[
+            (
+                "project.toml",
+                "[project]\nid = \"example.com/constpat\"\nversion = \"0.1.0\"\n\n\
+                 [dependencies]\n\"example.com/oiddep\" = { path = \"dep\" }\n",
+            ),
+            (
+                "dep/project.toml",
+                "[project]\nid = \"example.com/oiddep\"\nversion = \"0.1.0\"\n\n[lib]\nname = \"oids\"\n",
+            ),
+            (
+                "dep/src/lib.gos",
+                "pub mod oid\npub mod driver\npub mod value\n",
+            ),
+            (
+                "dep/src/oid.gos",
+                "pub const NAME: i64 = 19\npub const TEXT: i64 = 25\n",
+            ),
+            (
+                "dep/src/driver.gos",
+                "pub const NAME: String = \"postgres\"\n",
+            ),
+            (
+                "dep/src/value.gos",
+                "use crate::oid\n\n\
+                 pub fn kind(n: i64) -> String {\n    match n {\n        \
+                 oid::TEXT | oid::NAME => \"text\"\n        _ => \"other\"\n    }\n}\n\n\
+                 pub fn rooted(n: i64) -> String {\n    match n {\n        \
+                 crate::oid::NAME => \"name\"\n        _ => \"other\"\n    }\n}\n",
+            ),
+            (
+                "src/main.gos",
+                "use {\"example.com/oiddep\" as dep, oids, oids::oid::NAME}\n\n\
+                 const LIMIT: i64 = 7\n\n\
+                 mod inner {\n    pub const LIMIT: String = \"inner\"\n}\n\n\
+                 fn bare(n: i64) -> String {\n    match n {\n        \
+                 NAME => \"name\"\n        LIMIT => \"limit\"\n        dep::oid::TEXT => \"text\"\n        \
+                 _ => \"other\"\n    }\n}\n\n\
+                 fn main() {\n    \
+                 println(f\"{oids::value::kind(25)} {oids::value::kind(19)} {oids::value::kind(1184)}\")\n    \
+                 println(f\"{oids::value::rooted(19)} {oids::value::rooted(25)}\")\n    \
+                 println(f\"{bare(19)} {bare(7)} {bare(25)} {bare(5)} {oids::driver::NAME} {inner::LIMIT}\")\n}\n",
+            ),
+        ],
+    );
+    let expected = "text text other\nname other\nname limit text other postgres inner\n";
+    let vm = project_run_vm(&dir);
+    assert_eq!(vm.2, Some(0), "vm stderr: {}", vm.1);
+    assert_eq!(vm.0, expected, "vm stdout");
+    let native = project_build_run(&dir, "constpat");
+    assert_eq!(native.2, Some(0), "native stderr: {}", native.1);
+    assert_eq!(native.0, expected, "native stdout");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_dependency_generic_serde_helper_specializes_for_the_program_type() {
+    // A library writes `decode<T>` once over typed serde; each program call
+    // site names its own struct, and the copy made for it codes that struct.
+    // One helper calls the other with its own parameter.
+    let dir = write_project(
+        "dependency-generic-serde",
+        "example.com/genericserde",
+        &[
+            (
+                "project.toml",
+                "[project]\nid = \"example.com/genericserde\"\nversion = \"0.1.0\"\n\n\
+                 [dependencies]\n\"example.com/rowsdep\" = { path = \"dep\" }\n",
+            ),
+            (
+                "dep/project.toml",
+                "[project]\nid = \"example.com/rowsdep\"\nversion = \"0.1.0\"\n\n[lib]\nname = \"rows\"\n",
+            ),
+            (
+                "dep/src/lib.gos",
+                "use std::{encoding::json, errors}\n\n\
+                 pub fn decode<T>(text: String) -> Result<T, errors::Error> { json::decode::<T>(text) }\n\n\
+                 pub fn decode_all<T>(texts: Vec<String>) -> Result<Vec<T>, errors::Error> {\n    \
+                 let mut out = #[]\n    for t in texts { out.push(decode::<T>(t)?) }\n    Ok(out)\n}\n\n\
+                 pub fn encode<T>(v: T) -> String { json::encode::<T>(v).unwrap_or(\"failed\") }\n",
+            ),
+            (
+                "src/main.gos",
+                "use {rows, rows::decode, std::errors}\n\n\
+                 struct User {\n    id: i64\n    name: String\n}\n\n\
+                 fn main() -> Result<(), errors::Error> {\n    \
+                 for u in rows::decode_all::<User>(#[\"{\\\"id\\\":1,\\\"name\\\":\\\"a\\\"}\", \"{\\\"id\\\":2,\\\"name\\\":\\\"b\\\"}\"])? {\n        \
+                 println(f\"{u.id} {u.name}\")\n    }\n    \
+                 let one = decode::<User>(\"{\\\"id\\\":3,\\\"name\\\":\\\"c\\\"}\")?\n    \
+                 println(f\"{one.id} {one.name}\")\n    \
+                 println(rows::encode::<User>(User { id: 4, name: \"d\" }))\n    \
+                 Ok(())\n}\n",
+            ),
+        ],
+    );
+    let expected = "1 a\n2 b\n3 c\n{\"id\":4,\"name\":\"d\"}\n";
+    let vm = project_run_vm(&dir);
+    assert_eq!(vm.2, Some(0), "vm stderr: {}", vm.1);
+    assert_eq!(vm.0, expected, "vm stdout");
+    let native = project_build_run(&dir, "genericserde");
+    assert_eq!(native.2, Some(0), "native stderr: {}", native.1);
+    assert_eq!(native.0, expected, "native stdout");
+    let _ = fs::remove_dir_all(&dir);
+}

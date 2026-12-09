@@ -103,6 +103,135 @@ fn plain_let_rejects_literal_patterns_even_when_values_match() {
 }
 
 #[test]
+fn unwrap_err_and_expect_err_answer_the_error_type() {
+    let checked = run("fn main() {\n\
+             let r: Result<i64, String> = Err(\"bad\")\n\
+             let e: String = r.unwrap_err()\n\
+             let f: String = r.expect_err(\"wanted an error\")\n\
+         }\n");
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let wrong = run("fn main() {\n\
+             let r: Result<i64, String> = Err(\"bad\")\n\
+             let e: i64 = r.unwrap_err()\n\
+         }\n");
+    assert!(
+        wrong
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.error, TypeError::TypeMismatch { .. })),
+        "{:?}",
+        wrong.diagnostics
+    );
+}
+
+#[test]
+fn an_else_less_if_let_drops_its_block_value_as_an_else_less_if_does() {
+    let checked = run("fn give() -> i64 { 1 }\n\
+         fn main() {\n\
+             let o: Option<i64> = Some(2)\n\
+             if true { give() }\n\
+             if let Some(n) = o { give() }\n\
+             if let Some(n) = o && n > 1 { give() }\n\
+             if let Some(n) = o { give() } else if n_is_even(2) { give() }\n\
+         }\n\
+         fn n_is_even(n: i64) -> bool { n % 2 == 0 }\n");
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+}
+
+#[test]
+fn an_else_less_if_let_is_not_a_value_where_one_is_needed() {
+    let checked = run("fn f(o: Option<i64>) -> i64 { if let Some(n) = o { n } }\n");
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.error, TypeError::TypeMismatch { .. })),
+        "{:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn a_std_trait_method_called_by_path_checks_as_the_method_call() {
+    let checked = run("use std::http\n\
+         pub struct Handler {}\n\
+         impl http::Handler for Handler {\n\
+             fn serve(&self, r: http::Request) -> http::Response { http::Response::text(200, r.path) }\n\
+         }\n\
+         fn main() {\n\
+             let r = http::Request { method: \"GET\", path: \"/x\" }\n\
+             let a: http::Response = http::Handler::serve(Handler {}, r)\n\
+             let _ = a.status\n\
+         }\n");
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let mut calls = 0;
+    for item in &checked.source.items {
+        if let ItemKind::Fn(f) = &item.kind
+            && f.name.name == "main"
+            && let Some(body) = &f.body
+            && let ExprKind::Block(block) = &body.kind
+        {
+            for stmt in &block.stmts {
+                if let StmtKind::Let {
+                    init: Some(init), ..
+                } = &stmt.kind
+                    && let ExprKind::MethodCall { name, .. } = &init.kind
+                {
+                    assert_eq!(name.name, "serve");
+                    calls += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(calls, 1, "the path call becomes the method call");
+}
+
+#[test]
+fn json_value_constructors_are_never_a_program_enum_named_value() {
+    let checked = run("use std::encoding::json\n\
+         mod dep {\n\
+             pub mod value {\n\
+                 pub enum Value {\n\
+                     Int(i64)\n\
+                     Text(String)\n\
+                 }\n\
+             }\n\
+         }\n\
+         fn wrap(v: json::Value) -> Vec<(String, json::Value)> { #[(\"k\", v)] }\n\
+         fn main() {\n\
+             let v: json::Value = json::Value::Int(3)\n\
+             let _ = wrap(json::Value::String(\"x\"))\n\
+             let _ = json::as_i64(v)\n\
+         }\n");
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+}
+
+#[test]
+fn a_json_value_pattern_is_refused_as_such_beside_a_program_enum_named_value() {
+    let checked = run("use std::encoding::json\n\
+         mod dep {\n\
+             pub mod value {\n\
+                 pub enum Value {\n\
+                     Int(i64)\n\
+                     Null\n\
+                 }\n\
+             }\n\
+         }\n\
+         fn main() {\n\
+             let v: json::Value = json::Value::Int(3)\n\
+             let a = match v { json::Value::Int(_) => 1, _ => 0 }\n\
+             if let json::Value::Null = v { let _ = a }\n\
+         }\n");
+    let codes: Vec<&str> = checked.diagnostics.iter().map(|d| d.error.code()).collect();
+    assert!(!codes.is_empty(), "the patterns are refused");
+    assert!(
+        codes.iter().all(|c| *c == "GT0027"),
+        "{:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
 fn literal_patterns_remain_valid_in_pattern_testing_constructs() {
     let checked = run("fn main() {\n\
              if let 9 = 8 { }\n\
@@ -6015,6 +6144,40 @@ fn a_dropped_value_of_a_pure_method_is_refused() {
     let kept = unit_checks(
         "struct Bag { xs: Vec<i64> }\nimpl Bag {\n    fn dedup(&mut self) { self.xs.clear() }\n}\n\
          fn main() {\n    let mut b = Bag { xs: #[1] }\n    b.dedup()\n    let mut v = #[2, 1]\n    v.sort()\n    v.push(3)\n    let mut total = 0\n    v.map(|x| total += x)\n    v.iter().for_each(println)\n    let _ = v.len()\n    println(f\"{b.xs} {v} {total}\")\n}\n",
+    );
+    assert!(
+        kept.fatal.iter().all(|diag| diag.code.as_str() != "GT0140"),
+        "{:?}",
+        kept.fatal
+    );
+}
+
+#[test]
+fn a_json_value_variant_pattern_is_refused_at_any_depth() {
+    let checks = augmented_unit_checks(
+        "use std::encoding::json\n\nfn kind(v: Option<json::Value>, w: (i64, json::Value)) -> i64 {\n    match v {\n        Some(json::Value::Int(_)) => 1\n        Some(json::Value::Bool(_) | json::Value::Null) => 2\n        _ => match w {\n            (_, json::Value::Float(_)) => 3\n            _ => 0\n        }\n    }\n}\n\nfn main() {\n    println(f\"{kind(None, (1, json::Value::object()))}\")\n}\n",
+    );
+    let refused = checks
+        .fatal
+        .iter()
+        .filter(|diag| diag.code.as_str() == "GT0027")
+        .count();
+    assert_eq!(refused, 4, "{:?}", checks.fatal);
+}
+
+#[test]
+fn a_dropped_json_set_is_refused_and_its_in_place_form_kept() {
+    let checks = augmented_unit_checks(
+        "use std::encoding::json\n\nfn main() {\n    let obj = json::Value::object()\n    json::set(obj, \"a\", json::Value::Int(1))\n    println(f\"{obj}\")\n}\n",
+    );
+    let refused: Vec<_> = checks
+        .fatal
+        .iter()
+        .filter(|diag| diag.code.as_str() == "GT0140")
+        .collect();
+    assert_eq!(refused.len(), 1, "{:?}", checks.fatal);
+    let kept = augmented_unit_checks(
+        "use std::encoding::json\n\nfn main() {\n    let mut obj = json::Value::object()\n    json::set(&mut obj, \"a\", json::Value::Int(1))\n    let next = json::set(obj, \"b\", json::Value::Int(2))\n    println(f\"{obj} {next}\")\n}\n",
     );
     assert!(
         kept.fatal.iter().all(|diag| diag.code.as_str() != "GT0140"),

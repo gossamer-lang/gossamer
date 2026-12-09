@@ -1019,6 +1019,9 @@ impl<'a> Builder<'a> {
             );
             return Some(dest);
         }
+        if matches!(op, HirUnaryOp::RefMut) {
+            self.copy_std_handle_before_borrow(operand, span);
+        }
         if matches!(op, HirUnaryOp::RefMut)
             && let HirExprKind::Index { base, index } = &operand.kind
             && matches!(index.kind, HirExprKind::Range { .. })
@@ -2232,6 +2235,164 @@ impl<'a> Builder<'a> {
         Some(local)
     }
 
+    /// The runtime entry and field code that write field `field` of a value
+    /// of type `ty` (through references) kept as a runtime handle, or `None`
+    /// for any other value. The codes follow the declared field order.
+    fn std_handle_field_setter(&self, ty: Ty, field: &str) -> Option<(&'static str, i64)> {
+        use gossamer_types::TyKind;
+        let mut ty = ty;
+        while let TyKind::Ref { inner, .. } = self.tcx.kind_of(ty) {
+            ty = *inner;
+        }
+        let TyKind::Adt { def, .. } = self.tcx.kind_of(ty) else {
+            return None;
+        };
+        const REQUEST: [&str; 9] = [
+            "method",
+            "path",
+            "query",
+            "query_pairs",
+            "headers",
+            "body",
+            "raw_body",
+            "peer_addr",
+            "context",
+        ];
+        const RESPONSE: [&str; 6] = [
+            "status",
+            "body",
+            "raw_bytes",
+            "content_type",
+            "location",
+            "headers",
+        ];
+        let (setter, fields): (&'static str, &[&str]) = match u32::MAX - def.local {
+            24 => ("gos_rt_http_request_with_field", &REQUEST),
+            5 => ("gos_rt_http_response_with_field", &RESPONSE),
+            _ => return None,
+        };
+        let code = fields.iter().position(|known| *known == field)?;
+        Some((setter, i64::try_from(code).ok()?))
+    }
+
+    /// `handle.field = value` for a value kept as a runtime handle: the
+    /// runtime answers a copy of the handle with the field set, which is
+    /// stored in place of the handle the receiver held, so a binding that
+    /// shared the old handle keeps its value.
+    fn lower_std_handle_field_store(
+        &mut self,
+        receiver: &HirExpr,
+        setter: &'static str,
+        code: i64,
+        value: &HirExpr,
+        span: Span,
+    ) {
+        use gossamer_types::TyKind;
+        let Some(value_local) = self.lower_expr(value) else {
+            return;
+        };
+        let Some(handle) = self.lower_expr(receiver) else {
+            return;
+        };
+        // A reference to a handle is the handle itself, which the borrow
+        // gave a copy of its own (see `copy_std_handle_before_borrow`), so the
+        // write lands in place where the caller sees it.
+        if matches!(self.tcx.kind_of(receiver.ty), TyKind::Ref { .. }) {
+            let in_place = if setter == "gos_rt_http_request_with_field" {
+                "gos_rt_http_request_set_field"
+            } else {
+                "gos_rt_http_response_set_field"
+            };
+            let unit = self.tcx.unit();
+            let done = self.fresh(unit);
+            let next = self.new_block(span);
+            self.terminate(Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(in_place.to_string())),
+                args: vec![
+                    Operand::Copy(Place::local(handle)),
+                    Operand::Const(ConstValue::Int(i128::from(code))),
+                    Operand::Copy(Place::local(value_local)),
+                ],
+                destination: Place::local(done),
+                target: Some(next),
+            });
+            self.set_current(next);
+            return;
+        }
+        let handle_ty = receiver.ty;
+        let updated = self.fresh(handle_ty);
+        let next = self.new_block(span);
+        self.terminate(Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(setter.to_string())),
+            args: vec![
+                Operand::Copy(Place::local(handle)),
+                Operand::Const(ConstValue::Int(i128::from(code))),
+                Operand::Copy(Place::local(value_local)),
+            ],
+            destination: Place::local(updated),
+            target: Some(next),
+        });
+        self.set_current(next);
+        self.store_local_into_place(receiver, updated, span);
+    }
+
+    /// Stores `value` into the place `place` names, through the ordinary
+    /// assignment lowering.
+    fn store_local_into_place(&mut self, place: &HirExpr, value: Local, span: Span) {
+        let name = format!("__handle_store_{}", place.id.0);
+        let mut stored = place.clone();
+        stored.kind = HirExprKind::Path {
+            segments: vec![gossamer_ast::Ident::new(name.as_str())],
+            def: None,
+        };
+        self.push_scope();
+        self.bind_local(&name, value);
+        self.lower_assign(place, &stored, span);
+        self.pop_scope();
+    }
+
+    /// `&mut place` of a value kept as a runtime handle: the place first takes
+    /// a copy of its own, so a write through the reference, which lands in
+    /// place, reaches no other binding that shared the handle.
+    fn copy_std_handle_before_borrow(&mut self, place: &HirExpr, span: Span) {
+        // Code -1 names no field: the answer is a plain copy.
+        let Some((setter, _)) = self
+            .std_handle_field_setter(place.ty, "method")
+            .or_else(|| self.std_handle_field_setter(place.ty, "status"))
+        else {
+            return;
+        };
+        if matches!(
+            self.tcx.kind_of(place.ty),
+            gossamer_types::TyKind::Ref { .. }
+        ) || !matches!(
+            place.kind,
+            HirExprKind::Path { .. }
+                | HirExprKind::Field { .. }
+                | HirExprKind::TupleIndex { .. }
+                | HirExprKind::Index { .. }
+        ) {
+            return;
+        }
+        let Some(handle) = self.lower_expr(place) else {
+            return;
+        };
+        let copy = self.fresh(place.ty);
+        let next = self.new_block(span);
+        self.terminate(Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(setter.to_string())),
+            args: vec![
+                Operand::Copy(Place::local(handle)),
+                Operand::Const(ConstValue::Int(-1)),
+                Operand::Const(ConstValue::Int(0)),
+            ],
+            destination: Place::local(copy),
+            target: Some(next),
+        });
+        self.set_current(next);
+        self.store_local_into_place(place, copy, span);
+    }
+
     pub(crate) fn lower_assign(&mut self, place: &HirExpr, value: &HirExpr, span: Span) {
         // Rebinding a reference binding changes the alias target. The name is
         // bound directly to its current source local, so emitting an ordinary
@@ -2279,6 +2440,12 @@ impl<'a> Builder<'a> {
             self.pop_scope();
             self.emit_mark_shared_if_rc(held, span);
             self.emit_static_store(sref, Operand::Copy(Place::local(held)), span);
+            return;
+        }
+        if let HirExprKind::Field { receiver, name } = &place.kind
+            && let Some((setter, code)) = self.std_handle_field_setter(receiver.ty, &name.name)
+        {
+            self.lower_std_handle_field_store(receiver, setter, code, value, span);
             return;
         }
         // `xs[idx] = v` on a `Vec<T>` / `Slice<T>` receiver routes

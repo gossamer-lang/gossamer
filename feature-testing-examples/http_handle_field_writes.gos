@@ -1,0 +1,60 @@
+// A field written on an `http::Request` or `http::Response` changes that value
+// alone, through a binding, a field, or a `&mut` reference, and the fields that
+// follow another (`query_pairs`, `raw_body`, `raw_bytes`, `location`) follow it.
+
+use std::http
+
+fn retarget(req: &mut http::Request, path: String) {
+    req.path = path
+}
+
+struct Holder {
+    req: http::Request
+}
+
+fn main() {
+    let r = http::Request { method: "GET", path: "/static/h/a.css" }
+    let mut inner = r
+    inner.path = "/a.css"
+    println(f"{r.path} {inner.path}")
+    let mut q = http::Request { method: "GET", path: "/x", query: "a=1" }
+    q.method = "POST"
+    q.body = "data"
+    q.query = "b=hello+world&c=2"
+    println(f"{q.method} {q.path} {q.body} {q.query} {q.query_pairs} {q.raw_body.len()}")
+    q.query_pairs = #[("k", "v w"), ("z", "1")]
+    q.raw_body = #[104, 105]
+    q.headers = #[("x-a", "1")]
+    q.peer_addr = "1.2.3.4:5"
+    println(f"{q.query} {q.query_pairs} {q.body} {q.headers} {q.peer_addr}")
+    retarget(&mut q, "/moved")
+    let mut h = Holder { req: q }
+    h.req.path = "/held"
+    println(f"{q.path} {h.req.path} {h.req.query}")
+    let s = http::Response::text(200, "hi")
+    let mut other = s
+    other.status = 404
+    other.body = "gone"
+    other.content_type = "text/plain; charset=utf-8"
+    other.location = "/elsewhere"
+    println(f"{s.status} {other.status} {s.body} {other.body} {other.content_type} {other.location} {other.raw_bytes.len()}")
+    other.raw_bytes = #[111, 107]
+    println(f"{other.body} {other.raw_bytes}")
+    more()
+}
+
+fn bump(r: &mut http::Response) {
+    r.status = 500
+    r.body = "boom"
+}
+
+fn more() {
+    let mut a = http::Response::text(200, "x")
+    let b = a
+    bump(&mut a)
+    println(f"{a.status} {a.body} {b.status} {b.body}")
+    let mut q = http::Request { method: "GET", path: "/p" }
+    let keep = q
+    retarget(&mut q, "/q")
+    println(f"{q.path} {keep.path}")
+}

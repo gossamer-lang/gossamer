@@ -1321,6 +1321,8 @@ pub(crate) fn runtime_arg_kept_no_handle(name: &str, index: usize) -> bool {
             | "gos_rt_map_or_insert_i64_i64"
             | "gos_rt_map_or_insert_str_i64"
             | "gos_rt_map_or_insert_typed_str_i64"
+            | "gos_rt_map_or_insert_i64_str"
+            | "gos_rt_map_or_insert_typed_str_str"
     );
     (index == 0 && (receiver_only || table_receiver_only(name)))
         || (index == 1
@@ -1340,6 +1342,7 @@ pub(crate) fn runtime_arg_kept_no_handle(name: &str, index: usize) -> bool {
                     | "gos_rt_map_or_insert_substring_str_i64"
                     | "gos_rt_map_or_insert_str_i64"
                     | "gos_rt_map_or_insert_typed_str_i64"
+                    | "gos_rt_map_or_insert_typed_str_str"
             ))
 }
 

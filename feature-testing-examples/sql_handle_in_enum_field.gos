@@ -1,0 +1,58 @@
+// A method matching an enum field held through `&mut self` and answering what a
+// handle method of the bound payload answers releases each share once.
+
+use std::{database::sql, errors}
+
+struct Conn {}
+struct Stmt { sql: String }
+struct Rows { left: i64 }
+struct Tiny {}
+
+impl sql::Driver for Tiny {
+    type Conn = Conn
+    type Stmt = Stmt
+    type Rows = Rows
+
+    fn open(&self, url: String) -> Result<Conn, errors::Error> { Ok(Conn {}) }
+    fn prepare(&self, conn: &mut Conn, sql: String) -> Result<Stmt, errors::Error> { Ok(Stmt { sql }) }
+    fn execute(&self, stmt: &mut Stmt, params: Vec<sql::Value>) -> Result<sql::ExecResult, errors::Error> {
+        Ok(sql::ExecResult { rows_affected: 1 })
+    }
+    fn query(&self, stmt: &mut Stmt, params: Vec<sql::Value>) -> Result<Rows, errors::Error> { Ok(Rows { left: 2 }) }
+    fn columns(&self, rows: Rows) -> Vec<String> { #["n"] }
+    fn next_row(&self, rows: &mut Rows) -> Result<Option<Vec<sql::Value>>, errors::Error> {
+        if rows.left == 0 { return Ok(None) }
+        rows.left -= 1
+        Ok(Some(#[sql::Value::Int(rows.left)]))
+    }
+}
+
+enum Handle {
+    Conn(sql::Conn)
+    Other(sql::Conn)
+}
+
+struct Db {
+    handle: Handle
+}
+
+impl Db {
+    fn query(&mut self, text: String) -> Result<sql::Rows, errors::Error> {
+        match self.handle {
+            Handle::Conn(mut c) => c.query(text, #[])
+            Handle::Other(mut c) => c.query(f"{text} -- other", #[])
+        }
+    }
+}
+
+fn main() -> Result<(), errors::Error> {
+    sql::register_native("tiny", Tiny {})
+    let c = sql::open("tiny", "tiny://")?
+    let mut db = Db { handle: Handle::Conn(c) }
+    let mut rows = db.query("SELECT")?
+    println("queried")
+    let mut n = 0
+    while let Some(_) = rows.next_row()? { n += 1 }
+    println(f"done {n}")
+    Ok(())
+}

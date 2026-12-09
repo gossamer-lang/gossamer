@@ -1,0 +1,20 @@
+// `Result::unwrap_err` and `expect_err` answer the error of an `Err`.
+// Companion: result_unwrap_err_panic.gos covers the panic on an `Ok`.
+
+#[derive(Debug)]
+struct Fault {
+    code: i64
+}
+
+fn parse(s: String) -> Result<i64, String> {
+    s.to_i64().ok_or(f"not a number: {s}")
+}
+
+fn main() {
+    println(parse("x1").unwrap_err())
+    println(parse("y2").expect_err("y2 is not a number"))
+    let fault: Result<String, Fault> = Err(Fault { code: 7 })
+    println(fault.unwrap_err().code)
+    let errs = #["a", "b"].map(|s| parse(s).unwrap_err())
+    println(errs.join("; "))
+}

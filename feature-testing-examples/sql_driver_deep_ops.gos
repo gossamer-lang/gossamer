@@ -1,0 +1,68 @@
+// A driver op that recurses deeply runs on the stack of the goroutine that
+// called it, with that goroutine's whole budget, and a row the driver hands
+// out from the result set it keeps stays the result set's.
+
+use std::{database::sql, errors}
+
+struct Conn {}
+struct Stmt { sql: String }
+struct Rows {
+    rows: Vec<Vec<sql::Value>>
+    at: i64
+}
+
+struct Deep {}
+
+fn build(n: i64) -> Vec<Vec<sql::Value>> {
+    if n == 0 { return #[] }
+    let mut rows = build(n - 1)
+    if n % 1000 == 0 { rows.push(#[sql::Value::Int(n), sql::Value::Text(f"row {n}")]) }
+    rows
+}
+
+impl sql::Driver for Deep {
+    type Conn = Conn
+    type Stmt = Stmt
+    type Rows = Rows
+
+    fn open(&self, url: String) -> Result<Conn, errors::Error> { Ok(Conn {}) }
+
+    fn prepare(&self, conn: &mut Conn, sql: String) -> Result<Stmt, errors::Error> {
+        Ok(Stmt { sql })
+    }
+
+    fn execute(&self, stmt: &mut Stmt, params: Vec<sql::Value>) -> Result<sql::ExecResult, errors::Error> {
+        Ok(sql::ExecResult { rows_affected: 0 })
+    }
+
+    fn query(&self, stmt: &mut Stmt, params: Vec<sql::Value>) -> Result<Rows, errors::Error> {
+        let depth = stmt.sql.to_i64().unwrap_or(0)
+        Ok(Rows { rows: build(depth), at: 0 })
+    }
+
+    fn columns(&self, rows: Rows) -> Vec<String> { #["n", "label"] }
+
+    fn next_row(&self, rows: &mut Rows) -> Result<Option<Vec<sql::Value>>, errors::Error> {
+        if rows.at >= rows.rows.len() { return Ok(None) }
+        rows.at += 1
+        Ok(Some(rows.rows[rows.at - 1]))
+    }
+}
+
+fn count(depth: i64) -> Result<i64, errors::Error> {
+    let mut db = sql::open("deep", "deep://")?
+    let mut rows = db.query(f"{depth}", [])?
+    let mut seen = 0
+    while let Some(row) = rows.next_row()? {
+        seen += row.get_i64("n")?
+    }
+    db.close()?
+    Ok(seen)
+}
+
+fn main() {
+    sql::register_native("deep", Deep {})
+    println(f"main {count(4000).unwrap_or(-1)}")
+    let worker = spawn(|| count(6000).unwrap_or(-1))
+    println(f"goroutine {worker.join().unwrap_or(-2)}")
+}

@@ -504,8 +504,18 @@ pub(crate) fn insert_early_releases(body: &mut Body, tcx: &gossamer_types::TyCtx
                         // up a share the local still holds: the relocated
                         // release and its null must follow it, or it would
                         // read the null and its share would never return.
+                        // The entry block zeroing a local's guarded slots
+                        // before anything touches it initialises the local;
+                        // it holds no share yet.
+                        let entry_zeroing = bi == 0
+                            && *name == "gos_rt_aggr_zero_guarded"
+                            && matches!(args.first(), Some(Operand::Copy(p))
+                                if mentioned
+                                    .get(p.local.0 as usize)
+                                    .is_some_and(Vec::is_empty));
                         if let Some(Operand::Copy(p)) = args.first()
                             && p.projection.is_empty()
+                            && !entry_zeroing
                             && !is_return_sweep_release(block, si, p.local, &accounting)
                         {
                             ls.push(p.local);

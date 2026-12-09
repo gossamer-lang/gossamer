@@ -583,6 +583,8 @@ mod comptime_gate_tests {
             "__gos_strconv_",
             "__gos_tar_",
             "__gos_template_",
+            "__gos_test_",
+            "__gos_testing_",
             "__gos_time_",
             "__gos_vec_excl_",
             "__gos_windows_",

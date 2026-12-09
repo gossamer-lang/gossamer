@@ -15,10 +15,10 @@
 //! send/recv loop on one connection is request/response-serialised, so
 //! the per-connection lock never contends with itself.
 //!
-//! `WsStream` is plaintext `TcpStream`. TLS-terminated WebSockets
-//! (`wss://`) are not yet wired through this registry; `connect`
-//! rejects a `wss://` URL with an explicit error rather than silently
-//! downgrading.
+//! A connection runs over a [`Transport`]: the client's or the WebSocket
+//! server's own TCP stream, or a connection an HTTP server handed over at
+//! `websocket::upgrade`, TLS included. `connect` rejects a `wss://` URL with
+//! an explicit error rather than silently downgrading.
 
 #![allow(clippy::missing_safety_doc)]
 #![allow(missing_docs)]
@@ -37,9 +37,9 @@ use parking_lot::Mutex;
 
 use gossamer_ws::{Message, WebSocket};
 
-/// Underlying transport for a connected WebSocket. Plaintext only today;
-/// the registry type widens to an enum when `wss://` lands.
-type WsStream = TcpStream;
+use crate::ws_upgrade::Transport;
+
+type WsStream = Transport;
 
 /// One registered connection. `Arc<Mutex<_>>` so a blocking `recv`
 /// releases the registry lock before parking on the socket.
@@ -107,7 +107,7 @@ unsafe fn serve_ws_conn(mut stream: TcpStream, env_addr: usize, fn_addr: usize) 
     if gossamer_ws::server_accept(&mut stream).is_err() {
         return;
     }
-    let handle = register_conn(WebSocket::server(stream));
+    let handle = register_conn(WebSocket::server(Transport::fresh(Box::new(stream))));
     // `fn_addr` came from `gos_fn_addr("T::handle")` at the user's
     // `websocket::serve(addr, app)` call site; `env_addr` is the `&app`
     // pointer passed alongside. A `fn handle(&self, ws: websocket::Conn)`
@@ -185,7 +185,101 @@ fn ws_client_connect(url: &str) -> Result<i64, String> {
     let mut stream =
         TcpStream::connect(&authority).map_err(|e| format!("connect {authority}: {e}"))?;
     gossamer_ws::client_handshake(&mut stream, &authority, &path).map_err(|e| format!("{e}"))?;
-    Ok(register_conn(WebSocket::client(stream)))
+    Ok(register_conn(WebSocket::client(Transport::fresh(
+        Box::new(stream),
+    ))))
+}
+
+/// A share of a handler environment, given back when the handler is done
+/// with it or will never run.
+struct EnvShare(usize);
+
+impl EnvShare {
+    /// Takes a share of the environment at `env`.
+    ///
+    /// # Safety
+    ///
+    /// `env` is null or a live handler environment.
+    unsafe fn retain(env: *mut u8) -> Self {
+        // SAFETY: this function's contract makes `env` null or live.
+        unsafe { super::rc::gos_rt_rc_retain(env) };
+        Self(env.expose_provenance())
+    }
+
+    fn as_ptr(&self) -> *mut u8 {
+        std::ptr::with_exposed_provenance_mut(self.0)
+    }
+}
+
+impl Drop for EnvShare {
+    fn drop(&mut self) {
+        // SAFETY: `retain` took this share.
+        unsafe { super::rc::gos_rt_rc_release(self.as_ptr()) };
+    }
+}
+
+/// `websocket::upgrade(request, handler) -> Result<http::Response, Error>`.
+/// Validates the request's WebSocket handshake and answers the `101
+/// Switching Protocols` response; once the server writes it, the connection
+/// the request arrived on becomes a WebSocket and `handler(env, ws)` runs with
+/// it on the connection's goroutine. A request no server can hand over (one
+/// built in memory, or one that arrived over HTTP/2) answers `Err`.
+///
+/// # Safety
+///
+/// `req` is null or a live request, `handler_env` null or a live handler
+/// environment, and `handler_fn` the entry address of its compiled
+/// `fn(env, ws)` method.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_ws_upgrade(
+    req: *const super::http_client::GosHttpRequest,
+    handler_env: *mut u8,
+    handler_fn: i64,
+) -> i128 {
+    // SAFETY: this function's contract makes `req` null or a live request.
+    let accepted = unsafe { super::http_ws_accept::gos_rt_ws_accept(req) };
+    if super::result::gos_rt_result_disc(accepted) != 0 {
+        return accepted;
+    }
+    // SAFETY: `req` is non-null, or `gos_rt_ws_accept` answered `Err` above.
+    let Some(slot) = (unsafe { &*req }).upgrade.clone() else {
+        // SAFETY: `accepted` is the `Ok` response `gos_rt_ws_accept` built.
+        unsafe { super::http_server::drop_handler_result(accepted) };
+        return ws_err(
+            "websocket::upgrade: the request did not arrive on an HTTP/1.1 connection a server can hand over",
+        );
+    };
+    // SAFETY: this function's contract makes `handler_env` null or live.
+    let env = unsafe { EnvShare::retain(handler_env) };
+    let fn_addr = handler_fn as usize;
+    slot.offer(Box::new(move |transport: Transport| {
+        type WsHandlerFn = unsafe extern "C-unwind" fn(env: *mut u8, ws: i64);
+        // SAFETY: this function's contract makes `handler_fn` a compiled
+        // `fn(env, ws)` method.
+        let handler: WsHandlerFn = unsafe {
+            std::mem::transmute::<*const (), WsHandlerFn>(std::ptr::with_exposed_provenance(
+                fn_addr,
+            ))
+        };
+        let handle = register_conn(WebSocket::server(transport));
+        // The handler's panic ends this connection, as it ends a goroutine,
+        // and the panic hook has already reported it.
+        // SAFETY: `env` holds a share of the handler's environment, live for
+        // the call, and `handle` is the connection this takeover registered.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            handler(env.as_ptr(), handle);
+        }));
+        drop(env);
+        if handle != 0 {
+            // SAFETY: `register_conn` gave this takeover the handle's one share.
+            unsafe {
+                super::rc::gos_rt_rc_release(std::ptr::with_exposed_provenance_mut(
+                    handle as usize,
+                ));
+            }
+        }
+    }));
+    accepted
 }
 
 /// `websocket::send_text(ws, s) -> Result<(), Error>`.

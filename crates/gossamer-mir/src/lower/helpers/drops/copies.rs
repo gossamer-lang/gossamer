@@ -895,6 +895,44 @@ pub(crate) fn clear_region_on_call_results(body: &mut Body) {
             decl.region = false;
         }
     }
+    // The payload taken out of a carrier that is not region storage is the
+    // share that carrier held, never a region allocation.
+    let mut payloads: Vec<usize> = Vec::new();
+    loop {
+        let mut changed = false;
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                let StatementKind::Assign {
+                    place,
+                    rvalue: Rvalue::CallIntrinsic { name, args },
+                } = &stmt.kind
+                else {
+                    continue;
+                };
+                if !place.projection.is_empty() || *name != "gos_rt_result_payload" {
+                    continue;
+                }
+                let Some(Operand::Copy(src)) = args.first() else {
+                    continue;
+                };
+                let dest = place.local.0 as usize;
+                let from_heap = body
+                    .locals
+                    .get(src.local.0 as usize)
+                    .is_some_and(|decl| !decl.region);
+                if from_heap && body.locals.get(dest).is_some_and(|decl| decl.region) {
+                    changed = true;
+                    payloads.push(dest);
+                }
+            }
+        }
+        for dest in payloads.drain(..) {
+            body.locals[dest].region = false;
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 /// Reclaim helpers whose value is a unique, non-reference-counted allocation,
@@ -913,5 +951,6 @@ pub(super) fn transferable_by_move(free: &str) -> bool {
             | "gos_rt_lazy_iter_drop_i64"
             | "gos_rt_lazy_iter_drop_pair_i64"
             | "gos_rt_http_response_free"
+            | "gos_rt_http_request_free"
     )
 }

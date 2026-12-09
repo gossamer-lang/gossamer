@@ -2076,9 +2076,6 @@ fn has_jit_eligible_fn(program: &HirProgram) -> bool {
     let mut called: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
     bodies.iter().any(|decl| {
         decl.body.as_ref().is_some_and(|body| {
-            if hir_block_has_slice_pattern(&body.block) {
-                return false;
-            }
             if hir_block_has_loop(&body.block) {
                 return true;
             }
@@ -2137,146 +2134,6 @@ fn jit_bodies_access_mut_static(bodies: &[gossamer_mir::Body]) -> bool {
             })
         })
     })
-}
-
-/// Names of bodies that must remain on bytecode because their slice-pattern
-/// failure path is not yet faithfully represented by native lowering. Native
-/// admission removes only these bodies; unrelated loops can still promote.
-fn jit_slice_pattern_body_names(program: &HirProgram) -> std::collections::HashSet<String> {
-    program
-        .items
-        .iter()
-        .filter_map(|item| match &item.kind {
-            HirItemKind::Fn(decl)
-                if decl
-                    .body
-                    .as_ref()
-                    .is_some_and(|body| hir_block_has_slice_pattern(&body.block)) =>
-            {
-                Some(decl.name.name.clone())
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-fn hir_block_has_slice_pattern(block: &gossamer_hir::HirBlock) -> bool {
-    block.stmts.iter().any(|stmt| match &stmt.kind {
-        gossamer_hir::HirStmtKind::Let { init, .. } => {
-            init.as_ref().is_some_and(hir_expr_has_slice_pattern)
-        }
-        gossamer_hir::HirStmtKind::Expr { expr, .. } | gossamer_hir::HirStmtKind::Defer(expr) => {
-            hir_expr_has_slice_pattern(expr)
-        }
-        gossamer_hir::HirStmtKind::Item(item) => match &item.kind {
-            HirItemKind::Fn(decl) => decl
-                .body
-                .as_ref()
-                .is_some_and(|body| hir_block_has_slice_pattern(&body.block)),
-            _ => false,
-        },
-    }) || block
-        .tail
-        .as_deref()
-        .is_some_and(hir_expr_has_slice_pattern)
-}
-
-fn hir_pat_has_slice_pattern(pat: &gossamer_hir::HirPat) -> bool {
-    use gossamer_hir::HirPatKind as P;
-    match &pat.kind {
-        P::Slice { .. } => true,
-        P::Tuple(parts) | P::Variant { fields: parts, .. } | P::Or(parts) => {
-            parts.iter().any(hir_pat_has_slice_pattern)
-        }
-        P::Struct { fields, .. } => fields.iter().any(|field| {
-            field
-                .pattern
-                .as_ref()
-                .is_some_and(hir_pat_has_slice_pattern)
-        }),
-        P::Ref { inner, .. } | P::At { sub: inner, .. } => hir_pat_has_slice_pattern(inner),
-        P::Wildcard | P::Binding { .. } | P::Literal(_) | P::Rest | P::Range { .. } => false,
-    }
-}
-
-fn hir_expr_has_slice_pattern(expr: &gossamer_hir::HirExpr) -> bool {
-    use gossamer_hir::HirExprKind as K;
-    match &expr.kind {
-        K::Match { scrutinee, arms } => {
-            hir_expr_has_slice_pattern(scrutinee)
-                || arms.iter().any(|arm| {
-                    hir_pat_has_slice_pattern(&arm.pattern)
-                        || arm.guard.as_ref().is_some_and(hir_expr_has_slice_pattern)
-                        || hir_expr_has_slice_pattern(&arm.body)
-                })
-        }
-        K::Call { callee, args } => {
-            hir_expr_has_slice_pattern(callee) || args.iter().any(hir_expr_has_slice_pattern)
-        }
-        K::MethodCall { receiver, args, .. } => {
-            hir_expr_has_slice_pattern(receiver) || args.iter().any(hir_expr_has_slice_pattern)
-        }
-        K::Field { receiver, .. } | K::TupleIndex { receiver, .. } => {
-            hir_expr_has_slice_pattern(receiver)
-        }
-        K::Index { base, index } => {
-            hir_expr_has_slice_pattern(base) || hir_expr_has_slice_pattern(index)
-        }
-        K::Unary { operand, .. } | K::Cast { value: operand, .. } => {
-            hir_expr_has_slice_pattern(operand)
-        }
-        K::Binary { lhs, rhs, .. } => {
-            hir_expr_has_slice_pattern(lhs) || hir_expr_has_slice_pattern(rhs)
-        }
-        K::Assign { place, value } => {
-            hir_expr_has_slice_pattern(place) || hir_expr_has_slice_pattern(value)
-        }
-        K::If {
-            condition,
-            then_branch,
-            else_branch,
-        } => {
-            hir_expr_has_slice_pattern(condition)
-                || hir_expr_has_slice_pattern(then_branch)
-                || else_branch
-                    .as_deref()
-                    .is_some_and(hir_expr_has_slice_pattern)
-        }
-        K::Loop { body, .. } => hir_expr_has_slice_pattern(body),
-        K::While {
-            condition, body, ..
-        } => hir_expr_has_slice_pattern(condition) || hir_expr_has_slice_pattern(body),
-        K::Block(block) => hir_block_has_slice_pattern(block),
-        K::Closure { body, .. } => hir_expr_has_slice_pattern(body),
-        K::LiftedClosure { captures, .. } => captures.iter().any(hir_expr_has_slice_pattern),
-        K::Tuple(elems) => elems.iter().any(hir_expr_has_slice_pattern),
-        K::Array(arr) => match arr {
-            gossamer_hir::HirArrayExpr::List(elems) => elems.iter().any(hir_expr_has_slice_pattern),
-            gossamer_hir::HirArrayExpr::Repeat { value, count } => {
-                hir_expr_has_slice_pattern(value) || hir_expr_has_slice_pattern(count)
-            }
-        },
-        K::Range { start, end, .. } => {
-            start.as_deref().is_some_and(hir_expr_has_slice_pattern)
-                || end.as_deref().is_some_and(hir_expr_has_slice_pattern)
-        }
-        K::Return(value) | K::Break { value, .. } => {
-            value.as_deref().is_some_and(hir_expr_has_slice_pattern)
-        }
-        K::Select { arms } => arms.iter().any(|arm| {
-            let op_has_pattern = match &arm.op {
-                gossamer_hir::HirSelectOp::Recv {
-                    pattern, channel, ..
-                } => hir_pat_has_slice_pattern(pattern) || hir_expr_has_slice_pattern(channel),
-                gossamer_hir::HirSelectOp::Send { channel, value } => {
-                    hir_expr_has_slice_pattern(channel) || hir_expr_has_slice_pattern(value)
-                }
-                gossamer_hir::HirSelectOp::Default => false,
-            };
-            op_has_pattern || hir_expr_has_slice_pattern(&arm.body)
-        }),
-        K::Path { .. } | K::Literal(_) | K::Continue { .. } | K::Placeholder => false,
-    }
 }
 
 fn hir_block_has_loop(block: &gossamer_hir::HirBlock) -> bool {
@@ -2723,6 +2580,22 @@ pub(crate) fn field_set(receiver: &mut Value, name: &str, new_value: Value) -> R
         )));
     };
     let struct_inner = Arc::make_mut(struct_arc);
+    // A field of an `http` value that others follow brings them along.
+    if struct_inner.name == "http::Request" || struct_inner.name == "http::Response" {
+        let type_name = if struct_inner.name == "http::Request" {
+            "http::Request"
+        } else {
+            "http::Response"
+        };
+        let mut fields = std::mem::take(&mut struct_inner.fields).into_vec();
+        match fields.iter_mut().find(|(ident, _)| *ident == name) {
+            Some(slot) => slot.1 = new_value,
+            None => fields.push((crate::value::intern_type_name(name), new_value)),
+        }
+        crate::value::http_fields::settle(type_name, &mut fields, Some(name));
+        struct_inner.fields = crate::value::StructFields::new(fields);
+        return Ok(());
+    }
     let slots = &mut struct_inner.fields;
     for (ident, slot) in slots.iter_mut() {
         if (*ident) == name {
@@ -2905,10 +2778,10 @@ mod tests {
             "fn even(n: i64) -> bool { if n == 0i64 { true } else { odd(n - 1i64) } } fn odd(n: i64) -> bool { if n == 0i64 { false } else { even(n - 1i64) } } fn value() -> bool { even(4i64) }"
         )));
         assert!(
-            !has_jit_eligible_fn(&hir_for_jit_admission(
+            has_jit_eligible_fn(&hir_for_jit_admission(
                 "fn value() -> i64 { let mut n = 0i64\nwhile n < 2i64 { n += 1i64 }\nlet xs: Vec<i64> = Vec::from([1i64])\nmatch xs { [x, ..] => x, _ => 0i64 } }"
             )),
-            "slice-pattern programs must stay on bytecode until native lowering preserves failed-arm control flow"
+            "a body matching a slice pattern compiles like any other"
         );
     }
 }

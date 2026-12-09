@@ -215,6 +215,12 @@ pub fn in_foreign_call() -> bool {
 /// Readies a thread the program did not start to run Gossamer code: the
 /// native fault handler and the recursion guard, once per thread.
 pub fn attach_foreign_thread() {
+    // A goroutine, or a thread already running Gossamer code, has its guard
+    // armed for the stack it actually runs on, which the OS thread's bounds
+    // do not describe.
+    if gossamer_coro::stack_guard_armed() {
+        return;
+    }
     thread_local! {
         static ATTACHED: Cell<bool> = const { Cell::new(false) };
     }

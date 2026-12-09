@@ -572,6 +572,28 @@ fn websocket_echo_parity_across_tiers() {
     );
 }
 
+/// `websocket::upgrade` on an `http::serve` listener: the handler struct's
+/// closure and request-derived fields serve the upgraded connection, the 101
+/// passes through rebuilding middleware, the listener answers ordinary
+/// requests while the socket is open, and an upgrade the handler answers past
+/// leaves the connection on HTTP, identically on every tier.
+#[test]
+fn websocket_upgrade_on_http_parity_across_tiers() {
+    self_terminating_server_parity(
+        "feature-testing-examples/websocket_upgrade_on_http.gos",
+        &[
+            "logged: lobby/v13: hi",
+            "logged: 200 page /live/lobby",
+            "logged: lobby/v13: again",
+            "secured: lobby/v13: hi",
+            "secured: 200 page /live/lobby",
+            "secured: lobby/v13: again",
+            "deny: refused",
+            "after deny: 200 page /after",
+        ],
+    );
+}
+
 /// `http::serve_tls` (server-side HTTPS) terminating a real TLS
 /// handshake, plus the three `TcpStream::start_tls*` client modes
 /// (skip-verify, public-root verify, custom-CA verify), must behave

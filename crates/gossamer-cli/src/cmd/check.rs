@@ -59,7 +59,11 @@ pub(crate) fn dispatch(path: Option<PathBuf>, options: &CheckOptions) -> Result<
     // error. A directory without a single resolvable entry falls back to
     // the per-file sweep below.
     if let Ok(entry) = resolve_project_entry(&resolved) {
-        return run(&entry, options);
+        let units = crate::paths::package_units(&resolved, entry)?;
+        if units.len() == 1 {
+            return run(&units[0], options);
+        }
+        return check_units(&units, options);
     }
     let files = collect_lint_targets(&resolved)?;
     if files.is_empty() {
@@ -73,8 +77,14 @@ pub(crate) fn dispatch(path: Option<PathBuf>, options: &CheckOptions) -> Result<
     // entry: checking it alone would report the cross-module references its
     // siblings supply as unresolved names.
     let files = crate::paths::group_targets_by_project(&files);
+    check_units(&files, options)
+}
+
+/// Checks each of `files` as its own unit, reporting every failure before
+/// answering.
+fn check_units(files: &[PathBuf], options: &CheckOptions) -> Result<()> {
     let mut total_errors = 0u32;
-    for file in &files {
+    for file in files {
         if files.len() > 1 {
             outln!("=== {} ===", file.display());
         }

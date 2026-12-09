@@ -1,0 +1,57 @@
+// A free function of several type parameters codes each through typed serde
+// and reflects them, specialized per call site by its whole turbofish: the
+// same function called with two different (In, Out) pairs makes two copies.
+
+use std::{errors, encoding::json}
+
+struct Order {
+    item: String
+    count: i64
+}
+
+struct Receipt {
+    item: String
+    total: i64
+}
+
+struct Ping {
+    n: i64
+}
+
+struct Pong {
+    n: i64
+    doubled: i64
+}
+
+fn convert<In, Out>(text: String, f: Fn(In) -> Out) -> Result<String, errors::Error> {
+    let input = json::from_value::<In>(json::parse(text)?)?
+    json::encode::<Out>(f(input))
+}
+
+fn field_names<A, B>() -> String {
+    let mut out = ""
+    for (name, _) in typeInfo::<A>() {
+        out += name + " "
+    }
+    out += "|"
+    for (name, _) in typeInfo::<B>() {
+        out += " " + name
+    }
+    out
+}
+
+// Calls a two-parameter template with its own parameters, so copies chain.
+fn relay<In, Out>(text: String, f: Fn(In) -> Out) -> Result<String, errors::Error> {
+    convert::<In, Out>(text, f)
+}
+
+fn main() {
+    let receipt = convert::<Order, Receipt>("""{"item": "tea", "count": 3}""", |o| Receipt { item: o.item, total: o.count * 4 })
+    println(receipt.unwrap_or_else(|e| f"error: {e}"))
+    let pong = convert::<Ping, Pong>("""{"n": 21}""", |p| Pong { n: p.n, doubled: p.n * 2 })
+    println(pong.unwrap_or_else(|e| f"error: {e}"))
+    let bad = convert::<Ping, Pong>("""{"n": "x"}""", |p| Pong { n: p.n, doubled: 0 })
+    println(bad.is_err())
+    println(field_names::<Order, Pong>())
+    println(relay::<Ping, Receipt>("""{"n": 5}""", |p| Receipt { item: "relay", total: p.n }).unwrap_or(""))
+}

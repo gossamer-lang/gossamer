@@ -342,14 +342,14 @@ unsafe extern "C" fn metrics_handler(env: *mut u8, req: *mut GosHttpRequest) -> 
             Some(reg) => render_registry(reg),
             None => String::new(),
         };
-        let resp = Box::into_raw(Box::new(GosHttpResponse {
+        let resp = crate::c_abi::http_client::response_handle(GosHttpResponse {
             status: 200,
             body: SyncRawPtr::new(alloc_cstring(body.as_bytes())),
             headers: Vec::new(),
             body_bytes: None,
             content_type: "text/plain; version=0.0.4; charset=utf-8".into(),
             stream_handle: -1,
-        }));
+        });
         super::result::pack_result(0, resp as i64)
     })
 }
@@ -357,14 +357,14 @@ unsafe extern "C" fn metrics_handler(env: *mut u8, req: *mut GosHttpRequest) -> 
 /// A buffered `404 not found` response packed as the handler's `Ok`
 /// result - the non-`/metrics` path on the metrics endpoint.
 fn metrics_not_found() -> i128 {
-    let resp = Box::into_raw(Box::new(GosHttpResponse {
+    let resp = crate::c_abi::http_client::response_handle(GosHttpResponse {
         status: 404,
         body: SyncRawPtr::new(alloc_cstring(b"not found")),
         headers: Vec::new(),
         body_bytes: None,
         content_type: "text/plain; charset=utf-8".into(),
         stream_handle: -1,
-    }));
+    });
     super::result::pack_result(0, resp as i64)
 }
 

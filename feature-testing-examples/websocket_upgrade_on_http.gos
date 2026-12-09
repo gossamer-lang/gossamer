@@ -1,0 +1,135 @@
+// `websocket::upgrade` hands the connection an `http::serve` handler was
+// reading to a WebSocket handler, on the same listener that keeps serving
+// HTTP. The handler is a struct holding a closure field and values taken
+// from the request; the 101 passes through middleware that rebuilds or
+// annotates responses (`request_id`, `logger`, `security_headers`, and
+// `with_header`). While the socket is open, an ordinary request to the
+// same route on the same server answers its page. A handler that calls
+// `upgrade` but answers another status keeps the connection on HTTP.
+//
+// Self-terminating: the client runs in main and exits explicitly. Binds
+// two fixed loopback ports, serialized under SERVER_PORT_LOCK by
+// `websocket_upgrade_on_http_parity_across_tiers` in
+// crates/gossamer-cli/tests/tier_parity/server_parity.rs.
+
+use {std::http, std::http::{middleware, websocket}, std::process, std::time}
+
+struct Socket {
+    room: String
+    version: String
+    run: Fn(String, String, websocket::Conn)
+}
+
+impl Socket {
+    fn handle(&self, ws: websocket::Conn) {
+        (self.run)(self.room, self.version, ws)
+    }
+}
+
+fn header_of(headers: [(String, String)], want: String) -> String {
+    let mut found = ""
+    for (name, value) in headers {
+        if name == want {
+            found = value
+        }
+    }
+    found
+}
+
+struct Site { }
+
+impl http::Handler for Site {
+    fn serve(&self, r: http::Request) -> http::Response {
+        if r.path.starts_with("/live/") && websocket::is_websocket_upgrade(r) {
+            let room = r.path.strip_prefix("/live/").unwrap_or("")
+            let version = header_of(r.headers, "sec-websocket-version")
+            let socket = Socket {
+                room
+                version
+                run: |room, version, ws| {
+                    while let Ok(msg) = websocket::recv(ws) {
+                        let _ = websocket::send_text(ws, f"{room}/v{version}: {msg}")
+                    }
+                }
+            }
+            return match websocket::upgrade(r, socket) {
+                Ok(response) => response.with_header("x-room", room)
+                Err(e) => http::Response::text(400, f"{e}")
+            }
+        }
+        if r.path == "/deny" {
+            // An upgrade the handler answers past is never taken: the
+            // connection goes on serving HTTP.
+            let _ = websocket::upgrade(r, Socket { room: "none", version: "", run: |_room, _version, _ws| () })
+            return http::Response::text(403, "denied")
+        }
+        http::Response::text(200, f"page {r.path}")
+    }
+}
+
+fn await_ready(url: String) {
+    let mut tries = 0
+    while tries < 400 {
+        if let Ok(_) = http::get(url, Vec::from([])) {
+            return
+        }
+        time::sleep(25)
+        tries += 1
+    }
+}
+
+fn exchange(ws: websocket::Conn, text: String) -> String {
+    if let Err(e) = websocket::send_text(ws, text) {
+        return f"send error: {e}"
+    }
+    match websocket::recv(ws) {
+        Ok(reply) => reply
+        Err(e) => f"recv error: {e}"
+    }
+}
+
+fn page(url: String) -> String {
+    match http::get(url, Vec::from([])) {
+        Ok(resp) => f"{resp.status} {resp.body}"
+        Err(e) => f"get error: {e}"
+    }
+}
+
+fn session(label: String, base: String) {
+    let ws = match websocket::connect(f"ws://{base}/live/lobby") {
+        Ok(ws) => ws
+        Err(e) => {
+            println(f"{label}: connect error: {e}")
+            process::exit(1)
+        }
+    }
+    println(f"{label}: {exchange(ws, "hi")}")
+    println(f"{label}: {page(f"http://{base}/live/lobby")}")
+    println(f"{label}: {exchange(ws, "again")}")
+    let _ = websocket::close(ws)
+}
+
+fn main() {
+    spawn(|| {
+        if let Err(e) = http::serve("127.0.0.1:23974", middleware::request_id(middleware::logger(Site { }))) {
+            eprintln(f"serve failed: {e}")
+        }
+    })
+    spawn(|| {
+        if let Err(e) = http::serve("127.0.0.1:23976", middleware::security_headers(Site { }, "strict")) {
+            eprintln(f"serve failed: {e}")
+        }
+    })
+    await_ready("http://127.0.0.1:23974/ready")
+    await_ready("http://127.0.0.1:23976/ready")
+
+    session("logged", "127.0.0.1:23974")
+    session("secured", "127.0.0.1:23976")
+    match websocket::connect("ws://127.0.0.1:23974/deny") {
+        Ok(_) => println("deny: upgraded")
+        Err(_) => println("deny: refused")
+    }
+    println(f"after deny: {page("http://127.0.0.1:23974/after")}")
+
+    process::exit(0)
+}

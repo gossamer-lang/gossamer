@@ -19,8 +19,17 @@ pub(super) fn reads_response_only(name: &str) -> bool {
             | "gos_rt_http_response_get_header"
             | "gos_rt_http_response_content_type"
             | "gos_rt_http_response_location"
+            | "gos_rt_http_response_with_field"
             | "gos_rt_http_response_free"
     )
+}
+
+/// Runtime entries that read or update the request they are handed and keep
+/// no pointer to it: every request entry but `send`, which takes the request
+/// over, and the constructor.
+pub(super) fn reads_request_only(name: &str) -> bool {
+    name.starts_with("gos_rt_http_request_")
+        && !matches!(name, "gos_rt_http_request_send" | "gos_rt_http_request_new")
 }
 
 /// Which arms of a carrier type hold a `HashMap` word, as
@@ -165,11 +174,17 @@ pub(super) fn answers_owned_table_carrier(
         Operand::Const(ConstValue::Str(name)) => {
             user_fn_names.contains(name.as_str())
                 || takes_element_out(name)
+                || answers_replaced_map_value(name)
                 || name.starts_with("gos_rt_chan_recv")
                 || name.starts_with("gos_rt_chan_try_recv")
         }
         _ => false,
     }
+}
+
+/// A map insert answering the value it replaced, which the caller owns.
+fn answers_replaced_map_value(name: &str) -> bool {
+    name.starts_with("gos_rt_map_insert") && name.ends_with("_opt")
 }
 
 /// Runtime entries that answer their carrier argument's table arm unchanged in
@@ -601,13 +616,10 @@ pub(crate) fn insert_drops_at_returns(
             | "gos_rt_set_intersection_skey"
             | "gos_rt_set_difference"
             | "gos_rt_set_symmetric_difference" => Some("gos_rt_set_free"),
-            // A `http::Response` is a box the runtime owns; the server's
-            // reclaim after writing a handler's answer is the same call, so a
-            // response that never leaves the frame that built it is reclaimed
-            // exactly once here instead of outliving the process.
-            "gos_rt_http_response_text_new"
-            | "gos_rt_http_response_json_new"
-            | "gos_rt_http_response_stream_new" => Some("gos_rt_http_response_free"),
+            // A request a program builds is a box the frame owns the same way.
+            "gos_rt_http_request_new" | "gos_rt_http_request_with_field" => {
+                Some("gos_rt_http_request_free")
+            }
             // Iterator over a Vec - the destination local is typed as
             // the source Vec so the `.next()` dispatch can recover the
             // element type. Without this entry the type-based
@@ -909,7 +921,8 @@ pub(crate) fn insert_drops_at_returns(
         };
         let reader = matches!(
             callee,
-            Operand::Const(ConstValue::Str(name)) if reads_response_only(name.as_str())
+            Operand::Const(ConstValue::Str(name))
+                if reads_response_only(name.as_str()) || reads_request_only(name.as_str())
         );
         if reader {
             continue;
@@ -921,7 +934,10 @@ pub(crate) fn insert_drops_at_returns(
             let idx = place.local.0 as usize;
             if place.projection.is_empty()
                 && idx < owner_ctor.len()
-                && owner_ctor[idx] == Some("gos_rt_http_response_free")
+                && matches!(
+                    owner_ctor[idx],
+                    Some("gos_rt_http_response_free" | "gos_rt_http_request_free")
+                )
             {
                 owner_ctor[idx] = None;
             }
@@ -2209,6 +2225,7 @@ pub(crate) fn insert_drops_at_returns(
                         | "gos_rt_set_free"
                         | "gos_rt_deque_free"
                         | "gos_rt_http_response_free"
+                        | "gos_rt_http_request_free"
                         | "gos_rt_lazy_iter_drop_i64"
                         | "gos_rt_lazy_iter_drop_pair_i64"
                 )

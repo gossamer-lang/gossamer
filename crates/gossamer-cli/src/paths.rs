@@ -445,18 +445,46 @@ pub(crate) fn find_project_root() -> Option<PathBuf> {
     project_context().manifest_dir()
 }
 
-/// Default source root for whole-project commands (`check`, `lint`,
-/// `test`): the project root's `src/` if present, otherwise the
-/// project root itself, otherwise the current directory.
+/// Default source root for whole-project commands (`check`, `fmt`, `lint`,
+/// `test`): the project root, so a package's programs and integration tests
+/// are covered beside its library, otherwise the current directory.
 pub(crate) fn default_test_root() -> Result<PathBuf> {
-    if let Some(root) = find_project_root() {
-        let src = root.join("src");
-        if src.is_dir() {
-            return Ok(src);
-        }
-        return Ok(root);
+    match find_project_root() {
+        Some(root) => Ok(root),
+        None => std::env::current_dir().context("read current directory"),
     }
-    std::env::current_dir().context("read current directory")
+}
+
+/// Every unit of the package at `root` whose entry is `entry`: the entry,
+/// each `[[bin]]` program, each source of `src/` the package's layout does not
+/// reach (a `_`-prefixed scratch file, a `*_test.gos`), and each integration
+/// test under `tests/`, which is a program of its own; a project under
+/// `tests/` is one unit rooted at its entry, as a package is.
+pub(crate) fn package_units(root: &Path, entry: PathBuf) -> Result<Vec<PathBuf>> {
+    let mut units = vec![entry.clone()];
+    let mut add = |unit: PathBuf| {
+        if !units.contains(&unit) {
+            units.push(unit);
+        }
+    };
+    for program in bin_units_for(root) {
+        add(program);
+    }
+    let src = root.join("src");
+    if src.is_dir() {
+        for unit in group_targets_by_project(&collect_lint_targets(&src)?) {
+            add(unit);
+        }
+    }
+    let integration = root.join("tests");
+    if integration.is_dir() {
+        for file in collect_lint_targets(&integration)? {
+            add(enclosing_project_entry(&file)
+                .filter(|project| *project != entry && project.starts_with(&integration))
+                .unwrap_or(file));
+        }
+    }
+    Ok(units)
 }
 
 /// Resolves an entry-point command argument to a concrete `.gos` file.
@@ -469,6 +497,128 @@ pub(crate) fn resolve_entry_arg(path: Option<PathBuf>) -> Result<PathBuf> {
         Some(p) if p.is_dir() => resolve_project_entry(&p),
         Some(p) => Ok(p),
     }
+}
+
+/// The program a run starts: `bin`, the `[[bin]]` program of that name; a
+/// file `path` as given; or, for a project, its only `[[bin]]` program, or
+/// its conventional entry when it declares none. A project declaring several
+/// programs needs `bin` to say which.
+pub(crate) fn resolve_program_entry(path: Option<PathBuf>, bin: Option<&str>) -> Result<PathBuf> {
+    if bin.is_none()
+        && let Some(file) = path.as_ref().filter(|p| !p.is_dir())
+    {
+        return Ok(file.clone());
+    }
+    let root = project_root_for_target(path)?;
+    let bins = gossamer_pkg::bin_entries(&root);
+    match (bin, bins.as_slice()) {
+        (Some(name), _) => existing_bin(&root, &bins, name),
+        (None, []) => resolve_project_entry(&root),
+        (None, [only]) => existing_bin(&root, &bins, &only.name),
+        (None, many) => Err(anyhow!(
+            "{} declares several programs ({}); pass --bin <NAME>",
+            root.join("project.toml").display(),
+            many.iter()
+                .map(|b| b.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// What a build makes: `bin`, the `[[bin]]` program of that name; a file
+/// `path` as given; or, for a project, every `[[bin]]` program it declares
+/// (with its library when that declares native artifacts), or its
+/// conventional entry when it declares none.
+pub(crate) fn resolve_build_entries(
+    path: Option<PathBuf>,
+    bin: Option<&str>,
+) -> Result<Vec<PathBuf>> {
+    if bin.is_none()
+        && let Some(file) = path.as_ref().filter(|p| !p.is_dir())
+    {
+        return Ok(vec![file.clone()]);
+    }
+    let root = project_root_for_target(path)?;
+    let bins = gossamer_pkg::bin_entries(&root);
+    if let Some(name) = bin {
+        return Ok(vec![existing_bin(&root, &bins, name)?]);
+    }
+    if bins.is_empty() {
+        return Ok(vec![resolve_project_entry(&root)?]);
+    }
+    let mut entries = Vec::with_capacity(bins.len() + 1);
+    let native_library = fs::read_to_string(root.join("project.toml"))
+        .ok()
+        .and_then(|text| gossamer_pkg::Manifest::parse(&text).ok())
+        .and_then(|manifest| manifest.lib)
+        .is_some_and(|lib| !lib.kind.is_empty());
+    if native_library {
+        entries.push(resolve_project_entry(&root)?);
+    }
+    for program in &bins {
+        entries.push(existing_bin(&root, &bins, &program.name)?);
+    }
+    Ok(entries)
+}
+
+/// The entries of the `[[bin]]` programs of the project `dir` is in (`dir`
+/// itself or its nearest ancestor with a `project.toml`) whose files exist:
+/// each is a unit of its own beside the library.
+pub(crate) fn bin_units_for(dir: &Path) -> Vec<PathBuf> {
+    dir.ancestors()
+        .find(|candidate| candidate.join("project.toml").is_file())
+        .map(|root| {
+            gossamer_pkg::bin_entries(root)
+                .into_iter()
+                .map(|program| program.entry)
+                .filter(|entry| entry.is_file())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The project root a command's optional directory target names: the
+/// directory itself, or the nearest project above the current directory.
+fn project_root_for_target(path: Option<PathBuf>) -> Result<PathBuf> {
+    match path {
+        Some(dir) => {
+            if dir.join("project.toml").is_file() {
+                Ok(dir)
+            } else {
+                Err(anyhow!("{} holds no project.toml", dir.display()))
+            }
+        }
+        None => find_project_root().ok_or_else(|| {
+            anyhow!(
+                "no project.toml found above the current directory; pass a path or run from inside a project"
+            )
+        }),
+    }
+}
+
+/// The entry of the `[[bin]]` program `name` among `bins`, which must exist.
+fn existing_bin(root: &Path, bins: &[gossamer_pkg::BinEntry], name: &str) -> Result<PathBuf> {
+    let Some(program) = bins.iter().find(|b| b.name == name) else {
+        let declared: Vec<&str> = bins.iter().map(|b| b.name.as_str()).collect();
+        return Err(anyhow!(
+            "{} declares no program named {name:?}{}",
+            root.join("project.toml").display(),
+            if declared.is_empty() {
+                String::new()
+            } else {
+                format!(" (it declares {})", declared.join(", "))
+            }
+        ));
+    };
+    if !program.entry.is_file() {
+        return Err(anyhow!(
+            "[[bin]] {name:?} in {} names {}, which does not exist",
+            root.join("project.toml").display(),
+            program.entry.display()
+        ));
+    }
+    Ok(program.entry.clone())
 }
 
 /// Returns the manifest root containing `entry`, when it belongs to a project.
@@ -539,7 +689,9 @@ pub(crate) fn enclosing_project_entry(file: &Path) -> Option<PathBuf> {
 }
 
 /// Recursively gathers every `.gos` file under `root`. If `root`
-/// names a single file, returns it as a one-element list.
+/// names a single file, returns it as a one-element list. A folder below
+/// `root` named `target` or `vendor`, or hidden, holds build output or
+/// fetched packages rather than the project's sources, and is skipped.
 pub(crate) fn collect_lint_targets(root: &PathBuf) -> Result<Vec<PathBuf>> {
     let meta = fs::metadata(root).map_err(|e| friendly_io_error(e, root))?;
     if meta.is_file() {
@@ -552,7 +704,11 @@ pub(crate) fn collect_lint_targets(root: &PathBuf) -> Result<Vec<PathBuf>> {
             let entry = entry?;
             let path = entry.path();
             if path.is_dir() {
-                stack.push(path);
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name != "target" && name != "vendor" && !name.starts_with('.') {
+                    stack.push(path);
+                }
             } else if path.extension().and_then(|s| s.to_str()) == Some("gos") {
                 out.push(path);
             }
@@ -569,6 +725,9 @@ pub(crate) fn collect_lint_targets(root: &PathBuf) -> Result<Vec<PathBuf>> {
 /// the last `/`-separated segment of `[project] id`. Loose-file
 /// builds with no manifest fall back to the source stem.
 pub(crate) fn default_unit_name(file: &Path) -> String {
+    if let Some(program) = gossamer_pkg::bin_entry_for(file) {
+        return program.name;
+    }
     if let Some(manifest_path) = gossamer_pkg::find_manifest(file)
         && let Ok(text) = fs::read_to_string(&manifest_path)
         && let Ok(manifest) = gossamer_pkg::Manifest::parse(&text)
@@ -602,6 +761,16 @@ pub(crate) fn resolve_output_path(
     release: bool,
     target_is_windows: bool,
 ) -> Result<PathBuf> {
+    // A `[[bin]]` program is named by its own entry; `project.output` names
+    // the project's conventional program.
+    if let Some(program) = gossamer_pkg::bin_entry_for(file) {
+        let profile = if release { "release" } else { "debug" };
+        let target_dir = program.root.join("target").join(profile);
+        fs::create_dir_all(&target_dir)
+            .map_err(|e| anyhow!("creating {}: {e}", target_dir.display()))?;
+        stamp_build_dir(&program.root.join("target"));
+        return Ok(target_dir.join(platform_exe_name(unit_name, target_is_windows)));
+    }
     if let Some(manifest_path) = gossamer_pkg::find_manifest(file) {
         let manifest_text =
             fs::read_to_string(&manifest_path).map_err(|e| friendly_io_error(e, &manifest_path))?;

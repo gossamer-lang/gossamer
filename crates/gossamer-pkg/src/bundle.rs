@@ -339,6 +339,9 @@ pub fn refused_dependencies(entry: &Path) -> Vec<RefusedDependency> {
 /// directory.
 #[must_use]
 pub fn project_root_of(entry: &Path) -> PathBuf {
+    if let Some(bin) = crate::entry::bin_entry_for(entry) {
+        return bin.root;
+    }
     entry
         .parent()
         .map(|dir| {
@@ -387,7 +390,14 @@ pub fn collect_path_deps_with_modules(
     let Some(dir) = entry.parent() else {
         return;
     };
-    let Some(manifest_path) = manifest_beside(dir) else {
+    let bin = crate::entry::bin_entry_for(entry);
+    let integration = crate::entry::integration_test_root(entry);
+    let Some(manifest_path) = bin
+        .as_ref()
+        .map(|bin| bin.root.join("project.toml"))
+        .or_else(|| integration.as_ref().map(|root| root.join("project.toml")))
+        .or_else(|| manifest_beside(dir))
+    else {
         return;
     };
     let Ok(manifest_text) = fs::read_to_string(&manifest_path) else {
@@ -427,6 +437,17 @@ pub fn collect_path_deps_with_modules(
         if let Some(dependency) = path_dep_entry(&dep_root) {
             worklist.push((dep_root, dependency.entry));
         }
+    }
+    // A `[[bin]]` program and an integration test under `tests/` reach their
+    // own package's library as a dependency, under the library's name.
+    if let Some(root) = bin.map(|bin| bin.root).or(integration)
+        && crate::entry::has_library(&root)
+        && let Ok(identity) = root.canonicalize()
+        && !visited.contains(&identity)
+        && let Some(library) = path_dep_entry(&root)
+    {
+        visited.push(identity);
+        worklist.push((root, library.entry));
     }
 }
 
@@ -721,6 +742,9 @@ fn bundle_sibling_modules_inner(
         let span = whole_file_span(entry, &source);
         return (source, vec![span]);
     };
+    if let Some(bin) = crate::entry::bin_entry_for(entry) {
+        return bundle_bin_modules(entry, &bin, source, overlay);
+    }
     // Auto-bundle only fires inside an actual project - i.e. when a
     // `project.toml` lives next to the entry's directory or one
     // level up (`<root>/src/main.gos` is the canonical case). Loose
@@ -733,9 +757,13 @@ fn bundle_sibling_modules_inner(
     let entry_stem = entry.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let mut modules = collect_package_modules(dir, Some(entry_stem), overlay);
     // An integration test lives beside the package rather than inside it, so
-    // the crate's own modules are not its siblings. Bundle them too, which is
-    // what `use crate::<module>` in a `tests/` file names.
-    if let Some(src) = crate_src_dir_for_tests(dir) {
+    // the crate's own modules are not its siblings. A package without a
+    // library has them bundled too, which is what `use crate::<module>` in a
+    // `tests/` file names; one with a library is reached by the library's
+    // name, where its modules' `crate::` keeps naming the library.
+    if let Some(src) = crate_src_dir_for_tests(dir)
+        && !src.parent().is_some_and(crate::entry::has_library)
+    {
         let existing: Vec<String> = modules.iter().map(|m| m.name.clone()).collect();
         // The package entry is the program's own root, not a module an
         // integration test reaches through `crate::`; inlining it would bring
@@ -747,6 +775,51 @@ fn bundle_sibling_modules_inner(
         }
         modules.sort_by(|a, b| a.name.cmp(&b.name));
     }
+    if modules.is_empty() {
+        let span = whole_file_span(entry, &source);
+        return (source, vec![span]);
+    }
+    let names: Vec<&str> = modules.iter().map(|m| m.name.as_str()).collect();
+    let mut bundled = neutralize_external_mod_decls(&source, &names);
+    let mut spans = vec![whole_file_span(entry, &bundled)];
+    for module in &modules {
+        spans.extend(append_inline_module(&mut bundled, module));
+    }
+    (bundled, spans)
+}
+
+/// A `[[bin]]` program's own modules: the other sources of its directory,
+/// except the entries of the package's other programs, and nothing at all when
+/// the program sits in the library's directory, whose modules it reaches
+/// through the library.
+fn bundle_bin_modules(
+    entry: &Path,
+    bin: &crate::entry::BinEntry,
+    source: String,
+    overlay: Overlay<'_>,
+) -> (String, Vec<BundledSpan>) {
+    let dir = entry.parent().unwrap_or(&bin.root);
+    let library_dir = crate::entry::has_library(&bin.root)
+        .then(|| path_dep_entry(&bin.root))
+        .flatten()
+        .and_then(|library| library.entry.parent().map(Path::to_path_buf));
+    if library_dir
+        .as_deref()
+        .is_some_and(|lib| same_file(lib, dir))
+    {
+        let span = whole_file_span(entry, &source);
+        return (source, vec![span]);
+    }
+    let entry_stem = entry.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let others = crate::entry::bin_entries(&bin.root);
+    let modules: Vec<BundledModule> = collect_package_modules(dir, Some(entry_stem), overlay)
+        .into_iter()
+        .filter(|module| {
+            !others
+                .iter()
+                .any(|other| same_file(&other.entry, &module.origin))
+        })
+        .collect();
     if modules.is_empty() {
         let span = whole_file_span(entry, &source);
         return (source, vec![span]);
