@@ -19,9 +19,17 @@ fn main() {
 }
 "#;
 
-/// The program's output, the allocator's `mmaps` and `commits` counts from
-/// the statistics it prints at exit when `MIMALLOC_SHOW_STATS` is set, and
-/// those statistics whole, for a failure to show.
+/// The allocator counters two identical runs report alike. Windows purges on
+/// a timer, so how often it commits memory again depends on timing there.
+const COUNTERS: &[&str] = if cfg!(windows) {
+    &["mmaps"]
+} else {
+    &["mmaps", "commits"]
+};
+
+/// The program's output, the [`COUNTERS`] from the statistics the allocator
+/// prints at exit when `MIMALLOC_SHOW_STATS` is set, and those statistics
+/// whole, for a failure to show.
 fn os_calls(bin: &PathBuf, extra_env: &[(&str, &str)]) -> (String, Vec<String>, String) {
     let mut cmd = Command::new(bin);
     cmd.env("MIMALLOC_SHOW_STATS", "1");
@@ -34,10 +42,14 @@ fn os_calls(bin: &PathBuf, extra_env: &[(&str, &str)]) -> (String, Vec<String>, 
     let counts: Vec<String> = stderr
         .lines()
         .map(str::trim)
-        .filter(|line| line.starts_with("mmaps") || line.starts_with("commits"))
+        .filter(|line| COUNTERS.iter().any(|name| line.starts_with(name)))
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect();
-    assert_eq!(counts.len(), 2, "no allocator statistics:\n{stderr}");
+    assert_eq!(
+        counts.len(),
+        COUNTERS.len(),
+        "no allocator statistics:\n{stderr}"
+    );
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),
         counts,

@@ -69,6 +69,26 @@ fn take(cell: sync::MutexCell<Map<i64, Res>>, k: i64) -> Option<Res> {
     out
 }
 
+struct Rows {
+    rows: Vec<Vec<String>>
+    at: i64
+}
+
+impl Drop for Rows {
+    fn drop(&mut self) {
+        let _ = DROPS.fetch_add(1)
+        println("  drop rows")
+    }
+}
+
+fn next_row(rows: &mut Rows) -> Option<Vec<String>> {
+    if rows.at >= rows.rows.len() {
+        return None
+    }
+    rows.at += 1
+    Some(rows.rows[rows.at - 1])
+}
+
 fn check(at: String, want: i64) {
     let got = DROPS.load()
     assert_eq(got, want, f"{at}: {got} cleanups ran, {want} expected")
@@ -150,5 +170,16 @@ fn main() {
         }
     }
     check("cell block ended", 10)
+    {
+        let mut r = Rows { rows: #[#[f"a{1}", f"b{2}"], #[f"c{3}"]], at: 0 }
+        let mut seen = 0
+        while let Some(row) = next_row(&mut r) {
+            seen += row.len()
+            println(f"row {row}")
+        }
+        assert_eq(seen, 3, "every row read out of a drop value's field")
+        check("rows still held", 10)
+    }
+    check("rows block ended", 11)
     println("end")
 }
