@@ -1189,8 +1189,11 @@ impl Resolver {
             );
             return;
         }
+        // A call reached through a module (`helpers::enc(x)`) carries the
+        // marker on its last segment.
+        let last_segment = name.rsplit("::").next().unwrap_or(name);
         if let Some(template) =
-            name.strip_prefix(gossamer_ast::common::REFLECTING_CALL_WITHOUT_TYPE_PREFIX)
+            last_segment.strip_prefix(gossamer_ast::common::REFLECTING_CALL_WITHOUT_TYPE_PREFIX)
         {
             self.emit(
                 ResolveError::ReflectingCallWithoutType {
@@ -1992,6 +1995,9 @@ impl Resolver {
                 ItemKind::Struct(decl) => is_compiler_generated(&decl.name.name),
                 ItemKind::Enum(decl) => is_compiler_generated(&decl.name.name),
                 ItemKind::Trait(decl) => is_compiler_generated(&decl.name.name),
+                // A specialized copy names its type through a generated root
+                // alias, which reaches a type private to another module.
+                ItemKind::TypeAlias(decl) => is_compiler_generated(&decl.name.name),
                 // An impl of a generated trait is generated with it.
                 ItemKind::Impl(decl) => decl
                     .trait_ref
@@ -3184,7 +3190,7 @@ impl Resolver {
             if self.names_no_local_module_member(&effective)
                 || self.names_no_member_of_local_module(&effective)
             {
-                self.emit(ResolveError::UnresolvedName { name: joined }, span);
+                self.emit_unresolved_or_rename(&joined, span);
                 self.resolutions.insert(anchor, Resolution::Err);
                 self.resolve_path_generic_args(path);
                 return;

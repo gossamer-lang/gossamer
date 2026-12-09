@@ -893,6 +893,7 @@ pub(crate) fn takes_slot_address(name: &str) -> bool {
             | "gos_rt_vec_set_slot_children"
             | "gos_rt_map_set_blob_values"
             | "gos_rt_map_set_vec_values"
+            | "gos_rt_map_set_str_values"
             | "gos_rt_map_set_map_values"
             | "gos_rt_map_set_set_values"
             | "gos_rt_map_set_deque_values"

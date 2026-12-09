@@ -430,9 +430,20 @@ pub enum BlockKind {
     /// literal back into the source, so every tier sees a constant rather
     /// than the original computation.
     Comptime,
+    /// The failure arm the parser gives an `if let` chain whose source has
+    /// no final `else`: empty, or holding the `else if` chain written. The
+    /// chain answers `()`, as an `if` without `else` does.
+    ElseLess,
 }
 
 impl Block {
+    /// Whether this block is the failure arm of an `if let` chain with no
+    /// final `else`.
+    #[must_use]
+    pub fn is_else_less(&self) -> bool {
+        self.kind == BlockKind::ElseLess
+    }
+
     /// Constructs an empty parser-synthesized block (no statements,
     /// no tail, no source spelling).
     #[must_use]

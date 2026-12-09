@@ -290,7 +290,7 @@ pub const HTTP_MIDDLEWARE: StdModule = StdModule {
         StdItem {
             name: "new_request_id",
             kind: StdItemKind::Function,
-            doc: "Generate a process-monotonic request id string. Available in interp + compiled.",
+            doc: "Generate a process-monotonic request id string.",
         },
         StdItem {
             name: "tag",
@@ -300,17 +300,17 @@ pub const HTTP_MIDDLEWARE: StdModule = StdModule {
         StdItem {
             name: "accepts_gzip",
             kind: StdItemKind::Function,
-            doc: "Check an Accept-Encoding header for a gzip token. Available in interp + compiled.",
+            doc: "Check an Accept-Encoding header for a gzip token.",
         },
         StdItem {
             name: "decode_basic_auth",
             kind: StdItemKind::Function,
-            doc: "Decode a Basic-auth Authorization header into (user, password). Interp tier.",
+            doc: "Decode a Basic-auth Authorization header into (user, password).",
         },
         StdItem {
             name: "bearer_ok",
             kind: StdItemKind::Function,
-            doc: "Run a verify closure on the request's Bearer token; false (without calling verify) when no Bearer header is present. Available in interp + compiled.",
+            doc: "Run a verify closure on the request's Bearer token; false (without calling verify) when no Bearer header is present.",
         },
         StdItem {
             name: "CorsConfig",
@@ -427,12 +427,12 @@ pub const HTTP_STATIC_FILES: StdModule = StdModule {
         StdItem {
             name: "serve_file",
             kind: StdItemKind::Function,
-            doc: "Read a single file and return it as a Response struct. Interp tier.",
+            doc: "Read a single file and return it as a Response struct.",
         },
         StdItem {
             name: "mime_for_path",
             kind: StdItemKind::Function,
-            doc: "Guess a MIME type from a file path's extension. Available in interp + compiled.",
+            doc: "Guess a MIME type from a file path's extension.",
         },
     ],
 };
@@ -449,7 +449,7 @@ pub const HTTP_PROXY: StdModule = StdModule {
         StdItem {
             name: "forward",
             kind: StdItemKind::Function,
-            doc: "One-shot upstream forward: `(url, method, body) -> Result<Response, Error>`. Interp tier.",
+            doc: "One-shot upstream forward: `(url, method, body) -> Result<Response, Error>`.",
         },
     ],
 };
@@ -476,17 +476,22 @@ pub const HTTP_WEBSOCKET: StdModule = StdModule {
         StdItem {
             name: "accept_key",
             kind: StdItemKind::Function,
-            doc: "Compute RFC 6455 Sec-WebSocket-Accept from a client nonce. Available in interp + compiled.",
+            doc: "Compute RFC 6455 Sec-WebSocket-Accept from a client nonce.",
         },
         StdItem {
             name: "is_websocket_upgrade",
             kind: StdItemKind::Function,
-            doc: "Test whether an incoming Request carries a WebSocket upgrade handshake. Interp tier.",
+            doc: "Test whether an incoming Request carries a WebSocket upgrade handshake.",
         },
         StdItem {
             name: "serve",
             kind: StdItemKind::Function,
             doc: "serve(addr, handler) -> Result<(), Error>: bind, upgrade each connection, dispatch the handler's handle(self, ws) per connection.",
+        },
+        StdItem {
+            name: "upgrade",
+            kind: StdItemKind::Function,
+            doc: "upgrade(request, handler) -> Result<Response, Error>: answer the 101 that switches the request's connection to a WebSocket, then run the handler's handle(self, ws) with it. The server's other connections keep serving HTTP.",
         },
         StdItem {
             name: "connect",
@@ -523,17 +528,17 @@ pub const HTTP_SSE: StdModule = StdModule {
         StdItem {
             name: "encode_event",
             kind: StdItemKind::Function,
-            doc: "Render one event block as a string: `(event, data, id) -> String`. Available in interp + compiled.",
+            doc: "Render one event block as a string: `(event, data, id) -> String`.",
         },
         StdItem {
             name: "encode_comment",
             kind: StdItemKind::Function,
-            doc: "Render a `:`-prefixed keepalive line. Available in interp + compiled.",
+            doc: "Render a `:`-prefixed keepalive line.",
         },
         StdItem {
             name: "encode_retry",
             kind: StdItemKind::Function,
-            doc: "Render a `retry:` reconnect-hint directive in milliseconds. Available in interp + compiled.",
+            doc: "Render a `retry:` reconnect-hint directive in milliseconds.",
         },
     ],
 };
@@ -555,12 +560,12 @@ pub const HTTP_CHUNKED: StdModule = StdModule {
         StdItem {
             name: "encode",
             kind: StdItemKind::Function,
-            doc: "One-shot: wraps a buffer in chunked transfer-encoding with terminator. Available in interp + compiled.",
+            doc: "One-shot: wraps a buffer in chunked transfer-encoding with terminator.",
         },
         StdItem {
             name: "decode",
             kind: StdItemKind::Function,
-            doc: "One-shot: concatenates data chunks from a complete chunked body. Available in interp + compiled.",
+            doc: "One-shot: concatenates data chunks from a complete chunked body.",
         },
     ],
 };
@@ -577,22 +582,22 @@ pub const HTTP_NATIVE_CLIENT: StdModule = StdModule {
         StdItem {
             name: "get",
             kind: StdItemKind::Function,
-            doc: "One-shot GET → Result<Response, Error>. Interp tier (compiled tier shares http::get).",
+            doc: "One-shot GET → Result<Response, Error>.",
         },
         StdItem {
             name: "post",
             kind: StdItemKind::Function,
-            doc: "One-shot POST: `(url, body, content_type)`. Interp tier.",
+            doc: "One-shot POST: `(url, body, content_type)`.",
         },
         StdItem {
             name: "put",
             kind: StdItemKind::Function,
-            doc: "One-shot PUT: `(url, body, content_type)`. Interp tier.",
+            doc: "One-shot PUT: `(url, body, content_type)`.",
         },
         StdItem {
             name: "delete",
             kind: StdItemKind::Function,
-            doc: "One-shot DELETE → Result<Response, Error>. Interp tier.",
+            doc: "One-shot DELETE → Result<Response, Error>.",
         },
     ],
 };

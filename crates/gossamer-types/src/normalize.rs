@@ -43,6 +43,7 @@ pub fn normalize_caller_side_spellings(
     let (mut diagnostics, deferred) =
         gossamer_resolve::resolve_named_arguments(sf, resolutions, &std_params);
     diagnostics.extend(field_default_diagnostics);
+    crate::std_trait_calls::rewrite_std_trait_method_paths(sf);
     let _ = crate::std_fn_eta::expand_std_fn_values(sf, resolutions);
     diagnostics.extend(crate::data_first::rotate_data_first_calls(sf, resolutions));
     name_display_channel(&mut sf.items);

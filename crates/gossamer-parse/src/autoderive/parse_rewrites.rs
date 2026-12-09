@@ -260,6 +260,10 @@ pub fn parse_with_autoderive_from(
     // After the associated-constant reads are hoisted, the `Self` heads left in
     // an impl name the implementing type.
     rewrite_self_paths(&mut sf);
+    // A generic helper that codes its type parameter through typed serde is
+    // specialized per call site before the serde checks and rewrite, so each
+    // copy reaches them with a concrete type.
+    specialize_inline_for_generics(&mut sf);
     // Runs on the un-mangled AST: `rewrite_serde_generic_calls` below turns a
     // serde turbofish into a bare mangled name, erasing the type argument the
     // check keys on.
@@ -271,7 +275,6 @@ pub fn parse_with_autoderive_from(
     rewrite_duplicate_keys_args(&mut sf);
     rewrite_serve_tls_config(&mut sf);
     rewrite_serde_generic_calls(&mut sf);
-    specialize_inline_for_generics(&mut sf);
     expand_typeinfo_loops(&mut sf);
     rewrite_type_info_calls(&mut sf);
     rewrite_json_set_mutators(&mut sf);
@@ -1036,7 +1039,8 @@ fn wrapper_type_methods(
 
 /// `text` with each injected stdlib name spelled as a program writes it
 /// (`time::CivilTime` for `__gos_time_CivilTime`).
-fn demangle_wrapper_names(text: &str) -> String {
+#[must_use]
+pub fn demangle_wrapper_names(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find("__gos_") {

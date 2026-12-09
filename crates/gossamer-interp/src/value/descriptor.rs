@@ -26,7 +26,22 @@ pub fn render_descriptor(tcx: &gossamer_types::TyCtxt, ty: gossamer_types::Ty) -
 #[must_use]
 pub fn ordering_descriptor(tcx: &gossamer_types::TyCtxt, ty: gossamer_types::Ty) -> Option<String> {
     let mut out = Vec::new();
-    push_desc(tcx, ty, &mut out, 0, Walk::ORDERING, &[]);
+    push_desc(tcx, ty, &mut out, 0, Walk::Ordering, &[]);
+    out.contains(&uint_desc::UINT)
+        .then(|| out.iter().map(|b| *b as char).collect())
+}
+
+/// The descriptor a walk over the map or set of type `ty` takes to visit its
+/// keys in order: [`ordering_descriptor`] with a map's values left
+/// undescribed, so the copy the walk answers holds them as they are. `None`
+/// when no key declared a `u64` / `usize`.
+#[must_use]
+pub fn keyed_walk_descriptor(
+    tcx: &gossamer_types::TyCtxt,
+    ty: gossamer_types::Ty,
+) -> Option<String> {
+    let mut out = Vec::new();
+    push_desc(tcx, ty, &mut out, 0, Walk::Keyed, &[]);
     out.contains(&uint_desc::UINT)
         .then(|| out.iter().map(|b| *b as char).collect())
 }
@@ -56,7 +71,7 @@ fn descriptor_of(
     adts: bool,
 ) -> Option<String> {
     let mut out = Vec::new();
-    let walk = if adts { Walk::REPL } else { Walk::RENDER };
+    let walk = if adts { Walk::Repl } else { Walk::Render };
     push_desc(tcx, ty, &mut out, 0, walk, &[]);
     out.iter()
         .any(|b| describes_something(*b))
@@ -110,29 +125,42 @@ fn describes_something(byte: u8) -> bool {
 }
 
 /// What a descriptor walk is for.
-#[derive(Clone, Copy)]
-struct Walk {
-    /// Describes every struct's fields, for a value rendered from the value
-    /// alone rather than through its synthesized `to_string`.
-    adts: bool,
-    /// Marks `f32` leaves, which only rendering distinguishes: an ordering
-    /// compares an `f32` as the float its slot holds.
-    f32s: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    /// A value a format site renders through its synthesized `to_string`.
+    Render,
+    /// A value the REPL or an encoder renders from the value alone.
+    Repl,
+    /// A value an ordering compares.
+    Ordering,
+    /// A map or set walked in the order of its keys.
+    Keyed,
 }
 
 impl Walk {
-    const RENDER: Self = Self {
-        adts: false,
-        f32s: true,
-    };
-    const REPL: Self = Self {
-        adts: true,
-        f32s: true,
-    };
-    const ORDERING: Self = Self {
-        adts: true,
-        f32s: false,
-    };
+    /// Describes every struct's fields, for a value rendered from the value
+    /// alone rather than through its synthesized `to_string`.
+    fn adts(self) -> bool {
+        self != Self::Render
+    }
+
+    /// Marks `f32` leaves, which only rendering distinguishes: an ordering
+    /// compares an `f32` as the float its slot holds.
+    fn f32s(self) -> bool {
+        matches!(self, Self::Render | Self::Repl)
+    }
+
+    /// Marks a `Vec` apart from a fixed array, which only rendering spells
+    /// differently: an ordering compares both as the sequence they hold.
+    fn vecs(self) -> bool {
+        matches!(self, Self::Render | Self::Repl)
+    }
+
+    /// Describes a map's values. A walk over a map orders by its keys alone,
+    /// so its values stay as they are.
+    fn map_values(self) -> bool {
+        self != Self::Keyed
+    }
 }
 
 fn push_render_desc(
@@ -141,7 +169,7 @@ fn push_render_desc(
     out: &mut Vec<u8>,
     depth: u8,
 ) {
-    push_desc(tcx, ty, out, depth, Walk::RENDER, &[]);
+    push_desc(tcx, ty, out, depth, Walk::Render, &[]);
 }
 
 fn push_desc(
@@ -166,7 +194,7 @@ fn push_desc(
         out.push(uint_desc::UINT);
         return;
     }
-    if walk.f32s
+    if walk.f32s()
         && matches!(
             tcx.kind(peeled),
             Some(TyKind::Float(gossamer_types::FloatTy::F32))
@@ -182,12 +210,12 @@ fn push_desc(
         },
         // A `Vec` renders in its own spelling; a fixed array and a slice
         // are written in bare brackets and render that way.
-        Some(TyKind::Vec(elem)) => {
+        Some(TyKind::Vec(elem)) if walk.vecs() => {
             let elem = *elem;
             out.push(uint_desc::VEC);
             push_desc(tcx, elem, out, depth, walk, params);
         }
-        Some(TyKind::Slice(elem) | TyKind::Array { elem, .. }) => {
+        Some(TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. }) => {
             let elem = *elem;
             out.push(uint_desc::SEQ);
             push_desc(tcx, elem, out, depth, walk, params);
@@ -208,7 +236,11 @@ fn push_desc(
             let (key, value) = (*key, *value);
             out.push(uint_desc::MAP);
             push_desc(tcx, key, out, depth, walk, params);
-            push_desc(tcx, value, out, depth, walk, params);
+            if walk.map_values() {
+                push_desc(tcx, value, out, depth, walk, params);
+            } else {
+                out.push(uint_desc::NONE);
+            }
         }
         // `Option` and `Result` are the sentinel Adts `u32::MAX - 1` and
         // `u32::MAX`; a `Set` / `BTreeSet` is `u32::MAX - 7` / `- 18`.
@@ -317,7 +349,7 @@ fn push_struct_render_desc(
         out.push(uint_desc::NONE);
         return;
     };
-    if !walk.adts && substs.is_empty() {
+    if !walk.adts() && substs.is_empty() {
         out.push(uint_desc::NONE);
         return;
     }
@@ -332,7 +364,7 @@ fn push_struct_render_desc(
             .as_ref()
             .and_then(|declared| declared.get(index))
             .is_some_and(|declared| crate::compile::mentions_param(tcx, *declared));
-        if walk.adts || generic {
+        if walk.adts() || generic {
             push_desc(tcx, field, out, depth + 1, walk, &args);
         } else {
             out.push(uint_desc::NONE);

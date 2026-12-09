@@ -62,6 +62,9 @@ unsafe extern "C" {
     pub fn mi_option_get(option: mi_option_t) -> c_long;
     /// Sets `option` for the whole process.
     pub fn mi_option_set(option: mi_option_t, value: c_long);
+    /// Sets the value `option` takes unless its `MIMALLOC_` environment
+    /// variable or [`mi_option_set`] gives one.
+    pub fn mi_option_set_default(option: mi_option_t, value: c_long);
     /// A new heap owned by the calling thread.
     pub fn mi_heap_new() -> *mut mi_heap_t;
     /// A new heap that allocates only from `arena_id`.

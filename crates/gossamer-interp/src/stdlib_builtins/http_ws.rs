@@ -17,6 +17,9 @@
 //! by every copy of the handle, so a connection created on one goroutine
 //! worker is reached from any other, and the socket closes with the last
 //! copy or at `close`. A blocking `recv` locks only its own connection.
+//!
+//! `upgrade` hands a connection the HTTP server read a request from to the
+//! handler, which runs on that connection's thread once the `101` is written.
 
 use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
@@ -27,16 +30,22 @@ use parking_lot::Mutex;
 
 use gossamer_ws::{Message, WebSocket};
 
+use gossamer_runtime::ws_upgrade::{Transport, UpgradeSlot};
+
 use crate::builtins::{BuiltinFnPub, as_str, err_variant, ok_variant, value_to_int};
 use crate::value::{NativeDispatch, RuntimeResult, Value};
 
 /// An open connection, until `close` takes it.
-type WsConn = Arc<Mutex<Option<WebSocket<TcpStream>>>>;
+type WsConn = Arc<Mutex<Option<WebSocket<Transport>>>>;
 
 const CONN_NAME: &str = "http::websocket::Conn";
 const CONN_FIELD: &str = "__conn";
 
-fn conn_value(ws: WebSocket<TcpStream>) -> Value {
+/// The field of a served `http::Request` value holding its connection's
+/// upgrade slot.
+pub(crate) const REQUEST_UPGRADE_FIELD: &str = "__upgrade";
+
+fn conn_value(ws: WebSocket<Transport>) -> Value {
     crate::value::state_handle(CONN_NAME, CONN_FIELD, Arc::new(Mutex::new(Some(ws))))
 }
 
@@ -99,12 +108,43 @@ pub(crate) fn native_websocket_serve(
         if gossamer_ws::server_accept(&mut stream).is_err() {
             continue;
         }
-        let conn = conn_value(WebSocket::server(stream));
+        let conn = conn_value(WebSocket::server(Transport::fresh(Box::new(stream))));
         let mut guard = dispatch_cell.borrow_mut();
         let _ = guard.call_fn(&handle_method, vec![handler.clone(), conn]);
         drop(guard);
     }
     Ok(ok_variant(Value::Unit))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// `websocket::upgrade(request, handler) -> Result<http::Response, Error>`.
+/// Answers the `101` handshake `accept` builds and offers the request's
+/// connection to `handler`, which the server runs on that connection's thread
+/// once it writes the `101`. A request no server can hand over answers `Err`.
+pub(crate) fn native_websocket_upgrade(
+    dispatch: &mut dyn NativeDispatch,
+    args: &[Value],
+) -> RuntimeResult<Value> {
+    let accepted = super::http_ws_accept::builtin_ws_accept(&args[..args.len().min(1)])?;
+    if !matches!(&accepted, Value::Variant(inner) if inner.name == "Ok") {
+        return Ok(accepted);
+    }
+    let slot = args.first().and_then(|request| {
+        crate::value::handle_state::<UpgradeSlot>(request, "http::Request", REQUEST_UPGRADE_FIELD)
+    });
+    let (Some(slot), Some(runner), Some(handler)) =
+        (slot, dispatch.foreign_thread_runner(), args.get(1).cloned())
+    else {
+        return Ok(err_variant(
+            "websocket::upgrade: the request did not arrive on an HTTP/1.1 connection a server can hand over",
+        ));
+    };
+    slot.offer(Box::new(move |transport: Transport| {
+        let conn = conn_value(WebSocket::server(transport));
+        // The handler's panic ends this connection, as it ends a goroutine.
+        let _ = runner(&handler, vec![conn]);
+    }));
+    Ok(accepted)
 }
 
 /// `websocket::connect(url) -> Result<websocket::Conn, Error>`. Client TCP
@@ -119,7 +159,7 @@ pub(crate) fn builtin_ws_connect(args: &[Value]) -> RuntimeResult<Value> {
     match gossamer_runtime::sched_global::run_blocking("websocket-connect", move || {
         let mut stream = TcpStream::connect(&authority).map_err(|e| e.to_string())?;
         gossamer_ws::client_handshake(&mut stream, &authority, &path).map_err(|e| e.to_string())?;
-        Ok::<_, String>(WebSocket::client(stream))
+        Ok::<_, String>(WebSocket::client(Transport::fresh(Box::new(stream))))
     }) {
         Ok(Ok(ws)) => Ok(ok_variant(conn_value(ws))),
         Ok(Err(e)) | Err(e) => Ok(err_variant(format!("websocket::connect: {e}"))),

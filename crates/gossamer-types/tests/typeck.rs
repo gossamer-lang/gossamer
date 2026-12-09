@@ -103,6 +103,135 @@ fn plain_let_rejects_literal_patterns_even_when_values_match() {
 }
 
 #[test]
+fn unwrap_err_and_expect_err_answer_the_error_type() {
+    let checked = run("fn main() {\n\
+             let r: Result<i64, String> = Err(\"bad\")\n\
+             let e: String = r.unwrap_err()\n\
+             let f: String = r.expect_err(\"wanted an error\")\n\
+         }\n");
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let wrong = run("fn main() {\n\
+             let r: Result<i64, String> = Err(\"bad\")\n\
+             let e: i64 = r.unwrap_err()\n\
+         }\n");
+    assert!(
+        wrong
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.error, TypeError::TypeMismatch { .. })),
+        "{:?}",
+        wrong.diagnostics
+    );
+}
+
+#[test]
+fn an_else_less_if_let_drops_its_block_value_as_an_else_less_if_does() {
+    let checked = run("fn give() -> i64 { 1 }\n\
+         fn main() {\n\
+             let o: Option<i64> = Some(2)\n\
+             if true { give() }\n\
+             if let Some(n) = o { give() }\n\
+             if let Some(n) = o && n > 1 { give() }\n\
+             if let Some(n) = o { give() } else if n_is_even(2) { give() }\n\
+         }\n\
+         fn n_is_even(n: i64) -> bool { n % 2 == 0 }\n");
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+}
+
+#[test]
+fn an_else_less_if_let_is_not_a_value_where_one_is_needed() {
+    let checked = run("fn f(o: Option<i64>) -> i64 { if let Some(n) = o { n } }\n");
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.error, TypeError::TypeMismatch { .. })),
+        "{:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn a_std_trait_method_called_by_path_checks_as_the_method_call() {
+    let checked = run("use std::http\n\
+         pub struct Handler {}\n\
+         impl http::Handler for Handler {\n\
+             fn serve(&self, r: http::Request) -> http::Response { http::Response::text(200, r.path) }\n\
+         }\n\
+         fn main() {\n\
+             let r = http::Request { method: \"GET\", path: \"/x\" }\n\
+             let a: http::Response = http::Handler::serve(Handler {}, r)\n\
+             let _ = a.status\n\
+         }\n");
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let mut calls = 0;
+    for item in &checked.source.items {
+        if let ItemKind::Fn(f) = &item.kind
+            && f.name.name == "main"
+            && let Some(body) = &f.body
+            && let ExprKind::Block(block) = &body.kind
+        {
+            for stmt in &block.stmts {
+                if let StmtKind::Let {
+                    init: Some(init), ..
+                } = &stmt.kind
+                    && let ExprKind::MethodCall { name, .. } = &init.kind
+                {
+                    assert_eq!(name.name, "serve");
+                    calls += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(calls, 1, "the path call becomes the method call");
+}
+
+#[test]
+fn json_value_constructors_are_never_a_program_enum_named_value() {
+    let checked = run("use std::encoding::json\n\
+         mod dep {\n\
+             pub mod value {\n\
+                 pub enum Value {\n\
+                     Int(i64)\n\
+                     Text(String)\n\
+                 }\n\
+             }\n\
+         }\n\
+         fn wrap(v: json::Value) -> Vec<(String, json::Value)> { #[(\"k\", v)] }\n\
+         fn main() {\n\
+             let v: json::Value = json::Value::Int(3)\n\
+             let _ = wrap(json::Value::String(\"x\"))\n\
+             let _ = json::as_i64(v)\n\
+         }\n");
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+}
+
+#[test]
+fn a_json_value_pattern_is_refused_as_such_beside_a_program_enum_named_value() {
+    let checked = run("use std::encoding::json\n\
+         mod dep {\n\
+             pub mod value {\n\
+                 pub enum Value {\n\
+                     Int(i64)\n\
+                     Null\n\
+                 }\n\
+             }\n\
+         }\n\
+         fn main() {\n\
+             let v: json::Value = json::Value::Int(3)\n\
+             let a = match v { json::Value::Int(_) => 1, _ => 0 }\n\
+             if let json::Value::Null = v { let _ = a }\n\
+         }\n");
+    let codes: Vec<&str> = checked.diagnostics.iter().map(|d| d.error.code()).collect();
+    assert!(!codes.is_empty(), "the patterns are refused");
+    assert!(
+        codes.iter().all(|c| *c == "GT0027"),
+        "{:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
 fn literal_patterns_remain_valid_in_pattern_testing_constructs() {
     let checked = run("fn main() {\n\
              if let 9 = 8 { }\n\
@@ -6024,6 +6153,40 @@ fn a_dropped_value_of_a_pure_method_is_refused() {
 }
 
 #[test]
+fn a_json_value_variant_pattern_is_refused_at_any_depth() {
+    let checks = augmented_unit_checks(
+        "use std::encoding::json\n\nfn kind(v: Option<json::Value>, w: (i64, json::Value)) -> i64 {\n    match v {\n        Some(json::Value::Int(_)) => 1\n        Some(json::Value::Bool(_) | json::Value::Null) => 2\n        _ => match w {\n            (_, json::Value::Float(_)) => 3\n            _ => 0\n        }\n    }\n}\n\nfn main() {\n    println(f\"{kind(None, (1, json::Value::object()))}\")\n}\n",
+    );
+    let refused = checks
+        .fatal
+        .iter()
+        .filter(|diag| diag.code.as_str() == "GT0027")
+        .count();
+    assert_eq!(refused, 4, "{:?}", checks.fatal);
+}
+
+#[test]
+fn a_dropped_json_set_is_refused_and_its_in_place_form_kept() {
+    let checks = augmented_unit_checks(
+        "use std::encoding::json\n\nfn main() {\n    let obj = json::Value::object()\n    json::set(obj, \"a\", json::Value::Int(1))\n    println(f\"{obj}\")\n}\n",
+    );
+    let refused: Vec<_> = checks
+        .fatal
+        .iter()
+        .filter(|diag| diag.code.as_str() == "GT0140")
+        .collect();
+    assert_eq!(refused.len(), 1, "{:?}", checks.fatal);
+    let kept = augmented_unit_checks(
+        "use std::encoding::json\n\nfn main() {\n    let mut obj = json::Value::object()\n    json::set(&mut obj, \"a\", json::Value::Int(1))\n    let next = json::set(obj, \"b\", json::Value::Int(2))\n    println(f\"{obj} {next}\")\n}\n",
+    );
+    assert!(
+        kept.fatal.iter().all(|diag| diag.code.as_str() != "GT0140"),
+        "{:?}",
+        kept.fatal
+    );
+}
+
+#[test]
 fn a_dropped_pure_value_is_refused_only_when_its_receiver_chain_has_no_effect() {
     let checks = unit_checks(
         "fn main() {\n    let s = \" a \"\n    s.trim().to_uppercase()\n    let mut v = #[1, 2]\n    v.remove(0).unwrap_or(9)\n    v.pop().unwrap_or(0)\n    println(f\"{s} {v}\")\n}\n",
@@ -6538,5 +6701,110 @@ fn a_type_that_contains_itself_cannot_be_built() {
         !codes_of(good).contains(&"GT0155".to_string()),
         "{:?}",
         codes_of(good)
+    );
+}
+
+#[test]
+fn a_diagnostic_names_a_std_type_the_way_the_program_spells_it() {
+    let checks = augmented_unit_checks(
+        "use std::database::sql\n\
+         fn main() {\n\
+             let v = sql::Value::int(1)\n\
+             let w: sql::Value = 1\n\
+             let level = sql::IsolationLevel::Snapshotted\n\
+             let n = sql::Value::Null.weight()\n\
+             let c = sql::open(1, 2)\n\
+             match sql::Value::Null {\n\
+                 sql::Value::Intt(x) => println(f\"{x}\")\n\
+                 _ => {}\n\
+             }\n\
+         }\n",
+    );
+    let rendered: Vec<_> = checks.fatal.iter().chain(checks.advisory.iter()).collect();
+    assert!(rendered.len() >= 5, "{rendered:?}");
+    for d in &rendered {
+        let mut texts = vec![d.title.clone()];
+        texts.extend(d.helps.iter().cloned());
+        texts.extend(d.notes.iter().cloned());
+        texts.extend(d.labels.iter().filter_map(|l| l.message.clone()));
+        texts.extend(
+            d.suggestions
+                .iter()
+                .flat_map(|s| [s.message.clone(), s.replacement.clone()]),
+        );
+        for text in texts {
+            assert!(
+                !text.contains("__gos_"),
+                "an internal name reached the reader: {text}"
+            );
+        }
+    }
+    assert!(
+        rendered
+            .iter()
+            .any(|d| d.helps.iter().any(|h| h.contains("`sql::Value::Int`"))),
+        "{rendered:?}"
+    );
+}
+
+#[test]
+fn a_drop_type_is_told_apart_from_a_same_named_type_of_another_module() {
+    let checks = augmented_unit_checks(
+        "mod ast {\n\
+             pub enum Stmt {\n\
+                 Select\n\
+                 Insert\n\
+             }\n\
+             pub struct Conn {\n\
+                 pub id: i64\n\
+             }\n\
+         }\n\
+         pub struct Stmt {\n\
+             src: String\n\
+         }\n\
+         impl Drop for Stmt {\n\
+             fn drop(&mut self) {}\n\
+         }\n\
+         struct Conn {\n\
+             id: i64\n\
+         }\n\
+         impl Drop for Conn {\n\
+             fn drop(&mut self) {}\n\
+         }\n\
+         fn main() {\n\
+             let s = Stmt { src: \"x\" }\n\
+             let kind = ast::Stmt::Select\n\
+             let other = ast::Conn { id: 1 }\n\
+             let copy = other.clone()\n\
+             println(f\"{s.src} {kind} {copy.id}\")\n\
+         }\n",
+    );
+    let codes: Vec<&str> = checks.fatal.iter().map(|d| d.code.0).collect();
+    assert!(codes.is_empty(), "{:?}", checks.fatal);
+
+    let refused = augmented_unit_checks(
+        "enum Shape {\n\
+             Round\n\
+         }\n\
+         impl Drop for Shape {\n\
+             fn drop(&mut self) {}\n\
+         }\n\
+         struct File {\n\
+             fd: i64\n\
+         }\n\
+         impl Drop for File {\n\
+             fn drop(&mut self) {}\n\
+         }\n\
+         fn main() {\n\
+             let f = File { fd: 3 }\n\
+             let g = f.clone()\n\
+             println(f\"{g.fd}\")\n\
+         }\n",
+    );
+    let codes: Vec<&str> = refused.fatal.iter().map(|d| d.code.0).collect();
+    assert!(
+        codes.contains(&"GT0145") && codes.contains(&"GT0146"),
+        "{:?}",
+        refused.fatal
     );
 }

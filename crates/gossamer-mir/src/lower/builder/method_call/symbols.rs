@@ -842,8 +842,17 @@ impl<'a> Builder<'a> {
             // path, not the absent value-kind branch that emitted an
             // undefined `@or_insert` call.
             "or_insert" => match &receiver_kind_flat {
-                TyKind::HashMap { .. } => match self.hash_map_key_kind(receiver_ty) {
-                    Some(MapKeyKind::String) => Some("gos_rt_map_or_insert_typed_str_i64"),
+                TyKind::HashMap { .. } => match (
+                    self.hash_map_key_kind(receiver_ty),
+                    self.hash_map_value_kind(receiver_ty),
+                ) {
+                    // A string value answers as a share of its own, the shape
+                    // a string-valued `get_or` answers.
+                    (Some(MapKeyKind::String), Some(MapValueKind::String)) => {
+                        Some("gos_rt_map_or_insert_typed_str_str")
+                    }
+                    (_, Some(MapValueKind::String)) => Some("gos_rt_map_or_insert_i64_str"),
+                    (Some(MapKeyKind::String), _) => Some("gos_rt_map_or_insert_typed_str_i64"),
                     _ => Some("gos_rt_map_or_insert_i64_i64"),
                 },
                 _ => None,

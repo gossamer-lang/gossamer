@@ -48,12 +48,14 @@ mod size_report;
 mod symbols;
 use crate::main_stack::WINDOWS_MAIN_STACK_RESERVE;
 use crate::paths::{
-    default_unit_name, platform_exe_name, read_entry_unit, resolve_entry_arg, resolve_output_path,
+    EntryUnit, default_unit_name, platform_exe_name, read_entry_unit, resolve_output_path,
 };
 
 /// User-selected native-build options collected at the CLI boundary.
 pub(crate) struct BuildRequest<'a> {
     pub(crate) path: Option<PathBuf>,
+    /// The `[[bin]]` program to build, by name; every one when `None`.
+    pub(crate) bin: Option<&'a str>,
     pub(crate) target: Option<&'a str>,
     pub(crate) link: LinkOptions,
     pub(crate) out_dir: Option<PathBuf>,
@@ -74,6 +76,9 @@ pub(crate) enum Purpose {
     /// A build `gos run` starts: stdout belongs to the program, and a
     /// program that does not check is refused a run.
     Run,
+    /// The test program `gos test --native` builds, which reports through
+    /// the tests it runs.
+    Test,
 }
 
 /// Set on a build `gos run` starts, which builds for the run.
@@ -98,6 +103,7 @@ impl Purpose {
         match self {
             Self::Build => "refusing to build",
             Self::Run => "refusing to execute",
+            Self::Test => "refusing to test",
         }
     }
 }
@@ -108,10 +114,12 @@ pub(crate) fn dispatch(mut request: BuildRequest<'_>) -> Result<()> {
     if request.uniqueness_report {
         gossamer_mir::enable_uniqueness_report();
     }
-    let resolved = resolve_entry_arg(request.path.take())?;
-    crate::binding_dispatch::install_for_entry(&resolved)?;
-    request.link.windows_subsystem = windows_subsystem(&resolved);
-    run(&resolved, &request)
+    for entry in crate::paths::resolve_build_entries(request.path.take(), request.bin)? {
+        crate::binding_dispatch::install_for_entry(&entry)?;
+        request.link.windows_subsystem = windows_subsystem(&entry);
+        run(&entry, &request)?;
+    }
+    Ok(())
 }
 
 /// Per-build link options assembled at the dispatch boundary and
@@ -506,7 +514,6 @@ fn build_entry(file: &PathBuf, request: &BuildRequest<'_>) -> Result<()> {
     let opts = request.link;
     let release = opts.release;
     let out_dir = request.out_dir.as_deref();
-    let timings = request.timings;
     let explain_profile = request.explain_profile;
     let started = Instant::now();
     let mut build_timings = BuildTimings::default();
@@ -523,8 +530,68 @@ fn build_entry(file: &PathBuf, request: &BuildRequest<'_>) -> Result<()> {
     let out_path = output_path(file, &unit_name, release, out_dir, target_is_windows)?;
     let phase_started = Instant::now();
     let unit = read_entry_unit(file)?;
-    let source = unit.source;
     build_timings.bundle = phase_started.elapsed();
+    let target = UnitTarget {
+        name: &unit_name,
+        out: &out_path,
+        cross: cross_target,
+    };
+    compile_unit(file, request, unit, &target, started, build_timings)
+}
+
+/// Builds the test program `gos test --native` assembled from `file`'s unit
+/// into the executable `out`, with the link options of a debug `gos run`.
+pub(crate) fn build_test_program(file: &Path, unit: EntryUnit, out: &Path) -> Result<()> {
+    let request = BuildRequest {
+        path: None,
+        bin: None,
+        target: None,
+        link: run_link_options(false, file),
+        out_dir: None,
+        timings: false,
+        explain_profile: false,
+        uniqueness_report: false,
+        purpose: Purpose::Test,
+    };
+    let name = default_unit_name(file);
+    let target = UnitTarget {
+        name: &name,
+        out,
+        cross: None,
+    };
+    compile_unit(
+        &file.to_path_buf(),
+        &request,
+        unit,
+        &target,
+        Instant::now(),
+        BuildTimings::default(),
+    )
+}
+
+/// What a unit builds into: its name, the executable, and the cross target.
+struct UnitTarget<'a> {
+    name: &'a str,
+    out: &'a Path,
+    cross: Option<&'a str>,
+}
+
+/// Checks and compiles the assembled `unit` of `file` into `target`, reusing
+/// the executable a build of the same inputs left.
+fn compile_unit(
+    file: &PathBuf,
+    request: &BuildRequest<'_>,
+    unit: EntryUnit,
+    target: &UnitTarget<'_>,
+    started: Instant,
+    mut build_timings: BuildTimings,
+) -> Result<()> {
+    let opts = request.link;
+    let timings = request.timings;
+    let unit_name = target.name;
+    let out_path = target.out.to_path_buf();
+    let cross_target = target.cross;
+    let source = unit.source;
     let phase_started = Instant::now();
     let build_key = build_artifact_key(file, &source, cross_target, opts, &out_path)?;
     let stamp_path = build_stamp_path(file, &out_path);
@@ -569,7 +636,7 @@ fn build_entry(file: &PathBuf, request: &BuildRequest<'_>) -> Result<()> {
         tcx,
     };
     if library {
-        library::compile(&unit_name, file, request, checked, &mut build_timings)?;
+        library::compile(unit_name, file, request, checked, &mut build_timings)?;
         if timings {
             build_timings.total = started.elapsed();
             build_timings.print(false);
@@ -577,7 +644,7 @@ fn build_entry(file: &PathBuf, request: &BuildRequest<'_>) -> Result<()> {
         return Ok(());
     }
     let paths = BuildPaths {
-        unit_name: &unit_name,
+        unit_name,
         input: file,
         out: &out_path,
     };

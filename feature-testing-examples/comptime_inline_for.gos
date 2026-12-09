@@ -36,8 +36,28 @@ fn point_xy(p: Point) -> String {
     out
 }
 
+// A generic helper that calls a reflecting one with its own parameter is
+// specialized with it, so reflection composes.
+fn labelled<T>(v: T) -> String {
+    "[" + rec::<T>(v) + "]"
+}
+
+// A struct private to its module is reflected by a helper declared elsewhere.
+mod geo {
+    struct Span {
+        lo: i64
+        hi: i64
+    }
+
+    pub fn describe() -> String {
+        super::rec::<Span>(Span { lo: 1, hi: 9 })
+    }
+}
+
 fn main() {
+    println("{}", geo::describe())
     println("{}", rec::<Point>(Point { x: 1, y: 2 }))
+    println("{}", labelled::<Point>(Point { x: 5, y: 6 }))
     println("{}", rec::<User>(User { id: 7, name: "jane", active: true }))
     println("{}", point_xy(Point { x: 3, y: 4 }))
 }

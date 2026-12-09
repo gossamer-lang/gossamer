@@ -632,7 +632,7 @@ fn builtin_panic(args: &[Value]) -> RuntimeResult<Value> {
 fn builtin_assert(args: &[Value]) -> RuntimeResult<Value> {
     let cond = matches!(args.first(), Some(Value::Bool(true)));
     if cond {
-        observe_assertion(true, "assert".to_string());
+        note_held_assertion("assert");
         return Ok(Value::Unit);
     }
     // Match the compiled tier (and Rust's `assert!`): a supplied message
@@ -650,7 +650,7 @@ fn builtin_assert_eq(args: &[Value]) -> RuntimeResult<Value> {
     let left = args.first().cloned().unwrap_or(Value::Unit);
     let right = args.get(1).cloned().unwrap_or(Value::Unit);
     if values_equal_for_assertion(&left, &right) {
-        observe_assertion(true, "assert_eq".to_string());
+        note_held_assertion("assert_eq");
         return Ok(Value::Unit);
     }
     let suffix = match args.get(2).and_then(as_str) {
@@ -983,6 +983,7 @@ fn native_httptest_record(
         context: gossamer_std::context::Context::background(),
         trailers: None,
         peer_addr: String::new(),
+        upgrade: None,
     };
     let (context, context_id) = crate::stdlib_builtins::context::request_context(None);
     let value = request_to_value_with_context(&request, context);
@@ -1383,6 +1384,12 @@ pub(crate) fn request_to_value_with_context(
         .map(|(name, value)| (*name, value.clone()))
         .collect();
     fields.push(("context", context));
+    if let Some(slot) = &request.upgrade {
+        fields.push((
+            crate::stdlib_builtins::http_ws::REQUEST_UPGRADE_FIELD,
+            Value::Opaque(crate::value::OpaqueState::new(Arc::new(slot.clone()))),
+        ));
+    }
     Value::struct_("http::Request", fields)
 }
 

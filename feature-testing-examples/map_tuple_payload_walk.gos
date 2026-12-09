@@ -1,0 +1,23 @@
+// A walk over a map with tuple keys and tuple values holding strings and
+// vectors binds parts the walk owns, which a lookup of the same key reads
+// back unchanged.
+
+fn read(owners: Map<(String, String), (String, Vec<String>)>) -> i64 {
+    let mut n = 0
+    for (key, (window, ids)) in owners {
+        if let Some((old_window, old_ids)) = owners.get(key) {
+            assert_eq(old_window, window)
+            assert_eq(old_ids, ids)
+            n += old_ids.len() + window.byte_len()
+        }
+    }
+    n
+}
+
+fn main() {
+    let mut owners: Map<(String, String), (String, Vec<String>)> = {}
+    for i in 0..4 {
+        owners[(f"a{i}", f"b{i}")] = (f"w{i}", #[f"x{i}", f"y{i}"])
+    }
+    println(f"{read(owners)} {owners.len()}")
+}

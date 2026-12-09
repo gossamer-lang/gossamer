@@ -137,7 +137,7 @@ pub fn check_resolved_unit(
             fatal.push(diag.to_diagnostic());
         }
         // A drop type is a struct shared by handle, and is never cloned.
-        for diag in crate::check_drop_uses(sf, &table, tcx) {
+        for diag in crate::check_drop_uses(sf, resolutions, &table, tcx) {
             fatal.push(diag.to_diagnostic());
         }
         // A parallel adapter's callback runs on many workers at once, so one

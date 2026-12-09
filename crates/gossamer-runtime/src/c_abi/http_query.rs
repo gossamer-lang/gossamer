@@ -24,6 +24,40 @@ pub fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The query string `pairs` spell, each name and value percent-encoded with
+/// a space written as `+`: the text [`parse_query_pairs`] reads back as
+/// `pairs`.
+#[must_use]
+pub fn encode_query_pairs(pairs: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (i, (name, value)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        encode_query_component(name, &mut out);
+        out.push('=');
+        encode_query_component(value, &mut out);
+    }
+    out
+}
+
+/// Appends `text` to `out` with every byte outside the unreserved set
+/// percent-encoded and a space written as `+`.
+fn encode_query_component(text: &str, out: &mut String) {
+    use std::fmt::Write as _;
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            b' ' => out.push('+'),
+            other => {
+                let _ = write!(out, "%{other:02X}");
+            }
+        }
+    }
+}
+
 /// One percent-decoded query component. An escape that is not two hex
 /// digits is left as written, which is what a browser does with it.
 #[must_use]

@@ -65,7 +65,7 @@ pub fn lower_source_file(
         ctor_arity: collect_ctor_arities(&source.items),
         struct_fields: collect_struct_fields(&source.items),
         unit_structs: collect_unit_structs(&source.items),
-        const_literals: collect_const_literals(&source.items),
+        const_literals: collect_const_literals(resolutions, &source.items),
         dependency_modules: collect_dependency_modules(&source.items),
         module_fn_paths,
         module_impl_fns,
@@ -577,12 +577,6 @@ fn collect_struct_fields(items: &[AstItem]) -> std::collections::HashMap<String,
     map
 }
 
-/// Literal value of every `const NAME: T = <literal>` the file declares,
-/// keyed by name, including inside inline modules.
-///
-/// A pattern must be a compile-time constant, so a `const` named in one
-/// stands for its value. Only a literal initializer (optionally negated)
-/// is collected; a computed one keeps its path form and is reported.
 /// Names of the modules a `path = "..."` dependency was inlined under.
 ///
 /// A path written inside one is relative to that package, so a
@@ -604,7 +598,18 @@ fn collect_dependency_modules(items: &[AstItem]) -> std::collections::HashSet<St
     out
 }
 
-fn collect_const_literals(items: &[AstItem]) -> std::collections::HashMap<String, HirLiteral> {
+/// Literal value of every `const NAME: T = <literal>` the file declares,
+/// including inside inline modules, keyed by its definition.
+///
+/// A pattern must be a compile-time constant, so a `const` named in one
+/// stands for its value. Only a literal initializer (optionally negated)
+/// is collected; a computed one keeps its path form and is reported.
+/// Constants of different modules and packages may share a name, so a
+/// pattern reaches its constant through the path's resolution.
+fn collect_const_literals(
+    resolutions: &Resolutions,
+    items: &[AstItem],
+) -> std::collections::HashMap<gossamer_resolve::DefId, HirLiteral> {
     fn literal_of(expr: &AstExpr) -> Option<HirLiteral> {
         match &expr.kind {
             AstExprKind::Literal(lit) => Some(lower_literal(lit)),
@@ -619,17 +624,23 @@ fn collect_const_literals(items: &[AstItem]) -> std::collections::HashMap<String
             _ => None,
         }
     }
-    fn visit(items: &[AstItem], out: &mut std::collections::HashMap<String, HirLiteral>) {
+    fn visit(
+        resolutions: &Resolutions,
+        items: &[AstItem],
+        out: &mut std::collections::HashMap<gossamer_resolve::DefId, HirLiteral>,
+    ) {
         for item in items {
             match &item.kind {
                 AstItemKind::Const(decl) => {
-                    if let Some(lit) = literal_of(&decl.value) {
-                        out.insert(decl.name.name.clone(), lit);
+                    if let (Some(def), Some(lit)) =
+                        (resolutions.definition_of(item.id), literal_of(&decl.value))
+                    {
+                        out.insert(def, lit);
                     }
                 }
                 AstItemKind::Mod(decl) => {
                     if let gossamer_ast::ModBody::Inline(inner) = &decl.body {
-                        visit(inner, out);
+                        visit(resolutions, inner, out);
                     }
                 }
                 _ => {}
@@ -637,7 +648,7 @@ fn collect_const_literals(items: &[AstItem]) -> std::collections::HashMap<String
         }
     }
     let mut out = std::collections::HashMap::new();
-    visit(items, &mut out);
+    visit(resolutions, items, &mut out);
     out
 }
 
@@ -788,7 +799,9 @@ mod mutex_guard;
 mod patterns;
 mod simd;
 mod template_render;
+mod testing_checks;
 mod try_op;
+mod websocket_upgrade;
 mod window_place;
 
 struct Lowerer<'a> {
@@ -848,9 +861,9 @@ struct Lowerer<'a> {
     /// respelling a `Type::assoc` or `Enum::Variant` path written inside
     /// the module that declares it.
     module_impl_fns: std::collections::HashSet<String>,
-    /// Literal value of each `const` the file declares, so a constant
-    /// named in a pattern matches its value.
-    const_literals: std::collections::HashMap<String, HirLiteral>,
+    /// Literal value of each `const` the file declares, by definition, so a
+    /// constant named in a pattern matches its value.
+    const_literals: std::collections::HashMap<gossamer_resolve::DefId, HirLiteral>,
     /// Modules an inlined dependency's source sits under.
     dependency_modules: std::collections::HashSet<String>,
     /// Module whose items are currently being lowered.
@@ -1537,44 +1550,7 @@ impl Lowerer<'_> {
                 {
                     lowered
                 } else {
-                    let callee_node = callee.id;
-                    let callee = Box::new(self.lower_expr(callee));
-                    let mut args: Vec<HirExpr> = args.iter().map(|a| self.lower_expr(a)).collect();
-                    if let Some(method) = self.sync_qualified_method(&callee, &args) {
-                        let receiver = args.remove(0);
-                        return HirExprKind::MethodCall {
-                            receiver: Box::new(receiver),
-                            name: method,
-                            args,
-                            owner: None,
-                            bound_trait: None,
-                        };
-                    }
-                    // `{:+}` signs a number and leaves any other value as it
-                    // rendered, which is decided by the value's type here.
-                    if let HirExprKind::Path { segments, .. } = &callee.kind
-                        && segments
-                            .last()
-                            .is_some_and(|segment| segment.name.as_str() == "__gos_fmt_sign")
-                        && args.len() == 1
-                        && !self.pad_value_is_numeric(&args[0])
-                    {
-                        return args.remove(0).kind;
-                    }
-                    self.resolve_format_pad_request(&callee, &mut args);
-                    self.narrow_radix_operand(&callee, &mut args);
-                    self.quote_debug_strings(&callee, &mut args);
-                    if let HirExprKind::Path { segments, .. } = &callee.kind
-                        && segments.len() == 2
-                        && segments[0].name == "iter"
-                        && segments[1].name == "flat_map"
-                    {
-                        for arg in &mut args {
-                            self.drain_iterator_callback(arg);
-                        }
-                    }
-                    self.append_const_generic_args(callee_node, &mut args, expr.span);
-                    HirExprKind::Call { callee, args }
+                    self.lower_plain_call(callee, args, expr)
                 }
             }
             AstExprKind::MethodCall {
@@ -1654,6 +1630,13 @@ impl Lowerer<'_> {
                     && args.is_empty()
                     && self.is_result_expr(receiver)
                     && let Some(kind) = self.desugar_expect(receiver, None, expr)
+                {
+                    return kind;
+                }
+                if (name.name == "unwrap_err" && args.is_empty()
+                    || name.name == "expect_err" && args.len() == 1)
+                    && self.is_result_expr(receiver)
+                    && let Some(kind) = self.desugar_expect_err(receiver, args.first(), expr)
                 {
                     return kind;
                 }
@@ -3509,6 +3492,61 @@ impl Lowerer<'_> {
         matches!(self.tcx.kind_of(ty), gossamer_types::TyKind::HashMap { .. })
     }
 
+    /// A call no special lowering claims: its callee and arguments lowered,
+    /// then the rewrites that depend on their types.
+    fn lower_plain_call(
+        &mut self,
+        callee: &AstExpr,
+        args: &[AstExpr],
+        expr: &AstExpr,
+    ) -> HirExprKind {
+        let callee_node = callee.id;
+        let callee = Box::new(self.lower_expr(callee));
+        let mut args: Vec<HirExpr> = args.iter().map(|a| self.lower_expr(a)).collect();
+        if let Some(method) = self.sync_qualified_method(&callee, &args) {
+            let receiver = args.remove(0);
+            return HirExprKind::MethodCall {
+                receiver: Box::new(receiver),
+                name: method,
+                args,
+                owner: None,
+                bound_trait: None,
+            };
+        }
+        // `{:+}` signs a number and leaves any other value as it
+        // rendered, which is decided by the value's type here.
+        if let HirExprKind::Path { segments, .. } = &callee.kind
+            && segments
+                .last()
+                .is_some_and(|segment| segment.name.as_str() == "__gos_fmt_sign")
+            && args.len() == 1
+            && !self.pad_value_is_numeric(&args[0])
+        {
+            return args.remove(0).kind;
+        }
+        self.resolve_format_pad_request(&callee, &mut args);
+        self.narrow_radix_operand(&callee, &mut args);
+        self.quote_debug_strings(&callee, &mut args);
+        if let Some(kind) = self.desugar_testing_check(&callee, &mut args, expr) {
+            return kind;
+        }
+        let call_ty = self.ty_of(expr.id);
+        if let Some(kind) = self.desugar_websocket_upgrade(&callee, &mut args, call_ty) {
+            return kind;
+        }
+        if let HirExprKind::Path { segments, .. } = &callee.kind
+            && segments.len() == 2
+            && segments[0].name == "iter"
+            && segments[1].name == "flat_map"
+        {
+            for arg in &mut args {
+                self.drain_iterator_callback(arg);
+            }
+        }
+        self.append_const_generic_args(callee_node, &mut args, expr.span);
+        HirExprKind::Call { callee, args }
+    }
+
     /// `name(args)` for a prelude builtin, typed `ty`, with its arguments
     /// rendered as the written call's would be (`{:?}` quotes a string).
     fn builtin_call(&mut self, name: &str, mut args: Vec<HirExpr>, ty: Ty, span: Span) -> HirExpr {
@@ -3579,6 +3617,47 @@ impl Lowerer<'_> {
         )
     }
 
+    /// `res.expect_err(msg)` / `res.unwrap_err()`: a `match` answering the
+    /// error, or a panic with the message, `": "`, and the value's `{:?}`.
+    fn desugar_expect_err(
+        &mut self,
+        receiver: &AstExpr,
+        message: Option<&AstExpr>,
+        expr: &AstExpr,
+    ) -> Option<HirExprKind> {
+        let mut carrier_ty = self.ty_of(receiver.id);
+        while let gossamer_types::TyKind::Ref { inner, .. } = self.tcx.kind_of(carrier_ty) {
+            carrier_ty = *inner;
+        }
+        let gossamer_types::TyKind::Adt { substs, .. } = self.tcx.kind_of(carrier_ty).clone()
+        else {
+            return None;
+        };
+        let span = expr.span;
+        let err_ty = self.ty_of(expr.id);
+        let ok_ty = substs.types().first().copied()?;
+        let scrutinee = self.lower_expr(receiver);
+        let text = match message {
+            Some(message) => self.lower_expr(message),
+            None => HirExpr {
+                id: self.fresh(),
+                span,
+                ty: self.tcx.string_ty(),
+                kind: HirExprKind::Literal(HirLiteral::String(
+                    "called `Result::unwrap_err()` on an `Ok` value".to_string(),
+                )),
+            },
+        };
+        Some(self.result_side_match(
+            scrutinee,
+            carrier_ty,
+            ("Err", err_ty),
+            ("Ok", ok_ty),
+            text,
+            span,
+        ))
+    }
+
     /// The match `x.expect(text)` lowers to over a lowered `scrutinee` of the
     /// `Option` or `Result` `carrier_ty`: its payload, or a panic naming
     /// `text` (and a `Result`'s error).
@@ -3591,7 +3670,6 @@ impl Lowerer<'_> {
         text: HirExpr,
         span: Span,
     ) -> Option<HirExprKind> {
-        let string_ty = self.tcx.string_ty();
         let never = self.tcx.never();
         let binding = |this: &mut Self, name: &str, ty: Ty| HirPat {
             id: this.fresh(),
@@ -3602,53 +3680,38 @@ impl Lowerer<'_> {
                 mutable: false,
             },
         };
+        if !is_option {
+            let err_ty = substs.types().get(1).copied()?;
+            return Some(self.result_side_match(
+                scrutinee,
+                carrier_ty,
+                ("Ok", payload_ty),
+                ("Err", err_ty),
+                text,
+                span,
+            ));
+        }
         let value_binding = binding(self, "__gos_expect_value", payload_ty);
         let found_pat = HirPat {
             id: self.fresh(),
             span,
             ty: carrier_ty,
             kind: HirPatKind::Variant {
-                name: Ident::new(if is_option { "Some" } else { "Ok" }),
+                name: Ident::new("Some"),
                 fields: vec![value_binding],
             },
         };
         let found_body = self.entry_path(span, "__gos_expect_value", payload_ty);
-        let (missing_pat, message) = if is_option {
-            let pat = HirPat {
-                id: self.fresh(),
-                span,
-                ty: carrier_ty,
-                kind: HirPatKind::Variant {
-                    name: Ident::new("None"),
-                    fields: Vec::new(),
-                },
-            };
-            (pat, text)
-        } else {
-            let err_ty = substs.types().get(1).copied()?;
-            let err_binding = binding(self, "__gos_expect_err", err_ty);
-            let pat = HirPat {
-                id: self.fresh(),
-                span,
-                ty: carrier_ty,
-                kind: HirPatKind::Variant {
-                    name: Ident::new("Err"),
-                    fields: vec![err_binding],
-                },
-            };
-            let err = self.entry_path(span, "__gos_expect_err", err_ty);
-            let rendered = self.builtin_call("__debug", vec![err], string_ty, span);
-            let separator = HirExpr {
-                id: self.fresh(),
-                span,
-                ty: string_ty,
-                kind: HirExprKind::Literal(HirLiteral::String(": ".to_string())),
-            };
-            let message =
-                self.builtin_call("__concat", vec![text, separator, rendered], string_ty, span);
-            (pat, message)
+        let missing_pat = HirPat {
+            id: self.fresh(),
+            span,
+            ty: carrier_ty,
+            kind: HirPatKind::Variant {
+                name: Ident::new("None"),
+                fields: Vec::new(),
+            },
         };
-        let missing_body = self.builtin_call("panic", vec![message], never, span);
+        let missing_body = self.builtin_call("panic", vec![text], never, span);
         Some(HirExprKind::Match {
             scrutinee: Box::new(scrutinee),
             arms: vec![
@@ -3664,6 +3727,68 @@ impl Lowerer<'_> {
                 },
             ],
         })
+    }
+
+    /// A match over a `Result` answering the payload of the variant `kept`,
+    /// or a panic with `text`, `": "`, and the `{:?}` of the other variant's
+    /// payload.
+    fn result_side_match(
+        &mut self,
+        scrutinee: HirExpr,
+        carrier_ty: Ty,
+        (kept, kept_ty): (&str, Ty),
+        (other, other_ty): (&str, Ty),
+        text: HirExpr,
+        span: Span,
+    ) -> HirExprKind {
+        let string_ty = self.tcx.string_ty();
+        let never = self.tcx.never();
+        let variant = |this: &mut Self, name: &str, binder: &str, ty: Ty| HirPat {
+            id: this.fresh(),
+            span,
+            ty: carrier_ty,
+            kind: HirPatKind::Variant {
+                name: Ident::new(name),
+                fields: vec![HirPat {
+                    id: this.fresh(),
+                    span,
+                    ty,
+                    kind: HirPatKind::Binding {
+                        name: Ident::new(binder),
+                        mutable: false,
+                    },
+                }],
+            },
+        };
+        let kept_pat = variant(self, kept, "__gos_expect_value", kept_ty);
+        let kept_body = self.entry_path(span, "__gos_expect_value", kept_ty);
+        let other_pat = variant(self, other, "__gos_expect_other", other_ty);
+        let other_value = self.entry_path(span, "__gos_expect_other", other_ty);
+        let rendered = self.builtin_call("__debug", vec![other_value], string_ty, span);
+        let separator = HirExpr {
+            id: self.fresh(),
+            span,
+            ty: string_ty,
+            kind: HirExprKind::Literal(HirLiteral::String(": ".to_string())),
+        };
+        let message =
+            self.builtin_call("__concat", vec![text, separator, rendered], string_ty, span);
+        let other_body = self.builtin_call("panic", vec![message], never, span);
+        HirExprKind::Match {
+            scrutinee: Box::new(scrutinee),
+            arms: vec![
+                HirMatchArm {
+                    pattern: kept_pat,
+                    guard: None,
+                    body: kept_body,
+                },
+                HirMatchArm {
+                    pattern: other_pat,
+                    guard: None,
+                    body: other_body,
+                },
+            ],
+        }
     }
 
     /// Whether `expr` is a `Result` (through any references).

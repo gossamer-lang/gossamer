@@ -596,6 +596,7 @@ impl<'a> Lowerer<'a> {
             name,
             "gos_rt_map_set_blob_values"
                 | "gos_rt_map_set_vec_values"
+                | "gos_rt_map_set_str_values"
                 | "gos_rt_map_set_map_values"
                 | "gos_rt_map_set_set_values"
                 | "gos_rt_map_set_deque_values"

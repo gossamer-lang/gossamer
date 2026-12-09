@@ -868,6 +868,10 @@ const SPECS: &[Spec] = &[
     // the concrete field, and a `match` over the comptime field type folds
     // to the taken arm. Native field code, identical on every tier.
     spec("feature-testing-examples/comptime_inline_for.gos"),
+    // A generic function that codes its type parameter through a typed serde
+    // turbofish is specialised per call site, and one generic helper calls
+    // another with its parameter: JSON, TOML, and YAML on every tier.
+    spec("feature-testing-examples/comptime_generic_serde.gos"),
     // Transparent `type X = T` aliases: interchangeable with the underlying
     // type in lets, params, returns, struct fields, composites, and chains,
     // lowering identically on every tier (no opaque nominal alias).
@@ -1227,8 +1231,40 @@ const SPECS: &[Spec] = &[
     // Let-chains, open-ended range patterns, fixed-array slice patterns,
     // bounds-safe String.byte_at, and in-place / flat numeric Vec growth.
     spec("feature-testing-examples/let_chains.gos"),
+    // A std trait's method called by path dispatches as the method call.
+    spec("feature-testing-examples/std_trait_method_path.gos"),
+    // A free function of several type parameters codes and reflects each,
+    // one copy per whole turbofish.
+    spec("feature-testing-examples/serde_two_type_params.gos"),
+    // `Result::unwrap_err` / `expect_err` answer the error, and panic on an
+    // `Ok` naming its value.
+    spec("feature-testing-examples/result_unwrap_err.gos"),
+    Spec {
+        allow_nonzero: true,
+        stderr_contains: Some("called `Result::unwrap_err()` on an `Ok` value: 42"),
+        ..spec("feature-testing-examples/result_unwrap_err_panic.gos")
+    },
+    Spec {
+        args: &["expect"],
+        allow_nonzero: true,
+        stderr_contains: Some("wanted a failure: 42"),
+        ..spec("feature-testing-examples/result_unwrap_err_panic.gos")
+    },
+    // An `if let` with no final `else` drops its block's value.
+    spec("feature-testing-examples/if_let_valued_block.gos"),
     spec("feature-testing-examples/open_ended_ranges.gos"),
     spec("feature-testing-examples/slice_pattern_fixed_array.gos"),
+    spec("feature-testing-examples/slice_pattern_short_values.gos"),
+    spec("feature-testing-examples/map_value_kinds_by_key.gos"),
+    spec("feature-testing-examples/map_scalar_key_walks.gos"),
+    spec("feature-testing-examples/carrier_constructor_turbofish.gos"),
+    spec("feature-testing-examples/carrier_of_borrowed_element.gos"),
+    spec("feature-testing-examples/sql_driver_deep_ops.gos"),
+    spec("feature-testing-examples/vec_extend_truncate_in_place.gos"),
+    spec("feature-testing-examples/testing_checks_and_tally.gos"),
+    spec("feature-testing-examples/map_tuple_payload_walk.gos"),
+    spec("feature-testing-examples/http_handle_field_writes.gos"),
+    spec("feature-testing-examples/sql_handle_in_enum_field.gos"),
     Spec {
         allow_nonzero: true,
         ..spec("feature-testing-examples/string_byte_at_oob.gos")
@@ -1594,7 +1630,9 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/template_unknown_function.gos"),
     spec("feature-testing-examples/drop_type_assoc_fn_result_binding.gos"),
     spec("feature-testing-examples/sql_pool_returns_on_drop.gos"),
+    spec("feature-testing-examples/sql_native_driver_many_handles.gos"),
     spec("feature-testing-examples/drop_type_result_payload_per_iteration.gos"),
+    spec("feature-testing-examples/drop_type_hand_offs.gos"),
     spec("feature-testing-examples/cow_fresh_vector_sharing_paths.gos"),
     spec("feature-testing-examples/map_byte_values.gos"),
     spec("feature-testing-examples/crypto_x509_keys.gos"),
@@ -2763,6 +2801,7 @@ const DEDICATED_FEATURE_TESTING_EXAMPLES: &[&str] = &[
     "http_static_range.gos",
     "http_websocket_accept.gos",
     "websocket_echo.gos",
+    "websocket_upgrade_on_http.gos",
     // Driven by `tests/preemption.rs` on every tier: it runs on one worker,
     // which the SPECS walk does not configure.
     "preempt_tight_loop.gos",

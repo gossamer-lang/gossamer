@@ -208,12 +208,22 @@ const MAP_VALUE_SET: u8 = 4;
 const MAP_VALUE_DEQUE: u8 = 5;
 const MAP_VALUE_HEAP: u8 = 6;
 const MAP_VALUE_WEAK: u8 = 7;
+/// `String` values in word storage: the insert hands the map the caller's
+/// share, which the map keeps, lends on a read, and releases when the entry
+/// goes.
+const MAP_VALUE_STR: u8 = 8;
 
 /// Whether a value stored under `owner` is a store with no reference count
 /// (a `Map`, a `Set`, or a deque), so each holder of it needs a copy of its
 /// own.
 fn owner_copies_on_share(owner: u8) -> bool {
     matches!(owner, MAP_VALUE_MAP | MAP_VALUE_SET | MAP_VALUE_DEQUE)
+}
+
+/// Whether an insert hands the map the share it keeps, so the insert takes
+/// none of its own: a `String` value arrives as a consuming argument.
+fn owner_takes_moved_values(owner: u8) -> bool {
+    owner == MAP_VALUE_STR
 }
 
 /// A map key of raw bytes.
@@ -1018,7 +1028,11 @@ pub unsafe extern "C" fn gos_rt_map_insert_i64_i64(m: *mut GosMap, key: i64, val
         // runtime rather than at the call site covers every spelling that
         // reaches a map: a literal, a method call, and the free form. A table
         // value took its copy above.
-        if owns_values && !copies && (replaced.is_some() || prev.is_none()) {
+        if owns_values
+            && !copies
+            && !owner_takes_moved_values(map_value_owner(map))
+            && (replaced.is_some() || prev.is_none())
+        {
             // SAFETY: `val` is a value of the map's value class, whose share the map now keeps.
             unsafe { share_owned_value(map, val) };
         }
@@ -1356,7 +1370,12 @@ unsafe fn insert_skey_entry(
         // gives back the one taken here.
         let owns_values = map_has_owned_values(map);
         let replaced = prev.filter(|old| *old != val);
-        if retain_value && owns_values && !copies && (replaced.is_some() || prev.is_none()) {
+        if retain_value
+            && owns_values
+            && !copies
+            && !owner_takes_moved_values(map_value_owner(map))
+            && (replaced.is_some() || prev.is_none())
+        {
             // SAFETY: `val` is a value of the map's value class; this takes the map's own share
             // of it.
             unsafe { share_owned_value(map, val) };
@@ -1661,7 +1680,11 @@ unsafe fn map_insert_str_i64_impl(m: *mut GosMap, key: *const c_char, val: i64, 
         // The entry keeps this word, and the `get` path hands out a share of
         // it beside the map's own, so the entry needs one: without it the
         // first read to be dropped takes the stored object with it.
-        if owns_values && !copies && prev != Some(val) {
+        if owns_values
+            && !copies
+            && !owner_takes_moved_values(map_value_owner(map))
+            && prev != Some(val)
+        {
             // SAFETY: `val` is a value of the map's value class; this takes the map's own share
             // of it.
             unsafe { share_owned_value(map, val) };
@@ -2541,6 +2564,74 @@ pub unsafe extern "C" fn gos_rt_map_or_insert_typed_str_i64(
 }
 
 /// `m.or_insert(key, default)` - `HashMap<i64, i64>` variant.
+/// `or_insert` on an i64-keyed, `String`-valued map: the stored string, as a
+/// share of its own the caller frees. The default arrives as a moved share.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_map_or_insert_i64_str(
+    m: *mut GosMap,
+    key: i64,
+    default: *mut c_char,
+) -> *mut c_char {
+    // SAFETY: the caller passes `m` null or live, and `default` a moved share
+    // (C-ABI contract), which the word entry takes over.
+    unsafe {
+        or_insert_owned_str(m, false, |m| {
+            gos_rt_map_or_insert_i64_i64(m, key, default as i64)
+        })
+    }
+}
+
+/// `or_insert` on a `String`-keyed, `String`-valued map whose key the compiler
+/// typed: the stored string, as a share of its own the caller frees. The key
+/// and the default arrive as moved shares.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_map_or_insert_typed_str_str(
+    m: *mut GosMap,
+    key: *const c_char,
+    default: *mut c_char,
+) -> *mut c_char {
+    // SAFETY: the caller passes `m` null or live, and `key` and `default` as
+    // moved shares (C-ABI contract), which the word entry takes over.
+    unsafe {
+        or_insert_owned_str(m, true, |m| {
+            gos_rt_map_or_insert_typed_str_i64(m, key, default as i64)
+        })
+    }
+}
+
+/// Runs the word `or_insert` entry `insert` on a `String`-valued map and
+/// answers an owned string either way the map stores its values: string
+/// storage answers a fresh copy of the stored bytes, and word storage the
+/// stored string itself, which takes a share for the caller here. An empty
+/// map starts as string storage.
+unsafe fn or_insert_owned_str(
+    m: *mut GosMap,
+    str_key: bool,
+    insert: impl FnOnce(*mut GosMap) -> i64,
+) -> *mut c_char {
+    let word_storage = if m.is_null() {
+        false
+    } else {
+        // SAFETY: `m` is non-null and live for the whole call (caller contract).
+        let map = unsafe { &*m };
+        let mut storage = map.storage.lock();
+        if matches!(*storage, MapStorage::Empty) {
+            *storage = if str_key {
+                MapStorage::StrStr(Table::for_order(map.byte_order()))
+            } else {
+                MapStorage::I64Str(Table::for_order(map.word_order()))
+            };
+        }
+        matches!(*storage, MapStorage::I64I64(_) | MapStorage::StrI64(_))
+    };
+    let answer = insert(m);
+    if word_storage {
+        // SAFETY: a word-stored value of a `String`-valued map is a live string.
+        unsafe { crate::c_abi::string::gos_rt_str_retain_typed(answer as usize as *const c_char) };
+    }
+    answer as usize as *mut c_char
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_map_or_insert_i64_i64(
     m: *mut GosMap,
@@ -3213,6 +3304,20 @@ pub unsafe extern "C" fn gos_rt_map_set_blob_values(m: *mut GosMap) {
         .store(MAP_VALUE_RC, Ordering::Release);
 }
 
+/// Marks `m` as holding `String` values in word storage (a struct- or
+/// enum-keyed map). Emitted by the MIR lowering immediately after
+/// construction. Null-safe.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_map_set_str_values(m: *mut GosMap) {
+    if m.is_null() {
+        return;
+    }
+    // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
+    unsafe { &*m }
+        .value_owner
+        .store(MAP_VALUE_STR, Ordering::Release);
+}
+
 /// Marks `m` as holding `Vec`/slice values. The map owns one Vec reference
 /// per entry; this is distinct from a copy blob because Vecs have their own
 /// refcount and destructor.
@@ -3351,6 +3456,10 @@ unsafe fn release_owned_value_tag(owner: u8, word: i64) {
                 word as usize as *mut crate::c_abi::deque::GosDeque,
             );
         },
+        // SAFETY: a map of `String` values holds a share of each value word.
+        MAP_VALUE_STR => unsafe {
+            crate::c_abi::string::gos_rt_str_free_typed(word as usize as *mut c_char);
+        },
         _ => {}
     }
 }
@@ -3389,6 +3498,29 @@ unsafe fn release_storage_entries(owner: u8, storage: &MapStorage) {
         }
         _ => {}
     }
+}
+
+/// `previous`, a read of the entry an insert is about to replace, as a value
+/// the caller owns: a read lends a table or a heap as the entry stores it, and
+/// the insert gives that stored one back, so the caller takes a share or a
+/// copy of its own first. Every other value class is read as a share already.
+///
+/// # Safety
+///
+/// `m` is null or a live map, and `previous` a carrier a read of it answered.
+unsafe fn owned_previous(m: *const GosMap, previous: i128) -> i128 {
+    use crate::c_abi::result::{result_disc_of, result_payload_of};
+    if m.is_null() || result_disc_of(previous) != 0 {
+        return previous;
+    }
+    // SAFETY: `m` is non-null and live (caller contract).
+    let owner = map_value_owner(unsafe { &*m });
+    if !(owner_copies_on_share(owner) || owner == MAP_VALUE_HEAP) {
+        return previous;
+    }
+    // SAFETY: a `Some` payload of a read of this map is a live value of its class.
+    let own = unsafe { share_owned_value_tag(owner, result_payload_of(previous)) };
+    gos_rt_result_new(0, own)
 }
 
 /// The value word a read hands out: a share of a counted value, which the
@@ -3447,6 +3579,10 @@ unsafe fn share_owned_value_tag(owner: u8, word: i64) -> i64 {
             };
             return copy as i64;
         }
+        // SAFETY: a non-zero value word of a `String` map is a live string.
+        MAP_VALUE_STR => unsafe {
+            crate::c_abi::string::gos_rt_str_retain_typed(word as usize as *const c_char);
+        },
         _ => {}
     }
     word
@@ -3644,6 +3780,10 @@ unsafe fn mark_owned_value_shared(owner: u8, word: i64) {
             crate::c_abi::deque::deque_mark_shared(
                 word as usize as *mut crate::c_abi::deque::GosDeque,
             );
+        },
+        // SAFETY: a non-zero value word of a `String` map is a live string.
+        MAP_VALUE_STR => unsafe {
+            crate::c_abi::string::gos_rt_str_mark_shared(word as usize as *const c_char);
         },
         _ => {}
     }
@@ -5797,6 +5937,28 @@ unsafe fn owned_vec_values(m: *const GosMap, order: KeyOrder) -> *mut GosVec {
     out
 }
 
+/// The values of a map whose word storage keeps `String` values, as a
+/// `Vec<String>` holding a share of each.
+unsafe fn owned_str_values(m: *const GosMap, order: KeyOrder) -> *mut GosVec {
+    // SAFETY: this `unsafe fn`'s caller passes `m` null or live.
+    let words = unsafe { map_values_ordered(m, order) };
+    // SAFETY: `words` is the snapshot just built.
+    let len = unsafe { (*words).len.max(0) } as usize;
+    let out =
+        crate::c_abi::vec::gos_rt_vec_with_capacity_typed(8, len as i64, vec_elem_kind::STRING);
+    for i in 0..len {
+        // SAFETY: `words` holds `len` eight-byte value words.
+        let word = unsafe { (*words).ptr.add(i * 8).cast::<i64>().read_unaligned() };
+        // SAFETY: each value word of a `String`-valued map is a live string.
+        unsafe { crate::c_abi::string::gos_rt_str_retain_typed(word as usize as *const c_char) };
+        // SAFETY: `out` is the live vec made above, and `word` one 8-byte element.
+        unsafe { gos_rt_vec_push(out, (&raw const word).cast()) };
+    }
+    // SAFETY: `words` is the snapshot built above, owned here.
+    unsafe { gos_rt_vec_free(words) };
+    out
+}
+
 unsafe fn map_values_vec_ordered(m: *const GosMap, order: KeyOrder) -> *mut GosVec {
     {
         if m.is_null() {
@@ -5816,6 +5978,16 @@ unsafe fn map_values_vec_ordered(m: *const GosMap, order: KeyOrder) -> *mut GosV
                 drop(storage);
                 // SAFETY: this `unsafe fn`'s caller passes `m` null or live.
                 unsafe { owned_vec_values(m, order) }
+            }
+            MapStorage::I64I64(_)
+            | MapStorage::StrI64(_)
+            | MapStorage::SkeyVal { .. }
+            | MapStorage::EkeyVal { .. }
+                if map_value_owner(map) == MAP_VALUE_STR =>
+            {
+                drop(storage);
+                // SAFETY: this `unsafe fn`'s caller passes `m` null or live.
+                unsafe { owned_str_values(m, order) }
             }
             MapStorage::I64I64(_) | MapStorage::StrI64(_) => {
                 drop(storage);
@@ -5998,7 +6170,7 @@ pub unsafe extern "C" fn gos_rt_map_remove(m: *mut GosMap, key: *const u8) -> i3
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_map_insert_i64_i64_opt(m: *mut GosMap, key: i64, val: i64) -> i128 {
     // SAFETY: `m` is this shim's `Map` argument, null or live (C-ABI contract).
-    let previous = unsafe { gos_rt_map_get_i64_opt(m, key) };
+    let previous = unsafe { owned_previous(m, gos_rt_map_get_i64_opt(m, key)) };
     // SAFETY: `m` is this shim's `Map` argument, null or live (C-ABI contract).
     unsafe { gos_rt_map_insert_i64_i64(m, key, val) };
     previous
@@ -6013,7 +6185,7 @@ pub unsafe extern "C" fn gos_rt_map_insert_str_i64_opt(
 ) -> i128 {
     // SAFETY: `m`, `key` are this shim's arguments, live for the call (C-ABI contract) or null,
     // which `gos_rt_map_get_str_opt` accepts.
-    let previous = unsafe { gos_rt_map_get_str_opt(m, key) };
+    let previous = unsafe { owned_previous(m, gos_rt_map_get_str_opt(m, key)) };
     // SAFETY: `m` and `key` are this shim's arguments, each null or live, and `key` arrives as a
     // consuming-call argument (C-ABI contract).
     unsafe { gos_rt_map_insert_str_i64(m, key, val) };
@@ -6028,7 +6200,7 @@ pub unsafe extern "C" fn gos_rt_map_insert_typed_str_i64_opt(
 ) -> i128 {
     // SAFETY: `m`, `key` are this shim's arguments, live for the call (C-ABI contract) or null,
     // which `map_get_str_opt_impl` accepts.
-    let previous = unsafe { map_get_str_opt_impl(m, key) };
+    let previous = unsafe { owned_previous(m, map_get_str_opt_impl(m, key)) };
     // SAFETY: `m` and `key` are this shim's arguments, each null or live, and `key` arrives as a
     // consuming-call argument (C-ABI contract).
     unsafe { map_insert_str_i64_impl(m, key, val, true) };
@@ -6043,7 +6215,7 @@ pub unsafe extern "C" fn gos_rt_map_insert_i64_str_opt(
     val: *const c_char,
 ) -> i128 {
     // SAFETY: `m` is this shim's `Map` argument, null or live (C-ABI contract).
-    let previous = unsafe { gos_rt_map_get_i64_opt(m, key) };
+    let previous = unsafe { owned_previous(m, gos_rt_map_get_i64_opt(m, key)) };
     // SAFETY: `m` and `val` are this shim's arguments, each null or live, and `val` arrives as a
     // consuming-call argument (C-ABI contract).
     unsafe { gos_rt_map_insert_i64_str(m, key, val) };
@@ -6059,7 +6231,7 @@ pub unsafe extern "C" fn gos_rt_map_insert_str_str_opt(
 ) -> i128 {
     // SAFETY: `m`, `key` are this shim's arguments, live for the call (C-ABI contract) or null,
     // which `gos_rt_map_get_str_opt` accepts.
-    let previous = unsafe { gos_rt_map_get_str_opt(m, key) };
+    let previous = unsafe { owned_previous(m, gos_rt_map_get_str_opt(m, key)) };
     // SAFETY: `m`, `key`, `val` are this shim's arguments, live for the call (C-ABI contract) or
     // null, which `gos_rt_map_insert_str_str` accepts.
     unsafe { gos_rt_map_insert_str_str(m, key, val) };
@@ -6076,7 +6248,7 @@ pub unsafe extern "C" fn gos_rt_map_insert_skey_opt(
 ) -> i128 {
     // SAFETY: `m`, `key`, and `desc` are this shim's arguments, each null or live (C-ABI
     // contract).
-    let previous = unsafe { gos_rt_map_get_skey_opt(m, key, desc) };
+    let previous = unsafe { owned_previous(m, gos_rt_map_get_skey_opt(m, key, desc)) };
     // SAFETY: `m`, `key`, and `desc` are this shim's arguments, and `key` arrives as a
     // consuming-call argument (C-ABI contract).
     unsafe { gos_rt_map_insert_skey(m, key, desc, val) };

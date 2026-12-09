@@ -78,6 +78,7 @@ impl<'a> Builder<'a> {
             scopes: vec![HashMap::new()],
             named_locals: std::collections::HashSet::new(),
             statement_locals_start: 0,
+            given_back_temps: std::collections::HashSet::new(),
             temp_scrutinees: HashMap::new(),
             reference_aliases: vec![HashMap::new()],
             fn_span: span,
@@ -1329,11 +1330,16 @@ impl<'a> Builder<'a> {
     /// pinned to the sentinel Response Adt (`u32::MAX - 5`) so field
     /// projections resolve via `stdlib_struct_shapes`. Same shape as
     /// the `http::get` / `http::request` free-call destinations.
-    pub(crate) fn result_response_error_adt_ty(&mut self) -> Ty {
-        let resp = self.tcx.intern(gossamer_types::TyKind::Adt {
+    /// The sentinel `http::Response` type, a counted runtime handle.
+    pub(crate) fn response_adt_ty(&mut self) -> Ty {
+        self.tcx.intern(gossamer_types::TyKind::Adt {
             def: gossamer_resolve::DefId::local(u32::MAX - 5),
             substs: gossamer_types::Substs::new(),
-        });
+        })
+    }
+
+    pub(crate) fn result_response_error_adt_ty(&mut self) -> Ty {
+        let resp = self.response_adt_ty();
         let e = self.tcx.dyn_error_ty();
         let substs = gossamer_types::Substs::from_types([resp, e]);
         self.tcx.intern(gossamer_types::TyKind::Adt {
@@ -2294,6 +2300,19 @@ impl<'a> Builder<'a> {
 
     /// Registers the box meta a carrier stored as a map value is boxed under,
     /// so the box takes and gives back its share of a copy-blob payload.
+    /// Registers the metas a map value of type `value` crosses an insert
+    /// with: an aggregate or a two-word carrier crosses as one handle word
+    /// whose counted copy owns the children the structural meta names, and a
+    /// carrier's box takes the meta that walks its payload. The copy meta is
+    /// also what tags the map as holding blob values.
+    pub(crate) fn ensure_map_value_metas(&mut self, value: Ty) {
+        let _ = self.ensure_aggr_struct_meta(value);
+        if self.map_value_is_copied(value) || self.is_result_or_option_adt(value) {
+            let _ = self.ensure_aggr_copy_meta(value);
+        }
+        self.ensure_map_carrier_box_meta(value);
+    }
+
     pub(crate) fn ensure_map_carrier_box_meta(&mut self, value: Ty) {
         if self.is_result_or_option_adt(value) {
             let _ = self.ensure_carrier_box_meta(value);

@@ -63,6 +63,93 @@ fn allowance(name: &str) -> Allowance {
 /// (name, source). N is baked into each source, sized so a leak clears the cap.
 const SHAPES: &[(&str, &str)] = &[
     (
+        // Each `update` answers the map it stored, which the loop drops.
+        "mutex_cell_update_in_a_loop",
+        r#"
+use std::sync
+
+fn fill(cell: sync::MutexCell<Map<i64, String>>, n: i64) -> () {
+    for i in 0..n {
+        cell.update(|mut m| {
+            m[i % 16] = f"v{i}"
+            m
+        })
+    }
+}
+
+fn main() {
+    let cell: sync::MutexCell<Map<i64, String>> = sync::MutexCell::new({})
+    fill(cell, 20000)
+    for i in 0..20000 {
+        cell.update(|mut m| {
+            m[i % 16] = f"w{i}"
+            m
+        })
+    }
+    println(f"{cell.get().len()}")
+}
+"#,
+    ),
+    (
+        // A map a call answers, read and then moved on, in a loop.
+        "answered_map_read_then_moved",
+        r#"
+fn grow(mut m: Map<i64, String>, i: i64) -> Map<i64, String> {
+    m[i] = f"n{i}"
+    m
+}
+
+fn main() {
+    let mut total = 0
+    for i in 0..20000 {
+        let ans = grow({}, i)
+        let copy = ans.clone()
+        total += copy.len()
+        let kept = ans
+        total += kept.len()
+    }
+    println(f"{total}")
+}
+"#,
+    ),
+    (
+        "map_values_under_struct_and_scalar_keys",
+        r#"
+struct K { a: i64 }
+
+fn round(i: i64) -> i64 {
+    let mut names: Map<K, String> = {}
+    let mut opts: Map<K, Option<String>> = {}
+    for n in 0..8 {
+        names[K { a: n }] = f"name {i} {n}"
+        opts[K { a: n }] = if n % 2 == 0 { Some(f"o{n}") } else { None }
+    }
+    names[K { a: 1 }] = f"again {i}"
+    let mut total = 0
+    for n in 0..10 {
+        if let Some(v) = names.get(K { a: n }) { total += v.byte_len() }
+    }
+    for (k, v) in names { total += k.a + v.byte_len() }
+    for (k, v) in opts { total += k.a + v.map_or(0, |s| s.byte_len()) }
+    total += names.values().map(|v| v.byte_len()).sum()
+    let mut by_id: Map<i64, String> = {}
+    total += by_id.or_insert(1, f"first {i}").byte_len()
+    total += by_id.or_insert(1, f"second {i}").byte_len()
+    let mut tables: Map<i64, Map<String, i64>> = {}
+    tables[1] = {"a": i}
+    let old = tables.insert(1, {"a": i + 1})
+    total += match old { Some(t) => t.len(), None => 0 }
+    total
+}
+
+fn main() {
+    let mut total = 0
+    for i in 0..3000 { total += round(i) }
+    println(f"{total}")
+}
+"#,
+    ),
+    (
         "compiled_regex_released_with_its_last_share",
         r#"
 use std::regex
@@ -1509,6 +1596,52 @@ fn main() {
         if next(i).is_err() { failed += 1 }
     }
     println(failed)
+}
+"#,
+    ),
+    (
+        "http_client_responses",
+        r#"
+use std::{http, httptest}
+
+fn main() {
+    let url = httptest::server(200, "pong")
+    let mut total = 0
+    for _ in 0..1500 {
+        match http::get(url, Vec::from([])) {
+            Ok(resp) => total += resp.body.len()
+            Err(_) => {}
+        }
+        let _ = http::get(url, Vec::from([]))
+        let tagged = http::Response::text(200, "x").with_header("x-a", "1")
+        total += tagged.status
+    }
+    println(total)
+}
+"#,
+    ),
+    (
+        "http_middleware_rebuilt_bodies",
+        r#"
+use std::{http, http::middleware, httptest}
+
+struct Site { }
+
+impl http::Handler for Site {
+    fn serve(&self, r: http::Request) -> http::Response {
+        http::Response::text(200, f"page {r.path}")
+    }
+}
+
+fn main() {
+    let mut total = 0
+    for _ in 0..3000 {
+        match httptest::record(middleware::request_id(middleware::etag(Site { })), "GET", "/x", "") {
+            Ok(resp) => total += resp.body.len()
+            Err(_) => {}
+        }
+    }
+    println(total)
 }
 "#,
     ),

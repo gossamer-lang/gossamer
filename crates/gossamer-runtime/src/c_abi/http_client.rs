@@ -138,6 +138,10 @@ pub struct GosHttpRequest {
     /// Where the context of a request the server is serving comes from,
     /// `None` for every other request.
     pub context_site: Option<RequestContextSite>,
+    /// The upgrade slot of the connection a served HTTP/1 request arrived
+    /// on, which `websocket::upgrade` offers the connection's takeover into;
+    /// `None` for every other request.
+    pub upgrade: Option<crate::ws_upgrade::UpgradeSlot>,
 }
 
 /// The deadline a served request's context expires at, and the peer-watch
@@ -182,11 +186,14 @@ impl GosHttpRequest {
             agent: None,
             peer: String::new(),
             context_site: None,
+            upgrade: None,
             context: 0,
         }
     }
 }
 
+/// An `http::Response`, a counted node compiled code shares like any other
+/// runtime handle; the last release drops it.
 pub struct GosHttpResponse {
     pub status: i64,
     pub body: SyncRawPtr<c_char>,
@@ -206,6 +213,20 @@ pub struct GosHttpResponse {
     pub content_type: std::borrow::Cow<'static, str>,
     /// Stream-registry handle for streamed bodies; -1 = buffered.
     pub stream_handle: i64,
+}
+
+impl Drop for GosHttpResponse {
+    fn drop(&mut self) {
+        // SAFETY: `body` is null or the string this response owns.
+        unsafe { crate::c_abi::string::gos_rt_str_free(self.body.as_ptr()) };
+    }
+}
+
+super::rc::managed_handle!(GosHttpResponse);
+
+/// Allocates `response` as a counted handle holding the caller's one share.
+pub(crate) fn response_handle(response: GosHttpResponse) -> *mut GosHttpResponse {
+    super::rc::alloc_managed(response)
 }
 
 #[unsafe(no_mangle)]
@@ -415,6 +436,7 @@ pub unsafe extern "C" fn gos_rt_http_request_new(
             agent: None,
             peer: text(peer),
             context_site: None,
+            upgrade: None,
             context: 0,
         };
         Box::into_raw(Box::new(request))
@@ -451,6 +473,7 @@ unsafe fn client_pending_request(
         agent,
         peer: String::new(),
         context_site: None,
+        upgrade: None,
         context: 0,
     }))
 }
@@ -654,6 +677,7 @@ pub unsafe extern "C" fn gos_rt_http_request_send(req: *mut GosHttpRequest) -> i
             agent,
             peer: _,
             context_site: _,
+            upgrade: _,
             context: _,
             // SAFETY: `req` is non-null (checked above), the pending request a verb shim boxed, which
             // `send` consumes (C-ABI contract).
@@ -897,25 +921,18 @@ unsafe fn gos_response_own_body(body: *const c_char) -> *mut c_char {
     }
 }
 
-/// Reclaims a response box and the body copy it owns.
-///
-/// The unique reclaim site for a `http::Response` value: the server calls it
-/// through `drop_handler_result` once a handler's answer has been written, and
-/// compiled code calls it directly for a response that never leaves the frame
-/// that built it. Null is a no-op, so a response moved out is reclaimed once,
-/// by whoever ends up holding it.
+/// Gives back a share of a response; the last share drops it and the body
+/// it owns. The server gives back a handler's answer through
+/// `drop_handler_result` once it is written. Null is a no-op.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_http_response_free(response: *mut GosHttpResponse) {
     ffi_entry!({
         if response.is_null() {
             return;
         }
-        // SAFETY: `response` is non-null (checked above), and its `body` is null or the string it
-        // owns, which `gos_rt_str_free` accepts.
-        unsafe { crate::c_abi::string::gos_rt_str_free((*response).body.as_ptr()) };
-        // SAFETY: `response` is non-null (checked above), a response box this call reclaims
-        // (C-ABI contract).
-        drop(unsafe { Box::from_raw(response) });
+        // SAFETY: `response` is a counted handle holding the share this call gives
+        // back (C-ABI contract).
+        unsafe { super::rc::gos_rt_rc_release(response.cast()) };
     });
 }
 
@@ -936,7 +953,7 @@ pub unsafe extern "C" fn gos_rt_http_response_text_new(
         // using the response pointer. Switching to Box::into_raw +
         // Box::from_raw makes ownership explicit - `drop_handler_result`
         // is the unique reclaim site.
-        Box::into_raw(Box::new(GosHttpResponse {
+        crate::c_abi::http_client::response_handle(GosHttpResponse {
             status,
             // SAFETY: `body` is this shim's argument, as `gos_response_own_body` requires (C-ABI
             // contract).
@@ -945,7 +962,7 @@ pub unsafe extern "C" fn gos_rt_http_response_text_new(
             body_bytes: None,
             content_type: std::borrow::Cow::Borrowed("text/plain; charset=utf-8"),
             stream_handle: -1,
-        }))
+        })
     })
 }
 
@@ -957,7 +974,7 @@ pub unsafe extern "C" fn gos_rt_http_response_json_new(
     body: *const c_char,
 ) -> *mut GosHttpResponse {
     ffi_entry!({
-        Box::into_raw(Box::new(GosHttpResponse {
+        crate::c_abi::http_client::response_handle(GosHttpResponse {
             status,
             // SAFETY: `body` is this shim's argument, as `gos_response_own_body` requires (C-ABI
             // contract).
@@ -966,7 +983,7 @@ pub unsafe extern "C" fn gos_rt_http_response_json_new(
             body_bytes: None,
             content_type: std::borrow::Cow::Borrowed("application/json"),
             stream_handle: -1,
-        }))
+        })
     })
 }
 
@@ -995,14 +1012,14 @@ pub unsafe extern "C" fn gos_rt_http_response_stream_new(
             // SAFETY: `content_type` is a String argument from compiled code, null or a live string body for the whole call.
             unsafe { crate::c_abi::gos_str_arg_string(content_type) }
         };
-        Box::into_raw(Box::new(GosHttpResponse {
+        crate::c_abi::http_client::response_handle(GosHttpResponse {
             status,
             body: SyncRawPtr::new(std::ptr::null_mut()),
             headers: Vec::new(),
             body_bytes: None,
             content_type: std::borrow::Cow::Owned(ct),
             stream_handle: handle,
-        }))
+        })
     })
 }
 
@@ -1018,13 +1035,21 @@ pub unsafe extern "C" fn gos_rt_http_response_status(resp: *const GosHttpRespons
 }
 
 #[unsafe(no_mangle)]
+/// `resp.body`: a share of the body string, which the caller owns and gives
+/// back, as every string a runtime accessor answers is.
 pub unsafe extern "C" fn gos_rt_http_response_body(resp: *const GosHttpResponse) -> *mut c_char {
     ffi_entry!({
         if resp.is_null() {
             return alloc_cstring(b"");
         }
         // SAFETY: `resp` is a handle from compiled code, checked non-null above and live for the whole call.
-        unsafe { (*resp).body.as_ptr() }
+        let body = unsafe { (*resp).body.as_ptr() };
+        if body.is_null() {
+            return alloc_cstring(b"");
+        }
+        // SAFETY: a live response's non-null `body` is the string it owns.
+        unsafe { crate::c_abi::string::gos_rt_str_retain(body) };
+        body
     })
 }
 
@@ -1095,6 +1120,278 @@ pub unsafe extern "C" fn gos_rt_http_response_content_type(
         // SAFETY: `resp` is non-null (checked above) and live for the call (C-ABI contract).
         alloc_cstring(unsafe { &(*resp).content_type }.as_bytes())
     })
+}
+
+/// Reclaims a request box a program built (a literal or a field write's
+/// copy) once the frame that holds it is done with it. Null is a no-op, so a
+/// request moved out is reclaimed once, by whoever ends up holding it.
+///
+/// # Safety
+/// `req` is null or a request box no other holder reclaims.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_http_request_free(req: *mut GosHttpRequest) {
+    ffi_entry!({
+        if !req.is_null() {
+            // SAFETY: `req` is a request box this call reclaims (caller contract).
+            drop(unsafe { Box::from_raw(req) });
+        }
+    });
+}
+
+/// The path and the query of a request URL, split at its first `?`.
+fn split_request_url(url: &str) -> (&str, &str) {
+    url.split_once('?').unwrap_or((url, ""))
+}
+
+/// A request URL of `path` and `query`.
+fn join_request_url(path: &str, query: &str) -> String {
+    if query.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{query}")
+    }
+}
+
+/// `req.<field> = value` on a request a program holds: a copy of `req` with
+/// one field changed, which the assignment stores in place of the request it
+/// held, so another binding that shared `req` keeps the request it had. The
+/// field codes follow the order `http::Request` declares its fields in:
+/// `method`, `path`, `query`, `query_pairs`, `headers`, `body`, `raw_body`,
+/// `peer_addr`, `context`. A field that another one reads from follows it:
+/// `query_pairs` is the parsed `query`, and `body` the text of `raw_body`.
+///
+/// # Safety
+/// `req` is null or a live request; `value` is the field's value word: a
+/// string for a text field, a `Vec<(String, String)>` for `query_pairs` and
+/// `headers`, a `Vec<u8>` for `raw_body`, and a context handle for `context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_http_request_with_field(
+    req: *const GosHttpRequest,
+    field: i64,
+    value: i64,
+) -> *mut GosHttpRequest {
+    ffi_entry!({
+        let mut copy = if req.is_null() {
+            // SAFETY: empty arguments build an empty request.
+            unsafe {
+                *Box::from_raw(gos_rt_http_request_new(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                ))
+            }
+        } else {
+            // SAFETY: `req` is non-null and live (caller contract).
+            let source = unsafe { &*req };
+            GosHttpRequest {
+                method: source.method.clone(),
+                url: source.url.clone(),
+                headers: source.headers.clone(),
+                body: request_body_slice(source).to_vec(),
+                body_offset: 0,
+                params: source.params.clone(),
+                values: source.values.clone(),
+                agent: source.agent.clone(),
+                context: source.context,
+                peer: source.peer.clone(),
+                context_site: source.context_site.clone(),
+                upgrade: source.upgrade.clone(),
+            }
+        };
+        // SAFETY: the value word is the field's own (caller contract).
+        unsafe { set_request_field(&mut copy, field, value) };
+        Box::into_raw(Box::new(copy))
+    })
+}
+
+/// `req.<field> = value` through a reference: the request the reference
+/// names takes the field in place. Codes as for [`gos_rt_http_request_with_field`].
+///
+/// # Safety
+/// `req` is null or a live request no other value shares; `value` as for
+/// [`gos_rt_http_request_with_field`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_http_request_set_field(
+    req: *mut GosHttpRequest,
+    field: i64,
+    value: i64,
+) {
+    ffi_entry!({
+        if !req.is_null() {
+            // SAFETY: `req` is non-null and live, and `value` the field's own (caller contract).
+            unsafe { set_request_field(&mut *req, field, value) };
+        }
+    });
+}
+
+/// Sets field `field` of `request` to the value word `value`.
+///
+/// # Safety
+/// `value` is the value word of the field the code names.
+unsafe fn set_request_field(request: &mut GosHttpRequest, field: i64, value: i64) {
+    let text = || {
+        // SAFETY: a text field's value word is a string (caller contract).
+        unsafe { crate::c_abi::gos_str_arg_string(value as usize as *const c_char) }
+    };
+    let pairs = || {
+        // SAFETY: a pair field's value word is a `Vec<(String, String)>` (caller contract).
+        unsafe { string_pairs(value as usize as *const GosVec) }
+    };
+    match field {
+        0 => request.method = text(),
+        1 => {
+            let query = split_request_url(&request.url).1.to_string();
+            request.url = join_request_url(&text(), &query);
+        }
+        2 => {
+            let path = split_request_url(&request.url).0.to_string();
+            request.url = join_request_url(&path, &text());
+        }
+        3 => {
+            let path = split_request_url(&request.url).0.to_string();
+            let query = super::http_query::encode_query_pairs(&pairs());
+            request.url = join_request_url(&path, &query);
+        }
+        4 => request.headers = pairs(),
+        5 => {
+            request.body = text().into_bytes();
+            request.body_offset = 0;
+        }
+        6 => {
+            // SAFETY: `raw_body`'s value word is a `Vec<u8>` (caller contract).
+            request.body = unsafe { crate::c_abi::vec::vec_bytes(value as usize as *const GosVec) };
+            request.body_offset = 0;
+        }
+        7 => request.peer = text(),
+        8 => request.context = value as usize,
+        _ => {}
+    }
+}
+
+/// `resp.<field> = value` on a response a program holds, as
+/// [`gos_rt_http_request_with_field`] for a request. The field codes follow
+/// the order `http::Response` declares its fields in: `status`, `body`,
+/// `raw_bytes`, `content_type`, `location`, `headers`. `body` is the text of
+/// `raw_bytes`, and `location` the `Location` header.
+///
+/// # Safety
+/// `resp` is null or a live response; `value` is the field's value word: an
+/// integer for `status`, a string for a text field, a `Vec<u8>` for
+/// `raw_bytes`, and a `Vec<(String, String)>` for `headers`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_http_response_with_field(
+    resp: *const GosHttpResponse,
+    field: i64,
+    value: i64,
+) -> *mut GosHttpResponse {
+    ffi_entry!({
+        // SAFETY: `resp` is null or live (caller contract).
+        let mut copy = unsafe { response_copy(resp) };
+        // SAFETY: the value word is the field's own (caller contract).
+        unsafe { set_response_field(&mut copy, field, value) };
+        response_handle(copy)
+    })
+}
+
+/// A response of its own with the fields of `resp`, or an empty `200` for
+/// null.
+///
+/// # Safety
+/// `resp` is null or a live response.
+unsafe fn response_copy(resp: *const GosHttpResponse) -> GosHttpResponse {
+    if resp.is_null() {
+        return GosHttpResponse {
+            status: 200,
+            body: SyncRawPtr::new(alloc_cstring(b"")),
+            headers: Vec::new(),
+            body_bytes: None,
+            content_type: std::borrow::Cow::Borrowed(""),
+            stream_handle: -1,
+        };
+    }
+    // SAFETY: `resp` is non-null and live (this function's contract).
+    let source = unsafe { &*resp };
+    let body_ptr = source.body.as_ptr();
+    let body = if body_ptr.is_null() {
+        alloc_cstring(b"")
+    } else {
+        // SAFETY: a non-null body is a live string the response keeps.
+        alloc_cstring(unsafe { crate::c_abi::gos_str_arg_bytes(body_ptr) })
+    };
+    GosHttpResponse {
+        status: source.status,
+        body: SyncRawPtr::new(body),
+        headers: source.headers.clone(),
+        body_bytes: source.body_bytes.clone(),
+        content_type: source.content_type.clone(),
+        stream_handle: source.stream_handle,
+    }
+}
+
+/// `resp.<field> = value` through a reference: the response the reference
+/// names takes the field in place. Codes as for [`gos_rt_http_response_with_field`].
+///
+/// # Safety
+/// `resp` is null or a live response no other value shares; `value` as for
+/// [`gos_rt_http_response_with_field`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_http_response_set_field(
+    resp: *mut GosHttpResponse,
+    field: i64,
+    value: i64,
+) {
+    ffi_entry!({
+        if !resp.is_null() {
+            // SAFETY: `resp` is non-null and live, and `value` the field's own (caller contract).
+            unsafe { set_response_field(&mut *resp, field, value) };
+        }
+    });
+}
+
+/// Sets field `field` of `response` to the value word `value`.
+///
+/// # Safety
+/// `value` is the value word of the field the code names.
+unsafe fn set_response_field(response: &mut GosHttpResponse, field: i64, value: i64) {
+    let text = || {
+        // SAFETY: a text field's value word is a string (caller contract).
+        unsafe { crate::c_abi::gos_str_arg_string(value as usize as *const c_char) }
+    };
+    // The response owns its body string, which a new body replaces.
+    let replace_body = |response: &mut GosHttpResponse, body: &[u8]| {
+        // SAFETY: `body` is null or the string the response owns.
+        unsafe { crate::c_abi::string::gos_rt_str_free(response.body.as_ptr()) };
+        response.body = SyncRawPtr::new(alloc_cstring(body));
+    };
+    match field {
+        0 => response.status = value,
+        1 => {
+            replace_body(response, text().as_bytes());
+            response.body_bytes = None;
+        }
+        2 => {
+            // SAFETY: `raw_bytes`'s value word is a `Vec<u8>` (caller contract).
+            let bytes = unsafe { crate::c_abi::vec::vec_bytes(value as usize as *const GosVec) };
+            replace_body(response, String::from_utf8_lossy(&bytes).as_bytes());
+            response.body_bytes = Some(bytes);
+        }
+        3 => response.content_type = std::borrow::Cow::Owned(text()),
+        4 => {
+            response
+                .headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case("location"));
+            response.headers.push(("location".to_string(), text()));
+        }
+        5 => {
+            // SAFETY: `headers`'s value word is a `Vec<(String, String)>` (caller contract).
+            response.headers = unsafe { string_pairs(value as usize as *const GosVec) };
+        }
+        _ => {}
+    }
 }
 
 /// Returns the response's `Location` header (`r.location`); empty
@@ -1259,12 +1556,9 @@ pub unsafe extern "C" fn gos_rt_http_response_set_header(
     });
 }
 
-/// Chainable header attach for `resp.with_header(name, value)`.
-/// Replace-then-push (same semantics as
-/// [`gos_rt_http_response_set_header`]): a prior header with the
-/// same case-insensitive name is removed, then the new pair is
-/// appended. Returns `resp` itself - no new allocation - so chains
-/// keep mutating the single boxed response the constructor minted.
+/// `resp.with_header(name, value)`: a response of its own with the header
+/// set, replacing a prior header of the same case-insensitive name as
+/// [`gos_rt_http_response_set_header`] does. `resp` is left as it was.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_http_response_with_header(
     resp: *mut GosHttpResponse,
@@ -1272,10 +1566,12 @@ pub unsafe extern "C" fn gos_rt_http_response_with_header(
     value: *const c_char,
 ) -> *mut GosHttpResponse {
     ffi_entry!({
-        // SAFETY: `resp`, `name`, `value` are this shim's arguments, live for the call (C-ABI
-        // contract) or null, which `gos_rt_http_response_set_header` accepts.
-        unsafe { gos_rt_http_response_set_header(resp, name, value) };
-        resp
+        // SAFETY: `resp` is null or live (C-ABI contract).
+        let copy = response_handle(unsafe { response_copy(resp) });
+        // SAFETY: `copy` is the live response just built, and `name` and `value` are this
+        // shim's arguments, live for the call or null, which `set_header` accepts.
+        unsafe { gos_rt_http_response_set_header(copy, name, value) };
+        copy
     })
 }
 
@@ -1586,14 +1882,16 @@ fn http_response_with_agent(
     let response = crate::sched_global::run_blocking("http-client", move || {
         run_buffered_request(&label, &method, &url, body, &headers, &agent)
     })??;
-    Ok(Box::into_raw(Box::new(GosHttpResponse {
-        status: response.status,
-        body: SyncRawPtr::new(alloc_cstring(response.body.as_slice())),
-        headers: response.headers,
-        body_bytes: Some(response.body),
-        content_type: response.content_type.into(),
-        stream_handle: -1,
-    })))
+    Ok(crate::c_abi::http_client::response_handle(
+        GosHttpResponse {
+            status: response.status,
+            body: SyncRawPtr::new(alloc_cstring(response.body.as_slice())),
+            headers: response.headers,
+            body_bytes: Some(response.body),
+            content_type: response.content_type.into(),
+            stream_handle: -1,
+        },
+    ))
 }
 
 /// Owned wire response transferred back from a scheduler blocking worker.
@@ -2498,7 +2796,7 @@ mod tests {
 
     #[test]
     fn response_headers_materialises_tuple_vec_of_cstring_pairs() {
-        let resp = Box::into_raw(Box::new(GosHttpResponse {
+        let resp = response_handle(GosHttpResponse {
             status: 200,
             body: SyncRawPtr::new(alloc_cstring(b"ok")),
             headers: vec![
@@ -2508,7 +2806,7 @@ mod tests {
             body_bytes: None,
             content_type: "text/plain".into(),
             stream_handle: -1,
-        }));
+        });
         // SAFETY: every pointer argument is a value this test built above and still holds live; a
         // null one is accepted by the callee.
         let v = unsafe { gos_rt_http_response_headers(resp) };
@@ -2551,12 +2849,8 @@ mod tests {
         // SAFETY: every pointer argument is a value this test built above and still holds live; a
         // null one is accepted by the callee.
         unsafe { crate::c_abi::map::gos_rt_vec_free(v) };
-        // SAFETY: the pointer is a box this test's constructor call answered, reclaimed once here
-        // and not used again.
-        let resp_box = unsafe { Box::from_raw(resp) };
-        // SAFETY: every pointer argument is a value this test built above and still holds live; a
-        // null one is accepted by the callee.
-        unsafe { crate::c_abi::string::gos_rt_str_free(resp_box.body.as_ptr()) };
+        // SAFETY: `resp` is a live response this test holds the one share of.
+        unsafe { gos_rt_http_response_free(resp) };
     }
 
     #[test]
@@ -2630,6 +2924,7 @@ mod tests {
             agent: None,
             peer: String::new(),
             context_site: None,
+            upgrade: None,
             context: 0,
         };
         // SAFETY: every pointer argument is a value this test built above and still holds live; a
@@ -2701,6 +2996,7 @@ mod tests {
             agent: None,
             peer: String::new(),
             context_site: None,
+            upgrade: None,
             context: 0,
         };
         let cases = [
@@ -2832,12 +3128,8 @@ mod tests {
     }
 
     fn free_response(resp: *mut GosHttpResponse) {
-        // SAFETY: the pointer is a box this test's constructor call answered, reclaimed once here
-        // and not used again.
-        let resp_box = unsafe { Box::from_raw(resp) };
-        // SAFETY: every pointer argument is a value this test built above and still holds live; a
-        // null one is accepted by the callee.
-        unsafe { crate::c_abi::string::gos_rt_str_free(resp_box.body.as_ptr()) };
+        // SAFETY: `resp` is a live response this test holds the one share of.
+        unsafe { gos_rt_http_response_free(resp) };
     }
 
     /// Opens a stream against a one-shot server and returns the
@@ -3096,7 +3388,7 @@ mod tests {
         );
         // SAFETY: the pointer is a box this test's constructor call answered, reclaimed once here
         // and not used again.
-        drop(unsafe { Box::from_raw(resp) });
+        unsafe { gos_rt_http_response_free(resp) };
         // SAFETY: every pointer argument is a value this test built above and still holds live; a
         // null one is accepted by the callee.
         unsafe { crate::c_abi::string::gos_rt_str_free((*blob.add(2)) as *mut c_char) };
@@ -3122,7 +3414,7 @@ mod tests {
         );
         // SAFETY: the pointer is a box this test's constructor call answered, reclaimed once here
         // and not used again.
-        drop(unsafe { Box::from_raw(resp) });
+        unsafe { gos_rt_http_response_free(resp) };
 
         let stale = [-7i64, 200, 0];
         // SAFETY: every pointer argument is a value this test built above and still holds live; a
@@ -3137,7 +3429,7 @@ mod tests {
         );
         // SAFETY: the pointer is a box this test's constructor call answered, reclaimed once here
         // and not used again.
-        drop(unsafe { Box::from_raw(resp) });
+        unsafe { gos_rt_http_response_free(resp) };
     }
 
     #[test]
@@ -3722,57 +4014,39 @@ mod tests {
     }
 
     #[test]
-    fn with_header_replaces_then_pushes_and_returns_same_pointer() {
+    fn with_header_answers_a_copy_and_leaves_the_receiver() {
+        let header = |name: &str, value: &str, resp: *mut GosHttpResponse| {
+            // SAFETY: `resp` is a live response this test holds, and the header
+            // strings are test strings live for the call.
+            unsafe {
+                gos_rt_http_response_with_header(
+                    resp,
+                    crate::c_abi::string::test_gos_str(name),
+                    crate::c_abi::string::test_gos_str(value),
+                )
+            }
+        };
         let resp =
-            // SAFETY: every pointer argument is a value this test built above and still holds
-            // live; a null one is accepted by the callee.
+            // SAFETY: the body is a test string live for the call.
             unsafe { gos_rt_http_response_text_new(201, crate::c_abi::string::test_gos_str("ok")) };
-        // SAFETY: every pointer argument is a value this test built above and still holds live; a
-        // null one is accepted by the callee.
-        let r1 = unsafe {
-            gos_rt_http_response_with_header(
-                resp,
-                crate::c_abi::string::test_gos_str("x-a"),
-                crate::c_abi::string::test_gos_str("1"),
-            )
-        };
-        // SAFETY: every pointer argument is a value this test built above and still holds live; a
-        // null one is accepted by the callee.
-        let r2 = unsafe {
-            gos_rt_http_response_with_header(
-                r1,
-                crate::c_abi::string::test_gos_str("X-A"),
-                crate::c_abi::string::test_gos_str("2"),
-            )
-        };
-        // SAFETY: every pointer argument is a value this test built above and still holds live; a
-        // null one is accepted by the callee.
-        let r3 = unsafe {
-            gos_rt_http_response_with_header(
-                r2,
-                crate::c_abi::string::test_gos_str("x-b"),
-                crate::c_abi::string::test_gos_str("3"),
-            )
-        };
-        assert_eq!(resp, r1, "chain must reuse the same allocation");
-        assert_eq!(resp, r2);
-        assert_eq!(resp, r3);
-        // SAFETY: every pointer argument is a value this test built above and still holds live; a
-        // null one is accepted by the callee.
-        let headers = unsafe { &(*resp).headers };
+        let r1 = header("x-a", "1", resp);
+        let r2 = header("X-A", "2", r1);
+        let r3 = header("x-b", "3", r2);
+        assert_ne!(resp, r1, "each attach answers a response of its own");
+        // SAFETY: every response is live until the frees below.
+        let (original, last) = unsafe { (&(*resp).headers, &(*r3).headers) };
+        assert!(original.is_empty(), "the receiver keeps its own headers");
         assert_eq!(
-            headers.as_slice(),
+            last.as_slice(),
             &[
                 ("X-A".to_string(), "2".to_string()),
                 ("x-b".to_string(), "3".to_string()),
             ],
             "same-name attach replaces (case-insensitive), new name appends"
         );
-        // SAFETY: the pointer is a box this test's constructor call answered, reclaimed once here
-        // and not used again.
-        let resp_box = unsafe { Box::from_raw(resp) };
-        // SAFETY: every pointer argument is a value this test built above and still holds live; a
-        // null one is accepted by the callee.
-        unsafe { crate::c_abi::string::gos_rt_str_free(resp_box.body.as_ptr()) };
+        for r in [resp, r1, r2, r3] {
+            // SAFETY: `r` is a live response this test holds the one share of.
+            unsafe { gos_rt_http_response_free(r) };
+        }
     }
 }

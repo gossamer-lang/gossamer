@@ -758,6 +758,8 @@ impl<'a> Builder<'a> {
             | "gos_rt_unix_listener_close"
             | "gos_rt_unix_stream_close"
             | "gos_rt_udp_close" => self.tcx.unit(),
+            // A response of its own, a counted handle the frame gives back.
+            "gos_rt_http_response_with_header" => self.response_adt_ty(),
             // A symbol the ABI declares as answering `I128` hands back the
             // two-word carrier, whose low word is the discriminant a `match`
             // over it reads. Typing the destination as the handle word every
@@ -1669,16 +1671,7 @@ impl<'a> Builder<'a> {
                 // and the map's drop releases the blob.
                 // `ensure_aggr_struct_meta` answers `None` on its own for a
                 // value with no owning children.
-                let value = *value;
-                let _ = self.ensure_aggr_struct_meta(value);
-                // An aggregate value with no owning children still needs a
-                // copy meta: it is what tags the map as holding blob values,
-                // so the entry takes the share the inserting frame gives back.
-                // A two-word carrier is boxed the same way.
-                if self.map_value_is_copied(value) || self.map_value_is_carrier(recv) {
-                    let _ = self.ensure_aggr_copy_meta(value);
-                }
-                self.ensure_map_carrier_box_meta(value);
+                self.ensure_map_value_metas(*value);
             }
         }
 

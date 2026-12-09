@@ -808,6 +808,24 @@ pub enum Op {
         /// Register holding the value new elements take.
         fill: Reg,
     },
+    /// `receiver.truncate(len)` - shortens the Vec in `receiver` in its own
+    /// storage via `Arc::make_mut`, so a call that keeps every element costs
+    /// nothing rather than a copy of the vector.
+    VecTruncate {
+        /// Register holding the Vec, mutated in place.
+        receiver: Reg,
+        /// Register holding the length to keep.
+        len: Reg,
+    },
+    /// `receiver.extend(items)` / `extend_from_slice(items)` - appends to the
+    /// Vec in `receiver` in its own storage via `Arc::make_mut`, so growing a
+    /// vector a slice at a time costs the elements added.
+    VecExtend {
+        /// Register holding the Vec, mutated in place.
+        receiver: Reg,
+        /// Register holding the sequence whose elements are appended.
+        items: Reg,
+    },
     /// `place += rhs` for a `String` place - in-place append. Grows
     /// the receiver register's `String` via `Arc::make_mut` +
     /// `push_str`, retaining spare capacity for amortized O(1)
@@ -1883,6 +1901,26 @@ pub enum WideOp {
         len: Reg,
         /// Register holding the value new elements take.
         fill: Reg,
+    },
+    /// `root.path.truncate(len)` for a Vec reached through `path`, shortened
+    /// in its own storage for the same reason as [`Self::PlaceSet`].
+    PlaceVecTruncate {
+        /// Register holding the root local.
+        root: Reg,
+        /// The steps from the root to the Vec.
+        path: Box<[PlaceStep]>,
+        /// Register holding the length to keep.
+        len: Reg,
+    },
+    /// `root.path.extend(items)` for a Vec reached through `path`, grown in
+    /// its own storage for the same reason as [`Self::PlaceSet`].
+    PlaceVecExtend {
+        /// Register holding the root local.
+        root: Reg,
+        /// The steps from the root to the Vec.
+        path: Box<[PlaceStep]>,
+        /// Register holding the sequence whose elements are appended.
+        items: Reg,
     },
     /// `root.path.push(value)` for a Vec reached through `path`, grown in its
     /// own storage for the same reason as [`Self::PlaceSet`].

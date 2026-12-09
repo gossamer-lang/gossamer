@@ -19,17 +19,22 @@ pub(crate) enum NotNative {
     Unavailable(String),
 }
 
-/// Where `gos run` keeps the builds of `entry`: the project's `.gos-cache`,
-/// or for a file outside any project a directory of the user cache named
-/// for the file.
+/// Where `gos run` keeps the builds of `entry`.
 fn build_dir(entry: &Path) -> PathBuf {
+    cache_dir(entry, "run")
+}
+
+/// Where a command's builds of `entry` go, under `kind` (`run`, `test`): the
+/// project's `.gos-cache`, or for a file outside any project a directory of
+/// the user cache named for the file.
+pub(crate) fn cache_dir(entry: &Path, kind: &str) -> PathBuf {
     if let Some(root) = crate::paths::project_root_for_entry(entry) {
-        return root.join(".gos-cache").join("run");
+        return root.join(".gos-cache").join(kind);
     }
     let absolute = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
     let name = gossamer_pkg::sha256::hex(absolute.to_string_lossy().as_bytes());
     gossamer_driver::user_cache_root()
-        .join("run")
+        .join(kind)
         .join(&name[..32])
 }
 

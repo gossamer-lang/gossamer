@@ -2347,7 +2347,7 @@ impl<'tcx> FnBuilder<'tcx> {
         // order, which only the copy described by its static type can say.
         if (source_is_set || source_is_map)
             && let Some(desc) =
-                crate::value::ordering_descriptor(self.tcx, self.static_ty(source_expr))
+                crate::value::keyed_walk_descriptor(self.tcx, self.static_ty(source_expr))
         {
             let dst = self.alloc_reg();
             let desc_idx = self.const_idx(

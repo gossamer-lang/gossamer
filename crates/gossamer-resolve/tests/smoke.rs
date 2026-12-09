@@ -700,3 +700,33 @@ fn a_grouped_import_from_a_module_of_the_file_binds_its_items() {
     let (_resolutions, diags) = resolve_source_file(&sf);
     assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
 }
+
+#[test]
+fn a_json_value_constructor_is_not_a_program_enum_variant() {
+    let source = "use std::encoding::json\nmod dep {\n    pub mod value {\n        pub enum Value {\n            Int(i64)\n        }\n    }\n}\nfn main() {\n    let v = json::Value::Int(3)\n}\n";
+    let sf = parse(source);
+    let (resolutions, _diags) = resolve_source_file(&sf);
+    let mut found = Vec::new();
+    for item in &sf.items {
+        if let gossamer_ast::ItemKind::Fn(f) = &item.kind
+            && let Some(body) = &f.body
+            && let gossamer_ast::ExprKind::Block(block) = &body.kind
+        {
+            for stmt in &block.stmts {
+                if let gossamer_ast::StmtKind::Let {
+                    init: Some(init), ..
+                } = &stmt.kind
+                    && let gossamer_ast::ExprKind::Call { callee, .. } = &init.kind
+                {
+                    found.push(resolutions.get(callee.id));
+                }
+            }
+        }
+    }
+    assert_eq!(found.len(), 1);
+    assert!(
+        !matches!(found[0], Some(Resolution::Def { .. })),
+        "json::Value::Int bound to a program item: {:?}",
+        found[0]
+    );
+}

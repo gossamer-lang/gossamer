@@ -115,10 +115,25 @@ fn named_serde_symbols(parsed: &SourceFile) -> HashSet<String> {
     } else {
         parsed
     };
-    let calls = collect_serde_turbofish_calls(tree);
+    let mut calls = collect_serde_turbofish_calls(tree);
     if calls.is_empty() {
         return HashSet::new();
     }
+    // A generic helper codes its type parameter in the copies its call sites
+    // specialize, each naming a concrete type that needs its codec.
+    let specialized;
+    let tree = if calls
+        .iter()
+        .any(|(_, target, ..)| matches!(target, SerdeCallTarget::TypeParameter(_)))
+    {
+        let mut copy = tree.clone();
+        specialize_inline_for_generics(&mut copy);
+        calls = collect_serde_turbofish_calls(&copy);
+        specialized = copy;
+        &specialized
+    } else {
+        tree
+    };
     let symbols = serde_symbol_index(tree);
     calls
         .into_iter()
