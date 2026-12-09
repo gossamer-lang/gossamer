@@ -309,11 +309,39 @@ pub(super) fn source_outlives_store(
                 .iter()
                 .any(|s| matches!(s, Projection::Deref))
                 || reference_ty(tcx, body.locals[place.local.0 as usize].ty);
-            if through_reference {
+            // A vector parameter is the caller's value, lent for the call, so an
+            // element read out of it is the caller's too.
+            let parameter = place.projection.is_empty()
+                && (1..=body.arity as usize).contains(&(place.local.0 as usize));
+            if through_reference || parameter || container_belongs_elsewhere(body, tcx, &place) {
                 return true;
             }
             !ret && (chain_read() || read_after(body, place.local, block, stmt))
         }
+    }
+}
+
+/// Whether `place`, a vector a stored element was read out of, is a local
+/// holding a vector something outside the frame keeps: one copied out of a
+/// referent's or a parameter's field, or out of a closure's capture. The
+/// element is that owner's, and outlives every use the frame makes of the
+/// local.
+fn container_belongs_elsewhere(body: &Body, tcx: &gossamer_types::TyCtxt, place: &Place) -> bool {
+    if !place.projection.is_empty() || (1..=body.arity as usize).contains(&(place.local.0 as usize))
+    {
+        return false;
+    }
+    match stored_origin(body, tcx, place.local) {
+        (StoredOrigin::Captured, ..) => true,
+        (StoredOrigin::Place, _, Some(source)) => {
+            source
+                .projection
+                .iter()
+                .any(|s| matches!(s, Projection::Deref))
+                || reference_ty(tcx, body.locals[source.local.0 as usize].ty)
+                || (1..=body.arity as usize).contains(&(source.local.0 as usize))
+        }
+        _ => false,
     }
 }
 

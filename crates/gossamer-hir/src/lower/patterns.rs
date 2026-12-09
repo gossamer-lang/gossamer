@@ -215,7 +215,8 @@ impl Lowerer<'_> {
         let nominal = nominal
             || matches!(self.tcx.kind_of(matched_ty), gossamer_types::TyKind::Adt { def, .. }
                 if self.tcx.enum_variant_names(*def).is_some_and(|names| names.contains(&name.name)));
-        match self.const_literals.get(name.name.as_str()) {
+        let const_def = self.pattern_const_def(node, path);
+        match const_def.and_then(|def| self.const_literals.get(&def)) {
             Some(lit) if !nominal && !self.ctor_arity.contains_key(name.name.as_str()) => {
                 HirPatKind::Literal(lit.clone())
             }
@@ -224,6 +225,44 @@ impl Lowerer<'_> {
                 fields: Vec::new(),
             },
         }
+    }
+
+    /// The `const` a path pattern names, through its resolution: a whole
+    /// path the resolver bound, a `use`-imported name, or a path whose head
+    /// is a module, where the rest of the path is read under that module.
+    fn pattern_const_def(
+        &self,
+        node: NodeId,
+        path: &gossamer_ast::TypePath,
+    ) -> Option<gossamer_resolve::DefId> {
+        let (head, kind) = match self.resolutions.get(node)? {
+            Resolution::Def { def, kind } => (def, Some(kind)),
+            Resolution::Import { .. } => (self.resolutions.import_def(node)?, None),
+            _ => return None,
+        };
+        if path.segments.len() == 1 || kind == Some(gossamer_resolve::DefKind::Const) {
+            return Some(head);
+        }
+        let head_path = self.resolutions.path_of(head)?;
+        let names: Vec<&str> = path.segments.iter().map(|s| s.name.name.as_str()).collect();
+        // The head may be spelled through an alias (`use "id" as db`), in
+        // which case the first segment is the one the resolution stands for.
+        let below = match head_path.last() {
+            Some(module) => names
+                .iter()
+                .rposition(|n| *n == module.as_str())
+                .map_or(1, |i| i + 1),
+            None => names
+                .iter()
+                .take_while(|n| matches!(**n, "crate" | "root"))
+                .count(),
+        };
+        let mut full = head_path.to_vec();
+        full.extend(names[below..].iter().map(|n| (*n).to_string()));
+        self.const_literals
+            .keys()
+            .copied()
+            .find(|def| self.resolutions.path_of(*def) == Some(full.as_slice()))
     }
 
     /// Lowers a braced struct pattern, naming it by its promoted module path when it has one.

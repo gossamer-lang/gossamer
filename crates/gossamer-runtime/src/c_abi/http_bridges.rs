@@ -614,14 +614,14 @@ pub unsafe extern "C-unwind" fn gos_rt_router_serve(
 }
 
 fn router_404_result() -> i128 {
-    let resp = Box::into_raw(Box::new(GosHttpResponse {
+    let resp = crate::c_abi::http_client::response_handle(GosHttpResponse {
         status: 404,
         body: SyncRawPtr::new(alloc_cstring(b"not found")),
         headers: Vec::new(),
         body_bytes: None,
         content_type: "text/plain; charset=utf-8".into(),
         stream_handle: -1,
-    }));
+    });
     crate::c_abi::result::pack_result(0, resp as i64)
 }
 
@@ -907,27 +907,27 @@ pub unsafe extern "C" fn gos_rt_file_server_serve(
             StaticResolution::Forbidden => {
                 return crate::c_abi::result::pack_result(
                     0,
-                    Box::into_raw(Box::new(GosHttpResponse {
+                    crate::c_abi::http_client::response_handle(GosHttpResponse {
                         status: 403,
                         body: SyncRawPtr::new(alloc_cstring(b"forbidden")),
                         headers: Vec::new(),
                         body_bytes: None,
                         content_type: "text/plain; charset=utf-8".into(),
                         stream_handle: -1,
-                    })) as i64,
+                    }) as i64,
                 );
             }
             StaticResolution::Redirect => {
                 return crate::c_abi::result::pack_result(
                     0,
-                    Box::into_raw(Box::new(GosHttpResponse {
+                    crate::c_abi::http_client::response_handle(GosHttpResponse {
                         status: 301,
                         body: SyncRawPtr::new(alloc_cstring(b"")),
                         headers: vec![("location".to_string(), format!("{path}/"))],
                         body_bytes: None,
                         content_type: "text/plain; charset=utf-8".into(),
                         stream_handle: -1,
-                    })) as i64,
+                    }) as i64,
                 );
             }
             StaticResolution::NotFound => return router_404_result(),
@@ -984,14 +984,14 @@ pub unsafe extern "C" fn gos_rt_file_server_serve(
                 let body_cstr = alloc_cstring(&body);
                 crate::c_abi::result::pack_result(
                     0,
-                    Box::into_raw(Box::new(GosHttpResponse {
+                    crate::c_abi::http_client::response_handle(GosHttpResponse {
                         status,
                         body: SyncRawPtr::new(body_cstr),
                         headers,
                         body_bytes: Some(body),
                         content_type: content_type.into(),
                         stream_handle: -1,
-                    })) as i64,
+                    }) as i64,
                 )
             }
             Err(_) => router_404_result(),
@@ -1019,14 +1019,14 @@ pub unsafe extern "C" fn gos_rt_static_serve_file(path: *const c_char) -> i128 {
                 let body_cstr = alloc_cstring(&bytes);
                 crate::c_abi::result::pack_result(
                     0,
-                    Box::into_raw(Box::new(GosHttpResponse {
+                    crate::c_abi::http_client::response_handle(GosHttpResponse {
                         status: 200,
                         body: SyncRawPtr::new(body_cstr),
                         headers: vec![("content-type".to_string(), mime.to_string())],
                         body_bytes: Some(bytes),
                         content_type: mime.into(),
                         stream_handle: -1,
-                    })) as i64,
+                    }) as i64,
                 )
             }
             Err(e) => {

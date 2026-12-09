@@ -869,7 +869,7 @@ impl<'a> Builder<'a> {
                 let elem = match self.tcx.kind_of(flat) {
                     TyKind::HashMap { value, .. } => {
                         let value = *value;
-                        if self.struct_name_of(value).is_some() {
+                        if self.map_value_is_boxed_aggregate(value) {
                             self.tcx.intern(TyKind::Ref {
                                 mutability: gossamer_types::Mutbl::Not,
                                 inner: value,
@@ -1086,8 +1086,6 @@ impl<'a> Builder<'a> {
             | "gos_rt_fs_write"
             | "gos_rt_fs_create_dir_all"
             | "gos_rt_bufio_scanner_scan"
-            | "gos_rt_testing_check"
-            | "gos_rt_testing_check_eq_i64"
             | "gos_rt_str_is_empty"
             | "gos_rt_len_is_zero" => self.tcx.bool_ty(),
             // `p.captures(text)` answers `Option<Vec<Option<String>>>` and
@@ -1258,13 +1256,100 @@ impl<'a> Builder<'a> {
         {
             return Some(self.emit_scalar_from_word(dest, value_ty, span));
         }
+        if matches!(sym, "gos_rt_map_values_vec" | "gos_rt_map_values_vec_u64")
+            && let Some((_, value_ty)) = self.hash_map_kv_tys(receiver_ty)
+            && self.map_value_is_boxed_aggregate(value_ty)
+        {
+            return Some(self.unbox_map_values(dest, value_ty, span));
+        }
         Some(dest)
+    }
+
+    /// Whether a map keeps a value of type `value` in a box of its own, so the
+    /// word it stores is the box's address: a struct, a tuple, a fixed array,
+    /// or an enum stored by value, which every backend copies to the heap when
+    /// it is inserted. An enum kept as a counted node is stored as its word.
+    pub(crate) fn map_value_is_boxed_aggregate(&self, value: Ty) -> bool {
+        use gossamer_types::TyKind;
+        self.struct_name_of(value).is_some()
+            || self.tcx.is_flat_enum_ty(value)
+            || matches!(
+                self.tcx.kind_of(value),
+                TyKind::Tuple(_) | TyKind::Array { .. }
+            )
+    }
+
+    /// The `Vec<V>` a map's `values()` answers, built from `boxed`, the
+    /// addresses of the boxes the map keeps its `V` values in: each value is
+    /// copied out of its box and pushed as an element. `Vec<V>` is the type
+    /// every reader of `values()` sees, so its elements must be the values
+    /// themselves, not the boxes' addresses.
+    pub(crate) fn unbox_map_values(&mut self, boxed: Local, value_ty: Ty, span: Span) -> Local {
+        use gossamer_types::TyKind;
+        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+        let unit_ty = self.tcx.unit();
+        let len = self.emit_rt_call_local(
+            "gos_rt_vec_len",
+            vec![Operand::Copy(Place::local(boxed))],
+            i64_ty,
+            span,
+        );
+        let elem_bytes = self.fresh(i64_ty);
+        self.emit_assign(
+            Place::local(elem_bytes),
+            Rvalue::Use(Operand::Const(ConstValue::Int(i128::from(
+                self.elem_bytes_of(value_ty).max(1),
+            )))),
+            span,
+        );
+        let out_ty = self.tcx.intern(TyKind::Vec(value_ty));
+        let out = self.fresh(out_ty);
+        let next = self.new_block(span);
+        self.terminate(Terminator::Call {
+            callee: Operand::Const(ConstValue::Str("gos_rt_vec_with_capacity".to_string())),
+            args: vec![
+                Operand::Copy(Place::local(elem_bytes)),
+                Operand::Copy(Place::local(len)),
+            ],
+            destination: Place::local(out),
+            target: Some(next),
+        });
+        self.set_current(next);
+        self.emit_counted_loop(len, span, |b, index| {
+            // Each element is the address of the map's box; the value is
+            // copied out of it.
+            let value = b.fresh(value_ty);
+            b.emit_assign(
+                Place::local(value),
+                Rvalue::Use(Operand::Copy(Place {
+                    local: boxed,
+                    projection: vec![
+                        crate::ir::Projection::Index(index),
+                        crate::ir::Projection::Deref,
+                    ],
+                })),
+                span,
+            );
+            let pushed = b.fresh(unit_ty);
+            let after = b.new_block(span);
+            b.terminate(Terminator::Call {
+                callee: Operand::Const(ConstValue::Str("gos_rt_vec_push".to_string())),
+                args: vec![
+                    Operand::Copy(Place::local(out)),
+                    Operand::Copy(Place::local(value)),
+                ],
+                destination: Place::local(pushed),
+                target: Some(after),
+            });
+            b.set_current(after);
+        });
+        out
     }
 
     /// The scalar of type `ty` a map's value `word` holds: a float as the
     /// bits it was stored as, a `bool` as a nonzero word, any other integer
     /// or a `char` at its own width. Any other type is the word itself.
-    fn emit_scalar_from_word(&mut self, word: Local, ty: Ty, span: Span) -> Local {
+    pub(crate) fn emit_scalar_from_word(&mut self, word: Local, ty: Ty, span: Span) -> Local {
         use gossamer_types::{IntTy, TyKind};
         match self.tcx.kind_of(ty) {
             TyKind::Float(_) => self.emit_float_from_bits(word, ty, span),

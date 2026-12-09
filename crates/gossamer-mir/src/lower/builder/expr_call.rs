@@ -431,6 +431,17 @@ impl<'a> Builder<'a> {
                     return Some(local);
                 }
             }
+            // `websocket::upgrade(request, handler)` - the request leads, and
+            // the handler's `handle(&self, ws)` method is resolved as for
+            // `websocket::serve`.
+            if matches!(
+                joined.as_str(),
+                "websocket::upgrade" | "http::websocket::upgrade"
+            ) && let [request, handler] = args
+                && let Some(local) = self.lower_websocket_upgrade(request, handler, span)
+            {
+                return Some(local);
+            }
             // The injected `sql::register_native` hands the runtime the
             // closure that runs a driver's ops, so it crosses as the
             // `Fn(i64, i64) -> i64` environment the runtime calls.

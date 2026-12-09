@@ -5806,13 +5806,18 @@ fn mints_owned_error(name: &str) -> bool {
 
 /// Whether `name` answers a fresh counted runtime node - a channel, a join
 /// handle, a context or its done channel, a `std::sync` handle, a byte
-/// builder or buffer, a random generator, file open options, or an
-/// `io::MemoryStream` - whose one share the caller holds. An open-options setter
-/// answers its receiver with a share of its own.
+/// builder or buffer, a random generator, file open options, an
+/// `io::MemoryStream`, or an `http::Response` - whose one share the caller
+/// holds. An open-options setter answers its receiver with a share of its own.
 fn mints_owned_node(name: &str) -> bool {
     matches!(
         name,
         "gos_rt_chan_new"
+            | "gos_rt_http_response_text_new"
+            | "gos_rt_http_response_json_new"
+            | "gos_rt_http_response_stream_new"
+            | "gos_rt_http_response_with_header"
+            | "gos_rt_http_response_with_field"
             | "gos_rt_io_string_reader"
             | "gos_rt_io_buffer_writer"
             | "gos_rt_io_limit_reader"

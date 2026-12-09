@@ -576,7 +576,11 @@ Discover signatures with `hover` / `gos doc std::<module>`. Areas:
   encoding a value holding one answers `Err`. Encoding keeps
   declaration order (`sort: true` sorts) and answers a `Result`
   (`json::encode(v)?`); encode where the type is concrete, not over a type
-  parameter (GT0126). Errors name the path: `current.temp: expected f64,
+  parameter (GT0126). A free function may code its type parameters by
+  turbofish (`fn decode<T>(s: String) -> Result<T, errors::Error> {
+  json::decode::<T>(s) }`, `json::encode::<T>(v)`): each call names every
+  type, `decode::<User>(s)`, `convert::<Order, Receipt>(s, f)`, and runs a
+  copy made for them, across packages too. Errors name the path: `current.temp: expected f64,
   found string`. A repeated object key is an `Err` naming it, on
   `json::parse`, `decode`, and their YAML twins, unless
   `duplicate_keys: json::DuplicateKeys::UseFirst` (or `UseLast`) picks one. Untyped: `json::parse` + `get`/`at` (both `Option`) and
@@ -595,7 +599,8 @@ Discover signatures with `hover` / `gos doc std::<module>`. Areas:
   `lookup_cname` / `lookup_addr` for DNS records), `http` (client `http::get`, server `http::serve(addr,
   handler)`, `http::router`; HTTPS with mutual TLS, SNI, and live
   certificate reloads through `http::serve_tls_config(addr,
-  tls::ServerConfig::new(cert, key, client_ca: Some(ca))?, handler)`), `http::websocket`, `mime`, and
+  tls::ServerConfig::new(cert, key, client_ca: Some(ca))?, handler)`), `http::websocket` (`websocket::upgrade(r, handler)` inside an
+  `http::serve` handler turns that connection into a WebSocket), `mime`, and
   `text::template` / `html::template` (`Template::parse(src)?` then
   `t.render(value)?`, Go template syntax; a missing field is an `Err`;
   `html::template` escapes by context). HTML parsing into a tree,
@@ -671,9 +676,11 @@ mod tests {
 
 `assert(cond[, msg])` / `assert_eq(a, b[, msg])`. A test that records no
 assertion fails, unless it answers `Result` and reaches `Ok`. `gos test` also
-runs fenced code in `//` doc comments. Test a decoder against saved input by
-reading it in the test: `json::decode::<Weather>(fs::read_to_string(
-"testdata/london.json")?)?` inside a test that answers `Result`.
+runs fenced code in `//` doc comments; `gos test --native` runs the same tests
+from native executables, each unit's in one, as `gos build` makes them. Test
+a decoder against saved input by reading it in the test:
+`json::decode::<Weather>(fs::read_to_string("testdata/london.json")?)?` inside
+a test that answers `Result`.
 
 ## 13. Projects and the toolchain
 
@@ -681,9 +688,14 @@ reading it in the test: `json::decode::<Weather>(fs::read_to_string(
 project.toml    # [project] id/version/gossamer-version; [dependencies];
                 # [registries] default; [rust-bindings]
 src/main.gos    # binary entry (lib.gos for a library; dir/mod.gos = module)
+src/bin/x.gos   # a [[bin]] program beside the library (`[[bin]] name = "x"`)
 tests/          # integration tests
 ```
 
+- A package ships a library and commands together: `[lib] name = "kit"` and
+  one `[[bin]] name = "tool"` table per program (`src/bin/tool.gos`, or
+  `path = ".."`). A program writes `use kit`; `gos build` builds each into
+  `target/<profile>/<name>`, and `gos run --bin tool args` runs one.
 - Versions: `x.y.z` pins, `^x.y.z` accepts it or later. The entry file may
   hold top-level statements instead of `fn main`.
 - C functions through `unsafe extern "C" { fn strlen(s: [u8]) -> usize }`

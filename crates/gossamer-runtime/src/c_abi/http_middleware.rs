@@ -680,14 +680,14 @@ pub unsafe extern "C" fn gos_rt_middleware_new_kind(
 /// Packs `parts` as the `Ok(Response)` a handler would have returned, for
 /// a control that answers without running its inner handler.
 fn shed_response(parts: &ResponseParts) -> i128 {
-    let resp = Box::into_raw(Box::new(GosHttpResponse {
+    let resp = crate::c_abi::http_client::response_handle(GosHttpResponse {
         status: parts.status,
         body: SyncRawPtr::new(alloc_cstring(&parts.body)),
         headers: parts.headers.clone(),
         body_bytes: Some(parts.body.clone()),
         content_type: "text/plain; charset=utf-8".into(),
         stream_handle: -1,
-    }));
+    });
     crate::c_abi::result::pack_result(0, resp as i64)
 }
 
@@ -801,7 +801,12 @@ pub unsafe extern "C-unwind" fn gos_rt_middleware_serve(
         apply_with_request(m.kind, &m.config, &mut parts, accepts_gzip);
         response.status = parts.status;
         response.headers = parts.headers;
-        response.body = SyncRawPtr::new(alloc_cstring(&parts.body));
+        let replaced = std::mem::replace(
+            &mut response.body,
+            SyncRawPtr::new(alloc_cstring(&parts.body)),
+        );
+        // SAFETY: `replaced` is null or the body string the response owned.
+        unsafe { crate::c_abi::string::gos_rt_str_free(replaced.as_ptr()) };
         response.body_bytes = Some(parts.body);
         inner_result
     })

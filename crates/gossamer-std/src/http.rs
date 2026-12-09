@@ -207,6 +207,10 @@ pub struct Request {
     /// behind a proxy resolves the forwarded chain against its own
     /// trusted-proxy list.
     pub peer_addr: String,
+    /// The upgrade slot of the HTTP/1 connection the server read this
+    /// request from, which `websocket::upgrade` offers the connection's
+    /// takeover into; `None` for a request no server can hand over.
+    pub upgrade: Option<gossamer_runtime::ws_upgrade::UpgradeSlot>,
 }
 
 impl Request {
@@ -1449,6 +1453,8 @@ pub mod server {
         let active_cancel: ActiveCancel = Arc::new(parking_lot::Mutex::new(None));
         let (watcher_phase_tx, watcher) =
             spawn_connection_watcher(&config, &active_cancel, watch_socket);
+        let upgrade_slot = gossamer_runtime::ws_upgrade::UpgradeSlot::new();
+        let mut takeover = None;
 
         loop {
             // Drop the connection promptly when shutdown trips.
@@ -1469,6 +1475,8 @@ pub mod server {
             match read_request(&mut reader, &config) {
                 Ok(Some((mut request, http10, client_close, cancel))) => {
                     request.peer_addr.clone_from(&peer_addr);
+                    drop(upgrade_slot.take());
+                    request.upgrade = Some(upgrade_slot.clone());
                     *active_cancel.lock() = Some(cancel);
                     let _ = watcher_phase_tx.send(RequestPhase::Running);
                     let (resp_tx, resp_rx) = std::sync::mpsc::channel::<Response>();
@@ -1492,6 +1500,7 @@ pub mod server {
                             if let Some(t) = config.effective_write_timeout() {
                                 let _ = reader.get_mut().set_write_timeout(Some(t));
                             }
+                            let offer = upgrade_slot.take();
                             if let Err(err) = write_response(
                                 reader.get_mut(),
                                 &mut response,
@@ -1500,6 +1509,10 @@ pub mod server {
                                 if !is_ignorable(&err) {
                                     eprintln!("http: write error: {err}");
                                 }
+                                break;
+                            }
+                            if response.status.as_u16() == 101 && offer.is_some() {
+                                takeover = offer;
                                 break;
                             }
                             if !keep_alive {
@@ -1529,6 +1542,18 @@ pub mod server {
         drop(watcher_phase_tx);
         if let Ok(w) = watcher {
             let _ = w.join();
+        }
+        if let Some(takeover) = takeover {
+            // The connection now speaks the upgraded protocol, and waits on
+            // its peer for as long as that protocol has nothing to say.
+            let pending = reader.buffer().to_vec();
+            let stream = reader.into_inner();
+            let _ = stream.set_read_timeout(None);
+            takeover(gossamer_runtime::ws_upgrade::Transport::new(
+                pending,
+                Box::new(stream),
+            ));
+            return;
         }
         let _ = reader.get_mut().shutdown(Shutdown::Both);
     }
@@ -1924,6 +1949,7 @@ pub mod server {
                 context: ctx,
                 trailers: None,
                 peer_addr: String::new(),
+                upgrade: None,
             },
             head.http10,
             client_close,
@@ -2244,6 +2270,8 @@ pub mod server {
         };
         let mut tls = rustls::StreamOwned::new(conn, stream);
 
+        let upgrade_slot = gossamer_runtime::ws_upgrade::UpgradeSlot::new();
+        let mut takeover = None;
         let mut reader = BufReader::new(&mut tls);
         loop {
             let header_deadline = config
@@ -2265,6 +2293,8 @@ pub mod server {
             match req_outcome {
                 Ok(Some((mut request, http10, client_close, cancel))) => {
                     request.peer_addr.clone_from(&peer_addr);
+                    drop(upgrade_slot.take());
+                    request.upgrade = Some(upgrade_slot.clone());
                     let (resp_tx, resp_rx) = std::sync::mpsc::channel::<Response>();
                     if dispatch_tx.send((request, resp_tx)).is_err() {
                         drop(cancel);
@@ -2277,6 +2307,7 @@ pub mod server {
                             let handler_close = wants_close(&response.headers);
                             let keep_alive = !client_close && !handler_close;
                             announce_connection(&mut response, http10, keep_alive);
+                            let offer = upgrade_slot.take();
                             if write_response_generic(
                                 reader.get_mut(),
                                 &mut response,
@@ -2284,6 +2315,10 @@ pub mod server {
                             )
                             .is_err()
                             {
+                                break;
+                            }
+                            if response.status.as_u16() == 101 && offer.is_some() {
+                                takeover = offer;
                                 break;
                             }
                             if !keep_alive {
@@ -2307,6 +2342,40 @@ pub mod server {
                 }
             }
         }
+        let Some(takeover) = takeover else {
+            return;
+        };
+        // The connection now speaks the upgraded protocol, and waits on its
+        // peer for as long as that protocol has nothing to say.
+        let pending = reader.buffer().to_vec();
+        drop(reader);
+        let _ = tls.sock.set_read_timeout(None);
+        takeover(gossamer_runtime::ws_upgrade::Transport::new(
+            pending,
+            Box::new(UpgradedTls(tls)),
+        ));
+    }
+
+    /// A TLS connection handed over at an upgrade. Each write goes out at once,
+    /// as a frame the upgraded protocol sends is complete when written.
+    struct UpgradedTls(rustls::StreamOwned<rustls::ServerConnection, TcpStream>);
+
+    impl Read for UpgradedTls {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for UpgradedTls {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let written = self.0.write(buf)?;
+            self.0.flush()?;
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
     }
 
     /// A header value is safe to write only if it carries no CR, LF, or
@@ -2323,6 +2392,41 @@ pub mod server {
             && !name
                 .bytes()
                 .any(|b| b == b'\r' || b == b'\n' || b == 0 || b == b':' || b == b' ')
+    }
+
+    /// Adds the headers an origin server sends with every response the
+    /// handler did not set itself: a `Date` (RFC 9110 §6.6.1) and, when the
+    /// configuration names one, a `Server`.
+    fn push_origin_headers(headers: &mut super::Headers, server_name: Option<&str>) {
+        if !headers.contains("date")
+            && let Ok(now) = crate::time::format_rfc1123_gmt(crate::time::SystemTime::now())
+        {
+            headers.insert("date", &now);
+        }
+        if !headers.contains("server")
+            && let Some(name) = server_name
+        {
+            headers.insert("server", name);
+        }
+    }
+
+    /// Writes each header as a wire line. Canonical wire casing is lowercase
+    /// on every tier: `Headers` stores names lowercased, and the compiled-tier
+    /// writer normalizes the same way.
+    fn push_header_lines(out: &mut String, headers: &super::Headers) {
+        for (name, value) in headers.iter() {
+            // A header whose name or value carries a CR, LF, or NUL would
+            // split the response (HTTP response splitting), so it is dropped
+            // rather than written: untrusted input reflected into a header
+            // or cookie cannot smuggle a new line onto the wire.
+            if !is_valid_header_name(name) || !is_valid_header_value(value) {
+                continue;
+            }
+            out.push_str(name);
+            out.push_str(": ");
+            out.push_str(value);
+            out.push_str("\r\n");
+        }
     }
 
     fn write_response_generic<W: Write>(
@@ -2345,6 +2449,19 @@ pub mod server {
         } else {
             None
         };
+        // RFC 9110 §6.4.1: a 1xx or 204 response ends at its header section,
+        // so it carries no Content-Length (§8.6) and no content to type.
+        let status = response.status.as_u16();
+        if status < 200 || status == 204 {
+            headers.remove("content-length");
+            headers.remove("content-type");
+            headers.remove("transfer-encoding");
+            push_origin_headers(&mut headers, server_name);
+            let mut out = format!("HTTP/1.1 {status} {reason}\r\n");
+            push_header_lines(&mut out, &headers);
+            out.push_str("\r\n");
+            return stream.write_all(out.as_bytes());
+        }
         let chunked = (streamed && sized_stream.is_none()) || declared_chunked;
         if streamed && sized_stream.is_none() {
             // The streamed body's length is unknown up front, so
@@ -2364,43 +2481,11 @@ pub mod server {
             !(chunked && headers.contains("content-length")),
             "chunked response must not carry Content-Length"
         );
-        // RFC 9110 §6.6.1: origin servers SHOULD insert a Date
-        // header in every response. Skip only if the handler set
-        // one explicitly.
-        if !headers.contains("date")
-            && let Ok(now) = crate::time::format_rfc1123_gmt(crate::time::SystemTime::now())
-        {
-            headers.insert("date", &now);
-        }
-        // Server header - configurable per Config. Skip if the
-        // handler set one or if `server_name` is None.
-        if !headers.contains("server")
-            && let Some(name) = server_name
-        {
-            headers.insert("server", name);
-        }
+        push_origin_headers(&mut headers, server_name);
         // Connection header is set by the worker based on the
         // request's HTTP version and the peer's / handler's intent.
         let mut out = format!("HTTP/1.1 {} {}\r\n", response.status.as_u16(), reason);
-        // Canonical wire casing is lowercase on every tier (the
-        // HTTP/2 rule applied to h1 too): `Headers` stores names
-        // lowercased, and the compiled-tier writer normalizes the
-        // same way, so both tiers emit byte-identical header names.
-        for (name, value) in headers.iter() {
-            // Never emit a header whose name or value carries a CR, LF,
-            // or NUL: those bytes would split the response and let an
-            // attacker inject headers or a body (HTTP response
-            // splitting). A malformed header is dropped rather than
-            // written, so untrusted input reflected into a header or
-            // cookie cannot smuggle a new line onto the wire.
-            if !is_valid_header_name(name) || !is_valid_header_value(value) {
-                continue;
-            }
-            out.push_str(name);
-            out.push_str(": ");
-            out.push_str(value);
-            out.push_str("\r\n");
-        }
+        push_header_lines(&mut out, &headers);
         out.push_str("\r\n");
         if let Some(BodyStream(mut reader)) = response.body_stream.take() {
             stream.write_all(out.as_bytes())?;

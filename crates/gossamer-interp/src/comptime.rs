@@ -77,7 +77,7 @@ pub fn fold_into_source_anchored(
     // Apply replacements right-to-left so earlier byte offsets stay
     // valid as later regions are spliced. Outermost regions never
     // overlap, so a stable descending sort by start is sufficient.
-    let mut repls: Vec<(usize, usize, String)> = Vec::with_capacity(folds.len());
+    let mut repls: HashMap<(usize, usize), String> = HashMap::with_capacity(folds.len());
     for (span, raw, outcome) in folds {
         let start = span.start as usize;
         let end = span.end as usize;
@@ -105,12 +105,28 @@ pub fn fold_into_source_anchored(
                 ));
             }
         };
-        repls.push((start, end, literal));
+        // The specialized copies of a generic function share its source, so
+        // each region is folded once per copy at one span; the span takes
+        // one text only when every copy folds it alike.
+        if let Some(earlier) = repls.get(&(start, end)) {
+            if *earlier != literal {
+                return Err(format!(
+                    "{}: this comptime region is in a generic function and folds differently \
+                     for its instantiations (`{earlier}` and `{literal}`); a region folds into the \
+                     function's one source text, so its result cannot depend on the type \
+                     parameter. A `for` over `typeInfo::<T>()` unrolls per instantiation",
+                    locate(augmented, file_label, start)
+                ));
+            }
+            continue;
+        }
+        repls.insert((start, end), literal);
     }
-    repls.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
+    let mut repls: Vec<((usize, usize), String)> = repls.into_iter().collect();
+    repls.sort_by_key(|((start, _), _)| std::cmp::Reverse(*start));
 
     let mut folded = augmented.to_string();
-    for (start, end, literal) in repls {
+    for ((start, end), literal) in repls {
         folded.replace_range(start..end, &literal);
     }
     Ok(folded)

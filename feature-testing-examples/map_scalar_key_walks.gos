@@ -1,0 +1,23 @@
+// A walk over a map whose values live in boxes binds each scalar key as the
+// type the map declares: a `u64` reads unsigned, a `char` as a character.
+
+fn main() {
+    let mut a: Map<u64, Vec<i64>> = {}
+    a[18_446_744_073_709_551_615] = #[1, 2]
+    for (k, v) in a { println(f"u64 {k} {v.len()}") }
+    let mut b: Map<char, Vec<i64>> = {}
+    b['z'] = #[3]
+    for (k, v) in b { println(f"char {k} {v[0]}") }
+    let mut c: Map<u8, String> = {}
+    c[200] = "hi"
+    for (k, v) in c { println(f"u8 {k} {v}") }
+    let mut d: Map<bool, Vec<String>> = {}
+    d[true] = #["t"]
+    for (k, v) in d { println(f"bool {k} {v[0]}") }
+    let mut e: Map<f64, Vec<i64>> = {}
+    e[2.5] = #[9]
+    e[-1.25] = #[8]
+    for (k, v) in e { println(f"f64 {k} {v[0]}") }
+    let ps = e.iter().collect()
+    println(f"pairs {ps[0].0} {ps[1].0} {a.iter().collect()[0].0}")
+}

@@ -1139,6 +1139,7 @@ where
         context: crate::context::with_deadline(&crate::context::Context::background(), deadline),
         trailers,
         peer_addr: String::new(),
+        upgrade: None,
     };
 
     // Invoke handler (catch panics so a single bad handler does
@@ -1477,6 +1478,7 @@ where
         context: crate::context::with_deadline(&crate::context::Context::background(), deadline),
         trailers,
         peer_addr: String::new(),
+        upgrade: None,
     };
 
     let writer = ResponseWriter {
@@ -1563,6 +1565,7 @@ mod tests {
             context: crate::context::Context::background(),
             trailers: None,
             peer_addr: String::new(),
+            upgrade: None,
         });
         assert_eq!(r.status, StatusCode(200));
     }

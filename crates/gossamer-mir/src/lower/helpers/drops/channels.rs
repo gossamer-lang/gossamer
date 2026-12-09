@@ -912,15 +912,10 @@ pub(crate) fn own_carrier_payloads(
                 {
                     for op in operands {
                         match op {
-                            // An aggregate's carrier field owns the `Ok` /
-                            // `Some` arm only.
+                            // An aggregate's carrier field owns the payload of
+                            // either arm, which its field walk gives back.
                             Operand::Copy(p)
-                                if p.projection.is_empty()
-                                    && kinds
-                                        .get(p.local.0 as usize)
-                                        .copied()
-                                        .flatten()
-                                        .is_some_and(|(ok, err)| ok != 0 && err == 0) =>
+                                if p.projection.is_empty() && is_carrier(p.local.0 as usize) =>
                             {
                                 aggregate_shares.push((p.local.0 as usize, bi, si));
                             }

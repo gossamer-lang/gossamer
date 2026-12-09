@@ -65,6 +65,22 @@ fn install_io_builtins(globals: &mut Vec<(&'static str, Value)>) {
     globals.push(("panic", builtin("panic", builtin_panic)));
     globals.push(("assert", builtin("assert", builtin_assert)));
     globals.push(("assert_eq", builtin("assert_eq", builtin_assert_eq)));
+    globals.push((
+        "__gos_testing_check_eq",
+        builtin("__gos_testing_check_eq", builtin_testing_check_eq_outcome),
+    ));
+    globals.push((
+        "__gos_testing_check_ok_passed",
+        builtin("__gos_testing_check_ok_passed", builtin_testing_check_ok_passed),
+    ));
+    globals.push((
+        "__gos_testing_check_ok_failed",
+        builtin("__gos_testing_check_ok_failed", builtin_testing_check_ok_failed),
+    ));
+    globals.push((
+        "__gos_test_take_tally",
+        builtin("__gos_test_take_tally", builtin_test_take_tally),
+    ));
     globals.push(("__concat", builtin("__concat", builtin_concat)));
     globals.push(("__debug", builtin("__debug", builtin_debug)));
     globals.push((
@@ -217,6 +233,13 @@ fn install_http_builtins(globals: &mut Vec<(&'static str, Value)>) {
             crate::stdlib_builtins::http_ws::native_websocket_serve,
         ),
     ));
+    #[cfg(not(target_arch = "wasm32"))]
+    for name in ["websocket::upgrade", "http::websocket::upgrade"] {
+        globals.push((
+            name,
+            native(name, crate::stdlib_builtins::http_ws::native_websocket_upgrade),
+        ));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         globals.push((

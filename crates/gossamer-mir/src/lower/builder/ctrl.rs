@@ -2388,6 +2388,23 @@ impl<'a> Builder<'a> {
                 span,
             );
         }
+        // Every element read below is in bounds only when the length test
+        // holds, so they run on that branch alone and a shorter value answers
+        // `false` without touching its elements.
+        let matched = self.fresh(bool_ty);
+        self.emit_assign(
+            Place::local(matched),
+            Rvalue::Use(Operand::Copy(Place::local(acc))),
+            span,
+        );
+        let elements = self.new_block(span);
+        let join = self.new_block(span);
+        self.terminate(Terminator::SwitchInt {
+            discriminant: Operand::Copy(Place::local(acc)),
+            arms: vec![(0, join)],
+            default: elements,
+        });
+        self.set_current(elements);
         // Prefix elements: `xs[i]`.
         for (i, sub) in prefix.iter().enumerate() {
             let idx_local = self.fresh(i64_ty);
@@ -2468,7 +2485,14 @@ impl<'a> Builder<'a> {
                 self.bind_local(name.name.as_str(), rest_local);
             }
         }
-        Some(acc)
+        self.emit_assign(
+            Place::local(matched),
+            Rvalue::Use(Operand::Copy(Place::local(acc))),
+            span,
+        );
+        self.terminate(Terminator::Goto { target: join });
+        self.set_current(join);
+        Some(matched)
     }
 
     /// Reads `xs[index]` for a `Vec`/`Slice` scrutinee, choosing the
@@ -4362,18 +4386,14 @@ impl<'a> Builder<'a> {
                 // look at the call target name + walk the
                 // dispatch table to reach the Vec(elem) shape.
                 let mut for_vec_elem: Option<Ty> = None;
-                // `m.keys()` / `m.values()` carry a `Vec<K>` / `Vec<V>` type, but
-                // their runtime snapshot stores struct values as boxed pointers.
-                // The map-specific block below binds those as a box-pointer `Ref`
-                // so field access derefs the box; the generic `Vec(elem)`
-                // extraction here would instead bind the bare struct and read the
-                // pointer bits inline. Leave those two to the specialized path.
-                let is_map_keys_values = matches!(
+                // `m.keys()` carries a `Vec<K>` type whose element the
+                // map-specific block below binds by the key's kind; leave it to
+                // that block.
+                let is_map_keys = matches!(
                     &for_loop.iter_expr.kind,
-                    HirExprKind::MethodCall { name, .. }
-                        if matches!(name.name.as_str(), "keys" | "values")
+                    HirExprKind::MethodCall { name, .. } if name.name.as_str() == "keys"
                 );
-                if !is_map_keys_values && let TyKind::Vec(elem) = self.tcx.kind_of(cur) {
+                if !is_map_keys && let TyKind::Vec(elem) = self.tcx.kind_of(cur) {
                     for_vec_elem = Some(*elem);
                 }
                 if for_vec_elem.is_none() {
@@ -4424,7 +4444,7 @@ impl<'a> Builder<'a> {
                 if for_vec_elem.is_none() {
                     if let HirExprKind::MethodCall { name, receiver, .. } = &for_loop.iter_expr.kind
                     {
-                        if matches!(name.name.as_str(), "keys" | "values") {
+                        if name.name.as_str() == "keys" {
                             let recv_ty = self
                                 .receiver_local_from_path(receiver)
                                 .map_or(receiver.ty, |l| self.locals[l.0 as usize].ty);
@@ -4432,73 +4452,24 @@ impl<'a> Builder<'a> {
                                 || matches!(self.tcx.kind_of(recv_ty), TyKind::Ref { .. })
                                     && self.hash_map_key_kind(recv_ty).is_some()
                             {
-                                let elem = if name.name.as_str() == "keys" {
-                                    match self.hash_map_key_kind(recv_ty) {
-                                        Some(MapKeyKind::String) => self.tcx.string_ty(),
-                                        // An aggregate key snapshot stores each
-                                        // key as inline flat slots, so the
-                                        // binding takes the key type itself -
-                                        // reading it as a scalar word would
-                                        // address a fraction of the element.
-                                        // A scalar key's slot holds its own
-                                        // bits, so a `char` or `bool` key is
-                                        // bound as itself, as an aggregate key
-                                        // is.
-                                        Some(MapKeyKind::Other | MapKeyKind::I64) => {
-                                            self.hash_map_kv_tys(recv_ty).map_or_else(
-                                                || self.tcx.int_ty(gossamer_types::IntTy::I64),
-                                                |(k, _)| k,
-                                            )
-                                        }
-                                        _ => self.tcx.int_ty(gossamer_types::IntTy::I64),
+                                let elem = match self.hash_map_key_kind(recv_ty) {
+                                    Some(MapKeyKind::String) => self.tcx.string_ty(),
+                                    // An aggregate key snapshot stores each
+                                    // key as inline flat slots, so the
+                                    // binding takes the key type itself -
+                                    // reading it as a scalar word would
+                                    // address a fraction of the element.
+                                    // A scalar key's slot holds its own
+                                    // bits, so a `char` or `bool` key is
+                                    // bound as itself, as an aggregate key
+                                    // is.
+                                    Some(MapKeyKind::Other | MapKeyKind::I64) => {
+                                        self.hash_map_kv_tys(recv_ty).map_or_else(
+                                            || self.tcx.int_ty(gossamer_types::IntTy::I64),
+                                            |(k, _)| k,
+                                        )
                                     }
-                                } else {
-                                    let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
-                                    match self.hash_map_value_kind(recv_ty) {
-                                        Some(MapValueKind::String) => self.tcx.string_ty(),
-                                        // A struct value is stored as a boxed
-                                        // pointer; bind `v` as a reference (a
-                                        // single box-pointer word) so field
-                                        // access derefs the box rather than
-                                        // reading the pointer bits inline.
-                                        // A two-word carrier is read back out
-                                        // of its box into the snapshot, so it
-                                        // is bound as itself.
-                                        Some(MapValueKind::Other)
-                                            if self.map_value_is_carrier(recv_ty) =>
-                                        {
-                                            self.hash_map_kv_tys(recv_ty).map_or(i64_ty, |(_, v)| v)
-                                        }
-                                        // A tuple or fixed array is boxed the
-                                        // same way, so it is bound the same way.
-                                        Some(MapValueKind::Other) => {
-                                            let value_struct = self
-                                                .hash_map_kv_tys(recv_ty)
-                                                .map(|(_, v)| v)
-                                                .filter(|v| {
-                                                    self.struct_name_of(*v).is_some()
-                                                        || matches!(
-                                                            self.tcx.kind_of(*v),
-                                                            TyKind::Tuple(_) | TyKind::Array { .. }
-                                                        )
-                                                });
-                                            match value_struct {
-                                                Some(v) => self.tcx.intern(TyKind::Ref {
-                                                    mutability: gossamer_types::Mutbl::Not,
-                                                    inner: v,
-                                                }),
-                                                None => i64_ty,
-                                            }
-                                        }
-                                        // A scalar value's slot holds its own
-                                        // bits, so an `f64` value is read as a
-                                        // float rather than the integer those
-                                        // bits spell.
-                                        Some(MapValueKind::I64) => {
-                                            self.hash_map_kv_tys(recv_ty).map_or(i64_ty, |(_, v)| v)
-                                        }
-                                        _ => i64_ty,
-                                    }
+                                    _ => self.tcx.int_ty(gossamer_types::IntTy::I64),
                                 };
                                 for_vec_elem = Some(elem);
                             }

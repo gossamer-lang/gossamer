@@ -301,6 +301,16 @@ impl TypeChecker<'_> {
     /// a new value and writes nothing, on a receiver whose evaluation has no
     /// effect either, so the statement does nothing.
     pub(super) fn report_discarded_pure_value(&mut self, expr: &Expr) {
+        if let Some(target) = discarded_json_set(expr) {
+            self.emit(
+                TypeError::DiscardedPureValue {
+                    method: JSON_SET.to_string(),
+                    receiver: target,
+                },
+                expr.span,
+            );
+            return;
+        }
         let ExprKind::MethodCall { receiver, name, .. } = &expr.kind else {
             return;
         };
@@ -416,4 +426,33 @@ fn computes_without_effect(expr: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// The spelling GT0140 names for a dropped `json::set`.
+pub(crate) const JSON_SET: &str = "json::set";
+
+/// For a statement that is a functional `json::set(value, key, next)` call, the
+/// name of the binding it was given (empty for any other first argument).
+/// `json::set` answers the updated document and leaves `value` as it was; the
+/// in-place `json::set(&mut value, ..)` spelling is a write-back block by the
+/// time the checker sees it, so a call left here only computes.
+fn discarded_json_set(expr: &Expr) -> Option<String> {
+    let ExprKind::Call { callee, args } = &expr.kind else {
+        return None;
+    };
+    let ExprKind::Path(path) = &callee.kind else {
+        return None;
+    };
+    let names: Vec<&str> = path.segments.iter().map(|s| s.name.name.as_str()).collect();
+    if !matches!(
+        names.as_slice(),
+        ["json", "set"] | ["encoding", "json", "set"] | ["std", "encoding", "json", "set"]
+    ) || args.len() != 3
+    {
+        return None;
+    }
+    Some(match &args[0].kind {
+        ExprKind::Path(p) if p.segments.len() == 1 => p.segments[0].name.name.clone(),
+        _ => String::new(),
+    })
 }

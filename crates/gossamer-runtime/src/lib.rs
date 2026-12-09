@@ -317,12 +317,38 @@ fn widen(value: impl Into<i64>) -> i64 {
 /// ([`purge_expired_allocator_memory`]) for a process that has gone quiet. Set
 /// `GOS_ALLOC_PURGE_DELAY` to another millisecond value to tune it, or to `0`
 /// to return memory the moment it is freed.
+///
+/// The value is read in place, without allocating: the allocator options are
+/// set from a startup constructor that can run before mimalloc's own, and an
+/// allocation made then is served from outside mimalloc's arenas.
 #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
 fn configured_purge_delay() -> std::os::raw::c_long {
-    std::env::var("GOS_ALLOC_PURGE_DELAY")
-        .ok()
-        .and_then(|s| s.parse::<std::os::raw::c_long>().ok())
-        .unwrap_or(1000)
+    const DEFAULT: std::os::raw::c_long = 1000;
+    #[cfg(unix)]
+    {
+        // SAFETY: the name is a NUL-terminated literal, and the answer is
+        // either null or a NUL-terminated string the environment owns, read
+        // here before anything can change the environment.
+        let value = unsafe { libc::getenv(c"GOS_ALLOC_PURGE_DELAY".as_ptr()) };
+        if value.is_null() {
+            return DEFAULT;
+        }
+        // SAFETY: as above, `value` is a live NUL-terminated string.
+        let value = unsafe { std::ffi::CStr::from_ptr(value) };
+        value
+            .to_str()
+            .ok()
+            .and_then(|s| s.parse::<std::os::raw::c_long>().ok())
+            .unwrap_or(DEFAULT)
+    }
+    // Windows applies the options from `main`, after the allocator started.
+    #[cfg(not(unix))]
+    {
+        std::env::var("GOS_ALLOC_PURGE_DELAY")
+            .ok()
+            .and_then(|s| s.parse::<std::os::raw::c_long>().ok())
+            .unwrap_or(DEFAULT)
+    }
 }
 
 /// Configures the process allocator for a predictable memory footprint.
@@ -351,10 +377,17 @@ fn configured_purge_delay() -> std::os::raw::c_long {
 /// The heap's macOS tag, `mi_option_os_tag`, is set before `main` by
 /// `tag_heap_before_main`.
 pub fn init_process_allocator() {
+    configure_allocator_options();
     // Settle the instrumentation switches before any user code runs: the
     // recording hooks gate on the flag this arms, so a switch read later,
     // from inside a hook, would never be read at all.
     crate::c_abi::ledger::init_instrumentation_from_env();
+}
+
+/// Sets the allocator options [`init_process_allocator`] documents, without
+/// allocating, so a startup constructor that runs before the allocator's own
+/// can call it.
+pub(crate) fn configure_allocator_options() {
     #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
     {
         // Capture the pristine defaults before overwriting the options we do
@@ -366,22 +399,23 @@ pub fn init_process_allocator() {
         // reaches; this keeps the heap-tagging initializer in the link.
         #[cfg(all(target_os = "macos", not(asan)))]
         std::hint::black_box(TAG_HEAP_BEFORE_MAIN);
-        // SAFETY: `mi_option_set` is thread-safe and valid any time after
+        // The arena options apply from the allocator's first allocation. A
+        // `MIMALLOC_` variable for either arena option still takes precedence,
+        // as mimalloc reads it in place of the default set here.
+        // SAFETY: the option calls are thread-safe and valid any time after
         // the allocator initialised, which it has by the time `main` runs.
         unsafe {
-            libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, configured_purge_delay());
             libmimalloc_sys::mi_option_set(MI_OPTION_ALLOW_THP, 0);
             // Commit arena memory as pages are first used rather than all at
             // once. Eager commit on an overcommitting kernel leaves every
             // thread's heap resident a whole page per size class it touches,
             // which a server with a thread per blocking task pays per thread.
-            // A deployment that set the option itself keeps its own value.
-            if std::env::var_os("MIMALLOC_ARENA_EAGER_COMMIT").is_none() {
-                libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_EAGER_COMMIT, 0);
-            }
-            if std::env::var_os("MIMALLOC_ARENA_RESERVE").is_none() {
-                libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_RESERVE, FIRST_ARENA_RESERVE_KIB);
-            }
+            libmimalloc_sys::mi_option_set_default(MI_OPTION_ARENA_EAGER_COMMIT, 0);
+            libmimalloc_sys::mi_option_set_default(
+                MI_OPTION_ARENA_RESERVE,
+                FIRST_ARENA_RESERVE_KIB,
+            );
+            libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, configured_purge_delay());
         }
     }
 }
@@ -557,6 +591,7 @@ pub mod stack_guard;
 pub mod symbols;
 pub mod value;
 pub mod wake;
+pub mod ws_upgrade;
 pub mod yaml_node;
 
 // `http2_server` pulls h2 / tokio, which have no wasm32 build; the wasm VM

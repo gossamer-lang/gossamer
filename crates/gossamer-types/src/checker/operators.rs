@@ -449,6 +449,13 @@ impl TypeChecker<'_> {
                         self.unify(s, message, span);
                         ok
                     }
+                    "unwrap_err" => err,
+                    "expect_err" => {
+                        let s = self.tcx.string_ty();
+                        let message = self.peel_refs(lead_tys[0]);
+                        self.unify(s, message, span);
+                        err
+                    }
                     // `Ok(v)` yields `v` and `Err(e)` yields `f(e)`, so
                     // both arms answer the Ok payload and the handler
                     // is pinned to produce one. A handler that diverges
@@ -3343,6 +3350,10 @@ impl TypeChecker<'_> {
         self.unify(bool_ty, cond_ty, condition.span);
         let then_ty = self.check_expr_expecting(then_branch, expected);
         if let Some(else_branch) = else_branch {
+            if Self::is_else_less(else_branch) {
+                self.check_expr(else_branch);
+                return self.tcx.unit();
+            }
             let else_ty = self.check_expr_expecting(else_branch, expected);
             // An `else if` chain with no final `else` answers nothing on the
             // path where every condition fails. Like an else-less `if`, it is
@@ -3374,8 +3385,17 @@ impl TypeChecker<'_> {
             ExprKind::If {
                 else_branch: None, ..
             } => false,
-            _ => true,
+            ExprKind::Match { arms, .. } => {
+                !arms.last().is_some_and(|arm| Self::is_else_less(&arm.body))
+            }
+            _ => !Self::is_else_less(else_branch),
         }
+    }
+
+    /// Whether `expr` is the failure arm of an `if let` chain with no final
+    /// `else`, which makes the chain answer `()`.
+    pub(super) fn is_else_less(expr: &Expr) -> bool {
+        matches!(&expr.kind, ExprKind::Block(block) if block.is_else_less())
     }
 
     /// Joins branch types without silently converting arrays or slices to Vec.
@@ -3435,6 +3455,9 @@ impl TypeChecker<'_> {
         let scrut_ty = self.check_expr_expecting(scrutinee, scrut_expectation);
         self.reject_constructor_scrutinee_mismatch(scrut_ty, arms);
         self.reject_json_value_variant_patterns(arms);
+        // An `if let` with no final `else` answers `()`, as an `if` without
+        // `else` does: each arm keeps its own type and none is joined.
+        let else_less = arms.last().is_some_and(|arm| Self::is_else_less(&arm.body));
         let mut result_ty = self.fresh();
         for arm in arms {
             self.push_scope();
@@ -3485,8 +3508,13 @@ impl TypeChecker<'_> {
                 self.unify(bool_ty, guard_ty, guard.span);
             }
             let body_ty = self.check_expr_expecting(&arm.body, expected);
-            result_ty = self.join_branch_tys(result_ty, body_ty, branch_value_span(&arm.body));
+            if !else_less {
+                result_ty = self.join_branch_tys(result_ty, body_ty, branch_value_span(&arm.body));
+            }
             self.pop_scope();
+        }
+        if else_less {
+            return self.tcx.unit();
         }
         // Second pass: if the arms joined to a Vec/slice, re-record every
         // array-literal arm body to that shape so an unannotated

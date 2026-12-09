@@ -909,6 +909,9 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
     if std::env::var("GOS_DUMP_MIR_RC").is_ok() {
         for body in rest.iter() {
             eprintln!("=== MIR(post-rc) {} ===", body.name);
+            for (index, local) in body.locals.iter().enumerate() {
+                eprintln!("  _{index}: {}", gossamer_types::render_ty(tcx, local.ty));
+            }
             for block in &body.blocks {
                 eprintln!("  bb{}:", block.id.as_u32());
                 for stmt in &block.stmts {

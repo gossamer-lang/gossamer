@@ -320,6 +320,7 @@ const PRELUDE_VALUES: &[&str] = &[
     "__fmt_radix",
     "__fmt_upper",
     "__repl_discard",
+    "__gos_test_take_tally",
     "__gos_debug_quote",
     "__gos_f32_display",
     "__gos_f32_debug",

@@ -1637,6 +1637,28 @@ impl<'tcx> FnBuilder<'tcx> {
                 self.compile_place_store(receiver, vec_reg)?;
                 Ok(true)
             }
+            ("truncate", 1) => {
+                let Some((root, path)) = self.compile_place_path(receiver, 1)? else {
+                    return Ok(false);
+                };
+                let len = self.compile_expr(&args[0])?;
+                let idx = u16::try_from(self.wide_ops.len()).expect("wide_ops index overflow");
+                self.wide_ops
+                    .push(crate::bytecode::WideOp::PlaceVecTruncate { root, path, len });
+                self.emit(Op::Wide { idx });
+                Ok(true)
+            }
+            ("extend" | "extend_from_slice", 1) => {
+                let Some((root, path)) = self.compile_place_path(receiver, 1)? else {
+                    return Ok(false);
+                };
+                let items = self.compile_expr(&args[0])?;
+                let idx = u16::try_from(self.wide_ops.len()).expect("wide_ops index overflow");
+                self.wide_ops
+                    .push(crate::bytecode::WideOp::PlaceVecExtend { root, path, items });
+                self.emit(Op::Wide { idx });
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -1748,6 +1770,22 @@ impl<'tcx> FnBuilder<'tcx> {
                     receiver: target_reg,
                     len,
                     fill,
+                });
+                Ok(true)
+            }
+            ("truncate", 1) => {
+                let len = self.compile_expr(&args[0])?;
+                self.emit(Op::VecTruncate {
+                    receiver: target_reg,
+                    len,
+                });
+                Ok(true)
+            }
+            ("extend" | "extend_from_slice", 1) => {
+                let items = self.compile_expr(&args[0])?;
+                self.emit(Op::VecExtend {
+                    receiver: target_reg,
+                    items,
                 });
                 Ok(true)
             }

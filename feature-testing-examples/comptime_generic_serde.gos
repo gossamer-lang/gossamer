@@ -1,0 +1,114 @@
+// A generic function that decodes or encodes its own type parameter through
+// typed serde is specialized per turbofish call site, as one that reflects
+// with `typeInfo::<T>()` is: `decode::<User>(text)` runs a copy whose body
+// reads `json::decode::<User>`. Helpers compose, so one generic helper may
+// call another with its own parameter.
+
+use std::encoding::{json, toml, yaml}
+use std::errors
+
+struct User {
+    id: i64
+    name: String
+    email: Option<String>
+}
+
+enum Shape {
+    Circle(f64)
+    Rect { w: f64, h: f64 }
+}
+
+struct Config {
+    port: i64
+    debug: bool
+}
+
+fn decode<T>(text: String) -> Result<T, errors::Error> {
+    json::decode::<T>(text)
+}
+
+fn decode_lines<T>(text: String) -> Result<Vec<T>, errors::Error> {
+    let mut out = #[]
+    for line in text.lines() {
+        if line.trim() != "" {
+            out.push(decode::<T>(line)?)
+        }
+    }
+    Ok(out)
+}
+
+fn from_doc<T>(doc: json::Value) -> Result<T, errors::Error> {
+    json::from_value::<T>(doc)
+}
+
+fn encode<T>(v: T) -> String {
+    json::encode::<T>(v).unwrap_or("encode failed")
+}
+
+fn round_trip<T>(v: T) -> Result<T, errors::Error> {
+    decode::<T>(encode::<T>(v))
+}
+
+fn from_toml<T>(text: String) -> Result<T, errors::Error> {
+    toml::decode::<T>(text)
+}
+
+fn from_yaml<T>(text: String) -> Result<T, errors::Error> {
+    yaml::decode::<T>(text)
+}
+
+fn describe(s: Shape) -> String {
+    match s {
+        Shape::Circle(r) => f"circle {r}"
+        Shape::Rect { w, h } => f"rect {w}x{h}"
+    }
+}
+
+// A struct private to its module goes through a helper declared elsewhere.
+mod shop {
+    use std::errors
+
+    struct Item {
+        sku: String
+        qty: i64
+    }
+
+    pub fn first() -> Result<String, errors::Error> {
+        let it = super::decode::<Item>("{\"sku\": \"a-1\", \"qty\": 2}")?
+        Ok(f"{it.sku} x{it.qty}")
+    }
+}
+
+fn main() -> Result<(), errors::Error> {
+    let u = decode::<User>("{\"id\": 1, \"name\": \"ann\", \"email\": null}")?
+    println(f"{u.id} {u.name} {u.email.unwrap_or("none")}")
+
+    let s = decode::<Shape>("{\"Rect\": {\"w\": 2.0, \"h\": 3.0}}")?
+    println(describe(s))
+
+    let users = decode_lines::<User>("""
+    {"id": 2, "name": "bo", "email": "bo@example.com"}
+
+    {"id": 3, "name": "cy", "email": null}
+    """)?
+    for u in users {
+        println(f"{u.id} {u.name} {u.email.unwrap_or("none")}")
+    }
+    println(f"bad line: {decode_lines::<User>("{\"id\": \"x\"}").is_err()}")
+
+    let doc = json::parse("{\"port\": 8080, \"debug\": true}")?
+    let c = from_doc::<Config>(doc)?
+    println(f"{c.port} {c.debug}")
+
+    println(encode::<User>(User { id: 4, name: "di", email: Some("di@example.com") }))
+    println(encode::<Shape>(Shape::Circle(1.5)))
+    let back = round_trip::<User>(User { id: 5, name: "ed", email: None })?
+    println(f"{back.id} {back.name} {back.email.is_none()}")
+
+    let t = from_toml::<Config>("port = 9000\ndebug = false\n")?
+    println(f"{t.port} {t.debug}")
+    let y = from_yaml::<Config>("port: 7000\ndebug: true\n")?
+    println(f"{y.port} {y.debug}")
+    println(shop::first()?)
+    Ok(())
+}

@@ -78,6 +78,97 @@ impl<'a> Builder<'a> {
         renders(self, hir_ty) || renders(self, self.locals[local.0 as usize].ty)
     }
 
+    /// The test tally builtin and the `testing::check*` family, each of which
+    /// records its outcome in the runtime's test tally.
+    fn try_lower_testing_call(
+        &mut self,
+        joined: &str,
+        args: &[HirExpr],
+        result_ty: Ty,
+        span: Span,
+    ) -> Option<Local> {
+        use gossamer_types::TyKind;
+        let name = joined.strip_prefix("std::").unwrap_or(joined);
+        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+        let string_ty = self.tcx.string_ty();
+        match (name, args.len()) {
+            ("__gos_test_take_tally", 0) => {
+                let assertions =
+                    self.emit_rt_call_local("gos_rt_test_take_tally", vec![], i64_ty, span);
+                let failures =
+                    self.emit_rt_call_local("gos_rt_test_taken_failures", vec![], i64_ty, span);
+                let message =
+                    self.emit_rt_call_local("gos_rt_test_taken_message", vec![], string_ty, span);
+                let tuple_ty = self
+                    .tcx
+                    .intern(TyKind::Tuple(vec![i64_ty, i64_ty, string_ty]));
+                let dest = self.fresh(tuple_ty);
+                self.emit_assign(
+                    Place::local(dest),
+                    Rvalue::Aggregate {
+                        kind: crate::ir::AggregateKind::Tuple,
+                        operands: vec![
+                            Operand::Copy(Place::local(assertions)),
+                            Operand::Copy(Place::local(failures)),
+                            Operand::Copy(Place::local(message)),
+                        ],
+                    },
+                    span,
+                );
+                Some(dest)
+            }
+            ("testing::check", 2) => {
+                let cond = self.lower_expr(&args[0])?;
+                let message = self.lower_expr(&args[1])?;
+                Some(self.emit_rt_call_local(
+                    "gos_rt_testing_check",
+                    vec![
+                        Operand::Copy(Place::local(cond)),
+                        Operand::Copy(Place::local(message)),
+                    ],
+                    result_ty,
+                    span,
+                ))
+            }
+            ("__gos_testing_check_eq", 4) => {
+                let mut operands = Vec::with_capacity(4);
+                for arg in args {
+                    let local = self.lower_expr(arg)?;
+                    operands.push(Operand::Copy(Place::local(local)));
+                }
+                Some(self.emit_rt_call_local(
+                    "gos_rt_testing_check_eq_outcome",
+                    operands,
+                    result_ty,
+                    span,
+                ))
+            }
+            ("__gos_testing_check_ok_passed", 0) => {
+                let unit_ty = self.tcx.unit();
+                Some(self.emit_rt_call_local(
+                    "gos_rt_testing_check_ok_passed",
+                    vec![],
+                    unit_ty,
+                    span,
+                ))
+            }
+            ("__gos_testing_check_ok_failed", 2) => {
+                let message = self.lower_expr(&args[0])?;
+                let error = self.lower_expr(&args[1])?;
+                Some(self.emit_rt_call_local(
+                    "gos_rt_testing_check_ok_failed",
+                    vec![
+                        Operand::Copy(Place::local(message)),
+                        Operand::Copy(Place::local(error)),
+                    ],
+                    result_ty,
+                    span,
+                ))
+            }
+            _ => None,
+        }
+    }
+
     fn lower_assert(&mut self, args: &[HirExpr], eq: bool, span: Span) -> Option<Local> {
         let unit_ty = self.tcx.unit();
         let mut compared: Option<(Local, Local)> = None;
@@ -157,6 +248,11 @@ impl<'a> Builder<'a> {
         self.set_current(dead);
         self.terminate(Terminator::Unreachable);
         self.set_current(ok);
+        // A test build counts each assertion that holds toward the tally the
+        // test harness reads.
+        if gossamer_ast::cfg::test_cfg_enabled() {
+            self.emit_rt_call_local("gos_rt_test_note_assertion", vec![], unit_ty, span);
+        }
         let dest = self.fresh(unit_ty);
         self.emit_assign(
             Place::local(dest),
@@ -635,6 +731,7 @@ impl<'a> Builder<'a> {
             ordered,
         });
         let (insert, descriptor) = if self.is_aggregate_key(key_ty) {
+            self.ensure_map_value_metas(val_ty);
             (
                 "gos_rt_map_insert_skey_opt",
                 Some(self.key_descriptor(key_ty)?),
@@ -642,18 +739,10 @@ impl<'a> Builder<'a> {
         } else if self.struct_name_of(key_ty).is_none()
             && let Some(desc) = self.ensure_enum_eq_desc(key_ty)
         {
-            let _ = self.ensure_aggr_struct_meta(val_ty);
-            if self.map_value_is_copied(val_ty) {
-                let _ = self.ensure_aggr_copy_meta(val_ty);
-            }
+            self.ensure_map_value_metas(val_ty);
             ("gos_rt_map_insert_ekey_opt", Some(desc))
         } else if self.map_value_is_copied(val_ty) || self.map_value_is_carrier(map_ty) {
-            // An aggregate value crosses an insert as one handle word whose
-            // blob owns the heap children the structural meta names, the
-            // shape `m.insert(k, v)` gives it.
-            let _ = self.ensure_aggr_struct_meta(val_ty);
-            let _ = self.ensure_aggr_copy_meta(val_ty);
-            self.ensure_map_carrier_box_meta(val_ty);
+            self.ensure_map_value_metas(val_ty);
             (self.map_insert_helper(map_ty), None)
         } else {
             return None;
@@ -751,11 +840,7 @@ impl<'a> Builder<'a> {
         // copy which children those are, so register it here exactly as the
         // `insert` method dispatch does.
         if let Some(value_ty) = self.hash_map_value_ty(map_ty) {
-            let _ = self.ensure_aggr_struct_meta(value_ty);
-            if self.map_value_is_copied(value_ty) || self.map_value_is_carrier(map_ty) {
-                let _ = self.ensure_aggr_copy_meta(value_ty);
-            }
-            self.ensure_map_carrier_box_meta(value_ty);
+            self.ensure_map_value_metas(value_ty);
         }
 
         let ctor = if ordered { "BTreeMap::new" } else { "Map::new" };
@@ -1165,6 +1250,11 @@ impl<'a> Builder<'a> {
                 span,
             );
             return Some(dest);
+        }
+        if callee_def.is_none()
+            && let Some(local) = self.try_lower_testing_call(&joined, args, result_ty, span)
+        {
+            return Some(local);
         }
         if let ControlFlow::Break(result) = self.lower_stdlib_free_special(
             segments.len(),
@@ -2635,15 +2725,8 @@ impl<'a> Builder<'a> {
             "lifecycle::notify_status" => ("gos_rt_lifecycle_notify_status", self.tcx.unit()),
             "runtime::cohort_cancelled" => ("gos_rt_cohort_cancelled", self.tcx.bool_ty()),
             "runtime::cohort_cancel" => ("gos_rt_cohort_cancel", self.tcx.unit()),
-            "testing::check" => ("gos_rt_testing_check", self.tcx.bool_ty()),
-            "testing::check_eq" => ("gos_rt_testing_check_eq_i64", self.tcx.bool_ty()),
             "testing::wait_for_scheduler_idle" => {
                 ("gos_rt_testing_wait_for_scheduler_idle", self.tcx.bool_ty())
-            }
-            "testing::check_ok" => {
-                // Pass-through identity in compiled mode - assumes
-                // happy path.
-                ("", self.tcx.int_ty(gossamer_types::IntTy::I64))
             }
             "httptest::server" => ("gos_rt_httptest_server", self.tcx.string_ty()),
             _ => return None,

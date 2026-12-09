@@ -16,8 +16,6 @@
 #   cross-goroutine       spawns a goroutine or touches a channel / sync object
 #   entry shape           every compiled body failed the entry-shape gate
 #   rejected program      the front end refuses the program, so nothing runs
-#   slice pattern         every body matches a slice pattern, which the JIT
-#                         leaves to the VM
 #   string append         appends string bytes in place
 #
 # A reason names a body the program runs. An injected `__gos_serde_*` body is
@@ -36,6 +34,7 @@ feature-testing-examples/assoc_missing_impl_item.gos	rejected program
 feature-testing-examples/bounded_channel.gos	bytecode-only local
 feature-testing-examples/break_unknown_label.gos	rejected program
 feature-testing-examples/bufio_scanner_next.gos	bytecode-only local
+feature-testing-examples/carrier_of_borrowed_element.gos	&mut aggregate param
 feature-testing-examples/chan_struct_payload.gos	bytecode-only local
 feature-testing-examples/channel_end_reads.gos	cross-goroutine
 feature-testing-examples/channel_fan_in.gos	cross-goroutine
@@ -60,6 +59,7 @@ feature-testing-examples/goroutine_deque_handle.gos	bytecode-only local
 feature-testing-examples/goroutine_panic_isolation.gos	cross-goroutine
 feature-testing-examples/goroutine_set_handle.gos	bytecode-only local
 feature-testing-examples/goroutine_shared_map.gos	bytecode-only local
+feature-testing-examples/http_handle_field_writes.gos	bytecode-only local
 feature-testing-examples/http_request_literal.gos	unsupported-boundary: every body takes or answers an `http::Request`, which has no boundary kind
 feature-testing-examples/http_response_literals.gos	bytecode-only local: every body holds an `http::Response`, which has no boundary kind
 feature-testing-examples/http_serve_err_binding.gos	bytecode-only local
@@ -76,7 +76,6 @@ feature-testing-examples/net_tcp_read_deadline.gos	bytecode-only local
 feature-testing-examples/net_tls_client.gos	bytecode-only local
 feature-testing-examples/net_tls_client_modes.gos	bytecode-only local
 feature-testing-examples/net_unix_echo.gos	bytecode-only local
-feature-testing-examples/non_exhaustive_match_panic.gos	admission gate
 feature-testing-examples/owned_set_keys.gos	aggregate print
 feature-testing-examples/rc_tree_teardown.gos	admission gate
 feature-testing-examples/router_closure_route.gos	bytecode-only local
@@ -87,7 +86,6 @@ feature-testing-examples/select_ctx_cancel.gos	bytecode-only local
 feature-testing-examples/select_default_timing.gos	bytecode-only local
 feature-testing-examples/select_multiplex.gos	cross-goroutine
 feature-testing-examples/send_completes_before_close.gos	cross-goroutine
-feature-testing-examples/slice_pattern_fixed_array.gos	slice pattern
 feature-testing-examples/static_values_across_threads.gos	cross-goroutine
 feature-testing-examples/stdlib_io_adapters.gos	bytecode-only local
 feature-testing-examples/stdlib_io_copy.gos	bytecode-only local

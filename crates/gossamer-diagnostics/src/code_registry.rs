@@ -734,7 +734,11 @@ pub const REGISTRY: &[(&str, &str)] = &[
             synthesizer can classify, so a generic type, or a name that is not\n\
             a declared struct or enum, has none. Exchange a concrete type, read\n\
             the document dynamically with `json::parse`, or hand-write the\n\
-            function.",
+            function. A free function may code its type parameters\n\
+            (`fn decode<T>(s: String) -> Result<T, errors::Error> {\n\
+            json::decode::<T>(s) }`): each call names every type in a turbofish\n\
+            and runs a copy made for them. A method's type parameter, or a\n\
+            function's with a const parameter beside its types, is this error.",
     ),
     (
         "GP0040",
@@ -1174,8 +1178,10 @@ pub const REGISTRY: &[(&str, &str)] = &[
     (
         "GR0023",
         "A function whose body walks `typeInfo::<T>()` over its own type\n\
-            parameter is specialised once per type it is called with, and the\n\
-            call is what names that type. A call without a turbofish names\n\
+            parameter, codes it through a typed serde turbofish\n\
+            (`json::decode::<T>`), or calls such a function with it is\n\
+            specialised once per type it is called with, and the call is what\n\
+            names that type. A call without a turbofish names\n\
             none, so there is no specialisation for it to reach. Write the type\n\
             at the call: `describe::<Point>(p)`.",
     ),
@@ -2125,8 +2131,10 @@ pub const REGISTRY: &[(&str, &str)] = &[
             `json::encode`, `json::encode_pretty`, `json::to_value`, `yaml::encode`,\n\
             and `toml::encode` write a value through a walk generated for one\n\
             concrete type, as `json::encode::<T>` does, so `fn text<T>(v: T) {\n\
-            json::encode(v) }` has no walk to run. Call the encoder where the\n\
-            type is concrete, in the caller that names it, and pass the text in.",
+            json::encode(v) }` has no walk to run. Name the parameter in a\n\
+            turbofish, `json::encode::<T>(v)`, and the function is specialised\n\
+            for each type its callers name (`text::<User>(u)`); or call the\n\
+            encoder where the type is concrete and pass the text in.",
     ),
     (
         "GT0127",

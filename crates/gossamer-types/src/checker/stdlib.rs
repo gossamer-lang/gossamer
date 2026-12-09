@@ -3016,6 +3016,36 @@ impl TypeChecker<'_> {
         }
     }
 
+    /// The types a carrier constructor's turbofish names (`None::<String>`,
+    /// `Err::<i64, Error>`), in the carrier's parameter order.
+    pub(super) fn constructor_turbofish(&mut self, callee: &Expr) -> Vec<Ty> {
+        match &callee.kind {
+            ExprKind::Path(path) => match path.segments.last() {
+                Some(segment) => {
+                    let generics = segment.generics.clone();
+                    self.turbofish_types(&generics)
+                }
+                None => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// The type of one arm of a carrier a constructor builds: the type the
+    /// turbofish names, which the argument filling the arm must have, else
+    /// the argument's own type, else a variable inference settles.
+    fn constructor_arm(&mut self, named: Option<Ty>, arg: Option<&Ty>, span: Span) -> Ty {
+        match (named, arg) {
+            (Some(named), Some(arg)) => {
+                self.unify(named, *arg, span);
+                named
+            }
+            (Some(named), None) => named,
+            (None, Some(arg)) => *arg,
+            (None, None) => self.fresh(),
+        }
+    }
+
     pub(super) fn check_bare_intrinsic_call(
         &mut self,
         name: &str,
@@ -3055,6 +3085,11 @@ impl TypeChecker<'_> {
             | "__gos_field_display"
             | "__gos_field_debug" => self.check_rendering_intrinsic(name, arg_tys, span),
             "__repl_discard" => self.tcx.unit(),
+            "__gos_test_take_tally" => {
+                let count = self.tcx.int_ty(IntTy::I64);
+                let message = self.tcx.string_ty();
+                self.tcx.intern(TyKind::Tuple(vec![count, count, message]))
+            }
             // `channel()` / `channel(n)` / `channel::unbounded()` ->
             // `(Sender<?T>, Receiver<?T>)` sharing one element var, so
             // `tx.send(v)` unifies the element through the shared `?T` and
@@ -3086,22 +3121,21 @@ impl TypeChecker<'_> {
                 self.tcx.intern(TyKind::JoinHandle(elem))
             }
             "min" | "max" | "clamp" => self.scalar_bound_intrinsic_ty(name, arg_tys, span)?,
-            "Some" => {
-                let payload = arg_tys.first().copied().unwrap_or_else(|| self.fresh());
-                self.option_adt_ty(payload)
-            }
-            "None" => {
-                let payload = self.fresh();
+            "Some" | "None" => {
+                let named = self.constructor_turbofish(callee);
+                let payload = self.constructor_arm(named.first().copied(), arg_tys.first(), span);
                 self.option_adt_ty(payload)
             }
             "Ok" => {
-                let ok_ty = arg_tys.first().copied().unwrap_or_else(|| self.fresh());
-                let err_ty = self.fresh();
+                let named = self.constructor_turbofish(callee);
+                let ok_ty = self.constructor_arm(named.first().copied(), arg_tys.first(), span);
+                let err_ty = self.constructor_arm(named.get(1).copied(), None, span);
                 self.result_adt_ty(ok_ty, err_ty)
             }
             "Err" => {
-                let ok_ty = self.fresh();
-                let err_ty = arg_tys.first().copied().unwrap_or_else(|| self.fresh());
+                let named = self.constructor_turbofish(callee);
+                let ok_ty = self.constructor_arm(named.first().copied(), None, span);
+                let err_ty = self.constructor_arm(named.get(1).copied(), arg_tys.first(), span);
                 self.result_adt_ty(ok_ty, err_ty)
             }
             _ => return None,

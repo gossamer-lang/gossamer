@@ -243,9 +243,12 @@ pub(crate) fn insert_json_frees(
     };
     // A handle read out of a container is the container's, not the frame's:
     // the container hands back the slot's word and reclaims it at its own
-    // death, so freeing it here would give the same handle back twice.
+    // death, so freeing it here would give the same handle back twice. A
+    // `gos_load` reads a word out of an aggregate (a tuple or struct element
+    // a loop destructures), whose owner reclaims it the same way.
     let borrows_from_container = |name: &str| {
-        name.starts_with("gos_rt_vec_get")
+        name == "gos_load"
+            || name.starts_with("gos_rt_vec_get")
             || name.starts_with("gos_rt_iter")
             || name.starts_with("gos_rt_deque_get")
             || name.starts_with("gos_rt_map_get")

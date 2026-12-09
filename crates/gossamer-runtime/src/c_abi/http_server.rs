@@ -162,6 +162,7 @@ impl ConnScratch {
                 agent: None,
                 peer: String::new(),
                 context_site: None,
+                upgrade: None,
                 context: 0,
             },
             response_buf: Vec::with_capacity(512),
@@ -339,7 +340,11 @@ pub unsafe extern "C-unwind" fn gos_rt_http_serve(
             };
             // SAFETY: the caller keeps the handler environment live while the
             // server runs, and `handler_fn` is its compiled method.
-            unsafe { handle_http_conn_from(&mut conn, env_addr, fn_addr, &peer) };
+            let upgraded = unsafe { handle_http_conn_from(&mut conn, env_addr, fn_addr, &peer) };
+            if let Some(takeover) = upgraded {
+                conn.unbound_reads();
+                takeover.run(conn);
+            }
         });
     }
     // The accept loop exited: graceful shutdown request or a fatal
@@ -696,7 +701,13 @@ pub(crate) unsafe fn serve_one_connection(
         return;
     };
     // SAFETY: this function's contract is the one the callee states.
-    unsafe { handle_http_conn_limited(&mut conn, env_addr, fn_addr, &peer, limits, Some(gate)) };
+    let upgraded = unsafe {
+        handle_http_conn_limited(&mut conn, env_addr, fn_addr, &peer, limits, Some(gate))
+    };
+    if let Some(takeover) = upgraded {
+        conn.unbound_reads();
+        takeover.run(conn);
+    }
 }
 
 struct HttpWakeAddrGuard(SocketAddr);
@@ -971,7 +982,28 @@ unsafe fn serve_tls_conn(
         inner: rustls::StreamOwned::new(conn, transport),
     };
     // SAFETY: this function's contract is the one the callee states.
-    unsafe { handle_http_conn_from(&mut tls, env_addr, fn_addr, &peer) };
+    if let Some(takeover) = unsafe { handle_http_conn_from(&mut tls, env_addr, fn_addr, &peer) } {
+        tls.inner.sock.unbound_reads();
+        takeover.run(tls);
+    }
+}
+
+impl std::io::Read for TlsServerConn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        std::io::Read::read(&mut self.inner, buf)
+    }
+}
+
+impl std::io::Write for TlsServerConn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = std::io::Write::write(&mut self.inner, buf)?;
+        std::io::Write::flush(&mut self.inner)?;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut self.inner)
+    }
 }
 
 /// Builds a rustls `ServerConfig` from a PEM certificate chain and
@@ -1092,6 +1124,12 @@ impl GoroutineTcpConn {
             read_timeout: bound(read_ms),
             write_timeout: bound(write_ms),
         })
+    }
+
+    /// Lifts the bound on reads: a connection a request upgraded waits on its
+    /// peer for as long as the upgraded protocol has nothing to say.
+    pub(crate) fn unbound_reads(&mut self) {
+        self.read_timeout = None;
     }
 
     /// Waits for `direction`, answering `TimedOut` once `deadline` passed.
@@ -1226,7 +1264,7 @@ fn read_more<C: HttpIo>(conn: &mut C, accum: &mut Vec<u8>, buf: &mut [u8]) -> bo
 #[cfg(test)]
 unsafe fn handle_http_conn<C: HttpIo>(conn: &mut C, env_addr: usize, fn_addr: usize) {
     // SAFETY: this function's contract is the one the callee states.
-    unsafe { handle_http_conn_from(conn, env_addr, fn_addr, "") };
+    drop(unsafe { handle_http_conn_from(conn, env_addr, fn_addr, "") });
 }
 
 /// [`handle_http_conn_limited`] under the default server limits, with
@@ -1241,7 +1279,7 @@ unsafe fn handle_http_conn_from<C: HttpIo>(
     env_addr: usize,
     fn_addr: usize,
     peer: &str,
-) {
+) -> Option<ConnTakeover> {
     // SAFETY: this function's contract is the one the callee states.
     unsafe {
         handle_http_conn_limited(
@@ -1251,11 +1289,29 @@ unsafe fn handle_http_conn_from<C: HttpIo>(
             peer,
             &ServerLimits::default(),
             None,
-        );
+        )
     }
 }
 
-/// [`handle_http_conn_from`] under one server's own limits.
+/// A connection a request upgraded, with the bytes its client sent past the
+/// request that upgraded it.
+pub(crate) struct ConnTakeover {
+    takeover: crate::ws_upgrade::Takeover,
+    pending: Vec<u8>,
+}
+
+impl ConnTakeover {
+    /// Hands `conn` to the upgrade's handler, which runs on this goroutine
+    /// until the upgraded connection ends.
+    pub(crate) fn run(self, conn: impl crate::ws_upgrade::Stream + 'static) {
+        let transport = crate::ws_upgrade::Transport::new(self.pending, Box::new(conn));
+        (self.takeover)(transport);
+    }
+}
+
+/// [`handle_http_conn_from`] under one server's own limits. Answers the
+/// connection's takeover when a request upgraded it, after the `101` that
+/// switches protocols is written; the caller then hands the connection over.
 ///
 /// # Safety
 ///
@@ -1268,8 +1324,9 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
     peer: &str,
     limits: &ServerLimits,
     gate: Option<&RequestGate>,
-) {
+) -> Option<ConnTakeover> {
     let mut scratch = ConnScratch::new();
+    let upgrade_slot = crate::ws_upgrade::UpgradeSlot::new();
     let mut accum: Vec<u8> = Vec::with_capacity(8192);
     let mut buf: Vec<u8> = vec![0u8; 8192];
     // The peer watch is registered once for the connection; each request
@@ -1286,7 +1343,7 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
     let mut continue_sent = false;
     loop {
         if accum.is_empty() && gate.is_some_and(RequestGate::closing) {
-            return;
+            return None;
         }
         let Some(header_end) = find_header_end(&accum) else {
             // Bound the request head: a slow client that never sends the
@@ -1294,19 +1351,19 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
             // Mirrors the interp server's 8 KiB header cap.
             if accum.len() > limits.max_header_bytes {
                 let _ = conn.write_all(RESPONSE_431_BYTES);
-                return;
+                return None;
             }
             if read_more(conn, &mut accum, &mut buf) {
                 continue;
             }
-            return;
+            return None;
         };
         // RFC 9110 §10.1.1: grant a client waiting on
         // `Expect: 100-continue` before its body is read, matching the
         // interp tier.
         if !continue_sent && request_expects_continue(&accum[..header_end]) {
             if conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
-                return;
+                return None;
             }
             continue_sent = true;
         }
@@ -1323,18 +1380,18 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
             // request-smuggling-shaped - reject it.
             if header_value(&accum[..header_end], b"content-length").is_some() {
                 let _ = conn.write_all(RESPONSE_400_BYTES);
-                return;
+                return None;
             }
             match assemble_chunked_request(&accum, header_end, limits) {
                 ChunkedAssembly::Incomplete => {
                     if read_more(conn, &mut accum, &mut buf) {
                         continue;
                     }
-                    return;
+                    return None;
                 }
                 ChunkedAssembly::Reject(response) => {
                     let _ = conn.write_all(response);
-                    return;
+                    return None;
                 }
                 ChunkedAssembly::Ready(decoded) => {
                     req_end = decoded.raw_end;
@@ -1345,14 +1402,14 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
             let body_len = content_length(&accum[..header_end]);
             if body_len > limits.max_body_bytes {
                 let _ = conn.write_all(RESPONSE_413_BYTES);
-                return;
+                return None;
             }
             req_end = header_end + body_len;
             if accum.len() < req_end {
                 if read_more(conn, &mut accum, &mut buf) {
                     continue;
                 }
-                return;
+                return None;
             }
         }
 
@@ -1390,6 +1447,8 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
             // cancels whatever the request opened, so work it asked for stops
             // instead of being paid for after it left.
             scratch.request.context = 0;
+            drop(upgrade_slot.take());
+            scratch.request.upgrade = Some(upgrade_slot.clone());
             let request_deadline = (limits.request_timeout_ms != 0).then(|| {
                 crate::platform::Instant::now()
                     + std::time::Duration::from_millis(limits.request_timeout_ms)
@@ -1414,7 +1473,7 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
                 // be misaligned. The connection will be reopened
                 // by the client.
                 let _ = conn.write_all(RESPONSE_400_BYTES);
-                return;
+                return None;
             }
 
             let (persists, http_1_0) = {
@@ -1466,7 +1525,7 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
                         scratch.response_buf.extend_from_slice(RESPONSE_500_BYTES);
                         gos_rt_gc_reset();
                         if conn.write_all(&scratch.response_buf).is_err() {
-                            return;
+                            return None;
                         }
                         accum.drain(..req_end);
                         continue_sent = false;
@@ -1486,17 +1545,17 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
                 unsafe { drop_handler_result(result_ptr) };
                 gos_rt_gc_reset();
                 if conn.write_all(&scratch.response_buf).is_err() {
-                    return;
+                    return None;
                 }
                 if !drain_stream_chunked(conn, handle) {
                     // Mid-stream failure: close WITHOUT the terminal
                     // frame so the client detects truncation
                     // (RFC 7230 §4.1 - an unterminated chunked body
                     // is incomplete). Mirrors the std server.
-                    return;
+                    return None;
                 }
                 if !keep_alive {
-                    return;
+                    return None;
                 }
                 accum.drain(..req_end);
                 continue_sent = false;
@@ -1531,11 +1590,23 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
             // region reset by a later request on this connection.
             gos_rt_gc_reset();
         }
+        let takeover = upgrade_slot.take();
         if conn.write_all(&scratch.response_buf).is_err() {
-            return;
+            return None;
+        }
+        if let Some(takeover) = takeover
+            && crate::ws_upgrade::head_switches_protocols(&scratch.response_buf)
+        {
+            // The connection now speaks the upgraded protocol: whatever the
+            // client sent past this request is the first of its bytes.
+            accum.drain(..req_end);
+            return Some(ConnTakeover {
+                takeover,
+                pending: accum,
+            });
         }
         if !keep_alive {
-            return;
+            return None;
         }
         // Drop the consumed request from the accumulator while
         // preserving any pipelined remainder. `drain` shifts the
@@ -2237,14 +2308,9 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == needle).map(|p| p + 4)
 }
 
-/// Drops the `GosHttpResponse` referenced by the handler's
-/// `Result` so each request doesn't leak. Every response reaching
-/// here was Box-allocated (`gos_rt_http_response_text_new` /
-/// `_json_new` use `Box::into_raw`); this is the unique reclaim
-/// site. The gos-allocated body c-string is freed explicitly via
-/// `gos_rt_str_free`, then `Box::from_raw` drops the struct,
-/// structurally freeing `headers`, `body_bytes`, and
-/// `content_type`. A null pointer or an `Err` result is a no-op.
+/// Gives back the share of the `http::Response` a handler's `Result`
+/// carries, once the server has written it. A null pointer or an `Err`
+/// result is a no-op.
 ///
 /// # Safety
 ///
@@ -2699,6 +2765,10 @@ pub(crate) unsafe fn extract_response_into(
         // SAFETY: a live response's non-null `body` is the string it owns.
         None => unsafe { crate::c_abi::gos_str_arg_bytes(response.body.as_ptr()) },
     };
+    // RFC 9110 §6.4.1: a 1xx or 204 response ends at its header section, so
+    // it carries no Content-Length (§8.6) and no content to type.
+    let bodiless = response.status < 200 || response.status == 204;
+    let body_bytes = if bodiless { b"".as_slice() } else { body_bytes };
     out.extend_from_slice(b"HTTP/1.1 ");
     let mut buf = itoa::Buffer::new();
     out.extend_from_slice(buf.format(response.status).as_bytes());
@@ -2718,6 +2788,11 @@ pub(crate) unsafe fn extract_response_into(
         // server so untrusted input reflected into a header or cookie
         // cannot smuggle a new line onto the wire.
         if !is_valid_header_name(k) || !is_valid_header_value(v) {
+            continue;
+        }
+        if bodiless
+            && (k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("content-type"))
+        {
             continue;
         }
         if k.eq_ignore_ascii_case("content-length") {
@@ -2758,7 +2833,7 @@ pub(crate) unsafe fn extract_response_into(
         out.extend_from_slice(SERVER_HEADER.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    if !has_content_type {
+    if !has_content_type && !bodiless {
         // Precedence: explicit header (above) > constructor-recorded
         // content type > the interp tier's default of text/plain.
         out.extend_from_slice(b"content-type: ");
@@ -2769,7 +2844,7 @@ pub(crate) unsafe fn extract_response_into(
         }
         out.extend_from_slice(b"\r\n");
     }
-    if !has_content_length {
+    if !has_content_length && !bodiless {
         out.extend_from_slice(b"content-length: ");
         out.extend_from_slice(buf.format(body_bytes.len()).as_bytes());
         out.extend_from_slice(b"\r\n");
@@ -3278,6 +3353,7 @@ mod tests {
             agent: None,
             peer: String::new(),
             context_site: None,
+            upgrade: None,
             context: 0,
         };
         assert!(parse_request_into(&raw, header_end, &mut request));
@@ -3330,6 +3406,7 @@ mod tests {
             agent: None,
             peer: String::new(),
             context_site: None,
+            upgrade: None,
             context: 0,
         };
         assert!(parse_request_into(raw, header_end, &mut request));
@@ -3512,6 +3589,7 @@ mod tests {
             agent: None,
             peer: String::new(),
             context_site: None,
+            upgrade: None,
             context: 0,
         }
     }
@@ -3960,6 +4038,7 @@ mod tests {
             agent: None,
             peer: String::new(),
             context_site: None,
+            upgrade: None,
             context: 0,
         };
         assert!(parse_request_into(&raw, header_end, &mut request));

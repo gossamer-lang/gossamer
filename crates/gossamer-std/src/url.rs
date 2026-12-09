@@ -145,30 +145,25 @@ pub fn decode_query(raw: &str) -> Result<Vec<(String, String)>, Error> {
     Ok(out)
 }
 
-/// Escapes `text` for use as one segment of a URL path. Unlike
-/// [`query_escape`], spaces become `%20` (not `+`) and the `/`
-/// is preserved per RFC 3986 §3.3.
+/// Escapes `text` for use as a URL path, as every tier's `url::path_escape`
+/// does: spaces become `%20` (not `+`), and `/`, `:`, and `@` stay, so a
+/// whole path keeps its segments. A value placed inside one segment also
+/// needs its `/` escaped.
 #[must_use]
 pub fn path_escape(text: &str) -> String {
+    percent::encode(text, percent::Component::Path)
+}
+
+// RFC 3986 userinfo: unreserved bytes and sub-delims stay, while `:`, `@`,
+// `/`, and `?` would end the user name or the authority, so they are escaped.
+fn userinfo_escape(text: &str) -> String {
     percent::encode_keeping(
         text,
         |b| {
             percent::is_unreserved(b)
                 || matches!(
                     b,
-                    b'/' | b':'
-                        | b'@'
-                        | b'!'
-                        | b'$'
-                        | b'&'
-                        | b'\''
-                        | b'('
-                        | b')'
-                        | b'*'
-                        | b'+'
-                        | b','
-                        | b';'
-                        | b'='
+                    b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
                 )
         },
         false,
@@ -211,8 +206,8 @@ impl UserInfo {
     #[must_use]
     pub fn render(&self) -> String {
         match &self.password {
-            Some(p) => format!("{}:{}", path_escape(&self.username), path_escape(p)),
-            None => path_escape(&self.username),
+            Some(p) => format!("{}:{}", userinfo_escape(&self.username), userinfo_escape(p)),
+            None => userinfo_escape(&self.username),
         }
     }
 }
@@ -366,6 +361,21 @@ mod tests {
         let escaped = query_escape(raw);
         assert_eq!(escaped, "hello+world%2F%21%2A%27");
         assert_eq!(query_unescape(&escaped).unwrap(), raw);
+    }
+
+    #[test]
+    fn path_escape_agrees_with_every_tier() {
+        let s = path_escape("a;b?c$d,e:f@g/h");
+        assert_eq!(s, "a%3Bb%3Fc%24d%2Ce:f@g/h");
+    }
+
+    #[test]
+    fn userinfo_escapes_its_separators() {
+        let info = UserInfo {
+            username: "a:b@c".to_string(),
+            password: Some("p@ss:w/rd".to_string()),
+        };
+        assert_eq!(info.render(), "a%3Ab%40c:p%40ss%3Aw%2Frd");
     }
 
     #[test]

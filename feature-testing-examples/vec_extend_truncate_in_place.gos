@@ -1,0 +1,33 @@
+// `truncate`, `extend`, and `extend_from_slice` on a local, a field, and an
+// element change that vector alone, and a vector that shares its storage with
+// another binding keeps its own elements.
+
+struct H {
+    v: Vec<i64>
+    s: Vec<String>
+}
+
+fn main() {
+    let mut a = #[1, 2, 3, 4]
+    let b = a
+    a.truncate(2)
+    a.extend(#[9, 8])
+    a.extend_from_slice(b)
+    let mut c = #["x"]
+    c.extend(c)
+    let mut h = H { v: #[5, 6, 7], s: #["p"] }
+    let snap = h.v
+    h.v.truncate(1)
+    h.v.extend(#[0])
+    h.s.extend(#["q", "r"])
+    let mut grid = #[#[1], #[2, 3]]
+    grid[1].truncate(1)
+    grid[0].extend(#[4, 5])
+    let mut f = #[1.5]
+    f.extend(#[2.5])
+    let mut mixed: Vec<i64> = #[]
+    mixed.extend(#[1, 2])
+    mixed.truncate(0)
+    mixed.extend(b)
+    println(f"{a} {b} {c} {h.v} {h.s} {snap} {grid} {f} {mixed}")
+}

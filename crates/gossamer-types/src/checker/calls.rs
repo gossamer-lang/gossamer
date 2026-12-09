@@ -1,14 +1,14 @@
 //! Calls: argument checking against signatures, constructors, and generic instantiation.
 
 use super::{
-    AstGenericArg, DefId, DeferredStructural, DeferredStructuralKind, Expectation, Expr, ExprKind,
-    FnSig, IntTy, LiteralConsts, Mutbl, OPTION_DEF_LOCAL, RESULT_DEF_LOCAL, REVERSE_DEF_LOCAL,
-    Resolution, Span, StrArgShape, StringParamMeta, Ty, TyKind, TypeChecker, TypeError, TypePath,
-    UnaryOp, argument_value_display, builtin_type_constructors, callee_display_name,
-    combinator_module_name, core_type_own_method_names, is_catalog_type_param,
-    is_definitely_not_callable_value, string_argument_found_type, strings_fn_arity,
-    strings_fn_char_params, strings_fn_int_params, strings_fn_param_metadata,
-    strings_fn_str_params,
+    AstGenericArg, CATALOG_TYPE_PARAM_SLOTS, DefId, DeferredStructural, DeferredStructuralKind,
+    Expectation, Expr, ExprKind, FnSig, IntTy, LiteralConsts, Mutbl, OPTION_DEF_LOCAL,
+    RESULT_DEF_LOCAL, REVERSE_DEF_LOCAL, Resolution, Span, StrArgShape, StringParamMeta, Ty,
+    TyKind, TypeChecker, TypeError, TypePath, UnaryOp, argument_value_display,
+    builtin_type_constructors, callee_display_name, combinator_module_name,
+    core_type_own_method_names, is_catalog_type_param, is_definitely_not_callable_value,
+    string_argument_found_type, strings_fn_arity, strings_fn_char_params, strings_fn_int_params,
+    strings_fn_param_metadata, strings_fn_str_params,
 };
 
 impl TypeChecker<'_> {
@@ -111,6 +111,44 @@ impl TypeChecker<'_> {
                 tys[i] = self.check_expr_expecting(arg, Expectation::HasType(want));
             }
         }
+    }
+
+    /// The return type of a generic stdlib function at one call: each type
+    /// parameter the arguments pin takes that type, and any other becomes a
+    /// fresh variable. `None` when the return names no type parameter.
+    fn instantiated_stdlib_return_ty(
+        &mut self,
+        module: &[&str],
+        name: &str,
+        arg_tys: &[Ty],
+    ) -> Option<Ty> {
+        let shape = crate::stdlib_signatures::function_shape_for_path(module, name)?;
+        if shape.params.len() != arg_tys.len()
+            || !crate::stdlib_signatures::split_type_words(shape.return_ty)
+                .any(is_catalog_type_param)
+        {
+            return None;
+        }
+        let prior = std::mem::replace(&mut self.catalog_params_as_params, true);
+        let templates: Vec<Option<Ty>> = shape
+            .params
+            .iter()
+            .map(|param| self.stdlib_signature_ty(param.ty))
+            .collect();
+        let ret = self.stdlib_signature_ty(shape.return_ty);
+        self.catalog_params_as_params = prior;
+        let ret = ret?;
+        let mut bound = vec![None; CATALOG_TYPE_PARAM_SLOTS];
+        for (template, ty) in templates.iter().zip(arg_tys) {
+            if let Some(template) = template {
+                self.bind_type_params(*template, *ty, &mut bound);
+            }
+        }
+        let substs: Vec<Ty> = bound
+            .into_iter()
+            .map(|ty| ty.unwrap_or_else(|| self.fresh()))
+            .collect();
+        Some(self.subst_params_in_ty(ret, &substs))
     }
 
     /// One past the highest type parameter position `ty` names.
@@ -879,6 +917,9 @@ impl TypeChecker<'_> {
             arg_tys,
             expected,
         ) {
+            return Some(ty);
+        }
+        if let Some(ty) = self.instantiated_stdlib_return_ty(module, last, arg_tys) {
             return Some(ty);
         }
         if let Some(ty) = self.stdlib_signature_return_ty(module, last) {
@@ -2018,7 +2059,17 @@ impl TypeChecker<'_> {
     ) -> String {
         use gossamer_resolve::DefKind;
         let n = path.segments.len();
-        let written = || path.segments[n.saturating_sub(2)].name.name.clone();
+        // `Enum::Variant` names its enum by the one segment written before
+        // the variant. A longer path the resolver bound to no program item
+        // (`json::Value::Int`) keeps its whole owner, so a program or
+        // dependency enum that shares the last name is never taken for it.
+        let written = || {
+            path.segments[..n.saturating_sub(1)]
+                .iter()
+                .map(|s| s.name.name.as_str())
+                .collect::<Vec<_>>()
+                .join("::")
+        };
         let resolved = match self.resolutions.get(node) {
             Some(Resolution::Def { def, kind }) => Some((def, kind)),
             Some(Resolution::Import { .. }) => self

@@ -1,0 +1,13 @@
+// `unwrap_err` on an `Ok` panics naming the value, and `expect_err` with
+// its message first, as in Rust; both exit 101 on every tier.
+
+use std::env
+
+fn main() {
+    let ok: Result<i64, String> = Ok(42)
+    if env::args().first() == Some("expect") {
+        let _ = ok.expect_err("wanted a failure")
+    } else {
+        let _ = ok.unwrap_err()
+    }
+}
