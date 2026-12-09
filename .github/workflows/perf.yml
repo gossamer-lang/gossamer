@@ -309,7 +309,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "$CARGO_BIN" test -p gossamer-cli --test release_perf -- --nocapture
+          "$CARGO_BIN" test --release -p gossamer-cli --test release_perf -- --nocapture
 
       - name: Build + time native binary
         shell: bash
