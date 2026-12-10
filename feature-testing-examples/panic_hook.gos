@@ -1,5 +1,4 @@
 use std::runtime
-use std::time
 
 fn my_hook(msg: String) {
     println("custom hook saw: {}", msg)
@@ -11,7 +10,8 @@ fn boom() {
 
 fn main() {
     runtime::set_panic_hook(my_hook)
-    spawn(|| boom())
-    time::sleep(100)
+    let worker = spawn(|| boom())
+    let outcome = worker.join()
+    println(f"joined: {outcome.is_err()}")
     println("done")
 }
