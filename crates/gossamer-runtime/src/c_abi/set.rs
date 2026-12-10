@@ -238,7 +238,7 @@ impl SetBody {
     /// Gives back a share of every counted word `slots` holds.
     ///
     /// # Safety
-    /// As [`GosSet::retain_element`], for a share this set took.
+    /// As [`SetBody::retain_element`], for a share this set took.
     unsafe fn release_element(&self, slots: &[u8]) {
         // SAFETY: this `unsafe fn`'s caller passes `slots` holding live words of this set's
         // element shape, with a share this set took.

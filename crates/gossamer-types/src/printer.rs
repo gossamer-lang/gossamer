@@ -10,6 +10,15 @@ use crate::subst::{GenericArg, Substs};
 use crate::traits::TraitRef;
 use crate::ty::{FnSig, Ty, TyKind};
 
+/// The name a rendered type is declared under: the last `::` segment of its
+/// path, without its type arguments (`collections::Map<i64, sync::MutexCell<i64>>`
+/// is `Map`). A `::` inside the arguments names an argument, not the type.
+#[must_use]
+pub fn declared_name(rendered: &str) -> &str {
+    let path = rendered.split('<').next().unwrap_or(rendered);
+    path.rsplit("::").next().unwrap_or(path).trim()
+}
+
 /// Renders `ty` as a human-readable string. Handles that are not owned
 /// by `tcx` render as `<ty:?>`.
 #[must_use]

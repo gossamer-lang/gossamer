@@ -30,6 +30,8 @@
 - A database driver written in Gossamer now runs its calls on the calling goroutine instead of a blocking thread, and a goroutine waiting on a full `sql` pool parks instead of holding its thread.
 - Fixed: a vector built by `map` and returned inside a struct leaked natively, and so did a vector passed to a `hash::` checksum.
 - `fs::read`, `File::read`, and `File::read_at` hand their bytes over without a copy (native).
+- Fixed: a goroutine that parked inside a `MutexCell` update (a sleep, I/O, a channel) could hang the other goroutines on its thread.
+- Fixed: a `Map` whose values are `MutexCell`s (or other runtime handles) dispatched its own methods as the value's, and hung, on the JIT and natively.
 
 ## 0.91.0 - Native gos test, websocket::upgrade, [[bin]] programs, and generic typed serde
 

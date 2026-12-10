@@ -3883,8 +3883,10 @@ fn shared_buffer_slot(data: *const u8) -> Option<&'static SharedBufferSlot> {
 /// The first slot of the probe window of `address`.
 fn shared_buffer_window_start(address: usize) -> usize {
     // Buffers are word aligned, so the bits above the alignment carry the
-    // address's entropy into the multiplicative hash.
-    ((address >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) & (SHARED_BUFFER_SLOT_COUNT - 1)
+    // address's entropy into the multiplicative hash, taken in 64 bits on
+    // every target.
+    let hash = ((address as u64) >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48;
+    (hash as usize) & (SHARED_BUFFER_SLOT_COUNT - 1)
 }
 
 /// The slots an address may be counted in, in probe order.

@@ -301,7 +301,7 @@ impl<'a> Builder<'a> {
                     // lives in `stdlib_struct_shapes`. Match on
                     // the rendered type name (last `::`-segment).
                     let rendered = gossamer_types::printer::render_ty(self.tcx, cur);
-                    let bare = rendered.rsplit("::").next().unwrap_or(&rendered);
+                    let bare = gossamer_types::printer::declared_name(&rendered);
                     if self.structs.contains_key(bare) {
                         return Some(bare.to_string());
                     }
@@ -318,7 +318,7 @@ impl<'a> Builder<'a> {
                 // the bare last segment to recover the layout.
                 TyKind::JsonValue => {
                     let rendered = gossamer_types::printer::render_ty(self.tcx, cur);
-                    let bare = rendered.rsplit("::").next().unwrap_or(&rendered);
+                    let bare = gossamer_types::printer::declared_name(&rendered);
                     if self.structs.contains_key(bare) {
                         return Some(bare.to_string());
                     }
@@ -386,11 +386,10 @@ impl<'a> Builder<'a> {
                         return Some(registered.to_string());
                     }
                     let rendered = gossamer_types::printer::render_ty(self.tcx, cur);
-                    let bare = rendered.rsplit("::").next().unwrap_or(&rendered);
                     // Impl methods register under the type's source name, so
                     // a generic instantiation drops its argument suffix
                     // (`Wrap<f64>` -> `Wrap`).
-                    let bare = bare.split('<').next().unwrap_or(bare);
+                    let bare = gossamer_types::printer::declared_name(&rendered);
                     // `adt#N` is the debug placeholder for an Adt whose name the
                     // tcx never registered (user enums). Reject it so the caller
                     // falls back to the `local_struct` tag, which has the name.
@@ -1792,9 +1791,7 @@ impl<'a> Builder<'a> {
             return None;
         }
         let rendered = gossamer_types::printer::render_ty(self.tcx, cur);
-        let bare = rendered.rsplit("::").next().unwrap_or(&rendered);
-        let name = bare.split('<').next().unwrap_or(bare).trim();
-        match name {
+        match gossamer_types::printer::declared_name(&rendered) {
             "Set" => Some("collections::HashSet"),
             "BTreeSet" => Some("collections::BTreeSet"),
             "Map" => Some("collections::HashMap"),
