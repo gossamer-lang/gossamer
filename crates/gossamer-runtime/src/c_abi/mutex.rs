@@ -28,9 +28,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 // shared by every goroutine that captures it.
 
 pub struct GosMutex {
-    state: parking_lot::Mutex<MutexState>,
-    /// Signalled on unlock for a waiting thread that is not a goroutine.
-    released: parking_lot::Condvar,
+    gate: LockGate,
     /// Goroutine id of the most recent unlocker. Read by the next
     /// lock acquirer to record a happens-before edge into the race
     /// detector. `-1` means "never been locked".
@@ -115,8 +113,7 @@ pub enum LockFailure {
 pub extern "C" fn gos_rt_mutex_new() -> *mut GosMutex {
     ffi_entry!({
         super::rc::alloc_managed(GosMutex {
-            state: parking_lot::Mutex::new(MutexState::default()),
-            released: parking_lot::Condvar::new(),
+            gate: LockGate::default(),
             last_unlocker: AtomicI64::new(-1),
             owner: AtomicI64::new(-1),
             generation: AtomicI64::new(0),
@@ -126,78 +123,123 @@ pub extern "C" fn gos_rt_mutex_new() -> *mut GosMutex {
     })
 }
 
-/// Takes `m`, waiting until it is free.
-fn acquire(m: &GosMutex) -> Result<(), LockFailure> {
-    if let Some((host, _)) = foreign_caller() {
-        return acquire_foreign(m, host);
-    }
-    if gossamer_coro::in_goroutine() {
-        loop {
-            let mut state = m.state.lock();
-            if !state.locked {
-                state.locked = true;
-                return Ok(());
-            }
-            let mut guard = Some(state);
-            crate::sched_global::park(crate::sched::ParkReason::Sync, |parker| {
-                if let Some(state) = guard.as_mut() {
-                    state.parked.push_back(parker.gid);
-                }
-                drop(guard.take());
-            });
-        }
-    }
-    let mut state = m.state.lock();
-    if !state.locked {
-        state.locked = true;
-        return Ok(());
-    }
-    drop(state);
-    // `main` waiting on a lock is waiting on the program's goroutines, so it
-    // is counted the way a cohort join is: a lock no goroutine left can
-    // release is a deadlock rather than a hang.
-    let addr = std::ptr::from_ref(m) as usize;
-    crate::sched_global::main_waits_on(
-        "Mutex::lock",
-        std::sync::Arc::new(move || {
-            // SAFETY: the mutex outlives this wait, which `main` ends with
-            // `end_main_wait` before `acquire` returns.
-            let m = unsafe { &*(addr as *const GosMutex) };
-            m.state.lock().locked
-        }),
-    );
-    let mut state = m.state.lock();
-    while state.locked {
-        m.released.wait(&mut state);
-    }
-    state.locked = true;
-    // `main` stops waiting before its own hold can be seen, so a deadlock
-    // check never reads the lock `main` now holds as the one it waits for.
-    crate::sched_global::end_main_wait();
-    drop(state);
-    Ok(())
+/// The wait a lock's taker goes through: a goroutine parks until the holder
+/// lets go, a thread of the foreign tier waits on the condvar its host
+/// counts, and `main` waits as it waits on a cohort, so a lock nothing left
+/// can release is reported as a deadlock rather than a hang. `sync::Mutex`
+/// and the hold `MutexCell` keeps across the program's closures both take
+/// one, so neither blocks a scheduler thread while a holder is parked.
+#[derive(Default)]
+pub(crate) struct LockGate {
+    state: parking_lot::Mutex<MutexState>,
+    /// Signalled on release for a waiting thread that is not a goroutine.
+    released: parking_lot::Condvar,
 }
 
-/// [`acquire`] for a thread of the foreign tier: it waits on the condvar,
-/// and the host counts the wait toward its own deadlock check.
-fn acquire_foreign(m: &GosMutex, host: &ForeignLockHost) -> Result<(), LockFailure> {
-    let mut state = m.state.lock();
-    while state.locked {
-        state.foreign_waiting += 1;
-        if !(host.enter_wait)() {
-            state.foreign_waiting -= 1;
-            return Err(LockFailure::Deadlock);
+impl LockGate {
+    /// Takes the gate, waiting until it is free. `what` names the operation
+    /// a deadlock report blames.
+    pub(crate) fn acquire(&self, what: &'static str) -> Result<(), LockFailure> {
+        if let Some((host, _)) = foreign_caller() {
+            return self.acquire_foreign(host);
         }
-        m.released.wait(&mut state);
-        state.foreign_waiting -= 1;
-        (host.leave_wait)();
+        if gossamer_coro::in_goroutine() {
+            loop {
+                let mut state = self.state.lock();
+                if !state.locked {
+                    state.locked = true;
+                    return Ok(());
+                }
+                let mut guard = Some(state);
+                crate::sched_global::park(crate::sched::ParkReason::Sync, |parker| {
+                    if let Some(state) = guard.as_mut() {
+                        state.parked.push_back(parker.gid);
+                    }
+                    drop(guard.take());
+                });
+            }
+        }
+        let mut state = self.state.lock();
+        if !state.locked {
+            state.locked = true;
+            return Ok(());
+        }
+        drop(state);
+        // `main` waiting on a lock is waiting on the program's goroutines, so
+        // it is counted the way a cohort join is: a lock no goroutine left can
+        // release is a deadlock rather than a hang.
+        let addr = std::ptr::from_ref(self) as usize;
+        crate::sched_global::main_waits_on(
+            what,
+            std::sync::Arc::new(move || {
+                // SAFETY: the gate outlives this wait, which `main` ends with
+                // `end_main_wait` before `acquire` returns.
+                let gate = unsafe { &*(addr as *const LockGate) };
+                gate.state.lock().locked
+            }),
+        );
+        let mut state = self.state.lock();
+        while state.locked {
+            self.released.wait(&mut state);
+        }
+        state.locked = true;
+        // `main` stops waiting before its own hold can be seen, so a deadlock
+        // check never reads the lock `main` now holds as the one it waits for.
+        crate::sched_global::end_main_wait();
+        drop(state);
+        Ok(())
     }
-    if state.handoff {
-        state.handoff = false;
-        (host.handoff)(false);
+
+    /// [`Self::acquire`] for a thread of the foreign tier: it waits on the
+    /// condvar, and the host counts the wait toward its own deadlock check.
+    fn acquire_foreign(&self, host: &ForeignLockHost) -> Result<(), LockFailure> {
+        let mut state = self.state.lock();
+        while state.locked {
+            state.foreign_waiting += 1;
+            if !(host.enter_wait)() {
+                state.foreign_waiting -= 1;
+                return Err(LockFailure::Deadlock);
+            }
+            self.released.wait(&mut state);
+            state.foreign_waiting -= 1;
+            (host.leave_wait)();
+        }
+        if state.handoff {
+            state.handoff = false;
+            (host.handoff)(false);
+        }
+        state.locked = true;
+        Ok(())
     }
-    state.locked = true;
-    Ok(())
+
+    /// Frees the gate and wakes the next waiter.
+    pub(crate) fn release(&self) {
+        let mut state = self.state.lock();
+        state.locked = false;
+        let next = state.parked.pop_front();
+        if state.foreign_waiting > 0
+            && !state.handoff
+            && let Some(host) = FOREIGN_LOCK_HOST.get()
+        {
+            state.handoff = true;
+            (host.handoff)(true);
+        }
+        drop(state);
+        if let Some(gid) = next {
+            crate::sched_global::unpark(gid);
+        }
+        self.released.notify_one();
+    }
+
+    /// Whether a taker arriving now would have to wait.
+    fn is_locked(&self) -> bool {
+        self.state.lock().locked
+    }
+}
+
+/// Takes `m`, waiting until it is free.
+fn acquire(m: &GosMutex) -> Result<(), LockFailure> {
+    m.gate.acquire("Mutex::lock")
 }
 
 /// The panic text a `lock` of a poisoned mutex raises.
@@ -261,7 +303,7 @@ pub fn deadlock_message(op: &str) -> String {
 
 /// Whether a `lock` entered now would have to wait.
 pub fn would_block(m: &GosMutex) -> bool {
-    m.state.lock().locked
+    m.gate.is_locked()
 }
 
 /// The generation of the calling goroutine's hold on `m`, if it holds it.
@@ -291,21 +333,7 @@ pub fn release_generation(m: &GosMutex, generation: i64) {
 
 /// Frees `m` and wakes the next waiter.
 fn release(m: &GosMutex) {
-    let mut state = m.state.lock();
-    state.locked = false;
-    let next = state.parked.pop_front();
-    if state.foreign_waiting > 0
-        && !state.handoff
-        && let Some(host) = FOREIGN_LOCK_HOST.get()
-    {
-        state.handoff = true;
-        (host.handoff)(true);
-    }
-    drop(state);
-    if let Some(gid) = next {
-        crate::sched_global::unpark(gid);
-    }
-    m.released.notify_one();
+    m.gate.release();
 }
 
 /// Gives up the calling goroutine's hold on `m`, poisoning it when the

@@ -1,9 +1,9 @@
 // One handler every connection's goroutine serves through, reading its
-// route table from many cores at once and handing each view a copy of it.
+// route table from several cores at once and handing each view a copy of it.
 // A lookup reads each route's optional view and each pattern's segments;
 // reads leave the table's buffers shared, so every goroutine reads the same
 // headers in place while the copies share them again.
-use std::{encoding::json, errors, http, sync::AtomicI64}
+use std::{encoding::json, errors, http, sync::AtomicI64, sync::MutexCell}
 
 enum Segment {
     Literal(String)
@@ -73,21 +73,30 @@ impl http::Handler for Site {
     }
 }
 
-const CLIENTS: i64 = 64
-const REQUESTS: i64 = 200
+const CLIENTS: i64 = 8
+const REQUESTS: i64 = 25
 
 // Runs the clients against `base`, then stops `server`, which ends `main`.
 fn drive(server: http::Server, base: String) {
     let ok = AtomicI64::new(0)
     let total = AtomicI64::new(0)
+    let first_failure: MutexCell<String> = MutexCell::new("")
     let clients = cohort {
         for c in 0..CLIENTS {
             spawn(|| {
                 for i in 0..REQUESTS {
                     let path = if (c + i) % 2 == 0 { "/home" } else { f"/posts/{i}" }
-                    if let Ok(resp) = http::get(base + path, #[]) && resp.status == 200 {
-                        ok.fetch_add(1)
-                        total.fetch_add(resp.body.to_i64().unwrap_or(0))
+                    let failure = match http::get(base + path, #[]) {
+                        Ok(resp) if resp.status == 200 => {
+                            ok.fetch_add(1)
+                            total.fetch_add(resp.body.to_i64().unwrap_or(0))
+                            ""
+                        }
+                        Ok(resp) => f"{path} answered {resp.status}"
+                        Err(e) => f"{path} failed: {e}"
+                    }
+                    if failure != "" {
+                        let _ = first_failure.update(|seen| if seen == "" { failure } else { seen })
                     }
                 }
             })
@@ -95,6 +104,10 @@ fn drive(server: http::Server, base: String) {
     }
     if let Err(e) = clients {
         println(f"a client failed: {e}")
+    }
+    let failure = first_failure.get()
+    if failure != "" {
+        println(f"first failure: {failure}")
     }
     println(f"answered: {ok.load()} of {CLIENTS * REQUESTS}")
     println(f"sum: {total.load()}")

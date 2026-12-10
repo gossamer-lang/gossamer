@@ -1643,6 +1643,7 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/carrier_of_mutex_cell_get.gos"),
     spec("feature-testing-examples/frozen_values.gos"),
     spec("feature-testing-examples/json_value_through_mut_ref.gos"),
+    spec("feature-testing-examples/handle_values_in_collections.gos"),
     spec("feature-testing-examples/cow_fresh_vector_sharing_paths.gos"),
     spec("feature-testing-examples/map_byte_values.gos"),
     spec("feature-testing-examples/crypto_x509_keys.gos"),
