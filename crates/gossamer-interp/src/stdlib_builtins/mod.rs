@@ -198,6 +198,7 @@ pub(crate) fn install(globals: &mut Vec<(&'static str, Value)>) {
     install_url_escape(globals);
     install_rwlock(globals);
     install_mutex_cell(globals);
+    drop_box::install_drop_box(globals);
     install_guard(globals);
     install_context(globals);
     install_cohort(globals);
@@ -257,6 +258,7 @@ pub mod database_sql;
 pub mod database_sql_native;
 pub(crate) mod deadline_queue;
 pub mod deque;
+pub(crate) mod drop_box;
 pub mod dyn_value;
 pub mod encoding_binary;
 pub mod encoding_csv;

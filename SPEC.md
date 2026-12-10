@@ -821,6 +821,15 @@ row[0] = 7
 - A method receiver is `&self` (reads) or `&mut self` (writes). `&self` and
   `self` name the same value, since a receiver is reached without copying
   either way; only `&mut self` writes back.
+- `Frozen<T>` shares one read-only value. `Frozen::new(v)` makes one. A copy
+  costs one count and never copies the value, so use it for a large value
+  many places read, such as configuration every request holds. Read fields
+  and call `&self` methods on it directly; `.get()` returns a copy of the
+  whole value. `{}` prints the value and `==` compares values. Writing through
+  it is `GT0159`: assigning a field, calling a mutating method on it or a
+  field, or taking `&mut` of a field. To change it, call `.get()`, change the
+  copy, and freeze that. It is a value, not a reference: fields, collections,
+  closures, channels, and goroutines can all hold one.
 
 References are deliberately restricted because the runtime does not attach an
 owning backing-allocation handle to every reference representation. A named

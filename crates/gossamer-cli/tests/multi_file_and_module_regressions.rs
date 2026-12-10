@@ -4216,6 +4216,49 @@ fn cross_package_struct_variant_holding_itself_renders_and_builds() {
 }
 
 #[test]
+fn a_default_struct_imported_from_a_sibling_module_builds_across_packages() {
+    // A parameter default `Policy {}` whose struct the declaring module
+    // imports from a sibling module lands in the caller's package as a
+    // root path to the struct itself, so every tier builds the same value.
+    let (app, root) = write_package_pair(
+        "default-struct-import",
+        "example.com/plib",
+        &[
+            ("src/lib.gos", "pub mod policy\npub mod urls\n"),
+            (
+                "src/policy.gos",
+                "pub struct Policy {\n\
+                 \x20   pub n: Option<i64> = None\n\
+                 \x20   pub label: String = \"none\"\n\
+                 }\n",
+            ),
+            (
+                "src/urls.gos",
+                "use crate::policy::Policy\n\n\
+                 pub fn pick(a: i64, policy: Policy = Policy {}) -> String {\n\
+                 \x20   f\"{a + policy.n.unwrap_or(0)} {policy.label}\"\n\
+                 }\n",
+            ),
+        ],
+        "example.com/papp",
+        &[(
+            "src/main.gos",
+            "use plib\n\n\
+             fn main() {\n\
+             \x20   println(plib::urls::pick(1))\n\
+             \x20   println(plib::urls::pick(2, policy: plib::policy::Policy { n: Some(5) }))\n\
+             }\n",
+        )],
+    );
+    let vm = project_run_vm(&app);
+    let native = project_build_run(&app, "papp");
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(vm.2, Some(0), "vm stderr: {}", vm.1);
+    assert_eq!(vm.0, "1 none\n7 none\n", "vm stdout");
+    assert_eq!(native.0, vm.0, "tier parity: {}", native.1);
+}
+
+#[test]
 fn a_project_alias_roots_a_submodule_import() {
     // `use "id" as alias` names the package, so `use alias::submodule` is
     // the same import as one written with the module's own name.

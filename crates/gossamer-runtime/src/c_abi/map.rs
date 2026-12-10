@@ -29,6 +29,7 @@ use super::*;
 // ---------------------------------------------------------------
 
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use super::map_table::{Table, TableOrder};
@@ -68,7 +69,7 @@ impl<T> BiasedLock<T> {
     /// Acquires access to the protected value. Lock-free for a
     /// goroutine-local map; takes the real lock once the map is shared.
     #[inline]
-    fn lock(&self) -> BiasedGuard<'_, T> {
+    fn lock_raw(&self) -> BiasedGuard<'_, T> {
         if self.shared.load(Ordering::Acquire) {
             BiasedGuard::Locked(self.inner.lock())
         } else {
@@ -120,13 +121,149 @@ impl<T> DerefMut for BiasedGuard<'_, T> {
     }
 }
 
+/// A map's entries: held by this map alone, or shared with the copies made
+/// of it until one of them writes. A copy of a map shares its table, so
+/// copying costs the same whatever the map holds, and the first write to a
+/// shared table gives the writer a table of its own.
+struct MapTable {
+    /// The entries while this map holds them alone; empty while `shared`.
+    own: MapStorage,
+    /// The table this map shares with its copies, and the owner class of its
+    /// values.
+    shared: Option<(Arc<MapStorage>, u8)>,
+}
+
+impl MapTable {
+    fn own(storage: MapStorage) -> Self {
+        Self {
+            own: storage,
+            shared: None,
+        }
+    }
+
+    /// A share of this table for a copy of the map, turning the table into a
+    /// shared one.
+    fn share(&mut self, owner: u8) -> Self {
+        if self.shared.is_none() {
+            if matches!(self.own, MapStorage::Empty) {
+                return Self::own(MapStorage::Empty);
+            }
+            let table = std::mem::replace(&mut self.own, MapStorage::Empty);
+            self.shared = Some((Arc::new(table), owner));
+        }
+        Self {
+            own: MapStorage::Empty,
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// Releases the values of the entries, when this map is the last holder
+    /// of its table. `owner` is the owner class of an unshared table's values.
+    ///
+    /// # Safety
+    ///
+    /// The table is the one a map being freed held.
+    unsafe fn release_entries(&mut self, owner: u8) {
+        match self.shared.take() {
+            Some((table, shared_owner)) => {
+                if let Some(last) = Arc::into_inner(table) {
+                    // SAFETY: this map held the last share of the table, whose values are of
+                    // class `shared_owner`.
+                    unsafe { release_storage_entries(shared_owner, &last) };
+                }
+            }
+            // SAFETY: the table belongs to the map alone, its values of class `owner`.
+            None => unsafe { release_storage_entries(owner, &self.own) },
+        }
+    }
+}
+
+impl Deref for MapTable {
+    type Target = MapStorage;
+    #[inline]
+    fn deref(&self) -> &MapStorage {
+        match &self.shared {
+            Some((table, _)) => table,
+            None => &self.own,
+        }
+    }
+}
+
+impl DerefMut for MapTable {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut MapStorage {
+        if let Some((table, owner)) = self.shared.take() {
+            self.own = unshared_table(table, owner);
+        }
+        &mut self.own
+    }
+}
+
+impl BiasedLock<MapTable> {
+    /// Acquires access to a map's entries (see [`BiasedLock::lock_raw`]).
+    #[inline]
+    fn lock(&self) -> MapGuard<'_> {
+        MapGuard(self.lock_raw())
+    }
+}
+
+/// Access to a map's entries: reads see the table, shared or not, and a
+/// write gives the map a table of its own first.
+struct MapGuard<'a>(BiasedGuard<'a, MapTable>);
+
+impl MapGuard<'_> {
+    /// The table itself, shared or not.
+    fn table(&mut self) -> &mut MapTable {
+        &mut self.0
+    }
+}
+
+impl Deref for MapGuard<'_> {
+    type Target = MapStorage;
+    #[inline]
+    fn deref(&self) -> &MapStorage {
+        &self.0
+    }
+}
+
+impl DerefMut for MapGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut MapStorage {
+        &mut self.0
+    }
+}
+
+/// Gives `map` a table of its own, for an entry point that answers a value
+/// the caller writes where the table holds it.
+fn own_table(map: &GosMap) {
+    let mut guard = map.storage.lock();
+    let _: &mut MapStorage = &mut guard;
+}
+
+/// The entries of a shared table for a holder about to write: the table
+/// itself when no other holder is left, a copy of it otherwise.
+#[cold]
+fn unshared_table(mut table: Arc<MapStorage>, owner: u8) -> MapStorage {
+    if let Some(alone) = Arc::get_mut(&mut table) {
+        return std::mem::replace(alone, MapStorage::Empty);
+    }
+    let copy = clone_map_storage(&table, owner);
+    // The other holders may have let go while the copy was made.
+    if let Some(last) = Arc::into_inner(table) {
+        // SAFETY: this holder held the last share of the table, whose values are of class
+        // `owner`.
+        unsafe { release_storage_entries(owner, &last) };
+    }
+    copy
+}
+
 /// Layout-sensitive: the first 8 bytes hold the current element
 /// count so the generic `gos_rt_arr_len` returns the right value
 /// without needing a HashMap-specific dispatch.
 #[repr(C)]
 pub struct GosMap {
     len_cache: i64,
-    storage: BiasedLock<MapStorage>,
+    storage: BiasedLock<MapTable>,
     /// Ownership destructor for pointer-valued entries. The map keeps exactly
     /// one share per entry, releases overwritten/removed/remaining entries,
     /// and retains before handing an optional value to the caller. It is set
@@ -658,7 +795,7 @@ pub extern "C" fn gos_rt_map_new(_key_bytes: u32, _val_bytes: u32) -> *mut GosMa
         crate::c_abi::ledger::map_inc();
         map_handle(GosMap {
             len_cache: 0,
-            storage: BiasedLock::new(MapStorage::Empty),
+            storage: BiasedLock::new(MapTable::own(MapStorage::Empty)),
             value_owner: AtomicU8::new(MAP_VALUE_NONE),
             float_keys: std::sync::atomic::AtomicBool::new(false),
             ordered: AtomicU8::new(MAP_HASHED),
@@ -700,7 +837,7 @@ pub extern "C-unwind" fn gos_rt_map_new_with_capacity(
         crate::c_abi::ledger::map_inc();
         map_handle(GosMap {
             len_cache: 0,
-            storage: BiasedLock::new(storage),
+            storage: BiasedLock::new(MapTable::own(storage)),
             value_owner: AtomicU8::new(MAP_VALUE_NONE),
             float_keys: std::sync::atomic::AtomicBool::new(false),
             ordered: AtomicU8::new(MAP_HASHED),
@@ -738,7 +875,7 @@ pub extern "C-unwind" fn gos_rt_map_new_with_capacity_typed(
         crate::c_abi::ledger::map_inc();
         map_handle(GosMap {
             len_cache: 0,
-            storage: BiasedLock::new(storage),
+            storage: BiasedLock::new(MapTable::own(storage)),
             value_owner: AtomicU8::new(MAP_VALUE_NONE),
             float_keys: std::sync::atomic::AtomicBool::new(false),
             ordered: AtomicU8::new(MAP_HASHED),
@@ -3698,13 +3835,11 @@ pub unsafe extern "C" fn gos_rt_map_clone(src: *const GosMap) -> *mut GosMap {
         // SAFETY: `src` is a handle from compiled code, checked non-null above and live for the whole call.
         let source = unsafe { &*src };
         let owner = map_value_owner(source);
-        let guard = source.storage.lock();
-        let cloned_storage = clone_map_storage(&guard, owner);
-        drop(guard);
+        let shared = source.storage.lock().table().share(owner);
         crate::c_abi::ledger::map_inc();
         map_handle(GosMap {
             len_cache: source.len_cache,
-            storage: BiasedLock::new(cloned_storage),
+            storage: BiasedLock::new(shared),
             value_owner: AtomicU8::new(owner),
             float_keys: std::sync::atomic::AtomicBool::new(
                 source.float_keys.load(Ordering::Acquire),
@@ -3731,21 +3866,18 @@ pub unsafe extern "C" fn gos_rt_map_assign(dst: *mut GosMap, src: *const GosMap)
         // SAFETY: `src` is a handle from compiled code, checked non-null above and live for the whole call.
         let source = unsafe { &*src };
         let owner = map_value_owner(source);
-        let cloned = {
-            let guard = source.storage.lock();
-            clone_map_storage(&guard, owner)
-        };
+        let shared = source.storage.lock().table().share(owner);
         // SAFETY: `dst` is a handle from compiled code, checked non-null above and live for the whole call.
         let target = unsafe { &mut *dst };
         let old_owner = map_value_owner(target);
-        let old = {
+        let mut old = {
             let mut guard = target.storage.lock();
-            std::mem::replace(&mut *guard, cloned)
+            std::mem::replace(guard.table(), shared)
         };
         target.value_owner.store(owner, Ordering::Release);
         target.len_cache = source.len_cache;
-        // SAFETY: `old` is the storage this map owned before the swap, of class `old_owner`.
-        unsafe { release_storage_entries(old_owner, &old) };
+        // SAFETY: `old` is the table this map held before the swap.
+        unsafe { old.release_entries(old_owner) };
     });
 }
 
@@ -3851,9 +3983,9 @@ unsafe fn finalize_region_map(p: *mut u8) {
     {
         // SAFETY: `m` is the live map this finalizer was registered for.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
-        // SAFETY: the storage belongs to the map being finalized, of its value class.
-        unsafe { release_storage_entries(map_value_owner(map), &storage) };
+        let mut storage = map.storage.lock();
+        // SAFETY: the table belongs to the map being finalized.
+        unsafe { storage.table().release_entries(map_value_owner(map)) };
     }
     // SAFETY: the map is dropped once, in place; its region reclaims the storage.
     unsafe { std::ptr::drop_in_place(m) };
@@ -3875,9 +4007,9 @@ pub unsafe extern "C" fn gos_rt_map_free(m: *mut GosMap) {
         // last owner frees it here (C-ABI contract).
         let boxed = unsafe { Box::from_raw(m) };
         {
-            let storage = boxed.storage.lock();
-            // SAFETY: the storage belonged to the map being freed, of its value class.
-            unsafe { release_storage_entries(map_value_owner(&boxed), &storage) };
+            let mut storage = boxed.storage.lock();
+            // SAFETY: the table belonged to the map being freed.
+            unsafe { storage.table().release_entries(map_value_owner(&boxed)) };
         }
         drop(boxed);
     });
@@ -4562,7 +4694,7 @@ pub unsafe extern "C" fn gos_rt_map_window(
         crate::c_abi::ledger::map_inc();
         map_handle(GosMap {
             len_cache: count,
-            storage: BiasedLock::new(window),
+            storage: BiasedLock::new(MapTable::own(window)),
             value_owner: AtomicU8::new(owner),
             float_keys: std::sync::atomic::AtomicBool::new(map.float_keys.load(Ordering::Acquire)),
             ordered: AtomicU8::new(map.ordered.load(Ordering::Acquire)),
@@ -6287,6 +6419,12 @@ pub unsafe extern "C" fn gos_rt_map_or_insert_skey(
         // SAFETY: `m` is non-null (checked first) and this shim's live `Map` argument (C-ABI
         // contract).
         let copies = !m.is_null() && owner_copies_on_share(map_value_owner(unsafe { &*m }));
+        // The value found is the caller's to write in place, so the map takes a
+        // table of its own first.
+        if !m.is_null() {
+            // SAFETY: `m` is non-null (checked above) and this shim's live `Map` argument.
+            own_table(unsafe { &*m });
+        }
         // SAFETY: `m`, `key`, and `desc` are this shim's arguments, each null or live (C-ABI
         // contract).
         if let Some(found) = unsafe { skey_lookup(m, key, desc) } {
@@ -6724,6 +6862,12 @@ pub unsafe extern "C" fn gos_rt_map_or_insert_ekey(
         // SAFETY: `m` is non-null (checked first) and this shim's live `Map` argument (C-ABI
         // contract).
         let copies = !m.is_null() && owner_copies_on_share(map_value_owner(unsafe { &*m }));
+        // The value found is the caller's to write in place, so the map takes a
+        // table of its own first.
+        if !m.is_null() {
+            // SAFETY: `m` is non-null (checked above) and this shim's live `Map` argument.
+            own_table(unsafe { &*m });
+        }
         // SAFETY: `m`, `key`, and `desc` are this shim's arguments, each null or live (C-ABI
         // contract).
         if let Some(found) = unsafe { ekey_lookup(m, key, desc) } {

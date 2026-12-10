@@ -3,13 +3,13 @@
 use super::{
     ArrayExpr, BINARY_HEAP_DEF_LOCAL, BTREE_SET_DEF_LOCAL, BinaryOp, DURATION_METHODS,
     DeferredStructural, DeferredStructuralKind, Expectation, Expr, ExprKind, FloatTy, FnSig,
-    HANDLE_METHODS, HANDLE_SENTINEL_SPAN, HASH_SET_DEF_LOCAL, IntTy, Literal, MIN_HEAP_DEF_LOCAL,
-    Mutbl, NodeId, PURE_HANDLE_HI_OFFSET, PURE_HANDLES, REVERSE_DEF_LOCAL, SYNC_HANDLE_HI_OFFSET,
-    SYNC_HANDLE_LO_OFFSET, Shape, Span, Ty, TyKind, TypeChecker, TypeError, U8_VEC_OFFSET, UnaryOp,
-    VEC_DEQUE_DEF_LOCAL, VEC_QUEUE_DEF_LOCAL, VEC_STACK_DEF_LOCAL, atomic_method, fs_file_ctor,
-    is_catalog_type_param, is_channel_constructor_path, is_opaque_handle_def, net_socket_ctor,
-    render_array_len, stdlib_fs_handle, stdlib_handle_ctor, stdlib_handle_def_offset,
-    stdlib_net_handle, strip_catalog_wrapper, table_handle_owner,
+    HANDLE_METHODS, HANDLE_SENTINEL_SPAN, HASH_SET_DEF_LOCAL, IntTy, Literal,
+    MIDDLEWARE_CHAIN_OFFSET, MIN_HEAP_DEF_LOCAL, Mutbl, NodeId, PURE_HANDLES, REVERSE_DEF_LOCAL,
+    SYNC_HANDLE_HI_OFFSET, SYNC_HANDLE_LO_OFFSET, Shape, Span, Ty, TyKind, TypeChecker, TypeError,
+    U8_VEC_OFFSET, UnaryOp, VEC_DEQUE_DEF_LOCAL, VEC_QUEUE_DEF_LOCAL, VEC_STACK_DEF_LOCAL,
+    atomic_method, fs_file_ctor, is_catalog_type_param, is_channel_constructor_path,
+    is_opaque_handle_def, net_socket_ctor, render_array_len, stdlib_fs_handle, stdlib_handle_ctor,
+    stdlib_handle_def_offset, stdlib_net_handle, strip_catalog_wrapper, table_handle_owner,
 };
 
 impl TypeChecker<'_> {
@@ -1105,16 +1105,17 @@ impl TypeChecker<'_> {
         );
         if is_middleware
             && crate::stdlib_signatures::function_shape_for_path(module, last)
-                .is_some_and(|shape| matches!(shape.return_ty.trim(), "T" | "http::Handler"))
+                .is_some_and(|shape| shape.return_ty.trim() == "middleware::Chain")
         {
             return Some(self.http_handler_ty());
         }
         None
     }
 
-    /// The handle every `middleware::*` wrapper composes and returns.
+    /// The `middleware::Chain` every `middleware::*` wrapper composes and
+    /// returns.
     pub(super) fn http_handler_ty(&mut self) -> Ty {
-        self.stdlib_handle_ty(PURE_HANDLE_HI_OFFSET, "http::Handler")
+        self.stdlib_handle_ty(MIDDLEWARE_CHAIN_OFFSET, "middleware::Chain")
     }
 
     pub(super) fn http_response_ty(&mut self) -> Ty {
@@ -2050,6 +2051,29 @@ impl TypeChecker<'_> {
         self.check_handle_method_args(format!("{owner}::{method}"), &params, (args, arg_tys), span);
     }
 
+    /// The type a method of an `http::Request` answers.
+    fn http_request_method_ret(&mut self, method: &str) -> Option<Ty> {
+        match method {
+            "header" | "body" | "set_value" => Some(self.http_request_ty()),
+            "send" => Some(self.result_response_error_ty()),
+            "path" | "path_value" | "method" | "value" | "form_value" => Some(self.tcx.string_ty()),
+            "path_int" => {
+                let i = self.tcx.int_ty(IntTy::I64);
+                Some(self.option_adt_ty(i))
+            }
+            "path_float" => {
+                let f = self.tcx.float_ty(FloatTy::F64);
+                Some(self.option_adt_ty(f))
+            }
+            "basic_auth" => {
+                let s = self.tcx.string_ty();
+                let pair = self.tcx.intern(TyKind::Tuple(vec![s, s]));
+                Some(self.option_adt_ty(pair))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn http_client_method_ret(&mut self, method: &str, resolved: Ty) -> Option<Ty> {
         let Some(TyKind::Adt { def, .. }) = self.tcx.kind(resolved) else {
             return None;
@@ -2069,27 +2093,7 @@ impl TypeChecker<'_> {
                 "build" => Some(self.http_client_ty()),
                 _ => None,
             },
-            Some("http::Request") => match method {
-                "header" | "body" | "set_value" => Some(self.http_request_ty()),
-                "send" => Some(self.result_response_error_ty()),
-                "path" | "path_value" | "method" | "value" | "form_value" => {
-                    Some(self.tcx.string_ty())
-                }
-                "path_int" => {
-                    let i = self.tcx.int_ty(IntTy::I64);
-                    Some(self.option_adt_ty(i))
-                }
-                "path_float" => {
-                    let f = self.tcx.float_ty(FloatTy::F64);
-                    Some(self.option_adt_ty(f))
-                }
-                "basic_auth" => {
-                    let s = self.tcx.string_ty();
-                    let pair = self.tcx.intern(TyKind::Tuple(vec![s, s]));
-                    Some(self.option_adt_ty(pair))
-                }
-                _ => None,
-            },
+            Some("http::Request") => self.http_request_method_ret(method),
             // One type for both kinds of stream: one the handler writes, and
             // one `http::stream` answers over an upstream response.
             Some("http::ResponseStream") => match method {
@@ -2141,6 +2145,7 @@ impl TypeChecker<'_> {
                 "serve" => Some(self.result_response_error_ty()),
                 _ => None,
             },
+            Some("middleware::Chain") if method == "serve" => Some(self.http_response_ty()),
             Some("http::FileServer") if method == "serve" => Some(self.result_response_error_ty()),
             Some("http::Proxy") if method == "forward" => Some(self.result_response_error_ty()),
             Some("Notifier") => match method {

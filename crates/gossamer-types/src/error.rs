@@ -1211,6 +1211,12 @@ pub enum TypeError {
         /// Name of the reference binding.
         name: String,
     },
+    /// A write through a `Frozen` value.
+    #[error("`{name}` is `Frozen` and can't be written; change a copy from `{name}.get()` instead")]
+    WriteThroughFrozen {
+        /// Name of the value written through.
+        name: String,
+    },
     /// An assignment (`=` or a compound `+=` / ...) targets a binding
     /// that was not declared `mut`. `let`/parameter bindings are
     /// immutable by default; a place rooted at one cannot be written.
@@ -1856,6 +1862,7 @@ impl TypeError {
             Self::MutableReferenceToImmutable { .. } => "mutable-reference-to-immutable",
             Self::AssignToReference { .. } => "assign-to-reference",
             Self::MutRefOfMutRef { .. } => "mut-ref-of-mut-ref",
+            Self::WriteThroughFrozen { .. } => "write-through-frozen",
             Self::MutableReferenceConflict { .. } => "mutable-reference-conflict",
             Self::ExclusiveAccessConflict { .. } => "exclusive-access-conflict",
             Self::ReferenceEscapeUnsupported { .. } => "reference-escape-unsupported",
@@ -1994,6 +2001,7 @@ impl TypeError {
             Self::MutableReferenceToImmutable { .. } => "GT0032",
             Self::AssignToReference { .. } => "GT0157",
             Self::MutRefOfMutRef { .. } => "GT0158",
+            Self::WriteThroughFrozen { .. } => "GT0159",
             Self::MutableReferenceConflict { .. } => "GT0043",
             Self::ExclusiveAccessConflict { .. } => "GT0153",
             Self::ReferenceEscapeUnsupported { .. } => "GT0052",
@@ -2910,6 +2918,13 @@ impl TypeDiagnostic {
                     format!("write `*{name}`"),
                     format!("*{name}"),
                 ));
+            }
+            TypeError::WriteThroughFrozen { name } => {
+                out = out
+                    .with_help(format!(
+                        "call `{name}.get()`, change the copy, and freeze it with `Frozen::new`"
+                    ))
+                    .with_note("every holder of a `Frozen` value reads the same value");
             }
             TypeError::MutRefOfMutRef { name } => {
                 out = out.with_suggestion(gossamer_diagnostics::Suggestion::replacement(

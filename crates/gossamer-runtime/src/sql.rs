@@ -186,6 +186,13 @@ pub trait Driver: Send + Sync {
     fn name(&self) -> &str;
     /// Opens a connection to the database identified by `url`.
     fn open(&self, url: &str) -> Result<Box<dyn ConnectionImpl>, Error>;
+    /// Whether the driver's calls hold their OS thread while they wait, so
+    /// a goroutine hands them to the blocking pool. A driver that waits by
+    /// parking its goroutine answers `false`, and its calls run where they
+    /// are made.
+    fn blocks_os_thread(&self) -> bool {
+        true
+    }
 }
 
 /// Connection trait. The wrapped trait object is what user code
@@ -193,6 +200,11 @@ pub trait Driver: Send + Sync {
 pub trait ConnectionImpl: Send {
     /// Prepares a statement for repeated execution.
     fn prepare(&mut self, sql: &str) -> Result<Box<dyn StatementImpl>, Error>;
+    /// Whether the connection's calls hold their OS thread while they wait
+    /// (see [`Driver::blocks_os_thread`]).
+    fn blocks_os_thread(&self) -> bool {
+        true
+    }
     /// Begins a transaction.
     fn begin(&mut self) -> Result<Box<dyn TransactionImpl>, Error>;
     /// Begins a transaction at the supplied isolation level. Default
@@ -374,6 +386,17 @@ pub fn open(name: &str, url: &str) -> Result<Box<dyn ConnectionImpl>, Error> {
         }
     }
     Err(Error::UnknownDriver(name.to_string()))
+}
+
+/// Whether the driver registered as `name` holds its OS thread while it
+/// waits; an unknown name answers `true`, the cautious choice.
+#[must_use]
+pub fn driver_blocks_os_thread(name: &str) -> bool {
+    registry()
+        .lock()
+        .iter()
+        .find(|driver| driver.name() == name)
+        .is_none_or(|driver| driver.blocks_os_thread())
 }
 
 /// Returns the names of every registered driver in registration

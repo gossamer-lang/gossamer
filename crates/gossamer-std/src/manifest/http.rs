@@ -140,7 +140,7 @@ pub const HTTP: StdModule = StdModule {
         StdItem {
             name: "Server",
             kind: StdItemKind::Type,
-            doc: "A configured server. `http::serve(addr, handler)` keeps every default; build a `Server` when a deployment needs its own budgets, its bound address read back, or a shutdown it drives. Setters chain and answer the server: `read_header_timeout_ms`, `read_body_timeout_ms`, `write_timeout_ms`, `idle_timeout_ms`, `request_timeout_ms`, `max_header_bytes`, `max_body_bytes`, `max_connections`, `server_name`. Then `listen(addr) -> Result<(), Error>` binds - so `addr() -> String` reads back a port-0 assignment before `serve(handler)` blocks - and `shutdown(deadline_ms) -> bool` stops accepting and waits for in-flight requests, answering whether the drain finished.",
+            doc: "A configured server. `http::serve(addr, handler)` keeps every default; build a `Server` when a deployment needs its own budgets, its bound address read back, or a shutdown it drives. Setters chain and answer the server: `read_header_timeout_ms`, `read_body_timeout_ms`, `write_timeout_ms`, `idle_timeout_ms`, `request_timeout_ms`, `max_header_bytes`, `max_body_bytes`, `max_connections`, `server_name`. Then `listen(addr) -> Result<(), Error>` binds - so `addr() -> String` reads back a port-0 assignment before `serve(handler)` blocks - and `shutdown(deadline_ms) -> bool` stops accepting, closes idle keep-alive connections, and waits for in-flight requests, answering whether the drain finished.",
         },
         StdItem {
             name: "serve",
@@ -295,7 +295,7 @@ pub const HTTP_MIDDLEWARE: StdModule = StdModule {
         StdItem {
             name: "tag",
             kind: StdItemKind::Function,
-            doc: "Wrap a handler (`tag(inner) -> Handler`), prepending `mw:` to each response body. Deterministic composition primitive; available in interp + compiled.",
+            doc: "Wrap a handler (`tag(inner) -> Chain`), prepending `mw:` to each response body. Deterministic composition primitive; available in interp + compiled.",
         },
         StdItem {
             name: "accepts_gzip",
@@ -311,6 +311,11 @@ pub const HTTP_MIDDLEWARE: StdModule = StdModule {
             name: "bearer_ok",
             kind: StdItemKind::Function,
             doc: "Run a verify closure on the request's Bearer token; false (without calling verify) when no Bearer header is present.",
+        },
+        StdItem {
+            name: "Chain",
+            kind: StdItemKind::Type,
+            doc: "A handler wrapped in middleware: what every wrapper here answers, and what the next one wraps. Serve it (`server.serve(chain)`), keep it in a field, return it from a function, or answer one request with `chain.serve(request) -> Response`, which is the response the server would send, a 500 when the handler fails.",
         },
         StdItem {
             name: "CorsConfig",
@@ -340,77 +345,77 @@ pub const HTTP_MIDDLEWARE: StdModule = StdModule {
         StdItem {
             name: "request_id",
             kind: StdItemKind::Function,
-            doc: "`request_id(inner) -> Handler` - stamps `X-Request-Id` on every response, using a process-monotonic `req-<n>` counter so a chain's output is identical on every tier.",
+            doc: "`request_id(inner) -> Chain` - stamps `X-Request-Id` on every response, using a process-monotonic `req-<n>` counter so a chain's output is identical on every tier.",
         },
         StdItem {
             name: "cors",
             kind: StdItemKind::Function,
-            doc: "`cors(inner, config: CorsConfig) -> Handler` - CORS response headers. Example: `middleware::cors(app, middleware::CorsConfig::permissive())`.",
+            doc: "`cors(inner, config: CorsConfig) -> Chain` - CORS response headers. Example: `middleware::cors(app, middleware::CorsConfig::permissive())`.",
         },
         StdItem {
             name: "security_headers",
             kind: StdItemKind::Function,
-            doc: "`security_headers(inner, preset: SecurityHeaders) -> Handler` - X-Content-Type-Options, X-Frame-Options, and Referrer-Policy; the `strict` preset adds CSP, COOP, and Permissions-Policy. Example: `middleware::security_headers(app, middleware::SecurityHeaders::strict())`.",
+            doc: "`security_headers(inner, preset: SecurityHeaders) -> Chain` - X-Content-Type-Options, X-Frame-Options, and Referrer-Policy; the `strict` preset adds CSP, COOP, and Permissions-Policy. Example: `middleware::security_headers(app, middleware::SecurityHeaders::strict())`.",
         },
         StdItem {
             name: "etag",
             kind: StdItemKind::Function,
-            doc: "`etag(inner) -> Handler` - sets a strong `ETag` derived from the response body, so the same body always yields the same validator.",
+            doc: "`etag(inner) -> Chain` - sets a strong `ETag` derived from the response body, so the same body always yields the same validator.",
         },
         StdItem {
             name: "rate_limit",
             kind: StdItemKind::Function,
-            doc: "`rate_limit(inner, config: RateLimit) -> Handler` - token-bucket limiter; past the budget the response becomes 429 with `Retry-After`. Example: `middleware::rate_limit(app, middleware::RateLimit::per_ip(100, 10))`.",
+            doc: "`rate_limit(inner, config: RateLimit) -> Chain` - token-bucket limiter; past the budget the response becomes 429 with `Retry-After`. Example: `middleware::rate_limit(app, middleware::RateLimit::per_ip(100, 10))`.",
         },
         StdItem {
             name: "hsts",
             kind: StdItemKind::Function,
-            doc: "`hsts(inner, config: HstsConfig) -> Handler` - sets `Strict-Transport-Security`. Example: `middleware::hsts(app, middleware::HstsConfig::safe_default())`.",
+            doc: "`hsts(inner, config: HstsConfig) -> Chain` - sets `Strict-Transport-Security`. Example: `middleware::hsts(app, middleware::HstsConfig::safe_default())`.",
         },
         StdItem {
             name: "cache_control",
             kind: StdItemKind::Function,
-            doc: "`cache_control(inner, config: CacheControl) -> Handler` - sets `Cache-Control`. Example: `middleware::cache_control(app, middleware::CacheControl::no_store())`.",
+            doc: "`cache_control(inner, config: CacheControl) -> Chain` - sets `Cache-Control`. Example: `middleware::cache_control(app, middleware::CacheControl::no_store())`.",
         },
         StdItem {
             name: "body_limit",
             kind: StdItemKind::Function,
-            doc: "`body_limit(inner, max_bytes: i64) -> Handler` - responses larger than the budget become 413.",
+            doc: "`body_limit(inner, max_bytes: i64) -> Chain` - responses larger than the budget become 413.",
         },
         StdItem {
             name: "compress_gzip",
             kind: StdItemKind::Function,
-            doc: "`compress_gzip(inner) -> Handler` - advertises negotiated compression with `Vary: Accept-Encoding`; pair with `middleware::accepts_gzip` to decide per request.",
+            doc: "`compress_gzip(inner) -> Chain` - advertises negotiated compression with `Vary: Accept-Encoding`; pair with `middleware::accepts_gzip` to decide per request.",
         },
         StdItem {
             name: "logger",
             kind: StdItemKind::Function,
-            doc: "`logger(inner) -> Handler` - writes one `[http] <status> <bytes>b` line per response to stderr.",
+            doc: "`logger(inner) -> Chain` - writes one `[http] <status> <bytes>b` line per response to stderr.",
         },
         StdItem {
             name: "recoverer",
             kind: StdItemKind::Function,
-            doc: "`recoverer(inner) -> Handler` - replaces a 5xx response body with a fixed `internal server error`, so handler internals never leak.",
+            doc: "`recoverer(inner) -> Chain` - replaces a 5xx response body with a fixed `internal server error`, so handler internals never leak.",
         },
         StdItem {
             name: "timeout",
             kind: StdItemKind::Function,
-            doc: "`timeout(inner, budget_ms: i64) -> Handler` - stamps the budget as `X-Timeout-Ms` for downstream proxies.",
+            doc: "`timeout(inner, budget_ms: i64) -> Chain` - stamps the budget as `X-Timeout-Ms` for downstream proxies.",
         },
         StdItem {
             name: "basic_auth",
             kind: StdItemKind::Function,
-            doc: "`basic_auth(inner, realm: String) -> Handler` - adds `WWW-Authenticate: Basic realm=\"...\"` to a 401 response. Decode credentials with `middleware::decode_basic_auth`.",
+            doc: "`basic_auth(inner, realm: String) -> Chain` - adds `WWW-Authenticate: Basic realm=\"...\"` to a 401 response. Decode credentials with `middleware::decode_basic_auth`.",
         },
         StdItem {
             name: "bearer_auth",
             kind: StdItemKind::Function,
-            doc: "`bearer_auth(inner, realm: String) -> Handler` - adds `WWW-Authenticate: Bearer` to a 401 response. Verify tokens with `middleware::bearer_ok`.",
+            doc: "`bearer_auth(inner, realm: String) -> Chain` - adds `WWW-Authenticate: Bearer` to a 401 response. Verify tokens with `middleware::bearer_ok`.",
         },
         StdItem {
             name: "safe_defaults",
             kind: StdItemKind::Function,
-            doc: "`safe_defaults(inner) -> Handler` - strict security headers, HSTS, and a request id in one wrapper.",
+            doc: "`safe_defaults(inner) -> Chain` - strict security headers, HSTS, and a request id in one wrapper.",
         },
     ],
 };

@@ -536,9 +536,14 @@ pub(crate) fn elide_redundant_rc_pairs(body: &mut Body, tcx: &TyCtxt) {
         .map(|b| successor_indices(&b.terminator))
         .collect();
 
+    // A value whose release can run a cleanup keeps every count, so the
+    // cleanup runs where the program placed it.
     let is_rc_local = |x: Local| -> bool {
         let i = x.0 as usize;
-        i < n_locals && tcx.is_rc_managed(body.locals[i].ty) && !body.locals[i].region
+        i < n_locals
+            && tcx.is_rc_managed(body.locals[i].ty)
+            && !body.locals[i].region
+            && !tcx.is_scope_bound(body.locals[i].ty)
     };
 
     let mut cancels: Vec<(usize, usize, usize)> = Vec::new();
@@ -670,6 +675,22 @@ fn block_allocates_between(block: &BasicBlock, from: usize, to: usize) -> bool {
 /// The runtime helpers that only read the heap value at argument `index`,
 /// leaving both what it reaches and its reference count alone.
 fn helper_reads_only(name: &str, index: usize) -> bool {
+    // Two strings compared or searched in place, neither kept.
+    if index <= 1
+        && matches!(
+            name,
+            "gos_rt_str_eq"
+                | "gos_rt_str_compare"
+                | "gos_rt_str_contains"
+                | "gos_rt_str_starts_with"
+                | "gos_rt_str_ends_with"
+                | "gos_rt_str_equal_fold"
+                | "gos_rt_str_find"
+                | "gos_rt_str_find_opt"
+        )
+    {
+        return true;
+    }
     match index {
         0 => matches!(
             name,
@@ -2885,6 +2906,9 @@ pub(crate) fn elide_borrowed_holder_rc(body: &mut Body, tcx: &TyCtxt, callees: &
             i > body.arity as usize
                 && rcs[i].is_some()
                 && !body.locals[i].region
+                // A holder whose release can run a cleanup keeps its counts,
+                // so the cleanup runs where the program placed it.
+                && !tcx.is_scope_bound(body.locals[i].ty)
                 && !share.is_goroutine_shared(local)
                 && !edges[i].opaque
                 && !edges[i].sources.is_empty()

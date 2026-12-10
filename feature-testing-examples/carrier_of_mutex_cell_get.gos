@@ -1,0 +1,30 @@
+// A value a `MutexCell` answers with `get`, wrapped in `Ok(..)` or returned,
+// is a copy of its own: the cell keeps the value it holds.
+
+use std::{errors, sync::MutexCell}
+
+fn collected() -> Result<Vec<String>, errors::Error> {
+    let seen: MutexCell<Vec<String>> = MutexCell::new(#[])
+    let _ = seen.update(|mut v| {
+        v.push(f"a{1}")
+        v
+    })
+    Ok(seen.get())
+}
+
+fn plain() -> Vec<String> {
+    let seen: MutexCell<Vec<String>> = MutexCell::new(#[])
+    let _ = seen.update(|mut v| {
+        v.push(f"c{2}")
+        v
+    })
+    seen.get()
+}
+
+fn main() {
+    println(f"{plain()}")
+    match collected() {
+        Ok(v) => println(f"{v.len()} {v}")
+        Err(e) => println(f"err {e}")
+    }
+}

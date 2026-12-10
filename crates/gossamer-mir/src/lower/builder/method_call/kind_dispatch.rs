@@ -759,7 +759,9 @@ impl<'a> Builder<'a> {
             | "gos_rt_unix_stream_close"
             | "gos_rt_udp_close" => self.tcx.unit(),
             // A response of its own, a counted handle the frame gives back.
-            "gos_rt_http_response_with_header" => self.response_adt_ty(),
+            "gos_rt_http_response_with_header" | "gos_rt_middleware_chain_serve" => {
+                self.response_adt_ty()
+            }
             // A symbol the ABI declares as answering `I128` hands back the
             // two-word carrier, whose low word is the discriminant a `match`
             // over it reads. Typing the destination as the handle word every
@@ -817,6 +819,7 @@ impl<'a> Builder<'a> {
             | "gos_rt_http_server_request_timeout_ms"
             | "gos_rt_http_server_server_name" => Some("http::Server"),
             "gos_rt_http_response_with_header" => Some("http::Response"),
+            "gos_rt_middleware_chain_serve" => Some("http::Response"),
             "gos_rt_flag_set_string" => Some("flag::Cell::String"),
             "gos_rt_flag_set_int" => Some("flag::Cell::Int"),
             "gos_rt_flag_set_uint" => Some("flag::Cell::Uint"),
@@ -994,6 +997,7 @@ impl<'a> Builder<'a> {
             (Some("http::Router"), "head") => Some("gos_rt_router_head"),
             (Some("http::Router"), "options") => Some("gos_rt_router_options"),
             (Some("http::Router"), "serve") => Some("gos_rt_router_serve"),
+            (Some("http::Middleware"), "serve") => Some("gos_rt_middleware_chain_serve"),
             (Some("http::FileServer"), "serve") => Some("gos_rt_file_server_serve"),
             (Some("http::NativeClient"), "get") => Some("gos_rt_native_client_get"),
             (Some("http::Proxy"), "forward") => Some("gos_rt_proxy_forward"),

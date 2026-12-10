@@ -557,11 +557,13 @@ mod comptime_gate_tests {
         // leaves read is compiled in, a parallel adapter's leaf is a
         // callback GT0090 has already proven pure, a window check compares
         // the bounds it is handed, a serde step reads or writes the
-        // document text it is handed, and a `MutexCell`'s boxed leaves hold the
-        // value they are handed, as the rest of `sync` does.
+        // document text it is handed, a `MutexCell`'s boxed leaves hold the
+        // value they are handed, as the rest of `sync` does, and a drop type's
+        // box leaves hold the record they are handed.
         let pure_prefixes: &[&str] = &[
             "__gos_codegen",
             "__gos_debug_quote",
+            "__gos_drop_",
             "__gos_dyn_",
             "__gos_ecdh_",
             "__gos_f32_",

@@ -1231,7 +1231,10 @@ pub(super) fn lower_rvalue_into(
                         | gossamer_types::TyKind::Param { .. }
                 ) || tcx.fieldless_enum_bytes(ty).is_some()
                     || (*mutable
-                        && (matches!(tcx.kind_of(ty), gossamer_types::TyKind::String)
+                        && (matches!(
+                            tcx.kind_of(ty),
+                            gossamer_types::TyKind::String | gossamer_types::TyKind::JsonValue
+                        )
                         // A `&mut` payload enum is the receiver a callee
                         // rebinds whole (`*self = Variant(..)`), so it names a
                         // slot and the post-call reload carries the new node
@@ -1267,12 +1270,15 @@ pub(super) fn lower_rvalue_into(
                 let leaf_ty = resolve_place_ty(tcx, body, place);
                 let addr =
                     lower_place_address(module, builder, locals, body, tcx, place, intrinsics)?;
-                // A `&mut String` names the slot a callee rebinds, as it does
-                // for a bare local: the text is replaced whole, never edited
-                // where it lies. A read reference and the handle-shaped
+                // A `&mut String` or `&mut json::Value` names the slot a
+                // callee rebinds, as it does for a bare local: the value is
+                // replaced whole, never edited where it lies. A read reference and the handle-shaped
                 // collections name the value itself.
-                let mut_string =
-                    *mutable && matches!(tcx.kind_of(leaf_ty), gossamer_types::TyKind::String);
+                let mut_string = *mutable
+                    && matches!(
+                        tcx.kind_of(leaf_ty),
+                        gossamer_types::TyKind::String | gossamer_types::TyKind::JsonValue
+                    );
                 // A runtime handle (a channel end, an atomic, a mutex, a
                 // file) is referred to by the handle itself, as a collection
                 // is.

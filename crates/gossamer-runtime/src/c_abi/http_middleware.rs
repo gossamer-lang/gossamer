@@ -129,12 +129,92 @@ type HandlerAbi = unsafe extern "C-unwind" fn(env: *mut u8, req: *mut GosHttpReq
 
 /// A composed-middleware handle: the wrapped handler's env pointer, its
 /// serve fn-address, which transform to apply, and that transform's
-/// configuration string.
+/// configuration string. It is a counted node: a copy takes a count, and the
+/// last release frees the configuration and, when the chain holds a share of
+/// it, the wrapped handler.
+#[repr(C)]
 pub struct GosMiddleware {
     inner_env: i64,
     inner_serve_addr: i64,
     kind: i64,
-    config: String,
+    /// A `String` the node owns.
+    config: *mut std::os::raw::c_char,
+}
+
+impl GosMiddleware {
+    /// The transform's configuration.
+    fn config(&self) -> &str {
+        // SAFETY: `config` is the live string this node owns.
+        std::str::from_utf8(unsafe { crate::c_abi::gos_str_arg_bytes(self.config) }).unwrap_or("")
+    }
+}
+
+/// How a chain holds the handler it wraps. Any other value borrows it: a bare
+/// function, or a router that lives as long as the program.
+mod inner_share {
+    /// It takes a count of its own on a counted handler the caller keeps.
+    pub(super) const RETAINED: i64 = 1;
+    /// It takes over the one count of a handler boxed for it.
+    pub(super) const ADOPTED: i64 = 2;
+}
+
+/// The children of a chain that holds a count on its inner handler: the
+/// handler (word 0) and the configuration (word 3).
+static OWNING_CHAIN_META: [i64; 6] = [
+    gossamer_abi::rc::RC_KIND_STRUCT,
+    1,
+    0,
+    2,
+    gossamer_abi::rc::RC_CHILD_RC << gossamer_abi::rc::RC_CHILD_KIND_SHIFT,
+    (gossamer_abi::rc::RC_CHILD_RC << gossamer_abi::rc::RC_CHILD_KIND_SHIFT) | 3,
+];
+
+/// The children of a chain that borrows its inner handler: the configuration.
+static BORROWING_CHAIN_META: [i64; 5] = [
+    gossamer_abi::rc::RC_KIND_STRUCT,
+    1,
+    0,
+    1,
+    (gossamer_abi::rc::RC_CHILD_RC << gossamer_abi::rc::RC_CHILD_KIND_SHIFT) | 3,
+];
+
+/// A new chain node over the inner handler, held as `share` says.
+fn new_chain(
+    inner_env: i64,
+    inner_serve_addr: i64,
+    kind: i64,
+    config: &[u8],
+    share: i64,
+) -> *mut GosMiddleware {
+    let owns = match share {
+        inner_share::RETAINED | inner_share::ADOPTED => inner_env != 0,
+        _ => false,
+    };
+    let meta = if owns {
+        OWNING_CHAIN_META.as_ptr()
+    } else {
+        BORROWING_CHAIN_META.as_ptr()
+    };
+    if share == inner_share::RETAINED && inner_env != 0 {
+        // SAFETY: a retained inner handler is a live counted node (the caller's contract).
+        unsafe { crate::c_abi::rc::gos_rt_rc_retain(inner_env as *mut u8) };
+    }
+    let size = std::mem::size_of::<GosMiddleware>() as u64;
+    // SAFETY: the meta tables are static and describe this node's layout.
+    let node = unsafe { crate::c_abi::rc::gos_rt_rc_alloc(size, meta) }.cast::<GosMiddleware>();
+    if node.is_null() {
+        return node;
+    }
+    // SAFETY: `node` is a fresh, zeroed payload of `size` bytes.
+    unsafe {
+        node.write(GosMiddleware {
+            inner_env,
+            inner_serve_addr,
+            kind,
+            config: alloc_cstring(config),
+        });
+    }
+    node
 }
 
 /// Transform selector shared with `gossamer_std::http_middleware::kind`
@@ -334,6 +414,12 @@ fn shed(status: i64, body: &[u8], headers: &[(&str, String)]) -> ResponseParts {
         set_header(&mut out.headers, name, value);
     }
     out
+}
+
+/// The server's bare 500 for a handler that failed: what a chain answers its
+/// caller in place of a handler's `Err`, on every tier.
+pub fn handler_failure_response() -> ResponseParts {
+    shed(500, b"internal server error", &[])
 }
 
 /// Process-monotonic request counter behind `request_id`. Counting rather
@@ -636,59 +722,91 @@ pub fn apply_with_request(
 /// is the wrapped handler's env pointer (a struct handle or a nested
 /// `GosMiddleware`); `inner_serve_addr` is its serve fn-address resolved
 /// at the call site via `gos_fn_addr`.
+///
+/// `share` says how the chain holds the inner handler: borrowed, retained,
+/// or adopted (see `inner_share`).
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_middleware_new(
     inner_env: i64,
     inner_serve_addr: i64,
+    share: i64,
 ) -> *mut GosMiddleware {
     ffi_entry!({
-        Box::into_raw(Box::new(GosMiddleware {
+        new_chain(
             inner_env,
             inner_serve_addr,
-            kind: middleware_kind::TAG,
-            config: String::new(),
-        }))
+            middleware_kind::TAG,
+            b"",
+            share,
+        )
     })
 }
 
 /// `middleware::<name>(inner, config) -> Handler` handle constructor for
-/// every transform beyond `tag`. `kind` selects the transform and
-/// `config` carries its knobs as one deterministic string.
+/// every transform beyond `tag`. `kind` selects the transform, `config`
+/// carries its knobs as one deterministic string, and `share` says how the
+/// chain holds the inner handler (see `inner_share`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_middleware_new_kind(
     inner_env: i64,
     inner_serve_addr: i64,
     kind: i64,
     config: *const std::os::raw::c_char,
+    share: i64,
 ) -> *mut GosMiddleware {
     ffi_entry!({
-        let config = if config.is_null() {
-            String::new()
+        let config: &[u8] = if config.is_null() {
+            b""
         } else {
             // SAFETY: `config` is a String argument from compiled code, null or a live string body for the whole call.
-            unsafe { crate::c_abi::gos_str_arg_string(config) }
+            unsafe { crate::c_abi::gos_str_arg_bytes(config) }
         };
-        Box::into_raw(Box::new(GosMiddleware {
-            inner_env,
-            inner_serve_addr,
-            kind,
-            config,
-        }))
+        new_chain(inner_env, inner_serve_addr, kind, config, share)
     })
 }
 
 /// Packs `parts` as the `Ok(Response)` a handler would have returned, for
 /// a control that answers without running its inner handler.
 fn shed_response(parts: &ResponseParts) -> i128 {
-    let resp = crate::c_abi::http_client::response_handle(GosHttpResponse {
+    crate::c_abi::result::pack_result(0, shed_response_handle(parts) as i64)
+}
+
+/// A `text/plain` response handle carrying `parts`.
+fn shed_response_handle(parts: &ResponseParts) -> *mut GosHttpResponse {
+    crate::c_abi::http_client::response_handle(GosHttpResponse {
         status: parts.status,
         body: SyncRawPtr::new(alloc_cstring(&parts.body)),
         headers: parts.headers.clone(),
         body_bytes: Some(parts.body.clone()),
         content_type: "text/plain; charset=utf-8".into(),
         stream_handle: -1,
-    });
-    crate::c_abi::result::pack_result(0, resp as i64)
+    })
+}
+
+/// `chain.serve(request)`: the response the server would send for `req`
+/// through the middleware chain `mw`. A handler that answers `Err` is
+/// reported as the server reports it, and the caller gets the server's bare
+/// 500.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_middleware_chain_serve(
+    mw: *mut u8,
+    req: *mut GosHttpRequest,
+) -> *mut GosHttpResponse {
+    ffi_entry_passthrough!({
+        // SAFETY: `mw` and `req` are this shim's chain and live request (C-ABI contract).
+        let result = unsafe { gos_rt_middleware_serve(mw, req) };
+        let response = crate::c_abi::result::gos_rt_result_payload(result) as *mut GosHttpResponse;
+        if crate::c_abi::result::gos_rt_result_disc(result) == 0 && !response.is_null() {
+            return response;
+        }
+        if !req.is_null() {
+            // SAFETY: `result` is the chain's `Result` carrier and `req` its live request.
+            unsafe { crate::c_abi::http_server::report_request_error(result, &*req) };
+        }
+        // SAFETY: `result` is the chain's carrier, which nothing reads after this.
+        unsafe { crate::c_abi::http_server::drop_handler_result(result) };
+        shed_response_handle(&handler_failure_response())
+    })
 }
 
 /// Reports a handler panic the `recoverer` middleware absorbed, in the
@@ -748,7 +866,7 @@ pub unsafe extern "C-unwind" fn gos_rt_middleware_serve(
             };
             (
                 request.accepts_gzip(),
-                apply_request(m.kind, &m.config, &request),
+                apply_request(m.kind, m.config(), &request),
             )
         };
         if let Before::Answer(parts) = before {
@@ -798,7 +916,7 @@ pub unsafe extern "C-unwind" fn gos_rt_middleware_serve(
             body: existing,
             headers: std::mem::take(&mut response.headers),
         };
-        apply_with_request(m.kind, &m.config, &mut parts, accepts_gzip);
+        apply_with_request(m.kind, m.config(), &mut parts, accepts_gzip);
         response.status = parts.status;
         response.headers = parts.headers;
         let replaced = std::mem::replace(

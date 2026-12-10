@@ -744,6 +744,39 @@ impl TypeChecker<'_> {
         Some(string)
     }
 
+    /// A method of a `Frozen` value runs on the value it shares, which `get`
+    /// copies out whole and nothing writes.
+    fn frozen_receiver(
+        &mut self,
+        receiver: &Expr,
+        receiver_ty: Ty,
+        method: &str,
+        args: &[Expr],
+    ) -> FrozenReceiver {
+        let Some(payload) = self
+            .tcx
+            .frozen_payload(self.infer.resolve(self.tcx, receiver_ty))
+        else {
+            return FrozenReceiver::Reads(receiver_ty);
+        };
+        if method == "get" && args.is_empty() {
+            return FrozenReceiver::Answered(payload);
+        }
+        if !self.method_requires_mut_receiver(payload, method) {
+            return FrozenReceiver::Reads(payload);
+        }
+        for arg in args {
+            self.check_expr(arg);
+        }
+        self.emit(
+            TypeError::WriteThroughFrozen {
+                name: Self::place_root_name(receiver).unwrap_or_else(|| "value".to_string()),
+            },
+            receiver.span,
+        );
+        FrozenReceiver::Answered(self.tcx.error_ty())
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "receiver dispatch is intentionally kept in source order"
@@ -765,6 +798,10 @@ impl TypeChecker<'_> {
         self.check_overlapping_mutable_call_args(args);
         let receiver_expected = self.method_receiver_expectation(method, receiver, expected);
         let receiver_ty = self.check_expr_expecting(receiver, receiver_expected);
+        let receiver_ty = match self.frozen_receiver(receiver, receiver_ty, method, args) {
+            FrozenReceiver::Answered(ty) => return ty,
+            FrozenReceiver::Reads(ty) => ty,
+        };
         let receiver_ty = self.window_receiver_ty(receiver, receiver_ty, method, args);
         self.note_receiver_owner(call_id, receiver_ty, method);
         if method == "par_chunks_mut" {
@@ -2825,6 +2862,9 @@ impl TypeChecker<'_> {
             }
             PlaceMut::SharedReference => {
                 self.emit(TypeError::AssignThroughSharedReference { name }, span);
+            }
+            PlaceMut::Frozen => {
+                self.emit(TypeError::WriteThroughFrozen { name }, span);
             }
             PlaceMut::NotAReference => {
                 self.emit(TypeError::DerefWriteToNonReference { name }, span);
@@ -5048,4 +5088,12 @@ impl TypeChecker<'_> {
             self.tcx.intern(TyKind::Vec(item))
         }
     }
+}
+
+/// What a method call's receiver is once a `Frozen` value is looked through.
+enum FrozenReceiver {
+    /// The call's whole answer: a `get`, or an error for a write.
+    Answered(Ty),
+    /// The type the method reads from.
+    Reads(Ty),
 }

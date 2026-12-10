@@ -2426,6 +2426,7 @@ pub const STDLIB_MANIFEST_ITEMS: &[&str] = &[
     "http::get",
     "http::head",
     "http::middleware::CacheControl",
+    "http::middleware::Chain",
     "http::middleware::CorsConfig",
     "http::middleware::Handler",
     "http::middleware::HstsConfig",

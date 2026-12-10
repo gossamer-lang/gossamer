@@ -95,6 +95,9 @@ pub fn lower_source_file(
     // any other.
     crate::serde::generate_serde_bodies(&mut program, &mut *lowerer.tcx, &mut lowerer.ids);
     crate::carrier::desugar_carrier_combinators(&mut program, &mut *lowerer.tcx, &mut lowerer.ids);
+    // Before the drop types, whose fields a path below a `Frozen` value
+    // does not reach into.
+    crate::frozen::desugar_frozen(&mut program, &mut *lowerer.tcx, &mut lowerer.ids);
     // After the serde bodies, so the fields their walks read are rewritten
     // too.
     crate::drop_types::desugar_drop_types(
