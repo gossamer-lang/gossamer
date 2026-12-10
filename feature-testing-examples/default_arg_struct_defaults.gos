@@ -1,0 +1,27 @@
+// A default argument may be a struct literal that leaves fields to their own
+// defaults, `opts: Opts = Opts {}`, as a struct literal anywhere else may.
+
+struct Opts {
+    level: i64 = 3
+    label: Option<String> = None
+    tags: Vec<String> = #["base"]
+}
+
+fn run(name: String, opts: Opts = Opts {}) -> String {
+    f"{name} {opts.level} {opts.label.unwrap_or("-")} {opts.tags.join("+")}"
+}
+
+struct Runner {}
+
+impl Runner {
+    fn go(&self, name: String, opts: Opts = Opts { level: 7 }) -> String {
+        run(name, opts: opts)
+    }
+}
+
+fn main() {
+    println(run("a"))
+    println(run("b", opts: Opts { level: 5 }))
+    println(run("c", opts: Opts { label: Some("x"), tags: #["t"] }))
+    println(Runner {}.go("d"))
+}

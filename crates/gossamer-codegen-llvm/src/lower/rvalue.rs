@@ -115,13 +115,14 @@ impl<'a> Lowerer<'a> {
                     )
                 ) || self.tcx.is_managed_handle(leaf_ty)
                     || self.tcx.is_container_handle(leaf_ty);
-                // A `&mut String` names the slot a callee rebinds, a bare
-                // local's or a field's or element's alike: the text is
-                // replaced whole, never edited where it lies.
+                // A `&mut String` or `&mut json::Value` names the slot a
+                // callee rebinds, a bare local's or a field's or element's
+                // alike: the value is replaced whole, never edited where it
+                // lies.
                 let bare_mut_string = *mutable
                     && matches!(
                         self.tcx.kind(self.place_leaf_ty(place)),
-                        Some(TyKind::String)
+                        Some(TyKind::String | TyKind::JsonValue)
                     );
                 // A local whose slot holds a pointer to its value - which is
                 // what the place-read walk auto-derefs - names the referent

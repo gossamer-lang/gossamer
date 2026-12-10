@@ -89,6 +89,43 @@ fn next_row(rows: &mut Rows) -> Option<Vec<String>> {
     Some(rows.rows[rows.at - 1])
 }
 
+struct Plan {
+    xs: Vec<i64>
+}
+
+struct Query {
+    plans: Vec<Plan>
+}
+
+impl Drop for Query {
+    fn drop(&mut self) {
+        let _ = DROPS.fetch_add(1)
+        println("  drop query")
+    }
+}
+
+struct Counter {
+    free: sync::AtomicI64
+    spare: sync::AtomicI64
+
+    fn hold(&self) -> Permit {
+        let _ = self.free.fetch_sub(1)
+        Permit { counter: self }
+    }
+}
+
+struct Permit {
+    counter: Counter
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let c = self.counter
+        let _ = c.free.fetch_add(1)
+        let _ = DROPS.fetch_add(1)
+    }
+}
+
 fn check(at: String, want: i64) {
     let got = DROPS.load()
     assert_eq(got, want, f"{at}: {got} cleanups ran, {want} expected")
@@ -181,5 +218,21 @@ fn main() {
         check("rows still held", 10)
     }
     check("rows block ended", 11)
+    {
+        let mut q = Query { plans: #[] }
+        q.plans.push(Plan { xs: #[1, 2, 3] })
+        assert_eq(q.plans[0].xs.len(), 3, "a pushed element read back through the field")
+        check("query still held", 11)
+    }
+    check("query block ended", 12)
+    {
+        let counter = Counter { free: sync::AtomicI64::new(2), spare: sync::AtomicI64::new(0) }
+        for i in 0..3 {
+            let _p = counter.hold()
+            assert_eq(counter.free.load(), 1)
+        }
+        assert_eq(counter.free.load(), 2, "every permit gave its count back")
+        check("permits released", 15)
+    }
     println("end")
 }

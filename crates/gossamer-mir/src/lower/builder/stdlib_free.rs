@@ -369,24 +369,17 @@ impl<'a> Builder<'a> {
     }
 
     /// Lowers `middleware::tag(inner) -> Handler` (Go-style wrap-and-return
-    /// composition). Resolves the inner handler's serve fn-address (a
-    /// nested middleware serves through `gos_rt_middleware_serve`, a struct
-    /// handler through its possibly ok-wrapped `{Struct}::serve`) and
-    /// builds a `GosMiddleware` handle binding that env + serve address.
+    /// composition). Resolves the inner handler's serve fn-address (see
+    /// `middleware_inner_serve`) and builds a `GosMiddleware` handle binding
+    /// that env + serve address.
     /// The result is tagged `http::Middleware` so `lower_http_serve` serves
     /// it through `gos_rt_middleware_serve`.
     fn lower_middleware_wrap(&mut self, inner_expr: &HirExpr, span: Span) -> Option<Local> {
         let inner_local = self.lower_expr(inner_expr)?;
         // The server runs the wrapped handler on a goroutine per connection.
         self.mark_handler_shared(inner_local, span);
-        let inner_serve = match self.local_runtime_kind.get(&inner_local).copied() {
-            Some("http::Middleware") => "gos_rt_middleware_serve".to_string(),
-            _ => {
-                let inner_ty = self.locals[inner_local.0 as usize].ty;
-                let struct_name = self.struct_name_of(inner_ty)?;
-                self.handler_dispatch_symbol(format!("{struct_name}::serve"))
-            }
-        };
+        let inner_serve = self.middleware_inner_serve(inner_local)?;
+        let (inner_env, share) = self.middleware_inner_env(inner_local, span);
         let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
         let serve_addr = self.fresh(i64_ty);
         self.emit_assign(
@@ -397,13 +390,15 @@ impl<'a> Builder<'a> {
             },
             span,
         );
-        let dest = self.fresh(i64_ty);
+        let chain_ty = self.middleware_chain_ty();
+        let dest = self.fresh(chain_ty);
         let next = self.new_block(span);
         self.terminate(Terminator::Call {
             callee: Operand::Const(ConstValue::Str("gos_rt_middleware_new".to_string())),
             args: vec![
-                Operand::Copy(Place::local(inner_local)),
+                Operand::Copy(Place::local(inner_env)),
                 Operand::Copy(Place::local(serve_addr)),
+                Operand::Const(ConstValue::Int(share)),
             ],
             destination: Place::local(dest),
             target: Some(next),
@@ -428,6 +423,7 @@ impl<'a> Builder<'a> {
         // The server runs the wrapped handler on a goroutine per connection.
         self.mark_handler_shared(inner_local, span);
         let inner_serve = self.middleware_inner_serve(inner_local)?;
+        let (inner_env, share) = self.middleware_inner_env(inner_local, span);
         let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
         let string_ty = self.tcx.string_ty();
         let serve_addr = self.fresh(i64_ty);
@@ -473,15 +469,17 @@ impl<'a> Builder<'a> {
                 empty
             }
         };
-        let dest = self.fresh(i64_ty);
+        let chain_ty = self.middleware_chain_ty();
+        let dest = self.fresh(chain_ty);
         let next = self.new_block(span);
         self.terminate(Terminator::Call {
             callee: Operand::Const(ConstValue::Str("gos_rt_middleware_new_kind".to_string())),
             args: vec![
-                Operand::Copy(Place::local(inner_local)),
+                Operand::Copy(Place::local(inner_env)),
                 Operand::Copy(Place::local(serve_addr)),
                 Operand::Copy(Place::local(kind_local)),
                 Operand::Copy(Place::local(config_local)),
+                Operand::Const(ConstValue::Int(share)),
             ],
             destination: Place::local(dest),
             target: Some(next),
@@ -491,11 +489,56 @@ impl<'a> Builder<'a> {
         Some(dest)
     }
 
+    /// The environment a chain keeps for its inner handler. A struct or tuple
+    /// handler is copied into a cell of its own, which the chain holds for as
+    /// long as it lives: the local it came from belongs to the frame that
+    /// built the chain, and a chain is returned, stored, and served beyond it.
+    ///
+    /// Also answers how the chain holds it (`gos_rt_middleware_new`'s
+    /// `share`): it adopts the box made for a struct handler, takes a count of
+    /// its own on a nested chain or a closure, and borrows a bare function or
+    /// a router.
+    fn middleware_inner_env(&mut self, inner_local: Local, span: Span) -> (Local, i128) {
+        const BORROWED: i128 = 0;
+        const RETAINED: i128 = 1;
+        const ADOPTED: i128 = 2;
+        let inner_ty = self.locals[inner_local.0 as usize].ty;
+        let kind = self.handler_runtime_kind(inner_local);
+        if self.is_aggregate_payload(inner_ty) && kind.is_none() {
+            return (
+                self.box_aggregate_payload(inner_local, inner_ty, span),
+                ADOPTED,
+            );
+        }
+        let counted = kind == Some("http::Middleware")
+            || (kind.is_none()
+                && !self.local_fn_name.contains_key(&inner_local)
+                && self.tcx.is_counted_node(inner_ty));
+        (inner_local, if counted { RETAINED } else { BORROWED })
+    }
+
+    /// The type of a composed middleware chain, `middleware::Chain`.
+    fn middleware_chain_ty(&mut self) -> gossamer_types::Ty {
+        self.tcx.intern(gossamer_types::TyKind::Adt {
+            def: gossamer_resolve::DefId::local(u32::MAX - 59),
+            substs: gossamer_types::Substs::new(),
+        })
+    }
+
+    /// The runtime kind of a handler local: its construction tag, or its type
+    /// when it arrived without one, as a parameter of a generic wrapper does.
+    fn handler_runtime_kind(&self, local: Local) -> Option<&'static str> {
+        self.local_runtime_kind
+            .get(&local)
+            .copied()
+            .or_else(|| self.runtime_kind_from_ty(self.locals[local.0 as usize].ty))
+    }
+
     /// Serve fn-address symbol of a wrapped handler: a nested middleware
     /// serves through `gos_rt_middleware_serve`, a struct handler through
     /// its possibly ok-wrapped `{Struct}::serve`.
     fn middleware_inner_serve(&mut self, inner_local: Local) -> Option<String> {
-        match self.local_runtime_kind.get(&inner_local).copied() {
+        match self.handler_runtime_kind(inner_local) {
             Some("http::Middleware") => Some("gos_rt_middleware_serve".to_string()),
             Some("http::Router") => Some("gos_rt_router_serve".to_string()),
             _ => {
@@ -1006,6 +1049,9 @@ impl<'a> Builder<'a> {
             self.set_current(next);
             self.fresh_results.insert(guard);
             return Some(guard);
+        }
+        if Self::is_drop_box_call(joined.as_str()) {
+            return self.lower_drop_box_call(joined.as_str(), args, result_ty, span);
         }
         // A `MutexCell` of a value wider than a word, which HIR lowering spells
         // through these leaves with the value boxed in a one-element `Vec`.

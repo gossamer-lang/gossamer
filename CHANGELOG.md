@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.92.0 - Frozen values, copy-on-write maps and sets, faster copies, and middleware chains
+
+- New `Frozen<T>` shares one read-only value. `Frozen::new(v)` makes one. Copying it costs one count, never a copy of the value. Read fields and call `&self` methods directly; `.get()` copies the value out. Writing through one is `GT0159`.
+- Copying a `Map`, `BTreeMap`, `Set`, or `BTreeSet` now shares the table until one copy writes. It used to copy every entry.
+- A type with `impl Drop` now keeps its fields in one shared record. Copying a value costs one count, and reading a field no longer calls a closure.
+- Passing a struct out of `&self` by value (`dispatch(self.site, r)`) now copies it field by field. It no longer copies, retains, and swaps every vector.
+- Goroutines copying the same vector no longer wait on a lock to count it.
+- `let r = self.routes[i]` now reads the element in place and copies only what leaves the function.
+- Comparing or searching a string field of a parameter (`self.name == n`) no longer touches its count.
+- Storing strings read from a vector parameter (`captures.push((name, parts[i]))`) no longer makes callers copy the vector.
+- Vector side records no longer slow down while other goroutines create or free vectors.
+- Fixed: reading a `Vec` field of an `impl Drop` type crashed natively.
+- Fixed: `Outer { inner: self }` in a `&self` method held a reference to `self` on the JIT and natively.
+- Fixed: `Some(rows[i])` from a copy of a vector freed the element while the original still held it (native).
+- Fixed: `Ok(cell.get())` on a `MutexCell` holding a `Vec` returned freed storage (native).
+- `middleware::Chain` names a composed middleware chain, so a function can return one and a struct can hold one. `chain.serve(request)` returns the response the server would send, or a 500 when the handler fails, on every tier.
+- `middleware::CorsConfig`, `CacheControl`, `SecurityHeaders`, `HstsConfig`, and `RateLimit` work as type names after `use std::http::middleware`.
+- A generic `fn wrap<H: http::Handler>(inner: H) -> middleware::Chain` now builds natively, and a chain returned from a function keeps its handler alive.
+- Fixed: on the VM, a middleware's own response (a 429, a 401) lost its `headers` and `content_type` when passed to a function.
+- A parameter default can use a struct's field defaults (`opts: Opts = Opts {}`).
+- A middleware chain frees itself, the handler it holds, and its configuration once the last copy goes (native).
+- `middleware::tag` wraps a closure, a function, or a router natively, as the other middleware already did.
+- Fixed: `chain.serve(request)` leaked its response, and a failing handler's error, natively.
+- `server.shutdown(ms)` now closes keep-alive connections waiting between requests, and never answers a request that arrives after it begins.
+- Fixed: a parameter default naming a struct its module imports from a sibling module failed to build natively when called from another package.
+- Fixed: `*doc = v` through a `&mut json::Value` was lost on the VM and crashed on the JIT and natively.
+- Fixed: `json::encode(s)` with `s: &mut String` encoded the reference instead of the text (native).
+- A database driver written in Gossamer now runs its calls on the calling goroutine instead of a blocking thread, and a goroutine waiting on a full `sql` pool parks instead of holding its thread.
+- Fixed: a vector built by `map` and returned inside a struct leaked natively, and so did a vector passed to a `hash::` checksum.
+- `fs::read`, `File::read`, and `File::read_at` hand their bytes over without a copy (native).
+- Fixed: a goroutine that parked inside a `MutexCell` update (a sleep, I/O, a channel) could hang the other goroutines on its thread.
+- Fixed: a `Map` whose values are `MutexCell`s (or other runtime handles) dispatched its own methods as the value's, and hung, on the JIT and natively.
+
 ## 0.91.0 - Native gos test, websocket::upgrade, [[bin]] programs, and generic typed serde
 
 - `json::Value::Int(..)` and the other `json::Value` constructors are the JSON value however the program or a dependency names an enum `Value`; with such an enum in a dependency (pgsql-gos has one) they were typed as it, a `GT0001`, or built it and failed to encode.

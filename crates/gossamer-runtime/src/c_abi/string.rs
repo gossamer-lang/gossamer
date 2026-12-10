@@ -1775,8 +1775,8 @@ unsafe fn str_free_impl(s: *mut c_char, typed: bool) {
     // SAFETY: the carrier check above found a live runtime string, whose 13-byte header
     // precedes the body.
     let hdr = unsafe { s.cast::<u8>().sub(13) };
-    // SAFETY: `hdr` addresses the header's count bytes.
-    let rc = u32::from_le_bytes(unsafe { [*hdr, *hdr.add(1), *hdr.add(2), *hdr.add(3)] });
+    // SAFETY: `hdr` addresses the header's count word.
+    let rc = unsafe { str_count(hdr) };
     if rc & STR_SHARED != 0 {
         // SAFETY: `hdr` is the allocation-aligned count word, only ever accessed atomically
         // once shared.
@@ -1785,7 +1785,10 @@ unsafe fn str_free_impl(s: *mut c_char, typed: bool) {
         if prev & !STR_SHARED != 1 {
             return;
         }
-        std::sync::atomic::fence(Ordering::Acquire);
+        // An acquire load of the count pairs with every other release's
+        // `Release` decrement, as `fence(Acquire)` would, in a form race
+        // detectors follow.
+        cell.load(Ordering::Acquire);
     } else if rc > 1 {
         // SAFETY: the string is thread-local, so no other thread writes its count.
         unsafe {
@@ -1882,6 +1885,18 @@ pub unsafe fn is_gos_string(s: *const c_char) -> bool {
     unsafe { typed_str_owner(s).is_some() }
 }
 
+/// The count word of a managed string's header at `hdr`.
+///
+/// # Safety
+///
+/// `hdr` is the 4-aligned start of a live managed string's header.
+unsafe fn str_count(hdr: *const u8) -> u32 {
+    // Another thread may update the word of a shared string at the same time,
+    // so it is read atomically; a relaxed load is a plain load on every target.
+    // SAFETY: the caller passes the aligned count word of a live string.
+    unsafe { AtomicU32::from_ptr(hdr.cast_mut().cast::<u32>()) }.load(Ordering::Relaxed)
+}
+
 unsafe fn str_retain_impl(s: *const c_char, typed: bool) {
     let is_managed = if typed {
         // SAFETY: this `unsafe fn`'s caller passes `s` live or null, which
@@ -1896,8 +1911,8 @@ unsafe fn str_retain_impl(s: *const c_char, typed: bool) {
     crate::c_abi::ledger::benchmark_arc_retain();
     // SAFETY: `s` is a managed string (checked above), whose 13-byte header precedes the body.
     let hdr = unsafe { s.cast::<u8>().sub(13) };
-    // SAFETY: `hdr` addresses the header's count bytes.
-    let rc = u32::from_le_bytes(unsafe { [*hdr, *hdr.add(1), *hdr.add(2), *hdr.add(3)] });
+    // SAFETY: `hdr` addresses the header's count word.
+    let rc = unsafe { str_count(hdr) };
     if rc & STR_SHARED != 0 {
         // Goroutine-shared: atomic increment of the low-31-bit count. `hdr` is
         // the allocation base (allocator-aligned >= 4), so the cast is sound;
@@ -2066,8 +2081,8 @@ pub(crate) unsafe fn unique_builder_cap_len(s: *const c_char) -> Option<(usize, 
     // SAFETY: `s` is a typed builder (checked above), so its 13-byte header of count, capacity,
     // length, and tag precedes the body.
     let hdr = unsafe { s.cast::<u8>().sub(13) };
-    // SAFETY: `hdr` addresses the header's count bytes.
-    let rc = u32::from_le_bytes(unsafe { [*hdr, *hdr.add(1), *hdr.add(2), *hdr.add(3)] });
+    // SAFETY: `hdr` addresses the header's count word.
+    let rc = unsafe { str_count(hdr) };
     if rc != 1 {
         return None;
     }
@@ -2793,8 +2808,8 @@ pub unsafe extern "C" fn gos_rt_str_concat_drop_a(
             // SAFETY: `a` is a typed builder (checked above), so its 13-byte header of count,
             // capacity, length, and tag precedes the body.
             let hdr = unsafe { a.cast::<u8>().sub(13) };
-            // SAFETY: `hdr` addresses the header's count bytes.
-            let rc = u32::from_le_bytes(unsafe { [*hdr, *hdr.add(1), *hdr.add(2), *hdr.add(3)] });
+            // SAFETY: `hdr` addresses the header's count word.
+            let rc = unsafe { str_count(hdr) };
             let cap =
                 // SAFETY: `hdr` addresses the header's capacity bytes.
                 u32::from_le_bytes(unsafe { [*hdr.add(4), *hdr.add(5), *hdr.add(6), *hdr.add(7)] })
@@ -2886,8 +2901,8 @@ pub unsafe extern "C" fn gos_rt_str_append_bytes(
         // SAFETY: `acc` is a typed builder (checked above), so its 13-byte header of count,
         // capacity, length, and tag precedes the body.
         let hdr = unsafe { acc.cast::<u8>().sub(13) };
-        // SAFETY: `hdr` addresses the header's count bytes.
-        let rc = u32::from_le_bytes(unsafe { [*hdr, *hdr.add(1), *hdr.add(2), *hdr.add(3)] });
+        // SAFETY: `hdr` addresses the header's count word.
+        let rc = unsafe { str_count(hdr) };
         let cap =
             // SAFETY: `hdr` addresses the header's capacity bytes.
             u32::from_le_bytes(unsafe { [*hdr.add(4), *hdr.add(5), *hdr.add(6), *hdr.add(7)] })
@@ -4571,8 +4586,8 @@ pub(crate) unsafe fn str_append_parts(
         // SAFETY: `acc` is a typed builder (checked above), so its 13-byte header of count,
         // capacity, length, and tag precedes the body.
         let hdr = unsafe { acc.cast::<u8>().sub(13) };
-        // SAFETY: `hdr` addresses the header's count bytes.
-        let rc = u32::from_le_bytes(unsafe { [*hdr, *hdr.add(1), *hdr.add(2), *hdr.add(3)] });
+        // SAFETY: `hdr` addresses the header's count word.
+        let rc = unsafe { str_count(hdr) };
         let cap =
             // SAFETY: `hdr` addresses the header's capacity bytes.
             u32::from_le_bytes(unsafe { [*hdr.add(4), *hdr.add(5), *hdr.add(6), *hdr.add(7)] })
@@ -5164,5 +5179,50 @@ mod mapped_body_tests {
             gos_rt_str_free(s);
             gos_rt_str_free(grown);
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_count_tests {
+    use super::{
+        STR_SHARED, gos_rt_str_free_typed, gos_rt_str_mark_shared, gos_rt_str_retain_typed,
+    };
+
+    /// The count word of a managed string, read once every thread is joined.
+    fn count(s: *const std::ffi::c_char) -> u32 {
+        // SAFETY: `s` is a live managed string whose 13-byte header precedes the body.
+        let hdr = unsafe { s.cast::<u8>().sub(13) };
+        // SAFETY: `hdr` addresses the header's four count bytes.
+        u32::from_le_bytes(unsafe { [*hdr, *hdr.add(1), *hdr.add(2), *hdr.add(3)] })
+    }
+
+    #[test]
+    fn a_shared_string_counts_retains_and_releases_from_many_threads() {
+        let s = super::test_gos_str("shared-count-marker");
+        // SAFETY: `s` is a live managed string built above.
+        unsafe { gos_rt_str_mark_shared(s) };
+        let before = count(s);
+        assert_ne!(before & STR_SHARED, 0);
+        let addr = s as usize;
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let s = addr as *const std::ffi::c_char;
+                    for _ in 0..10_000 {
+                        // SAFETY: the test holds a share of `s` until every worker is joined.
+                        unsafe {
+                            gos_rt_str_retain_typed(s);
+                            gos_rt_str_free_typed(s.cast_mut());
+                        }
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("worker thread panicked");
+        }
+        assert_eq!(count(s), before);
+        // SAFETY: the test's own share, released last.
+        unsafe { gos_rt_str_free_typed(s.cast_mut()) };
     }
 }

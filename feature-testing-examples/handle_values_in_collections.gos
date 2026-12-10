@@ -1,0 +1,73 @@
+// A runtime handle stored as a collection's value keeps its own kind: a
+// `MutexCell` read back out of a `Map` (by index or `get`) or out of a
+// `MutexCell` holding a `Map` of them is the same cell, and the map is still
+// a map. A generic store of per-key cells lends each value out and takes it
+// back.
+use std::sync::MutexCell
+
+struct Conn {
+    id: i64
+    name: String
+}
+
+struct Store<T> {
+    shards: Vec<MutexCell<Map<i64, MutexCell<Option<T>>>>>
+}
+
+fn store<T>() -> Store<T> {
+    let mut shards: Vec<MutexCell<Map<i64, MutexCell<Option<T>>>>> = #[]
+    for _ in 0..4 { shards.push(MutexCell::new({})) }
+    Store { shards }
+}
+
+fn shard<T>(s: Store<T>, k: i64) -> MutexCell<Map<i64, MutexCell<Option<T>>>> {
+    s.shards[k.rem_euclid(4)]
+}
+
+fn cell<T>(s: Store<T>, k: i64) -> Option<MutexCell<Option<T>>> {
+    shard(s, k).with(|m| m.get(k))
+}
+
+fn put<T>(s: Store<T>, k: i64, v: T) {
+    match cell(s, k) {
+        Some(c) => c.set(Some(v))
+        None => {
+            let _ = shard(s, k).update(|mut m| {
+                m[k] = MutexCell::new(Some(v))
+                m
+            })
+        }
+    }
+}
+
+fn loan<T>(s: Store<T>, k: i64) -> Option<T> {
+    let Some(c) = cell(s, k) else { return None }
+    let mut out = None
+    let _ = c.update(|v| {
+        out = v
+        None
+    })
+    out
+}
+
+fn main() {
+    let mut counts: Map<i64, MutexCell<i64>> = {}
+    counts[1] = MutexCell::new(5)
+    let c = counts[1]
+    let _ = c.update(|n| n + 1)
+    let shown = match counts.get(1) {
+        Some(d) => d.get()
+        None => -1
+    }
+    println(f"index {c.get()} get {shown} len {counts.len()}")
+
+    let s: Store<Conn> = store()
+    put(s, 1, Conn { id: 1, name: "a" })
+    put(s, 6, Conn { id: 6, name: "f" })
+    let got = loan(s, 1)
+    println(f"loaned {got.map(|c| c.id).unwrap_or(-1)}, then {loan(s, 1).map(|c| c.id).unwrap_or(-1)}")
+    if let Some(conn) = got { put(s, 1, conn) }
+    let again = loan(s, 1).map(|c| c.name).unwrap_or("none")
+    let other = loan(s, 6).map(|c| c.name).unwrap_or("none")
+    println(f"again {again}, other {other}")
+}

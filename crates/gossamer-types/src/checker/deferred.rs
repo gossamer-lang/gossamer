@@ -785,6 +785,11 @@ impl TypeChecker<'_> {
             }
             ExprKind::FieldAccess { receiver, field } => {
                 let receiver_ty = self.check_expr(receiver);
+                // A field of a `Frozen` value is read where it lies.
+                let receiver_ty = self
+                    .tcx
+                    .frozen_payload(self.infer.resolve(self.tcx, receiver_ty))
+                    .unwrap_or(receiver_ty);
                 match field {
                     gossamer_ast::FieldSelector::Named(name) => {
                         self.reject_private_field(receiver_ty, &name.name, expr.span);

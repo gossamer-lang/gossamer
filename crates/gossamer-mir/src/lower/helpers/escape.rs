@@ -2049,6 +2049,11 @@ impl<'a> ShareScan<'a> {
         if self.tracked_expr == Some(e.id) {
             return true;
         }
+        // A value with nowhere to hold a container (a string, or a scalar)
+        // is a copy, whatever it was read out of.
+        if matches!(self.tcx.kind_of(e.ty), TyKind::String) || cannot_carry(self.tcx, e.ty) {
+            return false;
+        }
         match &e.kind {
             HirExprKind::Path { segments, .. } => self.is_tracked(segments),
             HirExprKind::Field { receiver, .. } | HirExprKind::TupleIndex { receiver, .. } => {

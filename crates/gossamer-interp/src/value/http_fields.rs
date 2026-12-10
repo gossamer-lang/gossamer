@@ -16,9 +16,36 @@ use super::{SmolStr, Value};
 pub(crate) fn settle(name: &str, fields: &mut Vec<(&'static str, Value)>, changed: Option<&str>) {
     match name {
         "http::Request" => settle_request(fields, changed),
-        "http::Response" => settle_response(fields, changed),
+        "http::Response" => {
+            settle_response(fields, changed);
+            in_layout_order(fields, &RESPONSE_LAYOUT);
+        }
         _ => {}
     }
+}
+
+/// The field order of every `http::Response` value: the VM caches a field's
+/// position per type, so two responses must never lay their fields out
+/// differently, whichever builder made them.
+const RESPONSE_LAYOUT: [&str; 6] = [
+    "status",
+    "body",
+    "content_type",
+    "raw_bytes",
+    "headers",
+    "location",
+];
+
+/// Puts the fields `layout` names first, in its order, and keeps any other
+/// field after them in the order it had.
+fn in_layout_order(fields: &mut [(&'static str, Value)], layout: &[&str]) {
+    let rank = |name: &str| {
+        layout
+            .iter()
+            .position(|n| *n == name)
+            .unwrap_or(layout.len())
+    };
+    fields.sort_by_key(|(name, _)| rank(name));
 }
 
 fn field<'a>(fields: &'a [(&'static str, Value)], name: &str) -> Option<&'a Value> {
@@ -173,5 +200,34 @@ fn settle_response(fields: &mut Vec<(&'static str, Value)>, changed: Option<&str
             set(fields, "location", string(""));
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::settle;
+    use crate::value::Value;
+
+    #[test]
+    fn a_response_built_in_any_field_order_settles_into_one_layout() {
+        let mut fields = vec![
+            ("status", Value::Int(500)),
+            ("body", Value::String("internal server error".into())),
+            ("headers", Value::Array(std::sync::Arc::new(Vec::new()))),
+            ("content_type", Value::String("text/plain".into())),
+        ];
+        settle("http::Response", &mut fields, None);
+        let names: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            [
+                "status",
+                "body",
+                "content_type",
+                "raw_bytes",
+                "headers",
+                "location"
+            ]
+        );
     }
 }

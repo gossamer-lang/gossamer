@@ -1270,6 +1270,10 @@ impl TypeChecker<'_> {
                     TypeError::AssignThroughSharedReference { name: root.clone() },
                     operand.span,
                 ),
+                PlaceMut::Frozen => self.emit(
+                    TypeError::WriteThroughFrozen { name: root.clone() },
+                    operand.span,
+                ),
                 PlaceMut::NotAReference => self.emit(
                     TypeError::DerefWriteToNonReference { name: root.clone() },
                     operand.span,
@@ -2494,6 +2498,9 @@ impl TypeChecker<'_> {
                     PlaceMut::Unknown
                 }
             }
+            ExprKind::FieldAccess { receiver, .. } if self.reads_through_frozen(receiver) => {
+                PlaceMut::Frozen
+            }
             ExprKind::FieldAccess { receiver, .. } => self.base_place_mutability(receiver),
             ExprKind::Index { base, .. } => self.base_place_mutability(base),
             ExprKind::Unary {
@@ -2507,6 +2514,14 @@ impl TypeChecker<'_> {
             },
             _ => PlaceMut::Unknown,
         }
+    }
+
+    /// Whether `base` is a `Frozen` value, whose fields nothing writes.
+    pub(super) fn reads_through_frozen(&self, base: &Expr) -> bool {
+        self.table
+            .get(base.id)
+            .and_then(|ty| self.tcx.frozen_payload(self.infer.resolve(self.tcx, ty)))
+            .is_some()
     }
 
     /// Mutability of an auto-dereferenced projection or method receiver.
@@ -2777,6 +2792,9 @@ impl TypeChecker<'_> {
             }
             PlaceMut::SharedReference => {
                 self.emit(TypeError::AssignThroughSharedReference { name }, place.span);
+            }
+            PlaceMut::Frozen => {
+                self.emit(TypeError::WriteThroughFrozen { name }, place.span);
             }
             PlaceMut::NotAReference => {
                 self.emit(TypeError::DerefWriteToNonReference { name }, place.span);

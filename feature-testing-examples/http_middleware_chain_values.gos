@@ -1,0 +1,146 @@
+// A composed middleware chain is a value of its own type,
+// `middleware::Chain`: a function builds one from a list of names and
+// returns it, a struct holds one, and `chain.serve(request)` answers the
+// response the server would send for that request, on every tier. A
+// handler that answers `Err` reaches the caller as the server's bare 500.
+
+use std::{errors, http, http::middleware}
+
+struct Page {}
+
+impl http::Handler for Page {
+    fn serve(&self, r: http::Request) -> http::Response {
+        http::Response::text(200, f"page {r.path}")
+    }
+}
+
+struct Failing {}
+
+impl http::Handler for Failing {
+    fn serve(&self, _r: http::Request) -> Result<http::Response, errors::Error> {
+        Err(errors::new("the view failed"))
+    }
+}
+
+struct Route {
+    pattern: String
+    chain: middleware::Chain
+}
+
+// The configurations a route asks for, named by their own types.
+struct Rules {
+    cache: Option<middleware::CacheControl> = None
+    cors: Option<middleware::CorsConfig> = None
+    headers: Option<middleware::SecurityHeaders> = None
+    hsts: Option<middleware::HstsConfig> = None
+    limit: Option<middleware::RateLimit> = None
+}
+
+// The chain `rules` asks for around `Page`.
+fn chain_for(rules: Rules) -> middleware::Chain {
+    let mut chain = middleware::request_id(Page {})
+    if let Some(c) = rules.cache {
+        chain = middleware::cache_control(chain, c)
+    }
+    if let Some(c) = rules.cors {
+        chain = middleware::cors(chain, c)
+    }
+    if let Some(h) = rules.headers {
+        chain = middleware::security_headers(chain, h)
+    }
+    if let Some(h) = rules.hsts {
+        chain = middleware::hsts(chain, h)
+    }
+    if let Some(l) = rules.limit {
+        chain = middleware::rate_limit(chain, l)
+    }
+    chain
+}
+
+// The chain `names` lists around `Page`, the first outermost.
+fn chain_of(names: Vec<String>) -> Result<middleware::Chain, errors::Error> {
+    let mut chain = middleware::request_id(Page {})
+    for i in (0..names.len()).rev() {
+        chain = match names[i] {
+            "security_headers" => middleware::security_headers(chain, middleware::SecurityHeaders::strict())
+            "no_store" => middleware::cache_control(chain, middleware::CacheControl::no_store())
+            "etag" => middleware::etag(chain)
+            other => return Err(errors::new(f"no middleware is named `{other}`"))
+        }
+    }
+    Ok(chain)
+}
+
+struct Greeter {
+    greeting: String
+    names: Vec<String>
+}
+
+impl http::Handler for Greeter {
+    fn serve(&self, r: http::Request) -> http::Response {
+        http::Response::text(200, f"{self.greeting} {self.names.join("+")} at {r.path}")
+    }
+}
+
+// A chain around a handler with state of its own, answered after the
+// function that built it has returned.
+fn greeter_chain(greeting: String) -> middleware::Chain {
+    let names = #["ada", "grace"]
+    middleware::request_id(Greeter { greeting: greeting + "!", names })
+}
+
+// One more wrapper around any handler, a chain included.
+fn with_etag<H: http::Handler>(inner: H) -> middleware::Chain {
+    middleware::etag(inner)
+}
+
+fn request(path: String) -> http::Request {
+    http::Request { method: "GET", path, query: "", headers: #[], body: "" }
+}
+
+// The response's status, body, and sorted header names.
+fn describe(resp: http::Response) -> String {
+    let mut names = resp.headers.map(|(k, _)| k.to_lowercase())
+    names.sort()
+    f"{resp.status} {resp.body} [{names.join(", ")}]"
+}
+
+fn serve_chain(server: http::Server, chain: middleware::Chain) -> Result<(), errors::Error> {
+    server.serve(chain)?
+    Ok(())
+}
+
+fn main() -> Result<(), errors::Error> {
+    let route = Route { pattern: "/a", chain: chain_of(#["security_headers", "no_store"])? }
+    println(f"{route.pattern}: {describe(route.chain.serve(request(route.pattern)))}")
+    let tagged = chain_of(#["etag"])?
+    println(f"/b: {describe(tagged.serve(request("/b")))}")
+    let twice = with_etag(with_etag(Page {}))
+    println(f"generic: {describe(twice.serve(request("/g")))}")
+    let greeter = greeter_chain("hello")
+    println(f"greeter: {describe(greeter.serve(request("/h")))}")
+    println(f"greeter again: {describe(greeter.serve(request("/i")))}")
+    println(f"unknown: {chain_of(#["gzip"]).is_err()}")
+    let ruled = chain_for(Rules { cache: Some(middleware::CacheControl::no_store()), hsts: Some(middleware::HstsConfig::safe_default()) })
+    println(f"rules: {describe(ruled.serve(request("/e")))}")
+    let direct = ruled.serve(request("/f"))
+    println(f"headers in place: {direct.headers.len()} {direct.headers}")
+    let failing = middleware::request_id(Failing {})
+    println(f"failing: {describe(failing.serve(request("/c")))}")
+
+    let server = http::Server::new()
+    server.listen("127.0.0.1:0")?
+    let base = server.addr()
+    let mut served = ""
+    cohort {
+        let serving = spawn(|| serve_chain(server, chain_of(#["security_headers"]).unwrap_or(middleware::request_id(Page {}))))
+        served = match http::get(f"http://{base}/d", #[]) {
+            Ok(resp) => describe(resp)
+            Err(e) => f"request failed: {e}"
+        }
+        server.shutdown(1000)
+        let _ = serving.join()
+    }?
+    println(f"served /d: {served}")
+    Ok(())
+}

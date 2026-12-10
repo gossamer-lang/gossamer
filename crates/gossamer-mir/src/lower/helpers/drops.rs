@@ -414,14 +414,20 @@ fn aggregates_minting_their_own_share(
                 }
                 Rvalue::Repeat { value, .. } => note_escape(value, &mut escapes_elsewhere),
                 Rvalue::CallIntrinsic { name, args } => {
-                    // Tagging a container's element layout, or reading it,
-                    // keeps no pointer to it.
+                    // Tagging a container's element layout, settling its
+                    // storage in place, or reading it keeps no pointer to it.
                     let borrows_first = reads_container_only(name)
                         || matches!(
                             *name,
                             "gos_rt_vec_set_slot_children"
                                 | "gos_rt_vec_set_elem_meta"
                                 | "gos_rt_vec_share_elements"
+                                | "gos_rt_vec_mark_rc_elems"
+                                | "gos_rt_vec_mark_vec_elems"
+                                | "gos_rt_vec_mark_weak_elems"
+                                | "gos_rt_vec_mark_signed_elems"
+                                | "gos_rt_vec_settle_narrow"
+                                | "gos_rt_vec_unshare"
                         );
                     for (idx, op) in args.iter().enumerate() {
                         if !(borrows_first && idx == 0) {
@@ -460,6 +466,10 @@ fn aggregates_minting_their_own_share(
                 // takes a share of any it keeps.
                 if matches!(callee, Operand::FnRef { .. })
                     || matches!(callee, Operand::Const(ConstValue::Str(name)) if user_fn_names.contains(name))
+                {
+                    continue;
+                }
+                if matches!(callee, Operand::Const(ConstValue::Str(name)) if reads_arguments_only(name))
                 {
                     continue;
                 }
@@ -558,6 +568,12 @@ fn reads_container_only(name: &str) -> bool {
             | "gos_rt_vec_contains_i64"
             | "gos_rt_vec_contains_str"
     )
+}
+
+/// Whether a runtime call only reads its arguments and answers a number: a
+/// checksum or hash over bytes keeps no pointer to anything it is handed.
+fn reads_arguments_only(name: &str) -> bool {
+    name.starts_with("gos_rt_hash_")
 }
 
 /// Whether a call hands its element views to a program function that only
@@ -5849,13 +5865,14 @@ fn mints_owned_error(name: &str) -> bool {
 /// Whether `name` answers a fresh counted runtime node - a channel, a join
 /// handle, a context or its done channel, a `std::sync` handle, a byte
 /// builder or buffer, a random generator, file open options, an
-/// `io::MemoryStream`, or an `http::Response` - whose one share the caller
-/// holds. An open-options setter answers its receiver with a share of its own.
+/// `io::MemoryStream`, an `http::Response`, a drop type's box, or a
+/// middleware chain - whose one share the caller holds. An open-options setter answers its receiver with a share of its own.
 fn mints_owned_node(name: &str) -> bool {
     matches!(
         name,
         "gos_rt_chan_new"
             | "gos_rt_http_response_text_new"
+            | "gos_rt_middleware_chain_serve"
             | "gos_rt_http_response_json_new"
             | "gos_rt_http_response_stream_new"
             | "gos_rt_http_response_with_header"
@@ -5888,6 +5905,9 @@ fn mints_owned_node(name: &str) -> bool {
             | "gos_rt_mutex_cell_new"
             | "gos_rt_mutex_cell_box_new"
             | "gos_rt_runtime_guard_new"
+            | "gos_rt_drop_box_new"
+            | "gos_rt_middleware_new"
+            | "gos_rt_middleware_new_kind"
             | "gos_rt_mutex_new"
             | "gos_rt_once_new"
             | "gos_rt_wg_new"

@@ -1633,6 +1633,17 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/sql_native_driver_many_handles.gos"),
     spec("feature-testing-examples/drop_type_result_payload_per_iteration.gos"),
     spec("feature-testing-examples/drop_type_hand_offs.gos"),
+    spec("feature-testing-examples/struct_literal_from_self.gos"),
+    spec("feature-testing-examples/by_value_copy_field_kinds.gos"),
+    spec("feature-testing-examples/map_copy_shares_table.gos"),
+    spec("feature-testing-examples/element_reads_share.gos"),
+    spec("feature-testing-examples/element_of_vector_copy_kept.gos"),
+    spec("feature-testing-examples/http_middleware_chain_values.gos"),
+    spec("feature-testing-examples/default_arg_struct_defaults.gos"),
+    spec("feature-testing-examples/carrier_of_mutex_cell_get.gos"),
+    spec("feature-testing-examples/frozen_values.gos"),
+    spec("feature-testing-examples/json_value_through_mut_ref.gos"),
+    spec("feature-testing-examples/handle_values_in_collections.gos"),
     spec("feature-testing-examples/cow_fresh_vector_sharing_paths.gos"),
     spec("feature-testing-examples/map_byte_values.gos"),
     spec("feature-testing-examples/crypto_x509_keys.gos"),
@@ -2688,6 +2699,8 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/vec_to_array_try_into.gos"),
     // A `&mut` element of a shared row writes its own row.
     spec("feature-testing-examples/cow_mut_ref_elements.gos"),
+    // A read through a receiver every connection shares unshares nothing.
+    spec("feature-testing-examples/cow_shared_receiver_reads.gos"),
     // A copy made inside a loop body takes its elements' own nested vectors.
     spec("feature-testing-examples/loop_body_copies.gos"),
     // A fused `for` steps after its body unless the body continues the loop.

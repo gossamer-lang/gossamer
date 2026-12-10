@@ -119,6 +119,17 @@ struct PoolState {
     idle: VecDeque<IdleConn>,
     /// Total live connections (idle + in-flight).
     live: usize,
+    /// Goroutines waiting for a connection, longest-waiting first. An OS
+    /// thread waits on the pool's condition variable instead.
+    parked: VecDeque<crate::sched::Gid>,
+}
+
+impl PoolState {
+    /// The goroutine to wake when one connection comes free: the
+    /// longest-waiting, which retries the checkout.
+    fn wake_one(&mut self) -> Option<crate::sched::Gid> {
+        self.parked.pop_front()
+    }
 }
 
 /// Connection pool. Cheap to clone - the inner state is reference
@@ -127,6 +138,8 @@ struct PoolState {
 pub struct Pool {
     state: Arc<Mutex<PoolState>>,
     cv: Arc<Condvar>,
+    /// Whether the driver's calls hold their OS thread while they wait.
+    blocks_os_thread: bool,
 }
 
 impl Pool {
@@ -149,8 +162,10 @@ impl Pool {
                 config,
                 idle: VecDeque::new(),
                 live: 0,
+                parked: VecDeque::new(),
             })),
             cv: Arc::new(Condvar::new()),
+            blocks_os_thread: crate::sql::driver_blocks_os_thread(driver),
         };
         pool.fill()?;
         Ok(pool)
@@ -176,7 +191,7 @@ impl Pool {
                 Err(error) => {
                     let mut state = self.state.lock();
                     state.live -= 1;
-                    self.cv.notify_all();
+                    self.wake_all(state);
                     return Err(error);
                 }
             };
@@ -234,7 +249,7 @@ impl Pool {
                 // evicted connections outside the lock.
                 drop(state);
                 drop(evicted);
-                self.cv.notify_all();
+                self.wake_all(self.state.lock());
                 state = self.state.lock();
                 continue;
             }
@@ -249,7 +264,7 @@ impl Pool {
                     // pool doesn't permanently lose a slot.
                     let mut s = self.state.lock();
                     s.live -= 1;
-                    self.cv.notify_all();
+                    self.wake_all(s);
                 })?;
                 return Ok(PooledConn {
                     pool: self.clone(),
@@ -263,11 +278,67 @@ impl Pool {
                 let cap = state.config.max;
                 return Err(Error::PoolExhausted { capacity: cap });
             }
-            if self.cv.wait_for(&mut state, remaining).timed_out() {
+            if let Some(gid) = crate::sched_global::current_gid()
+                && gossamer_coro::in_goroutine()
+            {
+                state = self.park_until(state, gid, deadline);
+            } else if self.cv.wait_for(&mut state, remaining).timed_out() {
                 let cap = state.config.max;
                 return Err(Error::PoolExhausted { capacity: cap });
             }
         }
+    }
+
+    /// Parks goroutine `gid` until a connection comes free or `deadline`
+    /// passes, and answers the pool's state locked again. The goroutine is
+    /// queued before the lock is released, so a return that lands before it
+    /// suspends finds it and its wake is kept for the suspend. A wake meant
+    /// for it that it no longer needs, because the deadline is past, is
+    /// handed to the next waiter, so a free connection never sits idle
+    /// while a goroutine waits for it.
+    fn park_until<'a>(
+        &'a self,
+        mut state: parking_lot::MutexGuard<'a, PoolState>,
+        gid: crate::sched::Gid,
+        deadline: Instant,
+    ) -> parking_lot::MutexGuard<'a, PoolState> {
+        state.parked.push_back(gid);
+        let timer = crate::sched_global::add_timer(
+            deadline,
+            Box::new(move || crate::sched_global::unpark(gid)),
+        );
+        let mut guard = Some(state);
+        crate::sched_global::park(crate::sched::ParkReason::Other, |_| {
+            drop(guard.take());
+        });
+        crate::sched_global::cancel_timer(timer);
+        let mut state = self.state.lock();
+        let still_queued = state.parked.iter().position(|waiter| *waiter == gid);
+        if let Some(at) = still_queued {
+            state.parked.remove(at);
+        } else if Instant::now() >= deadline
+            && let Some(next) = state.wake_one()
+        {
+            crate::sched_global::unpark(next);
+        }
+        state
+    }
+
+    /// Wakes every waiter, goroutine and OS thread, to retry its checkout:
+    /// what follows a change in how many connections the pool may open.
+    fn wake_all(&self, mut state: parking_lot::MutexGuard<'_, PoolState>) {
+        let parked: Vec<crate::sched::Gid> = state.parked.drain(..).collect();
+        drop(state);
+        self.cv.notify_all();
+        for gid in parked {
+            crate::sched_global::unpark(gid);
+        }
+    }
+
+    /// Whether the driver's calls hold their OS thread while they wait.
+    #[must_use]
+    pub fn blocks_os_thread(&self) -> bool {
+        self.blocks_os_thread
     }
 
     /// Number of currently live connections (idle + in-flight).
@@ -301,7 +372,7 @@ impl Pool {
         };
         // Driver drops run outside the lock.
         drop(drained);
-        self.cv.notify_all();
+        self.wake_all(self.state.lock());
     }
 }
 
@@ -330,6 +401,9 @@ impl PooledConn {
 }
 
 impl ConnectionImpl for PooledConn {
+    fn blocks_os_thread(&self) -> bool {
+        self.pool.blocks_os_thread
+    }
     fn prepare(&mut self, sql: &str) -> Result<Box<dyn StatementImpl>, Error> {
         self.inner()?.prepare(sql)
     }
@@ -382,7 +456,14 @@ fn return_to_pool(pool: &Pool, conn: Box<dyn ConnectionImpl>, created: Instant) 
         created,
         last_used: Instant::now(),
     });
+    let waiter = state.wake_one();
+    drop(state);
+    // Both kinds of waiter hear of the connection; the one that does not
+    // get it finds the pool empty again and goes back to waiting.
     pool.cv.notify_one();
+    if let Some(gid) = waiter {
+        crate::sched_global::unpark(gid);
+    }
 }
 
 impl Drop for PooledConn {

@@ -774,8 +774,18 @@ impl VisitorMut for Renumber<'_> {
         {
             labels.insert(copy, written);
         }
-        if let ExprKind::Path(path) | ExprKind::Struct { path, .. } = &mut expr.kind {
-            spell_from_root(path, expr.id, self.resolutions);
+        if let ExprKind::Path(path) | ExprKind::Struct { path, .. } = &mut expr.kind
+            && spell_from_root(path, expr.id, self.resolutions)
+            && let Some(Resolution::Import { .. }) = self.resolutions.get(expr.id)
+            && let (Some(def), Some(kind)) = (
+                target_def(expr.id, self.resolutions),
+                target_kind(expr.id, self.resolutions),
+            )
+        {
+            // The respelled path names the item from the root, not through
+            // the import the default was written beside, which belongs to
+            // the module it was declared in.
+            self.resolutions.insert(copy, Resolution::Def { def, kind });
         }
         expr.id = copy;
         walk_expr_mut(self, expr);
@@ -788,12 +798,13 @@ impl VisitorMut for Renumber<'_> {
 /// names the same item from any module. A qualified path resolves to the
 /// item at its head, so the members written after that item follow it
 /// unchanged; a prelude name or a limit keeps its spelling.
-fn spell_from_root(path: &mut PathExpr, node: NodeId, resolutions: &Resolutions) {
+/// Answers whether it respelled the path.
+fn spell_from_root(path: &mut PathExpr, node: NodeId, resolutions: &Resolutions) -> bool {
     let Some(home) = target_def(node, resolutions).and_then(|def| resolutions.path_of(def)) else {
-        return;
+        return false;
     };
     let Some((name, modules)) = home.split_last() else {
-        return;
+        return false;
     };
     let written = &path.segments;
     // The written segment naming the item itself; an import alias names it
@@ -810,6 +821,7 @@ fn spell_from_root(path: &mut PathExpr, node: NodeId, resolutions: &Resolutions)
     segments.push(item);
     segments.extend(written[at + 1..].iter().cloned());
     path.segments = segments;
+    true
 }
 
 /// The `const` items a parameter default may name: module-level ones by
@@ -1223,7 +1235,15 @@ impl DefaultScope<'_> {
                 let ExprKind::Path(path) = &callee.kind else {
                     return false;
                 };
-                self.named(callee.id, path) == Named::Constructor && all(args)
+                // A struct literal's left-out field reads its declared default,
+                // which runs afresh at every construction, as it does wherever
+                // the literal is written.
+                let field_default = args.is_empty()
+                    && path
+                        .segments
+                        .last()
+                        .is_some_and(|s| gossamer_ast::is_field_default_fn_name(&s.name.name));
+                field_default || (self.named(callee.id, path) == Named::Constructor && all(args))
             }
             ExprKind::Struct {
                 fields, base: None, ..

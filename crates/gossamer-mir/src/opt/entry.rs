@@ -264,7 +264,10 @@ fn emit_bounds_site_remarks(body: &Body, effects: &ProgramEffects) {
 /// remain identical across profiles. Debug builds skip whole-program inlining,
 /// but retain inexpensive local canonicalisation and local bounds facts. Those
 /// facts are required for predictable debug-tier runtime on counted loops.
-pub fn optimise_debug(body: &mut Body, tcx: &TyCtxt) {
+/// `effects` tells the copy-on-write pass which callees only read the vectors
+/// they are handed, so a read through a shared receiver is not taken for a
+/// write.
+pub fn optimise_debug(body: &mut Body, tcx: &TyCtxt, effects: &ProgramEffects) {
     crate::verify::debug_verify_body(body);
     copy_propagate(body, tcx);
     crate::verify::debug_verify_body(body);
@@ -278,20 +281,19 @@ pub fn optimise_debug(body: &mut Body, tcx: &TyCtxt) {
     crate::verify::debug_verify_body(body);
     dead_store_elim(body, tcx);
     crate::verify::debug_verify_body(body);
-    let effects = ProgramEffects::default();
-    bounds_check_elim(body, tcx, &effects);
+    bounds_check_elim(body, tcx, effects);
     crate::verify::debug_verify_body(body);
-    local_branch_bounds_check_elim(body, tcx, &effects);
+    local_branch_bounds_check_elim(body, tcx, effects);
     crate::verify::debug_verify_body(body);
     if bounds_versioning_enabled() {
-        bounds_check_versioning(body, tcx, &effects);
+        bounds_check_versioning(body, tcx, effects);
     }
     crate::verify::debug_verify_body(body);
     fuse_range_copy_loops(body, tcx);
     crate::verify::debug_verify_body(body);
     read_csv_as_tables(body, tcx);
     crate::verify::debug_verify_body(body);
-    unshare_written_vectors(body, tcx, &effects);
+    unshare_written_vectors(body, tcx, effects);
     crate::verify::debug_verify_body(body);
     pass_slot_layouts_to_stores(body, tcx);
     crate::verify::debug_verify_body(body);

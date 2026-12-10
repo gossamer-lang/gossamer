@@ -1,0 +1,133 @@
+// One handler every connection's goroutine serves through, reading its
+// route table from several cores at once and handing each view a copy of it.
+// A lookup reads each route's optional view and each pattern's segments;
+// reads leave the table's buffers shared, so every goroutine reads the same
+// headers in place while the copies share them again.
+use std::{encoding::json, errors, http, sync::AtomicI64, sync::MutexCell}
+
+enum Segment {
+    Literal(String)
+    Capture(String)
+}
+
+struct Route {
+    method: String
+    name: String
+    input: json::Value = json::Value::Null
+    view: Option<Fn(Urls, i64) -> i64> = None
+}
+
+struct Urls {
+    routes: Vec<Route>
+    compiled: Vec<Vec<Segment>>
+}
+
+impl Urls {
+    fn resolve(&self, method: String, path: String) -> Option<(Fn(Urls, i64) -> i64, Vec<(String, String)>)> {
+        let parts = path.trim_matches('/').split("/").filter(|p| p != "")
+        for i in 0..self.routes.len() {
+            let r = self.routes[i]
+            let Some(captures) = match_segments(self.compiled[i], parts) else {
+                continue
+            }
+            if r.method == method && let Some(view) = r.view {
+                return Some((view, captures))
+            }
+        }
+        None
+    }
+}
+
+fn match_segments(segments: Vec<Segment>, parts: Vec<String>) -> Option<Vec<(String, String)>> {
+    if segments.len() != parts.len() {
+        return None
+    }
+    let mut captures: Vec<(String, String)> = #[]
+    for i in 0..segments.len() {
+        match segments[i] {
+            Segment::Literal(lit) => {
+                if parts[i] != lit {
+                    return None
+                }
+            }
+            Segment::Capture(name) => captures.push((name, parts[i]))
+        }
+    }
+    Some(captures)
+}
+
+fn home(urls: Urls, n: i64) -> i64 { n + urls.routes.len() }
+
+fn post(urls: Urls, n: i64) -> i64 { n * urls.compiled.len() }
+
+struct Site {
+    urls: Urls
+}
+
+impl http::Handler for Site {
+    fn serve(&self, r: http::Request) -> http::Response {
+        match self.urls.resolve(r.method, r.path) {
+            Some((view, captures)) => http::Response::text(200, f"{view(self.urls, captures.len() + 1)}")
+            None => http::Response::text(404, "no route")
+        }
+    }
+}
+
+const CLIENTS: i64 = 8
+const REQUESTS: i64 = 25
+
+// Runs the clients against `base`, then stops `server`, which ends `main`.
+fn drive(server: http::Server, base: String) {
+    let ok = AtomicI64::new(0)
+    let total = AtomicI64::new(0)
+    let first_failure: MutexCell<String> = MutexCell::new("")
+    let clients = cohort {
+        for c in 0..CLIENTS {
+            spawn(|| {
+                for i in 0..REQUESTS {
+                    let path = if (c + i) % 2 == 0 { "/home" } else { f"/posts/{i}" }
+                    let failure = match http::get(base + path, #[]) {
+                        Ok(resp) if resp.status == 200 => {
+                            ok.fetch_add(1)
+                            total.fetch_add(resp.body.to_i64().unwrap_or(0))
+                            ""
+                        }
+                        Ok(resp) => f"{path} answered {resp.status}"
+                        Err(e) => f"{path} failed: {e}"
+                    }
+                    if failure != "" {
+                        let _ = first_failure.update(|seen| if seen == "" { failure } else { seen })
+                    }
+                }
+            })
+        }
+    }
+    if let Err(e) = clients {
+        println(f"a client failed: {e}")
+    }
+    let failure = first_failure.get()
+    if failure != "" {
+        println(f"first failure: {failure}")
+    }
+    println(f"answered: {ok.load()} of {CLIENTS * REQUESTS}")
+    println(f"sum: {total.load()}")
+    let _ = server.shutdown(1000)
+}
+
+fn main() -> Result<(), errors::Error> {
+    let site = Site {
+        urls: Urls {
+            routes: #[
+                Route { method: "GET", name: "home", input: json::parse("{\"a\": [1, 2]}")?, view: Some(home) }
+                Route { method: "GET", name: "post", input: json::parse("{\"b\": {\"c\": 3}}")?, view: Some(post) }
+            ]
+            compiled: #[#[Segment::Literal("home")], #[Segment::Literal("posts"), Segment::Capture("id")]]
+        }
+    }
+    let server = http::Server::new()
+    server.listen("127.0.0.1:0")?
+    let base = f"http://{server.addr()}"
+    spawn(|| drive(server, base))
+    server.serve(site)?
+    Ok(())
+}

@@ -49,7 +49,14 @@ unsafe fn env_fn_addr(env: *const u8) -> Option<*const ()> {
 
 /// Opaque heap handle wrapping the guarded payload word.
 pub struct GosMutexCell {
+    /// The guarded word. Its lock is held only for a read or a store, never
+    /// while the program's code runs.
     inner: parking_lot::Mutex<i64>,
+    /// The hold a write, an update, or a `with` keeps across the program's
+    /// closure. It parks a waiting goroutine instead of blocking its thread,
+    /// so a holder that parks on I/O, a channel, or a timer lets the others
+    /// on its worker run.
+    gate: super::mutex::LockGate,
     /// Goroutine that most recently published an update, so the race
     /// detector records a happens-before edge into the next reader.
     last_release_gid: AtomicI64,
@@ -71,7 +78,25 @@ impl Drop for GosMutexCell {
 
 super::rc::managed_handle!(GosMutexCell);
 
+/// A taken [`GosMutexCell`] gate, given back when it goes, a panic unwinding
+/// through the holder included.
+struct CellHold<'a>(&'a GosMutexCell);
+
+impl Drop for CellHold<'_> {
+    fn drop(&mut self) {
+        self.0.gate.release();
+    }
+}
+
 impl GosMutexCell {
+    /// Takes the gate for `what`, which a deadlock report names.
+    fn hold(&self, what: &'static str) -> CellHold<'_> {
+        if self.gate.acquire(what).is_err() {
+            crate::c_abi::panic::panic_text(&super::mutex::deadlock_message(what));
+        }
+        CellHold(self)
+    }
+
     fn record_acquire(&self) {
         let from = self.last_release_gid.load(Ordering::Acquire);
         if from >= 0 {
@@ -91,6 +116,7 @@ pub extern "C" fn gos_rt_mutex_cell_new(value: i64) -> *mut GosMutexCell {
     ffi_entry!({
         super::rc::alloc_managed(GosMutexCell {
             inner: parking_lot::Mutex::new(value),
+            gate: super::mutex::LockGate::default(),
             last_release_gid: AtomicI64::new(-1),
             boxed: false,
         })
@@ -114,13 +140,14 @@ pub unsafe extern "C" fn gos_rt_mutex_cell_get(shared: *mut GosMutexCell) -> i64
 
 /// `shared.set(value)` - replace the guarded value under the lock.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_mutex_cell_set(shared: *mut GosMutexCell, value: i64) {
-    ffi_entry!({
+pub unsafe extern "C-unwind" fn gos_rt_mutex_cell_set(shared: *mut GosMutexCell, value: i64) {
+    ffi_entry_passthrough!({
         if shared.is_null() {
             return;
         }
         // SAFETY: `shared` is a handle from compiled code, checked non-null above and live for the whole call.
         let shared = unsafe { &*shared };
+        let _hold = shared.hold("MutexCell::set");
         *shared.inner.lock() = value;
         shared.record_release();
     });
@@ -139,11 +166,11 @@ pub unsafe extern "C-unwind" fn gos_rt_mutex_cell_with(
         }
         // SAFETY: `shared` is a handle from compiled code, checked non-null above and live for the whole call.
         let shared = unsafe { &*shared };
-        // The guard is held across the callback: a reader must see one
-        // whole value, not a state another goroutine is midway through.
-        let guard = shared.inner.lock();
+        // The hold spans the callback: a reader must see one whole value,
+        // not a state another goroutine is midway through.
+        let _hold = shared.hold("MutexCell::with");
+        let value = *shared.inner.lock();
         shared.record_acquire();
-        let value = *guard;
         // SAFETY: `env` is this shim's argument, as `env_fn_addr` requires (C-ABI contract).
         match unsafe { env_fn_addr(env) } {
             Some(addr) => {
@@ -173,9 +200,9 @@ pub unsafe extern "C-unwind" fn gos_rt_mutex_cell_update(
         }
         // SAFETY: `shared` is a handle from compiled code, checked non-null above and live for the whole call.
         let shared = unsafe { &*shared };
-        let mut guard = shared.inner.lock();
+        let hold = shared.hold("MutexCell::update");
+        let current = *shared.inner.lock();
         shared.record_acquire();
-        let current = *guard;
         // SAFETY: `env` is this shim's argument, as `env_fn_addr` requires (C-ABI contract).
         let next = match unsafe { env_fn_addr(env) } {
             Some(addr) => {
@@ -188,9 +215,9 @@ pub unsafe extern "C-unwind" fn gos_rt_mutex_cell_update(
             }
             None => current,
         };
-        *guard = next;
-        drop(guard);
+        *shared.inner.lock() = next;
         shared.record_release();
+        drop(hold);
         next
     })
 }
@@ -221,6 +248,7 @@ pub unsafe extern "C" fn gos_rt_mutex_cell_box_new(
         unsafe { super::vec::gos_rt_vec_mark_shared(boxed) };
         super::rc::alloc_managed(GosMutexCell {
             inner: parking_lot::Mutex::new(boxed as i64),
+            gate: super::mutex::LockGate::default(),
             last_release_gid: AtomicI64::new(-1),
             boxed: true,
         })
@@ -259,11 +287,11 @@ pub unsafe extern "C" fn gos_rt_mutex_cell_box_get(
 /// `shared` is null or a handle `gos_rt_mutex_cell_box_new` answered, and
 /// `boxed` a live `Vec` the caller keeps its own share of.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_mutex_cell_box_set(
+pub unsafe extern "C-unwind" fn gos_rt_mutex_cell_box_set(
     shared: *mut GosMutexCell,
     boxed: *mut super::vec::GosVec,
 ) {
-    ffi_entry!({
+    ffi_entry_passthrough!({
         if shared.is_null() {
             return;
         }
@@ -275,7 +303,9 @@ pub unsafe extern "C" fn gos_rt_mutex_cell_box_set(
             super::vec::gos_rt_vec_retain(boxed);
             super::vec::gos_rt_vec_mark_shared(boxed);
         }
+        let hold = shared.hold("MutexCell::set");
         let old = std::mem::replace(&mut *shared.inner.lock(), boxed as i64);
+        drop(hold);
         shared.record_release();
         // SAFETY: `old` is the share the slot held, given up here.
         unsafe { super::map::gos_rt_vec_free(old as *mut super::vec::GosVec) };
@@ -290,19 +320,18 @@ pub unsafe extern "C" fn gos_rt_mutex_cell_box_set(
 ///
 /// `shared` is null or a handle `gos_rt_mutex_cell_box_new` answered.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_mutex_cell_box_lock(
+pub unsafe extern "C-unwind" fn gos_rt_mutex_cell_box_lock(
     shared: *mut GosMutexCell,
 ) -> *mut super::vec::GosVec {
-    ffi_entry!({
+    ffi_entry_passthrough!({
         if shared.is_null() {
             return std::ptr::null_mut();
         }
         // SAFETY: `shared` is a live handle (caller).
         let shared = unsafe { &*shared };
-        let guard = shared.inner.lock();
-        let boxed = *guard as *mut super::vec::GosVec;
         // The hold outlives this call; one of the two releases below ends it.
-        std::mem::forget(guard);
+        std::mem::forget(shared.hold("MutexCell::update"));
+        let boxed = *shared.inner.lock() as *mut super::vec::GosVec;
         // SAFETY: the slot holds a live vector, shared with the caller here.
         unsafe { super::vec::gos_rt_vec_retain(boxed) };
         shared.record_acquire();
@@ -337,11 +366,10 @@ pub unsafe extern "C" fn gos_rt_mutex_cell_box_store_unlock(
             super::vec::gos_rt_vec_retain(boxed);
             super::vec::gos_rt_vec_mark_shared(boxed);
         }
-        // SAFETY: the caller holds the lock, so nothing else reaches the slot.
-        let old = unsafe { std::ptr::replace(shared.inner.data_ptr(), boxed as i64) };
+        let old = std::mem::replace(&mut *shared.inner.lock(), boxed as i64);
         shared.record_release();
-        // SAFETY: the caller's hold is the one `gos_rt_mutex_cell_box_lock` took.
-        unsafe { shared.inner.force_unlock() };
+        // The caller's hold is the one `gos_rt_mutex_cell_box_lock` took.
+        shared.gate.release();
         // SAFETY: `old` is the share the slot held, given up here.
         unsafe { super::map::gos_rt_vec_free(old as *mut super::vec::GosVec) };
     });
@@ -361,7 +389,7 @@ pub unsafe extern "C" fn gos_rt_mutex_cell_box_unlock(shared: *mut GosMutexCell)
         }
         // SAFETY: `shared` is a live handle (caller).
         let shared = unsafe { &*shared };
-        // SAFETY: the caller's hold is the one `gos_rt_mutex_cell_box_lock` took.
-        unsafe { shared.inner.force_unlock() };
+        // The caller's hold is the one `gos_rt_mutex_cell_box_lock` took.
+        shared.gate.release();
     });
 }

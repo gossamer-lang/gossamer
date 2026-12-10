@@ -785,6 +785,23 @@ pub unsafe extern "C" fn gos_rt_enum_box_aggr(
     payload
 }
 
+/// The box an `impl Drop` type shares its record through: a counted node
+/// holding a copy of the `size`-byte record at `src`, laid out as `meta`
+/// describes, with a share of each of its counted fields. The caller holds the
+/// node's one share; its last release gives the fields back.
+///
+/// # Safety
+/// `src` must name `size` readable bytes laid out for `meta`, a static layout.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_drop_box_new(
+    size: u64,
+    meta: *const i64,
+    src: *const u8,
+) -> *mut u8 {
+    // SAFETY: this shim's caller passes `meta` and `src` as `gos_rt_enum_box_aggr` takes them.
+    unsafe { gos_rt_enum_box_aggr(size, meta, src) }
+}
+
 /// Heap-box a multi-slot aggregate the way [`gos_rt_enum_box_aggr`] does, for
 /// a source that hands the box its own share of every child: the source is
 /// read for the last time here and its child words are zeroed after the call,

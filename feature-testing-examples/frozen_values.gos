@@ -1,0 +1,148 @@
+// `Frozen<T>` is a counted, read-only share of a value. A copy takes one
+// count and never copies the value; a field, a field of a field, and a
+// `&self` method read it where it lies; `.get()` copies the whole value out;
+// and nothing writes through it. Shared by a handler, a context built per
+// request, a closure, a container, and goroutines, on every tier.
+
+use std::{http, http::middleware, sync::channel}
+
+struct Server {
+    debug: bool
+    port: i64
+}
+
+struct Settings {
+    server: Server
+    hosts: Vec<String>
+    tables: Map<String, String>
+}
+
+struct Urls {
+    routes: Vec<String>
+
+    fn resolve(&self, path: String) -> i64 {
+        for i in 0..self.routes.len() {
+            if self.routes[i] == path {
+                return i
+            }
+        }
+        -1
+    }
+}
+
+struct Site {
+    name: String
+    settings: Settings
+    urls: Urls
+    observers: Vec<Fn(i64) -> i64>
+}
+
+struct Ctx {
+    site: Frozen<Site>
+    path: String
+}
+
+struct Handler {
+    site: Frozen<Site>
+}
+
+fn view(ctx: Ctx) -> http::Response {
+    let mut seen = 0
+    for observer in ctx.site.observers {
+        seen += observer(1)
+    }
+    let debug = if ctx.site.settings.server.debug { "debug" } else { "quiet" }
+    http::Response::text(200, f"{ctx.site.name} {debug} route {ctx.site.urls.resolve(ctx.path)} seen {seen}")
+}
+
+impl http::Handler for Handler {
+    fn serve(&self, r: http::Request) -> http::Response {
+        view(Ctx { site: self.site, path: r.path })
+    }
+}
+
+fn wrap<H: http::Handler>(inner: H) -> middleware::Chain {
+    middleware::request_id(inner)
+}
+
+fn request(path: String) -> http::Request {
+    http::Request { method: "GET", path, query: "", headers: #[], body: "" }
+}
+
+fn port_of(settings: Frozen<Settings>) -> i64 {
+    settings.server.port
+}
+
+fn sum_ports(settings: Frozen<Settings>, rounds: i64) -> i64 {
+    let mut total = 0
+    for _ in 0..rounds {
+        total += port_of(settings) + settings.hosts.len()
+    }
+    total
+}
+
+// Frozen values made and read inside one body.
+fn frozen_rounds(rounds: i64) -> i64 {
+    let server = Frozen::new(Server { debug: false, port: 8 })
+    let mut total = 0
+    for i in 0..rounds {
+        let copy = server
+        total += copy.port + i % 2
+    }
+    total
+}
+
+#[derive(Debug)]
+struct Point {
+    x: i64
+    label: String
+}
+
+fn main() {
+    let settings = Frozen::new(Settings {
+        server: Server { debug: true, port: 80 }
+        hosts: #["a", "b"]
+        tables: { "k": "v" }
+    })
+    let site = Frozen::new(Site {
+        name: f"wings{1}"
+        settings: settings.get()
+        urls: Urls { routes: #["/", "/a", "/b"] }
+        observers: #[|n| n + 10, |n| n * 2]
+    })
+    let chain = wrap(Handler { site })
+    for path in #["/a", "/b", "/none"] {
+        let resp = chain.serve(request(path))
+        println(f"{resp.status} {resp.body}")
+    }
+
+    let copy = site.get()
+    println(f"{copy.name} {copy.settings.hosts} {site.settings.tables}")
+    let name_len = || site.name.len()
+    println(name_len())
+
+    let p = Frozen::new(Point { x: 1, label: f"p{1}" })
+    let q = Frozen::new(Point { x: 1, label: f"p{1}" })
+    println(f"{p} {p == q}")
+    let list = #[p, q, Frozen::new(Point { x: 3, label: "z" })]
+    let mut sum = 0
+    for item in list {
+        sum += item.x
+    }
+    println(f"{sum} {list[2].label}")
+    let nums = Frozen::new(#[1, 2, 3])
+    println(f"{nums.len()} {nums.contains(2)} {nums}")
+
+    println(sum_ports(settings, 100))
+    println(frozen_rounds(50))
+    let tx, rx = channel()
+    for _ in 0..4 {
+        let sender = tx
+        spawn(|| sender.send(sum_ports(settings, 1000)))
+    }
+    let mut all = 0
+    for _ in 0..4 {
+        all += rx.recv().unwrap_or(0)
+    }
+    println(all)
+}

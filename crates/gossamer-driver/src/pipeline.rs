@@ -408,10 +408,11 @@ fn lower_to_mir_reporting_prune(
         // canonicalisation needed by native codegen. This is both faster to
         // compile and makes `gos build` a real contrast to `--release`.
         MirProfile::Debug => {
+            let effects = collect_program_effects(&hir, &tcx);
             for body in &mut bodies {
-                optimise_debug(body, &tcx);
+                optimise_debug(body, &tcx, &effects);
             }
-            gossamer_mir::report_bounds_sites(&bodies, &gossamer_mir::ProgramEffects::default());
+            gossamer_mir::report_bounds_sites(&bodies, &effects);
         }
         // Whole-program inlining is a release-only transformation. Keeping
         // it here, rather than relying solely on LLVM, lets release simplify

@@ -620,7 +620,7 @@ pub(crate) fn is_bare_response_ty(tcx: &TyCtxt, ty: Ty) -> bool {
         // ends in `::Response` also matches and gets wrapped.
         _ => {
             let rendered = gossamer_types::printer::render_ty(tcx, ty);
-            rendered.rsplit("::").next().unwrap_or(&rendered) == "Response"
+            gossamer_types::printer::declared_name(&rendered) == "Response"
         }
     }
 }
@@ -1547,7 +1547,7 @@ pub(crate) fn lower_fn(
             // so the fully-qualified `http::Request` and the
             // short-name `Request` both light up.
             let rendered = gossamer_types::printer::render_ty(builder.tcx, param.ty);
-            let last_segment = rendered.rsplit("::").next().unwrap_or(&rendered);
+            let last_segment = gossamer_types::printer::declared_name(&rendered);
             // A parameter of a type the program declares, by value or by
             // reference (`&self`), is never a runtime handle, whatever the
             // type is called.

@@ -181,6 +181,7 @@ pub(crate) fn is_writeback_pointee(tcx: &TyCtxt, ty: Ty) -> bool {
                 | TyKind::Array { .. }
                 | TyKind::Tuple(_)
                 | TyKind::HashMap { .. }
+                | TyKind::JsonValue
                 | TyKind::Adt { .. }
                 | TyKind::Param { .. }
                 | TyKind::Projection { .. }

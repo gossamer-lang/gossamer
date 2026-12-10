@@ -49,6 +49,35 @@ use super::*;
 use super::Builder;
 
 impl<'a> Builder<'a> {
+    /// The value a struct field or tuple element of type `slot_ty` holds,
+    /// lowered as `value`. A slot holds a value of its own, so one written as
+    /// a reference (`Outer { inner: self }` in a `&self` method) is copied out
+    /// of what it refers to, as `let` copies it. The referent's words are read
+    /// through the reference into storage of the copy's own, so the copy's
+    /// clones land in the copy rather than in the storage it names.
+    pub(crate) fn own_referent_for_slot(&mut self, value: Local, slot_ty: Ty, span: Span) -> Local {
+        use gossamer_types::TyKind;
+        let TyKind::Ref { inner, .. } = self.tcx.kind_of(self.locals[value.0 as usize].ty).clone()
+        else {
+            return value;
+        };
+        if matches!(self.tcx.kind_of(slot_ty), TyKind::Ref { .. }) {
+            return value;
+        }
+        let referent = self.fresh(inner);
+        self.emit_assign(
+            Place::local(referent),
+            Rvalue::Use(Operand::Copy(Place {
+                local: value,
+                projection: vec![crate::ir::Projection::Deref],
+            })),
+            span,
+        );
+        let owned = self.fresh(inner);
+        self.emit_owned_clone_binding(referent, owned, span);
+        owned
+    }
+
     pub(crate) fn lower_struct_call(
         &mut self,
         literal: gossamer_hir::HirId,
@@ -232,6 +261,7 @@ impl<'a> Builder<'a> {
                 if let Some(field_ty) = field_tys.as_ref().and_then(|t| t.get(idx)).copied() {
                     use gossamer_types::TyKind;
                     value_local = self.coerce_to_fn_trait_if_needed(value_local, field_ty, span);
+                    value_local = self.own_referent_for_slot(value_local, field_ty, span);
                     let val_ty = self.locals[value_local.0 as usize].ty;
                     if let TyKind::Array { elem, len } = self.tcx.kind_of(val_ty).clone()
                         && matches!(

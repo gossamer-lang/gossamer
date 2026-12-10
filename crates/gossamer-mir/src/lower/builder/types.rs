@@ -301,7 +301,7 @@ impl<'a> Builder<'a> {
                     // lives in `stdlib_struct_shapes`. Match on
                     // the rendered type name (last `::`-segment).
                     let rendered = gossamer_types::printer::render_ty(self.tcx, cur);
-                    let bare = rendered.rsplit("::").next().unwrap_or(&rendered);
+                    let bare = gossamer_types::printer::declared_name(&rendered);
                     if self.structs.contains_key(bare) {
                         return Some(bare.to_string());
                     }
@@ -318,7 +318,7 @@ impl<'a> Builder<'a> {
                 // the bare last segment to recover the layout.
                 TyKind::JsonValue => {
                     let rendered = gossamer_types::printer::render_ty(self.tcx, cur);
-                    let bare = rendered.rsplit("::").next().unwrap_or(&rendered);
+                    let bare = gossamer_types::printer::declared_name(&rendered);
                     if self.structs.contains_key(bare) {
                         return Some(bare.to_string());
                     }
@@ -386,11 +386,10 @@ impl<'a> Builder<'a> {
                         return Some(registered.to_string());
                     }
                     let rendered = gossamer_types::printer::render_ty(self.tcx, cur);
-                    let bare = rendered.rsplit("::").next().unwrap_or(&rendered);
                     // Impl methods register under the type's source name, so
                     // a generic instantiation drops its argument suffix
                     // (`Wrap<f64>` -> `Wrap`).
-                    let bare = bare.split('<').next().unwrap_or(bare);
+                    let bare = gossamer_types::printer::declared_name(&rendered);
                     // `adt#N` is the debug placeholder for an Adt whose name the
                     // tcx never registered (user enums). Reject it so the caller
                     // falls back to the `local_struct` tag, which has the name.
@@ -1019,6 +1018,35 @@ impl<'a> Builder<'a> {
         )
     }
 
+    /// Lowers `expr` as the value it names. A `&mut` binding whose reference
+    /// is the address of the caller's slot (a scalar, a `String`, a
+    /// `json::Value`, a carrier) is read through, as `*expr` is, for a
+    /// callee that takes the value rather than the reference.
+    pub(crate) fn lower_value_through_mut_slot(&mut self, expr: &HirExpr) -> Option<Local> {
+        use gossamer_types::TyKind;
+        if let HirExprKind::Path { segments, .. } = &expr.kind
+            && let [seg] = segments.as_slice()
+            && let Some(local) = self.lookup_local(&seg.name)
+            && let TyKind::Ref {
+                inner,
+                mutability: gossamer_types::Mutbl::Mut,
+            } = self.tcx.kind_of(self.locals[local.0 as usize].ty)
+            && self.mut_ref_takes_slot_address(*inner, *inner)
+        {
+            let deref = HirExpr {
+                id: expr.id,
+                span: expr.span,
+                ty: *inner,
+                kind: HirExprKind::Unary {
+                    op: HirUnaryOp::Deref,
+                    operand: Box::new(expr.clone()),
+                },
+            };
+            return self.lower_expr(&deref);
+        }
+        self.lower_expr(expr)
+    }
+
     /// Reads the value a slot-addressed reference points at.
     pub(crate) fn load_slot_value(&mut self, local: Local, pointee: Ty, span: Span) -> Local {
         let dest = self.fresh(pointee);
@@ -1076,6 +1104,9 @@ impl<'a> Builder<'a> {
                 | TyKind::String
                 | TyKind::Duration
                 | TyKind::Instant => true,
+                // A JSON value is replaced whole (`*doc = json::set(..)`), as
+                // a `String` is, so the reference names the caller's slot.
+                TyKind::JsonValue => true,
                 // An `Option` / `Result` is a carrier the callee replaces
                 // whole (`*o = Some(v)`), so the reference has to name the
                 // caller's slot rather than a copy of the carrier. A payload
@@ -1760,9 +1791,7 @@ impl<'a> Builder<'a> {
             return None;
         }
         let rendered = gossamer_types::printer::render_ty(self.tcx, cur);
-        let bare = rendered.rsplit("::").next().unwrap_or(&rendered);
-        let name = bare.split('<').next().unwrap_or(bare).trim();
-        match name {
+        match gossamer_types::printer::declared_name(&rendered) {
             "Set" => Some("collections::HashSet"),
             "BTreeSet" => Some("collections::BTreeSet"),
             "Map" => Some("collections::HashMap"),
@@ -1842,6 +1871,7 @@ impl<'a> Builder<'a> {
             // route through the result helpers instead of the
             // identity copy.
             ("http::Request", "send") => Some("http::SendResult"),
+            ("http::Middleware", "serve") => Some("http::Response"),
             _ => None,
         }
     }
@@ -3027,6 +3057,7 @@ fn sentinel_runtime_kind(name: &str) -> Option<&'static str> {
         "bufio::Scanner" => "bufio::Scanner",
         "bytes::Buffer" => "bytes::Buffer",
         "bytes::Builder" => "bytes::Builder",
+        "middleware::Chain" => "http::Middleware",
         _ => return None,
     })
 }
