@@ -403,7 +403,7 @@ fn fn_text(program: &gossamer_hir::HirProgram, name: &str) -> String {
 }
 
 #[test]
-fn a_drop_type_field_is_read_and_written_through_its_own_accessors() {
+fn a_drop_type_field_is_read_and_written_through_its_shared_box() {
     let (program, _tcx) = lower(
         "struct Sink {\n    seen: Vec<i64>\n    count: i64\n}\n\n\
          impl Drop for Sink {\n    fn drop(&mut self) {}\n}\n\n\
@@ -413,28 +413,24 @@ fn a_drop_type_field_is_read_and_written_through_its_own_accessors() {
     );
     let read = fn_text(&program, "count_of");
     assert!(
-        read.contains("\"__get_1\""),
-        "the read calls its field's getter: {read}"
-    );
-    assert!(
-        !read.contains("\"__get_0\""),
-        "the read touches no other field: {read}"
+        read.contains("\"__gos_drop_get\"") && read.contains("Int(\"1\")"),
+        "the read copies its field out of the box: {read}"
     );
     let write = fn_text(&program, "record");
     assert!(
-        write.contains("\"__lend_0\""),
-        "the write edits its field in place: {write}"
+        write.contains("\"__gos_drop_take\"")
+            && write.contains("\"__gos_drop_set\"")
+            && write.contains("Defer("),
+        "the write takes its field and gives it back on every way out: {write}"
     );
     assert!(
-        !write.contains("\"__get_1\"")
-            && !write.contains("\"__set_1\"")
-            && !write.contains("\"__lend_1\""),
-        "the write touches no other field: {write}"
+        !write.contains("Closure"),
+        "the write runs without an edit closure: {write}"
     );
 }
 
 #[test]
-fn a_drop_type_write_that_leaves_early_reads_and_replaces_its_field() {
+fn a_drop_type_write_reads_its_operands_before_taking_its_field() {
     let (program, _tcx) = lower(
         "struct Tally {\n    hits: i64\n}\n\n\
          impl Drop for Tally {\n    fn drop(&mut self) {}\n}\n\n\
@@ -442,9 +438,13 @@ fn a_drop_type_write_that_leaves_early_reads_and_replaces_its_field() {
          fn main() {\n    let t = Tally { hits: 0 }\n    println(bump(t, Some(2)).unwrap_or(0))\n}\n",
     );
     let write = fn_text(&program, "bump");
+    let early_exit = write.find("Return").expect("the `?` returns early");
+    let take = write
+        .find("\"__gos_drop_take\"")
+        .expect("the write takes its field");
     assert!(
-        write.contains("\"__get_0\"") && write.contains("\"__set_0\""),
-        "a `?` inside the write cannot run inside an edit closure: {write}"
+        early_exit < take,
+        "a `?` in the write leaves before the field is taken: {write}"
     );
 }
 

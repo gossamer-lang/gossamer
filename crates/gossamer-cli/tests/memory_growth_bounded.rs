@@ -2382,3 +2382,244 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A middleware chain is a counted value: each one built and served in a
+/// loop - over a struct, a closure, a function, a router, another chain, or a
+/// handler that fails - frees itself, the handler it holds, its response, and
+/// the error a failing handler answers.
+#[test]
+fn middleware_chains_free_their_handlers_and_responses() {
+    let dir = env::temp_dir().join(format!("gos-chain-ledger-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("chains.gos");
+    std::fs::write(
+        &source,
+        r#"
+use std::{env, errors, http, http::middleware, http::router}
+
+struct Page {
+    name: String
+}
+
+impl http::Handler for Page {
+    fn serve(&self, r: http::Request) -> http::Response {
+        http::Response::text(200, f"{self.name} {r.path}")
+    }
+}
+
+struct Failing {}
+
+impl http::Handler for Failing {
+    fn serve(&self, _r: http::Request) -> Result<http::Response, errors::Error> {
+        Err(errors::new("no"))
+    }
+}
+
+fn page(_r: http::Request) -> http::Response { http::Response::text(200, "fn") }
+
+fn request() -> http::Request {
+    http::Request { method: "GET", path: "/x", query: "", headers: #[], body: "" }
+}
+
+fn main() {
+    let n = env::args().first().unwrap_or("64").to_i64().unwrap_or(64)
+    let word = "cl"
+    let mut total = 0
+    for i in 0..n {
+        let a = middleware::request_id(Page { name: f"p{i}" })
+        let b = middleware::tag(|r: http::Request| http::Response::text(200, f"{word}{i} {r.path}"))
+        let c = middleware::etag(middleware::tag(b))
+        let d = middleware::tag(page)
+        let e = middleware::etag(router::Router::new().get("/x", page))
+        let f = middleware::request_id(Failing {})
+        for chain in #[a, c, d, e, f] {
+            total += chain.serve(request()).body.len()
+        }
+    }
+    println(total)
+}
+"#,
+    )
+    .unwrap();
+    let build = Command::new(gos_bin())
+        .args(["build", "--out-dir"])
+        .arg(&dir)
+        .arg(&source)
+        .output()
+        .expect("gos build");
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let binary = dir.join(format!("chains{}", std::env::consts::EXE_SUFFIX));
+    let live = |iterations: &str| -> Vec<usize> {
+        let out = Command::new(&binary)
+            .arg(iterations)
+            .env("GOS_LEAK_LEDGER", "1")
+            .output()
+            .expect("run with the allocation ledger");
+        assert!(
+            out.status.success(),
+            "run failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ["rc=", "str=", "vec="]
+            .iter()
+            .map(|key| {
+                stderr
+                    .split(key)
+                    .nth(1)
+                    .and_then(|tail| tail.split_whitespace().next())
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .unwrap_or_else(|| panic!("ledger must report {key}: {stderr}"))
+            })
+            .collect()
+    };
+    let small = live("16");
+    let large = live("1024");
+    assert_eq!(
+        small, large,
+        "live rc/str/vec counts track the chain count ({small:?} at 16, {large:?} at 1024)"
+    );
+    assert_eq!(large, vec![0, 0, 0], "every chain and response is freed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Builds `source` natively in a fresh directory and answers the live
+/// rc / str / vec counts its run reports with `iterations` as its argument.
+fn live_counts_after(name: &str, source: &str, files: &[(&str, &[u8])]) -> Vec<Vec<usize>> {
+    let dir = env::temp_dir().join(format!("gos-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.gos"));
+    std::fs::write(&path, source).unwrap();
+    for (file, bytes) in files {
+        std::fs::write(dir.join(file), bytes).unwrap();
+    }
+    let build = Command::new(gos_bin())
+        .args(["build", "--out-dir"])
+        .arg(&dir)
+        .arg(&path)
+        .output()
+        .expect("gos build");
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let binary = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let counts = ["16", "1024"]
+        .iter()
+        .map(|iterations| {
+            let out = Command::new(&binary)
+                .arg(iterations)
+                .current_dir(&dir)
+                .env("GOS_LEAK_LEDGER", "1")
+                .output()
+                .expect("run with the allocation ledger");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "run failed: {stderr}");
+            ["rc=", "str=", "vec="]
+                .iter()
+                .map(|key| {
+                    stderr
+                        .split(key)
+                        .nth(1)
+                        .and_then(|tail| tail.split_whitespace().next())
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .unwrap_or_else(|| panic!("ledger must report {key}: {stderr}"))
+                })
+                .collect()
+        })
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    counts
+}
+
+/// A vector an eager `map` answers, stored into a struct the function
+/// returns, is the struct's alone: the frame gives back the share it holds
+/// once the struct takes its own.
+#[test]
+fn a_mapped_vector_returned_in_a_struct_is_freed_with_it() {
+    let counts = live_counts_after(
+        "mapped_field",
+        r#"
+use std::env
+
+struct Row {
+    vals: Vec<i64>
+}
+
+struct Rows {
+    rows: Vec<Vec<i64>>
+}
+
+fn make(cols: Vec<String>, n: i64) -> Result<Vec<Row>, String> {
+    Ok(#[Row { vals: #[n, cols.len()] }])
+}
+
+fn query(cols: Vec<String>, n: i64) -> Result<Rows, String> {
+    let rows = make(cols, n)?
+    Ok(Rows { rows: rows.map(|r| r.vals) })
+}
+
+fn main() {
+    let n = env::args().first().unwrap_or("64").to_i64().unwrap_or(64)
+    let cols = #["id"]
+    let mut total = 0
+    for i in 0..n {
+        if let Ok(rows) = query(cols, i) { total += rows.rows.len() }
+    }
+    println(total)
+}
+"#,
+        &[],
+    );
+    assert_eq!(counts[0], counts[1], "live counts track the call count");
+    assert_eq!(counts[1], vec![0, 0, 0], "every mapped vector is freed");
+}
+
+/// The bytes a positional read answers move into the binding that matches
+/// them, and a checksum over them keeps no hold on them, so the frame frees
+/// them once the value it returns takes its own share.
+#[test]
+fn bytes_read_at_and_checksummed_are_freed() {
+    let data: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+    let counts = live_counts_after(
+        "read_at_crc",
+        r#"
+use std::{env, fs, hash::crc32}
+
+enum Read {
+    Value(Vec<u8>)
+    Fault(String)
+}
+
+fn read_row_value(f: fs::File, at: i64, vlen: i64) -> Read {
+    let value = match f.read_at(vlen, at) {
+        Ok(v) => v
+        Err(e) => return Read::Fault(e.message())
+    }
+    let sum = crc32::update(0, value)
+    Read::Value(value)
+}
+
+fn main() {
+    let n = env::args().first().unwrap_or("64").to_i64().unwrap_or(64)
+    let Ok(f) = fs::File::open("data.bin") else { return }
+    let mut total = 0
+    for i in 0..n {
+        match read_row_value(f, i % 100, 16) {
+            Read::Value(v) => total += v.len()
+            Read::Fault(_) => total += 1
+        }
+    }
+    println(total)
+}
+"#,
+        &[("data.bin", &data)],
+    );
+    assert_eq!(counts[0], counts[1], "live counts track the call count");
+    assert_eq!(counts[1], vec![0, 0, 0], "every bytes value read is freed");
+}

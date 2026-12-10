@@ -780,9 +780,13 @@ pub(crate) unsafe fn vec_share(src: *const GosVec) -> Option<*mut GosVec> {
     }
     share_buffer(s.ptr.as_const_ptr());
     // The source's next write must find the buffer shared. Other threads may
-    // read the source while it is copied, so the flag joins atomically.
-    s.region_flag
-        .fetch_or(VEC_SHARED_FLAG, std::sync::atomic::Ordering::Relaxed);
+    // read the source while it is copied, so the flag joins atomically, and
+    // only when it is not set yet: a vector every worker copies would
+    // otherwise take a write to its header line on each copy.
+    if s.region_flag.load(std::sync::atomic::Ordering::Relaxed) & VEC_SHARED_FLAG == 0 {
+        s.region_flag
+            .fetch_or(VEC_SHARED_FLAG, std::sync::atomic::Ordering::Relaxed);
+    }
     crate::c_abi::ledger::vec_inc();
     let out = Box::into_raw(Box::new(GosVec {
         len: s.len,
@@ -849,6 +853,7 @@ unsafe fn vec_separate(v: *mut GosVec) {
     let old = vec.ptr;
     if buffer_holders(old.as_const_ptr()) == 1 {
         // Every copy has gone: the buffer is this vector's alone again.
+        forget_buffer(old.as_const_ptr());
         vec.region_flag
             .fetch_and(!VEC_SHARED_FLAG, std::sync::atomic::Ordering::Relaxed);
         return;
@@ -3820,65 +3825,197 @@ pub(crate) fn alloc_vec_buffer(bytes: usize) -> *mut u8 {
 }
 
 /// The holder counts of the buffers copies share, by buffer address. A buffer
-/// without an entry has one holder, so a buffer no copy ever shared costs
+/// without a count has one holder, so a buffer no copy ever shared costs
 /// nothing here; [`VEC_SHARED_FLAG`] on every header holding a shared buffer
 /// tells which buffers to look up. A shared buffer stays where it is until its
 /// last holder releases it, since every write separates the writer first.
-struct SharedBuffers {
-    shards: [BufferCounts; SHARED_BUFFER_SHARDS],
+///
+/// Counts live in a fixed table of atomic slots, so copies of one buffer made
+/// on many threads at once take an atomic add each rather than a lock. A slot
+/// counts holders minus one, and the buffer's last holder gives it back. An
+/// address whose probe window is full keeps its count in
+/// [`SHARED_BUFFER_OVERFLOW`] instead, until its last share goes, so an
+/// address always finds its count in one place.
+struct SharedBufferSlot {
+    /// The buffer address this slot counts, or 0 while unclaimed.
+    key: std::sync::atomic::AtomicUsize,
+    /// Holders beyond the first.
+    extra: std::sync::atomic::AtomicUsize,
 }
 
-/// One shard of [`SharedBuffers`]: holder counts above one, by buffer address.
-/// Addresses are keys no input chooses, so they take the fast hash rather
-/// than one that resists chosen collisions.
-type BufferCounts = parking_lot::Mutex<Option<FxHashMap<usize, usize>>>;
+/// Slots in [`SHARED_BUFFER_SLOTS`]; a power of two.
+const SHARED_BUFFER_SLOT_COUNT: usize = 1 << 16;
 
-/// Shards of [`SharedBuffers`], so that unrelated buffers shared on different
-/// threads rarely wait on one lock.
-const SHARED_BUFFER_SHARDS: usize = 64;
+/// Slots an address may probe before its count goes to the overflow map.
+const SHARED_BUFFER_PROBES: usize = 32;
 
-static SHARED_BUFFERS: SharedBuffers = SharedBuffers {
-    shards: [const { parking_lot::Mutex::new(None) }; SHARED_BUFFER_SHARDS],
+static SHARED_BUFFER_SLOTS: [SharedBufferSlot; SHARED_BUFFER_SLOT_COUNT] = [const {
+    SharedBufferSlot {
+        key: std::sync::atomic::AtomicUsize::new(0),
+        extra: std::sync::atomic::AtomicUsize::new(0),
+    }
 };
+    SHARED_BUFFER_SLOT_COUNT];
 
-/// The shard holding the count of the buffer at `data`.
-fn shared_buffer_shard(data: *const u8) -> &'static BufferCounts {
+/// Holder counts above one for addresses no slot could take. Addresses are
+/// keys no input chooses, so they take the fast hash rather than one that
+/// resists chosen collisions.
+static SHARED_BUFFER_OVERFLOW: parking_lot::Mutex<Option<FxHashMap<usize, usize>>> =
+    parking_lot::Mutex::new(None);
+
+/// Addresses [`SHARED_BUFFER_OVERFLOW`] counts, so that a share finding no
+/// slot skips its lock while the map is empty.
+static SHARED_BUFFER_OVERFLOW_LEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The slot counting the buffer at `data`, or `None` when no slot counts it.
+///
+/// Only a holder of a buffer looks its address up, and a slot is given back
+/// only by the buffer's last holder, so a slot found holding `data` keeps it
+/// for as long as the caller holds the buffer. A slot given back leaves a gap
+/// in the probe window, so the whole window is searched.
+fn shared_buffer_slot(data: *const u8) -> Option<&'static SharedBufferSlot> {
+    use std::sync::atomic::Ordering;
     let address = data as usize;
-    // Buffers are word aligned and usually far apart, so the bits above the
-    // alignment spread them across the shards.
-    &SHARED_BUFFERS.shards[(address >> 4) % SHARED_BUFFER_SHARDS]
+    shared_buffer_window(address).find(|slot| slot.key.load(Ordering::Acquire) == address)
+}
+
+/// The first slot of the probe window of `address`.
+fn shared_buffer_window_start(address: usize) -> usize {
+    // Buffers are word aligned, so the bits above the alignment carry the
+    // address's entropy into the multiplicative hash.
+    ((address >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) & (SHARED_BUFFER_SLOT_COUNT - 1)
+}
+
+/// The slots an address may be counted in, in probe order.
+fn shared_buffer_window(address: usize) -> impl Iterator<Item = &'static SharedBufferSlot> {
+    let start = shared_buffer_window_start(address);
+    (0..SHARED_BUFFER_PROBES)
+        .map(move |probe| &SHARED_BUFFER_SLOTS[(start + probe) & (SHARED_BUFFER_SLOT_COUNT - 1)])
+}
+
+/// Locks that order the first count of buffers whose probe windows start in
+/// one stripe. Every holder of a buffer takes the stripe its address hashes
+/// to, so two holders sharing one buffer at once count it in one place
+/// between them; counting through a claimed slot takes no lock.
+const SHARED_BUFFER_CLAIM_STRIPES: usize = 256;
+
+static SHARED_BUFFER_CLAIMS: [parking_lot::Mutex<()>; SHARED_BUFFER_CLAIM_STRIPES] =
+    [const { parking_lot::Mutex::new(()) }; SHARED_BUFFER_CLAIM_STRIPES];
+
+/// A free slot claimed for the buffer at `data`, or `None` when its probe
+/// window holds other addresses only. The caller holds the stripe lock of the
+/// address and has found no count for it.
+fn claim_shared_buffer_slot(data: *const u8) -> Option<&'static SharedBufferSlot> {
+    use std::sync::atomic::Ordering;
+    let address = data as usize;
+    shared_buffer_window(address).find(|slot| {
+        slot.key.load(Ordering::Relaxed) == 0
+            && slot
+                .key
+                .compare_exchange(0, address, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+    })
+}
+
+/// The overflow count of the buffer at `data`, when it has one.
+fn overflow_holders(data: *const u8) -> Option<usize> {
+    if SHARED_BUFFER_OVERFLOW_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return None;
+    }
+    SHARED_BUFFER_OVERFLOW
+        .lock()
+        .as_ref()
+        .and_then(|counts| counts.get(&(data as usize)).copied())
 }
 
 /// The number of vectors holding the buffer at `data`.
 pub(crate) fn buffer_holders(data: *const u8) -> usize {
-    shared_buffer_shard(data)
-        .lock()
-        .as_ref()
-        .and_then(|counts| counts.get(&(data as usize)).copied())
-        .unwrap_or(1)
+    if let Some(slot) = shared_buffer_slot(data) {
+        return slot.extra.load(std::sync::atomic::Ordering::Acquire) + 1;
+    }
+    overflow_holders(data).unwrap_or(1)
 }
 
 /// Counts one more vector holding the buffer at `data`.
 fn share_buffer(data: *const u8) {
-    let mut shard = shared_buffer_shard(data).lock();
-    let count = shard
+    use std::sync::atomic::Ordering;
+    if let Some(slot) = shared_buffer_slot(data) {
+        slot.extra.fetch_add(1, Ordering::AcqRel);
+        return;
+    }
+    // A buffer without a slot is counted for the first time, or in the
+    // overflow map. Its holders decide which under one lock, so they never
+    // count it in two places.
+    let address = data as usize;
+    let stripe = shared_buffer_window_start(address) % SHARED_BUFFER_CLAIM_STRIPES;
+    let _claim = SHARED_BUFFER_CLAIMS[stripe].lock();
+    if let Some(slot) = shared_buffer_slot(data) {
+        slot.extra.fetch_add(1, Ordering::AcqRel);
+        return;
+    }
+    if overflow_holders(data).is_none()
+        && let Some(slot) = claim_shared_buffer_slot(data)
+    {
+        slot.extra.fetch_add(1, Ordering::AcqRel);
+        return;
+    }
+    let mut counts = SHARED_BUFFER_OVERFLOW.lock();
+    let count = counts
         .get_or_insert_with(FxHashMap::default)
-        .entry(data as usize)
-        .or_insert(1);
+        .entry(address)
+        .or_insert_with(|| {
+            SHARED_BUFFER_OVERFLOW_LEN.fetch_add(1, Ordering::AcqRel);
+            1
+        });
     *count += 1;
+}
+
+/// Gives back the slot of a buffer its one holder keeps or frees: no other
+/// holder is left to look the address up.
+pub(crate) fn forget_buffer(data: *const u8) {
+    use std::sync::atomic::Ordering;
+    if let Some(slot) = shared_buffer_slot(data)
+        && slot.extra.load(Ordering::Acquire) == 0
+    {
+        slot.key.store(0, Ordering::Release);
+    }
 }
 
 /// Counts one vector fewer holding the buffer at `data`, answering whether it
 /// was the last, whose to release the buffer is.
 pub(crate) fn release_buffer_share(data: *const u8) -> bool {
-    let mut shard = shared_buffer_shard(data).lock();
-    let Some(counts) = shard.as_mut() else {
+    use std::sync::atomic::Ordering;
+    if let Some(slot) = shared_buffer_slot(data) {
+        let mut extra = slot.extra.load(Ordering::Acquire);
+        loop {
+            if extra == 0 {
+                slot.key.store(0, Ordering::Release);
+                return true;
+            }
+            match slot.extra.compare_exchange_weak(
+                extra,
+                extra - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return false,
+                Err(now) => extra = now,
+            }
+        }
+    }
+    if SHARED_BUFFER_OVERFLOW_LEN.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    let mut counts = SHARED_BUFFER_OVERFLOW.lock();
+    let Some(counts) = counts.as_mut() else {
         return true;
     };
     match counts.get_mut(&(data as usize)) {
         None => true,
         Some(count) if *count <= 2 => {
             counts.remove(&(data as usize));
+            SHARED_BUFFER_OVERFLOW_LEN.fetch_sub(1, Ordering::AcqRel);
             false
         }
         Some(count) => {
@@ -6391,5 +6528,70 @@ mod miri_core_tests {
             crate::c_abi::map::gos_rt_vec_free(slice);
             crate::c_abi::map::gos_rt_vec_free(copy);
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_buffer_count_tests {
+    use super::*;
+
+    #[test]
+    fn buffers_shared_one_after_another_each_find_a_slot() {
+        // More distinct buffers than the table has slots, each shared once
+        // and given back by both holders before the next.
+        let block = vec![[0u64; 2]; SHARED_BUFFER_SLOT_COUNT * 3];
+        for buffer in &block {
+            let data = buffer.as_ptr().cast::<u8>();
+            share_buffer(data);
+            assert!(shared_buffer_slot(data).is_some());
+            assert_eq!(buffer_holders(data), 2);
+            assert!(!release_buffer_share(data));
+            assert!(release_buffer_share(data));
+            assert!(shared_buffer_slot(data).is_none());
+        }
+    }
+
+    #[test]
+    fn holders_sharing_a_fresh_buffer_at_once_count_it_in_one_place() {
+        for _ in 0..200 {
+            let buffer = Box::new([0u64; 2]);
+            let address = buffer.as_ptr() as usize;
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        start.wait();
+                        share_buffer(address as *const u8);
+                    });
+                }
+            });
+            assert_eq!(buffer_holders(address as *const u8), 9);
+            for _ in 0..8 {
+                assert!(!release_buffer_share(address as *const u8));
+            }
+            assert!(release_buffer_share(address as *const u8));
+            drop(buffer);
+        }
+    }
+
+    #[test]
+    fn a_buffer_shared_on_many_threads_counts_every_holder() {
+        let buffer = Box::new([0u64; 2]);
+        let address = buffer.as_ptr() as usize;
+        share_buffer(address as *const u8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(move || {
+                    for _ in 0..10_000 {
+                        share_buffer(address as *const u8);
+                        assert!(!release_buffer_share(address as *const u8));
+                    }
+                });
+            }
+        });
+        assert_eq!(buffer_holders(address as *const u8), 2);
+        assert!(!release_buffer_share(address as *const u8));
+        assert!(release_buffer_share(address as *const u8));
+        drop(buffer);
     }
 }

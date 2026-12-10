@@ -17,6 +17,7 @@
   {"name":"lang::enum","tiers":{"vm":"pass","cranelift":"pass","llvm":"pass"}},
   {"name":"lang::fn","tiers":{"vm":"pass","cranelift":"pass","llvm":"pass"}},
   {"name":"lang::for","tiers":{"vm":"pass","cranelift":"pass","llvm":"pass"}},
+  {"name":"lang::frozen_values","tiers":{"vm":"pass","cranelift":"pass","llvm":"pass"}},
   {"name":"lang::generics","tiers":{"vm":"pass","cranelift":"pass","llvm":"pass"}},
   {"name":"lang::if","tiers":{"vm":"pass","cranelift":"pass","llvm":"pass"}},
   {"name":"lang::if_let","tiers":{"vm":"pass","cranelift":"pass","llvm":"pass"}},

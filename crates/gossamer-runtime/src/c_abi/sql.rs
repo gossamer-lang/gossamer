@@ -200,11 +200,29 @@ fn conn_reinsert(handle: i64, conn: Box<dyn ConnectionImpl>) {
     guard.get_or_insert_with(HashMap::new).insert(handle, conn);
 }
 
-/// Runs one session operation on the blocking pool and restores the session
-/// afterward.  While the operation is in flight, a competing use of the same
-/// opaque handle observes it as unavailable rather than blocking on a global
-/// registry mutex.  This matches the existing take/reinsert ownership model
-/// for statements, rows, and transactions.
+/// Runs `f` on the blocking pool when it may hold its OS thread while it
+/// waits, and on the calling goroutine otherwise, where a wait parks the
+/// goroutine and no thread hand-off is paid.
+fn run_where_it_waits<R>(
+    blocks_os_thread: bool,
+    label: &'static str,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, String>
+where
+    R: Send + 'static,
+{
+    if blocks_os_thread {
+        crate::sched_global::run_blocking(label, f)
+    } else {
+        Ok(f())
+    }
+}
+
+/// Runs one session operation where it waits (see [`run_where_it_waits`])
+/// and restores the session afterward.  While the operation is in flight, a
+/// competing use of the same opaque handle observes it as unavailable rather
+/// than blocking on a global registry mutex.  This matches the existing
+/// take/reinsert ownership model for statements, rows, and transactions.
 fn conn_run<R>(
     handle: i64,
     label: &'static str,
@@ -214,7 +232,7 @@ where
     R: Send + 'static,
 {
     let conn = conn_take(handle).ok_or_else(|| INVALID_CONN.to_string())?;
-    let (conn, result) = crate::sched_global::run_blocking(label, move || {
+    let (conn, result) = run_where_it_waits(conn.blocks_os_thread(), label, move || {
         let mut conn = conn;
         let result = f(conn.as_mut());
         (conn, result)
@@ -361,7 +379,8 @@ const INVALID_TX: &str = "sql: invalid transaction handle";
 pub fn sql_open_handle(name: &str, url: &str) -> i64 {
     let name = name.to_string();
     let url = url.to_string();
-    match crate::sched_global::run_blocking("sql-open", move || crate::sql::open(&name, &url)) {
+    let blocks = crate::sql::driver_blocks_os_thread(&name);
+    match run_where_it_waits(blocks, "sql-open", move || crate::sql::open(&name, &url)) {
         Ok(Ok(conn)) => conn_register(conn),
         Ok(Err(e @ Error::UnknownDriver(_))) => {
             sql_set_last_error(e.to_string());
@@ -519,7 +538,7 @@ pub fn sql_conn_close(handle: i64) -> i64 {
     sweep_conn_cursors(handle);
     sweep_conn_children(handle);
     record_last_insert_id(handle, None);
-    match crate::sched_global::run_blocking("sql-conn-close", move || {
+    match run_where_it_waits(conn.blocks_os_thread(), "sql-conn-close", move || {
         let mut conn = conn;
         let result = conn.close();
         drop(conn);
@@ -1013,7 +1032,8 @@ pub fn sql_pool_new(
     }
     let driver = driver.to_string();
     let url = url.to_string();
-    match crate::sched_global::run_blocking("sql-pool-new", move || {
+    let blocks = crate::sql::driver_blocks_os_thread(&driver);
+    match run_where_it_waits(blocks, "sql-pool-new", move || {
         crate::sql_pool::Pool::new(&driver, &url, config)
     }) {
         Ok(Ok(pool)) => {
@@ -1042,7 +1062,7 @@ pub fn sql_pool_get(handle: i64) -> i64 {
     let Some(pool) = pool_clone(handle) else {
         return fail("sql: invalid pool handle");
     };
-    match crate::sched_global::run_blocking("sql-pool-get", move || pool.get()) {
+    match run_where_it_waits(pool.blocks_os_thread(), "sql-pool-get", move || pool.get()) {
         Ok(Ok(conn)) => conn_register(Box::new(conn)),
         Ok(Err(e)) => fail(e.to_string()),
         Err(e) => fail(e),
@@ -2074,6 +2094,14 @@ pub type HostDispatch = Arc<dyn Fn(i64, i64) -> i64 + Send + Sync>;
 type DispatchFn = unsafe extern "C-unwind" fn(env: *const u8, op: i64, h: i64) -> i64;
 
 impl Dispatcher {
+    /// Whether an op holds its OS thread while it waits. A compiled driver is
+    /// Gossamer code that parks its goroutine to wait; the bytecode VM's
+    /// closure runs through the interpreter's runner for calls arriving from
+    /// another thread, so its ops keep the blocking pool.
+    fn blocks_os_thread(&self) -> bool {
+        matches!(self, Self::Host(_))
+    }
+
     /// Runs op `op` on token `h`. The driver keeps what its ops build (open
     /// connections, prepared statements, result sets) past the frame that
     /// asked, so the op runs with that frame's regions set aside. A driver is
@@ -2124,6 +2152,9 @@ impl Driver for GossamerDriver {
     fn name(&self) -> &str {
         &self.name
     }
+    fn blocks_os_thread(&self) -> bool {
+        self.disp.blocks_os_thread()
+    }
     fn open(&self, url: &str) -> Result<Box<dyn ConnectionImpl>, Error> {
         let token = next_handle();
         slot_set_inputs(
@@ -2165,6 +2196,9 @@ struct GossamerConnection {
 }
 
 impl ConnectionImpl for GossamerConnection {
+    fn blocks_os_thread(&self) -> bool {
+        self.disp.blocks_os_thread()
+    }
     fn prepare(&mut self, sql: &str) -> Result<Box<dyn StatementImpl>, Error> {
         let stmt_token = next_handle();
         slot_set_inputs(

@@ -1,0 +1,36 @@
+// A struct or tuple built inside a `&self` method from `self` holds a copy of
+// the value of its own, on every tier: the receiver keeps its fields, and the
+// copy's strings and vectors stay valid after the call returns.
+
+struct Inner {
+    name: String
+    tags: Vec<String>
+
+    fn wrap(&self) -> Outer {
+        Outer { inner: self, n: 1 }
+    }
+
+    fn pair(&self) -> (Inner, i64) {
+        (self, 2)
+    }
+}
+
+struct Outer {
+    inner: Inner
+    n: i64
+}
+
+fn main() {
+    let inner = Inner { name: f"x{1}", tags: #[f"a{2}", f"b{3}"] }
+    let mut total = 0
+    for i in 0..3 {
+        let mut o = inner.wrap()
+        o.inner.tags.push(f"c{i}")
+        total += o.inner.name.len() + o.inner.tags.len() + o.n
+        let p = inner.pair()
+        total += p.0.tags.len() + p.1
+    }
+    assert_eq(total, 3 * (2 + 3 + 1) + 3 * (2 + 2))
+    assert_eq(inner.tags.len(), 2, "the receiver keeps its own vector")
+    println(f"{total} {inner.name} {inner.tags}")
+}

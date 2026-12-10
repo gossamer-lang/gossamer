@@ -578,6 +578,16 @@ impl TypeChecker<'_> {
             // Unlike `Box`/`Arc`/`Rc` it is NOT transparent: it carries
             // its own sentinel ADT so the drop pass releases it via the
             // weak helpers and `upgrade()` can produce an `Option<T>`.
+            // `Frozen<T>` - a counted, read-only share of a value.
+            "Frozen" => {
+                let substs = self.substs_from_ast(path);
+                let payload = substs
+                    .types()
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| self.fresh());
+                return self.tcx.frozen_ty(payload);
+            }
             "Weak" => {
                 let substs = self.substs_from_ast(path);
                 let payload = substs
@@ -739,7 +749,12 @@ impl TypeChecker<'_> {
     /// the values a program holds under it have one: the type the calls that
     /// make them answer.
     fn std_type_by_value(&mut self, full: &str, path: &TypePath) -> Option<Ty> {
-        Some(match full {
+        // `middleware::` is the short name of `http::middleware::`.
+        let full = match full.strip_prefix("middleware::") {
+            Some(rest) => format!("http::middleware::{rest}"),
+            None => full.to_string(),
+        };
+        Some(match full.as_str() {
             "io::Stream" => self.io_stream_ty(),
             "time::SystemTime" | "os::signal::Signal" => self.tcx.int_ty(IntTy::I64),
             "encoding::yaml::Value" => self.tcx.json_value_ty(),

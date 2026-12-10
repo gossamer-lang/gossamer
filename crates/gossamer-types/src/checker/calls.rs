@@ -716,6 +716,14 @@ impl TypeChecker<'_> {
         // `Box::new(x)`, `Arc::new(x)`, and `Rc::new(x)` answer `x` itself:
         // every value is already heap-shared and counted, so each tier
         // lowers the wrapper to its argument, and its type is the argument's.
+        // `Frozen::new(x)` shares `x` read-only.
+        if matches!(module, ["Frozen"])
+            && last == "new"
+            && let [inner] = arg_tys
+            && !matches!(self.tcx.kind(resolved), Some(TyKind::FnDef { .. }))
+        {
+            return Some(self.tcx.frozen_ty(*inner));
+        }
         if matches!(module, ["Box" | "Arc" | "Rc"])
             && last == "new"
             && let [inner] = arg_tys

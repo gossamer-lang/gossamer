@@ -2439,6 +2439,13 @@ pub const REGISTRY: &[(&str, &str)] = &[
             `--fix` drops the `&mut`.",
     ),
     (
+        "GT0159",
+        "Code wrote through a `Frozen<T>`: it assigned a field, called a\n\
+            mutating method on it or a field, or took `&mut` of a field. A\n\
+            `Frozen` value is read-only. To change it, call `.get()`, change the\n\
+            copy, and freeze it with `Frozen::new`.",
+    ),
+    (
         "GX0001",
         "An operation received a value of an incompatible type. The\n\
                      diagnostic names the type that was required and the type\n\

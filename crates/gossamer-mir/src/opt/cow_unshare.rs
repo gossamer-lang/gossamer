@@ -90,6 +90,10 @@ const COW_ELEMENT_READS: &[&str] = &[
 
 const COW_UNSHARE: &str = "gos_rt_vec_unshare";
 
+/// The read of an `Option` or `Result` cell's value: what it answers may be a
+/// vector the cell holds, so a write through it reaches the cell.
+const COW_PAYLOAD_READ: &str = "gos_rt_result_payload";
+
 /// Where a local's value came from, as far as the write path cares.
 #[derive(Clone, Copy)]
 enum CowOrigin {
@@ -306,9 +310,9 @@ fn cow_scan(body: &Body, tcx: &TyCtxt, effects: &ProgramEffects) -> CowScan {
             let StatementKind::Assign { place, rvalue } = &stmt.kind else {
                 continue;
             };
-            if let Some(base) = (!place.projection.is_empty()).then_some(place.local) {
+            if !place.projection.is_empty() && !cow_store_stays_in_local(body, tcx, place) {
                 // A store through a pointer writes the element it points at.
-                sinks.push((base, site));
+                sinks.push((place.local, site));
             }
             if !place.projection.is_empty() {
                 continue;
@@ -1229,7 +1233,17 @@ fn cow_call_only_reads(name: &str) -> bool {
         || name.starts_with("gos_rt_print")
         || matches!(
             name,
-            "__concat" | "println" | "print" | "eprintln" | "eprint" | "format" | "gos_rt_panic_oob"
+            "__concat"
+                | "println"
+                | "print"
+                | "eprintln"
+                | "eprint"
+                | "format"
+                | "gos_rt_panic_oob"
+                | "gos_enum_tag"
+                | "gos_fn_addr"
+                | "gos_rt_result_disc"
+                | COW_PAYLOAD_READ
         )
         || READ_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
         || READ_PARTS.iter().any(|part| name.contains(part))
@@ -1263,9 +1277,26 @@ fn cow_ty_is_vec(tcx: &TyCtxt, ty: Ty) -> bool {
     }
 }
 
+/// Whether a store to `place` writes only the slots of a struct, tuple, or
+/// array the function holds by value in a local of its own: one field step
+/// from a local that is neither the return place nor a parameter, whose slots
+/// may be the caller's. Such a local is a copy, so its source is untouched.
+fn cow_store_stays_in_local(body: &Body, tcx: &TyCtxt, place: &Place) -> bool {
+    let own_local = place.local.0 > body.arity;
+    let inline = match tcx.kind_of(body.local_ty(place.local)) {
+        TyKind::Tuple(_) | TyKind::Array { .. } => true,
+        TyKind::Adt { def, .. } => def.local < u32::MAX - 16 && tcx.struct_field_tys(*def).is_some(),
+        _ => false,
+    };
+    own_local && inline && matches!(place.projection.as_slice(), [Projection::Field(_)])
+}
+
 /// Whether a value of `ty` can be written in place: a container or an
-/// aggregate that may hold one. Scalars and `String`s cannot.
+/// aggregate that may hold one. Scalars, `String`s, and functions cannot.
 fn cow_ty_is_writable(tcx: &TyCtxt, ty: Ty) -> bool {
+    // A function value is a pointer to one closure whichever buffer holds
+    // it: a buffer of its own still holds that closure, so it changes
+    // nothing a write through the value reaches.
     !matches!(
         tcx.kind_of(ty),
         TyKind::Int(_)
@@ -1275,6 +1306,10 @@ fn cow_ty_is_writable(tcx: &TyCtxt, ty: Ty) -> bool {
             | TyKind::String
             | TyKind::Never
             | TyKind::Error
+            | TyKind::FnDef { .. }
+            | TyKind::FnPtr(_)
+            | TyKind::FnTrait(_)
+            | TyKind::Closure { .. }
     )
 }
 
@@ -1298,6 +1333,24 @@ impl CowNotes<'_> {
                 .entry(dest)
                 .or_default()
                 .push(CowOrigin::Element { container, site });
+        }
+        if name == COW_PAYLOAD_READ
+            && let (Some(dest), Some(cell)) = (dest, args.first().and_then(cow_operand_local))
+        {
+            self.origins
+                .entry(dest)
+                .or_default()
+                .push(CowOrigin::Through(cell));
+        }
+        // A tagged enum pointer is the payload pointer with the variant in its
+        // low bits.
+        if name == "gos_enum_tag"
+            && let (Some(dest), Some(payload)) = (dest, args.first().and_then(cow_operand_local))
+        {
+            self.origins
+                .entry(dest)
+                .or_default()
+                .push(CowOrigin::Copy(payload));
         }
         if let Some(&(_, at)) = COW_VEC_WRITERS.iter().find(|(n, _)| *n == name)
             && let Some(vec) = args.get(at).and_then(cow_operand_local)

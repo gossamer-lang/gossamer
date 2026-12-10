@@ -252,7 +252,8 @@ unsafe fn release_shared_edge(root: *mut u8) {
             continue;
         }
         if d.shared {
-            fence(Ordering::Acquire);
+            // SAFETY: `h` is the header of the node whose count just reached zero.
+            unsafe { acquire_last_share(h) };
         } else {
             // SAFETY: `h` is the header of the live, thread-local node `payload`.
             unsafe { set_color(h, COLOR_BLACK) };

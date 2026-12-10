@@ -37,6 +37,7 @@ pub struct GosHttpServer {
     bound_addr: Mutex<String>,
     shutdown: Arc<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
+    conns: Arc<super::http_server::OpenConns>,
 }
 
 impl GosHttpServer {
@@ -47,6 +48,7 @@ impl GosHttpServer {
             bound_addr: Mutex::new(String::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            conns: Arc::default(),
         }
     }
 }
@@ -238,6 +240,7 @@ pub unsafe extern "C" fn gos_rt_http_server_serve(
         let gate = std::sync::Arc::new(super::http_server::RequestGate {
             shutdown: Arc::clone(&server.shutdown),
             in_flight: Arc::clone(&server.in_flight),
+            conns: Arc::clone(&server.conns),
         });
         let served = super::http_server::accept_serve_with(
             listener,
@@ -273,7 +276,10 @@ pub extern "C" fn gos_rt_http_server_shutdown(handle: i64, deadline_ms: i64) -> 
         let Some(server) = server_at(handle) else {
             return 0;
         };
-        server.shutdown.store(true, Ordering::Release);
+        // Sequentially consistent with a connection's idle check (see
+        // `RequestGate::closing`).
+        server.shutdown.store(true, Ordering::SeqCst);
+        server.conns.close_idle();
         // The acceptor is blocked in `accept()`; a self-connect wakes it
         // so it observes the flag instead of waiting for the next client.
         let addr = server.bound_addr.lock().clone();
@@ -291,4 +297,51 @@ pub extern "C" fn gos_rt_http_server_shutdown(handle: i64, deadline_ms: i64) -> 
         }
         1
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use super::*;
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // binds a loopback socket; Miri has no socket syscalls
+    fn shutdown_closes_a_kept_alive_connection_between_requests() {
+        let handle = gos_rt_http_server_new();
+        let addr = crate::c_abi::string::test_gos_str("127.0.0.1:0");
+        // SAFETY: `addr` is a live Gossamer string for the call.
+        let listened = unsafe { gos_rt_http_server_listen(handle, addr) };
+        assert_eq!(crate::c_abi::result::gos_rt_result_disc(listened), 0);
+        let bound = server_at(handle)
+            .expect("server is live")
+            .bound_addr
+            .lock()
+            .clone();
+        // SAFETY: a zero handler address serves the built-in static response,
+        // which reads no environment.
+        let serving = std::thread::spawn(move || unsafe {
+            gos_rt_http_server_serve(handle, std::ptr::null_mut(), 0)
+        });
+        let request = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        let mut client = std::net::TcpStream::connect(&bound).expect("server accepts");
+        client.write_all(request).expect("first request is sent");
+        let mut first = vec![0u8; super::super::http_server::STATIC_OK_RESPONSE.len()];
+        client
+            .read_exact(&mut first)
+            .expect("first response arrives");
+        assert!(first.starts_with(b"HTTP/1.1 200"));
+
+        assert_eq!(gos_rt_http_server_shutdown(handle, 1000), 1);
+        let _ = client.write_all(request);
+        let mut after = Vec::new();
+        let _ = client.read_to_end(&mut after);
+        assert!(
+            after.is_empty(),
+            "a request sent after shutdown must not be answered: {}",
+            String::from_utf8_lossy(&after)
+        );
+        let served = serving.join().expect("serve returns");
+        assert_eq!(crate::c_abi::result::gos_rt_result_disc(served), 0);
+    }
 }

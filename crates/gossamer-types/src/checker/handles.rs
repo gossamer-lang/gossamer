@@ -1,8 +1,9 @@
 //! Opaque stdlib handles: which constructors produce one, and which methods each answers.
 
 use super::{
-    FILE_SERVER_OFFSET, LEGACY_HANDLE_CTORS, PURE_HANDLE_HI_OFFSET, PURE_HANDLE_LO_OFFSET,
-    PURE_HANDLES, SYNC_HANDLE_HI_OFFSET, SYNC_HANDLE_LO_OFFSET, Ty, U8_VEC_OFFSET,
+    FILE_SERVER_OFFSET, LEGACY_HANDLE_CTORS, MIDDLEWARE_CHAIN_OFFSET, PURE_HANDLE_HI_OFFSET,
+    PURE_HANDLE_LO_OFFSET, PURE_HANDLES, SYNC_HANDLE_HI_OFFSET, SYNC_HANDLE_LO_OFFSET, Ty,
+    U8_VEC_OFFSET,
 };
 
 /// `(sentinel offset, name)` of the runtime handle the stdlib constructor
@@ -72,6 +73,7 @@ pub(super) const OPAQUE_HANDLE_OFFSETS: &[u32] = &[
     16,
     17,
     U8_VEC_OFFSET,
+    MIDDLEWARE_CHAIN_OFFSET,
     21,
     22,
     23,
@@ -295,6 +297,7 @@ pub(super) fn stdlib_handle_def_offset(tail: &str) -> Option<u32> {
     Some(match tail {
         "Pattern" => 26,
         "Policy" => 13,
+        "Chain" => MIDDLEWARE_CHAIN_OFFSET,
         "ResponseStream" => 4,
         "Response" => 5,
         _ => {
@@ -312,6 +315,7 @@ pub(super) fn stdlib_handle_def_offset(tail: &str) -> Option<u32> {
 pub(super) fn stdlib_handle_qualified_name(tail: &str) -> Option<&'static str> {
     Some(match tail {
         "Pattern" => "regex::Pattern",
+        "Chain" => "middleware::Chain",
         "Response" => "http::Response",
         "ResponseStream" => "http::ResponseStream",
         _ => return None,

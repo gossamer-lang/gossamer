@@ -353,6 +353,7 @@ pub mod check_fail {
 /// the blob's address there rather than the text.
 pub const META_SYMBOL_ARGS: &[(&str, usize)] = &[
     ("gos_rt_lazy_iter_map_carrier", 2),
+    ("gos_rt_drop_box_new", 1),
     ("gos_rt_vec_set_slots_owned", 3),
 ];
 

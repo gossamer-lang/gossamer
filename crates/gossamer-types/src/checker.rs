@@ -258,6 +258,11 @@ const PURE_HANDLE_HI_OFFSET: u32 = 49;
 const SYNC_HANDLE_LO_OFFSET: u32 = 50;
 const SYNC_HANDLE_HI_OFFSET: u32 = 58;
 
+/// Sentinel offset of `middleware::Chain`, the handler every
+/// `http::middleware` wrapper answers: a counted runtime handle whose last
+/// release frees the handler it wraps.
+const MIDDLEWARE_CHAIN_OFFSET: u32 = 59;
+
 /// Sentinel offset of the `U8Vec` byte buffer, which predates the bands.
 const U8_VEC_OFFSET: u32 = 20;
 
@@ -367,9 +372,10 @@ const PURE_HANDLES: &[HandleRow] = &[
         "http::Server",
         &[(&["http", "Server"], "new"), (&["Server"], "new")],
     ),
-    // The composed-middleware handler closes the band; it is produced by
-    // the `middleware::*` wrappers rather than by a named constructor.
-    (PURE_HANDLE_HI_OFFSET, "http::Handler", &[]),
+    // The composed-middleware chain closes the band; it is produced by the
+    // `middleware::*` wrappers rather than by a named constructor, and is
+    // written `middleware::Chain` - `http::Handler` names the trait.
+    (MIDDLEWARE_CHAIN_OFFSET, "middleware::Chain", &[]),
     // The `std::sync` band. Their constructors are typed, arguments and
     // all, by `sync_call_ret_ty`; these rows name the types an annotation
     // resolves to.
@@ -4766,6 +4772,8 @@ enum PlaceMut {
     ImmutableBinding,
     /// Reached through a shared `&T` reference.
     SharedReference,
+    /// A field of a `Frozen` value, which nothing writes.
+    Frozen,
     /// Dereferenced from a binding whose type is not a reference, so the
     /// place the write would name does not exist.
     NotAReference,

@@ -336,9 +336,15 @@ fn container_belongs_elsewhere(body: &Body, tcx: &gossamer_types::TyCtxt, place:
         // A closure may answer storage its environment keeps (a field getter
         // answers a copy-on-write clone of the field), so its answer's elements
         // are that environment's too.
-        (StoredOrigin::Fresh, chain, _) => chain
+        // A vector copy shares its elements with the vector it copied, and a
+        // `MutexCell`'s boxed value is a share of the cell's own box, so the
+        // elements of either belong to the storage that keeps them.
+        (StoredOrigin::Fresh, chain, _) => chain.last().is_some_and(|origin| {
+            answered_by_closure_value(body, *origin) || answered_by_vector_copy(body, *origin)
+        }),
+        (StoredOrigin::Binding, chain, _) => chain
             .last()
-            .is_some_and(|origin| answered_by_closure_value(body, *origin)),
+            .is_some_and(|origin| answered_by_vector_copy(body, *origin)),
         (StoredOrigin::Place, _, Some(source)) => {
             source
                 .projection
@@ -349,6 +355,27 @@ fn container_belongs_elsewhere(body: &Body, tcx: &gossamer_types::TyCtxt, place:
         }
         _ => false,
     }
+}
+
+/// Whether `local` is defined by a copy of a vector, which shares its buffer
+/// and so its elements with the vector copied, or by a share of a
+/// `MutexCell`'s boxed value, whose elements the cell keeps.
+fn answered_by_vector_copy(body: &Body, local: Local) -> bool {
+    body.blocks.iter().any(|block| {
+        matches!(&block.terminator, Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            destination,
+            ..
+        } if destination.local == local
+            && destination.projection.is_empty()
+            && matches!(
+                name.as_str(),
+                "gos_rt_vec_clone"
+                    | "gos_rt_vec_clone_field"
+                    | "gos_rt_mutex_cell_box_get"
+                    | "gos_rt_mutex_cell_box_lock"
+            ))
+    })
 }
 
 /// Whether `local` is defined by a call through a closure value.

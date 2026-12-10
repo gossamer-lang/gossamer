@@ -2334,7 +2334,7 @@ impl TyCtxt {
             Some(TyKind::Adt { def, .. }) => {
                 matches!(
                     u32::MAX - def.local,
-                    5 | 11..=16 | 26 | 27 | 34 | 35 | 42 | 44..=46 | 49 | 50..=57 | 62..=64
+                    5 | 11..=16 | 26 | 27 | 34 | 35 | 42 | 44..=46 | 49 | 50..=57 | 59 | 60 | 62..=64
                 )
             }
             _ => false,
@@ -2362,6 +2362,34 @@ impl TyCtxt {
             self.kind(ty),
             Some(TyKind::Adt { def, .. }) if def.local < u32::MAX - 64
         )
+    }
+
+    /// `Frozen<T>`: a counted, read-only share of a value of `payload`, held
+    /// in one node every copy takes a share of. A drop type keeps its fields
+    /// in one too, a tuple of them as the payload.
+    pub fn frozen_ty(&mut self, payload: Ty) -> Ty {
+        let def = gossamer_resolve::DefId::local(u32::MAX - FROZEN_OFFSET);
+        self.register_def_name(def, "Frozen");
+        self.intern(TyKind::Adt {
+            def,
+            substs: crate::Substs::from_types([payload]),
+        })
+    }
+
+    /// The value type a `Frozen<T>` shares, through references, or `None`
+    /// for any other type.
+    #[must_use]
+    pub fn frozen_payload(&self, ty: Ty) -> Option<Ty> {
+        let mut ty = ty;
+        while let Some(TyKind::Ref { inner, .. }) = self.kind(ty) {
+            ty = *inner;
+        }
+        match self.kind(ty) {
+            Some(TyKind::Adt { def, substs }) if def.local == u32::MAX - FROZEN_OFFSET => {
+                substs.types().first().copied()
+            }
+            _ => None,
+        }
     }
 
     /// Records that the struct `def` has an `impl Drop`.
@@ -2490,6 +2518,9 @@ impl TyCtxt {
             )
     }
 }
+
+/// Sentinel offset of `Frozen<T>`.
+const FROZEN_OFFSET: u32 = 60;
 
 /// Whether the std handle whose sentinel def is `local` lives to the end of
 /// its block: `runtime::Guard` and `fs::File`.

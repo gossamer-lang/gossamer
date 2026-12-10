@@ -1,0 +1,78 @@
+// A binding read out of a sequence element below a value nothing writes
+// (a `&self` field, a parameter, an immutable `let`) reads the element in
+// place, and gives a value of its own wherever the binding leaves: returned,
+// stored, or moved out field by field. A source written later keeps the copy
+// the binding took. The same results on every tier.
+
+struct Route {
+    method: String
+    pattern: String
+    segments: Vec<String>
+    view: Option<Fn(i64) -> i64>
+}
+
+struct Table {
+    routes: Vec<Route>
+    grid: Vec<Vec<String>>
+
+    fn find(&self, path: String) -> Option<Fn(i64) -> i64> {
+        for i in 0..self.routes.len() {
+            let r = self.routes[i]
+            if r.method == "GET" && r.pattern == path && r.segments.len() > 0 {
+                return r.view
+            }
+        }
+        None
+    }
+
+    fn route_at(&self, i: i64) -> Route {
+        let r = self.routes[i]
+        r
+    }
+
+    fn cell(&self, i: i64, j: i64) -> String {
+        let c = self.grid[i][j]
+        c
+    }
+}
+
+fn first_pattern(routes: Vec<Route>) -> String {
+    let r = routes[0]
+    r.pattern
+}
+
+fn add_one(n: i64) -> i64 { n + 1 }
+
+fn main() {
+    let mut routes = #[]
+    for i in 0..4 {
+        routes.push(Route {
+            method: "GET"
+            pattern: f"/p{i}"
+            segments: #[f"p{i}"]
+            view: Some(add_one)
+        })
+    }
+    let table = Table { routes, grid: #[#[f"a{1}", "b"], #["c"]] }
+    let mut total = 0
+    for _ in 0..1000 {
+        if let Some(v) = table.find("/p3") { total += v(1) }
+    }
+    let mut kept = table.route_at(2)
+    kept.segments.push("extra")
+    kept.pattern += "!"
+    let kept_list = #[table.route_at(1), table.route_at(3)]
+    println(f"{total} {kept.pattern} {kept.segments} {table.routes[2].pattern} {table.routes[2].segments}")
+    println(f"{kept_list[0].pattern} {kept_list[1].segments} {table.cell(0, 0)} {first_pattern(table.routes)}")
+
+    let mut names = #[f"x{1}", f"y{2}"]
+    let first = names[0]
+    names[0] = "changed"
+    println(f"{first} {names[0]}")
+
+    let fixed = #[#[1, 2], #[3]]
+    let row = fixed[0]
+    let mut copy = row
+    copy.push(9)
+    println(f"{row} {copy} {fixed[0]}")
+}

@@ -1049,6 +1049,7 @@ impl<'a> Builder<'a> {
             (Some("http::Router"), "head") => Some("gos_rt_router_head"),
             (Some("http::Router"), "options") => Some("gos_rt_router_options"),
             (Some("http::Router"), "serve") => Some("gos_rt_router_serve"),
+            (Some("http::Middleware"), "serve") => Some("gos_rt_middleware_chain_serve"),
             (Some("http::Server"), "read_header_timeout_ms") => {
                 Some("gos_rt_http_server_read_header_timeout_ms")
             }

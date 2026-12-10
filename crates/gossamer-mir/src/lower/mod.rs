@@ -966,13 +966,16 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
         }
         let callees = crate::opt::CalleeParams::compute(bodies, tcx);
         for_each_body(&mut bodies[start..], tcx, |body, tcx| {
-            if observes_releases(body, tcx) {
-                return;
-            }
+            // These only remove a retain paired with a release, or a release
+            // of nothing, and never a scope-bound holder's own count, so no
+            // release moves and every cleanup runs where it did.
             crate::opt::elide_unit_variant_rc(body);
             crate::opt::elide_null_rc_accounting(body);
             crate::opt::elide_redundant_rc_pairs(body, tcx);
             crate::opt::elide_borrowed_holder_rc(body, tcx, &callees);
+            if observes_releases(body, tcx) {
+                return;
+            }
             crate::opt::elide_moved_aggregate_shares(body, tcx);
             crate::opt::move_stored_rc_shares(body, tcx);
             crate::opt::elide_settled_guarded_walks(body);

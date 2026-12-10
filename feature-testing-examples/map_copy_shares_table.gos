@@ -1,0 +1,108 @@
+// A copy of a map or a set shares its table until one side writes: every write, of
+// any kind and through any path, leaves the other copy as it was, on every
+// tier, and copies read on many goroutines while the original changes.
+
+use std::sync::channel
+
+struct Config {
+    names: Map<String, String>
+    lists: Map<String, Vec<i64>>
+    nested: Map<String, Map<String, i64>>
+    ordered: BTreeMap<i64, String>
+}
+
+fn change(mut c: Config) -> Config {
+    c.names["b"] = "two"
+    c.lists["x"].push(9)
+    c.nested["n"]["k"] = 7
+    c.ordered.insert(5, "five")
+    c
+}
+
+fn total(c: Config) -> i64 {
+    let mut sum = 0
+    for (_, v) in c.lists { sum += v.len() }
+    sum + c.names.len() + c.nested["n"]["k"]
+}
+
+fn copies_kept_apart(rounds: i64) -> i64 {
+    let mut base = { "a": 1, "b": 2 }
+    let mut seen = #{ 1 }
+    let mut total = 0
+    for i in 0..rounds {
+        let mut copy = base
+        copy.inc("a")
+        copy.insert(f"k{i}", i)
+        let mut ids = seen
+        ids.insert(i + 10)
+        total += copy["a"] + copy.len() + ids.len()
+        if i % 2 == 0 { base.inc("b") }
+        seen.insert(i)
+    }
+    total + base["a"] + base["b"] + base.len() + seen.len()
+}
+
+fn main() {
+    println(copies_kept_apart(50))
+    let mut m = { "a": 1, "b": 2 }
+    let c = m
+    m["a"] = 10
+    m.insert("c", 3)
+    println(f"{m["a"]} {c["a"]} {m.len()} {c.len()}")
+
+    let mut d = m
+    d.remove("a")
+    d.inc("b")
+    println(f"{m.len()} {d.len()} {m["b"]} {d["b"]}")
+    let mut e = m
+    e.clear()
+    let f = e.or_insert("z", 26)
+    println(f"{m.len()} {e.len()} {f}")
+
+    let mut lists = { "x": #[1, 2] }
+    let copy = lists
+    lists["x"].push(3)
+    lists["x"][0] = 100
+    println(f"{lists["x"]} {copy["x"]}")
+
+    let base = Config {
+        names: { "a": "one" }
+        lists: { "x": #[1] }
+        nested: { "n": { "k": 1 } }
+        ordered: BTreeMap::from([(1, "one")])
+    }
+    let changed = change(base)
+    println(f"{base.names} {base.lists} {base.nested} {base.ordered.len()}")
+    println(f"{changed.names} {changed.lists} {changed.nested} {changed.ordered.len()}")
+
+    let tx, rx = channel()
+    let mut shared = { "k": 1 }
+    let mut seen = #[]
+    for i in 0..8 {
+        let snapshot = base
+        let tx2 = tx
+        seen.push(spawn(|| {
+            let mut sum = 0
+            for _ in 0..200 { sum += total(snapshot) }
+            tx2.send(sum)
+        }))
+        shared.inc("k")
+    }
+    let mut sums = 0
+    for _ in 0..8 { sums += rx.recv().unwrap_or(0) }
+    for h in seen { let _ = h.join() }
+    println(f"{sums} {shared["k"]} {base.lists}")
+
+    let mut seen_ids = #{ 1, 2 }
+    let kept = seen_ids
+    seen_ids.insert(3)
+    let mut other = kept
+    other.remove(1)
+    let mut ordered = BTreeSet::from([3, 1])
+    let ordered_copy = ordered
+    ordered.insert(2)
+    let mut pairs = #{ (1, "a") }
+    let pairs_copy = pairs
+    pairs.insert((2, "b"))
+    println(f"{seen_ids.len()} {kept.len()} {other.len()} {ordered} {ordered_copy} {pairs.len()} {pairs_copy.len()}")
+}

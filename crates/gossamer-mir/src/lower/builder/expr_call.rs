@@ -1637,7 +1637,7 @@ impl<'a> Builder<'a> {
                     ) || self.set_clone_symbol_for_local(local).is_some())
                 {
                     let cloned = self.fresh(source_ty);
-                    self.emit_owned_clone_binding(local, cloned, span);
+                    self.emit_owned_clone_of_argument(local, cloned, span);
                     cloned
                 } else {
                     local

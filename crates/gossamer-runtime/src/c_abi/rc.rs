@@ -18,7 +18,7 @@
 // global allocator (dlmalloc) with a side size map for `dealloc`.
 #[cfg(any(tsan, miri, fuzzing, target_arch = "wasm32"))]
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 mod chunked;
 pub(crate) mod copy_blob;
@@ -1972,6 +1972,21 @@ pub unsafe extern "C" fn gos_rt_rc_release(payload: *mut u8) {
     unsafe { rc_release_impl(payload) };
 }
 
+/// Orders every other thread's use of a shared node before its last release
+/// frees it: an acquire load of the count the releases decremented with
+/// `Release`, which pairs with them as `fence(Acquire)` would, in a form race
+/// detectors follow.
+///
+/// # Safety
+///
+/// `h` is the header of a live shared node, whose count is accessed only
+/// atomically.
+unsafe fn acquire_last_share(h: *mut RcHeader) {
+    // SAFETY: the caller passes a live shared header, counted atomically.
+    let count = unsafe { AtomicU32::from_ptr(std::ptr::addr_of_mut!((*h).strong)) };
+    count.load(Ordering::Acquire);
+}
+
 /// Release for an exclusive tree teardown that must NOT defer to the cycle
 /// collector. Identical to [`gos_rt_rc_release`] except a node that survives
 /// the decrement is never buffered as a cycle candidate, and a node that
@@ -2005,7 +2020,8 @@ pub unsafe fn rc_release_no_buffer(payload: *mut u8) {
         return;
     }
     if d.shared {
-        fence(Ordering::Acquire);
+        // SAFETY: `h` is the header of the node whose count just reached zero.
+        unsafe { acquire_last_share(h) };
         // A shared object's flag bits are never mutated non-atomically;
         // `try_reclaim` takes the atomic claim path. A stale buffered pin
         // defers the free to the owning thread's next collection slice.
@@ -2413,7 +2429,8 @@ pub unsafe extern "C" fn gos_rt_rc_drop_reuse(payload: *mut u8) -> *mut u8 {
         return std::ptr::null_mut();
     }
     if d.shared {
-        fence(Ordering::Acquire);
+        // SAFETY: `h` is the header of the node whose count just reached zero.
+        unsafe { acquire_last_share(h) };
     } else {
         // Shared flag bits are only ever mutated atomically; the color is
         // meaningless for shared objects (they never enter the collector).
@@ -2557,11 +2574,12 @@ unsafe fn rc_release_impl(root: *mut u8) {
 /// decrement that gave up its last strong reference.
 #[inline(never)]
 unsafe fn release_last_reference(root: *mut u8, h: *mut RcHeader, d: DecOutcome) {
-    // Last reference. For a shared object an Acquire fence pairs with the
+    // Last reference. For a shared object an acquire load pairs with the
     // other workers' Release decrements so this thread sees all their
     // writes before tearing it down (now exclusively owned - count 0).
     if d.shared {
-        fence(Ordering::Acquire);
+        // SAFETY: `h` is the header of the node whose count just reached zero.
+        unsafe { acquire_last_share(h) };
     } else {
         // SAFETY: `h` is the header of the live, thread-local node `root`.
         unsafe { set_color(h, COLOR_BLACK) };
@@ -2620,7 +2638,8 @@ unsafe fn release_last_reference(root: *mut u8, h: *mut RcHeader, d: DecOutcome)
                 continue;
             }
             if d.shared {
-                fence(Ordering::Acquire);
+                // SAFETY: `h` is the header of the node whose count just reached zero.
+                unsafe { acquire_last_share(h) };
             } else {
                 // SAFETY: `h` is the header of the live, thread-local node `payload`.
                 unsafe { set_color(h, COLOR_BLACK) };

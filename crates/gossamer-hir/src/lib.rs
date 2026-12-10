@@ -21,6 +21,7 @@ mod exclusive_access;
 mod f32_round;
 mod foreign;
 mod foreign_boundary;
+mod frozen;
 mod fuse;
 mod ids;
 mod lift;

@@ -26,10 +26,11 @@ pub(super) fn reads_response_only(name: &str) -> bool {
 
 /// Runtime entries that read or update the request they are handed and keep
 /// no pointer to it: every request entry but `send`, which takes the request
-/// over, and the constructor.
+/// over, and the constructor, and a chain serving a request in process.
 pub(super) fn reads_request_only(name: &str) -> bool {
-    name.starts_with("gos_rt_http_request_")
-        && !matches!(name, "gos_rt_http_request_send" | "gos_rt_http_request_new")
+    (name.starts_with("gos_rt_http_request_")
+        && !matches!(name, "gos_rt_http_request_send" | "gos_rt_http_request_new"))
+        || name == "gos_rt_middleware_chain_serve"
 }
 
 /// Which arms of a carrier type hold a `HashMap` word, as

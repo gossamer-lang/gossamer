@@ -4741,6 +4741,7 @@ impl<'a> Builder<'a> {
             let mut local = self.lower_expr(elem)?;
             if let Some(field_ty) = elem_tys.as_ref().and_then(|t| t.get(i)).copied() {
                 local = self.coerce_to_fn_trait_if_needed(local, field_ty, span);
+                local = self.own_referent_for_slot(local, field_ty, span);
                 let val_ty = self.locals[local.0 as usize].ty;
                 if let TyKind::Array { elem: e, len } = self.tcx.kind_of(val_ty).clone()
                     && matches!(

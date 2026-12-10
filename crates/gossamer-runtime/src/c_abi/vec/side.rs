@@ -48,15 +48,28 @@ const SHARDS: usize = 64;
 
 static TABLE: [Shard; SHARDS] = [const { parking_lot::Mutex::new(None) }; SHARDS];
 
-fn shard(header: usize) -> &'static Shard {
+fn shard_index(header: usize) -> usize {
     // Headers are at least 32 bytes apart, so the bits above that spread
     // them.
-    &TABLE[(header >> 5) % SHARDS]
+    (header >> 5) % SHARDS
 }
 
-/// Advanced after every change to the table. A thread's cached record is
-/// current only while the count is the one it read before reading the table.
-static EPOCH: AtomicU64 = AtomicU64::new(1);
+fn shard(header: usize) -> &'static Shard {
+    &TABLE[shard_index(header)]
+}
+
+/// A shard's change count, alone on its cache line so that threads changing
+/// records in one shard leave the counts other shards' readers check alone.
+#[repr(align(64))]
+struct Epoch(AtomicU64);
+
+/// Advanced after every change to a shard. A thread's cached record is current
+/// only while its shard's count is the one it read before reading the shard.
+static EPOCHS: [Epoch; SHARDS] = [const { Epoch(AtomicU64::new(1)) }; SHARDS];
+
+fn epoch(header: usize) -> &'static AtomicU64 {
+    &EPOCHS[shard_index(header)].0
+}
 
 /// Cached records per thread, by header address. An element access of a vector
 /// with a record reads it on every call, so the hot path skips the lock.
@@ -77,7 +90,7 @@ fn cache_slot(header: usize) -> usize {
 /// The record of the header at `header`, if it has one.
 #[inline]
 pub(crate) fn get(header: usize) -> Option<Side> {
-    let epoch = EPOCH.load(Ordering::Acquire);
+    let epoch = epoch(header).load(Ordering::Acquire);
     let slot = cache_slot(header);
     if let Ok(Some(record)) = CACHE.try_with(|cache| {
         let (at, read_at, record) = cache[slot].get();
@@ -109,7 +122,7 @@ pub(crate) fn update(header: usize, f: impl FnOnce(&mut Side)) {
             .entry(header)
             .or_insert(Side::EMPTY));
     }
-    EPOCH.fetch_add(1, Ordering::Release);
+    epoch(header).fetch_add(1, Ordering::Release);
 }
 
 /// Removes and answers the record of the header at `header`.
@@ -118,7 +131,7 @@ pub(crate) fn remove(header: usize) -> Option<Side> {
         .lock()
         .as_mut()
         .and_then(|records| records.remove(&header));
-    EPOCH.fetch_add(1, Ordering::Release);
+    epoch(header).fetch_add(1, Ordering::Release);
     record
 }
 

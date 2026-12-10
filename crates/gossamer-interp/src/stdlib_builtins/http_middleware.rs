@@ -98,8 +98,7 @@ use gossamer_std::iter as iter_std;
 use gossamer_std::utf16 as utf16_std;
 
 use crate::builtins::{
-    BuiltinFnPub, as_str, err_variant, install_module_pub, none_variant, ok_variant, some_variant,
-    value_to_int,
+    BuiltinFnPub, as_str, install_module_pub, none_variant, some_variant, value_to_int,
 };
 use crate::value::{MapKey, NativeCall, NativeDispatch, RuntimeResult, Value};
 
@@ -403,14 +402,20 @@ fn response_value_from_parts(parts: &mw_std::ResponseParts) -> Value {
                 Value::String(SmolStr::from(String::from_utf8_lossy(&parts.body).as_ref())),
             ),
             ("headers", header_value(&parts.headers)),
+            (
+                "content_type",
+                Value::String(SmolStr::from("text/plain; charset=utf-8")),
+            ),
         ],
     )
 }
 
-/// `Middleware::serve(mw, request)` - invoked by `http::serve`'s dispatch
-/// when the handler is a composed `Middleware`. Runs the wrapped handler
-/// (a struct handler's `{T}::serve` or a nested `Middleware::serve`) then
-/// applies the `mw:` body transform.
+/// `chain.serve(request)` - the response a composed `middleware::Chain`
+/// answers, called by the server's dispatch and by program code alike. Runs
+/// the wrapped handler (a struct handler's `{T}::serve` or a nested chain)
+/// then applies the chain's response transform. A handler that answers
+/// `Err` is reported as the server reports it and answers the server's bare
+/// 500.
 pub(crate) fn native_middleware_serve(
     dispatch: &mut dyn NativeDispatch,
     args: &[Value],
@@ -432,7 +437,9 @@ pub(crate) fn native_middleware_serve(
         .map(|v| v.to_string())
         .unwrap_or_default();
     let Some(inner) = inner else {
-        return Ok(err_variant("middleware: missing inner handler"));
+        return Err(crate::value::RuntimeError::Type(
+            "middleware: missing inner handler".to_string(),
+        ));
     };
     let request = args.get(1).cloned().unwrap_or(Value::Unit);
     // Request phase: a control that sheds load, rejects an oversized body,
@@ -448,8 +455,10 @@ pub(crate) fn native_middleware_serve(
     };
     let accepts_gzip = request_parts.accepts_gzip();
     if let mw_std::Before::Answer(parts) = mw_std::apply_request(kind, &config, &request_parts) {
-        return Ok(ok_variant(response_value_from_parts(&parts)));
+        return Ok(response_value_from_parts(&parts));
     }
+    let method = request_field_str(&request, "method").to_string();
+    let path = request_field_str(&request, "path").to_string();
     let result = crate::value::dispatch_request(dispatch, &inner, request)?;
     // The wrapped serve returns `Ok(Response)` or a bare `Response`.
     let response = match &result {
@@ -457,7 +466,7 @@ pub(crate) fn native_middleware_serve(
         other => other,
     };
     let Value::Struct(resp_inner) = response else {
-        return Ok(result);
+        return Ok(failed_handler_response(result, &method, &path));
     };
     let field = |name: &str| {
         resp_inner
@@ -489,7 +498,17 @@ pub(crate) fn native_middleware_serve(
     if !new_fields.iter().any(|(f, _)| *f == "headers") {
         new_fields.push(("headers", header_value(&parts.headers)));
     }
-    Ok(ok_variant(Value::struct_("http::Response", new_fields)))
+    Ok(Value::struct_("http::Response", new_fields))
+}
+
+/// The server's bare 500 for a handler that answered `result` rather than a
+/// response, reported as the server reports it.
+fn failed_handler_response(result: Value, method: &str, path: &str) -> Value {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = crate::builtins::handler_outcome_to_response(Ok(result), method, path);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (result, method, path);
+    response_value_from_parts(&mw_std::handler_failure_response())
 }
 
 pub(crate) fn builtin_mw_accepts_gzip(args: &[Value]) -> RuntimeResult<Value> {

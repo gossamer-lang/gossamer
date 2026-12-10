@@ -848,6 +848,7 @@ impl<'a> Builder<'a> {
                 | TyKind::Bool
                 | TyKind::Char
                 | TyKind::String
+                | TyKind::JsonValue
                 | TyKind::Duration
                 | TyKind::Instant
         )

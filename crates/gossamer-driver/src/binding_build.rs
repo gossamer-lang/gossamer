@@ -2282,22 +2282,15 @@ mod tests {
         );
     }
 
+    /// A directory no other test of this process shares: tests run in
+    /// parallel, so the name carries a counter rather than the time.
     fn tempdir() -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "gos-binding-{}-{}",
-            std::process::id(),
-            rand_suffix()
-        ));
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("gos-binding-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
-    }
-
-    fn rand_suffix() -> String {
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        format!("{now:x}")
     }
 
     #[test]

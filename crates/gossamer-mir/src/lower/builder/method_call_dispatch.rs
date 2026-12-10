@@ -1194,6 +1194,7 @@ impl<'a> Builder<'a> {
             "gos_rt_http_request_header" | "gos_rt_http_request_body" => Some("http::Request"),
             "gos_rt_http_request_set_value" => Some("http::Request"),
             "gos_rt_http_response_with_header" => Some("http::Response"),
+            "gos_rt_middleware_chain_serve" => Some("http::Response"),
             "gos_rt_http_client_get"
             | "gos_rt_http_client_post"
             | "gos_rt_http_client_put"

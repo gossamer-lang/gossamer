@@ -61,8 +61,8 @@ impl<'a> Builder<'a> {
         value: &HirExpr,
         span: Span,
     ) -> Option<Local> {
-        let obj_local = self.lower_expr(obj)?;
-        let key_local = self.lower_expr(key)?;
+        let obj_local = self.lower_value_through_mut_slot(obj)?;
+        let key_local = self.lower_value_through_mut_slot(key)?;
         let val_local = self.box_json_value_arg(value, span)?;
         let ret_ty = self.tcx.json_value_ty();
         let dest = self.fresh(ret_ty);
@@ -87,7 +87,7 @@ impl<'a> Builder<'a> {
     /// numeric-literal default).
     fn box_json_value_arg(&mut self, arg: &HirExpr, span: Span) -> Option<Local> {
         use gossamer_types::TyKind;
-        let arg_local = self.lower_expr(arg)?;
+        let arg_local = self.lower_value_through_mut_slot(arg)?;
         let mut ty = self.locals[arg_local.0 as usize].ty;
         while let TyKind::Ref { inner, .. } = self.tcx.kind_of(ty) {
             ty = *inner;
@@ -316,7 +316,7 @@ impl<'a> Builder<'a> {
             };
             let mut arg_locals = Vec::with_capacity(args.len());
             for arg in args {
-                let local = self.lower_expr(arg)?;
+                let local = self.lower_value_through_mut_slot(arg)?;
                 // The array and object constructors read a `Vec` header, so a
                 // fixed array crosses as the `Vec` of its elements.
                 let local = match self.tcx.kind_of(arg.ty).clone() {
@@ -384,7 +384,7 @@ impl<'a> Builder<'a> {
                 return Some(result);
             }
             // The argument is evaluated once, whichever walk renders it.
-            let value_local = self.lower_expr(&args[0])?;
+            let value_local = self.lower_value_through_mut_slot(&args[0])?;
             if let Some(def) = adt_def
                 && let Some(json_obj) = self.build_struct_json_object(value_local, def, span)
             {
@@ -479,7 +479,7 @@ impl<'a> Builder<'a> {
         };
         let mut arg_locals = Vec::with_capacity(args.len());
         for arg in args {
-            arg_locals.push(self.lower_expr(arg)?);
+            arg_locals.push(self.lower_value_through_mut_slot(arg)?);
         }
         let dest = self.fresh(ret_ty);
         let next = self.new_block(span);

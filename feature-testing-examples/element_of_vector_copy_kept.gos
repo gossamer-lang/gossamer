@@ -1,0 +1,18 @@
+// An element read out of a copy of a vector and handed on (put in an
+// `Option`, answered) keeps a share of its own: the copy shares its
+// elements with the vector it copied, which still holds them.
+
+struct Holder {
+    rows: Vec<Vec<String>>
+}
+fn pick(h: &mut Holder, i: i64) -> Option<Vec<String>> {
+    let copy = h.rows
+    Some(copy[i])
+}
+fn main() {
+    let mut h = Holder { rows: #[#[f"a{1}", f"b{2}"], #[f"c{3}"]] }
+    for i in 0..2 {
+        if let Some(row) = pick(&mut h, i) { println(f"row {row}") }
+    }
+    println(f"{h.rows}")
+}

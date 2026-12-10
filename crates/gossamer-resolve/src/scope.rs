@@ -256,8 +256,8 @@ impl ScopeStack {
 
 pub(crate) const PRELUDE_TYPES: &[&str] = &[
     "str", "Result", "Option", "Vec", "Map", "Set", "BTreeSet", "BTreeMap", "Deque", "Queue",
-    "Stack", "MaxHeap", "MinHeap", "Iterator", "Box", "Arc", "Rc", "Weak", "Range", "Sender",
-    "Receiver",
+    "Stack", "MaxHeap", "MinHeap", "Iterator", "Box", "Arc", "Rc", "Weak", "Frozen", "Range",
+    "Sender", "Receiver",
     // Goroutine fan-out buffers: a heap-allocated `[i64]` and a
     // `[u8]` whose elements take lock-free cross-goroutine writes.
     // These are the prelude's own spelling - no module exports them,
