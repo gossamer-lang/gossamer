@@ -1,0 +1,10 @@
+// ERROR: GT0159
+
+struct Site {
+    hits: i64
+}
+
+fn main() {
+    let site = Frozen::new(Site { hits: 0 })
+    site.hits = 1
+}

@@ -379,9 +379,9 @@ impl<'a> Builder<'a> {
 
     /// Whether `let pattern = init` may share `value` rather than copy it:
     /// `init` names a parameter or a single-binding `let` declared without
-    /// `mut` that is not a reference, or a field path below one (or below a
-    /// shared `&self`), and `pattern` binds nothing `mut`, so no write can
-    /// reach either side.
+    /// `mut` that is not a reference, or a path of fields and sequence
+    /// elements below one (or below a shared `&self`), and `pattern` binds
+    /// nothing `mut`, so no write can reach either side.
     fn shares_unwritable_source(&self, init: &HirExpr, value: Local, pattern: &HirPat) -> bool {
         let mut mutable = std::collections::HashSet::new();
         gossamer_hir::collect_mutable_pattern_names(pattern, &mut mutable);
@@ -390,10 +390,28 @@ impl<'a> Builder<'a> {
         }
         let mut base = init;
         let mut through_field = false;
-        while let HirExprKind::Field { receiver, .. } | HirExprKind::TupleIndex { receiver, .. } =
-            &base.kind
-        {
-            base = receiver;
+        loop {
+            match &base.kind {
+                HirExprKind::Field { receiver, .. } | HirExprKind::TupleIndex { receiver, .. } => {
+                    base = receiver;
+                }
+                // An element of a sequence below an unwritable source is as
+                // unwritable as a field of one.
+                HirExprKind::Index {
+                    base: sequence,
+                    index,
+                } if matches!(self.tcx.kind_of(index.ty), gossamer_types::TyKind::Int(_))
+                    && matches!(
+                        self.tcx.kind_of(self.referent_ty(sequence.ty)),
+                        gossamer_types::TyKind::Vec(_)
+                            | gossamer_types::TyKind::Slice(_)
+                            | gossamer_types::TyKind::Array { .. }
+                    ) =>
+                {
+                    base = sequence;
+                }
+                _ => break,
+            }
             through_field = true;
         }
         let HirExprKind::Path {
@@ -607,6 +625,159 @@ impl<'a> Builder<'a> {
     /// sufficient for fixed storage and RC-managed scalar children, but it
     /// would otherwise let a later `push` through the copy replace the source
     /// value's vector buffer in the LLVM and Cranelift tiers.
+    /// [`Self::emit_owned_clone_binding`] for a call argument: an argument read
+    /// out of a place (`self.site`) is copied field by field from that place,
+    /// so the copy the read made, which nothing else reads, takes no shares.
+    pub(crate) fn emit_owned_clone_of_argument(
+        &mut self,
+        value: Local,
+        binding: Local,
+        span: Span,
+    ) {
+        let source = self.take_place_read(value);
+        if let Some(source) = &source
+            && self.emit_fieldwise_clone(source.clone(), binding, span)
+        {
+            return;
+        }
+        if let Some(source) = source {
+            self.emit_assign(
+                Place::local(value),
+                Rvalue::Use(Operand::Copy(source)),
+                span,
+            );
+        }
+        self.emit_owned_clone_binding(value, binding, span);
+    }
+
+    /// The place `value` was read from, when its one definition is the last
+    /// statement of the current block reading a projected place, removed: the
+    /// caller reads the place itself instead.
+    fn take_place_read(&mut self, value: Local) -> Option<Place> {
+        let block = self.current?;
+        let stmts = &self.blocks[block.0 as usize].stmts;
+        let StatementKind::Assign {
+            place,
+            rvalue: Rvalue::Use(Operand::Copy(source)),
+        } = &stmts.last()?.kind
+        else {
+            return None;
+        };
+        if place.local != value
+            || !place.projection.is_empty()
+            || source.projection.is_empty()
+            || self.named_locals.contains(&value)
+            || self.locals[value.0 as usize].debug_name.is_some()
+        {
+            return None;
+        }
+        let source = source.clone();
+        self.blocks[block.0 as usize].stmts.pop();
+        Some(source)
+    }
+
+    /// Builds `binding` as a copy of the struct or tuple at `source`, a field at
+    /// a time (see [`Self::owned_copy_of_place`]). Answers false, emitting
+    /// nothing, when `binding` is not a struct or tuple.
+    fn emit_fieldwise_clone(&mut self, source: Place, binding: Local, span: Span) -> bool {
+        let ty = self.locals[binding.0 as usize].ty;
+        let Some(field_tys) = self.inline_aggregate_field_tys(ty) else {
+            return false;
+        };
+        let operands = self.owned_field_copies(&source, field_tys, span);
+        let _ = self.ensure_aggr_copy_meta(ty);
+        self.emit_assign(
+            Place::local(binding),
+            Rvalue::Aggregate {
+                kind: crate::ir::AggregateKind::Tuple,
+                operands,
+            },
+            span,
+        );
+        true
+    }
+
+    /// The field types of a struct or tuple held inline, or `None` for any
+    /// other type.
+    pub(crate) fn inline_aggregate_field_tys(&mut self, ty: Ty) -> Option<Vec<Ty>> {
+        use gossamer_types::TyKind;
+        match self.tcx.kind_of(ty).clone() {
+            TyKind::Adt { def, substs } if !self.is_enum_ty(ty) => {
+                crate::monomorph::instance_field_tys(self.tcx, def, &substs)
+            }
+            TyKind::Tuple(tys) => Some(tys),
+            _ => None,
+        }
+    }
+
+    /// An owned copy of each field of the aggregate at `source`, as operands.
+    fn owned_field_copies(
+        &mut self,
+        source: &Place,
+        field_tys: Vec<Ty>,
+        span: Span,
+    ) -> Vec<Operand> {
+        field_tys
+            .into_iter()
+            .enumerate()
+            .map(|(index, field_ty)| {
+                let mut field = source.clone();
+                field.projection.push(crate::ir::Projection::Field(
+                    u32::try_from(index).unwrap_or(0),
+                ));
+                Operand::Copy(Place::local(
+                    self.owned_copy_of_place(field, field_ty, span),
+                ))
+            })
+            .collect()
+    }
+
+    /// A value of its own read from `place`, made without copying the place
+    /// whole first: a nested struct or tuple a field at a time, a `Vec` a clone
+    /// of it, and every other value read from the place, which gives it its own
+    /// share. A table or an array holding vectors takes the whole-copy path.
+    pub(crate) fn owned_copy_of_place(&mut self, place: Place, ty: Ty, span: Span) -> Local {
+        use gossamer_types::TyKind;
+        let copy = self.fresh(ty);
+        let holds_children = !crate::lower::aggregate_rc_field_paths(self.tcx, ty).is_empty();
+        if holds_children && let Some(field_tys) = self.inline_aggregate_field_tys(ty) {
+            let operands = self.owned_field_copies(&place, field_tys, span);
+            let _ = self.ensure_aggr_copy_meta(ty);
+            self.emit_assign(
+                Place::local(copy),
+                Rvalue::Aggregate {
+                    kind: crate::ir::AggregateKind::Tuple,
+                    operands,
+                },
+                span,
+            );
+            return copy;
+        }
+        if matches!(self.tcx.kind_of(ty), TyKind::Vec(_) | TyKind::Slice(_)) {
+            let next = self.new_block(span);
+            self.terminate(Terminator::Call {
+                callee: Operand::Const(ConstValue::Str("gos_rt_vec_clone_field".to_string())),
+                args: vec![Operand::Copy(place)],
+                destination: Place::local(copy),
+                target: Some(next),
+            });
+            self.set_current(next);
+            return copy;
+        }
+        let whole_copy = matches!(
+            self.tcx.kind_of(ty),
+            TyKind::HashMap { .. } | TyKind::Array { .. }
+        ) || self.map_or_set_clone_symbol(ty).is_some();
+        if whole_copy && holds_children || self.map_or_set_clone_symbol(ty).is_some() {
+            let read = self.fresh(ty);
+            self.emit_assign(Place::local(read), Rvalue::Use(Operand::Copy(place)), span);
+            self.emit_owned_clone_binding(read, copy, span);
+            return copy;
+        }
+        self.emit_assign(Place::local(copy), Rvalue::Use(Operand::Copy(place)), span);
+        copy
+    }
+
     pub(crate) fn emit_owned_clone_binding(&mut self, value: Local, binding: Local, span: Span) {
         use gossamer_types::TyKind;
 

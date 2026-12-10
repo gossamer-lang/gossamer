@@ -2767,6 +2767,10 @@ fn jit_local_ty_needs_bytecode_inner(
         // holds a share of the `GosMutex` a native body locks, and the lock
         // counts a VM thread's wait toward the VM's deadlock check.
         TyKind::Adt { def, .. } if def.local == u32::MAX - 50 => false,
+        // A `Frozen` value, and a drop type's record box, is a counted node
+        // whose fields a native body reads through a reference to its record,
+        // as the AOT backend does.
+        TyKind::Adt { def, .. } if def.local == u32::MAX - 60 => false,
         // A runtime container's handle is the same one word on both tiers,
         // and every operation on it lowers to the `gos_rt_*` call the AOT
         // backend emits, so a body that builds and consumes one internally

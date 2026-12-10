@@ -416,9 +416,13 @@ impl Server {
     /// Pass `None` for `deadline` to wait indefinitely.
     #[must_use]
     pub fn shutdown(config: &server::Config, deadline: Option<std::time::Duration>) -> bool {
+        // Sequentially consistent with a connection's own check between
+        // requests, so a connection turning idle either sees the flag or is
+        // closed here.
         config
             .shutdown
-            .store(true, std::sync::atomic::Ordering::Release);
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        config.conns.close_idle();
         let target = deadline.map(|d| gossamer_runtime::platform::Instant::now() + d);
         loop {
             if config.in_flight.load(std::sync::atomic::Ordering::Acquire) == 0 {
@@ -542,6 +546,9 @@ pub mod server {
         /// handler but not yet responded to). Shared so
         /// `shutdown` can wait for them to drain.
         pub in_flight: Arc<AtomicUsize>,
+        /// Open connections, so `shutdown` can close the ones waiting
+        /// between requests.
+        pub conns: Arc<gossamer_runtime::c_abi::http_server::OpenConns>,
     }
 
     impl Default for Config {
@@ -563,6 +570,7 @@ pub mod server {
                 max_pending_requests: 64,
                 server_name: Some(concat!("gossamer/", env!("CARGO_PKG_VERSION")).to_string()),
                 in_flight: Arc::new(AtomicUsize::new(0)),
+                conns: Arc::default(),
             }
         }
     }
@@ -1418,6 +1426,21 @@ pub mod server {
         Answered,
     }
 
+    /// Sets a new connection's first per-syscall timeouts and turns off
+    /// Nagle, so short keep-alive replies go out at once, and answers the
+    /// peer's address. Each request phase (idle, header, body, write) then
+    /// sets its own timeout.
+    fn prepare_connection(stream: &TcpStream, config: &Config) -> String {
+        if let Some(timeout) = config.read_timeout {
+            let _ = stream.set_read_timeout(Some(timeout));
+            let _ = stream.set_write_timeout(Some(timeout));
+        }
+        let _ = stream.set_nodelay(true);
+        stream
+            .peer_addr()
+            .map_or_else(|_| String::new(), |a| a.to_string())
+    }
+
     /// Per-connection worker. Runs as a goroutine on the M:N
     /// scheduler; reads requests from a persistent buffered reader,
     /// hands each to the handler dispatch thread via `dispatch_tx`,
@@ -1428,22 +1451,9 @@ pub mod server {
         config: Config,
         dispatch_tx: std::sync::mpsc::SyncSender<(Request, std::sync::mpsc::Sender<Response>)>,
     ) {
-        // Set the initial per-syscall timeout. The actual phase
-        // (idle / header / body / write) is switched dynamically
-        // below via set_read_timeout / set_write_timeout calls
-        // and enforced via Instant-based deadlines inside the
-        // parser + writer.
-        if let Some(timeout) = config.read_timeout {
-            let _ = stream.set_read_timeout(Some(timeout));
-            let _ = stream.set_write_timeout(Some(timeout));
-        }
-        // Disable Nagle so short responses land on the wire right
-        // away. Dominant workload here is small keep-alive replies.
-        let _ = stream.set_nodelay(true);
-        let peer_addr = stream
-            .peer_addr()
-            .map_or_else(|_| String::new(), |a| a.to_string());
+        let peer_addr = prepare_connection(&stream, &config);
         let watch_socket = peer_watch_socket(&stream);
+        let tracked = config.conns.track(&stream);
 
         // One BufReader lives across every request on this
         // connection so any bytes pipelined after the request line
@@ -1461,7 +1471,7 @@ pub mod server {
             // Without this the worker would sit in
             // idle_timeout waiting for the next pipelined
             // request after a keep-alive response.
-            if config.shutdown.load(Ordering::Acquire) {
+            if config.shutdown.load(Ordering::SeqCst) {
                 let _ = reader.get_mut().shutdown(Shutdown::Both);
                 break;
             }
@@ -1474,6 +1484,9 @@ pub mod server {
             }
             match read_request(&mut reader, &config) {
                 Ok(Some((mut request, http10, client_close, cancel))) => {
+                    if tracked.as_ref().is_some_and(|t| !t.begin_request()) {
+                        break;
+                    }
                     request.peer_addr.clone_from(&peer_addr);
                     drop(upgrade_slot.take());
                     request.upgrade = Some(upgrade_slot.clone());
@@ -1517,6 +1530,9 @@ pub mod server {
                             }
                             if !keep_alive {
                                 break;
+                            }
+                            if let Some(t) = &tracked {
+                                t.end_request();
                             }
                         }
                         Err(_) => break, // main thread gone
@@ -2255,15 +2271,9 @@ pub mod server {
         server_config: std::sync::Arc<rustls::ServerConfig>,
         dispatch_tx: std::sync::mpsc::SyncSender<(Request, std::sync::mpsc::Sender<Response>)>,
     ) {
-        if let Some(timeout) = config.read_timeout {
-            let _ = stream.set_read_timeout(Some(timeout));
-            let _ = stream.set_write_timeout(Some(timeout));
-        }
-        let _ = stream.set_nodelay(true);
-        let peer_addr = stream
-            .peer_addr()
-            .map_or_else(|_| String::new(), |a| a.to_string());
+        let peer_addr = prepare_connection(&stream, &config);
 
+        let tracked = config.conns.track(&stream);
         let Ok(conn) = rustls::ServerConnection::new(server_config) else {
             let _ = stream.shutdown(Shutdown::Both);
             return;
@@ -2274,6 +2284,9 @@ pub mod server {
         let mut takeover = None;
         let mut reader = BufReader::new(&mut tls);
         loop {
+            if config.shutdown.load(Ordering::SeqCst) {
+                break;
+            }
             let header_deadline = config
                 .effective_header_timeout()
                 .map(|d| Instant::now() + d);
@@ -2292,6 +2305,9 @@ pub mod server {
             };
             match req_outcome {
                 Ok(Some((mut request, http10, client_close, cancel))) => {
+                    if tracked.as_ref().is_some_and(|t| !t.begin_request()) {
+                        break;
+                    }
                     request.peer_addr.clone_from(&peer_addr);
                     drop(upgrade_slot.take());
                     request.upgrade = Some(upgrade_slot.clone());
@@ -2323,6 +2339,9 @@ pub mod server {
                             }
                             if !keep_alive {
                                 break;
+                            }
+                            if let Some(t) = &tracked {
+                                t.end_request();
                             }
                         }
                         Err(_) => break,

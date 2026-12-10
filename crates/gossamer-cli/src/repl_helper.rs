@@ -117,6 +117,7 @@ fn is_known_type_name(name: &str) -> bool {
             | "Option"
             | "Result"
             | "Weak"
+            | "Frozen"
             | "Sender"
             | "Receiver"
             | "JoinHandle"

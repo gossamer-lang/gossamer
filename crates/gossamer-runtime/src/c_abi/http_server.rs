@@ -34,7 +34,7 @@ use super::*;
 // BufReader/BufWriter; today the parser is a naive CRLF split
 // that's enough for HTTP/1.1 keep-alive bench traffic.
 
-const STATIC_OK_RESPONSE: &[u8] =
+pub(crate) const STATIC_OK_RESPONSE: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
 const RESPONSE_500_BYTES: &[u8] = b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 21\r\nConnection: keep-alive\r\n\r\ninternal server error";
 /// The same answer for a connection that ends with it, so the header a
@@ -646,34 +646,167 @@ impl Drop for LiveConn {
     }
 }
 
-/// A configured server's shutdown flag and count of requests being answered.
+/// A configured server's shutdown flag, count of requests being answered, and
+/// open connections.
 ///
 /// A request counts from its handler's start until its response is written,
 /// so a keep-alive connection waiting between requests is not work a
-/// shutdown drains; once shutdown begins, a connection closes after the
-/// response it is writing.
+/// shutdown drains: the shutdown closes it. Once shutdown begins, a
+/// connection answering a request closes after the response it is writing.
 pub(crate) struct RequestGate {
     pub(crate) shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) in_flight: std::sync::Arc<AtomicUsize>,
+    pub(crate) conns: std::sync::Arc<OpenConns>,
 }
 
 impl RequestGate {
-    fn enter(&self) -> InFlightRequest<'_> {
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
-        InFlightRequest(&self.in_flight)
+    fn closing(&self) -> bool {
+        // Sequentially consistent with the store `shutdown` makes before it
+        // closes idle connections, so a connection turning idle either sees
+        // the flag or is seen idle.
+        self.shutdown.load(Ordering::SeqCst) || crate::sched_global::is_shutdown_requested()
+    }
+}
+
+/// Where a connection is between requests, as [`OpenConns`] tracks it.
+mod conn_state {
+    pub(super) const IDLE: u8 = 0;
+    pub(super) const BUSY: u8 = 1;
+    pub(super) const CLOSED: u8 = 2;
+}
+
+/// A server's open connections, so a shutdown can close the ones waiting
+/// between requests.
+#[derive(Default, Debug)]
+pub struct OpenConns {
+    next_id: std::sync::atomic::AtomicU64,
+    conns: parking_lot::Mutex<std::collections::HashMap<u64, OpenConn>>,
+}
+
+/// One open connection: a second handle on its socket and its state.
+#[derive(Debug)]
+struct OpenConn {
+    socket: TcpStream,
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl OpenConns {
+    /// Tracks the connection on `stream` until the answer is dropped, or
+    /// `None` when its socket cannot be shared.
+    pub fn track(self: &std::sync::Arc<Self>, stream: &TcpStream) -> Option<TrackedConn> {
+        let socket = stream.try_clone().ok()?;
+        let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(conn_state::IDLE));
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.conns.lock().insert(
+            id,
+            OpenConn {
+                socket,
+                state: std::sync::Arc::clone(&state),
+            },
+        );
+        Some(TrackedConn {
+            conns: std::sync::Arc::clone(self),
+            id,
+            state,
+        })
     }
 
+    /// Closes every connection waiting between requests. One answering a
+    /// request closes once its response is written.
+    pub fn close_idle(&self) {
+        for conn in self.conns.lock().values() {
+            if conn
+                .state
+                .compare_exchange(
+                    conn_state::IDLE,
+                    conn_state::CLOSED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                let _ = conn.socket.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
+/// A connection's entry in [`OpenConns`], removed when the connection ends.
+#[derive(Debug)]
+pub struct TrackedConn {
+    conns: std::sync::Arc<OpenConns>,
+    id: u64,
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl TrackedConn {
+    /// Marks the connection busy answering a request, or answers `false` when
+    /// a shutdown already closed it.
+    pub fn begin_request(&self) -> bool {
+        self.state
+            .compare_exchange(
+                conn_state::IDLE,
+                conn_state::BUSY,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    /// Marks the connection idle again once its response is written. A
+    /// shutdown that begins after this closes it.
+    pub fn end_request(&self) {
+        self.state.store(conn_state::IDLE, Ordering::SeqCst);
+    }
+}
+
+impl Drop for TrackedConn {
+    fn drop(&mut self) {
+        self.conns.conns.lock().remove(&self.id);
+    }
+}
+
+/// One connection of a configured server, as its [`RequestGate`] sees it.
+pub(crate) struct ConnGate<'a> {
+    gate: &'a RequestGate,
+    tracked: Option<TrackedConn>,
+}
+
+impl ConnGate<'_> {
     fn closing(&self) -> bool {
-        self.shutdown.load(Ordering::Acquire) || crate::sched_global::is_shutdown_requested()
+        self.gate.closing()
+    }
+
+    /// Counts a request in flight, or `None` when a shutdown already closed
+    /// this connection.
+    fn enter(&self) -> Option<InFlightRequest<'_>> {
+        if self
+            .tracked
+            .as_ref()
+            .is_some_and(|tracked| !tracked.begin_request())
+        {
+            return None;
+        }
+        self.gate.in_flight.fetch_add(1, Ordering::AcqRel);
+        Some(InFlightRequest {
+            in_flight: &self.gate.in_flight,
+            tracked: self.tracked.as_ref(),
+        })
     }
 }
 
 /// One request counted in a [`RequestGate`], released on every exit path.
-struct InFlightRequest<'a>(&'a AtomicUsize);
+struct InFlightRequest<'a> {
+    in_flight: &'a AtomicUsize,
+    tracked: Option<&'a TrackedConn>,
+}
 
 impl Drop for InFlightRequest<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        if let Some(tracked) = self.tracked {
+            tracked.end_request();
+        }
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -697,12 +830,21 @@ pub(crate) unsafe fn serve_one_connection(
     let read_ms = limits
         .read_header_timeout_ms
         .max(limits.read_body_timeout_ms);
+    let tracked = gate.conns.track(&stream);
     let Ok(mut conn) = GoroutineTcpConn::new(stream, read_ms, limits.write_timeout_ms) else {
         return;
     };
+    let conn_gate = ConnGate { gate, tracked };
     // SAFETY: this function's contract is the one the callee states.
     let upgraded = unsafe {
-        handle_http_conn_limited(&mut conn, env_addr, fn_addr, &peer, limits, Some(gate))
+        handle_http_conn_limited(
+            &mut conn,
+            env_addr,
+            fn_addr,
+            &peer,
+            limits,
+            Some(&conn_gate),
+        )
     };
     if let Some(takeover) = upgraded {
         conn.unbound_reads();
@@ -1323,7 +1465,7 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
     fn_addr: usize,
     peer: &str,
     limits: &ServerLimits,
-    gate: Option<&RequestGate>,
+    gate: Option<&ConnGate<'_>>,
 ) -> Option<ConnTakeover> {
     let mut scratch = ConnScratch::new();
     let upgrade_slot = crate::ws_upgrade::UpgradeSlot::new();
@@ -1342,7 +1484,7 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
     // request completes (a pipelined successor may also expect it).
     let mut continue_sent = false;
     loop {
-        if accum.is_empty() && gate.is_some_and(RequestGate::closing) {
+        if accum.is_empty() && gate.is_some_and(ConnGate::closing) {
             return None;
         }
         let Some(header_end) = find_header_end(&accum) else {
@@ -1419,7 +1561,10 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
         // closes any raw regions it left open on every exit path below,
         // including write timeout, peer shutdown, and unwinding.
         let _request_arena = crate::c_abi::rc::RequestArenaGuard::new();
-        let _in_flight = gate.map(RequestGate::enter);
+        let _in_flight = match gate.map(ConnGate::enter) {
+            Some(None) => return None,
+            entered => entered.flatten(),
+        };
 
         // A request the connection outlives keeps it; one that names its
         // own end closes it once the answer is written.
@@ -1624,7 +1769,7 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
 /// # Safety
 /// `result` is a handler's `Result` carrier, whose `Err` payload is a live
 /// error.
-unsafe fn report_request_error(result: i128, req: &GosHttpRequest) {
+pub(crate) unsafe fn report_request_error(result: i128, req: &GosHttpRequest) {
     let message = if crate::c_abi::result::gos_rt_result_disc(result) == 0 {
         "handler did not return http::Response".to_string()
     } else {
@@ -2314,18 +2459,23 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 ///
 /// # Safety
 ///
-/// The `Ok` payload of `result` is null or a live `http::Response` handle this
-/// call reclaims.
+/// The `Ok` payload of `result` is null or a live `http::Response` handle, and
+/// its `Err` payload null or a live `errors::Error`; this call releases the
+/// share of either that the carrier holds.
 pub(crate) unsafe fn drop_handler_result(result: i128) {
+    let payload = super::result::gos_rt_result_payload(result);
     if super::result::gos_rt_result_disc(result) == 0 {
-        let response_ptr = super::result::gos_rt_result_payload(result) as *mut GosHttpResponse;
-        // SAFETY: `response_ptr` is the `Ok` payload, null or a live response this call reclaims
+        // SAFETY: `payload` is the `Ok` payload, null or a live response this call reclaims
         // (this `unsafe fn`'s contract).
-        unsafe { crate::c_abi::http_client::gos_rt_http_response_free(response_ptr) };
+        unsafe {
+            crate::c_abi::http_client::gos_rt_http_response_free(payload as *mut GosHttpResponse);
+        };
+    } else if payload != 0 {
+        // An error a handler built inside a request arena goes with the arena, which the
+        // release leaves alone; one built outside it is the carrier's to release.
+        // SAFETY: `payload` is the `Err` payload, a live error cell (this `unsafe fn`'s contract).
+        unsafe { crate::c_abi::rc::gos_rt_rc_release(payload as *mut u8) };
     }
-    // Result is now a 2-word by-value `i128` (no heap box), so there is
-    // nothing to free here - this is exactly the per-request box leak that
-    // the by-value representation eliminated everywhere.
 }
 
 /// Returns the trimmed value of the first `name` header in a raw

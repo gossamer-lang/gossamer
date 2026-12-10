@@ -22,7 +22,7 @@ pub struct RemovedMethodCall {
     pub method: &'static str,
 }
 
-/// Every call in `sf` of a method in [`FIELD_TWINS`].
+/// Every call in `sf` of a method removed in favor of the field of the same name.
 #[must_use]
 pub fn find_removed_method_calls(
     sf: &SourceFile,

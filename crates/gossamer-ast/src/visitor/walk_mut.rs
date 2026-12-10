@@ -51,9 +51,21 @@ pub fn walk_item_mut<V: VisitorMut + ?Sized>(visitor: &mut V, item: &mut Item) {
 
 fn walk_fn_decl_mut<V: VisitorMut + ?Sized>(visitor: &mut V, decl: &mut FnDecl) {
     for param in &mut decl.params {
-        if let FnParam::Typed { pattern, ty, .. } = param {
+        if let FnParam::Typed {
+            pattern,
+            ty,
+            default,
+            ..
+        } = param
+        {
             visitor.visit_pattern(pattern);
             visitor.visit_type(ty);
+            // A default is an expression of the program like any other, and
+            // the rewrites that complete expressions (struct field defaults
+            // among them) apply to it before calls splice it in.
+            if let Some(default) = default {
+                visitor.visit_expr(default);
+            }
         }
     }
     if let Some(ret) = &mut decl.ret {

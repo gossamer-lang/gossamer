@@ -104,6 +104,11 @@ about values.
 - **Assignment gives a value of its own**: after `let b = a`, `b.push(3)`
   leaves `a` alone. `clone()` is only for a second value from one you still
   write. Passing a value twice needs no clone.
+- **`Frozen<T>` shares one read-only value**: `Frozen::new(site)`. A copy
+  costs one count, so use it for large values many places read
+  (configuration in every request). `site.name` and `site.urls.resolve(p)`
+  read in place; `site.get()` copies it out. Writing through it is GT0159.
+  Use `impl Drop` for cleanup, not for sharing.
 - **A closure names its captures**: it reads their current values and its
   writes reach them, whatever the type (`xs.for_each(|x| count += x)`). No
   `move`. A spawned closure is the exception: it takes a snapshot of each
@@ -137,6 +142,7 @@ extend(&mut items)     // items is now #[1, 2, 1]
 | `let (a, b) = pair` | `let a, b = pair` |
 | `x.wrapping_add(y)` | `x +% y` |
 | `x as u8` to truncate | `x as% u8` (`as` panics when it does not fit) |
+| `Arc<T>` of read-only shared state | `Frozen<T>` |
 | `Rc<RefCell<_>>`, `move`, lifetimes | none: capture is automatic, RC is the memory model |
 
 ## 5. Writing it

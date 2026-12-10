@@ -274,6 +274,7 @@ pub(crate) const fn int_to_str_symbol(int: gossamer_types::IntTy) -> &'static st
 mod body_writes;
 pub(crate) use body_writes::BodyWrites;
 mod ctrl;
+mod drop_box;
 mod expr;
 mod flat_enum;
 mod intrinsic;

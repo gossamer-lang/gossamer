@@ -1,0 +1,80 @@
+// A struct passed by value out of a `&self` receiver gives the callee a copy
+// of its own, field by field, on every tier: the callee keeps it and changes
+// every kind of field, and the receiver's value stays as it was, apart from
+// the `MutexCell` both share by handle.
+
+use std::{encoding::json, sync}
+
+struct Inner {
+    tags: Vec<String>
+    n: i64
+}
+
+struct Site {
+    name: String
+    words: Vec<String>
+    counts: Map<String, i64>
+    title: Option<String>
+    raw: json::Value
+    inner: Inner
+    pair: (i64, Vec<i64>)
+    grid: [Vec<i64>; 2]
+    hits: sync::MutexCell<i64>
+}
+
+struct Held {
+    site: Site
+}
+
+struct App {
+    site: Site
+
+    fn hand(&self) -> Held {
+        keep(self.site)
+    }
+}
+
+fn keep(mut site: Site) -> Held {
+    site.name += "!"
+    site.words.push("w2")
+    site.counts["b"] = 2
+    site.title = Some("changed")
+    site.inner.tags.push("t2")
+    site.inner.n += 1
+    site.pair.1.push(9)
+    site.grid[0].push(7)
+    site.hits.update(|h| h + 1)
+    Held { site }
+}
+
+fn main() {
+    let app = App { site: Site {
+        name: f"site{1}"
+        words: #[f"w{1}"]
+        counts: { "a": 1 }
+        title: None
+        raw: json::Value::Int(1)
+        inner: Inner { tags: #[f"t{1}"], n: 1 }
+        pair: (1, #[1])
+        grid: [#[1], #[2]]
+        hits: sync::MutexCell::new(0)
+    } }
+    let mut total = 0
+    for i in 0..3 {
+        let h = app.hand()
+        total += h.site.words.len() + h.site.counts.len() + h.site.inner.tags.len() + h.site.pair.1.len() + h.site.grid[0].len()
+        assert_eq(h.site.name, "site1!")
+    }
+    let s = app.site
+    assert_eq(total, 30)
+    assert_eq(s.name, "site1")
+    assert_eq(s.words.len(), 1)
+    assert_eq(s.counts.len(), 1)
+    assert(s.title.is_none())
+    assert_eq(s.inner.tags.len(), 1)
+    assert_eq(s.inner.n, 1)
+    assert_eq(s.pair.1.len(), 1)
+    assert_eq(s.grid[0].len(), 1)
+    assert_eq(s.hits.get(), 3)
+    println(f"{total} {s.name} {s.words} {s.counts} {s.title.is_none()} {s.raw} {s.inner.tags} {s.inner.n} {s.pair.1} {s.grid[0]} {s.hits.get()}")
+}

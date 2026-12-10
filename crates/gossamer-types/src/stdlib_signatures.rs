@@ -1919,7 +1919,7 @@ pub const STD_FUNCTION_SIGNATURES: &[StdFunctionSignature] = &[
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "tag",
-        signature: "fn tag(handler: http::Handler) -> http::Handler",
+        signature: "fn tag(handler: http::Handler) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::http::multipart",
@@ -3154,77 +3154,77 @@ pub const STD_FUNCTION_SIGNATURES: &[StdFunctionSignature] = &[
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "request_id",
-        signature: "fn request_id(inner: T) -> T",
+        signature: "fn request_id(inner: T) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "cors",
-        signature: "fn cors(inner: T, config: String) -> T",
+        signature: "fn cors(inner: T, config: String) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "security_headers",
-        signature: "fn security_headers(inner: T, preset: String) -> T",
+        signature: "fn security_headers(inner: T, preset: String) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "etag",
-        signature: "fn etag(inner: T) -> T",
+        signature: "fn etag(inner: T) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "rate_limit",
-        signature: "fn rate_limit(inner: T, config: String) -> T",
+        signature: "fn rate_limit(inner: T, config: String) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "hsts",
-        signature: "fn hsts(inner: T, config: String) -> T",
+        signature: "fn hsts(inner: T, config: String) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "cache_control",
-        signature: "fn cache_control(inner: T, config: String) -> T",
+        signature: "fn cache_control(inner: T, config: String) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "body_limit",
-        signature: "fn body_limit(inner: T, max_bytes: i64) -> T",
+        signature: "fn body_limit(inner: T, max_bytes: i64) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "compress_gzip",
-        signature: "fn compress_gzip(inner: T) -> T",
+        signature: "fn compress_gzip(inner: T) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "logger",
-        signature: "fn logger(inner: T) -> T",
+        signature: "fn logger(inner: T) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "recoverer",
-        signature: "fn recoverer(inner: T) -> T",
+        signature: "fn recoverer(inner: T) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "timeout",
-        signature: "fn timeout(inner: T, budget_ms: i64) -> T",
+        signature: "fn timeout(inner: T, budget_ms: i64) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "basic_auth",
-        signature: "fn basic_auth(inner: T, realm: String) -> T",
+        signature: "fn basic_auth(inner: T, realm: String) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "bearer_auth",
-        signature: "fn bearer_auth(inner: T, realm: String) -> T",
+        signature: "fn bearer_auth(inner: T, realm: String) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "safe_defaults",
-        signature: "fn safe_defaults(inner: T) -> T",
+        signature: "fn safe_defaults(inner: T) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::io",

@@ -169,6 +169,23 @@ impl<'a> Lowerer<'a> {
             .unwrap();
             return tmp;
         }
+        // A `&mut` of a collection or a runtime handle is the handle itself,
+        // so the value it names is the reference's own word. A shared
+        // reference is an element's address (`gos_rt_vec_get_ptr`).
+        if let Some((Projection::Deref, prefix)) = place.projection.split_last() {
+            let referent = Place {
+                local: place.local,
+                projection: prefix.to_vec(),
+            };
+            if let Some(TyKind::Ref {
+                inner,
+                mutability: gossamer_types::Mutbl::Mut,
+            }) = self.tcx.kind(self.place_leaf_ty(&referent))
+                && self.reference_carries_value(*inner)
+            {
+                return self.lower_place_read(&referent);
+            }
+        }
         let addr = self.lower_place_address(place);
         // When the projected leaf is itself a multi-slot aggregate
         // (struct/tuple/array embedded inline), return its address
@@ -534,6 +551,18 @@ impl<'a> Lowerer<'a> {
             }
         }
         current
+    }
+
+    /// Whether a `&mut` of `referent` carries the value itself rather than the
+    /// address of a slot holding it: a collection or a runtime handle, as the
+    /// `&mut` lowering passes them. A `String` reference names the slot a
+    /// callee rebinds.
+    pub(crate) fn reference_carries_value(&self, referent: Ty) -> bool {
+        matches!(
+            self.tcx.kind(referent),
+            Some(TyKind::Slice(_) | TyKind::Vec(_) | TyKind::HashMap { .. })
+        ) || self.tcx.is_managed_handle(referent)
+            || self.tcx.is_container_handle(referent)
     }
 
     /// The `!tbaa` suffix for the leaf load/store of a projected place:

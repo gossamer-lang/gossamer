@@ -992,3 +992,56 @@ fn streamed_response_mid_stream_error_truncates_without_terminal_frame() {
         "clients de-chunking the body must observe the truncation"
     );
 }
+
+#[test]
+fn shutdown_closes_a_kept_alive_connection_between_requests() {
+    let (listener, actual_addr) = bind_loopback();
+    let config = Config {
+        idle_timeout: None,
+        ..Config::default()
+    };
+    let config_for_server = config.clone();
+    let server_handle = thread::spawn(move || {
+        let _ = run(listener, &config_for_server, |_request: Request| Response {
+            status: StatusCode::OK,
+            headers: Headers::new(),
+            body: b"ok".to_vec(),
+            raw_header_pairs: Vec::new(),
+            body_stream: None,
+        });
+    });
+
+    let mut stream = TcpStream::connect(actual_addr).unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut content_length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            content_length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    reader.read_exact(&mut body).unwrap();
+    assert_eq!(body, b"ok");
+
+    assert!(Server::shutdown(&config, Some(Duration::from_secs(2))));
+    // The bound only turns a connection left open into a failure: a closed
+    // one reads its end at once.
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut rest = Vec::new();
+    let end = reader.read_to_end(&mut rest);
+    assert!(
+        matches!(end, Ok(0)),
+        "an idle connection must close on shutdown: {end:?}"
+    );
+    server_handle.join().unwrap();
+}

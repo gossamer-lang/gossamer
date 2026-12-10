@@ -16,7 +16,9 @@
 use crate::c_abi::GosVec;
 use crate::c_abi::set_table::OrdTable;
 use crate::c_abi::slot_key::{CountedWord, UserCmp};
+use std::ops::{Deref, DerefMut};
 use std::os::raw::c_char;
+use std::sync::Arc;
 
 /// A membership table keyed by content: in the order elements were added for
 /// a `Set`, in element order for a `BTreeSet`.
@@ -36,8 +38,9 @@ type AggregateTable = OrdTable<Box<[u8]>, Box<[u8]>>;
 // rely on it. A `BTreeSet` sorts, and carries `ordered` to say so.
 // ---------------------------------------------------------------
 
+/// A set's elements and how they read; the part of a set its copies share.
 #[derive(Default)]
-pub struct GosSet {
+pub struct SetBody {
     inner: SetTable<String>,
     /// Integer elements keep their numeric representation: a decimal-text
     /// encoding would cost a formatting pass and an allocation per membership
@@ -59,34 +62,51 @@ pub struct GosSet {
     /// The element type's own `cmp` for a `BTreeSet` whose element writes one,
     /// which its tables then order by.
     user_cmp: Option<UserCmp>,
+}
+
+/// A set: its elements, held alone or shared with the copies made of it until
+/// one of them writes. Reads go through [`Deref`] to whichever body the set
+/// reads, and a write through [`DerefMut`] gives the set a body of its own
+/// first.
+#[derive(Default)]
+pub struct GosSet {
+    /// The elements while this set holds them alone; empty while `shared`.
+    own: SetBody,
+    /// The body this set shares with its copies.
+    shared: Option<Arc<SetBody>>,
     /// Owners beyond the first: a closure environment sharing the set with
     /// the frame that built it. The set is freed when the last one lets go.
     extra_holders: std::sync::atomic::AtomicU32,
 }
 
-impl Clone for GosSet {
-    fn clone(&self) -> Self {
-        let copy = Self {
-            inner: self.inner.clone(),
-            i64_inner: self.i64_inner.clone(),
-            struct_inner: self.struct_inner.clone(),
-            node_elements: self.node_elements,
-            skey_desc: self.skey_desc.clone(),
-            ordered: self.ordered,
-            user_cmp: self.user_cmp,
+impl From<SetBody> for GosSet {
+    fn from(body: SetBody) -> Self {
+        Self {
+            own: body,
+            shared: None,
             extra_holders: std::sync::atomic::AtomicU32::new(0),
-        };
-        copy.retain_all_elements();
-        copy
+        }
     }
 }
 
-impl Drop for GosSet {
-    fn drop(&mut self) {
-        for slots in self.struct_inner.values() {
-            // SAFETY: every stored element holds a share of each counted word.
-            unsafe { self.release_element(slots) };
+impl Deref for GosSet {
+    type Target = SetBody;
+    #[inline]
+    fn deref(&self) -> &SetBody {
+        match &self.shared {
+            Some(body) => body,
+            None => &self.own,
         }
+    }
+}
+
+impl DerefMut for GosSet {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut SetBody {
+        if let Some(body) = self.shared.take() {
+            self.own = Arc::unwrap_or_clone(body);
+        }
+        &mut self.own
     }
 }
 
@@ -96,6 +116,51 @@ impl GosSet {
         &self.extra_holders
     }
 
+    /// Puts the elements in the form copies share, so that a copy only takes
+    /// a share of them.
+    fn make_shareable(&mut self) {
+        if self.shared.is_none() {
+            self.shared = Some(Arc::new(std::mem::take(&mut self.own)));
+        }
+    }
+
+    /// A copy of this set, sharing its elements until either side writes.
+    fn share(&mut self) -> Self {
+        self.make_shareable();
+        Self {
+            own: SetBody::default(),
+            shared: self.shared.clone(),
+            extra_holders: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+}
+
+impl Clone for SetBody {
+    fn clone(&self) -> Self {
+        let copy = Self {
+            inner: self.inner.clone(),
+            i64_inner: self.i64_inner.clone(),
+            struct_inner: self.struct_inner.clone(),
+            node_elements: self.node_elements,
+            skey_desc: self.skey_desc.clone(),
+            ordered: self.ordered,
+            user_cmp: self.user_cmp,
+        };
+        copy.retain_all_elements();
+        copy
+    }
+}
+
+impl Drop for SetBody {
+    fn drop(&mut self) {
+        for slots in self.struct_inner.values() {
+            // SAFETY: every stored element holds a share of each counted word.
+            unsafe { self.release_element(slots) };
+        }
+    }
+}
+
+impl SetBody {
     /// Makes this a `BTreeSet`: every element family moves into the ordered
     /// tree. The aggregate family takes its order once the first element
     /// names its descriptor.
@@ -173,7 +238,7 @@ impl GosSet {
     /// Gives back a share of every counted word `slots` holds.
     ///
     /// # Safety
-    /// As [`GosSet::retain_element`], for a share this set took.
+    /// As [`SetBody::retain_element`], for a share this set took.
     unsafe fn release_element(&self, slots: &[u8]) {
         // SAFETY: this `unsafe fn`'s caller passes `slots` holding live words of this set's
         // element shape, with a share this set took.
@@ -276,8 +341,12 @@ pub unsafe extern "C" fn gos_rt_set_mark_shared(set: *mut GosSet) {
         if set.is_null() {
             return;
         }
-        // SAFETY: `set` is a handle from compiled code, checked non-null above and live for the whole call.
-        let set = unsafe { &*set };
+        // SAFETY: `set` is a handle from compiled code, checked non-null above and live for the
+        // whole call, marked by the goroutine holding it before another thread reaches it.
+        let set = unsafe { &mut *set };
+        // Copies made from now on, on any thread, only count one more holder.
+        set.make_shareable();
+        let set = &*set;
         for slots in set.struct_inner.values() {
             for (word, kind) in set.counted_words(slots) {
                 match kind {
@@ -395,8 +464,11 @@ pub unsafe extern "C" fn gos_rt_set_clone(src: *const GosSet) -> *mut GosSet {
         if src.is_null() {
             return gos_rt_set_new();
         }
-        // SAFETY: `src` is a handle from compiled code, checked non-null above and live for the whole call.
-        set_handle(unsafe { &*src }.clone())
+        // SAFETY: `src` is a handle from compiled code, checked non-null above and live for the
+        // whole call. Only the goroutine holding a set writes its header here: one reached from
+        // another thread was made shareable when it was marked shared, so sharing it again only
+        // counts one more holder of its body.
+        set_handle(unsafe { &mut *src.cast_mut() }.share())
     })
 }
 
@@ -470,9 +542,14 @@ pub unsafe extern "C" fn gos_rt_set_assign(dst: *mut GosSet, src: *const GosSet)
         if dst.is_null() || src.is_null() || std::ptr::addr_eq(dst.cast_const(), src) {
             return;
         }
-        // SAFETY: `dst` is this shim's `Set` argument, non-null (checked above), live for the
-        // call (C-ABI contract).
-        unsafe { *dst = (*src).clone() };
+        // SAFETY: `src` and `dst` are this shim's `Set` arguments, non-null (checked above), live
+        // for the call, and only the goroutine holding a set writes its header (see
+        // `gos_rt_set_clone`).
+        let copy = unsafe { &mut *src.cast_mut() }.share();
+        // SAFETY: as above.
+        let target = unsafe { &mut *dst };
+        target.own = copy.own;
+        target.shared = copy.shared;
     });
 }
 
@@ -992,7 +1069,7 @@ unsafe fn set_combine(
 ) -> *mut GosSet {
     // SAFETY: this `unsafe fn`'s caller passes `a`, `b` live or null, which `set_refs` accepts.
     let (a, b) = unsafe { set_refs(a, b) };
-    let combined = GosSet {
+    let combined = SetBody {
         inner: text(&a.inner, &b.inner),
         i64_inner: ints(&a.i64_inner, &b.i64_inner),
         struct_inner: aggregates(&a.struct_inner, &b.struct_inner),
@@ -1006,11 +1083,10 @@ unsafe fn set_combine(
         // The result is read the way the receiver is: `a.union(b)` on a
         // `BTreeSet` answers a `BTreeSet`.
         ordered: a.ordered,
-        extra_holders: std::sync::atomic::AtomicU32::new(0),
     };
     // The combined table copied its elements' slots out of the operands.
     combined.retain_all_elements();
-    set_handle(combined)
+    set_handle(GosSet::from(combined))
 }
 
 /// True when `pred` holds for every element family of the two operands.
@@ -1589,7 +1665,7 @@ pub unsafe extern "C" fn gos_rt_set_window(
 /// The elements of `set` ranked `lo..hi` as a set of the same kind; a copied
 /// element takes its own share of each counted word it holds.
 fn set_window(set: &mut GosSet, lo: usize, hi: usize, take: bool) -> GosSet {
-    let out = GosSet {
+    let out = SetBody {
         inner: set.inner.window(lo, hi, take, |_, ()| ()),
         i64_inner: set.i64_inner.window(lo, hi, take, |_, ()| ()),
         struct_inner: set
@@ -1599,12 +1675,11 @@ fn set_window(set: &mut GosSet, lo: usize, hi: usize, take: bool) -> GosSet {
         skey_desc: set.skey_desc.clone(),
         ordered: set.ordered,
         user_cmp: set.user_cmp,
-        extra_holders: std::sync::atomic::AtomicU32::new(0),
     };
     if !take {
         out.retain_all_elements();
     }
-    out
+    GosSet::from(out)
 }
 
 /// A range's `mode` word: a lower bound is present, an upper bound is

@@ -1,0 +1,47 @@
+// A `&mut json::Value` names the caller's binding: `*doc = v` replaces the
+// value it holds, a copy taken before keeps the old one, and a field or an
+// element lends its own slot. A `&mut String` handed to `json::encode` encodes
+// the text it names.
+use std::encoding::json
+
+struct Holder {
+    doc: json::Value
+}
+
+fn replace(doc: &mut json::Value) {
+    *doc = json::parse("{\"name\": \"x\", \"port\": 8}").unwrap()
+}
+
+fn add(doc: &mut json::Value, key: String, n: i64) {
+    let before = json::encode(*doc).unwrap()
+    *doc = json::set(*doc, key, json::to_value(n).unwrap())
+    println(f"{before} -> {json::encode(doc).unwrap()}")
+}
+
+fn port(doc: &mut json::Value) -> i64 {
+    doc.get("port").and_then(|p| p.as_i64()).unwrap_or(-1)
+}
+
+fn quoted(s: &mut String) -> String {
+    json::encode(s).unwrap()
+}
+
+fn main() {
+    let mut doc = json::parse("{\"debug\": false}").unwrap()
+    let kept = doc
+    replace(&mut doc)
+    println(json::encode(doc).unwrap())
+    println(json::encode(kept).unwrap())
+    for i in 0..3 {
+        add(&mut doc, f"k{i}", i)
+    }
+    println(port(&mut doc))
+    let mut h = Holder { doc: json::parse("[]").unwrap() }
+    replace(&mut h.doc)
+    println(json::encode(h.doc).unwrap())
+    let mut docs = #[json::parse("1").unwrap(), json::parse("2").unwrap()]
+    replace(&mut docs[1])
+    println(json::encode(docs[1]).unwrap())
+    let mut s = "hi"
+    println(quoted(&mut s))
+}

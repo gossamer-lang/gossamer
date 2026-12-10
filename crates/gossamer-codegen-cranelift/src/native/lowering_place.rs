@@ -330,16 +330,18 @@ pub(super) fn lower_place_address(
                 // writes through it. Loading here would yield the value, which
                 // the consumer's own load then dereferences a second time -
                 // `*out += s` for `out: &mut String` faulting on `**out`.
-                // A `&mut` payload enum is the same shape: the callee rebinds
-                // the caller's binding whole (`*self = Variant(..)`), so its
-                // reference names the slot and the store writes into it. A
-                // shared reference to one carries the node itself.
+                // A `&mut` payload enum or `json::Value` is the same shape: the
+                // callee rebinds the caller's binding whole (`*self =
+                // Variant(..)`, `*doc = v`), so its reference names the slot
+                // and the store writes into it. A shared reference to one
+                // carries the value itself.
                 let mut_enum_slot = matches!(
                     tcx.kind_of(current_ty),
                     TyKind::Ref {
                         mutability: gossamer_types::Mutbl::Mut,
                         inner,
                     } if tcx.is_payload_enum(*inner)
+                        || matches!(tcx.kind_of(*inner), TyKind::JsonValue)
                 );
                 // A runtime-managed handle reached through an element address
                 // (`gos_rt_vec_get_ptr` typed `&Vec<T>`) is the same shape: the
