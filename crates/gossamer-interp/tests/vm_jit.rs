@@ -709,6 +709,29 @@ fn jit_divide_by_zero_is_clean_panic_not_trap() {
 }
 
 #[test]
+fn jit_process_exit_inside_a_loop_surfaces_as_exit() {
+    // Exit raised inside a JIT-promoted loop must unwind through the compiled
+    // frame and surface as `Exit`, as it does on the bytecode VM.
+    let _g = GosJitGuard::new();
+    let _work = JitFilterGuard::new("GOSSAMER_JIT_MIN_WORK", "0");
+    let source = "use std::process\n\nfn leave(n: i64) -> i64 {\n  let mut i = 0i64\n  while i < n {\n    i = i + 1i64\n  }\n  if n > 2i64 { process::exit(7) }\n  i\n}\n\nfn main() -> i64 { 0i64 }\n";
+    let (vm, _) = build_vm(source);
+
+    // `n = 1` runs the loop without exiting, so promotion can complete and
+    // the exit itself is taken through the compiled body.
+    warm_up(&vm, "leave", &[Value::Int(1)]);
+    assert!(
+        vm.jit_metrics().successful_compiles >= 1,
+        "the loop body must be promoted for this regression to cover the JIT"
+    );
+
+    let err = vm
+        .call("leave", vec![Value::Int(3)])
+        .expect_err("process::exit must surface as an error");
+    assert_eq!(gossamer_interp::exit_status(&err), Some(7), "{err}");
+}
+
+#[test]
 fn a_kernel_reading_a_byte_slice_is_entered_natively_from_the_vm() {
     // A `[u8]` the body only reads is lent to it in place, so the VM enters
     // the compiled body directly instead of keeping it on bytecode.

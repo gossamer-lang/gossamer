@@ -247,6 +247,21 @@ pub(crate) fn build_native_isa(
         .map_err(|e| anyhow!("flag probestack_strategy: {e}"))?;
     let flags = settings::Flags::new(flag_builder);
     let isa_builder = cranelift_native::builder().map_err(|e| anyhow!("native isa: {e}"))?;
+    // Keep return-address signing off on macOS aarch64. `cranelift_native`
+    // enables it for every macOS host, but this compiler targets plain arm64,
+    // where return addresses are not signed. Disabling it keeps the generated
+    // unwind info matched to the code so compiled frames unwind normally.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let isa_builder = {
+        let mut isa_builder = isa_builder;
+        isa_builder
+            .set("sign_return_address", "false")
+            .map_err(|e| anyhow!("flag sign_return_address: {e}"))?;
+        isa_builder
+            .set("sign_return_address_with_bkey", "false")
+            .map_err(|e| anyhow!("flag sign_return_address_with_bkey: {e}"))?;
+        isa_builder
+    };
     let isa = isa_builder
         .finish(flags)
         .map_err(|e| anyhow!("native isa finish: {e}"))?;
