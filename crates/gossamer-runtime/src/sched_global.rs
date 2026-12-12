@@ -1324,6 +1324,7 @@ impl crate::sched::Task for GoroutineTask {
         let worker_errno = crate::c_abi::ffi::swap_ffi_errno(self.ffi_errno);
         let worker_cohort = crate::c_abi::cohort::swap_current(self.cohort, self.waiting_under);
         let done = self.coro.resume();
+        crate::c_abi::http_responses::send_held();
         (self.cohort, self.waiting_under) =
             crate::c_abi::cohort::swap_current(worker_cohort.0, worker_cohort.1);
         self.isolated_faults = crate::c_abi::panic::swap_isolated_faults(worker_faults);

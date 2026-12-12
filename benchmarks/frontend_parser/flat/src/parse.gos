@@ -151,6 +151,7 @@ pub struct Parser {
     pub hoisted: Vec<i64>
     pub mod_stack: Vec<String>
     pub named: Map<i64, Vec<tree::NamedArg>>
+    pub display_placeholders: Map<i64, (i64, String)>
     pub sep_at: i64
     pub impl_trait: Option<String>
     pub synth: i64
@@ -206,6 +207,7 @@ pub fn new_parser(source: String, file: u32) -> Parser {
         hoisted: #[],
         mod_stack: #[],
         named: {},
+        display_placeholders: {},
         sep_at: -1,
         impl_trait: None,
         synth: 0,
@@ -1520,7 +1522,8 @@ fn parse_struct_pattern_fields(p: &mut Parser) -> (i64, bool) {
         let name = src_ident(p, name_span)
         bump(p)
         let pattern = if eat(p, P_COLON) { parse_pattern(p) } else { -1 }
-        fields.push(p.t.rec2(name, pattern))
+        let id = if pattern < 0 { alloc(p) } else { u32::MAX as i64 }
+        fields.push(p.t.rec3(name, pattern, id))
         if !eat_list_separator(p) {
             break
         }

@@ -169,6 +169,14 @@ impl<'a> Builder<'a> {
                     span,
                 ))
             }
+            ("option::ok_or_else", 2) if self.ok_or_wide_error(ty).is_some() => {
+                let err_ty = self.ok_or_wide_error(ty)?;
+                let closure = self.lower_iter_closure(&args[0], &[], err_ty, span)?;
+                let opt = self.lower_expr(&args[1])?;
+                let opt_ty = self.locals[opt.0 as usize].ty;
+                let err = CarrierFallback::Call(closure);
+                Some(self.lower_ok_or_inline(opt, err, err_ty, opt_ty, ty, span))
+            }
             ("option::ok_or_else", 2) => {
                 let closure = self.lower_iter_closure(&args[0], &[], i64_ty, span)?;
                 let opt = self.lower_expr(&args[1])?;

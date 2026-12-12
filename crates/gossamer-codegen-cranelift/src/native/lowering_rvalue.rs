@@ -540,19 +540,17 @@ pub(super) fn lower_rvalue_into(
                         builder.ins().smin(lifted, high_v)
                     }
                 }
-                // `u8 as char`: mask to the declared u8 width before
-                // narrowing into the char's i32 code-point slot -
-                // matches the VM's `cast_scalar` and the LLVM tier.
+                // An integer holds the code point of the `char` it
+                // converts to, which fills the char's i32 slot.
                 (s, d)
                     if s.is_int() && d.is_int() && matches!(tcx.kind_of(*target), TyKind::Char) =>
                 {
-                    let masked = builder.ins().band_imm_s(src_v, 0xFF);
                     if d.bits() < s.bits() {
-                        builder.ins().ireduce(d, masked)
+                        builder.ins().ireduce(d, src_v)
                     } else if d.bits() > s.bits() {
-                        builder.ins().uextend(d, masked)
+                        builder.ins().uextend(d, src_v)
                     } else {
-                        masked
+                        src_v
                     }
                 }
                 // Integer width adjustments.

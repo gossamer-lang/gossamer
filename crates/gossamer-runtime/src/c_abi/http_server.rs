@@ -97,8 +97,9 @@ pub struct ServerLimits {
     pub max_header_bytes: usize,
     /// Largest accepted body; past it the answer is 413.
     pub max_body_bytes: usize,
-    /// Largest number of live connections; past it the answer is 503.
-    pub max_connections: usize,
+    /// Largest number of live connections; past it the answer is 503. `None`
+    /// admits every connection the process has descriptors for.
+    pub max_connections: Option<usize>,
     /// `Server` response header, or empty to send none.
     pub server_name: String,
     /// How long one request's context lives before it is cancelled.
@@ -116,7 +117,7 @@ impl Default for ServerLimits {
             idle_timeout_ms: http_read_timeout_ms().unwrap_or(0),
             max_header_bytes: MAX_REQUEST_HEAD_BYTES,
             max_body_bytes: MAX_REQUEST_BODY_BYTES,
-            max_connections: http_max_conn(),
+            max_connections: None,
             server_name: concat!("gossamer/", env!("CARGO_PKG_VERSION")).to_string(),
             request_timeout_ms: 0,
         }
@@ -170,21 +171,8 @@ impl ConnScratch {
     }
 }
 
-/// Live count of compiled HTTP server connections. Each accepted connection
-/// bumps this on dispatch and decrements when its connection thread finishes;
-/// final body line; the cap from `GOSSAMER_HTTP_MAX_CONN` rejects
-/// further connections with a 503 once the count reaches its
-/// ceiling. Process-global so multiple `http::serve` calls inside
-/// the same program share back-pressure.
-static HTTP_ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
-
-/// RAII guard that decrements [`HTTP_ACTIVE_CONNS`] when the
-/// connection thread's body unwinds or returns, and counts the thread among
-/// the actors that can still reach a channel for as long as it serves.
-/// Created inside the thread closure so both run even if
-/// `handle_http_conn` panics.
-/// Counts a live connection for as long as its task runs. A connection on a
-/// thread of its own also counts as an actor that can reach a channel; a
+/// Counts a connection on a thread of its own as an actor that can reach a
+/// channel for as long as it is served, including while its handler unwinds. A
 /// goroutine is one already.
 struct HttpConnGuard {
     _actor: Option<crate::sched_global::ExternalActor>,
@@ -196,37 +184,6 @@ impl HttpConnGuard {
             _actor: (home == ConnHome::Thread).then(crate::sched_global::ExternalActor::enter),
         }
     }
-}
-
-impl Drop for HttpConnGuard {
-    fn drop(&mut self) {
-        HTTP_ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// Default per-process cap on concurrent HTTP server connections,
-/// overridable via the `GOSSAMER_HTTP_MAX_CONN` env var. 4096 is
-/// well below the typical 65 535 fd ceiling and leaves headroom
-/// for the listener, the netpoller, log files, and the rest of
-/// the runtime's open files.
-const DEFAULT_HTTP_MAX_CONN: usize = 4096;
-
-fn http_max_conn() -> usize {
-    static CACHE: AtomicUsize = AtomicUsize::new(0);
-    // Sentinel 0 means "not yet read" - the cap can never legally
-    // be zero (that would refuse every connection). Resolve once
-    // per process and cache.
-    let cached = CACHE.load(Ordering::Relaxed);
-    if cached != 0 {
-        return cached;
-    }
-    let cap = std::env::var("GOSSAMER_HTTP_MAX_CONN")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_HTTP_MAX_CONN);
-    CACHE.store(cap, Ordering::Relaxed);
-    cap
 }
 
 /// Per-connection idle / slow-read timeout in milliseconds. Mirrors the
@@ -292,12 +249,8 @@ fn http_serve_err_result(msg: &str) -> i128 {
 /// the VM hands the same `Err` to the caller's match), or a packed
 /// `Ok(())` if the accept loop ever exits (graceful shutdown).
 ///
-/// Concurrent connections are capped at `GOSSAMER_HTTP_MAX_CONN`
-/// (default 4096). When the cap is hit the listener accepts the
-/// connection, writes a 503 Service Unavailable response, closes
-/// the socket without spawning a thread, and continues. This
-/// applies bounded back-pressure so a flood of clients cannot exhaust the
-/// file-descriptor or thread budget.
+/// Every connection is admitted. Running out of descriptors is an accept
+/// error, which the accept loop waits out.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn gos_rt_http_serve(
     addr: *const c_char,
@@ -326,7 +279,7 @@ pub unsafe extern "C-unwind" fn gos_rt_http_serve(
         // HTTP/1 keep-alive requests block on the next read between responses.
         // Keep that wait local to the connection: routing every ready socket
         // through the scheduler's one global poller serializes high-throughput
-        // traffic on the poller lock. Admission remains bounded below.
+        // traffic on the poller lock.
         accept_serve(listener, ConnHome::Goroutine, move |stream| {
             let peer = stream
                 .peer_addr()
@@ -452,9 +405,7 @@ impl Drop for ConnAcceptor {
 }
 
 /// Accept loop shared by compiled HTTP, TLS, and WebSocket servers. Each
-/// accepted socket is served where `home` says. `HTTP_ACTIVE_CONNS` caps the
-/// live connection count at `GOSSAMER_HTTP_MAX_CONN` (default 4096), replying
-/// 503 past the cap so a client flood cannot exhaust file descriptors.
+/// accepted socket is served where `home` says.
 pub(crate) fn accept_serve<F>(listener: TcpListener, home: ConnHome, serve_conn: F)
 where
     F: Fn(TcpStream) + Send + Sync + Clone + 'static,
@@ -495,21 +446,8 @@ where
             let _ = stream.shutdown(Shutdown::Both);
             break;
         }
-        let _ = stream.set_nodelay(true);
         if home == ConnHome::Thread {
             configure_socket_timeouts(&stream);
-        }
-        let cap = http_max_conn();
-        let current = HTTP_ACTIVE_CONNS.fetch_add(1, Ordering::AcqRel);
-        if current >= cap {
-            HTTP_ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
-            // Best-effort 503 + close; ignore write errors -
-            // the client might already be gone.
-            let mut stream = stream;
-            use std::io::Write;
-            let _ = stream.write_all(RESPONSE_503_BYTES);
-            let _ = stream.flush();
-            continue;
         }
         // Keep the socket outside the task until it starts, so a thread or
         // goroutine limit reports a truthful 503 instead of resetting the
@@ -530,13 +468,10 @@ where
                 serve(stream);
             }),
         );
-        if !spawned {
-            HTTP_ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
-            if let Some(mut stream) = slot.lock().take() {
-                use std::io::Write;
-                let _ = stream.write_all(RESPONSE_503_BYTES);
-                let _ = stream.flush();
-            }
+        if !spawned && let Some(mut stream) = slot.lock().take() {
+            use std::io::Write;
+            let _ = stream.write_all(RESPONSE_503_BYTES);
+            let _ = stream.flush();
         }
     }
 }
@@ -594,8 +529,10 @@ where
             let _ = stream.shutdown(Shutdown::Both);
             break;
         }
-        let _ = stream.set_nodelay(true);
-        if live.load(Ordering::Acquire) >= limits.max_connections {
+        if limits
+            .max_connections
+            .is_some_and(|max| live.load(Ordering::Acquire) >= max)
+        {
             let mut stream = stream;
             use std::io::Write;
             let _ = stream.write_all(RESPONSE_503_BYTES);
@@ -1118,7 +1055,7 @@ pub extern "C" fn gos_rt_tls_server_config_release_raw(id: i64) -> i128 {
 }
 
 /// rustls-terminated server connection. The accepted socket has the same
-/// read/write deadlines and bounded admission as plaintext HTTP.
+/// read/write deadlines as plaintext HTTP.
 struct TlsServerConn {
     inner: rustls::StreamOwned<rustls::ServerConnection, GoroutineTcpConn>,
 }
@@ -1130,6 +1067,9 @@ impl HttpIo for TlsServerConn {
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         std::io::Write::write_all(&mut self.inner, buf)?;
         std::io::Write::flush(&mut self.inner)
+    }
+    fn set_nodelay(&mut self, on: bool) {
+        self.inner.sock.set_nodelay(on);
     }
 }
 
@@ -1247,6 +1187,9 @@ pub unsafe extern "C" fn gos_rt_http2_bind_and_run_h2c(
 trait HttpIo {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()>;
+    /// Whether a small write goes out at once (`TCP_NODELAY`) or may wait for
+    /// the peer to acknowledge the one before it. Off until asked for.
+    fn set_nodelay(&mut self, _on: bool) {}
     /// The socket behind this transport, for a peer-liveness peek. `None`
     /// where there is no descriptor to peek - a TLS session's plaintext is
     /// not the wire, and an in-memory transport has no peer at all.
@@ -1410,6 +1353,9 @@ impl HttpIo for GoroutineTcpConn {
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         std::io::Write::write_all(self, buf)
     }
+    fn set_nodelay(&mut self, on: bool) {
+        let _ = self.stream.set_nodelay(on);
+    }
     #[cfg(any(unix, windows))]
     fn peer_socket(&self) -> Option<RawPeerSocket> {
         Some(raw_peer_socket(&self.stream))
@@ -1426,10 +1372,68 @@ impl HttpIo for HttpConn {
     }
 }
 
-/// Pulls one read's worth of bytes into `accum`. Returns `false`
-/// on clean EOF or a socket error - the caller closes the
-/// connection.
-fn read_more<C: HttpIo>(conn: &mut C, accum: &mut Vec<u8>, buf: &mut [u8]) -> bool {
+/// The responses a connection finished and has not written, with the request
+/// gate's count of them: a shutdown waits for both.
+#[derive(Default)]
+struct Output<'a> {
+    responses: super::http_responses::Responses,
+    in_flight: Option<InFlightRequest<'a>>,
+}
+
+impl<'a> Output<'a> {
+    /// Counts the next request in flight. Answers `false` when a shutdown
+    /// closed the connection or began while finished responses were held.
+    fn begin_request(&mut self, gate: Option<&'a ConnGate<'_>>) -> bool {
+        let Some(gate) = gate else {
+            return true;
+        };
+        if self.in_flight.is_some() {
+            return !gate.closing();
+        }
+        self.in_flight = gate.enter();
+        self.in_flight.is_some()
+    }
+
+    /// Writes everything held.
+    fn flush<C: HttpIo>(&mut self, conn: &mut C) -> std::io::Result<()> {
+        self.responses.write_with(|bytes| conn.write_all(bytes))
+    }
+
+    /// Ends a request with `response`: written now, unless `more` requests
+    /// have already arrived and their responses can go out with it.
+    fn finish<C: HttpIo>(
+        &mut self,
+        conn: &mut C,
+        response: &[u8],
+        more: bool,
+    ) -> std::io::Result<()> {
+        if !more && self.responses.is_empty() {
+            conn.write_all(response)?;
+        } else {
+            self.responses.push(response);
+            if more && !self.responses.is_full() {
+                return Ok(());
+            }
+            self.flush(conn)?;
+        }
+        self.in_flight = None;
+        Ok(())
+    }
+}
+
+/// Pulls one read's worth of bytes into `accum`, once every finished response
+/// is written. Returns `false` on clean EOF or a socket error - the caller
+/// closes the connection.
+fn read_more<C: HttpIo>(
+    conn: &mut C,
+    output: &mut Output<'_>,
+    accum: &mut Vec<u8>,
+    buf: &mut [u8],
+) -> bool {
+    if output.flush(conn).is_err() {
+        return false;
+    }
+    output.in_flight = None;
     match conn.read(buf) {
         Ok(0) | Err(_) => false,
         Ok(n) => {
@@ -1507,6 +1511,33 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
     limits: &ServerLimits,
     gate: Option<&ConnGate<'_>>,
 ) -> Option<ConnTakeover> {
+    let mut output = Output::default();
+    // SAFETY: this function's contract is the one the callee states.
+    let takeover =
+        unsafe { answer_http_requests(conn, env_addr, fn_addr, peer, limits, gate, &mut output) };
+    // However the connection ends, its finished responses go out first.
+    output.flush(conn).ok()?;
+    if takeover.is_some() {
+        conn.set_nodelay(true);
+    }
+    takeover
+}
+
+/// The request loop of [`handle_http_conn_limited`], leaving in `output` the
+/// responses it did not write.
+///
+/// # Safety
+///
+/// As [`handle_http_conn_limited`].
+unsafe fn answer_http_requests<'a, C: HttpIo>(
+    conn: &mut C,
+    env_addr: usize,
+    fn_addr: usize,
+    peer: &str,
+    limits: &ServerLimits,
+    gate: Option<&'a ConnGate<'_>>,
+    output: &mut Output<'a>,
+) -> Option<ConnTakeover> {
     let mut scratch = ConnScratch::new();
     let upgrade_slot = crate::ws_upgrade::UpgradeSlot::new();
     let mut accum: Vec<u8> = Vec::with_capacity(8192);
@@ -1532,10 +1563,10 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
             // terminating CRLFCRLF cannot grow `accum` without limit.
             // Mirrors the interp server's 8 KiB header cap.
             if accum.len() > limits.max_header_bytes {
-                let _ = conn.write_all(RESPONSE_431_BYTES);
+                output.responses.push(RESPONSE_431_BYTES);
                 return None;
             }
-            if read_more(conn, &mut accum, &mut buf) {
+            if read_more(conn, output, &mut accum, &mut buf) {
                 continue;
             }
             return None;
@@ -1544,7 +1575,8 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
         // `Expect: 100-continue` before its body is read, matching the
         // interp tier.
         if !continue_sent && request_expects_continue(&accum[..header_end]) {
-            if conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+            output.responses.push(b"HTTP/1.1 100 Continue\r\n\r\n");
+            if output.flush(conn).is_err() {
                 return None;
             }
             continue_sent = true;
@@ -1561,18 +1593,18 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
             // `Transfer-Encoding: chunked` and `Content-Length` is
             // request-smuggling-shaped - reject it.
             if header_value(&accum[..header_end], b"content-length").is_some() {
-                let _ = conn.write_all(RESPONSE_400_BYTES);
+                output.responses.push(RESPONSE_400_BYTES);
                 return None;
             }
             match assemble_chunked_request(&accum, header_end, limits) {
                 ChunkedAssembly::Incomplete => {
-                    if read_more(conn, &mut accum, &mut buf) {
+                    if read_more(conn, output, &mut accum, &mut buf) {
                         continue;
                     }
                     return None;
                 }
                 ChunkedAssembly::Reject(response) => {
-                    let _ = conn.write_all(response);
+                    output.responses.push(response);
                     return None;
                 }
                 ChunkedAssembly::Ready(decoded) => {
@@ -1583,12 +1615,12 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
         } else {
             let body_len = content_length(&accum[..header_end]);
             if body_len > limits.max_body_bytes {
-                let _ = conn.write_all(RESPONSE_413_BYTES);
+                output.responses.push(RESPONSE_413_BYTES);
                 return None;
             }
             req_end = header_end + body_len;
             if accum.len() < req_end {
-                if read_more(conn, &mut accum, &mut buf) {
+                if read_more(conn, output, &mut accum, &mut buf) {
                     continue;
                 }
                 return None;
@@ -1601,10 +1633,10 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
         // closes any raw regions it left open on every exit path below,
         // including write timeout, peer shutdown, and unwinding.
         let _request_arena = crate::c_abi::rc::RequestArenaGuard::new();
-        let _in_flight = match gate.map(ConnGate::enter) {
-            Some(None) => return None,
-            entered => entered.flatten(),
-        };
+        if !output.begin_request(gate) {
+            return None;
+        }
+        let more = accum.len() > req_end;
 
         // A request the connection outlives keeps it; one that names its
         // own end closes it once the answer is written.
@@ -1657,7 +1689,7 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
                 // bogus request claimed, so the next request would
                 // be misaligned. The connection will be reopened
                 // by the client.
-                let _ = conn.write_all(RESPONSE_400_BYTES);
+                output.responses.push(RESPONSE_400_BYTES);
                 return None;
             }
 
@@ -1693,30 +1725,48 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
             };
             let env_ptr = env_addr as *mut u8;
             let req_ptr: *mut GosHttpRequest = &raw mut scratch.request;
+            // Finished responses do not wait for this handler when it waits:
+            // its worker sends them if it suspends. A transport with no
+            // socket of its own to send on writes them before it runs.
+            let handler_run = if output.responses.is_empty() {
+                None
+            } else if let Some(socket) = conn.peer_socket() {
+                Some(output.responses.handler_runs(socket))
+            } else if output.flush(conn).is_err() {
+                return None;
+            } else {
+                None
+            };
             // A panicking handler is a server fault, not the program's: the
             // client gets a 500 and the operator gets the record naming the
             // request, exactly as the bytecode VM reports it.
-            let result_ptr =
+            let handled =
                 // SAFETY: `handler` is the compiled handler at `fn_addr`, whose environment
                 // `env_addr` is live (this `unsafe fn`'s contract), and `req_ptr` is this
                 // connection's own request.
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                     handler(env_ptr, req_ptr)
-                })) {
-                    Ok(result) => result,
-                    Err(payload) => {
-                        report_request_panic(&payload, &scratch.request);
-                        end_request_context(&mut scratch.request, &watch_ctx);
-                        scratch.response_buf.extend_from_slice(RESPONSE_500_BYTES);
-                        gos_rt_gc_reset();
-                        if conn.write_all(&scratch.response_buf).is_err() {
-                            return None;
-                        }
-                        accum.drain(..req_end);
-                        continue_sent = false;
-                        continue;
+                }));
+            drop(handler_run);
+            let result_ptr = match handled {
+                Ok(result) => result,
+                Err(payload) => {
+                    report_request_panic(&payload, &scratch.request);
+                    end_request_context(&mut scratch.request, &watch_ctx);
+                    gos_rt_gc_reset();
+                    let response = if keep_alive {
+                        RESPONSE_500_BYTES
+                    } else {
+                        RESPONSE_500_CLOSE_BYTES
+                    };
+                    if output.finish(conn, response, more).is_err() || !keep_alive {
+                        return None;
                     }
-                };
+                    accum.drain(..req_end);
+                    continue_sent = false;
+                    continue;
+                }
+            };
             // SAFETY: the compiled handler answered `result_ptr`, a `Result<http::Response, _>` carrier.
             if let Some(handle) = unsafe { streamed_ok_handle(result_ptr) } {
                 end_request_context(&mut scratch.request, &watch_ctx);
@@ -1729,7 +1779,10 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
                 // live response nothing reads after this.
                 unsafe { drop_handler_result(result_ptr) };
                 gos_rt_gc_reset();
-                if conn.write_all(&scratch.response_buf).is_err() {
+                // Each chunk goes out as the handler's stream produces it.
+                conn.set_nodelay(true);
+                output.responses.push(&scratch.response_buf);
+                if output.flush(conn).is_err() {
                     return None;
                 }
                 if !drain_stream_chunked(conn, handle) {
@@ -1742,6 +1795,8 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
                 if !keep_alive {
                     return None;
                 }
+                conn.set_nodelay(false);
+                output.in_flight = None;
                 accum.drain(..req_end);
                 continue_sent = false;
                 continue;
@@ -1776,7 +1831,10 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
             gos_rt_gc_reset();
         }
         let takeover = upgrade_slot.take();
-        if conn.write_all(&scratch.response_buf).is_err() {
+        if output
+            .finish(conn, &scratch.response_buf, more && keep_alive)
+            .is_err()
+        {
             return None;
         }
         if let Some(takeover) = takeover
@@ -4060,6 +4118,51 @@ mod tests {
         // that reads no environment.
         unsafe { handle_http_conn(&mut conn, 0, fn_addr) };
         conn.written
+    }
+
+    /// A connection on a real socket that counts its writes.
+    struct CountingConn {
+        socket: TcpStream,
+        writes: usize,
+    }
+
+    impl HttpIo for CountingConn {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.socket, buf)
+        }
+        fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            self.writes += 1;
+            std::io::Write::write_all(&mut self.socket, buf)
+        }
+        fn peer_socket(&self) -> Option<RawPeerSocket> {
+            Some(raw_peer_socket(&self.socket))
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Miri has no loopback sockets.
+    fn responses_to_requests_that_arrived_together_go_out_in_one_write() {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (socket, _) = listener.accept().expect("accept");
+        client
+            .write_all(&b"GET / HTTP/1.1\r\nHost: x\r\n\r\n".repeat(16))
+            .expect("send the pipeline");
+        client.shutdown(Shutdown::Write).expect("end the pipeline");
+        let mut conn = CountingConn { socket, writes: 0 };
+        // SAFETY: the handler reads no environment.
+        unsafe { handle_http_conn(&mut conn, 0, echo_fn_addr()) };
+        assert_eq!(conn.writes, 1);
+        drop(conn);
+        let mut answered = String::new();
+        client.read_to_string(&mut answered).expect("read");
+        assert_eq!(answered.matches("HTTP/1.1 200").count(), 16, "{answered}");
+    }
+
+    #[test]
+    fn a_server_limits_its_connections_only_when_asked_to() {
+        assert_eq!(ServerLimits::default().max_connections, None);
     }
 
     fn echo_fn_addr() -> usize {

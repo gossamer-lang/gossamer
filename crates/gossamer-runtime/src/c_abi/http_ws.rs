@@ -154,6 +154,8 @@ pub unsafe extern "C-unwind" fn gos_rt_ws_serve(
             listener,
             super::http_server::ConnHome::Thread,
             move |stream| {
+                // Frames are small and go out as they are sent.
+                let _ = stream.set_nodelay(true);
                 // SAFETY: the caller keeps the handler environment live while
                 // the server runs, and `handler_fn` is its compiled method.
                 unsafe { serve_ws_conn(stream, env_addr, fn_addr) };

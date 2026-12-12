@@ -188,8 +188,13 @@ fn install_slice_handler() {
 }
 
 /// The address the slice timer's signal enters, which a profiling sample
-/// that lands as the timer fires sees as the code it interrupted.
-#[cfg(all(target_os = "linux", not(miri)))]
+/// that lands as the timer fires sees as the code it interrupted. Only the
+/// architectures whose signal frame the sampler reads ask for it.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(miri)
+))]
 pub(crate) fn slice_handler_address() -> usize {
     on_slice_expired as extern "C" fn(libc::c_int) as usize
 }

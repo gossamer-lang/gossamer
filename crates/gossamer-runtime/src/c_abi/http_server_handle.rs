@@ -154,10 +154,10 @@ pub extern "C" fn gos_rt_http_server_max_body_bytes(handle: i64, n: i64) -> i64 
 }
 
 /// `server.max_connections(n)` - largest number of live connections; past
-/// it the answer is 503.
+/// it the answer is 503. A server that never calls this has no limit.
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_http_server_max_connections(handle: i64, n: i64) -> i64 {
-    ffi_entry!({ set_limit(handle, |l| l.max_connections = budget(n).max(1)) })
+    ffi_entry!({ set_limit(handle, |l| l.max_connections = Some(budget(n).max(1))) })
 }
 
 /// `server.request_timeout_ms(ms)` - how long a request's context lives

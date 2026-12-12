@@ -1504,8 +1504,10 @@ pub(super) fn lower_intrinsic_call_io_math(
         }
         "gos_rt_option_slot_retain"
         | "gos_rt_option_slot_retain_ok"
+        | "gos_rt_option_slot_retain_err"
         | "gos_rt_option_slot_release"
-        | "gos_rt_option_slot_release_ok" => {
+        | "gos_rt_option_slot_release_ok"
+        | "gos_rt_option_slot_release_err" => {
             // The helpers read the payload word beside the discriminant, so
             // they take the carrier's address. A carrier this backend holds by
             // value is spilled to a slot for the call, and a release reads it
@@ -1517,7 +1519,9 @@ pub(super) fn lower_intrinsic_call_io_math(
             let sym: &'static str = match name {
                 "gos_rt_option_slot_retain" => "gos_rt_option_slot_retain",
                 "gos_rt_option_slot_retain_ok" => "gos_rt_option_slot_retain_ok",
+                "gos_rt_option_slot_retain_err" => "gos_rt_option_slot_retain_err",
                 "gos_rt_option_slot_release_ok" => "gos_rt_option_slot_release_ok",
+                "gos_rt_option_slot_release_err" => "gos_rt_option_slot_release_err",
                 _ => "gos_rt_option_slot_release",
             };
             let f = intrinsics.extern_fn(module, sym, &[ptr_ty], &[])?;
@@ -1528,7 +1532,9 @@ pub(super) fn lower_intrinsic_call_io_math(
                 builder.ins().call(fref, &[addr]);
                 if matches!(
                     sym,
-                    "gos_rt_option_slot_release" | "gos_rt_option_slot_release_ok"
+                    "gos_rt_option_slot_release"
+                        | "gos_rt_option_slot_release_ok"
+                        | "gos_rt_option_slot_release_err"
                 ) {
                     reload_carrier_local(builder, var, addr);
                 }

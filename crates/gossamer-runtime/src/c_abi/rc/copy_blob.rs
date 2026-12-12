@@ -1225,6 +1225,36 @@ pub unsafe extern "C" fn gos_rt_option_slot_release_ok(slot: *const i64) {
     unsafe { gos_rt_option_slot_release(slot) };
 }
 
+/// Release the payload of the by-value `{disc, payload}` Result at `slot` only
+/// when it is `Err` and the payload is a copy-blob owner: an `Ok` payload that
+/// is not a copy blob may be a number, which names no memory. Null-safe.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_option_slot_release_err(slot: *const i64) {
+    // SAFETY: `slot` is non-null (checked first) and this shim's two-word carrier argument (C-ABI
+    // contract).
+    if slot.is_null() || unsafe { *slot } == 0 {
+        return;
+    }
+    // SAFETY: `slot` is this shim's argument, live for the call (C-ABI contract); non-null,
+    // checked above.
+    unsafe { gos_rt_option_slot_release(slot) };
+}
+
+/// Retain the payload of the by-value `{disc, payload}` Result at `slot` only
+/// when it is `Err` and the payload is a copy-blob owner. Companion to
+/// [`gos_rt_option_slot_release_err`]. Null-safe.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_option_slot_retain_err(slot: *const i64) {
+    // SAFETY: `slot` is non-null (checked first) and this shim's two-word carrier argument (C-ABI
+    // contract).
+    if slot.is_null() || unsafe { *slot } == 0 {
+        return;
+    }
+    // SAFETY: `slot` is this shim's argument, live for the call (C-ABI contract); non-null,
+    // checked above.
+    unsafe { gos_rt_option_slot_retain(slot) };
+}
+
 /// Retain the payload of the by-value `{disc, payload}` Option/Result at
 /// `slot` only when it is `Some` / `Ok` and the payload is a copy-blob owner.
 /// Used when a combinator answers its receiver's value unchanged, so the

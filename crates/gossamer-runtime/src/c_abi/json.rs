@@ -1807,14 +1807,8 @@ fn scalar_json(kind: i64, word: i64) -> serde_json::Value {
     }
 }
 
-/// `json::Value::object(n, pairs_ptr)` - fan-out constructor
-/// that takes the pair count and a flat `[k0, v0, k1, v1, …]`
-/// arena buffer. Lets the MIR lowerer materialise an array
-/// literal of `(String, json::Value)` pairs into a 16-B-strided
-/// buffer without going through `gos_rt_vec_push` (which
-/// truncates at 8 bytes today). The legacy
-/// `gos_rt_json_value_object(*mut GosVec)` survives for runner
-/// builds that still pass a real `GosVec`.
+/// A JSON object of the `n` pairs in the flat `[k0, v0, k1, v1, ..]` words at
+/// `pairs`, each value copied out of its handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_json_value_object_n(n: i64, pairs: *const i64) -> *mut GosJson {
     ffi_entry!({
@@ -1848,11 +1842,8 @@ pub unsafe extern "C" fn gos_rt_json_value_object_n(n: i64, pairs: *const i64) -
     })
 }
 
-/// `json::Value::object([(k, v), ...])` constructor. Takes a
-/// `*mut GosVec` of `(String, *mut GosJson)` tuple pointers.
-/// Used by the runner-build path; the compiled tier prefers
-/// `gos_rt_json_value_object_n` to dodge `*mut GosVec` plumbing
-/// for the array-literal-of-pairs shape.
+/// `json::Value::object(pairs)`: a JSON object of a vector of
+/// `(String, json::Value)` pairs, each value copied out of its handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_json_value_object(vec: *const GosVec) -> *mut GosJson {
     // SAFETY: `vec` is this shim's argument, live for the call (C-ABI contract) or null, which

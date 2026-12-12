@@ -303,6 +303,8 @@ pub mod http_query;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http_request_values;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod http_responses;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod http_security;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http_server;

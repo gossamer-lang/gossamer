@@ -1564,6 +1564,11 @@ impl<'a> Builder<'a> {
             ("option::ok_or", 2) => {
                 let err = self.lower_expr(&args[0])?;
                 let opt = self.lower_expr(&args[1])?;
+                if let Some(err_ty) = self.ok_or_wide_error(ty) {
+                    let opt_ty = self.locals[opt.0 as usize].ty;
+                    let err = CarrierFallback::Value(err);
+                    return Some(self.lower_ok_or_inline(opt, err, err_ty, opt_ty, ty, span));
+                }
                 let dest = self.fresh(ty);
                 let next = self.new_block(span);
                 self.terminate(Terminator::Call {
@@ -1909,6 +1914,14 @@ impl<'a> Builder<'a> {
                 dest_ty,
                 span,
             ));
+        }
+        if method.name.as_str() == "ok_or_else"
+            && let Some(err_ty) = self.ok_or_wide_error(ty)
+        {
+            let recv = self.lower_expr(receiver)?;
+            let closure = self.lower_iter_closure(closure_arg, &[], err_ty, span)?;
+            let err = CarrierFallback::Call(closure);
+            return Some(self.lower_ok_or_inline(recv, err, err_ty, receiver_ty, ty, span));
         }
         // A float payload reaches the closure of `and_then`, or of a Result's
         // `or_else`, in an integer register through the runtime helpers, so

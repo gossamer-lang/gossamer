@@ -1027,6 +1027,7 @@ impl Rewriter<'_, '_> {
                 self.count_fields(local, f, true, None, span);
             }
             "gos_rt_option_slot_retain_ok" => self.count_fields(local, f, true, Some(1), span),
+            "gos_rt_option_slot_retain_err" => self.count_fields(local, f, true, Some(2), span),
             "gos_rt_option_slot_release" | "gos_rt_result_payload_release" => {
                 self.count_fields(local, f, false, None, span);
             }

@@ -940,25 +940,49 @@ pub fn is_option_slot_holder(tcx: &TyCtxt, ty: Ty) -> bool {
     }
 }
 
-/// The slot helpers, as `(retain, release)`, for a holder of type `ty`: the
-/// `Ok`-only pair for a `Result` whose `Err` payload is not a copy blob, so
-/// that payload, which its own kind gives back, is never read by them.
-pub fn option_slot_helpers(tcx: &TyCtxt, ty: Ty) -> (&'static str, &'static str) {
+/// Whether the `Some` / `Ok` and the `None` / `Err` payload of the carrier
+/// `ty`, or of the carrier it refers to, may be read as a copy blob: one that
+/// is, or the zero word of a `None`. `None` when `ty` is no carrier.
+fn blob_arms(tcx: &TyCtxt, ty: Ty) -> Option<(bool, bool)> {
     match tcx.kind_of(ty) {
+        gossamer_types::TyKind::Ref { inner, .. } => blob_arms(tcx, *inner),
         gossamer_types::TyKind::Adt { def, substs }
-            if def.local == u32::MAX
-                && substs
-                    .types()
-                    .get(1)
-                    .is_some_and(|err| !has_counted_blob_meta(tcx, *err)) =>
+            if def.local == u32::MAX || def.local == u32::MAX - 1 =>
         {
-            (
-                "gos_rt_option_slot_retain_ok",
-                "gos_rt_option_slot_release_ok",
-            )
+            let is_blob = |arm: usize| {
+                substs
+                    .types()
+                    .get(arm)
+                    .is_none_or(|payload| has_counted_blob_meta(tcx, *payload))
+            };
+            Some((is_blob(0), def.local == u32::MAX - 1 || is_blob(1)))
         }
+        _ => None,
+    }
+}
+
+/// The slot helpers, as `(retain, release)`, for a holder of type `ty`: the
+/// pair of one arm for a `Result` whose other payload is not a copy blob, so
+/// that payload - a number, or a value its own kind gives back - is never read
+/// by them.
+pub fn option_slot_helpers(tcx: &TyCtxt, ty: Ty) -> (&'static str, &'static str) {
+    match blob_arms(tcx, ty) {
+        Some((true, false)) => (
+            "gos_rt_option_slot_retain_ok",
+            "gos_rt_option_slot_release_ok",
+        ),
+        Some((false, true)) => (
+            "gos_rt_option_slot_retain_err",
+            "gos_rt_option_slot_release_err",
+        ),
         _ => ("gos_rt_option_slot_retain", "gos_rt_option_slot_release"),
     }
+}
+
+/// Whether the `Some` / `Ok` payload of the carrier `ty` is never a copy blob,
+/// so a share of one is never taken on it.
+pub(crate) fn ok_arm_is_no_blob(tcx: &TyCtxt, ty: Ty) -> bool {
+    matches!(blob_arms(tcx, ty), Some((false, _)))
 }
 
 /// The `gos_rt_result_payload_release` kind of a carrier arm holding `t`: `1`

@@ -534,6 +534,104 @@ impl<'a> Builder<'a> {
         dest
     }
 
+    /// The error type of the `Result` `dest_ty` that `option.ok_or(err)` or
+    /// `option.ok_or_else(f)` answers, when it is not one integer word: the
+    /// runtime helpers pack a word, so [`Self::lower_ok_or_inline`] lowers the
+    /// call.
+    pub(crate) fn ok_or_wide_error(&self, dest_ty: Ty) -> Option<Ty> {
+        self.enum_payload_ty(dest_ty, 1).filter(|err| {
+            self.tcx.elem_is_addressed_aggregate(*err)
+                || self.tcx.is_wide_int(*err)
+                || self.is_result_or_option_adt(*err)
+                || matches!(self.tcx.kind_of(*err), gossamer_types::TyKind::Float(_))
+        })
+    }
+
+    /// Lowers `option.ok_or(err)` / `option.ok_or_else(f)` as the match it
+    /// stands for: each arm is the `Ok` / `Err` constructor around its own
+    /// payload, which boxes an aggregate error into storage the answer owns.
+    pub(crate) fn lower_ok_or_inline(
+        &mut self,
+        recv: Local,
+        err: CarrierFallback,
+        err_ty: Ty,
+        receiver_ty: Ty,
+        dest_ty: Ty,
+        span: Span,
+    ) -> Local {
+        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+        let payload_ty = self.enum_payload_ty(receiver_ty, 0).unwrap_or(i64_ty);
+        let dest = self.fresh(dest_ty);
+        let disc = self.fresh(i64_ty);
+        self.emit_assign(
+            Place::local(disc),
+            Rvalue::CallIntrinsic {
+                name: "gos_rt_result_disc",
+                args: vec![Operand::Copy(Place::local(recv))],
+            },
+            span,
+        );
+        let present = self.new_block(span);
+        let absent = self.new_block(span);
+        let join = self.new_block(span);
+        self.terminate(Terminator::SwitchInt {
+            discriminant: Operand::Copy(Place::local(disc)),
+            arms: vec![(0, present)],
+            default: absent,
+        });
+        self.set_current(present);
+        let payload = self.fresh(payload_ty);
+        self.emit_assign(
+            Place::local(payload),
+            Rvalue::CallIntrinsic {
+                name: "gos_rt_result_payload",
+                args: vec![Operand::Copy(Place::local(recv))],
+            },
+            span,
+        );
+        self.finish_ok_or_arm(dest, 0, payload, join, span);
+        self.set_current(absent);
+        let err = match err {
+            CarrierFallback::Value(err) => err,
+            CarrierFallback::Call(closure) => {
+                let err = self.fresh(err_ty);
+                let answered = self.new_block(span);
+                self.terminate(Terminator::Call {
+                    callee: Operand::Copy(Place::local(closure)),
+                    args: Vec::new(),
+                    destination: Place::local(err),
+                    target: Some(answered),
+                });
+                self.set_current(answered);
+                err
+            }
+        };
+        self.finish_ok_or_arm(dest, 1, err, join, span);
+        self.set_current(join);
+        dest
+    }
+
+    /// Ends an arm of [`Self::lower_ok_or_inline`] with the carrier `dest` of
+    /// discriminant `disc` around `payload`.
+    fn finish_ok_or_arm(
+        &mut self,
+        dest: Local,
+        disc: i128,
+        payload: Local,
+        join: BlockId,
+        span: Span,
+    ) {
+        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+        let arm_disc = self.fresh(i64_ty);
+        self.emit_assign(
+            Place::local(arm_disc),
+            Rvalue::Use(Operand::Const(ConstValue::Int(disc))),
+            span,
+        );
+        self.lower_result_ctor_into(dest, arm_disc, payload, span);
+        self.terminate(Terminator::Goto { target: join });
+    }
+
     /// The carrier type `carrier.and_then(f)` or `result.or_else(f)` answers
     /// when every payload it holds is known, which is when the closure can be
     /// called in this frame.

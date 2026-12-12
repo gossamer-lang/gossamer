@@ -744,8 +744,10 @@ impl<'a> Lowerer<'a> {
             name,
             "gos_rt_option_slot_retain"
                 | "gos_rt_option_slot_retain_ok"
+                | "gos_rt_option_slot_retain_err"
                 | "gos_rt_option_slot_release"
                 | "gos_rt_option_slot_release_ok"
+                | "gos_rt_option_slot_release_err"
                 | "gos_rt_map_field_release"
                 | "gos_rt_map_field_clone"
                 | "gos_rt_json_field_clone"
@@ -774,7 +776,9 @@ impl<'a> Lowerer<'a> {
             };
             if matches!(
                 name,
-                "gos_rt_option_slot_release" | "gos_rt_option_slot_release_ok"
+                "gos_rt_option_slot_release"
+                    | "gos_rt_option_slot_release_ok"
+                    | "gos_rt_option_slot_release_err"
             ) {
                 // A carrier whose payload word is null - a `None`, an arm the
                 // frame did not take - has nothing to give back.

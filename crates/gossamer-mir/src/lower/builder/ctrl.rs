@@ -2554,7 +2554,28 @@ impl<'a> Builder<'a> {
         ty: Ty,
         span: Span,
     ) -> Option<Local> {
-        let value_local = self.lower_expr(value)?;
+        use gossamer_types::{IntTy, TyKind};
+        let mut value_local = self.lower_expr(value)?;
+        // A written cast to `char` takes the low byte of any integer, while
+        // `Rvalue::Cast` converts the whole word to a code point.
+        let source = self
+            .tcx
+            .peel_nominal(self.locals[value_local.0 as usize].ty);
+        if matches!(self.tcx.kind_of(target), TyKind::Char)
+            && matches!(self.tcx.kind_of(source), TyKind::Int(int) if *int != IntTy::U8)
+        {
+            let byte_ty = self.tcx.int_ty(IntTy::U8);
+            let byte = self.fresh(byte_ty);
+            self.emit_assign(
+                Place::local(byte),
+                Rvalue::Cast {
+                    operand: Operand::Copy(Place::local(value_local)),
+                    target: byte_ty,
+                },
+                span,
+            );
+            value_local = byte;
+        }
         let dest = self.fresh(ty);
         self.emit_assign(
             Place::local(dest),

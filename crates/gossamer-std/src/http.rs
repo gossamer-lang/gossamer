@@ -452,39 +452,35 @@ pub mod server {
 
     use super::{BodyStream, Method, Request, Response};
 
-    // Match the compiled runtime's process-wide HTTP admission limit.  The
-    // interpreter keeps one blocking worker per keep-alive socket, but 64 is
-    // below ordinary browser/load-balancer fan-out: a 256-connection client
-    // previously received deliberate 503s even though the handler and host
-    // still had capacity.  The cap remains finite to bound those workers.
-    const DEFAULT_MAX_CONNECTIONS: usize = 4096;
-    static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+    /// One live connection of a server, counted until it is dropped.
+    struct ConnectionPermit(Arc<AtomicUsize>);
 
-    fn try_acquire_connection(cap: usize) -> bool {
-        let cap = cap.clamp(1, DEFAULT_MAX_CONNECTIONS);
-        let mut current = ACTIVE_CONNECTIONS.load(Ordering::Acquire);
-        loop {
-            if current >= cap {
-                return false;
-            }
-            match ACTIVE_CONNECTIONS.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(observed) => current = observed,
-            }
+    impl ConnectionPermit {
+        /// Counts a connection, or answers `None` when the server already
+        /// serves as many as it allows.
+        fn acquire(config: &Config) -> Option<Self> {
+            let live = &config.live_connections;
+            let permit = Self(Arc::clone(live));
+            let before = live.fetch_add(1, Ordering::AcqRel);
+            config
+                .max_connections
+                .is_none_or(|max| before < max)
+                .then_some(permit)
         }
     }
 
-    struct ConnectionPermit;
-
     impl Drop for ConnectionPermit {
         fn drop(&mut self) {
-            ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+            self.0.fetch_sub(1, Ordering::AcqRel);
         }
+    }
+
+    /// Answers a connection past the server's limit, and closes it.
+    fn refuse_connection(mut stream: TcpStream) {
+        let _ = stream.write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.shutdown(Shutdown::Both);
     }
 
     /// Configuration passed to [`run`].
@@ -532,8 +528,11 @@ pub mod server {
         /// return `413`. Default 1 MiB.
         pub max_body_bytes: usize,
         /// Maximum live TCP connections, including idle keep-alive
-        /// peers. Excess peers receive `503` and are closed.
-        pub max_connections: usize,
+        /// peers. Excess peers receive `503` and are closed. `None`, the
+        /// default, admits every connection.
+        pub max_connections: Option<usize>,
+        /// Connections this server has open.
+        pub live_connections: Arc<AtomicUsize>,
         /// Maximum requests waiting for the single interpreter handler.
         /// Workers back-pressure here instead of growing an unbounded
         /// request queue.
@@ -566,7 +565,8 @@ pub mod server {
                 max_trailer_bytes: 8 * 1024,
                 max_trailer_count: 100,
                 max_body_bytes: 1024 * 1024,
-                max_connections: DEFAULT_MAX_CONNECTIONS,
+                max_connections: None,
+                live_connections: Arc::default(),
                 max_pending_requests: 64,
                 server_name: Some(concat!("gossamer/", env!("CARGO_PKG_VERSION")).to_string()),
                 in_flight: Arc::new(AtomicUsize::new(0)),
@@ -851,10 +851,18 @@ pub mod server {
             handle,
         });
         Parker::spawn_waiter(&pool)?;
+        let mut backoff = gossamer_runtime::accept::AcceptBackoff::new();
         loop {
             let (stream, _) = match listener.accept() {
-                Ok(accepted) => accepted,
+                Ok(accepted) => {
+                    backoff.reset();
+                    accepted
+                }
                 Err(err) if is_ignorable(&err) || err.kind() == io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(err) if gossamer_runtime::accept::accept_error_is_transient(&err) => {
+                    backoff.settle();
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -863,20 +871,14 @@ pub mod server {
                 let _ = stream.shutdown(Shutdown::Both);
                 return Ok(());
             }
-            if !try_acquire_connection(config.max_connections) {
-                let mut stream = stream;
-                let _ = stream.write_all(
-                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-                let _ = stream.shutdown(Shutdown::Both);
+            let Some(permit) = ConnectionPermit::acquire(config) else {
+                refuse_connection(stream);
                 continue;
-            }
-            let permit = ConnectionPermit;
+            };
             if let Some(timeout) = config.read_timeout {
                 let _ = stream.set_read_timeout(Some(timeout));
                 let _ = stream.set_write_timeout(Some(timeout));
             }
-            let _ = stream.set_nodelay(true);
             let peer = stream
                 .peer_addr()
                 .map_or_else(|_| String::new(), |a| a.to_string());
@@ -1220,14 +1222,10 @@ pub mod server {
                         let _ = stream.shutdown(Shutdown::Both);
                         return;
                     }
-                    if !try_acquire_connection(config.max_connections) {
-                        let mut stream = stream;
-                        let _ = stream.write_all(
-                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
-                        let _ = stream.shutdown(Shutdown::Both);
+                    let Some(permit) = ConnectionPermit::acquire(&config) else {
+                        refuse_connection(stream);
                         continue;
-                    }
+                    };
                     let worker_config = config.clone();
                     let tx = dispatch_tx.clone();
                     // Each accepted connection runs on a dedicated
@@ -1251,11 +1249,11 @@ pub mod server {
                     let spawn = std::thread::Builder::new()
                         .name("gossamer-http-conn".into())
                         .spawn(move || {
-                            let _permit = ConnectionPermit;
+                            let _permit = permit;
                             worker_loop(stream, worker_config, tx);
                         });
-                    if spawn.is_err() {
-                        ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+                    if let Err(err) = spawn {
+                        eprintln!("http: cannot start a connection thread: {err}");
                     }
                 }
                 Err(ref e) if matches!(e.kind(), io::ErrorKind::WouldBlock) => {
@@ -1485,8 +1483,7 @@ pub mod server {
         Answered,
     }
 
-    /// Sets a new connection's first per-syscall timeouts and turns off
-    /// Nagle, so short keep-alive replies go out at once, and answers the
+    /// Sets a new connection's first per-syscall timeouts, and answers the
     /// peer's address. Each request phase (idle, header, body, write) then
     /// sets its own timeout.
     fn prepare_connection(stream: &TcpStream, config: &Config) -> String {
@@ -1494,7 +1491,6 @@ pub mod server {
             let _ = stream.set_read_timeout(Some(timeout));
             let _ = stream.set_write_timeout(Some(timeout));
         }
-        let _ = stream.set_nodelay(true);
         stream
             .peer_addr()
             .map_or_else(|_| String::new(), |a| a.to_string())
@@ -1624,6 +1620,7 @@ pub mod server {
             let pending = reader.buffer().to_vec();
             let stream = reader.into_inner();
             let _ = stream.set_read_timeout(None);
+            let _ = stream.set_nodelay(true);
             takeover(gossamer_runtime::ws_upgrade::Transport::new(
                 pending,
                 Box::new(stream),
@@ -2037,7 +2034,16 @@ pub mod server {
         response: &mut Response,
         server_name: Option<&str>,
     ) -> io::Result<()> {
-        write_response_generic(stream, response, server_name)
+        // Each piece of a streamed body goes out as the stream produces it.
+        let streamed = response.body_stream.is_some();
+        if streamed {
+            let _ = stream.set_nodelay(true);
+        }
+        write_response_generic(stream, response, server_name)?;
+        if streamed {
+            let _ = stream.set_nodelay(false);
+        }
+        Ok(())
     }
 
     /// Convenience wrapper for the common single-threaded path: bind
@@ -2289,14 +2295,10 @@ pub mod server {
                         let _ = stream.shutdown(Shutdown::Both);
                         return;
                     }
-                    if !try_acquire_connection(config.max_connections) {
-                        let mut stream = stream;
-                        let _ = stream.write_all(
-                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
-                        let _ = stream.shutdown(Shutdown::Both);
+                    let Some(permit) = ConnectionPermit::acquire(&config) else {
+                        refuse_connection(stream);
                         continue;
-                    }
+                    };
                     let cfg = config.clone();
                     // Read per connection, so a reloaded live configuration
                     // reaches the next handshake.
@@ -2305,11 +2307,11 @@ pub mod server {
                     let spawn = std::thread::Builder::new()
                         .name("gossamer-https-conn".to_string())
                         .spawn(move || {
-                            let _permit = ConnectionPermit;
+                            let _permit = permit;
                             tls_worker(stream, cfg, tls_cfg, tx);
                         });
-                    if spawn.is_err() {
-                        ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+                    if let Err(err) = spawn {
+                        eprintln!("http: cannot start a connection thread: {err}");
                     }
                 }
                 Err(ref e) if matches!(e.kind(), io::ErrorKind::WouldBlock) => {
@@ -2322,6 +2324,23 @@ pub mod server {
                 Err(_) => return,
             }
         }
+    }
+
+    /// [`write_response`] over a TLS connection.
+    fn write_tls_response(
+        tls: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+        response: &mut Response,
+        server_name: Option<&str>,
+    ) -> io::Result<()> {
+        let streamed = response.body_stream.is_some();
+        if streamed {
+            let _ = tls.sock.set_nodelay(true);
+        }
+        write_response_generic(tls, response, server_name)?;
+        if streamed {
+            let _ = tls.sock.set_nodelay(false);
+        }
+        Ok(())
     }
 
     fn tls_worker(
@@ -2383,12 +2402,9 @@ pub mod server {
                             let keep_alive = !client_close && !handler_close;
                             announce_connection(&mut response, http10, keep_alive);
                             let offer = upgrade_slot.take();
-                            if write_response_generic(
-                                reader.get_mut(),
-                                &mut response,
-                                config.server_name.as_deref(),
-                            )
-                            .is_err()
+                            let server_name = config.server_name.as_deref();
+                            if write_tls_response(reader.get_mut(), &mut response, server_name)
+                                .is_err()
                             {
                                 break;
                             }
@@ -2428,6 +2444,7 @@ pub mod server {
         let pending = reader.buffer().to_vec();
         drop(reader);
         let _ = tls.sock.set_read_timeout(None);
+        let _ = tls.sock.set_nodelay(true);
         takeover(gossamer_runtime::ws_upgrade::Transport::new(
             pending,
             Box::new(UpgradedTls(tls)),
@@ -2583,16 +2600,17 @@ pub mod server {
         }
         let body = &response.body;
         if chunked {
-            stream.write_all(out.as_bytes())?;
             // Frame the body as a single chunk. Handlers wanting
             // multi-chunk streaming can pre-frame their body and
             // set Transfer-Encoding: identity (no chunking).
-            let mut w = crate::http_chunked::ChunkedWriter::new(stream.by_ref());
+            let mut framed = out.into_bytes();
+            let mut w = crate::http_chunked::ChunkedWriter::new(&mut framed);
             if !body.is_empty() {
                 w.write_all(body)?;
             }
             w.finish()?;
-            return Ok(());
+            stream.write_all(&framed)?;
+            return stream.flush();
         }
         if body.is_empty() {
             stream.write_all(out.as_bytes())?;
@@ -3554,11 +3572,11 @@ mod tests {
 
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn interpreter_server_default_admits_load_balancer_fanout() {
+    fn interpreter_server_admits_every_connection_by_default() {
         let config = super::server::Config::default();
         assert!(
-            config.max_connections >= 256,
-            "the default must admit a normal 256-connection keep-alive fanout"
+            config.max_connections.is_none(),
+            "a server limits its connections only when asked to"
         );
     }
 

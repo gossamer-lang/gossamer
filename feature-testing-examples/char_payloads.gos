@@ -1,0 +1,86 @@
+// A `char` keeps every bit of its scalar value inside an enum variant, an
+// `Option`, a map, and a collection, beside payloads of other widths.
+
+enum Token {
+    Word(String)
+    Symbol(char)
+    Count(i64)
+    Flag(bool)
+}
+
+enum Cell {
+    Glyph(char, u8)
+    Wide(i64, char)
+    Blank
+}
+
+struct Styled {
+    token: Token
+    mark: Option<char>
+}
+
+fn symbol(text: String, at: i64) -> Token { Token::Symbol(text[at]) }
+
+fn find(text: String, at: i64) -> Option<Token> {
+    if at < text.len() { Some(symbol(text, at)) } else { None }
+}
+
+fn code(token: Token) -> i64 {
+    match token {
+        Token::Word(w) => w.len()
+        Token::Symbol(c) => c as i64
+        Token::Count(n) => n
+        Token::Flag(b) => if b { 1 } else { 0 }
+    }
+}
+
+fn cell(cell: Cell) -> String {
+    match cell {
+        Cell::Glyph(c, n) => f"{c} {c as u32} {n}"
+        Cell::Wide(n, c) => f"{n} {c} {c as u32}"
+        Cell::Blank => "blank"
+    }
+}
+
+fn total(text: String, rounds: i64) -> i64 {
+    let mut sum = 0
+    for _ in 0..rounds {
+        for i in 0..text.len() {
+            sum += code(symbol(text, i))
+        }
+    }
+    sum
+}
+
+fn main() {
+    let text = "aÿ名😀\u{10ffff}"
+    for i in 0..text.len() {
+        println(code(symbol(text, i)))
+    }
+    println(symbol(text, 2))
+    if let Some(token) = find(text, 3) { println(code(token)) }
+    println(find(text, 9).is_none())
+    println(cell(Cell::Glyph(text[2], 7)))
+    println(cell(Cell::Wide(-1, text[3])))
+    println(cell(Cell::Blank))
+
+    let styled = Styled { token: symbol(text, 2), mark: Some(text[3]) }
+    println(f"{code(styled.token)} {styled.mark.unwrap_or('?')}")
+
+    let mut tokens = #[symbol(text, 3), Token::Count(5), Token::Word("ab"), Token::Flag(true)]
+    tokens.push(symbol(text, 2))
+    println(tokens.map(code))
+    println(symbol(text, 2) == Token::Symbol('名'))
+    println(symbol(text, 2) == Token::Symbol('\r'))
+
+    let glyphs = { "name": '名', "face": '😀' }
+    println(glyphs["name"] as u32)
+    println(glyphs.get("face").unwrap_or('?') as u32)
+    let mut codes = glyphs.values().map(|c| c as i64)
+    codes.sort()
+    println(codes)
+
+    let byte = 233u8
+    println(byte as char)
+    println(total(text, 2000))
+}

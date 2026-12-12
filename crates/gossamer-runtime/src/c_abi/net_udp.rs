@@ -41,7 +41,9 @@ struct Socket {
 }
 
 impl Socket {
-    fn new(socket: UdpSocket) -> std::io::Result<Self> {
+    /// A socket bound to `addr`.
+    fn bind(addr: &str) -> std::io::Result<Self> {
+        let socket = UdpSocket::bind(addr)?;
         #[cfg(unix)]
         socket.set_nonblocking(true)?;
         Ok(Self {
@@ -134,7 +136,7 @@ pub unsafe extern "C" fn gos_rt_udp_bind(addr: *const c_char) -> i128 {
     ffi_entry!({
         // SAFETY: `addr` is this shim's argument, as `cstr_to_str` requires (C-ABI contract).
         let a = unsafe { cstr_to_str(addr) };
-        match UdpSocket::bind(&a).and_then(Socket::new) {
+        match Socket::bind(&a) {
             Ok(s) => {
                 let id = next_handle();
                 UDP_SOCKETS.insert(id, Arc::new(s));
@@ -273,10 +275,10 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)] // Miri does not support UDP datagram sockets.
     fn receive_in_a_goroutine_resumes_after_a_datagram_arrives() {
-        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
-        let addr = socket.local_addr().expect("receiver address");
+        let socket = Socket::bind("127.0.0.1:0").expect("bind receiver");
+        let addr = socket.socket.local_addr().expect("receiver address");
         let id = next_handle();
-        UDP_SOCKETS.insert(id, Arc::new(Socket::new(socket).expect("register socket")));
+        UDP_SOCKETS.insert(id, Arc::new(socket));
         let handle = crate::c_abi::registry_key::key_handle(id, retire_socket);
 
         let (tx, rx) = mpsc::sync_channel(1);
