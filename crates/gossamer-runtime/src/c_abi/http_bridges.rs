@@ -563,19 +563,20 @@ pub unsafe extern "C-unwind" fn gos_rt_router_serve(
         }
         // SAFETY: `router` is a handle from compiled code, checked non-null above and live for the whole call.
         let r = unsafe { &*router };
-        // Clone the request's path + method so the borrow ends before
-        // we write captured params back through the `*mut req`.
         // SAFETY: `req` is this shim's `GosHttpRequest` argument, non-null (checked above), live
-        // for the call (C-ABI contract).
-        let path = unsafe { (*req).url_path_only().to_string() };
-        // SAFETY: `req` is this shim's `GosHttpRequest` argument, non-null (checked above), live
-        // for the call (C-ABI contract).
-        let method = unsafe { (*req).method.clone() };
+        // for the call (C-ABI contract). The borrow ends inside the scrutinee, before the
+        // `(*req).params` write below.
+        let path = unsafe { (*req).url_path_only() };
         for route in &r.routes {
-            if !route.method.is_empty() && !route.method.eq_ignore_ascii_case(&method) {
-                continue;
+            if !route.method.is_empty() {
+                // SAFETY: `req` is this shim's `GosHttpRequest` argument, non-null
+                // (checked above), live for the call (C-ABI contract).
+                let method = unsafe { &(*req).method };
+                if !route.method.eq_ignore_ascii_case(method) {
+                    continue;
+                }
             }
-            if let Some(params) = route_segments_match(&route.segments, &path) {
+            if let Some(params) = route_segments_match(&route.segments, path) {
                 // SAFETY: `req` is this shim's `GosHttpRequest` argument, non-null (checked
                 // above), live for the call and not otherwise accessed during it (C-ABI
                 // contract).

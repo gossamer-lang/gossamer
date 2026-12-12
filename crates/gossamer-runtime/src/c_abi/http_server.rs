@@ -147,6 +147,10 @@ struct ConnScratch {
     /// Bytes written to the wire. Truncated, never freed,
     /// across requests.
     response_buf: Vec<u8>,
+    /// Header name/value `String`s the last requests parsed here
+    /// retired back into, reused by `parse_request_into_pooled` so
+    /// the steady state allocates no header strings.
+    header_pool: Vec<(String, String)>,
 }
 
 impl ConnScratch {
@@ -167,6 +171,7 @@ impl ConnScratch {
                 context: 0,
             },
             response_buf: Vec::with_capacity(512),
+            header_pool: Vec::with_capacity(16),
         }
     }
 }
@@ -1650,7 +1655,12 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             // capacities persist; we only push back into them.
             scratch.request.method.clear();
             scratch.request.url.clear();
-            scratch.request.headers.clear();
+            // The header strings go back into the connection's
+            // pool rather than being dropped: the next request's
+            // parse reuses their capacity.
+            for header in scratch.request.headers.drain(..) {
+                scratch.header_pool.push(header);
+            }
             scratch.request.body.clear();
             scratch.request.body_offset = 0;
             scratch.request.peer.clear();
@@ -1679,8 +1689,18 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             // rewrite; everything else parses straight from the
             // accumulator.
             let parsed = match &chunked_req {
-                Some(c) => parse_request_into(&c.canonical, c.header_end, &mut scratch.request),
-                None => parse_request_into(&accum[..req_end], header_end, &mut scratch.request),
+                Some(c) => parse_request_into_pooled(
+                    &c.canonical,
+                    c.header_end,
+                    &mut scratch.request,
+                    &mut scratch.header_pool,
+                ),
+                None => parse_request_into_pooled(
+                    &accum[..req_end],
+                    header_end,
+                    &mut scratch.request,
+                    &mut scratch.header_pool,
+                ),
             };
             if !parsed {
                 // Malformed request: send 400 and close. Keeping
@@ -2786,19 +2806,34 @@ fn splice_canonical(head: &[u8], body: &[u8], trailers: &[(String, String)]) -> 
     (out, header_end)
 }
 
+/// Parses `raw` into a request with a fresh string pool (the test
+/// entry point). The hot path uses [`parse_request_into_pooled`]
+/// with the connection's own pool.
+#[cfg(test)]
+fn parse_request_into(raw: &[u8], header_end: usize, request: &mut GosHttpRequest) -> bool {
+    parse_request_into_pooled(raw, header_end, request, &mut Vec::new())
+}
+
 /// Parses `raw` (header section + body; `header_end` is one past
-/// the `\r\n\r\n`) into `request` in place. Returns false on
-/// malformed input. The request line and the header lines are both
+/// the `\r\n\r\n`) into `request` in place, reusing the header
+/// `String`s retired into `header_pool` by earlier requests on the
+/// same connection. Returns false on malformed input. The request
+/// line and the header lines are both
 /// extracted eagerly: `request.headers` must mirror the interp
 /// server's `Headers` map (lowercase names, trimmed values,
 /// last-wins dedupe, sorted by name) so `r.headers` /
-/// `r.headers.get(..)` agree across tiers. The whole raw buffer is
-/// stashed in `request.body` with `body_offset` marking the body
-/// start, so the body accessors (`gos_rt_http_request_body_str`,
-/// `gos_rt_http_request_raw_body`) slice it out without another
-/// copy. The body may be arbitrary binary; only the header section
-/// must be UTF-8.
-fn parse_request_into(raw: &[u8], header_end: usize, request: &mut GosHttpRequest) -> bool {
+/// `r.headers.get(..)` agree across tiers. The header section is
+/// parsed in place and not copied; only the body bytes are stored
+/// (at offset 0), so the body accessors
+/// (`gos_rt_http_request_body_str`, `gos_rt_http_request_raw_body`)
+/// slice them out without another copy. The body may be arbitrary
+/// binary; only the header section must be UTF-8.
+fn parse_request_into_pooled(
+    raw: &[u8],
+    header_end: usize,
+    request: &mut GosHttpRequest,
+    header_pool: &mut Vec<(String, String)>,
+) -> bool {
     let header_end = header_end.min(raw.len());
     let Ok(text) = std::str::from_utf8(&raw[..header_end]) else {
         return false;
@@ -2821,14 +2856,27 @@ fn parse_request_into(raw: &[u8], header_end: usize, request: &mut GosHttpReques
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
-            request
-                .headers
-                .push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+            // Reuse a retired header's Strings when one is
+            // pooled; only a first-time-deeper header allocates.
+            let mut header = header_pool.pop().unwrap_or((String::new(), String::new()));
+            header.0.clear();
+            header.0.push_str(name.trim());
+            header.0.make_ascii_lowercase();
+            header.1.clear();
+            header.1.push_str(value.trim());
+            request.headers.push(header);
         }
     }
     normalize_header_bag(&mut request.headers);
-    request.body.extend_from_slice(raw);
-    request.body_offset = header_end;
+    // Zero-copy header section: only the body bytes are copied. The
+    // h1 server reads headers from `request.headers`, so storing the
+    // raw head would only duplicate it per request; `body_offset`
+    // stays 0 and `request_body_slice` answers the body alone,
+    // byte-identical to the old full-raw shape.
+    request
+        .body
+        .extend_from_slice(&raw[header_end.min(raw.len())..]);
+    request.body_offset = 0;
     true
 }
 
@@ -3064,7 +3112,7 @@ pub(crate) unsafe fn extract_response_into(
         // Canonical wire casing is lowercase on every tier: the
         // interp server writes through the lowercase-keyed
         // `Headers` map, so handler-given names normalize here.
-        out.extend_from_slice(k.to_ascii_lowercase().as_bytes());
+        out.extend(k.as_bytes().iter().map(u8::to_ascii_lowercase));
         out.extend_from_slice(b": ");
         out.extend_from_slice(v.as_bytes());
         out.extend_from_slice(b"\r\n");
@@ -3175,7 +3223,7 @@ unsafe fn extract_stream_head_into(result: i128, out: &mut Vec<u8>) {
             has_server = true;
         }
         // Lowercase wire casing - same rule as `extract_response_into`.
-        out.extend_from_slice(k.to_ascii_lowercase().as_bytes());
+        out.extend(k.as_bytes().iter().map(u8::to_ascii_lowercase));
         out.extend_from_slice(b": ");
         out.extend_from_slice(v.as_bytes());
         out.extend_from_slice(b"\r\n");
@@ -4335,7 +4383,7 @@ mod tests {
             context: 0,
         };
         assert!(parse_request_into(&raw, header_end, &mut request));
-        assert_eq!(request.body_offset, header_end);
+        assert_eq!(request.body_offset, 0);
         assert_eq!(&request.body[request.body_offset..], &[0xFE, 0xFD]);
     }
 

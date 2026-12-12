@@ -98,10 +98,11 @@ pub struct GosHttpRequest {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     /// Offset of the body region within `body`. The h1 server path
-    /// (`parse_request_into`) stores the full raw request - header
-    /// section + body - in `body` so headers can be scanned lazily,
-    /// and points this at the first body byte. Every other
-    /// constructor stores the body alone and leaves this 0.
+    /// (`parse_request_into_pooled`) stores the body bytes alone at
+    /// offset 0 - the header section is parsed in place and never
+    /// copied - and every other constructor stores the body alone
+    /// and leaves this 0. The accessors slice through
+    /// `request_body_slice`, which both shapes answer identically.
     pub body_offset: usize,
     /// Router-captured path parameters (`/users/{id}` matched against
     /// `/users/42` yields `[("id", "42")]`). Empty unless the request
