@@ -50,6 +50,7 @@ pub fn parse_source_file(source: String, file: u32) -> (SourceFile, Vec<parse::D
         named_args: p.named,
         program_end: None,
         desugared_paths: #[],
+        display_placeholders: p.display_placeholders,
     }
     (sf, p.diags)
 }

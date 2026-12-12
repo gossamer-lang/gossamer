@@ -106,7 +106,7 @@ pub fn expr(p: &mut Parser, e: Expr) -> Expr {
         ExprKind::Struct { path, fields, base, syntax } => {
             let mut out: Vec<StructExprField> = #[]
             for f in fields {
-                out.push(StructExprField { name: f.name, value: opt_expr(p, f.value) })
+                out.push(StructExprField { name: f.name, value: opt_expr(p, f.value), shorthand: f.shorthand })
             }
             ExprKind::Struct { path, fields: out, base: opt_expr(p, base), syntax }
         }
@@ -282,7 +282,7 @@ fn pattern(p: &mut Parser, pat: Pattern) -> Pattern {
                     Some(x) => Some(pattern(p, x)),
                     None => None,
                 }
-                out.push(ast::FieldPattern { name: f.name, pattern: sub })
+                out.push(ast::FieldPattern { name: f.name, pattern: sub, id: f.id })
             }
             PatternKind::Struct { path, fields: out, rest }
         }

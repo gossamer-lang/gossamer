@@ -1,0 +1,93 @@
+// An `Option` turned into a `Result` whose error is wider than one word - a
+// struct, a tuple, a 128-bit integer, a float, another `Option` - and the other
+// ways of replacing one side of a carrier keep every value they are given.
+
+use std::sync::channel
+
+struct Bad {
+    status: i64
+    message: String
+}
+struct Pair(i64, i64)
+enum Why {
+    Text(String)
+    Code(i64, i64)
+}
+fn bad(t: String) -> Bad { Bad { status: t.len(), message: f"bad {t}" } }
+fn show(r: Result<i64, Bad>) -> String { match r { Ok(n) => f"{n}", Err(e) => f"{e.status}/{e.message}" } }
+fn main() {
+    let texts = ["x", "12", "yyy"]
+    let a = texts.map(|t| t.to_i64().ok_or(bad(t)))
+    println(a.map(show))
+    let b = texts.map(|t| t.to_i64().ok_or_else(|| bad(t)))
+    println(b.map(show))
+    let mut c: Vec<Result<i64, Bad>> = #[]
+    for t in texts { c.push(t.to_i64().ok_or_else(|| bad(t))) }
+    println(c.map(show))
+    let mut d: Vec<Result<i64, Pair>> = #[]
+    for t in texts { d.push(t.to_i64().ok_or(Pair(t.len(), 7))) }
+    println(d.map(|r| match r { Ok(n) => n, Err(Pair(x, y)) => x * 100 + y }))
+    let mut e: Vec<Result<i64, (String, i64)>> = #[]
+    for t in texts { e.push(t.to_i64().ok_or((t, t.len()))) }
+    println(e.map(|r| match r { Ok(n) => f"{n}", Err((x, y)) => f"{x}{y}" }))
+    let mut g: Vec<Result<i64, Why>> = #[]
+    for t in texts { g.push(t.to_i64().ok_or(Why::Code(t.len(), 3))) }
+    println(g.map(|r| match r { Ok(n) => n, Err(Why::Code(x, y)) => x * 100 + y, Err(_) => -1 }))
+    let mut h: Vec<Result<i64, i128>> = #[]
+    for t in texts { h.push(t.to_i64().ok_or(170141183460469231731687303715884105727i128 - t.len() as i128)) }
+    println(h.map(|r| match r { Ok(n) => n as i128, Err(w) => w }))
+    let mut i: Vec<Result<i64, Vec<String>>> = #[]
+    for t in texts { i.push(t.to_i64().ok_or(#[t, "v"])) }
+    println(i.map(|r| match r { Ok(n) => f"{n}", Err(v) => v.join("+") }))
+    let mut j: Vec<Result<Bad, Bad>> = #[]
+    for t in texts { let o = if t == "12" { Some(bad("ok")) } else { None }; j.push(o.ok_or(bad(t))) }
+    println(j.map(|r| match r { Ok(n) => f"ok {n.message}", Err(v) => v.message }))
+    let mut k: Vec<Result<i64, Bad>> = #[]
+    for t in texts { let z: Result<i64, i64> = if t == "12" { Ok(1) } else { Err(2) }; k.push(z.map_err(|_| bad(t))) }
+    println(k.map(show))
+    let mut l: Vec<Option<Bad>> = #[]
+    for t in texts { let z: Option<Bad> = if t == "12" { Some(bad(t)) } else { None }; l.push(z.or(Some(bad("alt" + t)))) }
+    println(l.map(|o| o.map(|v| v.message).unwrap_or("none")))
+    let mut m: Vec<Result<i64, Bad>> = #[]
+    for t in texts { let z: Result<i64, Bad> = Err(bad(t)); m.push(z.or_else(|e| if e.status == 2 { Ok(5) } else { Err(bad(e.message)) })) }
+    println(m.map(show))
+    let mut n: Vec<Result<i64, f64>> = #[]
+    for t in texts { n.push(t.to_i64().ok_or(0.5)) }
+    println(n.map(|r| match r { Ok(n) => n as f64, Err(w) => w }))
+    let mut q: Vec<Bad> = #[]
+    for t in texts { let z: Option<Bad> = if t == "12" { Some(bad(t)) } else { None }; q.push(z.unwrap_or(bad("d" + t))) }
+    println(q.map(|v| v.message))
+    let mut v: Vec<Result<i64, Option<i64>>> = #[]
+    for t in texts { v.push(t.to_i64().ok_or(Some(t.len()))) }
+    println(v.map(|r| match r { Ok(n) => n, Err(w) => w.unwrap_or(0) + 50 }))
+    let mut w: Vec<Result<Option<i64>, Bad>> = #[]
+    for t in texts { let z: Option<Option<i64>> = if t == "x" { None } else { Some(t.to_i64()) }; w.push(z.ok_or(bad(t))) }
+    println(w.map(|r| match r { Ok(n) => n.unwrap_or(77), Err(e) => e.status + 900 }))
+    let mut y: Vec<Result<String, Bad>> = #[]
+    for t in texts { let z: Option<String> = if t == "x" { None } else { Some(t + "!") }; y.push(z.ok_or(bad(t))) }
+    println(y.map(|r| match r { Ok(n) => n, Err(e) => e.message }))
+    let mut aa: Vec<Result<i64, f64>> = #[]
+    for t in texts { aa.push(t.to_i64().ok_or_else(|| t.len() as f64 + 0.25)) }
+    println(aa.map(|r| match r { Ok(n) => n as f64, Err(w) => w }))
+    let mut bb: Vec<Result<f64, (String, i64)>> = #[]
+    for t in texts { bb.push(t.to_f64().ok_or_else(|| (t + "?", t.len()))) }
+    println(bb.map(|r| match r { Ok(n) => f"{n}", Err((x, y)) => f"{x}{y}" }))
+    let mut cc: Map<String, Result<i64, Bad>> = {}
+    for t in texts { cc[t] = t.to_i64().ok_or_else(|| bad(t)) }
+    println(texts.map(|t| show(cc[t])))
+    let dd = cohort_results(texts.to_vec())
+    println(dd.map(show))
+}
+
+fn cohort_results(texts: Vec<String>) -> Vec<Result<i64, Bad>> {
+    let tx, rx = channel()
+    let mut out: Vec<Result<i64, Bad>> = #[]
+    let _ = cohort {
+        spawn(|| {
+            for t in texts { tx.send(t.to_i64().ok_or(bad(t))) }
+            tx.close()
+        })
+        while let Some(r) = rx.recv() { out.push(r) }
+    }
+    out
+}

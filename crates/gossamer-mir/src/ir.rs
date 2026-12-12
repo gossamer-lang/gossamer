@@ -525,7 +525,8 @@ pub enum Rvalue {
     /// `expr as T`. Converts the operand to the target type. Same-
     /// width integer casts are identity; narrowing, widening, and
     /// float conversions are representation changes that codegen must
-    /// materialise.
+    /// materialise. An integer cast to `char` is the code point the integer
+    /// holds, as a `char` stored in a wider word reads back.
     Cast {
         /// Operand being converted.
         operand: Operand,

@@ -1020,13 +1020,12 @@ impl<'a> Lowerer<'a> {
         if src_llvm == dst_llvm {
             return Ok(src_v);
         }
-        // `bool` / `char` → integer and `u8` → `char` complete the
+        // `bool` / `char` → integer and integer → `char` complete the
         // GT0005 whitelist on this tier (bool = i1, char = i32, every
         // ≤64-bit int = i64 at runtime). The source zero-extends to
         // the 64-bit runtime value; a narrow declared target then
-        // masks like any int → int cast. `u8 as char` masks to the
-        // declared u8 width before narrowing into the char's i32
-        // code-point slot - matching the VM's `cast_scalar`.
+        // masks like any int → int cast. An integer holds the code point
+        // of the `char` it converts to.
         if let (NumericKind::Other, NumericKind::Int(b)) = (src_kind, dst_kind)
             && (src_llvm == "i1" || src_llvm == "i32")
         {
@@ -1040,10 +1039,8 @@ impl<'a> Lowerer<'a> {
         if let (NumericKind::Int(_), NumericKind::Other) = (src_kind, dst_kind)
             && dst_llvm == "i32"
         {
-            let masked = self.fresh();
-            writeln!(self.out, "  {masked} = and i64 {src_v}, 255").unwrap();
             let tmp = self.fresh();
-            writeln!(self.out, "  {tmp} = trunc i64 {masked} to i32").unwrap();
+            writeln!(self.out, "  {tmp} = trunc {src_llvm} {src_v} to i32").unwrap();
             return Ok(tmp);
         }
         let tmp = self.fresh();

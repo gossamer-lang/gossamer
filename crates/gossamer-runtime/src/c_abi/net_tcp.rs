@@ -92,7 +92,9 @@ pub(crate) struct Listener {
 }
 
 impl Listener {
-    fn new(listener: TcpListener) -> std::io::Result<Self> {
+    /// A listener bound to `addr`.
+    fn bind(addr: &str) -> std::io::Result<Self> {
+        let listener = crate::listen::bind_tcp(addr)?;
         #[cfg(unix)]
         listener.set_nonblocking(true)?;
         Ok(Self {
@@ -670,15 +672,12 @@ pub unsafe extern "C" fn gos_rt_tcp_listener_bind(addr: *const c_char) -> i128 {
     ffi_entry!({
         // SAFETY: `addr` is this shim's argument, as `cstr_to_str` requires (C-ABI contract).
         let a = unsafe { cstr_to_str(addr) };
-        match crate::listen::bind_tcp(&a) {
-            Ok(l) => match Listener::new(l) {
-                Ok(listener) => {
-                    let id = next_handle();
-                    TCP_LISTENERS.insert(id, Arc::new(listener));
-                    super::result::gos_rt_result_new(0, key_handle(id, retire_listener))
-                }
-                Err(e) => tcp_err(&socket_error(&e, &a)),
-            },
+        match Listener::bind(&a) {
+            Ok(listener) => {
+                let id = next_handle();
+                TCP_LISTENERS.insert(id, Arc::new(listener));
+                super::result::gos_rt_result_new(0, key_handle(id, retire_listener))
+            }
             Err(e) => tcp_err(&socket_error(&e, &a)),
         }
     })

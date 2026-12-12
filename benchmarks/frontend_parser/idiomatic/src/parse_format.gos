@@ -140,6 +140,7 @@ pub fn expand_format_macro(p: &mut Parser, name: String, args: Vec<Expr>) -> Exp
     }
     let Some(template) = parse_expr::literal_string(first) else {
         if rest.len() == 0 {
+            p.display_placeholders[first.id] = (first.span.start, "\"{:?}\", ")
             let rendered = parse_expr::alloc_function_call_expr(p, "__concat", #[first])
             return parse_expr::alloc_function_call(p, name, #[rendered])
         }
@@ -239,6 +240,31 @@ fn capture_span(p: &mut Parser, literal: Span, name: String, cursor: &mut i64) -
     literal
 }
 
+/// The offset just inside the next `{}` placeholder of the template at
+/// `literal`, searched from `cursor`, skipping an escaped `{{}}`, or -1.
+fn positional_fix_point(p: &mut Parser, literal: Span, cursor: &mut i64) -> i64 {
+    let end = (literal.end as i64).min(p.src.byte_len())
+    let mut from = (*cursor).max(literal.start as i64)
+    while from <= end {
+        let open = find_in_source(p, "{}", from, end)
+        if open < 0 {
+            break
+        }
+        let mut opening = 0
+        let mut k = open
+        while k >= 0 && p.src.byte_at(k) == 123 {
+            opening += 1
+            k -= 1
+        }
+        if opening % 2 == 1 {
+            *cursor = open + 2
+            return open + 1
+        }
+        from = open + 1
+    }
+    -1
+}
+
 fn alloc_named_capture_expr(p: &mut Parser, name: String, span: Span) -> Expr {
     let parts = name.split(".")
     let head = parts[0]
@@ -301,10 +327,18 @@ fn format_segment_args(p: &mut Parser, segments: Vec<Seg>, rest: Vec<Expr>, next
             }
             Seg::SNamed(name) => {
                 let s = capture_span(p, first.span, name, &mut cursor)
-                out.push(alloc_named_capture_expr(p, name, s))
+                let e = alloc_named_capture_expr(p, name, s)
+                if s.start != first.span.start || s.end != first.span.end {
+                    p.display_placeholders[e.id] = (s.end, ":?")
+                }
+                out.push(e)
             }
             Seg::SPositional => {
+                let at = positional_fix_point(p, first.span, &mut cursor)
                 if *next < rest.len() {
+                    if at >= 0 {
+                        p.display_placeholders[rest[*next].id] = (at as u32, ":?")
+                    }
                     out.push(rest[*next])
                     *next += 1
                 }
@@ -974,6 +1008,7 @@ pub fn parse_interpolated_string(p: &mut Parser) -> ExprKind {
             let span = parse::mk_span(p, base + piece.colon + 1, base + piece.len - 1)
             render_through_spec(p, value, spec_text, span)
         } else {
+            p.display_placeholders[value.id] = ((base + expr_end) as u32, ":?")
             value
         }
         args.push(rendered)

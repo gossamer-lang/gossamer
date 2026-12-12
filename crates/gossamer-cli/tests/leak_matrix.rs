@@ -63,6 +63,61 @@ fn allowance(name: &str) -> Allowance {
 /// (name, source). N is baked into each source, sized so a leak clears the cap.
 const SHAPES: &[(&str, &str)] = &[
     (
+        // Object literals, and handles `json::get` answers handed to a wrapper.
+        "json_objects_and_borrowed_handles",
+        r#"
+use std::encoding::json
+
+fn entries(schema: json::Value) -> i64 {
+    let Some(p) = json::get(schema, "properties") else { return 0 }
+    let direct = if let Some(e) = json::entries(p) { e.len() } else { 0 }
+    direct + json::get(schema, "properties").and_then(|v| json::entries(v)).unwrap_or(#[]).len()
+}
+
+fn main() {
+    let schema = json::parse("{\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":[1]}}").unwrap()
+    let mut total = 0
+    for i in 0..300000 {
+        let empty = json::Value::object(#[])
+        let doc = json::Value::object(#[
+            (f"k{i}", json::Value::object(#[("n", json::Value::Int(i))]))
+            ("text", json::Value::String(f"v{i}"))
+        ])
+        if json::get(empty, "a").is_none() && json::get(doc, "text").is_some() { total += 1 }
+        total += entries(schema)
+    }
+    println(total)
+}
+"#,
+    ),
+    (
+        // An error struct boxed by `ok_or` / `ok_or_else`, used and unused.
+        "option_to_result_with_a_struct_error",
+        r#"
+struct Bad {
+    status: i64
+    message: String
+}
+
+fn main() {
+    let mut total = 0
+    for i in 0..400000 {
+        let text = if i % 2 == 0 { "4612811918334230528" } else { "x" }
+        let eager = text.to_i64().ok_or(Bad { status: i, message: f"bad {i}" })
+        let lazy = text.to_i64().ok_or_else(|| Bad { status: i, message: f"late {i}" })
+        let kept = #[eager, lazy]
+        for r in kept {
+            match r {
+                Ok(n) => total += n >> 60
+                Err(e) => total += e.message.len()
+            }
+        }
+    }
+    println(total)
+}
+"#,
+    ),
+    (
         // Each `update` answers the map it stored, which the loop drops.
         "mutex_cell_update_in_a_loop",
         r#"

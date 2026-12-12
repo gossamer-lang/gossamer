@@ -1382,13 +1382,37 @@ fn make_block_let(p: &mut Parser, pattern: Pattern, scrutinee: Expr, acc: Expr) 
 }
 
 fn make_chain_else(p: &mut Parser, template: Option<Expr>) -> Expr {
-    match template {
-        Some(e) => parse_reassign::expr(p, e),
-        None => {
-            let span = parse::last_span(p)
-            let id = parse::alloc(p)
-            parse::mk_expr(id, span, ExprKind::ExprBlock(Block { stmts: #[], tail: None, synthetic: true, kind: BlockKind::Plain }))
+    let Some(e) = template else {
+        let span = parse::last_span(p)
+        let id = parse::alloc(p)
+        return parse::mk_expr(id, span, ExprKind::ExprBlock(Block { stmts: #[], tail: None, synthetic: true, kind: BlockKind::ElseLess }))
+    }
+    let chain = parse_reassign::expr(p, e)
+    if !ends_without_else(chain) {
+        return chain
+    }
+    let span = chain.span
+    let id = parse::alloc(p)
+    parse::mk_expr(id, span, ExprKind::ExprBlock(Block { stmts: #[], tail: Some(chain), synthetic: true, kind: BlockKind::ElseLess }))
+}
+
+/// Whether an `else if` chain ends with no final `else`, so some path
+/// through it runs no branch.
+fn ends_without_else(e: Expr) -> bool {
+    match e.kind {
+        ExprKind::If { else_branch: None, .. } => true,
+        ExprKind::If { else_branch: Some(next), .. } => ends_without_else(next),
+        ExprKind::Match { arms, .. } => {
+            arms.len() > 0 && is_else_less(arms[arms.len() - 1].body)
         }
+        _ => is_else_less(e),
+    }
+}
+
+fn is_else_less(e: Expr) -> bool {
+    match e.kind {
+        ExprKind::ExprBlock(block) => matches(block.kind, BlockKind::ElseLess),
+        _ => false,
     }
 }
 
@@ -1852,6 +1876,19 @@ fn parse_struct_literal_tail(p: &mut Parser, path: PathExpr) -> ExprKind {
     kind
 }
 
+/// Whether the next token is a lone name, the shorthand for a field
+/// initialized from the binding of that name.
+fn at_shorthand_field(p: &mut Parser) -> bool {
+    if parse::peek(p) != lex::IDENT {
+        return false
+    }
+    let after = parse::kind_at(p, 1)
+    if after == parse::P_COMMA || after == parse::P_RBRACE {
+        return true
+    }
+    parse::newline_after_peek(p) && !(after >= parse::P_PLUS && after <= parse::P_DOLLAR)
+}
+
 fn parse_struct_literal_fields(p: &mut Parser, path: PathExpr) -> ExprKind {
     let mut fields: Vec<StructExprField> = #[]
     let mut base: Option<Expr> = None
@@ -1870,13 +1907,24 @@ fn parse_struct_literal_fields(p: &mut Parser, path: PathExpr) -> ExprKind {
             }
             continue
         }
+        if at_shorthand_field(p) {
+            let name_span = parse::peek_span(p)
+            let name = parse::text(p, name_span)
+            parse::bump(p)
+            let value = alloc_path_expr(p, name)
+            fields.push(StructExprField { name: parse::ident(name), value: Some(value), shorthand: true })
+            if !parse::eat_list_separator(p) {
+                break
+            }
+            continue
+        }
         if parse::peek(p) == lex::IDENT && parse::kind_at(p, 1) == parse::P_COLON {
             let name_span = parse::peek_span(p)
             let name = parse::ident(parse::text(p, name_span))
             parse::bump(p)
             parse::expect(p, parse::P_COLON)
             let value = parse_expr_no_assign(p)
-            fields.push(StructExprField { name, value: Some(value) })
+            fields.push(StructExprField { name, value: Some(value), shorthand: false })
             if !parse::eat_list_separator(p) {
                 break
             }
@@ -1885,8 +1933,8 @@ fn parse_struct_literal_fields(p: &mut Parser, path: PathExpr) -> ExprKind {
         let name = parse::ident(f"{positional}")
         positional += 1
         let value = parse_expr_no_assign(p)
-        fields.push(StructExprField { name, value: Some(value) })
-        if !parse::eat(p, parse::P_COMMA) {
+        fields.push(StructExprField { name, value: Some(value), shorthand: false })
+        if !parse::eat_list_separator(p) {
             break
         }
     }

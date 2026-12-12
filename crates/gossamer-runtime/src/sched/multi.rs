@@ -329,6 +329,8 @@ pub fn on_worker() -> bool {
 /// Marks the worker on this thread, if any, as inside a blocking system call
 /// until the matching [`syscall_unmark`] on the same thread.
 pub fn syscall_mark() {
+    // The goroutine blocks its thread without suspending.
+    crate::c_abi::http_responses::send_held();
     if !ON_WORKER.with(std::cell::Cell::get) {
         return;
     }

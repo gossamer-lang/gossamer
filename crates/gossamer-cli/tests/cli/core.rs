@@ -1118,7 +1118,8 @@ fn lazy_pipeline_allocates_only_its_collected_vec_on_llvm() {
 }
 
 /// A loop that makes and drops `n` values of an `impl Drop` type, `n` read
-/// from the first argument.
+/// from the first argument. Only the Unix allocation count runs it.
+#[cfg(unix)]
 const DROP_VALUE_ALLOCATION_SOURCE: &str = r"use std::env
 
 struct Empty: Drop {

@@ -772,6 +772,19 @@ impl<'a> Builder<'a> {
             ));
         }
 
+        if method.name.as_str() == "ok_or"
+            && args.len() == 1
+            && matches!(receiver_kind_flat, TyKind::Adt { .. })
+            && self.is_option_adt(receiver_ty)
+            && let Some(err_ty) = self.ok_or_wide_error(ty)
+        {
+            let recv = self.lower_expr(receiver)?;
+            let err = crate::lower::builder::intrinsic::CarrierFallback::Value(
+                self.lower_expr(&args[0])?,
+            );
+            return Some(self.lower_ok_or_inline(recv, err, err_ty, receiver_ty, ty, span));
+        }
+
         // `a.or(b)` on an `Option` receiver answers `a` when it holds a value
         // and `b` otherwise. The generic table has no row for it, so route it
         // to the intrinsic the `option::or` free form takes, whose arguments

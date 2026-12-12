@@ -156,6 +156,7 @@ pub const BLOCK_PLAIN: i64 = 0
 pub const BLOCK_ARENA: i64 = 1
 pub const BLOCK_COHORT: i64 = 2
 pub const BLOCK_COMPTIME: i64 = 3
+pub const BLOCK_ELSE_LESS: i64 = 4
 
 pub const IMMUTABLE: i64 = 0
 pub const MUTABLE: i64 = 1
@@ -594,6 +595,7 @@ fn enc_expr_kind(out: &mut Vec<u8>, t: Tree, k: i64) {
     } else if tag == EK_CAST {
         enc_expr(out, t, t.w[k + 1])
         enc_type(out, t, t.w[k + 2])
+        put_bool(out, t.w[k + 3])
     } else if tag == EK_IF {
         enc_expr(out, t, t.w[k + 1])
         enc_expr(out, t, t.w[k + 2])
@@ -652,6 +654,7 @@ fn enc_expr_kind(out: &mut Vec<u8>, t: Tree, k: i64) {
             let f = t.w[fields + 1 + i]
             put_string(out, t, t.w[f])
             enc_opt_expr(out, t, t.w[f + 1])
+            put_bool(out, t.w[f + 2])
         }
         enc_opt_expr(out, t, t.w[k + 3])
         put_varint(out, t.w[k + 4] as u64)
@@ -754,6 +757,7 @@ pub fn enc_pattern(out: &mut Vec<u8>, t: Tree, r: i64) {
             let f = t.w[fields + 1 + i]
             put_string(out, t, t.w[f])
             enc_opt_pattern(out, t, t.w[f + 1])
+            put_varint(out, t.w[f + 2] as u64)
         }
         put_bool(out, t.w[k + 3])
     } else if tag == PK_TUPLE_STRUCT {
@@ -919,6 +923,8 @@ fn enc_struct_body(out: &mut Vec<u8>, t: Tree, r: i64) {
             put_varint(out, t.w[f + 1] as u64)
             put_string(out, t, t.w[f + 2])
             enc_type(out, t, t.w[f + 3])
+            // No default: the ports parse none.
+            out.push(0)
         }
     } else if tag == SB_TUPLE {
         let fields = t.w[r + 1]
@@ -937,6 +943,13 @@ fn enc_module_path(out: &mut Vec<u8>, t: Tree, r: i64) {
     enc_strings(out, t, t.w[r])
 }
 
+/// The empty trait and item lists of a struct or enum body, which the ports
+/// do not parse.
+fn enc_no_body_items(out: &mut Vec<u8>) {
+    put_varint(out, 0)
+    put_varint(out, 0)
+}
+
 pub fn enc_item(out: &mut Vec<u8>, t: Tree, r: i64) {
     put_varint(out, t.w[r] as u64)
     put_span(out, t, t.w[r + 1], t.w[r + 2])
@@ -953,6 +966,7 @@ pub fn enc_item(out: &mut Vec<u8>, t: Tree, r: i64) {
         enc_generics(out, t, t.w[d + 1])
         enc_where(out, t, t.w[d + 2])
         enc_struct_body(out, t, t.w[d + 3])
+        enc_no_body_items(out)
     } else if tag == IK_ENUM {
         put_string(out, t, t.w[d])
         enc_generics(out, t, t.w[d + 1])
@@ -976,6 +990,7 @@ pub fn enc_item(out: &mut Vec<u8>, t: Tree, r: i64) {
             out.push(1)
             put_varint(out, bits as u64)
         }
+        enc_no_body_items(out)
     } else if tag == IK_TRAIT {
         put_string(out, t, t.w[d])
         enc_generics(out, t, t.w[d + 1])
@@ -1099,6 +1114,9 @@ fn enc_use_decl(out: &mut Vec<u8>, t: Tree, r: i64) {
     enc_strings(out, t, t.w[r + 6])
     put_opt_string(out, t, t.w[r + 7])
     out.push(t.w[r + 8] as u8)
+    // No group, and not synthetic.
+    out.push(0)
+    out.push(0)
 }
 
 /// A named argument: its position, its name, and the span of `name:`.
@@ -1120,6 +1138,7 @@ pub fn encode_source_file(
     stmts: Vec<i64>,
     next_node_id: i64,
     named: Map<i64, Vec<NamedArg>>,
+    display_placeholders: Map<i64, (i64, String)>,
 ) {
     put_varint(out, t.file as u64)
     enc_attrs(out, t, attrs)
@@ -1136,6 +1155,8 @@ pub fn encode_source_file(
         enc_stmt(out, t, s)
     }
     put_varint(out, next_node_id as u64)
+    // No program end: a parsed file has no section the toolchain appended.
+    out.push(0)
     let mut keys = named.keys()
     keys.sort()
     put_varint(out, keys.len() as u64)
@@ -1147,5 +1168,17 @@ pub fn encode_source_file(
             put_string(out, t, a.name)
             put_span(out, t, a.start, a.end)
         }
+    }
+    // No desugared paths, as in the idiomatic port.
+    put_varint(out, 0)
+    let mut rendered = display_placeholders.keys()
+    rendered.sort()
+    put_varint(out, rendered.len() as u64)
+    for id in rendered {
+        let at, text = display_placeholders[id]
+        put_varint(out, id as u64)
+        put_varint(out, at as u64)
+        put_varint(out, text.byte_len() as u64)
+        out.extend_from_slice(text.as_bytes())
     }
 }

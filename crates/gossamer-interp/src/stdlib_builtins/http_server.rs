@@ -177,7 +177,7 @@ fn builtin_max_body_bytes(args: &[Value]) -> RuntimeResult<Value> {
 }
 
 fn builtin_max_connections(args: &[Value]) -> RuntimeResult<Value> {
-    set_limit(args, |c, v| c.max_connections = budget(v).max(1))
+    set_limit(args, |c, v| c.max_connections = Some(budget(v).max(1)))
 }
 
 fn builtin_request_timeout_ms(args: &[Value]) -> RuntimeResult<Value> {

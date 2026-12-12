@@ -321,6 +321,22 @@ fn http_server_object_parity_across_tiers() {
 /// A request carries a `Context` that the server's `request_timeout_ms`
 /// deadline cancels, identically on every tier. A handler that watches it
 /// stops on time instead of running to completion.
+/// A finished response reaches a client that pipelined another request
+/// behind it while that request's handler still waits, and only a server
+/// that asked for a connection limit refuses one.
+#[test]
+fn http_pipelined_responses_parity_across_tiers() {
+    self_terminating_server_parity(
+        "feature-testing-examples/http_pipelined_responses.gos",
+        &[
+            "first: true, second waits: true",
+            "second: true",
+            "in order: true",
+            "over the limit: true",
+        ],
+    );
+}
+
 #[test]
 fn http_request_context_parity_across_tiers() {
     self_terminating_server_parity(

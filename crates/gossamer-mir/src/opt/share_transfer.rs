@@ -1293,7 +1293,7 @@ fn slot_release_step(stmt: &Statement, carrier: Local) -> ShareStep {
         return if released.projection.is_empty()
             && matches!(
                 *name,
-                "gos_rt_option_slot_release" | "gos_rt_option_slot_release_ok"
+                "gos_rt_option_slot_release" | "gos_rt_option_slot_release_ok" | "gos_rt_option_slot_release_err"
             ) {
             ShareStep::Released
         } else {

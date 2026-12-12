@@ -73,7 +73,16 @@
 - Fixed: a block that only binds a value holding a `Frozen` (an unused `sync::Pool`) leaked what the `Frozen` held natively.
 - Fixed: a generic struct such as `sync::Pool<T>` returned in a `Result` or an `Option` (`Ok(sync::Pool::new())`) leaked its contents natively on every call.
 - Fixed: each `fs::OpenOptions` setter (`.read(true)`, `.append(true)`) leaked the options natively.
-
+- Fixed: a `char` outside Latin-1 (past `\u{FF}`) read back as its low byte from an enum variant, or from `m.get(k)` on a `Map` with `char` values, on the JIT and natively.
+- An HTTP server has no connection limit unless it calls `max_connections(n)`. It answered 503 past 4096 connections. `GOSSAMER_HTTP_MAX_CONN` is gone.
+- HTTP connections leave `TCP_NODELAY` off, and responses to requests that arrived together go out in one write. A finished response is still sent at once when the next request's handler waits. Streamed responses and upgraded connections turn `TCP_NODELAY` on.
+- Fixed: a handler that panicked kept the connection open when the request asked to close it.
+- Fixed: under `gos run`, `max_connections` on one server counted the connections of every server in the program.
+- Fixed: `json::Value::object(#[..])` with a literal list leaked the list and its values natively.
+- Fixed: a `json::Value` from `json::get` passed to `json::entries`, or to any function that only reads it and returns JSON values, leaked natively.
+- Fixed: `option.ok_or(e)` and `option.ok_or_else(f)` with a struct, tuple, 128-bit integer, or `Option` as the error returned a wrong or freed error on the JIT and natively. `ok_or_else` with a float error was wrong too.
+- Fixed: a `Result` with a number on the `Ok` side and a struct on the `Err` side crashed on the JIT and natively when the number looked like an address.
+- CPU profiles on ARM64 Linux no longer charge samples to the scheduler's timer handler.
 
 ## 0.92.0 - Frozen values, copy-on-write maps and sets, faster copies, and middleware chains
 

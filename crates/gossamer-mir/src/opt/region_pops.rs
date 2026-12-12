@@ -211,21 +211,11 @@ fn releases_after_pop(body: &Body, pop: usize, local: Local) -> Option<Vec<LateR
     Some(found)
 }
 
-/// Gives back, before each `arena_pop`, the values its region made that the
-/// frame would otherwise release after the pop.
-///
-/// A value built while a region is open is region storage, or a heap value
-/// that holds region storage. Most of it is bump memory the address test
-/// recognises forever, but a string the region promoted is a heap body the
-/// region frees at the pop. A release after the pop reads that freed body's
-/// header, directly or through the value that holds it, and once the
-/// allocator has handed the address to another string it gives back that
-/// string's share instead. Nothing the region made is read after the pop, so
-/// the frame's release moves in front of it, where every kind of storage
-/// answers it correctly, and the place is emptied so the releases that follow
-/// the pop give back nothing.
 /// Narrows each slot retain and release to the arms its holder's type keeps
 /// as copy blobs (see `option_slot_helpers`).
+///
+/// A share taken on a value a combinator passes through names the `Ok` arm
+/// alone, and is no share when that arm is not a blob.
 ///
 /// Runs after every pass that places or pairs slot calls, which all match the
 /// helpers by their both-arm names.
@@ -242,6 +232,15 @@ pub(crate) fn narrow_slot_calls_to_blob_arms(body: &mut Body, tcx: &TyCtxt) {
             let retain = match *name {
                 "gos_rt_option_slot_retain" => true,
                 "gos_rt_option_slot_release" => false,
+                "gos_rt_option_slot_retain_ok" => {
+                    if let Some(Operand::Copy(slot)) = args.first()
+                        && let Some(ty) = crate::uniqueness::place_ty(tcx, body, slot)
+                        && crate::lower::ok_arm_is_no_blob(tcx, ty)
+                    {
+                        body.blocks[bi].stmts[si].kind = StatementKind::Nop;
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             let Some(Operand::Copy(slot)) = args.first() else {
@@ -262,6 +261,19 @@ pub(crate) fn narrow_slot_calls_to_blob_arms(body: &mut Body, tcx: &TyCtxt) {
     }
 }
 
+/// Gives back, before each `arena_pop`, the values its region made that the
+/// frame would otherwise release after the pop.
+///
+/// A value built while a region is open is region storage, or a heap value
+/// that holds region storage. Most of it is bump memory the address test
+/// recognises forever, but a string the region promoted is a heap body the
+/// region frees at the pop. A release after the pop reads that freed body's
+/// header, directly or through the value that holds it, and once the
+/// allocator has handed the address to another string it gives back that
+/// string's share instead. Nothing the region made is read after the pop, so
+/// the frame's release moves in front of it, where every kind of storage
+/// answers it correctly, and the place is emptied so the releases that follow
+/// the pop give back nothing.
 pub(crate) fn release_region_values_before_pop(body: &mut Body, tcx: &TyCtxt) {
     let pops: Vec<usize> = body
         .blocks

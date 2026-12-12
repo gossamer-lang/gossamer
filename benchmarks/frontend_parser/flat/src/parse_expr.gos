@@ -250,7 +250,7 @@ fn continue_binary(p: &mut Parser, lhs_in: i64, max_prec: i64, allow_assign: boo
             parse::bump(p)
             let ty = parse::parse_type(p)
             let span = parse::join(p, parse::span_of(p, lhs), parse::span_of(p, ty))
-            let kind = p.t.rec3(tree::EK_CAST, lhs, ty)
+            let kind = p.t.rec4(tree::EK_CAST, lhs, ty, 0)
             lhs = new_expr(p, span, kind)
             continue
         }
@@ -1414,13 +1414,44 @@ fn make_block_let(p: &mut Parser, pattern: i64, scrutinee: i64, acc: i64) -> i64
 }
 
 fn make_chain_else(p: &mut Parser, template: i64) -> i64 {
-    if template >= 0 {
-        return parse_reassign::expr(p, template)
+    if template < 0 {
+        let span = parse::last_span(p)
+        return else_less_block(p, span, -1)
     }
-    let span = parse::last_span(p)
-    let block = synthetic_block(p, 0, -1)
+    let chain = parse_reassign::expr(p, template)
+    if !ends_without_else(p, chain) {
+        return chain
+    }
+    let span = parse::span_of(p, chain)
+    else_less_block(p, span, chain)
+}
+
+/// A block standing for a missing `else`, of the tail `tail`.
+fn else_less_block(p: &mut Parser, span: Span, tail: i64) -> i64 {
+    let block = p.t.rec4(0, tail, 1, tree::BLOCK_ELSE_LESS)
     let kind = block_kind(p, block)
     new_expr(p, span, kind)
+}
+
+/// Whether an `else if` chain ends with no final `else`, so some path
+/// through it runs no branch.
+fn ends_without_else(p: &mut Parser, e: i64) -> bool {
+    let k = parse::kind_of(p, e)
+    let t = ek(p, e)
+    if t == tree::EK_IF {
+        let next = p.t.w[k + 3]
+        return next < 0 || ends_without_else(p, next)
+    }
+    if t == tree::EK_MATCH {
+        let arms = p.t.w[k + 2]
+        let n = p.t.len(arms)
+        return n > 0 && is_else_less(p, p.t.w[p.t.item(arms, n - 1) + 2])
+    }
+    is_else_less(p, e)
+}
+
+fn is_else_less(p: &mut Parser, e: i64) -> bool {
+    ek(p, e) == tree::EK_BLOCK && p.t.w[p.t.w[parse::kind_of(p, e) + 1] + 3] == tree::BLOCK_ELSE_LESS
 }
 
 fn wrap_in_block(p: &mut Parser, e: i64) -> i64 {
@@ -1900,6 +1931,19 @@ fn parse_struct_literal_tail(p: &mut Parser, path: i64) -> i64 {
     kind
 }
 
+/// Whether the next token is a lone name, the shorthand for a field
+/// initialized from the binding of that name.
+fn at_shorthand_field(p: &mut Parser) -> bool {
+    if parse::peek(p) != lex::IDENT {
+        return false
+    }
+    let after = parse::kind_at(p, 1)
+    if after == parse::P_COMMA || after == parse::P_RBRACE {
+        return true
+    }
+    parse::newline_after_peek(p) && !(after >= parse::P_PLUS && after <= parse::P_DOLLAR)
+}
+
 fn parse_struct_literal_fields(p: &mut Parser, path: i64) -> i64 {
     let mut fields: Vec<i64> = #[]
     let mut base = -1
@@ -1918,13 +1962,25 @@ fn parse_struct_literal_fields(p: &mut Parser, path: i64) -> i64 {
             }
             continue
         }
+        if at_shorthand_field(p) {
+            let name_span = parse::peek_span(p)
+            let name = parse::src_ident(p, name_span)
+            let binding = parse::text(p, name_span)
+            parse::bump(p)
+            let value = alloc_path_expr(p, binding)
+            fields.push(p.t.rec3(name, value, 1))
+            if !parse::eat_list_separator(p) {
+                break
+            }
+            continue
+        }
         if parse::peek(p) == lex::IDENT && parse::kind_at(p, 1) == parse::P_COLON {
             let name_span = parse::peek_span(p)
             let name = parse::src_ident(p, name_span)
             parse::bump(p)
             parse::expect(p, parse::P_COLON)
             let value = parse_expr_no_assign(p)
-            fields.push(p.t.rec2(name, value))
+            fields.push(p.t.rec3(name, value, 0))
             if !parse::eat_list_separator(p) {
                 break
             }
@@ -1933,8 +1989,8 @@ fn parse_struct_literal_fields(p: &mut Parser, path: i64) -> i64 {
         let name = parse::ident(p, f"{positional}")
         positional += 1
         let value = parse_expr_no_assign(p)
-        fields.push(p.t.rec2(name, value))
-        if !parse::eat(p, parse::P_COMMA) {
+        fields.push(p.t.rec3(name, value, 0))
+        if !parse::eat_list_separator(p) {
             break
         }
     }

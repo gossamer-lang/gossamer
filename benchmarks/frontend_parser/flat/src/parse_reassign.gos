@@ -73,7 +73,7 @@ pub fn expr(p: &mut Parser, e: i64) -> i64 {
     } else if t == tree::EK_CAST {
         let v = expr(p, w(p, k, 1))
         let ty = type_(p, w(p, k, 2))
-        p.t.rec3(t, v, ty)
+        p.t.rec4(t, v, ty, w(p, k, 3))
     } else if t == tree::EK_IF {
         let c = expr(p, w(p, k, 1))
         let th = expr(p, w(p, k, 2))
@@ -129,7 +129,7 @@ pub fn expr(p: &mut Parser, e: i64) -> i64 {
         for i in 0..n {
             let f = p.t.item(fields, i)
             let v = opt_expr(p, w(p, f, 1))
-            out.push(p.t.rec2(w(p, f, 0), v))
+            out.push(p.t.rec3(w(p, f, 0), v, w(p, f, 2)))
         }
         let base = opt_expr(p, w(p, k, 3))
         let list = p.t.list(out)
@@ -341,7 +341,7 @@ fn pattern(p: &mut Parser, pat: i64) -> i64 {
         for i in 0..n {
             let f = p.t.item(fields, i)
             let sub = opt_pattern(p, w(p, f, 1))
-            out.push(p.t.rec2(w(p, f, 0), sub))
+            out.push(p.t.rec3(w(p, f, 0), sub, w(p, f, 2)))
         }
         let list = p.t.list(out)
         p.t.rec4(t, w(p, k, 1), list, w(p, k, 3))

@@ -1,0 +1,87 @@
+// A client that pipelines gets each response as soon as it is finished, even
+// while the handler of the next request waits. `max_connections` is a limit a
+// server asks for.
+
+use std::{http, net, process, sync}
+use std::http::router
+
+/// Reads from `conn` until what arrived, after `so_far`, contains `needle`.
+fn read_until(conn: net::TcpStream, so_far: String, needle: String) -> String {
+    let mut text = so_far
+    while !text.contains(needle) {
+        match conn.read(4096) {
+            Ok(bytes) => {
+                if bytes.len() == 0 { return text }
+                text += String::from_utf8(bytes).unwrap_or("")
+            }
+            Err(e) => {
+                println(f"read failed: {e}")
+                return text
+            }
+        }
+    }
+    text
+}
+
+fn connect(addr: String) -> net::TcpStream {
+    let conn = net::TcpStream::connect(addr).unwrap()
+    let _ = conn.set_read_timeout_ms(10_000)
+    conn
+}
+
+fn main() {
+    let tx, rx = sync::channel()
+    let routes = router::Router::new()
+        .get("/first", |_r| Ok(http::Response::text(200, "first-body")))
+        .get("/second", |_r| {
+            let _ = rx.recv()
+            Ok(http::Response::text(200, "second-body"))
+        })
+        .get("/n/{n}", |r| Ok(http::Response::text(200, f"<{r.path_value("n")}>")))
+    let server = http::Server::new()
+    server.listen("127.0.0.1:0").unwrap()
+    let addr = server.addr()
+    spawn(|| server.serve(routes))
+
+    pipelined(addr, tx)
+
+    let limited = http::Server::new().max_connections(1)
+    limited.listen("127.0.0.1:0").unwrap()
+    let limited_addr = limited.addr()
+    spawn(|| limited.serve(|_r| Ok(http::Response::text(200, "served"))))
+    refused_past_the_limit(limited_addr)
+    process::exit(0)
+}
+
+fn pipelined(addr: String, tx: sync::Sender<i64>) {
+    let conn = connect(addr)
+    conn.write_all("GET /first HTTP/1.1\r\nHost: x\r\n\r\nGET /second HTTP/1.1\r\nHost: x\r\n\r\n".as_bytes()).unwrap()
+    let mut text = read_until(conn, "", "first-body")
+    println(f"first: {text.contains("first-body")}, second waits: {!text.contains("second-body")}")
+    tx.send(1)
+    text = read_until(conn, text, "second-body")
+    println(f"second: {text.contains("second-body")}")
+
+    let mut batch = ""
+    for i in 0..40 { batch += f"GET /n/{i} HTTP/1.1\r\nHost: x\r\n\r\n" }
+    conn.write_all(batch.as_bytes()).unwrap()
+    let answered = read_until(conn, "", "<39>")
+    let mut last = -1
+    let mut ordered = true
+    for i in 0..40 {
+        let at = answered.find(f"<{i}>").unwrap_or(-1)
+        if at <= last { ordered = false }
+        last = at
+    }
+    println(f"in order: {ordered}")
+}
+
+fn refused_past_the_limit(addr: String) {
+    let held = connect(addr)
+    held.write_all("GET / HTTP/1.1\r\nHost: x\r\n\r\n".as_bytes()).unwrap()
+    let first = read_until(held, "", "served")
+    let refused = read_until(connect(addr), "", "\r\n\r\n")
+    println(f"over the limit: {first.contains("200 OK") && refused.contains("503")}")
+    // Open until here, so the second connection is one past the limit.
+    let _ = held.close()
+}

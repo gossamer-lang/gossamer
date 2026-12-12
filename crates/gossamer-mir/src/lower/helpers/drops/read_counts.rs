@@ -1065,12 +1065,35 @@ pub(crate) fn hoist_loop_carried_releases(body: &mut Body, tcx: &gossamer_types:
     }
 }
 
-/// Names of bodies that borrow every `json::Value` parameter they take.
+/// The bodies that borrow every `json::Value` parameter they take, by name
+/// and by definition.
+#[derive(Debug, Default)]
+pub(crate) struct JsonBorrowingFns {
+    names: std::collections::HashSet<String>,
+    defs: std::collections::HashSet<gossamer_resolve::DefId>,
+}
+
+impl JsonBorrowingFns {
+    /// Whether the body named `name` borrows its `json::Value` parameters.
+    pub(crate) fn has_name(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+
+    /// Whether `callee` is a function that borrows its `json::Value`
+    /// parameters.
+    pub(crate) fn has_callee(&self, callee: &Operand) -> bool {
+        matches!(callee, Operand::FnRef { def, .. } if self.defs.contains(def))
+    }
+}
+
+/// The bodies that borrow every `json::Value` parameter they take.
 ///
 /// A `gos_rt_json_*` entry reads the tree its handle views and mints a fresh
 /// handle for anything it answers, so a parameter that reaches nothing else
 /// cannot leave the call inside the result. `gos_rt_json_identity` is the one
-/// entry that answers its own argument, so it is not one of those reads.
+/// entry that answers its own argument, so it is not one of those reads. A
+/// parameter handed to another such body stays borrowed, so the answer is the
+/// largest set of bodies that is closed under those calls.
 ///
 /// The callers of `option::and_then` / `result::map` and their siblings pass
 /// the payload to one of these bodies, which is what lets the carrier holding
@@ -1078,50 +1101,98 @@ pub(crate) fn hoist_loop_carried_releases(body: &mut Body, tcx: &gossamer_types:
 pub(crate) fn collect_json_borrowing_fns(
     bodies: &[Body],
     tcx: &gossamer_types::TyCtxt,
-) -> std::collections::HashSet<String> {
-    use gossamer_types::TyKind;
-    let mut out = std::collections::HashSet::new();
+) -> JsonBorrowingFns {
+    let mut out = JsonBorrowingFns::default();
+    // The definitions each candidate hands a parameter to.
+    let mut candidates: Vec<(&Body, Vec<gossamer_resolve::DefId>)> = Vec::new();
     for body in bodies {
-        let arity = body.arity as usize;
-        let json_params: Vec<usize> = (1..=arity)
-            .filter(|&i| {
-                body.locals
-                    .get(i)
-                    .is_some_and(|l| matches!(tcx.kind_of(l.ty), TyKind::JsonValue))
-            })
-            .collect();
-        if json_params.is_empty() {
+        let Some(handed_to) = json_params_handed_to(body, tcx) else {
             continue;
-        }
-        let escaped = std::cell::Cell::new(false);
-        let mut escapes = |p: &Place| {
-            if json_params.contains(&(p.local.0 as usize)) {
-                escaped.set(true);
-            }
         };
-        for block in &body.blocks {
-            for stmt in &block.stmts {
-                let StatementKind::Assign { place, rvalue } = &stmt.kind else {
-                    for_each_stmt_place(&stmt.kind, &mut escapes);
-                    continue;
-                };
-                if json_params.contains(&(place.local.0 as usize)) {
-                    escaped.set(true);
-                }
-                match rvalue {
-                    Rvalue::CallIntrinsic { name, args } if json_entry_borrows(name) => {
-                        let _ = args;
-                    }
-                    _ => for_each_rvalue_place(rvalue, &mut escapes),
+        out.names.insert(body.name.clone());
+        out.defs.extend(body.def);
+        candidates.push((body, handed_to));
+    }
+    // Instances of one generic function share a definition, which borrows only
+    // when each of them does.
+    for body in bodies {
+        if let Some(def) = body.def
+            && takes_json_param(body, tcx)
+            && !out.names.contains(&body.name)
+        {
+            out.defs.remove(&def);
+        }
+    }
+    loop {
+        let before = candidates.len();
+        candidates.retain(|(body, handed_to)| {
+            let borrows = handed_to.iter().all(|def| out.defs.contains(def));
+            if !borrows {
+                out.names.remove(&body.name);
+                if let Some(def) = body.def {
+                    out.defs.remove(&def);
                 }
             }
-            match &block.terminator {
-                Terminator::Call { callee, args, .. } => {
-                    let borrows = matches!(
-                        callee,
-                        Operand::Const(ConstValue::Str(n)) if json_entry_borrows(n)
-                    );
-                    if !borrows {
+            borrows
+        });
+        if candidates.len() == before {
+            return out;
+        }
+    }
+}
+
+/// Whether `body` takes a `json::Value` parameter.
+fn takes_json_param(body: &Body, tcx: &gossamer_types::TyCtxt) -> bool {
+    (1..=body.arity as usize).any(|i| is_json_local(body, tcx, i))
+}
+
+fn is_json_local(body: &Body, tcx: &gossamer_types::TyCtxt, local: usize) -> bool {
+    body.locals
+        .get(local)
+        .is_some_and(|l| matches!(tcx.kind_of(l.ty), gossamer_types::TyKind::JsonValue))
+}
+
+/// The functions `body` hands a `json::Value` parameter to, or `None` when it
+/// takes none or reads one anywhere but a call argument that borrows it.
+fn json_params_handed_to(
+    body: &Body,
+    tcx: &gossamer_types::TyCtxt,
+) -> Option<Vec<gossamer_resolve::DefId>> {
+    if !takes_json_param(body, tcx) {
+        return None;
+    }
+    let is_param = |p: &Place| {
+        let local = p.local.0 as usize;
+        (1..=body.arity as usize).contains(&local) && is_json_local(body, tcx, local)
+    };
+    let escaped = std::cell::Cell::new(false);
+    let mut escapes = |p: &Place| {
+        if is_param(p) {
+            escaped.set(true);
+        }
+    };
+    let mut handed_to = Vec::new();
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                for_each_stmt_place(&stmt.kind, &mut escapes);
+                continue;
+            };
+            escapes(place);
+            match rvalue {
+                Rvalue::CallIntrinsic { name, .. } if json_entry_borrows(name) => {}
+                _ => for_each_rvalue_place(rvalue, &mut escapes),
+            }
+        }
+        match &block.terminator {
+            Terminator::Call { callee, args, .. } => {
+                let reads_param = args
+                    .iter()
+                    .any(|a| matches!(a, Operand::Copy(p) if is_param(p)));
+                match callee {
+                    Operand::Const(ConstValue::Str(n)) if json_entry_borrows(n) => {}
+                    Operand::FnRef { def, .. } if reads_param => handed_to.push(*def),
+                    _ => {
                         for a in args {
                             if let Operand::Copy(p) = a {
                                 escapes(p);
@@ -1129,16 +1200,13 @@ pub(crate) fn collect_json_borrowing_fns(
                         }
                     }
                 }
-                Terminator::SwitchInt {
-                    discriminant: Operand::Copy(p),
-                    ..
-                } => escapes(p),
-                _ => {}
             }
-        }
-        if !escaped.get() {
-            out.insert(body.name.clone());
+            Terminator::SwitchInt {
+                discriminant: Operand::Copy(p),
+                ..
+            } => escapes(p),
+            _ => {}
         }
     }
-    out
+    (!escaped.get()).then_some(handed_to)
 }

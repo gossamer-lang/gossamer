@@ -4,7 +4,8 @@
 use {ast::Span, lex, parse, parse::Parser, parse_expr, parse_format, parse_stmt, tree}
 
 /// A parsed file: its tree, the records of its attributes, uses, items, and
-/// top-level statements, the next node id, and its named arguments.
+/// top-level statements, the next node id, its named arguments, and the values
+/// its plain placeholders render.
 pub struct ParsedFile {
     pub t: tree::Tree
     pub attrs: i64
@@ -13,6 +14,7 @@ pub struct ParsedFile {
     pub stmts: Vec<i64>
     pub next_node_id: i64
     pub named: Map<i64, Vec<tree::NamedArg>>
+    pub display_placeholders: Map<i64, (i64, String)>
 }
 
 /// The raw tree of `source`, before package features are settled.
@@ -52,13 +54,14 @@ pub fn parse_source_file(source: String, file: u32) -> (ParsedFile, Vec<parse::D
         stmts,
         next_node_id: p.next_id,
         named: p.named,
+        display_placeholders: p.display_placeholders,
     }
     (parsed, p.diags)
 }
 
 /// The blob bytes of `parsed`, appended to `out`.
 pub fn encode(out: &mut Vec<u8>, parsed: ParsedFile) {
-    tree::encode_source_file(out, parsed.t, parsed.attrs, parsed.uses, parsed.items, parsed.stmts, parsed.next_node_id, parsed.named)
+    tree::encode_source_file(out, parsed.t, parsed.attrs, parsed.uses, parsed.items, parsed.stmts, parsed.next_node_id, parsed.named, parsed.display_placeholders)
 }
 
 // ---- visibility and attributes -------------------------------------------
