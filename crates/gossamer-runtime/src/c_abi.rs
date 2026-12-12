@@ -343,6 +343,8 @@ pub mod net_ip;
 pub mod net_tcp;
 pub mod net_udp;
 pub mod net_unix;
+#[cfg(unix)]
+pub mod net_wait;
 pub mod netip;
 pub mod netip_prefix;
 pub mod os_user;

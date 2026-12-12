@@ -100,6 +100,10 @@ pub fn unpark(gid: Gid) {
     scheduler().unpark(gid);
 }
 
+/// Wakes the parked goroutines a cancellation reaches. A wasm goroutine runs
+/// to completion when it is spawned and never parks, so there are none.
+pub fn unpark_parked_where(_woken: fn(i64) -> bool) {}
+
 /// Runs `f` against a stub poller. Reachable only from network std
 /// modules, which are gated out of the wasm build; present so the
 /// signature stays source-compatible with native.
@@ -278,7 +282,11 @@ where
 #[must_use]
 pub fn try_spawn(task: Box<dyn FnOnce() + Send + 'static>) -> Option<Gid> {
     let coro = gossamer_coro::Goroutine::new(task);
-    scheduler().try_spawn(GoroutineTask { coro })
+    scheduler().try_spawn(GoroutineTask {
+        coro,
+        cohort: 0,
+        waiting_under: 0,
+    })
 }
 
 /// Runs `task` to completion immediately, returning its gid.
@@ -288,7 +296,11 @@ pub fn try_spawn(task: Box<dyn FnOnce() + Send + 'static>) -> Option<Gid> {
 )]
 pub fn spawn(task: Box<dyn FnOnce() + Send + 'static>) -> Gid {
     let coro = gossamer_coro::Goroutine::new(task);
-    scheduler().spawn(GoroutineTask { coro })
+    scheduler().spawn(GoroutineTask {
+        coro,
+        cohort: 0,
+        waiting_under: 0,
+    })
 }
 
 /// Adapts a [`gossamer_coro::Goroutine`] into the scheduler's [`Task`].
@@ -296,15 +308,19 @@ pub fn spawn(task: Box<dyn FnOnce() + Send + 'static>) -> Gid {
 /// panic) on the first step, so one `step` always settles it.
 struct GoroutineTask {
     coro: gossamer_coro::Goroutine,
+    /// The goroutine's current cohort and the cohort it waits under, put in
+    /// place while it runs so its spawner's are back when it returns.
+    cohort: i64,
+    waiting_under: i64,
 }
 
 impl Task for GoroutineTask {
     fn step(&mut self) -> Step {
-        if self.coro.resume() {
-            Step::Done
-        } else {
-            Step::Yield
-        }
+        let spawner = crate::c_abi::cohort::swap_current(self.cohort, self.waiting_under);
+        let done = self.coro.resume();
+        (self.cohort, self.waiting_under) =
+            crate::c_abi::cohort::swap_current(spawner.0, spawner.1);
+        if done { Step::Done } else { Step::Yield }
     }
 }
 
@@ -323,6 +339,12 @@ pub fn syscall_mark() {}
 
 /// Leaves a [`syscall_mark`]; nothing to leave on wasm.
 pub fn syscall_unmark() {}
+
+/// The index of the thread running the caller. A wasm build runs one thread.
+#[must_use]
+pub fn worker_index() -> usize {
+    0
+}
 
 /// Whether the caller is a scheduler worker; wasm runs no workers.
 #[must_use]

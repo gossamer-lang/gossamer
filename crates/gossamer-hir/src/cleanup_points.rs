@@ -30,8 +30,30 @@ use crate::tree::{
     HirStmt, HirStmtKind, for_each_child_expr, for_each_child_expr_mut,
 };
 
+/// Whether `expr` calls `runtime::collect_cycles()`, which queues the
+/// cleanups of the guards and values with `drop` it finds in dead cycles: the
+/// statement is a cleanup point, so they run when it ends.
+fn collects_cycles(expr: &HirExpr) -> bool {
+    if let HirExprKind::Call { callee, .. } = &expr.kind
+        && let HirExprKind::Path { segments, .. } = &callee.kind
+        && segments
+            .last()
+            .is_some_and(|last| last.name == "collect_cycles")
+        && segments.len() >= 2
+        && segments[segments.len() - 2].name == "runtime"
+    {
+        return true;
+    }
+    let mut found = false;
+    for_each_child_expr(expr, &mut |child| found = found || collects_cycles(child));
+    found
+}
+
 /// Prefix of the temporary a discarded cleanup-holding value is bound to.
 const DISCARD_PREFIX: &str = "__gos_discard_";
+
+/// Prefix of the binding a `match` on a field or element reads.
+const SCRUTINEE_PREFIX: &str = "__gos_scrutinee_";
 
 /// Places the releases and cleanup points of every value whose type holds a
 /// cleanup. Programs without such a type are left as they are.
@@ -86,7 +108,7 @@ impl CleanupPass<'_> {
         let Some(body) = decl.body.as_mut() else {
             return;
         };
-        self.visit_block(&mut body.block);
+        self.visit_frame_block(&mut body.block);
         let mut kept = Vec::new();
         for param in &decl.params {
             self.scope_bound_bindings(&param.pattern, &mut kept);
@@ -106,8 +128,15 @@ impl CleanupPass<'_> {
     }
 
     fn visit_expr(&mut self, expr: &mut HirExpr) {
+        self.bind_place_scrutinee(expr);
         if let HirExprKind::Block(block) = &mut expr.kind {
             self.visit_block(block);
+            return;
+        }
+        if let HirExprKind::Closure { body, .. } = &mut expr.kind
+            && let HirExprKind::Block(block) = &mut body.kind
+        {
+            self.visit_frame_block(block);
             return;
         }
         for_each_child_expr_mut(expr, &mut |child| self.visit_expr(child));
@@ -117,6 +146,68 @@ impl CleanupPass<'_> {
             }
         }
         self.release_temporary_scrutinee(expr);
+    }
+
+    /// `match s.pool { Some(h) => .. }` reads a copy of `s.pool`. Rewritten to
+    /// `{ let tmp = s.pool; match tmp { .. } }`, the copy is a binding, so it
+    /// is released when the `match` ends, even when the `match` is the last
+    /// expression of a loop body and no cleanup point follows it.
+    fn bind_place_scrutinee(&mut self, expr: &mut HirExpr) {
+        let HirExprKind::Match { scrutinee, .. } = &mut expr.kind else {
+            return;
+        };
+        if !matches!(
+            scrutinee.kind,
+            HirExprKind::Field { .. } | HirExprKind::TupleIndex { .. } | HirExprKind::Index { .. }
+        ) || !self.holds(scrutinee.ty)
+        {
+            return;
+        }
+        let span = scrutinee.span;
+        let ty = scrutinee.ty;
+        let name = format!("{SCRUTINEE_PREFIX}{}", self.next);
+        self.next += 1;
+        let read = self.path(&name, ty, span);
+        let place = std::mem::replace(&mut **scrutinee, read);
+        let binding = HirStmt {
+            id: self.ids.next(),
+            span,
+            kind: HirStmtKind::Let {
+                pattern: HirPat {
+                    id: self.ids.next(),
+                    span,
+                    ty,
+                    kind: HirPatKind::Binding {
+                        name: Ident::new(&name),
+                        mutable: false,
+                    },
+                },
+                ty,
+                init: Some(place),
+            },
+        };
+        let match_ty = expr.ty;
+        let match_span = expr.span;
+        let hole = HirExpr {
+            id: self.ids.next(),
+            span: match_span,
+            ty: match_ty,
+            kind: HirExprKind::Placeholder,
+        };
+        let matched = std::mem::replace(expr, hole);
+        *expr = HirExpr {
+            id: self.ids.next(),
+            span: match_span,
+            ty: match_ty,
+            kind: HirExprKind::Block(HirBlock {
+                id: self.ids.next(),
+                span: match_span,
+                stmts: vec![binding],
+                tail: Some(Box::new(matched)),
+                ty: match_ty,
+                is_comptime: false,
+            }),
+        };
     }
 
     /// Each arm of a `match` on a temporary `Option` or `Result` whose type
@@ -191,17 +282,20 @@ impl CleanupPass<'_> {
     fn release_arm_bindings(&mut self, arm: &mut crate::tree::HirMatchArm) {
         let mut bound = Vec::new();
         self.scope_bound_bindings(&arm.pattern, &mut bound);
-        // A binding the arm answers leaves it as the `match`'s value.
-        let answered = answered_name(&arm.body);
-        bound.retain(|(name, _)| Some(name.as_str()) != answered);
         if bound.is_empty() {
             return;
         }
+        let answered = answered_name(&arm.body).map(str::to_string);
         let span = arm.body.span;
         let mut stmts = Vec::new();
         for (name, ty) in bound.into_iter().rev() {
+            let callee = if Some(&name) == answered.as_ref() {
+                ANSWERED_RELEASE
+            } else {
+                "__gos_release_binding"
+            };
             let read = self.path(&name, ty, span);
-            let release = self.call("__gos_release_binding", vec![read], span);
+            let release = self.call(callee, vec![read], span);
             stmts.push(self.expr_stmt(release));
         }
         let drain = self.drain(span);
@@ -230,6 +324,21 @@ impl CleanupPass<'_> {
         };
     }
 
+    /// Visits a function's or closure's body. A binding the body answers
+    /// leaves the frame as its result, taking its share with it, so its
+    /// release is dropped rather than marked answered.
+    fn visit_frame_block(&mut self, block: &mut HirBlock) {
+        self.visit_block(block);
+        if let Some(HirExpr {
+            kind: HirExprKind::Path { segments, .. },
+            ..
+        }) = block.tail.as_deref()
+            && let [name] = segments.as_slice()
+        {
+            drop_answered_release(&mut block.stmts, &name.name);
+        }
+    }
+
     fn visit_block(&mut self, block: &mut HirBlock) {
         let stmts = std::mem::take(&mut block.stmts);
         let mut out = Vec::with_capacity(stmts.len());
@@ -249,8 +358,9 @@ impl CleanupPass<'_> {
         if let Some(tail) = block.tail.as_mut() {
             self.visit_expr(tail);
         }
-        // A binding the block answers leaves it as the block's value, so its
-        // share goes with that value rather than ending at the block.
+        // A binding the block answers is its value: the compiled tiers copy it
+        // out before the block's defers run, and the VM carries it in its
+        // register, so its release is marked answered.
         if let Some(HirExpr {
             kind: HirExprKind::Path { segments, .. },
             ..
@@ -451,7 +561,7 @@ impl CleanupPass<'_> {
     fn expr_involves(&mut self, expr: &HirExpr) -> bool {
         let mut tys = Vec::new();
         collect_tys(expr, &mut tys);
-        tys.into_iter().any(|ty| self.holds(ty))
+        tys.into_iter().any(|ty| self.holds(ty)) || collects_cycles(expr)
     }
 
     fn path(&mut self, name: &str, ty: Ty, span: Span) -> HirExpr {
@@ -533,8 +643,13 @@ fn answered_name(expr: &HirExpr) -> Option<&str> {
     }
 }
 
-/// Drops the release of `name` from the last deferred release in `stmts`
-/// that gives it back.
+/// The release of a binding its block or arm answers. The compiled tiers give
+/// back the binding's share once the answered value is copied out; the VM
+/// leaves the register, which holds the answered value, in place.
+const ANSWERED_RELEASE: &str = "__gos_release_answered";
+
+/// Marks answered the release of `name` in the last deferred release in
+/// `stmts` that gives it back.
 fn keep_answered_binding(stmts: &mut [HirStmt], name: &str) {
     for stmt in stmts.iter_mut().rev() {
         if let HirStmtKind::Let { pattern, .. } = &stmt.kind
@@ -549,11 +664,59 @@ fn keep_answered_binding(stmts: &mut [HirStmt], name: &str) {
         else {
             continue;
         };
+        if let Some(release) = body.stmts.iter_mut().find(|inner| releases(inner, name)) {
+            mark_answered(release);
+            return;
+        }
+    }
+}
+
+/// Drops the answered release of `name` from the last deferred release in
+/// `stmts` that gives it back.
+fn drop_answered_release(stmts: &mut [HirStmt], name: &str) {
+    for stmt in stmts.iter_mut().rev() {
+        if let HirStmtKind::Let { pattern, .. } = &stmt.kind
+            && binds_name(pattern, name)
+        {
+            return;
+        }
+        let HirStmtKind::Defer(HirExpr {
+            kind: HirExprKind::Block(body),
+            ..
+        }) = &mut stmt.kind
+        else {
+            continue;
+        };
         let before = body.stmts.len();
-        body.stmts.retain(|inner| !releases(inner, name));
+        body.stmts.retain(|inner| !releases_answered(inner, name));
         if body.stmts.len() != before {
             return;
         }
+    }
+}
+
+/// Whether `stmt` is `__gos_release_answered(name)`.
+fn releases_answered(stmt: &HirStmt, name: &str) -> bool {
+    let HirStmtKind::Expr { expr, .. } = &stmt.kind else {
+        return false;
+    };
+    let HirExprKind::Call { callee, args } = &expr.kind else {
+        return false;
+    };
+    matches!(&callee.kind, HirExprKind::Path { segments, .. }
+        if matches!(segments.as_slice(), [only] if only.name == ANSWERED_RELEASE))
+        && matches!(args.as_slice(), [HirExpr { kind: HirExprKind::Path { segments, .. }, .. }]
+            if matches!(segments.as_slice(), [only] if only.name == name))
+}
+
+/// Renames the release call `stmt` makes to [`ANSWERED_RELEASE`].
+fn mark_answered(stmt: &mut HirStmt) {
+    if let HirStmtKind::Expr { expr, .. } = &mut stmt.kind
+        && let HirExprKind::Call { callee, .. } = &mut expr.kind
+        && let HirExprKind::Path { segments, .. } = &mut callee.kind
+        && let [only] = segments.as_mut_slice()
+    {
+        only.name = ANSWERED_RELEASE.to_string();
     }
 }
 

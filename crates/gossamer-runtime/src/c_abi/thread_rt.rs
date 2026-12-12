@@ -53,6 +53,13 @@ pub extern "C" fn gos_rt_runtime_version() -> *mut std::os::raw::c_char {
     crate::c_abi::alloc_cstring(crate::VERSION.as_bytes())
 }
 
+/// `runtime::worker_index() -> i64`: the index of the worker thread running
+/// the caller.
+#[unsafe(no_mangle)]
+pub extern "C" fn gos_rt_runtime_worker_index() -> i64 {
+    i64::try_from(crate::sched_global::worker_index()).unwrap_or(0)
+}
+
 /// `runtime::max_procs() -> i64`: the most workers that run goroutines at
 /// once.
 #[unsafe(no_mangle)]

@@ -1,0 +1,20 @@
+use std::encoding::json
+
+fn put(doc: &mut json::Value, key: String, text: String) {
+    json::set(doc, key, json::Value::String(text))
+}
+
+fn put_reborrowed(doc: &mut json::Value, key: String, n: i64) -> json::Value {
+    json::set(&mut *doc, key, json::Value::Int(n))
+}
+
+fn main() {
+    let mut doc = json::parse("{}").unwrap_or(json::Value::Null)
+    put(&mut doc, "name", "wings")
+    let answered = put_reborrowed(&mut doc, "port", 8000)
+    json::set(&mut doc, "debug", json::Value::Bool(false))
+    let functional = json::set(doc, "extra", json::Value::Null)
+    println(f"{doc}")
+    println(f"{answered}")
+    println(f"{functional}")
+}

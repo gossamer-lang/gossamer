@@ -49,9 +49,9 @@ struct FaultState {
     /// It replaces the fault the pad runs for, as `SystemExit` raised in a
     /// `finally` does, once the pad's other deferred expressions have run.
     pending_exit: Option<Box<dyn std::any::Any + Send>>,
-    /// The environments of `runtime::Guard` cleanups released on this
-    /// goroutine and not yet run, oldest first.
-    cleanups: std::collections::VecDeque<usize>,
+    /// The cleanups released on this goroutine and not yet run, oldest
+    /// first.
+    cleanups: std::collections::VecDeque<Cleanup>,
 }
 
 /// Runs `f` on the running goroutine's [`FaultState`], creating it first.
@@ -70,14 +70,54 @@ fn with_fault_state<R>(f: impl FnOnce(&mut FaultState) -> R) -> R {
     f(state)
 }
 
+/// A cleanup waiting for the running goroutine's next cleanup point.
+pub(crate) enum Cleanup {
+    /// The closure environment of a released `runtime::Guard`, holding the
+    /// guard's share of it.
+    Closure(usize),
+    /// The `drop` of a value of an `impl Drop` type: the type's drop glue and
+    /// the box its last value released, holding one share of the box.
+    Drop { glue: usize, payload: usize },
+    /// A cycle collection, after the cleanups of the guards and boxes a
+    /// collection found in dead cycles, to reclaim the cycles they ran in.
+    /// The collector names itself, so a program that never collects does
+    /// not link it.
+    Collect(unsafe extern "C" fn()),
+}
+
 /// Queues the cleanup closure environment `env` of a released guard on the
 /// running goroutine, to run at its next cleanup point.
 pub(crate) fn queue_cleanup(env: usize) {
-    with_fault_state(|state| state.cleanups.push_back(env));
+    with_fault_state(|state| state.cleanups.push_back(Cleanup::Closure(env)));
 }
 
-/// The oldest cleanup environment queued on the running goroutine.
-pub(crate) fn next_cleanup() -> Option<usize> {
+/// Queues the `drop` of the box `payload` on the running goroutine, to run
+/// `glue` at its next cleanup point.
+pub(crate) fn queue_drop(glue: usize, payload: usize) {
+    with_fault_state(|state| state.cleanups.push_back(Cleanup::Drop { glue, payload }));
+}
+
+/// Queues a cycle collection on the running goroutine, after the cleanups
+/// queued so far.
+pub(crate) fn queue_collection(collect: unsafe extern "C" fn()) {
+    with_fault_state(|state| state.cleanups.push_back(Cleanup::Collect(collect)));
+}
+
+/// Puts `queue` in place as the running goroutine's cleanups, answering the
+/// ones it replaces.
+pub(crate) fn swap_cleanups(
+    queue: std::collections::VecDeque<Cleanup>,
+) -> std::collections::VecDeque<Cleanup> {
+    with_fault_state(|state| std::mem::replace(&mut state.cleanups, queue))
+}
+
+/// Puts `cleanup` first in the running goroutine's queue.
+pub(crate) fn push_front_cleanup(cleanup: Cleanup) {
+    with_fault_state(|state| state.cleanups.push_front(cleanup));
+}
+
+/// The oldest cleanup queued on the running goroutine.
+pub(crate) fn next_cleanup() -> Option<Cleanup> {
     if gossamer_coro::local_word() == 0 {
         return None;
     }

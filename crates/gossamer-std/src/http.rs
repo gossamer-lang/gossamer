@@ -663,8 +663,70 @@ pub mod server {
     /// `dispatch` returns as soon as the request is placed, so a dispatcher
     /// that runs the handler on a goroutine serves requests concurrently -
     /// the bound is the runtime's, not this loop's.
-    pub fn run_dispatch<H>(
-        listener: TcpListener,
+    pub fn run_dispatch<H>(listener: TcpListener, config: &Config, dispatch: H) -> io::Result<()>
+    where
+        H: FnMut(Request, ResponseSink),
+    {
+        run_dispatch_listeners(Some(listener), Vec::new(), config, dispatch)
+    }
+
+    /// One acceptor thread per listener, each feeding `dispatch_tx`: a plain
+    /// one for `listener`, a TLS one for each of `tls`. Blocking accept, one
+    /// worker per connection, no poll sleep.
+    fn spawn_acceptors(
+        listener: Option<TcpListener>,
+        tls: Vec<(TcpListener, crate::tls::ServerConfig)>,
+        config: &Config,
+        dispatch_tx: &std::sync::mpsc::SyncSender<(Request, std::sync::mpsc::Sender<Response>)>,
+    ) -> io::Result<Vec<std::thread::JoinHandle<()>>> {
+        let mut acceptors = Vec::new();
+        if let Some(listener) = listener {
+            let shutdown_for_accept = Arc::clone(&config.shutdown);
+            let cfg_for_workers = config.clone();
+            let tx_for_accept = dispatch_tx.clone();
+            acceptors.push(
+                std::thread::Builder::new()
+                    .name("gossamer-http-accept".to_string())
+                    .spawn(move || {
+                        accept_loop(
+                            listener,
+                            shutdown_for_accept,
+                            cfg_for_workers,
+                            tx_for_accept,
+                        );
+                    })
+                    .map_err(|e| io::Error::other(format!("spawn accept: {e}")))?,
+            );
+        }
+        for (listener, server_config) in tls {
+            let _ = listener.set_nonblocking(false);
+            let shutdown_for_accept = Arc::clone(&config.shutdown);
+            let cfg_for_workers = config.clone();
+            let tx_for_accept = dispatch_tx.clone();
+            acceptors.push(
+                std::thread::Builder::new()
+                    .name("gossamer-https-accept".to_string())
+                    .spawn(move || {
+                        tls_accept_loop(
+                            listener,
+                            shutdown_for_accept,
+                            cfg_for_workers,
+                            server_config,
+                            tx_for_accept,
+                        );
+                    })
+                    .map_err(|e| io::Error::other(format!("spawn accept: {e}")))?,
+            );
+        }
+        Ok(acceptors)
+    }
+
+    /// [`run_dispatch`] over a plain listener, TLS listeners each with its
+    /// configuration, or both: every listener feeds the one dispatch, so one
+    /// handler answers them all under the same budgets.
+    pub fn run_dispatch_listeners<H>(
+        listener: Option<TcpListener>,
+        tls: Vec<(TcpListener, crate::tls::ServerConfig)>,
         config: &Config,
         mut dispatch: H,
     ) -> io::Result<()>
@@ -673,29 +735,22 @@ pub mod server {
     {
         use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 
-        let bound_addr = listener.local_addr()?;
+        let mut bound_addrs = Vec::new();
+        if let Some(l) = &listener {
+            bound_addrs.push(l.local_addr()?);
+        }
+        for (l, _) in &tls {
+            bound_addrs.push(l.local_addr()?);
+        }
+        if bound_addrs.is_empty() {
+            return Err(io::Error::other("no listener to accept on"));
+        }
 
         let (dispatch_tx, dispatch_rx) = sync_channel::<(Request, std::sync::mpsc::Sender<Response>)>(
             config.max_pending_requests.max(1),
         );
 
-        // Acceptor thread: blocking accept, one worker per
-        // connection. No poll sleep.
-        let shutdown_for_accept = Arc::clone(&config.shutdown);
-        let cfg_for_workers = config.clone();
-        let tx_for_accept = dispatch_tx.clone();
-        let acceptor = std::thread::Builder::new()
-            .name("gossamer-http-accept".to_string())
-            .spawn(move || {
-                accept_loop(
-                    listener,
-                    shutdown_for_accept,
-                    cfg_for_workers,
-                    tx_for_accept,
-                );
-            })
-            .map_err(|e| io::Error::other(format!("spawn accept: {e}")))?;
-
+        let acceptors = spawn_acceptors(listener, tls, config, &dispatch_tx)?;
         // Drop our extra sender so the dispatch channel sees
         // Disconnected once the acceptor and all workers are gone.
         drop(dispatch_tx);
@@ -707,8 +762,10 @@ pub mod server {
         // when it had in fact stopped listening.
         let mut acceptor_gone = false;
         let wake_self = || {
-            // Best-effort wake - acceptor is stuck in `accept()`.
-            let _ = TcpStream::connect_timeout(&bound_addr, Duration::from_millis(500));
+            // Best-effort wake - each acceptor is stuck in `accept()`.
+            for addr in &bound_addrs {
+                let _ = TcpStream::connect_timeout(addr, Duration::from_millis(500));
+            }
         };
 
         loop {
@@ -746,10 +803,12 @@ pub mod server {
             }
         }
 
-        // Acceptor should exit now that shutdown is set and we've
+        // Acceptors should exit now that shutdown is set and we've
         // self-connected; a stray worker panic would just drop the
         // join handle.
-        let _ = acceptor.join();
+        for acceptor in acceptors {
+            let _ = acceptor.join();
+        }
         if acceptor_gone {
             return Err(io::Error::other(
                 "http: the acceptor stopped before a shutdown was asked for",

@@ -1,0 +1,73 @@
+// A struct read from a place and passed by value to a method that only reads
+// it is not copied (`link.plans[0].run(link.folder.eng)`). When a `&mut`
+// operand of the same call may write that place (`rows[i].absorb(rows[j])`
+// with `i == j`), the argument is still read before the call.
+
+struct Engine {
+    tables: Map<String, i64>
+    generation: i64 = 0
+}
+
+struct Prepared {
+    seen: i64 = 0
+}
+
+impl Prepared {
+    fn current(&mut self, eng: Engine) -> Result<(), String> {
+        if eng.tables.len() == 0 { return Err("no tables") }
+        self.seen = eng.generation
+        Ok(())
+    }
+
+    fn run(&mut self, eng: Engine, key: String) -> Result<i64, String> {
+        self.current(eng)?
+        Ok(eng.tables.get(key).unwrap_or(0) + self.seen)
+    }
+}
+
+impl Engine {
+    fn run_plan(&self, p: &mut Prepared, key: String) -> Result<i64, String> {
+        p.run(*self, key)
+    }
+}
+
+struct Folder {
+    eng: Engine
+}
+
+struct Link {
+    folder: Folder
+    plans: Vec<Prepared>
+}
+
+struct Acc {
+    items: Vec<i64>
+}
+
+impl Acc {
+    fn absorb(&mut self, other: Acc) {
+        for x in other.items { self.items.push(x) }
+    }
+}
+
+fn main() {
+    let mut link = Link {
+        folder: Folder { eng: Engine { tables: { "world": 10, "users": 20 }, generation: 3 } }
+        plans: #[Prepared {}]
+    }
+    let mut total = 0
+    for i in 0..1000 {
+        let key = if i % 2 == 0 { "world" } else { "users" }
+        total += link.plans[0].run(link.folder.eng, key).unwrap_or(0)
+        total += link.folder.eng.run_plan(&mut link.plans[0], key).unwrap_or(0)
+    }
+    println(f"total {total}")
+    let mut rows = #[Acc { items: #[1, 2] }, Acc { items: #[3] }]
+    let i = 0
+    let j = 0
+    rows[i].absorb(rows[j])
+    rows[1].absorb(rows[0])
+    println(f"{rows[0].items} {rows[1].items}")
+    let empty = Engine { tables: {} }
+    println(f"{link.plans[0].run(empty, "world"):?}")
+}

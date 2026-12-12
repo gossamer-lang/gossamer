@@ -64,7 +64,15 @@ impl<'tcx> FnBuilder<'tcx> {
             // neither leaves the dead `LoadConst(Unit)` its expression form
             // would yield - the per-iteration unit nothing reads.
             if tail_discarded {
+                let tail_start = self.register_mark().0;
                 self.compile_expr_discarded(tail)?;
+                // `match s.pool { Some(h) => .. }` ending a loop body: the
+                // registers it used are cleared before the block's defers,
+                // so their cleanup point sees the value released, as on the
+                // compiled tiers.
+                if self.tcx.has_cleanup_types() {
+                    self.clear_statement_temps(tail_start);
+                }
                 BlockResult::Unit
             } else {
                 let reg = self.compile_expr(tail)?;
@@ -179,9 +187,9 @@ impl<'tcx> FnBuilder<'tcx> {
     }
 
     /// Empties the registers at or above `start` that hold no binding and no
-    /// capture cell: the
-    /// temporaries of the statements before a cleanup point, which the
-    /// compiled tiers have given back by then.
+    /// capture cell: the temporaries of the statements before a cleanup
+    /// point, which the compiled tiers have given back by then. They are
+    /// emptied from the highest down, newest first.
     fn clear_statement_temps(&mut self, start: Reg) {
         let bound: std::collections::HashSet<Reg> = self
             .scopes
@@ -197,19 +205,19 @@ impl<'tcx> FnBuilder<'tcx> {
             )
             .collect();
         let end = self.max_reg.max(self.next_reg);
-        let mut reg = start;
-        while reg < end {
-            if bound.contains(&reg) {
-                reg += 1;
+        let mut reg = end;
+        while reg > start {
+            if bound.contains(&(reg - 1)) {
+                reg -= 1;
                 continue;
             }
-            let run_start = reg;
-            while reg < end && !bound.contains(&reg) {
-                reg += 1;
+            let run_end = reg;
+            while reg > start && !bound.contains(&(reg - 1)) {
+                reg -= 1;
             }
             self.emit(Op::ClearRegs {
-                start: run_start,
-                count: reg - run_start,
+                start: reg,
+                count: run_end - reg,
             });
         }
     }
@@ -231,7 +239,7 @@ impl<'tcx> FnBuilder<'tcx> {
 
 /// The cleanup-point operations the HIR places after a statement.
 enum CleanupOp {
-    /// `__gos_release_binding(x)`.
+    /// `__gos_release_binding(x)` or `__gos_release_answered(x)`.
     Release,
     /// `__gos_run_cleanups()`.
     Drain,
@@ -249,7 +257,9 @@ fn cleanup_op(stmt: &HirStmt) -> Option<CleanupOp> {
     };
     match segments.as_slice() {
         [only] if only.name == "__gos_run_cleanups" => Some(CleanupOp::Drain),
-        [only] if only.name == "__gos_release_binding" => Some(CleanupOp::Release),
+        [only] if only.name == "__gos_release_binding" || only.name == "__gos_release_answered" => {
+            Some(CleanupOp::Release)
+        }
         _ => None,
     }
 }

@@ -222,6 +222,35 @@ impl<'a> Builder<'a> {
             self.emit_static_store(sref, Operand::Copy(Place::local(held)), span);
             return result;
         }
+        // A call that writes a field of a value kept as a runtime handle
+        // (`req.headers.push(h)` on an `http::Request`) works on the field's
+        // value, which is then set back on the handle, as `req.headers = v`
+        // sets it.
+        if gossamer_types::is_mutating_method_name(method.name.as_str())
+            && let HirExprKind::Field {
+                receiver: base,
+                name: field,
+            } = &receiver.kind
+            && let Some((setter, code)) = self.std_handle_field_setter(base.ty, &field.name)
+        {
+            let held = self.lower_expr(receiver)?;
+            let name = format!("__handle_field_{}", receiver.id.0);
+            self.push_scope();
+            self.bind_local(&name, held);
+            let path = HirExpr {
+                id: receiver.id,
+                span: receiver.span,
+                ty: receiver.ty,
+                kind: HirExprKind::Path {
+                    segments: vec![Ident::new(name)],
+                    def: None,
+                },
+            };
+            let result = self.lower_method_call(&path, method, args, ty, span, owner);
+            self.lower_std_handle_field_store(base, setter, code, &path, span);
+            self.pop_scope();
+            return result;
+        }
         // A `&mut <scalar / String>` reference is the address of the
         // caller's slot, so a method on it dispatches on the value the slot
         // holds, exactly as `(*x).m()` does. The rebinding string methods

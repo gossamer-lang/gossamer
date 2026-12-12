@@ -882,6 +882,29 @@ impl MultiScheduler {
         self.trace_event("park", gid, Some(reason));
     }
 
+    /// Wakes every parked task whose [`Task::waiting_under`] cohort `woken`
+    /// answers true for.
+    pub fn unpark_parked_where(&self, woken: fn(i64) -> bool) {
+        let mut found = Vec::new();
+        for shard in &self.inner.parked {
+            let shard = shard.lock();
+            found.extend(
+                shard
+                    .entries
+                    .iter()
+                    .filter(|(_, entry)| woken(entry.task.waiting_under()))
+                    .map(|(gid, _)| *gid),
+            );
+        }
+        for gid in found {
+            self.unpark(gid);
+        }
+    }
+
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "called for its side effect; the bool (found-parked vs pre-unpark) is informational and most call sites are fire-and-forget"
+    )]
     /// Resurrects a previously parked goroutine. Returns `true` when a
     /// parked entry was found and re-enqueued.
     ///
@@ -890,10 +913,6 @@ impl MultiScheduler {
     /// recorded in `pre_unpark`. The worker that's about to park the
     /// task checks this set and, if the gid is present, re-ejects
     /// the task to the injector instead of leaving it parked.
-    #[allow(
-        clippy::must_use_candidate,
-        reason = "called for its side effect; the bool (found-parked vs pre-unpark) is informational and most call sites are fire-and-forget"
-    )]
     pub fn unpark(&self, gid: Gid) -> bool {
         // The wake is under way from before the parked entry goes until the
         // task is queued to run, so a deadlock check that counted the entry
@@ -1403,6 +1422,7 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                 // looping back through the run queue.
                 if let Some((gid, reason)) = crate::sched_global::take_pending_park() {
                     let blocked_on_program = matches!(reason, ParkReason::Chan | ParkReason::Sync);
+                    let waiting_under = task.waiting_under();
                     let mut parked = shared.park_shard(gid).lock();
                     parked.entries.insert(
                         gid,
@@ -1420,8 +1440,13 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                     // `arm()` and the park insertion), the gid is
                     // queued in `pre_unpark`. Drain that and, if
                     // our gid is in it, immediately re-eject the
-                    // task.
-                    if parked.early.remove(&gid) {
+                    // task. A cohort cancelled since the goroutine
+                    // checked it is read here, after the insertion, so
+                    // a cancellation that scanned this shard before
+                    // the insertion is not missed either.
+                    if parked.early.remove(&gid)
+                        || crate::c_abi::cohort::waits_under_cancelled(waiting_under)
+                    {
                         if let Some(entry) = parked.entries.remove(&gid) {
                             drop(parked);
                             shared
@@ -2091,6 +2116,10 @@ impl<T> Drop for GidStamped<T> {
 impl<T: Task> Task for GidStamped<T> {
     fn started(&self) -> bool {
         self.inner.started()
+    }
+
+    fn waiting_under(&self) -> i64 {
+        self.inner.waiting_under()
     }
 
     fn release_placement(&mut self) {

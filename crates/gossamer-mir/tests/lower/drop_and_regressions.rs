@@ -3477,6 +3477,8 @@ fn walk(n: i64) -> i64 {
     assert!(rc_count_calls(body) > 1, "{body:#?}");
 }
 
+/// Copies of a vector field. `gos_rt_vec_own_field` copies too, whenever the
+/// field is not the vector's only holder.
 fn vec_clone_calls(body: &gossamer_mir::Body) -> usize {
     body.blocks
         .iter()
@@ -3486,7 +3488,7 @@ fn vec_clone_calls(body: &gossamer_mir::Body) -> usize {
                 Terminator::Call {
                     callee: Operand::Const(ConstValue::Str(name)),
                     ..
-                } if name == "gos_rt_vec_clone_field"
+                } if name == "gos_rt_vec_clone_field" || name == "gos_rt_vec_own_field"
             )
         })
         .count()

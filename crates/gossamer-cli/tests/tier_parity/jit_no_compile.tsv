@@ -97,3 +97,9 @@ feature-testing-examples/sync_map_imported.gos	cross-goroutine
 feature-testing-examples/waitgroup_many_waiters.gos	cross-goroutine
 feature-testing-examples/weak_captures.gos	bytecode-only local
 feature-testing-examples/weak_into_strong_cycle.gos	bytecode-only local
+feature-testing-examples/select_enum_payloads.gos	cross-goroutine
+feature-testing-examples/select_shared_token.gos	cross-goroutine
+feature-testing-examples/http_request_partial_literal.gos	unsupported-boundary: every body takes an `http::Request`, which has no boundary kind
+feature-testing-examples/http_gzip_bytes.gos	unsupported-boundary: every body takes a handler receiver or holds an `http::Response`, which has no boundary kind
+feature-testing-examples/http_request_field_push.gos	bytecode-only local: main holds an `http::Request`, which has no boundary kind
+feature-testing-examples/semaphore_weights.gos	unsupported-boundary: every body runs on a goroutine or takes a `Frozen` record, which has no boundary kind

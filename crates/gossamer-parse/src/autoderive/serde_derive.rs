@@ -86,7 +86,7 @@ fn serde_impls(parsed: &SourceFile, declares: impl Fn(&str) -> bool) -> String {
     if named.is_empty() {
         return String::new();
     }
-    let struct_names = struct_identities(&parsed.items);
+    let struct_names = struct_identities(parsed);
     let aliases = alias_targets(&parsed.items);
     let mut classified = classify_structs(parsed, &struct_names, &aliases);
     classified.extend(classify_enums(parsed, &struct_names, &aliases));
@@ -917,6 +917,9 @@ struct DeriveImports {
     packages: HashSet<String>,
     modules: HashSet<String>,
     by_module: HashMap<String, Vec<(String, Vec<String>)>>,
+    /// The full path of every type-namespace item (struct, enum, alias,
+    /// trait), so a module's own name shadows a same-named type elsewhere.
+    declared: HashSet<String>,
 }
 
 impl DeriveImports {
@@ -926,6 +929,16 @@ impl DeriveImports {
             .into_iter()
             .filter_map(|(module, item)| match &item.kind {
                 ItemKind::Mod(decl) => Some(TyId::new(&module, &decl.name.name).path),
+                _ => None,
+            })
+            .collect();
+        let declared = flatten_active_items_with_modules(&parsed.items)
+            .into_iter()
+            .filter_map(|(module, item)| match &item.kind {
+                ItemKind::Struct(d) => Some(TyId::new(&module, &d.name.name).path),
+                ItemKind::Enum(d) => Some(TyId::new(&module, &d.name.name).path),
+                ItemKind::TypeAlias(d) => Some(TyId::new(&module, &d.name.name).path),
+                ItemKind::Trait(d) => Some(TyId::new(&module, &d.name.name).path),
                 _ => None,
             })
             .collect();
@@ -957,7 +970,7 @@ impl DeriveImports {
                 entry.push((name, anchored_candidates(&module, package, path)));
             }
         }
-        Self { packages, modules, by_module }
+        Self { packages, modules, by_module, declared }
     }
 }
 
@@ -1081,6 +1094,9 @@ fn derive_names_in_scope(
         let local = TyId::new(module, bare).path;
         let resolved = if declarations.contains_key(&local) {
             Some(local.as_str())
+        } else if imports.declared.contains(&local) {
+            // The module's own alias or trait of this name hides the type.
+            None
         } else if declarations.contains_key(bare) {
             Some(bare)
         } else {
@@ -1542,7 +1558,7 @@ pub(crate) fn derive_default_gap(
 /// reported at the struct: the derive would otherwise be skipped and the
 /// first `S::default()` would fail to resolve.
 pub(crate) fn derive_default_diags(sf: &SourceFile) -> Vec<ParseDiagnostic> {
-    let structs = struct_identities(&sf.items);
+    let structs = struct_identities(sf);
     let aliases = alias_targets(&sf.items);
     let with_default = types_with_default(sf);
     let mut out = Vec::new();
@@ -1605,7 +1621,7 @@ pub fn synthesize_derive_impls_with(
     outside: &AdmittedTypes,
 ) -> (String, AdmittedTypes) {
     let with_default = types_with_default(parsed);
-    let struct_names = struct_identities(&parsed.items);
+    let struct_names = struct_identities(parsed);
     let aliases = alias_targets(&parsed.items);
     let user_fmt = types_with_user_debug(parsed);
     let user_to_string = types_with_user_display(parsed);
@@ -2585,7 +2601,7 @@ fn emit_struct_derive_impl(
 /// share a written name.
 fn serde_attribute_diags(sf: &SourceFile) -> Vec<crate::ParseDiagnostic> {
     let mut checker = SerdeAttrChecker {
-        struct_names: struct_identities(&sf.items),
+        struct_names: struct_identities(sf),
         aliases: alias_targets(&sf.items),
         enum_units: enum_unit_variants(&sf.items),
         diags: Vec::new(),

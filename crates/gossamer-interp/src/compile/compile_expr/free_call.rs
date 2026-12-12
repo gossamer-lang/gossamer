@@ -9,6 +9,14 @@ impl<'tcx> FnBuilder<'tcx> {
         args: &[HirExpr],
         result_ty: Ty,
     ) -> RuntimeResult<Reg> {
+        // The release of a binding its block or arm answers: the register
+        // holds the answered value, so it stays as it is.
+        if let HirExprKind::Path { segments, .. } = &callee.kind
+            && let [only] = segments.as_slice()
+            && only.name == "__gos_release_answered"
+        {
+            return Ok(self.load_unit());
+        }
         // A scope-bound binding's release empties its register, which gives
         // back the binding's share there, as the compiled tiers do.
         if let HirExprKind::Path { segments, .. } = &callee.kind

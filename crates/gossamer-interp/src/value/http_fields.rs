@@ -15,7 +15,10 @@ use super::{SmolStr, Value};
 /// wrote, which then decides a pair that disagrees; `None` builds the value.
 pub(crate) fn settle(name: &str, fields: &mut Vec<(&'static str, Value)>, changed: Option<&str>) {
     match name {
-        "http::Request" => settle_request(fields, changed),
+        "http::Request" => {
+            settle_request(fields, changed);
+            in_layout_order(fields, &REQUEST_LAYOUT);
+        }
         "http::Response" => {
             settle_response(fields, changed);
             in_layout_order(fields, &RESPONSE_LAYOUT);
@@ -23,6 +26,20 @@ pub(crate) fn settle(name: &str, fields: &mut Vec<(&'static str, Value)>, change
         _ => {}
     }
 }
+
+/// The field order of every `http::Request` value: the VM caches a field's
+/// position per type, so two requests must never lay their fields out
+/// differently, whichever fields a literal names.
+const REQUEST_LAYOUT: [&str; 8] = [
+    "method",
+    "path",
+    "query",
+    "query_pairs",
+    "headers",
+    "body",
+    "raw_body",
+    "peer_addr",
+];
 
 /// The field order of every `http::Response` value: the VM caches a field's
 /// position per type, so two responses must never lay their fields out
@@ -146,7 +163,9 @@ fn settle_request(fields: &mut Vec<(&'static str, Value)>, changed: Option<&str>
     }
     let body_from_raw = match changed {
         Some(name) => name == "raw_body",
-        None => !present(fields, "body") && present(fields, "raw_body"),
+        // An empty `body` beside the bytes says nothing the bytes do not, as
+        // an empty `query` beside `query_pairs` does.
+        None => present(fields, "raw_body") && text(fields, "body").is_empty(),
     };
     if body_from_raw {
         let raw = bytes(fields, "raw_body");

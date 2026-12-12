@@ -69,6 +69,7 @@ impl<'a> Builder<'a> {
         // Lowering reads a generic struct's fields through the instantiation
         // a local holds, so that instantiation is recorded before any read.
         crate::monomorph::register_type_instantiations(self.tcx, [ty]);
+        self.register_instantiated_layouts(ty);
         let id = u32::try_from(self.locals.len()).expect("local overflow");
         self.locals.push(LocalDecl {
             ty,
@@ -143,6 +144,32 @@ impl<'a> Builder<'a> {
             self.locals[local.0 as usize].ty = self.tcx.intern(TyKind::FnPtr(sig));
         }
         self.local_fn_name.insert(local, name);
+    }
+
+    /// Registers the copy layout of each concrete instantiation of a generic
+    /// struct `ty` holds, itself or as a carrier's payload. A struct literal
+    /// registers its type's layout as it is built, but a generic constructor
+    /// builds only the generic type; its instantiations are lowered later, so
+    /// a body using one would otherwise be lowered before the layout exists,
+    /// and its drop passes would read the value as a different shape than the
+    /// code generator stores it as.
+    fn register_instantiated_layouts(&mut self, ty: Ty) {
+        let mut tys = vec![ty];
+        if let TyKind::Adt { def, substs } = self.tcx.kind_of(ty)
+            && (def.local == u32::MAX || def.local == u32::MAX - 1)
+        {
+            tys.extend(substs.types().iter().copied());
+        }
+        for t in tys {
+            if let TyKind::Adt { def, substs } = self.tcx.kind_of(t)
+                && def.local < u32::MAX - 64
+                && !substs.types().is_empty()
+                && !crate::monomorph::ty_contains_param(self.tcx, t)
+                && self.inline_aggregate_field_tys(t).is_some()
+            {
+                let _ = self.ensure_aggr_copy_meta(t);
+            }
+        }
     }
 
     pub(crate) fn fresh(&mut self, ty: Ty) -> Local {
@@ -555,7 +582,16 @@ impl<'a> Builder<'a> {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
-        let symbol = format!("gos_rc_meta_closure_{sanitised}");
+        // Each instantiation of a generic closure captures values of its own
+        // types, so the layout is part of the name: two layouts never share
+        // one symbol.
+        let layout = child_entries.iter().fold(String::new(), |mut out, entry| {
+            use std::fmt::Write as _;
+            // Writing to a `String` cannot fail.
+            let _ = write!(out, "_{entry:x}");
+            out
+        });
+        let symbol = format!("gos_rc_meta_closure_{sanitised}{layout}");
         let mut blob = vec![RC_KIND_STRUCT, 1, 0, child_entries.len() as i64];
         blob.extend_from_slice(child_entries);
         self.tcx.register_rc_meta(symbol.clone(), blob);

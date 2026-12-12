@@ -15,7 +15,7 @@ use std::os::raw::c_char;
 
 use super::string::alloc_cstring;
 use super::vec::{
-    GosVec, VecSlotChild, gos_rt_vec_push, gos_rt_vec_with_capacity, vec_elem_kind,
+    GosVec, SlotLayout, VecSlotChild, gos_rt_vec_push, gos_rt_vec_with_capacity, vec_elem_kind,
     vec_set_slot_children,
 };
 
@@ -35,20 +35,10 @@ unsafe fn cstr_str<'a>(p: *const c_char) -> &'a str {
 /// Slot layout of the `[(String, String)]` vec returned by
 /// [`gos_rt_http_cookie_parse_header`]: 16-byte `(name, value)` tuples
 /// whose two words both own a fresh c-string unconditionally.
-static COOKIE_PAIR_SLOT_CHILDREN: [VecSlotChild; 2] = [
-    VecSlotChild {
-        gate: -1,
-        disc_word: 0,
-        word: 0,
-        kind: vec_elem_kind::STRING,
-    },
-    VecSlotChild {
-        gate: -1,
-        disc_word: 0,
-        word: 1,
-        kind: vec_elem_kind::STRING,
-    },
-];
+static COOKIE_PAIR_SLOT_CHILDREN: SlotLayout<2> = SlotLayout::new([
+    VecSlotChild::new(-1, 0, 0, vec_elem_kind::STRING),
+    VecSlotChild::new(-1, 0, 1, vec_elem_kind::STRING),
+]);
 
 // Strips a surrounding pair of `"` and unescapes `\\` / `\"` sequences.
 // Mirrors `http_cookie::unquote`.

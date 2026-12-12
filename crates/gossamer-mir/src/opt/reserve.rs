@@ -1027,6 +1027,34 @@ pub(crate) fn elide_vec_clone_of_fresh_temporary(body: &mut Body, tcx: &TyCtxt) 
 }
 
 /// Blocks reachable from `start`, following every successor edge.
+/// The block of the statement or call that writes a value.
+fn write_block(write: &SingleWrite<'_>) -> usize {
+    match write {
+        SingleWrite::Copy { site, .. } | SingleWrite::CopyField { site, .. } => site.0,
+        SingleWrite::Built { block, .. } | SingleWrite::Answered { block, .. } => *block,
+    }
+}
+
+/// Whether control leaving `block` can come back to it without passing
+/// through `written_at`.
+fn runs_again_before(body: &Body, block: usize, written_at: usize) -> bool {
+    let mut seen = vec![false; body.blocks.len()];
+    let mut queue = vec![block];
+    while let Some(bi) = queue.pop() {
+        for succ in block_successors(&body.blocks[bi].terminator) {
+            let idx = succ.as_u32() as usize;
+            if idx == block {
+                return true;
+            }
+            if idx < seen.len() && !seen[idx] && idx != written_at {
+                seen[idx] = true;
+                queue.push(idx);
+            }
+        }
+    }
+    false
+}
+
 fn blocks_reachable_from(body: &Body, start: usize) -> Vec<bool> {
     let mut seen = vec![false; body.blocks.len()];
     let mut queue = vec![start];
@@ -2045,6 +2073,13 @@ fn aggregate_field_origin(
     for _ in 0..=body.locals.len() {
         match single_write_of(body, local, user_fns)? {
             SingleWrite::Copy { site, source } => {
+                // A copy that runs again before its source is written anew,
+                // such as one per turn of a loop, reads the value more than
+                // once, so it hands nothing over.
+                let written_at = write_block(&single_write_of(body, source, user_fns)?);
+                if runs_again_before(body, site.0, written_at) {
+                    return None;
+                }
                 hand_offs.push(site);
                 chain.push(source);
                 local = source;

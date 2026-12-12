@@ -132,6 +132,12 @@ pub fn resolve(entry: &Path, request: &FeatureRequest) -> Result<ResolvedFeature
         .entry(String::new())
         .or_default();
     resolver.run()?;
+    // A `[[bin]]` program and an integration test reach their own package's
+    // library under the project's id. It is the same package, so it builds
+    // with the project's features.
+    let own_id = resolver.packages[""].manifest.project.id.to_string();
+    let own = resolver.resolved.per_package[""].clone();
+    resolver.resolved.per_package.insert(own_id, own);
     Ok(resolver.resolved)
 }
 
@@ -400,6 +406,30 @@ mod tests {
         write(&entry, "fn main() {}\n");
         let resolved = resolve(&entry, &FeatureRequest::default()).expect("features resolve");
         assert!(resolved.per_package["example.com/extra"].contains("shiny"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_program_reaches_its_own_library_with_the_projects_features() {
+        let dir = std::env::temp_dir().join(format!("gos-features-own-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write(
+            &dir.join("project.toml"),
+            "[project]\nid = \"example.com/kit\"\nversion = \"0.1.0\"\n\n\
+             [lib]\nname = \"kit\"\n\n[[bin]]\nname = \"tool\"\n\n\
+             [features]\ndefault = [\"plain\"]\nplain = []\nfast = []\n",
+        );
+        write(&dir.join("src/lib.gos"), "pub fn look() {}\n");
+        let entry = dir.join("src/bin/tool.gos");
+        write(&entry, "use kit\n\nfn main() { kit::look() }\n");
+        let request = FeatureRequest {
+            features: vec!["fast".to_string()],
+            no_default: true,
+        };
+        let resolved = resolve(&entry, &request).expect("features resolve");
+        let own = &resolved.per_package["example.com/kit"];
+        assert!(own.contains("fast"), "{own:?}");
+        assert!(!own.contains("plain"), "{own:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

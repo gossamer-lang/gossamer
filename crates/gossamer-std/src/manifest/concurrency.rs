@@ -101,6 +101,11 @@ pub const SYNC: StdModule = StdModule {
     summary: "Synchronisation primitives beyond channels. State goroutines share and change together lives in a `MutexCell`; `Mutex` guards code. See https://gossamer-lang.org/docs/stdlib/mutex_cell/.",
     items: &[
         StdItem {
+            name: "Pool",
+            kind: StdItemKind::Type,
+            doc: "Idle values kept for reuse, sharded by worker thread: `Pool::new()`; `get()` answers one from the calling worker's shard, or another's, or `None` when every shard is empty, and `put(v)` returns one to the caller's shard. A pool never drops what it holds, so it suits connections.",
+        },
+        StdItem {
             name: "Semaphore",
             kind: StdItemKind::Type,
             doc: "A weighted counting semaphore: `Semaphore::new(n)`; `acquire(weight = 1)` waits for that many permits and answers a `Permit`, `try_acquire(weight = 1)` answers `None` at once when they are not free, `size()`. The permits go back when the last reference to the `Permit` goes, so an early `return` or `?` cannot leak one.",

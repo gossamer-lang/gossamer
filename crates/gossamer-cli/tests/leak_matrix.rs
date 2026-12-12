@@ -1576,6 +1576,58 @@ fn main() {
 ",
     ),
     (
+        // A literal takes a share of each mapped vector whose elements the
+        // runtime tags after the call; the frame gives its own share back.
+        "mapped_string_and_map_vectors_in_a_struct_literal",
+        r#"
+struct Column { name: String, oid: i64 }
+struct Answer { columns: Vec<Column>, count: i64 }
+struct Rows { names: Vec<String>, tables: Vec<Map<String, i64>> }
+
+fn answer(i: i64) -> Result<Answer, String> {
+    Ok(Answer { columns: #[Column { name: f"c{i}", oid: i }, Column { name: "n", oid: 20 }], count: 1 })
+}
+
+fn rows(i: i64) -> Result<Rows, String> {
+    let a = answer(i)?
+    Ok(Rows { names: a.columns.map(|c| c.name), tables: a.columns.map(|c| {"oid": c.oid}) })
+}
+
+fn main() {
+    let mut total = 0
+    for i in 0..200000 { total += rows(i).map(|r| r.names.len() + r.tables.len()).unwrap_or(0) }
+    println(total)
+}
+"#,
+    ),
+    (
+        // A `Result` whose `Err` arm is a struct kept in a counted copy holds
+        // its counted `Ok` payload too, and gives it back with the carrier.
+        "counted_ok_beside_struct_err",
+        r#"
+struct Failure { status: i64, message: String }
+enum Node { Leaf(String), Pair(Node, Node) }
+
+fn text(i: i64) -> Result<String, Failure> { Ok(f"t{i}") }
+fn items(i: i64) -> Result<Vec<String>, Failure> { Ok(#[f"v{i}"]) }
+fn node(i: i64) -> Result<Node, Failure> { Ok(Node::Leaf(f"n{i}")) }
+fn chained(i: i64) -> Result<String, Failure> { let t = text(i)?; Ok(t + "!") }
+
+fn main() {
+    let mut total = 0
+    for i in 0..100000 {
+        total += text(i).map(|t| t.len()).unwrap_or(0)
+        total += items(i).map(|v| v.len()).unwrap_or(0)
+        total += node(i).map(|n| match n { Node::Leaf(s) => s.len()
+            Node::Pair(_, _) => 0 }).unwrap_or(0)
+        total += match chained(i) { Ok(t) => t.len()
+            Err(e) => e.status }
+    }
+    println(total)
+}
+"#,
+    ),
+    (
         "propagated_error_through_option_answer",
         r#"
 use std::errors
@@ -1642,6 +1694,160 @@ fn main() {
         }
     }
     println(total)
+}
+"#,
+    ),
+    (
+        // A block whose value keeps a `Frozen` box of channels and is never
+        // read: the box lives outside any region, so the block is not one.
+        "frozen_field_in_an_unread_block_value",
+        r#"
+use std::sync
+
+struct Shards { puts: Vec<sync::Sender<i64>>, gets: Vec<sync::Receiver<i64>> }
+struct Pool { shards: Frozen<Shards> }
+
+impl Pool {
+    fn make() -> Pool {
+        let tx, rx = sync::channel_unbounded()
+        Pool { shards: Frozen::new(Shards { puts: #[tx], gets: #[rx] }) }
+    }
+}
+
+fn main() {
+    for _ in 0..20000 {
+        let _p = Pool::make()
+    }
+    println("done")
+}
+"#,
+    ),
+    (
+        // A one-field instantiation of a generic struct in a `Result`: the
+        // carrier boxes the payload, and the box gives its `Frozen` back.
+        "generic_one_field_struct_in_a_result",
+        r#"
+use std::errors
+
+struct Inner<T> { items: Vec<T> }
+struct Holder<T> { shards: Frozen<Inner<T>> }
+
+impl<T> Holder<T> {
+    fn new() -> Holder<T> { Holder { shards: Frozen::new(Inner { items: #[] }) } }
+}
+
+fn made() -> Result<Holder<String>, errors::Error> { Ok(Holder::new()) }
+
+fn main() {
+    for _ in 0..20000 {
+        let _r = made()
+    }
+    println("done")
+}
+"#,
+    ),
+    (
+        // Each `OpenOptions` setter answers the handle with a share of its own.
+        "open_options_setters",
+        r#"
+use std::fs
+
+fn main() {
+    for _ in 0..20000 {
+        let _o = fs::OpenOptions::new().read(true).write(true).create(true)
+    }
+    println("done")
+}
+"#,
+    ),
+    (
+        // A drop type's carrier field read out and cleared, as a database
+        // takes its engine out of a folder: the field copy's share comes back.
+        "drop_type_carrier_field_taken_out",
+        r#"
+struct Engine { rows: Vec<String> }
+
+impl Drop for Engine {
+    fn drop(&mut self) -> () {}
+}
+
+struct Folder { eng: Option<Frozen<Engine>> }
+
+impl Drop for Folder {
+    fn drop(&mut self) -> () {}
+}
+
+fn take(mut folder: Folder) -> Option<Engine> {
+    let current = match folder.eng {
+        Some(e) => e
+        None => return None
+    }
+    folder.eng = None
+    Some(current.get())
+}
+
+fn main() {
+    for i in 0..20000 {
+        let f = Folder { eng: Some(Frozen::new(Engine { rows: #[f"r{i}"] })) }
+        let _ = take(f)
+    }
+    println("done")
+}
+"#,
+    ),
+    (
+        // `and_then` lends the payload of a carrier read out of a field: the
+        // field copy's share is given back at the call.
+        "and_then_on_a_field_carrier",
+        r#"
+use std::sync::MutexCell
+
+struct St { user: Option<String> = None }
+struct Ctx { state: Option<MutexCell<St>> = None }
+
+impl Ctx {
+    fn user(&self) -> Option<String> { self.state.and_then(|s| s.with(|st| st.user)) }
+}
+
+fn main() {
+    let mut n = 0
+    for i in 0..20000 {
+        let c = Ctx { state: Some(MutexCell::new(St { user: Some(f"u{i}") })) }
+        if c.user().is_some() { n += 1 }
+    }
+    println(f"{n}")
+}
+"#,
+    ),
+    (
+        // The payload of a scope-bound carrier copied into a binding: each
+        // holds a share of its own and gives it back.
+        "scope_bound_payload_copied_to_a_binding",
+        r#"
+struct Engine { rows: Vec<String> }
+
+impl Drop for Engine {
+    fn drop(&mut self) -> () {}
+}
+
+struct H { eng: Option<Frozen<Engine>> }
+
+fn bind(h: H) -> i64 {
+    match h.eng {
+        Some(e) => {
+            let kept = e
+            kept.rows.len()
+        }
+        None => 0
+    }
+}
+
+fn main() {
+    let mut total = 0
+    for i in 0..20000 {
+        total += bind(H { eng: Some(Frozen::new(Engine { rows: #[f"r{i}"] })) })
+    }
+    println(f"{total}")
 }
 "#,
     ),

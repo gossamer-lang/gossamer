@@ -1111,9 +1111,78 @@ fn lazy_pipeline_allocates_only_its_collected_vec_on_llvm() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "12\n");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("VEC ALLOC STATS: inline=2 split=1 owner=0 region=0 requested_bytes=96"),
+        stderr.contains("VEC ALLOC STATS: inline=2 split=1 owner=0 region=0 requested_bytes=112"),
         "expected the process bootstrap Vec plus the collected Vec (header and buffer), got:\n{stderr}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A loop that makes and drops `n` values of an `impl Drop` type, `n` read
+/// from the first argument.
+const DROP_VALUE_ALLOCATION_SOURCE: &str = r"use std::env
+
+struct Empty: Drop {
+    weight: i64
+
+    fn drop(&mut self) {}
+}
+
+fn main() {
+    let n = env::args()[0].to_i64().unwrap_or(0)
+    let mut total = 0
+    for _ in 0..n {
+        let e = Empty { weight: 1 }
+        total += e.weight
+    }
+    println(total)
+}
+";
+
+/// The counted-node allocations a run of `bin` with argument `n` reports.
+#[cfg(unix)]
+fn rc_heap_allocations(bin: &std::path::Path, n: u32) -> u64 {
+    let out = Command::new(bin)
+        .arg(n.to_string())
+        .env("GOS_RC_ALLOC_STATS", "1")
+        .output()
+        .expect("run allocation fixture");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{n}\n"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    stderr
+        .split("RC ALLOC STATS: heap=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("no RC allocation count in:\n{stderr}"))
+}
+
+#[test]
+// The count is Unix-only exit telemetry, as in the lazy-pipeline test above.
+#[cfg(unix)]
+fn a_drop_type_value_is_one_allocation_on_both_native_builds() {
+    let dir = env::temp_dir().join(format!("gos-drop-value-allocs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create project dir");
+    std::fs::write(
+        dir.join("project.toml"),
+        "[project]\nid = \"example.com/drop-value-allocs\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write manifest");
+    std::fs::write(dir.join("main.gos"), DROP_VALUE_ALLOCATION_SOURCE).expect("write source");
+    for (flags, profile) in [(&[][..], "debug"), (&["--release"][..], "release")] {
+        let build = Command::new(gos_bin())
+            .arg("build")
+            .args(flags)
+            .arg(&dir)
+            .output()
+            .expect("build allocation fixture");
+        assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+        let bin = dir.join("target").join(profile).join("drop-value-allocs");
+        // The difference leaves out what the program allocates whatever `n` is.
+        let per_thousand = rc_heap_allocations(&bin, 2000) - rc_heap_allocations(&bin, 1000);
+        assert_eq!(per_thousand, 1000, "{profile}: counted allocations per 1000 drop values");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

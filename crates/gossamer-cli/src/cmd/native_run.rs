@@ -119,16 +119,7 @@ fn build_before_run(entry: &Path, dir: &Path) -> Result<()> {
 /// compile-time capabilities this command was given, building for a run.
 fn build_command(entry: &Path, dir: &Path, release: bool) -> Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);
-    let request = crate::paths::feature_request();
-    if !request.features.is_empty() {
-        command.arg("--features").arg(request.features.join(","));
-    }
-    if request.no_default {
-        command.arg("--no-default-features");
-    }
-    if let Some(level) = crate::comptime_fold::command_line_flag() {
-        command.arg("--comptime-io").arg(level);
-    }
+    crate::paths::forward_program_flags(&mut command);
     command.arg("build");
     if release {
         command.arg("--release");

@@ -1,0 +1,32 @@
+// Temporaries of a type with `impl Drop` are dropped when their statement ends.
+//
+//     println(f"{v.contains(Res { id: 3 })} {v.contains(Res { id: 9 })}")
+//
+// Both temporaries live until the `println` statement ends, even though each
+// is last used before the print runs, and even when a call made later in the
+// same statement has statements of its own. They drop newest first.
+
+struct Res {
+    id: i64
+}
+
+impl Drop for Res {
+    fn drop(&mut self) { println(f"drop {self.id}") }
+}
+
+fn has(xs: Vec<Res>, r: Res) -> bool {
+    let n = xs.len()
+    n > 0 && r.id > 0
+}
+
+fn id_of(r: Res) -> i64 { r.id }
+
+fn main() {
+    let v = #[Res { id: 1 }]
+    println(f"a {v.contains(Res { id: 3 })} {v.contains(Res { id: 9 })} {v.contains(Res { id: 5 })}")
+    println(f"b {has(v, Res { id: 4 })} {has(v, Res { id: 6 })}")
+    println(f"c {id_of(Res { id: 7 }) + id_of(Res { id: 8 })}")
+    let total = id_of(Res { id: 10 }) + id_of(Res { id: 11 })
+    println(f"d {total}")
+    println("end")
+}

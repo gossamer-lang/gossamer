@@ -1108,7 +1108,13 @@ fn validate_test_file(file: &Path) -> Result<()> {
     }
     let generated_len = prepared.generated_len;
     let augmented = prepared.source;
-    let (check_map, check_id) = unit_source_map(file, &unit, augmented.clone(), generated_len);
+    let (check_map, check_id) = unit_source_map(
+        file,
+        &unit,
+        augmented.clone(),
+        generated_len,
+        &prepared.origins,
+    );
     let _ = load_and_check_with_sf(&augmented, check_id, &check_map, prepared.program)?;
     Ok(())
 }
@@ -1120,10 +1126,11 @@ pub(crate) fn unit_source_map(
     unit: &crate::paths::EntryUnit,
     source: String,
     generated_len: usize,
+    origins: &[gossamer_pkg::bundle::BundledSpan],
 ) -> (gossamer_lex::SourceMap, gossamer_lex::FileId) {
     let mut map = gossamer_lex::SourceMap::new();
     let file_id = map.add_file(file.to_string_lossy().into_owned(), source);
-    crate::paths::register_unit_origins(&mut map, file_id, &unit.entry, &unit.origins);
+    crate::paths::register_unit_origins(&mut map, file_id, &unit.entry, origins);
     crate::paths::register_generated_tail(&mut map, file_id, generated_len);
     (map, file_id)
 }
@@ -1208,7 +1215,13 @@ fn run_tests_filtered_inner(
     }
     let generated_len = prepared.generated_len;
     let augmented = prepared.source;
-    let (map, file_id) = unit_source_map(file, &unit, augmented.clone(), generated_len);
+    let (map, file_id) = unit_source_map(
+        file,
+        &unit,
+        augmented.clone(),
+        generated_len,
+        &prepared.origins,
+    );
     let Ok((program, _sf, tcx)) =
         load_and_check_with_sf(&augmented, file_id, &map, prepared.program)
     else {
@@ -1381,6 +1394,7 @@ fn run_tests_isolated(
             }
             let timeout = test.timeout.or(default_timeout);
             let mut command = std::process::Command::new(&executable);
+            crate::paths::forward_program_flags(&mut command);
             command
                 .args([
                     "test",
@@ -2658,6 +2672,7 @@ pub(crate) mod tier_parity {
             return Outcome::Skipped;
         };
         let mut cmd = Command::new(gos_bin());
+        crate::paths::forward_program_flags(&mut cmd);
         cmd.arg("run")
             .arg(file)
             .stdin(Stdio::null())
@@ -2737,7 +2752,9 @@ pub(crate) mod tier_parity {
         // build keeps the checking semantics, so it is the build whose
         // arithmetic the VM can be compared against at all. The release
         // pipeline has its own parity groups in `tier_parity`.
-        let build = Command::new(gos_bin())
+        let mut build = Command::new(gos_bin());
+        crate::paths::forward_program_flags(&mut build);
+        let build = build
             .arg("build")
             .arg("--out-dir")
             .arg(&scratch)

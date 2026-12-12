@@ -12,10 +12,10 @@ description = "Runtime support library linked into every Gossamer program."
 crate-type = ["staticlib", "rlib"]
 
 [features]
-# Inline Vec capacity build switches. Six words is the selected default from
-# the 0.28 workload matrix; `inline-vec-words-6` is a compatibility no-op and
-# `inline-vec-words-8` is the real opt-in so Cargo `--all-features` has one
-# deterministic capacity.
+# Inline Vec capacity build switches. Five words is the default, which keeps
+# the 40-byte header and its inline buffer in one 80-byte block;
+# `inline-vec-words-6` is a compatibility no-op and `inline-vec-words-8` is the
+# real opt-in so Cargo `--all-features` has one deterministic capacity.
 inline-vec-words-6 = []
 inline-vec-words-8 = []
 

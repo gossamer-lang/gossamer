@@ -1,3 +1,67 @@
+fn completion_label(item: &Value) -> &str {
+    match field(item, "label") {
+        Value::String(label) => label,
+        _ => "",
+    }
+}
+
+/// Rewrites a snippet-format item as plain text: its tabstops are dropped
+/// and a placeholder keeps its default text.
+fn make_plain_text_completion(item: &mut Value) {
+    let Value::Object(fields) = item else {
+        return;
+    };
+    let is_snippet =
+        matches!(fields.get("insertTextFormat"), Some(Value::Number(n)) if (*n - 2.0).abs() < 0.5);
+    if !is_snippet {
+        return;
+    }
+    fields.remove("insertTextFormat");
+    if let Some(Value::String(text)) = fields.get_mut("insertText") {
+        *text = snippet_plain_text(text);
+    }
+    if let Some(Value::Object(edit)) = fields.get_mut("textEdit")
+        && let Some(Value::String(text)) = edit.get_mut("newText")
+    {
+        *text = snippet_plain_text(text);
+    }
+}
+
+/// The text a snippet inserts once its tabstops are gone: `$1` and `${1}`
+/// vanish, `${1:value}` leaves `value`, and `\$` is a literal `$`.
+fn snippet_plain_text(snippet: &str) -> String {
+    let mut out = String::with_capacity(snippet.len());
+    let mut chars = snippet.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            '$' if chars.peek().is_some_and(char::is_ascii_digit) => {
+                while chars.next_if(char::is_ascii_digit).is_some() {}
+            }
+            '$' if chars.peek() == Some(&'{') => {
+                chars.next();
+                while chars.next_if(char::is_ascii_digit).is_some() {}
+                if chars.next_if_eq(&':').is_some() {
+                    let mut depth = 0usize;
+                    for ch in chars.by_ref() {
+                        match ch {
+                            '{' => depth += 1,
+                            '}' if depth == 0 => break,
+                            '}' => depth -= 1,
+                            _ => {}
+                        }
+                        out.push(ch);
+                    }
+                } else {
+                    chars.next_if_eq(&'}');
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn completion_item(label: &str, kind: u32) -> Value {
     let mut item = BTreeMap::new();
     item.insert("label".to_string(), Value::String(label.to_string()));
@@ -168,13 +232,23 @@ fn receiver_descriptor(doc: &DocumentAnalysis, offset: u32) -> ReceiverDescripto
     if descriptor.type_name.is_some() || !matches!(descriptor.builtin, BuiltinReceiver::Unknown) {
         return descriptor;
     }
-    checked_receiver(doc, dot_pos).unwrap_or(descriptor)
+    let root = start
+        + bytes[start..dot_pos]
+            .iter()
+            .take_while(|b| b.is_ascii_whitespace())
+            .count();
+    checked_receiver(doc, root, dot_pos).unwrap_or(descriptor)
 }
 
 /// The receiver ending just before the `.` at `dot_pos`, classified by the
 /// type the checker gave it: a local, a field, or anything else the cursor
-/// locator names, however the binding was written.
-fn checked_receiver(doc: &DocumentAnalysis, dot_pos: usize) -> Option<ReceiverDescriptor> {
+/// locator names, however the binding was written. `root` is the offset of
+/// the receiver's first byte, whose binding decides whether it may be written.
+fn checked_receiver(
+    doc: &DocumentAnalysis,
+    root: usize,
+    dot_pos: usize,
+) -> Option<ReceiverDescriptor> {
     let before = u32::try_from(dot_pos.checked_sub(1)?).ok()?;
     let expr_id = match crate::navigation::locate(&doc.sf, doc.source(), before)? {
         crate::navigation::Locate::PathExpr { expr_id, .. } => expr_id,
@@ -185,7 +259,36 @@ fn checked_receiver(doc: &DocumentAnalysis, dot_pos: usize) -> Option<ReceiverDe
         _ => return None,
     };
     let ty = doc.types.get(expr_id)?;
-    Some(classify_type_string(&render_public_ty(&doc.tcx, ty)))
+    let rendered = render_public_ty(&doc.tcx, ty);
+    let mut descriptor = classify_type_string(&rendered);
+    descriptor.writable =
+        rendered.trim_start().starts_with("&mut ") || receiver_root_is_writable(doc, root);
+    Some(descriptor)
+}
+
+/// Whether the binding a receiver expression starts from may be written:
+/// a `mut` binding, or one whose type is `&mut T`, so `xs.` and
+/// `self.items.` offer `&mut self` methods exactly when a call may use them.
+fn receiver_root_is_writable(doc: &DocumentAnalysis, root: usize) -> bool {
+    let Ok(at) = u32::try_from(root) else {
+        return false;
+    };
+    let Some(crate::navigation::Locate::PathExpr { expr_id, .. }) =
+        crate::navigation::locate(&doc.sf, doc.source(), at)
+    else {
+        return false;
+    };
+    if doc
+        .types
+        .get(expr_id)
+        .is_some_and(|ty| render_public_ty(&doc.tcx, ty).trim_start().starts_with("&mut "))
+    {
+        return true;
+    }
+    match doc.resolutions.get(expr_id) {
+        Some(Resolution::Local(node)) => doc.index.local(node).is_some_and(|b| b.mutable),
+        _ => false,
+    }
 }
 
 fn classify_receiver(doc: &DocumentAnalysis, expr: &str) -> ReceiverDescriptor {
@@ -1333,15 +1436,38 @@ const ALL_BUILTIN_METHODS: &[BuiltinMethod] = &[
 
 const INTEGER_METHODS: &[BuiltinMethod] = &[];
 
-fn builtin_methods_for(receiver: &ReceiverDescriptor) -> Vec<&'static BuiltinMethod> {
-    let methods: Vec<_> = match receiver.builtin {
+/// The name the checker's method catalog files a builtin receiver under.
+fn catalog_owner(builtin: BuiltinReceiver) -> Option<&'static str> {
+    Some(match builtin {
+        BuiltinReceiver::Vec => "Vec",
+        BuiltinReceiver::Array => "Array",
+        BuiltinReceiver::Slice => "Slice",
+        BuiltinReceiver::String => "String",
+        BuiltinReceiver::HashMap => "Map",
+        BuiltinReceiver::HashSet => "Set",
+        BuiltinReceiver::BTreeSet => "BTreeSet",
+        BuiltinReceiver::VecDeque => "Deque",
+        BuiltinReceiver::VecQueue => "Queue",
+        BuiltinReceiver::VecStack => "Stack",
+        BuiltinReceiver::MaxHeap => "MaxHeap",
+        BuiltinReceiver::MinHeap => "MinHeap",
+        BuiltinReceiver::Iterator => "Iterator",
+        BuiltinReceiver::Option => "Option",
+        BuiltinReceiver::Result => "Result",
+        BuiltinReceiver::Integer | BuiltinReceiver::Unknown => return None,
+    })
+}
+
+/// Signatures, docs, and snippets for the builtin methods that have them.
+/// Which methods a receiver offers comes from the checker's catalog instead.
+fn documented_methods(builtin: BuiltinReceiver) -> Vec<&'static BuiltinMethod> {
+    let table: Vec<&'static BuiltinMethod> = match builtin {
         BuiltinReceiver::Integer => INTEGER_METHODS.iter().collect(),
         BuiltinReceiver::Vec => VEC_METHODS.iter().chain(ARRAY_SLICE_METHODS).collect(),
         BuiltinReceiver::Array | BuiltinReceiver::Slice => ARRAY_SLICE_METHODS.iter().collect(),
         BuiltinReceiver::String => STRING_METHODS.iter().collect(),
         BuiltinReceiver::HashMap => HASHMAP_METHODS.iter().collect(),
-        BuiltinReceiver::HashSet => HASHSET_METHODS.iter().collect(),
-        BuiltinReceiver::BTreeSet => HASHSET_METHODS.iter().collect(),
+        BuiltinReceiver::HashSet | BuiltinReceiver::BTreeSet => HASHSET_METHODS.iter().collect(),
         BuiltinReceiver::VecDeque => VECDEQUE_METHODS.iter().collect(),
         BuiltinReceiver::VecQueue | BuiltinReceiver::VecStack => {
             VEC_QUEUE_STACK_METHODS.iter().collect()
@@ -1352,10 +1478,41 @@ fn builtin_methods_for(receiver: &ReceiverDescriptor) -> Vec<&'static BuiltinMet
         BuiltinReceiver::Result => RESULT_METHODS.iter().collect(),
         BuiltinReceiver::Unknown => Vec::new(),
     };
-    methods
+    table.into_iter().chain(ALL_BUILTIN_METHODS).collect()
+}
+
+/// A completion item for every method the receiver's type answers, minus the
+/// in-place ones when the receiver may not be written.
+fn builtin_method_items(receiver: &ReceiverDescriptor, prefix: &str) -> Vec<(String, Value)> {
+    let Some(names) = catalog_owner(receiver.builtin).and_then(gossamer_types::builtin_method_names)
+    else {
+        return Vec::new();
+    };
+    let documented = documented_methods(receiver.builtin);
+    names
         .into_iter()
-        .filter(|method| receiver.writable || !method.signature.contains("&mut self"))
+        .filter(|name| name.starts_with(prefix))
+        .filter(|name| receiver.writable || !gossamer_types::is_mutating_method_name(name))
+        .map(|name| {
+            let item = documented
+                .iter()
+                .find(|method| method.name == name)
+                .map_or_else(
+                    || undocumented_method_item(name),
+                    |method| method_completion_item(method),
+                );
+            (name.to_string(), item)
+        })
         .collect()
+}
+
+fn undocumented_method_item(name: &str) -> Value {
+    let mut item = BTreeMap::new();
+    item.insert("label".to_string(), Value::String(name.to_string()));
+    item.insert("kind".to_string(), Value::Number(2.0)); // Method
+    item.insert("insertText".to_string(), Value::String(format!("{name}($0)")));
+    item.insert("insertTextFormat".to_string(), Value::Number(2.0));
+    Value::Object(item)
 }
 
 fn method_completion_item(method: &BuiltinMethod) -> Value {

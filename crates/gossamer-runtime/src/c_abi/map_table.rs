@@ -26,6 +26,9 @@ pub(crate) enum TableOrder {
     /// The order the key type writes for itself, reached through its own
     /// `cmp`. The key's stored bytes are the slots that comparator reads.
     User(UserCmp),
+    /// An aggregate key holding a value of a type with `impl Drop`, stored as
+    /// its own slots and ordered by their content under its slot descriptor.
+    Held(Box<[u8]>),
 }
 
 /// A key an ordered table can compare under a [`TableOrder`].
@@ -52,6 +55,9 @@ impl TableKey for ByteKeyRef {
             // SAFETY: a user-ordered map stores the slots its key type's own
             // `cmp` reads, so the comparator is called on what it expects.
             TableOrder::User(cmp) => unsafe { cmp.order(self.as_slice(), other.as_slice()) },
+            TableOrder::Held(desc) => {
+                crate::c_abi::map::held_key_cmp(self.as_slice(), other.as_slice(), desc)
+            }
             _ => self.as_slice().cmp(other.as_slice()),
         }
     }
@@ -137,7 +143,7 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
     /// Whether the keys are the slots a user comparator reads, which the
     /// table owns a share of each counted word of.
     pub(crate) fn keys_own_slots(&self) -> bool {
-        matches!(self, Self::Tree(o) if matches!(o.1, TableOrder::User(_)))
+        matches!(self, Self::Tree(o) if matches!(o.1, TableOrder::User(_) | TableOrder::Held(_)))
     }
 
     /// Whether traversal already yields key order.

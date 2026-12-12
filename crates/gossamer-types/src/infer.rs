@@ -399,9 +399,7 @@ impl InferCtxt {
         if tcx.ty_contains_param(base) || matches!(tcx.kind_of(base), TyKind::Var(_)) {
             return resolved;
         }
-        crate::printer::impl_owner_name(tcx, base)
-            .and_then(|owner| tcx.impl_assoc_type(&owner, &name, base))
-            .unwrap_or(resolved)
+        tcx.impl_assoc_type(&name, base).unwrap_or(resolved)
     }
 
     /// Unifies two types, mutating the substitution table on success.

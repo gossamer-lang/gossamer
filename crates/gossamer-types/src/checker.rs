@@ -220,6 +220,27 @@ struct TraitFnSelfSig {
     sig: FnSig,
 }
 
+/// The functions of the built-in traits a bounded type parameter reaches as
+/// `T::name`, with the trait's `Self` as parameter 0, as a declared trait's
+/// are recorded when its declaration is checked. `Default::default` is the one
+/// such function without a receiver.
+fn builtin_trait_fn_self_sigs(tcx: &mut TyCtxt) -> HashMap<(String, String), TraitFnSelfSig> {
+    let self_ty = tcx.intern(TyKind::Param {
+        idx: crate::ParamIdx(0),
+        name: "Self".into(),
+    });
+    HashMap::from([(
+        ("Default".into(), "default".into()),
+        TraitFnSelfSig {
+            receiver: None,
+            sig: FnSig {
+                inputs: Vec::new(),
+                output: self_ty,
+            },
+        },
+    )])
+}
+
 /// Signature of a method on a concrete user type whose own type parameters
 /// reach its return. Parameter and return types carry those parameters as
 /// rigid `Param` slots, indexed from zero.
@@ -570,8 +591,12 @@ const RESULT_METHODS: &[&str] = &[
     "expect_err",
     "map",
     "map_err",
+    "map_or",
+    "map_or_else",
     "and_then",
     "or_else",
+    "is_ok_and",
+    "is_err_and",
 ];
 
 /// The `Option<T>` method surface.
@@ -592,6 +617,10 @@ const OPTION_METHODS: &[&str] = &[
     "ok_or_else",
     "flatten",
     "iter",
+    "map_or",
+    "map_or_else",
+    "is_some_and",
+    "is_none_or",
 ];
 
 /// Where a combinator's data argument sits in the call as written.
@@ -795,6 +824,10 @@ struct TypeChecker<'a> {
     /// Source name of the `impl` block's self type, used to resolve a
     /// `Self::Item` projection against the impl that supplies `Item`.
     current_self_ty_name: Option<String>,
+    /// The associated types and constants the `impl` being checked supplies,
+    /// by name. `Self::Item` inside an impl is that impl's own, whichever
+    /// other package names a type the same way.
+    current_impl_assoc: ImplAssoc,
     /// Name of the `trait` declaration currently being checked. A
     /// `Self::Item` written in a trait method signature resolves through
     /// this trait rather than through a concrete self type.
@@ -1445,6 +1478,7 @@ impl<'a> TypeChecker<'a> {
     #[allow(clippy::too_many_lines)]
     fn new(tcx: &'a mut TyCtxt, resolutions: &'a Resolutions) -> Self {
         let checker_struct_fields = stdlib_struct_fields(tcx);
+        let trait_fn_self_sigs = builtin_trait_fn_self_sigs(tcx);
         Self {
             tcx,
             infer: InferCtxt::new(),
@@ -1462,6 +1496,7 @@ impl<'a> TypeChecker<'a> {
             current_impl_generics: None,
             current_impl_where: gossamer_ast::WhereClause::default(),
             current_self_ty_name: None,
+            current_impl_assoc: ImplAssoc::default(),
             current_trait_name: None,
             current_assoc_bindings: HashMap::new(),
             assoc_expanding: std::collections::HashSet::new(),
@@ -1502,7 +1537,7 @@ impl<'a> TypeChecker<'a> {
             generic_method_ret_types: HashMap::new(),
             generic_method_param_types: HashMap::new(),
             own_generic_method_sigs: HashMap::new(),
-            trait_fn_self_sigs: HashMap::new(),
+            trait_fn_self_sigs,
             method_arities: HashMap::new(),
             inherent_method_requires_mut: HashMap::new(),
             trait_impl_method_requires_mut: HashMap::new(),
@@ -1742,6 +1777,9 @@ impl<'a> TypeChecker<'a> {
         }
         merge_where_predicates(&outer.params, 0, outer_where, &mut bounds);
         merge_where_predicates(&inner.params, outer.params.len(), inner_where, &mut bounds);
+        // A method's `where` may bound its impl's parameters too
+        // (`fn names(&self) -> .. where T: Reflect`).
+        merge_where_predicates(&outer.params, 0, inner_where, &mut bounds);
         bounds
     }
 
@@ -2767,6 +2805,14 @@ impl<'a> TypeChecker<'a> {
     /// built-in name (`Clone`, `Debug`, `Ord`, ...) names behaviour the
     /// language derives automatically and so is always satisfied.
     fn bound_is_satisfied(&self, bound: &str, ty_name: &str) -> bool {
+        // A `Default` bound holds for a type that answers `T::default()`: a
+        // user type that derives or writes one, or whose every field declares
+        // a default. A built-in type spells its zero as a literal instead.
+        if bound == "Default" && !self.declared_trait_names.contains(bound) {
+            return self
+                .method_homes
+                .contains_key(&(ty_name.to_string(), "default".to_string()));
+        }
         // An order is a choice a type declares, so an `Ord` bound holds for a
         // user type only once it derives or writes one.
         if matches!(bound, "Ord" | "PartialOrd")
@@ -5724,10 +5770,10 @@ use method_catalog::{
     builtin_type_constructors, core_type_own_method_names, is_string_method,
 };
 pub use method_catalog::{
-    core_type_accepts_method, core_type_declares_method, is_array_sequence_method,
-    is_btree_map_method, is_btree_set_method, is_collection_traversal_method,
-    is_free_call_only_traversal, is_iterator_method, is_map_method, is_set_method,
-    is_slice_sequence_method, is_tuple_method, is_tuple_rejected_method,
+    builtin_method_names, core_type_accepts_method, core_type_declares_method,
+    is_array_sequence_method, is_btree_map_method, is_btree_set_method,
+    is_collection_traversal_method, is_free_call_only_traversal, is_iterator_method, is_map_method,
+    is_set_method, is_slice_sequence_method, is_tuple_method, is_tuple_rejected_method,
     is_vec_only_sequence_method, iterator_adapter_is_lazy, iterator_receiver_accepts_method,
 };
 
@@ -5797,5 +5843,41 @@ mod string_method_tests {
     #[test]
     fn strings_join_stays_vec_only() {
         assert!(!is_string_method("join"));
+    }
+}
+
+/// The associated types and constants one `impl` block supplies.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ImplAssoc {
+    types: HashMap<String, gossamer_ast::Type>,
+    consts: HashMap<String, gossamer_ast::Type>,
+}
+
+impl ImplAssoc {
+    /// The items `decl` supplies.
+    pub(crate) fn of(decl: &gossamer_ast::ImplDecl) -> Self {
+        let mut out = Self::default();
+        for item in &decl.items {
+            match item {
+                gossamer_ast::ImplItem::Type { name, ty, .. } => {
+                    out.types.insert(name.name.clone(), ty.clone());
+                }
+                gossamer_ast::ImplItem::Const { name, ty, .. } => {
+                    out.consts.insert(name.name.clone(), ty.clone());
+                }
+                gossamer_ast::ImplItem::Fn(_) => {}
+            }
+        }
+        out
+    }
+
+    /// The associated type `name` this impl supplies.
+    pub(crate) fn ty(&self, name: &str) -> Option<&gossamer_ast::Type> {
+        self.types.get(name)
+    }
+
+    /// The type of the associated constant `name` this impl supplies.
+    pub(crate) fn const_ty(&self, name: &str) -> Option<&gossamer_ast::Type> {
+        self.consts.get(name)
     }
 }

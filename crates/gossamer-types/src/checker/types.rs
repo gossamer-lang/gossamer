@@ -931,6 +931,9 @@ impl TypeChecker<'_> {
         {
             return self.type_from_ast(&bound_ty);
         }
+        if is_self && let Some(ast_ty) = self.current_impl_assoc.ty(name).cloned() {
+            return self.type_from_ast(&ast_ty);
+        }
         let concrete_base = if is_self {
             self.current_self_ty_name.clone()
         } else if is_param {
@@ -1043,6 +1046,9 @@ impl TypeChecker<'_> {
         let name = path.segments.last()?.name.name.clone();
         let is_param = self.current_generic_scope.contains_key(&base);
         let is_self = base == "Self";
+        if is_self && let Some(ast_ty) = self.current_impl_assoc.const_ty(&name).cloned() {
+            return Some(self.type_from_ast(&ast_ty));
+        }
         let concrete_base = if is_self {
             self.current_self_ty_name.clone()
         } else if is_param {

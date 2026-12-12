@@ -1661,6 +1661,12 @@ a stored key. Float keys compare by IEEE total order, unlike Rust, which
 has no float keys: `-0.0` and `0.0` are two keys, a NaN key finds itself, and
 a `BTreeMap` orders negatives, `-0.0`, `0.0`, positives, then NaN.
 
+Maps and sets key a struct with `impl Drop` by its fields and hold a
+reference to it, like Rust's `Rc<T>`. Its `drop` runs when the last reference
+goes, such as when you remove the key or drop the container. If you change a
+key's fields through another reference after inserting it, the container may
+not find it again.
+
 A key type with a hand-written `impl PartialEq` is `GT0138` where the
 container would never call that `eq`: a `Map` or `Set` hashes and compares
 keys structurally, and a `BTreeMap` / `BTreeSet` seats them by `cmp`, which is
@@ -2880,8 +2886,8 @@ and runtime containers, drop-pass reclamation for value aggregates,
 weak references, an on-demand cycle collector
 (`runtime::collect_cycles()`), and `arena { }` regions. Cycle collection is
 Experimental: the compiled runtime collects thread-local RC graphs, while the
-bytecode VM currently has no cycle collector, so the memory a cycle holds
-differs by tier. No program observes the difference through a `Weak<T>`:
+bytecode VM collects only cycles of values of types with `impl Drop`, so the
+memory any other cycle holds differs by tier. No program observes the difference through a `Weak<T>`:
 see the weak-reference rule below.
 There is no tracing collector: no pacer, no write barrier, and no GC
 pause.
@@ -2911,8 +2917,9 @@ Memory is reclaimed deterministically, without a tracing collector:
 - **Cycle collection.** On the compiled tiers, thread-local reference cycles
   are reclaimed on demand by `runtime::collect_cycles()` (Bacon-Rajan trial
   deletion). Values shared across goroutines are excluded from this pass and
-  their cycles must be broken with `Weak<T>`. The bytecode VM currently treats
-  `runtime::collect_cycles()` as a no-op. This entire collection surface is
+  their cycles must be broken with `Weak<T>`. The bytecode VM reclaims only
+  cycles of values of types with `impl Drop`, and drops them as the compiled
+  tiers do. This entire collection surface is
   Experimental; no background collector runs. A closure's captures are not
   traced by it either, so a closure stored in a value it captures is never
   freed on any tier: capture that value weakly (`[weak o] || ..`, §3.5).
@@ -3065,12 +3072,16 @@ The timing is defined at statement granularity, the same on every tier:
 - A cleanup runs when the statement that released the last reference ends.
   A value such a statement discards (`let _ = e`, or `e;`) is released at
   the end of that statement, and so is a temporary scrutinee once its
-  `match` ends.
+  `match` ends. When one statement releases several values, their cleanups
+  run newest first, as Rust drops a statement's temporaries:
+  `f(Res { id: 3 }, Res { id: 9 })` drops 9, then 3.
 - A panic in a cleanup or in `drop` ends the program with its report
   (exit 101), and `process::exit` in one ends the process with its code.
-  Values caught in a reference cycle run `drop` when the cycle collector
-  reclaims them, in no defined order; a value still alive when the process
-  ends does not run `drop`.
+  Values that only a reference cycle of their own holds run `drop` when
+  `runtime::collect_cycles()` reclaims the cycle, on every tier: each in the
+  order the values were made, before the statement that collects ends, and
+  each `drop` still reads every field, other members of the cycle included.
+  A value still alive when the process ends does not run `drop`.
 
 ```gossamer
 use std::fs
@@ -3886,10 +3897,12 @@ differences have a Stable contract.
   codes one of them through a typed serde turbofish (`json::decode::<T>`,
   `json::encode::<T>`, `json::from_value::<T>`, and the YAML and TOML forms),
   or calls another such function with one, is specialised per call site:
-  each call names every type in order (`decode::<User>(text)`,
-  `convert::<Order, Receipt>(text, f)`, in any module or package) and runs a
-  copy made for that list of types. A call without the turbofish is
-  GR0023.
+  each call names its types in order (`decode::<User>(text)`,
+  `convert::<Order, Receipt>(text, f)`, in any module or package), at least
+  up to the last one the body codes, and runs a copy made for that list of
+  types; the parameters after it stay generic in the copy and are inferred
+  from the arguments (`one::<User>(&mut db)` for `fn one<T, D>(db: &mut
+  Db<D>)`). A call without the turbofish is GR0023.
 - YAML and TOML: `yaml::parse` / `toml::parse` answer a `json::Value`,
   `yaml::encode` / `toml::encode` write one, `yaml::parse_all` /
   `yaml::encode_all` read and write a multi-document stream, and
@@ -4517,7 +4530,11 @@ struct's positions, or an enum's variants and payloads, with the arguments
 substituted in for a generic instantiation - so a `comptime fn` can
 generate per-type code. A type with nothing to reflect is `GR0012`. A free
 function whose generic parameters are all types and that reflects one of them
-is specialised per call site, each call naming every type in a turbofish; a
+is specialised per call site, each call naming in a turbofish its type
+parameters up to the last one the body reflects, the rest staying generic in
+the copy and inferred from the arguments. The copy reads the named types
+wherever the body names the parameter: in types, in static calls
+(`T::default()`), and in struct literals (`T { .. }`). A
 `comptime` region inside it folds
 into the function's one source text, so a region whose result differs between
 its instantiations is an error, while a `for` over `typeInfo::<T>()` unrolls

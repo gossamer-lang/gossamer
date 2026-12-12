@@ -164,8 +164,27 @@ impl<'a> Builder<'a> {
         option_ty: Ty,
     ) -> Option<Local> {
         let span = pattern.span;
+        let carried = self.is_by_value_enum_ty(elem_ty)
+            || matches!(self.tcx.kind_of(elem_ty), gossamer_types::TyKind::Float(_));
         let value = if elem_ty == self.tcx.int_ty(gossamer_types::IntTy::I64) {
             recv_val
+        } else if carried {
+            // The word is the payload of the `Some` a receive answers, which
+            // a carrier or a float is read out of as `recv` reads it.
+            let outer_ty = self.result_repr_ty(option_ty);
+            let outer = self.fresh(outer_ty);
+            self.emit_assign(
+                Place::local(outer),
+                Rvalue::CallIntrinsic {
+                    name: "gos_rt_result_new",
+                    args: vec![
+                        Operand::Const(ConstValue::Int(0)),
+                        Operand::Copy(Place::local(recv_val)),
+                    ],
+                },
+                span,
+            );
+            self.read_carrier_payload(outer, elem_ty, span)
         } else {
             let bound = self.fresh(elem_ty);
             self.emit_assign(
@@ -1406,6 +1425,25 @@ impl<'a> Builder<'a> {
         } else if self.tcx.is_rc_managed(ty) {
             "gos_rt_rc_mark_shared"
         } else {
+            // An `Option` or `Result` is walked as the words it is, as a
+            // channel send walks it.
+            if let Some((name, Some(meta))) =
+                crate::lower::helpers::send_mark_shared_call(self.tcx, ty)
+            {
+                let unit_ty = self.tcx.unit();
+                let dest = self.fresh(unit_ty);
+                self.emit_assign(
+                    Place::local(dest),
+                    Rvalue::CallIntrinsic {
+                        name,
+                        args: vec![
+                            Operand::Copy(Place::local(value)),
+                            Operand::Const(ConstValue::Str(meta)),
+                        ],
+                    },
+                    span,
+                );
+            }
             return;
         };
         let unit_ty = self.tcx.unit();
@@ -2238,7 +2276,11 @@ impl<'a> Builder<'a> {
     /// The runtime entry and field code that write field `field` of a value
     /// of type `ty` (through references) kept as a runtime handle, or `None`
     /// for any other value. The codes follow the declared field order.
-    fn std_handle_field_setter(&self, ty: Ty, field: &str) -> Option<(&'static str, i64)> {
+    pub(crate) fn std_handle_field_setter(
+        &self,
+        ty: Ty,
+        field: &str,
+    ) -> Option<(&'static str, i64)> {
         use gossamer_types::TyKind;
         let mut ty = ty;
         while let TyKind::Ref { inner, .. } = self.tcx.kind_of(ty) {
@@ -2279,7 +2321,7 @@ impl<'a> Builder<'a> {
     /// runtime answers a copy of the handle with the field set, which is
     /// stored in place of the handle the receiver held, so a binding that
     /// shared the old handle keeps its value.
-    fn lower_std_handle_field_store(
+    pub(crate) fn lower_std_handle_field_store(
         &mut self,
         receiver: &HirExpr,
         setter: &'static str,

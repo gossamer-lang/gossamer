@@ -1,0 +1,124 @@
+// A semaphore never lets out more tokens than it holds: weight-1 acquires in
+// a burst, weighted acquires mixed with them, and tries racing for the last
+// permits. Every weighted acquire finishes, so none waits forever.
+
+use std::{errors, sync}
+
+/// Takes `weight` tokens `rounds` times, adding what it holds to `held` and
+/// noting in `over` any moment the total passed `size`.
+fn worker(sem: sync::Semaphore, held: sync::AtomicI64, over: sync::AtomicI64, size: i64, weight: i64, rounds: i64) -> i64 {
+    let mut done = 0
+    for _ in 0..rounds {
+        let permit = sem.acquire(weight)
+        let now = held.fetch_add(permit.weight()) + permit.weight()
+        if now > size { let _ = over.fetch_add(1) }
+        done += permit.weight()
+        let _ = held.fetch_sub(permit.weight())
+    }
+    done
+}
+
+fn run(sem: sync::Semaphore, size: i64, weights: Vec<i64>, rounds: i64) -> Result<(i64, i64), errors::Error> {
+    let held = sync::AtomicI64::new(0)
+    let over = sync::AtomicI64::new(0)
+    let mut total = 0
+    cohort {
+        let mut handles = #[]
+        for w in weights {
+            handles.push(spawn(|| worker(sem, held, over, size, w, rounds)))
+        }
+        for h in handles {
+            total += h.join()?
+        }
+    }?
+    Ok((total, over.load()))
+}
+
+/// Tries for one token `rounds` times, counting the tries that got one.
+fn trier(sem: sync::Semaphore, held: sync::AtomicI64, over: sync::AtomicI64, rounds: i64) -> i64 {
+    let mut got = 0
+    for _ in 0..rounds {
+        if let Some(permit) = sem.try_acquire() {
+            if held.fetch_add(1) + 1 > 2 { let _ = over.fetch_add(1) }
+            got += permit.weight()
+            let _ = held.fetch_sub(1)
+        }
+    }
+    got
+}
+
+fn tries(sem: sync::Semaphore) -> Result<(i64, i64), errors::Error> {
+    let held = sync::AtomicI64::new(0)
+    let over = sync::AtomicI64::new(0)
+    let mut got = 0
+    cohort {
+        let mut handles = #[]
+        for _ in 0..8 {
+            handles.push(spawn(|| trier(sem, held, over, 200)))
+        }
+        for h in handles {
+            got += h.join()?
+        }
+    }?
+    Ok((got, over.load()))
+}
+
+/// Waits for both tokens of a two-token semaphore while `main` holds them.
+fn wait_for_both(sem: sync::Semaphore, started: Sender<i64>) -> i64 {
+    started.send(1)
+    let permit = sem.acquire(2)
+    permit.weight()
+}
+
+fn waiting_weighted(sem: sync::Semaphore) -> Result<(), errors::Error> {
+    let started, ready = sync::channel(1)
+    cohort {
+        // Both tokens are held to the end of this block, while the waiter
+        // asks for both.
+        let waiter = {
+            let a = sem.acquire()
+            let b = sem.acquire()
+            let waiter = spawn(|| wait_for_both(sem, started))
+            let _ = ready.recv()
+            // Every token is taken and a weighted acquire may hold the
+            // turn: a try answers at once either way.
+            println(f"try one while full: {sem.try_acquire().is_some()}")
+            println(f"try two while full: {sem.try_acquire(2).is_some()}")
+            println(f"held while full: {a.weight() + b.weight()}")
+            waiter
+        }
+        println(f"weighted waiter got: {waiter.join()?}")
+    }?
+    Ok(())
+}
+
+fn main() {
+    let burst = sync::Semaphore::new(3)
+    match run(burst, 3, #[1; 40], 25) {
+        Ok((total, over)) => println(f"burst: {total} tokens, over the size {over} times")
+        Err(e) => println(f"burst failed: {e}")
+    }
+
+    let mixed = sync::Semaphore::new(4)
+    let mut weights = #[1; 10]
+    weights.push(3)
+    weights.push(3)
+    weights.push(4)
+    weights.push(2)
+    match run(mixed, 4, weights, 30) {
+        Ok((total, over)) => println(f"mixed: {total} tokens, over the size {over} times")
+        Err(e) => println(f"mixed failed: {e}")
+    }
+
+    let pair = sync::Semaphore::new(2)
+    match tries(pair) {
+        Ok((got, over)) => println(f"tries: some succeeded {got > 0}, over the size {over} times")
+        Err(e) => println(f"tries failed: {e}")
+    }
+    println(f"after the tries both tokens are back: {pair.try_acquire(2).is_some()}")
+    println(f"a try past the size: {pair.try_acquire(3).is_some()}")
+
+    let two = sync::Semaphore::new(2)
+    if let Err(e) = waiting_weighted(two) { println(f"weighted wait failed: {e}") }
+    println(f"after the weighted wait: {two.try_acquire(2).is_some()}")
+}

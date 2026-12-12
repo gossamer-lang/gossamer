@@ -3776,6 +3776,32 @@ fn builtin_operator_bound_is_enforced_against_the_impl_table() {
 }
 
 #[test]
+fn default_bound_needs_a_type_that_answers_default() {
+    let checked = run("struct Point { x: i64 }\n\
+         fn fresh<T: Default>() -> T { T::default() }\n\
+         fn main() { let _ = fresh::<Point>(); let _ = fresh::<i64>() }\n");
+    for ty_name in ["Point", "i64"] {
+        assert!(
+            checked.diagnostics.iter().any(|d| matches!(
+                &d.error,
+                TypeError::TraitBoundNotSatisfied { ty, bound } if ty == ty_name && bound == "Default"
+            )),
+            "{ty_name}: {:?}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
+fn default_bound_holds_for_a_type_that_writes_default() {
+    let checked = run("struct Seeded { seed: i64 }\n\
+         impl Default for Seeded { fn default() -> Seeded { Seeded { seed: 4 } } }\n\
+         fn fresh<T: Default>() -> T { T::default() }\n\
+         fn main() { let s = fresh::<Seeded>(); let _ = s.seed }\n");
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+}
+
+#[test]
 fn automatic_builtin_bound_stays_satisfied_without_an_impl_block() {
     let checked = run("struct Point { x: i64 }\n\
          fn show<T: Debug>(a: T) -> T { a }\n\

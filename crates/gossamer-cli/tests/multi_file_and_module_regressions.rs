@@ -2796,6 +2796,41 @@ fn write_app_project(root: &Path, deps: &str, main: &str) -> PathBuf {
     dir
 }
 
+/// A function named like an imported module leaves `module::name::<T>()` to
+/// the import when `name` reflects `T`: the call reaches the module's copy for
+/// `T`, as a call of a generic that does not reflect does.
+#[test]
+fn a_reflecting_generic_is_reached_through_a_module_named_like_a_local_function() {
+    let root = fresh_dir("dep-reflect-shadowed-module");
+    let dep = write_dep_project(
+        &root,
+        "shapes",
+        "example.com/shapes",
+        "pub fn version() -> i64 { 1 }\n",
+    );
+    fs::write(
+        dep.join("fields.gos"),
+        "pub fn count<T>() -> i64 { typeInfo::<T>().len() }\n",
+    )
+    .unwrap();
+    let app = write_app_project(
+        &root,
+        "\"example.com/shapes\" = { path = \"../shapes\" }\n",
+        "use views\n\nfn main() {\n\x20   println(f\"{views::fields()}\")\n}\n",
+    );
+    fs::write(
+        app.join("views.gos"),
+        "use shapes::fields\n\n\
+         struct Point {\n\x20   x: i64\n\x20   y: i64\n}\n\n\
+         pub fn fields() -> i64 { fields::count::<Point>() }\n",
+    )
+    .unwrap();
+    let vm = project_run_vm(&app);
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(vm.2, Some(0), "stderr: {}", vm.1);
+    assert_eq!(vm.0.trim(), "2");
+}
+
 /// A variant a dependency's enum does not declare is a check error however
 /// the enum is reached: imported, through a type alias, or by its full path.
 #[test]
@@ -4301,6 +4336,36 @@ fn a_project_alias_roots_a_submodule_import() {
         check.1
     );
     assert_eq!(vm.0, "localhost\n", "vm stdout");
+}
+
+#[test]
+fn a_struct_literal_names_its_type_through_a_project_alias() {
+    // `alias::Base { .. }` under `use "id" as alias` builds the dependency's
+    // own type on every tier, alone and inside another package's generic.
+    let (app, root) = write_package_pair(
+        "alias-struct",
+        "example.com/the-drv",
+        &[(
+            "src/lib.gos",
+            "pub struct Base { pub at: i64 }\n\n\
+             pub struct Pair<T> { pub left: T, pub right: T }\n",
+        )],
+        "example.com/aliasstruct",
+        &[(
+            "src/main.gos",
+            "use \"example.com/the-drv\" as d\n\n\
+             fn main() {\n\
+             \x20   let b = d::Base { at: 3 }\n\
+             \x20   let p = d::Pair { left: d::Base { at: 4 }, right: b }\n\
+             \x20   println(\"{} {}\", p.left.at, p.right.at)\n\
+             }\n",
+        )],
+    );
+    let vm = project_run_vm(&app);
+    let native = project_build_run(&app, "aliasstruct");
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(vm.0, "4 3\n", "vm stdout: {}", vm.1);
+    assert_eq!(native.0, vm.0, "tier parity: {}", native.1);
 }
 
 #[test]

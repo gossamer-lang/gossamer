@@ -1637,6 +1637,30 @@ fn select_arm_is_ready(kind: u8, accepts: i64, chan: &GosChan) -> bool {
     }
 }
 
+/// Passes on the wakes a select used up without taking from their channels.
+///
+/// A send or a consume wakes one parked waiter of the channel. When that
+/// waiter is a select which then takes another arm, the value or room it was
+/// woken for is still there, and the channel's other waiters stay parked.
+/// Each arm but `chosen` that is still ready wakes one waiter of its channel.
+fn pass_on_wakes(arms: &[(u8, *mut GosChan, i64)], chosen: usize) {
+    for (index, (kind, c, v)) in arms.iter().enumerate() {
+        if index == chosen || c.is_null() {
+            continue;
+        }
+        // SAFETY: a non-null arm channel is live for the select (C-ABI contract).
+        let chan = unsafe { &**c };
+        if !select_arm_is_ready(*kind, *v, chan) {
+            continue;
+        }
+        match kind {
+            0 => wake_one_recv(chan),
+            1 => wake_send_after_consume(chan, ANY_SEND),
+            _ => {}
+        }
+    }
+}
+
 /// Polls the registered arms in pseudo-random order, parking the goroutine until one
 /// is ready when there is no default arm. Returns the chosen arm's source
 /// index (the default arm's index when nothing else is ready), or -1 on a null
@@ -1669,6 +1693,9 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
             })
             .collect();
         let default_index = arms.iter().position(|(k, _, _)| *k == 2);
+        // Set once the goroutine has parked: a wake may have been meant for an
+        // arm this select then does not take.
+        let mut woken = false;
         loop {
             for i in select_shuffle_indices(arms.len()) {
                 let (kind, c, v) = arms[i];
@@ -1691,6 +1718,9 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
                             wake_send_after_consume(chan, consumed_id);
                             builder.last_value = tmp;
                             builder.last_closed = false;
+                            if woken {
+                                pass_on_wakes(&arms, i);
+                            }
                             return i as i64;
                         }
                     }
@@ -1703,6 +1733,9 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
                         drop(guard);
                         builder.last_value = 0;
                         builder.last_closed = true;
+                        if woken {
+                            pass_on_wakes(&arms, i);
+                        }
                         return i as i64;
                     }
                 } else if kind == 1 {
@@ -1714,6 +1747,9 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
                     // element width of bytes the builder keeps.
                     if unsafe { gos_rt_chan_try_send(c, v as usize as *const u8) } == 1 {
                         builder.sent = Some(i);
+                        if woken {
+                            pass_on_wakes(&arms, i);
+                        }
                         return i as i64;
                     }
                 }
@@ -1737,6 +1773,9 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
             {
                 builder.last_value = 0;
                 builder.last_closed = true;
+                if woken {
+                    pass_on_wakes(&arms, index);
+                }
                 return index as i64;
             }
             // Nothing ready, no default: block until a channel changes, then
@@ -1781,6 +1820,7 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
                         crate::sched_global::unpark(parker.gid);
                     }
                 });
+                woken = true;
                 if let Some(gid) = parked_as {
                     super::cohort::deregister_waiter(cohort_wait, gid);
                     for (kind, c, _) in &arms {

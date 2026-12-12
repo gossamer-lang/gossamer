@@ -52,6 +52,22 @@ pub(crate) fn release_scope_bound_bindings(body: &mut Body, tcx: &gossamer_types
             }
         }
     }
+    // A store into a carrier field gives back the slot's previous payload; at
+    // the binding's end the aggregate's `release_children` gives back every
+    // guarded slot, that field's included, so the store's release is not part
+    // of the binding's own.
+    for list in releases.values_mut() {
+        let whole_children = list.iter().any(|rvalue| {
+            matches!(rvalue, Rvalue::CallIntrinsic { name: "gos_rt_aggr_release_children", args }
+                if matches!(args.first(), Some(Operand::Copy(place)) if place.projection.is_empty()))
+        });
+        if whole_children {
+            list.retain(|rvalue| {
+                !matches!(rvalue, Rvalue::CallIntrinsic { name: "gos_rt_option_slot_release", args }
+                    if matches!(args.first(), Some(Operand::Copy(place)) if !place.projection.is_empty()))
+            });
+        }
+    }
     let mut entry_empties: Vec<(Place, Rvalue)> = Vec::new();
     if let Some(entry) = body.blocks.first() {
         for stmt in &entry.stmts {
@@ -87,12 +103,32 @@ pub(crate) fn release_scope_bound_bindings(body: &mut Body, tcx: &gossamer_types
                 .or_insert(source);
         }
     }
+    // A table aliases its source. A counted value (a drop type's box and
+    // guard) bound from a temporary takes the temporary's place, so its scope
+    // ends the temporary's share; one bound from a named binding shares that
+    // binding's share, which the binding gives back at its own scope's end.
+    let is_table = |local: Local| {
+        const HASH_SET_DEF_LOCAL: u32 = u32::MAX - 7;
+        const BTREE_SET_DEF_LOCAL: u32 = u32::MAX - 18;
+        match tcx.kind_of(body.locals[local.0 as usize].ty) {
+            gossamer_types::TyKind::HashMap { .. } => true,
+            gossamer_types::TyKind::Adt { def, .. } => {
+                matches!(def.local, HASH_SET_DEF_LOCAL | BTREE_SET_DEF_LOCAL)
+            }
+            _ => false,
+        }
+    };
     let owner_of = |mut local: Local| {
+        let table = is_table(local);
         for _ in 0..8 {
             if releases.contains_key(&local) {
                 return Some(local);
             }
-            local = sources.get(&local).copied().flatten()?;
+            let source = sources.get(&local).copied().flatten()?;
+            if !table && body.locals[source.0 as usize].debug_name.is_some() {
+                return None;
+            }
+            local = source;
         }
         None
     };

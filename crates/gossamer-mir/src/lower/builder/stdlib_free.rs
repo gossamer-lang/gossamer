@@ -63,6 +63,18 @@ impl<'a> Builder<'a> {
     /// message. The message is built with `__concat`, which formats scalars
     /// and Strings; an aggregate has no Display form there, so those keep the
     /// bare heading rather than failing the build.
+    /// Whether copying a value of `ty` into a local adds a reference to what
+    /// it points at.
+    fn copy_adds_reference(&self, ty: Ty) -> bool {
+        self.tcx.is_rc_managed(ty)
+            || self.tcx.is_two_word_value(ty)
+            || match self.tcx.kind_of(ty) {
+                TyKind::Tuple(_) => true,
+                TyKind::Adt { def, .. } => self.tcx.struct_field_tys(*def).is_some(),
+                _ => false,
+            }
+    }
+
     fn assert_operand_renders(&self, hir_ty: gossamer_types::Ty, local: Local) -> bool {
         use gossamer_types::TyKind;
         let renders = |this: &Self, t: gossamer_types::Ty| {
@@ -1030,6 +1042,13 @@ impl<'a> Builder<'a> {
             "runtime::Guard::new" | "Guard::new" | "std::runtime::Guard::new"
         ) && let [cleanup] = args
         {
+            // A closure written as the argument is held by nothing else, so
+            // its environment can be the guard itself.
+            let owned = matches!(
+                cleanup.kind,
+                gossamer_hir::HirExprKind::Closure { .. }
+                    | gossamer_hir::HirExprKind::LiftedClosure { .. }
+            );
             let raw = self.lower_expr(cleanup)?;
             let unit = self.tcx.unit();
             let fn_ty = self.tcx.intern(TyKind::FnTrait(gossamer_types::FnSig {
@@ -1040,8 +1059,13 @@ impl<'a> Builder<'a> {
             let guard_ty = self.sync_handle_ty(49);
             let guard = self.fresh(guard_ty);
             let next = self.new_block(span);
+            let entry = if owned {
+                "gos_rt_runtime_guard_new_owned"
+            } else {
+                "gos_rt_runtime_guard_new"
+            };
             self.terminate(Terminator::Call {
-                callee: Operand::Const(ConstValue::Str("gos_rt_runtime_guard_new".to_string())),
+                callee: Operand::Const(ConstValue::Str(entry.to_string())),
                 args: vec![Operand::Copy(Place::local(env))],
                 destination: Place::local(guard),
                 target: Some(next),
@@ -1141,7 +1165,16 @@ impl<'a> Builder<'a> {
                     let ty = self.locals[local.0 as usize].ty;
                     let held_by_value = match self.tcx.kind_of(ty) {
                         TyKind::Tuple(_) | TyKind::Vec(_) => true,
+                        // An array literal is read by the call it is handed to
+                        // (`Map::from([..])`), which takes its own shares.
+                        TyKind::Array { .. } => !handed_on.contains(local),
                         _ if self.tcx.is_two_word_value(ty) => !handed_on.contains(local),
+                        // A map, a set, or a deque has no count of its own, so
+                        // its temporary is given back here, as an inline
+                        // value is, unless it handed the table on.
+                        _ if self.map_or_set_clone_symbol(ty).is_some() => {
+                            !handed_on.contains(local)
+                        }
                         TyKind::Adt { def, .. } => self.tcx.struct_field_tys(*def).is_some(),
                         _ => false,
                     };
@@ -1152,7 +1185,8 @@ impl<'a> Builder<'a> {
                 })
                 .collect();
             self.given_back_temps.extend(temps.iter().copied());
-            for temp in temps {
+            // Newest first, as Rust drops a statement's temporaries.
+            for temp in temps.into_iter().rev() {
                 let unit = self.tcx.unit();
                 let out = self.fresh(unit);
                 self.emit_assign(
@@ -1176,9 +1210,20 @@ impl<'a> Builder<'a> {
             );
             return Some(out);
         }
-        // A scope-bound binding's release: a marker the last drop pass turns
-        // into the binding's release, once every other release is placed.
-        if joined == "__gos_release_binding"
+        // `{ let v = make(); v }` copies `v` out before the block's defers
+        // run. Copying a struct, tuple, `Option`, `Result`, or counted value
+        // adds a reference, so `v` is released here. A Vec or Map copy is the
+        // same handle with no new reference, so `v` is left alone.
+        if joined == "__gos_release_answered"
+            && let [released] = args
+            && !self.copy_adds_reference(released.ty)
+        {
+            let unit = self.tcx.unit();
+            return Some(self.fresh(unit));
+        }
+        // Marks where a scope-bound binding is released. The last drop pass
+        // turns the mark into the release.
+        if (joined == "__gos_release_binding" || joined == "__gos_release_answered")
             && let [released] = args
         {
             let value = self.lower_expr(released)?;
@@ -2258,7 +2303,10 @@ impl<'a> Builder<'a> {
             "netip::is_unspecified" => ("gos_rt_netip_is_unspecified", self.tcx.bool_ty()),
             "netip::is_multicast" => ("gos_rt_netip_is_multicast", self.tcx.bool_ty()),
             "netip::is_private" => ("gos_rt_netip_is_private", self.tcx.bool_ty()),
-            "netip::normalize" => ("gos_rt_netip_normalize", self.tcx.string_ty()),
+            "netip::normalize" => (
+                "gos_rt_netip_normalize_result",
+                self.result_string_error_adt_ty(),
+            ),
             "netip::host_of" => ("gos_rt_netip_host_of", self.tcx.string_ty()),
             "netip::port_of" => (
                 "gos_rt_netip_port_of",
@@ -2715,6 +2763,10 @@ impl<'a> Builder<'a> {
             "runtime::collect_cycles" => ("gos_rt_collect_cycles", self.tcx.unit()),
             "runtime::max_procs" => (
                 "gos_rt_runtime_max_procs",
+                self.tcx.int_ty(gossamer_types::IntTy::I64),
+            ),
+            "runtime::worker_index" => (
+                "gos_rt_runtime_worker_index",
                 self.tcx.int_ty(gossamer_types::IntTy::I64),
             ),
             "runtime::set_max_procs" => (

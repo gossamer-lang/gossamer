@@ -307,6 +307,22 @@ pub fn impl_owner_name(tcx: &TyCtxt, ty: Ty) -> Option<String> {
     }
 }
 
+/// The function answering `typeInfo` for `ty`, a struct or enum the program
+/// declares without type parameters, or `None` for any other type.
+#[must_use]
+pub fn type_info_symbol(tcx: &TyCtxt, ty: Ty) -> Option<String> {
+    let TyKind::Adt { def, substs } = tcx.kind_of(ty) else {
+        return None;
+    };
+    if !substs.types().is_empty() {
+        return None;
+    }
+    let qualified = tcx.def_name(*def)?;
+    let mut segments: Vec<String> = qualified.split("::").map(str::to_string).collect();
+    let name = segments.pop()?;
+    Some(gossamer_ast::common::type_info_fn_symbol(&segments, &name))
+}
+
 /// The name an `impl` block on a built-in type registers its methods under,
 /// and a call on a receiver of that type looks them up by. One spelling per
 /// type, whatever path the program wrote it with (`time::Duration`, or

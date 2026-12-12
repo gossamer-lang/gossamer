@@ -770,7 +770,19 @@ pub unsafe extern "C" fn gos_rt_enum_box_aggr(
     if in_region {
         return payload;
     }
-    // SAFETY: `payload` is laid out as `meta` describes.
+    // SAFETY: `payload` is the fresh copy, laid out as `meta` describes.
+    unsafe { share_copied_children(payload) };
+    payload
+}
+
+/// Takes a share of every child the freshly copied node `payload` names, so
+/// it holds its fields alongside the value it was copied from.
+///
+/// # Safety
+/// `payload` is a live heap node whose payload is a copy laid out as its meta
+/// describes.
+unsafe fn share_copied_children(payload: *mut u8) {
+    // SAFETY: `payload` is laid out as its meta describes (this function's contract).
     unsafe {
         visit_children_raw(payload, |c| {
             gos_rt_rc_retain(c);
@@ -782,24 +794,60 @@ pub unsafe extern "C" fn gos_rt_enum_box_aggr(
         retain_weak_children(payload);
         clone_map_children(payload);
     }
-    payload
 }
 
-/// The box an `impl Drop` type shares its record through: a counted node
-/// holding a copy of the `size`-byte record at `src`, laid out as `meta`
-/// describes, with a share of each of its counted fields. The caller holds the
-/// node's one share; its last release gives the fields back.
+/// The box a `Frozen` value, or an `impl Drop` type's record, is shared
+/// through: a counted node holding a copy of the `size`-byte record at `src`,
+/// laid out as `meta` describes, with a share of each of its counted fields.
+/// The caller holds the node's one share.
+///
+/// With a nonzero `glue`, the box belongs to an `impl Drop` type: when its last
+/// share goes, `glue` runs the type's `drop` over it at the next cleanup
+/// point, and the release after that gives the fields back. Such a box is
+/// never region storage, so a region's exit cannot free it unseen.
 ///
 /// # Safety
-/// `src` must name `size` readable bytes laid out for `meta`, a static layout.
+/// `src` must name `size` readable bytes laid out for `meta`, a static layout,
+/// and a nonzero `glue` is the address of a compiled function taking the box.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_drop_box_new(
     size: u64,
     meta: *const i64,
     src: *const u8,
+    glue: usize,
 ) -> *mut u8 {
-    // SAFETY: this shim's caller passes `meta` and `src` as `gos_rt_enum_box_aggr` takes them.
-    unsafe { gos_rt_enum_box_aggr(size, meta, src) }
+    if glue == 0 {
+        // SAFETY: this shim's caller passes `meta` and `src` as `gos_rt_enum_box_aggr` takes them.
+        return unsafe { gos_rt_enum_box_aggr(size, meta, src) };
+    }
+    // A box whose `drop` must run lives on the heap even inside a region,
+    // which would free it at its exit without running anything. One word
+    // past the record holds the order the box was made in, which a
+    // collection that finds boxes in a dead cycle drops them in.
+    // SAFETY: `meta` is a live static layout (this shim's contract).
+    let payload = unsafe { rc_alloc_global(size + DROP_STAMP_BYTES, meta) };
+    if payload.is_null() {
+        return payload;
+    }
+    // SAFETY: the block spans the record and the stamp word after it.
+    unsafe {
+        payload
+            .add(size as usize)
+            .cast::<u64>()
+            .write_unaligned(next_drop_stamp());
+    }
+    if !src.is_null() {
+        // SAFETY: `payload` is a fresh block of `size` bytes and `src` names
+        // `size` readable bytes laid out for `meta` (this shim's contract).
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, payload, size as usize);
+            share_copied_children(payload);
+        }
+    }
+    // SAFETY: `payload` is the fresh box this call made, and `glue` the
+    // compiled drop glue (this shim's contract).
+    unsafe { arm_drop_box(payload, glue, size) };
+    payload
 }
 
 /// Heap-box a multi-slot aggregate the way [`gos_rt_enum_box_aggr`] does, for
@@ -890,7 +938,11 @@ pub unsafe extern "C" fn gos_rt_rc_make_unique(slot: *mut u64, size: u64) {
         // SAFETY: both nodes hold `size` payload bytes, and the headers are live.
         unsafe {
             std::ptr::copy_nonoverlapping(node, copy, size as usize);
-            (*header_ptr(copy)).disc = (*h).disc;
+            // The copy is a value of its own, so a pending `drop` stays with
+            // the box it was armed on.
+            if !is_armed(h) {
+                (*header_ptr(copy)).disc = (*h).disc;
+            }
             visit_children_raw(copy, |c| {
                 gos_rt_rc_retain(c);
             });
@@ -1102,6 +1154,42 @@ pub unsafe extern "C" fn gos_rt_option_slot_release(slot: *const i64) {
     }
 }
 
+/// Moves the copy blob in the by-value `{disc, payload}` Option/Result at
+/// `slot` to the binding its payload words were just copied into: the binding
+/// takes the blob's child references, the slot's payload word is cleared, and
+/// the blob itself is freed when nothing else holds it. Answers 1 when it
+/// moved them, 0 when the payload is not a counted blob, so the binding still
+/// needs references of its own. Null-safe.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_option_slot_take(slot: *mut i64) -> i64 {
+    if slot.is_null() || in_region_arena(slot.cast()) {
+        return 0;
+    }
+    // SAFETY: `slot` is this shim's two-word carrier argument, non-null (checked above; C-ABI
+    // contract).
+    let payload = unsafe { *(slot.add(1) as *const *mut u8) };
+    // SAFETY: `payload` is non-null, a candidate the blob probe accepts.
+    if payload.is_null() || !unsafe { is_copy_blob(payload) } {
+        return 0;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // The slot is emptied first, so no later release of it reaches the blob.
+        // SAFETY: `slot` is this shim's argument, non-null (checked above), live for the call.
+        unsafe { *slot.add(1) = 0 };
+        // SAFETY: `payload` is a copy blob whose reference the slot held and whose words the
+        // binding now holds.
+        unsafe { release_blob_moved(payload) };
+        1
+    }
+    // The wasm runtime frees blobs only through their release, so the binding keeps
+    // references of its own and the slot's later release gives the blob back.
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
+
 /// Retain the payload of the by-value `{disc, payload}` Option/Result at
 /// `slot` when the discriminant reads 0 (`Some`/`Ok`) and the payload is a
 /// copy-blob owner. Used when an aliased option value is stored into
@@ -1152,4 +1240,84 @@ pub unsafe extern "C" fn gos_rt_option_slot_retain_ok(slot: *const i64) {
     // SAFETY: `slot` is this shim's argument, live for the call (C-ABI contract); non-null,
     // checked above.
     unsafe { gos_rt_option_slot_retain(slot) };
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod take_tests {
+    use super::*;
+    use crate::c_abi::gos_rt_vec_free;
+    use crate::c_abi::vec::{gos_rt_vec_new, vec_rc};
+
+    static TWO_VECS: [i64; 6] = [
+        RC_KIND_STRUCT,
+        1,
+        0,
+        2,
+        gossamer_abi::rc::RC_CHILD_VEC << gossamer_abi::rc::RC_CHILD_KIND_SHIFT,
+        (gossamer_abi::rc::RC_CHILD_VEC << gossamer_abi::rc::RC_CHILD_KIND_SHIFT) | 1,
+    ];
+
+    fn boxed_pair() -> (
+        *mut crate::c_abi::GosVec,
+        *mut crate::c_abi::GosVec,
+        *mut u8,
+    ) {
+        let a = gos_rt_vec_new(8);
+        let b = gos_rt_vec_new(8);
+        let blob = counted_words(&[a as i64, b as i64], &TWO_VECS);
+        (a, b, blob)
+    }
+
+    fn count(v: *mut crate::c_abi::GosVec) -> u16 {
+        // SAFETY: each test reads a vector's count only before its last free.
+        vec_rc(unsafe { &*v })
+    }
+
+    #[test]
+    fn a_taken_box_hands_its_vectors_over_and_empties_the_slot() {
+        let (a, b, blob) = boxed_pair();
+        let mut slot = [0, blob as i64];
+        // SAFETY: `slot` is a two-word carrier holding the box's reference.
+        assert_eq!(unsafe { gos_rt_option_slot_take(slot.as_mut_ptr()) }, 1);
+        assert_eq!(slot[1], 0);
+        assert_eq!((count(a), count(b)), (1, 1));
+        // SAFETY: as above; an emptied slot releases nothing.
+        unsafe { gos_rt_option_slot_release(slot.as_ptr()) };
+        assert_eq!((count(a), count(b)), (1, 1));
+        // SAFETY: the binding's references, given back once.
+        unsafe {
+            gos_rt_vec_free(a);
+            gos_rt_vec_free(b);
+        }
+    }
+
+    #[test]
+    fn a_box_held_elsewhere_gives_the_binding_references_of_its_own() {
+        let (a, b, blob) = boxed_pair();
+        // SAFETY: `blob` is live; this is a second holder's reference.
+        unsafe { gos_rt_rc_retain(blob) };
+        let mut slot = [0, blob as i64];
+        // SAFETY: `slot` is a two-word carrier holding one of the box's references.
+        assert_eq!(unsafe { gos_rt_option_slot_take(slot.as_mut_ptr()) }, 1);
+        assert_eq!(slot[1], 0);
+        assert_eq!((count(a), count(b)), (2, 2));
+        // SAFETY: the second holder's reference, its last.
+        unsafe { gos_rt_rc_release(blob) };
+        assert_eq!((count(a), count(b)), (1, 1));
+        // SAFETY: the binding's references, given back once.
+        unsafe {
+            gos_rt_vec_free(a);
+            gos_rt_vec_free(b);
+        }
+    }
+
+    #[test]
+    fn a_slot_without_a_counted_box_is_left_as_it_is() {
+        let mut slot = [1, 0];
+        // SAFETY: `slot` is a two-word carrier with no payload.
+        assert_eq!(unsafe { gos_rt_option_slot_take(slot.as_mut_ptr()) }, 0);
+        assert_eq!(slot, [1, 0]);
+        // SAFETY: a null slot is accepted.
+        assert_eq!(unsafe { gos_rt_option_slot_take(std::ptr::null_mut()) }, 0);
+    }
 }

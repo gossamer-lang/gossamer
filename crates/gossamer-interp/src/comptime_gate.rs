@@ -577,6 +577,7 @@ mod comptime_gate_tests {
             "__gos_par_",
             "__gos_pem_",
             "__gos_rational_",
+            "__gos_release_answered",
             "__gos_release_binding",
             "__gos_release_scrutinee",
             "__gos_run_cleanups",

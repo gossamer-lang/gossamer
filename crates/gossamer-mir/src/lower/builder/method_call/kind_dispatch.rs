@@ -704,6 +704,13 @@ impl<'a> Builder<'a> {
                 let file = self.sync_handle_ty(44);
                 self.result_of(file)
             }
+            // Each setter answers the options handle with a share of its own.
+            "gos_rt_fs_open_options_read"
+            | "gos_rt_fs_open_options_write"
+            | "gos_rt_fs_open_options_append"
+            | "gos_rt_fs_open_options_truncate"
+            | "gos_rt_fs_open_options_create"
+            | "gos_rt_fs_open_options_create_new" => self.sync_handle_ty(45),
             "gos_rt_tcp_start_tls"
             | "gos_rt_tcp_start_tls_insecure"
             | "gos_rt_tcp_start_tls_ca"
@@ -1464,16 +1471,14 @@ impl<'a> Builder<'a> {
         } else {
             None
         };
-        // An element read out of a sequence for a method that only reads its
-        // receiver - lets nothing escape, keeps nothing of it, and so cannot
-        // reach the sequence either - is lent to the call in place: it owns
-        // none of the element's heap fields, so none are copied for it.
-        if matches!(receiver.kind, HirExprKind::Index { .. })
+        // `rows[i].total()` or `link.folder.eng.run_plan(..)`: a struct read
+        // from a place, for a method that neither writes its receiver nor
+        // keeps any part of it, is passed without a copy, unless a `&mut`
+        // argument of the same call may write that place.
+        if Self::is_place_read(receiver)
+            && !Self::call_may_write_place(receiver, None, args)
             && self.is_inline_aggregate_ty(self.locals[receiver_local.0 as usize].ty)
-            && callee_effects.as_ref().is_some_and(|summary| {
-                let recv = summary.param(0);
-                !summary.escapes && recv.leaves_untouched() && !recv.resizes
-            })
+            && Self::frame_view_ok(callee_effects.as_ref(), 0)
         {
             self.lent_slots.push(receiver_local);
         }
@@ -2017,13 +2022,33 @@ impl<'a> Builder<'a> {
             } else {
                 a
             };
+            // `p.run(*self, rid)`: a struct read from a place, for a method
+            // that neither writes it nor keeps any part of it, is passed
+            // without a copy.
+            if runtime_symbol.is_none()
+                && expected_args.is_some()
+                && Self::frame_view_ok(callee_effects, index + 1)
+                && Self::is_place_read(arg)
+                && self.is_inline_aggregate_ty(self.locals[a.0 as usize].ty)
+                && !self.named_locals.contains(&a)
+                && !Self::call_may_write_place(
+                    arg,
+                    callee_effects
+                        .is_none_or(|summary| !summary.param(0).leaves_untouched())
+                        .then_some(receiver),
+                    args,
+                )
+            {
+                self.lent_slots.push(a);
+            }
             let a = if runtime_symbol.is_none()
                 && self.method_param_takes_own_copy(
                     arg,
                     a,
                     expected_args.and_then(|tys| tys.get(index)).copied(),
                     callee_effects.map(|summary| summary.param(index + 1)),
-                    callee_effects.is_some_and(|summary| summary.escapes),
+                    callee_effects
+                        .is_some_and(|summary| summary.opaque || summary.param(index + 1).escapes),
                 ) {
                 let cloned = self.fresh(self.locals[a.0 as usize].ty);
                 self.emit_owned_clone_binding(a, cloned, span);

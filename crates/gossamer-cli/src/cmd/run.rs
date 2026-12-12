@@ -150,9 +150,8 @@ fn run_source_on_vm(
     profile_rss_stage("source_prepared");
     let mut map = gossamer_lex::SourceMap::new();
     let file_id = map.add_file(file_label, source);
-    if let Some((entry, spans)) = origins {
-        crate::paths::register_unit_origins(&mut map, file_id, entry, spans);
-    }
+    let entry = origins.map_or(Path::new(file_label), |(entry, _)| entry);
+    crate::paths::register_unit_origins(&mut map, file_id, entry, &prepared.origins);
     crate::paths::register_generated_tail(&mut map, file_id, generated_len);
     // Static checks always run first. A program with parse / resolve /
     // type errors has no business reaching the VM - execution would

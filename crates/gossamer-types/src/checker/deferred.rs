@@ -1007,6 +1007,17 @@ impl TypeChecker<'_> {
                                     }
                                 })
                                 .collect();
+                            // `Form::<Login> { .. }` names its type arguments.
+                            if let Some(segment) =
+                                path.segments.iter().rev().find(|s| !s.generics.is_empty())
+                            {
+                                for (arg, slot) in segment.generics.iter().zip(substs.clone()) {
+                                    if let gossamer_ast::GenericArg::Type(t) = arg {
+                                        let ty = self.type_from_ast(t);
+                                        self.unify(slot, ty, expr.span);
+                                    }
+                                }
+                            }
                             let substs_obj = crate::Substs::from_types(substs.iter().copied());
                             self.defer_adt_bounds(def, &substs, expr.span);
                             (

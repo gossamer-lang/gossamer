@@ -107,6 +107,7 @@ const MODULE_ITEM_WRAPPERS: &[(&str, &[&str], &str)] = &[
     ("sync", &["with_timeout"], SYNC_TIMEOUT_WRAPPERS),
     ("time", &["Ticker"], TIME_TICKER_WRAPPERS),
     ("sync", &["Semaphore"], SYNC_SEMAPHORE_WRAPPERS),
+    ("sync", &["Pool"], SYNC_POOL_WRAPPERS),
 ];
 
 fn synthesize_stdlib_wrappers(source: &str, parsed: Option<&SourceFile>) -> String {
@@ -217,7 +218,130 @@ fn synthesize_stdlib_wrappers(source: &str, parsed: Option<&SourceFile>) -> Stri
     if wants_time {
         stdlib_wrappers.push_str(TIME_TIME_WRAPPERS);
     }
-    stdlib_wrappers
+    let taken: Vec<&str> = WRAPPER_MODULES
+        .iter()
+        .filter(|(binding, module)| parsed.is_some_and(|sf| program_binds_otherwise(sf, binding, module)))
+        .map(|(binding, _)| *binding)
+        .collect();
+    reserve_std_module_heads(&stdlib_wrappers, &taken)
+}
+
+/// Whether `parsed` binds `name` at its root to something other than the
+/// standard module `module`: an import of another path (`use
+/// wings::urls::path`) or an item of its own.
+fn program_binds_otherwise(parsed: &SourceFile, name: &str, module: &str) -> bool {
+    use gossamer_ast::UseTarget;
+    let imports_std = parsed.uses.iter().filter(|decl| decl.module.is_empty()).any(|decl| {
+        let UseTarget::Module(path) = &decl.target else {
+            return false;
+        };
+        let base: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
+        if let Some(entries) = &decl.list {
+            entries.iter().any(|entry| {
+                let bound = entry.alias.as_ref().unwrap_or(&entry.name).name.as_str();
+                let mut full = base.clone();
+                full.extend(entry.prefix.iter().map(|s| s.name.as_str()));
+                full.push(entry.name.name.as_str());
+                bound == name && full.join("::") == module
+            })
+        } else {
+            let bound = decl.alias.as_ref().map(|a| a.name.as_str()).or(base.last().copied());
+            bound == Some(name) && base.join("::") == module
+        }
+    });
+    program_binds(parsed, name) && !imports_std
+}
+
+/// The name the wrapper sources reach the standard module `binding` stands
+/// for through, one no program can declare or import.
+fn reserved_std_head(binding: &str) -> String {
+    format!("__gos_std_{binding}")
+}
+
+/// `text`, a wrapper source, with each standard module in `taken` that it
+/// calls through (`path::join`) spelled by its reserved name: the program
+/// binds that name to something else (`use wings::urls::path`), which would
+/// otherwise capture the call. String text is left as written; an f-string's `{..}`
+/// parts are code and are renamed.
+fn reserve_std_module_heads(text: &str, taken: &[&str]) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Ctx {
+        Str { interpolates: bool },
+        Brace,
+    }
+    if taken.is_empty() {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    let mut stack: Vec<Ctx> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        let in_code = matches!(stack.last(), None | Some(Ctx::Brace));
+        if in_code {
+            if c == b'"' {
+                let interpolates = i > 0
+                    && bytes[i - 1] == b'f'
+                    && (i < 2 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
+                stack.push(Ctx::Str { interpolates });
+                out.push('"');
+                i += 1;
+                continue;
+            }
+            if c == b'{' && matches!(stack.last(), Some(Ctx::Brace)) {
+                stack.push(Ctx::Brace);
+            } else if c == b'}' && matches!(stack.last(), Some(Ctx::Brace)) {
+                stack.pop();
+                out.push('}');
+                i += 1;
+                continue;
+            }
+            let starts_word = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b':');
+            if starts_word
+                && let Some(binding) = taken.iter().find(|binding| {
+                    text[i..].starts_with(*binding)
+                        && text[i + binding.len()..].starts_with("::")
+                })
+            {
+                out.push_str(&reserved_std_head(binding));
+                i += binding.len();
+                continue;
+            }
+            let ch = text[i..].chars().next().unwrap_or_default();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        // Inside a string.
+        let interpolates = matches!(stack.last(), Some(Ctx::Str { interpolates: true }));
+        if c == b'\\' && i + 1 < bytes.len() {
+            out.push_str(&text[i..i + 2]);
+            i += 2;
+            continue;
+        }
+        if c == b'"' {
+            stack.pop();
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if interpolates && c == b'{' {
+            if bytes.get(i + 1) == Some(&b'{') {
+                out.push_str("{{");
+                i += 2;
+                continue;
+            }
+            stack.push(Ctx::Brace);
+            out.push('{');
+            i += 1;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap_or_default();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// The standard module each name the wrapper sources call through stands for.
@@ -248,14 +372,22 @@ const WRAPPER_MODULES: &[(&str, &str)] = &[
 /// wrapper by an item import alone (`use std::path::Path`), which leaves the
 /// module the wrapper's body names out of scope. A name the program binds to
 /// anything else, an import or an item of its own, is left to it.
-fn wrapper_module_paths(generated: &str, parsed: &SourceFile) -> Vec<&'static str> {
-    WRAPPER_MODULES
+fn wrapper_module_paths(generated: &str, parsed: &SourceFile) -> Vec<(&'static str, Option<String>)> {
+    let mut out: Vec<(&'static str, Option<String>)> = WRAPPER_MODULES
         .iter()
         .filter(|(binding, _)| {
             mentions_path(generated, &format!("{binding}::")) && !program_binds(parsed, binding)
         })
-        .map(|(_, module)| *module)
-        .collect()
+        .map(|(_, module)| (*module, None))
+        .collect();
+    // The wrapper sources reach each module through its reserved name.
+    for (binding, module) in WRAPPER_MODULES {
+        let reserved = reserved_std_head(binding);
+        if generated.contains(&format!("{reserved}::")) {
+            out.push((module, Some(reserved)));
+        }
+    }
+    out
 }
 
 /// Whether a `use` or a top-level item of `parsed` binds `name` as the head
@@ -1915,11 +2047,14 @@ struct __gos_time_Ticker: Drop {
 "#;
 
 /// `sync::Semaphore`: a weighted counting semaphore. Its permits are tokens
-/// in a channel the semaphore fills when it is made; `acquire(n)` takes `n`
-/// of them, one acquirer at a time so two weighted waits cannot split the
-/// pool between them, and answers a `Permit` that puts them back when its
-/// last reference goes. A wait a cancelled cohort ends answers a permit for
-/// the tokens it took.
+/// in a channel the semaphore fills when it is made, and `acquire(n)` answers
+/// a `Permit` that puts its tokens back when its last reference goes.
+///
+/// A weight-1 acquire takes one token straight from the channel. An acquire
+/// of more takes the semaphore's turn first, so two of them cannot each end
+/// up holding part of what they need. While one waits, weight-1 acquires
+/// queue for the turn too, so they cannot keep it waiting forever. A wait a
+/// cancelled cohort ends answers a permit for the tokens it took.
 const SYNC_SEMAPHORE_WRAPPERS: &str = r#"
 struct __gos_sync_Permit: Drop {
     tokens: Sender<i64>
@@ -1941,6 +2076,9 @@ struct __gos_sync_Semaphore {
     pool: Receiver<i64>
     turn: Sender<i64>
     waiting: Receiver<i64>
+    /// How many acquires of more than one token are waiting for the turn or
+    /// holding it.
+    weighted: sync::AtomicI64
     size: i64
 
     fn new(permits: i64) -> __gos_sync_Semaphore {
@@ -1953,7 +2091,14 @@ struct __gos_sync_Semaphore {
         }
         let turn, waiting = channel(1)
         turn.send(1)
-        __gos_sync_Semaphore { tokens: tokens, pool: pool, turn: turn, waiting: waiting, size: permits }
+        __gos_sync_Semaphore {
+            tokens: tokens,
+            pool: pool,
+            turn: turn,
+            waiting: waiting,
+            weighted: sync::AtomicI64::new(0),
+            size: permits,
+        }
     }
 
     fn size(&self) -> i64 { self.size }
@@ -1962,6 +2107,14 @@ struct __gos_sync_Semaphore {
         if weight < 0 || weight > self.size {
             panic(f"sync::Semaphore::acquire: weight {weight} is outside 0..={self.size}")
         }
+        if weight == 1 && self.weighted.load() == 0 {
+            let taken = match self.pool.recv() {
+                Some(_) => 1,
+                None => 0,
+            }
+            return __gos_sync_Permit { tokens: self.tokens, weight: taken }
+        }
+        if weight > 1 { let _ = self.weighted.fetch_add(1) }
         let _ = self.waiting.recv()
         let mut taken = 0
         while taken < weight {
@@ -1971,12 +2124,21 @@ struct __gos_sync_Semaphore {
             }
         }
         self.turn.send(1)
+        if weight > 1 { let _ = self.weighted.fetch_sub(1) }
         __gos_sync_Permit { tokens: self.tokens, weight: taken }
     }
 
     fn try_acquire(&self, weight: i64 = 1) -> Option<__gos_sync_Permit> {
         if weight < 0 || weight > self.size { return None }
-        let _ = self.waiting.recv()
+        if weight == 1 && self.weighted.load() == 0 {
+            return match self.pool.try_recv() {
+                Some(_) => Some(__gos_sync_Permit { tokens: self.tokens, weight: 1 }),
+                None => None,
+            }
+        }
+        // Another acquire holding the turn may be waiting for tokens, so a
+        // try that finds the turn taken answers at once instead of waiting.
+        if self.waiting.try_recv().is_none() { return None }
         let mut taken = 0
         while taken < weight {
             match self.pool.try_recv() {
@@ -1991,6 +2153,46 @@ struct __gos_sync_Semaphore {
     }
 }
 "#;
+
+const SYNC_POOL_WRAPPERS: &str = r"
+struct __gos_sync_PoolShards<T> {
+    puts: Vec<Sender<T>>
+    gets: Vec<Receiver<T>>
+}
+
+struct __gos_sync_Pool<T> {
+    shards: Frozen<__gos_sync_PoolShards<T>>
+}
+
+impl<T> __gos_sync_Pool<T> {
+    fn new() -> __gos_sync_Pool<T> {
+        let mut puts = #[]
+        let mut gets = #[]
+        for _ in 0..runtime::max_procs().max(1) {
+            let tx, rx = sync::channel_unbounded()
+            puts.push(tx)
+            gets.push(rx)
+        }
+        __gos_sync_Pool { shards: Frozen::new(__gos_sync_PoolShards { puts: puts, gets: gets }) }
+    }
+
+    fn get(&self) -> Option<T> {
+        let shards = self.shards.gets.len()
+        let home = runtime::worker_index() % shards
+        for step in 0..shards {
+            if let Some(value) = self.shards.gets[(home + step) % shards].try_recv() {
+                return Some(value)
+            }
+        }
+        None
+    }
+
+    fn put(&self, value: T) {
+        let shards = self.shards.puts.len()
+        self.shards.puts[runtime::worker_index() % shards].send(value)
+    }
+}
+";
 
 const TIME_CIVIL_WRAPPERS: &str = r#"
 struct __gos_time_CivilTime { year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, nanosecond: i64 = 0, offset_seconds: i64 = 0, weekday: i64 = 0 }

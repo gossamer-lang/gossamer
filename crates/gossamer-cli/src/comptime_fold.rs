@@ -63,7 +63,8 @@ fn install_level(file_label: &str) -> ComptimeIo {
 
 /// Evaluates every comptime region in `augmented` (autoderive-augmented
 /// source) and returns the source with each region replaced by its
-/// result literal. Returns `augmented` unchanged when it contains no
+/// result literal, with the splices that made it. Returns `augmented`
+/// unchanged, with no splices, when it contains no
 /// `comptime` spelling, or when the front-end gate rejects the program
 /// (the caller's real pass re-runs the gate and reports those errors).
 /// Returns `Err` when a comptime region is not compile-time-known or
@@ -75,9 +76,9 @@ pub(crate) fn fold_comptime(
     augmented: String,
     file_label: &str,
     origins: Vec<(u32, u32, String)>,
-) -> Result<String> {
+) -> Result<(String, Vec<gossamer_interp::Splice>)> {
     if !gossamer_lex::mentions_comptime(&augmented) {
-        return Ok(augmented);
+        return Ok((augmented, Vec::new()));
     }
     install_level(file_label);
 
@@ -101,7 +102,7 @@ fn fold_comptime_on_vm(
     augmented: String,
     file_label: String,
     origins: Vec<(u32, u32, String)>,
-) -> Result<String> {
+) -> Result<(String, Vec<gossamer_interp::Splice>)> {
     let mut map = gossamer_lex::SourceMap::new();
     let file_id = map.add_file(file_label.clone(), augmented);
     let outcome = gossamer_driver::check_frontend(map.source(file_id), file_id);
@@ -109,7 +110,7 @@ fn fold_comptime_on_vm(
         // Other front-end errors exist; let the caller's authoritative
         // gate render them rather than masking them behind a comptime
         // failure.
-        return Ok(map.into_source(file_id));
+        return Ok((map.into_source(file_id), Vec::new()));
     }
 
     let gossamer_driver::CheckedFrontend {
@@ -120,7 +121,7 @@ fn fold_comptime_on_vm(
     } = outcome.checked;
     let program = gossamer_hir::lower_source_file(&sf, &resolutions, &table, &mut tcx);
 
-    gossamer_interp::fold_into_source_anchored(
+    gossamer_interp::fold_into_source_spliced(
         &program,
         tcx,
         map.source(file_id),

@@ -1355,7 +1355,9 @@ impl Vm {
                             Op::ClearRegs { start, count } => {
                                 let from = start as usize;
                                 let to = from + count as usize;
-                                for slot in &mut registers[from..to] {
+                                // Newest first, as a statement's temporaries
+                                // are given back.
+                                for slot in registers[from..to].iter_mut().rev() {
                                     *slot = Value::Void;
                                 }
                             }

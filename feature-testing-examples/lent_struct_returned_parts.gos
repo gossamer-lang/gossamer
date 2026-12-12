@@ -1,0 +1,44 @@
+// A struct passed by value to a method, or used as its receiver, keeps its own
+// vectors and maps when the method returns them or a part of them: writes to
+// what comes back never reach the original.
+
+struct Eng {
+    list: Vec<i64>
+    names: Map<String, i64>
+}
+
+struct Holder {
+    eng: Eng
+}
+
+impl Eng {
+    fn back(&self) -> Eng { *self }
+    fn list_of(&self) -> Vec<i64> { self.list }
+}
+
+struct Plan {
+    seen: i64 = 0
+}
+
+impl Plan {
+    fn pass(&mut self, e: Eng) -> Eng {
+        self.seen += 1
+        e
+    }
+    fn field(&mut self, e: Eng) -> Vec<i64> { e.list }
+}
+
+fn main() {
+    let h = Holder { eng: Eng { list: #[1, 2], names: { "a": 1 } } }
+    let mut p = Plan {}
+    let mut a = p.pass(h.eng)
+    a.list.push(3)
+    a.names["b"] = 2
+    let mut b = p.field(h.eng)
+    b.push(4)
+    let mut c = h.eng.back()
+    c.list.push(5)
+    let mut d = h.eng.list_of()
+    d.push(6)
+    println(f"{h.eng.list} {h.eng.names.len()} {a.list} {b} {c.list} {d}")
+}

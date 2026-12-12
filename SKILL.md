@@ -330,7 +330,9 @@ extend(&mut items)     // items is now #[1, 2, 1]
   (`impl Mul<f64> for V2` beside `impl Mul for V2`).
 - A struct with `impl Drop` (`fn drop(&mut self)`) is a shared handle:
   `let b = a` shares one value, a write through either name shows through
-  both, and `drop` runs once, when the last reference goes. A binding holding
+  both, and `drop` runs once, when the last reference goes. Values only a
+  cycle of their own holds run `drop` when `runtime::collect_cycles()`
+  reclaims it, in the order they were made. A binding holding
   one (or a `runtime::Guard`, an `fs::File`, or a container of any of these)
   lives to the end of its block; the cleanup runs when the statement that
   released the last reference ends. `let _g = lock()` keeps it,
@@ -599,7 +601,9 @@ Discover signatures with `hover` / `gos doc std::<module>`. Areas:
   `lookup_cname` / `lookup_addr` for DNS records), `http` (client `http::get`, server `http::serve(addr,
   handler)`, `http::router`; HTTPS with mutual TLS, SNI, and live
   certificate reloads through `http::serve_tls_config(addr,
-  tls::ServerConfig::new(cert, key, client_ca: Some(ca))?, handler)`), `http::websocket` (`websocket::upgrade(r, handler)` inside an
+  tls::ServerConfig::new(cert, key, client_ca: Some(ca))?, handler)`; one
+  `http::Server` takes `listen(addr)` and `listen_tls(addr, config)` and its
+  one `serve(handler)` answers both), `http::websocket` (`websocket::upgrade(r, handler)` inside an
   `http::serve` handler turns that connection into a WebSocket), `mime`, and
   `text::template` / `html::template` (`Template::parse(src)?` then
   `t.render(value)?`, Go template syntax; a missing field is an `Err`;

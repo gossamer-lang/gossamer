@@ -24,7 +24,10 @@ pub use diagnostic::LexError;
 pub use identifiers::{confusable_identifiers, mixes_scripts};
 pub use interpolation::{InterpolationPiece, Placeholder, interpolation_pieces, scan_placeholder};
 pub use lexer::{Lexer, mentions_comptime, tokenize};
-pub use positions::{SourcePositions, set_source_positions, source_position};
+pub use positions::{
+    SourceLocation, SourcePositions, set_source_positions, source_file, source_location,
+    source_position,
+};
 pub use source_map::{
     CLOSURE_FRAME, GENERATED_FILE, OriginSpan, SourceMap, is_closure_frame_name, report_path,
 };

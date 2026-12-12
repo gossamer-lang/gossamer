@@ -1124,6 +1124,29 @@ impl<'a> Builder<'a> {
             ty
         };
         let callee_operand = match &callee.kind {
+            // `typeInfo::<T>()` on a type parameter: the concrete type's own
+            // reflection, resolved in each specialised copy as `T::name(..)`
+            // is.
+            HirExprKind::Path {
+                def: Some(_),
+                segments,
+            } if segments
+                .last()
+                .is_some_and(|s| s.name == gossamer_ast::common::TYPE_INFO_PARAM_FN) =>
+            {
+                let arg = self.substs_of(callee.ty).types().first().copied()?;
+                let name = if matches!(self.tcx.kind_of(arg), gossamer_types::TyKind::Param { .. })
+                {
+                    crate::monomorph::param_assoc_callee(
+                        self.tcx,
+                        arg,
+                        gossamer_ast::common::TYPE_INFO_PARAM_FN,
+                    )?
+                } else {
+                    gossamer_types::printer::type_info_symbol(self.tcx, arg)?
+                };
+                Operand::Const(ConstValue::Str(name))
+            }
             // `T::name(..)` names a trait function through a type parameter.
             // Which impl it reaches depends on the instantiation, so the
             // callee records the parameter's position and monomorphisation
@@ -1574,7 +1597,20 @@ impl<'a> Builder<'a> {
             // behavior.
             let local = {
                 use gossamer_types::TyKind;
-                let source_ty = self.locals[local.0 as usize].ty;
+                // A handle read out of a container (`v[0]` of a `Vec<Map<..>>`)
+                // is a bare word in MIR; the argument's own type says it is a
+                // table the copy below has to clone.
+                let source_ty = {
+                    let word_ty = self.locals[local.0 as usize].ty;
+                    if self.map_or_set_clone_symbol(word_ty).is_none()
+                        && self.set_clone_symbol_for_local(local).is_none()
+                        && self.map_or_set_clone_symbol(arg.ty).is_some()
+                    {
+                        arg.ty
+                    } else {
+                        word_ty
+                    }
+                };
                 // A generic parameter takes the argument's own type.
                 let expected_ty = callee_param_tys
                     .as_ref()
@@ -1589,6 +1625,21 @@ impl<'a> Builder<'a> {
                 let callee_shares_storage = callee_param_shareable
                     .as_ref()
                     .is_some_and(|flags| flags.get(idx).copied().unwrap_or(false));
+                // A struct or tuple read out of a place (`*self`, `self.eng`,
+                // `rows[i]`) for a parameter the callee only reads and does not
+                // keep is lent to the call where it lies: the place holds its
+                // children for the whole call, so the read takes no shares. A
+                // callee that reaches shared storage (a static, a closure, a
+                // goroutine) could change the place, and takes a copy.
+                if callee_shares_storage
+                    && Self::frame_view_ok(callee_effects, idx)
+                    && Self::is_place_read(arg)
+                    && self.is_inline_aggregate_ty(self.locals[local.0 as usize].ty)
+                    && !self.named_locals.contains(&local)
+                    && !Self::call_may_write_place(arg, None, args)
+                {
+                    self.lent_slots.push(local);
+                }
                 // A Gossamer callee's own frame swaps every value-container
                 // field of a by-value aggregate parameter - a `Map`, `Set`,
                 // `Deque`, or heap, none of which carries a reference count -
@@ -1618,15 +1669,8 @@ impl<'a> Builder<'a> {
                                     | TyKind::HashMap { .. }
                             )
                     });
-                let caller_visible_place = matches!(
-                    &arg.kind,
-                    HirExprKind::Path { .. }
-                        | HirExprKind::Field { .. }
-                        | HirExprKind::TupleIndex { .. }
-                        | HirExprKind::Index { .. }
-                );
                 if owned_clone_parameter
-                    && caller_visible_place
+                    && !is_fresh_value(arg)
                     && (matches!(
                         self.tcx.kind_of(source_ty),
                         TyKind::Vec(_)
@@ -2291,6 +2335,26 @@ fn ty_carries_callable(tcx: &gossamer_types::TyCtxt, ty: Ty, depth: u8) -> bool 
             ty_carries_callable(tcx, *key, depth + 1) || ty_carries_callable(tcx, *value, depth + 1)
         }
         TyKind::Adt { .. } | TyKind::Alias { .. } | TyKind::Nominal { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether `expr` makes a value nothing else holds: a literal, a tuple or
+/// array built here, a call's answer, a closure, or arithmetic. Any other
+/// expression - a place, a block, an `if` or `match` arm, a method that
+/// answers a stored value (`m.get(k).unwrap()`) - may answer the caller's own
+/// storage, which a parameter the callee writes must not reach.
+fn is_fresh_value(expr: &HirExpr) -> bool {
+    match &expr.kind {
+        HirExprKind::Literal(_)
+        | HirExprKind::Tuple(_)
+        | HirExprKind::Array(_)
+        | HirExprKind::Call { .. }
+        | HirExprKind::Closure { .. }
+        | HirExprKind::LiftedClosure { .. }
+        | HirExprKind::Binary { .. }
+        | HirExprKind::Range { .. } => true,
+        HirExprKind::Cast { value, .. } => is_fresh_value(value),
         _ => false,
     }
 }

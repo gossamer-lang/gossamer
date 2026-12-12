@@ -387,6 +387,13 @@ impl<'a> Lowerer<'a> {
             writeln!(self.out, "  store ptr {addr}, ptr {view}").unwrap();
             return Ok(());
         }
+        if let Rvalue::CallIntrinsic {
+            name: "gos_rt_option_slot_take",
+            args,
+        } = rvalue
+        {
+            return self.lower_option_slot_take(args, place);
+        }
         let dest_ty_mir = self.body.local_ty(place.local);
         if is_unit(self.tcx, dest_ty_mir) {
             // Even when the destination's MIR type is unit, the
@@ -888,6 +895,7 @@ pub(crate) fn takes_slot_address(name: &str) -> bool {
             | "gos_rt_option_slot_retain_ok"
             | "gos_rt_option_slot_release"
             | "gos_rt_option_slot_release_ok"
+            | "gos_rt_option_slot_take"
             | "gos_rt_vec_set_elem_meta"
             | "gos_rt_lazy_iter_set_elem_meta"
             | "gos_rt_vec_set_slot_children"

@@ -43,28 +43,73 @@ fn unix_err(msg: &str) -> i128 {
 #[cfg(unix)]
 mod imp {
     use super::cstr_to_str;
-    use std::collections::HashMap;
-    use std::io::{Read, Write};
+    use std::io::{ErrorKind, Read};
+    use std::mem::MaybeUninit;
+    use std::os::fd::AsRawFd;
     use std::os::raw::c_char;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::{Arc, LazyLock};
 
-    use parking_lot::Mutex;
+    use super::super::net_wait::{self, SocketWaits, Waited};
+    use super::super::registry_key::{Shards, key_handle, key_id};
+    use super::super::vec::GosVec;
 
-    use super::super::registry_key::{key_handle, key_id};
+    /// A listening socket, non-blocking, and its netpoller registration.
+    struct Listener {
+        // Deregistered before the socket closes: fields drop in order.
+        waits: SocketWaits,
+        listener: UnixListener,
+    }
 
-    static UNIX_LISTENERS: Mutex<Option<HashMap<i64, Arc<UnixListener>>>> = Mutex::new(None);
-    static UNIX_STREAMS: Mutex<Option<HashMap<i64, Arc<UnixStream>>>> = Mutex::new(None);
+    /// A connected socket and its netpoller registration.
+    struct Stream {
+        // Deregistered before the socket closes: fields drop in order.
+        waits: SocketWaits,
+        stream: UnixStream,
+    }
+
+    static UNIX_LISTENERS: Shards<Arc<Listener>> = Shards::new();
+    static UNIX_STREAMS: Shards<Arc<Stream>> = Shards::new();
     static NEXT_UNIX_HANDLE: AtomicI64 = AtomicI64::new(1);
     // Keep the handle namespace disjoint from TCP's so a stray cross-type
     // call surfaces as a stale handle rather than touching a live socket.
     static UNIX_BASE: LazyLock<i64> = LazyLock::new(|| 1 << 40);
 
-    /// Runs `transfer`, which may block, where it cannot hold a scheduler
-    /// worker: a goroutine is pinned to the worker it started on, so one held
-    /// in a system call would strand every goroutine placed behind it. Inline
-    /// off the scheduler, on the blocking pool from a goroutine.
+    fn next_handle() -> i64 {
+        *UNIX_BASE + NEXT_UNIX_HANDLE.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn listener_clone(h: i64) -> Option<Arc<Listener>> {
+        UNIX_LISTENERS.get(key_id(h))
+    }
+
+    fn stream_clone(h: i64) -> Option<Arc<Stream>> {
+        UNIX_STREAMS.get(key_id(h))
+    }
+
+    /// Removes the listener registered under `id`; it closes once no call is
+    /// still accepting on it.
+    fn retire_listener(id: i64) {
+        UNIX_LISTENERS.remove(id);
+    }
+
+    /// Removes the stream registered under `id`; it closes once no call is
+    /// still working on it.
+    fn retire_stream(id: i64) {
+        UNIX_STREAMS.remove(id);
+    }
+
+    /// Registers `s` and answers a handle owning the entry.
+    fn insert_stream(stream: UnixStream) -> i64 {
+        let id = next_handle();
+        let waits = SocketWaits::new(stream.as_raw_fd());
+        UNIX_STREAMS.insert(id, Arc::new(Stream { waits, stream }));
+        key_handle(id, retire_stream)
+    }
+
+    /// Runs `transfer`, which may block, on the blocking pool: the wait of a
+    /// socket the netpoller does not take.
     fn off_worker<T: Send + 'static>(
         label: &'static str,
         transfer: impl FnOnce() -> std::io::Result<T> + Send + 'static,
@@ -72,65 +117,120 @@ mod imp {
         crate::sched_global::run_blocking(label, transfer).map_err(std::io::Error::other)?
     }
 
-    fn next_handle() -> i64 {
-        *UNIX_BASE + NEXT_UNIX_HANDLE.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn listener_clone(h: i64) -> Option<Arc<UnixListener>> {
-        let id = key_id(h);
-        UNIX_LISTENERS
-            .lock()
-            .as_ref()
-            .and_then(|m| m.get(&id).cloned())
-    }
-
-    fn stream_clone(h: i64) -> Option<Arc<UnixStream>> {
-        let id = key_id(h);
-        UNIX_STREAMS
-            .lock()
-            .as_ref()
-            .and_then(|m| m.get(&id).cloned())
-    }
-
-    /// Removes the listener registered under `id`; it closes once no call is
-    /// still accepting on it.
-    fn retire_listener(id: i64) {
-        if let Some(m) = UNIX_LISTENERS.lock().as_mut() {
-            m.remove(&id);
+    /// Reads one chunk into `buf`, waiting without holding a scheduler worker.
+    /// `Ok(n)` initialised the first `n` bytes of `buf`. A Unix stream takes
+    /// no timeout, so a read waits until data or the peer's close.
+    fn read_chunk(sock: &Arc<Stream>, buf: &mut [MaybeUninit<u8>]) -> std::io::Result<usize> {
+        if crate::sched_global::current_gid().is_none() {
+            buf.fill(MaybeUninit::new(0));
+            // SAFETY: every byte was just initialised.
+            let init = unsafe { &mut *(std::ptr::from_mut(buf) as *mut [u8]) };
+            return (&sock.stream).read(init);
+        }
+        match net_wait::read(sock.stream.as_raw_fd(), &sock.waits, buf, None) {
+            Waited::Done(read) => read,
+            Waited::Unpolled => {
+                let sock = Arc::clone(sock);
+                let window = buf.len();
+                let bytes = off_worker("unix-stream-read", move || {
+                    let mut owned = vec![0u8; window];
+                    (&sock.stream).read(&mut owned).map(|n| {
+                        owned.truncate(n);
+                        owned
+                    })
+                })?;
+                for (slot, byte) in buf.iter_mut().zip(&bytes) {
+                    slot.write(*byte);
+                }
+                Ok(bytes.len())
+            }
         }
     }
 
-    /// Removes the stream registered under `id`; it closes once no call is
-    /// still working on it.
-    fn retire_stream(id: i64) {
-        if let Some(m) = UNIX_STREAMS.lock().as_mut() {
-            m.remove(&id);
+    /// Reads one chunk of at most `max` bytes into a new byte vector, waiting
+    /// without holding a scheduler worker.
+    fn read_chunk_vec(sock: &Arc<Stream>, max: usize) -> std::io::Result<*mut GosVec> {
+        if crate::sched_global::current_gid().is_some()
+            && let Waited::Done(read) = net_wait::read_bytes(
+                sock.stream.as_raw_fd(),
+                &sock.waits,
+                max,
+                None,
+                super::super::encoding::bytes_to_gosvec,
+            )
+        {
+            return read;
         }
+        let mut buf = Vec::with_capacity(max);
+        let n = read_chunk(sock, &mut buf.spare_capacity_mut()[..max])?;
+        // SAFETY: the read initialised the first `n` bytes of the spare room.
+        unsafe { buf.set_len(n) };
+        Ok(super::super::encoding::bytes_to_gosvec(&buf))
     }
 
-    /// Registers `s` and answers a handle owning the entry.
-    fn insert_stream(s: UnixStream) -> i64 {
-        let id = next_handle();
-        UNIX_STREAMS
-            .lock()
-            .get_or_insert_with(HashMap::new)
-            .insert(id, Arc::new(s));
-        key_handle(id, retire_stream)
+    /// Writes all of `bytes`, waiting without holding a scheduler worker.
+    fn write_all(sock: &Arc<Stream>, bytes: Vec<u8>) -> std::io::Result<()> {
+        use std::io::Write;
+        if crate::sched_global::current_gid().is_none() {
+            return (&sock.stream).write_all(&bytes);
+        }
+        match net_wait::write_all(sock.stream.as_raw_fd(), &sock.waits, &bytes, None) {
+            Waited::Done(written) => written,
+            Waited::Unpolled => {
+                let sock = Arc::clone(sock);
+                off_worker("unix-stream-write", move || {
+                    (&sock.stream).write_all(&bytes)
+                })
+            }
+        }
     }
 
     pub(super) unsafe fn listener_bind(path: *const c_char) -> i128 {
         // SAFETY: this function's contract covers `path`, as `cstr_to_str` requires.
         let p = unsafe { cstr_to_str(path) };
-        match UnixListener::bind(&p) {
-            Ok(l) => {
+        let bound = UnixListener::bind(&p).and_then(|listener| {
+            // Accepting never waits in the kernel: a goroutine parks in the
+            // netpoller until a connection is queued.
+            listener.set_nonblocking(true)?;
+            Ok(listener)
+        });
+        match bound {
+            Ok(listener) => {
                 let id = next_handle();
-                UNIX_LISTENERS
-                    .lock()
-                    .get_or_insert_with(HashMap::new)
-                    .insert(id, Arc::new(l));
+                let waits = SocketWaits::new(listener.as_raw_fd());
+                UNIX_LISTENERS.insert(id, Arc::new(Listener { waits, listener }));
                 super::super::result::gos_rt_result_new(0, key_handle(id, retire_listener))
             }
             Err(e) => super::unix_err(&format!("{e}")),
+        }
+    }
+
+    /// Accepts one connection on the non-blocking `sock`, waiting for one
+    /// without holding a scheduler worker.
+    fn accept(sock: &Listener) -> std::io::Result<(UnixStream, std::os::unix::net::SocketAddr)> {
+        loop {
+            match sock.listener.accept() {
+                Ok((stream, addr)) => {
+                    // The BSDs hand an accepted socket the listener's
+                    // non-blocking flag; a stream's own calls wait.
+                    stream.set_nonblocking(false)?;
+                    return Ok((stream, addr));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    let fd = i64::from(sock.listener.as_raw_fd());
+                    let parked = if crate::sched_global::current_gid().is_some() {
+                        net_wait::park(&sock.waits, false)
+                    } else {
+                        None
+                    };
+                    if parked.is_none() {
+                        crate::c_abi::fd::wait(fd, false, -1, || false)
+                            .map_err(std::io::Error::other)?;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -138,7 +238,7 @@ mod imp {
         let Some(listener) = listener_clone(h) else {
             return super::unix_err("UnixListener::accept: stale handle");
         };
-        match off_worker("unix-accept", move || listener.accept()) {
+        match accept(&listener) {
             Ok((stream, addr)) => {
                 let sh = insert_stream(stream);
                 let addr_str = addr
@@ -174,21 +274,11 @@ mod imp {
 
     pub(super) fn stream_read(h: i64, max: i64) -> i128 {
         let cap = max.clamp(1, 1 << 24) as usize;
-        let mut buf = vec![0u8; cap];
         let Some(stream) = stream_clone(h) else {
             return super::unix_err("UnixStream::read: stale handle");
         };
-        let read = off_worker("unix-stream-read", move || {
-            (&*stream).read(&mut buf).map(|n| {
-                buf.truncate(n);
-                buf
-            })
-        });
-        match read {
-            Ok(buf) => super::super::result::gos_rt_result_new(
-                0,
-                super::super::encoding::bytes_to_gosvec(&buf) as i64,
-            ),
+        match read_chunk_vec(&stream, cap) {
+            Ok(v) => super::super::result::gos_rt_result_new(0, v as i64),
             Err(e) => super::unix_err(&format!("{e}")),
         }
     }
@@ -197,14 +287,20 @@ mod imp {
         let Some(stream) = stream_clone(h) else {
             return super::unix_err("UnixStream::read_to_string: stale handle");
         };
-        let read = off_worker("unix-stream-read-string", move || {
-            let mut out = Vec::new();
-            (&*stream).read_to_end(&mut out).map(|_| out)
-        });
-        let out = match read {
-            Ok(out) => out,
-            Err(e) => return super::unix_err(&format!("{e}")),
-        };
+        let mut out = Vec::new();
+        let mut chunk: Vec<u8> = Vec::with_capacity(64 * 1024);
+        loop {
+            match read_chunk(&stream, chunk.spare_capacity_mut()) {
+                Ok(0) => break,
+                Ok(n) => {
+                    // SAFETY: the read initialised the first `n` bytes of the spare room.
+                    unsafe { chunk.set_len(n) };
+                    out.extend_from_slice(&chunk);
+                    chunk.clear();
+                }
+                Err(e) => return super::unix_err(&format!("{e}")),
+            }
+        }
         let s = String::from_utf8_lossy(&out);
         super::super::result::gos_rt_result_new(
             0,
@@ -220,7 +316,7 @@ mod imp {
             return super::unix_err("UnixStream::write: stale handle");
         };
         let len = bytes.len() as i64;
-        match off_worker("unix-stream-write", move || (&*stream).write_all(&bytes)) {
+        match write_all(&stream, bytes) {
             Ok(()) => super::super::result::gos_rt_result_new(0, len),
             Err(e) => super::unix_err(&format!("{e}")),
         }

@@ -1,0 +1,53 @@
+// A guard runs its cleanup once, when its last copy goes, whatever else
+// holds the closure it was made from: a closure made for the guard alone, a
+// closure the program keeps and calls after the guard is gone, and one
+// closure given to two guards, each of which runs it.
+use std::runtime
+
+fn fresh(name: String) -> runtime::Guard {
+    runtime::Guard::new(|| println(f"cleanup {name}"))
+}
+
+fn copies() {
+    let g = fresh("copied")
+    let held = #[g, g]
+    println(f"holding {held.len()} copies")
+    let _ = g
+    println("dropped the binding")
+}
+
+fn kept_closure() {
+    let mut calls = 0
+    let note = || {
+        calls += 1
+        println(f"note ran, call {calls}")
+    }
+    {
+        let _g = runtime::Guard::new(note)
+        println("guard over a kept closure")
+    }
+    println("guard gone")
+    note()
+    note()
+}
+
+fn one_closure_two_guards() {
+    let say = || println("shared cleanup")
+    {
+        let _a = runtime::Guard::new(say)
+        let _b = runtime::Guard::new(say)
+        println("two guards")
+    }
+    println("both gone")
+}
+
+fn main() {
+    {
+        let _g = fresh("scoped")
+        println("in scope")
+    }
+    copies()
+    kept_closure()
+    one_closure_two_guards()
+    println("done")
+}

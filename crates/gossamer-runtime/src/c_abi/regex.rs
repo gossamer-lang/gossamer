@@ -36,25 +36,25 @@ super::rc::managed_handle!(GosRegex);
 /// Slot layout of `gos_rt_regex_find_all` elements: 24-byte
 /// `(start i64, end i64, text String)` tuples - the owned match text
 /// lives at word 2, unconditionally.
-static FIND_ALL_SLOT_CHILDREN: [crate::c_abi::vec::VecSlotChild; 1] =
-    [crate::c_abi::vec::VecSlotChild {
-        gate: -1,
-        disc_word: 0,
-        word: 2,
-        kind: crate::c_abi::vec::vec_elem_kind::STRING,
-    }];
+static FIND_ALL_SLOT_CHILDREN: crate::c_abi::vec::SlotLayout<1> =
+    crate::c_abi::vec::SlotLayout::new([crate::c_abi::vec::VecSlotChild::new(
+        -1,
+        0,
+        2,
+        crate::c_abi::vec::vec_elem_kind::STRING,
+    )]);
 
 /// Slot layout of the capture-group vecs (`gos_rt_regex_captures` /
 /// `gos_rt_regex_captures_all` inner rows): 16-byte by-value
 /// `Option<String>` slots - the owned group text at word 1 is live
 /// only when the discriminant word 0 reads `0` (Some).
-static CAPTURE_SLOT_CHILDREN: [crate::c_abi::vec::VecSlotChild; 1] =
-    [crate::c_abi::vec::VecSlotChild {
-        gate: 0,
-        disc_word: 0,
-        word: 1,
-        kind: crate::c_abi::vec::vec_elem_kind::STRING,
-    }];
+static CAPTURE_SLOT_CHILDREN: crate::c_abi::vec::SlotLayout<1> =
+    crate::c_abi::vec::SlotLayout::new([crate::c_abi::vec::VecSlotChild::new(
+        0,
+        0,
+        1,
+        crate::c_abi::vec::vec_elem_kind::STRING,
+    )]);
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_regex_compile(pat: *const c_char) -> *mut GosRegex {

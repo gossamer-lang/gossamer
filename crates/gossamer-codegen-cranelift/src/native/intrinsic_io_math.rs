@@ -1465,6 +1465,43 @@ pub(super) fn lower_intrinsic_call_io_math(
             builder.ins().call(fref, &[m, flag]);
             Ok(true)
         }
+        "gos_rt_option_slot_take" => {
+            // The take reads the carrier at its address and clears its payload
+            // word when it moves the payload, so a spilled carrier is read back.
+            let Some(Operand::Copy(place)) = args.first() else {
+                return Ok(true);
+            };
+            if !destination.projection.is_empty() {
+                bail!("native codegen: {name} destination cannot have projections");
+            }
+            let f = intrinsics.extern_fn(
+                module,
+                "gos_rt_option_slot_take",
+                &[ptr_ty],
+                &[types::I64],
+            )?;
+            let fref = module.declare_func_in_func(f, builder.func);
+            let call = if let Some((var, addr)) =
+                spill_carrier_local(module, builder, locals, body, tcx, place, intrinsics)
+            {
+                let call = builder.ins().call(fref, &[addr]);
+                reload_carrier_local(builder, var, addr);
+                call
+            } else {
+                let slot =
+                    lower_place_address(module, builder, locals, body, tcx, place, intrinsics)?;
+                builder.ins().call(fref, &[slot])
+            };
+            let took = builder.inst_results(call)[0];
+            define_var_to(
+                builder,
+                locals,
+                &intrinsics.body_cl_types,
+                destination.local,
+                took,
+            );
+            Ok(true)
+        }
         "gos_rt_option_slot_retain"
         | "gos_rt_option_slot_retain_ok"
         | "gos_rt_option_slot_release"

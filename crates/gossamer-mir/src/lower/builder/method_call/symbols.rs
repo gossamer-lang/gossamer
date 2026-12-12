@@ -1078,6 +1078,7 @@ impl<'a> Builder<'a> {
                 Some("gos_rt_http_response_stream_is_open")
             }
             (Some("http::Server"), "listen") => Some("gos_rt_http_server_listen"),
+            (Some("http::Server"), "listen_tls") => Some("gos_rt_http_server_listen_tls"),
             (Some("http::Server"), "addr") => Some("gos_rt_http_server_addr"),
             (Some("http::Server"), "shutdown") => Some("gos_rt_http_server_shutdown"),
             (Some("http::FileServer"), "serve") => Some("gos_rt_file_server_serve"),

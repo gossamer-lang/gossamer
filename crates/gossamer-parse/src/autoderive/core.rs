@@ -121,10 +121,29 @@ impl FieldKind {
             Some(DeclaredType::Enum(ty)) => return Some(Self::Enum(ty.clone())),
             Some(DeclaredType::Alias(target)) => Some((module, target)),
             Some(DeclaredType::Other) => return None,
-            None => match structs.first_alias(name) {
-                Some((home, target)) => Some((home.as_str(), target)),
-                None => aliases.get(name).map(|target| (module, target)),
-            },
+            None => {
+                // A name a `use` brought in is read where it is declared.
+                if let Some((item, from)) = structs.imported(module, name).and_then(|p| p.split_last())
+                {
+                    let home = from.join("::");
+                    match structs.local(&home, item) {
+                        Some(DeclaredType::Struct(ty)) => return Some(Self::Struct(ty.clone())),
+                        Some(DeclaredType::Enum(ty)) => return Some(Self::Enum(ty.clone())),
+                        Some(DeclaredType::Alias(target)) => {
+                            if depth >= MAX_ALIAS_DEPTH {
+                                return None;
+                            }
+                            return Self::from_type_within(target, &home, structs, aliases, depth + 1);
+                        }
+                        Some(DeclaredType::Other) => return None,
+                        None => {}
+                    }
+                }
+                match structs.first_alias(name) {
+                    Some((home, target)) => Some((home.as_str(), target)),
+                    None => aliases.get(name).map(|target| (module, target)),
+                }
+            }
         };
         if let Some((home, target)) = alias {
             if depth >= MAX_ALIAS_DEPTH {
@@ -170,6 +189,12 @@ impl FieldKind {
                         anchored = true;
                     }
                     path.pop()?;
+                }
+                // A first segment a `use` brought in (`form` of
+                // `use web::{form}`) is the module it names.
+                name if i == 0 && !anchored && structs.imported(module, name).is_some() => {
+                    path.extend(structs.imported(module, name).unwrap_or_default().iter().map(String::as_str));
+                    anchored = true;
                 }
                 name => path.push(name),
             }
@@ -426,6 +451,9 @@ pub(crate) struct StructIdentities {
     first_alias: HashMap<String, (String, gossamer_ast::Type)>,
     // The top-level modules the bundler wraps a dependency's source in.
     packages: std::collections::HashSet<String>,
+    // Per module, each name a `use` binds there and the absolute path it
+    // names, as `::`-separated segments.
+    imports: HashMap<String, HashMap<String, Vec<String>>>,
 }
 
 impl StructIdentities {
@@ -434,6 +462,15 @@ impl StructIdentities {
     pub(crate) fn crate_root<'m>(&self, module: &'m str) -> &'m str {
         let first = module.split("::").next().unwrap_or_default();
         if self.packages.contains(first) { first } else { "" }
+    }
+
+    /// The absolute path the name `name` that `module` imports names: the
+    /// module and item a `use` there brought it from.
+    pub(crate) fn imported(&self, module: &str, name: &str) -> Option<&[String]> {
+        self.imports
+            .get(module)
+            .and_then(|names| names.get(name))
+            .map(Vec::as_slice)
     }
 
     /// What `module` itself declares under `name`. A module's own declaration
@@ -477,11 +514,13 @@ impl StructIdentities {
 
 /// Indexes every type-namespace item in the tree by its declaring module and
 /// declared name.
-pub(crate) fn struct_identities(items: &[Item]) -> StructIdentities {
+pub(crate) fn struct_identities(sf: &gossamer_ast::SourceFile) -> StructIdentities {
+    let items = &sf.items;
     let mut out = StructIdentities {
         packages: dependency_packages(items),
         ..StructIdentities::default()
     };
+    out.imports = use_paths_by_module(&sf.uses, &out);
     for (module, item) in flatten_items_with_modules(items) {
         let (name, declared) = match &item.kind {
             ItemKind::Struct(decl)
@@ -529,6 +568,81 @@ pub(crate) fn struct_identities(items: &[Item]) -> StructIdentities {
             .or_insert(declared);
     }
     out
+}
+
+/// Each name every module's `use` declarations bind, with the absolute path
+/// it names. `crate`, `self`, and `super` anchor where the `use` was written;
+/// a path that starts at a dependency package is already absolute, and any
+/// other path starts at the writing package's root, as the resolver reads it.
+fn use_paths_by_module(
+    uses: &[gossamer_ast::UseDecl],
+    structs: &StructIdentities,
+) -> HashMap<String, HashMap<String, Vec<String>>> {
+    let mut out: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
+    for decl in uses {
+        if decl.glob {
+            continue;
+        }
+        let gossamer_ast::UseTarget::Module(path) = &decl.target else {
+            continue;
+        };
+        let module = decl.module.join("::");
+        let written: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
+        let Some(base) = absolute_use_path(&written, &module, structs) else {
+            continue;
+        };
+        let names = out.entry(module).or_default();
+        if let Some(entries) = &decl.list {
+            for entry in entries {
+                let mut full = base.clone();
+                full.extend(entry.prefix.iter().map(|s| s.name.clone()));
+                full.push(entry.name.name.clone());
+                let bound = entry.alias.as_ref().unwrap_or(&entry.name).name.clone();
+                names.insert(bound, full);
+            }
+        } else if let Some(last) = base.last().cloned() {
+            let bound = decl.alias.as_ref().map_or(last, |a| a.name.clone());
+            names.insert(bound, base);
+        }
+    }
+    out
+}
+
+/// `written`, a `use` path written in `module`, as an absolute module path,
+/// or `None` for a path into the standard library.
+fn absolute_use_path(
+    written: &[&str],
+    module: &str,
+    structs: &StructIdentities,
+) -> Option<Vec<String>> {
+    let (first, rest) = written.split_first()?;
+    let own = |m: &str| -> Vec<String> {
+        m.split("::").filter(|s| !s.is_empty()).map(str::to_string).collect()
+    };
+    let mut path = match *first {
+        "std" => return None,
+        "crate" => own(structs.crate_root(module)),
+        "self" => own(module),
+        "super" => {
+            let mut p = own(module);
+            p.pop()?;
+            p
+        }
+        name if structs.packages.contains(name) => vec![name.to_string()],
+        name => {
+            let mut p = own(structs.crate_root(module));
+            p.push(name.to_string());
+            p
+        }
+    };
+    for seg in rest {
+        if *seg == "super" {
+            path.pop()?;
+        } else {
+            path.push((*seg).to_string());
+        }
+    }
+    Some(path)
 }
 
 /// The top-level modules the bundler wrapped a dependency's source in, each

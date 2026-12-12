@@ -41,6 +41,12 @@ pub trait Task {
     /// Gives up the worker placement the task was spawned with, before it
     /// moves to another worker.
     fn release_placement(&mut self) {}
+
+    /// The cohort a parked task waits under at a cancellation point, or 0 when
+    /// it waits at none: a cancellation of that cohort wakes it.
+    fn waiting_under(&self) -> i64 {
+        0
+    }
 }
 
 impl<F> Task for F

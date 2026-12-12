@@ -22,6 +22,8 @@ struct VmServer {
     /// How long one request's context lives before it is cancelled.
     request_timeout_ms: std::sync::atomic::AtomicI64,
     listener: parking_lot::Mutex<Option<std::net::TcpListener>>,
+    /// The TLS listeners `listen_tls` bound, each with its configuration.
+    tls: parking_lot::Mutex<Vec<(std::net::TcpListener, gossamer_std::tls::ServerConfig)>>,
     bound_addr: parking_lot::Mutex<String>,
     shutdown: Arc<AtomicBool>,
     in_flight: Arc<InFlight>,
@@ -101,6 +103,7 @@ pub(crate) fn install_http_server(globals: &mut Vec<(&'static str, Value)>) {
         ("request_timeout_ms", builtin_request_timeout_ms),
         ("server_name", builtin_server_name),
         ("listen", builtin_listen),
+        ("listen_tls", builtin_listen_tls),
         ("addr", builtin_addr),
         ("shutdown", builtin_shutdown),
         ("new", builtin_new),
@@ -125,6 +128,7 @@ fn builtin_new(_args: &[Value]) -> RuntimeResult<Value> {
         config: parking_lot::Mutex::new(http_std::server::Config::default()),
         request_timeout_ms: std::sync::atomic::AtomicI64::new(0),
         listener: parking_lot::Mutex::new(None),
+        tls: parking_lot::Mutex::new(Vec::new()),
         bound_addr: parking_lot::Mutex::new(String::new()),
         shutdown: Arc::new(AtomicBool::new(false)),
         in_flight: Arc::new(InFlight::default()),
@@ -214,6 +218,35 @@ fn builtin_listen(args: &[Value]) -> RuntimeResult<Value> {
     }
 }
 
+/// `server.listen_tls(addr, config)`, after the front end has read the
+/// configuration's registry id: binds a TLS listener now; `serve` answers it
+/// with the same handler as the plain one.
+fn builtin_listen_tls(args: &[Value]) -> RuntimeResult<Value> {
+    let addr = as_str(args.get(1).unwrap_or(&Value::Unit))
+        .unwrap_or("0.0.0.0:8443")
+        .to_string();
+    let Some(server) = server_of(args) else {
+        return Ok(err_variant("http::Server::listen_tls: stale server handle"));
+    };
+    let Some(Value::Int(id)) = args.get(2) else {
+        return Ok(err_variant(
+            "http::Server::listen_tls: expected a tls::ServerConfig",
+        ));
+    };
+    let Some(config) = gossamer_std::tls::ServerConfig::live(*id) else {
+        return Ok(err_variant(
+            "http::Server::listen_tls: the configuration was released",
+        ));
+    };
+    match gossamer_runtime::listen::bind_tcp(&addr) {
+        Ok(listener) => {
+            server.tls.lock().push((listener, config));
+            Ok(ok_variant(Value::Unit))
+        }
+        Err(e) => Ok(err_variant(format!("http::Server::listen_tls: {e}"))),
+    }
+}
+
 fn builtin_addr(args: &[Value]) -> RuntimeResult<Value> {
     let text = server_of(args).map_or_else(String::new, |s| s.bound_addr.lock().clone());
     Ok(Value::String(text.into()))
@@ -253,49 +286,56 @@ pub(crate) fn native_http_server_serve(
     let Some(server) = server_of(args) else {
         return Ok(err_variant("http::Server::serve: stale server handle"));
     };
-    let Some(listener) = server.listener.lock().take() else {
+    let listener = server.listener.lock().take();
+    let tls = std::mem::take(&mut *server.tls.lock());
+    if listener.is_none() && tls.is_empty() {
         return Ok(err_variant("http::Server::serve: call listen(addr) first"));
-    };
+    }
     let config = server.config.lock().clone();
     let request_timeout_ms = server.request_timeout_ms.load(Ordering::Acquire);
     gossamer_runtime::c_abi::lifecycle::register_shutdown_flag(&config.shutdown);
     let in_flight = Arc::clone(&server.in_flight);
     let (target, leading) = crate::value::SpawnTarget::for_handler(&handler);
-    let result = http_std::server::run_dispatch(listener, &config, |request, sink| {
-        let method = request.method.as_str().to_string();
-        let path = request.path.clone();
-        let (context, context_id) = match crate::stdlib_builtins::context::timed_request_context(
-            request_timeout_ms,
-            Some(request.context.clone()),
-        ) {
-            Ok(opened) => opened,
-            Err(e) => {
-                sink.send(crate::builtins::handler_outcome_to_response(
-                    Err(e),
-                    &method,
-                    &path,
-                ));
-                return;
-            }
-        };
-        let mut call_args = leading.clone();
-        call_args.push(crate::builtins::request_to_value_with_context(
-            &request, context,
-        ));
-        in_flight.enter();
-        let done = Arc::clone(&in_flight);
-        dispatch.spawn_with_outcome(
-            target.clone(),
-            call_args,
-            Box::new(move |outcome| {
-                sink.send(crate::builtins::handler_outcome_to_response(
-                    outcome, &method, &path,
-                ));
-                crate::stdlib_builtins::context::cancel_request_context(context_id);
-                done.leave();
-            }),
-        );
-    });
+    let result = http_std::server::run_dispatch_listeners(
+        listener,
+        tls,
+        &config,
+        |request, sink| {
+            let method = request.method.as_str().to_string();
+            let path = request.path.clone();
+            let (context, context_id) = match crate::stdlib_builtins::context::timed_request_context(
+                request_timeout_ms,
+                Some(request.context.clone()),
+            ) {
+                Ok(opened) => opened,
+                Err(e) => {
+                    sink.send(crate::builtins::handler_outcome_to_response(
+                        Err(e),
+                        &method,
+                        &path,
+                    ));
+                    return;
+                }
+            };
+            let mut call_args = leading.clone();
+            call_args.push(crate::builtins::request_to_value_with_context(
+                &request, context,
+            ));
+            in_flight.enter();
+            let done = Arc::clone(&in_flight);
+            dispatch.spawn_with_outcome(
+                target.clone(),
+                call_args,
+                Box::new(move |outcome| {
+                    sink.send(crate::builtins::handler_outcome_to_response(
+                        outcome, &method, &path,
+                    ));
+                    crate::stdlib_builtins::context::cancel_request_context(context_id);
+                    done.leave();
+                }),
+            );
+        },
+    );
     match result {
         Ok(()) => Ok(ok_variant(Value::Unit)),
         Err(e) => Ok(err_variant(format!("http::Server::serve: {e}"))),

@@ -53,6 +53,33 @@ pub fn fold_into_source_anchored(
     anchor_source: &str,
     origins: Vec<(u32, u32, String)>,
 ) -> Result<String, String> {
+    fold_into_source_spliced(program, tcx, augmented, file_label, anchor_source, origins)
+        .map(|(folded, _)| folded)
+}
+
+/// One stretch of a source a fold replaced: bytes `start..end` of the text
+/// before the fold became `len` bytes of its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Splice {
+    /// First replaced byte, in the text before the fold.
+    pub start: u32,
+    /// One past the last replaced byte, in the text before the fold.
+    pub end: u32,
+    /// Length of the text put in its place.
+    pub len: u32,
+}
+
+/// Same as [`fold_into_source_anchored`], also answering each splice it
+/// made, in source order, so positions recorded against the text before the
+/// fold can be carried into the folded text.
+pub fn fold_into_source_spliced(
+    program: &HirProgram,
+    tcx: gossamer_types::TyCtxt,
+    augmented: &str,
+    file_label: &str,
+    anchor_source: &str,
+    origins: Vec<(u32, u32, String)>,
+) -> Result<(String, Vec<Splice>), String> {
     // An embedded asset belongs to the source that embeds it, so a
     // relative path inside a `comptime` region reads the same file
     // whatever directory the build was started from.
@@ -126,10 +153,17 @@ pub fn fold_into_source_anchored(
     repls.sort_by_key(|((start, _), _)| std::cmp::Reverse(*start));
 
     let mut folded = augmented.to_string();
+    let mut splices = Vec::with_capacity(repls.len());
     for ((start, end), literal) in repls {
+        splices.push(Splice {
+            start: u32::try_from(start).unwrap_or(u32::MAX),
+            end: u32::try_from(end).unwrap_or(u32::MAX),
+            len: u32::try_from(literal.len()).unwrap_or(u32::MAX),
+        });
         folded.replace_range(start..end, &literal);
     }
-    Ok(folded)
+    splices.reverse();
+    Ok((folded, splices))
 }
 
 /// Renders a comptime result value as a Gossamer source literal, or

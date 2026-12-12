@@ -1,0 +1,63 @@
+// A generic struct whose field is an associated type (`D::Conn`) boxes and
+// copies by the layout the instantiation gives that type, here a shared
+// handle of two words, so a closure capturing one and an `Ok` holding the
+// struct own exactly what they hold.
+
+use std::{errors, runtime}
+
+trait Source {
+    type Conn
+
+    fn open(&self, at: i64) -> Result<Self::Conn, errors::Error>
+    fn close(&self, c: Self::Conn) -> i64
+}
+
+struct Link {
+    id: i64
+    names: Vec<String> = #[]
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {}
+}
+
+struct Conn {
+    link: Link
+}
+
+struct Mem {}
+
+impl Source for Mem {
+    type Conn = Conn
+
+    fn open(&self, at: i64) -> Result<Conn, errors::Error> { Ok(Conn { link: Link { id: at, names: #["a", "b"] } }) }
+
+    fn close(&self, c: Conn) -> i64 { c.link.id }
+}
+
+struct Db<D: Source> {
+    source: D
+    conn: D::Conn
+    label: String
+    count: i64 = 0
+    done: runtime::Guard
+}
+
+fn open<D: Source>(source: D, at: i64) -> Result<Db<D>, errors::Error> {
+    let conn = source.open(at)?
+    let done = runtime::Guard::new(|| {
+        let _ = source.close(conn)
+    })
+    Ok(Db { source, conn, label: f"db{at}", done })
+}
+
+fn main() -> Result<(), errors::Error> {
+    let mut total = 0
+    for at in 0..3 {
+        let db = open(Mem {}, at)?
+        total += db.conn.link.id + db.conn.link.names.len()
+        println(db.label)
+    }
+    println(total)
+    Ok(())
+}

@@ -67,23 +67,56 @@ fn empty_cstring() -> *mut c_char {
 
 // --- handle registries --------------------------------------------
 
-static CONN_HANDLES: Mutex<Option<HashMap<i64, Box<dyn ConnectionImpl>>>> = Mutex::new(None);
-static STMT_HANDLES: Mutex<Option<HashMap<i64, StmtEntry>>> = Mutex::new(None);
-static ROWS_HANDLES: Mutex<Option<HashMap<i64, RowsEntry>>> = Mutex::new(None);
-static ROW_HANDLES: Mutex<Option<HashMap<i64, Row>>> = Mutex::new(None);
-static TX_HANDLES: Mutex<Option<HashMap<i64, TxEntry>>> = Mutex::new(None);
-static PARAMS_HANDLES: Mutex<Option<HashMap<i64, Vec<Value>>>> = Mutex::new(None);
-static POOL_HANDLES: Mutex<Option<HashMap<i64, crate::sql_pool::Pool>>> = Mutex::new(None);
+/// How many locks each registry is split across.
+const HANDLE_SHARDS: i64 = 64;
+
+/// A registry of handles split across shards, each with its own lock, so
+/// calls on different handles neither wait on one another nor share a
+/// contended cache line.
+struct HandleMap<T> {
+    shards: [Mutex<Option<HashMap<i64, T>>>; HANDLE_SHARDS as usize],
+}
+
+impl<T> HandleMap<T> {
+    const fn new() -> Self {
+        Self {
+            shards: [const { Mutex::new(None) }; HANDLE_SHARDS as usize],
+        }
+    }
+
+    /// The locked shard `handle` lives in.
+    fn lock(&self, handle: i64) -> parking_lot::MutexGuard<'_, Option<HashMap<i64, T>>> {
+        // `rem_euclid` by a positive divisor answers 0..HANDLE_SHARDS.
+        self.shards[handle.rem_euclid(HANDLE_SHARDS) as usize].lock()
+    }
+
+    /// The shard `handle` lives in, if no one holds its lock.
+    #[cfg(test)]
+    fn try_lock(
+        &self,
+        handle: i64,
+    ) -> Option<parking_lot::MutexGuard<'_, Option<HashMap<i64, T>>>> {
+        self.shards[handle.rem_euclid(HANDLE_SHARDS) as usize].try_lock()
+    }
+}
+
+static CONN_HANDLES: HandleMap<Box<dyn ConnectionImpl>> = HandleMap::new();
+static STMT_HANDLES: HandleMap<StmtEntry> = HandleMap::new();
+static ROWS_HANDLES: HandleMap<RowsEntry> = HandleMap::new();
+static ROW_HANDLES: HandleMap<Row> = HandleMap::new();
+static TX_HANDLES: HandleMap<TxEntry> = HandleMap::new();
+static PARAMS_HANDLES: HandleMap<Vec<Value>> = HandleMap::new();
+static POOL_HANDLES: HandleMap<crate::sql_pool::Pool> = HandleMap::new();
 /// Most recent notification delivered by `sql_conn_poll_notification`,
 /// keyed by connection handle; the scalar getter shims read it.
-static LAST_NOTIFICATION: Mutex<Option<HashMap<i64, Notification>>> = Mutex::new(None);
+static LAST_NOTIFICATION: HandleMap<Notification> = HandleMap::new();
 /// Bytes produced by the most recent `copy_out_run`, keyed by
 /// connection handle, until `copy_out_take` claims them.
-static COPY_OUT_SLOTS: Mutex<Option<HashMap<i64, Vec<u8>>>> = Mutex::new(None);
+static COPY_OUT_SLOTS: HandleMap<Vec<u8>> = HandleMap::new();
 /// The id the most recent execute on each connection assigned to a new row,
 /// keyed by connection handle. Every execute replaces the entry, so one that
 /// assigned no id leaves none.
-static LAST_INSERT_IDS: Mutex<Option<HashMap<i64, i64>>> = Mutex::new(None);
+static LAST_INSERT_IDS: HandleMap<i64> = HandleMap::new();
 
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
@@ -111,7 +144,7 @@ fn fail(msg: impl Into<String>) -> i64 {
 
 /// Records what the execute that just ran on connection `conn` assigned.
 fn record_last_insert_id(conn: i64, id: Option<i64>) {
-    let mut guard = LAST_INSERT_IDS.lock();
+    let mut guard = LAST_INSERT_IDS.lock(conn);
     let ids = guard.get_or_insert_with(HashMap::new);
     match id {
         Some(id) => {
@@ -126,7 +159,7 @@ fn record_last_insert_id(conn: i64, id: Option<i64>) {
 /// The id the most recent execute on connection `conn` assigned, if any.
 pub fn sql_conn_last_insert_id(conn: i64) -> Option<i64> {
     LAST_INSERT_IDS
-        .lock()
+        .lock(conn)
         .as_ref()
         .and_then(|ids| ids.get(&conn).copied())
 }
@@ -135,7 +168,7 @@ pub fn sql_conn_last_insert_id(conn: i64) -> Option<i64> {
 /// assigned, if any.
 pub fn sql_tx_last_insert_id(tx: i64) -> Option<i64> {
     let conn = TX_HANDLES
-        .lock()
+        .lock(tx)
         .as_ref()
         .and_then(|txs| txs.get(&tx).map(|entry| entry.conn))?;
     sql_conn_last_insert_id(conn)
@@ -179,9 +212,16 @@ fn next_handle() -> i64 {
     NEXT_HANDLE.fetch_add(1, Ordering::AcqRel)
 }
 
+/// A handle for a statement, result set, or transaction of connection
+/// `conn`, in the shard `conn` is in, so sweeping a connection's children
+/// locks one shard of each registry.
+fn child_handle(conn: i64) -> i64 {
+    NEXT_HANDLE.fetch_add(1, Ordering::AcqRel) * HANDLE_SHARDS + conn.rem_euclid(HANDLE_SHARDS)
+}
+
 fn conn_register(c: Box<dyn ConnectionImpl>) -> i64 {
     let id = next_handle();
-    let mut guard = CONN_HANDLES.lock();
+    let mut guard = CONN_HANDLES.lock(id);
     guard.get_or_insert_with(HashMap::new).insert(id, c);
     id
 }
@@ -191,12 +231,12 @@ fn conn_register(c: Box<dyn ConnectionImpl>) -> i64 {
 /// one operation exclusive ownership without pinning the handle-registry lock
 /// across a potentially unbounded driver call.
 fn conn_take(handle: i64) -> Option<Box<dyn ConnectionImpl>> {
-    let mut guard = CONN_HANDLES.lock();
+    let mut guard = CONN_HANDLES.lock(handle);
     guard.as_mut()?.remove(&handle)
 }
 
 fn conn_reinsert(handle: i64, conn: Box<dyn ConnectionImpl>) {
-    let mut guard = CONN_HANDLES.lock();
+    let mut guard = CONN_HANDLES.lock(handle);
     guard.get_or_insert_with(HashMap::new).insert(handle, conn);
 }
 
@@ -242,24 +282,24 @@ where
 }
 
 fn rows_register(r: Box<dyn RowsImpl>, conn: i64) -> i64 {
-    let id = next_handle();
+    let id = child_handle(conn);
     let entry = RowsEntry {
         rows: r,
         conn,
         current_row: 0,
     };
-    let mut guard = ROWS_HANDLES.lock();
+    let mut guard = ROWS_HANDLES.lock(id);
     guard.get_or_insert_with(HashMap::new).insert(id, entry);
     id
 }
 
 fn rows_take(handle: i64) -> Option<RowsEntry> {
-    let mut guard = ROWS_HANDLES.lock();
+    let mut guard = ROWS_HANDLES.lock(handle);
     guard.as_mut()?.remove(&handle)
 }
 
 fn rows_reinsert(handle: i64, entry: RowsEntry) {
-    let mut guard = ROWS_HANDLES.lock();
+    let mut guard = ROWS_HANDLES.lock(handle);
     guard.get_or_insert_with(HashMap::new).insert(handle, entry);
 }
 
@@ -267,7 +307,7 @@ fn row_unregister(handle: i64) {
     if handle <= 0 {
         return;
     }
-    let mut guard = ROW_HANDLES.lock();
+    let mut guard = ROW_HANDLES.lock(handle);
     if let Some(map) = guard.as_mut() {
         map.remove(&handle);
     }
@@ -275,21 +315,21 @@ fn row_unregister(handle: i64) {
 
 fn row_register(r: Row) -> i64 {
     let id = next_handle();
-    let mut guard = ROW_HANDLES.lock();
+    let mut guard = ROW_HANDLES.lock(id);
     guard.get_or_insert_with(HashMap::new).insert(id, r);
     id
 }
 
 fn row_with<R>(handle: i64, f: impl FnOnce(&Row) -> R) -> Option<R> {
-    let guard = ROW_HANDLES.lock();
+    let guard = ROW_HANDLES.lock(handle);
     let map = guard.as_ref()?;
     let r = map.get(&handle)?;
     Some(f(r))
 }
 
 fn tx_register(t: Box<dyn TransactionImpl>, conn: i64) -> i64 {
-    let id = next_handle();
-    let mut guard = TX_HANDLES.lock();
+    let id = child_handle(conn);
+    let mut guard = TX_HANDLES.lock(id);
     guard
         .get_or_insert_with(HashMap::new)
         .insert(id, TxEntry { tx: t, conn });
@@ -297,18 +337,18 @@ fn tx_register(t: Box<dyn TransactionImpl>, conn: i64) -> i64 {
 }
 
 fn tx_take(handle: i64) -> Option<TxEntry> {
-    let mut guard = TX_HANDLES.lock();
+    let mut guard = TX_HANDLES.lock(handle);
     guard.as_mut()?.remove(&handle)
 }
 
 fn tx_reinsert(handle: i64, t: TxEntry) {
-    let mut guard = TX_HANDLES.lock();
+    let mut guard = TX_HANDLES.lock(handle);
     guard.get_or_insert_with(HashMap::new).insert(handle, t);
 }
 
 fn stmt_register(stmt: Box<dyn StatementImpl>, conn: i64) -> i64 {
-    let id = next_handle();
-    let mut guard = STMT_HANDLES.lock();
+    let id = child_handle(conn);
+    let mut guard = STMT_HANDLES.lock(id);
     guard
         .get_or_insert_with(HashMap::new)
         .insert(id, StmtEntry { stmt, conn });
@@ -316,12 +356,12 @@ fn stmt_register(stmt: Box<dyn StatementImpl>, conn: i64) -> i64 {
 }
 
 fn stmt_take(handle: i64) -> Option<StmtEntry> {
-    let mut guard = STMT_HANDLES.lock();
+    let mut guard = STMT_HANDLES.lock(handle);
     guard.as_mut()?.remove(&handle)
 }
 
 fn stmt_reinsert(handle: i64, entry: StmtEntry) {
-    let mut guard = STMT_HANDLES.lock();
+    let mut guard = STMT_HANDLES.lock(handle);
     guard.get_or_insert_with(HashMap::new).insert(handle, entry);
 }
 
@@ -331,11 +371,11 @@ fn stmt_reinsert(handle: i64, entry: StmtEntry) {
 // handles into a tagged-payload registry rather than trying to
 // marshal the discriminator + payload into a single register.
 
-static VALUE_HANDLES: Mutex<Option<HashMap<i64, Value>>> = Mutex::new(None);
+static VALUE_HANDLES: HandleMap<Value> = HandleMap::new();
 
 fn value_register(v: Value) -> i64 {
     let id = next_handle();
-    let mut guard = VALUE_HANDLES.lock();
+    let mut guard = VALUE_HANDLES.lock(id);
     guard.get_or_insert_with(HashMap::new).insert(id, v);
     id
 }
@@ -344,7 +384,7 @@ fn value_register(v: Value) -> i64 {
 /// handle resolves to `Value::Null` so a driver passing a stale id
 /// stores a NULL column rather than aborting.
 fn value_take(handle: i64) -> Value {
-    let mut guard = VALUE_HANDLES.lock();
+    let mut guard = VALUE_HANDLES.lock(handle);
     guard
         .as_mut()
         .and_then(|m| m.remove(&handle))
@@ -354,7 +394,7 @@ fn value_take(handle: i64) -> Value {
 /// Clones the value behind `handle` without consuming it. A missing
 /// handle resolves to `Value::Null`.
 fn value_peek(handle: i64) -> Value {
-    let guard = VALUE_HANDLES.lock();
+    let guard = VALUE_HANDLES.lock(handle);
     guard
         .as_ref()
         .and_then(|m| m.get(&handle).cloned())
@@ -402,7 +442,7 @@ pub fn sql_drivers_joined() -> String {
 /// Allocates a fresh parameter list and returns its handle.
 pub fn sql_params_new() -> i64 {
     let id = next_handle();
-    let mut guard = PARAMS_HANDLES.lock();
+    let mut guard = PARAMS_HANDLES.lock(id);
     guard
         .get_or_insert_with(HashMap::new)
         .insert(id, Vec::new());
@@ -412,7 +452,7 @@ pub fn sql_params_new() -> i64 {
 /// Appends a value to the parameter list. Returns 0, or -1 on a bad
 /// handle.
 pub fn sql_params_push(handle: i64, v: Value) -> i64 {
-    let mut guard = PARAMS_HANDLES.lock();
+    let mut guard = PARAMS_HANDLES.lock(handle);
     match guard.as_mut().and_then(|m| m.get_mut(&handle)) {
         Some(list) => {
             list.push(v);
@@ -423,7 +463,7 @@ pub fn sql_params_push(handle: i64, v: Value) -> i64 {
 }
 
 fn params_take(handle: i64) -> Vec<Value> {
-    let mut guard = PARAMS_HANDLES.lock();
+    let mut guard = PARAMS_HANDLES.lock(handle);
     guard
         .as_mut()
         .and_then(|m| m.remove(&handle))
@@ -519,7 +559,7 @@ pub fn sql_conn_set_busy_timeout(handle: i64, ms: i64) -> i64 {
 /// Cancels any in-flight statement on the connection. Returns 0, or
 /// -1 on a bad handle.
 pub fn sql_conn_interrupt(handle: i64) -> i64 {
-    let mut guard = CONN_HANDLES.lock();
+    let mut guard = CONN_HANDLES.lock(handle);
     let Some(conn) = guard.as_mut().and_then(|map| map.get_mut(&handle)) else {
         return fail(INVALID_CONN);
     };
@@ -559,7 +599,7 @@ pub fn sql_conn_close(handle: i64) -> i64 {
 /// a ROLLBACK).
 fn sweep_conn_children(conn: i64) {
     let stmts: Vec<StmtEntry> = {
-        let mut guard = STMT_HANDLES.lock();
+        let mut guard = STMT_HANDLES.lock(conn);
         match guard.as_mut() {
             Some(map) => {
                 let keys: Vec<i64> = map
@@ -574,7 +614,7 @@ fn sweep_conn_children(conn: i64) {
     };
     drop(stmts);
     let txs: Vec<TxEntry> = {
-        let mut guard = TX_HANDLES.lock();
+        let mut guard = TX_HANDLES.lock(conn);
         match guard.as_mut() {
             Some(map) => {
                 let keys: Vec<i64> = map
@@ -588,12 +628,12 @@ fn sweep_conn_children(conn: i64) {
         }
     };
     drop(txs);
-    let mut guard = LAST_NOTIFICATION.lock();
+    let mut guard = LAST_NOTIFICATION.lock(conn);
     if let Some(map) = guard.as_mut() {
         map.remove(&conn);
     }
     drop(guard);
-    let mut guard = COPY_OUT_SLOTS.lock();
+    let mut guard = COPY_OUT_SLOTS.lock(conn);
     if let Some(map) = guard.as_mut() {
         map.remove(&conn);
     }
@@ -601,7 +641,7 @@ fn sweep_conn_children(conn: i64) {
 
 fn sweep_conn_cursors(conn: i64) {
     let swept: Vec<RowsEntry> = {
-        let mut guard = ROWS_HANDLES.lock();
+        let mut guard = ROWS_HANDLES.lock(conn);
         match guard.as_mut() {
             Some(map) => {
                 let keys: Vec<i64> = map
@@ -960,7 +1000,7 @@ pub fn sql_conn_poll_notification(handle: i64, timeout_ms: i64) -> i64 {
     });
     match polled {
         Ok(Ok(Some(n))) => {
-            let mut guard = LAST_NOTIFICATION.lock();
+            let mut guard = LAST_NOTIFICATION.lock(handle);
             guard.get_or_insert_with(HashMap::new).insert(handle, n);
             1
         }
@@ -973,13 +1013,13 @@ pub fn sql_conn_poll_notification(handle: i64, timeout_ms: i64) -> i64 {
 /// Stores copy-out bytes for the connection (interpreter-side
 /// counterpart of `gos_rt_sql_conn_copy_out_run`).
 pub fn sql_copy_out_store(conn: i64, bytes: Vec<u8>) {
-    let mut guard = COPY_OUT_SLOTS.lock();
+    let mut guard = COPY_OUT_SLOTS.lock(conn);
     guard.get_or_insert_with(HashMap::new).insert(conn, bytes);
 }
 
 /// Takes the connection's stored copy-out bytes (empty if none).
 pub fn sql_copy_out_take(conn: i64) -> Vec<u8> {
-    let mut guard = COPY_OUT_SLOTS.lock();
+    let mut guard = COPY_OUT_SLOTS.lock(conn);
     guard
         .as_mut()
         .and_then(|m| m.remove(&conn))
@@ -987,7 +1027,7 @@ pub fn sql_copy_out_take(conn: i64) -> Vec<u8> {
 }
 
 fn last_notification<R>(conn: i64, f: impl FnOnce(&Notification) -> R) -> Option<R> {
-    let guard = LAST_NOTIFICATION.lock();
+    let guard = LAST_NOTIFICATION.lock(conn);
     guard.as_ref()?.get(&conn).map(f)
 }
 
@@ -1038,7 +1078,7 @@ pub fn sql_pool_new(
     }) {
         Ok(Ok(pool)) => {
             let id = next_handle();
-            let mut guard = POOL_HANDLES.lock();
+            let mut guard = POOL_HANDLES.lock(id);
             guard.get_or_insert_with(HashMap::new).insert(id, pool);
             id
         }
@@ -1048,7 +1088,7 @@ pub fn sql_pool_new(
 }
 
 fn pool_with<R>(handle: i64, f: impl FnOnce(&crate::sql_pool::Pool) -> R) -> Option<R> {
-    let guard = POOL_HANDLES.lock();
+    let guard = POOL_HANDLES.lock(handle);
     guard.as_ref()?.get(&handle).map(f)
 }
 
@@ -1620,7 +1660,7 @@ pub unsafe extern "C" fn gos_rt_sql_conn_copy_out_run(handle: i64, sql: *const c
     match sql_conn_copy_out(handle, &unsafe { c_str_to_string(sql) }) {
         Some(bytes) => {
             let n = bytes.len() as i64;
-            let mut guard = COPY_OUT_SLOTS.lock();
+            let mut guard = COPY_OUT_SLOTS.lock(handle);
             guard.get_or_insert_with(HashMap::new).insert(handle, bytes);
             n
         }
@@ -1634,7 +1674,7 @@ pub unsafe extern "C" fn gos_rt_sql_conn_copy_out_run(handle: i64, sql: *const c
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_sql_conn_copy_out_take(handle: i64) -> *mut super::vec::GosVec {
     let bytes = {
-        let mut guard = COPY_OUT_SLOTS.lock();
+        let mut guard = COPY_OUT_SLOTS.lock(handle);
         guard
             .as_mut()
             .and_then(|m| m.remove(&handle))
@@ -1795,16 +1835,16 @@ struct Slot {
     last_insert_id: Option<i64>,
 }
 
-static SQL_NATIVE_SLOTS: Mutex<Option<HashMap<i64, Slot>>> = Mutex::new(None);
+static SQL_NATIVE_SLOTS: HandleMap<Slot> = HandleMap::new();
 
 fn slot_with<R>(token: i64, f: impl FnOnce(&mut Slot) -> R) -> R {
-    let mut guard = SQL_NATIVE_SLOTS.lock();
+    let mut guard = SQL_NATIVE_SLOTS.lock(token);
     let map = guard.get_or_insert_with(HashMap::new);
     f(map.entry(token).or_default())
 }
 
 fn slot_remove(token: i64) {
-    let mut guard = SQL_NATIVE_SLOTS.lock();
+    let mut guard = SQL_NATIVE_SLOTS.lock(token);
     if let Some(map) = guard.as_mut() {
         map.remove(&token);
     }
@@ -2078,11 +2118,11 @@ pub fn native_value_blob_of(handle: i64) -> Vec<u8> {
 /// adapter.
 #[derive(Clone)]
 enum Dispatcher {
-    /// A compiled closure environment the registry holds a share of for the
-    /// process. Registration marks it shared, so every count reached through
-    /// it is atomic, and the closure keeps its mutable state in `MutexCell`s,
-    /// which is what lets connections on any thread call it.
-    Compiled(usize),
+    /// A compiled closure environment. Registration marks it shared, so every
+    /// count reached through it is atomic, and the closure keeps its mutable
+    /// state in `MutexCell`s, which is what lets connections on any thread
+    /// call it.
+    Compiled(Arc<CompiledEnv>),
     /// A closure the host runs, the bytecode VM's.
     Host(HostDispatch),
 }
@@ -2092,6 +2132,20 @@ enum Dispatcher {
 pub type HostDispatch = Arc<dyn Fn(i64, i64) -> i64 + Send + Sync>;
 
 type DispatchFn = unsafe extern "C-unwind" fn(env: *const u8, op: i64, h: i64) -> i64;
+
+/// The registry's share of a compiled driver's closure environment. The
+/// driver and every connection, statement, and result set opened through it
+/// hold this one share, so the environment lives until the last of them goes,
+/// including a driver a later registration under its name replaced.
+struct CompiledEnv(usize);
+
+impl Drop for CompiledEnv {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is the environment `register_dispatch_driver`
+        // retained, and this is the one release of that share.
+        unsafe { super::rc::gos_rt_rc_release(self.0 as *mut u8) };
+    }
+}
 
 impl Dispatcher {
     /// Whether an op holds its OS thread while it waits. A compiled driver is
@@ -2128,10 +2182,10 @@ impl Dispatcher {
     fn dispatch(&self, op: i64, h: i64) -> i64 {
         match self {
             Self::Compiled(env) => {
-                let env = *env as *const u8;
+                let env = env.0 as *const u8;
                 // SAFETY: the environment's first word is its closure's code,
                 // compiled as `extern "C" fn(env, i64, i64) -> i64` for an
-                // `Fn(i64, i64) -> i64`, and the registry's share keeps it live.
+                // `Fn(i64, i64) -> i64`, and the `CompiledEnv` share keeps it live.
                 unsafe {
                     let f: DispatchFn = std::mem::transmute(env.cast::<*const ()>().read());
                     f(env, op, h)
@@ -2531,16 +2585,16 @@ fn iso_code(iso: IsolationLevel) -> i64 {
 ///
 /// `env` is a live closure environment of an `Fn(i64, i64) -> i64`.
 pub unsafe fn register_dispatch_driver(name: &str, env: *mut u8) {
-    // SAFETY: `env` is a live counted environment (contract); the registry
-    // keeps this share for the process, and connections on other threads
-    // call through it, so its counts become atomic.
+    // SAFETY: `env` is a live counted environment (contract); `CompiledEnv`
+    // owns this share, and connections on other threads call through it, so
+    // its counts become atomic.
     unsafe {
         super::rc::gos_rt_rc_retain(env);
         super::rc::gos_rt_rc_mark_shared(env);
     }
     crate::sql::register(Arc::new(GossamerDriver {
         name: name.to_string(),
-        disp: Dispatcher::Compiled(env as usize),
+        disp: Dispatcher::Compiled(Arc::new(CompiledEnv(env as usize))),
     }));
 }
 
@@ -2980,6 +3034,40 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_connection_leaves_another_connections_cursors() {
+        let _guard = ERROR_SLOT_LOCK.lock();
+        // Open connections until two share a registry shard, so the sweep of
+        // one meets the other's cursors there.
+        let first = open_stub();
+        let mut opened = Vec::new();
+        let second = loop {
+            let conn = open_stub();
+            if conn.rem_euclid(HANDLE_SHARDS) == first.rem_euclid(HANDLE_SHARDS) {
+                break conn;
+            }
+            opened.push(conn);
+        };
+        let kept = sql_conn_query_params(second, "rows:2", 0);
+        let swept = sql_conn_query_params(first, "rows:2", 0);
+        assert_eq!(sql_conn_close(first), 0);
+        assert_eq!(
+            sql_rows_next_row(swept),
+            -1,
+            "the closed connection's cursor is gone"
+        );
+        let _ = sql_take_last_error();
+        assert!(
+            sql_rows_next_row(kept) > 0,
+            "the other connection's cursor still reads"
+        );
+        assert_eq!(sql_rows_close(kept), 0);
+        assert_eq!(sql_conn_close(second), 0);
+        for conn in opened {
+            assert_eq!(sql_conn_close(conn), 0);
+        }
+    }
+
+    #[test]
     fn failed_advance_keeps_cursor_and_current_row() {
         let _guard = ERROR_SLOT_LOCK.lock();
         let conn = open_stub();
@@ -3014,7 +3102,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("driver prepare should start");
         assert!(
-            CONN_HANDLES.try_lock().is_some(),
+            CONN_HANDLES.try_lock(conn).is_some(),
             "a blocked driver call must not retain the connection registry lock"
         );
         release_tx.send(()).expect("release driver prepare");

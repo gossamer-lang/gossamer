@@ -701,6 +701,9 @@ impl<'a> Builder<'a> {
                 TyKind::Adt { .. } if self.tcx.is_flat_enum_ty(cur) => {
                     return self.key_descriptor(cur).is_some();
                 }
+                TyKind::Adt { def, .. } if self.tcx.is_drop_type(*def) => {
+                    return self.key_descriptor(cur).is_some();
+                }
                 TyKind::Adt { .. } => return self.struct_name_of(cur).is_some(),
                 _ => return false,
             }
@@ -897,6 +900,28 @@ impl<'a> Builder<'a> {
                 });
                 out.push_str("ss");
                 scalar_payloads
+            }
+            // A type with `impl Drop` is the node holding its record. It keys by
+            // the record's fields, and a container holding it keeps a reference
+            // to the node.
+            TyKind::Adt { def, substs } if self.tcx.is_drop_type(*def) => {
+                let Some(record) = self
+                    .tcx
+                    .adt_field_tys(*def, substs)
+                    .and_then(|fields| fields.first().copied())
+                    .and_then(|boxed| match self.tcx.kind_of(boxed) {
+                        TyKind::Adt { substs, .. } => substs.types().first().copied(),
+                        _ => None,
+                    })
+                else {
+                    return false;
+                };
+                let Some(inner) = self.key_descriptor(record) else {
+                    return false;
+                };
+                out.push('R');
+                boxed.push(inner);
+                true
             }
             TyKind::Adt { def, substs } => {
                 if self.struct_name_of(ty).is_none() {
@@ -2212,6 +2237,28 @@ impl<'a> Builder<'a> {
     /// so a field declared as `T` reads as the type an instantiation gives it.
     /// The rebuilt type is one the program already interned wherever it holds
     /// a value of it; a shape nothing interned keeps its declared spelling.
+    /// The field types of struct `def` instantiated with `substs`: the
+    /// instantiation's own field table, the one its layout was built from,
+    /// with associated types (`D::Conn`) resolved, else the declared fields
+    /// with the type arguments substituted.
+    fn instance_field_tys_of(
+        &self,
+        def: gossamer_resolve::DefId,
+        substs: &gossamer_types::Substs,
+    ) -> Option<Vec<Ty>> {
+        if let Some(fields) = self.tcx.struct_fields_instance(def, substs) {
+            return Some(fields.to_vec());
+        }
+        let type_args = crate::monomorph::subst_type_arguments(substs);
+        Some(
+            self.tcx
+                .struct_field_tys(def)?
+                .iter()
+                .map(|field| self.instantiated_ty(*field, &type_args))
+                .collect(),
+        )
+    }
+
     fn instantiated_ty(&self, ty: Ty, type_args: &[Option<Ty>]) -> Ty {
         use gossamer_types::TyKind;
         let rebuilt = match self.tcx.kind_of(ty).clone() {
@@ -2264,14 +2311,10 @@ impl<'a> Builder<'a> {
         let field_tys: Vec<Ty> = match self.tcx.kind_of(ty) {
             TyKind::Tuple(elems) => elems.clone(),
             TyKind::Adt { def, substs } if def.local != u32::MAX && def.local != u32::MAX - 1 => {
-                let Some(field_tys) = self.tcx.struct_field_tys(*def) else {
+                let Some(field_tys) = self.instance_field_tys_of(*def, substs) else {
                     return;
                 };
-                let type_args = crate::monomorph::subst_type_arguments(substs);
                 field_tys
-                    .iter()
-                    .map(|field| self.instantiated_ty(*field, &type_args))
-                    .collect()
             }
             TyKind::Array {
                 elem,
@@ -2483,12 +2526,8 @@ impl<'a> Builder<'a> {
             TyKind::Adt { def, substs }
                 if def.local < u32::MAX - 16 && !self.tcx.is_inline_enum_ty(ty) =>
             {
-                let type_args = crate::monomorph::subst_type_arguments(substs);
-                match self.tcx.struct_field_tys(*def) {
-                    Some(fields) => fields
-                        .iter()
-                        .map(|field| self.instantiated_ty(*field, &type_args))
-                        .collect(),
+                match self.instance_field_tys_of(*def, substs) {
+                    Some(fields) => fields,
                     None => return,
                 }
             }

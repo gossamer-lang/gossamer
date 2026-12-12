@@ -4665,11 +4665,16 @@ impl TypeChecker<'_> {
     /// the module its struct was declared in. A `pub` struct may keep
     /// private fields: the type is API, its representation need not be.
     pub(super) fn reject_private_field(&mut self, receiver_ty: Ty, field: &str, span: Span) {
+        // Compiler-made code reaches every field, including through a
+        // receiver whose type is settled only after the item is checked.
+        if self.synthesized_depth > 0 {
+            return;
+        }
         let mut peeled = self.infer.resolve(self.tcx, receiver_ty);
         while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(peeled) {
             peeled = self.infer.resolve(self.tcx, *inner);
         }
-        if self.synthesized_depth == 0 && matches!(self.tcx.kind(peeled), Some(TyKind::Var(_))) {
+        if matches!(self.tcx.kind(peeled), Some(TyKind::Var(_))) {
             self.deferred_field_receivers
                 .push((receiver_ty, field.to_string(), span));
         }

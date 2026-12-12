@@ -199,6 +199,7 @@ impl Lowerer<'_> {
             foreign_link: decl.attrs.link_libraries(),
             foreign_symbol: decl.attrs.link_name(),
             export_symbol: decl.attrs.export_symbol(&decl.name.name),
+            span: decl.span,
         }
     }
 

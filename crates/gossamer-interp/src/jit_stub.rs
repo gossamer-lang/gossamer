@@ -85,6 +85,15 @@ pub enum JitKind {
     U8VecHandle,
     /// A `sync::Mutex` parameter: the runtime lock the VM value shares.
     MutexHandle,
+    /// A `Frozen<T>` parameter: the counted node its record lies in.
+    FrozenBox {
+        /// The record's struct-shape index.
+        shape: u32,
+        /// Whether the record wraps the value in a one-element tuple.
+        wrapped: bool,
+    },
+    /// A value of an `impl Drop` type: the address of the word holding its box.
+    DropValue(u32),
     /// A 2-element tuple RETURN of scalars / heap enums; payload is the
     /// per-element decode kind. Return-only.
     TupleReturn(TupleElems),

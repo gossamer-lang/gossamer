@@ -3365,6 +3365,7 @@ impl Resolver {
             .then(|| {
                 self.lookup_qualified_type(&written)
                     .or_else(|| self.resolve_through_import_head(&effective))
+                    .or_else(|| self.lookup_through_project_alias(&effective))
             })
             .flatten()
             .or_else(|| self.lookup_anchored_item(&written, false));
@@ -3381,6 +3382,16 @@ impl Resolver {
         for segment in &path.segments {
             self.resolve_generic_args(&segment.generics);
         }
+    }
+
+    /// The type a path headed by a `use "id" as alias` binding names: its items
+    /// register under the dependency module's real name, so the head is
+    /// respelled as that name.
+    fn lookup_through_project_alias(&self, effective: &[&str]) -> Option<Resolution> {
+        let real = self.project_alias_modules.get(*effective.first()?)?;
+        let mut rejoined: Vec<&str> = vec![real.as_str()];
+        rejoined.extend_from_slice(&effective[1..]);
+        self.lookup_qualified_type(&rejoined)
     }
 
     /// Fully-qualified keys to try for `segments`, most specific first.

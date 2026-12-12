@@ -289,7 +289,7 @@ pub const NETIP: StdModule = StdModule {
         StdItem {
             name: "normalize",
             kind: StdItemKind::Function,
-            doc: "Canonical lowercase form of the IP, or empty string on parse failure.",
+            doc: "Canonical lowercase form of the IP, or an error when the text is not an IP address.",
         },
         StdItem {
             name: "host_of",

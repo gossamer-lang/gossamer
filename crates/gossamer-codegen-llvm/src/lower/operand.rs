@@ -527,7 +527,12 @@ impl<'a> Lowerer<'a> {
                     writeln!(self.out, "  {next} = load ptr, ptr {current}").unwrap();
                     current = next;
                     current_is_loaded = true;
-                    stride_slots = 1;
+                    // The fields below a dereference are the referent's, so
+                    // their offsets come from its layout.
+                    if let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(current_ty) {
+                        current_ty = *inner;
+                    }
+                    stride_slots = elem_slots(self.tcx, current_ty);
                 }
                 Projection::Discriminant => {
                     // Discriminant at offset 0; no pointer
