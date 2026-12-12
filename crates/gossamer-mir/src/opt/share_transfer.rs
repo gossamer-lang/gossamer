@@ -431,14 +431,12 @@ fn find_carrier_payload_transfers(
         return Vec::new();
     }
     let facts = crate::uniqueness::analyze(body, tcx, summaries);
-    let share = crate::ownership::ShareFacts::compute(body);
     let mut out = Vec::new();
     for (bi, i, carrier, kind) in candidates {
         let ci = carrier.0 as usize;
         if ci <= body.arity as usize
             || ci >= body.locals.len()
             || body.locals[ci].region
-            || share.is_goroutine_shared(carrier)
         {
             continue;
         }
@@ -659,8 +657,6 @@ fn find_share_transfers(
     // Most bodies hold no candidate; the analysis runs for the first one.
     let facts_cell = std::cell::OnceCell::new();
     let facts = || facts_cell.get_or_init(|| crate::uniqueness::analyze(body, tcx, summaries));
-    let share_cell = std::cell::OnceCell::new();
-    let share = || share_cell.get_or_init(|| crate::ownership::ShareFacts::compute(body));
     let preds = block_predecessor_counts(body);
     let mut out: Vec<ShareTransfer> = Vec::new();
     for (bi, block) in body.blocks.iter().enumerate() {
@@ -695,7 +691,6 @@ fn find_share_transfers(
                 || ri >= body.locals.len()
                 || body.locals[ri].region
                 || !fields_only(&source)
-                || share().is_goroutine_shared(root)
             {
                 continue;
             }
@@ -1043,6 +1038,272 @@ pub(crate) fn move_boxed_payload_sources(
         block.stmts.splice(after..after, zeroes);
     }
     count
+}
+
+/// Moves a boxed variant payload's child shares to the binding that unpacks
+/// it when the unpacking is the carrier's last read.
+///
+/// Unpacking a multi-slot payload copies the box's words into the binding and
+/// retains every child for it, while the box keeps its own shares until the
+/// carrier is released. When nothing reads the carrier again, those are one
+/// set of shares changing holders:
+///
+/// ```text
+/// v = gos_rt_result_payload(c)           v = gos_rt_result_payload(c)
+/// retain(v.f)                        ->  t = gos_rt_option_slot_take(c)
+/// retain(v.g)                            if t == 0 { retain(v.f); retain(v.g) }
+/// ...                                    ...
+/// gos_rt_option_slot_release(c)          gos_rt_option_slot_release(c)  // a no-op once taken
+/// ```
+///
+/// The take frees the box when nothing else holds it, leaving each child at
+/// the count it had, so a vector the binding then writes is its own and is
+/// not copied. A payload in region storage is not a counted box, and the
+/// retains still run for it. The binding's counted fields must be exactly the
+/// vectors and counted values the retains name, and the carrier must give its
+/// box back on every path after the unpacking, so the shares taken are its
+/// own.
+pub(crate) fn take_boxed_payload_children(
+    body: &mut Body,
+    tcx: &TyCtxt,
+    summaries: &crate::uniqueness::CallSummaries,
+) -> usize {
+    let Some(i64_ty) = tcx.interned(&TyKind::Int(gossamer_types::IntTy::I64)) else {
+        return 0;
+    };
+    let mut takes = find_boxed_payload_takes(body, tcx, summaries);
+    takes.sort_unstable_by_key(|&(block, at, _, _)| (block, at));
+    let count = takes.len();
+    // Later statements first, so a split leaves the earlier indices in place.
+    for (bi, at, retains, carrier) in takes.into_iter().rev() {
+        let flag = Local(u32::try_from(body.locals.len()).unwrap_or(u32::MAX));
+        body.locals.push(LocalDecl {
+            ty: i64_ty,
+            debug_name: None,
+            mutable: false,
+            region: false,
+        });
+        let retain_id = BlockId(u32::try_from(body.blocks.len()).unwrap_or(u32::MAX));
+        let rest_id = BlockId(retain_id.0 + 1);
+        let block = &mut body.blocks[bi];
+        let rest = block.stmts.split_off(at + retains);
+        let retained = block.stmts.split_off(at);
+        let (span, inlined) = (retained[0].span, retained[0].inlined.clone());
+        block.stmts.push(Statement {
+            kind: StatementKind::Assign {
+                place: Place::local(flag),
+                rvalue: Rvalue::CallIntrinsic {
+                    name: "gos_rt_option_slot_take",
+                    args: vec![Operand::Copy(Place::local(carrier))],
+                },
+            },
+            span,
+            inlined,
+        });
+        let terminator = std::mem::replace(
+            &mut block.terminator,
+            Terminator::SwitchInt {
+                discriminant: Operand::Copy(Place::local(flag)),
+                arms: vec![(0, retain_id)],
+                default: rest_id,
+            },
+        );
+        let (block_span, terminator_span, terminator_inlined) = (
+            block.span,
+            block.terminator_span.take(),
+            block.terminator_inlined.take(),
+        );
+        body.blocks.push(BasicBlock {
+            id: retain_id,
+            stmts: retained,
+            terminator: Terminator::Goto { target: rest_id },
+            span: block_span,
+            terminator_span: None,
+            terminator_inlined: None,
+        });
+        body.blocks.push(BasicBlock {
+            id: rest_id,
+            stmts: rest,
+            terminator,
+            span: block_span,
+            terminator_span,
+            terminator_inlined,
+        });
+    }
+    count
+}
+
+/// The unpackings [`take_boxed_payload_children`] rewrites: the block holding
+/// the retains, the index of the first, how many follow, and the carrier. The
+/// retains follow the unpacking in its block, or open the one block it jumps
+/// to when nothing else jumps there.
+fn find_boxed_payload_takes(
+    body: &Body,
+    tcx: &TyCtxt,
+    summaries: &crate::uniqueness::CallSummaries,
+) -> Vec<(usize, usize, usize, Local)> {
+    use crate::lower::FieldRcKind;
+    use crate::uniqueness::{Point, Uniqueness};
+
+    let facts_cell = std::cell::OnceCell::new();
+    let facts = || facts_cell.get_or_init(|| crate::uniqueness::analyze(body, tcx, summaries));
+    let preds = block_predecessor_counts(body);
+    let not_nop = |stmt: &Statement| !matches!(stmt.kind, StatementKind::Nop);
+    let mut out = Vec::new();
+    for (bi, block) in body.blocks.iter().enumerate() {
+        for (i, stmt) in block.stmts.iter().enumerate() {
+            let StatementKind::Assign {
+                place: binding,
+                rvalue:
+                    Rvalue::CallIntrinsic {
+                        name: "gos_rt_result_payload",
+                        args,
+                    },
+            } = &stmt.kind
+            else {
+                continue;
+            };
+            let [Operand::Copy(carrier)] = args.as_slice() else {
+                continue;
+            };
+            let ci = carrier.local.0 as usize;
+            if !binding.projection.is_empty()
+                || !carrier.projection.is_empty()
+                || binding.local == carrier.local
+                || ci <= body.arity as usize
+                || ci >= body.locals.len()
+                || body.locals[ci].region
+                || body.locals[binding.local.0 as usize].region
+            {
+                continue;
+            }
+            let ty = body.locals[binding.local.0 as usize].ty;
+            let fields = crate::lower::aggregate_rc_field_paths(tcx, ty);
+            if fields.is_empty()
+                || !fields
+                    .iter()
+                    .all(|(_, kind)| matches!(kind, FieldRcKind::Rc | FieldRcKind::Vec))
+            {
+                continue;
+            }
+            let paths: Vec<Vec<u32>> = fields.iter().map(|(path, _)| path.clone()).collect();
+            if !children_all_listed(tcx, ty, &mut Vec::new(), &paths) {
+                continue;
+            }
+            let (rb, start) = match block.stmts[i + 1..].iter().position(not_nop) {
+                Some(offset) => (bi, i + 1 + offset),
+                None => match &block.terminator {
+                    Terminator::Goto { target }
+                        if target.0 as usize != bi
+                            && preds.get(target.0 as usize).copied() == Some(1) =>
+                    {
+                        let ti = target.0 as usize;
+                        let Some(first) = body.blocks[ti].stmts.iter().position(not_nop) else {
+                            continue;
+                        };
+                        (ti, first)
+                    }
+                    _ => continue,
+                },
+            };
+            let Some(retains) = body.blocks[rb].stmts.get(start..start + fields.len()) else {
+                continue;
+            };
+            if !retains_cover_fields(retains, binding.local, &fields) {
+                continue;
+            }
+            let at = Point {
+                block: block.id,
+                stmt: i,
+            };
+            let last = Point {
+                block: body.blocks[rb].id,
+                stmt: start + fields.len() - 1,
+            };
+            if facts().at(at, carrier.local) == Uniqueness::Borrowed
+                || facts().live_after(last, carrier.local)
+            {
+                continue;
+            }
+            let gives_back = |stmt: &Statement| slot_release_step(stmt, carrier.local);
+            if released_on_every_path_by(body, rb, start + fields.len(), carrier, gives_back) {
+                out.push((rb, start, fields.len(), carrier.local));
+            }
+        }
+    }
+    out
+}
+
+/// Whether `retains` take one share of each field in `fields` of `binding`,
+/// each by the retain that counts the field's storage, and nothing else.
+fn retains_cover_fields(
+    retains: &[Statement],
+    binding: Local,
+    fields: &[(Vec<u32>, crate::lower::FieldRcKind)],
+) -> bool {
+    use crate::lower::FieldRcKind;
+
+    let mut seen = vec![false; fields.len()];
+    retains.iter().all(|retain| {
+        let StatementKind::Assign {
+            place: sink,
+            rvalue: Rvalue::CallIntrinsic { name, args },
+        } = &retain.kind
+        else {
+            return false;
+        };
+        let [Operand::Copy(retained)] = args.as_slice() else {
+            return false;
+        };
+        if !sink.projection.is_empty() || retained.local != binding {
+            return false;
+        }
+        let Some(at) = fields.iter().position(|(path, _)| {
+            retained.projection.len() == path.len()
+                && retained
+                    .projection
+                    .iter()
+                    .zip(path)
+                    .all(|(p, f)| matches!(p, Projection::Field(g) if g == f))
+        }) else {
+            return false;
+        };
+        let names_kind = match fields[at].1 {
+            FieldRcKind::Vec => *name == "gos_rt_vec_retain",
+            FieldRcKind::Rc => matches!(
+                *name,
+                "gos_rt_rc_retain" | "gos_rt_str_retain_typed" | "gos_rt_str_retain"
+            ),
+            _ => false,
+        };
+        names_kind && !std::mem::replace(&mut seen[at], true)
+    })
+}
+
+/// How `stmt` treats the boxed payload `carrier` holds: a slot release gives
+/// it back, and any other call on the carrier or write to it ends it.
+fn slot_release_step(stmt: &Statement, carrier: Local) -> ShareStep {
+    let StatementKind::Assign { place: dest, rvalue } = &stmt.kind else {
+        return ShareStep::Untouched;
+    };
+    if let Rvalue::CallIntrinsic { name, args } = rvalue
+        && let Some(Operand::Copy(released)) = args.first()
+        && released.local == carrier
+    {
+        return if released.projection.is_empty()
+            && matches!(
+                *name,
+                "gos_rt_option_slot_release" | "gos_rt_option_slot_release_ok"
+            ) {
+            ShareStep::Released
+        } else {
+            ShareStep::Ended
+        };
+    }
+    if dest.local == carrier {
+        return ShareStep::Ended;
+    }
+    ShareStep::Untouched
 }
 
 /// The releases that give back a share of a pushed element's child field of

@@ -20,6 +20,9 @@ const SOURCE_VISIBLE_VIA_REWRITE: &[&str] = &[
     "collections::BitSet",
     "encoding::json::Decoder",
     "json::Decoder",
+    // `SYNC_POOL_WRAPPERS`: a per-worker pool written in Gossamer over a
+    // `Frozen` record of shards.
+    "sync::Pool",
     // `ECDH_WRAPPERS` / `MLKEM_WRAPPERS` / `XWING_WRAPPERS` /
     // `SHARED_SECRET_WRAPPERS`: key
     // agreement and encapsulation answering a `SharedSecret` written in

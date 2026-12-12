@@ -203,10 +203,11 @@ fn import_wrapper_modules(source: &str, sf: &mut SourceFile) {
     let modules = wrapper_module_paths(generated, sf);
     let offset = u32::try_from(at).unwrap_or(u32::MAX);
     let span = gossamer_lex::Span::new(sf.file, offset, offset);
-    for module in modules {
+    for (module, alias) in modules {
         let path = gossamer_ast::ModulePath::from_names(module.split("::"));
-        sf.uses
-            .push(gossamer_ast::UseDecl::synthetic(span, gossamer_ast::UseTarget::Module(path)));
+        let mut decl = gossamer_ast::UseDecl::synthetic(span, gossamer_ast::UseTarget::Module(path));
+        decl.alias = alias.map(gossamer_ast::Ident::new);
+        sf.uses.push(decl);
     }
 }
 
@@ -349,7 +350,7 @@ fn number_synthesized_nodes(sf: &mut SourceFile) {
 /// flows through a serde call - and deduplicated to one diagnostic per struct,
 /// pointing at the first offending field.
 fn serde_unsupported_field_diags(sf: &SourceFile) -> Vec<ParseDiagnostic> {
-    let struct_names = struct_identities(&sf.items);
+    let struct_names = struct_identities(sf);
     let aliases = alias_targets(&sf.items);
     // Keyed by both the module-folded symbol and the bare name; a bare name
     // two modules share keeps its first declaration.
@@ -769,6 +770,7 @@ const MANGLED_STDLIB_NAMES: &[(&str, &str, &str)] = &[
     ("sync", "shield", "__gos_sync_shield"),
     ("sync", "with_timeout", "__gos_sync_with_timeout"),
     ("sync", "Semaphore", "__gos_sync_Semaphore"),
+    ("sync", "Pool", "__gos_sync_Pool"),
     ("time", "Ticker", "__gos_time_Ticker"),
     ("sync", "Permit", "__gos_sync_Permit"),
     // std::http::form url-encoded parser.
@@ -1125,6 +1127,10 @@ fn is_reevaluable_place(e: &gossamer_ast::expr::Expr) -> bool {
     match &e.kind {
         ExprKind::Path(_) => true,
         ExprKind::FieldAccess { receiver, .. } => is_reevaluable_place(receiver),
+        ExprKind::Unary {
+            op: gossamer_ast::common::UnaryOp::Deref,
+            operand,
+        } => is_reevaluable_place(operand),
         ExprKind::Index { base, index } => {
             is_reevaluable_place(base)
                 && matches!(index.kind, ExprKind::Literal(_) | ExprKind::Path(_))
@@ -1186,15 +1192,7 @@ fn rewrite_json_set_mutator(expr: &mut gossamer_ast::expr::Expr) -> bool {
     if args.len() != 3 {
         return false;
     }
-    let ExprKind::Path(path) = &callee.kind else {
-        return false;
-    };
-    let segs: Vec<&str> = path.segments.iter().map(|s| s.name.name.as_str()).collect();
-    let is_json_set = matches!(
-        segs.as_slice(),
-        ["json", "set"] | ["encoding", "json", "set"] | ["std", "encoding", "json", "set"]
-    );
-    if !is_json_set {
+    if !callee.is_json_set_callee() {
         return false;
     }
     // First arg must be `&mut place` / `&place` over a place expression
@@ -1544,6 +1542,44 @@ pub fn rewrite_serve_tls_config(sf: &mut SourceFile) {
             }
             if let Some(last) = path.segments.last_mut() {
                 last.name.name = "__serve_tls_live".to_string();
+            }
+            let span = args[1].span;
+            let config =
+                std::mem::replace(&mut args[1], Expr::new(NodeId::DUMMY, span, ExprKind::Tuple(Vec::new())));
+            args[1] = Expr::new(
+                NodeId::DUMMY,
+                span,
+                ExprKind::MethodCall {
+                    receiver: Box::new(config),
+                    name: gossamer_ast::Ident::new("id"),
+                    name_span: span,
+                    desugared_from: None,
+                    generics: Vec::new(),
+                    args: Vec::new(),
+                },
+            );
+        }
+    }
+    Rewriter.visit_source_file(sf);
+    rewrite_listen_tls_config(sf);
+}
+
+/// `server.listen_tls(addr, config)`: the server reads the configuration
+/// through its registry id, as `http::serve_tls_config` does.
+fn rewrite_listen_tls_config(sf: &mut SourceFile) {
+    use gossamer_ast::VisitorMut;
+    use gossamer_ast::expr::{Expr, ExprKind};
+    use gossamer_ast::visitor::walk_expr_mut;
+
+    struct Rewriter;
+    impl VisitorMut for Rewriter {
+        fn visit_expr(&mut self, expr: &mut Expr) {
+            walk_expr_mut(self, expr);
+            let ExprKind::MethodCall { name, args, .. } = &mut expr.kind else {
+                return;
+            };
+            if name.name != "listen_tls" || args.len() != 2 {
+                return;
             }
             let span = args[1].span;
             let config =

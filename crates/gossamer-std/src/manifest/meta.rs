@@ -84,6 +84,11 @@ pub const RUNTIME: StdModule = StdModule {
             doc: "Requests collection of unreachable reference cycles; returns `()`.",
         },
         StdItem {
+            name: "worker_index",
+            kind: StdItemKind::Function,
+            doc: "The index of the worker thread running the caller. A goroutine may move to another worker whenever it waits, so the answer picks a shard, never an owner.",
+        },
+        StdItem {
             name: "max_procs",
             kind: StdItemKind::Function,
             doc: "The most worker threads that run goroutines at once: what `set_max_procs` set, else `GOSSAMER_MAX_PROCS`, else the core count.",

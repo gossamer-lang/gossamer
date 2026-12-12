@@ -2337,6 +2337,44 @@ pub unsafe extern "C" fn gos_rt_vec_clone_field(src: *const GosVec) -> *mut GosV
     unsafe { gos_rt_vec_clone(src) }
 }
 
+/// [`gos_rt_vec_clone_field`] for a field the caller is about to replace with
+/// the copy, releasing its own share of `src` first:
+///
+/// ```text
+/// t = gos_rt_vec_own_field(x.f)
+/// gos_rt_vec_free(x.f)
+/// x.f = t
+/// ```
+///
+/// When `x.f` is the only holder of the vector, the copy would be read by
+/// nothing but `x.f` again, so the vector itself comes back with one more
+/// share, which the free that follows gives back. Otherwise it is a copy, as
+/// `gos_rt_vec_clone_field` makes.
+///
+/// # Safety
+/// `src` is null or a live vec.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_vec_own_field(src: *mut GosVec) -> *mut GosVec {
+    if src.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `src` is this shim's argument, a live vec (C-ABI contract), non-null above.
+    let vec = unsafe { &*src };
+    let sole_holder = crate::c_abi::vec::vec_rc(vec) == 1
+        && !crate::c_abi::vec::vec_is_region(vec)
+        && !crate::c_abi::vec::vec_is_frame(vec)
+        && !crate::c_abi::vec::vec_is_window(vec)
+        && !crate::c_abi::vec::vec_is_str_view(vec)
+        && !crate::c_abi::rc::in_region_arena(src.cast());
+    if sole_holder {
+        // SAFETY: `src` is a live vec; the caller's free gives this share back.
+        unsafe { crate::c_abi::vec::gos_rt_vec_retain(src) };
+        return src;
+    }
+    // SAFETY: `src` is live, which the copy accepts.
+    unsafe { gos_rt_vec_clone(src) }
+}
+
 /// Clones a `*mut GosVec` element-by-element. Used by
 /// `xs.to_vec()` so the result is independent of the source -
 /// without this, the previous identity lowering aliased the

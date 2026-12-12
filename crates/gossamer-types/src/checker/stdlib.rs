@@ -2013,6 +2013,7 @@ impl TypeChecker<'_> {
                 | "request_timeout_ms",
             ) => vec![int],
             ("http::Server", "server_name" | "listen") => vec![s],
+            ("http::Server", "listen_tls") => vec![s, int],
             ("http::Server", "serve") => vec![None],
             ("http::Server", "addr") => vec![],
             ("http::Server", "shutdown") => vec![int],
@@ -2123,7 +2124,7 @@ impl TypeChecker<'_> {
                 | "max_connections"
                 | "request_timeout_ms"
                 | "server_name" => Some(self.http_server_ty()),
-                "listen" => {
+                "listen" | "listen_tls" => {
                     let unit = self.tcx.unit();
                     Some(self.fallible(unit))
                 }
@@ -3376,7 +3377,12 @@ impl TypeChecker<'_> {
         // which lowering converts by its own unit.
         let waits =
             matches!(module, ["time"] | ["std", "time"]) && matches!(name, "sleep" | "sleep_ctx");
-        for (param, (arg, &arg_ty)) in shape.params.iter().zip(args.iter().zip(arg_tys)) {
+        for (index, (param, (arg, &arg_ty))) in shape
+            .params
+            .iter()
+            .zip(args.iter().zip(arg_tys))
+            .enumerate()
+        {
             if waits
                 && matches!(
                     self.tcx.kind(self.infer.resolve(self.tcx, arg_ty)),
@@ -3386,6 +3392,24 @@ impl TypeChecker<'_> {
                 continue;
             }
             if let Some(param_ty) = self.stdlib_signature_arg_ty(param.ty) {
+                // `json::set(doc, ..)` on a `&mut json::Value` writes the
+                // document through the reference, as `json::set(&mut place,
+                // ..)` writes `place`; HIR lowering spells out the store.
+                if index == 0
+                    && name == "set"
+                    && matches!(
+                        module,
+                        ["json"] | ["encoding", "json"] | ["std", "encoding", "json"]
+                    )
+                    && let Some(TyKind::Ref {
+                        mutability: Mutbl::Mut,
+                        inner,
+                    }) = self.tcx.kind(self.infer.resolve(self.tcx, arg_ty))
+                {
+                    let inner = *inner;
+                    self.unify(param_ty, inner, arg.span);
+                    continue;
+                }
                 if param.ty == "http::websocket::Conn" && self.integer_param_for_conn(arg, arg_ty) {
                     continue;
                 }

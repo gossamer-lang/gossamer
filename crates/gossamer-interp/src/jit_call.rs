@@ -1219,16 +1219,10 @@ impl Drop for NativeStructBacking {
             if slot == 0 {
                 continue;
             }
-            // SAFETY: string and vector slots are owned by this block, built by
+            // String and vector slots are owned by this block, built by
             // `build_native_struct` or written by a native body into this
             // trampoline-owned struct block.
-            match kind {
-                NativeFieldKind::Str => unsafe { free_native(JitKind::NativeStr, slot) },
-                NativeFieldKind::VecI64 | NativeFieldKind::VecF64 | NativeFieldKind::VecU8 => unsafe {
-                    rt::gos_rt_vec_free(slot as *mut rt::vec::GosVec);
-                },
-                _ => {}
-            }
+            free_struct_field(*kind, slot);
         }
     }
 }
@@ -1357,6 +1351,181 @@ fn fieldless_enum_value(sidx: u32, word: i64) -> Value {
     }
 }
 
+/// The slot word a struct field of `kind` holds for `value`, owning what it
+/// points at, or `None` when the value does not match the field's kind. A
+/// nested struct spans words of its own and is written by
+/// [`write_nested_struct`] instead.
+fn encode_struct_field(kind: NativeFieldKind, value: &Value) -> Option<i64> {
+    match (kind, value) {
+        (NativeFieldKind::I64, Value::Int(n)) => Some(*n),
+        (NativeFieldKind::I64, Value::Uint(u)) => Some(*u as i64),
+        (NativeFieldKind::F64, Value::Float(f)) => Some(f.to_bits() as i64),
+        (NativeFieldKind::F64, Value::Int(n)) => Some((*n as f64).to_bits() as i64),
+        (NativeFieldKind::Bool, Value::Bool(b)) => Some(i64::from(*b)),
+        (NativeFieldKind::Char, Value::Char(c)) => Some(*c as i64),
+        (NativeFieldKind::Str, Value::String(s)) => {
+            Some(rt::alloc_cstring(s.as_str().as_bytes()) as i64)
+        }
+        (NativeFieldKind::VecI64, value) => build_native_vec_i64(value),
+        (NativeFieldKind::VecF64, value) => build_native_vec_f64(value),
+        (NativeFieldKind::VecU8, value) => build_native_vec_u8(value),
+        (NativeFieldKind::VecStr, value) => build_native_vec_str(value),
+        // The VM value keeps its share of the object for the whole call, so
+        // the body borrows the handle.
+        (NativeFieldKind::SyncHandle(offset), handle) => sync_handle_word(offset, handle),
+        (NativeFieldKind::Enum(sidx), value) => fieldless_enum_word(sidx, value),
+        // Other heap fields cannot reach a registered struct shape.
+        _ => None,
+    }
+}
+
+/// Gives back what a struct field slot of `kind` owns: a string or a vector.
+fn free_struct_field(kind: NativeFieldKind, word: i64) {
+    if word == 0 {
+        return;
+    }
+    // SAFETY: a non-zero string or vector slot owns its string or vector,
+    // built by `encode_struct_field` or written by a native body.
+    match kind {
+        NativeFieldKind::Str => unsafe { free_native(JitKind::NativeStr, word) },
+        NativeFieldKind::VecI64
+        | NativeFieldKind::VecF64
+        | NativeFieldKind::VecU8
+        | NativeFieldKind::VecStr => unsafe {
+            rt::gos_rt_vec_free(word as *mut rt::vec::GosVec);
+        },
+        _ => {}
+    }
+}
+
+/// The value struct field `index` of `shape` holds in `slots`, a copy of its
+/// own.
+fn decode_struct_field(slots: &[i64], shape: &NativeStructShape, index: usize) -> Value {
+    let (_, kind) = shape.fields[index];
+    let place = shape.placements[index];
+    let word = read_struct_field(slots, place);
+    match kind {
+        NativeFieldKind::I64 => Value::Int(word),
+        NativeFieldKind::F64 => Value::Float(f64::from_bits(word as u64)),
+        NativeFieldKind::Bool => Value::Bool(word != 0),
+        NativeFieldKind::Char => Value::Char(char::from_u32(word as u32).unwrap_or('\u{0}')),
+        NativeFieldKind::Str => native_ptr_to_value(JitKind::NativeStr, word),
+        NativeFieldKind::VecI64 => native_ptr_to_value(JitKind::NativeVecI64, word),
+        NativeFieldKind::VecF64 => native_ptr_to_value(JitKind::NativeVecF64, word),
+        NativeFieldKind::VecU8 => native_ptr_to_value(JitKind::NativeVecU8, word),
+        NativeFieldKind::VecStr => native_vec_str_value(word),
+        NativeFieldKind::Struct(idx) => native_struct_shape(idx).map_or(Value::Unit, |child| {
+            read_nested_struct(slots, place.offset, &child)
+        }),
+        NativeFieldKind::SyncHandle(offset) => sync_handle_value(offset, word),
+        NativeFieldKind::Enum(sidx) => fieldless_enum_value(sidx, word),
+        // Struct shapes hold scalars, strings, vectors of those, nested scalar
+        // structs, fieldless enums, and atomics only.
+        NativeFieldKind::VecEnum(_)
+        | NativeFieldKind::VecStrEnumTuple(_)
+        | NativeFieldKind::BoxedStruct(_)
+        | NativeFieldKind::VecStruct(_)
+        | NativeFieldKind::Carrier(_) => Value::Unit,
+    }
+}
+
+/// A counted box holding a record whose fields are `fields`, laid out as the
+/// struct `shape` describes and released through `meta`, as the compiled
+/// program builds a `Frozen` value or a drop type's record: the box holds a
+/// share of each field, and its last release gives them back.
+pub(crate) fn build_record_node(
+    fields: &[Value],
+    shape: &Arc<NativeStructShape>,
+    meta: &'static [i64],
+) -> Option<i64> {
+    if fields.len() != shape.fields.len() {
+        return None;
+    }
+    let record = Value::Struct(Arc::new(StructInner {
+        name: crate::value::intern_type_tag(shape.struct_name),
+        fields: crate::value::StructFields::new(
+            shape
+                .fields
+                .iter()
+                .map(|(name, _)| *name)
+                .zip(fields.iter().cloned())
+                .collect(),
+        ),
+    }));
+    let backing = build_native_struct(&record, Arc::clone(shape))?;
+    // SAFETY: the block spans `shape.words` words laid out as `meta`
+    // describes, and the box takes a share of each child it names; the
+    // block's own shares go back when it drops below.
+    let node = unsafe {
+        rt::rc::gos_rt_drop_box_new(
+            (shape.words * 8) as u64,
+            meta.as_ptr(),
+            backing.slots.as_ptr().cast(),
+            0,
+        )
+    };
+    drop(backing);
+    (!node.is_null()).then_some(node as i64)
+}
+
+/// The value field `index` of the record box `node` holds, a copy of its own.
+pub(crate) fn read_record_field(node: i64, shape: &NativeStructShape, index: usize) -> Value {
+    // SAFETY: `node` is a live record box of `shape.words` initialised words.
+    let slots = unsafe { std::slice::from_raw_parts(node as *const i64, shape.words) };
+    decode_struct_field(slots, shape, index)
+}
+
+/// Replaces field `index` of the record box `node` with `value`, giving back
+/// what the field held; false, changing nothing, when `value` does not match
+/// the field's kind.
+pub(crate) fn write_record_field(
+    node: i64,
+    shape: &NativeStructShape,
+    index: usize,
+    value: &Value,
+) -> bool {
+    // SAFETY: `node` is a live record box of `shape.words` initialised words,
+    // which only this call writes while it runs.
+    let slots = unsafe { std::slice::from_raw_parts_mut(node as *mut i64, shape.words) };
+    let (_, kind) = shape.fields[index];
+    let place = shape.placements[index];
+    if let NativeFieldKind::Struct(idx) = kind {
+        return native_struct_shape(idx)
+            .is_some_and(|child| write_nested_struct(slots, place.offset, &child, value));
+    }
+    let Some(word) = encode_struct_field(kind, value) else {
+        return false;
+    };
+    let old = read_struct_field(slots, place);
+    write_struct_field(slots, place, word);
+    free_struct_field(kind, old);
+    true
+}
+
+/// The word a drop value crosses into a JIT body as: the box its record lies
+/// in. The VM's box keeps a share of it, and a copy the body keeps holds one
+/// of its own, which the VM's box waits for before the value's `drop` runs.
+struct DropCrossing {
+    words: Box<[i64; 1]>,
+}
+
+/// The crossing of the drop value `value` (its box), whose record's struct
+/// shape is `shape` and box meta `meta`.
+fn drop_crossing(value: &Value, shape: u32, meta: &'static [i64]) -> Option<DropCrossing> {
+    let held = match value {
+        Value::MutCell(cell) => cell.lock().clone(),
+        other => other.clone(),
+    };
+    let Value::Struct(inner) = held else {
+        return None;
+    };
+    let (_, boxed) = inner.fields.get(0)?;
+    let node = crate::stdlib_builtins::drop_box::drop_node(boxed, shape, meta)?;
+    Some(DropCrossing {
+        words: Box::new([node]),
+    })
+}
+
 fn build_native_struct(
     value: &Value,
     shape: Arc<NativeStructShape>,
@@ -1385,59 +1554,9 @@ fn build_native_struct(
             }
             continue;
         }
-        let word = match (kind, &inner.fields[i]) {
-            (NativeFieldKind::I64, Value::Int(n)) => *n,
-            (NativeFieldKind::I64, Value::Uint(u)) => *u as i64,
-            (NativeFieldKind::F64, Value::Float(f)) => f.to_bits() as i64,
-            (NativeFieldKind::F64, Value::Int(n)) => (*n as f64).to_bits() as i64,
-            (NativeFieldKind::Bool, Value::Bool(b)) => i64::from(*b),
-            (NativeFieldKind::Char, Value::Char(c)) => *c as i64,
-            (NativeFieldKind::Str, Value::String(s)) => {
-                rt::alloc_cstring(s.as_str().as_bytes()) as i64
-            }
-            (NativeFieldKind::VecI64, value) => {
-                let Some(word) = build_native_vec_i64(value) else {
-                    free_native_struct_slots(&slots, &shape);
-                    return None;
-                };
-                word
-            }
-            (NativeFieldKind::VecF64, value) => {
-                let Some(word) = build_native_vec_f64(value) else {
-                    free_native_struct_slots(&slots, &shape);
-                    return None;
-                };
-                word
-            }
-            (NativeFieldKind::VecU8, value) => {
-                let Some(word) = build_native_vec_u8(value) else {
-                    free_native_struct_slots(&slots, &shape);
-                    return None;
-                };
-                word
-            }
-            // The VM value keeps its share of the object for the whole call,
-            // so the body borrows the handle.
-            (NativeFieldKind::SyncHandle(offset), handle) => {
-                let Some(word) = sync_handle_word(*offset, handle) else {
-                    free_native_struct_slots(&slots, &shape);
-                    return None;
-                };
-                word
-            }
-            (NativeFieldKind::Enum(sidx), value) => {
-                let Some(word) = fieldless_enum_word(*sidx, value) else {
-                    free_native_struct_slots(&slots, &shape);
-                    return None;
-                };
-                word
-            }
-            // Other heap fields cannot reach a registered struct shape, and a
-            // value whose kind does not match the field declines the marshal.
-            _ => {
-                free_native_struct_slots(&slots, &shape);
-                return None;
-            }
+        let Some(word) = encode_struct_field(*kind, &inner.fields[i]) else {
+            free_native_struct_slots(&slots, &shape);
+            return None;
         };
         write_struct_field(&mut slots, shape.placements[i], word);
     }
@@ -1551,15 +1670,9 @@ fn free_native_struct_slots(slots: &[i64], shape: &NativeStructShape) {
         if slot == 0 {
             continue;
         }
-        // SAFETY: only slots already written by `build_native_struct` are
-        // non-zero here, each an owned native string or vector.
-        match kind {
-            NativeFieldKind::Str => unsafe { free_native(JitKind::NativeStr, slot) },
-            NativeFieldKind::VecI64 | NativeFieldKind::VecF64 | NativeFieldKind::VecU8 => unsafe {
-                rt::gos_rt_vec_free(slot as *mut rt::vec::GosVec);
-            },
-            _ => {}
-        }
+        // Only slots already written by `build_native_struct` are non-zero
+        // here, each an owned native string or vector.
+        free_struct_field(*kind, slot);
     }
 }
 
@@ -1576,37 +1689,8 @@ fn read_native_struct(ptr: i64, shape: &NativeStructShape) -> Value {
     let fields: Box<[(&'static str, Value)]> = shape
         .fields
         .iter()
-        .zip(&shape.placements)
-        .map(|((name, kind), place)| {
-            let word = read_struct_field(slots, *place);
-            let v = match kind {
-                NativeFieldKind::I64 => Value::Int(word),
-                NativeFieldKind::F64 => Value::Float(f64::from_bits(word as u64)),
-                NativeFieldKind::Bool => Value::Bool(word != 0),
-                NativeFieldKind::Char => {
-                    Value::Char(char::from_u32(word as u32).unwrap_or('\u{0}'))
-                }
-                NativeFieldKind::Str => native_ptr_to_value(JitKind::NativeStr, word),
-                NativeFieldKind::VecI64 => native_ptr_to_value(JitKind::NativeVecI64, word),
-                NativeFieldKind::VecF64 => native_ptr_to_value(JitKind::NativeVecF64, word),
-                NativeFieldKind::VecU8 => native_ptr_to_value(JitKind::NativeVecU8, word),
-                NativeFieldKind::Struct(idx) => native_struct_shape(*idx)
-                    .map_or(Value::Unit, |child| {
-                        read_nested_struct(slots, place.offset, &child)
-                    }),
-                NativeFieldKind::SyncHandle(offset) => sync_handle_value(*offset, word),
-                NativeFieldKind::Enum(sidx) => fieldless_enum_value(*sidx, word),
-                // Struct shapes hold scalars, strings, nested scalar structs,
-                // fieldless enums, and atomics only.
-                NativeFieldKind::VecEnum(_)
-                | NativeFieldKind::VecStrEnumTuple(_)
-                | NativeFieldKind::VecStr
-                | NativeFieldKind::BoxedStruct(_)
-                | NativeFieldKind::VecStruct(_)
-                | NativeFieldKind::Carrier(_) => Value::Unit,
-            };
-            (*name, v)
-        })
+        .enumerate()
+        .map(|(index, (name, _))| (*name, decode_struct_field(slots, shape, index)))
         .collect();
     Value::Struct(std::sync::Arc::new(StructInner {
         name: crate::value::intern_type_tag(shape.struct_name),
@@ -2703,6 +2787,8 @@ macro_rules! call_through {
             | JitKind::NativeVecVecI64
             | JitKind::U8VecHandle
             | JitKind::MutexHandle
+            | JitKind::FrozenBox { .. }
+            | JitKind::DropValue(_)
             | JitKind::BytesView => {
                 unreachable!("native aggregate returns are canonicalized to I64")
             }
@@ -4159,6 +4245,11 @@ pub(crate) fn prepare(jit: std::sync::Arc<JitFn>) -> Option<Prepared> {
             trace_prepare_fail(&jit.name, "Mutex return not marshalled");
             return None;
         }
+        // `body_kinds` keeps a body answering a box on bytecode.
+        JitKind::FrozenBox { .. } | JitKind::DropValue(_) => {
+            trace_prepare_fail(&jit.name, "box return not marshalled");
+            return None;
+        }
         // `Vec<Vec<i64>>` returns re-wrap through `invoke_prepared_native`.
         JitKind::NativeVecVecI64 => (JitKind::I64, None, Some(JitKind::NativeVecVecI64), None),
         // Struct returns use the same structural-return ABI as tuples: the
@@ -4218,6 +4309,8 @@ pub(crate) fn prepare(jit: std::sync::Arc<JitFn>) -> Option<Prepared> {
                     | JitKind::NativeVecVecI64
                     | JitKind::U8VecHandle
                     | JitKind::MutexHandle
+                    | JitKind::FrozenBox { .. }
+                    | JitKind::DropValue(_)
                     | JitKind::StructPtr(_)
                     | JitKind::ArrayBlockPtr(..)
                     | JitKind::Carrier(_)
@@ -4354,6 +4447,8 @@ pub(crate) fn invoke_prepared(p: &Prepared, args: &[Value], graph_cache: &GraphC
                 | JitKind::NativeVecVecI64
                 | JitKind::U8VecHandle
                 | JitKind::MutexHandle
+                | JitKind::FrozenBox { .. }
+                | JitKind::DropValue(_)
                 | JitKind::StructPtr(_)
                 | JitKind::ArrayBlockPtr(..)
                 | JitKind::ResultEnumPtr(_)
@@ -4473,8 +4568,38 @@ fn invoke_prepared_native(p: &Prepared, args: &[Value], graph_cache: &GraphCache
     // The two words of each 128-bit parameter, low then high, at a stable
     // address for the whole call.
     let mut wide_words: Vec<Box<[u64; 2]>> = Vec::new();
+    // The drop values the body borrows, each given back when this frame ends.
+    let mut drop_crossings: Vec<DropCrossing> = Vec::new();
     for (i, (kind, value)) in jit.params.iter().zip(args.iter()).enumerate() {
+        let box_meta = jit
+            .carrier_box_metas
+            .get(i)
+            .and_then(|metas| metas.first().copied().flatten());
         let slot = match kind {
+            JitKind::FrozenBox { shape, wrapped } => {
+                let held = match value {
+                    Value::MutCell(cell) => cell.lock().clone(),
+                    other => other.clone(),
+                };
+                let node = box_meta.and_then(|meta| {
+                    crate::stdlib_builtins::drop_box::frozen_node(&held, *shape, *wrapped, meta)
+                });
+                let Some(node) = node else {
+                    free_in_flight(&natives, &built_enums, &str_cells);
+                    return Dispatch::Fallback;
+                };
+                Slot::I(node)
+            }
+            JitKind::DropValue(shape) => {
+                let Some(crossing) = box_meta.and_then(|meta| drop_crossing(value, *shape, meta))
+                else {
+                    free_in_flight(&natives, &built_enums, &str_cells);
+                    return Dispatch::Fallback;
+                };
+                let addr = crossing.words.as_ptr() as i64;
+                drop_crossings.push(crossing);
+                Slot::I(addr)
+            }
             JitKind::Wide { unsigned } => {
                 let bits = if *unsigned {
                     value.as_u128()

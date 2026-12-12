@@ -24,15 +24,64 @@
 #![allow(clippy::doc_markdown)]
 #![allow(clippy::wildcard_imports)]
 
-use std::collections::HashMap;
 use std::net::UdpSocket;
 use std::os::raw::c_char;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use parking_lot::Mutex;
+use super::registry_key::Shards;
 
-static UDP_SOCKETS: Mutex<Option<HashMap<i64, Arc<UdpSocket>>>> = Mutex::new(None);
+/// A datagram socket and its netpoller registration. On Unix it is
+/// non-blocking, and a receive waits in the netpoller.
+struct Socket {
+    // Deregistered before the socket closes: fields drop in order.
+    #[cfg(unix)]
+    waits: super::net_wait::SocketWaits,
+    socket: UdpSocket,
+}
+
+impl Socket {
+    fn new(socket: UdpSocket) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            #[cfg(unix)]
+            waits: super::net_wait::SocketWaits::new(std::os::fd::AsRawFd::as_raw_fd(&socket)),
+            socket,
+        })
+    }
+
+    /// Runs `transfer` until it stops answering `WouldBlock`, waiting for the
+    /// socket to be ready in between without holding a scheduler worker.
+    #[cfg(unix)]
+    fn retry<T>(
+        &self,
+        writable: bool,
+        mut transfer: impl FnMut(&UdpSocket) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        use std::io::ErrorKind;
+        loop {
+            match transfer(&self.socket) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    let parked = if crate::sched_global::current_gid().is_some() {
+                        super::net_wait::park(&self.waits, writable)
+                    } else {
+                        None
+                    };
+                    if parked.is_none() {
+                        let fd = i64::from(std::os::fd::AsRawFd::as_raw_fd(&self.socket));
+                        super::fd::wait(fd, writable, -1, || false)
+                            .map_err(std::io::Error::other)?;
+                    }
+                }
+                done => return done,
+            }
+        }
+    }
+}
+
+static UDP_SOCKETS: Shards<Arc<Socket>> = Shards::new();
 static NEXT_UDP_HANDLE: AtomicI64 = AtomicI64::new(1);
 
 fn next_handle() -> i64 {
@@ -69,20 +118,14 @@ static RECEIVED_PAIR_META: [i64; 6] = [
     (gossamer_abi::rc::RC_CHILD_RC << gossamer_abi::rc::RC_CHILD_KIND_SHIFT) | 1,
 ];
 
-fn socket_clone(h: i64) -> Option<Arc<UdpSocket>> {
-    let id = super::registry_key::key_id(h);
-    UDP_SOCKETS
-        .lock()
-        .as_ref()
-        .and_then(|m| m.get(&id).cloned())
+fn socket_clone(h: i64) -> Option<Arc<Socket>> {
+    UDP_SOCKETS.get(super::registry_key::key_id(h))
 }
 
 /// Removes the socket registered under `id`; it closes once no call is still
 /// working on it.
 fn retire_socket(id: i64) {
-    if let Some(m) = UDP_SOCKETS.lock().as_mut() {
-        m.remove(&id);
-    }
+    UDP_SOCKETS.remove(id);
 }
 
 /// `net::UdpSocket::bind(addr) -> Result<UdpSocket, Error>`.
@@ -91,13 +134,10 @@ pub unsafe extern "C" fn gos_rt_udp_bind(addr: *const c_char) -> i128 {
     ffi_entry!({
         // SAFETY: `addr` is this shim's argument, as `cstr_to_str` requires (C-ABI contract).
         let a = unsafe { cstr_to_str(addr) };
-        match UdpSocket::bind(&a) {
+        match UdpSocket::bind(&a).and_then(Socket::new) {
             Ok(s) => {
                 let id = next_handle();
-                UDP_SOCKETS
-                    .lock()
-                    .get_or_insert_with(HashMap::new)
-                    .insert(id, Arc::new(s));
+                UDP_SOCKETS.insert(id, Arc::new(s));
                 super::result::gos_rt_result_new(
                     0,
                     super::registry_key::key_handle(id, retire_socket),
@@ -126,7 +166,11 @@ pub unsafe extern "C" fn gos_rt_udp_send_to(
         let bytes = unsafe { crate::c_abi::vec::vec_bytes(data) };
         // SAFETY: `addr` is this shim's argument, as `cstr_to_str` requires (C-ABI contract).
         let target = unsafe { cstr_to_str(addr) };
-        match sock.send_to(&bytes, &target) {
+        #[cfg(unix)]
+        let sent = sock.retry(true, |socket| socket.send_to(&bytes, &target));
+        #[cfg(not(unix))]
+        let sent = sock.socket.send_to(&bytes, &target);
+        match sent {
             Ok(n) => super::result::gos_rt_result_new(0, n as i64),
             Err(e) => udp_err(&socket_error(&e, &target)),
         }
@@ -143,13 +187,27 @@ pub extern "C" fn gos_rt_udp_recv_from(h: i64, max: i64) -> i128 {
             return udp_err("UdpSocket::recv_from: stale handle");
         };
         let cap = max.clamp(1, 1 << 16) as usize;
-        match crate::sched_global::run_blocking("udp-recv-from", move || {
+        #[cfg(unix)]
+        let received: Result<std::io::Result<(Vec<u8>, std::net::SocketAddr)>, String> = {
+            // Each attempt receives into the thread's room and keeps only what
+            // arrived; the room is not held across the wait between attempts.
+            Ok(sock.retry(false, |socket| {
+                super::net_wait::with_scratch(cap, |room| {
+                    socket
+                        .recv_from(room)
+                        .map(|(n, from)| (room[..n].to_vec(), from))
+                })
+            }))
+        };
+        #[cfg(not(unix))]
+        let received = crate::sched_global::run_blocking("udp-recv-from", move || {
             let mut buf = vec![0u8; cap];
-            sock.recv_from(&mut buf).map(|(n, from)| {
+            sock.socket.recv_from(&mut buf).map(|(n, from)| {
                 buf.truncate(n);
                 (buf, from)
             })
-        }) {
+        });
+        match received {
             Ok(Ok((buf, from))) => {
                 let bytes_vec = super::encoding::bytes_to_gosvec(&buf);
                 let addr_cs = super::string::alloc_cstring(from.to_string().as_bytes());
@@ -175,7 +233,7 @@ pub extern "C" fn gos_rt_udp_local_addr(h: i64) -> i128 {
         let Some(sock) = socket_clone(h) else {
             return udp_err("UdpSocket::local_addr: stale handle");
         };
-        match sock.local_addr() {
+        match sock.socket.local_addr() {
             Ok(a) => super::result::gos_rt_result_new(
                 0,
                 super::string::alloc_cstring(a.to_string().as_bytes()) as i64,
@@ -218,10 +276,7 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
         let addr = socket.local_addr().expect("receiver address");
         let id = next_handle();
-        UDP_SOCKETS
-            .lock()
-            .get_or_insert_with(HashMap::new)
-            .insert(id, Arc::new(socket));
+        UDP_SOCKETS.insert(id, Arc::new(Socket::new(socket).expect("register socket")));
         let handle = crate::c_abi::registry_key::key_handle(id, retire_socket);
 
         let (tx, rx) = mpsc::sync_channel(1);

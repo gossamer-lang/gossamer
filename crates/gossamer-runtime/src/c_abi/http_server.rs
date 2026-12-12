@@ -852,6 +852,46 @@ pub(crate) unsafe fn serve_one_connection(
     }
 }
 
+/// [`serve_one_connection`] over TLS: the handshake runs on the accepted
+/// stream, then the connection is served under the same limits and request
+/// gate a plain one is.
+///
+/// # Safety
+///
+/// As [`serve_one_connection`].
+pub(crate) unsafe fn serve_tls_one_connection(
+    stream: TcpStream,
+    peer: String,
+    limits: &ServerLimits,
+    gate: &RequestGate,
+    env_addr: usize,
+    fn_addr: usize,
+    server_config: std::sync::Arc<rustls::ServerConfig>,
+) {
+    let read_ms = limits
+        .read_header_timeout_ms
+        .max(limits.read_body_timeout_ms);
+    let tracked = gate.conns.track(&stream);
+    let Ok(session) = rustls::ServerConnection::new(server_config) else {
+        return;
+    };
+    let Ok(transport) = GoroutineTcpConn::new(stream, read_ms, limits.write_timeout_ms) else {
+        return;
+    };
+    let mut tls = TlsServerConn {
+        inner: rustls::StreamOwned::new(session, transport),
+    };
+    let conn_gate = ConnGate { gate, tracked };
+    // SAFETY: this function's contract is the one the callee states.
+    let upgraded = unsafe {
+        handle_http_conn_limited(&mut tls, env_addr, fn_addr, &peer, limits, Some(&conn_gate))
+    };
+    if let Some(takeover) = upgraded {
+        tls.inner.sock.unbound_reads();
+        takeover.run(tls);
+    }
+}
+
 struct HttpWakeAddrGuard(SocketAddr);
 
 impl Drop for HttpWakeAddrGuard {

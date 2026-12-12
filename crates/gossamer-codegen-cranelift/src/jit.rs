@@ -217,6 +217,21 @@ pub enum JitKind {
     /// A `sync::Mutex` parameter: the runtime lock the VM value holds a share
     /// of, lent for the call. Integer register class.
     MutexHandle,
+    /// A `Frozen<T>`: the counted node its record lies in, which the body
+    /// reads where it lies. `shape` is the record's struct shape; `wrapped`
+    /// says the record is a one-element tuple of a value that is not a struct
+    /// or a tuple. The VM's box keeps a native copy of the record, built once.
+    FrozenBox {
+        /// The record's struct-shape index.
+        shape: u32,
+        /// Whether the record wraps the value in a one-element tuple.
+        wrapped: bool,
+    },
+    /// A value of an `impl Drop` type: the address of its one word, the box
+    /// its record lies in. The payload is the record's struct-shape index.
+    /// From its first crossing the VM's box reads and writes the native
+    /// record, so both tiers share one record.
+    DropValue(u32),
     /// A 2-element tuple RETURN whose elements are scalars / heap enums (the
     /// common `(Node, i64)` / `(i64, i64)` "build" shape). The compiled tier
     /// returns it as a pointer to a `gos_rt_aggr_alloc` block of two 8-byte
@@ -2770,7 +2785,10 @@ fn jit_local_ty_needs_bytecode_inner(
         // A `Frozen` value, and a drop type's record box, is a counted node
         // whose fields a native body reads through a reference to its record,
         // as the AOT backend does.
-        TyKind::Adt { def, .. } if def.local == u32::MAX - 60 => false,
+        TyKind::Adt { def, .. } if def.local == FROZEN_DEF_LOCAL => false,
+        // A `runtime::Guard` a body makes is the runtime's counted guard, whose
+        // cleanup runs at the body's cleanup points, as in the AOT backend.
+        TyKind::Adt { def, .. } if def.local == u32::MAX - 49 => false,
         // A runtime container's handle is the same one word on both tiers,
         // and every operation on it lowers to the `gos_rt_*` call the AOT
         // backend emits, so a body that builds and consumes one internally
@@ -3136,8 +3154,15 @@ fn classify_body_kinds(
     };
     // A flat array block is an inbound marshalling shape only: a returned
     // one would have to outlive the body with no owner to free it. A
-    // borrowed scalar is lent for the call and has nothing to return.
-    if matches!(returns, JitKind::ArrayBlockPtr(..) | JitKind::ScalarRef) {
+    // borrowed scalar is lent for the call and has nothing to return. A box
+    // the body answers is the compiled program's own, which no VM box holds.
+    if matches!(
+        returns,
+        JitKind::ArrayBlockPtr(..)
+            | JitKind::ScalarRef
+            | JitKind::FrozenBox { .. }
+            | JitKind::DropValue(_)
+    ) {
         return Err(format!(
             "return `{}` is a parameter-only shape",
             render(ret)
@@ -3425,13 +3450,100 @@ fn param_carrier_box_metas(
     params
         .iter()
         .zip(1..=body.arity)
-        .map(|(kind, pidx)| match kind {
-            JitKind::Carrier(shape) => {
-                carrier_box_metas(tcx, body.local_ty(gossamer_mir::Local(pidx)), *shape)
+        .map(|(kind, pidx)| {
+            let ty = body.local_ty(gossamer_mir::Local(pidx));
+            match kind {
+                JitKind::Carrier(shape) => carrier_box_metas(tcx, ty, *shape),
+                JitKind::FrozenBox { .. } => {
+                    let (ty, _) = peel_refs(tcx, ty);
+                    record_box_meta(tcx, ty).map(|meta| Box::new([Some(meta)]) as CarrierBoxMetas)
+                }
+                JitKind::DropValue(_) => {
+                    let (ty, borrowed) = peel_refs(tcx, ty);
+                    if borrowed && writes_through_param(body, gossamer_mir::Local(pidx)) {
+                        return None;
+                    }
+                    let box_ty = drop_type_box(tcx, ty)?;
+                    record_box_meta(tcx, box_ty)
+                        .map(|meta| Box::new([Some(meta)]) as CarrierBoxMetas)
+                }
+                _ => Some(Box::default()),
             }
-            _ => Some(Box::default()),
         })
         .collect()
+}
+
+/// The `Frozen` sentinel: a `Frozen<T>`, and the box a drop type keeps its
+/// record in.
+const FROZEN_DEF_LOCAL: u32 = u32::MAX - 60;
+
+/// Whether a box holds `payload` as its record itself (a struct or a tuple)
+/// rather than in a one-element tuple of it.
+fn is_record_aggregate(tcx: &TyCtxt, payload: Ty) -> bool {
+    match tcx.kind_of(payload) {
+        TyKind::Tuple(_) => true,
+        TyKind::Adt { def, .. } => tcx.struct_field_tys(*def).is_some(),
+        _ => false,
+    }
+}
+
+/// The type of the box a drop type `ty` keeps its record in: its first field.
+fn drop_type_box(tcx: &TyCtxt, ty: Ty) -> Option<Ty> {
+    let TyKind::Adt { def, substs } = tcx.kind_of(ty) else {
+        return None;
+    };
+    let box_ty = *tcx.adt_field_tys(*def, substs)?.first()?;
+    matches!(tcx.kind_of(box_ty), TyKind::Adt { def, .. } if def.local == FROZEN_DEF_LOCAL)
+        .then_some(box_ty)
+}
+
+/// The meta a box of type `box_ty` is built with, so the trampoline's copy of
+/// a record gives its fields back as the compiled program's own box does:
+/// the record's structural meta, or a childless one for a record of scalars.
+fn record_box_meta(tcx: &TyCtxt, box_ty: Ty) -> Option<&'static [i64]> {
+    let TyKind::Adt { substs, .. } = tcx.kind_of(box_ty) else {
+        return None;
+    };
+    let payload = *substs.types().first()?;
+    let record = if is_record_aggregate(tcx, payload) {
+        payload
+    } else {
+        tcx.interned(&TyKind::Tuple(vec![payload]))?
+    };
+    if let Some(blob) = tcx.rc_meta(&format!("gos_rc_meta_boxaggr_{}", record.as_u32())) {
+        return Some(trampoline_box_meta(blob));
+    }
+    let fields = match tcx.kind_of(record) {
+        TyKind::Tuple(elems) => elems.clone(),
+        TyKind::Adt { def, substs } => tcx.adt_field_tys(*def, substs)?.to_vec(),
+        _ => return None,
+    };
+    let childless = fields.iter().all(|field| {
+        matches!(
+            tcx.kind_of(*field),
+            TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
+        )
+    });
+    childless.then(|| {
+        trampoline_box_meta(&[
+            gossamer_abi::rc::RC_KIND_STRUCT | gossamer_abi::rc::RC_KIND_ACYCLIC,
+            1,
+            0,
+            0,
+        ])
+    })
+}
+
+/// Whether `body` writes the value a reference parameter `param` names, not
+/// only what its fields reach: a whole replacement of a drop value would give
+/// the caller a value the VM cannot hold.
+fn writes_through_param(body: &Body, param: gossamer_mir::Local) -> bool {
+    body.blocks.iter().any(|block| {
+        block.stmts.iter().any(|stmt| {
+            matches!(&stmt.kind, gossamer_mir::StatementKind::Assign { place, .. }
+                if place.local == param && !place.projection.is_empty())
+        })
+    })
 }
 
 /// `ty` with every reference peeled off, and whether there was one.
@@ -3554,6 +3666,19 @@ fn ty_to_kind(
         TyKind::Adt { def, .. } if def.local == u32::MAX - 17 => Some(JitKind::I64),
         // A `sync::Mutex`: the runtime lock the VM value holds a share of.
         TyKind::Adt { def, .. } if def.local == u32::MAX - 50 => Some(JitKind::MutexHandle),
+        TyKind::Adt { def, substs } if def.local == FROZEN_DEF_LOCAL => {
+            let payload = *substs.types().first()?;
+            struct_shapes.get(&ty).map(|shape| JitKind::FrozenBox {
+                shape: *shape,
+                wrapped: !is_record_aggregate(tcx, payload),
+            })
+        }
+        TyKind::Adt { def, .. } if tcx.is_drop_type(*def) => {
+            let box_ty = drop_type_box(tcx, ty)?;
+            struct_shapes
+                .get(&box_ty)
+                .map(|shape| JitKind::DropValue(*shape))
+        }
         // Heap enums with a registered VM-side shape cross as native
         // tagged pointers; the body works on the compiled-tier
         // representation directly (zero conversion).

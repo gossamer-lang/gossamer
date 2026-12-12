@@ -273,15 +273,10 @@ impl SetBody {
                 let kind = match kind {
                     b'S' => vec_elem_kind::STRING,
                     b'V' | b'E' => vec_elem_kind::VEC,
-                    b'B' | b'N' => vec_elem_kind::RC_NODE,
+                    b'B' | b'N' | b'R' => vec_elem_kind::RC_NODE,
                     _ => return None,
                 };
-                Some(VecSlotChild {
-                    gate: -1,
-                    disc_word: 0,
-                    word,
-                    kind,
-                })
+                Some(VecSlotChild::new(-1, 0, word, kind))
             })
             .collect()
     }
@@ -1227,7 +1222,7 @@ pub unsafe extern "C" fn gos_rt_set_to_vec_skey(
         let s = unsafe { &*s };
         // Each pushed element takes the vec's own share of its counted words.
         // SAFETY: `out` is the live vec built above.
-        unsafe { crate::c_abi::vec::vec_own_slot_children(out, s.element_slot_children()) };
+        unsafe { crate::c_abi::vec::vec_own_slot_children(out, &s.element_slot_children()) };
         let entries: Vec<&[u8]> = if s.ordered {
             s.sorted_aggregate_keys()
                 .into_iter()
@@ -1274,7 +1269,7 @@ pub unsafe extern "C" fn gos_rt_set_intersection_to_vec_skey(
         let (a, b) = unsafe { (&*a, &*b) };
         // Each pushed element takes the vec's own share of its counted words.
         // SAFETY: `out` is the live vec built above.
-        unsafe { crate::c_abi::vec::vec_own_slot_children(out, a.element_slot_children()) };
+        unsafe { crate::c_abi::vec::vec_own_slot_children(out, &a.element_slot_children()) };
         let mut entries: Vec<_> = a
             .struct_inner
             .iter()

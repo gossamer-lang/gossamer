@@ -61,20 +61,11 @@ unsafe fn read_name_data_pairs(v: *const GosVec) -> Vec<(String, Vec<u8>)> {
 
 /// Slot layout of [`build_entry_vec`] elements: the entry name string
 /// at word 0 and the data byte-vec at word 1, both owned by the vec.
-static ENTRY_SLOT_CHILDREN: [crate::c_abi::vec::VecSlotChild; 2] = [
-    crate::c_abi::vec::VecSlotChild {
-        gate: -1,
-        disc_word: 0,
-        word: 0,
-        kind: crate::c_abi::vec::vec_elem_kind::STRING,
-    },
-    crate::c_abi::vec::VecSlotChild {
-        gate: -1,
-        disc_word: 0,
-        word: 1,
-        kind: crate::c_abi::vec::vec_elem_kind::VEC,
-    },
-];
+static ENTRY_SLOT_CHILDREN: crate::c_abi::vec::SlotLayout<2> =
+    crate::c_abi::vec::SlotLayout::new([
+        crate::c_abi::vec::VecSlotChild::new(-1, 0, 0, crate::c_abi::vec::vec_elem_kind::STRING),
+        crate::c_abi::vec::VecSlotChild::new(-1, 0, 1, crate::c_abi::vec::vec_elem_kind::VEC),
+    ]);
 
 /// Builds the `[(String, [u8], bool)]` result Vec: 24-byte inline
 /// 3-slot elements `[name_ptr, data_vec_ptr, is_dir]`. The vec owns

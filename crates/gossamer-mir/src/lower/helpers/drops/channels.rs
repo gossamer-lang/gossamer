@@ -5,7 +5,7 @@ use super::*;
 /// The runtime call that marks a value of type `ty` shared as it is sent to
 /// another goroutine, with the layout meta symbol an in-place aggregate walk
 /// reads, or `None` when the value counts nothing.
-pub(super) fn send_mark_shared_call(
+pub(crate) fn send_mark_shared_call(
     tcx: &mut gossamer_types::TyCtxt,
     ty: gossamer_types::Ty,
 ) -> Option<(&'static str, Option<String>)> {
@@ -24,6 +24,21 @@ pub(super) fn send_mark_shared_call(
     }
     if tcx.is_rc_managed(cur) {
         return Some(("gos_rt_rc_mark_shared", None));
+    }
+    // A carrier is walked as the two words it is: its payload word holds
+    // whatever counted value the payload is.
+    if let TyKind::Adt { def, substs } = tcx.kind_of(cur).clone()
+        && is_carrier_def(def)
+    {
+        let kind = carrier_payload_kind(tcx, &substs.types(), 0)?;
+        let entries = [(kind << gossamer_abi::rc::RC_CHILD_KIND_SHIFT) | 1];
+        let symbol = format!("gos_rc_meta_sendmark_{}", cur.as_u32());
+        if tcx.rc_meta(&symbol).is_none() {
+            let mut blob = vec![gossamer_abi::rc::RC_KIND_STRUCT, 1, 0, entries.len() as i64];
+            blob.extend_from_slice(&entries);
+            tcx.register_rc_meta(symbol.clone(), blob);
+        }
+        return Some(("gos_rt_aggr_mark_shared_children", Some(symbol)));
     }
     let inline = match tcx.kind_of(cur) {
         TyKind::Tuple(_) | TyKind::Array { .. } => true,
@@ -53,6 +68,57 @@ pub(super) fn send_mark_shared_call(
 pub(super) fn is_set_def(tcx: &gossamer_types::TyCtxt, def: gossamer_resolve::DefId) -> bool {
     tcx.def_name(def)
         .is_some_and(|name| matches!(name, "Set" | "BTreeSet"))
+}
+
+/// Whether `def` is `Option` or `Result`, whose values travel as a two-word
+/// carrier: the discriminant, then the payload word.
+fn is_carrier_def(def: gossamer_resolve::DefId) -> bool {
+    def.local == u32::MAX || def.local == u32::MAX - 1
+}
+
+/// The child kind of the payload word of a carrier whose payload types are
+/// `payloads`, or `None` when that word never holds a counted value. Every
+/// payload that is not `()` must hold the same kind, since one word carries
+/// either side. A payload wider than a word travels as a counted copy.
+fn carrier_payload_kind(
+    tcx: &gossamer_types::TyCtxt,
+    payloads: &[gossamer_types::Ty],
+    depth: u32,
+) -> Option<i64> {
+    use gossamer_abi::rc::{RC_CHILD_MAP, RC_CHILD_RC, RC_CHILD_SET, RC_CHILD_VEC, RC_CHILD_WEAK};
+    use gossamer_types::TyKind;
+    let kind_of = |t: gossamer_types::Ty| -> Option<i64> {
+        match tcx.kind_of(t) {
+            _ if tcx.is_weak_ty(t) => Some(RC_CHILD_WEAK),
+            _ if tcx.is_counted_node(t) => Some(RC_CHILD_RC),
+            TyKind::String => Some(RC_CHILD_RC),
+            TyKind::Vec(_) | TyKind::Slice(_) => Some(RC_CHILD_VEC),
+            TyKind::HashMap { .. } => Some(RC_CHILD_MAP),
+            TyKind::Adt { def, .. } if is_set_def(tcx, *def) => Some(RC_CHILD_SET),
+            TyKind::Tuple(_) | TyKind::Array { .. } | TyKind::Adt { .. } => {
+                let mut inner = Vec::new();
+                send_layout_entries(tcx, t, 0, depth + 1, &mut inner);
+                if inner.is_empty() {
+                    None
+                } else if tcx.slot_bytes(t) > 8 {
+                    Some(RC_CHILD_RC)
+                } else {
+                    // A one-word aggregate is its one word, stored in place.
+                    inner
+                        .first()
+                        .map(|entry| entry >> gossamer_abi::rc::RC_CHILD_KIND_SHIFT)
+                }
+            }
+            _ if tcx.is_rc_managed(t) => Some(RC_CHILD_RC),
+            _ => None,
+        }
+    };
+    let mut kinds = payloads
+        .iter()
+        .filter(|t| !matches!(tcx.kind_of(**t), TyKind::Unit))
+        .map(|t| kind_of(*t));
+    let first = kinds.next()??;
+    kinds.all(|kind| kind == Some(first)).then_some(first)
 }
 
 /// Child-word entries naming every counted word of the by-value aggregate `ty`
@@ -114,38 +180,8 @@ pub(super) fn send_layout_entries(
             // An `Option` / `Result` holds its payload in the word after the
             // discriminant; a `None` payload word is zero, which the walk
             // skips, and a scalar payload is never a counted kind.
-            TyKind::Adt { def, substs } if def.local == u32::MAX || def.local == u32::MAX - 1 => {
-                let payload_kind = substs.types().iter().find_map(|t| match tcx.kind_of(*t) {
-                    _ if tcx.is_weak_ty(*t) => Some(gossamer_abi::rc::RC_CHILD_WEAK),
-                    _ if tcx.is_counted_node(*t) => Some(RC_CHILD_RC),
-                    TyKind::String => Some(RC_CHILD_RC),
-                    TyKind::Vec(_) | TyKind::Slice(_) => Some(RC_CHILD_VEC),
-                    _ => None,
-                });
-                let uniform = substs.types().iter().all(|t| {
-                    tcx.is_counted_node(*t)
-                        || tcx.is_weak_ty(*t)
-                        || matches!(
-                            tcx.kind_of(*t),
-                            TyKind::String | TyKind::Vec(_) | TyKind::Slice(_) | TyKind::Unit
-                        )
-                });
-                if let Some(kind) = payload_kind
-                    && uniform
-                    && substs
-                        .types()
-                        .iter()
-                        .filter(|t| !matches!(tcx.kind_of(**t), TyKind::Unit))
-                        .all(|t| {
-                            let same = match tcx.kind_of(*t) {
-                                _ if tcx.is_weak_ty(*t) => gossamer_abi::rc::RC_CHILD_WEAK,
-                                _ if tcx.is_counted_node(*t) => RC_CHILD_RC,
-                                TyKind::String => RC_CHILD_RC,
-                                _ => RC_CHILD_VEC,
-                            };
-                            same == kind
-                        })
-                {
+            TyKind::Adt { def, substs } if is_carrier_def(def) => {
+                if let Some(kind) = carrier_payload_kind(tcx, &substs.types(), depth) {
                     out.push(entry(kind, word + 1));
                 }
             }
@@ -826,6 +862,12 @@ pub(crate) fn own_carrier_payloads(
                         consumes.push((s, Site::Stmt(bi, si)));
                     }
                 }
+                // A release marker stands for the releases the body gives its
+                // local, placed later (`release_scope_bound_bindings`): it
+                // hands the payload to nothing, so the carrier keeps owning it.
+                Rvalue::CallIntrinsic { name, .. }
+                    if *name == crate::lower::RELEASE_TEMP_MARKER
+                        || *name == crate::lower::RELEASE_BINDING_MARKER => {}
                 Rvalue::CallIntrinsic { name, args } => {
                     let mut locals = Vec::new();
                     for (idx, arg) in args.iter().enumerate() {
@@ -1174,7 +1216,7 @@ pub(crate) fn own_carrier_payloads(
     let mut handed_shares: Vec<(usize, usize, Option<usize>)> = Vec::new();
     for &(local, site) in &consumes {
         let last_use = match site {
-            Site::Stmt(bi, si) => copy_is_last_use(body, (bi, si), Local(local as u32)),
+            Site::Stmt(bi, si) => consume_is_last_use(body, (bi, si), Local(local as u32)),
             Site::Call(bi) => {
                 let single_entry = match &body.blocks[bi].terminator {
                     Terminator::Call {

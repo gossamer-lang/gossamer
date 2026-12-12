@@ -242,14 +242,15 @@ pub(crate) fn want_dwarf() -> bool {
 }
 
 /// Comment line the lowerer writes ahead of each MIR statement's instructions
-/// when the build carries DWARF: `; gos.loc <line> <column>`.
+/// when the build carries DWARF: `; gos.loc <line> <column> <file>`, with
+/// `file` an index into the registered source-position table.
 /// [`emit_dwarf_metadata`](super::debug_info::emit_dwarf_metadata) turns it into the `!dbg` location of every
 /// instruction that follows, up to the next one.
 pub(crate) const DEBUG_LOCATION_MARKER: &str = "; gos.loc ";
 
 /// Comment line the lowerer writes in a function's entry block for each
 /// source-level local when the build carries DWARF:
-/// `; gos.var <slot> <arg> <line> <column> <type> <name>`, with `arg` the
+/// `; gos.var <slot> <arg> <line> <column> <file> <type> <name>`, with `arg` the
 /// parameter's 1-based position or `0` for a local. [`emit_dwarf_metadata`](super::debug_info::emit_dwarf_metadata)
 /// turns it into the variable's `DILocalVariable` and the `llvm.dbg.declare`
 /// that places it in its slot.

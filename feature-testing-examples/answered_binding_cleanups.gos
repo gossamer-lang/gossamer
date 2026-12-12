@@ -1,0 +1,89 @@
+use std::{errors, sync}
+
+struct Noisy {
+    name: String
+}
+
+impl Drop for Noisy {
+    fn drop(&mut self) { println(f"drop {self.name}") }
+}
+
+fn make(name: String) -> Result<Noisy, errors::Error> { Ok(Noisy { name }) }
+
+fn wrapped(name: String) -> Noisy {
+    let v = Noisy { name }
+    v
+}
+
+fn through_question(name: String) -> Result<(), errors::Error> {
+    {
+        let n = make(name)?
+        println(f"hold {n.name}")
+    }
+    println("after question")
+    Ok(())
+}
+
+fn permits(limit: sync::Semaphore) -> Result<i64, errors::Error> {
+    let mut total = 0
+    for i in 0..3 {
+        let held = {
+            let p = limit.acquire()
+            let n = make(f"p{i}")?
+            (p, n)
+        }
+        total += held.1.name.len()
+    }
+    Ok(total)
+}
+
+fn main() {
+    let _ = through_question("q")
+    {
+        let b = {
+            let v = Noisy { name: "block" }
+            v
+        }
+        println(f"hold {b.name}")
+    }
+    println("after block")
+    {
+        let m = match make("arm") {
+            Ok(v) => v
+            Err(_) => Noisy { name: "fallback" }
+        }
+        println(f"hold {m.name}")
+    }
+    println("after arm")
+    {
+        let guard = Noisy { name: "outer" }
+        let pair = match make("pair") {
+            Ok(v) => {
+                let side = Noisy { name: "side" }
+                println(f"side {side.name} for {guard.name}")
+                v
+            }
+            Err(_) => Noisy { name: "fallback" }
+        }
+        println(f"hold {pair.name}")
+    }
+    println("after pair")
+    {
+        let w = wrapped("tail")
+        println(f"hold {w.name}")
+    }
+    println("after tail")
+    let build = |name: String| {
+        let v = Noisy { name }
+        v
+    }
+    {
+        let c = build("closure")
+        println(f"hold {c.name}")
+    }
+    println("after closure")
+    match permits(sync::Semaphore::new(1)) {
+        Ok(total) => println(f"permits {total}")
+        Err(e) => println(f"error {e}")
+    }
+}

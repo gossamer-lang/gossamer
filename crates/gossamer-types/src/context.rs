@@ -1523,20 +1523,31 @@ impl TyCtxt {
         })
     }
 
-    /// Records that the impl for `self_ty`, filed under `owner`, supplies
-    /// associated type `name` as `ty`.
-    pub fn record_impl_assoc_type(&mut self, owner: &str, name: &str, self_ty: Ty, ty: Ty) {
-        self.impl_assoc_types
-            .insert((owner.to_string(), name.to_string()), (self_ty, ty));
+    /// The key an impl's associated types are filed under for its self type:
+    /// the definition of a declared type, so two packages' types of one name
+    /// stay apart, and the built-in name of any other.
+    fn assoc_owner_key(&self, ty: Ty) -> Option<String> {
+        match self.kind_of(ty) {
+            TyKind::Adt { def, .. } => Some(format!("{}#{}", def.krate.as_u32(), def.local)),
+            _ => crate::printer::impl_owner_name(self, ty),
+        }
     }
 
-    /// The associated type `name` the impl for `owner` supplies, with the
-    /// impl's own parameters bound to `base`'s type arguments; `None` when no
-    /// impl filed under `owner` supplies it.
-    pub fn impl_assoc_type(&mut self, owner: &str, name: &str, base: Ty) -> Option<Ty> {
-        let (template, ty) = *self
-            .impl_assoc_types
-            .get(&(owner.to_string(), name.to_string()))?;
+    /// Records that the impl for `self_ty` supplies associated type `name`
+    /// as `ty`.
+    pub fn record_impl_assoc_type(&mut self, name: &str, self_ty: Ty, ty: Ty) {
+        if let Some(owner) = self.assoc_owner_key(self_ty) {
+            self.impl_assoc_types
+                .insert((owner, name.to_string()), (self_ty, ty));
+        }
+    }
+
+    /// The associated type `name` the impl for `base`'s type supplies, with
+    /// the impl's own parameters bound to `base`'s type arguments; `None` when
+    /// no impl for that type supplies it.
+    pub fn impl_assoc_type(&mut self, name: &str, base: Ty) -> Option<Ty> {
+        let owner = self.assoc_owner_key(base)?;
+        let (template, ty) = *self.impl_assoc_types.get(&(owner, name.to_string()))?;
         let bound: Vec<(u32, Ty)> = match (self.kind_of(template), self.kind_of(base)) {
             (TyKind::Adt { substs: params, .. }, TyKind::Adt { substs: args, .. }) => params
                 .types()

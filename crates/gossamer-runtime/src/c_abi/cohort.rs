@@ -12,10 +12,11 @@
 //!
 //! State lives in a process-global registry keyed by a dense `i64` id, so
 //! a cohort opened on one carrier resolves from the worker a child lands
-//! on. The current cohort is per goroutine rather than per thread: a
-//! coroutine migrates between carriers, so the mapping is keyed by `Gid`
-//! and falls back to a thread-local for callers that are not goroutines
-//! (the main thread, and any plain OS thread).
+//! on. The current cohort is per goroutine rather than per thread: it lives
+//! in a thread-local while the goroutine runs and with the goroutine's task
+//! while it is parked, as the goroutine's fault domain does, so reading it
+//! takes no lock. A caller that is not a goroutine (the main thread, and any
+//! plain OS thread) keeps its own in the same thread-local.
 //!
 //! Results are positional. A child is assigned its index when it is
 //! registered, at the `spawn` call, and the error a fail-fast cohort
@@ -144,10 +145,6 @@ struct Cohort {
     progress: Condvar,
     /// Goroutines parked waiting for this cohort to drain.
     joiners: Mutex<Vec<Gid>>,
-    /// Goroutines parked inside a cancellation point under this cohort.
-    /// Cancelling drains the list and unparks each, so every one of them
-    /// re-checks its own condition.
-    waiters: Mutex<Vec<Gid>>,
     /// Cohorts opened under this one, still live. A goroutine parked
     /// inside a nested cohort is on that cohort's waiter list, so
     /// cancelling reaches it by walking down this edge.
@@ -158,14 +155,31 @@ static COHORTS: LazyLock<Mutex<HashMap<i64, Arc<Cohort>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 
-/// Current cohort of each goroutine, keyed by `Gid`.
-static CURRENT_BY_GID: LazyLock<Mutex<HashMap<u32, i64>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 thread_local! {
-    /// Current cohort for a caller that is not a scheduler goroutine -
-    /// the main thread, and any isolated child running on its own thread.
-    static CURRENT_ON_THREAD: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    /// The current cohort of the goroutine running on this thread, or of the
+    /// thread itself when none runs on it. A parked goroutine's is kept with
+    /// its task ([`swap_current`]).
+    static CURRENT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    /// The cohort the running goroutine waits under at a cancellation point,
+    /// or 0 when it waits at none. Kept with the task while it is parked, so
+    /// a cancellation finds the goroutines it must wake among the parked ones.
+    static WAITING_UNDER: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Puts `current` and `waiting` in place as the running goroutine's cohort
+/// and the cohort it waits under, answering the ones they replace. A
+/// goroutine's task swaps its own in around every run.
+pub(crate) fn swap_current(current: i64, waiting: i64) -> (i64, i64) {
+    (
+        CURRENT.with(|cell| cell.replace(current)),
+        WAITING_UNDER.with(|cell| cell.replace(waiting)),
+    )
+}
+
+/// Whether a goroutine parked waiting under `waiting`, as its task reports
+/// it, must be woken because that cohort's chain is cancelled.
+pub(crate) fn waits_under_cancelled(waiting: i64) -> bool {
+    waiting != 0 && CANCELLED_COHORTS.load(Ordering::Acquire) != 0 && chain_is_cancelled(waiting)
 }
 
 fn cohort_at(id: i64) -> Option<Arc<Cohort>> {
@@ -180,24 +194,11 @@ pub fn current_cohort() -> i64 {
     if !any_cohort_live() {
         return 0;
     }
-    match crate::sched_global::current_gid() {
-        Some(gid) => CURRENT_BY_GID.lock().get(&gid.0).copied().unwrap_or(0),
-        None => CURRENT_ON_THREAD.with(std::cell::Cell::get),
-    }
+    CURRENT.with(std::cell::Cell::get)
 }
 
 fn set_current_cohort(id: i64) {
-    match crate::sched_global::current_gid() {
-        Some(gid) => {
-            let mut map = CURRENT_BY_GID.lock();
-            if id == 0 {
-                map.remove(&gid.0);
-            } else {
-                map.insert(gid.0, id);
-            }
-        }
-        None => CURRENT_ON_THREAD.with(|cell| cell.set(id)),
-    }
+    CURRENT.with(|cell| cell.set(id));
 }
 
 /// Whether `id` or an enclosing cohort, up to the nearest shielded one, is
@@ -253,34 +254,30 @@ pub fn caller_is_cancelled() -> bool {
             && FOREIGN_COHORT_PROBE.get().is_some_and(|probe| probe()))
 }
 
-/// Registers `gid` as parked under the running goroutine's cohort, so
-/// cancelling it wakes the goroutine to re-check its condition. Returns
-/// the cohort the registration landed on, for the matching deregister.
+/// Marks the running goroutine, about to park as `gid`, as waiting under its
+/// cohort, so cancelling the cohort wakes it to re-check its condition.
+/// Returns the cohort, for the matching [`deregister_waiter`].
 ///
-/// A cancellation point checks the cohort before it parks, and this
-/// registration happens after that check. Cancelling in the gap between
-/// the two would find no waiter on record and wake nobody, leaving the
-/// goroutine parked on a condition that has already been decided - so a
-/// cancellation observed here unparks the goroutine on the spot. The
-/// scheduler records a wake that arrives before the coroutine has
-/// actually suspended, which is the same guarantee `select` relies on
-/// when an arm becomes ready while it is registering.
+/// Nothing is locked: the mark travels with the goroutine's task, and a
+/// cancellation finds the goroutines to wake among the parked tasks. A
+/// cancellation point checks the cohort before it parks, and this mark is
+/// made after that check. Cancelling in the gap between the two finds the
+/// goroutine neither parked nor cancelled-and-checked, so a cancellation
+/// observed here unparks it on the spot; the scheduler records a wake that
+/// arrives before the coroutine has actually suspended, and checks a task's
+/// mark again once it has parked it.
 pub fn register_waiter(gid: Gid) -> i64 {
     let id = current_cohort();
-    if let Some(node) = cohort_at(id) {
-        node.waiters.lock().push(gid);
-    }
-    if id != 0 && chain_is_cancelled(id) {
+    WAITING_UNDER.with(|cell| cell.set(id));
+    if waits_under_cancelled(id) {
         crate::sched_global::unpark(gid);
     }
     id
 }
 
-/// Drops `gid` from `id`'s parked set.
-pub fn deregister_waiter(id: i64, gid: Gid) {
-    if let Some(node) = cohort_at(id) {
-        node.waiters.lock().retain(|x| *x != gid);
-    }
+/// Clears the mark [`register_waiter`] made, once the goroutine is awake.
+pub fn deregister_waiter(_id: i64, _gid: Gid) {
+    WAITING_UNDER.with(|cell| cell.set(0));
 }
 
 /// Marks `id` cancelled and wakes everything waiting under it: the
@@ -319,12 +316,13 @@ fn cancel(id: i64) {
             CANCELLED_COHORTS.fetch_add(1, Ordering::AcqRel);
             node.progress.notify_all();
         }
-        for gid in std::mem::take(&mut *node.waiters.lock()) {
-            crate::sched_global::unpark(gid);
-        }
         wake_joiners(&node);
         pending.extend(node.children.lock().iter().copied());
     }
+    // The flags are set before the parked goroutines are read, and a worker
+    // parking a goroutine reads the flags after recording it, so every
+    // goroutine waiting under a cancelled cohort is woken by one of the two.
+    crate::sched_global::unpark_parked_where(waits_under_cancelled);
     super::wake_cancellable_waits();
 }
 
@@ -359,7 +357,6 @@ fn push(policy: i64, isolation: i64, on_error: i64, uncancellable: i64, drain_ms
         }),
         progress: Condvar::new(),
         joiners: Mutex::new(Vec::new()),
-        waiters: Mutex::new(Vec::new()),
         children: Mutex::new(Vec::new()),
     });
     COHORTS.lock().insert(id, Arc::clone(&node));
@@ -925,7 +922,6 @@ pub fn abandoned_message(
 /// Returns unused registry capacity after native main and its children finish.
 pub(crate) fn trim_idle_registries() {
     COHORTS.lock().shrink_to_fit();
-    CURRENT_BY_GID.lock().shrink_to_fit();
     CHILD_HANDLES.lock().shrink_to_fit();
     OBSERVED_AHEAD.lock().shrink_to_fit();
 }

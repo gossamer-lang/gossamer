@@ -41,6 +41,17 @@ fn main() {
     let again = post(ledger, 25)
     println(f"the lock is free again: {again.debits} {again.credits}")
 
+    let names: MutexCell<Map<String, i64>> = MutexCell::new({ "ann": 1 })
+    let writer = spawn(|| names.update(|mut m| {
+        m["bob"] = 2
+        if m.len() > 1 {
+            panic("refused")
+        }
+        m
+    }))
+    println(f"map writer failed: {writer.join().is_err()}")
+    println(f"the map is as it was: {names.get().len()} {names.with(|m| m.contains_key("bob"))}")
+
     let counter = MutexCell::new(Ledger { debits: 0, credits: 0 })
     let mut workers = #[]
     for _ in 0..8 {

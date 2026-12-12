@@ -108,6 +108,8 @@ object = { version = "0.39", default-features = false, features = ["read", "writ
 wait-timeout = { workspace = true }
 # Reads the zlib-compressed debug sections a `-g` build links.
 flate2 = { workspace = true }
+# Reads the files and lines a `-g` build's debug info names.
+gimli = { version = "0.32", default-features = false, features = ["read", "std"] }
 # In-process HTTP/2 conformance test consumes the h2 crate's
 # client side and drives the Gossamer h2 server through it.
 h2 = "0.4"

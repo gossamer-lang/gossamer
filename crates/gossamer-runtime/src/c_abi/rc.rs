@@ -639,6 +639,24 @@ unsafe fn dec_weak(h: *const RcHeader) -> u32 {
     }
 }
 
+/// Whether the node whose header is `h` still turns shared: not already
+/// shared, region-placed, immortal, or held by no strong reference. A node a
+/// `Weak` alone keeps allocated has given its children back, so there is
+/// nothing to share.
+///
+/// # Safety
+///
+/// `h` is the header of a live (or weakly kept) counted node.
+#[inline]
+unsafe fn needs_shared_mark(h: *mut RcHeader) -> bool {
+    // SAFETY: `h` is the header of a live node (this `unsafe fn`'s caller).
+    let s = unsafe { load_strong(h) };
+    s & SHARED_BIT == 0
+        && s & REGION_BIT == 0
+        && s & STRONG_COUNT_MASK != STRONG_IMMORTAL
+        && s & STRONG_COUNT_MASK != 0
+}
+
 /// Marks `payload` and its reachable RC subgraph as shared (escaped to
 /// another goroutine), so subsequent retains/releases use atomics and
 /// the cycle collector leaves them alone. Idempotent and cycle-safe
@@ -659,6 +677,10 @@ unsafe fn mark_shared(payload: *mut u8) {
         unsafe { crate::c_abi::string::gos_rt_str_mark_shared(base.cast()) };
         return;
     }
+    // SAFETY: `base` is a live counted node (this `unsafe fn`'s caller), not a string.
+    if !unsafe { needs_shared_mark(header_ptr(base)) } {
+        return;
+    }
     let mut work: Vec<*mut u8> = vec![base];
     while let Some(p) = work.pop() {
         if p.is_null() || in_region_arena(p) {
@@ -676,14 +698,7 @@ unsafe fn mark_shared(payload: *mut u8) {
         // SAFETY: `p` is a live counted node reached from the root's children.
         let h = unsafe { header_ptr(p) };
         // SAFETY: `h` is the header of the live node `p`.
-        let s = unsafe { load_strong(h) };
-        // A node no strong reference holds - one a `Weak` keeps allocated -
-        // has already given its children back, so there is nothing to share.
-        if s & SHARED_BIT != 0
-            || s & REGION_BIT != 0
-            || s & STRONG_COUNT_MASK == STRONG_IMMORTAL
-            || s & STRONG_COUNT_MASK == 0
-        {
+        if !unsafe { needs_shared_mark(h) } {
             continue;
         }
         // SAFETY: `h` is the header of the live node `p`, whose count is accessed atomically from
@@ -808,6 +823,34 @@ pub unsafe extern "C" fn gos_rt_rc_mark_shared(payload: *mut u8) {
     // SAFETY: `payload` is this shim's argument, a live counted value or null (C-ABI contract),
     // which `mark_shared` accepts.
     unsafe { mark_shared(payload) };
+}
+
+/// Marks what the fields of the counted node `payload` hold as shared when
+/// the node itself is: a value just stored into a node other goroutines hold
+/// is reached from their threads from then on.
+///
+/// # Safety
+/// `payload` must be a live counted node or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_rc_share_fields_if_shared(payload: *mut u8) {
+    let base = untag_rc(payload);
+    if base.is_null() || in_region_arena(base) {
+        return;
+    }
+    // SAFETY: `base` is a live counted node (this shim's contract), so its
+    // header precedes it.
+    if !unsafe { is_shared(header_ptr(base)) } {
+        return;
+    }
+    // SAFETY: `base` is a live counted node whose children this walk visits.
+    unsafe {
+        visit_children_raw(base, |child| mark_shared(child));
+        visit_entries(base, |kind, child| {
+            if kind != gossamer_abi::rc::RC_CHILD_RC {
+                mark_shared_child(kind, child);
+            }
+        });
+    }
 }
 
 #[inline]
@@ -1247,6 +1290,190 @@ const META_TABLE_CAP: usize = u16::MAX as usize;
 /// sentinel's slot is never assigned. A program interns a handful of metas, so
 /// the table holds one chunk rather than a slot for every `u16`.
 static META_TABLE: chunked::ChunkedWords = chunked::ChunkedWords::new();
+
+/// The header `disc` of a box whose type's `drop` has yet to run. A box is a
+/// struct node, which reads no discriminant, so the byte is free to say so.
+pub(crate) const DROP_ARMED_DISC: u8 = 0xD7;
+
+/// The header `disc` of a closure environment that is a `runtime::Guard`
+/// whose cleanup has yet to run: the closure is the cleanup, and its entry
+/// address is the environment's first word.
+pub(crate) const GUARD_ARMED_DISC: u8 = 0xD8;
+
+/// Whether the node `h` heads runs a cleanup when its last share goes.
+///
+/// # Safety
+///
+/// `h` is the header of a live node.
+pub(crate) unsafe fn is_armed(h: *mut RcHeader) -> bool {
+    // SAFETY: `h` is a live header (this function's contract).
+    let disc = unsafe { (*h).disc };
+    disc == DROP_ARMED_DISC || disc == GUARD_ARMED_DISC
+}
+
+/// The drop glue of each box layout, by meta id: the compiled function that
+/// runs a type's `drop` over a box of it. Each `impl Drop` type boxes its
+/// record under a layout of its own, so one id names one glue.
+static DROP_GLUE: chunked::ChunkedWords = chunked::ChunkedWords::new();
+
+/// The record size of each box layout, by meta id, where the stamp word
+/// after the record begins.
+static DROP_RECORD_BYTES: chunked::ChunkedWords = chunked::ChunkedWords::new();
+
+/// Bytes of the stamp a box of an `impl Drop` type carries after its record.
+pub(crate) const DROP_STAMP_BYTES: u64 = 8;
+
+/// The record size [`arm_drop_box`] takes for a node that carries no stamp,
+/// which a collection drops after every stamped box.
+pub const NO_DROP_STAMP: u64 = u64::MAX;
+
+thread_local! {
+    /// Boxes of `impl Drop` types this thread has made.
+    static DROP_STAMPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The order of a box of an `impl Drop` type made now, among those its
+/// thread makes.
+pub(crate) fn next_drop_stamp() -> u64 {
+    DROP_STAMPS.with(|n| {
+        let stamp = n.get();
+        n.set(stamp + 1);
+        stamp
+    })
+}
+
+/// The order the box `payload`, of a layout `arm_drop_box` armed, was made
+/// in.
+///
+/// # Safety
+///
+/// `payload` is a live box `gos_rt_drop_box_new` made with a glue.
+unsafe fn drop_stamp(payload: *mut u8) -> u64 {
+    // SAFETY: `payload` is live (this function's contract).
+    let id = usize::from(unsafe { (*header_ptr(payload)).meta_id });
+    let size = DROP_RECORD_BYTES.load(id, Ordering::Acquire);
+    if size as u64 == NO_DROP_STAMP {
+        return u64::MAX;
+    }
+    // SAFETY: the box's block holds its record and then the stamp word.
+    unsafe { payload.add(size).cast::<u64>().read_unaligned() }
+}
+
+/// Makes the fresh box `payload` run `glue` over itself when its last share
+/// goes.
+///
+/// # Safety
+///
+/// `payload` is a live box no other thread holds, and `glue` the address of a
+/// compiled function taking the box.
+pub unsafe fn arm_drop_box(payload: *mut u8, glue: usize, record_bytes: u64) {
+    // SAFETY: `payload` is a live node (this function's contract).
+    let h = unsafe { header_ptr(payload) };
+    // SAFETY: `h` is the header of the live node `payload`.
+    let id = usize::from(unsafe { (*h).meta_id });
+    if DROP_GLUE.load(id, Ordering::Acquire) != glue {
+        DROP_RECORD_BYTES.store(id, record_bytes as usize, Ordering::Release);
+        DROP_GLUE.store(id, glue, Ordering::Release);
+    }
+    // SAFETY: no other thread holds the fresh box, so its header is ours.
+    unsafe { (*h).disc = DROP_ARMED_DISC };
+}
+
+/// Puts off the teardown of `payload`, whose count just reached zero, when it
+/// is a box whose `drop` has yet to run or a guard whose cleanup has yet to
+/// run: the node takes back one share, which the cleanup queue holds until
+/// the glue or the cleanup has run, and the release that frees it comes
+/// after. Answers whether the teardown was put off.
+///
+/// # Safety
+///
+/// `payload` is a node whose count just reached zero and `h` its header.
+#[inline]
+pub(super) unsafe fn defer_armed_drop(payload: *mut u8, h: *mut RcHeader) -> bool {
+    // SAFETY: `h` is the header of the dead node `payload`, which this
+    // release alone holds.
+    let disc = unsafe { (*h).disc };
+    if disc != DROP_ARMED_DISC && disc != GUARD_ARMED_DISC {
+        return false;
+    }
+    // SAFETY: as above; the cleanup runs once, so the node is disarmed first.
+    unsafe {
+        (*h).disc = 0;
+        inc_strong(h);
+    }
+    if disc == GUARD_ARMED_DISC {
+        super::panic::queue_cleanup(payload as usize);
+    } else {
+        // SAFETY: as above.
+        let glue = DROP_GLUE.load(usize::from(unsafe { (*h).meta_id }), Ordering::Acquire);
+        super::panic::queue_drop(glue, payload as usize);
+    }
+    true
+}
+
+/// Makes the closure environment `env`, held only by its caller, the
+/// `runtime::Guard` that runs it when its last share goes. Answers whether
+/// it could: an environment anything else holds, or one in a region, stays
+/// an ordinary closure.
+///
+/// # Safety
+///
+/// `env` is a live closure environment whose first word is its entry.
+pub(crate) unsafe fn arm_guard_env(env: *mut u8) -> bool {
+    if in_region_arena(env) {
+        return false;
+    }
+    // SAFETY: `env` is a live node (this function's contract).
+    let h = unsafe { header_ptr(env) };
+    // SAFETY: `h` is the header of the live node `env`.
+    let sole = unsafe { strong_count(h) == 1 && !is_shared(h) && (*h).disc == 0 };
+    if !sole {
+        return false;
+    }
+    // SAFETY: the caller's share is the only one, so nothing else reads the
+    // header while it changes.
+    unsafe { (*h).disc = GUARD_ARMED_DISC };
+    true
+}
+
+/// Queues the cleanups of the armed nodes a collection found in dead cycles,
+/// which [`super::cycle`] kept alive with everything they reach: guards in
+/// the order they were found, then boxes in the order they were made. Each
+/// node takes back a share for the cleanup queue, and a collection queued
+/// after them reclaims the cycles once the cleanups have run.
+///
+/// # Safety
+///
+/// Each of `rescued` is a live node the collection just repainted black.
+pub(super) unsafe fn queue_rescued(rescued: Vec<*mut u8>) {
+    let mut guards = Vec::new();
+    let mut boxes = Vec::new();
+    for payload in rescued {
+        // SAFETY: `payload` is live (this function's contract). The counts the
+        // collection gave back are the cycle's own, so nothing outside holds
+        // it, whatever they read.
+        let h = unsafe { header_ptr(payload) };
+        // SAFETY: `h` is the header of the live node `payload`.
+        match unsafe { (*h).disc } {
+            // SAFETY: an armed box carries its stamp.
+            DROP_ARMED_DISC => boxes.push((unsafe { drop_stamp(payload) }, payload)),
+            GUARD_ARMED_DISC => guards.push(payload),
+            _ => {}
+        }
+    }
+    if guards.is_empty() && boxes.is_empty() {
+        return;
+    }
+    boxes.sort_by_key(|(stamp, _)| *stamp);
+    for payload in guards
+        .into_iter()
+        .chain(boxes.into_iter().map(|(_, payload)| payload))
+    {
+        // SAFETY: `payload` is an armed node only its dead cycle holds.
+        let _ = unsafe { defer_armed_drop(payload, header_ptr(payload)) };
+    }
+    super::panic::queue_collection(gos_rt_collect_cycles);
+}
 const _: () = assert!(META_TABLE_CAP < chunked::CHUNKED_WORDS);
 
 static META_IDS: std::sync::LazyLock<parking_lot::Mutex<rustc_hash::FxHashMap<usize, u16>>> =
@@ -2019,6 +2246,10 @@ pub unsafe fn rc_release_no_buffer(payload: *mut u8) {
         // torn down exclusively has no live cycle for the collector to find.
         return;
     }
+    // SAFETY: `payload` is the node whose count just reached zero, `h` its header.
+    if unsafe { defer_armed_drop(payload, h) } {
+        return;
+    }
     if d.shared {
         // SAFETY: `h` is the header of the node whose count just reached zero.
         unsafe { acquire_last_share(h) };
@@ -2428,6 +2659,10 @@ pub unsafe extern "C" fn gos_rt_rc_drop_reuse(payload: *mut u8) -> *mut u8 {
         }
         return std::ptr::null_mut();
     }
+    // SAFETY: `payload` is the node whose count just reached zero, `h` its header.
+    if unsafe { defer_armed_drop(payload, h) } {
+        return std::ptr::null_mut();
+    }
     if d.shared {
         // SAFETY: `h` is the header of the node whose count just reached zero.
         unsafe { acquire_last_share(h) };
@@ -2584,6 +2819,10 @@ unsafe fn release_last_reference(root: *mut u8, h: *mut RcHeader, d: DecOutcome)
         // SAFETY: `h` is the header of the live, thread-local node `root`.
         unsafe { set_color(h, COLOR_BLACK) };
     }
+    // SAFETY: `root` is the node whose count just reached zero, `h` its header.
+    if unsafe { defer_armed_drop(root, h) } {
+        return;
+    }
     // SAFETY: `h` is the header of the live node `root`.
     let meta = unsafe { meta_of(h) };
     // Leaf fast path: a childless object (no RC-pointer children, the
@@ -2643,6 +2882,10 @@ unsafe fn release_last_reference(root: *mut u8, h: *mut RcHeader, d: DecOutcome)
             } else {
                 // SAFETY: `h` is the header of the live, thread-local node `payload`.
                 unsafe { set_color(h, COLOR_BLACK) };
+            }
+            // SAFETY: `payload` is the node whose count just reached zero, `h` its header.
+            if unsafe { defer_armed_drop(payload, h) } {
+                continue;
             }
             // SAFETY: `payload` is the dead node, whose children this release gives back.
             unsafe {

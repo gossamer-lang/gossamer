@@ -1,0 +1,53 @@
+// A `select` receive arm binds the element its channel carries, whatever its
+// shape: an `Option`, a `Result`, a float, or a string inside an `Option`,
+// the same as `recv` answers it.
+
+use std::{errors, sync}
+
+fn main() {
+    let tx, rx = sync::channel_unbounded()
+    let other_tx, other_rx = sync::channel_unbounded::<i64>()
+    tx.send(Some(41))
+    tx.send(None)
+    for _ in 0..2 {
+        select {
+            Some(v) = rx.recv() => match v {
+                Some(n) => println(f"some {n}")
+                None => println("none")
+            }
+            Some(n) = other_rx.recv() => println(f"other {n}")
+        }
+    }
+    let rtx, rrx = sync::channel_unbounded::<Result<i64, errors::Error>>()
+    rtx.send(Ok(7))
+    rtx.send(Err(errors::new("boom")))
+    for _ in 0..2 {
+        select {
+            Some(r) = rrx.recv() => match r {
+                Ok(n) => println(f"ok {n}")
+                Err(e) => println(f"err {e}")
+            }
+            Some(n) = other_rx.recv() => println(f"other {n}")
+        }
+    }
+    let ftx, frx = sync::channel_unbounded::<f64>()
+    ftx.send(2.5)
+    select {
+        Some(x) = frx.recv() => println(f"float {x}")
+        Some(n) = other_rx.recv() => println(f"other {n}")
+    }
+    let stx, srx = sync::channel_unbounded::<Option<String>>()
+    stx.send(Some("hi"))
+    stx.close()
+    for _ in 0..2 {
+        select {
+            v = srx.recv() => match v {
+                Some(Some(s)) => println(f"text {s}")
+                Some(None) => println("no text")
+                None => println("closed")
+            }
+            Some(n) = other_rx.recv() => println(f"other {n}")
+        }
+    }
+    other_tx.send(1)
+}

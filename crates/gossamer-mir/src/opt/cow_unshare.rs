@@ -1294,6 +1294,14 @@ fn cow_store_stays_in_local(body: &Body, tcx: &TyCtxt, place: &Place) -> bool {
 /// Whether a value of `ty` can be written in place: a container or an
 /// aggregate that may hold one. Scalars, `String`s, and functions cannot.
 fn cow_ty_is_writable(tcx: &TyCtxt, ty: Ty) -> bool {
+    // A counted handle (a `MutexCell`, a lock, a socket, a drop type) is one
+    // shared value: a buffer of its own holds a share of the same handle, so
+    // it changes nothing a write through the handle reaches.
+    if tcx.is_managed_handle(ty)
+        || matches!(tcx.kind_of(ty), TyKind::Adt { def, .. } if tcx.is_drop_type(*def))
+    {
+        return false;
+    }
     // A function value is a pointer to one closure whichever buffer holds
     // it: a buffer of its own still holds that closure, so it changes
     // nothing a write through the value reaches.

@@ -1,0 +1,27 @@
+// `http::Request` literals that name different fields, read through one
+// function. The bytecode VM caches each field's position per type, so every
+// request must lay its fields out alike, whichever fields its literal names:
+//
+//     let get = http::Request { method: "GET", path: "/", query: "a=1", query_pairs: #[("a", "1")], headers: #[], body: "" }
+//     let post = http::Request { method: "POST", path: "/", query: "", headers: #[("H", "v")], body: "x" }
+//
+// Each read answers its own request's field on every tier.
+
+use std::http
+
+fn describe(r: http::Request) -> String {
+    let n = r.headers.iter().count()
+    f"{r.method} headers={n} pairs={r.query_pairs} body={r.body} raw={r.raw_body.len()} peer=[{r.peer_addr}]"
+}
+
+fn main() {
+    let get = http::Request { method: "GET", path: "/", query: "a=1", query_pairs: #[("a", "1")], headers: #[], body: "" }
+    println(describe(get))
+    let post = http::Request { method: "POST", path: "/p", query: "", headers: #[("H", "v")], body: "x" }
+    println(describe(post))
+    let raw = http::Request { method: "PUT", path: "/r", query: "b=2", headers: #[("A", "1"), ("B", "2")], raw_body: "yz".bytes(), peer_addr: "10.0.0.1:5" }
+    println(describe(raw))
+    let both = http::Request { method: "PUT", path: "/b", body: "", raw_body: "yz".bytes() }
+    println(describe(both))
+    println(describe(get))
+}

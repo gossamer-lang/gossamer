@@ -1146,6 +1146,8 @@ impl TypeChecker<'_> {
             &mut self.current_self_ty_name,
             gossamer_ast::assoc::type_head_name(&decl.self_ty).map(ToString::to_string),
         );
+        let prev_impl_assoc =
+            std::mem::replace(&mut self.current_impl_assoc, super::ImplAssoc::of(decl));
         let prev_impl_generics = self.current_impl_generics.replace(decl.generics.clone());
         let prev_impl_where =
             std::mem::replace(&mut self.current_impl_where, decl.where_clause.clone());
@@ -1161,6 +1163,7 @@ impl TypeChecker<'_> {
         }
         self.current_impl_where = prev_impl_where;
         self.current_impl_generics = prev_impl_generics;
+        self.current_impl_assoc = prev_impl_assoc;
         self.current_self_ty_name = prev_self_name;
         self.current_self_ty = prev_self_ty;
     }
@@ -1712,6 +1715,8 @@ impl TypeChecker<'_> {
             &mut self.current_self_ty_name,
             gossamer_ast::assoc::type_head_name(&decl.self_ty).map(ToString::to_string),
         );
+        let prev_impl_assoc =
+            std::mem::replace(&mut self.current_impl_assoc, super::ImplAssoc::of(decl));
         let prev_impl_generics = self.current_impl_generics.replace(decl.generics.clone());
         let prev_impl_where =
             std::mem::replace(&mut self.current_impl_where, decl.where_clause.clone());
@@ -1736,15 +1741,14 @@ impl TypeChecker<'_> {
                     let scope = self.enter_generic_scope(&decl.generics);
                     let resolved = self.type_from_ast(ty);
                     self.leave_generic_scope(scope);
-                    if let Some(owner) = self.current_self_ty_name.clone() {
-                        self.tcx
-                            .record_impl_assoc_type(&owner, &name.name, self_ty, resolved);
-                    }
+                    self.tcx
+                        .record_impl_assoc_type(&name.name, self_ty, resolved);
                 }
             }
         }
         self.current_impl_generics = prev_impl_generics;
         self.current_impl_where = prev_impl_where;
+        self.current_impl_assoc = prev_impl_assoc;
         self.current_self_ty_name = prev_self_name;
         self.current_self_ty = prev_self;
     }

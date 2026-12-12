@@ -796,6 +796,7 @@ mod int_conversion;
 mod items;
 mod literals;
 pub use literals::is_map_literal_block;
+mod json_set;
 mod map_index;
 mod mutex_cell;
 mod mutex_guard;
@@ -1402,6 +1403,9 @@ impl Lowerer<'_> {
         }
         if let Some(shared) = self.lower_mutex_cell_payload(expr) {
             return shared;
+        }
+        if let Some(written) = self.lower_json_set_through_ref(expr) {
+            return written;
         }
         let lowered = self.lower_expr_plain(expr);
         if matches!(

@@ -285,7 +285,7 @@ fn check_unit(
     let source = prepared.source;
     let mut map = gossamer_lex::SourceMap::new();
     let file_id = map.add_file(file.to_string_lossy().into_owned(), source.clone());
-    crate::paths::register_unit_origins(&mut map, file_id, &unit.entry, &unit.origins);
+    crate::paths::register_unit_origins(&mut map, file_id, &unit.entry, &prepared.origins);
     crate::paths::register_generated_tail(&mut map, file_id, prepared.generated_len);
     let render_opts = gossamer_diagnostics::RenderOptions { colour };
     // `check` runs the same authoritative front-end gate as `run` /

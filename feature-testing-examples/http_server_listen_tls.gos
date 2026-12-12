@@ -1,0 +1,91 @@
+// One `http::Server` accepting on a plain and a TLS listener at once: the
+// same handler answers both, under the same body budget. The fixed ports are
+// this fixture's own.
+use std::{http, net, process, time, tls}
+
+const CA: String = "-----BEGIN CERTIFICATE-----\nMIIBpDCCAUmgAwIBAgIUHyduEeFdF38I0DxCOXdYOi/Qi2kwCgYIKoZIzj0EAwIw\nHjEcMBoGA1UEAwwTR29zc2FtZXIgRml4dHVyZSBDQTAgFw0yNjExMjYxMDMwMjFa\nGA8yMTI2MTEwMjEwMzAyMVowHjEcMBoGA1UEAwwTR29zc2FtZXIgRml4dHVyZSBD\nQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABGr+5syS/ELdZodU91XvWp0H11d6\nWbs4jKSMVXiXkbd+oEBYfY8y2hONo9NsYB2H2sln+bHwC1v/6r6/6w+u0vOjYzBh\nMB0GA1UdDgQWBBQMHKXKgVJSNnaV1+tTthpk2mX0GDAfBgNVHSMEGDAWgBQMHKXK\ngVJSNnaV1+tTthpk2mX0GDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIB\nBjAKBggqhkjOPQQDAgNJADBGAiEAp1mq/UJpjMAMWDhGfWZFnavMiQNKzaB28cZS\n/KfMygICIQCdl0q/Z0TZt9HyyWz1+kRVmPqxryXqX2GpXJOeyWUntg==\n-----END CERTIFICATE-----\n"
+
+const CERT: String = "-----BEGIN CERTIFICATE-----\nMIIBwTCCAWigAwIBAgIUMSPLkEbusH5msEE383mgUOPQkJ8wCgYIKoZIzj0EAwIw\nHjEcMBoGA1UEAwwTR29zc2FtZXIgRml4dHVyZSBDQTAgFw0yNjExMjYxMDMwMjFa\nGA8yMTI2MTEwMjEwMzAyMVowFjEUMBIGA1UEAwwLbG9jYWxob3N0IEEwWTATBgcq\nhkjOPQIBBggqhkjOPQMBBwNCAARoXmr800Li9p5AzXgVuRI1XdxO/VCO7XG0p2Kc\n7HSaToXh2E80PL3NXB7DhzL7KvfmARCwECKlPMLW7eh7D8YQo4GJMIGGMAkGA1Ud\nEwQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBQGA1Ud\nEQQNMAuCCWxvY2FsaG9zdDAdBgNVHQ4EFgQUrv6Buwc5gwum8z2HxZxww4vPbuYw\nHwYDVR0jBBgwFoAUDBylyoFSUjZ2ldfrU7YaZNpl9BgwCgYIKoZIzj0EAwIDRwAw\nRAIgRS0UJeRFQIK4DBweqMHxHyvQVeumZXJkaYtqcf7/z4UCIHTfnr0wGBxW7Di2\nNmLovy2enj+vqW73OssIh01Fv8JD\n-----END CERTIFICATE-----\n"
+
+const KEY: String = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgYplo/+9kfctAM4fF\nw2yuBUZQmvONXujEkmi7Sz9XyYyhRANCAARoXmr800Li9p5AzXgVuRI1XdxO/VCO\n7XG0p2Kc7HSaToXh2E80PL3NXB7DhzL7KvfmARCwECKlPMLW7eh7D8YQ\n-----END PRIVATE KEY-----\n"
+
+struct App { }
+
+impl http::Handler for App {
+    fn serve(&self, r: http::Request) -> http::Response {
+        http::Response::text(200, f"hello {r.path}")
+    }
+}
+
+fn await_ready(addr: String) {
+    let mut tries = 0
+    while tries < 400 {
+        if let Ok(s) = net::TcpStream::connect(addr) {
+            let _ = s.close()
+            return
+        }
+        time::sleep(25)
+        tries += 1
+    }
+}
+
+fn status_and_body(text: String) -> String {
+    let status = text.split("\r\n").first().unwrap_or("")
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("")
+    f"{status} | {body}"
+}
+
+fn exchange(stream: net::TcpStream, request: String) -> String {
+    let _ = stream.write(request.as_bytes())
+    let mut text = ""
+    loop {
+        match stream.read(4096) {
+            Ok(b) => {
+                if b.len() == 0 { break }
+                text += String::from_utf8(b).unwrap_or("")
+            }
+            Err(_) => break
+        }
+    }
+    status_and_body(text)
+}
+
+fn plain(addr: String, request: String) -> String {
+    match net::TcpStream::connect(addr) {
+        Ok(s) => exchange(s, request)
+        Err(_) => "no connection"
+    }
+}
+
+fn secure(addr: String, request: String) -> String {
+    let stream = match net::TcpStream::connect(addr) {
+        Ok(s) => s
+        Err(_) => return "no connection"
+    }
+    match stream.start_tls_ca("localhost", CA) {
+        Ok(t) => exchange(t, request)
+        Err(_) => "rejected"
+    }
+}
+
+fn main() {
+    let plain_addr = "127.0.0.1:23961"
+    let tls_addr = "127.0.0.1:23964"
+    let config = tls::ServerConfig::new(CERT, KEY).unwrap()
+    let server = http::Server::new().max_body_bytes(8)
+    server.listen(plain_addr).unwrap()
+    server.listen_tls(tls_addr, config).unwrap()
+    println(f"addr is the plain listener: {server.addr() == plain_addr}")
+    spawn(|| {
+        let _ = server.serve(App { })
+    })
+    await_ready(plain_addr)
+    await_ready(tls_addr)
+    let get = "GET /one HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    let big = "POST /two HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20\r\nConnection: close\r\n\r\n01234567890123456789"
+    println(f"plain: {plain(plain_addr, get)}")
+    println(f"tls: {secure(tls_addr, get)}")
+    println(f"plain over budget: {plain(plain_addr, big).split(" | ").first().unwrap_or("")}")
+    println(f"tls over budget: {secure(tls_addr, big).split(" | ").first().unwrap_or("")}")
+    process::exit(0)
+}

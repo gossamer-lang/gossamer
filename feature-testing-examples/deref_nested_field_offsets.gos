@@ -1,0 +1,49 @@
+// A field below a nested struct, read through `&self` or `&mut`, sits at the
+// nested struct's offset for it, not the outer struct's: `self.store.xs`
+// follows `self.store.m`, while `self.n` follows the whole `store`.
+
+struct Store {
+    m: Map<String, i64>
+    xs: Vec<i64>
+}
+
+struct Eng {
+    store: Store
+    n: i64
+}
+
+struct Plan {
+    by: Map<String, i64>
+    k: i64
+}
+
+fn look(e: Eng, k: i64) -> i64 { e.store.xs[k % e.store.xs.len()] + e.n + e.store.m.len() }
+
+fn make(e: Eng) -> Plan { Plan { by: e.store.m, k: e.n + e.store.xs.len() } }
+
+impl Eng {
+    fn plan(&self) -> Plan { make(*self) }
+
+    fn peek(&self, k: i64) -> i64 { look(*self, k) }
+
+    fn total(&self) -> i64 { self.store.xs.len() * 100 + self.n }
+}
+
+fn bump(e: &mut Eng) {
+    e.store.xs.push(e.n)
+    e.n += 1
+}
+
+fn main() {
+    let mut e = Eng { store: Store { m: { "a": 1 }, xs: #[1, 2] }, n: 5 }
+    let p = e.plan()
+    let q = e.plan()
+    println(f"{p.by.len()} {p.k} {q.k} {e.store.m.len()}")
+    bump(&mut e)
+    println(f"{e.total()} {e.store.xs}")
+    let mut sum = 0
+    for k in 0..6 {
+        sum += e.peek(k)
+    }
+    println(f"{sum} {e.store.m.len()} {e.store.xs.len()}")
+}

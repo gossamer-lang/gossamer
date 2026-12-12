@@ -32,8 +32,9 @@ pub const VEC_HEADER_BYTES: usize = 64;
 /// Byte offset in a `GosVec` header of its flag byte.
 pub const VEC_FLAGS_OFFSET: u64 = 21;
 
-/// The flag-byte bit of a `GosVec` header with a side record: code that grows
-/// or shrinks a vector inline calls `gos_rt_vec_note_mutation` when it is set.
+/// The flag-byte bit of a `GosVec` header a lazy iterator has watched: code
+/// that grows or shrinks a vector inline calls `gos_rt_vec_note_mutation` when
+/// it is set.
 pub const VEC_SIDE_FLAG: u8 = 4;
 
 /// The element kinds `gos_rt_vec_settle_narrow` takes: how a one-word element

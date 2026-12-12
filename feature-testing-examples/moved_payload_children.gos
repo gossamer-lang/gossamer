@@ -1,0 +1,110 @@
+// A struct carried in an `Option` or `Result` and unpacked at the carrier's
+// last read, then written through the binding:
+//
+//     let Some(mut c) = rx.recv() else { return }
+//     c.inbox.push(1)              // the binding's own vector
+//
+// The binding takes over the payload's fields, so a vector field it writes
+// is not copied first. A carrier copy still read afterwards keeps its own
+// fields, and a payload in an arena keeps the arena's.
+use std::sync
+
+struct Conn {
+    inbox: Vec<u8>
+    names: Vec<String>
+    label: String
+    pos: i64
+}
+
+fn conn(tag: String) -> Conn {
+    Conn { inbox: #[1, 2, 3], names: #["a", tag], label: f"conn-{tag}", pos: 0 }
+}
+
+fn found(hit: bool) -> Option<Conn> {
+    if hit { Some(conn("found")) } else { None }
+}
+
+fn parsed(ok: bool) -> Result<i64, Conn> {
+    if ok { Ok(7) } else { Err(conn("failed")) }
+}
+
+fn show(c: Conn) {
+    println(f"{c.label} {c.pos} {c.inbox} {c.names}")
+}
+
+fn round_trip(rounds: i64) {
+    let tx, rx = sync::channel_unbounded()
+    tx.send(conn("chan"))
+    for i in 0..rounds {
+        let Some(mut c) = rx.recv() else { return }
+        c.inbox.push(i as% u8)
+        c.names[0] = f"n{i}"
+        c.label += "!"
+        c.pos += 1
+        tx.send(c)
+    }
+    let Some(last) = rx.recv() else { return }
+    show(last)
+}
+
+fn copy_kept() {
+    let tx, rx = sync::channel_unbounded()
+    tx.send(conn("kept"))
+    let o = rx.recv()
+    let keep = o
+    if let Some(mut c) = o {
+        c.inbox.push(9)
+        c.names.push("more")
+        show(c)
+    }
+    if let Some(k) = keep { show(k) }
+}
+
+fn returned() {
+    if let Some(mut c) = found(true) {
+        c.inbox.clear()
+        c.label = "cleared"
+        show(c)
+    }
+    match parsed(false) {
+        Ok(n) => println(f"ok {n}")
+        Err(mut e) => {
+            e.names.push("err")
+            show(e)
+        }
+    }
+}
+
+fn in_arena() -> i64 {
+    let mut n = 0
+    arena {
+        let o = found(true)
+        if let Some(mut c) = o {
+            c.inbox.push(4)
+            n = c.inbox.len()
+        }
+    }
+    n
+}
+
+fn popped(rounds: i64) -> i64 {
+    let mut xs = #[Conn { inbox: #[1], names: #["x"], label: "p", pos: 0 }]
+    let mut total = 0
+    for i in 0..rounds {
+        if let Some(mut c) = xs.pop() {
+            c.inbox.push(i as% u8)
+            c.label += "+"
+            total += c.inbox.len() + c.label.len()
+            xs.push(c)
+        }
+    }
+    total
+}
+
+fn main() {
+    round_trip(5)
+    copy_kept()
+    returned()
+    println(f"arena {in_arena()}")
+    println(f"popped {popped(6)}")
+}

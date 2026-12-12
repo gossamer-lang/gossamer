@@ -209,7 +209,8 @@ fn methods_are_summarised_per_receiver_parameter() {
         .of_symbol(None, "Counter::record", 2)
         .expect("Counter::record");
     assert!(record.param(0).stores_into, "{record:?}");
-    assert!(record.param(1).retains, "{record:?}");
+    // A kept `String` shares no container a write could reach.
+    assert!(!record.param(1).retains, "{record:?}");
 }
 
 #[test]

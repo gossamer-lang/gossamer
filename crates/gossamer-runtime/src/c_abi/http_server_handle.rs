@@ -34,6 +34,12 @@ use super::http_server::ServerLimits;
 pub struct GosHttpServer {
     limits: Mutex<ServerLimits>,
     listener: Mutex<Option<std::net::TcpListener>>,
+    /// The TLS listeners `listen_tls` bound: each listener, its live
+    /// configuration's registry id, and its bound address.
+    tls: Mutex<Vec<(std::net::TcpListener, i64, String)>>,
+    /// The addresses of the TLS listeners `serve` accepts on, which a
+    /// shutdown wakes.
+    tls_bound: Mutex<Vec<String>>,
     bound_addr: Mutex<String>,
     shutdown: Arc<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
@@ -45,6 +51,8 @@ impl GosHttpServer {
         Self {
             limits: Mutex::new(ServerLimits::default()),
             listener: Mutex::new(None),
+            tls: Mutex::new(Vec::new()),
+            tls_bound: Mutex::new(Vec::new()),
             bound_addr: Mutex::new(String::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -208,6 +216,40 @@ pub unsafe extern "C" fn gos_rt_http_server_listen(handle: i64, addr: *const c_c
     })
 }
 
+/// `server.listen_tls(addr, config)`, after the front end has read the
+/// configuration's registry id: binds a TLS listener now; `serve` answers it
+/// with the same handler and budgets as the plain one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_http_server_listen_tls(
+    handle: i64,
+    addr: *const c_char,
+    config_id: i64,
+) -> i128 {
+    ffi_entry!({
+        let Some(server) = server_at(handle) else {
+            return err_result("http::Server::listen_tls: stale server handle");
+        };
+        if crate::tls_server::live(config_id).is_none() {
+            return err_result("http::Server::listen_tls: the configuration was released");
+        }
+        let addr_s = if addr.is_null() {
+            "0.0.0.0:8443".to_string()
+        } else {
+            // SAFETY: `addr` is a String argument from compiled code, null or a live string body for the whole call.
+            unsafe { crate::c_abi::gos_str_arg_string(addr) }
+        };
+        let listener = match crate::listen::bind_tcp(&addr_s) {
+            Ok(l) => l,
+            Err(e) => return err_result(&format!("http::Server::listen_tls: {e}")),
+        };
+        let bound = listener
+            .local_addr()
+            .map_or_else(|_| addr_s.clone(), |a| a.to_string());
+        server.tls.lock().push((listener, config_id, bound));
+        crate::c_abi::result::pack_result(0, 0)
+    })
+}
+
 /// `server.addr() -> String` - the address the listener bound, or `""`
 /// before `listen`. Binding port 0 and reading it back is how a test
 /// finds a free port without racing another test for one.
@@ -231,9 +273,11 @@ pub unsafe extern "C" fn gos_rt_http_server_serve(
         let Some(server) = server_at(handle) else {
             return err_result("http::Server::serve: stale server handle");
         };
-        let Some(listener) = server.listener.lock().take() else {
+        let listener = server.listener.lock().take();
+        let tls = std::mem::take(&mut *server.tls.lock());
+        if listener.is_none() && tls.is_empty() {
             return err_result("http::Server::serve: call listen(addr) first");
-        };
+        }
         let limits = server.limits.lock().clone();
         let env_addr = handler_env as usize;
         let fn_addr = handler_fn as usize;
@@ -242,20 +286,69 @@ pub unsafe extern "C" fn gos_rt_http_server_serve(
             in_flight: Arc::clone(&server.in_flight),
             conns: Arc::clone(&server.conns),
         });
-        let served = super::http_server::accept_serve_with(
-            listener,
-            &limits,
-            &server.shutdown,
-            move |stream, peer, limits| {
-                // SAFETY: the caller keeps the handler environment live while
-                // the server runs, and `handler_fn` is its compiled method.
-                unsafe {
-                    super::http_server::serve_one_connection(
-                        stream, peer, limits, &gate, env_addr, fn_addr,
-                    );
-                }
-            },
-        );
+        // Each TLS listener accepts on a thread of its own and feeds the same
+        // handler, under the same limits and request gate.
+        let mut tls_loops = Vec::new();
+        server
+            .tls_bound
+            .lock()
+            .extend(tls.iter().map(|(_, _, addr)| addr.clone()));
+        for (tls_listener, config_id, _) in tls {
+            let Some(live) = crate::tls_server::live(config_id) else {
+                return err_result("http::Server::serve: a TLS configuration was released");
+            };
+            let limits = limits.clone();
+            let shutdown = Arc::clone(&server.shutdown);
+            let gate = Arc::clone(&gate);
+            tls_loops.push(std::thread::spawn(move || {
+                super::http_server::accept_serve_with(
+                    tls_listener,
+                    &limits,
+                    &shutdown,
+                    move |stream, peer, limits| {
+                        // SAFETY: the caller keeps the handler environment live
+                        // while the server runs, and `handler_fn` is its
+                        // compiled method.
+                        unsafe {
+                            super::http_server::serve_tls_one_connection(
+                                stream,
+                                peer,
+                                limits,
+                                &gate,
+                                env_addr,
+                                fn_addr,
+                                live.current(),
+                            );
+                        }
+                    },
+                )
+            }));
+        }
+        let served = match listener {
+            Some(listener) => {
+                let gate = Arc::clone(&gate);
+                super::http_server::accept_serve_with(
+                    listener,
+                    &limits,
+                    &server.shutdown,
+                    move |stream, peer, limits| {
+                        // SAFETY: the caller keeps the handler environment live
+                        // while the server runs, and `handler_fn` is its
+                        // compiled method.
+                        unsafe {
+                            super::http_server::serve_one_connection(
+                                stream, peer, limits, &gate, env_addr, fn_addr,
+                            );
+                        }
+                    },
+                )
+            }
+            None => true,
+        };
+        let mut served = served;
+        for tls_loop in tls_loops {
+            served &= tls_loop.join().unwrap_or(false);
+        }
         if !served {
             return err_result("http::Server::serve: the listener stopped accepting");
         }
@@ -282,10 +375,16 @@ pub extern "C" fn gos_rt_http_server_shutdown(handle: i64, deadline_ms: i64) -> 
         server.conns.close_idle();
         // The acceptor is blocked in `accept()`; a self-connect wakes it
         // so it observes the flag instead of waiting for the next client.
-        let addr = server.bound_addr.lock().clone();
-        if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
-            let _ =
-                std::net::TcpStream::connect_timeout(&sock, std::time::Duration::from_millis(200));
+        let mut addrs = vec![server.bound_addr.lock().clone()];
+        addrs.extend(server.tls.lock().iter().map(|(_, _, addr)| addr.clone()));
+        addrs.extend(server.tls_bound.lock().iter().cloned());
+        for addr in addrs {
+            if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
+                let _ = std::net::TcpStream::connect_timeout(
+                    &sock,
+                    std::time::Duration::from_millis(200),
+                );
+            }
         }
         let deadline = crate::platform::Instant::now()
             + std::time::Duration::from_millis(deadline_ms.max(0) as u64);

@@ -1,0 +1,49 @@
+// `typeInfo::<T>()` in a method of a generic struct reflects whatever `T` is
+// at each call, including through a generic caller that passes its own
+// type parameter on.
+
+mod shapes {
+    pub struct Circle {
+        pub r: f64
+    }
+}
+
+struct Point {
+    x: i64
+    y: i64
+}
+
+enum Mode {
+    Fast
+    Slow(i64)
+}
+
+struct Form<T> {
+    value: Option<T> = None
+    shown: i64 = 0
+
+    fn field_names(&self) -> Vec<String> {
+        typeInfo::<T>().map(|(name, _)| name)
+    }
+
+    fn describe(&mut self) -> String {
+        self.shown += 1
+        let parts = typeInfo::<T>().map(|(name, ty)| f"{name}: {ty}")
+        f"{parts.join(", ")} (shown {self.shown})"
+    }
+}
+
+fn names_of<U>(f: Form<U>) -> Vec<String> {
+    f.field_names()
+}
+
+fn main() {
+    let p: Form<Point> = Form {}
+    println(f"{p.field_names()}")
+    let mut c: Form<shapes::Circle> = Form {}
+    println(c.describe())
+    println(c.describe())
+    let m: Form<Mode> = Form {}
+    println(f"{m.field_names()}")
+    println(f"{names_of(p)} {names_of(m)}")
+}

@@ -525,6 +525,13 @@ fn builtin_runtime_set_panic_hook(args: &[Value]) -> RuntimeResult<Value> {
     Ok(Value::Unit)
 }
 
+/// `runtime::worker_index()`.
+pub(crate) fn builtin_runtime_worker_index(_args: &[Value]) -> RuntimeResult<Value> {
+    Ok(Value::Int(
+        i64::try_from(gossamer_std::runtime::worker_index()).unwrap_or(0),
+    ))
+}
+
 /// `runtime::max_procs()`.
 fn builtin_runtime_max_procs(_args: &[Value]) -> RuntimeResult<Value> {
     Ok(Value::Int(
@@ -545,6 +552,7 @@ fn builtin_runtime_set_max_procs(args: &[Value]) -> RuntimeResult<Value> {
 }
 
 fn builtin_runtime_collect_cycles(_args: &[Value]) -> RuntimeResult<Value> {
+    crate::stdlib_builtins::drop_box::collect_cycles();
     gossamer_runtime::collect_process_allocator(true);
     Ok(Value::Unit)
 }

@@ -2,17 +2,17 @@
 //! when the last reference goes.
 //!
 //! A drop type `T` keeps its fields in one shared box: the record, a tuple of
-//! the field types. `T` itself becomes `{ __box, __guard }`, so copying a `T`
-//! takes one more share of the box, and every copy reads and writes the one
-//! record. A read of field `N` is `__gos_drop_get(box, N)`, a copy of the
-//! field. A write (an assignment, a method call on a field, `&mut` of a field)
-//! takes the field out with `__gos_drop_take`, runs on it as a local, and
-//! gives it back with a deferred `__gos_drop_set`, so the record holds the
+//! the field types. `T` itself becomes `{ __box }`, so copying a `T` takes one
+//! more share of the box, and every copy reads and writes the one record. A
+//! read of field `N` is `__gos_drop_get(box, N)`, a copy of the field. A
+//! write (an assignment, a method call on a field, `&mut` of a field) takes
+//! the field out with `__gos_drop_take`, runs on it as a local, and gives it
+//! back with a deferred `__gos_drop_set`, so the record holds the
 //! field's final value on every way out of the write, an early `return` or a
-//! panic included. The `runtime::Guard` runs the drop glue: it builds a `T`
-//! over the same box with a guard that does nothing, and calls `drop` on it,
-//! so releasing that value cannot run `drop` again. The glue captures only
-//! the box, never `T` or its guard.
+//! panic included. The box is made with the type's drop glue,
+//! `fn __drop_glue_N(box)`, which builds a `T` over the box and calls `drop`
+//! on it. The runtime runs the glue once, when the box's last share goes, and
+//! the release of the glue's own `T` then frees the box.
 //!
 //! Every use of `T`'s fields is rewritten: a literal builds the record and
 //! calls the type's constructor, a read goes through `__gos_drop_get`, a write
@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use gossamer_ast::Ident;
 use gossamer_lex::Span;
 use gossamer_resolve::DefId;
-use gossamer_types::{FnSig, Substs, Ty, TyCtxt, TyKind};
+use gossamer_types::{Substs, Ty, TyCtxt, TyKind};
 
 use crate::ids::HirIdGenerator;
 use crate::tree::{
@@ -50,6 +50,8 @@ struct DropType {
     box_ty: Ty,
     /// The constructor that wraps a record in a new `T`.
     constructor: String,
+    /// The function that runs `drop` over a box whose last share went.
+    glue: String,
 }
 
 /// Rewrites every type with an `impl Drop` into a shared handle.
@@ -82,10 +84,6 @@ pub(crate) fn desugar_drop_types(
     if drop_defs.is_empty() {
         return;
     }
-    let guard_ty = tcx.intern(TyKind::Adt {
-        def: DefId::local(u32::MAX - 49),
-        substs: Substs::new(),
-    });
     let mut types: HashMap<Ty, DropType> = HashMap::new();
     for item in &mut program.items {
         let HirItemKind::Adt(adt) = &mut item.kind else {
@@ -111,8 +109,8 @@ pub(crate) fn desugar_drop_types(
         let record = tcx.intern(TyKind::Tuple(field_tys.clone()));
         let box_ty = tcx.frozen_ty(record);
         let fields: Vec<String> = names.iter().map(|name| name.name.clone()).collect();
-        adt.kind = HirAdtKind::Struct(vec![Ident::new(BOX_FIELD), Ident::new(GUARD_FIELD)]);
-        tcx.register_struct_fields(def, vec![box_ty, guard_ty]);
+        adt.kind = HirAdtKind::Struct(vec![Ident::new(BOX_FIELD)]);
+        tcx.register_struct_fields(def, vec![box_ty]);
         tcx.register_drop_type(def);
         let identity = identities
             .get(&def)
@@ -128,6 +126,7 @@ pub(crate) fn desugar_drop_types(
                 record,
                 box_ty,
                 constructor: format!("__drop_new_{}", def.local),
+                glue: format!("__drop_glue_{}", def.local),
             },
         );
     }
@@ -140,7 +139,6 @@ pub(crate) fn desugar_drop_types(
         tcx,
         ids,
         types,
-        guard_ty,
         unit: tcx_unit,
         mut_methods,
         next: 0,
@@ -160,6 +158,8 @@ pub(crate) fn desugar_drop_types(
     for drop_type in drop_types {
         let item = pass.constructor(&drop_type);
         program.items.push(item);
+        let item = pass.drop_glue(&drop_type);
+        program.items.push(item);
     }
 }
 
@@ -167,7 +167,6 @@ struct DropPass<'a> {
     tcx: &'a mut TyCtxt,
     ids: &'a mut HirIdGenerator,
     types: HashMap<Ty, DropType>,
-    guard_ty: Ty,
     unit: Ty,
     /// `(type, method)` for each method declared `&mut self`.
     mut_methods: std::collections::HashSet<(Ty, String)>,
@@ -503,7 +502,7 @@ impl DropPass<'_> {
             let HirExprKind::Literal(HirLiteral::String(name)) = name.kind else {
                 return None;
             };
-            if name == BOX_FIELD || name == GUARD_FIELD {
+            if name == BOX_FIELD {
                 return None;
             }
             given.insert(name, value);
@@ -576,28 +575,98 @@ impl DropPass<'_> {
         // see the record as it was.
         let mut stmts = Vec::new();
         self.hoist_operands(expr, &mut stmts);
-        let place: &mut HirExpr = match &mut expr.kind {
-            HirExprKind::Assign { place, .. } => place,
-            HirExprKind::MethodCall { receiver, .. } => receiver,
-            HirExprKind::Call { args, .. } => {
-                args.iter_mut().find_map(|arg| match &mut arg.kind {
-                    HirExprKind::Unary {
-                        op: HirUnaryOp::RefMut,
-                        operand,
-                    } if self.written_field(operand).is_some() => Some(operand.as_mut()),
-                    _ => None,
-                })?
-            }
-            _ => return None,
-        };
-        let field = self.written_field(place)?;
         let span = expr.span;
-        let (drop_type, index) = field;
-        // Take the drop value the field is read from out of the place.
-        let handle_slot = written_field_slot(place, &self.types, self.tcx)?;
-        let HirExprKind::Field { receiver, .. } = &mut handle_slot.kind else {
+        // Every field the write goes through is taken out and given back: the
+        // place an assignment or a writing method names, and the place each
+        // `&mut` argument lends. A field two of them reach through the same
+        // handle is taken once, and both name the one local.
+        let mut taken: Vec<TakenField> = Vec::new();
+        let mut took = false;
+        match &mut expr.kind {
+            HirExprKind::Assign { place, .. } => {
+                took |= self.take_written_field(place, &mut stmts, &mut taken, span);
+            }
+            HirExprKind::MethodCall {
+                receiver,
+                name,
+                args,
+                ..
+            } => {
+                if self.method_writes(receiver, &name.name) {
+                    took |= self.take_written_field(receiver, &mut stmts, &mut taken, span);
+                }
+                for arg in args.iter_mut() {
+                    if let Some(operand) = self.lent_drop_field(arg) {
+                        took |= self.take_written_field(operand, &mut stmts, &mut taken, span);
+                    }
+                }
+            }
+            HirExprKind::Call { args, .. } => {
+                for arg in args.iter_mut() {
+                    if let Some(operand) = self.lent_drop_field(arg) {
+                        took |= self.take_written_field(operand, &mut stmts, &mut taken, span);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !took {
             return None;
+        }
+        // The rest of the write (its value, its arguments, the place below
+        // the record) is rewritten as any other expression is.
+        let mut write = std::mem::replace(expr, placeholder(span, self.unit));
+        for_each_child_expr_mut(&mut write, &mut |child| self.visit_expr(child));
+        let value_ty = write.ty;
+        let unit = self.tcx.unit();
+        let answers = !matches!(self.tcx.kind(value_ty), Some(TyKind::Unit | TyKind::Never));
+        if answers {
+            return Some(self.block(stmts, Some(write), value_ty, span));
+        }
+        stmts.push(self.expr_stmt(write));
+        Some(self.block(stmts, None, unit, span))
+    }
+
+    /// The place `arg` lends when it is `&mut` of a place that goes through a
+    /// field of a drop value.
+    fn lent_drop_field<'e>(&self, arg: &'e mut HirExpr) -> Option<&'e mut HirExpr> {
+        match &mut arg.kind {
+            HirExprKind::Unary {
+                op: HirUnaryOp::RefMut,
+                operand,
+            } if self.written_field(operand).is_some() => Some(operand.as_mut()),
+            _ => None,
+        }
+    }
+
+    /// Takes the drop-value field nearest the write in `place` into a local
+    /// of its own, gives it back with a deferred set, and names the local in
+    /// the field's place; answers whether there was such a field.
+    fn take_written_field(
+        &mut self,
+        place: &mut HirExpr,
+        stmts: &mut Vec<HirStmt>,
+        taken: &mut Vec<TakenField>,
+        span: Span,
+    ) -> bool {
+        let Some((drop_type, index)) = self.written_field(place) else {
+            return false;
         };
+        // Take the drop value the field is read from out of the place.
+        let Some(handle_slot) = written_field_slot(place, &self.types, self.tcx) else {
+            return false;
+        };
+        let HirExprKind::Field { receiver, .. } = &mut handle_slot.kind else {
+            return false;
+        };
+        let key = place_key(receiver).map(|handle| (handle, index));
+        if let Some(key) = &key
+            && let Some(earlier) = taken.iter().find(|field| field.key == *key)
+        {
+            let (name, ty) = (earlier.local.clone(), earlier.ty);
+            handle_slot.kind = self.path(&name, ty, span).kind;
+            return true;
+        }
         let mut handle = std::mem::replace(receiver.as_mut(), placeholder(span, self.unit));
         self.visit_expr(&mut handle);
         let field_name = self.fresh_name("field");
@@ -613,8 +682,8 @@ impl DropPass<'_> {
         };
         let field_index = index as usize;
         let field_ty = drop_type.field_tys[field_index];
-        let taken = self.take_field(handle.clone(), &drop_type, field_index, span);
-        stmts.push(self.let_stmt(&field_name, field_ty, taken, true, span));
+        let take = self.take_field(handle.clone(), &drop_type, field_index, span);
+        stmts.push(self.let_stmt(&field_name, field_ty, take, true, span));
         let mut handle_path = handle;
         handle_path.id = self.ids.next();
         let field_path = self.path(&field_name, field_ty, span);
@@ -625,38 +694,44 @@ impl DropPass<'_> {
             kind: HirStmtKind::Defer(give_back),
         });
         handle_slot.kind = self.path(&field_name, field_ty, span).kind;
-        // The rest of the write (its value, its arguments, the place below
-        // the record) is rewritten as any other expression is.
-        let mut write = std::mem::replace(expr, placeholder(span, self.unit));
-        for_each_child_expr_mut(&mut write, &mut |child| self.visit_expr(child));
-        let value_ty = write.ty;
-        let unit = self.tcx.unit();
-        let answers = !matches!(self.tcx.kind(value_ty), Some(TyKind::Unit | TyKind::Never));
-        if answers {
-            return Some(self.block(stmts, Some(write), value_ty, span));
+        if let Some(key) = key {
+            taken.push(TakenField {
+                key,
+                local: field_name,
+                ty: field_ty,
+            });
         }
-        stmts.push(self.expr_stmt(write));
-        Some(self.block(stmts, None, unit, span))
+        true
     }
 
     /// Whether `expr` writes through a field of a drop value.
     fn writes_drop_field(&self, expr: &HirExpr) -> bool {
         match &expr.kind {
             HirExprKind::Assign { place, .. } => self.written_field(place).is_some(),
-            HirExprKind::MethodCall { receiver, name, .. } => {
-                self.method_writes(receiver, &name.name) && self.written_field(receiver).is_some()
+            HirExprKind::MethodCall {
+                receiver,
+                name,
+                args,
+                ..
+            } => {
+                (self.method_writes(receiver, &name.name) && self.written_field(receiver).is_some())
+                    || args.iter().any(|arg| self.lends_drop_field(arg))
             }
-            HirExprKind::Call { args, .. } => args.iter().any(|arg| {
-                matches!(&arg.kind, HirExprKind::Unary { op: HirUnaryOp::RefMut, operand }
-                    if self.written_field(operand).is_some())
-            }),
+            HirExprKind::Call { args, .. } => args.iter().any(|arg| self.lends_drop_field(arg)),
             _ => false,
         }
     }
 
+    /// Whether `arg` is `&mut` of a place that goes through a field of a drop
+    /// value.
+    fn lends_drop_field(&self, arg: &HirExpr) -> bool {
+        matches!(&arg.kind, HirExprKind::Unary { op: HirUnaryOp::RefMut, operand }
+            if self.written_field(operand).is_some())
+    }
+
     /// Turns the field reads `expr` only reads into peeks: the receiver of a
-    /// method that leaves it alone and answers a value with nowhere to hold
-    /// it, and the operands of a comparison. A peek reads the field where it
+    /// method that leaves it alone and returns a value with nowhere to hold
+    /// it, the operands of a comparison, and the base of an index read. A peek reads the field where it
     /// lies, with no copy of its own, which nothing can tell from a copy that
     /// is read and dropped at once.
     fn peek_read_operands(&mut self, expr: &mut HirExpr) {
@@ -681,6 +756,9 @@ impl DropPass<'_> {
                 Self::turn_into_peek(lhs);
                 Self::turn_into_peek(rhs);
             }
+            // `h.shards.links[0]` reads one element, which takes its own
+            // copy, so the vector is read in place rather than copied whole.
+            HirExprKind::Index { base, .. } => Self::turn_into_peek(base),
             _ => {}
         }
     }
@@ -715,14 +793,34 @@ impl DropPass<'_> {
     /// Whether calling `method` on `receiver` writes the receiver: a container
     /// mutator, or a method declared `&mut self`.
     fn method_writes(&self, receiver: &HirExpr, method: &str) -> bool {
-        if gossamer_types::is_mutating_method_name(method) {
-            return true;
-        }
         let mut ty = receiver.ty;
         while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(ty) {
             ty = *inner;
         }
-        self.mut_methods.contains(&(ty, method.to_string()))
+        // A method on a handle changes what the handle shares, never the
+        // record's slot that holds it, so the record is only read; taking the
+        // field out would write the record behind any lock the handle is.
+        if self.shares_behind_handle(ty) {
+            return false;
+        }
+        gossamer_types::is_mutating_method_name(method)
+            || self.mut_methods.contains(&(ty, method.to_string()))
+    }
+
+    /// Whether a value of `ty` is a handle onto state every copy shares: a
+    /// standard library handle (a lock, a cell, an atomic, a file), a channel
+    /// end, a goroutine handle, or another drop type.
+    fn shares_behind_handle(&self, ty: Ty) -> bool {
+        if self.types.contains_key(&ty) {
+            return true;
+        }
+        match self.tcx.kind(ty) {
+            Some(TyKind::Sender(_) | TyKind::Receiver(_) | TyKind::JoinHandle(_)) => true,
+            Some(TyKind::Adt { def, .. }) => {
+                def.local >= u32::MAX - gossamer_types::HANDLE_SENTINEL_SPAN
+            }
+            _ => false,
+        }
     }
 
     /// Binds each operand of the write `expr` the field's value does not
@@ -736,24 +834,24 @@ impl DropPass<'_> {
             }
             HirExprKind::MethodCall { receiver, args, .. } => {
                 self.hoist_place_indices(receiver, stmts);
-                for arg in args.iter_mut() {
-                    self.hoist(arg, stmts);
-                }
+                self.hoist_args(args, stmts);
             }
-            HirExprKind::Call { args, .. } => {
-                for arg in args.iter_mut() {
-                    match &mut arg.kind {
-                        HirExprKind::Unary {
-                            op: HirUnaryOp::RefMut,
-                            operand,
-                        } if self.written_field(operand).is_some() => {
-                            self.hoist_place_indices(operand, stmts);
-                        }
-                        _ => self.hoist(arg, stmts),
-                    }
-                }
-            }
+            HirExprKind::Call { args, .. } => self.hoist_args(args, stmts),
             _ => {}
+        }
+    }
+
+    /// Hoists each argument of a write, or, for a `&mut` argument that lends
+    /// a place through a drop field, the indices of that place.
+    fn hoist_args(&mut self, args: &mut [HirExpr], stmts: &mut Vec<HirStmt>) {
+        for arg in args.iter_mut() {
+            if self.lends_drop_field(arg) {
+                if let HirExprKind::Unary { operand, .. } = &mut arg.kind {
+                    self.hoist_place_indices(operand, stmts);
+                }
+            } else {
+                self.hoist(arg, stmts);
+            }
         }
     }
 
@@ -888,34 +986,8 @@ impl DropPass<'_> {
         }
     }
 
-    fn closure(
-        &mut self,
-        params: Vec<HirParam>,
-        ret: Ty,
-        body: HirExpr,
-        ty: Ty,
-        span: Span,
-    ) -> HirExpr {
-        HirExpr {
-            id: self.ids.next(),
-            span,
-            ty,
-            kind: HirExprKind::Closure {
-                params,
-                ret: Some(ret),
-                body: Box::new(body),
-            },
-        }
-    }
-
-    /// `T { __box, __guard }` over the box `boxed` and the guard `guard`.
-    fn handle_literal(
-        &mut self,
-        drop_type: &DropType,
-        boxed: HirExpr,
-        guard: HirExpr,
-        span: Span,
-    ) -> HirExpr {
+    /// `T { __box }` over the box `boxed`.
+    fn handle_literal(&mut self, drop_type: &DropType, boxed: HirExpr, span: Span) -> HirExpr {
         let string_ty = self.tcx.string_ty();
         let text = |pass: &mut Self, text: &str| HirExpr {
             id: pass.ids.next(),
@@ -929,8 +1001,6 @@ impl DropPass<'_> {
             text(self, &drop_type.identity),
             text(self, BOX_FIELD),
             boxed,
-            text(self, GUARD_FIELD),
-            guard,
         ];
         HirExpr {
             id: self.ids.next(),
@@ -943,63 +1013,35 @@ impl DropPass<'_> {
         }
     }
 
-    fn guard_new(&mut self, cleanup: HirExpr, span: Span) -> HirExpr {
-        let error = self.tcx.error_ty();
-        let callee = HirExpr {
-            id: self.ids.next(),
-            span,
-            ty: error,
-            kind: HirExprKind::Path {
-                segments: vec![
-                    Ident::new("runtime"),
-                    Ident::new("Guard"),
-                    Ident::new("new"),
-                ],
-                def: None,
-            },
-        };
-        HirExpr {
-            id: self.ids.next(),
-            span,
-            ty: self.guard_ty,
-            kind: HirExprKind::Call {
-                callee: Box::new(callee),
-                args: vec![cleanup],
-            },
-        }
-    }
-
-    /// `fn __drop_new_N(record) -> T`: the box holding the record, and the
-    /// guard whose cleanup runs `drop`.
+    /// `fn __drop_new_N(record) -> T`: the box holding the record, made with
+    /// the type's drop glue.
     fn constructor(&mut self, drop_type: &DropType) -> HirItem {
         let span = Span::default();
         let boxed = "__drop_box";
-        let guard = "__drop_guard";
         let record = self.path("__drop_record", drop_type.record, span);
-        let new_box = self.box_call(DROP_BOX_NEW, vec![record], drop_type.box_ty, span);
-        let mut stmts = vec![self.let_stmt(boxed, drop_type.box_ty, new_box, false, span)];
-        let guard_value = self.drop_glue_guard(drop_type, boxed, span);
-        stmts.push(self.let_stmt(guard, self.guard_ty, guard_value, false, span));
+        let string_ty = self.tcx.string_ty();
+        let glue = HirExpr {
+            id: self.ids.next(),
+            span,
+            ty: string_ty,
+            kind: HirExprKind::Literal(HirLiteral::String(drop_type.glue.clone())),
+        };
+        let new_box = self.box_call(DROP_BOX_NEW, vec![record, glue], drop_type.box_ty, span);
+        let stmts = vec![self.let_stmt(boxed, drop_type.box_ty, new_box, false, span)];
         let handle_box = self.path(boxed, drop_type.box_ty, span);
-        let handle_guard = self.path(guard, self.guard_ty, span);
-        let handle = self.handle_literal(drop_type, handle_box, handle_guard, span);
+        let handle = self.handle_literal(drop_type, handle_box, span);
         self.constructor_item(drop_type, stmts, handle, span)
     }
 
-    /// The guard whose cleanup runs the type's `drop`: a value over the same
-    /// box, the binding `boxed` names, whose own guard does nothing.
-    fn drop_glue_guard(&mut self, drop_type: &DropType, boxed: &str, span: Span) -> HirExpr {
+    /// `fn __drop_glue_N(box)`: calls `drop` on a `T` over a box whose last
+    /// share went. The runtime runs it once per box, so the release of this
+    /// `T` frees the box rather than running `drop` again.
+    fn drop_glue(&mut self, drop_type: &DropType) -> HirItem {
+        let span = Span::default();
         let unit = self.tcx.unit();
-        let inert_body = self.block(Vec::new(), None, unit, span);
-        let no_cleanup = FnSig {
-            inputs: Vec::new(),
-            output: unit,
-        };
-        let cleanup_ty = self.tcx.intern(TyKind::FnTrait(no_cleanup));
-        let inert_cleanup = self.closure(Vec::new(), unit, inert_body, cleanup_ty, span);
-        let inert_guard = self.guard_new(inert_cleanup, span);
+        let boxed = "__drop_box";
         let shared_box = self.path(boxed, drop_type.box_ty, span);
-        let last_value = self.handle_literal(drop_type, shared_box, inert_guard, span);
+        let last_value = self.handle_literal(drop_type, shared_box, span);
         let last = "__drop_last";
         let bind_last = self.let_stmt(last, drop_type.ty, last_value, true, span);
         let mut_ref = self.tcx.intern(TyKind::Ref {
@@ -1027,9 +1069,46 @@ impl DropPass<'_> {
             },
         };
         let run_drop = self.expr_stmt(run_drop);
-        let glue_body = self.block(vec![bind_last, run_drop], None, unit, span);
-        let glue = self.closure(Vec::new(), unit, glue_body, cleanup_ty, span);
-        self.guard_new(glue, span)
+        let block = HirBlock {
+            id: self.ids.next(),
+            span,
+            stmts: vec![bind_last, run_drop],
+            tail: None,
+            ty: unit,
+            is_comptime: false,
+        };
+        HirItem {
+            id: self.ids.next(),
+            span,
+            def: None,
+            module_path: Vec::new(),
+            kind: HirItemKind::Fn(HirFn {
+                name: Ident::new(&drop_type.glue),
+                params: vec![HirParam {
+                    pattern: HirPat {
+                        id: self.ids.next(),
+                        span,
+                        ty: drop_type.box_ty,
+                        kind: HirPatKind::Binding {
+                            name: Ident::new(boxed),
+                            mutable: false,
+                        },
+                    },
+                    ty: drop_type.box_ty,
+                    is_comptime: false,
+                }],
+                ret: Some(unit),
+                body: Some(HirBody { block }),
+                is_unsafe: false,
+                is_comptime: false,
+                has_self: false,
+                origin: FnOrigin::Declared,
+                foreign_link: None,
+                foreign_symbol: None,
+                export_symbol: None,
+                span,
+            }),
+        }
     }
 
     /// The constructor function of `drop_type`, taking its record and
@@ -1078,6 +1157,7 @@ impl DropPass<'_> {
                 foreign_link: None,
                 foreign_symbol: None,
                 export_symbol: None,
+                span,
             }),
         }
     }
@@ -1085,9 +1165,6 @@ impl DropPass<'_> {
 
 /// The handle field holding the box.
 const BOX_FIELD: &str = "__box";
-
-/// The handle field holding the guard that runs `drop`.
-const GUARD_FIELD: &str = "__guard";
 
 /// The intrinsic that boxes a record.
 const DROP_BOX_NEW: &str = "__gos_drop_box_new";
@@ -1111,6 +1188,36 @@ fn placeholder(span: Span, ty: Ty) -> HirExpr {
         span,
         ty,
         kind: HirExprKind::Placeholder,
+    }
+}
+
+/// A field one write has taken out of a drop value: the handle place and
+/// field index it came from, and the local holding it until it is given back.
+struct TakenField {
+    key: (String, u32),
+    local: String,
+    ty: Ty,
+}
+
+/// A spelling of `place` that two evaluations share when they read the same
+/// value: a binding and the fields below it. `None` for any place that
+/// evaluates something on the way (an index, a call).
+fn place_key(place: &HirExpr) -> Option<String> {
+    match &place.kind {
+        HirExprKind::Path { segments, .. } => Some(
+            segments
+                .iter()
+                .map(|segment| segment.name.as_str())
+                .collect::<Vec<_>>()
+                .join("::"),
+        ),
+        HirExprKind::Field { receiver, name } => {
+            Some(format!("{}.{}", place_key(receiver)?, name.name))
+        }
+        HirExprKind::TupleIndex { receiver, index } => {
+            Some(format!("{}.{index}", place_key(receiver)?))
+        }
+        _ => None,
     }
 }
 
@@ -1157,23 +1264,30 @@ fn receiver_writing_methods(
     program: &HirProgram,
     tcx: &TyCtxt,
 ) -> std::collections::HashSet<(Ty, String)> {
+    methods_with_receiver(program, tcx, gossamer_types::Mutbl::Mut)
+}
+
+/// `(type, method)` for each program method whose receiver is a reference of
+/// `mutability`: `&mut self` for `Mut`, `&self` for `Not`.
+fn methods_with_receiver(
+    program: &HirProgram,
+    tcx: &TyCtxt,
+    mutability: gossamer_types::Mutbl,
+) -> std::collections::HashSet<(Ty, String)> {
     let mut out = std::collections::HashSet::new();
     for item in &program.items {
         let HirItemKind::Impl(imp) = &item.kind else {
             continue;
         };
         for method in &imp.methods {
-            let takes_mut_self = method.has_self
+            let matches = method.has_self
                 && method.params.first().is_some_and(|param| {
                     matches!(
                         tcx.kind(param.ty),
-                        Some(TyKind::Ref {
-                            mutability: gossamer_types::Mutbl::Mut,
-                            ..
-                        })
+                        Some(TyKind::Ref { mutability: m, .. }) if *m == mutability
                     )
                 });
-            if takes_mut_self {
+            if matches {
                 out.insert((imp.self_ty, method.name.name.clone()));
             }
         }

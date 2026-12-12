@@ -116,7 +116,8 @@ fn vec_prefix_is_pinned_and_primitive_vec_needs_no_owner_carrier() {
         gossamer_abi::VEC_FLAGS_OFFSET
     );
     assert_eq!(std::mem::offset_of!(GosVec, ptr), 24);
-    assert_eq!(std::mem::size_of::<GosVec>(), 32);
+    assert_eq!(std::mem::offset_of!(GosVec, side), 32);
+    assert_eq!(std::mem::size_of::<GosVec>(), 40);
 
     // SAFETY: every pointer argument is a value this test built above and still holds live; a
     // null one is accepted by the callee.

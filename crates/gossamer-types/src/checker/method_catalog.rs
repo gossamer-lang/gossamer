@@ -1,7 +1,8 @@
 //! The method names each built-in receiver answers, as the checker admits them.
 
 use super::{
-    AUTOMATIC_METHODS, DEQUE_METHODS, PUSH_POP_METHODS, SEQUENCE_COMBINATOR_METHODS, SET_METHODS,
+    AUTOMATIC_METHODS, DEQUE_METHODS, OPTION_METHODS, PUSH_POP_METHODS, RESULT_METHODS,
+    SEQUENCE_COMBINATOR_METHODS, SET_METHODS,
 };
 use crate::builtin_traits::ITERATOR_BOUND_METHODS as ITERATOR_METHODS;
 
@@ -458,6 +459,23 @@ pub(super) fn core_type_own_method_names(owner: &str) -> Option<Vec<&'static str
         "Queue" | "Stack" | "MaxHeap" | "MinHeap" => PUSH_POP_METHODS.to_vec(),
         _ => return None,
     };
+    Some(names)
+}
+
+/// Every method a value of the built-in type `owner` answers, as the checker
+/// admits it: the type's own surface plus the methods derived for every type.
+/// `None` is an owner with no tabled surface. Editors list completions from
+/// this so they offer exactly what a call on the type can reach.
+#[must_use]
+pub fn builtin_method_names(owner: &str) -> Option<Vec<&'static str>> {
+    let mut names = match owner {
+        "Option" => OPTION_METHODS.to_vec(),
+        "Result" => RESULT_METHODS.to_vec(),
+        _ => core_type_own_method_names(owner)?,
+    };
+    names.extend(AUTOMATIC_METHODS);
+    names.sort_unstable();
+    names.dedup();
     Some(names)
 }
 

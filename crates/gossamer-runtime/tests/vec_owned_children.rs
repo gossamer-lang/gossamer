@@ -34,7 +34,7 @@ use gossamer_runtime::c_abi::string::{
     alloc_cstring, gos_rt_str_free, gos_rt_str_lines, gos_rt_str_split, gos_rt_vec_clone,
 };
 use gossamer_runtime::c_abi::vec::{
-    GosVec, VecSlotChild, gos_rt_vec_push, gos_rt_vec_retain, gos_rt_vec_with_capacity,
+    GosVec, SlotLayout, VecSlotChild, gos_rt_vec_push, gos_rt_vec_retain, gos_rt_vec_with_capacity,
     gos_rt_vec_with_capacity_typed, vec_elem_kind, vec_is_region, vec_set_slot_children,
     vec_slot_children,
 };
@@ -328,8 +328,8 @@ fn regex_find_all_free_without_iteration_reclaims_match_strings() {
         vec_slot_children(unsafe { &*v }).expect("find_all registers a slot-children layout");
     assert_eq!(layout.len(), 1);
     assert_eq!(layout[0].gate, -1);
-    assert_eq!(layout[0].word, 2);
-    assert_eq!(layout[0].kind, vec_elem_kind::STRING);
+    assert_eq!(layout[0].word(), 2);
+    assert_eq!(layout[0].kind(), vec_elem_kind::STRING);
     assert_eq!(str_live(), str_base + 3);
     // SAFETY: every pointer argument is a value this test built above and still holds live; a
     // null one is accepted by the callee.
@@ -367,8 +367,8 @@ fn regex_captures_free_without_iteration_reclaims_some_groups() {
         vec_slot_children(unsafe { &*inner }).expect("captures registers a slot-children layout");
     assert_eq!(layout.len(), 1);
     assert_eq!(layout[0].gate, 0);
-    assert_eq!(layout[0].disc_word, 0);
-    assert_eq!(layout[0].word, 1);
+    assert_eq!(layout[0].disc_word(), 0);
+    assert_eq!(layout[0].word(), 1);
     assert_eq!(str_live(), str_base + 2);
     // SAFETY: every pointer argument is a value this test built above and still holds live; a
     // null one is accepted by the callee.
@@ -498,7 +498,7 @@ fn pem_decode_all_free_reclaims_labels_and_body_vecs() {
         // null one is accepted by the callee.
         vec_slot_children(unsafe { &*v }).expect("pem blocks register a slot-children layout");
     assert_eq!(layout.len(), 2);
-    assert_eq!(layout[1].kind, vec_elem_kind::VEC);
+    assert_eq!(layout[1].kind(), vec_elem_kind::VEC);
     // SAFETY: every pointer argument is a value this test built above and still holds live; a
     // null one is accepted by the callee.
     unsafe { gos_rt_vec_free(v) };
@@ -508,20 +508,10 @@ fn pem_decode_all_free_reclaims_labels_and_body_vecs() {
 
 /// Header-shaped layout: 16-byte `(String, String)` slots, both words
 /// unconditional. Mirrors `gos_rt_http_response_headers`.
-static PAIR_SLOTS: [VecSlotChild; 2] = [
-    VecSlotChild {
-        gate: -1,
-        disc_word: 0,
-        word: 0,
-        kind: vec_elem_kind::STRING,
-    },
-    VecSlotChild {
-        gate: -1,
-        disc_word: 0,
-        word: 1,
-        kind: vec_elem_kind::STRING,
-    },
-];
+static PAIR_SLOTS: SlotLayout<2> = SlotLayout::new([
+    VecSlotChild::new(-1, 0, 0, vec_elem_kind::STRING),
+    VecSlotChild::new(-1, 0, 1, vec_elem_kind::STRING),
+]);
 
 fn build_pair_vec(pairs: &[(&str, &str)]) -> *mut GosVec {
     let v = gos_rt_vec_with_capacity(16, pairs.len() as i64);

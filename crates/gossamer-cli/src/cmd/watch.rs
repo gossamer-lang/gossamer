@@ -164,7 +164,7 @@ fn validate(entry: &Path, locked: bool, status: &Status) -> Result<BTreeSet<Path
     let embedded = comptime_inputs(prepared.comptime_inputs);
     let mut map = gossamer_lex::SourceMap::new();
     let file_id = map.add_file(entry.to_string_lossy().into_owned(), source.clone());
-    crate::paths::register_unit_origins(&mut map, file_id, &unit.entry, &unit.origins);
+    crate::paths::register_unit_origins(&mut map, file_id, &unit.entry, &prepared.origins);
     crate::paths::register_generated_tail(&mut map, file_id, generated_len);
     let outcome = gossamer_driver::check_frontend_with_program(&source, file_id, prepared.program);
     let render_opts = gossamer_diagnostics::RenderOptions {
@@ -201,6 +201,7 @@ fn start_child(entry: &Path, options: &Options, generation: u64, status: &Status
     }
     let exe = std::env::current_exe().context("locate gos executable")?;
     let mut command = Command::new(exe);
+    crate::paths::forward_program_flags(&mut command);
     if let Some(root) = crate::paths::project_root_for_entry(entry) {
         command.current_dir(root);
     }

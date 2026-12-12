@@ -39,6 +39,10 @@ pub struct ParamEffects {
     /// The parameter is a `&mut`: the function writes the caller's value in
     /// place.
     pub lends: bool,
+    /// The function may let the parameter, or a value reached through it,
+    /// outlive the call: a closure or `select` that captures it, a store into
+    /// a static, or a callee nothing vets.
+    pub escapes: bool,
 }
 
 impl ParamEffects {
@@ -47,6 +51,7 @@ impl ParamEffects {
         stores_into: true,
         retains: true,
         lends: true,
+        escapes: true,
     };
 
     fn join(&mut self, other: Self) -> bool {
@@ -55,6 +60,7 @@ impl ParamEffects {
         self.stores_into |= other.stores_into;
         self.retains |= other.retains;
         self.lends |= other.lends;
+        self.escapes |= other.escapes;
         *self != before
     }
 
@@ -80,6 +86,11 @@ pub struct FnEffects {
     /// turn without a region of its own. Called inside an arena region, that
     /// loop's temporaries stay in the region until it pops.
     pub loop_garbage: bool,
+    /// The function, or one it calls, may run code that reaches storage
+    /// other than its own parameters and locals: it reads or writes a heap
+    /// static, calls through a function value, or calls a method nothing
+    /// vets. A value lent to it could change under it.
+    pub opaque: bool,
     /// One entry per parameter; a method's receiver is the first.
     pub params: Vec<ParamEffects>,
 }
@@ -90,6 +101,7 @@ impl FnEffects {
             escapes: true,
             strands: true,
             loop_garbage: true,
+            opaque: true,
             params: vec![ParamEffects::ALL; arity],
         }
     }
@@ -103,6 +115,7 @@ impl FnEffects {
 
     fn join(&mut self, other: &Self) {
         self.escapes |= other.escapes;
+        self.opaque |= other.opaque;
         self.strands |= other.strands;
         self.loop_garbage |= other.loop_garbage;
         if self.params.len() < other.params.len() {
@@ -292,6 +305,17 @@ fn method_key(tcx: &TyCtxt, imp: &gossamer_hir::HirImpl, m: &HirFn) -> MethodKey
 /// Builds the effect summary of every function and method in `program`.
 #[must_use]
 pub fn collect_program_effects(program: &HirProgram, tcx: &TyCtxt) -> ProgramEffects {
+    let shares = crate::lower::helpers::escape::collect_shareable_params(program, tcx);
+    collect_program_effects_with(program, tcx, &shares)
+}
+
+/// [`collect_program_effects`] with the program's share summaries already
+/// computed.
+pub(crate) fn collect_program_effects_with(
+    program: &HirProgram,
+    tcx: &TyCtxt,
+    shares: &crate::lower::helpers::escape::ShareSummaries,
+) -> ProgramEffects {
     let mut statics: HashSet<DefId> = HashSet::new();
     let mut fn_defs: HashSet<DefId> = HashSet::new();
     let mut by_name: HashMap<(String, usize), Vec<MethodKey>> = HashMap::new();
@@ -341,6 +365,7 @@ pub fn collect_program_effects(program: &HirProgram, tcx: &TyCtxt) -> ProgramEff
         statics: &statics,
         fn_defs: &fn_defs,
         by_name: &by_name,
+        shares,
     };
 
     let mut summaries: HashMap<Callee, FnEffects> = HashMap::new();
@@ -384,8 +409,15 @@ pub fn collect_program_effects(program: &HirProgram, tcx: &TyCtxt) -> ProgramEff
         for (caller, caller_edges) in &edges {
             for edge in caller_edges {
                 let effect = summaries.get(&edge.callee).map_or_else(
-                    || (true, true, ParamEffects::ALL),
-                    |callee| (callee.escapes, callee.strands, callee.param(edge.pos)),
+                    || (true, true, ParamEffects::ALL, true),
+                    |callee| {
+                        (
+                            callee.escapes,
+                            callee.strands,
+                            callee.param(edge.pos),
+                            callee.opaque,
+                        )
+                    },
                 );
                 let Some(summary) = summaries.get_mut(caller) else {
                     continue;
@@ -396,6 +428,10 @@ pub fn collect_program_effects(program: &HirProgram, tcx: &TyCtxt) -> ProgramEff
                 }
                 if effect.1 && !summary.strands {
                     summary.strands = true;
+                    changed = true;
+                }
+                if effect.3 && !summary.opaque {
+                    summary.opaque = true;
                     changed = true;
                 }
                 for &p in &edge.params {
@@ -561,6 +597,8 @@ struct ScanCtx<'a> {
     statics: &'a HashSet<DefId>,
     fn_defs: &'a HashSet<DefId>,
     by_name: &'a HashMap<(String, usize), Vec<MethodKey>>,
+    /// Which free-function parameters a caller passes without a copy.
+    shares: &'a crate::lower::helpers::escape::ShareSummaries,
 }
 
 /// How a call to a standard-library function or compiler intrinsic treats
@@ -597,6 +635,15 @@ pub(crate) fn std_call(segments: &[gossamer_ast::Ident]) -> StdCall {
             "__range" | "__range_bound" | "__gos_wrapping_add" | "__gos_wrapping_sub"
             | "__gos_wrapping_mul" | "println" | "print" | "eprintln" | "eprint" | "format"
             | "panic" | "assert" | "assert_eq" | "assert_ne",
+        ] => StdCall::Reads,
+        // The cleanup points: `__gos_keep(p)` holds a parameter to the end of
+        // its call, and the releases give back a binding's own reference.
+        [
+            "__gos_keep"
+            | "__gos_release_binding"
+            | "__gos_release_answered"
+            | "__gos_release_scrutinee"
+            | "__gos_run_cleanups",
         ] => StdCall::Reads,
         [
             "__try_value" | "__try_err" | "__gos_expect_value" | "__gos_expect_err" | "__window"
@@ -729,6 +776,12 @@ fn strands_within(tcx: &TyCtxt, ty: Ty, in_region: bool, seen: &mut HashSet<Ty>)
             .types()
             .iter()
             .any(|t| strands_within(tcx, *t, in_region, seen)),
+        // A `Frozen` value and a type with `impl Drop` are a counted box on
+        // the heap, whose last release gives back what it holds; a region's
+        // bulk free would drop the box without that release.
+        TyKind::Adt { def, .. } if tcx.frozen_payload(ty).is_some() || tcx.is_drop_type(*def) => {
+            in_region
+        }
         // The other reserved ids are the opaque runtime handles.
         TyKind::Adt { def, .. } if def.local >= u32::MAX - 32 => in_region,
         TyKind::Adt { def, substs } => {
@@ -797,6 +850,7 @@ fn scan_fn(ctx: &ScanCtx<'_>, f: &HirFn) -> (FnEffects, Vec<Edge>) {
             escapes: false,
             strands: false,
             loop_garbage: false,
+            opaque: false,
             params: vec![ParamEffects::default(); f.params.len()],
         },
         edges: Vec::new(),
@@ -840,10 +894,13 @@ impl FnScan<'_, '_> {
         }
     }
 
-    /// The parameters whose storage `e`'s value may share. A `Copy` value
-    /// shares nothing; anything else may share whatever it mentions.
+    /// The parameters whose storage `e`'s value may share. A value that can
+    /// hold no container, a scalar or a `String` or an aggregate of those,
+    /// shares no storage a write could reach: a string is counted text with
+    /// no header of its own to write through. Anything else may share
+    /// whatever it mentions.
     fn shares(&self, e: &HirExpr) -> Vec<usize> {
-        if is_copy_ty(self.tcx(), e.ty) {
+        if is_copy_ty(self.tcx(), e.ty) || cannot_carry(self.tcx(), e.ty) {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -860,7 +917,56 @@ impl FnScan<'_, '_> {
         {
             out.extend(params);
         }
-        for_each_child_expr(e, &mut |child| self.collect_mentions(child, out));
+        // `self.current(eng)` calls a program function or method. What its
+        // result keeps of `eng` comes from the callee's own summary through
+        // the call's edges, so the arguments are not counted here.
+        if self.has_call_edges(e) {
+            return;
+        }
+        // A part whose value can hold no container (`xs.len()` inside
+        // `Vec::with_capacity(xs.len())`) carries nothing of what it reads
+        // into the whole.
+        for_each_child_expr(e, &mut |child| {
+            if !is_copy_ty(self.tcx(), child.ty) && !cannot_carry(self.tcx(), child.ty) {
+                self.collect_mentions(child, out);
+            }
+        });
+    }
+
+    /// Whether `e` calls a program function or method, whose effects reach
+    /// this function through call edges, or a method whose answer holds
+    /// nothing of its receiver: `st.bytes.slice(a, b)` answers storage of its
+    /// own, and a shared handle's method answers nothing of the caller's.
+    fn has_call_edges(&self, e: &HirExpr) -> bool {
+        if let HirExprKind::MethodCall { receiver, name, .. } = &e.kind
+            && (crate::lower::helpers::escape::fresh_copy_of(self.tcx(), receiver.ty, &name.name)
+                || crate::lower::helpers::escape::is_shared_handle(self.tcx(), receiver.ty))
+        {
+            return true;
+        }
+        match &e.kind {
+            HirExprKind::Call { callee, .. } => matches!(
+                &callee.kind,
+                HirExprKind::Path { def: Some(d), .. } if self.ctx.fn_defs.contains(d)
+            ),
+            HirExprKind::MethodCall {
+                receiver,
+                name,
+                args,
+                ..
+            } => {
+                !(is_builtin_data(self.tcx(), receiver.ty) || is_automatic_method(&name.name))
+                    && !method_targets(
+                        self.ctx.by_name,
+                        self.tcx(),
+                        receiver.ty,
+                        &name.name,
+                        args.len() + 1,
+                    )
+                    .is_empty()
+            }
+            _ => false,
+        }
     }
 
     fn bind(&mut self, pattern: &gossamer_hir::HirPat, shared: &[usize]) {
@@ -905,12 +1011,16 @@ impl FnScan<'_, '_> {
             HirExprKind::Select { .. }
             | HirExprKind::Closure { .. }
             | HirExprKind::LiftedClosure { .. } => {
-                // A closure value or a select arm can carry anything anywhere.
+                // A closure value or a select arm can carry anything anywhere,
+                // the parameters it names included.
                 self.effects.escapes = true;
+                let captured = self.all_mentions(e);
+                self.mark(&captured, |p| p.escapes = true);
             }
             HirExprKind::Path { def: Some(d), .. } if self.ctx.statics.contains(d) => {
                 // A heap static is shared storage the summary cannot follow.
                 self.effects.escapes = true;
+                self.effects.opaque = true;
             }
             HirExprKind::Return(Some(value)) => {
                 let shared = self.shares(value);
@@ -961,6 +1071,8 @@ impl FnScan<'_, '_> {
             && self.ctx.statics.contains(d)
         {
             self.effects.escapes = true;
+            let stored = self.all_mentions(value);
+            self.mark(&stored, |p| p.escapes = true);
         }
         let place_params: Vec<usize> = root
             .and_then(|r| match &r.kind {
@@ -1004,6 +1116,12 @@ impl FnScan<'_, '_> {
             HirExprKind::Path { def: Some(d), .. } if self.ctx.fn_defs.contains(d) => {
                 self.edges.push(Edge::whole_call(Callee::Fn(*d)));
                 for (pos, arg) in args.iter().enumerate() {
+                    // `prepare(eng, src)` where `prepare` keeps part of its
+                    // argument: the caller passes a copy, so what `prepare`
+                    // does with it never reaches `eng`.
+                    if self.caller_copies_arg(e, *d, pos, arg) {
+                        continue;
+                    }
                     let params = self.shares(arg);
                     self.edges.push(Edge {
                         callee: Callee::Fn(*d),
@@ -1024,20 +1142,103 @@ impl FnScan<'_, '_> {
                 }
                 StdCall::Builds => self.retain_args(args),
                 StdCall::Unknown => {
+                    // A standard function handed a function value may call it.
+                    if args.iter().any(|a| {
+                        matches!(
+                            self.tcx().kind_of(a.ty),
+                            TyKind::FnPtr(_)
+                                | TyKind::FnTrait(_)
+                                | TyKind::FnDef { .. }
+                                | TyKind::Closure { .. }
+                        )
+                    }) {
+                        self.effects.opaque = true;
+                    }
                     self.retain_args(args);
                     if args.iter().any(|a| !is_copy_ty(self.tcx(), a.ty))
                         || !cannot_carry(self.tcx(), e.ty)
                     {
                         self.effects.escapes = true;
+                        self.escape_args(args);
                     }
                 }
             },
             // A call through a local callable can do anything.
             _ => {
                 self.effects.escapes = true;
+                self.effects.opaque = true;
                 self.retain_args(args);
+                self.escape_args(args);
             }
         }
+    }
+
+    /// Whether the call `e` of `callee` always passes argument `pos` as a copy
+    /// of its own: a container or struct the callee may keep or write, and
+    /// not a fresh value.
+    fn caller_copies_arg(&self, e: &HirExpr, callee: DefId, pos: usize, arg: &HirExpr) -> bool {
+        use crate::lower::helpers::escape::ParamShare;
+        let copied_type = match self.tcx().kind_of(arg.ty) {
+            TyKind::Vec(_) | TyKind::Tuple(_) | TyKind::Array { .. } | TyKind::HashMap { .. } => {
+                true
+            }
+            TyKind::Adt { .. } => {
+                !self.tcx().is_inline_enum_ty(arg.ty) && !self.tcx().is_rc_managed(arg.ty)
+            }
+            _ => false,
+        };
+        let names_place = matches!(
+            arg.kind,
+            HirExprKind::Path { .. }
+                | HirExprKind::Field { .. }
+                | HirExprKind::TupleIndex { .. }
+                | HirExprKind::Index { .. }
+        );
+        if !copied_type || !names_place {
+            return false;
+        }
+        match self
+            .ctx
+            .shares
+            .get(&callee)
+            .and_then(|shares| shares.get(pos))
+        {
+            Some(ParamShare::Never) => true,
+            Some(ParamShare::Carried) => !self.ctx.shares.shares_carried_arg(e.id, pos),
+            _ => false,
+        }
+    }
+
+    /// Marks every parameter an argument names as escaping.
+    fn escape_args(&mut self, args: &[HirExpr]) {
+        for a in args {
+            let named = self.all_mentions(a);
+            self.mark(&named, |p| p.escapes = true);
+        }
+    }
+
+    /// Every parameter whose storage `e` may carry: the parameters it names
+    /// anywhere inside it, through calls too, except below a plain scalar
+    /// value. A `String` or a handle still carries a counted value whose
+    /// lifetime the caller must keep, so it counts.
+    fn all_mentions(&self, e: &HirExpr) -> Vec<usize> {
+        fn walk(scan: &FnScan<'_, '_>, e: &HirExpr, out: &mut Vec<usize>) {
+            if is_copy_ty(scan.tcx(), e.ty) {
+                return;
+            }
+            if let HirExprKind::Path { segments, .. } = &e.kind
+                && let [only] = segments.as_slice()
+                && let Some(params) = scan.names.get(&only.name)
+            {
+                out.extend(params);
+            }
+            for_each_child_expr(e, &mut |child| walk(scan, child, out));
+        }
+        let mut out = Vec::new();
+        walk(self, e, &mut out);
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     fn retain_args(&mut self, args: &[HirExpr]) {
@@ -1068,12 +1269,21 @@ impl FnScan<'_, '_> {
                     });
                 }
             }
-        } else if !builtin {
-            // A trait method on a type parameter, or a handle's method: nothing
-            // vets it.
+        } else if crate::lower::helpers::escape::is_shared_handle(self.tcx(), receiver.ty) {
+            // `f.read_at(n, at)` on a file or channel acts on the object every
+            // copy of the handle shares, never on the field holding the handle.
+            // What it is handed it may keep.
             self.effects.escapes = true;
+            self.retain_args(args);
+            self.escape_args(args);
+            return;
+        } else if !builtin {
+            // A trait method on a type parameter: nothing vets it.
+            self.effects.escapes = true;
+            self.effects.opaque = true;
             self.mark(&recv_params, |p| *p = ParamEffects::ALL);
             self.retain_args(args);
+            self.escape_args(args);
             return;
         }
         if !builtin {

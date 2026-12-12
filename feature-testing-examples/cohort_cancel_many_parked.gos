@@ -1,0 +1,54 @@
+// One cancellation wakes every goroutine parked at a cancellation point
+// under the cohort, however many there are and however deeply nested their
+// cohorts are: each receive answers `None`, as a closed channel's does, and
+// every cohort finishes.
+//
+// Every line is printed after the cohort it describes has finished, so the
+// transcript is determined even though the work is concurrent.
+
+use std::{errors, time}
+
+fn stop_after(ms: i64) -> Result<i64, errors::Error> {
+    time::sleep(ms)
+    Err(errors::new("stop"))
+}
+
+fn wait_forever(rx: Receiver<i64>) -> Result<i64, errors::Error> {
+    let mut seen = 0
+    while let Some(_v) = rx.recv() {
+        seen += 1
+    }
+    Ok(seen)
+}
+
+fn nested(rx: Receiver<i64>, depth: i64) -> Result<i64, errors::Error> {
+    let inner = cohort {
+        for _ in 0..8 {
+            let _w = spawn(|| wait_forever(rx))
+        }
+        if depth > 0 {
+            let _n = spawn(|| nested(rx, depth - 1))
+        }
+    }
+    let _ = inner
+    Ok(depth)
+}
+
+fn main() {
+    let _tx, rx = channel(1)
+    for round in 0..3 {
+        let outcome = cohort {
+            for _ in 0..64 {
+                let _w = spawn(|| wait_forever(rx))
+            }
+            for d in 0..4 {
+                let _n = spawn(|| nested(rx, d))
+            }
+            let _s = spawn(|| stop_after(5 * round))
+        }
+        match outcome {
+            Ok(()) => println(f"round {round}: finished without a failure")
+            Err(e) => println(f"round {round}: {e.message()}")
+        }
+    }
+}

@@ -101,6 +101,7 @@ fn run<R: Read, W: Write>(reader: R, writer: W) -> std::io::Result<()> {
         match method {
             "initialize" => {
                 watch_files = client_registers_file_watchers(&params);
+                state.snippet_support = client_supports_snippets(&params);
                 state.discover_workspace_roots(&params);
                 transport.write_message(&response_ok(id, initialize_result()))?;
             }
@@ -225,6 +226,19 @@ fn publish_all<R: Read, W: Write>(
 
 /// Whether the `initialize` params say the client registers file
 /// watchers on the server's request.
+/// Whether the client's `initialize` capabilities accept snippet-format
+/// completion text. The protocol reads an absent flag as `false`.
+fn client_supports_snippets(params: &Value) -> bool {
+    let item = field(
+        field(
+            field(field(params, "capabilities"), "textDocument"),
+            "completion",
+        ),
+        "completionItem",
+    );
+    matches!(field(item, "snippetSupport"), Value::Bool(true))
+}
+
 fn client_registers_file_watchers(params: &Value) -> bool {
     let watched = field(
         field(field(params, "capabilities"), "workspace"),
@@ -317,12 +331,6 @@ fn initialize_result() -> Value {
             Value::String(".".to_string()),
             Value::String(":".to_string()),
         ]),
-    );
-    let mut completion_item_caps = BTreeMap::new();
-    completion_item_caps.insert("snippetSupport".to_string(), Value::Bool(true));
-    completion.insert(
-        "completionItem".to_string(),
-        Value::Object(completion_item_caps),
     );
     caps.insert("completionProvider".to_string(), Value::Object(completion));
     let mut sig = BTreeMap::new();
@@ -533,6 +541,8 @@ struct ServerState {
     units: UnitCache,
     stdlib: StdlibIndex,
     workspace: WorkspaceIndex,
+    /// Whether the client accepts snippet-format completion text.
+    snippet_support: bool,
 }
 
 impl ServerState {
@@ -543,6 +553,7 @@ impl ServerState {
             units: UnitCache::default(),
             stdlib: StdlibIndex::build(),
             workspace: WorkspaceIndex::default(),
+            snippet_support: false,
         }
     }
 
@@ -1187,9 +1198,20 @@ impl ServerState {
         self.unit_location(doc, span)
     }
 
+    /// `textDocument/completion`: every candidate at the cursor, ordered by
+    /// label, with snippet text made plain for a client that takes none.
     fn completion(&self, params: &Value) -> Value {
+        let mut items = self.completion_candidates(params);
+        items.sort_by(|a, b| completion_label(a).cmp(completion_label(b)));
+        if !self.snippet_support {
+            items.iter_mut().for_each(make_plain_text_completion);
+        }
+        Value::Array(items)
+    }
+
+    fn completion_candidates(&self, params: &Value) -> Vec<Value> {
         let Some((doc, offset)) = self.locate(params) else {
-            return Value::Array(Vec::new());
+            return Vec::new();
         };
         let cursor = doc.cursor_context(offset);
         let prefix = cursor.suffix;
@@ -1211,13 +1233,13 @@ impl ServerState {
                     }
                 }
             }
-            return Value::Array(items);
+            return items;
         }
 
         // Receiver-method completion (`expr.p|`).
         if cursor.is_method_position {
             self.method_completions(doc, offset, prefix, &mut items, &mut seen);
-            return Value::Array(items);
+            return items;
         }
 
         // Module / type-qualified path completion (`os::p|`, `Vec::n|`).
@@ -1243,7 +1265,7 @@ impl ServerState {
             self.type_qualified_completions(doc, &cursor, prefix, &mut items, &mut seen);
             // No fall-through to bare prefix when the user already
             // typed `::` - that would surface unrelated names.
-            return Value::Array(items);
+            return items;
         }
 
         // Bare prefix path: top-level items, locals, keywords, builtins.
@@ -1286,7 +1308,7 @@ impl ServerState {
         if !prefix.is_empty() {
             self.auto_import_completions(doc, prefix, &mut items, &mut seen);
         }
-        Value::Array(items)
+        items
     }
 
     /// Fills `items` with method-call completions when the cursor is in
@@ -1302,9 +1324,9 @@ impl ServerState {
         seen: &mut std::collections::HashSet<String>,
     ) {
         let receiver_kind = receiver_descriptor(doc, offset);
-        for method in builtin_methods_for(&receiver_kind) {
-            if method.name.starts_with(prefix) && seen.insert(method.name.to_string()) {
-                items.push(method_completion_item(method));
+        for (name, item) in builtin_method_items(&receiver_kind, prefix) {
+            if seen.insert(name) {
+                items.push(item);
             }
         }
         // Walk every impl block in this file looking for methods whose

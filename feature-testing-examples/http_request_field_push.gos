@@ -1,0 +1,19 @@
+// A method that changes a field of an `http::Request` in place (`push` on its
+// headers) keeps the change, as assigning the whole field does.
+
+use std::http
+
+fn main() {
+    let r = http::Request { method: "GET", path: "/", query: "", headers: #[("Host", "h")], body: "" }
+    let mut out = r
+    out.headers.push(("Cookie", "a=1"))
+    println(f"{out.headers.len()} {out.headers}")
+    let mut direct = http::Request { method: "GET", path: "/", query: "", headers: #[], body: "" }
+    direct.headers.push(("X", "y"))
+    println(f"{direct.headers.len()}")
+    let mut whole = http::Request { method: "GET", path: "/", query: "", headers: #[], body: "" }
+    let mut hs = whole.headers
+    hs.push(("Z", "1"))
+    whole.headers = hs
+    println(f"{whole.headers.len()}")
+}

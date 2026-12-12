@@ -1,0 +1,33 @@
+// Each function item is its own type. Branches of an `if` or arms of a
+// `match` that answer different items meet at their shared signature, so
+// the result is one callable value, annotated or not.
+
+fn one(x: i64) -> i64 { x + 1 }
+fn two(x: i64) -> i64 { x + 2 }
+fn three(x: i64) -> i64 { x + 3 }
+
+fn pick_by(n: i64) -> Fn(i64) -> i64 {
+    match n {
+        0 => one
+        1 => two
+        _ => three
+    }
+}
+
+fn main() {
+    let flags = #[true, false]
+    for pick in flags {
+        let f: Fn(i64) -> i64 = if pick { one } else { two }
+        let g = if pick { two } else { three }
+        let h = if pick { one } else { one }
+        println(f"{f(1)} {g(1)} {h(1)}")
+    }
+    for n in 0..3 {
+        let m = match n {
+            0 => one
+            1 => two
+            _ => three
+        }
+        println(f"{m(10)} {pick_by(n)(100)}")
+    }
+}

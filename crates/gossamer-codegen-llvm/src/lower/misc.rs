@@ -580,6 +580,44 @@ impl<'a> Lowerer<'a> {
     /// SLOT ADDRESS is passed (the runtime walks the aggregate's flat
     /// words in place); the optional second argument names the
     /// module-global guarded meta blob.
+    /// Lowers `gos_rt_option_slot_take`, which reads the carrier at its
+    /// address and answers whether it moved the payload's references.
+    pub(crate) fn lower_option_slot_take(
+        &mut self,
+        args: &[Operand],
+        dest: &Place,
+    ) -> Result<(), BuildError> {
+        let Some(Operand::Copy(p)) = args.first() else {
+            return Ok(());
+        };
+        let base = if p.projection.is_empty() {
+            local_slot(p.local)
+        } else {
+            self.lower_place_address(p)
+        };
+        // A reference local holds the carrier's address rather than the carrier.
+        let slot = if p.projection.is_empty()
+            && matches!(
+                self.tcx.kind(self.body.local_ty(p.local)),
+                Some(TyKind::Ref { .. })
+            ) {
+            let loaded = self.fresh();
+            writeln!(self.out, "  {loaded} = load ptr, ptr {base}").unwrap();
+            loaded
+        } else {
+            base
+        };
+        declare_rt(&mut self.runtime_refs, "gos_rt_option_slot_take");
+        let took = self.fresh();
+        writeln!(
+            self.out,
+            "  {took} = call i64 @gos_rt_option_slot_take(ptr {slot})"
+        )
+        .unwrap();
+        self.store_value_to_place(dest, "i64", &took);
+        Ok(())
+    }
+
     pub(crate) fn lower_guarded_walk_intrinsic(
         &mut self,
         name: &str,

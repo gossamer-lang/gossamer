@@ -12,6 +12,13 @@
 
 use std::thread;
 
+/// The index of the worker thread running the caller, as
+/// [`gossamer_runtime::sched_global::worker_index`] answers it.
+#[must_use]
+pub fn worker_index() -> usize {
+    gossamer_runtime::sched_global::worker_index()
+}
+
 /// The most workers that run goroutines at once, as
 /// [`gossamer_runtime::sched_global::max_procs`] answers it.
 #[must_use]

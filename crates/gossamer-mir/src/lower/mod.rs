@@ -668,6 +668,7 @@ impl ProgramTables {
         // remove them from the const-inline map so their reads load the
         // live cell instead of freezing at the declaration value.
         let mut_statics = collect_mut_static_defs(program, tcx, &consts);
+        let fn_param_shareable = collect_shareable_params(program, tcx);
         for def in mut_statics.keys() {
             consts.remove(def);
         }
@@ -685,8 +686,12 @@ impl ProgramTables {
             mut_statics,
             const_inits: collect_const_init_exprs(program),
             // Conservative escape summary driving automatic arena regions.
-            region_effects: crate::lower::helpers::effects::collect_program_effects(program, tcx),
-            fn_param_shareable: collect_shareable_params(program, tcx),
+            region_effects: crate::lower::helpers::effects::collect_program_effects_with(
+                program,
+                tcx,
+                &fn_param_shareable,
+            ),
+            fn_param_shareable,
             effect_free_pair_keys: collect_effect_free_pair_keys(program),
         }
     }
@@ -955,6 +960,7 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
                 *report = crate::opt::UniquenessReport {
                     shares_transferred: crate::opt::transfer_last_use_shares(body, tcx, &summaries)
                         + crate::opt::transfer_carrier_payload_shares(body, tcx, &summaries)
+                        + crate::opt::take_boxed_payload_children(body, tcx, &summaries)
                         + crate::opt::move_boxed_payload_sources(body, tcx, &summaries)
                         + crate::opt::move_pushed_aggregate_children(body, tcx, &summaries),
                     clones_moved: crate::opt::move_unique_clones(body, tcx, &summaries),
@@ -1026,6 +1032,11 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
     // so each of them sees an `Option` field as the carrier it stands for.
     for body in &mut bodies[start..] {
         niche_fields::encode_niche_fields(body, tcx);
+    }
+    // After every pass that places a release, so the free a rewritten copy
+    // relies on is the final one.
+    for body in &mut bodies[start..] {
+        crate::opt::own_self_replaced_vec_fields(body);
     }
     // Last, so a closure it copies is copied whole and finished.
     address_params::mark_carrier_address_params(bodies, start, tcx);

@@ -519,7 +519,24 @@ impl Rewrite<'_> {
                     });
                     return None;
                 };
-                if let Some(owner) = receiver(expr.id) {
+                let Some(owner) = receiver(expr.id) else {
+                    // A receiver of no program type (a std handle such as the
+                    // `JoinHandle` a `spawn` answers) declares none of these,
+                    // so a call naming no argument has nothing to rewrite.
+                    if written.is_empty() {
+                        return None;
+                    }
+                    self.diagnostics.push(ResolveDiagnostic::new(
+                        ResolveError::AmbiguousNamedArgument {
+                            method: name.name.clone(),
+                            first: first_owner.clone(),
+                            second: other_owner.clone(),
+                        },
+                        span,
+                    ));
+                    return None;
+                };
+                {
                     let mut own = candidates
                         .iter()
                         .filter(|(candidate, _)| *candidate == owner)

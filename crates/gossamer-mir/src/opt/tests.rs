@@ -3412,3 +3412,136 @@ mod elision_tests {
     }
 
 }
+
+#[cfg(test)]
+mod exit_tail_tests {
+    use gossamer_lex::{SourceMap, Span};
+    use gossamer_types::TyCtxt;
+
+    use super::share_exit_tails;
+    use crate::ir::{
+        BasicBlock, BlockId, Body, ConstValue, Local, LocalDecl, Operand, Place, Rvalue, Statement,
+        StatementKind, Terminator,
+    };
+
+    fn span() -> Span {
+        let mut map = SourceMap::new();
+        Span::new(map.add_file("t.gos", ""), 0, 0)
+    }
+
+    fn call(dst: u32, name: &'static str, args: Vec<Operand>) -> Statement {
+        Statement {
+            kind: StatementKind::Assign {
+                place: Place::local(Local(dst)),
+                rvalue: Rvalue::CallIntrinsic { name, args },
+            },
+            span: span(),
+            inlined: None,
+        }
+    }
+
+    fn block(id: u32, stmts: Vec<Statement>, terminator: Terminator) -> BasicBlock {
+        BasicBlock {
+            id: BlockId(id),
+            stmts,
+            terminator,
+            span: span(),
+            terminator_span: None,
+            terminator_inlined: None,
+        }
+    }
+
+    /// Two exits that each release `L1` and `L2` and then drain the cleanups
+    /// the releases queued.
+    fn two_draining_exits(tcx: &mut TyCtxt) -> Body {
+        let unit = tcx.unit();
+        let s = tcx.string_ty();
+        let mut locals = vec![unit, s, s];
+        locals.extend([unit; 6]);
+        let exit = |id: u32, first_unit: u32| {
+            let release = |dst: u32, local: u32| {
+                call(
+                    dst,
+                    "gos_rt_rc_release",
+                    vec![Operand::Copy(Place::local(Local(local)))],
+                )
+            };
+            block(
+                id,
+                vec![
+                    release(first_unit, 1),
+                    release(first_unit + 1, 2),
+                    call(first_unit + 2, "gos_rt_runtime_run_cleanups", Vec::new()),
+                ],
+                Terminator::Return,
+            )
+        };
+        Body {
+            name: "t".into(),
+            def: None,
+            arity: 0,
+            locals: locals
+                .into_iter()
+                .map(|ty| LocalDecl {
+                    ty,
+                    debug_name: None,
+                    mutable: false,
+                    region: false,
+                })
+                .collect(),
+            blocks: vec![
+                block(
+                    0,
+                    Vec::new(),
+                    Terminator::SwitchInt {
+                        discriminant: Operand::Const(ConstValue::Int(0)),
+                        arms: vec![(0, BlockId(1))],
+                        default: BlockId(2),
+                    },
+                ),
+                exit(1, 3),
+                exit(2, 6),
+            ],
+            span: span(),
+            shared_stores: Vec::new(),
+            lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
+            address_params: Vec::new(),
+        }
+    }
+
+    fn calls_to(body: &Body, name: &str) -> usize {
+        body.blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .filter(|s| {
+                matches!(&s.kind, StatementKind::Assign {
+                    rvalue: Rvalue::CallIntrinsic { name: n, .. }, ..
+                } if *n == name)
+            })
+            .count()
+    }
+
+    #[test]
+    fn exits_ending_in_a_cleanup_drain_share_their_releases() {
+        let mut tcx = TyCtxt::new();
+        let mut body = two_draining_exits(&mut tcx);
+        share_exit_tails(&mut body);
+        assert_eq!(calls_to(&body, "gos_rt_rc_release"), 2);
+        let returning: Vec<&BasicBlock> = body
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.terminator, Terminator::Return))
+            .collect();
+        assert_eq!(returning.len(), 1);
+        assert_eq!(calls_to(&body, "gos_rt_runtime_run_cleanups"), 1);
+        let last = returning[0].stmts.last().expect("the shared exit has statements");
+        assert!(matches!(&last.kind, StatementKind::Assign {
+            rvalue: Rvalue::CallIntrinsic { name: "gos_rt_runtime_run_cleanups", .. }, ..
+        }));
+        for exit in [1, 2] {
+            assert!(matches!(body.blocks[exit].terminator, Terminator::Goto { .. }));
+        }
+    }
+}

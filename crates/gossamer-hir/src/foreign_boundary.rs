@@ -964,6 +964,7 @@ impl Boundary<'_> {
                 foreign_link: None,
                 foreign_symbol: None,
                 export_symbol: None,
+                span,
             }),
         }
     }
@@ -1062,6 +1063,7 @@ impl Boundary<'_> {
             foreign_link: None,
             foreign_symbol: None,
             export_symbol: None,
+            span,
         };
         Some(HirItem {
             id: self.ids.next(),

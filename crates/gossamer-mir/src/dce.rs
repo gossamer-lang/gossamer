@@ -163,12 +163,14 @@ fn reachable(
     let mut live: HashSet<String> = HashSet::new();
     let mut queue: Vec<&str> = Vec::new();
     let keep_methods = scope == Scope::BeforeSpecialisation;
-    for name in roots.iter().map(String::as_str).chain(
-        bodies
+    for name in
+        roots
             .iter()
-            .map(|b| b.name.as_str())
-            .filter(|name| is_rendering(name) || (keep_methods && name.contains("::"))),
-    ) {
+            .map(String::as_str)
+            .chain(bodies.iter().map(|b| b.name.as_str()).filter(|name| {
+                is_rendering(name) || (keep_methods && (name.contains("::") || is_reflection(name)))
+            }))
+    {
         if let Some(body) = by_name.get(name)
             && live.insert(body.name.clone())
         {
@@ -208,6 +210,12 @@ fn reachable(
         }
     }
     live
+}
+
+/// Whether `name` is a type's reflection function, which a specialised copy
+/// of a `typeInfo::<T>()` caller names only once `T` is concrete.
+fn is_reflection(name: &str) -> bool {
+    name.starts_with("__gos_typeinfo_")
 }
 
 /// Whether `name` is a rendering method, which is a root whatever calls

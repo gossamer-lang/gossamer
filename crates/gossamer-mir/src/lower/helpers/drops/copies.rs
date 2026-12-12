@@ -351,6 +351,24 @@ pub(crate) fn release_mapped_payloads(body: &mut Body, tcx: &gossamer_types::TyC
         }
     }
     let borrowed = borrowed_carriers(body);
+    // A carrier copied out of an aggregate's field is read like an element,
+    // but the copy takes a share of its own (`field_extract_mints_share`),
+    // which the call leaves with no holder.
+    let lent = lent_slot_flags(body);
+    let mut minted = vec![false; body.locals.len()];
+    for stmt in body.blocks.iter().flat_map(|b| &b.stmts) {
+        if let StatementKind::Assign {
+            place,
+            rvalue: Rvalue::Use(Operand::Copy(src)),
+        } = &stmt.kind
+            && place.projection.is_empty()
+            && (place.local.0 as usize) < minted.len()
+            && !lent[place.local.0 as usize]
+            && field_extract_mints_share(tcx, body, src)
+        {
+            minted[place.local.0 as usize] = true;
+        }
+    }
     let mut sites: Vec<(usize, Local, i64, usize)> = Vec::new();
     let mut passthrough_shares: Vec<(usize, Local, i64)> = Vec::new();
     for (block_index, block) in body.blocks.iter().enumerate() {
@@ -400,7 +418,7 @@ pub(crate) fn release_mapped_payloads(body: &mut Body, tcx: &gossamer_types::TyC
         }
         // A carrier viewing a container's element (`xs.first()`) holds no
         // share of its payload: the container gives that back.
-        if borrowed[recv.local.0 as usize] {
+        if borrowed[recv.local.0 as usize] && !minted[recv.local.0 as usize] {
             continue;
         }
         // A receiver read again after the call still holds its payloads for
@@ -733,6 +751,15 @@ pub(super) fn scan_for_local(
     terminator: Option<&Terminator>,
     local: Local,
 ) -> LocalScan {
+    scan_statements_for_local(stmts.iter(), terminator, local)
+}
+
+/// [`scan_for_local`] over the statements `stmts` yields.
+fn scan_statements_for_local<'a>(
+    stmts: impl IntoIterator<Item = &'a Statement>,
+    terminator: Option<&Terminator>,
+    local: Local,
+) -> LocalScan {
     for stmt in stmts {
         if let StatementKind::Assign { place, rvalue } = &stmt.kind
             && place.projection.is_empty()
@@ -780,9 +807,44 @@ pub(super) fn scan_for_local(
 /// when nothing reads `local` afterwards and the copy cannot run again for the
 /// same allocation: a path that returns to the copy without redefining `local`
 /// would hand one allocation over on every turn of the loop.
-pub(super) fn copy_is_last_use(body: &Body, (bi, si): (usize, usize), local: Local) -> bool {
+pub(super) fn copy_is_last_use(body: &Body, site: (usize, usize), local: Local) -> bool {
+    last_use_skipping(body, site, local, |_| false)
+}
+
+/// [`copy_is_last_use`] for a mention that empties `local`: the release
+/// marker of the temporary `local` is its release point, which finds the
+/// local empty once the mention has taken its value, so it reads nothing.
+pub(super) fn consume_is_last_use(body: &Body, site: (usize, usize), local: Local) -> bool {
+    last_use_skipping(body, site, local, |stmt| {
+        matches!(&stmt.kind, StatementKind::Assign {
+            rvalue: Rvalue::CallIntrinsic { name, args },
+            ..
+        } if *name == crate::lower::RELEASE_TEMP_MARKER
+            && matches!(args.as_slice(), [Operand::Copy(p)]
+                if p.projection.is_empty() && p.local == local))
+    })
+}
+
+/// The statements of `stmts` that `skip` does not pass over.
+fn unskipped<'a>(
+    stmts: &'a [Statement],
+    skip: &'a impl Fn(&Statement) -> bool,
+) -> impl Iterator<Item = &'a Statement> + 'a {
+    stmts.iter().filter(move |stmt| !skip(stmt))
+}
+
+fn last_use_skipping(
+    body: &Body,
+    (bi, si): (usize, usize),
+    local: Local,
+    skip: impl Fn(&Statement) -> bool,
+) -> bool {
     let block = &body.blocks[bi];
-    let mut work = match scan_for_local(&block.stmts[si + 1..], Some(&block.terminator), local) {
+    let mut work = match scan_statements_for_local(
+        unskipped(&block.stmts[si + 1..], &skip),
+        Some(&block.terminator),
+        local,
+    ) {
         LocalScan::Mentioned => return false,
         LocalScan::Redefined => return true,
         LocalScan::Clear => successors_of(&block.terminator),
@@ -795,13 +857,21 @@ pub(super) fn copy_is_last_use(body: &Body, (bi, si): (usize, usize), local: Loc
         if b == bi {
             // Back at the copy's own block: only the statements ahead of the
             // copy stand between this path and the copy running again.
-            match scan_for_local(&body.blocks[bi].stmts[..si], None, local) {
+            match scan_statements_for_local(
+                unskipped(&body.blocks[bi].stmts[..si], &skip),
+                None,
+                local,
+            ) {
                 LocalScan::Redefined => continue,
                 LocalScan::Mentioned | LocalScan::Clear => return false,
             }
         }
         let next = &body.blocks[b];
-        match scan_for_local(&next.stmts, Some(&next.terminator), local) {
+        match scan_statements_for_local(
+            unskipped(&next.stmts, &skip),
+            Some(&next.terminator),
+            local,
+        ) {
             LocalScan::Mentioned => return false,
             LocalScan::Redefined => {}
             LocalScan::Clear => work.extend(successors_of(&next.terminator)),

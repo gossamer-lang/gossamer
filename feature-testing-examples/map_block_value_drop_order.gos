@@ -1,0 +1,54 @@
+// A map a nested block returns is freed where its binding's block ends.
+//
+//     let m = {
+//         let inner = {"k": Res { id: 1 }}
+//         inner
+//     }
+//
+// The block's value reaches `m` through a temporary. The temporary is given
+// back at the end of the `let`, so `m` holds the only copy of the table, and
+// each value's `drop` runs when `m`'s block ends, before the next line. The
+// same holds for the array a literal builds a map or a deque from:
+//
+//     let lists = {"a": #[Res { id: 3 }]}     // Map::from([("a", ..)])
+//     let queue = Deque::from([Res { id: 4 }])
+
+use std::collections::{BTreeMap, Deque}
+
+struct Res {
+    id: i64
+}
+
+impl Drop for Res {
+    fn drop(&mut self) { println(f"drop {self.id}") }
+}
+
+fn main() {
+    {
+        let m = {
+            let inner = { "k": Res { id: 1 } }
+            inner
+        }
+        println(f"map holds {m["k"].id}")
+    }
+    println("after map")
+    {
+        let ordered = {
+            let mut inner = BTreeMap::new()
+            inner.insert(2, Res { id: 2 })
+            inner
+        }
+        println(f"btree holds {ordered.len()}")
+    }
+    println("after btree")
+    {
+        let lists = { "a": #[Res { id: 3 }] }
+        println(f"lists hold {lists["a"].len()}")
+    }
+    println("after lists")
+    {
+        let queue = Deque::from([Res { id: 4 }])
+        println(f"deque holds {queue.len()}")
+    }
+    println("after deque")
+}

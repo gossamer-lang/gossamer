@@ -71,7 +71,47 @@ fn writes_field(mut h: Holder) -> i64 {
     h.items.len()
 }
 
+fn writes_set(mut s: Set<i64>) -> i64 {
+    s.insert(99)
+    s.len()
+}
+
+// A value read out of a container, an `if` or `match` arm, or a method that
+// answers a stored value is the caller's too, so the callee writes a copy.
+fn read_out_values() {
+    let maps: Vec<Map<String, i64>> = #[{ "a": 1 }]
+    let sets: Vec<Set<i64>> = #[#{ 1 }]
+    let nested: Map<i64, Map<String, i64>> = { 1: { "a": 1 } }
+    let vec_values: Map<i64, Vec<i64>> = { 1: #[1] }
+    let holders: Map<i64, Holder> = { 1: Holder { items: #[1] } }
+    let rows: Vec<Vec<i64>> = #[#[1]]
+    let held: Option<Vec<i64>> = Some(#[1])
+    let other: Map<String, i64> = { "b": 2 }
+    let pick = maps.len() == 1
+    let with_closure = |mut m: Map<String, i64>| {
+        m.insert("c", 3)
+        m.len()
+    }
+    println("vec element: {} {}", writes_map(maps[0]), maps[0].len())
+    println("closure on element: {} {}", with_closure(maps[0]), maps[0].len())
+    println("set element: {} {}", writes_set(sets[0]), sets[0].len())
+    println("map value: {} {}", writes_map(nested[1]), nested[1].len())
+    println("vec value: {} {}", writes_vec(vec_values[1]), vec_values[1].len())
+    println("struct value: {} {}", writes_field(holders[1]), holders[1].items.len())
+    println("if arm: {} {}", writes_map(if pick { maps[0] } else { other }), maps[0].len())
+    let chosen = match pick {
+        true => writes_map(other)
+        false => 0
+    }
+    println("match arm: {} {}", chosen, other.len())
+    println("get: {} {}", writes_map(nested.get(1).unwrap()), nested[1].len())
+    println("first: {} {}", writes_vec(rows.first().unwrap()), rows[0].len())
+    println("unwrap: {} {}", writes_vec(held.unwrap()), held.unwrap().len())
+}
+
 fn main() {
+    read_out_values()
+
     // An immutable caller binding is never written by a callee.
     let a = 5
     println("small returned {}, caller {}", small_scalar(a), a)

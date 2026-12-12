@@ -263,10 +263,15 @@ impl ParamDispatch {
                 let Some(concrete) = types.get(idx.0 as usize).copied() else {
                     continue;
                 };
-                if let Some(owner) = gossamer_types::printer::impl_owner_name(tcx, concrete) {
-                    dispatch
-                        .targets
-                        .insert((global.clone(), id), format!("{owner}::{function}"));
+                // `typeInfo::<T>()` reaches the concrete type's reflection.
+                let target = if function == gossamer_ast::common::TYPE_INFO_PARAM_FN {
+                    gossamer_types::printer::type_info_symbol(tcx, concrete)
+                } else {
+                    gossamer_types::printer::impl_owner_name(tcx, concrete)
+                        .map(|owner| format!("{owner}::{function}"))
+                };
+                if let Some(target) = target {
+                    dispatch.targets.insert((global.clone(), id), target);
                 }
             }
             for site in sites(decl, tcx) {
@@ -453,6 +458,23 @@ fn param_function_paths(decl: &HirFn, tcx: &TyCtxt) -> Vec<(HirId, Ty, String)> 
             && let Some(param) = tcx.type_param_of_def(*def)
         {
             out.push((expr.id, param, function.name.clone()));
+        }
+        // `typeInfo::<T>()` on a type parameter reaches the concrete type's
+        // reflection as `T::__gos_type_info()` would.
+        if let HirExprKind::Call { callee, .. } = &expr.kind
+            && let HirExprKind::Path { segments, .. } = &callee.kind
+            && segments
+                .last()
+                .is_some_and(|s| s.name == gossamer_ast::common::TYPE_INFO_PARAM_FN)
+            && let Some(args) = fn_def_type_args(tcx, callee.ty)
+            && let Some(&param) = args.first()
+            && matches!(tcx.kind_of(param), TyKind::Param { .. })
+        {
+            out.push((
+                callee.id,
+                param,
+                gossamer_ast::common::TYPE_INFO_PARAM_FN.to_string(),
+            ));
         }
     });
     out

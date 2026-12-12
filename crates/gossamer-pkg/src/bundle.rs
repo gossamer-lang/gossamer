@@ -23,7 +23,7 @@ use crate::lockfile::Lockfile;
 use crate::resolver::{ResolvedSource, dependency_identity};
 use crate::{DependencySpec, InlineDependency, Manifest, RustBindingSpec};
 
-pub use crate::bundled_span::{BundledSpan, comptime_origins};
+pub use crate::bundled_span::{BundledSpan, comptime_origins, spliced_spans};
 
 /// Returns `spans` with every range moved `by` bytes further into the
 /// text they are being embedded in.

@@ -268,7 +268,12 @@ impl<'a> Builder<'a> {
 
     /// Reads a two-word carrier's payload as `payload_ty`, through the
     /// extractor that type's representation needs.
-    fn read_carrier_payload(&mut self, carrier: Local, payload_ty: Ty, span: Span) -> Local {
+    pub(crate) fn read_carrier_payload(
+        &mut self,
+        carrier: Local,
+        payload_ty: Ty,
+        span: Span,
+    ) -> Local {
         let getter = if matches!(self.tcx.kind_of(payload_ty), TyKind::Float(_)) {
             "gos_rt_result_payload_f64"
         } else if self.is_by_value_enum_ty(payload_ty) {

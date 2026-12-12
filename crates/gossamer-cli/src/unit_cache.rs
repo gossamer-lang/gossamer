@@ -22,6 +22,9 @@ pub(crate) struct PreparedUnit {
     pub(crate) source: String,
     /// How many bytes at the end autoderive appended.
     pub(crate) generated_len: usize,
+    /// The file each region of `source` was read from: the regions the unit
+    /// was assembled from, carried through every splice the fold made.
+    pub(crate) origins: Vec<gossamer_pkg::bundle::BundledSpan>,
     /// The files the comptime fold read.
     pub(crate) comptime_inputs: Vec<PathBuf>,
     /// The fold's failure, with `source` left unfolded. A failed fold is
@@ -44,6 +47,34 @@ struct PreparedBlob {
     generated_len: usize,
     inputs: Vec<String>,
     source: String,
+    splices: Vec<(u32, u32, u32)>,
+}
+
+/// `origins` as they lie in `label`'s unit after the fold made `splices`. A
+/// unit read from one file names no regions, so when the fold changed its
+/// text the whole of it is named as that file's first.
+fn folded_origins(
+    origins: &[gossamer_pkg::bundle::BundledSpan],
+    splices: &[(u32, u32, u32)],
+    label: &str,
+    user_len: usize,
+) -> Vec<gossamer_pkg::bundle::BundledSpan> {
+    if splices.is_empty() {
+        return origins.to_vec();
+    }
+    let whole;
+    let origins = if origins.is_empty() {
+        whole = [gossamer_pkg::bundle::BundledSpan {
+            start: 0,
+            end: u32::try_from(user_len).unwrap_or(u32::MAX),
+            origin: PathBuf::from(label),
+            origin_start: 0,
+        }];
+        &whole[..]
+    } else {
+        origins
+    };
+    gossamer_pkg::bundle::spliced_spans(origins, splices, Path::new(gossamer_lex::GENERATED_FILE))
 }
 
 /// Runs autoderive and the comptime fold over `user_source`, or answers
@@ -73,6 +104,7 @@ pub(crate) fn prepare(
     {
         gossamer_driver::trace_cache_hit("prepared unit reused", key);
         return PreparedUnit {
+            origins: folded_origins(origins, &blob.splices, label, user_source.len()),
             source: blob.source,
             generated_len: blob.generated_len,
             comptime_inputs: inputs,
@@ -89,11 +121,23 @@ pub(crate) fn prepare(
     let autoderive = started.elapsed();
     let started = Instant::now();
     let fold_origins = gossamer_pkg::bundle::comptime_origins(origins);
-    let (source, fold_error) =
+    let (source, splices, fold_error) =
         match crate::comptime_fold::fold_comptime(augmented.clone(), label, fold_origins) {
-            Ok(folded) => (folded, None),
-            Err(err) => (augmented.clone(), Some(err)),
+            Ok((folded, splices)) => (folded, splices, None),
+            Err(err) => (augmented.clone(), Vec::new(), Some(err)),
         };
+    let splices: Vec<(u32, u32, u32)> = splices
+        .iter()
+        .map(|splice| (splice.start, splice.end, splice.len))
+        .collect();
+    // A splice in the text autoderive appended changes that text's length.
+    let user_end = u32::try_from(user_source.len()).unwrap_or(u32::MAX);
+    let generated_len = splices
+        .iter()
+        .filter(|&&(start, _, _)| start >= user_end)
+        .fold(generated_len, |len, &(start, end, spliced)| {
+            (len + spliced as usize).saturating_sub((end - start) as usize)
+        });
     // A fold that spliced a constant changed the program's own text, which
     // the tree no longer describes.
     let program = program.filter(|_| source == augmented);
@@ -109,10 +153,12 @@ pub(crate) fn prepare(
                 generated_len,
                 inputs,
                 source: source.clone(),
+                splices: splices.clone(),
             },
         );
     }
     PreparedUnit {
+        origins: folded_origins(origins, &splices, label, user_source.len()),
         source,
         generated_len,
         comptime_inputs,

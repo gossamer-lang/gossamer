@@ -1,0 +1,127 @@
+// A `Result` whose other arm is a struct (`Result<String, HttpError>`,
+// `Result<Page, String>`) frees its counted payload when it is freed. Reading
+// the payload out, through a direct call or an `Fn` value, keeps the value
+// alive wherever it goes.
+
+use std::http
+
+struct HttpError { status: i64, message: String }
+struct Page { body: String, n: i64 }
+fn page(b: String) -> Result<Page, HttpError> { Ok(Page { body: b, n: 1 }) }
+enum Node { Leaf(String), Pair(Node, Node) }
+
+fn resp(b: String) -> Result<http::Response, HttpError> { Ok(http::Response::text(200, b)) }
+fn st(b: String) -> Result<String, HttpError> { Ok(b + "!") }
+fn ve(b: String) -> Result<Vec<String>, HttpError> { Ok(#[b + "!"]) }
+fn en(b: String) -> Result<Node, HttpError> { Ok(Node::Leaf(b + "!")) }
+fn chain(b: String) -> Result<String, HttpError> { let s = st(b)?; Ok(s + "?") }
+
+fn answer(view: Fn(String) -> Result<http::Response, HttpError>, b: String) -> http::Response {
+    match view(b) {
+        Ok(response) => response
+        Err(e) => http::Response::text(e.status, e.message)
+    }
+}
+
+fn answer_st(view: Fn(String) -> Result<String, HttpError>, b: String) -> String {
+    match view(b) {
+        Ok(s) => s
+        Err(e) => e.message
+    }
+}
+
+fn answer_flat(b: String) -> String {
+    match st(b) {
+        Ok(s) => s
+        Err(e) => e.message
+    }
+}
+
+fn perr(b: String) -> Result<Page, String> { Err(b + "!") }
+fn answer_err(view: Fn(String) -> Result<Page, String>, b: String) -> String {
+    match view(b) {
+        Ok(p) => p.body
+        Err(s) => s
+    }
+}
+
+fn leaf(n: Node) -> String { match n { Node::Leaf(s) => s
+    Node::Pair(_, _) => "" } }
+
+fn run(mode: String) {
+    let f_resp: Fn(String) -> Result<http::Response, HttpError> = resp
+    let f_st: Fn(String) -> Result<String, HttpError> = st
+    let f_ve: Fn(String) -> Result<Vec<String>, HttpError> = ve
+    let f_en: Fn(String) -> Result<Node, HttpError> = en
+    let mut kept: Vec<String> = #[]
+    let mut total = 0
+    for i in 0..300 {
+        let b = f"b{i}"
+        total += match mode {
+            "resp" => resp(b).map(|x| x.status).unwrap_or(0)
+            "st" => match st(b) { Ok(x) => { kept.push(x); 1 }
+                Err(e) => e.status }
+            "ve" => match ve(b) { Ok(v) => { kept.push(v[0]); 1 }
+                Err(e) => e.status }
+            "en" => match en(b) { Ok(n) => { kept.push(leaf(n)); 1 }
+                Err(e) => e.status }
+            "chain" => match chain(b) { Ok(x) => { kept.push(x); 1 }
+                Err(e) => e.status }
+            "box_resp" => f_resp(b).map(|x| x.status).unwrap_or(0)
+            "box_st" => match f_st(b) { Ok(x) => { kept.push(x); 1 }
+                Err(e) => e.status }
+            "box_ve" => match f_ve(b) { Ok(v) => { kept.push(v[0]); 1 }
+                Err(e) => e.status }
+            "box_en" => match f_en(b) { Ok(n) => { kept.push(leaf(n)); 1 }
+                Err(e) => e.status }
+            "map_resp" => resp(b).map(|x| x.status).unwrap_or(0)
+            "map_st" => st(b).map(|x| x.len()).unwrap_or(0)
+            "map_ve" => ve(b).map(|x| x.len()).unwrap_or(0)
+            "map_en" => en(b).map(|x| leaf(x).len()).unwrap_or(0)
+            "map_chain" => chain(b).map(|x| x.len()).unwrap_or(0)
+            "bmap_resp" => f_resp(b).map(|x| x.status).unwrap_or(0)
+            "bmap_st" => f_st(b).map(|x| x.len()).unwrap_or(0)
+            "bmap_ve" => f_ve(b).map(|x| x.len()).unwrap_or(0)
+            "bmap_en" => f_en(b).map(|x| leaf(x).len()).unwrap_or(0)
+            "page" => page(b).map(|p| p.n).unwrap_or(0)
+            "answer" => answer(resp, b).status
+            "answer_st" => { kept.push(answer_st(st, b)); 1 }
+            "answer_flat" => { kept.push(answer_flat(b)); 1 }
+            "answer_err" => { kept.push(answer_err(perr, b)); 1 }
+            _ => 0
+        }
+    }
+    let mut churn: Vec<String> = #[]
+    for i in 0..2000 { churn.push(f"churn-{i}-xxxxxxxxxxxxxxxx") }
+    let mut bad = 0
+    for i in 0..kept.len() {
+        if !kept[i].starts_with("b") { bad += 1 }
+    }
+    println(f"{mode}: {total} {kept.len()} {kept.last().unwrap_or("-")} bad={bad}")
+}
+
+fn main() {
+    run("resp")
+    run("st")
+    run("ve")
+    run("en")
+    run("chain")
+    run("box_resp")
+    run("box_st")
+    run("box_ve")
+    run("box_en")
+    run("map_resp")
+    run("map_st")
+    run("map_ve")
+    run("map_en")
+    run("map_chain")
+    run("bmap_resp")
+    run("bmap_st")
+    run("bmap_ve")
+    run("bmap_en")
+    run("page")
+    run("answer")
+    run("answer_st")
+    run("answer_flat")
+    run("answer_err")
+}

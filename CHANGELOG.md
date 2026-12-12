@@ -1,5 +1,80 @@
 # Changelog
 
+## 0.93.0 - sync::Pool, scalable shared vectors, faster sockets, and pooled-connection fixes
+
+- A struct with `impl Drop` works as a `Set` element or a `Map` key on every tier. It hashes and compares by its fields, and the container keeps a reference to it, so its `drop` runs when it is removed or the container is freed. Natively it was read as a string, and the VM kept every such key in one entry.
+- Functions taking a `Frozen<T>` or a type with `impl Drop` now run compiled under `gos run`. One whose record holds a `Map` still runs on the VM.
+- `json::set(doc, key, v)` now writes through a `&mut json::Value` parameter. It was rejected as a discarded value.
+- Reading `xs[i]` from a `Vec` of `MutexCell`s, locks, or other shared handles no longer copies the vector first.
+- A closure storing a captured struct (`m[k] = v`) copies it once instead of twice.
+- A struct unpacked from an `Option` or `Result` at the carrier's last read, such as `let Some(mut c) = rx.recv()` in a receive loop, takes over its vector and string fields instead of copying a vector before its first write.
+- Storing a `MutexCell` update no longer walks values that are already shared.
+- A value bound from a method's result through `?`, `.unwrap()`, or `let .. else` is no longer copied when the method builds the value itself.
+- Passing a struct to a function that keeps only its strings or numbers no longer copies the struct's vectors.
+- A struct field passed to a function that only reads it is passed in place, without a copy, unless the function reaches a static or calls a function value.
+- The runtime's database handles no longer share one lock across goroutines.
+- Fixed: a `mut` parameter given a value read from a collection (`v[0]`, `m[k]`, `m.get(k).unwrap()`) or an `if` or `match` arm wrote into the caller's value on the JIT and natively.
+- Fixed: a panic inside `MutexCell::update` on a `Map` kept the half-done change on the JIT and natively.
+- Fixed: a trait default method taking `Self::Item` read the associated type of another impl when two modules or packages name their types the same (`driver::Driver`).
+- New `sync::Pool<T>` keeps idle values, such as connections, for reuse, one shard per worker thread. `get()` returns one or `None`, and `put(v)` gives one back.
+- New `runtime::worker_index()` returns the index of the worker thread running the caller.
+- A vector of structs or enums holding strings, vectors, or maps no longer slows down as more goroutines create and free such vectors. Vector headers are 40 bytes and hold five elements inline.
+- Passing `*self`, `self.field`, or `v[i]` to a function or method that only reads it no longer copies it.
+- Socket reads no longer zero a buffer of the requested size or ask the kernel for the timeout on every read and write.
+- `T::default()` works in a generic function with a `T: Default` bound. Calling one with a type that has no default is `GT0017`.
+- A reflecting generic's copy reads its type parameter in `T::f()` paths and `T { .. }` literals. A call names its type parameters only up to the last one the body reflects on.
+- `continue` and `break` work inside a `for` over `typeInfo::<T>()`.
+- The same diagnostic is reported once, not once per specialised copy.
+- Fixed: `&mut s.field.inner` passed to a method of another field of a type with `impl Drop` crashed natively and lost the write on the VM. A call passing two such places kept only the first write.
+- Fixed: a method on a lock, atomic, or channel field of a type with `impl Drop` rewrote the shared record, racing other goroutines.
+- Fixed: `let h = r` of a type with `impl Drop` freed `r` when `h` went out of scope, on the JIT and natively.
+- Fixed: an `Option` holding a type with `impl Drop`, sent through a channel, crashed natively under load.
+- Fixed: reading a field after a nested struct through `&self` or `&mut` read the wrong field natively.
+- Copying a `sync::Pool` no longer copies its shards.
+- Vectors shared by many copies at once no longer wait on one global lock.
+- Calling a `&self` method on a `Frozen` value, or on a field below one, no longer copies the value.
+- Fixed: a `select` arm receiving an `Option`, `Result`, or float read a wrong value natively.
+- Fixed: a struct literal naming its type through `use "id" as alias` failed to build natively.
+- Fixed: a generic struct whose field is an associated type (`D::Conn`) was copied with the wrong layout natively.
+- Fixed: two instantiations of one generic closure with different captures shared one layout natively.
+- `match s.field { .. }` as the last expression of a loop body releases the value it reads when the `match` ends, not on the next iteration.
+- Fixed: `Ok(v) => v`, `?`, or `{ let v = make(); v }` kept `v` alive until the function returned on the JIT and natively, so a guard inside it ran late. A pool of one connection deadlocked on the second `acquire`.
+- Fixed: `let x = match o { Some(c) => c  None => open()? }` freed a vector twice on the JIT and natively when `x` was then stored in a struct.
+- Fixed: a `String` or other counted value read out of a `Result` whose other arm is a struct, such as `Result<String, HttpError>`, leaked or was freed early on the JIT and natively.
+- Fixed: a field set to `Some(..)` after its struct was built was released twice when the struct went out of scope, on the JIT and natively.
+- Fixed: a `Vec<String>` or `Vec<Map>` built with `map` or `filter_map` and stored in a struct leaked.
+- Fixed: a native `select` hung when the goroutine woken for one channel took another arm.
+- Fixed: `--features` did not reach a package's own library from its `[[bin]]` programs and integration tests.
+- Fixed: `module::f::<T>()` could not be found when a function in the same file was also named `module`.
+- `sync::Semaphore` takes one channel operation to acquire or release a single permit. A weighted acquire is not starved by a stream of single ones.
+- Fixed: `try_acquire` on a `sync::Semaphore` blocked while a weighted acquire waited for permits.
+- Reading `h.list[i]` through a `Frozen` value or a type with `impl Drop` no longer copies the whole vector.
+- `if` and `match` arms that return different functions with the same signature (`if pick { one } else { two }`) now type-check.
+- Fixed: native `-g` builds filed inlined code, methods, and code after a `comptime` constant under the wrong file or line, and merged two packages' files with the same relative path. Native panic lines after a `comptime` constant are right too.
+- New `server.listen_tls(addr, config)` on `http::Server` adds a TLS listener beside `listen(addr)`. One `serve(handler)` answers both with the same handler, body budget, timeouts, and shutdown.
+- `typeInfo::<T>()` works in a method of a generic struct and in a generic function called with another function's type parameter. Each call reflects the type `T` stands for there, on every tier.
+- A method's `where T: Bound` clause bounds its impl's type parameter, so `T::f()` in the method runs on the VM and natively. It crashed there.
+- `Form::<Login> { .. }` takes its type arguments from the turbofish. They were ignored, so a mismatched annotation was accepted.
+- `netip::normalize` answers `Result<String, errors::Error>` on every tier, as its signature says. The VM and native code answered a bare string, empty for text that is no IP address.
+- Fixed: `compress_gzip` sent corrupted gzip bytes on the VM.
+- Fixed: `req.headers.push(..)` on an `http::Request` was lost natively.
+- Fixed: an `http::Request` literal that leaves out a field read the wrong fields on the VM after another literal had set them.
+- Fixed: a request with an empty `body` beside `raw_body` kept the empty body on the VM.
+- Fixed: `spawn(..).join()` was refused with GR0013 when another type's `join` had a parameter with a default.
+- Fixed: a serialized field typed through an imported module (`form: form::View`) was refused with GP0022. A derived type named like another package's alias read the alias.
+- Fixed: a program that imports its own `path`, `fs`, or `errors` broke the standard code behind `fs::TempDir` and similar types.
+- Fixed: a value stored into a field of an `impl Drop` handle that other goroutines hold was counted without atomics natively, which crashed under load.
+- Fixed: a reader of a `Frozen` value copied out of a shared handle could release it before its last read natively.
+- Fixed: a function that writes an `Option` field of a struct it was given by value (`st.user = next`, a `MutexCell::update` closure) released the caller's old value natively, which could free it while still in use, and leaked the new one.
+- Fixed: returning a vector read out of another (`MutexCell<Vec<T>>::get()` inside a `match`) freed it on return natively.
+- Fixed: a `Frozen` value bound by `if let Some(v)` and read through `v.get()` leaked natively.
+- Fixed: `gos test`, `gos run --watch`, and the tier comparison of `gos test` ignored `--features` and `--no-default-features` on the VM.
+- Fixed: registering a `sql::register_native` driver again under the same name leaked the old one natively, about 320 objects each time.
+- Fixed: a block that only binds a value holding a `Frozen` (an unused `sync::Pool`) leaked what the `Frozen` held natively.
+- Fixed: a generic struct such as `sync::Pool<T>` returned in a `Result` or an `Option` (`Ok(sync::Pool::new())`) leaked its contents natively on every call.
+- Fixed: each `fs::OpenOptions` setter (`.read(true)`, `.append(true)`) leaked the options natively.
+
+
 ## 0.92.0 - Frozen values, copy-on-write maps and sets, faster copies, and middleware chains
 
 - New `Frozen<T>` shares one read-only value. `Frozen::new(v)` makes one. Copying it costs one count, never a copy of the value. Read fields and call `&self` methods directly; `.get()` copies the value out. Writing through one is `GT0159`.

@@ -1693,12 +1693,14 @@ impl<'a> Builder<'a> {
                 | gossamer_types::TyKind::Array { .. }
         );
         // A one-slot struct is boxed like any other aggregate, so its box owns
-        // its heap field the same way.
+        // its heap field the same way, and the carrier owns the box: the copy
+        // meta is what makes the drop pass give the box back.
         if aggregate_payload
             && self.type_slot_bytes(payload_ty) == 8
             && !self.is_result_or_option_adt(payload_ty)
             && !self.tcx.is_inline_enum_ty(payload_ty)
         {
+            let _ = self.ensure_aggr_copy_meta(payload_ty);
             let _ = self.ensure_aggr_struct_meta(payload_ty);
         }
         // A 128-bit payload is boxed the same way, into a copy with no

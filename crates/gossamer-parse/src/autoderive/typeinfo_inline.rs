@@ -6,6 +6,7 @@
 #[must_use]
 pub fn synthesize_type_info(parsed: &SourceFile) -> String {
     let index = ProgramIndex::build(parsed);
+    let reflects_param = reflects_type_param(parsed);
     let mut out = String::new();
     let mut emitted: HashSet<String> = HashSet::new();
     let mut emit = |out: &mut String, name: String, entries: &[(String, String)]| {
@@ -29,6 +30,12 @@ pub fn synthesize_type_info(parsed: &SourceFile) -> String {
         let mut id = module_segments(&module);
         id.push(name.clone());
         emit(&mut out, reflect_fn_name(&id, &[]), &entries);
+    }
+    if reflects_param {
+        out.push_str(&format!(
+            "fn {}<T>() -> Vec<(String, String)> {{ panic(\"typeInfo: no concrete type reached this call\") }}\n",
+            gossamer_ast::common::TYPE_INFO_PARAM_FN,
+        ));
     }
     // A generic type reflects per instantiation: `typeInfo::<W<i64>>()`
     // describes the fields `W<i64>` actually has. Each spelling the source
@@ -266,6 +273,8 @@ pub fn rewrite_type_info_calls(sf: &mut SourceFile) {
     struct Rewriter<'a> {
         index: &'a ProgramIndex,
         module: &'a [String],
+        /// The type parameters the item declares, its own and its methods'.
+        params: HashSet<String>,
     }
     impl VisitorMut for Rewriter<'_> {
         fn visit_expr(&mut self, expr: &mut Expr) {
@@ -285,6 +294,22 @@ pub fn rewrite_type_info_calls(sf: &mut SourceFile) {
                 })
                 .collect();
             let segments: Vec<String> = tp.segments.iter().map(|s| s.name.name.clone()).collect();
+            // A type parameter is known only per instantiation: the call stays
+            // generic, and each tier's copy for a concrete type calls that
+            // type's reflection.
+            if let [name] = segments.as_slice()
+                && type_seg.generics.is_empty()
+                && self.params.contains(name)
+                && self.index.resolve_type(self.module, &segments).is_none()
+            {
+                let ExprKind::Call { callee, .. } = &mut expr.kind else {
+                    return;
+                };
+                if let ExprKind::Path(path) = &mut callee.kind {
+                    path.segments[0].name.name = gossamer_ast::common::TYPE_INFO_PARAM_FN.to_string();
+                }
+                return;
+            }
             let target = match self.index.resolve_type(self.module, &segments) {
                 Some(id) => reflect_fn_name(&id, &args),
                 None => reflect_fn_name(std::slice::from_ref(&type_seg.name.name), &args),
@@ -305,9 +330,78 @@ pub fn rewrite_type_info_calls(sf: &mut SourceFile) {
         Rewriter {
             index: &index,
             module,
+            params: declared_type_params(item),
         }
         .visit_item(item);
     });
+}
+
+/// Whether a `typeInfo::<T>()` in `parsed` reflects a type parameter of the
+/// item it is written in.
+fn reflects_type_param(parsed: &SourceFile) -> bool {
+    use gossamer_ast::Visitor;
+    use gossamer_ast::expr::Expr;
+    use gossamer_ast::visitor::walk_expr;
+
+    struct Finder {
+        params: HashSet<String>,
+        found: bool,
+    }
+    impl Visitor for Finder {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Some(tp) = typeinfo_call_type(expr)
+                && let [seg] = tp.segments.as_slice()
+                && seg.generics.is_empty()
+                && self.params.contains(&seg.name.name)
+            {
+                self.found = true;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut found = false;
+    for_each_item(&parsed.items, &mut Vec::new(), &mut |_, item| {
+        if found {
+            return;
+        }
+        let mut finder = Finder {
+            params: declared_type_params(item),
+            found: false,
+        };
+        finder.visit_item(item);
+        found = finder.found;
+    });
+    found
+}
+
+/// Every type parameter `item` declares: a function's, a struct's or an
+/// impl's, and those of the methods in its body.
+fn declared_type_params(item: &Item) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut add = |generics: &gossamer_ast::Generics| {
+        out.extend(param_names(generics));
+    };
+    let methods: &[gossamer_ast::ImplItem] = match &item.kind {
+        ItemKind::Fn(decl) => {
+            add(&decl.generics);
+            &[]
+        }
+        ItemKind::Struct(decl) => {
+            add(&decl.generics);
+            &decl.items
+        }
+        ItemKind::Impl(decl) => {
+            add(&decl.generics);
+            &decl.items
+        }
+        _ => &[],
+    };
+    for method in methods {
+        if let gossamer_ast::ImplItem::Fn(decl) = method {
+            add(&decl.generics);
+        }
+    }
+    out
 }
 
 /// Hands out fresh node ids for cloned `inline for` bodies. The resolver
@@ -387,10 +481,10 @@ impl gossamer_ast::VisitorMut for TypeInfoLoopExpander<'_> {
         // clones the body.
         gossamer_ast::visitor::walk_expr_mut(self, e);
         let ExprKind::For {
+            label,
             pattern,
             iter,
             body,
-            ..
         } = &e.kind
         else {
             return;
@@ -409,7 +503,8 @@ impl gossamer_ast::VisitorMut for TypeInfoLoopExpander<'_> {
         else {
             return;
         };
-        let block = unroll_typeinfo_loop(pattern, body, fields, self.ids);
+        let own = label.as_ref().map(|l| l.name.clone());
+        let block = unroll_typeinfo_loop(pattern, body, own.as_deref(), fields, self.ids);
         e.kind = ExprKind::Block(block);
     }
 }
@@ -417,14 +512,32 @@ impl gossamer_ast::VisitorMut for TypeInfoLoopExpander<'_> {
 /// Unrolls one field loop body across `fields`, returning the straight-line
 /// block. Each field's copy is scoped in its own nested block so any `let`
 /// bindings the body introduces do not collide across iterations.
+///
+/// A body that leaves the loop early keeps its meaning: each field's copy
+/// runs inside a labelled `loop` that ends after one pass, which `continue`
+/// leaves for the next field, and the copies run inside another, which
+/// `break` leaves for good.
 fn unroll_typeinfo_loop(
     pattern: &gossamer_ast::pattern::Pattern,
     body: &gossamer_ast::expr::Expr,
+    own_label: Option<&str>,
     fields: &[(String, String)],
     ids: &mut InlineForIds,
 ) -> gossamer_ast::expr::Block {
-    use gossamer_ast::expr::Block;
-    use gossamer_ast::stmt::{Stmt, StmtKind};
+    use gossamer_ast::expr::Label;
+    let serial = ids.next;
+    let next = Label::new(format!("__gos_field_next_{serial}"));
+    let out = Label::new(format!("__gos_field_out_{serial}"));
+    let mut exits = LoopExits {
+        own: own_label,
+        next: &next,
+        out: &out,
+        depth: 0,
+        rewrote: false,
+    };
+    let mut body = body.clone();
+    exits.visit_expr(&mut body);
+    let leaves_early = exits.rewrote;
     let mut stmts = Vec::with_capacity(fields.len());
     for (fname, ftype) in fields {
         let mut binds: HashMap<String, String> = HashMap::new();
@@ -434,22 +547,118 @@ fn unroll_typeinfo_loop(
         subst.visit_expr(&mut clone);
         let mut renum = InlineForRenum { ids };
         renum.visit_expr(&mut clone);
-        let span = clone.span;
-        let id = ids.id();
-        stmts.push(Stmt::new(
-            id,
-            span,
-            StmtKind::Expr {
-                expr: Box::new(clone),
-                has_semi: true,
-            },
-        ));
+        let copy = if leaves_early { once_loop(clone, &next, ids) } else { clone };
+        stmts.push(expr_stmt(copy, ids));
     }
-    Block {
+    let block = synthetic_block(stmts);
+    if !leaves_early {
+        return block;
+    }
+    let span = body.span;
+    let whole = gossamer_ast::expr::Expr::new(ids.id(), span, gossamer_ast::expr::ExprKind::Block(block));
+    synthetic_block(vec![expr_stmt(once_loop(whole, &out, ids), ids)])
+}
+
+fn synthetic_block(stmts: Vec<gossamer_ast::stmt::Stmt>) -> gossamer_ast::expr::Block {
+    gossamer_ast::expr::Block {
         stmts,
         tail: None,
         synthetic: true,
         kind: gossamer_ast::BlockKind::Plain,
+    }
+}
+
+fn expr_stmt(expr: gossamer_ast::expr::Expr, ids: &mut InlineForIds) -> gossamer_ast::stmt::Stmt {
+    use gossamer_ast::stmt::{Stmt, StmtKind};
+    let span = expr.span;
+    Stmt::new(
+        ids.id(),
+        span,
+        StmtKind::Expr {
+            expr: Box::new(expr),
+            has_semi: true,
+        },
+    )
+}
+
+/// `'label: loop { body; break 'label }`: `body` run once, which a
+/// `break 'label` inside it ends early.
+fn once_loop(
+    body: gossamer_ast::expr::Expr,
+    label: &gossamer_ast::expr::Label,
+    ids: &mut InlineForIds,
+) -> gossamer_ast::expr::Expr {
+    use gossamer_ast::expr::{Expr, ExprKind};
+    let span = body.span;
+    let leave = Expr::new(
+        ids.id(),
+        span,
+        ExprKind::Break {
+            label: Some(label.clone()),
+            value: None,
+        },
+    );
+    let stmts = vec![expr_stmt(body, ids), expr_stmt(leave, ids)];
+    let inner = Expr::new(ids.id(), span, ExprKind::Block(synthetic_block(stmts)));
+    Expr::new(
+        ids.id(),
+        span,
+        ExprKind::Loop {
+            label: Some(label.clone()),
+            body: Box::new(inner),
+        },
+    )
+}
+
+/// Points the `continue` and `break` that act on an unrolled field loop at
+/// the labelled loops its copies run in: those written bare outside any
+/// nested loop, and those naming the field loop's own label. A closure's body
+/// is left alone, since no `break` crosses into it.
+struct LoopExits<'a> {
+    own: Option<&'a str>,
+    next: &'a gossamer_ast::expr::Label,
+    out: &'a gossamer_ast::expr::Label,
+    depth: usize,
+    rewrote: bool,
+}
+
+impl LoopExits<'_> {
+    fn targets(&self, label: Option<&gossamer_ast::expr::Label>) -> bool {
+        match label {
+            None => self.depth == 0,
+            Some(l) => self.own == Some(l.name.as_str()),
+        }
+    }
+}
+
+impl gossamer_ast::VisitorMut for LoopExits<'_> {
+    fn visit_expr(&mut self, e: &mut gossamer_ast::expr::Expr) {
+        use gossamer_ast::expr::ExprKind;
+        match &mut e.kind {
+            ExprKind::Closure { .. } => {}
+            ExprKind::Loop { .. } | ExprKind::While { .. } | ExprKind::For { .. } => {
+                self.depth += 1;
+                gossamer_ast::visitor::walk_expr_mut(self, e);
+                self.depth -= 1;
+            }
+            ExprKind::Continue { label } => {
+                if self.targets(label.as_ref()) {
+                    e.kind = ExprKind::Break {
+                        label: Some(self.next.clone()),
+                        value: None,
+                    };
+                    self.rewrote = true;
+                }
+            }
+            ExprKind::Break { label, value } => {
+                if value.is_none() && self.targets(label.as_ref()) {
+                    *label = Some(self.out.clone());
+                    self.rewrote = true;
+                }
+                gossamer_ast::visitor::walk_expr_mut(self, e);
+            }
+            _ => gossamer_ast::visitor::walk_expr_mut(self, e),
+        }
     }
 }
 
@@ -625,6 +834,7 @@ pub fn specialize_inline_for_generics(sf: &mut SourceFile) {
     if templates.is_empty() {
         return;
     }
+    let required = required_type_args(&sf.items, &index, &templates);
     // A template's own body is rewritten in each of its copies, where its
     // type parameter is concrete, never in the generic itself.
     let mut sites = TemplateSites::default();
@@ -636,6 +846,7 @@ pub fn specialize_inline_for_generics(sf: &mut SourceFile) {
         let mut rewriter = TemplateCallRewriter {
             index: &index,
             templates: &templates,
+            required: &required,
             module,
             sites: &mut sites,
         };
@@ -645,7 +856,7 @@ pub fn specialize_inline_for_generics(sf: &mut SourceFile) {
     let mut ids = InlineForIds {
         next: sf.next_node_id,
     };
-    make_template_copies(sf, &index, &templates, &mut sites, &mut ids);
+    make_template_copies(sf, &index, &templates, &required, &mut sites, &mut ids);
     for id in &sites.aliased {
         let (spelling, dependency) = index.root_spelling(id);
         let segments = spelling
@@ -701,6 +912,7 @@ fn make_template_copies(
     sf: &mut SourceFile,
     index: &ProgramIndex,
     templates: &HashMap<Vec<String>, Vec<String>>,
+    required: &HashMap<Vec<String>, usize>,
     sites: &mut TemplateSites,
     ids: &mut InlineForIds,
 ) {
@@ -738,6 +950,7 @@ fn make_template_copies(
         let mut rewriter = TemplateCallRewriter {
             index,
             templates,
+            required,
             module: home,
             sites,
         };
@@ -909,6 +1122,42 @@ fn collect_reflecting_templates(
     }
 }
 
+/// How many leading type parameters a call of each template must name: up to
+/// and including the last one its body reflects on, directly or through
+/// another template's turbofish. The parameters after it stay generic in the
+/// copy and are inferred at the call like any generic's.
+fn required_type_args(
+    items: &[Item],
+    index: &ProgramIndex,
+    templates: &HashMap<Vec<String>, Vec<String>>,
+) -> HashMap<Vec<String>, usize> {
+    use gossamer_ast::Visitor;
+    let mut candidates = Vec::new();
+    collect_type_generic_fns(items, &mut Vec::new(), &mut candidates);
+    let mut out = HashMap::new();
+    for (path, module, params, body) in &candidates {
+        if !templates.contains_key(path) {
+            continue;
+        }
+        let reflected = params.iter().enumerate().filter_map(|(i, param)| {
+            let one = std::slice::from_ref(param);
+            let mut direct = TemplateProbe { params: one, found: false };
+            direct.visit_expr(body);
+            let mut through = TemplateCallProbe {
+                index,
+                templates,
+                module,
+                params: one,
+                found: false,
+            };
+            through.visit_expr(body);
+            (direct.found || through.found).then_some(i + 1)
+        });
+        out.insert(path.clone(), reflected.max().unwrap_or(params.len()));
+    }
+    out
+}
+
 /// A generic free function a call site may specialize: its absolute path,
 /// its module, its type parameters in order, and its body.
 type TypeGenericFn<'a> = (Vec<String>, Vec<String>, Vec<String>, &'a gossamer_ast::expr::Expr);
@@ -979,12 +1228,45 @@ impl gossamer_ast::Visitor for TemplateProbe<'_> {
             return;
         }
         let params: Vec<&str> = self.params.iter().map(String::as_str).collect();
-        let reflects = typeinfo_call_type(e).is_some_and(|tp| {
-            matches!(tp.segments.as_slice(), [seg] if params.contains(&seg.name.name.as_str()) && seg.generics.is_empty())
-        });
+        // A loop over a type parameter's fields unrolls while parsing, so it
+        // needs a copy per concrete type. A plain `typeInfo::<T>()` value
+        // reflects per instantiation on every tier and needs none.
+        let reflects_param = |expr: &gossamer_ast::expr::Expr| {
+            typeinfo_call_type(expr).is_some_and(|tp| {
+                matches!(tp.segments.as_slice(), [seg] if params.contains(&seg.name.name.as_str()) && seg.generics.is_empty())
+            })
+        };
+        // `codegen(..)` runs while compiling, so what it reads of the type
+        // must be known then too.
+        let in_codegen = matches!(&e.kind, gossamer_ast::expr::ExprKind::Call { callee, args }
+            if matches!(&callee.kind, gossamer_ast::expr::ExprKind::Path(p)
+                if p.segments.last().is_some_and(|s| matches!(s.name.name.as_str(), "codegen" | "__gos_codegen")))
+                && args.iter().any(|arg| {
+                    let mut probe = ParamReflectionProbe { reflects: &reflects_param, found: false };
+                    gossamer_ast::Visitor::visit_expr(&mut probe, arg);
+                    probe.found
+                }));
+        let reflects = in_codegen
+            || matches!(&e.kind, gossamer_ast::expr::ExprKind::For { iter, .. } if reflects_param(iter));
         let codes = serde_turbofish_type(e)
             .is_some_and(|ty| mentioned_type_param(ty, &params).is_some());
         if reflects || codes {
+            self.found = true;
+            return;
+        }
+        gossamer_ast::visitor::walk_expr(self, e);
+    }
+}
+
+/// Finds an expression `reflects` accepts anywhere below the one visited.
+struct ParamReflectionProbe<'a> {
+    reflects: &'a dyn Fn(&gossamer_ast::expr::Expr) -> bool,
+    found: bool,
+}
+
+impl gossamer_ast::Visitor for ParamReflectionProbe<'_> {
+    fn visit_expr(&mut self, e: &gossamer_ast::expr::Expr) {
+        if self.found || (self.reflects)(e) {
             self.found = true;
             return;
         }
@@ -1100,6 +1382,8 @@ struct TemplateSites {
 struct TemplateCallRewriter<'a> {
     index: &'a ProgramIndex,
     templates: &'a HashMap<Vec<String>, Vec<String>>,
+    /// The leading type parameters each template's calls must name.
+    required: &'a HashMap<Vec<String>, usize>,
     module: &'a [String],
     sites: &'a mut TemplateSites,
 }
@@ -1133,9 +1417,17 @@ impl gossamer_ast::VisitorMut for TemplateCallRewriter<'_> {
             ));
             return;
         }
-        // A turbofish names every type parameter, in order; one that names
-        // fewer, or a const, is left for the checker to report.
-        if last.generics.len() != self.templates[&template].len() {
+        // A turbofish names the type parameters in order, at least up to
+        // the last one the template reflects on; the rest stay generic in the
+        // copy. One that names too few, too many, or a const is left for the
+        // checker to report.
+        let given = last.generics.len();
+        let needed = self
+            .required
+            .get(&template)
+            .copied()
+            .unwrap_or(self.templates[&template].len());
+        if given < needed || given > self.templates[&template].len() {
             return;
         }
         let Some(args) = last
@@ -1231,9 +1523,37 @@ fn specialize_template(
     use gossamer_ast::{FnParam, Ident, VisitorMut};
     let mut copy = decl.clone();
     copy.name = Ident::new(copy_name);
-    copy.generics = Generics { params: Vec::new() };
+    // The parameters the call named are substituted; the ones it left out
+    // stay generic, with their bounds, for the call to infer.
+    copy.generics = Generics {
+        params: decl
+            .generics
+            .params
+            .iter()
+            .filter(|param| match param {
+                gossamer_ast::GenericParam::Type { name, .. } => {
+                    !substitutions.iter().any(|(substituted, _)| *substituted == name.name)
+                }
+                _ => true,
+            })
+            .cloned()
+            .collect(),
+    };
 
     let mut sub = SubstTypeParam { substitutions };
+    for param in &mut copy.generics.params {
+        if let gossamer_ast::GenericParam::Type { bounds, .. } = param {
+            for bound in bounds {
+                sub.visit_type_path(&mut bound.path);
+            }
+        }
+    }
+    for predicate in &mut copy.where_clause.predicates {
+        sub.visit_type(&mut predicate.bounded);
+        for bound in &mut predicate.bounds {
+            sub.visit_type_path(&mut bound.path);
+        }
+    }
     for p in &mut copy.params {
         if let FnParam::Typed { ty, .. } = p {
             sub.visit_type(ty);
@@ -1290,6 +1610,52 @@ impl gossamer_ast::VisitorMut for SubstTypeParam<'_> {
         {
             ty.kind = replacement.kind.clone();
         }
+    }
+
+    // A body names its parameter in expressions too: `T::default()`,
+    // `T::new(..)`, `T { .. }`. Each such path starts at the type the copy
+    // is made for.
+    fn visit_expr(&mut self, e: &mut gossamer_ast::expr::Expr) {
+        use gossamer_ast::expr::ExprKind;
+        gossamer_ast::visitor::walk_expr_mut(self, e);
+        match &mut e.kind {
+            ExprKind::Path(path) if path.segments.len() > 1 => self.substitute_path(path),
+            ExprKind::Struct { path, .. } => self.substitute_path(path),
+            _ => {}
+        }
+    }
+}
+
+impl SubstTypeParam<'_> {
+    /// Replaces a leading parameter segment of `path` with the segments of
+    /// the path type it stands for, its type arguments written as a
+    /// turbofish. A parameter standing for a type that is not a path
+    /// (a tuple, an array) has no expression spelling and is left for the
+    /// resolver to report.
+    fn substitute_path(&self, path: &mut gossamer_ast::expr::PathExpr) {
+        use gossamer_ast::expr::PathSegment;
+        use gossamer_ast::ty::TypeKind;
+        let Some(first) = path.segments.first() else {
+            return;
+        };
+        if !first.generics.is_empty() {
+            return;
+        }
+        let Some((_, replacement)) = self
+            .substitutions
+            .iter()
+            .find(|(param, _)| *param == first.name.name)
+        else {
+            return;
+        };
+        let TypeKind::Path(tp) = &replacement.kind else {
+            return;
+        };
+        let lead = tp.segments.iter().map(|seg| PathSegment {
+            name: seg.name.clone(),
+            generics: seg.generics.clone(),
+        });
+        path.segments = lead.chain(path.segments.drain(1..)).collect();
     }
 }
 

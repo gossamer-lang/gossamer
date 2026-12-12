@@ -1,0 +1,100 @@
+// A token many goroutines share through a select.
+//
+//     select {
+//         Some(answer) = mailbox.rx.recv() => return answer
+//         Some(token) = self.idle_rx.recv() => self.lead(token)
+//     }
+//
+// Each caller queues a request, then waits on its own mailbox and on the
+// channel that keeps one shared token. The caller that gets the token replies
+// to every queued request and sends the token back. That send wakes one
+// waiting caller. If the woken caller's select takes its mailbox instead, the
+// token is still in its channel, so another waiting caller must be woken for
+// it. Every caller finishes on every tier.
+
+use std::sync
+
+struct Request {
+    n: i64
+    reply: sync::Sender<i64>
+}
+
+struct Shared {
+    idle_tx: sync::Sender<i64>
+    idle_rx: sync::Receiver<i64>
+    queue_tx: sync::Sender<Request>
+    queue_rx: sync::Receiver<Request>
+}
+
+struct Mailbox {
+    tx: sync::Sender<i64>
+    rx: sync::Receiver<i64>
+}
+
+fn mailbox() -> Mailbox {
+    let tx, rx = sync::channel_unbounded()
+    Mailbox { tx, rx }
+}
+
+fn share() -> Shared {
+    let idle_tx, idle_rx = sync::channel_unbounded()
+    idle_tx.send(7)
+    let queue_tx, queue_rx = sync::channel_unbounded()
+    Shared { idle_tx, idle_rx, queue_tx, queue_rx }
+}
+
+impl Shared {
+    fn run(&self, n: i64, mailbox: Mailbox) -> i64 {
+        self.queue_tx.send(Request { n, reply: mailbox.tx })
+        loop {
+            select {
+                Some(answer) = mailbox.rx.recv() => return answer
+                Some(token) = self.idle_rx.recv() => self.lead(token)
+            }
+        }
+    }
+
+    fn lead(&self, token: i64) {
+        let mut batch: Vec<Request> = #[]
+        while let Some(r) = self.queue_rx.try_recv() {
+            batch.push(r)
+        }
+        for r in batch {
+            r.reply.send(r.n * token)
+        }
+        self.idle_tx.send(token)
+    }
+}
+
+fn round(shared: Shared) -> i64 {
+    let mut wrong = 0
+    let _ = cohort {
+        let mut tasks = #[]
+        for id in 1..=16 {
+            tasks.push(spawn(|| -> i64 {
+                let mb = mailbox()
+                let mut bad = 0
+                for _ in 0..50 {
+                    if shared.run(id, mb) != id * 7 { bad += 1 }
+                }
+                bad
+            }))
+        }
+        for t in tasks {
+            match t.join() {
+                Ok(b) => wrong += b
+                Err(_) => wrong += 1000
+            }
+        }
+    }
+    wrong
+}
+
+fn main() {
+    let shared = share()
+    let mut wrong = 0
+    for _ in 0..200 {
+        wrong += round(shared)
+    }
+    println(f"200 rounds, {wrong} wrong answers")
+}

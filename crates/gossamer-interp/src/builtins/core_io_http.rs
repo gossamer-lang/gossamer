@@ -1462,6 +1462,9 @@ fn value_to_response(value: &Value) -> Option<http_std::Response> {
     let mut content_type = String::new();
     let mut header_pairs: Vec<(String, String)> = Vec::new();
     let mut stream_slot = None;
+    let has_raw_bytes = fields
+        .iter()
+        .any(|(ident, v)| *ident == "raw_bytes" && matches!(v, Value::Array(_) | Value::IntArray(_)));
     for (ident, v) in fields {
         match *ident {
             "__stream_handle" => {
@@ -1479,7 +1482,10 @@ fn value_to_response(value: &Value) -> Option<http_std::Response> {
                     _ => 200,
                 };
             }
-            "body" => body = v.bytes_or_empty(),
+            // `raw_bytes` holds the body whole, text or not; `body` is its
+            // text, which loses bytes that are no UTF-8.
+            "body" if !has_raw_bytes => body = v.bytes_or_empty(),
+            "raw_bytes" => body = v.bytes_or_empty(),
             "content_type" => {
                 if let Value::String(s) = v {
                     content_type.clear();

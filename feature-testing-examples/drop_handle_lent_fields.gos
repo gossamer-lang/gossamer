@@ -1,0 +1,63 @@
+// A call that writes through fields of shared handles (types with `impl
+// Drop`) lends each place it writes: a method's receiver and every `&mut`
+// argument reach the record the handle shares, nested handles included.
+
+struct Inner {
+    m: Map<String, i64>
+    xs: Vec<i64>
+}
+
+struct Folder {
+    eng: Inner
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {}
+}
+
+struct Plan {
+    k: i64
+}
+
+impl Plan {
+    fn run(&mut self, eng: &mut Inner) -> i64 {
+        eng.xs.push(self.k)
+        self.k += 1
+        eng.m.len() * 100 + eng.xs.len() * 10 + self.k
+    }
+}
+
+struct Link {
+    folder: Folder
+    plans: Vec<Plan> = #[]
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {}
+}
+
+impl Plan {
+    fn absorb(&mut self, other: &mut Plan) {
+        self.k += other.k
+        other.k = 0
+    }
+}
+
+fn with(l: &mut Link, f: Fn(&mut Link) -> i64) -> i64 { f(l) }
+
+fn grow(a: &mut Vec<i64>, b: &mut Vec<Plan>) {
+    a.push(a.len())
+    b.push(Plan { k: 50 })
+}
+
+fn main() {
+    let mut link = Link { folder: Folder { eng: Inner { m: { "a": 1 }, xs: #[1, 2] } } }
+    link.plans.push(Plan { k: 3 })
+    println(link.plans[0].run(&mut link.folder.eng))
+    println(link.plans[0].run(&mut link.folder.eng))
+    println(with(&mut link, |l| l.plans[0].run(&mut l.folder.eng)))
+    grow(&mut link.folder.eng.xs, &mut link.plans)
+    println(f"{link.folder.eng.xs} {link.plans.len()} {link.plans[0].k}")
+    link.plans[0].absorb(&mut link.plans[1])
+    println(f"{link.plans[0].k} {link.plans[1].k}")
+}

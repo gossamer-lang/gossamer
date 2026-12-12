@@ -281,6 +281,11 @@ pub struct GosMap {
     /// Whether that comparator takes its keys by address (an aggregate) or by
     /// value (a one-word key).
     user_cmp_by_address: std::sync::atomic::AtomicBool,
+    /// Whether the keys hold a value of a type with `impl Drop`. Such a key
+    /// cannot be rebuilt from its content, so the map stores the key's own
+    /// slots, keeps a reference to each counted word, and orders the slots by
+    /// their content.
+    held_keys: std::sync::atomic::AtomicBool,
     /// Owners beyond the first: a closure environment sharing the map with
     /// the frame that built it. The table is freed when the last one lets go.
     extra_holders: AtomicU32,
@@ -302,7 +307,7 @@ impl GosMap {
     /// Whether this map's aggregate keys are stored as the slots a user
     /// comparator reads rather than as their content encoding.
     fn keys_are_slots(&self) -> bool {
-        self.user_cmp().is_some()
+        self.user_cmp().is_some() || self.held_keys.load(Ordering::Acquire)
     }
 
     /// The order a table keyed by stored words takes, or `None` for a hashed
@@ -332,6 +337,9 @@ impl GosMap {
     fn skey_order(&self, desc: &[u8]) -> Option<TableOrder> {
         if let Some(cmp) = self.user_cmp() {
             return Some(TableOrder::User(cmp));
+        }
+        if desc_holds_drop_values(desc) {
+            return Some(TableOrder::Held(desc.into()));
         }
         (self.ordered.load(Ordering::Acquire) != MAP_HASHED).then(|| TableOrder::Skey(desc.into()))
     }
@@ -801,6 +809,7 @@ pub extern "C" fn gos_rt_map_new(_key_bytes: u32, _val_bytes: u32) -> *mut GosMa
             ordered: AtomicU8::new(MAP_HASHED),
             user_cmp: std::sync::atomic::AtomicUsize::new(0),
             user_cmp_by_address: std::sync::atomic::AtomicBool::new(false),
+            held_keys: std::sync::atomic::AtomicBool::new(false),
             extra_holders: AtomicU32::new(0),
         })
     })
@@ -843,6 +852,7 @@ pub extern "C-unwind" fn gos_rt_map_new_with_capacity(
             ordered: AtomicU8::new(MAP_HASHED),
             user_cmp: std::sync::atomic::AtomicUsize::new(0),
             user_cmp_by_address: std::sync::atomic::AtomicBool::new(false),
+            held_keys: std::sync::atomic::AtomicBool::new(false),
             extra_holders: AtomicU32::new(0),
         })
     })
@@ -881,6 +891,7 @@ pub extern "C-unwind" fn gos_rt_map_new_with_capacity_typed(
             ordered: AtomicU8::new(MAP_HASHED),
             user_cmp: std::sync::atomic::AtomicUsize::new(0),
             user_cmp_by_address: std::sync::atomic::AtomicBool::new(false),
+            held_keys: std::sync::atomic::AtomicBool::new(false),
             extra_holders: AtomicU32::new(0),
         })
     })
@@ -1214,9 +1225,11 @@ unsafe fn encode_skey(key: *const u8, desc: &[u8], out: &mut Vec<u8>) -> Option<
         // SAFETY: `off` is below the descriptor's slot count times eight, inside the key's slots.
         let slot = unsafe { key.add(off) };
         match c {
+            // An `R` slot is the node holding a record, keyed by the record's
+            // content as a `B` slot's payload is.
             // An `N` slot is an `Option` held in one word: null for `None`,
             // keyed by presence and content as a `B` slot is.
-            b'B' | b'N' => {
+            b'B' | b'N' | b'R' => {
                 let inner = boxed.next()?;
                 // SAFETY: `slot` addresses one 8-byte slot of the key.
                 let raw = unsafe { crate::c_abi::vec::slot_read_word(slot) }.expose_provenance();
@@ -1346,6 +1359,16 @@ unsafe fn encode_skey(key: *const u8, desc: &[u8], out: &mut Vec<u8>) -> Option<
 /// reads for a map ordered by one, and the content encoding that hashes and
 /// compares by value otherwise.
 unsafe fn skey_bytes(m: *const GosMap, key: *const u8, desc: *const c_char) -> Option<Vec<u8>> {
+    if !m.is_null() && !desc.is_null() {
+        // SAFETY: `desc` is non-null (checked above) and a live descriptor string (this
+        // `unsafe fn`'s caller).
+        let desc = unsafe { crate::c_abi::gos_str_arg_bytes(desc) };
+        if desc_holds_drop_values(desc) {
+            // SAFETY: `m` is non-null (checked above) and a live `Map` (this `unsafe fn`'s
+            // caller).
+            unsafe { &*m }.held_keys.store(true, Ordering::Release);
+        }
+    }
     // SAFETY: `m` is non-null (checked first) and, per this `unsafe fn`'s caller, a live `Map`.
     if !m.is_null() && unsafe { &*m }.keys_are_slots() {
         if key.is_null() || desc.is_null() {
@@ -1373,6 +1396,25 @@ unsafe fn ekey_bytes(m: *const GosMap, node: *mut u8, desc: *const i64) -> Optio
     // SAFETY: this `unsafe fn`'s caller passes `node` and `desc` as a live enum node and its
     // descriptor.
     unsafe { enum_canonical_bytes(node, desc) }
+}
+
+/// Whether keys under `desc` hold a value of a type with `impl Drop` (an `R`
+/// slot), which a map keeps as the key's own slots.
+pub(crate) fn desc_holds_drop_values(desc: &[u8]) -> bool {
+    crate::c_abi::slot_key::desc_slots(desc).contains(&b'R')
+}
+
+/// Orders two keys stored as their own slots by their content under `desc`,
+/// as the canonical encodings of the two compare.
+pub(crate) fn held_key_cmp(a: &[u8], b: &[u8], desc: &[u8]) -> std::cmp::Ordering {
+    let encode = |slots: &[u8]| {
+        let mut out = Vec::with_capacity(slots.len());
+        // SAFETY: a held key's slots are live words laid out as `desc` describes, each `R`
+        // slot a node holding its record.
+        let _ = unsafe { encode_skey(slots.as_ptr(), desc, &mut out) };
+        out
+    };
+    skey_order_cmp(&encode(a), &encode(b), desc)
 }
 
 unsafe fn build_skey(key: *const u8, desc: *const c_char) -> Option<Vec<u8>> {
@@ -1417,6 +1459,12 @@ pub(crate) unsafe fn consume_moved_skey(key: *const u8, desc: *const c_char) {
             // SAFETY: `index * 8` is inside the key's slots, one per descriptor character.
             unsafe { crate::c_abi::vec::slot_read_word(key.add(index * 8)) }.expose_provenance();
         match kind {
+            b'R' => {
+                let node: *mut u8 = std::ptr::with_exposed_provenance_mut(raw);
+                // SAFETY: an `R` slot holds null or a counted node, and the moved
+                // key's share of it is this call's to give back.
+                unsafe { crate::c_abi::rc::gos_rt_rc_release(node) };
+            }
             b'B' | b'N' => {
                 let payload: *mut u8 = std::ptr::with_exposed_provenance_mut(raw);
                 // A `B` slot holds null or a payload word; the blob it names
@@ -3849,6 +3897,7 @@ pub unsafe extern "C" fn gos_rt_map_clone(src: *const GosMap) -> *mut GosMap {
             user_cmp_by_address: std::sync::atomic::AtomicBool::new(
                 source.user_cmp_by_address.load(Ordering::Acquire),
             ),
+            held_keys: std::sync::atomic::AtomicBool::new(source.held_keys.load(Ordering::Acquire)),
             extra_holders: AtomicU32::new(0),
         })
     })
@@ -4702,6 +4751,7 @@ pub unsafe extern "C" fn gos_rt_map_window(
             user_cmp_by_address: std::sync::atomic::AtomicBool::new(
                 map.user_cmp_by_address.load(Ordering::Acquire),
             ),
+            held_keys: std::sync::atomic::AtomicBool::new(map.held_keys.load(Ordering::Acquire)),
             extra_holders: AtomicU32::new(0),
         })
     })
@@ -4856,12 +4906,7 @@ unsafe fn map_values_carrier_ordered(m: *const GosMap, order: KeyOrder) -> *mut 
         unsafe {
             crate::c_abi::vec::vec_own_slot_children(
                 out,
-                Box::new([crate::c_abi::vec::VecSlotChild {
-                    gate: 0,
-                    disc_word: 0,
-                    word: 1,
-                    kind: child_kind,
-                }]),
+                &[crate::c_abi::vec::VecSlotChild::new(0, 0, 1, child_kind)],
             );
         }
     }
@@ -5431,23 +5476,24 @@ pub unsafe extern "C" fn gos_rt_map_keys_skey(m: *const GosMap) -> *mut GosVec {
         // String and sequence slots hold a freshly allocated c-string or vec
         // the snapshot owns, so record where they sit for `gos_rt_vec_free` to
         // release them.
-        let string_slots: Vec<i64> = crate::c_abi::slot_key::desc_slots(desc)
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| match *c {
-                b'S' => Some([-1, 0, i as i64, i64::from(vec_elem_kind::STRING)]),
-                b'V' | b'E' => Some([-1, 0, i as i64, i64::from(vec_elem_kind::VEC)]),
-                b'B' | b'N' => Some([-1, 0, i as i64, i64::from(vec_elem_kind::RC_NODE)]),
-                _ => None,
-            })
-            .flatten()
-            .collect();
+        let string_slots: Vec<crate::c_abi::vec::VecSlotChild> =
+            crate::c_abi::slot_key::desc_slots(desc)
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| {
+                    let kind = match *c {
+                        b'S' => vec_elem_kind::STRING,
+                        b'V' | b'E' => vec_elem_kind::VEC,
+                        b'B' | b'N' | b'R' => vec_elem_kind::RC_NODE,
+                        _ => return None,
+                    };
+                    Some(crate::c_abi::vec::VecSlotChild::new(-1, 0, i, kind))
+                })
+                .collect();
         if !string_slots.is_empty() {
-            let mut meta = Vec::with_capacity(string_slots.len() + 1);
-            meta.push((string_slots.len() / 4) as i64);
-            meta.extend_from_slice(&string_slots);
-            // SAFETY: `out` is the live vec made above, and `meta` its slot-child table.
-            unsafe { crate::c_abi::vec::gos_rt_vec_set_slot_children(out, meta.as_ptr()) };
+            let meta = crate::c_abi::vec::intern_slot_layout(&string_slots);
+            // SAFETY: `out` is the live vec made above, and `meta` its static slot-child table.
+            unsafe { crate::c_abi::vec::gos_rt_vec_set_slot_children(out, meta) };
         }
         out
     })
@@ -5643,7 +5689,7 @@ fn skey_order_at<'a>(key: &'a [u8], cursor: &mut usize, desc: &[u8]) -> Vec<Skey
                     .collect();
                 fields.push(SkeyField::List(items));
             }
-            b'B' | b'N' => {
+            b'B' | b'N' | b'R' => {
                 let Some(inner) = boxed.next() else {
                     break;
                 };
@@ -5785,6 +5831,9 @@ fn decode_skey_at(key: &[u8], cursor: &mut usize, desc: &[u8], slots: &mut [i64]
                 };
                 slots[index] = vec as usize as i64;
             }
+            // A value of a type with `impl Drop` cannot be rebuilt from its
+            // record: a copy would be a new value with a `drop` of its own.
+            b'R' => return false,
             b'B' | b'N' => {
                 let Some(inner) = boxed.next() else {
                     return false;
@@ -5939,27 +5988,23 @@ fn decode_skey_list(
             unsafe { (*vec).elem_kind = vec_elem_kind::VEC };
         }
         _ => {
-            let children: Vec<i64> = slots
+            let children = slots
                 .iter()
                 .enumerate()
                 .filter_map(|(word, code)| {
                     let kind = match code {
                         b'S' => vec_elem_kind::STRING,
                         b'V' | b'E' => vec_elem_kind::VEC,
-                        b'B' | b'N' => vec_elem_kind::RC_NODE,
+                        b'B' | b'N' | b'R' => vec_elem_kind::RC_NODE,
                         _ => return None,
                     };
-                    Some([-1, 0, word as i64, i64::from(kind)])
+                    Some(crate::c_abi::vec::VecSlotChild::new(-1, 0, word, kind))
                 })
-                .flatten()
-                .collect();
+                .collect::<Vec<_>>();
             if !children.is_empty() {
-                let mut meta = Vec::with_capacity(children.len() + 1);
-                meta.push((children.len() / 4) as i64);
-                meta.extend_from_slice(&children);
-                // SAFETY: `vec` is live and `meta` is a well-formed slot-children
-                // blob the call copies.
-                unsafe { crate::c_abi::vec::gos_rt_vec_set_slot_children(vec, meta.as_ptr()) };
+                let meta = crate::c_abi::vec::intern_slot_layout(&children);
+                // SAFETY: `vec` is live and `meta` a static slot-children blob.
+                unsafe { crate::c_abi::vec::gos_rt_vec_set_slot_children(vec, meta) };
             }
         }
     }

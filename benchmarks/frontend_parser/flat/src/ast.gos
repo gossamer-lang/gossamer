@@ -213,6 +213,7 @@ pub enum BlockKind {
     Arena,
     Cohort,
     Comptime,
+    ElseLess,
 }
 
 pub fn encode_block_kind(out: &mut Vec<u8>, v: BlockKind) {
@@ -221,6 +222,7 @@ pub fn encode_block_kind(out: &mut Vec<u8>, v: BlockKind) {
         BlockKind::Arena => put_varint(out, 1),
         BlockKind::Cohort => put_varint(out, 2),
         BlockKind::Comptime => put_varint(out, 3),
+        BlockKind::ElseLess => put_varint(out, 4),
     }
 }
 
@@ -632,6 +634,7 @@ pub fn encode_expr_kind(out: &mut Vec<u8>, v: ExprKind) {
 pub struct FieldPattern {
     pub name: Ident
     pub pattern: Option<Pattern>
+    pub id: NodeId
 }
 
 pub fn encode_field_pattern(out: &mut Vec<u8>, v: FieldPattern) {
@@ -643,6 +646,7 @@ pub fn encode_field_pattern(out: &mut Vec<u8>, v: FieldPattern) {
         }
         None => out.push(0)
     }
+    encode_node_id(out, v.id)
 }
 
 pub enum FieldSelector {
@@ -1349,6 +1353,7 @@ pub struct SourceFile {
     pub program_end: Option<u32>
     pub named_args: Map<NodeId, Vec<NamedArg>>
     pub desugared_paths: Vec<NodeId>
+    pub display_placeholders: Map<NodeId, (u32, String)>
 }
 
 pub fn encode_source_file(out: &mut Vec<u8>, v: SourceFile) {
@@ -1387,6 +1392,15 @@ pub fn encode_source_file(out: &mut Vec<u8>, v: SourceFile) {
     put_varint(out, v.desugared_paths.len() as u64)
     for e8 in v.desugared_paths {
         encode_node_id(out, e8)
+    }
+    let mut e9 = v.display_placeholders.keys()
+    e9.sort()
+    put_varint(out, e9.len() as u64)
+    for e10 in e9 {
+        encode_node_id(out, e10)
+        let e11, e12 = v.display_placeholders[e10]
+        put_varint(out, e11 as u64)
+        put_str(out, e12)
     }
 }
 
@@ -1524,6 +1538,7 @@ pub fn encode_struct_decl(out: &mut Vec<u8>, v: StructDecl) {
 pub struct StructExprField {
     pub name: Ident
     pub value: Option<Expr>
+    pub shorthand: bool
 }
 
 pub fn encode_struct_expr_field(out: &mut Vec<u8>, v: StructExprField) {
@@ -1535,6 +1550,7 @@ pub fn encode_struct_expr_field(out: &mut Vec<u8>, v: StructExprField) {
         }
         None => out.push(0)
     }
+    out.push(if v.shorthand { 1 } else { 0 })
 }
 
 pub enum StructExprSyntax {

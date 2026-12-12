@@ -57,13 +57,19 @@ pub fn is_private(s: &str) -> bool {
     }
 }
 
-/// Canonical, lowercase form of `s`, or empty string on parse failure.
+/// Canonical, lowercase form of `s`, or an error naming text that is no IP
+/// address.
+pub fn normalize(s: &str) -> Result<String, String> {
+    s.parse::<IpAddr>()
+        .map(|ip| ip.to_string())
+        .map_err(|_| normalize_error(s))
+}
+
+/// The error `netip::normalize` answers for text that is no IP address, the
+/// same on every tier.
 #[must_use]
-pub fn normalize(s: &str) -> String {
-    match s.parse::<IpAddr>() {
-        Ok(ip) => ip.to_string(),
-        Err(_) => String::new(),
-    }
+pub fn normalize_error(s: &str) -> String {
+    format!("netip::normalize: {s:?} is not an IP address")
 }
 
 /// Host portion of `addr:port`, or empty on parse failure.
@@ -140,7 +146,7 @@ mod tests {
     fn normalize_v6() {
         // Canonical lowercase + shortened form.
         let n = normalize("2001:0db8:0000:0000:0000:0000:0000:0001");
-        assert_eq!(n, "2001:db8::1");
+        assert_eq!(n.as_deref(), Ok("2001:db8::1"));
     }
 
     #[test]

@@ -14,6 +14,17 @@
 /// longest matching entry is the one that answers for a helper.
 pub const VM_NATIVE_EXEMPT: &[(&str, &str)] = &[
     (
+        "gos_rt_netip_normalize_result",
+        "the VM's `netip::normalize` builtin answers the same `Result` from \
+         `gossamer_std::net_ip_typed::normalize`",
+    ),
+    (
+        "gos_rt_runtime_guard_new_owned",
+        "the VM's `runtime::Guard::new` holds the closure value itself, so a \
+         guard built over a closure written as the argument needs no separate \
+         environment handover",
+    ),
+    (
         "gos_rt_aggr_*",
         "the VM holds structs and tuples as reference-counted `Value::Struct` / \
          `Value::Tuple` payloads, so allocating, freeing, and sharing their \

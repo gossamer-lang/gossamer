@@ -49,6 +49,12 @@ unsafe fn mark_gray(root: *mut u8) {
     }
 }
 
+thread_local! {
+    /// Guards and boxes the running collection found in dead cycles, kept
+    /// alive for their cleanups.
+    static RESCUED: std::cell::RefCell<Vec<*mut u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Scan: any gray node still holding an external reference (count > 0) is
 /// live - restore its subgraph to black. Gray nodes that reached count 0
 /// are cyclic garbage - paint them white and recurse.
@@ -80,6 +86,42 @@ unsafe fn scan(root: *mut u8) {
             }
         }
     }
+}
+
+/// The members of the white component `root` belongs to that run a cleanup
+/// when their last share goes, found without changing the component.
+///
+/// # Safety
+///
+/// `root` is a white node of the running collection.
+unsafe fn armed_in_white(root: *mut u8) -> Vec<*mut u8> {
+    let mut armed = Vec::new();
+    let mut seen: std::collections::HashSet<*mut u8> = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(s) = stack.pop() {
+        if !seen.insert(s) {
+            continue;
+        }
+        // SAFETY: `s` is a live node the collector reaches.
+        let h = unsafe { header_ptr(s) };
+        // SAFETY: `h` is the header of the live node `s`.
+        if unsafe { color_of(h) } != COLOR_WHITE {
+            continue;
+        }
+        // SAFETY: as above.
+        if unsafe { super::is_armed(h) } {
+            armed.push(s);
+        }
+        // SAFETY: `s` is a live node whose children this walk visits.
+        unsafe {
+            visit_rc_children(s, |t| {
+                if load_strong(header_ptr(t)) & SHARED_BIT == 0 {
+                    stack.push(t);
+                }
+            });
+        }
+    }
+    armed
 }
 
 /// ScanBlack: restore the counts MarkGray trial-deleted for a live subgraph
@@ -258,6 +300,10 @@ unsafe fn release_shared_edge(root: *mut u8) {
             // SAFETY: `h` is the header of the live, thread-local node `payload`.
             unsafe { set_color(h, COLOR_BLACK) };
         }
+        // SAFETY: `payload` is the node whose count just reached zero, `h` its header.
+        if unsafe { defer_armed_drop(payload, h) } {
+            continue;
+        }
         // SAFETY: `payload` is the node whose children this release gives back.
         unsafe { release_children_into(payload, &mut worklist) };
         // SAFETY: `payload` is the node whose count this edge just dropped.
@@ -366,8 +412,21 @@ unsafe fn collect_cycles_slice(budget: Option<usize>, roots: Vec<*mut u8>) {
         unsafe { set_buffered(h, false) };
         // SAFETY: `h` is the header of the live node `s`.
         if unsafe { color_of(h) } == COLOR_WHITE {
+            // A guard or a value with `drop` in the dead component runs its
+            // cleanup first, as it does when its last share goes: the
+            // component stays, its counts given back, and every such member's
+            // cleanup is queued once the collection ends. A later collection
+            // reclaims it.
             // SAFETY: `s` is a white candidate: a garbage cycle member.
-            unsafe { collect_white(s, &mut freed_nodes) };
+            let armed = unsafe { armed_in_white(s) };
+            if armed.is_empty() {
+                // SAFETY: as above.
+                unsafe { collect_white(s, &mut freed_nodes) };
+            } else {
+                // SAFETY: as above.
+                unsafe { scan_black(s) };
+                RESCUED.with(|rescued| rescued.borrow_mut().extend(armed));
+            }
         }
     }
     // Reclaim the dead leftovers last: count 0 means nothing references them,
@@ -375,6 +434,11 @@ unsafe fn collect_cycles_slice(budget: Option<usize>, roots: Vec<*mut u8>) {
     for s in dead {
         // SAFETY: `s` is a dead candidate with no references left.
         unsafe { try_reclaim(s) };
+    }
+    let rescued = RESCUED.with(|rescued| std::mem::take(&mut *rescued.borrow_mut()));
+    if !rescued.is_empty() {
+        // SAFETY: each is a node `scan` kept alive and repainted black.
+        unsafe { super::queue_rescued(rescued) };
     }
     // Reconciliation: a garbage component reachable from this slice may include
     // members still sitting in the leftover candidate buffer (collected here as

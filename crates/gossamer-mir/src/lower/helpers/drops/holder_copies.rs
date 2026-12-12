@@ -65,6 +65,11 @@ pub(super) fn stored_origin(
         if (1..=arity).contains(&i) && reference_ty(tcx, body.locals[i].ty) {
             return (StoredOrigin::Place, chain, Some(Place::local(current)));
         }
+        // A copy whose vectors were each replaced by a clone of its own holds
+        // none of its source's vectors: what a store takes from it is fresh.
+        if writes == 1 && source.is_some() && vectors_freshly_cloned(body, tcx, current) {
+            return (StoredOrigin::Fresh, chain, None);
+        }
         let named = body.locals[i].debug_name.is_some() && i > arity;
         match (writes, source) {
             (1, Some(src)) if !src.projection.is_empty() => {
@@ -80,6 +85,53 @@ pub(super) fn stored_origin(
         }
     }
     (StoredOrigin::Binding, chain, None)
+}
+
+/// Whether every vector field of the aggregate `local` is only ever given a
+/// clone of its own (`local.f = gos_rt_vec_clone_field(..)`), the shape a
+/// by-value copy of a struct takes, so none is shared with the value copied.
+fn vectors_freshly_cloned(body: &Body, tcx: &gossamer_types::TyCtxt, local: Local) -> bool {
+    let paths: Vec<Vec<Projection>> =
+        crate::lower::aggregate_rc_field_paths(tcx, body.locals[local.0 as usize].ty)
+            .into_iter()
+            .filter(|(_, kind)| *kind == crate::lower::FieldRcKind::Vec)
+            .map(|(path, _)| path.into_iter().map(Projection::Field).collect())
+            .collect();
+    if paths.is_empty() {
+        return false;
+    }
+    let cloned = |value: Local| {
+        body.blocks.iter().any(|block| {
+            matches!(&block.terminator, Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(name)),
+                destination,
+                ..
+            } if destination.local == value
+                && destination.projection.is_empty()
+                && matches!(name.as_str(), "gos_rt_vec_clone" | "gos_rt_vec_clone_field"))
+        })
+    };
+    paths.iter().all(|path| {
+        let mut stores = body
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .filter_map(|stmt| match &stmt.kind {
+                StatementKind::Assign { place, rvalue }
+                    if place.local == local && place.projection == *path =>
+                {
+                    Some(rvalue)
+                }
+                _ => None,
+            })
+            .filter(|rvalue| !matches!(rvalue, Rvalue::Use(Operand::Const(ConstValue::Int(0)))))
+            .peekable();
+        stores.peek().is_some()
+            && stores.all(|rvalue| {
+                matches!(rvalue, Rvalue::Use(Operand::Copy(src))
+                    if src.projection.is_empty() && cloned(src.local))
+            })
+    })
 }
 
 /// The vector `local` holds an element of, or the address of one, when its one

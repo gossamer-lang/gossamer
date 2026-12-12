@@ -2684,6 +2684,7 @@ impl Gen<'_> {
                 foreign_link: None,
                 foreign_symbol: None,
                 export_symbol: None,
+                span,
             }),
         }
     }

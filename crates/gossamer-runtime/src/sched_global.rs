@@ -82,6 +82,7 @@ struct Booted {
     offload: fn(Gid, BlockingJob) -> Result<(), String>,
     live_goroutines: fn() -> usize,
     unpark: fn(Gid),
+    unpark_where: fn(fn(i64) -> bool),
     /// With no waker pending, how many goroutines are parked on channels
     /// when every goroutine is parked on the program itself; `None`
     /// otherwise.
@@ -102,6 +103,7 @@ fn globals() -> &'static Globals {
             unpark: |gid| {
                 globals().scheduler.unpark(gid);
             },
+            unpark_where: |woken| globals().scheduler.unpark_parked_where(woken),
             blocked_on_program: || {
                 let g = globals();
                 if wakers_idle(g) {
@@ -139,6 +141,23 @@ fn globals() -> &'static Globals {
 /// The worker cap `set_max_procs` set, or `0` for the default.
 static MAX_PROCS: AtomicUsize = AtomicUsize::new(0);
 
+/// The index of the thread running the caller: a scheduler worker's place in
+/// the pool, or, for any other thread, a number of its own taken on first use.
+/// Goroutines move between workers, so the answer holds only until the caller
+/// next yields.
+#[must_use]
+pub fn worker_index() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static INDEX: usize = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(index) = crate::sched::multi::current_worker_index() {
+        return index;
+    }
+    INDEX.with(|index| *index)
+}
+
 /// The most workers that run goroutines at once: what [`set_max_procs`]
 /// set, else `GOSSAMER_MAX_PROCS`, else the core count.
 #[must_use]
@@ -175,6 +194,14 @@ fn default_workers() -> usize {
 pub fn unpark(gid: Gid) {
     if let Some(booted) = BOOTED.get() {
         (booted.unpark)(gid);
+    }
+}
+
+/// Wakes every parked goroutine whose task waits under a cohort `woken`
+/// answers true for.
+pub fn unpark_parked_where(woken: fn(i64) -> bool) {
+    if let Some(booted) = BOOTED.get() {
+        (booted.unpark_where)(woken);
     }
 }
 
@@ -1189,6 +1216,8 @@ pub fn try_spawn(task: Box<dyn FnOnce() + Send + 'static>) -> Option<Gid> {
         joinable: false,
         ffi_errno: crate::c_abi::ffi::ForeignErrors::default(),
         started: false,
+        cohort: 0,
+        waiting_under: 0,
     })
 }
 
@@ -1205,6 +1234,8 @@ pub fn try_spawn_service(task: Box<dyn FnOnce() + Send + 'static>) -> Option<Gid
         joinable: false,
         ffi_errno: crate::c_abi::ffi::ForeignErrors::default(),
         started: false,
+        cohort: 0,
+        waiting_under: 0,
     })
 }
 
@@ -1232,6 +1263,8 @@ pub fn spawn(task: Box<dyn FnOnce() + Send + 'static>) -> Gid {
         joinable: false,
         ffi_errno: crate::c_abi::ffi::ForeignErrors::default(),
         started: false,
+        cohort: 0,
+        waiting_under: 0,
     })
 }
 
@@ -1258,11 +1291,19 @@ struct GoroutineTask {
     /// Whether the coroutine has been resumed; until then it may start on
     /// any worker.
     started: bool,
+    /// The goroutine's current cohort and the cohort it waits under at a
+    /// cancellation point, kept here while it is parked.
+    cohort: i64,
+    waiting_under: i64,
 }
 
 impl crate::sched::Task for GoroutineTask {
     fn started(&self) -> bool {
         self.started
+    }
+
+    fn waiting_under(&self) -> i64 {
+        self.waiting_under
     }
 
     fn step(&mut self) -> Step {
@@ -1281,7 +1322,10 @@ impl crate::sched::Task for GoroutineTask {
         let worker_faults = crate::c_abi::panic::swap_isolated_faults(self.isolated_faults);
         let worker_joinable = gossamer_coro::swap_joinable_spawn(self.joinable);
         let worker_errno = crate::c_abi::ffi::swap_ffi_errno(self.ffi_errno);
+        let worker_cohort = crate::c_abi::cohort::swap_current(self.cohort, self.waiting_under);
         let done = self.coro.resume();
+        (self.cohort, self.waiting_under) =
+            crate::c_abi::cohort::swap_current(worker_cohort.0, worker_cohort.1);
         self.isolated_faults = crate::c_abi::panic::swap_isolated_faults(worker_faults);
         self.joinable = gossamer_coro::swap_joinable_spawn(worker_joinable);
         self.ffi_errno = crate::c_abi::ffi::swap_ffi_errno(worker_errno);

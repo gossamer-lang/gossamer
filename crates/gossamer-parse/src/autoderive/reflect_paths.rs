@@ -160,7 +160,12 @@ impl ProgramIndex {
             _ => (0..=module.len()).rev().find_map(|level| {
                 let scope = &module[..level];
                 let items = self.modules.get(scope)?;
-                if items.items.contains_key(first) {
+                // The head of `a::b` names a module or a type, never a value, so
+                // a function `a` beside `use x::a` leaves the path to the import.
+                let declared = items.items.get(first).filter(|item| {
+                    segments.len() == 1 || !matches!(item, IndexedItem::Fn)
+                });
+                if declared.is_some() {
                     return self.walk(scope.to_vec(), segments);
                 }
                 let imported = items.imports.get(first)?;

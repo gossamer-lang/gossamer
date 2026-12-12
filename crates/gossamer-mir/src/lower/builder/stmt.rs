@@ -267,8 +267,8 @@ impl<'a> Builder<'a> {
             Terminator::Call {
                 callee,
                 destination,
+                args,
                 target: Some(target),
-                ..
             } if *target == cur
                 && destination.local == value
                 && destination.projection.is_empty() =>
@@ -335,6 +335,7 @@ impl<'a> Builder<'a> {
             Terminator::Call {
                 callee,
                 destination,
+                args,
                 ..
             } if destination.local == carrier && destination.projection.is_empty() => {
                 match callee {
@@ -1512,7 +1513,8 @@ pub(crate) fn is_collapsed_handle_kind(kind: &str) -> bool {
 }
 
 /// Whether `stmt` is a cleanup-point operation the HIR places after a
-/// statement: `__gos_release_binding(x)` or `__gos_run_cleanups()`.
+/// statement: `__gos_release_binding(x)`, `__gos_release_answered(x)`, or
+/// `__gos_run_cleanups()`.
 fn is_cleanup_op(stmt: &HirStmt) -> bool {
     let HirStmtKind::Expr { expr, .. } = &stmt.kind else {
         return false;
@@ -1522,5 +1524,7 @@ fn is_cleanup_op(stmt: &HirStmt) -> bool {
     };
     matches!(&callee.kind, HirExprKind::Path { segments, .. }
         if matches!(segments.as_slice(), [only]
-            if only.name == "__gos_run_cleanups" || only.name == "__gos_release_binding"))
+            if only.name == "__gos_run_cleanups"
+                || only.name == "__gos_release_binding"
+                || only.name == "__gos_release_answered"))
 }

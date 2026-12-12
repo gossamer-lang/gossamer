@@ -106,6 +106,14 @@ fn optional() -> String {
 fn main() {
     println(f"{volume()} {extra::look()} {extra::echo()} {optional()}")
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_optional_dependency_answers() {
+        assert_eq(super::optional(), "optional here")
+    }
+}
 "#,
     );
     dir
@@ -188,6 +196,37 @@ fn no_default_features_leaves_the_defaults_off() {
         run_everywhere(&dir, &["--no-default-features"]),
         "quiet plain dependency quiet no optional\n"
     );
+}
+
+#[test]
+fn gos_test_builds_with_the_requested_features_on_every_tier() {
+    let dir = project("test-cmd");
+    for tier in [&[][..], &["--native"][..]] {
+        let with = Command::new(gos())
+            .current_dir(&dir)
+            .args(["--features", "fancy", "test"])
+            .args(tier)
+            .arg(".")
+            .output()
+            .expect("run gos test");
+        assert!(
+            with.status.success(),
+            "{tier:?}: {}{}",
+            String::from_utf8_lossy(&with.stdout),
+            String::from_utf8_lossy(&with.stderr)
+        );
+        let without = Command::new(gos())
+            .current_dir(&dir)
+            .arg("test")
+            .args(tier)
+            .arg(".")
+            .output()
+            .expect("run gos test");
+        assert!(
+            !without.status.success(),
+            "{tier:?}: the test passed without the feature"
+        );
+    }
 }
 
 #[test]

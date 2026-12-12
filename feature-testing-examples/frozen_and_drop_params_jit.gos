@@ -1,0 +1,112 @@
+// A function taking a `Frozen<T>` or a drop type runs compiled under the JIT,
+// and both tiers see one value: a `Frozen` record read in place, and a drop
+// type's record written on either side.
+
+struct Site {
+    name: String
+    port: i64
+    weights: Vec<i64>
+    tags: Vec<String>
+}
+
+struct Counter {
+    hits: i64
+    label: String
+    seen: Vec<String>
+}
+
+impl Drop for Counter {
+    fn drop(&mut self) {
+        println(f"dropped {self.label} at {self.hits} after {self.seen.len()} names")
+    }
+}
+
+impl Counter {
+    fn bump(&mut self, by: i64) {
+        self.hits += by
+    }
+}
+
+struct Lookup {
+    table: Map<String, i64>
+}
+
+fn score(site: Frozen<Site>, n: i64) -> i64 {
+    let mut total = 0
+    for i in 0..n {
+        total += site.port + site.name.len() + site.weights[i % site.weights.len()]
+    }
+    total + site.tags.len()
+}
+
+fn tagged(tags: Frozen<Vec<String>>, n: i64) -> i64 {
+    let mut total = 0
+    for i in 0..n {
+        total += tags.get()[i % tags.get().len()].len()
+    }
+    total
+}
+
+fn pair_sum(pair: Frozen<(i64, String)>, n: i64) -> i64 {
+    let mut total = 0
+    for _ in 0..n {
+        total += pair.get().0 + pair.get().1.len()
+    }
+    total
+}
+
+fn count_up(mut c: Counter, n: i64) {
+    for _ in 0..n {
+        c.hits += 1
+    }
+    c.seen.push("count_up")
+}
+
+fn bump_many(mut c: Counter, n: i64) {
+    for _ in 0..n {
+        c.bump(2)
+    }
+}
+
+fn read_hits(c: Counter, n: i64) -> i64 {
+    let mut total = 0
+    for _ in 0..n {
+        total += c.hits
+    }
+    total
+}
+
+fn find(lookup: Frozen<Lookup>, n: i64) -> i64 {
+    let mut total = 0
+    for _ in 0..n {
+        total += lookup.table["a"]
+    }
+    total
+}
+
+fn main() {
+    let site = Frozen::new(Site { name: "home", port: 80, weights: #[1, 2, 3], tags: #["a", "b"] })
+    println(f"score: {score(site, 300)}")
+    println(f"score again: {score(site, 300)}")
+    println(f"site after: {site.name} {site.port} {site.weights.len()}")
+
+    let tags = Frozen::new(#["one", "three"])
+    println(f"tagged: {tagged(tags, 10)}")
+    let pair = Frozen::new((7, "seven"))
+    println(f"pair: {pair_sum(pair, 10)}")
+
+    let mut c = Counter { hits: 0, label: "c", seen: #[] }
+    count_up(c, 100)
+    println(f"after count_up: {c.hits} {c.seen.len()}")
+    c.hits += 5
+    c.seen.push("main")
+    println(f"read in a compiled body: {read_hits(c, 3)}")
+    bump_many(c, 10)
+    println(f"after bump_many: {c.hits}")
+    let mut alias = c
+    alias.hits += 1
+    println(f"one value: {c.hits} {alias.hits} {c.seen.len()}")
+
+    let lookup = Frozen::new(Lookup { table: { "a": 4 } })
+    println(f"find: {find(lookup, 5)}")
+}

@@ -258,6 +258,9 @@
         },
         "3": {
           "Comptime": "UNIT"
+        },
+        "4": {
+          "ElseLess": "UNIT"
         }
       }
     },
@@ -1084,6 +1087,11 @@
             "OPTION": {
               "TYPENAME": "Pattern"
             }
+          }
+        },
+        {
+          "id": {
+            "TYPENAME": "NodeId"
           }
         }
       ]
@@ -2481,6 +2489,21 @@
               "TYPENAME": "NodeId"
             }
           }
+        },
+        {
+          "display_placeholders": {
+            "MAP": {
+              "KEY": {
+                "TYPENAME": "NodeId"
+              },
+              "VALUE": {
+                "TUPLE": [
+                  "U32",
+                  "STR"
+                ]
+              }
+            }
+          }
         }
       ]
     },
@@ -2675,6 +2698,9 @@
               "TYPENAME": "Expr"
             }
           }
+        },
+        {
+          "shorthand": "BOOL"
         }
       ]
     },
@@ -2921,6 +2947,26 @@
           }
         },
         {
+          "impl_assoc_types": {
+            "MAP": {
+              "KEY": {
+                "TUPLEARRAY": {
+                  "CONTENT": "STR",
+                  "SIZE": 2
+                }
+              },
+              "VALUE": {
+                "TUPLEARRAY": {
+                  "CONTENT": {
+                    "TYPENAME": "Ty"
+                  },
+                  "SIZE": 2
+                }
+              }
+            }
+          }
+        },
+        {
           "primitives": {
             "TYPENAME": "Primitives"
           }
@@ -2936,6 +2982,13 @@
                   "TYPENAME": "Ty"
                 }
               }
+            }
+          }
+        },
+        {
+          "drop_types": {
+            "SEQ": {
+              "TYPENAME": "DefId"
             }
           }
         },
@@ -2963,6 +3016,18 @@
               },
               "VALUE": {
                 "SEQ": "STR"
+              }
+            }
+          }
+        },
+        {
+          "enum_discriminants": {
+            "MAP": {
+              "KEY": {
+                "TYPENAME": "DefId"
+              },
+              "VALUE": {
+                "SEQ": "I128"
               }
             }
           }
@@ -3104,6 +3169,9 @@
         },
         {
           "enums_on_heap": "BOOL"
+        },
+        {
+          "carriers_boxed_at_calls": "BOOL"
         },
         {
           "flat_carriers": {
@@ -3387,6 +3455,23 @@
           }
         },
         "34": {
+          "Projection": {
+            "STRUCT": [
+              {
+                "base": {
+                  "TYPENAME": "Ty"
+                }
+              },
+              {
+                "trait_name": "STR"
+              },
+              {
+                "name": "STR"
+              }
+            ]
+          }
+        },
+        "35": {
           "Error": "UNIT"
         },
         "4": {
@@ -3632,6 +3717,16 @@
         },
         {
           "method_owners": {
+            "MAP": {
+              "KEY": {
+                "TYPENAME": "NodeId"
+              },
+              "VALUE": "STR"
+            }
+          }
+        },
+        {
+          "method_traits": {
             "MAP": {
               "KEY": {
                 "TYPENAME": "NodeId"

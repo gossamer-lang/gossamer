@@ -265,6 +265,68 @@ fn moved_out_at(block: &BasicBlock, si: usize, local: Local, field: Option<u32>)
         })
 }
 
+/// `(source, alias)` for each local copied, whole or through its fields, into
+/// another local that is never released: the copy holds no reference of its
+/// own (a lent method receiver, a peeked binding, the vector read out of a
+/// borrowed box), so a read of the alias is a read of the source, and the
+/// source's release must follow it.
+fn borrowed_aliases(body: &Body) -> Vec<(Local, Local)> {
+    let n = body.locals.len();
+    let mut released = vec![false; n];
+    let mut note = |name: &str, args: &[Operand]| {
+        if crate::uniqueness::is_release_intrinsic(name)
+            && let Some(Operand::Copy(p)) = args.first()
+            && p.projection.is_empty()
+            && let Some(flag) = released.get_mut(p.local.0 as usize)
+        {
+            *flag = true;
+        }
+    };
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if let StatementKind::Assign {
+                rvalue: Rvalue::CallIntrinsic { name, args },
+                ..
+            } = &stmt.kind
+            {
+                note(name, args);
+            }
+        }
+        if let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            args,
+            ..
+        } = &block.terminator
+        {
+            note(name, args);
+        }
+    }
+    let mut pairs = Vec::new();
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if let StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Copy(src)),
+            } = &stmt.kind
+                && place.projection.is_empty()
+                && src
+                    .projection
+                    .iter()
+                    .all(|p| matches!(p, crate::ir::Projection::Field(_)))
+                && place.local != src.local
+                && place.local != Local::RETURN
+                && (place.local.0 as usize) < n
+                && (src.local.0 as usize) < n
+                && !released[place.local.0 as usize]
+                && !pairs.contains(&(src.local, place.local))
+            {
+                pairs.push((src.local, place.local));
+            }
+        }
+    }
+    pairs
+}
+
 pub(crate) fn insert_early_releases(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
     // Locals a payload read lends out of: the read borrows the value's
     // children, and that borrow's lifetime is invisible to the mention
@@ -272,6 +334,7 @@ pub(crate) fn insert_early_releases(body: &mut Body, tcx: &gossamer_types::TyCtx
     // candidate match below).
     // So are the roots other locals view the children of.
     let lenders = payload_lenders(body);
+    let aliases = borrowed_aliases(body);
     let lends = |local: Local| {
         lenders.get(local.0 as usize).copied().unwrap_or(false) || body.view_roots.contains(&local)
     };
@@ -700,6 +763,51 @@ pub(crate) fn insert_early_releases(body: &mut Body, tcx: &gossamer_types::TyCtx
             }
         }
     }
+    // A borrowed alias's reads are reads of its source, so the source stays
+    // live through the alias's last one, and through the last read of any
+    // alias of that alias.
+    let mut reach: Vec<(Local, Local)> = Vec::new();
+    for &(source, _) in &aliases {
+        let mut stack = vec![source];
+        let mut seen: Vec<Local> = Vec::new();
+        while let Some(at) = stack.pop() {
+            for &(s, a) in &aliases {
+                if s == at && a != source && !seen.contains(&a) {
+                    seen.push(a);
+                    stack.push(a);
+                }
+            }
+        }
+        for a in seen {
+            if !reach.contains(&(source, a)) {
+                reach.push((source, a));
+            }
+        }
+    }
+    for (source, alias) in &reach {
+        let (si, ai) = (source.0 as usize, alias.0 as usize);
+        if si >= n_locals || ai >= n_locals || si == ai {
+            continue;
+        }
+        let extra = mentioned[ai].clone();
+        let list = &mut mentioned[si];
+        for m in extra {
+            match list.iter_mut().find(|own| own.block == m.block) {
+                Some(own) => {
+                    own.last_stmt = match (own.last_stmt, m.last_stmt) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    own.term |= m.term;
+                }
+                None => list.push(BlockMention {
+                    rebinds_first: false,
+                    ..m
+                }),
+            }
+        }
+        list.sort_by_key(|m| m.block);
+    }
 
     // Successor map.
     let succs: Vec<Vec<usize>> = body
@@ -961,6 +1069,17 @@ fn channel_end_field(tcx: &gossamer_types::TyCtxt, ty: gossamer_types::Ty, field
 /// `errors::Error` cell. A `Vec` error payload is owned by the binding that
 /// extracts it, through the vector's own release.
 pub(crate) fn holder_err_kind(tcx: &gossamer_types::TyCtxt, ty: gossamer_types::Ty) -> Option<i64> {
+    holder_counted_arm_kinds(tcx, ty).and_then(|(ok, err)| (ok == 0).then_some(err))
+}
+
+/// For a `Result` holder with one struct arm and one counted arm, such as
+/// `Result<String, HttpError>` or `Result<Page, String>`, the payload kinds
+/// `(ok, err)` to free with the holder. The struct arm's kind is `0`. A `Vec`
+/// in the `Err` arm is not included: the binding that reads it frees it.
+pub(crate) fn holder_counted_arm_kinds(
+    tcx: &gossamer_types::TyCtxt,
+    ty: gossamer_types::Ty,
+) -> Option<(i64, i64)> {
     use gossamer_types::TyKind;
     let TyKind::Adt { def, substs } = tcx.kind_of(ty) else {
         return None;
@@ -970,22 +1089,28 @@ pub(crate) fn holder_err_kind(tcx: &gossamer_types::TyCtxt, ty: gossamer_types::
     }
     let types = substs.types();
     let ok = *types.first()?;
-    // Every `Ok` payload the holder walk keeps as a copy blob (see
-    // `is_option_slot_holder`), an `Option` among them, makes the binding a
-    // holder whose `Err` arm is paired here.
-    let ok_is_aggregate = match tcx.kind_of(ok) {
-        TyKind::Adt { def, .. } => def.local < u32::MAX - 16 && !tcx.is_inline_enum_ty(ok),
-        TyKind::Tuple(_) | TyKind::Array { .. } => true,
-        _ => false,
-    } || super::has_counted_blob_meta(tcx, ok);
-    if !ok_is_aggregate {
-        return None;
-    }
     let err = *types.get(1)?;
-    // A `Vec` error payload is owned by the binding that extracts it.
-    counted_payload_kind(tcx, err)
-        .filter(|kind| *kind != 2)
-        .map(i64::from)
+    let is_aggregate = |t: gossamer_types::Ty| {
+        let inline = match tcx.kind_of(t) {
+            TyKind::Adt { def, .. } => def.local < u32::MAX - 16 && !tcx.is_inline_enum_ty(t),
+            TyKind::Tuple(_) | TyKind::Array { .. } => true,
+            _ => false,
+        };
+        inline || super::has_counted_blob_meta(tcx, t)
+    };
+    // A counted node is an enum the shape test above also accepts, so the
+    // counted `Ok` arm beside a copy-blob `Err` is recognised first.
+    if super::has_counted_blob_meta(tcx, err)
+        && let Some(kind) = counted_payload_kind(tcx, ok)
+    {
+        return Some((i64::from(kind), 0));
+    }
+    if is_aggregate(ok) {
+        return counted_payload_kind(tcx, err)
+            .filter(|kind| *kind != 2)
+            .map(|kind| (0, i64::from(kind)));
+    }
+    None
 }
 
 /// The storage kind of an `ok_or` replacement error, in the kinds
@@ -1106,14 +1231,16 @@ pub(crate) fn pair_holder_err_arm_calls(body: &mut Body, tcx: &gossamer_types::T
                         [Operand::Copy(p)]
                             if p.projection.is_empty() && (p.local.0 as usize) < n_locals =>
                         {
-                            holder_err_kind(tcx, body.locals[p.local.0 as usize].ty).map(|kind| {
-                                let helper = if *name == "gos_rt_option_slot_release" {
-                                    "gos_rt_result_payload_release"
-                                } else {
-                                    "gos_rt_result_payload_retain"
-                                };
-                                (helper, p.local, kind)
-                            })
+                            holder_counted_arm_kinds(tcx, body.locals[p.local.0 as usize].ty).map(
+                                |kinds| {
+                                    let helper = if *name == "gos_rt_option_slot_release" {
+                                        "gos_rt_result_payload_release"
+                                    } else {
+                                        "gos_rt_result_payload_retain"
+                                    };
+                                    (helper, p.local, kinds)
+                                },
+                            )
                         }
                         _ => None,
                     }
@@ -1122,7 +1249,7 @@ pub(crate) fn pair_holder_err_arm_calls(body: &mut Body, tcx: &gossamer_types::T
             };
             let span = stmt.span;
             stmts.push(stmt);
-            if let Some((helper, local, kind)) = paired {
+            if let Some((helper, local, (ok_kind, err_kind))) = paired {
                 let sink = Local(u32::try_from(n_locals + sinks).expect("local overflow"));
                 sinks += 1;
                 stmts.push(Statement {
@@ -1132,8 +1259,8 @@ pub(crate) fn pair_holder_err_arm_calls(body: &mut Body, tcx: &gossamer_types::T
                             name: helper,
                             args: vec![
                                 Operand::Copy(Place::local(local)),
-                                Operand::Const(ConstValue::Int(0)),
-                                Operand::Const(ConstValue::Int(i128::from(kind))),
+                                Operand::Const(ConstValue::Int(i128::from(ok_kind))),
+                                Operand::Const(ConstValue::Int(i128::from(err_kind))),
                             ],
                         },
                     },

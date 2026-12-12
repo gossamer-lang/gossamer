@@ -1,0 +1,18 @@
+// `match s.pool { Some(h) => .. }` as the last expression of a loop body:
+// the copy of `s.pool` it reads is released when the `match` ends, so each
+// link closes before the next site.
+
+struct Link { id: i64 }
+impl Drop for Link { fn drop(&mut self) { println(f"link {self.id} closed") } }
+struct Holder { n: i64, links: Frozen<Vec<Link>> }
+struct Site { name: String, pool: Option<Holder> }
+
+fn main() {
+    for id in 1..4 {
+        let s = Site { name: f"site {id}", pool: Some(Holder { n: id, links: Frozen::new(#[Link { id: id }]) }) }
+        match s.pool {
+            Some(h) => println(f"{s.name}: holder {h.n}")
+            None => println("empty")
+        }
+    }
+}

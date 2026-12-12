@@ -22,7 +22,7 @@ println(f"10.0.0.1 private: {netip::is_private("10.0.0.1")}")
 println(f"8.8.8.8 private: {netip::is_private("8.8.8.8")}")
 
 // Canonical form collapses the long v6 shape.
-let n = netip::normalize("2001:0db8:0000:0000:0000:0000:0000:0001")
+let n = netip::normalize("2001:0db8:0000:0000:0000:0000:0000:0001").unwrap_or("?")
 println(f"normalize: {n:?}")
 
 // Split + compose round-trip.

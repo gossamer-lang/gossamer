@@ -155,6 +155,33 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
             walk_meta(body.locals[i].ty).map(|sym| (Local(u32::try_from(i).unwrap_or(0)), sym))
         })
         .collect();
+    // A by-value parameter whose counted-blob fields the body writes
+    // (`st.user = user`) owns those fields from entry to return, as a written
+    // aggregate parameter owns its other counted fields: the frame's copy of
+    // the parameter shares the caller's children, so it takes a share of each
+    // at entry and gives the current ones back at every return. A store then
+    // releases a child the frame holds, never one only the caller does.
+    let written_guarded_params: Vec<(Local, String)> = (1..=arity.min(n_locals.saturating_sub(1)))
+        .filter(|&i| {
+            !body.locals[i].region
+                && !matches!(
+                    tcx.kind_of(body.locals[i].ty),
+                    gossamer_types::TyKind::Ref { .. }
+                )
+                && body.blocks.iter().flat_map(|b| &b.stmts).any(|stmt| {
+                    matches!(&stmt.kind, StatementKind::Assign { place, .. }
+                        if place.local.0 as usize == i
+                            && !place.projection.is_empty()
+                            && place
+                                .projection
+                                .iter()
+                                .all(|p| matches!(p, crate::ir::Projection::Field(_))))
+                })
+        })
+        .filter_map(|i| {
+            walk_meta(body.locals[i].ty).map(|sym| (Local(u32::try_from(i).unwrap_or(0)), sym))
+        })
+        .collect();
     // The return slot participates in retains only: a return-copy mints
     // the caller's share (released by the caller), but the slot itself
     // is never released here.
@@ -991,7 +1018,7 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
             }
         }
         if matches!(block.terminator, Terminator::Return) {
-            for (l, sym) in &guarded_locals {
+            for (l, sym) in guarded_locals.iter().chain(written_guarded_params.iter()) {
                 gaps[bi][len].push(call_stmt(
                     "gos_rt_aggr_release_children",
                     walk_args(*l, sym),
@@ -1012,6 +1039,21 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
         }
     }
 
+    if let Some(entry) = gaps.first_mut().and_then(|block| block.first_mut()) {
+        let span = body
+            .blocks
+            .first()
+            .map_or_else(Default::default, |b| b.span);
+        for (l, sym) in &written_guarded_params {
+            entry.push(call_stmt(
+                "gos_rt_aggr_retain_children",
+                walk_args(*l, sym),
+                span,
+                &mut next_unit,
+                &mut extra_locals,
+            ));
+        }
+    }
     if extra_locals == 0 && guarded_locals.is_empty() && option_holders.is_empty() {
         return;
     }

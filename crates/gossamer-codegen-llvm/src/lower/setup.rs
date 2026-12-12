@@ -446,11 +446,14 @@ impl<'a> Lowerer<'a> {
         if !crate::emit::want_dwarf() {
             return;
         }
-        if let Some((_, line, column)) = crate::emit::source_position(offset) {
+        if let Some(at) = crate::emit::source_location(offset) {
             writeln!(
                 self.out,
-                "  {}{line} {column}",
-                crate::emit::DEBUG_LOCATION_MARKER
+                "  {}{} {} {}",
+                crate::emit::DEBUG_LOCATION_MARKER,
+                at.line,
+                at.column,
+                at.file
             )
             .unwrap();
         }
@@ -702,13 +705,14 @@ impl<'a> Lowerer<'a> {
                         if place.local == local && place.projection.is_empty())
                 })
                 .map_or(self.body.span.start, |stmt| stmt.span.start);
-            let Some((_, line, column)) = crate::emit::source_position(offset) else {
+            let Some(at) = crate::emit::source_location(offset) else {
                 continue;
             };
+            let (line, column, file) = (at.line, at.column, at.file);
             let ty = self.debug_type_descriptor(decl.ty);
             writeln!(
                 self.out,
-                "  {marker}{slot} {arg} {line} {column} {ty} {name}",
+                "  {marker}{slot} {arg} {line} {column} {file} {ty} {name}",
                 marker = crate::emit::DEBUG_VARIABLE_MARKER,
                 slot = local_slot(local),
                 name = name.name,

@@ -1,0 +1,33 @@
+// `let conn = match cached() { Some(c) => c  None => open()? }` joins a
+// vector from two places, then a struct keeps it and is returned.
+
+use std::errors
+
+struct Db {
+    conn: Vec<i64>
+}
+
+fn open(n: i64) -> Result<Vec<i64>, errors::Error> { Ok(#[n, 5]) }
+
+fn cached(hit: bool) -> Option<Vec<i64>> {
+    if hit { Some(#[1, 2, 3]) } else { None }
+}
+
+fn acquire(hit: bool) -> Result<Db, errors::Error> {
+    let conn = match cached(hit) {
+        Some(c) => c
+        None => open(7)?
+    }
+    Ok(Db { conn })
+}
+
+fn main() {
+    let mut total = 0
+    for i in 0..2000 {
+        match acquire(i % 3 == 0) {
+            Ok(db) => total += db.conn.len() + db.conn[0]
+            Err(e) => println(f"error {e}")
+        }
+    }
+    println(f"total {total}")
+}

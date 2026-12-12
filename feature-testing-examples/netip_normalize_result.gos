@@ -1,0 +1,13 @@
+// `netip::normalize` answers the canonical form of an IP address, or an error
+// when the text is not one.
+
+use std::net::netip
+
+fn main() {
+    println(netip::normalize("2001:0db8:0000:0000:0000:0000:0000:0001").unwrap_or("?"))
+    println(f"{netip::normalize("10.0.0.2").is_ok()}")
+    match netip::normalize("not an address") {
+        Ok(text) => println(f"ok {text}")
+        Err(e) => println(f"error: {e}")
+    }
+}

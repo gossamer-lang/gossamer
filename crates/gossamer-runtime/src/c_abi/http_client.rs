@@ -1417,20 +1417,11 @@ pub unsafe extern "C" fn gos_rt_http_response_location(
 /// Slot layout of the header vecs returned by
 /// [`gos_rt_http_response_headers`]: 16-byte `(name, value)` tuples whose
 /// two words both own fresh c-strings, unconditionally.
-static HEADER_SLOT_CHILDREN: [crate::c_abi::vec::VecSlotChild; 2] = [
-    crate::c_abi::vec::VecSlotChild {
-        gate: -1,
-        disc_word: 0,
-        word: 0,
-        kind: crate::c_abi::vec::vec_elem_kind::STRING,
-    },
-    crate::c_abi::vec::VecSlotChild {
-        gate: -1,
-        disc_word: 0,
-        word: 1,
-        kind: crate::c_abi::vec::vec_elem_kind::STRING,
-    },
-];
+static HEADER_SLOT_CHILDREN: crate::c_abi::vec::SlotLayout<2> =
+    crate::c_abi::vec::SlotLayout::new([
+        crate::c_abi::vec::VecSlotChild::new(-1, 0, 0, crate::c_abi::vec::vec_elem_kind::STRING),
+        crate::c_abi::vec::VecSlotChild::new(-1, 0, 1, crate::c_abi::vec::vec_elem_kind::STRING),
+    ]);
 
 /// Builds the `GosVec` of 16-byte `(*c_char, *c_char)` slots shared by
 /// the request/response header accessors. The vec owns the slot

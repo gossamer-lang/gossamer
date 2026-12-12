@@ -520,6 +520,12 @@ pub(crate) fn place_root_is(expr: &Expr, target: &str) -> bool {
             op: UnaryOp::Deref,
             operand,
         } => place_root_is(operand, target),
+        // `field_of(x, name)` in a reflection loop names a field of `x`.
+        ExprKind::Call { callee, args } if args.len() == 2 => {
+            matches!(&callee.kind, ExprKind::Path(path)
+                if path.segments.len() == 1 && path.segments[0].name.name == "field_of")
+                && place_root_is(&args[0], target)
+        }
         _ => false,
     }
 }

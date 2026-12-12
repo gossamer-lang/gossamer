@@ -49,8 +49,8 @@
 #![allow(clippy::doc_markdown)]
 #![allow(clippy::wildcard_imports)]
 
-use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
+use std::mem::MaybeUninit;
 use std::net::{TcpListener, TcpStream};
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -69,7 +69,7 @@ use super::vec::GosVec;
 
 // Process-global handle registries shared with every linked copy of the
 // runtime. `Option` so the `Mutex::new(None)` initialiser is const.
-use super::registry_key::{key_handle, key_id};
+use super::registry_key::{Shards, key_handle, key_id};
 
 /// Layout of an accepted `(TcpStream, String)` pair: the blob owns a share
 /// of the stream handle and the peer address.
@@ -82,8 +82,118 @@ pub(crate) static ACCEPTED_PAIR_META: [i64; 6] = [
     (gossamer_abi::rc::RC_CHILD_RC << gossamer_abi::rc::RC_CHILD_KIND_SHIFT) | 1,
 ];
 
-static TCP_LISTENERS: Mutex<Option<HashMap<i64, Arc<TcpListener>>>> = Mutex::new(None);
-static TCP_STREAMS: Mutex<Option<HashMap<i64, Arc<TcpStream>>>> = Mutex::new(None);
+/// A listening socket and its netpoller registration. On Unix it is
+/// non-blocking, and an accept waits in the netpoller.
+pub(crate) struct Listener {
+    // Deregistered before the socket closes: fields drop in order.
+    #[cfg(unix)]
+    waits: super::net_wait::SocketWaits,
+    listener: TcpListener,
+}
+
+impl Listener {
+    fn new(listener: TcpListener) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            #[cfg(unix)]
+            waits: super::net_wait::SocketWaits::new(std::os::fd::AsRawFd::as_raw_fd(&listener)),
+            listener,
+        })
+    }
+}
+
+impl std::ops::Deref for Listener {
+    type Target = TcpListener;
+    fn deref(&self) -> &TcpListener {
+        &self.listener
+    }
+}
+
+/// A connected socket, its netpoller registration, and the timeouts it was
+/// given.
+pub(crate) struct Stream {
+    // Deregistered before the socket closes: fields drop in order.
+    #[cfg(unix)]
+    waits: super::net_wait::SocketWaits,
+    timeouts: Timeouts,
+    socket: TcpStream,
+}
+
+impl Stream {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            #[cfg(unix)]
+            waits: super::net_wait::SocketWaits::new(std::os::fd::AsRawFd::as_raw_fd(&stream)),
+            timeouts: Timeouts::default(),
+            socket: stream,
+        }
+    }
+
+    /// Sets the socket's read timeout and keeps it for the transfers that wait
+    /// in the netpoller.
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.socket.set_read_timeout(timeout)?;
+        Timeouts::store(&self.timeouts.read_nanos, timeout);
+        Ok(())
+    }
+
+    /// Sets the socket's write timeout and keeps it for the transfers that
+    /// wait in the netpoller.
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.socket.set_write_timeout(timeout)?;
+        Timeouts::store(&self.timeouts.write_nanos, timeout);
+        Ok(())
+    }
+}
+
+/// The read and write timeouts of a stream, kept beside the socket so a
+/// transfer reads them without asking the kernel; zero is none.
+#[derive(Debug, Default)]
+struct Timeouts {
+    read_nanos: std::sync::atomic::AtomicU64,
+    write_nanos: std::sync::atomic::AtomicU64,
+}
+
+impl Timeouts {
+    // Only the unix netpoller waits with the kept timeouts.
+    #[cfg(unix)]
+    fn load(cell: &std::sync::atomic::AtomicU64) -> Option<Duration> {
+        match cell.load(Ordering::Relaxed) {
+            0 => None,
+            nanos => Some(Duration::from_nanos(nanos)),
+        }
+    }
+
+    fn store(cell: &std::sync::atomic::AtomicU64, timeout: Option<Duration>) {
+        // A zero timeout is refused by the socket, so every kept one is at
+        // least a nanosecond.
+        let nanos = timeout.map_or(0, |t| {
+            u64::try_from(t.as_nanos()).unwrap_or(u64::MAX).max(1)
+        });
+        cell.store(nanos, Ordering::Relaxed);
+    }
+
+    #[cfg(unix)]
+    fn read(&self) -> Option<Duration> {
+        Self::load(&self.read_nanos)
+    }
+
+    #[cfg(unix)]
+    fn write(&self) -> Option<Duration> {
+        Self::load(&self.write_nanos)
+    }
+}
+
+impl std::ops::Deref for Stream {
+    type Target = TcpStream;
+    fn deref(&self) -> &TcpStream {
+        &self.socket
+    }
+}
+
+static TCP_LISTENERS: Shards<Arc<Listener>> = Shards::new();
+static TCP_STREAMS: Shards<Arc<Stream>> = Shards::new();
 static NEXT_TCP_HANDLE: AtomicI64 = AtomicI64::new(1);
 
 fn next_handle() -> i64 {
@@ -131,152 +241,141 @@ fn off_worker<T: Send + 'static>(
     crate::sched_global::run_blocking(label, transfer).map_err(std::io::Error::other)?
 }
 
-/// Reads what `stream` has queued into `buf` without waiting, or `None`
-/// when nothing is queued yet.
-#[cfg(unix)]
-#[allow(
-    unsafe_code,
-    reason = "a non-waiting receive on a blocking socket needs a raw recv"
-)]
-fn recv_queued(stream: &TcpStream, buf: &mut [u8]) -> Option<std::io::Result<usize>> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: the caller's `Arc` keeps the socket open for the call, and
-    // `buf` is valid for `buf.len()` writable bytes.
-    let n = unsafe {
-        libc::recv(
-            stream.as_raw_fd(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            libc::MSG_DONTWAIT,
-        )
-    };
-    if let Ok(n) = usize::try_from(n) {
-        return Some(Ok(n));
-    }
-    let err = std::io::Error::last_os_error();
-    match err.kind() {
-        ErrorKind::WouldBlock | ErrorKind::Interrupted => None,
-        _ => Some(Err(err)),
-    }
-}
-
-/// Sends as much of `bytes` as `stream` takes without waiting, answering
-/// how many it took.
-#[cfg(unix)]
-#[allow(
-    unsafe_code,
-    reason = "a non-waiting send on a blocking socket needs a raw send"
-)]
-fn send_queued(stream: &TcpStream, bytes: &[u8]) -> std::io::Result<usize> {
-    use std::os::fd::AsRawFd;
-    // Linux raises SIGPIPE on a send to a closed peer unless asked not to;
-    // Apple platforms carry `SO_NOSIGPIPE` on every socket `std` opens.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const FLAGS: libc::c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    const FLAGS: libc::c_int = libc::MSG_DONTWAIT;
-    let mut sent = 0;
-    while sent < bytes.len() {
-        let rest = &bytes[sent..];
-        // SAFETY: the caller's `Arc` keeps the socket open for the call, and
-        // `rest` is valid for `rest.len()` readable bytes.
-        let n = unsafe { libc::send(stream.as_raw_fd(), rest.as_ptr().cast(), rest.len(), FLAGS) };
-        if let Ok(n) = usize::try_from(n) {
-            sent += n;
-            continue;
-        }
-        let err = std::io::Error::last_os_error();
-        match err.kind() {
-            ErrorKind::WouldBlock => break,
-            ErrorKind::Interrupted => {}
-            _ => return Err(err),
-        }
-    }
-    Ok(sent)
-}
-
 /// Reads one chunk from `stream` into `buf` without holding a scheduler
-/// worker while it waits.
-fn read_stream(stream: Arc<TcpStream>, buf: &mut [u8]) -> std::io::Result<usize> {
+/// worker while it waits. `Ok(n)` initialised the first `n` bytes of `buf`.
+fn read_stream(stream: Arc<Stream>, buf: &mut [MaybeUninit<u8>]) -> std::io::Result<usize> {
     if crate::sched_global::current_gid().is_none() {
-        return (&*stream).read(buf);
+        return (&stream.socket).read(zeroed(buf));
     }
     #[cfg(unix)]
-    if let Some(done) = recv_queued(&stream, buf) {
-        return done;
+    {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&stream.socket);
+        if let super::net_wait::Waited::Done(read) =
+            super::net_wait::read(fd, &stream.waits, buf, stream.timeouts.read())
+        {
+            return read;
+        }
     }
     let window = buf.len();
     let bytes = off_worker("tcp-stream-read", move || {
         let mut owned = vec![0u8; window];
-        (&*stream).read(&mut owned).map(|n| {
+        (&stream.socket).read(&mut owned).map(|n| {
             owned.truncate(n);
             owned
         })
     })?;
-    buf[..bytes.len()].copy_from_slice(&bytes);
+    for (slot, byte) in buf.iter_mut().zip(&bytes) {
+        slot.write(*byte);
+    }
     Ok(bytes.len())
+}
+
+/// Reads one chunk of at most `max` bytes from `stream` into a new byte
+/// vector, without holding a scheduler worker while it waits.
+fn read_stream_vec(stream: Arc<Stream>, max: usize) -> std::io::Result<*mut GosVec> {
+    #[cfg(unix)]
+    if crate::sched_global::current_gid().is_some() {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&stream.socket);
+        if let super::net_wait::Waited::Done(read) = super::net_wait::read_bytes(
+            fd,
+            &stream.waits,
+            max,
+            stream.timeouts.read(),
+            super::encoding::bytes_to_gosvec,
+        ) {
+            return read;
+        }
+    }
+    let mut buf = Vec::with_capacity(max);
+    let n = read_stream(stream, &mut buf.spare_capacity_mut()[..max])?;
+    // SAFETY: the read initialised the first `n` bytes of the spare room.
+    unsafe { buf.set_len(n) };
+    Ok(super::encoding::bytes_to_gosvec(&buf))
+}
+
+/// `buf` zeroed, for a read through `std`, which takes initialised room.
+fn zeroed(buf: &mut [MaybeUninit<u8>]) -> &mut [u8] {
+    buf.fill(MaybeUninit::new(0));
+    // SAFETY: every byte was just initialised.
+    unsafe { &mut *(std::ptr::from_mut(buf) as *mut [u8]) }
 }
 
 /// Writes all of `bytes` to `stream` without holding a scheduler worker
 /// while the peer's window is full.
-fn write_stream(stream: Arc<TcpStream>, bytes: Vec<u8>) -> std::io::Result<()> {
+fn write_stream(stream: Arc<Stream>, bytes: Vec<u8>) -> std::io::Result<()> {
     if crate::sched_global::current_gid().is_none() {
-        return (&*stream).write_all(&bytes);
+        return (&stream.socket).write_all(&bytes);
     }
     #[cfg(unix)]
-    let sent = send_queued(&stream, &bytes)?;
-    #[cfg(not(unix))]
-    let sent = 0;
-    if sent == bytes.len() {
-        return Ok(());
+    {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&stream.socket);
+        if let super::net_wait::Waited::Done(written) =
+            super::net_wait::write_all(fd, &stream.waits, &bytes, stream.timeouts.write())
+        {
+            return written;
+        }
     }
     off_worker("tcp-stream-write", move || {
-        (&*stream).write_all(&bytes[sent..])
+        (&stream.socket).write_all(&bytes)
     })
 }
 
-fn listener_clone(h: i64) -> Option<Arc<TcpListener>> {
-    let id = key_id(h);
-    TCP_LISTENERS
-        .lock()
-        .as_ref()
-        .and_then(|m| m.get(&id).cloned())
+/// Accepts one connection on `listener`, waiting for one without holding a
+/// scheduler worker.
+fn accept_stream(listener: Arc<Listener>) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+    #[cfg(unix)]
+    loop {
+        match listener.listener.accept() {
+            Ok((stream, peer)) => {
+                // The BSDs hand an accepted socket the listener's
+                // non-blocking flag; a stream's own calls wait.
+                stream.set_nonblocking(false)?;
+                return Ok((stream, peer));
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                let parked = if crate::sched_global::current_gid().is_some() {
+                    super::net_wait::park(&listener.waits, false)
+                } else {
+                    None
+                };
+                if parked.is_none() {
+                    let fd = i64::from(std::os::fd::AsRawFd::as_raw_fd(&listener.listener));
+                    super::fd::wait(fd, false, -1, || false).map_err(std::io::Error::other)?;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    #[cfg(not(unix))]
+    off_worker("tcp-accept", move || listener.listener.accept())
 }
 
-fn stream_clone(h: i64) -> Option<Arc<TcpStream>> {
-    let id = key_id(h);
-    TCP_STREAMS
-        .lock()
-        .as_ref()
-        .and_then(|m| m.get(&id).cloned())
+fn listener_clone(h: i64) -> Option<Arc<Listener>> {
+    TCP_LISTENERS.get(key_id(h))
+}
+
+fn stream_clone(h: i64) -> Option<Arc<Stream>> {
+    TCP_STREAMS.get(key_id(h))
 }
 
 /// Removes the listener registered under `id`; the socket closes once no
 /// call is still accepting on it.
 fn retire_listener(id: i64) {
-    if let Some(m) = TCP_LISTENERS.lock().as_mut() {
-        m.remove(&id);
-    }
+    TCP_LISTENERS.remove(id);
 }
 
 /// Removes the plain or TLS stream registered under `id`; the socket closes
 /// once no call is still working on it.
 fn retire_stream(id: i64) {
-    if let Some(m) = TCP_STREAMS.lock().as_mut() {
-        m.remove(&id);
-    }
-    if let Some(m) = TLS_STREAMS.lock().as_mut() {
-        m.remove(&id);
-    }
+    TCP_STREAMS.remove(id);
+    TLS_STREAMS.remove(id);
 }
 
 /// Registers `s` and answers a handle owning the entry.
 fn insert_stream(s: TcpStream) -> i64 {
     let id = next_handle();
-    TCP_STREAMS
-        .lock()
-        .get_or_insert_with(HashMap::new)
-        .insert(id, Arc::new(s));
+    TCP_STREAMS.insert(id, Arc::new(Stream::new(s)));
     key_handle(id, retire_stream)
 }
 
@@ -296,14 +395,10 @@ fn insert_stream(s: TcpStream) -> i64 {
 // contends.
 type TlsStream = StreamOwned<ClientConnection, TcpStream>;
 
-static TLS_STREAMS: Mutex<Option<HashMap<i64, Arc<Mutex<TlsStream>>>>> = Mutex::new(None);
+static TLS_STREAMS: Shards<Arc<Mutex<TlsStream>>> = Shards::new();
 
 fn tls_clone(h: i64) -> Option<Arc<Mutex<TlsStream>>> {
-    let id = key_id(h);
-    TLS_STREAMS
-        .lock()
-        .as_ref()
-        .and_then(|m| m.get(&id).cloned())
+    TLS_STREAMS.get(key_id(h))
 }
 
 /// Shared TLS client config: ring provider, webpki roots, verification
@@ -415,9 +510,7 @@ unsafe fn start_tls_with(h: i64, host: *const c_char, config: Arc<rustls::Client
         Ok(s) => s,
         Err(e) => return tcp_err(&socket_error(&e, "start_tls")),
     };
-    if let Some(m) = TCP_STREAMS.lock().as_mut() {
-        m.remove(&key_id(h));
-    }
+    TCP_STREAMS.remove(key_id(h));
     let Ok(name) = ServerName::try_from(host.clone()) else {
         return tcp_err(&format!("io: start_tls: invalid server name `{host}`"));
     };
@@ -426,10 +519,7 @@ unsafe fn start_tls_with(h: i64, host: *const c_char, config: Arc<rustls::Client
         Err(e) => return tcp_err(&format!("io: start_tls: {e}")),
     };
     let nh = next_handle();
-    TLS_STREAMS
-        .lock()
-        .get_or_insert_with(HashMap::new)
-        .insert(nh, Arc::new(Mutex::new(StreamOwned::new(conn, sock))));
+    TLS_STREAMS.insert(nh, Arc::new(Mutex::new(StreamOwned::new(conn, sock))));
     super::result::gos_rt_result_new(0, key_handle(nh, retire_stream))
 }
 
@@ -581,14 +671,14 @@ pub unsafe extern "C" fn gos_rt_tcp_listener_bind(addr: *const c_char) -> i128 {
         // SAFETY: `addr` is this shim's argument, as `cstr_to_str` requires (C-ABI contract).
         let a = unsafe { cstr_to_str(addr) };
         match crate::listen::bind_tcp(&a) {
-            Ok(l) => {
-                let id = next_handle();
-                TCP_LISTENERS
-                    .lock()
-                    .get_or_insert_with(HashMap::new)
-                    .insert(id, Arc::new(l));
-                super::result::gos_rt_result_new(0, key_handle(id, retire_listener))
-            }
+            Ok(l) => match Listener::new(l) {
+                Ok(listener) => {
+                    let id = next_handle();
+                    TCP_LISTENERS.insert(id, Arc::new(listener));
+                    super::result::gos_rt_result_new(0, key_handle(id, retire_listener))
+                }
+                Err(e) => tcp_err(&socket_error(&e, &a)),
+            },
             Err(e) => tcp_err(&socket_error(&e, &a)),
         }
     })
@@ -604,7 +694,7 @@ pub extern "C" fn gos_rt_tcp_listener_accept(h: i64) -> i128 {
         let Some(listener) = listener_clone(h) else {
             return tcp_err("TcpListener::accept: stale handle");
         };
-        match off_worker("tcp-accept", move || listener.accept()) {
+        match accept_stream(listener) {
             Ok((stream, peer)) => {
                 // Nagle off, as Go leaves a `TCPConn`: a request/response
                 // protocol writes a reply as a few small writes, and holding
@@ -690,14 +780,10 @@ pub extern "C" fn gos_rt_tcp_stream_read(h: i64, max: i64) -> i128 {
                 Err(e) => return tcp_err(&e),
             }
         } else if let Some(stream) = stream_clone(h) {
-            let mut buf = vec![0u8; cap];
-            match read_stream(stream, &mut buf) {
-                Ok(n) => {
-                    buf.truncate(n);
-                    buf
-                }
-                Err(e) => return tcp_err(&transfer_error(&e, "TcpStream::read", "read timed out")),
-            }
+            return match read_stream_vec(stream, cap) {
+                Ok(v) => super::result::gos_rt_result_new(0, v as i64),
+                Err(e) => tcp_err(&transfer_error(&e, "TcpStream::read", "read timed out")),
+            };
         } else {
             return tcp_err("TcpStream::read: stale handle");
         };
@@ -739,11 +825,9 @@ pub unsafe extern "C" fn gos_rt_tcp_stream_read_into(h: i64, buf: *mut GosVec, m
             return tcp_err("TcpStream::read_into: buffer has no storage");
         }
         // SAFETY: the reserve left room for `cap` bytes at `dst`, which nothing else reaches during
-        // the call; they are zeroed before a slice is formed over them.
-        let slot = unsafe {
-            std::ptr::write_bytes(dst, 0, cap as usize);
-            std::slice::from_raw_parts_mut(dst, cap as usize)
-        };
+        // the call; the view reads none of them before a read fills them.
+        let slot =
+            unsafe { std::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<u8>>(), cap as usize) };
         let read = if let Some(tls) = tls_clone(h) {
             let window = cap as usize;
             match crate::sched_global::run_blocking("tls-stream-read-into", move || {
@@ -755,7 +839,9 @@ pub unsafe extern "C" fn gos_rt_tcp_stream_read_into(h: i64, buf: *mut GosVec, m
                 })
             }) {
                 Ok(Ok(bytes)) => {
-                    slot[..bytes.len()].copy_from_slice(&bytes);
+                    for (dst, byte) in slot.iter_mut().zip(&bytes) {
+                        dst.write(*byte);
+                    }
                     bytes.len()
                 }
                 Ok(Err(e)) => return tcp_err(&socket_error(&e, "TlsStream::read_into")),
@@ -808,14 +894,19 @@ pub extern "C" fn gos_rt_tcp_stream_read_to_string(h: i64) -> i128 {
                 Err(e) => return tcp_err(&e),
             }
         } else if let Some(stream) = stream_clone(h) {
-            let read = off_worker("tcp-stream-read-string", move || {
-                let mut out = Vec::new();
-                (&*stream).read_to_end(&mut out).map(|_| out)
-            });
-            match read {
-                Ok(bytes) => out = bytes,
-                Err(e) => {
-                    return tcp_err(&transfer_error(&e, "TcpStream::read", "read timed out"));
+            let mut chunk: Vec<u8> = Vec::with_capacity(64 * 1024);
+            loop {
+                match read_stream(Arc::clone(&stream), chunk.spare_capacity_mut()) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        // SAFETY: the read initialised the first `n` bytes of the spare room.
+                        unsafe { chunk.set_len(n) };
+                        out.extend_from_slice(&chunk);
+                        chunk.clear();
+                    }
+                    Err(e) => {
+                        return tcp_err(&transfer_error(&e, "TcpStream::read", "read timed out"));
+                    }
                 }
             }
         } else {

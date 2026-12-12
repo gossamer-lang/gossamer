@@ -1,0 +1,82 @@
+// An `Option` holding a shared handle (a type with `impl Drop`), alone or in
+// a struct, travels between goroutines through a channel, and a guard sends
+// it back when its holder goes: every count the value carries is shared.
+
+use std::{runtime, sync}
+
+struct Session {
+    n: i64
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {}
+}
+
+struct Conn {
+    s: Session
+}
+
+struct Lease {
+    conn: Conn
+    done: runtime::Guard
+}
+
+fn relay(rx: sync::Receiver<Option<Session>>, tx: sync::Sender<Option<Session>>, n: i64) -> i64 {
+    let mut acc = 0
+    for _ in 0..n {
+        let s = match rx.recv() {
+            Some(Some(c)) => c
+            _ => Session { n: 1 }
+        }
+        acc += s.n
+        tx.send(Some(s))
+    }
+    acc
+}
+
+fn acquire(slots: sync::Receiver<Option<Conn>>, back: sync::Sender<Option<Conn>>) -> Lease {
+    let conn = match slots.recv().unwrap_or(None) {
+        Some(c) => c
+        None => Conn { s: Session { n: 2 } }
+    }
+    let done = runtime::Guard::new(|| back.send(Some(conn)))
+    Lease { conn, done }
+}
+
+fn leases(slots: sync::Receiver<Option<Conn>>, back: sync::Sender<Option<Conn>>, n: i64) -> i64 {
+    let mut acc = 0
+    for _ in 0..n {
+        let lease = acquire(slots, back)
+        acc += lease.conn.s.n
+    }
+    acc
+}
+
+fn main() {
+    let tx, rx = sync::channel_unbounded()
+    for _ in 0..8 {
+        tx.send(None)
+    }
+    let mut hs = #[]
+    for _ in 0..4 {
+        hs.push(spawn(|| relay(rx, tx, 20_000)))
+    }
+    let mut total = 0
+    for h in hs {
+        total += h.join().unwrap_or(-1)
+    }
+    println(total)
+    let back, slots = sync::channel_unbounded()
+    for _ in 0..4 {
+        back.send(None)
+    }
+    let mut ls = #[]
+    for _ in 0..4 {
+        ls.push(spawn(|| leases(slots, back, 20_000)))
+    }
+    let mut held = 0
+    for h in ls {
+        held += h.join().unwrap_or(-1)
+    }
+    println(held)
+}

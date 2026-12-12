@@ -1,0 +1,18 @@
+// A method named in several types, one with a defaulted parameter, still
+// resolves on a std handle such as the `JoinHandle` a `spawn` answers.
+
+use std::fs
+
+struct Pool {
+    n: i64
+
+    fn join(&self, sep: String = ",") -> String { f"{self.n}{sep}" }
+}
+
+fn main() {
+    let p = Pool { n: 3 }
+    let h = spawn(|| 5)
+    println(f"{h.join().unwrap_or(0)} {p.join()} {p.join(sep: ";")}")
+    let t = fs::TempDir::new("jr").unwrap()
+    println(f"{t.join("a").len() > 0}")
+}

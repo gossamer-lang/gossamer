@@ -25,7 +25,9 @@ pub(crate) enum CountedWord {
 
 /// The per-slot part of a key descriptor, one character per slot of the key:
 /// `s` a scalar word, `S` a `String`, `V` a `Vec` of plain bytes, `E` a `Vec`
-/// of strings or aggregates, `B` the word of a payload boxed in a copy blob.
+/// of strings or aggregates, `B` the word of a payload boxed in a copy blob,
+/// and `R` a counted node keyed by the content of the record it holds (a value
+/// of a type with `impl Drop`).
 /// The layouts the `B` slots point at and the element layouts of the `E`
 /// slots follow a `|`, one parenthesised descriptor per such slot in slot
 /// order.
@@ -96,7 +98,7 @@ pub(crate) fn boxed_blob_meta(desc: &[u8]) -> *const i64 {
             let child = match kind {
                 b'S' => vec_elem_kind::STRING,
                 b'V' | b'E' => vec_elem_kind::VEC,
-                b'B' | b'N' => vec_elem_kind::RC_NODE,
+                b'B' | b'N' | b'R' => vec_elem_kind::RC_NODE,
                 _ => return None,
             };
             Some([-1, 0, word as i64, i64::from(child)])
@@ -149,6 +151,10 @@ pub(crate) fn counted_words(
             b'S' => Some((word_at(slots, index), CountedWord::Rc)),
             b'V' | b'E' => Some((word_at(slots, index), CountedWord::Vec)),
             b'B' | b'N' => Some((word_at(slots, index), CountedWord::Blob)),
+            // A value of a type with `impl Drop` is the node holding its record:
+            // the container holds one reference to it, so the value's `drop`
+            // runs when the container lets it go.
+            b'R' => Some((word_at(slots, index), CountedWord::Rc)),
             _ => None,
         })
         .filter(|(word, _)| !word.is_null())
