@@ -199,7 +199,7 @@ fn a_parameter_is_shared_unless_the_caller_proved_otherwise() {
 
 #[test]
 fn a_recursive_function_that_returns_its_argument_answers_a_shared_value() {
-    let source = "fn pass(xs: Vec<i64>, n: i64) -> Vec<i64> {\n if n == 0 { xs } else { pass(xs, n - 1) }\n}\nfn f() -> i64 {\n let a = #[1]\n let b = pass(a, 3)\n b.len() + a.len()\n}\n";
+    let source = "fn pass(xs: Vec<i64>, n: i64) -> Vec<i64> {\n if n == 0 { return xs }\n pass(xs, n - 1)\n}\nfn f() -> i64 {\n let a = #[1]\n let b = pass(a, 3)\n b.len() + a.len()\n}\n";
     let u = uniqueness_of(source, "f", "b", return_point);
     assert_eq!(u, Uniqueness::Shared);
 }

@@ -37,12 +37,18 @@ struct Allowance {
     strings: u64,
     /// Live `Vec`s the leak ledger may report.
     vecs: u64,
+    /// Live `Map`s the leak ledger may report.
+    maps: u64,
+    /// Live reference-counted objects at exit.
+    nodes: u64,
 }
 
 /// The compiled baseline: the runtime keeps one string and one vector.
 const BASELINE: Allowance = Allowance {
     strings: 1,
     vecs: 1,
+    maps: 0,
+    nodes: 0,
 };
 
 /// Shapes whose residue is documented rather than reclaimed, with the exact
@@ -55,6 +61,15 @@ fn allowance(name: &str) -> Allowance {
         "caught_panic_frames" => Allowance {
             strings: 81,
             vecs: 41,
+            ..BASELINE
+        },
+        // The first handler: its `Frozen` site, 4000 pages, and their vector
+        // and map.
+        "servers_that_come_and_go_keep_one_handler" => Allowance {
+            strings: 4001,
+            vecs: 2,
+            maps: 1,
+            nodes: 1,
         },
         _ => BASELINE,
     }
@@ -62,6 +77,121 @@ fn allowance(name: &str) -> Allowance {
 
 /// (name, source). N is baked into each source, sized so a leak clears the cap.
 const SHAPES: &[(&str, &str)] = &[
+    (
+        "a_select_arm_frees_each_struct_it_receives",
+        r#"
+use std::sync
+
+struct Reading { name: String, values: Vec<i64>, a: i64, b: i64, c: i64 }
+
+fn main() {
+    let tx, rx = sync::channel_unbounded()
+    let idle_tx, idle_rx = sync::channel_unbounded()
+    let mut total = 0
+    for i in 0..1_000_000 {
+        tx.send(Reading { name: "reading", values: #[i], a: i, b: 1, c: 2 })
+        select {
+            Some(r) = rx.recv() => total += r.values.len() + r.b
+            Some(n) = idle_rx.recv() => total += n
+        }
+        if i % 4 == 0 {
+            tx.send(Reading { name: "unread", values: #[i], a: i, b: 1, c: 2 })
+            select { _ = rx.recv() => total += 1 }
+        }
+    }
+    idle_tx.send(1)
+    println(total)
+}
+"#,
+    ),
+    (
+        // A development server that rebuilds its site: each handler goes when
+        // its server stops.
+        "a_reloadable_server_frees_each_handler",
+        r#"
+use std::http
+
+struct Site { pages: Vec<String>, titles: Map<String, String> }
+
+struct App { site: Frozen<Site> }
+
+impl http::Handler for App {
+    fn serve(&self, r: http::Request) -> http::Response {
+        http::Response::text(200, f"{self.site.pages.len()} {self.site.titles.get(r.path).unwrap_or("")}")
+    }
+}
+
+fn app(round: i64) -> App {
+    let pages = (0..4000).map(|i| f"page {i} of round {round}, long enough to be a block of its own").collect()
+    App { site: Frozen::new(Site { pages, titles: {"/": f"round {round}"} }) }
+}
+
+fn once(server: http::Server, round: i64) -> i64 {
+    if let Err(e) = server.serve(app(round)) { println(f"{e}") }
+    round
+}
+
+fn main() {
+    let mut answered = 0
+    for round in 0..60 {
+        let server = http::Server::new().reloadable(true)
+        if let Err(e) = server.listen("127.0.0.1:0") { println(f"{e}") }
+        let served = spawn(|| once(server, round))
+        match http::get(f"http://{server.addr()}/", #[]) {
+            Ok(page) => if page.body == f"4000 round {round}" { answered += 1 }
+            Err(e) => println(f"{e}")
+        }
+        server.shutdown(2000)
+        let _ = served.join()
+    }
+    println(answered)
+}
+"#,
+    ),
+    (
+        // The same without `reloadable`: only the first handler is kept, because
+        // pinning stops after the first server stops.
+        "servers_that_come_and_go_keep_one_handler",
+        r#"
+use std::http
+
+struct Site { pages: Vec<String>, titles: Map<String, String> }
+
+struct App { site: Frozen<Site> }
+
+impl http::Handler for App {
+    fn serve(&self, r: http::Request) -> http::Response {
+        http::Response::text(200, f"{self.site.pages.len()} {self.site.titles.get(r.path).unwrap_or("")}")
+    }
+}
+
+fn app(round: i64) -> App {
+    let pages = (0..4000).map(|i| f"page {i} of round {round}, long enough to be a block of its own").collect()
+    App { site: Frozen::new(Site { pages, titles: {"/": f"round {round}"} }) }
+}
+
+fn once(server: http::Server, round: i64) -> i64 {
+    if let Err(e) = server.serve(app(round)) { println(f"{e}") }
+    round
+}
+
+fn main() {
+    let mut answered = 0
+    for round in 0..60 {
+        let server = http::Server::new()
+        if let Err(e) = server.listen("127.0.0.1:0") { println(f"{e}") }
+        let served = spawn(|| once(server, round))
+        match http::get(f"http://{server.addr()}/", #[]) {
+            Ok(page) => if page.body == f"4000 round {round}" { answered += 1 }
+            Err(e) => println(f"{e}")
+        }
+        server.shutdown(2000)
+        let _ = served.join()
+    }
+    println(answered)
+}
+"#,
+    ),
     (
         // Object literals, and handles `json::get` answers handed to a wrapper.
         "json_objects_and_borrowed_handles",
@@ -1946,6 +2076,7 @@ fn build_release(root: &Path, name: &str, source: &str) -> Option<PathBuf> {
 struct Residue {
     rss_kb: u64,
     rc_live: u64,
+    maps: u64,
     strings: u64,
     vecs: u64,
     ledger: String,
@@ -1991,13 +2122,14 @@ fn measure(bin: &Path) -> Residue {
         .find(|line| line.starts_with("LEAK LEDGER"))
         .unwrap_or("")
         .to_string();
-    let others_clear = ["aggr", "rc", "map", "set", "deque"]
+    let others_clear = ["aggr", "rc", "set", "deque"]
         .iter()
         .all(|name| ledger_field(&ledger, name) == 0);
     Residue {
         rss_kb,
         rc_live,
         strings: ledger_field(&ledger, "str"),
+        maps: ledger_field(&ledger, "map"),
         vecs: if others_clear {
             ledger_field(&ledger, "vec")
         } else {
@@ -2037,7 +2169,8 @@ fn leak_matrix_report() {
         };
         let allowed = allowance(name);
         let ok = residue.rss_kb < CAP_KB
-            && residue.rc_live == 0
+            && residue.rc_live <= allowed.nodes
+            && residue.maps <= allowed.maps
             && residue.strings <= allowed.strings
             && residue.vecs <= allowed.vecs;
         eprintln!(

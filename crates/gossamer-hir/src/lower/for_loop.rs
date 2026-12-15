@@ -416,13 +416,18 @@ impl Lowerer<'_> {
     /// binding, `_`, or a tuple of those - and the `let` statements that
     /// destructure the rest at the top of the body. A struct, nested tuple,
     /// or other compound element is bound whole and destructured by an
-    /// irrefutable `let`, which every tier already lowers.
+    /// irrefutable `let`, which every tier already lowers. A `mut` name is
+    /// bound by one too, which gives it a value of its own to write.
     fn flatten_for_pattern(&mut self, pat: HirPat) -> (HirPat, Vec<HirStmt>) {
-        let simple =
-            |p: &HirPat| matches!(p.kind, HirPatKind::Binding { .. } | HirPatKind::Wildcard);
+        let simple = |p: &HirPat| {
+            matches!(
+                p.kind,
+                HirPatKind::Binding { mutable: false, .. } | HirPatKind::Wildcard
+            )
+        };
         let mut lets = Vec::new();
         match pat.kind {
-            HirPatKind::Binding { .. } | HirPatKind::Wildcard => (pat, lets),
+            HirPatKind::Binding { mutable: false, .. } | HirPatKind::Wildcard => (pat, lets),
             HirPatKind::Tuple(elems) => {
                 let mut flat = Vec::with_capacity(elems.len());
                 for (index, elem) in elems.into_iter().enumerate() {

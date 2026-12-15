@@ -383,6 +383,7 @@ impl<'a> Builder<'a> {
             | "gos_rt_http_request_path_value"
             | "gos_rt_http_request_value"
             | "gos_rt_http_request_form_value"
+            | "gos_rt_http_request_get_header"
             | "gos_rt_http_request_method"
             | "gos_rt_regex_find"
             | "gos_rt_regex_replace"
@@ -824,6 +825,7 @@ impl<'a> Builder<'a> {
             | "gos_rt_http_server_max_body_bytes"
             | "gos_rt_http_server_max_connections"
             | "gos_rt_http_server_request_timeout_ms"
+            | "gos_rt_http_server_reloadable"
             | "gos_rt_http_server_server_name" => Some("http::Server"),
             "gos_rt_http_response_with_header" => Some("http::Response"),
             "gos_rt_middleware_chain_serve" => Some("http::Response"),
@@ -1038,6 +1040,7 @@ impl<'a> Builder<'a> {
             (Some("http::Request"), "value") => Some("gos_rt_http_request_value"),
             (Some("http::Request"), "set_value") => Some("gos_rt_http_request_set_value"),
             (Some("http::Request"), "form_value") => Some("gos_rt_http_request_form_value"),
+            (Some("http::Request"), "header_value") => Some("gos_rt_http_request_get_header"),
             (Some("http::Request"), "basic_auth") => Some("gos_rt_http_request_basic_auth"),
             (Some("http::Response"), "with_header") => Some("gos_rt_http_response_with_header"),
             (Some("http::Response"), "bytes") => Some("gos_rt_http_response_raw_bytes"),
@@ -2073,6 +2076,15 @@ impl<'a> Builder<'a> {
             if runtime_symbol.is_some_and(|rt| rt.starts_with("gos_rt_chan_")) {
                 self.ensure_sent_carrier_metas(a);
             }
+            // An inserted `Option` or `Result` goes by address.
+            let a = if index + 1 == args.len()
+                && runtime_symbol == Some("gos_rt_vec_insert_slots_safe")
+                && self.tcx.is_two_word_value(self.locals[a.0 as usize].ty)
+            {
+                self.fold_callback_arg(a, span)
+            } else {
+                a
+            };
             arg_operands.push(Operand::Copy(Place::local(a)));
         }
         Some((receiver_local, arg_operands, writebacks))

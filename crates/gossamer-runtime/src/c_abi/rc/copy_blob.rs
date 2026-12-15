@@ -330,7 +330,7 @@ unsafe fn meta_names_map_child(meta: *const i64) -> bool {
     reason = "the per-node child walk of every guarded teardown: left to the heuristic, LLVM keeps it out of line, which callgrind measured as a call per node on a tree workload"
 )]
 #[inline(always)]
-pub(super) unsafe fn visit_guarded_children(
+pub(crate) unsafe fn visit_guarded_children(
     base: *mut u8,
     meta: *const i64,
     mut f: impl FnMut(*mut u8),
@@ -648,29 +648,6 @@ unsafe fn retain_blob_children(payload: *mut u8, meta: *const i64) {
             clone_map_children(payload);
         }
     }
-}
-
-/// The structural child kind a map-boxed carrier's meta names for its payload
-/// word - `RC_CHILD_RC` for a `String`, `RC_CHILD_VEC` for a `Vec` - or `None`
-/// for a block whose meta names no single child.
-pub(crate) unsafe fn boxed_carrier_child_kind(payload: *mut u8) -> Option<i64> {
-    if payload.is_null() || in_region_arena(payload) {
-        return None;
-    }
-    // SAFETY: `payload` is non-null and outside the region arena (checked above), a live node
-    // (this `unsafe fn`'s caller).
-    let meta = unsafe { meta_of(header_ptr(payload)) };
-    // `[RC_KIND_STRUCT, variants, disc, child_count, entry..]`.
-    if meta.is_null() {
-        return None;
-    }
-    // SAFETY: `meta` is non-null (checked above), a meta table of at least a variant header.
-    let (kind, child_count) = unsafe { (*meta, *meta.add(3)) };
-    if gossamer_abi::rc::rc_kind(kind) != RC_KIND_STRUCT || child_count != 1 {
-        return None;
-    }
-    // SAFETY: a one-child struct meta holds its entry at word 4.
-    Some(unsafe { *meta.add(4) } >> gossamer_abi::rc::RC_CHILD_KIND_SHIFT)
 }
 
 /// Gives back a copy blob whose words were just copied into another owner,

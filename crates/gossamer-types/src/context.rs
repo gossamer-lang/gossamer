@@ -2513,6 +2513,16 @@ impl TyCtxt {
         )
     }
 
+    /// Whether a `&mut` of `ty` is the address of the variable holding the
+    /// value, though the value is itself a pointer: assigning through the
+    /// reference (`*r = v`) puts a new node in the variable and leaves the old
+    /// one to whoever else shares it. A `String` and a `json::Value` follow the
+    /// same rule under their own types.
+    #[must_use]
+    pub fn mut_ref_names_variable(&self, ty: Ty) -> bool {
+        self.is_counted_node(ty)
+    }
+
     /// Whether a value of `ty` is one word pointing at a counted heap node that
     /// `gos_rt_rc_retain` / `gos_rt_rc_release` manage: a payload-bearing enum,
     /// a `std::sync` handle, an `errors::Error` cell, or a callable value's capture

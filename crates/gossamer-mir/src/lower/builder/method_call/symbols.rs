@@ -788,17 +788,24 @@ impl<'a> Builder<'a> {
                 // address of its slot block, the way `gos_rt_vec_push` takes
                 // one; every other element is the word itself. The two shapes
                 // need different entry points because a one-slot struct is
-                // indistinguishable from a scalar once it is in the vec. A
-                // 128-bit element spans two slots, so it goes by address too.
+                // indistinguishable from a scalar once it is in the vec. An
+                // `Option`, a `Result`, and a 128-bit element span two slots, so
+                // they go by address too.
                 TyKind::Vec(elem) | TyKind::Slice(elem) => {
-                    if self.is_inline_slot_block(*elem) || self.tcx.is_wide_int(*elem) {
+                    if self.is_inline_slot_block(*elem)
+                        || self.tcx.is_two_word_value(*elem)
+                        || self.tcx.is_wide_int(*elem)
+                    {
                         Some("gos_rt_vec_insert_slots_safe")
                     } else {
                         Some("gos_rt_vec_insert_safe")
                     }
                 }
                 TyKind::Array { elem, .. } => {
-                    if self.is_inline_slot_block(*elem) || self.tcx.is_wide_int(*elem) {
+                    if self.is_inline_slot_block(*elem)
+                        || self.tcx.is_two_word_value(*elem)
+                        || self.tcx.is_wide_int(*elem)
+                    {
                         Some("gos_rt_vec_insert_slots_safe")
                     } else {
                         Some("gos_rt_vec_insert_safe")
@@ -1068,6 +1075,7 @@ impl<'a> Builder<'a> {
             }
             (Some("http::Server"), "max_body_bytes") => Some("gos_rt_http_server_max_body_bytes"),
             (Some("http::Server"), "max_connections") => Some("gos_rt_http_server_max_connections"),
+            (Some("http::Server"), "reloadable") => Some("gos_rt_http_server_reloadable"),
             (Some("http::Server"), "server_name") => Some("gos_rt_http_server_server_name"),
             (Some("http::ResponseStream"), "write") => Some("gos_rt_http_response_stream_write"),
             (Some("http::ResponseStream"), "write_bytes") => {
@@ -1114,6 +1122,7 @@ impl<'a> Builder<'a> {
             (Some("http::Request"), "value") => Some("gos_rt_http_request_value"),
             (Some("http::Request"), "set_value") => Some("gos_rt_http_request_set_value"),
             (Some("http::Request"), "form_value") => Some("gos_rt_http_request_form_value"),
+            (Some("http::Request"), "header_value") => Some("gos_rt_http_request_get_header"),
             (Some("http::Request"), "basic_auth") => Some("gos_rt_http_request_basic_auth"),
             (Some("http::Response"), "with_header") => Some("gos_rt_http_response_with_header"),
             (Some("http::Response"), "bytes") => Some("gos_rt_http_response_raw_bytes"),

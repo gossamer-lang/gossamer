@@ -106,6 +106,9 @@ pub struct ServerLimits {
     /// Zero leaves the request uncancelled by time - it still ends when
     /// the handler returns, the peer disconnects, or shutdown begins.
     pub request_timeout_ms: u64,
+    /// Whether the server may be replaced while the process runs. If so, its
+    /// handler is freed when it stops.
+    pub reloadable: bool,
 }
 
 impl Default for ServerLimits {
@@ -120,6 +123,7 @@ impl Default for ServerLimits {
             max_connections: None,
             server_name: concat!("gossamer/", env!("CARGO_PKG_VERSION")).to_string(),
             request_timeout_ms: 0,
+            reloadable: false,
         }
     }
 }
@@ -281,6 +285,8 @@ pub unsafe extern "C-unwind" fn gos_rt_http_serve(
         };
         let env_addr = handler_env as usize;
         let fn_addr = handler_fn as usize;
+        // SAFETY: the caller passes the live environment its handler takes (C-ABI contract).
+        let _serving = unsafe { begin_serving(env_addr, fn_addr, false) };
         // HTTP/1 keep-alive requests block on the next read between responses.
         // Keep that wait local to the connection: routing every ready socket
         // through the scheduler's one global poller serializes high-throughput
@@ -289,18 +295,15 @@ pub unsafe extern "C-unwind" fn gos_rt_http_serve(
             let peer = stream
                 .peer_addr()
                 .map_or_else(|_| String::new(), |a| a.to_string());
-            let Ok(mut conn) = GoroutineTcpConn::new(
-                stream,
-                http_read_timeout_ms().unwrap_or(0),
-                http_write_timeout_ms().unwrap_or(0),
-            ) else {
+            let Ok(mut conn) = GoroutineTcpConn::new(stream, http_write_timeout_ms().unwrap_or(0))
+            else {
                 return;
             };
             // SAFETY: the caller keeps the handler environment live while the
             // server runs, and `handler_fn` is its compiled method.
             let upgraded = unsafe { handle_http_conn_from(&mut conn, env_addr, fn_addr, &peer) };
             if let Some(takeover) = upgraded {
-                conn.unbound_reads();
+                conn.set_read_deadline(None);
                 takeover.run(conn);
             }
         });
@@ -597,7 +600,6 @@ impl Drop for LiveConn {
 /// connection answering a request closes after the response it is writing.
 pub(crate) struct RequestGate {
     pub(crate) shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) in_flight: std::sync::Arc<AtomicUsize>,
     pub(crate) conns: std::sync::Arc<OpenConns>,
 }
 
@@ -625,10 +627,36 @@ pub struct OpenConns {
     conns: parking_lot::Mutex<std::collections::HashMap<u64, OpenConn>>,
 }
 
-/// One open connection: a second handle on its socket and its state.
+/// The socket used to close an idle connection at shutdown.
+#[derive(Debug)]
+enum OpenSocket {
+    /// A duplicate descriptor.
+    Shared(TcpStream),
+    /// The connection's own descriptor. The connection removes itself from
+    /// [`OpenConns`] before closing it.
+    #[cfg(any(unix, windows))]
+    Borrowed(RawPeerSocket),
+}
+
+impl OpenSocket {
+    fn close(&self) {
+        match self {
+            Self::Shared(socket) => drop(socket.shutdown(Shutdown::Both)),
+            #[cfg(any(unix, windows))]
+            Self::Borrowed(socket) => {
+                // SAFETY: the connection that owns `socket` leaves the table,
+                // under the lock the caller holds, before it closes it.
+                let socket = unsafe { super::http_responses::borrow_stream(*socket) };
+                drop(socket.shutdown(Shutdown::Both));
+            }
+        }
+    }
+}
+
+/// One open connection: its socket and its state.
 #[derive(Debug)]
 struct OpenConn {
-    socket: TcpStream,
+    socket: OpenSocket,
     state: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
@@ -636,7 +664,28 @@ impl OpenConns {
     /// Tracks the connection on `stream` until the answer is dropped, or
     /// `None` when its socket cannot be shared.
     pub fn track(self: &std::sync::Arc<Self>, stream: &TcpStream) -> Option<TrackedConn> {
-        let socket = stream.try_clone().ok()?;
+        Some(self.enter(OpenSocket::Shared(stream.try_clone().ok()?)))
+    }
+
+    /// [`OpenConns::track`] without a second descriptor.
+    ///
+    /// # Safety
+    /// `socket` must stay open until the returned guard is dropped.
+    #[cfg(any(unix, windows))]
+    unsafe fn track_borrowed(self: &std::sync::Arc<Self>, socket: RawPeerSocket) -> TrackedConn {
+        self.enter(OpenSocket::Borrowed(socket))
+    }
+
+    /// The number of connections handling a request.
+    pub fn busy(&self) -> usize {
+        self.conns
+            .lock()
+            .values()
+            .filter(|conn| conn.state.load(Ordering::SeqCst) == conn_state::BUSY)
+            .count()
+    }
+
+    fn enter(self: &std::sync::Arc<Self>, socket: OpenSocket) -> TrackedConn {
         let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(conn_state::IDLE));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.conns.lock().insert(
@@ -646,11 +695,11 @@ impl OpenConns {
                 state: std::sync::Arc::clone(&state),
             },
         );
-        Some(TrackedConn {
+        TrackedConn {
             conns: std::sync::Arc::clone(self),
             id,
             state,
-        })
+        }
     }
 
     /// Closes every connection waiting between requests. One answering a
@@ -667,7 +716,7 @@ impl OpenConns {
                 )
                 .is_ok()
             {
-                let _ = conn.socket.shutdown(Shutdown::Both);
+                conn.socket.close();
             }
         }
     }
@@ -711,45 +760,100 @@ impl Drop for TrackedConn {
 /// One connection of a configured server, as its [`RequestGate`] sees it.
 pub(crate) struct ConnGate<'a> {
     gate: &'a RequestGate,
-    tracked: Option<TrackedConn>,
+    /// The connection's state in [`OpenConns`], `None` when it is not there.
+    state: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
 }
 
-impl ConnGate<'_> {
+impl<'a> ConnGate<'a> {
+    fn new(gate: &'a RequestGate, tracked: Option<&TrackedConn>) -> Self {
+        Self {
+            gate,
+            state: tracked.map(|tracked| std::sync::Arc::clone(&tracked.state)),
+        }
+    }
+
     fn closing(&self) -> bool {
         self.gate.closing()
     }
 
-    /// Counts a request in flight, or `None` when a shutdown already closed
-    /// this connection.
+    /// Marks the connection busy. Returns `None` if shutdown already closed it.
     fn enter(&self) -> Option<InFlightRequest<'_>> {
-        if self
-            .tracked
-            .as_ref()
-            .is_some_and(|tracked| !tracked.begin_request())
-        {
+        let state = self.state.as_deref();
+        if state.is_some_and(|state| {
+            state
+                .compare_exchange(
+                    conn_state::IDLE,
+                    conn_state::BUSY,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+        }) {
             return None;
         }
-        self.gate.in_flight.fetch_add(1, Ordering::AcqRel);
-        Some(InFlightRequest {
-            in_flight: &self.gate.in_flight,
-            tracked: self.tracked.as_ref(),
-        })
+        Some(InFlightRequest { state })
     }
 }
 
-/// One request counted in a [`RequestGate`], released on every exit path.
+/// A request in progress. Shutdown waits until its response is written.
+/// Each connection has its own state, so connections do not all update one
+/// shared counter.
 struct InFlightRequest<'a> {
-    in_flight: &'a AtomicUsize,
-    tracked: Option<&'a TrackedConn>,
+    state: Option<&'a std::sync::atomic::AtomicU8>,
 }
 
 impl Drop for InFlightRequest<'_> {
     fn drop(&mut self) {
-        if let Some(tracked) = self.tracked {
-            tracked.end_request();
+        if let Some(state) = self.state {
+            state.store(conn_state::IDLE, Ordering::SeqCst);
         }
-        self.in_flight.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// Whether compiled code may pin the handler the next serve call takes. `server`
+/// is the `http::Server` handle serving it, or -1 for a serve call with none.
+#[unsafe(no_mangle)]
+pub extern "C" fn gos_rt_http_keeps_handler(server: i64) -> i64 {
+    ffi_entry!({
+        let reloadable = super::http_server_handle::is_reloadable(server);
+        i64::from(super::rc::pin::may_pin_handler(reloadable))
+    })
+}
+
+/// Starts serving the handler at `fn_addr`. Dropping the returned guard ends
+/// it.
+/// Pins the runtime's own handlers (middleware and routers). Compiled code pins
+/// the program's handlers, because only it knows their layout.
+///
+/// # Safety
+///
+/// `env_addr` is the live environment `fn_addr` takes.
+pub(crate) unsafe fn begin_serving(
+    mut env_addr: usize,
+    mut fn_addr: usize,
+    reloadable: bool,
+) -> super::rc::pin::Serving {
+    use super::{http_bridges, http_middleware, rc::pin};
+    let chained = http_middleware::gos_rt_middleware_serve as *const () as usize;
+    let routed = http_bridges::gos_rt_router_serve as *const () as usize;
+    if env_addr != 0
+        && (fn_addr == chained || fn_addr == routed)
+        && pin::may_pin_handler(reloadable)
+    {
+        while fn_addr == chained && env_addr != 0 {
+            let chain = std::ptr::with_exposed_provenance_mut::<u8>(env_addr);
+            // SAFETY: a middleware handler's environment is a live, counted chain node.
+            unsafe {
+                pin::gos_rt_rc_pin(chain);
+                (env_addr, fn_addr) = http_middleware::wrapped_handler(chain);
+            }
+        }
+        if fn_addr == routed && env_addr != 0 {
+            // SAFETY: a router handler's environment is a live router.
+            unsafe { http_bridges::pin_routes(std::ptr::with_exposed_provenance(env_addr)) };
+        }
+    }
+    pin::Serving::new()
 }
 
 /// Serves one accepted connection under `limits`, on the goroutine
@@ -767,16 +871,11 @@ pub(crate) unsafe fn serve_one_connection(
     env_addr: usize,
     fn_addr: usize,
 ) {
-    // Each read is bounded by the longer of the two read phases; the header
-    // phase's own, shorter bound is enforced against the accumulator.
-    let read_ms = limits
-        .read_header_timeout_ms
-        .max(limits.read_body_timeout_ms);
-    let tracked = gate.conns.track(&stream);
-    let Ok(mut conn) = GoroutineTcpConn::new(stream, read_ms, limits.write_timeout_ms) else {
+    let Ok(mut conn) = GoroutineTcpConn::new(stream, limits.write_timeout_ms) else {
         return;
     };
-    let conn_gate = ConnGate { gate, tracked };
+    conn.join(&gate.conns);
+    let conn_gate = ConnGate::new(gate, conn.tracked.as_ref());
     // SAFETY: this function's contract is the one the callee states.
     let upgraded = unsafe {
         handle_http_conn_limited(
@@ -789,7 +888,7 @@ pub(crate) unsafe fn serve_one_connection(
         )
     };
     if let Some(takeover) = upgraded {
-        conn.unbound_reads();
+        conn.set_read_deadline(None);
         takeover.run(conn);
     }
 }
@@ -810,26 +909,25 @@ pub(crate) unsafe fn serve_tls_one_connection(
     fn_addr: usize,
     server_config: std::sync::Arc<rustls::ServerConfig>,
 ) {
-    let read_ms = limits
-        .read_header_timeout_ms
-        .max(limits.read_body_timeout_ms);
-    let tracked = gate.conns.track(&stream);
     let Ok(session) = rustls::ServerConnection::new(server_config) else {
         return;
     };
-    let Ok(transport) = GoroutineTcpConn::new(stream, read_ms, limits.write_timeout_ms) else {
+    let Ok(mut transport) = GoroutineTcpConn::new(stream, limits.write_timeout_ms) else {
         return;
     };
-    let mut tls = TlsServerConn {
-        inner: rustls::StreamOwned::new(session, transport),
+    transport.join(&gate.conns);
+    // The TLS handshake has the same time limit as a request head.
+    transport.set_read_deadline(ReadPhase::Header.deadline(limits));
+    let Some(mut tls) = TlsServerConn::accept(session, transport) else {
+        return;
     };
-    let conn_gate = ConnGate { gate, tracked };
+    let conn_gate = ConnGate::new(gate, tls.inner.sock.tracked.as_ref());
     // SAFETY: this function's contract is the one the callee states.
     let upgraded = unsafe {
         handle_http_conn_limited(&mut tls, env_addr, fn_addr, &peer, limits, Some(&conn_gate))
     };
     if let Some(takeover) = upgraded {
-        tls.inner.sock.unbound_reads();
+        tls.inner.sock.set_read_deadline(None);
         takeover.run(tls);
     }
 }
@@ -934,6 +1032,8 @@ pub unsafe extern "C-unwind" fn gos_rt_http_serve_tls(
         };
         let env_addr = handler_env as usize;
         let fn_addr = handler_fn as usize;
+        // SAFETY: the caller passes the live environment its handler takes (C-ABI contract).
+        let _serving = unsafe { begin_serving(env_addr, fn_addr, false) };
         accept_serve(listener, ConnHome::Goroutine, move |stream| {
             // SAFETY: the caller keeps the handler environment live while the
             // server runs, and `handler_fn` is its compiled method.
@@ -970,6 +1070,8 @@ pub unsafe extern "C-unwind" fn gos_rt_http_serve_tls_live(
     };
     let env_addr = handler_env as usize;
     let fn_addr = handler_fn as usize;
+    // SAFETY: the caller passes the live environment its handler takes (C-ABI contract).
+    let _serving = unsafe { begin_serving(env_addr, fn_addr, false) };
     accept_serve(listener, ConnHome::Goroutine, move |stream| {
         // SAFETY: the caller keeps the handler environment live while the
         // server runs, and `handler_fn` is its compiled method.
@@ -1065,9 +1167,35 @@ struct TlsServerConn {
     inner: rustls::StreamOwned<rustls::ServerConnection, GoroutineTcpConn>,
 }
 
+impl TlsServerConn {
+    /// Completes the handshake over `transport`, or returns `None` if the peer does
+    /// not.
+    /// The handshake uses far more stack than serving requests, so the extra stack
+    /// pages are returned to the system afterwards.
+    fn accept(
+        mut session: rustls::ServerConnection,
+        mut transport: GoroutineTcpConn,
+    ) -> Option<Self> {
+        while session.is_handshaking() {
+            session.complete_io(&mut transport).ok()?;
+        }
+        gossamer_coro::release_unused_stack();
+        Some(Self {
+            inner: rustls::StreamOwned::new(session, transport),
+        })
+    }
+}
+
 impl HttpIo for TlsServerConn {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        std::io::Read::read(&mut self.inner, buf)
+    fn read_into(&mut self, into: &mut Vec<u8>) -> std::io::Result<usize> {
+        let plain = std::io::BufRead::fill_buf(&mut self.inner)?;
+        let n = plain.len();
+        into.extend_from_slice(plain);
+        std::io::BufRead::consume(&mut self.inner, n);
+        Ok(n)
+    }
+    fn set_read_deadline(&mut self, at: Option<crate::platform::Instant>) {
+        self.inner.sock.read_deadline = at;
     }
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         std::io::Write::write_all(&mut self.inner, buf)?;
@@ -1098,19 +1226,17 @@ unsafe fn serve_tls_conn(
     let peer = stream
         .peer_addr()
         .map_or_else(|_| String::new(), |a| a.to_string());
-    let Ok(transport) = GoroutineTcpConn::new(
-        stream,
-        http_read_timeout_ms().unwrap_or(0),
-        http_write_timeout_ms().unwrap_or(0),
-    ) else {
+    let Ok(mut transport) = GoroutineTcpConn::new(stream, http_write_timeout_ms().unwrap_or(0))
+    else {
         return;
     };
-    let mut tls = TlsServerConn {
-        inner: rustls::StreamOwned::new(conn, transport),
+    transport.set_read_deadline(ReadPhase::Header.deadline(&ServerLimits::default()));
+    let Some(mut tls) = TlsServerConn::accept(conn, transport) else {
+        return;
     };
     // SAFETY: this function's contract is the one the callee states.
     if let Some(takeover) = unsafe { handle_http_conn_from(&mut tls, env_addr, fn_addr, &peer) } {
-        tls.inner.sock.unbound_reads();
+        tls.inner.sock.set_read_deadline(None);
         takeover.run(tls);
     }
 }
@@ -1181,6 +1307,8 @@ pub unsafe extern "C" fn gos_rt_http2_bind_and_run_h2c(
     };
     let env_addr = handler_env as usize;
     let fn_addr = handler_fn as usize;
+    // SAFETY: the caller passes the live environment its handler takes (C-ABI contract).
+    let _serving = unsafe { begin_serving(env_addr, fn_addr, false) };
     match crate::http2_server::serve_h2c_with_handler(&addr_s, env_addr, fn_addr) {
         Ok(()) => super::result::pack_result(0, 0),
         Err(e) => http_serve_err_result(&format!("http::serve_h2c: {e}")),
@@ -1190,7 +1318,11 @@ pub unsafe extern "C" fn gos_rt_http2_bind_and_run_h2c(
 /// Byte transport for one HTTP connection. Plaintext sockets and TLS streams
 /// share this request/response core.
 trait HttpIo {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
+    /// Reads once and appends to `into`, waiting if nothing has arrived. `Ok(0)`
+    /// means the peer closed the stream. No buffer is held while waiting.
+    fn read_into(&mut self, into: &mut Vec<u8>) -> std::io::Result<usize>;
+    /// Sets the deadline for later waits in [`HttpIo::read_into`], or removes it.
+    fn set_read_deadline(&mut self, _at: Option<crate::platform::Instant>) {}
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()>;
     /// Whether a small write goes out at once (`TCP_NODELAY`) or may wait for
     /// the peer to acknowledge the one before it. Off until asked for.
@@ -1234,32 +1366,40 @@ pub(crate) struct GoroutineTcpConn {
     /// `WouldBlock`, so the read happens there.
     #[cfg(not(windows))]
     drained: bool,
-    read_timeout: Option<std::time::Duration>,
+    read_deadline: Option<crate::platform::Instant>,
     write_timeout: Option<std::time::Duration>,
+    /// This connection's entry in its server's list of open connections.
+    tracked: Option<TrackedConn>,
 }
 
 impl GoroutineTcpConn {
-    /// Takes `stream` over, with `read_ms` and `write_ms` bounding each read
-    /// and each write (zero for no bound).
-    pub(crate) fn new(stream: TcpStream, read_ms: u64, write_ms: u64) -> std::io::Result<Self> {
+    /// Wraps `stream`. `write_ms` limits each write (zero for no limit). Reads have
+    /// no limit until a deadline is set.
+    pub(crate) fn new(stream: TcpStream, write_ms: u64) -> std::io::Result<Self> {
         stream.set_nonblocking(true)?;
         let mut stream = mio::net::TcpStream::from_std(stream);
         let registration = crate::netpoll::Registration::new(&mut stream)?;
-        let bound = |ms: u64| (ms != 0).then(|| std::time::Duration::from_millis(ms));
         Ok(Self {
             stream,
             registration: Some(registration),
             #[cfg(not(windows))]
             drained: false,
-            read_timeout: bound(read_ms),
-            write_timeout: bound(write_ms),
+            read_deadline: None,
+            write_timeout: (write_ms != 0).then(|| std::time::Duration::from_millis(write_ms)),
+            tracked: None,
         })
     }
 
-    /// Lifts the bound on reads: a connection a request upgraded waits on its
-    /// peer for as long as the upgraded protocol has nothing to say.
-    pub(crate) fn unbound_reads(&mut self) {
-        self.read_timeout = None;
+    /// Counts this connection among `conns` until it ends.
+    fn join(&mut self, conns: &std::sync::Arc<OpenConns>) {
+        #[cfg(any(unix, windows))]
+        {
+            // SAFETY: the entry is dropped in this connection's `drop`, before
+            // the socket closes.
+            self.tracked = Some(unsafe { conns.track_borrowed(raw_peer_socket(&self.stream)) });
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = conns;
     }
 
     /// Waits for `direction`, answering `TimedOut` once `deadline` passed.
@@ -1285,45 +1425,94 @@ impl GoroutineTcpConn {
 
 impl Drop for GoroutineTcpConn {
     fn drop(&mut self) {
+        // Must be removed before the socket closes.
+        self.tracked = None;
         if let Some(registration) = self.registration.take() {
             registration.deregister(&mut self.stream);
         }
     }
 }
 
-impl std::io::Read for GoroutineTcpConn {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let mut deadline = None;
+/// The result of one socket read: the byte count, and whether the receive queue
+/// is now empty.
+struct ReadOutcome {
+    bytes: usize,
+    // Not used on Windows, which always tries a read before waiting.
+    #[cfg(not(windows))]
+    drained: bool,
+}
+
+/// The most one read takes from a socket.
+const READ_SCRATCH_BYTES: usize = 64 * 1024;
+
+/// Reads `stream` once without waiting and appends the bytes to `into`. All
+/// connections on a thread share one read buffer.
+// Must not be inlined: a goroutine can resume on another thread, where the
+// thread-local is a different one.
+#[inline(never)]
+fn read_through_scratch(
+    stream: &mut mio::net::TcpStream,
+    into: &mut Vec<u8>,
+) -> std::io::Result<ReadOutcome> {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with_borrow_mut(|buf| {
+        buf.resize(READ_SCRATCH_BYTES, 0);
+        let bytes = std::io::Read::read(stream, buf)?;
+        into.extend_from_slice(&buf[..bytes]);
+        Ok(ReadOutcome {
+            bytes,
+            #[cfg(not(windows))]
+            drained: bytes < buf.len(),
+        })
+    })
+}
+
+impl GoroutineTcpConn {
+    /// Calls `read` until it gets data, parking the goroutine while there is none.
+    /// `read` itself must not block.
+    fn read_when_ready(
+        &mut self,
+        mut read: impl FnMut(&mut mio::net::TcpStream) -> std::io::Result<ReadOutcome>,
+    ) -> std::io::Result<usize> {
         #[cfg(not(windows))]
-        if std::mem::take(&mut self.drained) && !buf.is_empty() {
-            let at = *deadline.get_or_insert_with(|| {
-                self.read_timeout
-                    .map(|t| crate::platform::Instant::now() + t)
-            });
-            self.wait(crate::netpoll::Direction::Read, at)?;
-        }
+        let mut wait_first = std::mem::take(&mut self.drained);
+        #[cfg(windows)]
+        let mut wait_first = false;
         loop {
-            match std::io::Read::read(&mut self.stream, buf) {
-                Ok(n) => {
+            if wait_first {
+                self.wait(crate::netpoll::Direction::Read, self.read_deadline)?;
+            }
+            match read(&mut self.stream) {
+                Ok(outcome) => {
                     #[cfg(not(windows))]
                     {
-                        self.drained = n > 0 && n < buf.len();
+                        self.drained = outcome.bytes > 0 && outcome.drained;
                     }
-                    return Ok(n);
+                    return Ok(outcome.bytes);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    // The bound runs from the first time the read had to wait,
-                    // as a socket receive timeout does.
-                    let at = *deadline.get_or_insert_with(|| {
-                        self.read_timeout
-                            .map(|t| crate::platform::Instant::now() + t)
-                    });
-                    self.wait(crate::netpoll::Direction::Read, at)?;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => wait_first = true,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => wait_first = false,
                 Err(e) => return Err(e),
             }
         }
+    }
+}
+
+impl std::io::Read for GoroutineTcpConn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.read_when_ready(|stream| {
+            let bytes = std::io::Read::read(stream, buf)?;
+            Ok(ReadOutcome {
+                bytes,
+                #[cfg(not(windows))]
+                drained: bytes < buf.len(),
+            })
+        })
     }
 }
 
@@ -1335,8 +1524,7 @@ impl std::io::Write for GoroutineTcpConn {
                 Ok(n) => return Ok(n),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     let at = *deadline.get_or_insert_with(|| {
-                        self.write_timeout
-                            .map(|t| crate::platform::Instant::now() + t)
+                        self.write_timeout.map(crate::platform::coarse_deadline)
                     });
                     self.wait(crate::netpoll::Direction::Write, at)?;
                 }
@@ -1352,8 +1540,11 @@ impl std::io::Write for GoroutineTcpConn {
 }
 
 impl HttpIo for GoroutineTcpConn {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        std::io::Read::read(self, buf)
+    fn read_into(&mut self, into: &mut Vec<u8>) -> std::io::Result<usize> {
+        self.read_when_ready(|stream| read_through_scratch(stream, into))
+    }
+    fn set_read_deadline(&mut self, at: Option<crate::platform::Instant>) {
+        self.read_deadline = at;
     }
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         std::io::Write::write_all(self, buf)
@@ -1369,8 +1560,11 @@ impl HttpIo for GoroutineTcpConn {
 
 #[cfg(test)]
 impl HttpIo for HttpConn {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        HttpConn::read(self, buf)
+    fn read_into(&mut self, into: &mut Vec<u8>) -> std::io::Result<usize> {
+        let mut buf = [0u8; 8192];
+        let n = HttpConn::read(self, &mut buf)?;
+        into.extend_from_slice(&buf[..n]);
+        Ok(n)
     }
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         HttpConn::write_all(self, buf)
@@ -1426,26 +1620,69 @@ impl<'a> Output<'a> {
     }
 }
 
-/// Pulls one read's worth of bytes into `accum`, once every finished response
+/// The largest buffer an idle connection keeps. Anything bigger is freed, so
+/// one large request does not raise the connection's memory for good.
+const IDLE_BUFFER_BYTES: usize = 4 * 1024;
+
+/// Frees `buf` if it is larger than an idle connection may keep. Its contents
+/// are no longer needed.
+pub(super) fn release_idle_buffer(buf: &mut Vec<u8>) {
+    if buf.capacity() > IDLE_BUFFER_BYTES {
+        *buf = Vec::new();
+    }
+}
+
+/// What a connection is waiting to read. Each phase has its own time limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadPhase {
+    /// The first byte of the next request on a connection kept alive.
+    Idle,
+    /// The rest of a request head, the first on a connection included.
+    Header,
+    /// The rest of a request body.
+    Body,
+}
+
+impl ReadPhase {
+    /// The deadline for a phase starting now. It covers the whole phase, so sending
+    /// one byte at a time does not extend it.
+    fn deadline(self, limits: &ServerLimits) -> Option<crate::platform::Instant> {
+        let ms = match self {
+            Self::Idle => limits.idle_timeout_ms,
+            Self::Header => limits.read_header_timeout_ms,
+            Self::Body => limits.read_body_timeout_ms,
+        };
+        (ms != 0).then(|| crate::platform::coarse_deadline(std::time::Duration::from_millis(ms)))
+    }
+}
+
+/// The current read phase. Its deadline is set once, when the phase starts.
+#[derive(Debug, Default)]
+struct ReadClock {
+    phase: Option<ReadPhase>,
+}
+
+impl ReadClock {
+    fn enter<C: HttpIo>(&mut self, conn: &mut C, phase: ReadPhase, limits: &ServerLimits) {
+        if self.phase != Some(phase) {
+            self.phase = Some(phase);
+            conn.set_read_deadline(phase.deadline(limits));
+        }
+    }
+}
+
+/// Appends one read's worth of bytes to `accum`, once every finished response
 /// is written. Returns `false` on clean EOF or a socket error - the caller
 /// closes the connection.
-fn read_more<C: HttpIo>(
-    conn: &mut C,
-    output: &mut Output<'_>,
-    accum: &mut Vec<u8>,
-    buf: &mut [u8],
-) -> bool {
+fn read_more<C: HttpIo>(conn: &mut C, output: &mut Output<'_>, accum: &mut Vec<u8>) -> bool {
     if output.flush(conn).is_err() {
         return false;
     }
     output.in_flight = None;
-    match conn.read(buf) {
-        Ok(0) | Err(_) => false,
-        Ok(n) => {
-            accum.extend_from_slice(&buf[..n]);
-            true
-        }
+    if accum.is_empty() {
+        release_idle_buffer(accum);
     }
+    matches!(conn.read_into(accum), Ok(n) if n > 0)
 }
 
 /// # Safety
@@ -1528,6 +1765,123 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
     takeover
 }
 
+/// A complete request in the connection's buffer.
+struct ReadyRequest {
+    header_end: usize,
+    /// End of the request. Bytes after it belong to the next one.
+    req_end: usize,
+    /// The decoded body of a chunked request.
+    chunked: Option<ChunkedRequest>,
+}
+
+/// Reads until `accum` holds a complete request. Returns `None` if the peer
+/// closed the connection, it timed out, or the request was refused, in which
+/// case the error response is in `output`. `answered_one` is true once the
+/// connection has served a request, which makes the next wait idle time.
+fn read_request<C: HttpIo>(
+    conn: &mut C,
+    limits: &ServerLimits,
+    gate: Option<&ConnGate<'_>>,
+    output: &mut Output<'_>,
+    accum: &mut Vec<u8>,
+    answered_one: bool,
+) -> Option<ReadyRequest> {
+    // The request being read, once its head is complete.
+    let mut pending: Option<PendingRequest> = None;
+    let mut clock = ReadClock::default();
+    loop {
+        if accum.is_empty() && gate.is_some_and(ConnGate::closing) {
+            return None;
+        }
+        let request = if let Some(request) = &mut pending {
+            request
+        } else {
+            let Some(header_end) = find_header_end(accum) else {
+                // Bound the request head: a slow client that never sends the
+                // terminating CRLFCRLF cannot grow `accum` without limit.
+                // Mirrors the interp server's 8 KiB header cap.
+                if accum.len() > limits.max_header_bytes {
+                    output.responses.push(RESPONSE_431_BYTES);
+                    return None;
+                }
+                let phase = if accum.is_empty() && answered_one {
+                    ReadPhase::Idle
+                } else {
+                    ReadPhase::Header
+                };
+                clock.enter(conn, phase, limits);
+                if read_more(conn, output, accum) {
+                    continue;
+                }
+                return None;
+            };
+            pending.insert(PendingRequest::new(&accum[..header_end]))
+        };
+        let header_end = request.header_end;
+        // RFC 9110 §10.1.1: grant a client waiting on
+        // `Expect: 100-continue` before its body is read, matching the
+        // interp tier. Granted once, however many reads the body takes.
+        if std::mem::take(&mut request.framing.expects_continue) {
+            output.responses.push(b"HTTP/1.1 100 Continue\r\n\r\n");
+            if output.flush(conn).is_err() {
+                return None;
+            }
+        }
+        // Consume the body too: `req_end` covers the header section
+        // plus the body bytes (Content-Length-declared, or the full
+        // chunked frame). Anything past it is the next pipelined
+        // request - keep it in `accum` for the next iteration.
+        let mut chunked_req: Option<ChunkedRequest> = None;
+        let req_end;
+        if let Some(body) = &mut request.chunked {
+            // RFC 9112 §6.3.3 + interp-server parity (gossamer-std
+            // http.rs `read_request_body`): a request carrying both
+            // `Transfer-Encoding: chunked` and `Content-Length` is
+            // request-smuggling-shaped - reject it.
+            if request.framing.has_content_length {
+                output.responses.push(RESPONSE_400_BYTES);
+                return None;
+            }
+            match body.advance(accum, header_end, limits) {
+                ChunkedAssembly::Incomplete => {
+                    clock.enter(conn, ReadPhase::Body, limits);
+                    if read_more(conn, output, accum) {
+                        continue;
+                    }
+                    return None;
+                }
+                ChunkedAssembly::Reject(response) => {
+                    output.responses.push(response);
+                    return None;
+                }
+                ChunkedAssembly::Ready(decoded) => {
+                    req_end = decoded.raw_end;
+                    chunked_req = Some(decoded);
+                }
+            }
+        } else {
+            let body_len = request.framing.content_length;
+            if body_len > limits.max_body_bytes {
+                output.responses.push(RESPONSE_413_BYTES);
+                return None;
+            }
+            req_end = header_end + body_len;
+            if accum.len() < req_end {
+                clock.enter(conn, ReadPhase::Body, limits);
+                if read_more(conn, output, accum) {
+                    continue;
+                }
+                return None;
+            }
+        }
+        return Some(ReadyRequest {
+            header_end,
+            req_end,
+            chunked: chunked_req,
+        });
+    }
+}
+
 /// The request loop of [`handle_http_conn_limited`], leaving in `output` the
 /// responses it did not write.
 ///
@@ -1545,8 +1899,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
 ) -> Option<ConnTakeover> {
     let mut scratch = ConnScratch::new();
     let upgrade_slot = crate::ws_upgrade::UpgradeSlot::new();
-    let mut accum: Vec<u8> = Vec::with_capacity(8192);
-    let mut buf: Vec<u8> = vec![0u8; 8192];
+    let mut accum: Vec<u8> = Vec::new();
     // The peer watch is registered once for the connection; each request
     // publishes its own context into this slot and clears it when it ends.
     let watch_ctx = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1554,83 +1907,14 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
     let _peer_watch = conn
         .peer_socket()
         .and_then(|socket| watch_for_disconnect(socket, std::sync::Arc::clone(&watch_ctx)));
-    // Tracks whether a `100 Continue` interim response has already been
-    // sent for the request currently being assembled, so the body-wait
-    // re-entry below does not emit it more than once. Reset when a
-    // request completes (a pipelined successor may also expect it).
-    let mut continue_sent = false;
+    let mut answered_one = false;
     loop {
-        if accum.is_empty() && gate.is_some_and(ConnGate::closing) {
-            return None;
-        }
-        let Some(header_end) = find_header_end(&accum) else {
-            // Bound the request head: a slow client that never sends the
-            // terminating CRLFCRLF cannot grow `accum` without limit.
-            // Mirrors the interp server's 8 KiB header cap.
-            if accum.len() > limits.max_header_bytes {
-                output.responses.push(RESPONSE_431_BYTES);
-                return None;
-            }
-            if read_more(conn, output, &mut accum, &mut buf) {
-                continue;
-            }
-            return None;
-        };
-        // RFC 9110 §10.1.1: grant a client waiting on
-        // `Expect: 100-continue` before its body is read, matching the
-        // interp tier.
-        if !continue_sent && request_expects_continue(&accum[..header_end]) {
-            output.responses.push(b"HTTP/1.1 100 Continue\r\n\r\n");
-            if output.flush(conn).is_err() {
-                return None;
-            }
-            continue_sent = true;
-        }
-        // Consume the body too: `req_end` covers the header section
-        // plus the body bytes (Content-Length-declared, or the full
-        // chunked frame). Anything past it is the next pipelined
-        // request - keep it in `accum` for the next iteration.
-        let mut chunked_req: Option<ChunkedRequest> = None;
-        let req_end;
-        if transfer_encoding_is_chunked(&accum[..header_end]) {
-            // RFC 9112 §6.3.3 + interp-server parity (gossamer-std
-            // http.rs `read_request_body`): a request carrying both
-            // `Transfer-Encoding: chunked` and `Content-Length` is
-            // request-smuggling-shaped - reject it.
-            if header_value(&accum[..header_end], b"content-length").is_some() {
-                output.responses.push(RESPONSE_400_BYTES);
-                return None;
-            }
-            match assemble_chunked_request(&accum, header_end, limits) {
-                ChunkedAssembly::Incomplete => {
-                    if read_more(conn, output, &mut accum, &mut buf) {
-                        continue;
-                    }
-                    return None;
-                }
-                ChunkedAssembly::Reject(response) => {
-                    output.responses.push(response);
-                    return None;
-                }
-                ChunkedAssembly::Ready(decoded) => {
-                    req_end = decoded.raw_end;
-                    chunked_req = Some(decoded);
-                }
-            }
-        } else {
-            let body_len = content_length(&accum[..header_end]);
-            if body_len > limits.max_body_bytes {
-                output.responses.push(RESPONSE_413_BYTES);
-                return None;
-            }
-            req_end = header_end + body_len;
-            if accum.len() < req_end {
-                if read_more(conn, output, &mut accum, &mut buf) {
-                    continue;
-                }
-                return None;
-            }
-        }
+        let ReadyRequest {
+            header_end,
+            req_end,
+            chunked: chunked_req,
+        } = read_request(conn, limits, gate, output, &mut accum, answered_one)?;
+        answered_one = true;
 
         scratch.response_buf.clear();
         // A handler can park on I/O, a channel, or a timer. Its arena state
@@ -1677,8 +1961,9 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             drop(upgrade_slot.take());
             scratch.request.upgrade = Some(upgrade_slot.clone());
             let request_deadline = (limits.request_timeout_ms != 0).then(|| {
-                crate::platform::Instant::now()
-                    + std::time::Duration::from_millis(limits.request_timeout_ms)
+                crate::platform::coarse_deadline(std::time::Duration::from_millis(
+                    limits.request_timeout_ms,
+                ))
             });
             scratch.request.context_site = Some(crate::c_abi::http_client::RequestContextSite {
                 deadline: request_deadline,
@@ -1718,7 +2003,8 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
                     Some(c) => &c.canonical[..c.header_end],
                     None => &accum[..header_end],
                 };
-                let request_line = head.split(|b| *b == b'\n').next().unwrap_or(head);
+                let request_line =
+                    memchr::memchr(b'\n', head).map_or(head, |line_end| &head[..line_end]);
                 (
                     !request_ends_connection(request_line, &scratch.request.headers),
                     request_is_http_1_0(request_line),
@@ -1783,7 +2069,6 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
                         return None;
                     }
                     accum.drain(..req_end);
-                    continue_sent = false;
                     continue;
                 }
             };
@@ -1818,7 +2103,6 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
                 conn.set_nodelay(false);
                 output.in_flight = None;
                 accum.drain(..req_end);
-                continue_sent = false;
                 continue;
             }
             // SAFETY: the compiled handler answered `result_ptr`, a `Result<http::Response, _>` carrier.
@@ -1873,9 +2157,13 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
         }
         // Drop the consumed request from the accumulator while
         // preserving any pipelined remainder. `drain` shifts the
-        // tail into place; capacity is retained.
+        // tail into place.
         accum.drain(..req_end);
-        continue_sent = false;
+        if accum.is_empty() {
+            release_idle_buffer(&mut scratch.response_buf);
+            scratch.request.body.clear();
+            release_idle_buffer(&mut scratch.request.body);
+        }
     }
 }
 
@@ -2010,7 +2298,6 @@ pub fn peer_is_gone(_socket: RawPeerSocket) -> bool {
 /// store rather than taking the registry lock.
 #[cfg(any(unix, windows))]
 struct PeerWatchEntry {
-    id: u64,
     socket: RawPeerSocket,
     ctx: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -2024,7 +2311,7 @@ const PEER_GONE: usize = usize::MAX;
 #[cfg(any(unix, windows))]
 #[derive(Default)]
 struct PeerWatchState {
-    entries: Vec<PeerWatchEntry>,
+    entries: rustc_hash::FxHashMap<u64, PeerWatchEntry>,
     next_id: u64,
     watcher_running: bool,
     /// Where connections register to hear that their peer hung up, shared
@@ -2165,7 +2452,7 @@ fn watch_for_disconnect(
     }
     #[cfg(windows)]
     let was_idle = state.entries.is_empty();
-    state.entries.push(PeerWatchEntry { id, socket, ctx });
+    state.entries.insert(id, PeerWatchEntry { socket, ctx });
     drop(state);
     #[cfg(windows)]
     if was_idle {
@@ -2250,7 +2537,7 @@ fn peer_hangup_loop(set: &HangupSet) {
         }
         let state = PEER_WATCH.lock();
         for id in &ids {
-            if let Some(entry) = state.entries.iter().find(|entry| entry.id == *id) {
+            if let Some(entry) = state.entries.get(id) {
                 peer_left(&entry.ctx);
             }
         }
@@ -2283,7 +2570,7 @@ fn peer_watch_loop(mut poll: mio::Poll) {
         for event in &events {
             let id = event.token().0 as u64;
             if (event.is_read_closed() || event.is_error())
-                && let Some(entry) = state.entries.iter().find(|entry| entry.id == id)
+                && let Some(entry) = state.entries.get(&id)
             {
                 peer_left(&entry.ctx);
             }
@@ -2309,7 +2596,7 @@ fn peer_probe_loop() {
             while state.entries.is_empty() {
                 PEER_WATCH_WAKE.wait(&mut state);
             }
-            for entry in &state.entries {
+            for entry in state.entries.values() {
                 let ctx = entry.ctx.load(Ordering::Relaxed);
                 if ctx != 0 && ctx != PEER_GONE && peer_is_gone(entry.socket) {
                     peer_left(&entry.ctx);
@@ -2336,8 +2623,7 @@ struct DisconnectWatch {
 impl Drop for DisconnectWatch {
     fn drop(&mut self) {
         let mut state = PEER_WATCH.lock();
-        if let Some(at) = state.entries.iter().position(|entry| entry.id == self.id) {
-            let entry = state.entries.swap_remove(at);
+        if let Some(entry) = state.entries.remove(&self.id) {
             #[cfg(target_os = "linux")]
             if let Some(registry) = state.registry.as_ref() {
                 registry.deregister(entry.socket);
@@ -2430,11 +2716,84 @@ fn report_request_panic(payload: &Box<dyn std::any::Any + Send>, req: &GosHttpRe
     );
 }
 
-/// True when the request signals `Expect: 100-continue` (RFC 9110
-/// §10.1.1), so the server should grant the interim response before the
-/// body is read.
-fn request_expects_continue(header_section: &[u8]) -> bool {
-    header_value(header_section, b"expect").is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
+/// The headers that describe a request's body.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Framing {
+    /// `Expect: 100-continue` (RFC 9110 §10.1.1): the client holds its body
+    /// back until it is granted.
+    expects_continue: bool,
+    /// `Transfer-Encoding: chunked`. The whole value must equal `chunked`
+    /// case-insensitively, as on the interp server, so a multi-coding value
+    /// like `gzip, chunked` is not treated as chunked on either tier.
+    chunked: bool,
+    has_content_length: bool,
+    /// The `Content-Length` value, 0 when the header is absent or does not
+    /// parse.
+    content_length: usize,
+}
+
+impl Framing {
+    /// Reads the framing headers of a raw header section in one pass. Names
+    /// match case-insensitively (RFC 7230 §3.2), and the first header of a
+    /// name is the one that counts.
+    fn read(header_section: &[u8]) -> Self {
+        let mut framing = Self::default();
+        let (mut seen_expect, mut seen_encoding) = (false, false);
+        let mut rest = header_section;
+        while !rest.is_empty() {
+            let (line, after) = match memchr::memchr(b'\n', rest) {
+                Some(end) => (&rest[..end], &rest[end + 1..]),
+                None => (rest, &rest[rest.len()..]),
+            };
+            rest = after;
+            let Some(colon) = memchr::memchr(b':', line) else {
+                continue;
+            };
+            let value = || line[colon + 1..].trim_ascii();
+            match &line[..colon] {
+                name if !framing.has_content_length
+                    && name.eq_ignore_ascii_case(b"content-length") =>
+                {
+                    framing.has_content_length = true;
+                    framing.content_length = std::str::from_utf8(value())
+                        .ok()
+                        .and_then(|text| text.parse().ok())
+                        .unwrap_or(0);
+                }
+                name if !seen_encoding && name.eq_ignore_ascii_case(b"transfer-encoding") => {
+                    seen_encoding = true;
+                    framing.chunked = value().eq_ignore_ascii_case(b"chunked");
+                }
+                name if !seen_expect && name.eq_ignore_ascii_case(b"expect") => {
+                    seen_expect = true;
+                    framing.expects_continue = value().eq_ignore_ascii_case(b"100-continue");
+                }
+                _ => {}
+            }
+        }
+        framing
+    }
+}
+
+/// A request whose head has arrived and whose body may still be arriving.
+struct PendingRequest {
+    /// One past the blank line that ends the head.
+    header_end: usize,
+    framing: Framing,
+    /// The body decoded so far, for a chunked request.
+    chunked: Option<ChunkedBody>,
+}
+
+impl PendingRequest {
+    /// Starts a request from its header section.
+    fn new(head: &[u8]) -> Self {
+        let framing = Framing::read(head);
+        Self {
+            header_end: head.len(),
+            chunked: framing.chunked.then(|| ChunkedBody::new(head.len())),
+            framing,
+        }
+    }
 }
 
 /// Connection wrapper that bridges a non-blocking [`TcpStream`] to
@@ -2564,11 +2923,7 @@ impl std::io::Write for HttpConn {
 /// first complete header section in `buf`, or `None` when the
 /// buffer doesn't yet contain a full request header.
 fn find_header_end(buf: &[u8]) -> Option<usize> {
-    if buf.len() < 4 {
-        return None;
-    }
-    let needle = b"\r\n\r\n";
-    buf.windows(4).position(|w| w == needle).map(|p| p + 4)
+    memchr::memmem::find(buf, b"\r\n\r\n").map(|at| at + 4)
 }
 
 /// Gives back the share of the `http::Response` a handler's `Result`
@@ -2594,43 +2949,6 @@ pub(crate) unsafe fn drop_handler_result(result: i128) {
         // SAFETY: `payload` is the `Err` payload, a live error cell (this `unsafe fn`'s contract).
         unsafe { crate::c_abi::rc::gos_rt_rc_release(payload as *mut u8) };
     }
-}
-
-/// Returns the trimmed value of the first `name` header in a raw
-/// header section (request line + headers, up to the trailing
-/// `\r\n\r\n`), or `None` when absent. Header-name match is
-/// case-insensitive per RFC 7230 §3.2.
-pub(crate) fn header_value<'a>(header_section: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-    for line in header_section.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let Some(colon) = line.iter().position(|&b| b == b':') else {
-            continue;
-        };
-        if line[..colon].eq_ignore_ascii_case(name) {
-            return Some(line[colon + 1..].trim_ascii());
-        }
-    }
-    None
-}
-
-/// Parses the `Content-Length` value out of a raw header section.
-/// Returns 0 when the header is absent or unparseable - the
-/// no-body fast path.
-fn content_length(header_section: &[u8]) -> usize {
-    header_value(header_section, b"content-length")
-        .and_then(|v| std::str::from_utf8(v).ok())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
-}
-
-/// True when the request declares `Transfer-Encoding: chunked`.
-/// Mirrors the interp server's detection (gossamer-std http.rs
-/// `read_request_body`): the whole value must equal `chunked`
-/// case-insensitively, so multi-coding values like `gzip, chunked`
-/// are not treated as chunked on either tier.
-fn transfer_encoding_is_chunked(header_section: &[u8]) -> bool {
-    header_value(header_section, b"transfer-encoding")
-        .is_some_and(|v| v.eq_ignore_ascii_case(b"chunked"))
 }
 
 /// A fully decoded inbound chunked request, ready for dispatch.
@@ -2673,112 +2991,128 @@ fn find_crlf(buf: &[u8], from: usize, cap: usize) -> Option<usize> {
         .map(|p| from + p)
 }
 
-/// Decodes the chunked frame that starts at `header_end` in
-/// `accum` (RFC 7230 §4.1): hex size lines with optional ignored
-/// chunk extensions, CRLF-framed data, terminal 0-chunk, then a
-/// trailer block up to a blank line. The decoded body is capped at
-/// `max_body` - declared chunk sizes count against the cap the
-/// moment the size line is parsed, so a hostile declaration is
-/// rejected before its data arrives. The still-encoded frame is
-/// capped at [`ServerLimits::max_chunked_raw_bytes`] while incomplete.
-///
-/// The scan restarts from `header_end` on every call; cost is
-/// bounded by the caps, and chunked uploads are not the keep-alive
-/// fast path.
-fn assemble_chunked_request(
-    accum: &[u8],
-    header_end: usize,
-    limits: &ServerLimits,
-) -> ChunkedAssembly {
-    let max_body = limits.max_body_bytes;
-    let max_raw = limits.max_chunked_raw_bytes();
-    let incomplete = || {
-        if accum.len() - header_end > max_raw {
-            ChunkedAssembly::Reject(RESPONSE_413_BYTES)
-        } else {
-            ChunkedAssembly::Incomplete
+/// A chunked body being decoded (RFC 7230 §4.1) as its bytes arrive: hex size
+/// lines with optional ignored chunk extensions, CRLF-framed data, terminal
+/// 0-chunk, then a trailer block up to a blank line.
+/// Each chunk is decoded once, when it has fully arrived, so the number of
+/// reads does not matter.
+struct ChunkedBody {
+    /// Where the next undecoded size line starts in the accumulator.
+    next: usize,
+    decoded: Vec<u8>,
+}
+
+impl ChunkedBody {
+    /// Starts decoding a body at `header_end`.
+    fn new(header_end: usize) -> Self {
+        Self {
+            next: header_end,
+            decoded: Vec::new(),
         }
-    };
-    let mut pos = header_end;
-    let mut body: Vec<u8> = Vec::new();
-    loop {
-        let Some(line_end) = find_crlf(accum, pos, MAX_CHUNK_SIZE_LINE_BYTES) else {
-            return if accum.len() - pos > MAX_CHUNK_SIZE_LINE_BYTES {
-                ChunkedAssembly::Reject(RESPONSE_400_BYTES)
+    }
+
+    /// Decodes what has arrived since the last call. `accum` holds the request
+    /// from its first byte and its head ends at `header_end`.
+    ///
+    /// The decoded body is capped at `max_body` - declared chunk sizes count
+    /// against the cap the moment the size line is parsed, so a hostile
+    /// declaration is rejected before its data arrives. The still-encoded frame
+    /// is capped at [`ServerLimits::max_chunked_raw_bytes`] while incomplete.
+    fn advance(
+        &mut self,
+        accum: &[u8],
+        header_end: usize,
+        limits: &ServerLimits,
+    ) -> ChunkedAssembly {
+        let max_body = limits.max_body_bytes;
+        let max_raw = limits.max_chunked_raw_bytes();
+        let incomplete = || {
+            if accum.len() - header_end > max_raw {
+                ChunkedAssembly::Reject(RESPONSE_413_BYTES)
             } else {
-                incomplete()
-            };
-        };
-        let line = &accum[pos..line_end];
-        // Chunk extensions (after `;`) are ignored, as in the
-        // interp decoder.
-        let size_part = line
-            .split(|&b| b == b';')
-            .next()
-            .unwrap_or(line)
-            .trim_ascii();
-        // 16 hex digits mirrors the interp decoder's
-        // `max_size_digits`; anything longer is malformed.
-        if size_part.is_empty() || size_part.len() > 16 {
-            return ChunkedAssembly::Reject(RESPONSE_400_BYTES);
-        }
-        let Some(size) = std::str::from_utf8(size_part)
-            .ok()
-            .and_then(|s| u64::from_str_radix(s, 16).ok())
-        else {
-            return ChunkedAssembly::Reject(RESPONSE_400_BYTES);
-        };
-        // u128 arithmetic: `size` can be up to 2^64-1 from a
-        // hostile declaration; the sum must not wrap before the
-        // cap comparison.
-        if body.len() as u128 + u128::from(size) > max_body as u128 {
-            return ChunkedAssembly::Reject(RESPONSE_413_BYTES);
-        }
-        let size = size as usize;
-        pos = line_end + 2;
-        if size == 0 {
-            let trailer_start = pos;
-            let mut trailers: Vec<(String, String)> = Vec::new();
-            loop {
-                let Some(line_end) = find_crlf(accum, pos, MAX_TRAILER_BYTES) else {
-                    return if accum.len() - trailer_start > MAX_TRAILER_BYTES {
-                        ChunkedAssembly::Reject(RESPONSE_400_BYTES)
-                    } else {
-                        incomplete()
-                    };
-                };
-                if line_end + 2 - trailer_start > MAX_TRAILER_BYTES {
-                    return ChunkedAssembly::Reject(RESPONSE_400_BYTES);
-                }
-                if line_end == pos {
-                    let raw_end = line_end + 2;
-                    let (canonical, canonical_header_end) =
-                        splice_canonical(&accum[..header_end], &body, &trailers);
-                    return ChunkedAssembly::Ready(ChunkedRequest {
-                        raw_end,
-                        canonical,
-                        header_end: canonical_header_end,
-                    });
-                }
-                // Trailer lines without a colon are ignored -
-                // interp `read_trailers_block` parity.
-                if let Ok(text) = std::str::from_utf8(&accum[pos..line_end])
-                    && let Some((name, value)) = text.split_once(':')
-                {
-                    trailers.push((name.trim().to_string(), value.trim().to_string()));
-                }
-                pos = line_end + 2;
+                ChunkedAssembly::Incomplete
             }
+        };
+        loop {
+            let mut pos = self.next;
+            let Some(line_end) = find_crlf(accum, pos, MAX_CHUNK_SIZE_LINE_BYTES) else {
+                return if accum.len() - pos > MAX_CHUNK_SIZE_LINE_BYTES {
+                    ChunkedAssembly::Reject(RESPONSE_400_BYTES)
+                } else {
+                    incomplete()
+                };
+            };
+            let line = &accum[pos..line_end];
+            // Chunk extensions (after `;`) are ignored, as in the
+            // interp decoder.
+            let size_part = line
+                .split(|&b| b == b';')
+                .next()
+                .unwrap_or(line)
+                .trim_ascii();
+            // 16 hex digits mirrors the interp decoder's
+            // `max_size_digits`; anything longer is malformed.
+            if size_part.is_empty() || size_part.len() > 16 {
+                return ChunkedAssembly::Reject(RESPONSE_400_BYTES);
+            }
+            let Some(size) = std::str::from_utf8(size_part)
+                .ok()
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
+            else {
+                return ChunkedAssembly::Reject(RESPONSE_400_BYTES);
+            };
+            // u128 arithmetic: `size` can be up to 2^64-1 from a
+            // hostile declaration; the sum must not wrap before the
+            // cap comparison.
+            if self.decoded.len() as u128 + u128::from(size) > max_body as u128 {
+                return ChunkedAssembly::Reject(RESPONSE_413_BYTES);
+            }
+            let size = size as usize;
+            pos = line_end + 2;
+            if size == 0 {
+                let trailer_start = pos;
+                let mut trailers: Vec<(String, String)> = Vec::new();
+                loop {
+                    let Some(line_end) = find_crlf(accum, pos, MAX_TRAILER_BYTES) else {
+                        return if accum.len() - trailer_start > MAX_TRAILER_BYTES {
+                            ChunkedAssembly::Reject(RESPONSE_400_BYTES)
+                        } else {
+                            incomplete()
+                        };
+                    };
+                    if line_end + 2 - trailer_start > MAX_TRAILER_BYTES {
+                        return ChunkedAssembly::Reject(RESPONSE_400_BYTES);
+                    }
+                    if line_end == pos {
+                        let raw_end = line_end + 2;
+                        let (canonical, canonical_header_end) =
+                            splice_canonical(&accum[..header_end], &self.decoded, &trailers);
+                        return ChunkedAssembly::Ready(ChunkedRequest {
+                            raw_end,
+                            canonical,
+                            header_end: canonical_header_end,
+                        });
+                    }
+                    // Trailer lines without a colon are ignored -
+                    // interp `read_trailers_block` parity.
+                    if let Ok(text) = std::str::from_utf8(&accum[pos..line_end])
+                        && let Some((name, value)) = text.split_once(':')
+                    {
+                        trailers.push((name.trim().to_string(), value.trim().to_string()));
+                    }
+                    pos = line_end + 2;
+                }
+            }
+            let data_end = pos + size;
+            if accum.len() < data_end + 2 {
+                return incomplete();
+            }
+            if &accum[data_end..data_end + 2] != b"\r\n" {
+                return ChunkedAssembly::Reject(RESPONSE_400_BYTES);
+            }
+            self.decoded.extend_from_slice(&accum[pos..data_end]);
+            self.next = data_end + 2;
         }
-        let data_end = pos + size;
-        if accum.len() < data_end + 2 {
-            return incomplete();
-        }
-        if &accum[data_end..data_end + 2] != b"\r\n" {
-            return ChunkedAssembly::Reject(RESPONSE_400_BYTES);
-        }
-        body.extend_from_slice(&accum[pos..data_end]);
-        pos = data_end + 2;
     }
 }
 
@@ -2814,6 +3148,19 @@ fn parse_request_into(raw: &[u8], header_end: usize, request: &mut GosHttpReques
     parse_request_into_pooled(raw, header_end, request, &mut Vec::new())
 }
 
+/// `text` up to its first CRLF, and what follows the CRLF.
+fn split_head_line(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    loop {
+        let at = from + memchr::memchr(b'\n', &bytes[from..])?;
+        if at > 0 && bytes[at - 1] == b'\r' {
+            return Some((&text[..at - 1], &text[at + 1..]));
+        }
+        from = at + 1;
+    }
+}
+
 /// Parses `raw` (header section + body; `header_end` is one past
 /// the `\r\n\r\n`) into `request` in place, reusing the header
 /// `String`s retired into `header_pool` by earlier requests on the
@@ -2838,10 +3185,9 @@ fn parse_request_into_pooled(
     let Ok(text) = std::str::from_utf8(&raw[..header_end]) else {
         return false;
     };
-    let Some(request_line_end) = text.find("\r\n") else {
+    let Some((request_line, mut rest)) = split_head_line(text) else {
         return false;
     };
-    let request_line = &text[..request_line_end];
     let mut parts = request_line.split_whitespace();
     let Some(method) = parts.next() else {
         return false;
@@ -2851,7 +3197,9 @@ fn parse_request_into_pooled(
     };
     request.method.push_str(method);
     request.url.push_str(url);
-    for line in text[request_line_end + 2..].split("\r\n") {
+    while !rest.is_empty() {
+        let (line, after) = split_head_line(rest).unwrap_or((rest, ""));
+        rest = after;
         if line.is_empty() {
             break;
         }
@@ -2933,9 +3281,7 @@ thread_local! {
 /// Appends the current HTTP-date to `out` without rendering or copying it
 /// into a String of its own.
 fn append_http_date_now(out: &mut Vec<u8>) {
-    let secs = crate::platform::system_time_now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
+    let secs = crate::platform::coarse_unix_secs();
     HTTP_DATE_CACHE.with_borrow_mut(|(cached_secs, cached)| {
         if *cached_secs != secs {
             *cached = render_http_date(secs);
@@ -3017,9 +3363,9 @@ pub(crate) fn request_ends_connection(request_line: &[u8], headers: &[(String, S
 /// Whether a request line names HTTP/1.0, whose connection persists only
 /// when a response says so.
 pub(crate) fn request_is_http_1_0(request_line: &[u8]) -> bool {
-    request_line
-        .windows(8)
-        .any(|w| w.eq_ignore_ascii_case(b"HTTP/1.0"))
+    const VERSION: &[u8] = b"HTTP/1.0";
+    let line = request_line.trim_ascii_end();
+    line.len() >= VERSION.len() && line[line.len() - VERSION.len()..].eq_ignore_ascii_case(VERSION)
 }
 
 /// # Safety
@@ -3315,8 +3661,8 @@ mod tests {
     }
 
     impl HttpIo for MockConn {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            std::io::Read::read(&mut self.input, buf)
+        fn read_into(&mut self, into: &mut Vec<u8>) -> std::io::Result<usize> {
+            append_read(&mut self.input, into)
         }
         fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
             self.written.extend_from_slice(buf);
@@ -3324,13 +3670,21 @@ mod tests {
         }
     }
 
+    /// Appends one read of at most 8 KiB to `into`.
+    fn append_read(from: &mut impl std::io::Read, into: &mut Vec<u8>) -> std::io::Result<usize> {
+        let mut buf = [0u8; 8192];
+        let n = from.read(&mut buf)?;
+        into.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+
     struct DisconnectingConn {
         input: std::io::Cursor<Vec<u8>>,
     }
 
     impl HttpIo for DisconnectingConn {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            std::io::Read::read(&mut self.input, buf)
+        fn read_into(&mut self, into: &mut Vec<u8>) -> std::io::Result<usize> {
+            append_read(&mut self.input, into)
         }
         fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
             Err(std::io::Error::new(
@@ -3687,6 +4041,15 @@ mod tests {
     }
 
     #[test]
+    fn a_head_line_ends_at_its_crlf_and_not_at_a_bare_newline() {
+        assert_eq!(split_head_line("a: 1\r\nb: 2"), Some(("a: 1", "b: 2")));
+        assert_eq!(split_head_line("a\nb\r\n"), Some(("a\nb", "")));
+        assert_eq!(split_head_line("\r\n\r\n"), Some(("", "\r\n")));
+        assert_eq!(split_head_line("\na"), None);
+        assert_eq!(split_head_line(""), None);
+    }
+
+    #[test]
     fn parse_request_into_populates_normalized_headers() {
         let raw: &[u8] =
             b"GET /x HTTP/1.1\r\nHost: h\r\nX-Dup: first\r\nAccept: */*\r\nx-dup:  second \r\n\r\n";
@@ -3896,20 +4259,18 @@ mod tests {
 
     #[test]
     fn transfer_encoding_detection_matches_interp_semantics() {
-        assert!(transfer_encoding_is_chunked(
+        assert!(is_chunked(
             b"POST / HTTP/1.1\r\nTransfer-Encoding: Chunked\r\n\r\n"
         ));
-        assert!(transfer_encoding_is_chunked(
+        assert!(is_chunked(
             b"POST / HTTP/1.1\r\ntransfer-encoding:chunked\r\n\r\n"
         ));
         // Multi-coding values are not "chunked" on the interp tier
         // (whole-value match) - same here.
-        assert!(!transfer_encoding_is_chunked(
+        assert!(!is_chunked(
             b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"
         ));
-        assert!(!transfer_encoding_is_chunked(
-            b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
-        ));
+        assert!(!is_chunked(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
     }
 
     #[test]
@@ -3937,6 +4298,73 @@ mod tests {
             &request.body[request.body_offset..],
             &[0x00, 0xFF, 0x68, 0x69, 0xFE, 0x00],
             "body accessors must see the de-chunked binary payload"
+        );
+    }
+
+    fn content_length(head: &[u8]) -> usize {
+        Framing::read(head).content_length
+    }
+
+    fn is_chunked(head: &[u8]) -> bool {
+        Framing::read(head).chunked
+    }
+
+    /// The outcome of decoding a chunked frame all of whose bytes are in `raw`.
+    fn assemble_chunked_request(
+        raw: &[u8],
+        header_end: usize,
+        limits: &ServerLimits,
+    ) -> ChunkedAssembly {
+        ChunkedBody::new(header_end).advance(raw, header_end, limits)
+    }
+
+    #[test]
+    fn a_chunked_body_decodes_the_same_however_it_arrives() {
+        let head = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mut raw = head.to_vec();
+        let mut body = Vec::new();
+        for (index, size) in [1usize, 700, 16, 3000].into_iter().enumerate() {
+            let data = vec![b'a' + index as u8; size];
+            raw.extend_from_slice(format!("{size:x};ext=1\r\n").as_bytes());
+            raw.extend_from_slice(&data);
+            raw.extend_from_slice(b"\r\n");
+            body.extend_from_slice(&data);
+        }
+        raw.extend_from_slice(b"0\r\nX-Sum: 7\r\n\r\n");
+        let frame_end = raw.len();
+        raw.extend_from_slice(b"GET / HTTP/1.1\r\n");
+        for step in [1, 7, 512, raw.len()] {
+            let mut decoder = ChunkedBody::new(head.len());
+            let mut arrived = head.len();
+            let decoded = loop {
+                arrived = (arrived + step).min(raw.len());
+                match decoder.advance(&raw[..arrived], head.len(), &ServerLimits::default()) {
+                    ChunkedAssembly::Incomplete => assert!(arrived < frame_end),
+                    ChunkedAssembly::Ready(decoded) => break decoded,
+                    ChunkedAssembly::Reject(_) => panic!("a well-formed frame is refused"),
+                }
+            };
+            assert_eq!(decoded.raw_end, frame_end);
+            assert_eq!(&decoded.canonical[decoded.header_end..], body.as_slice());
+        }
+    }
+
+    #[test]
+    fn framing_reads_the_first_header_of_each_name() {
+        let head = b"POST /a:b HTTP/1.1\r\nExpect: 100-Continue\r\nContent-Length: 12\r\n\
+            content-length: 99\r\nTransfer-Encoding: gzip, chunked\r\n\r\n";
+        assert_eq!(
+            Framing::read(head),
+            Framing {
+                expects_continue: true,
+                chunked: false,
+                has_content_length: true,
+                content_length: 12,
+            }
+        );
+        assert_eq!(
+            Framing::read(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"),
+            Framing::default()
         );
     }
 
@@ -4143,10 +4571,8 @@ mod tests {
     }
 
     impl HttpIo for MemoryConn {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let remaining = &self.inbound[self.read_cursor..];
-            let n = remaining.len().min(buf.len());
-            buf[..n].copy_from_slice(&remaining[..n]);
+        fn read_into(&mut self, into: &mut Vec<u8>) -> std::io::Result<usize> {
+            let n = append_read(&mut &self.inbound[self.read_cursor..], into)?;
             self.read_cursor += n;
             Ok(n)
         }
@@ -4175,8 +4601,8 @@ mod tests {
     }
 
     impl HttpIo for CountingConn {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            std::io::Read::read(&mut self.socket, buf)
+        fn read_into(&mut self, into: &mut Vec<u8>) -> std::io::Result<usize> {
+            append_read(&mut self.socket, into)
         }
         fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
             self.writes += 1;

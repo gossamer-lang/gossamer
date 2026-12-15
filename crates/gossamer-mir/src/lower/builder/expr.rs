@@ -93,119 +93,20 @@ impl<'a> Builder<'a> {
         local
     }
 
-    /// The `Option` a `select` recv arm binds: `Some` of the received word
-    /// read as the channel's element, or `None` for the close of a drained
-    /// channel. `closed` is the runtime's answer for an arm that takes
-    /// either outcome.
+    /// The `Option` a `select` recv arm receives from `builder`, as `recv()`
+    /// returns it. An arm that only matches a closed channel gets `None`.
     fn lower_select_received(
         &mut self,
         pattern: &gossamer_hir::HirPat,
-        channel: &HirExpr,
-        recv_val: Local,
-        closed: Local,
-        (takes_value, takes_close): (bool, bool),
+        builder: Local,
+        takes_value: bool,
     ) -> Option<Local> {
         let span = pattern.span;
-        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
-        let mut ch_ty = channel.ty;
-        while let gossamer_types::TyKind::Ref { inner, .. } = self.tcx.kind_of(ch_ty) {
-            ch_ty = *inner;
-        }
-        let elem_ty = match self.tcx.kind_of(ch_ty) {
-            gossamer_types::TyKind::Receiver(e) => *e,
-            _ => i64_ty,
-        };
-        let option_ty = pattern.ty;
         if !takes_value {
-            return self.lower_result_no_payload(1, option_ty, span);
+            return self.lower_result_no_payload(1, pattern.ty, span);
         }
-        if !takes_close {
-            return self.lower_select_value(pattern, recv_val, elem_ty, option_ty);
-        }
-        let repr = self.result_repr_ty(option_ty);
-        let received = self.fresh(repr);
-        let some_block = self.new_block(span);
-        let none_block = self.new_block(span);
-        let join = self.new_block(span);
-        self.terminate(Terminator::SwitchInt {
-            discriminant: Operand::Copy(Place::local(closed)),
-            arms: vec![(0, some_block)],
-            default: none_block,
-        });
-        self.set_current(some_block);
-        let some = self.lower_select_value(pattern, recv_val, elem_ty, option_ty)?;
-        self.emit_assign(
-            Place::local(received),
-            Rvalue::Use(Operand::Copy(Place::local(some))),
-            span,
-        );
-        self.terminate(Terminator::Goto { target: join });
-        self.set_current(none_block);
-        let none = self.lower_result_no_payload(1, option_ty, span)?;
-        self.emit_assign(
-            Place::local(received),
-            Rvalue::Use(Operand::Copy(Place::local(none))),
-            span,
-        );
-        self.terminate(Terminator::Goto { target: join });
-        self.set_current(join);
-        Some(received)
-    }
-
-    /// `Some` of the word a `select` recv arm received. The word is a scalar,
-    /// or a boxed pointer for a struct payload, so it is read through a local
-    /// typed as the channel's element, which a struct payload box-derefs from;
-    /// only a received value holds a word that can be read that way.
-    fn lower_select_value(
-        &mut self,
-        pattern: &gossamer_hir::HirPat,
-        recv_val: Local,
-        elem_ty: Ty,
-        option_ty: Ty,
-    ) -> Option<Local> {
-        let span = pattern.span;
-        let carried = self.is_by_value_enum_ty(elem_ty)
-            || matches!(self.tcx.kind_of(elem_ty), gossamer_types::TyKind::Float(_));
-        let value = if elem_ty == self.tcx.int_ty(gossamer_types::IntTy::I64) {
-            recv_val
-        } else if carried {
-            // The word is the payload of the `Some` a receive answers, which
-            // a carrier or a float is read out of as `recv` reads it.
-            let outer_ty = self.result_repr_ty(option_ty);
-            let outer = self.fresh(outer_ty);
-            self.emit_assign(
-                Place::local(outer),
-                Rvalue::CallIntrinsic {
-                    name: "gos_rt_result_new",
-                    args: vec![
-                        Operand::Const(ConstValue::Int(0)),
-                        Operand::Copy(Place::local(recv_val)),
-                    ],
-                },
-                span,
-            );
-            self.read_carrier_payload(outer, elem_ty, span)
-        } else {
-            let bound = self.fresh(elem_ty);
-            self.emit_assign(
-                Place::local(bound),
-                Rvalue::Use(Operand::Copy(Place::local(recv_val))),
-                span,
-            );
-            bound
-        };
-        let hidden = format!("__gos_select_value_{}", pattern.id.0);
-        self.bind_local(&hidden, value);
-        let value_path = HirExpr {
-            id: pattern.id,
-            span,
-            ty: elem_ty,
-            kind: HirExprKind::Path {
-                segments: vec![gossamer_ast::Ident::new(hidden)],
-                def: None,
-            },
-        };
-        self.lower_result_ctor(0, &value_path, option_ty, span)
+        let repr = self.result_repr_ty(pattern.ty);
+        Some(self.emit_rt_call("gos_rt_chan_recv_selected", vec![builder], repr, span))
     }
 
     pub(crate) fn lower_expr(&mut self, expr: &HirExpr) -> Option<Local> {
@@ -460,36 +361,6 @@ impl<'a> Builder<'a> {
                     },
                     span,
                 );
-                let recv_val = self.fresh(i64_ty);
-                self.emit_assign(
-                    Place::local(recv_val),
-                    Rvalue::CallIntrinsic {
-                        name: "gos_rt_select_value",
-                        args: vec![Operand::Copy(Place::local(builder))],
-                    },
-                    span,
-                );
-                // Whether the chosen recv arm saw the close rather than a
-                // value, for an arm whose pattern takes either.
-                let closed = self.fresh(i64_ty);
-                self.emit_assign(
-                    Place::local(closed),
-                    Rvalue::CallIntrinsic {
-                        name: "gos_rt_select_closed",
-                        args: vec![Operand::Copy(Place::local(builder))],
-                    },
-                    span,
-                );
-                let freed = self.fresh(unit_ty);
-                self.emit_assign(
-                    Place::local(freed),
-                    Rvalue::CallIntrinsic {
-                        name: "gos_rt_select_free",
-                        args: vec![Operand::Copy(Place::local(builder))],
-                    },
-                    span,
-                );
-
                 let result = self.fresh(expr.ty);
                 let join = self.new_block(span);
                 let arm_blocks: Vec<BlockId> = arms.iter().map(|_| self.new_block(span)).collect();
@@ -498,30 +369,34 @@ impl<'a> Builder<'a> {
                     .enumerate()
                     .map(|(i, b)| (i as i128, *b))
                     .collect();
+                let no_arm = self.new_block(span);
                 self.terminate(Terminator::SwitchInt {
                     discriminant: Operand::Copy(Place::local(idx)),
                     arms: switch_arms,
-                    default: join,
+                    default: no_arm,
                 });
+                self.set_current(no_arm);
+                self.emit_rt_call("gos_rt_select_free", vec![builder], unit_ty, span);
+                self.terminate(Terminator::Goto { target: join });
                 for (arm, block) in arms.iter().zip(arm_blocks) {
                     self.set_current(block);
                     self.push_scope();
-                    if let HirSelectOp::Recv {
-                        pattern,
-                        channel,
-                        takes_value,
-                        takes_close,
-                    } = &arm.op
-                    {
+                    let received = match &arm.op {
+                        HirSelectOp::Recv {
+                            pattern,
+                            takes_value,
+                            ..
+                        } => {
+                            let received =
+                                self.lower_select_received(pattern, builder, *takes_value)?;
+                            Some((pattern, received))
+                        }
+                        _ => None,
+                    };
+                    self.emit_rt_call("gos_rt_select_free", vec![builder], unit_ty, span);
+                    if let Some((pattern, received)) = received {
                         match &pattern.kind {
                             HirPatKind::Binding { name, .. } => {
-                                let received = self.lower_select_received(
-                                    pattern,
-                                    channel,
-                                    recv_val,
-                                    closed,
-                                    (*takes_value, *takes_close),
-                                )?;
                                 self.bind_local(&name.name, received);
                             }
                             HirPatKind::Wildcard => {}
@@ -2435,6 +2310,46 @@ impl<'a> Builder<'a> {
         self.store_local_into_place(place, copy, span);
     }
 
+    /// Stores `value` into element `index` of the vector `base`, releasing the old
+    /// element.
+    pub(crate) fn emit_vec_element_store(
+        &mut self,
+        base: Local,
+        index: Local,
+        value: Local,
+        elem_ty: Ty,
+        span: Span,
+    ) {
+        // An `Option` / `Result` / inline enum element is the 16-byte by-value
+        // carrier, whose two words take the i128 store. A tuple, struct, or
+        // fixed-array element occupies a block of slots and reaches the
+        // runtime as the address of that block, the way `gos_rt_vec_push`
+        // takes one.
+        let setter = if self.is_inline_slot_block(elem_ty) {
+            "gos_rt_vec_set_slots"
+        } else if crate::lower::carrier_ref::is_two_word_carrier(self.tcx, elem_ty)
+            || self.tcx.is_wide_int(elem_ty)
+        {
+            "gos_rt_vec_set_i128"
+        } else {
+            "gos_rt_vec_set_i64"
+        };
+        let unit_ty = self.tcx.unit();
+        let dest = self.fresh(unit_ty);
+        let next = self.new_block(span);
+        self.terminate(Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(setter.to_string())),
+            args: vec![
+                Operand::Copy(Place::local(base)),
+                Operand::Copy(Place::local(index)),
+                Operand::Copy(Place::local(value)),
+            ],
+            destination: Place::local(dest),
+            target: Some(next),
+        });
+        self.set_current(next);
+    }
+
     pub(crate) fn lower_assign(&mut self, place: &HirExpr, value: &HirExpr, span: Span) {
         // Rebinding a reference binding changes the alias target. The name is
         // bound directly to its current source local, so emitting an ordinary
@@ -2525,38 +2440,7 @@ impl<'a> Builder<'a> {
                 let Some(idx_local) = self.lower_expr(index) else {
                     return;
                 };
-                // An `Option` / `Result` / inline enum element is the 16-byte
-                // by-value carrier: the i64 store keeps only the discriminant
-                // and drops the payload, so a two-word carrier writes both
-                // words through the i128 store.
-                // A tuple / struct / fixed-array element occupies a block
-                // of slots, so a word-sized store writes its first field
-                // and leaves the rest of the element as it was. Such an
-                // element reaches the runtime as the address of its slot
-                // block, the way `gos_rt_vec_push` takes one.
-                let setter = if self.is_inline_slot_block(elem_ty) {
-                    "gos_rt_vec_set_slots"
-                } else if crate::lower::carrier_ref::is_two_word_carrier(self.tcx, elem_ty)
-                    || self.tcx.is_wide_int(elem_ty)
-                {
-                    "gos_rt_vec_set_i128"
-                } else {
-                    "gos_rt_vec_set_i64"
-                };
-                let unit_ty = self.tcx.unit();
-                let dest = self.fresh(unit_ty);
-                let next = self.new_block(span);
-                self.terminate(Terminator::Call {
-                    callee: Operand::Const(ConstValue::Str(setter.to_string())),
-                    args: vec![
-                        Operand::Copy(Place::local(base_local)),
-                        Operand::Copy(Place::local(idx_local)),
-                        Operand::Copy(Place::local(value_local)),
-                    ],
-                    destination: Place::local(dest),
-                    target: Some(next),
-                });
-                self.set_current(next);
+                self.emit_vec_element_store(base_local, idx_local, value_local, elem_ty, span);
                 return;
             }
         }
@@ -2625,6 +2509,10 @@ impl<'a> Builder<'a> {
         let Some(mir_place) = self.lower_place_expr(place) else {
             return;
         };
+        // Assigning a variable to itself does nothing.
+        if mir_place.projection.is_empty() && mir_place.local == value_local {
+            return;
+        }
         // Overwrite of a `&mut String` deref place (`*s = v`): the slot's
         // previous String is displaced, so release it before the store binds
         // the new value. The store's own `Copy` retain (in the RC pass) gives
@@ -2697,7 +2585,12 @@ impl<'a> Builder<'a> {
                 self.emit_owned_clone_binding(value_local, mir_place.local, span);
                 return;
             }
-            if table || self.is_vec_like_ty(value_ty) {
+            // Copy every vector inside a struct or tuple, at any depth.
+            let holds_containers = self.is_inline_aggregate_ty(value_ty)
+                && crate::lower::aggregate_rc_field_paths(self.tcx, value_ty)
+                    .iter()
+                    .any(|(_, kind)| *kind == crate::lower::FieldRcKind::Vec);
+            if table || self.is_vec_like_ty(value_ty) || holds_containers {
                 let copy = self.fresh(value_ty);
                 self.emit_owned_clone_binding(value_local, copy, span);
                 value_local = copy;
@@ -2998,6 +2891,17 @@ impl<'a> Builder<'a> {
             }
             TyKind::Adt { def, substs } => {
                 let (def, substs) = (*def, substs.clone());
+                // A `Frozen` compares as the value its node holds.
+                if let Some(payload) = self.tcx.frozen_payload(peeled) {
+                    let mut out = vec![gossamer_abi::DESC_BOXED];
+                    out.extend(self.ordering_stream_inner(
+                        payload,
+                        enclosing,
+                        at + out.len(),
+                        depth + 1,
+                    )?);
+                    return Some(out);
+                }
                 // `Option` and `Result` order by arm, then by payload.
                 if def.local == u32::MAX || def.local == u32::MAX - 1 {
                     let is_option = def.local == u32::MAX - 1;
@@ -3239,6 +3143,18 @@ impl<'a> Builder<'a> {
         };
         let ty = peel(self, ty);
         let lhs_ty = peel(self, self.locals[lhs_local.0 as usize].ty);
+        // Each side is the address of the value its node holds.
+        if let Some(payload) = self.tcx.frozen_payload(ty)
+            && let Some(desc) = self.ordering_stream(payload)
+        {
+            let desc_text: String = desc.iter().map(|&b| b as char).collect();
+            let args = vec![
+                Operand::Copy(Place::local(lhs_local)),
+                Operand::Copy(Place::local(rhs_local)),
+                Operand::Const(ConstValue::Str(desc_text)),
+            ];
+            return self.lower_equality_call(HirBinaryOp::Eq, "gos_rt_desc_eq", args, span);
+        }
 
         if matches!(self.tcx.kind_of(ty), TyKind::String)
             || matches!(self.tcx.kind_of(lhs_ty), TyKind::String)
@@ -5390,6 +5306,9 @@ impl<'a> Builder<'a> {
                 // An error element is a counted cell that renders and is owned
                 // by its type; the element read itself is a borrow of the slot.
                 TyKind::DynError => elem_unwrapped,
+                // Printing and copying a map need its key and value types. The vector still
+                // owns the element.
+                TyKind::HashMap { .. } => elem_unwrapped,
                 // A channel end, a join handle, or another counted runtime
                 // handle is owned by its type too: the read is a borrow of the
                 // slot, and a binding or a return of it takes a share.

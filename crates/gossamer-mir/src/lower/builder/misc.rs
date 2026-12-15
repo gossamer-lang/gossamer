@@ -708,6 +708,11 @@ impl<'a> Builder<'a> {
                         };
                         let bind_local = self.push_local(field_ty, Some(name.clone()), *mutable);
                         self.bind_local(&name.name, bind_local);
+                        // A part the loop reads in place is as unwritable as a
+                        // whole element bound without `mut`.
+                        if !*mutable {
+                            self.immutable_let_locals.insert(bind_local);
+                        }
                         // An inline aggregate part holds its words in the element's
                         // own slots, so the binding names their address and later
                         // field reads take their offsets from there. A single-word

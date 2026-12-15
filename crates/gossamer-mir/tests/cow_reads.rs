@@ -123,6 +123,76 @@ fn reading_an_optional_field_of_an_element_unshares_nothing() {
 }
 
 #[test]
+fn copying_an_element_with_boxed_optional_fields_unshares_nothing() {
+    let bodies = lower(
+        "struct Login { permission: String, staff: bool }\n\
+         struct Route { method: String, login: Option<Login> }\n\
+         struct Urls { routes: Vec<Route> }\n\
+         fn guarded(method: String) -> Route {\n\
+         Route { method, login: Some(Login { permission: method, staff: true }) }\n\
+         }\n\
+         impl Urls {\n\
+         fn named(&self) -> Vec<Route> {\n\
+         let mut out: Vec<Route> = #[]\n\
+         for i in 0..self.routes.len() {\n\
+         let r = self.routes[i]\n\
+         if r.method != \"\" { out.push(r) }\n\
+         }\n\
+         out\n\
+         }\n\
+         }\n",
+    );
+    let named = body(&bodies, "Urls::named");
+    let copies_children = named.blocks.iter().flat_map(|b| &b.stmts).any(|stmt| {
+        matches!(
+            &stmt.kind,
+            StatementKind::Assign { rvalue: Rvalue::CallIntrinsic { name, .. }, .. }
+                if *name == "gos_rt_aggr_retain_children"
+        )
+    });
+    assert!(
+        copies_children,
+        "the element copy retains its boxed children"
+    );
+    assert_eq!(unshares_of_receiver_fields(named), 0);
+}
+
+#[test]
+fn copying_an_element_with_a_nested_struct_unshares_nothing() {
+    let bodies = lower(
+        "struct Policy { owner: Option<String>, session: Option<bool> }\n\
+         struct Route { method: String, view: Option<Fn(i64) -> i64>, policy: Policy }\n\
+         struct Urls { routes: Vec<Route> }\n\
+         impl Urls {\n\
+         fn find(&self, method: String) -> (Option<Fn(i64) -> i64>, Vec<String>) {\n\
+         let mut out: Vec<String> = #[]\n\
+         for i in 0..self.routes.len() {\n\
+         let r = self.routes[i]\n\
+         if r.method == method { if let Some(view) = r.view { return (Some(view), out) } }\n\
+         if !out.contains(r.method) { out.push(r.method) }\n\
+         }\n\
+         (None, out)\n\
+         }\n\
+         }\n",
+    );
+    assert_eq!(unshares_of_receiver_fields(body(&bodies, "Urls::find")), 0);
+}
+
+#[test]
+fn writing_a_vector_below_a_nested_struct_of_an_element_still_unshares() {
+    let bodies = lower(
+        "struct Inner { items: Vec<i64> }\n\
+         struct Bag { name: String, inner: Inner }\n\
+         fn fill(mut bags: Vec<Bag>) -> i64 {\n\
+         bags[0].inner.items.push(1)\n\
+         bags[0].inner.items[0] = 2\n\
+         bags.len()\n\
+         }\n",
+    );
+    assert!(unshares(body(&bodies, "fill")) > 0);
+}
+
+#[test]
 fn reading_an_enum_element_tag_unshares_nothing() {
     let bodies = lower(
         "enum Segment { Literal(String), Capture(String) }\n\

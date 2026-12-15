@@ -430,7 +430,7 @@ fn a_drop_type_field_is_read_and_written_through_its_shared_box() {
 }
 
 #[test]
-fn a_drop_type_write_reads_its_operands_before_taking_its_field() {
+fn a_drop_type_write_reads_its_operands_before_storing_its_field() {
     let (program, _tcx) = lower(
         "struct Tally {\n    hits: i64\n}\n\n\
          impl Drop for Tally {\n    fn drop(&mut self) {}\n}\n\n\
@@ -439,12 +439,12 @@ fn a_drop_type_write_reads_its_operands_before_taking_its_field() {
     );
     let write = fn_text(&program, "bump");
     let early_exit = write.find("Return").expect("the `?` returns early");
-    let take = write
-        .find("\"__gos_drop_take\"")
-        .expect("the write takes its field");
+    let store = write
+        .find("\"__gos_drop_set\"")
+        .expect("the write stores its field");
     assert!(
-        early_exit < take,
-        "a `?` in the write leaves before the field is taken: {write}"
+        early_exit < store,
+        "a `?` in the write leaves before the field is stored: {write}"
     );
 }
 

@@ -636,7 +636,13 @@ impl<'a> Builder<'a> {
                 {
                     source = self.coerce_array_to_vec(source, elem, len, span);
                 }
-                let handle_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+                // The container's own type says what its elements are, which a
+                // rendering reads.
+                let handle_ty = if self.tcx.is_container_handle(ty) {
+                    ty
+                } else {
+                    self.tcx.int_ty(gossamer_types::IntTy::I64)
+                };
                 let dest = self.fresh(handle_ty);
                 let next = self.new_block(span);
                 self.terminate(Terminator::Call {

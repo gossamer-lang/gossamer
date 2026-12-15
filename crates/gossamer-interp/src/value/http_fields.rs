@@ -194,6 +194,10 @@ fn settle_response(fields: &mut Vec<(&'static str, Value)>, changed: Option<&str
             set(fields, "body", string(""));
         }
         let body = bytes(fields, "body");
+        // A body given as bytes is read back as text, like any other.
+        if !matches!(field(fields, "body"), Some(Value::String(_))) {
+            set(fields, "body", string(&String::from_utf8_lossy(&body)));
+        }
         set(fields, "raw_bytes", byte_values(&body));
     }
     let mut headers = pairs(fields, "headers");

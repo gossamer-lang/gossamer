@@ -647,6 +647,11 @@ pub const HANDLE_SIGNATURES: &[(&str, &str, &str)] = &[
     ),
     (
         "Request",
+        "header_value",
+        "fn header_value(self: http::Request, name: String) -> String",
+    ),
+    (
+        "Request",
         "path_float",
         "fn path_float(self: http::Request, name: String) -> Option<f64>",
     ),

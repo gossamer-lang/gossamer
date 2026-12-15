@@ -914,7 +914,7 @@ fn rename_stmts(
 }
 
 /// [`rename_stmts`] for one expression.
-fn rename_expr(expr: &mut HirExpr, name: &str, rewrite: &mut impl FnMut(&mut HirExpr)) {
+pub(crate) fn rename_expr(expr: &mut HirExpr, name: &str, rewrite: &mut impl FnMut(&mut HirExpr)) {
     rewrite(expr);
     match &mut expr.kind {
         HirExprKind::Block(block) => {

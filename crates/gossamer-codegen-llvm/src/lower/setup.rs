@@ -387,9 +387,11 @@ impl<'a> Lowerer<'a> {
         };
         writeln!(
             self.out,
-            "define {ret_ty} @\"{name}\"({params}) #0{keep_frame}{personality} {{",
+            "define {ret_ext}{ret_ty} @\"{name}\"({params}) #0{keep_frame}{personality} {{",
             name = escape_ident(&mangle_fn_name(&self.body.name)),
-            ret_ty = ret_ty,
+            // The runtime reads a closure's `bool` result as a full byte, so the upper bits
+            // must be zero.
+            ret_ext = if ret_ty == "i1" { "zeroext " } else { "" },
             params = params,
             personality = if self
                 .unwind

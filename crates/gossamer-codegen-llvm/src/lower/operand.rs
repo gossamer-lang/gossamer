@@ -566,8 +566,7 @@ impl<'a> Lowerer<'a> {
         matches!(
             self.tcx.kind(referent),
             Some(TyKind::Slice(_) | TyKind::Vec(_) | TyKind::HashMap { .. })
-        ) || self.tcx.is_managed_handle(referent)
-            || self.tcx.is_container_handle(referent)
+        ) || self.tcx.is_container_handle(referent)
     }
 
     /// The `!tbaa` suffix for the leaf load/store of a projected place:

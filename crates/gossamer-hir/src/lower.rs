@@ -3127,6 +3127,7 @@ impl Lowerer<'_> {
         // name.
         if !anchored
             && !qualified_spelling
+            && !through_alias
             && segments.len() > 1
             && let Some(full) = self.imported_std_module_path(node, &segments)
         {
@@ -3136,8 +3137,10 @@ impl Lowerer<'_> {
         // registered under the dependency module's real name, so the
         // head is respelled before any name-keyed dispatch sees it. An
         // anchored path already spells its module from the unit root, so
-        // its head is that module, not a name an import bound.
+        // its head is that module, not a name an import bound, and so does a
+        // path respelled through an alias.
         if !anchored
+            && !through_alias
             && segments.len() > 1
             && let Some(real) = self
                 .resolutions

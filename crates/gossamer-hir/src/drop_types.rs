@@ -576,6 +576,11 @@ impl DropPass<'_> {
         let mut stmts = Vec::new();
         self.hoist_operands(expr, &mut stmts);
         let span = expr.span;
+        if let Some(stored) = self.replace_whole_field(expr, &mut stmts) {
+            stmts.push(stored);
+            let unit = self.tcx.unit();
+            return Some(self.block(stmts, None, unit, span));
+        }
         // Every field the write goes through is taken out and given back: the
         // place an assignment or a writing method names, and the place each
         // `&mut` argument lends. A field two of them reach through the same
@@ -625,6 +630,40 @@ impl DropPass<'_> {
         }
         stmts.push(self.expr_stmt(write));
         Some(self.block(stmts, None, unit, span))
+    }
+
+    /// The store for `value.field = new`, which needs nothing from the old
+    /// field. `None` when `expr` writes only part of a field or is no
+    /// assignment.
+    fn replace_whole_field(
+        &mut self,
+        expr: &mut HirExpr,
+        stmts: &mut Vec<HirStmt>,
+    ) -> Option<HirStmt> {
+        let span = expr.span;
+        let HirExprKind::Assign { place, value } = &mut expr.kind else {
+            return None;
+        };
+        let HirExprKind::Field { receiver, name } = &mut place.kind else {
+            return None;
+        };
+        let mut owner = receiver.ty;
+        while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(owner) {
+            owner = *inner;
+        }
+        let drop_type = self.drop_type(owner)?;
+        let index = drop_type.fields.iter().position(|f| *f == name.name)?;
+        let field_ty = drop_type.field_tys[index];
+        let mut handle = std::mem::replace(receiver.as_mut(), placeholder(span, self.unit));
+        let mut new = std::mem::replace(value.as_mut(), placeholder(span, self.unit));
+        self.visit_expr(&mut handle);
+        self.visit_expr(&mut new);
+        // The binding copies `new`, so the field stays independent of it.
+        let stored = self.fresh_name("field");
+        stmts.push(self.let_stmt(&stored, field_ty, new, true, span));
+        let stored = self.path(&stored, field_ty, span);
+        let store = self.write_field(handle, stored, &drop_type, index, span);
+        Some(self.expr_stmt(store))
     }
 
     /// The place `arg` lends when it is `&mut` of a place that goes through a

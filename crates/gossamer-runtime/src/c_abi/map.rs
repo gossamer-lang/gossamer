@@ -30,7 +30,7 @@ use super::*;
 
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering};
 
 use super::map_table::{Table, TableOrder};
 use super::slot_key::UserCmp;
@@ -56,6 +56,10 @@ use super::slot_key::UserCmp;
 struct BiasedLock<T> {
     shared: AtomicBool,
     inner: parking_lot::Mutex<T>,
+    /// The table of a pinned map ([`map_pin`]). Any thread may read it without a
+    /// lock, because it is never written or freed. Null for other maps, and after
+    /// the first write to a pinned map, which gives the map a new table.
+    pinned: AtomicPtr<MapStorage>,
 }
 
 impl<T> BiasedLock<T> {
@@ -63,6 +67,7 @@ impl<T> BiasedLock<T> {
         BiasedLock {
             shared: AtomicBool::new(false),
             inner: parking_lot::Mutex::new(value),
+            pinned: AtomicPtr::new(std::ptr::null_mut()),
         }
     }
 
@@ -203,18 +208,58 @@ impl BiasedLock<MapTable> {
     /// Acquires access to a map's entries (see [`BiasedLock::lock_raw`]).
     #[inline]
     fn lock(&self) -> MapGuard<'_> {
-        MapGuard(self.lock_raw())
+        MapGuard {
+            table: self.lock_raw(),
+            pinned: &self.pinned,
+        }
+    }
+
+    /// Read access to the entries. Takes no lock if the map is pinned.
+    #[inline]
+    fn read(&self) -> MapRead<'_> {
+        // SAFETY: a pinned table is never freed or written ([`map_pin`]).
+        match unsafe { self.pinned.load(Ordering::Acquire).as_ref() } {
+            Some(table) => MapRead::Pinned(table),
+            None => MapRead::Locked(self.lock()),
+        }
+    }
+}
+
+/// Access to a map's entries for reading ([`BiasedLock::read`]).
+enum MapRead<'a> {
+    Pinned(&'a MapStorage),
+    Locked(MapGuard<'a>),
+}
+
+impl Deref for MapRead<'_> {
+    type Target = MapStorage;
+    #[inline]
+    fn deref(&self) -> &MapStorage {
+        match self {
+            MapRead::Pinned(table) => table,
+            MapRead::Locked(guard) => guard,
+        }
     }
 }
 
 /// Access to a map's entries: reads see the table, shared or not, and a
 /// write gives the map a table of its own first.
-struct MapGuard<'a>(BiasedGuard<'a, MapTable>);
+struct MapGuard<'a> {
+    table: BiasedGuard<'a, MapTable>,
+    pinned: &'a AtomicPtr<MapStorage>,
+}
 
 impl MapGuard<'_> {
     /// The table itself, shared or not.
     fn table(&mut self) -> &mut MapTable {
-        &mut self.0
+        &mut self.table
+    }
+
+    /// Makes readers use the lock again, because the map is about to change.
+    fn unpin(&mut self) {
+        if !self.pinned.load(Ordering::Relaxed).is_null() {
+            self.pinned.store(std::ptr::null_mut(), Ordering::Release);
+        }
     }
 }
 
@@ -222,14 +267,15 @@ impl Deref for MapGuard<'_> {
     type Target = MapStorage;
     #[inline]
     fn deref(&self) -> &MapStorage {
-        &self.0
+        &self.table
     }
 }
 
 impl DerefMut for MapGuard<'_> {
     #[inline]
     fn deref_mut(&mut self) -> &mut MapStorage {
-        &mut self.0
+        self.unpin();
+        &mut self.table
     }
 }
 
@@ -693,7 +739,7 @@ unsafe fn map_entry_parts(
     value_kind: i64,
     value_desc: *const c_char,
 ) -> Vec<(EntryPart, EntryPart)> {
-    let storage = m.storage.lock();
+    let storage = m.storage.read();
     let bytes = |b: &[u8]| EntryPart::Bytes(b.to_vec().into_boxed_slice());
     match &*storage {
         MapStorage::Empty => Vec::new(),
@@ -947,7 +993,7 @@ pub unsafe extern "C-unwind" fn gos_rt_map_get(
         let map = unsafe { &*m };
         // SAFETY: `key` is this shim's 8-byte key argument (C-ABI contract).
         let k = unsafe { std::slice::from_raw_parts(key, 8) };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         let MapStorage::Bytes(inner) = &*storage else {
             // Answering 0 here would read as "no such key", which is a
             // different fact: this map holds its entries in a shape this
@@ -979,7 +1025,7 @@ pub unsafe extern "C" fn gos_rt_map_get_or_i64(m: *const GosMap, key: i64, defau
         }
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         match &*storage {
             MapStorage::I64I64(inner) => inner.get(&key).copied().unwrap_or(default),
             _ => default,
@@ -1010,7 +1056,7 @@ unsafe fn map_get_or_str_i64_impl(m: *const GosMap, key: *const c_char, default:
 /// `get_or` on a string-keyed, word-valued map, by the key's bytes.
 fn map_get_or_str_i64_bytes(map: &GosMap, key_bytes: &[u8], default: i64) -> i64 {
     crate::c_abi::ledger::map_str_probe();
-    let storage = map.storage.lock();
+    let storage = map.storage.read();
     match &*storage {
         MapStorage::StrI64(inner) => inner
             .get(ByteKeyRef::new(key_bytes))
@@ -1070,7 +1116,7 @@ pub unsafe extern "C" fn gos_rt_map_get_or_str_str(
 
 /// `get_or` on a `Map<String, String>` whose key arrives as bytes.
 fn map_get_or_str_str_bytes(map: &GosMap, key_bytes: &[u8], default_bytes: &[u8]) -> *mut c_char {
-    let storage = map.storage.lock();
+    let storage = map.storage.read();
     let MapStorage::StrStr(inner) = &*storage else {
         return alloc_cstring(default_bytes);
     };
@@ -1132,7 +1178,7 @@ pub unsafe extern "C" fn gos_rt_map_get_or_i64_str(
         }
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         let MapStorage::I64Str(inner) = &*storage else {
             return alloc_cstring(default_bytes);
         };
@@ -1592,7 +1638,7 @@ pub unsafe extern "C" fn gos_rt_map_get_skey_opt(
         }
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         let payload: Option<i64> = match &*storage {
             MapStorage::SkeyVal { entries, .. } => {
                 entries.get(ByteKeyRef::new(k.as_slice())).copied()
@@ -1627,7 +1673,7 @@ pub unsafe extern "C" fn gos_rt_map_contains_skey(
         }
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         match &*storage {
             MapStorage::SkeyVal { entries, .. } => {
                 entries.contains_key(ByteKeyRef::new(k.as_slice()))
@@ -1726,7 +1772,7 @@ pub unsafe extern "C" fn gos_rt_map_get_i64(m: *const GosMap, key: i64) -> i64 {
         }
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         match &*storage {
             MapStorage::I64I64(inner) => inner.get(&key).copied().unwrap_or(0),
             _ => 0,
@@ -1747,7 +1793,7 @@ pub unsafe extern "C" fn gos_rt_map_get_i64_opt(m: *const GosMap, key: i64) -> i
         }
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         let payload: Option<i64> = match &*storage {
             MapStorage::I64I64(inner) => inner.get(&key).copied(),
             MapStorage::I64Str(inner) => inner.get(&key).map(|bs| alloc_cstring(bs) as i64),
@@ -1775,7 +1821,7 @@ pub unsafe extern "C" fn gos_rt_map_contains_key_i64(m: *const GosMap, key: i64)
         }
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         match &*storage {
             MapStorage::I64I64(inner) => inner.contains_key(&key),
             MapStorage::I64Str(inner) => inner.contains_key(&key),
@@ -1922,7 +1968,7 @@ unsafe fn map_get_str_i64_impl(m: *const GosMap, key: *const c_char) -> i64 {
         crate::c_abi::ledger::map_str_probe();
         // SAFETY: this `unsafe fn`'s caller passes `key` live; non-null, checked above.
         let key_bytes = unsafe { crate::c_abi::gos_str_arg_bytes(key) };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         match &*storage {
             MapStorage::StrI64(inner) => {
                 inner.get(ByteKeyRef::new(key_bytes)).copied().unwrap_or(0)
@@ -1990,7 +2036,7 @@ unsafe fn map_get_str_opt_bytes(map: &GosMap, key_bytes: &[u8]) -> i128 {
 /// # Safety
 /// `map` is a live map.
 pub(crate) unsafe fn map_get_str_value(map: &GosMap, key_bytes: &[u8]) -> Option<i64> {
-    let storage = map.storage.lock();
+    let storage = map.storage.read();
     let payload: Option<i64> = match &*storage {
         MapStorage::StrI64(inner) => inner.get(ByteKeyRef::new(key_bytes)).copied(),
         MapStorage::StrStr(inner) | MapStorage::Bytes(inner) => inner
@@ -2025,7 +2071,7 @@ pub(crate) unsafe fn with_str_keys<R>(
     }
     // SAFETY: `m` is non-null (checked above) and live by this function's contract.
     let map = unsafe { &*m };
-    let storage = map.storage.lock();
+    let storage = map.storage.read();
     match &*storage {
         MapStorage::StrI64(inner) => f(&mut inner.keys().map(ByteKey::as_slice)),
         MapStorage::StrStr(inner) | MapStorage::Bytes(inner) => {
@@ -2114,7 +2160,7 @@ pub unsafe extern "C" fn gos_rt_map_get_str_str(
         let map = unsafe { &*m };
         // SAFETY: `key` is a String argument from compiled code, null or a live string body for the whole call.
         let key_bytes = unsafe { crate::c_abi::gos_str_arg_bytes(key) };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         let MapStorage::StrStr(inner) = &*storage else {
             return empty_cstring();
         };
@@ -2154,7 +2200,7 @@ unsafe fn map_contains_key_str_impl(m: *const GosMap, key: *const c_char) -> boo
 #[inline(always)]
 fn map_contains_key_str_bytes(map: &GosMap, key_bytes: &[u8]) -> bool {
     crate::c_abi::ledger::map_str_probe();
-    let storage = map.storage.lock();
+    let storage = map.storage.read();
     match &*storage {
         MapStorage::StrI64(inner) => inner.contains_key(ByteKeyRef::new(key_bytes)),
         MapStorage::StrStr(inner) => inner.contains_key(ByteKeyRef::new(key_bytes)),
@@ -2930,7 +2976,7 @@ pub unsafe extern "C" fn gos_rt_map_get_i64_str(m: *const GosMap, key: i64) -> *
         }
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         let MapStorage::I64Str(inner) = &*storage else {
             return empty_cstring();
         };
@@ -3167,7 +3213,7 @@ unsafe fn map_word_entries(
 ) -> Vec<(Option<Vec<u8>>, i64, i64)> {
     // SAFETY: `m` is non-null (checked by the caller) and live (this `unsafe fn`'s caller).
     let map = unsafe { &*m };
-    let storage = map.storage.lock();
+    let storage = map.storage.read();
     match &*storage {
         MapStorage::I64I64(inner) => {
             let mut out: Vec<(Option<Vec<u8>>, i64, i64)> =
@@ -3252,7 +3298,7 @@ impl DescEntry {
 unsafe fn map_aggregate_entries(m: *const GosMap) -> Vec<DescEntry> {
     // SAFETY: `m` is non-null (checked by the caller) and live (this `unsafe fn`'s caller).
     let map = unsafe { &*m };
-    let storage = map.storage.lock();
+    let storage = map.storage.read();
     match &*storage {
         MapStorage::SkeyVal { entries, desc } => {
             let slots = crate::c_abi::slot_key::desc_slots(desc).len();
@@ -3351,7 +3397,7 @@ pub unsafe extern "C-unwind" fn gos_rt_map_format_tagged(
         }
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         let entries = match &*storage {
             MapStorage::Empty => 0,
             MapStorage::I64I64(inner) => inner.len(),
@@ -3921,6 +3967,7 @@ pub unsafe extern "C" fn gos_rt_map_assign(dst: *mut GosMap, src: *const GosMap)
         let old_owner = map_value_owner(target);
         let mut old = {
             let mut guard = target.storage.lock();
+            guard.unpin();
             std::mem::replace(guard.table(), shared)
         };
         target.value_owner.store(owner, Ordering::Release);
@@ -3928,46 +3975,6 @@ pub unsafe extern "C" fn gos_rt_map_assign(dst: *mut GosMap, src: *const GosMap)
         // SAFETY: `old` is the table this map held before the swap.
         unsafe { old.release_entries(old_owner) };
     });
-}
-
-/// Marks one value an owning map holds as reachable from another thread, by
-/// the marker its kind takes.
-unsafe fn mark_owned_value_shared(owner: u8, word: i64) {
-    if word == 0 {
-        return;
-    }
-    match owner {
-        // SAFETY: a non-zero value word of a counted-node map is a live node.
-        MAP_VALUE_RC => unsafe {
-            crate::c_abi::rc::gos_rt_rc_mark_shared(word as usize as *mut u8);
-        },
-        // SAFETY: a non-zero value word of a `Weak` map is a block its weak share keeps
-        // allocated.
-        MAP_VALUE_WEAK => unsafe {
-            crate::c_abi::rc::gos_rt_rc_mark_shared(word as usize as *mut u8);
-        },
-        // SAFETY: a non-zero value word of a `Vec` map is a live `Vec`.
-        MAP_VALUE_VEC | MAP_VALUE_HEAP => unsafe {
-            crate::c_abi::vec::gos_rt_vec_mark_shared(word as usize as *mut GosVec);
-        },
-        // SAFETY: a non-zero value word of a `Map` map is a live `Map`.
-        MAP_VALUE_MAP => unsafe { gos_rt_map_mark_shared(word as usize as *mut GosMap) },
-        // SAFETY: a non-zero value word of a `Set` map is a live `Set`.
-        MAP_VALUE_SET => unsafe {
-            crate::c_abi::set::gos_rt_set_mark_shared(word as usize as *mut GosSet);
-        },
-        // SAFETY: a non-zero value word of a deque map is a live deque.
-        MAP_VALUE_DEQUE => unsafe {
-            crate::c_abi::deque::deque_mark_shared(
-                word as usize as *mut crate::c_abi::deque::GosDeque,
-            );
-        },
-        // SAFETY: a non-zero value word of a `String` map is a live string.
-        MAP_VALUE_STR => unsafe {
-            crate::c_abi::string::gos_rt_str_mark_shared(word as usize as *const c_char);
-        },
-        _ => {}
-    }
 }
 
 /// Marks `m` shared across goroutines so every subsequent operation
@@ -3986,21 +3993,87 @@ pub unsafe extern "C" fn gos_rt_map_mark_shared(m: *mut GosMap) {
         }
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &*m };
-        let owner = map_value_owner(map);
-        if owner != MAP_VALUE_NONE {
-            let storage = map.storage.lock();
-            // SAFETY: every value word is one the map owns, of class `owner`.
-            let mark = |v: i64| unsafe { mark_owned_value_shared(owner, v) };
-            match &*storage {
-                MapStorage::I64I64(inner) => inner.values().for_each(|&v| mark(v)),
-                MapStorage::SkeyVal { entries, .. } => entries.values().for_each(|&v| mark(v)),
-                MapStorage::StrI64(inner) => inner.values().for_each(|&v| mark(v)),
-                MapStorage::EkeyVal { entries } => entries.values().for_each(|e| mark(e.value)),
-                _ => {}
-            }
+        // SAFETY: `map` is live, so the values and keys its entries hold are.
+        unsafe {
+            visit_held(map, |kind, held| {
+                crate::c_abi::rc::mark_shared_child(kind, held);
+            });
         }
         map.storage.mark_shared();
     });
+}
+
+/// Calls `f` with each heap value in `map` and its child kind
+/// ([`gossamer_abi::rc`]).
+///
+/// # Safety
+/// `map` is live and not written during the call.
+pub(crate) unsafe fn visit_held(map: &GosMap, mut f: impl FnMut(i64, *mut u8)) {
+    use gossamer_abi::rc;
+    let kind = match map_value_owner(map) {
+        MAP_VALUE_RC | MAP_VALUE_STR => Some(rc::RC_CHILD_RC),
+        MAP_VALUE_VEC => Some(rc::RC_CHILD_VEC),
+        MAP_VALUE_MAP => Some(rc::RC_CHILD_MAP),
+        MAP_VALUE_SET => Some(rc::RC_CHILD_SET),
+        MAP_VALUE_DEQUE => Some(rc::RC_CHILD_DEQUE),
+        MAP_VALUE_HEAP => Some(rc::RC_CHILD_HEAP),
+        MAP_VALUE_WEAK => Some(rc::RC_CHILD_WEAK),
+        _ => None,
+    };
+    let mut value = |word: i64| {
+        if let Some(kind) = kind
+            && word != 0
+        {
+            f(kind, std::ptr::with_exposed_provenance_mut(word as usize));
+        }
+    };
+    let storage = map.storage.read();
+    match &*storage {
+        MapStorage::I64I64(inner) => inner.values().for_each(|&v| value(v)),
+        MapStorage::StrI64(inner) | MapStorage::SkeyVal { entries: inner, .. } => {
+            inner.values().for_each(|&v| value(v));
+        }
+        MapStorage::EkeyVal { entries } => {
+            entries.values().for_each(|entry| value(entry.value));
+            for entry in entries.values() {
+                if !entry.key_node.is_null() {
+                    f(rc::RC_CHILD_RC, entry.key_node);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Estimated size of a map's table in bytes, not counting key text.
+pub(crate) fn held_bytes(map: &GosMap) -> usize {
+    const ENTRY_BYTES: usize = 48;
+    std::mem::size_of::<GosMap>() + map.storage.read().len().saturating_mul(ENTRY_BYTES)
+}
+
+/// Whether dropping a key of `map` runs any cleanup code.
+pub(crate) fn keys_clean_up(map: &GosMap) -> bool {
+    map.held_keys.load(Ordering::Acquire)
+}
+
+/// Pins `map` so any thread can read it without a lock. Its table is never
+/// freed. A write still takes the lock, copies the table, and makes later
+/// readers use the lock.
+pub(crate) fn map_pin(map: &GosMap) {
+    let owner = map_value_owner(map);
+    map.storage.mark_shared();
+    let mut guard = map.storage.lock();
+    if !guard.pinned.load(Ordering::Relaxed).is_null() {
+        return;
+    }
+    let table = match guard.table().share(owner).shared {
+        Some((table, _)) => table,
+        // An empty map has no table to share.
+        None => Arc::new(MapStorage::Empty),
+    };
+    guard
+        .pinned
+        .store(Arc::into_raw(table).cast_mut(), Ordering::Release);
 }
 
 /// A map's operations for the walks over every container kind.
@@ -4595,7 +4668,7 @@ unsafe fn map_range(
     let (lo, hi) = {
         // SAFETY: `m` is non-null (checked above), and this `unsafe fn`'s caller passes a live
         // `Map`.
-        let storage = unsafe { &*m }.storage.lock();
+        let storage = unsafe { &*m }.storage.read();
         let lo = if mode & RANGE_HAS_LO != 0 {
             rank(&storage, true, false)
         } else {
@@ -4790,7 +4863,7 @@ unsafe fn map_keys_ordered(m: *const GosMap, order: KeyOrder) -> *mut GosVec {
         // SAFETY: `m` is non-null (checked above), and this `unsafe fn`'s caller passes a live
         // `Map`.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         // The snapshot's length is the map's, so it is allocated once.
         let out = crate::c_abi::vec::gos_rt_vec_with_capacity_typed(
             8,
@@ -4846,9 +4919,9 @@ pub unsafe extern "C" fn gos_rt_map_values_u64(m: *const GosMap) -> *mut GosVec 
 /// two-word carriers in key order.
 ///
 /// Such a value is stored boxed, so each stored word is the address of the
-/// carrier. The vec owns the `String` or `Vec` payload of each `Some` / `Ok` it
-/// holds - the kind the boxes' own meta names - so its pushes take that share
-/// and its free gives it back.
+/// carrier. The words are copied as they are: compiled code tags the vec with
+/// its element layout and then has it take a share of each payload
+/// (`gos_rt_vec_share_elements`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_map_values_carrier(m: *const GosMap) -> *mut GosVec {
     ffi_entry!({
@@ -4891,25 +4964,6 @@ unsafe fn map_values_carrier_ordered(m: *const GosMap, order: KeyOrder) -> *mut 
         std::ptr::with_exposed_provenance_mut(word as usize)
     };
     let count = words.len.max(0) as usize;
-    let child_kind = (0..count)
-        .map(boxed_at)
-        .find(|boxed| !boxed.is_null())
-        // SAFETY: `boxed` is non-null (the filter above) and a stored carrier box.
-        .and_then(|boxed| unsafe { crate::c_abi::rc::boxed_carrier_child_kind(boxed) })
-        .and_then(|kind| match kind {
-            gossamer_abi::rc::RC_CHILD_RC => Some(vec_elem_kind::STRING),
-            gossamer_abi::rc::RC_CHILD_VEC => Some(vec_elem_kind::VEC),
-            _ => None,
-        });
-    if let Some(child_kind) = child_kind {
-        // SAFETY: `out` is the live vec built above.
-        unsafe {
-            crate::c_abi::vec::vec_own_slot_children(
-                out,
-                &[crate::c_abi::vec::VecSlotChild::new(0, 0, 1, child_kind)],
-            );
-        }
-    }
     for index in 0..count {
         let boxed = boxed_at(index);
         if boxed.is_null() {
@@ -4931,7 +4985,7 @@ unsafe fn map_values_ordered(m: *const GosMap, order: KeyOrder) -> *mut GosVec {
         // SAFETY: `m` is non-null (checked above), and this `unsafe fn`'s caller passes a live
         // `Map`.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         // The snapshot's length is the map's, so it is allocated once.
         let out = crate::c_abi::vec::gos_rt_vec_with_capacity_typed(
             8,
@@ -5005,7 +5059,7 @@ pub unsafe extern "C" fn gos_rt_map_keys_str(m: *const GosMap) -> *mut GosVec {
         }
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         // The snapshot's length is the map's, so it is allocated once.
         let out = crate::c_abi::vec::gos_rt_vec_with_capacity_typed(
             8,
@@ -5077,7 +5131,7 @@ unsafe fn map_values_str_ordered(m: *const GosMap, order: KeyOrder) -> *mut GosV
         // SAFETY: `m` is non-null (checked above), and this `unsafe fn`'s caller passes a live
         // `Map`.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         // The snapshot's length is the map's, so it is allocated once.
         let out = crate::c_abi::vec::gos_rt_vec_with_capacity_typed(
             8,
@@ -5261,7 +5315,7 @@ unsafe fn map_entries_ordered(m: *const GosMap, out: *mut GosVec, order: KeyOrde
         // SAFETY: `m` is non-null (checked above), and this `unsafe fn`'s caller passes a live
         // `Map`.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         let string_word = |bytes: &[u8]| alloc_cstring(bytes) as usize as i64;
         let pairs: Vec<[i64; 2]> = match &*storage {
             MapStorage::Empty => Vec::new(),
@@ -5376,7 +5430,7 @@ pub unsafe extern "C-unwind" fn gos_rt_map_select_by_key_into(
         };
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         let winner: Option<[i64; 2]> = match &*storage {
             MapStorage::Empty => None,
             MapStorage::I64I64(inner) => {
@@ -5435,7 +5489,7 @@ pub unsafe extern "C" fn gos_rt_map_keys_skey(m: *const GosMap) -> *mut GosVec {
         }
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         let MapStorage::SkeyVal { entries, desc } = &*storage else {
             return gos_rt_vec_new(8);
         };
@@ -6042,7 +6096,7 @@ unsafe fn map_keys_vec_ordered(m: *const GosMap, order: KeyOrder) -> *mut GosVec
         // SAFETY: `m` is non-null (checked above), and this `unsafe fn`'s caller passes a live
         // `Map`.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         match &*storage {
             MapStorage::I64I64(_) | MapStorage::I64Str(_) => {
                 drop(storage);
@@ -6144,7 +6198,7 @@ unsafe fn map_values_vec_ordered(m: *const GosMap, order: KeyOrder) -> *mut GosV
         // SAFETY: `m` is non-null (checked above), and this `unsafe fn`'s caller passes a live
         // `Map`.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         match &*storage {
             MapStorage::I64I64(_)
             | MapStorage::StrI64(_)
@@ -6769,7 +6823,7 @@ unsafe fn ekey_lookup(m: *const GosMap, key: *mut u8, desc: *const i64) -> Optio
     }
     // SAFETY: `m` is non-null (checked above), and this `unsafe fn`'s caller passes a live `Map`.
     let map = unsafe { &*m };
-    let storage = map.storage.lock();
+    let storage = map.storage.read();
     let MapStorage::EkeyVal { entries } = &*storage else {
         return None;
     };
@@ -6977,7 +7031,7 @@ pub unsafe extern "C" fn gos_rt_map_keys_ekey(m: *const GosMap) -> *mut GosVec {
         }
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &*m };
-        let storage = map.storage.lock();
+        let storage = map.storage.read();
         let MapStorage::EkeyVal { entries } = &*storage else {
             return gos_rt_vec_new(8);
         };
@@ -7017,7 +7071,7 @@ unsafe fn skey_lookup(m: *const GosMap, key: *const u8, desc: *const c_char) -> 
     }
     // SAFETY: `m` is non-null (checked above), and this `unsafe fn`'s caller passes a live `Map`.
     let map = unsafe { &*m };
-    let storage = map.storage.lock();
+    let storage = map.storage.read();
     match &*storage {
         MapStorage::SkeyVal { entries, .. } => entries.get(ByteKeyRef::new(k.as_slice())).copied(),
         _ => None,

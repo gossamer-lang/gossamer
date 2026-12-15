@@ -800,7 +800,11 @@ impl<'a> Builder<'a> {
         {
             self.ensure_map_value_metas(val_ty);
             ("gos_rt_map_insert_ekey_opt", Some(desc))
-        } else if self.map_value_is_copied(val_ty) || self.map_value_is_carrier(map_ty) {
+        } else if self.map_value_is_copied(val_ty)
+            || self.map_value_is_carrier(map_ty)
+            || self.tcx.is_counted_node(val_ty)
+            || self.tcx.is_container_handle(val_ty)
+        {
             self.ensure_map_value_metas(val_ty);
             (self.map_insert_helper(map_ty), None)
         } else {
@@ -1164,10 +1168,9 @@ impl<'a> Builder<'a> {
                     // or `Result` carrier that holds a cleanup by value.
                     let ty = self.locals[local.0 as usize].ty;
                     let held_by_value = match self.tcx.kind_of(ty) {
-                        TyKind::Tuple(_) | TyKind::Vec(_) => true,
-                        // An array literal is read by the call it is handed to
-                        // (`Map::from([..])`), which takes its own shares.
-                        TyKind::Array { .. } => !handed_on.contains(local),
+                        // A copy of a tuple or an array, and a call handed one
+                        // (`Map::from([..])`), takes shares of its own.
+                        TyKind::Tuple(_) | TyKind::Array { .. } | TyKind::Vec(_) => true,
                         _ if self.tcx.is_two_word_value(ty) => !handed_on.contains(local),
                         // A map, a set, or a deque has no count of its own, so
                         // its temporary is given back here, as an inline
@@ -2711,7 +2714,10 @@ impl<'a> Builder<'a> {
                 // A struct, tuple, or array element reaches the runtime as the
                 // address of its slot block, as in the method form.
                 let elem = self.vec_receiver_elem_ty(args[0].ty);
-                let symbol = if self.is_inline_slot_block(elem) || self.tcx.is_wide_int(elem) {
+                let symbol = if self.is_inline_slot_block(elem)
+                    || self.tcx.is_two_word_value(elem)
+                    || self.tcx.is_wide_int(elem)
+                {
                     "gos_rt_vec_insert_slots_safe"
                 } else {
                     "gos_rt_vec_insert_safe"
@@ -2956,6 +2962,15 @@ impl<'a> Builder<'a> {
                     gossamer_types::TyKind::Char
                 ) {
                 self.coerce_char_arg_to_str(local, span)
+            } else {
+                local
+            };
+            // An inserted `Option` or `Result` goes by address.
+            let local = if rt_name == "gos_rt_vec_insert_slots_safe"
+                && arg_locals.len() == 2
+                && self.tcx.is_two_word_value(self.locals[local.0 as usize].ty)
+            {
+                self.fold_callback_arg(local, span)
             } else {
                 local
             };

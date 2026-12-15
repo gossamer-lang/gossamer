@@ -47,12 +47,22 @@ fn process_start() -> &'static Instant {
     PROCESS_START.get_or_init(Instant::now)
 }
 
-#[inline]
-fn now_micros_since_start() -> u64 {
-    Instant::now()
-        .duration_since(*process_start())
+/// How long ago `parked_at`, a coarse reading, was.
+fn waited_since(parked_at: Instant) -> Duration {
+    crate::platform::coarse_now().saturating_duration_since(parked_at)
+}
+
+fn micros_since_start(at: Instant) -> u64 {
+    at.saturating_duration_since(*process_start())
         .as_micros()
         .min(u128::from(u64::MAX)) as u64
+}
+
+/// The time a worker records at each change of goroutine, to within a timer
+/// tick. The watchdog compares it with a reading of the same clock.
+#[inline]
+fn now_micros_since_start() -> u64 {
+    micros_since_start(crate::platform::coarse_now())
 }
 
 /// Task stored in the multi-M scheduler. Requires `Send` so workers
@@ -877,7 +887,7 @@ impl MultiScheduler {
                 task,
                 reason,
                 home,
-                parked_at: Instant::now(),
+                parked_at: crate::platform::coarse_now(),
             },
         );
         self.inner.stats.parks.fetch_add(1, Ordering::Relaxed);
@@ -937,7 +947,7 @@ impl MultiScheduler {
         drop(shard);
         self.inner
             .park_wait
-            .add(entry.reason, entry.parked_at.elapsed());
+            .add(entry.reason, waited_since(entry.parked_at));
         self.trace_event("unpark", gid, None);
         let home = entry.home;
         // INVARIANT (retired-inbox handoff): an inbox push for a
@@ -1432,7 +1442,7 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                             task,
                             reason,
                             home: index,
-                            parked_at: Instant::now(),
+                            parked_at: crate::platform::coarse_now(),
                         },
                     );
                     shared.stats.parks.fetch_add(1, Ordering::Relaxed);
@@ -1453,7 +1463,7 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                             drop(parked);
                             shared
                                 .park_wait
-                                .add(entry.reason, entry.parked_at.elapsed());
+                                .add(entry.reason, waited_since(entry.parked_at));
                             shared.trace_event("unpark", gid, None);
                             // Back onto this worker's own deque, never the
                             // global injector. This goroutine parked on this
@@ -1509,7 +1519,7 @@ impl Shared {
         }
         if let Some(events) = self.trace.lock().as_mut() {
             events.push(ExecutionTraceEvent {
-                timestamp_micros: now_micros_since_start(),
+                timestamp_micros: micros_since_start(Instant::now()),
                 name,
                 gid: gid.as_u32(),
                 reason,

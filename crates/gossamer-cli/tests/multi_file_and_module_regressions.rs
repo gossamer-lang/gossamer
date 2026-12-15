@@ -2796,6 +2796,90 @@ fn write_app_project(root: &Path, deps: &str, main: &str) -> PathBuf {
     dir
 }
 
+/// A library module named like a module of a dependency it imports
+/// (`media` with `use dep::media`) hands its own type to a reflecting generic
+/// of another package, and the copy builds that type on every tier.
+#[test]
+fn a_reflecting_generic_builds_the_type_of_a_module_named_like_an_imported_one() {
+    let root = fresh_dir("dep-reflect-module-name-clash");
+    let package = |name: &str, deps: &str, files: &[(&str, &str)]| {
+        let dir = root.join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("project.toml"),
+            format!(
+                "[project]\nid = \"example.com/{name}\"\nversion = \"0.1.0\"\n\n\
+                 [lib]\nname = \"{name}\"\n\n[dependencies]\n{deps}"
+            ),
+        )
+        .unwrap();
+        for (path, text) in files {
+            fs::write(dir.join("src").join(path), text).unwrap();
+        }
+        dir
+    };
+    package(
+        "dep",
+        "",
+        &[
+            ("lib.gos", "pub fn version() -> i64 { 1 }\n"),
+            ("media.gos", "pub struct Other {\n    pub n: i64\n}\n"),
+        ],
+    );
+    package(
+        "gen",
+        "",
+        &[(
+            "lib.gos",
+            "pub fn optional<T: Default>(n: i64) -> Option<T> { Some(fill::<T>(n)) }\n\n\
+             fn fill<T: Default>(n: i64) -> T {\n\
+             \x20   let mut value = T::default()\n\
+             \x20   for (name, ty) in typeInfo::<T>() {\n\
+             \x20       if ty == \"i64\" { field_of(value, name) = n }\n\
+             \x20   }\n\
+             \x20   value\n}\n",
+        )],
+    );
+    let lib = package(
+        "lib",
+        "\"example.com/dep\" = { path = \"../dep\" }\n\"example.com/gen\" = { path = \"../gen\" }\n",
+        &[
+            ("lib.gos", "pub fn version() -> i64 { 1 }\n"),
+            (
+                "media.gos",
+                "use {gen, dep::media}\n\n\
+                 pub struct Item {\n    pub size: i64 = 0\n}\n\n\
+                 pub fn run() -> i64 {\n\
+                 \x20   gen::optional::<Item>(3).map(|i| i.size).unwrap_or(0) + media::Other { n: 1 }.n\n}\n\n\
+                 #[cfg(test)]\nmod tests {\n\
+                 \x20   #[test]\n\
+                 \x20   fn the_local_item_is_built() { assert_eq(super::run(), 4) }\n}\n",
+            ),
+        ],
+    );
+    for tier in [None, Some("--native")] {
+        let mut command = Command::new(gos_bin());
+        command.arg("test");
+        command.args(tier);
+        let child = command
+            .arg("src/media.gos")
+            .current_dir(&lib)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn gos test");
+        let (stdout, stderr, code) = run_with_timeout(child);
+        assert_eq!(
+            code,
+            Some(0),
+            "{tier:?}\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(stdout.contains("1 passed"), "{tier:?}: {stdout}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// A function named like an imported module leaves `module::name::<T>()` to
 /// the import when `name` reflects `T`: the call reaches the module's copy for
 /// `T`, as a call of a generic that does not reflect does.
@@ -5819,6 +5903,57 @@ fn a_dependency_generic_serde_helper_specializes_for_the_program_type() {
     assert_eq!(vm.2, Some(0), "vm stderr: {}", vm.1);
     assert_eq!(vm.0, expected, "vm stdout");
     let native = project_build_run(&dir, "genericserde");
+    assert_eq!(native.2, Some(0), "native stderr: {}", native.1);
+    assert_eq!(native.0, expected, "native stdout");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_generic_codec_codes_the_type_its_caller_names() {
+    // Two modules each declare a `Page`, and both hand theirs to one helper.
+    let dir = write_project(
+        "same-type-name",
+        "example.com/samename",
+        &[
+            (
+                "project.toml",
+                "[project]\nid = \"example.com/samename\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/views.gos",
+                r"use std::{encoding::json, errors}
+pub fn render<T>(data: T) -> Result<String, errors::Error> { json::encode::<T>(data) }
+pub fn read<T>(s: String) -> Result<T, errors::Error> { json::decode::<T>(s) }
+",
+            ),
+            (
+                "src/contrib.gos",
+                r#"use {views, std::errors}
+struct Page { title: String }
+pub fn about() -> Result<String, errors::Error> { views::render::<Page>(Page { title: "about" }) }
+pub fn title(s: String) -> Result<String, errors::Error> { Ok(views::read::<Page>(s)?.title) }
+"#,
+            ),
+            (
+                "src/main.gos",
+                r#"use {contrib, views, std::errors}
+struct Page { count: i64 }
+fn main() -> Result<(), errors::Error> {
+    println(contrib::about()?)
+    println(contrib::title("{\"title\": \"x\"}")?)
+    println(views::render::<Page>(Page { count: 3 })?)
+    println(views::read::<Page>("{\"count\": 4}")?.count)
+    Ok(())
+}
+"#,
+            ),
+        ],
+    );
+    let expected = "{\"title\":\"about\"}\nx\n{\"count\":3}\n4\n";
+    let vm = project_run_vm(&dir);
+    assert_eq!(vm.2, Some(0), "vm stderr: {}", vm.1);
+    assert_eq!(vm.0, expected, "vm stdout");
+    let native = project_build_run(&dir, "samename");
     assert_eq!(native.2, Some(0), "native stderr: {}", native.1);
     assert_eq!(native.0, expected, "native stdout");
     let _ = fs::remove_dir_all(&dir);

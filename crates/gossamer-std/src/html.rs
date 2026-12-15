@@ -19,9 +19,9 @@ pub fn escape(s: &str) -> String {
     gossamer_runtime::codec::html::escape(s)
 }
 
-/// Unescapes `&amp; &lt; &gt; &quot; &apos; &nbsp;` and decimal (`&#NNN;`)
-/// or hex (`&#xHHH;`) references; an `&` that starts no known entity is
-/// kept as written.
+/// Replaces HTML5 character references, named (`&copy;`, `&ouml;`) and
+/// numeric (`&#NNN;`, `&#xHHH;`), as an HTML parser reads them in text; an `&`
+/// that starts no reference is kept as written.
 #[must_use]
 pub fn unescape(s: &str) -> String {
     gossamer_runtime::codec::html::unescape(s)

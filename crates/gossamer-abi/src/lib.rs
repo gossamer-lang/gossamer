@@ -154,6 +154,10 @@ pub const DESC_ENUM_REF: u8 = 28;
 /// any order.
 pub const DESC_JSON: u8 = 29;
 
+/// Descriptor tag for a `Frozen<T>`: the slot holds the address of the node
+/// keeping the shared value, whose own descriptor follows this byte.
+pub const DESC_FROZEN: u8 = 31;
+
 /// Rendering tag for an `f32` leaf: the slot holds the value at double width,
 /// and it renders with the shortest digits that read back as the
 /// single-precision value. Only rendering streams carry it; an `f32` orders,

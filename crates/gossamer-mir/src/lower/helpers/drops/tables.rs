@@ -33,28 +33,6 @@ pub(super) fn reads_request_only(name: &str) -> bool {
         || name == "gos_rt_middleware_chain_serve"
 }
 
-/// Which arms of a carrier type hold a `HashMap` word, as
-/// `gos_rt_carrier_own_map` reads them: `(ok, err)`. `None` for anything that
-/// is not an `Option` / `Result` over a map.
-pub(super) fn carrier_map_arms(
-    tcx: &gossamer_types::TyCtxt,
-    ty: gossamer_types::Ty,
-) -> Option<(bool, bool)> {
-    use gossamer_types::TyKind;
-    let TyKind::Adt { def, substs } = tcx.kind_of(ty) else {
-        return None;
-    };
-    if def.local != u32::MAX && def.local != u32::MAX - 1 {
-        return None;
-    }
-    let tys = substs.types();
-    let is_map = |arm: Option<&gossamer_types::Ty>| {
-        arm.is_some_and(|t| matches!(tcx.kind_of(*t), TyKind::HashMap { .. }))
-    };
-    let arms = (is_map(tys.first()), is_map(tys.get(1)));
-    (arms.0 || arms.1).then_some(arms)
-}
-
 /// Whether a map answered by a call of `name` is the caller's own table.
 pub(super) fn answers_owned_map(name: &str) -> bool {
     matches!(
@@ -130,12 +108,13 @@ fn answered_table_free(
     callee: &Operand,
 ) -> Option<&'static str> {
     let gossamer_callee = match callee {
-        Operand::FnRef { .. } => true,
+        // A call through a local runs a closure or a function named as a value.
+        Operand::FnRef { .. } | Operand::Copy(_) => true,
         Operand::Const(ConstValue::Str(s)) => {
             (!s.starts_with("gos_rt_") && !s.starts_with("__"))
                 || s.starts_with(gossamer_hir::LIFTED_CLOSURE_PREFIX)
         }
-        _ => false,
+        Operand::Const(_) => false,
     };
     if !gossamer_callee {
         return None;
@@ -144,6 +123,118 @@ fn answered_table_free(
         HandleContainer::Set => Some("gos_rt_set_free"),
         HandleContainer::Deque => Some("gos_rt_deque_free"),
         HandleContainer::Heap => Some("gos_rt_vec_free"),
+    }
+}
+
+/// The `(retain, free)` pair that counts the holders of a table, or `None` for
+/// any other type.
+pub(super) fn table_share_helpers(
+    tcx: &gossamer_types::TyCtxt,
+    ty: gossamer_types::Ty,
+) -> Option<(&'static str, &'static str)> {
+    match table_payload_kind(tcx, ty)? {
+        5 => Some(("gos_rt_map_retain", "gos_rt_map_free")),
+        6 => Some(("gos_rt_set_retain", "gos_rt_set_free")),
+        7 => Some(("gos_rt_deque_retain", "gos_rt_deque_free")),
+        _ => Some(("gos_rt_vec_retain", "gos_rt_vec_free")),
+    }
+}
+
+/// Gives every table read out of an `Option` or a `Result` a share of its own,
+/// so the binding frees what it holds and the carrier keeps the rest.
+///
+/// A binding the program writes takes a copy instead: writes to it must not
+/// reach the carrier's table.
+pub(super) fn share_extracted_tables(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
+    let n_locals = body.locals.len();
+    // A temporary whose value is copied into a `mut` binding is written there.
+    let mut written: Vec<bool> = body.locals.iter().map(|decl| decl.mutable).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for stmt in body.blocks.iter().flat_map(|b| &b.stmts) {
+            if let StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Copy(src)),
+            } = &stmt.kind
+                && place.projection.is_empty()
+                && src.projection.is_empty()
+                && (place.local.0 as usize) < n_locals
+                && (src.local.0 as usize) < n_locals
+                && written[place.local.0 as usize]
+                && !written[src.local.0 as usize]
+            {
+                written[src.local.0 as usize] = true;
+                changed = true;
+            }
+        }
+    }
+    let helper = |local: Local| -> Option<&'static str> {
+        let i = local.0 as usize;
+        let ty = body.locals.get(i)?.ty;
+        let (share, _) = table_share_helpers(tcx, ty)?;
+        if written[i] {
+            return super::value_field_kind(tcx, ty)?
+                .value_container_helpers()
+                .map(|(copy, _)| copy);
+        }
+        Some(share)
+    };
+    let mut sites: Vec<(usize, usize, Local, &'static str)> = Vec::new();
+    for (bi, block) in body.blocks.iter().enumerate() {
+        for (si, stmt) in block.stmts.iter().enumerate() {
+            if let StatementKind::Assign {
+                place,
+                rvalue:
+                    Rvalue::CallIntrinsic {
+                        name: "gos_rt_result_payload",
+                        ..
+                    },
+            } = &stmt.kind
+                && place.projection.is_empty()
+                && let Some(name) = helper(place.local)
+            {
+                sites.push((bi, si + 1, place.local, name));
+            }
+        }
+        if let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            destination,
+            target: Some(target),
+            ..
+        } = &block.terminator
+            && moves_table_carrier(name)
+            && destination.projection.is_empty()
+            && let Some(name) = helper(destination.local)
+        {
+            sites.push((target.0 as usize, 0, destination.local, name));
+        }
+    }
+    let unit_ty = tcx.unit_interned().unwrap_or(body.locals[0].ty);
+    sites.sort_by_key(|&(bi, si, _, _)| (bi, si));
+    for (bi, si, local, name) in sites.into_iter().rev() {
+        let dest = Local(u32::try_from(body.locals.len()).expect("local overflow"));
+        body.locals.push(LocalDecl {
+            ty: unit_ty,
+            debug_name: None,
+            mutable: false,
+            region: false,
+        });
+        let span = body.blocks[bi].span;
+        body.blocks[bi].stmts.insert(
+            si,
+            Statement {
+                kind: StatementKind::Assign {
+                    place: Place::local(dest),
+                    rvalue: Rvalue::CallIntrinsic {
+                        name,
+                        args: vec![Operand::Copy(Place::local(local))],
+                    },
+                },
+                span,
+                inlined: None,
+            },
+        );
     }
 }
 
@@ -161,9 +252,8 @@ pub(super) fn table_free(
 }
 
 /// Whether a call's answer is a carrier whose table the caller owns: a
-/// Gossamer function normalises the carrier it answers (see
-/// [`own_returned_map_payloads`]), and a receive, pop, or remove hands over a
-/// table its source no longer holds.
+/// Gossamer function hands its caller the carrier it answers, and a receive,
+/// pop, or remove hands over a table its source no longer holds.
 pub(super) fn answers_owned_table_carrier(
     callee: &Operand,
     user_fn_names: &std::collections::HashSet<String>,
@@ -200,8 +290,8 @@ pub(super) fn reads_table_carrier(name: &str) -> bool {
     name == "gos_rt_result_unwrap_or_map"
 }
 
-/// Runtime entries that answer a table carrier's payload whole, which the
-/// binding they define then owns.
+/// Runtime entries that answer the table a carrier holds, or a fallback, as it
+/// stands. The answer takes a share of its own (`share_extracted_tables`).
 pub(super) fn moves_table_carrier(name: &str) -> bool {
     matches!(
         name,
@@ -209,190 +299,15 @@ pub(super) fn moves_table_carrier(name: &str) -> bool {
             | "gos_rt_result_unwrap"
             | "gos_rt_option_expect"
             | "gos_rt_result_expect"
+            | "gos_rt_result_unwrap_or"
     )
-}
-
-/// A carrier a function answers owns the map it holds, so the frame that
-/// receives it is the one that frees it. A payload this body did not build -
-/// a map read out of another, or one lent to it as a parameter - is replaced
-/// by a table of its own before the return, and a payload it did build is
-/// handed over as it stands.
-pub(crate) fn own_returned_map_payloads(
-    body: &mut Body,
-    tcx: &gossamer_types::TyCtxt,
-    user_fn_names: &std::collections::HashSet<String>,
-) {
-    if body.locals.is_empty() {
-        return;
-    }
-    let Some((ok_is_map, err_is_map)) = carrier_map_arms(tcx, body.locals[0].ty) else {
-        return;
-    };
-    let n_locals = body.locals.len();
-    let arity = body.arity as usize;
-    // The locals a copy chain lets the return slot stand for, so a carrier
-    // built in one local and returned through another is read at its source.
-    let mut sources: Vec<u32> = vec![Local::RETURN.0];
-    let mut seen: std::collections::HashSet<u32> = sources.iter().copied().collect();
-    let mut index = 0;
-    while index < sources.len() {
-        let current = sources[index];
-        index += 1;
-        for stmt in body.blocks.iter().flat_map(|b| &b.stmts) {
-            if let StatementKind::Assign {
-                place,
-                rvalue: Rvalue::Use(Operand::Copy(src)),
-            } = &stmt.kind
-                && place.projection.is_empty()
-                && src.projection.is_empty()
-                && place.local.0 == current
-                && seen.insert(src.local.0)
-            {
-                sources.push(src.local.0);
-            }
-        }
-    }
-    // A map local the body itself built, reached through the same copy edges.
-    let owned_map = |local: Local| -> bool {
-        let mut reach: Vec<u32> = vec![local.0];
-        let mut visited: std::collections::HashSet<u32> = reach.iter().copied().collect();
-        let mut at = 0;
-        while at < reach.len() {
-            let current = reach[at];
-            at += 1;
-            if (current as usize) <= arity {
-                return false;
-            }
-            let mut built = false;
-            for block in &body.blocks {
-                for stmt in &block.stmts {
-                    if let StatementKind::Assign { place, rvalue } = &stmt.kind
-                        && place.projection.is_empty()
-                        && place.local.0 == current
-                    {
-                        match rvalue {
-                            Rvalue::Use(Operand::Copy(src)) if src.projection.is_empty() => {
-                                if visited.insert(src.local.0) {
-                                    reach.push(src.local.0);
-                                }
-                                built = true;
-                            }
-                            _ => return false,
-                        }
-                    }
-                }
-                if let Terminator::Call {
-                    callee,
-                    destination,
-                    ..
-                } = &block.terminator
-                    && destination.projection.is_empty()
-                    && destination.local.0 == current
-                {
-                    match callee {
-                        Operand::FnRef { .. } => built = true,
-                        Operand::Const(ConstValue::Str(name))
-                            if answers_owned_map(name) || user_fn_names.contains(name.as_str()) =>
-                        {
-                            built = true;
-                        }
-                        _ => return false,
-                    }
-                }
-            }
-            if !built {
-                return false;
-            }
-        }
-        true
-    };
-    let mut normalise = false;
-    for block in &body.blocks {
-        for stmt in &block.stmts {
-            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
-                continue;
-            };
-            if !place.projection.is_empty() || !seen.contains(&place.local.0) {
-                continue;
-            }
-            match rvalue {
-                // The carrier the body builds around a map it owns hands that
-                // map over; one built around any other map is a view of it.
-                Rvalue::Aggregate { operands, .. }
-                | Rvalue::CallIntrinsic {
-                    name: "gos_rt_result_new",
-                    args: operands,
-                } => {
-                    for operand in operands {
-                        if let Operand::Copy(p) = operand
-                            && p.projection.is_empty()
-                            && (p.local.0 as usize) < n_locals
-                            && matches!(
-                                tcx.kind_of(body.locals[p.local.0 as usize].ty),
-                                gossamer_types::TyKind::HashMap { .. }
-                            )
-                            && !owned_map(p.local)
-                        {
-                            normalise = true;
-                        }
-                    }
-                }
-                Rvalue::Use(Operand::Copy(_)) => {}
-                _ => normalise = true,
-            }
-        }
-        if let Terminator::Call {
-            callee,
-            destination,
-            ..
-        } = &block.terminator
-            && destination.projection.is_empty()
-            && seen.contains(&destination.local.0)
-            && !matches!(callee, Operand::FnRef { .. })
-            && !matches!(
-                callee,
-                Operand::Const(ConstValue::Str(name))
-                    if answers_owned_map(name) || user_fn_names.contains(name.as_str())
-            )
-        {
-            normalise = true;
-        }
-    }
-    if !normalise {
-        return;
-    }
-    let unit_ty = tcx.unit_interned().unwrap_or(body.locals[0].ty);
-    let _ = unit_ty;
-    for block_idx in 0..body.blocks.len() {
-        if !matches!(body.blocks[block_idx].terminator, Terminator::Return) {
-            continue;
-        }
-        let span = body.blocks[block_idx].span;
-        body.blocks[block_idx].stmts.push(Statement {
-            kind: StatementKind::Assign {
-                place: Place::local(Local::RETURN),
-                rvalue: Rvalue::CallIntrinsic {
-                    name: "gos_rt_carrier_own_map",
-                    args: vec![
-                        Operand::Copy(Place::local(Local::RETURN)),
-                        Operand::Const(ConstValue::Int(i128::from(ok_is_map))),
-                        Operand::Const(ConstValue::Int(i128::from(err_is_map))),
-                    ],
-                },
-            },
-            span,
-            inlined: None,
-        });
-    }
 }
 
 /// The carriers this frame owns, by local: their table payloads are the
 /// frame's own.
 ///
 /// A channel receive hands over a table of its own, and so does a Gossamer
-/// call, whose return normalises the carrier it answers (see
-/// `own_returned_map_payloads`). A copy of such a carrier carries that with
-/// it. Any other carrier - a parameter, or a `get` on a container - lends its
+/// call. A copy of such a carrier carries that with it. Any other carrier - a parameter, or a `get` on a container - lends its
 /// payload.
 pub(super) fn frame_owned_carriers(
     body: &Body,
@@ -458,6 +373,83 @@ pub(super) fn frame_owned_carriers(
     owned_carrier
 }
 
+/// Gives the caller a share of its own of each table a body returns out of a
+/// variable it assigns more than once, and answers those variables.
+///
+/// The variable then stays this frame's, so each table it held gives its share
+/// back when the next one replaces it, the last one at the return.
+fn share_returned_rebound_tables(
+    body: &mut Body,
+    tcx: &gossamer_types::TyCtxt,
+) -> std::collections::HashSet<Local> {
+    let Some((share, _)) = table_share_helpers(tcx, body.locals[0].ty) else {
+        return std::collections::HashSet::new();
+    };
+    let mut definitions = vec![0usize; body.locals.len()];
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if let StatementKind::Assign { place, rvalue } = &stmt.kind
+                && place.projection.is_empty()
+                && !matches!(rvalue, Rvalue::Use(Operand::Const(_)))
+            {
+                definitions[place.local.0 as usize] += 1;
+            }
+        }
+        if let Terminator::Call { destination, .. } = &block.terminator
+            && destination.projection.is_empty()
+        {
+            definitions[destination.local.0 as usize] += 1;
+        }
+    }
+    let mut sites: Vec<(usize, usize, Local)> = Vec::new();
+    for (bi, block) in body.blocks.iter().enumerate() {
+        for (si, stmt) in block.stmts.iter().enumerate() {
+            if let StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Copy(src)),
+            } = &stmt.kind
+                && *place == Place::local(Local::RETURN)
+                && src.projection.is_empty()
+                && src.local.0 > body.arity
+                && body.locals[src.local.0 as usize].ty == body.locals[0].ty
+                && definitions[src.local.0 as usize] > 1
+            {
+                sites.push((bi, si, src.local));
+            }
+        }
+    }
+    if sites.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let unit_ty = tcx.unit_interned().unwrap_or(body.locals[0].ty);
+    for &(bi, si, table) in sites.iter().rev() {
+        let sink = Local(u32::try_from(body.locals.len()).expect("local overflow"));
+        body.locals.push(LocalDecl {
+            ty: unit_ty,
+            debug_name: None,
+            mutable: false,
+            region: false,
+        });
+        let block = &mut body.blocks[bi];
+        let span = block.stmts[si].span;
+        block.stmts.insert(
+            si + 1,
+            Statement {
+                kind: StatementKind::Assign {
+                    place: Place::local(sink),
+                    rvalue: Rvalue::CallIntrinsic {
+                        name: share,
+                        args: vec![Operand::Copy(Place::local(table))],
+                    },
+                },
+                span,
+                inlined: None,
+            },
+        );
+    }
+    sites.into_iter().map(|(_, _, table)| table).collect()
+}
+
 pub(crate) fn insert_drops_at_returns(
     body: &mut Body,
     tcx: &gossamer_types::TyCtxt,
@@ -468,6 +460,8 @@ pub(crate) fn insert_drops_at_returns(
     if body.locals.is_empty() {
         return;
     }
+    share_extracted_tables(body, tcx);
+    let returned_shared = share_returned_rebound_tables(body, tcx);
     // Balanced share for a Vec element pushed into a vec: the container's
     // element teardown (`gos_rt_vec_free`'s VEC element kind) releases one
     // share per slot, so the push must mint the container's own share
@@ -676,21 +670,16 @@ pub(crate) fn insert_drops_at_returns(
     let arity = body.arity as usize;
     let last_block = body.blocks.len();
 
-    let n_all = body.locals.len();
-    let owned_carrier = frame_owned_carriers(body, user_fn_names);
-    // A table read out of a carrier this frame owns is this frame's to free.
+    // A table read out of a carrier took a share of its own
+    // (`share_extracted_tables`), which is this frame's to free.
     let takes_owned_table = |rvalue: &Rvalue, dest: usize| -> Option<&'static str> {
         let free = table_free(tcx, body.locals[dest].ty)?;
         matches!(
             rvalue,
-            Rvalue::CallIntrinsic { name: "gos_rt_result_payload", args }
-                if matches!(
-                    args.first(),
-                    Some(Operand::Copy(c))
-                        if c.projection.is_empty()
-                            && (c.local.0 as usize) < n_all
-                            && owned_carrier[c.local.0 as usize]
-                )
+            Rvalue::CallIntrinsic {
+                name: "gos_rt_result_payload",
+                ..
+            }
         )
         .then_some(free)
     };
@@ -771,40 +760,11 @@ pub(crate) fn insert_drops_at_returns(
             // `__libc_free` on the next-pointer probe. Skip the
             // inferred_free assignment for those.
             let dest_ty = body.locals[idx].ty;
-            // A map unwrapped out of a carrier is the payload that carrier
-            // holds: the frame owns it only when it owns the carrier, and a
-            // map answered by `get` on a map of maps is the outer map's.
-            let unwraps_lent_map = matches!(tcx.kind_of(dest_ty), TyKind::HashMap { .. })
-                && matches!(
-                    callee,
-                    Operand::Const(ConstValue::Str(s))
-                        if matches!(
-                            s.as_str(),
-                            "gos_rt_option_unwrap" | "gos_rt_result_unwrap" | "gos_rt_option_expect"
-                                | "gos_rt_result_expect"
-                        )
-                )
-                && !matches!(
-                    args.first(),
-                    Some(Operand::Copy(c))
-                        if c.projection.is_empty()
-                            && (c.local.0 as usize) < n_all
-                            && owned_carrier[c.local.0 as usize]
-                );
-            // A `Set` or deque unwrapped out of a carrier this frame owns is
-            // handed over whole, as a map is.
+            // A table unwrapped out of a carrier took a share of its own
+            // (`share_extracted_tables`).
             let unwrapped_table = match callee {
                 Operand::Const(ConstValue::Str(s)) if moves_table_carrier(s) => {
-                    match args.first() {
-                        Some(Operand::Copy(c))
-                            if c.projection.is_empty()
-                                && (c.local.0 as usize) < n_all
-                                && owned_carrier[c.local.0 as usize] =>
-                        {
-                            table_free(tcx, dest_ty)
-                        }
-                        _ => None,
-                    }
+                    table_free(tcx, dest_ty)
                 }
                 _ => None,
             };
@@ -825,8 +785,7 @@ pub(crate) fn insert_drops_at_returns(
                     if c.projection.is_empty()
                         && borrowed_carrier.get(c.local.0 as usize).copied().unwrap_or(false)
             );
-            let borrowed_callee = unwraps_lent_map
-                || unwraps_viewed_element
+            let borrowed_callee = (unwraps_viewed_element && unwrapped_table.is_none())
                 || matches!(
                     callee,
                     Operand::Const(ConstValue::Str(s))
@@ -992,6 +951,12 @@ pub(crate) fn insert_drops_at_returns(
             {
                 return true;
             }
+            // `own_array_element_stores` counts these.
+            if let Some(elem) = slots::replaced_array_element(tcx, &body.locals, place) {
+                return value_field_kind(tcx, elem).is_some_and(|kind| {
+                    matches!(kind, FieldRcKind::Vec) || kind.is_value_container()
+                });
+            }
             let Some((crate::ir::Projection::Field(last), prefix)) = place.projection.split_last()
             else {
                 return false;
@@ -1041,6 +1006,7 @@ pub(crate) fn insert_drops_at_returns(
                     && (p.local.0 as usize) < aliased.len()
                     && !writes_owned_field(dest)
                     && !copies_into_rebound(dest)
+                    && !(*dest == Place::local(Local::RETURN) && returned_shared.contains(&p.local))
                 {
                     aliased[p.local.0 as usize] = true;
                 }
@@ -1636,7 +1602,9 @@ pub(crate) fn insert_drops_at_returns(
         }
         for src in copy_edges_to[cur_idx].clone() {
             let src_idx = src.0 as usize;
-            if src_idx >= moved_into_return.len() {
+            if src_idx >= moved_into_return.len()
+                || (cur == Local::RETURN && returned_shared.contains(&src))
+            {
                 continue;
             }
             if !moved_into_return[src_idx] {
@@ -1846,7 +1814,15 @@ pub(crate) fn insert_drops_at_returns(
                 && let Operand::Const(ConstValue::Str(name)) = callee
                 && let Some(elem_op @ Operand::Copy(p)) = if is_element_push(name) {
                     args.get(1)
-                } else if name.starts_with("gos_rt_vec_set") && args.len() == 3 {
+                } else if name.starts_with("gos_rt_vec_set") && args.len() == 3
+                    || name.starts_with("gos_rt_vec_insert")
+                        && matches!(args.last(), Some(Operand::Copy(p))
+                            if p.projection.is_empty()
+                                && matches!(
+                                    tcx.kind_of(body.locals[p.local.0 as usize].ty),
+                                    TyKind::HashMap { .. }
+                                ))
+                {
                     args.last()
                 } else {
                     None
@@ -2131,6 +2107,29 @@ pub(crate) fn insert_drops_at_returns(
             Some((Local(i as u32), free))
         })
         .collect();
+    // A table this frame does not free hands the caller the share it has.
+    if let Some((share, _)) = table_share_helpers(tcx, body.locals[0].ty) {
+        for &table in &returned_shared {
+            if drop_targets_all.iter().any(|(local, _)| *local == table) {
+                continue;
+            }
+            for block in &mut body.blocks {
+                for at in 1..block.stmts.len() {
+                    let returned = matches!(&block.stmts[at - 1].kind, StatementKind::Assign {
+                        place,
+                        rvalue: Rvalue::Use(Operand::Copy(src)),
+                    } if *place == Place::local(Local::RETURN) && *src == Place::local(table));
+                    let shared = matches!(&block.stmts[at].kind, StatementKind::Assign {
+                        rvalue: Rvalue::CallIntrinsic { name, .. },
+                        ..
+                    } if *name == share);
+                    if returned && shared {
+                        block.stmts[at].kind = StatementKind::Nop;
+                    }
+                }
+            }
+        }
+    }
 
     // A vector that escapes through one return still belongs to this frame
     // at a different return. Comparing allocation identity handles joined

@@ -694,8 +694,8 @@ impl<'a> Lowerer<'a> {
         // A single word stored into a *multi-slot* aggregate is a pointer to a
         // heap copy of that aggregate (a genuine multi-slot value is
         // materialised slot-by-slot, never as one word), so its contents are
-        // copied in. Covers a boxed pointer carried as `i64` - e.g.
-        // `gos_rt_select_value` for a struct channel payload.
+        // copied in. Covers a boxed pointer carried as `i64`, such as
+        // a struct payload passed as one word.
         let heap_aggregate_store = place.projection.is_empty()
             && is_aggregate(self.tcx, dest_ty_mir)
             && dest_slots.is_some_and(|n| n >= 1)
@@ -890,6 +890,7 @@ pub(crate) fn takes_slot_address(name: &str) -> bool {
         "gos_rt_aggr_release_children"
             | "gos_rt_aggr_retain_children"
             | "gos_rt_aggr_mark_shared_children"
+            | "gos_rt_aggr_pin_children"
             | "gos_rt_aggr_zero_guarded"
             | "gos_rt_option_slot_retain"
             | "gos_rt_option_slot_retain_ok"

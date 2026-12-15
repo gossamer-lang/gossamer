@@ -27,6 +27,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
+use crate::codec::compress;
 
 /// `fn(env, token) -> bool` - the one-argument value-thunk shape, with
 /// the closure's `String` parameter carried as a gos C-string pointer
@@ -620,14 +621,6 @@ pub fn apply(kind_id: i64, config: &str, parts: &mut ResponseParts) {
 /// costs more than the compression saves.
 const GZIP_MIN_BYTES: usize = 1024;
 
-/// gzip-encodes `body` at the default level.
-fn gzip_encode(body: &[u8]) -> std::io::Result<Vec<u8>> {
-    use std::io::Write as _;
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write_all(body)?;
-    encoder.finish()
-}
-
 /// True when `headers` already carries `name`.
 fn has_header(headers: &[(String, String)], name: &str) -> bool {
     headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
@@ -689,7 +682,11 @@ pub fn apply_with_request(
                 && parts.body.len() >= GZIP_MIN_BYTES
                 && !has_header(&parts.headers, "Content-Encoding")
             {
-                if let Ok(encoded) = gzip_encode(&parts.body) {
+                if let Ok(encoded) = compress::compress(
+                    compress::Format::Gzip,
+                    &parts.body,
+                    compress::DEFLATE_DEFAULT_LEVEL,
+                ) {
                     parts.body = encoded;
                     set_header(&mut parts.headers, "Content-Encoding", "gzip");
                     parts
@@ -775,7 +772,7 @@ fn shed_response(parts: &ResponseParts) -> i128 {
 fn shed_response_handle(parts: &ResponseParts) -> *mut GosHttpResponse {
     crate::c_abi::http_client::response_handle(GosHttpResponse {
         status: parts.status,
-        body: SyncRawPtr::new(alloc_cstring(&parts.body)),
+        body: SyncRawPtr::new(crate::c_abi::http_client::body_text(&parts.body)),
         headers: parts.headers.clone(),
         body_bytes: Some(parts.body.clone()),
         content_type: "text/plain; charset=utf-8".into(),
@@ -827,6 +824,17 @@ fn report_handler_panic(payload: &Box<dyn std::any::Any + Send>, req: &GosHttpRe
             ("error", &message),
         ],
     );
+}
+
+/// The environment and serve function of the handler wrapped by `chain`.
+///
+/// # Safety
+///
+/// `chain` is a live `GosMiddleware`.
+pub(crate) unsafe fn wrapped_handler(chain: *const u8) -> (usize, usize) {
+    // SAFETY: `chain` is live (the caller's contract).
+    let chain = unsafe { &*chain.cast::<GosMiddleware>() };
+    (chain.inner_env as usize, chain.inner_serve_addr as usize)
 }
 
 /// `HandlerFn` for a composed middleware: runs the inner handler then
@@ -921,7 +929,7 @@ pub unsafe extern "C-unwind" fn gos_rt_middleware_serve(
         response.headers = parts.headers;
         let replaced = std::mem::replace(
             &mut response.body,
-            SyncRawPtr::new(alloc_cstring(&parts.body)),
+            SyncRawPtr::new(crate::c_abi::http_client::body_text(&parts.body)),
         );
         // SAFETY: `replaced` is null or the body string the response owned.
         unsafe { crate::c_abi::string::gos_rt_str_free(replaced.as_ptr()) };

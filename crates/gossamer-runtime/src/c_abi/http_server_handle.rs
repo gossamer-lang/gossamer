@@ -23,7 +23,7 @@
 
 use std::os::raw::c_char;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 
@@ -42,7 +42,6 @@ pub struct GosHttpServer {
     tls_bound: Mutex<Vec<String>>,
     bound_addr: Mutex<String>,
     shutdown: Arc<AtomicBool>,
-    in_flight: Arc<AtomicUsize>,
     conns: Arc<super::http_server::OpenConns>,
 }
 
@@ -55,7 +54,6 @@ impl GosHttpServer {
             tls_bound: Mutex::new(Vec::new()),
             bound_addr: Mutex::new(String::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
-            in_flight: Arc::new(AtomicUsize::new(0)),
             conns: Arc::default(),
         }
     }
@@ -158,6 +156,21 @@ pub extern "C" fn gos_rt_http_server_max_body_bytes(handle: i64, n: i64) -> i64 
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_http_server_max_connections(handle: i64, n: i64) -> i64 {
     ffi_entry!({ set_limit(handle, |l| l.max_connections = Some(budget(n).max(1))) })
+}
+
+/// `server.reloadable(on)`: set for a server that will be replaced while the
+/// process runs, such as a development server. Its handler is then freed when
+/// it stops. Otherwise the handler is kept until exit, which makes requests
+/// faster.
+#[unsafe(no_mangle)]
+pub extern "C" fn gos_rt_http_server_reloadable(handle: i64, on: i64) -> i64 {
+    ffi_entry!({ set_limit(handle, |l| l.reloadable = on != 0) })
+}
+
+/// Whether the server is reloadable. Always false for -1, which means there is
+/// no server object.
+pub(super) fn is_reloadable(handle: i64) -> bool {
+    server_at(handle).is_some_and(|server| server.limits.lock().reloadable)
 }
 
 /// `server.request_timeout_ms(ms)` - how long a request's context lives
@@ -281,9 +294,11 @@ pub unsafe extern "C" fn gos_rt_http_server_serve(
         let limits = server.limits.lock().clone();
         let env_addr = handler_env as usize;
         let fn_addr = handler_fn as usize;
+        // SAFETY: the caller passes the live environment its handler takes (C-ABI contract).
+        let _serving =
+            unsafe { super::http_server::begin_serving(env_addr, fn_addr, limits.reloadable) };
         let gate = std::sync::Arc::new(super::http_server::RequestGate {
             shutdown: Arc::clone(&server.shutdown),
-            in_flight: Arc::clone(&server.in_flight),
             conns: Arc::clone(&server.conns),
         });
         // Each TLS listener accepts on a thread of its own and feeds the same
@@ -388,7 +403,7 @@ pub extern "C" fn gos_rt_http_server_shutdown(handle: i64, deadline_ms: i64) -> 
         }
         let deadline = crate::platform::Instant::now()
             + std::time::Duration::from_millis(deadline_ms.max(0) as u64);
-        while server.in_flight.load(Ordering::Acquire) > 0 {
+        while server.conns.busy() > 0 {
             if crate::platform::Instant::now() >= deadline {
                 return 0;
             }
@@ -403,6 +418,80 @@ mod tests {
     use std::io::{Read, Write};
 
     use super::*;
+
+    /// Starts a server set up by `configure`, calls `run` with its address, then
+    /// shuts it down.
+    fn with_server(configure: impl FnOnce(i64), run: impl FnOnce(&str)) {
+        let handle = gos_rt_http_server_new();
+        configure(handle);
+        let addr = crate::c_abi::string::test_gos_str("127.0.0.1:0");
+        // SAFETY: `addr` is a live Gossamer string for the call.
+        let listened = unsafe { gos_rt_http_server_listen(handle, addr) };
+        assert_eq!(crate::c_abi::result::gos_rt_result_disc(listened), 0);
+        let bound = server_at(handle)
+            .expect("server is live")
+            .bound_addr
+            .lock()
+            .clone();
+        // SAFETY: a zero handler address serves the built-in static response,
+        // which reads no environment.
+        let serving = std::thread::spawn(move || unsafe {
+            gos_rt_http_server_serve(handle, std::ptr::null_mut(), 0)
+        });
+        run(&bound);
+        assert_eq!(gos_rt_http_server_shutdown(handle, 1000), 1);
+        let served = serving.join().expect("serve returns");
+        assert_eq!(crate::c_abi::result::gos_rt_result_disc(served), 0);
+    }
+
+    fn read_answer(client: &mut std::net::TcpStream) -> Vec<u8> {
+        let mut answer = vec![0u8; super::super::http_server::STATIC_OK_RESPONSE.len()];
+        client.read_exact(&mut answer).expect("an answer arrives");
+        answer
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // binds a loopback socket; Miri has no socket syscalls
+    fn a_connection_idle_past_its_limit_is_closed() {
+        with_server(
+            |server| {
+                gos_rt_http_server_idle_timeout_ms(server, 50);
+            },
+            |addr| {
+                let mut client = std::net::TcpStream::connect(addr).expect("server accepts");
+                for _ in 0..2 {
+                    client
+                        .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                        .expect("a request is sent");
+                    assert!(read_answer(&mut client).starts_with(b"HTTP/1.1 200"));
+                }
+                let mut rest = Vec::new();
+                client.read_to_end(&mut rest).expect("the server closes");
+                assert!(rest.is_empty());
+            },
+        );
+    }
+
+    // Each byte arrives in time, but the whole head does not.
+    #[test]
+    #[cfg_attr(miri, ignore)] // binds a loopback socket; Miri has no socket syscalls
+    fn a_request_head_sent_a_byte_at_a_time_is_held_to_one_limit() {
+        with_server(
+            |server| {
+                gos_rt_http_server_read_header_timeout_ms(server, 200);
+            },
+            |addr| {
+                let mut client = std::net::TcpStream::connect(addr).expect("server accepts");
+                let started = std::time::Instant::now();
+                let refused = (0..400).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    client.write_all(b"G").is_err()
+                });
+                assert!(refused, "the server closes a head that never ends");
+                assert!(started.elapsed() >= std::time::Duration::from_millis(150));
+            },
+        );
+    }
 
     #[test]
     #[cfg_attr(miri, ignore)] // binds a loopback socket; Miri has no socket syscalls

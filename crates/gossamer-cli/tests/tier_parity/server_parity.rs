@@ -136,6 +136,16 @@ fn http_middleware_compose_parity_across_tiers() {
     );
 }
 
+/// Every request can read a handler's state, and its `drop` still runs after
+/// the server stops, on every tier.
+#[test]
+fn served_handler_state_parity_across_tiers() {
+    self_terminating_server_parity(
+        "feature-testing-examples/http_served_handler_state.gos",
+        &["/0 ice #[\"seen\"] None 1 plain", "/1 tea #[\"hot\", \"seen\"] Some(\"green\") 3 plain", "/2 ice #[\"seen\"] None 1 plain", "/3 tea #[\"hot\", \"seen\"] Some(\"green\") 3 plain", "closed plain", "served plain", "drained true", "/0 ice #[\"seen\"] None 1 wrapped", "/1 tea #[\"hot\", \"seen\"] Some(\"green\") 3 wrapped", "/2 ice #[\"seen\"] None 1 wrapped", "/3 tea #[\"hot\", \"seen\"] Some(\"green\") 3 wrapped", "closed wrapped", "served wrapped", "drained true"],
+    );
+}
+
 /// The composable middleware stack - `cors` + `security_headers` + `etag` +
 /// `hsts` + `cache_control` + `compress_gzip` + `timeout` wrapped in a
 /// `rate_limit` - must produce the same headers, statuses, and bodies on
@@ -459,8 +469,8 @@ fn http_request_form_auth_parity_across_tiers() {
     self_terminating_server_parity(
         "feature-testing-examples/http_request_form_auth.gos",
         &[
-            "status=200 body=form_user=alice form_role=admin missing=[] auth=admin:s3cret",
-            "status=200 body=form_user= form_role= missing=[] auth=none",
+            "status=200 body=form_user=alice form_role=admin missing=[] auth=admin:s3cret kind=application/x-www-form-urlencoded absent=[]",
+            "status=200 body=form_user= form_role= missing=[] auth=none kind= absent=[]",
         ],
     );
 }

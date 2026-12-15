@@ -466,7 +466,11 @@ pub(super) fn stores_table_value_copy(
 /// nothing. A map that owns its table values copies them itself. A channel
 /// send stores its value the same way: the receiver reads what was sent, not
 /// what the sender later writes.
-pub(crate) fn copy_stored_containers(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
+pub(crate) fn copy_stored_containers(
+    body: &mut Body,
+    tcx: &gossamer_types::TyCtxt,
+    params_lent: bool,
+) {
     use gossamer_types::TyKind;
     let n_blocks = body.blocks.len();
     for bi in 0..n_blocks {
@@ -495,13 +499,22 @@ pub(crate) fn copy_stored_containers(body: &mut Body, tcx: &gossamer_types::TyCt
         // A binding or a parameter names a value something else can still
         // reach, and so does a temporary read out of another place; a
         // temporary the lowering built for this store does not.
+        // A table read out of a field is freed with the field, whether or not
+        // the program reads the field again.
+        let field_table = table_payload_kind(tcx, decl.ty).is_some()
+            && matches!(
+                super::holder_copies::stored_origin(body, tcx, value_local).0,
+                super::holder_copies::StoredOrigin::Place
+            );
         if decl.debug_name.is_none()
+            && !field_table
             && !super::holder_copies::source_outlives_store(
                 body,
                 tcx,
                 value_local,
                 (bi, body.blocks[bi].stmts.len()),
                 false,
+                params_lent,
             )
         {
             continue;
@@ -747,6 +760,11 @@ pub(crate) fn copy_returned_lent_tables(
                     }
                     // A `static mut` keeps the table a read of it names.
                     Rvalue::StaticLoad(_) if place.projection.is_empty() => LentDef::Lent,
+                    // An enum node keeps the payload a match arm binds.
+                    Rvalue::CallIntrinsic {
+                        name: "gos_enum_load",
+                        ..
+                    } if place.projection.is_empty() => LentDef::Lent,
                     Rvalue::CallIntrinsic {
                         name: "gos_rt_result_payload",
                         args,
@@ -918,6 +936,9 @@ pub(super) fn rc_helper(
     is_retain: bool,
 ) -> &'static str {
     use gossamer_types::TyKind;
+    if let Some((share, free)) = table_share_helpers(tcx, ty) {
+        return if is_retain { share } else { free };
+    }
     match tcx.kind_of(ty) {
         TyKind::String => {
             if is_retain {

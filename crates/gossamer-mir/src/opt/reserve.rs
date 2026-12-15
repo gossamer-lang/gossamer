@@ -616,51 +616,50 @@ pub(crate) fn elide_vec_clone_in_three_way_swaps(body: &mut Body) {
     }
 }
 
-fn fresh_vec_temporary_sources(body: &Body) -> HashSet<Local> {
-    let mut out = HashSet::new();
+/// The kinds of definition [`fresh_vec_temporary_sources`] accepts.
+#[derive(Clone, Copy)]
+enum VecDefinition {
+    /// A newly built vector.
+    Minted,
+    /// A copy of another local.
+    Copied(Local),
+}
+
+/// Locals holding a vector nothing else can reach. Every definition must build
+/// a new vector, or copy another such local that is not read anywhere else.
+/// Checking one definition is not enough, because each arm of an `if` has its
+/// own.
+fn fresh_vec_temporary_sources(body: &Body, reads: &[u32]) -> HashSet<Local> {
+    let mut answers_slice = HashSet::new();
     for block in &body.blocks {
-        let Terminator::Call {
+        if let Terminator::Call {
             callee: Operand::Const(ConstValue::Str(name)),
             destination,
             ..
         } = &block.terminator
-        else {
-            continue;
-        };
-        if !gossamer_abi::mints_owned_vec(name) || !destination.projection.is_empty()
+            && destination.projection.is_empty()
+            && matches!(
+                name.as_str(),
+                "gos_rt_vec_slice_result"
+                    | "gos_rt_intarr_slice_result"
+                    | "gos_rt_floatarr_slice_result"
+                    | "gos_rt_bytearr_slice_result"
+            )
         {
-            continue;
-        }
-        let local = destination.local;
-        if body
-            .locals
-            .get(local.0 as usize)
-            .is_some_and(|decl| decl.debug_name.is_none())
-        {
-            out.insert(local);
+            answers_slice.insert(destination.local);
         }
     }
-    let mut result_vec_sources = HashSet::new();
-    for block in &body.blocks {
-        let Terminator::Call {
-            callee: Operand::Const(ConstValue::Str(name)),
-            destination,
-            ..
-        } = &block.terminator
-        else {
-            continue;
-        };
-        if !matches!(
-            name.as_str(),
-            "gos_rt_vec_slice_result"
-                | "gos_rt_intarr_slice_result"
-                | "gos_rt_floatarr_slice_result"
-                | "gos_rt_bytearr_slice_result"
-        ) || !destination.projection.is_empty()
-        {
-            continue;
+    // `None` if any definition is of another kind.
+    let mut definitions: HashMap<Local, Option<Vec<VecDefinition>>> = HashMap::new();
+    let mut define = |local: Local, definition: Option<VecDefinition>| {
+        let known = definitions.entry(local).or_insert_with(|| Some(Vec::new()));
+        match (known.as_mut(), definition) {
+            (Some(all), Some(one)) => all.push(one),
+            _ => *known = None,
         }
-        result_vec_sources.insert(destination.local);
+    };
+    for param in 1..=body.arity {
+        define(Local(param), None);
     }
     for block in &body.blocks {
         for stmt in &block.stmts {
@@ -670,42 +669,67 @@ fn fresh_vec_temporary_sources(body: &Body) -> HashSet<Local> {
             if !place.projection.is_empty() {
                 continue;
             }
-            if let Rvalue::CallIntrinsic { name, args } = rvalue
-                && *name == "gos_rt_result_payload"
-                && matches!(
-                    args.as_slice(),
-                    [Operand::Copy(source)]
-                        if source.projection.is_empty()
-                            && result_vec_sources.contains(&source.local)
-                )
-            {
-                out.insert(place.local);
-            }
-        }
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for block in &body.blocks {
-            for stmt in &block.stmts {
-                let StatementKind::Assign {
-                    place,
-                    rvalue: Rvalue::Use(Operand::Copy(source)),
-                } = &stmt.kind
-                else {
-                    continue;
-                };
-                if place.projection.is_empty()
-                    && source.projection.is_empty()
-                    && out.contains(&source.local)
-                    && out.insert(place.local)
-                {
-                    changed = true;
+            let definition = match rvalue {
+                // The initial zero.
+                Rvalue::Use(Operand::Const(ConstValue::Int(0))) => continue,
+                Rvalue::Use(Operand::Copy(source)) if source.projection.is_empty() => {
+                    Some(VecDefinition::Copied(source.local))
                 }
-            }
+                Rvalue::CallIntrinsic {
+                    name: "gos_rt_result_payload",
+                    args,
+                } if matches!(args.as_slice(), [Operand::Copy(source)]
+                    if source.projection.is_empty() && answers_slice.contains(&source.local)) =>
+                {
+                    Some(VecDefinition::Minted)
+                }
+                _ => None,
+            };
+            define(place.local, definition);
+        }
+        if let Terminator::Call {
+            callee,
+            destination,
+            ..
+        } = &block.terminator
+            && destination.projection.is_empty()
+        {
+            let unnamed = body
+                .locals
+                .get(destination.local.0 as usize)
+                .is_some_and(|decl| decl.debug_name.is_none());
+            let minted = unnamed
+                && matches!(callee, Operand::Const(ConstValue::Str(name))
+                    if gossamer_abi::mints_owned_vec(name));
+            define(destination.local, minted.then_some(VecDefinition::Minted));
         }
     }
-    out
+    let definitions: HashMap<Local, Vec<VecDefinition>> = definitions
+        .into_iter()
+        .filter_map(|(local, all)| all.map(|all| (local, all)))
+        .collect();
+    let mut fresh: HashSet<Local> = definitions.keys().copied().collect();
+    loop {
+        let stale: Vec<Local> = fresh
+            .iter()
+            .copied()
+            .filter(|local| {
+                definitions[local].iter().any(|definition| match definition {
+                    VecDefinition::Minted => false,
+                    VecDefinition::Copied(source) => {
+                        !fresh.contains(source)
+                            || reads.get(source.0 as usize).copied().unwrap_or(0) != 1
+                    }
+                })
+            })
+            .collect();
+        if stale.is_empty() {
+            return fresh;
+        }
+        for local in stale {
+            fresh.remove(&local);
+        }
+    }
 }
 
 fn is_vec_accounting_call(name: &str) -> bool {
@@ -716,10 +740,7 @@ fn bump_clone_elision_reads(op: &Operand, reads: &mut [u32], clone_source: Optio
     let Operand::Copy(place) = op else {
         return;
     };
-    if !place.projection.is_empty() {
-        return;
-    }
-    if Some(place.local) == clone_source {
+    if place.projection.is_empty() && Some(place.local) == clone_source {
         return;
     }
     if let Some(read) = reads.get_mut(place.local.0 as usize) {
@@ -1013,12 +1034,12 @@ fn apply_fresh_vec_clone_rewrites(
 /// applied when `tmp` is compiler-generated and the clone is its only
 /// non-accounting read, so user-observable `v.clone()` remains a deep copy.
 pub(crate) fn elide_vec_clone_of_fresh_temporary(body: &mut Body, tcx: &TyCtxt) {
-    let fresh = fresh_vec_temporary_sources(body);
+    let reads = count_vec_clone_elision_reads(body);
+    let fresh = fresh_vec_temporary_sources(body, &reads);
     if fresh.is_empty() {
         return;
     }
 
-    let reads = count_vec_clone_elision_reads(body);
     let unit_ty = tcx
         .unit_interned()
         .unwrap_or_else(|| body.locals.first().expect("body has return local").ty);

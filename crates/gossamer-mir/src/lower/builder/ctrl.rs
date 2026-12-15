@@ -65,7 +65,15 @@ impl<'a> Builder<'a> {
     /// Every branch writes the one result local, which a later call reads as a
     /// callable environment whichever branch ran, so a branch answering a
     /// function's name wraps it into the environment every callable slot holds.
-    fn branch_result_value(&mut self, value: Local, result: Local, span: Span) -> Local {
+    /// If the value is a container still reachable after the branch (`shared`,
+    /// see [`Self::answers_shared_place`]), it is copied, as a `let` would do.
+    fn branch_result_value(
+        &mut self,
+        value: Local,
+        result: Local,
+        shared: bool,
+        span: Span,
+    ) -> Local {
         let result_ty = self.locals[result.0 as usize].ty;
         let unit = self.tcx.unit();
         // A unit-typed `if` or `match` discards what a branch's tail computes
@@ -78,9 +86,91 @@ impl<'a> Builder<'a> {
             self.tcx.kind_of(result_ty),
             gossamer_types::TyKind::FnTrait(_) | gossamer_types::TyKind::FnPtr(_)
         ) {
-            self.coerce_to_fn_trait_if_needed(value, result_ty, span)
-        } else {
-            value
+            return self.coerce_to_fn_trait_if_needed(value, result_ty, span);
+        }
+        let value_ty = self.locals[value.0 as usize].ty;
+        if shared && self.holds_copied_storage(value) {
+            let copy = self.fresh(value_ty);
+            self.emit_owned_clone_binding(value, copy, span);
+            return copy;
+        }
+        value
+    }
+
+    /// Whether copying `value` needs new storage: a vector, a map or set, or a
+    /// struct or tuple containing a vector.
+    fn holds_copied_storage(&self, value: Local) -> bool {
+        let ty = self.locals[value.0 as usize].ty;
+        if matches!(self.tcx.kind_of(ty), gossamer_types::TyKind::Ref { .. }) {
+            return false;
+        }
+        self.is_vec_like_ty(ty)
+            || matches!(self.tcx.kind_of(ty), gossamer_types::TyKind::HashMap { .. })
+            || self.set_clone_symbol_for_local(value).is_some()
+            || (self.is_inline_aggregate_ty(ty)
+                && crate::lower::aggregate_rc_field_paths(self.tcx, ty)
+                    .iter()
+                    .any(|(_, kind)| *kind == crate::lower::FieldRcKind::Vec))
+    }
+
+    /// Whether the branch result is still reachable after the branch: an outer
+    /// variable, or a field or element of one. For a match arm, `pattern` holds the
+    /// pattern and the scrutinee. A name bound by the pattern is part of the
+    /// scrutinee, so it counts when the scrutinee is a variable, field, or element.
+    fn answers_shared_place(
+        &self,
+        value: &HirExpr,
+        pattern: Option<(&gossamer_hir::HirPat, &HirExpr)>,
+    ) -> bool {
+        let mut own = std::collections::HashSet::new();
+        let mut place = value;
+        while let HirExprKind::Block(block) = &place.kind {
+            for stmt in &block.stmts {
+                if let gossamer_hir::HirStmtKind::Let { pattern, .. } = &stmt.kind {
+                    gossamer_hir::collect_pattern_names(pattern, &mut own);
+                }
+            }
+            match &block.tail {
+                Some(tail) => place = tail,
+                None => return false,
+            }
+        }
+        let Some(root) = Self::place_root_name(place) else {
+            return false;
+        };
+        if own.contains(root) {
+            return false;
+        }
+        if let Some((pattern, scrutinee)) = pattern {
+            let mut bound = std::collections::HashSet::new();
+            gossamer_hir::collect_pattern_names(pattern, &mut bound);
+            if bound.contains(root) {
+                return Self::place_root_name(scrutinee).is_some();
+            }
+        }
+        self.lookup_local(root).is_some()
+    }
+
+    /// The variable a place expression starts from (`t` in `t.rows[0]`), or `None`
+    /// for any other expression.
+    fn place_root_name(expr: &HirExpr) -> Option<&str> {
+        let mut base = expr;
+        loop {
+            match &base.kind {
+                HirExprKind::Field { receiver, .. } | HirExprKind::TupleIndex { receiver, .. } => {
+                    base = receiver;
+                }
+                HirExprKind::Index { base: sequence, .. } => base = sequence,
+                HirExprKind::Unary {
+                    op: HirUnaryOp::Deref,
+                    operand,
+                } => base = operand,
+                HirExprKind::Path { segments, .. } => match segments.as_slice() {
+                    [only] => return Some(&only.name),
+                    _ => return None,
+                },
+                _ => return None,
+            }
         }
     }
 
@@ -107,8 +197,9 @@ impl<'a> Builder<'a> {
         let result_local = self.fresh(ty);
 
         self.set_current(then_block);
+        let shared = self.answers_shared_place(then_branch, None);
         if let Some(then_value) = self.lower_expr(then_branch) {
-            let then_value = self.branch_result_value(then_value, result_local, span);
+            let then_value = self.branch_result_value(then_value, result_local, shared, span);
             self.emit_assign(
                 Place::local(result_local),
                 Rvalue::Use(Operand::Copy(Place::local(then_value))),
@@ -119,8 +210,9 @@ impl<'a> Builder<'a> {
 
         self.set_current(else_block);
         if let Some(else_branch) = else_branch {
+            let shared = self.answers_shared_place(else_branch, None);
             if let Some(else_value) = self.lower_expr(else_branch) {
-                let else_value = self.branch_result_value(else_value, result_local, span);
+                let else_value = self.branch_result_value(else_value, result_local, shared, span);
                 self.emit_assign(
                     Place::local(result_local),
                     Rvalue::Use(Operand::Copy(Place::local(else_value))),
@@ -333,7 +425,9 @@ impl<'a> Builder<'a> {
                 default,
             });
         }
-        for ((arm_block, body), binding) in arm_bodies.into_iter().zip(arm_bindings) {
+        for (((arm_block, body), binding), arm) in
+            arm_bodies.into_iter().zip(arm_bindings).zip(arms)
+        {
             self.set_current(arm_block);
             // When the arm pattern was `Ok(v)` / `Some(v)` /
             // `Variant(v)`, register `v` against the scrutinee
@@ -369,8 +463,9 @@ impl<'a> Builder<'a> {
                     self.own_mut_binding(&bname.name, span);
                 }
             }
+            let shared = self.answers_shared_place(body, Some((&arm.pattern, scrutinee)));
             if let Some(value_local) = self.lower_expr(body) {
-                let value_local = self.branch_result_value(value_local, result_local, span);
+                let value_local = self.branch_result_value(value_local, result_local, shared, span);
                 // Pin the match-result local's type to the arm's
                 // value type when the HIR type is opaque (Var /
                 // Error). Lets chained patterns like `let v =
@@ -569,8 +664,9 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
             self.own_mut_pattern_bindings(&arm.pattern, span);
+            let shared = self.answers_shared_place(&arm.body, Some((&arm.pattern, scrutinee)));
             if let Some(value_local) = self.lower_expr(&arm.body) {
-                let value_local = self.branch_result_value(value_local, result_local, span);
+                let value_local = self.branch_result_value(value_local, result_local, shared, span);
                 // The arm's own value carries the shape the match answers
                 // with when typeck left the match's type open, which is what
                 // a following field access or method call reads.
@@ -800,8 +896,9 @@ impl<'a> Builder<'a> {
 
             self.set_current(arm_block);
             self.own_mut_pattern_bindings(&arm.pattern, span);
+            let shared = self.answers_shared_place(&arm.body, Some((&arm.pattern, scrutinee)));
             if let Some(value_local) = self.lower_expr(&arm.body) {
-                let value_local = self.branch_result_value(value_local, result_local, span);
+                let value_local = self.branch_result_value(value_local, result_local, shared, span);
                 use gossamer_types::TyKind;
                 let arm_value_ty = self.locals[value_local.0 as usize].ty;
                 let result_kind = self.tcx.kind_of(self.locals[result_local.0 as usize].ty);

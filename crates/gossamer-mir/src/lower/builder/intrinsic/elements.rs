@@ -1700,6 +1700,7 @@ impl<'a> Builder<'a> {
             match crate::lower::helpers::elem_ownership(self.tcx, elem) {
                 Some(
                     ownership @ (ElemOwnership::Owned(_)
+                    | ElemOwnership::Guarded(_)
                     | ElemOwnership::VecElems
                     | ElemOwnership::RcElems),
                 ) => (ownership.symbol(), ownership.meta().map(str::to_string)),

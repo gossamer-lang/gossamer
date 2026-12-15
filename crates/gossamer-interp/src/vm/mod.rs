@@ -2298,6 +2298,12 @@ pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
         // `Value::Struct` keyed by the variant name, so a derived enum's
         // field-wise `==` reaches here: same name, same fields by name+value.
         (Value::Struct(sa), Value::Struct(sb)) => {
+            // A `Frozen` is equal to one sharing an equal value.
+            if let Some(xa) = crate::stdlib_builtins::drop_box::boxed_value(a_ref)
+                && let Some(xb) = crate::stdlib_builtins::drop_box::boxed_value(b_ref)
+            {
+                return values_equal(&xa, &xb);
+            }
             // A set is a handle struct over a registry slot, so comparing its
             // fields would compare handle identity. Two sets are equal when
             // they hold the same elements, as they are in Rust.
@@ -2430,6 +2436,13 @@ pub(crate) fn value_ordering(a: &Value, b: &Value) -> RuntimeResult<std::cmp::Or
     let b_deref = auto_deref_cell(b);
     let a_ref = a_deref.as_ref().unwrap_or(a);
     let b_ref = b_deref.as_ref().unwrap_or(b);
+    // A `Frozen` orders as the value it shares.
+    if let (Value::Struct(_), Value::Struct(_)) = (a_ref, b_ref)
+        && let Some(xa) = crate::stdlib_builtins::drop_box::boxed_value(a_ref)
+        && let Some(xb) = crate::stdlib_builtins::drop_box::boxed_value(b_ref)
+    {
+        return value_ordering(&xa, &xb);
+    }
     // An enum orders by variant rank - the position its variant was declared
     // at, which is the discriminant every compiled tier compares - and then
     // by payload, field by field. A variant with named fields is held as a

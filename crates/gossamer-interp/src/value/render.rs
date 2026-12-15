@@ -181,6 +181,9 @@ pub(crate) mod uint_desc {
     /// a program renders a struct through the `to_string` synthesized
     /// for its type, which describes each field where it formats it.
     pub(crate) const ADT: u8 = b'A';
+    /// A `Frozen`; the shared value's descriptor follows. Renders as that
+    /// value.
+    pub(crate) const FROZEN: u8 = b'z';
 }
 
 /// Name of the one-field wrapper [`uint_leaves`] puts a `Vec` in so the
@@ -220,6 +223,7 @@ fn skip_uint_desc(desc: &[u8], cursor: &mut usize) {
         | uint_desc::VEC
         | uint_desc::OPTION
         | uint_desc::CONTAINER
+        | uint_desc::FROZEN
         | uint_desc::SET => {
             skip_uint_desc(desc, cursor);
         }
@@ -304,6 +308,14 @@ fn convert_uint(value: &Value, desc: &[u8], cursor: &mut usize) -> Value {
                 }
             }
             Value::struct_(inner.name.as_str(), fields)
+        }
+        uint_desc::FROZEN => {
+            if let Some(shared) = crate::stdlib_builtins::drop_box::boxed_value(value) {
+                convert_uint(&shared, desc, cursor)
+            } else {
+                skip_uint_desc(desc, cursor);
+                value.clone()
+            }
         }
         uint_desc::OPTION | uint_desc::RESULT => convert_uint_variant(value, desc, cursor, tag),
         uint_desc::MAP => convert_uint_map(value, desc, cursor),

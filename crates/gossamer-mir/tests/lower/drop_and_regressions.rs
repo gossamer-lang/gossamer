@@ -2984,7 +2984,14 @@ fn values(items: Items) -> Vec<String> {
             _ => None,
         }).collect();
     assert!(!extracts.is_empty(), "{body:#?}");
-    assert!(extracts.iter().any(|local| rc_calls_on(body, "gos_rt_vec_retain", *local) > 0), "{body:#?}");
+    // The caller gets a reference to the enum's vector, or a copy.
+    let copied = |local: Local| body.blocks.iter().any(|block| matches!(&block.terminator,
+        Terminator::Call { callee: Operand::Const(ConstValue::Str(name)), args, .. }
+            if name == "gos_rt_vec_clone"
+                && matches!(args.first(), Some(Operand::Copy(p)) if p.local == local)));
+    assert!(extracts.iter().any(|local| {
+        rc_calls_on(body, "gos_rt_vec_retain", *local) > 0 || copied(*local)
+    }), "{body:#?}");
 }
 
 #[test]

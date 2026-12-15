@@ -567,9 +567,10 @@ fn ty_is_renderable_within(
                     _ => false,
                 };
             }
-            // A sequence or an `Option` renders element by element, so it
-            // renders exactly when its element does.
-            if matches!(name, "Vec" | "Option") {
+            // A sequence or an `Option` renders element by element, and a
+            // `Frozen` as the value it shares, so each renders exactly when
+            // its argument does.
+            if matches!(name, "Vec" | "Option" | "Frozen") {
                 return match seg.generics.as_slice() {
                     [gossamer_ast::GenericArg::Type(inner)] => {
                         ty_is_renderable_within(inner, formattable, params, aliases, depth)
@@ -715,14 +716,14 @@ fn alias_targets_all(
 fn is_equatable_container_head(name: &str) -> bool {
     matches!(
         name,
-        "Option" | "Result" | "Vec" | "Map" | "Set" | "BTreeMap" | "BTreeSet"
+        "Option" | "Result" | "Vec" | "Map" | "Set" | "BTreeMap" | "BTreeSet" | "Frozen"
     )
 }
 
 /// Container heads whose `<` orders their contents on every tier, given
 /// element types that order.
 fn is_orderable_container_head(name: &str) -> bool {
-    matches!(name, "Option" | "Result" | "Vec")
+    matches!(name, "Option" | "Result" | "Vec" | "Frozen")
 }
 
 /// Whether every type argument of `seg` satisfies `admits`, the segment

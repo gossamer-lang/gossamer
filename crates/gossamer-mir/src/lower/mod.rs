@@ -835,8 +835,9 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
         flat_carriers::flatten_carriers(body, &carrier_abi, tcx);
     }
     for_each_body(rest, tcx, |body, tcx| {
-        copy_stored_containers(body, tcx);
-        copy_values_into_holders(body, tcx);
+        let params_lent = carrier_abi.reached_by_address(body);
+        copy_stored_containers(body, tcx, params_lent);
+        copy_values_into_holders(body, tcx, params_lent);
         borrow_lent_payload_reads(body, tcx);
         copy_returned_lent_tables(body, tcx, &user_fn_names);
         rewrite_str_concat_consuming(body);
@@ -864,15 +865,15 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
         record_channel_elem_kind(body, tcx);
     }
     for_each_body(rest, tcx, |body, tcx| {
-        shadow_rebound_string_parameters(body, tcx);
+        shadow_rebound_counted_parameters(body, tcx);
         clear_region_on_call_results(body);
         free_overwritten_ctor_values(body, tcx, &container_ctor_free);
-        own_returned_map_payloads(body, tcx, &user_fn_names);
         own_sequence_slot_stores(body, tcx);
         insert_drops_at_returns(body, tcx, &user_fn_names);
         complete_ok_or_err_kind(body, tcx);
         clone_json_field_reads(body, tcx);
         insert_rc_releases(body, tcx, &callee_params);
+        own_array_element_stores(body, tcx);
         retain_borrowed_fallback_payloads(body, tcx);
         insert_aggr_copy_drops(body, tcx);
         insert_json_frees(body, tcx, &json_borrowing_fns);

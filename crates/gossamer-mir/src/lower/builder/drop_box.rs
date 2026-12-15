@@ -180,8 +180,8 @@ impl Builder<'_> {
     /// A reference to the record the box `boxed` holds, and whether the
     /// record wraps a value that is not a struct or a tuple.
     fn drop_box_record(&mut self, boxed: &HirExpr, span: Span) -> Option<(Local, bool)> {
-        let box_local = self.lower_expr(boxed)?;
-        let box_ty = self.locals[box_local.0 as usize].ty;
+        let box_local = self.lower_value_through_mut_slot(boxed)?;
+        let box_ty = self.peel_ref_ty(self.locals[box_local.0 as usize].ty);
         let payload = match self.tcx.kind_of(box_ty) {
             TyKind::Adt { substs, .. } => substs.types().first().copied()?,
             _ => return None,

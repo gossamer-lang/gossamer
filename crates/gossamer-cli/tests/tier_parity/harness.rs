@@ -2751,6 +2751,7 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/loop_body_copies.gos"),
     // A fused `for` steps after its body unless the body continues the loop.
     spec("feature-testing-examples/fused_loop_steps.gos"),
+    spec("feature-testing-examples/fused_loop_counted_elements.gos"),
     // Map counters and reads answer each value as the type the map holds.
     spec("feature-testing-examples/map_counters_and_reads.gos"),
     // Short spellings of element reads, bounds, and collected builds answer
@@ -2831,6 +2832,7 @@ const DEDICATED_FEATURE_TESTING_EXAMPLES: &[&str] = &[
     "http_pipelined_responses.gos",
     "http_request_context.gos",
     "http_response_stream.gos",
+    "http_served_handler_state.gos",
     "http_response_stream_kinds.gos",
     "http_request_cohort_arena.gos",
     "http_bare_aliases.gos",

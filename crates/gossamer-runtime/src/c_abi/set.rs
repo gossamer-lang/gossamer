@@ -342,28 +342,35 @@ pub unsafe extern "C" fn gos_rt_set_mark_shared(set: *mut GosSet) {
         // Copies made from now on, on any thread, only count one more holder.
         set.make_shareable();
         let set = &*set;
-        for slots in set.struct_inner.values() {
-            for (word, kind) in set.counted_words(slots) {
-                match kind {
-                    // SAFETY: `word` is a counted word a stored element holds, and the element
-                    // keeps it live.
-                    CountedWord::Rc => unsafe { crate::c_abi::rc::gos_rt_rc_mark_shared(word) },
-                    // SAFETY: `word` is a counted word a stored element holds, and the element
-                    // keeps it live.
-                    CountedWord::Vec => unsafe {
-                        crate::c_abi::vec::gos_rt_vec_mark_shared(word.cast());
-                    },
-                    // SAFETY: `word` is a payload word a stored element holds; a copy blob it
-                    // names is kept live by the element.
-                    CountedWord::Blob => unsafe {
-                        if crate::c_abi::rc::copy_blob::is_copy_blob(word) {
-                            crate::c_abi::rc::gos_rt_rc_mark_shared(word);
-                        }
-                    },
-                }
-            }
+        // SAFETY: `set` is live, so the words its elements hold are.
+        unsafe {
+            visit_held(set, |kind, word| {
+                crate::c_abi::rc::mark_shared_child(kind, word);
+            });
         }
     });
+}
+
+/// Calls `f` with each heap value in `set` and its child kind
+/// ([`gossamer_abi::rc`]).
+///
+/// # Safety
+/// `set` is live and not written during the call.
+pub(crate) unsafe fn visit_held(set: &GosSet, mut f: impl FnMut(i64, *mut u8)) {
+    for slots in set.struct_inner.values() {
+        for (word, kind) in set.counted_words(slots) {
+            match kind {
+                CountedWord::Rc => f(gossamer_abi::rc::RC_CHILD_RC, word),
+                CountedWord::Vec => f(gossamer_abi::rc::RC_CHILD_VEC, word),
+                // SAFETY: `word` is a payload word a stored element holds, probed before it is
+                // taken for a copy blob.
+                CountedWord::Blob if unsafe { crate::c_abi::rc::copy_blob::is_copy_blob(word) } => {
+                    f(gossamer_abi::rc::RC_CHILD_RC, word);
+                }
+                CountedWord::Blob => {}
+            }
+        }
+    }
 }
 
 /// A set's operations for the walks over every container kind.

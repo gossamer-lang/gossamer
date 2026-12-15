@@ -2752,21 +2752,23 @@ impl<'a> ShareScan<'a> {
         !self.copy(elem)
     }
 
-    /// Tracks the name a `Some(name)` arm binds; any other shape binding a
-    /// walked element is an escape, since this walk does not follow it.
+    /// Tracks the names a `Some(pattern)` arm binds out of a walked element.
     fn track_some_binding(&mut self, pattern: &gossamer_hir::HirPat) {
         use gossamer_hir::HirPatKind;
         match &pattern.kind {
             HirPatKind::Variant { fields, .. } => match fields.as_slice() {
                 [] => {}
-                [field] => match &field.kind {
-                    HirPatKind::Binding {
-                        name,
-                        mutable: false,
-                    } => self.names.push(name.name.as_str().to_string()),
-                    HirPatKind::Wildcard => {}
-                    _ => self.escaped = true,
-                },
+                [
+                    HirPat {
+                        kind:
+                            HirPatKind::Binding {
+                                name,
+                                mutable: false,
+                            },
+                        ..
+                    },
+                ] => self.names.push(name.name.as_str().to_string()),
+                [field] => self.track_pattern_bindings(field),
                 _ => self.escaped = true,
             },
             HirPatKind::Wildcard => {}

@@ -297,7 +297,8 @@ runtime = ["dep:gossamer-runtime"]
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 incremental = false
 
 [profile.dev]

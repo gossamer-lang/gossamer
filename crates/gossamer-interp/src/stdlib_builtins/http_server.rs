@@ -101,6 +101,7 @@ pub(crate) fn install_http_server(globals: &mut Vec<(&'static str, Value)>) {
         ("max_body_bytes", builtin_max_body_bytes),
         ("max_connections", builtin_max_connections),
         ("request_timeout_ms", builtin_request_timeout_ms),
+        ("reloadable", builtin_reloadable),
         ("server_name", builtin_server_name),
         ("listen", builtin_listen),
         ("listen_tls", builtin_listen_tls),
@@ -178,6 +179,11 @@ fn builtin_max_body_bytes(args: &[Value]) -> RuntimeResult<Value> {
 
 fn builtin_max_connections(args: &[Value]) -> RuntimeResult<Value> {
     set_limit(args, |c, v| c.max_connections = Some(budget(v).max(1)))
+}
+
+/// The VM always frees the handler with its server, so this does nothing.
+fn builtin_reloadable(args: &[Value]) -> RuntimeResult<Value> {
+    Ok(receiver(args))
 }
 
 fn builtin_request_timeout_ms(args: &[Value]) -> RuntimeResult<Value> {

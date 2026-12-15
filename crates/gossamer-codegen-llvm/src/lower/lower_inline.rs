@@ -1822,7 +1822,7 @@ impl<'a> Lowerer<'a> {
             _ => None,
         };
         // The kinds the runtime releases; any other names no heap storage.
-        let owns = |kind: i64| (1..=8).contains(&kind);
+        let owns = |kind: i64| (1..=9).contains(&kind);
         let (Some(ok_kind), Some(err_kind)) = (
             constant(args.get(1)),
             if name == "gos_rt_result_payload_release" {

@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 mod chunked;
 pub(crate) mod copy_blob;
 pub(crate) mod cycle;
+pub mod pin;
 pub(crate) mod region;
 
 pub use copy_blob::*;
@@ -373,6 +374,9 @@ const SHARED_BIT: u32 = gossamer_abi::rc::header::SHARED_BIT;
 /// counted singleton would grow monotonically and overflow the 28-bit
 /// field into the collector flag bits on big workloads.
 const STRONG_IMMORTAL: u32 = gossamer_abi::rc::header::STRONG_IMMORTAL;
+/// Retain and release ignore counts at or above this: immortal and pinned
+/// objects.
+const STRONG_PINNED_MIN: u32 = gossamer_abi::rc::header::STRONG_PINNED_MIN;
 /// Bit 31: the object sits in the cycle-collector candidate buffer.
 const BUFFERED_BIT: u32 = gossamer_abi::rc::header::BUFFERED_BIT;
 /// Bits 28-29: trial-deletion color.
@@ -431,7 +435,7 @@ unsafe fn set_strong_count(h: *mut RcHeader, count: u32) {
     // Immortal pin (unit-variant singletons): the count is never
     // mutated - not by retain/release, not by the cycle collector's
     // trial deletion, not by the release walk's child decrements.
-    if cur & STRONG_COUNT_MASK == STRONG_IMMORTAL {
+    if cur & STRONG_COUNT_MASK >= STRONG_PINNED_MIN {
         return;
     }
     let flags = cur & !STRONG_COUNT_MASK;
@@ -462,6 +466,35 @@ unsafe fn load_strong(h: *const RcHeader) -> u32 {
     a.load(Ordering::Relaxed)
 }
 
+/// Pins the node with header `h`. Its count no longer changes.
+///
+/// # Safety
+///
+/// `h` is the header of a live counted node outside every region.
+unsafe fn pin_count(h: *mut RcHeader) {
+    // SAFETY: `h` is a live header (this function's contract), whose count other threads only
+    // ever access atomically.
+    let count = unsafe { AtomicU32::from_ptr(std::ptr::addr_of_mut!((*h).strong)) };
+    let pinned = |s: u32| {
+        let free = s & STRONG_COUNT_MASK < STRONG_PINNED_MIN && s & REGION_BIT == 0;
+        // The buffered bit goes with the candidate list that set it.
+        free.then_some((s & BUFFERED_BIT) | SHARED_BIT | gossamer_abi::rc::header::STRONG_PINNED)
+    };
+    if count
+        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, pinned)
+        .is_ok_and(|before| before & SHARED_BIT == 0)
+    {
+        rc_shared_inc();
+    }
+}
+
+/// The count word of the node `payload`.
+#[cfg(test)]
+unsafe fn rc_count_word(payload: *mut u8) -> u32 {
+    // SAFETY: the caller passes a live counted node.
+    unsafe { load_strong(header_ptr(untag_rc(payload))) }
+}
+
 /// Whether the object has escaped to another goroutine.
 #[inline]
 unsafe fn is_shared(h: *const RcHeader) -> bool {
@@ -475,7 +508,7 @@ unsafe fn is_shared(h: *const RcHeader) -> bool {
 unsafe fn inc_strong(h: *mut RcHeader) {
     // SAFETY: `h` is the header of a live node (this `unsafe fn`'s caller).
     let s = unsafe { load_strong(h) };
-    if s & REGION_BIT != 0 || s & STRONG_COUNT_MASK == STRONG_IMMORTAL {
+    if s & REGION_BIT != 0 || s & STRONG_COUNT_MASK >= STRONG_PINNED_MIN {
         return;
     }
     if s & SHARED_BIT != 0 {
@@ -513,7 +546,7 @@ struct DecOutcome {
 unsafe fn dec_strong(h: *mut RcHeader) -> DecOutcome {
     // SAFETY: `h` is the header of a live node (this `unsafe fn`'s caller).
     let s = unsafe { load_strong(h) };
-    if s & REGION_BIT != 0 || s & STRONG_COUNT_MASK == STRONG_IMMORTAL {
+    if s & REGION_BIT != 0 || s & STRONG_COUNT_MASK >= STRONG_PINNED_MIN {
         return DecOutcome {
             next: 1,
             shared: false,
@@ -653,7 +686,7 @@ unsafe fn needs_shared_mark(h: *mut RcHeader) -> bool {
     let s = unsafe { load_strong(h) };
     s & SHARED_BIT == 0
         && s & REGION_BIT == 0
-        && s & STRONG_COUNT_MASK != STRONG_IMMORTAL
+        && s & STRONG_COUNT_MASK < STRONG_PINNED_MIN
         && s & STRONG_COUNT_MASK != 0
 }
 
@@ -735,7 +768,8 @@ unsafe fn mark_shared(payload: *mut u8) {
 
 /// Marks one child of a node or an aggregate as shared, by the kind its layout
 /// entry names.
-unsafe fn mark_shared_child(kind: i64, child: *mut u8) {
+pub(crate) unsafe fn mark_shared_child(kind: i64, child: *mut u8) {
+    use crate::c_abi::kind_ops::Kind;
     match kind {
         // SAFETY: a child of kind `RC_CHILD_RC` is a live node or null.
         gossamer_abi::rc::RC_CHILD_RC => unsafe { mark_shared(child) },
@@ -745,15 +779,15 @@ unsafe fn mark_shared_child(kind: i64, child: *mut u8) {
         },
         // SAFETY: a child of kind `RC_CHILD_MAP` is a live `Map` or null.
         gossamer_abi::rc::RC_CHILD_MAP => unsafe {
-            crate::c_abi::map::gos_rt_map_mark_shared(child.cast());
+            crate::c_abi::kind_ops::mark_shared(Kind::Map, child);
         },
         // SAFETY: a child of kind `RC_CHILD_SET` is a live `Set` or null.
         gossamer_abi::rc::RC_CHILD_SET => unsafe {
-            crate::c_abi::set::gos_rt_set_mark_shared(child.cast());
+            crate::c_abi::kind_ops::mark_shared(Kind::Set, child);
         },
         // SAFETY: a child of kind `RC_CHILD_DEQUE` is a live deque or null.
         gossamer_abi::rc::RC_CHILD_DEQUE => unsafe {
-            crate::c_abi::deque::deque_mark_shared(child.cast());
+            crate::c_abi::kind_ops::mark_shared(Kind::Deque, child);
         },
         // SAFETY: a child of kind `RC_CHILD_HEAP` is a live heap vec or null.
         gossamer_abi::rc::RC_CHILD_HEAP => unsafe {
@@ -1098,22 +1132,26 @@ unsafe fn buffer_possible_root(payload: *mut u8, h: *mut RcHeader) {
     let Some(collect) = collector() else {
         return;
     };
-    // SAFETY: this `unsafe fn`'s caller passes `payload` a live node.
-    if !unsafe { has_rc_children(payload) } {
-        return;
-    }
     // Color purple marks a candidate; skip if already a tracked root.
     // SAFETY: `h` is the header of the live node `payload`.
     if unsafe { color_of(h) } == COLOR_PURPLE {
         return;
     }
-    // SAFETY: `h` is the header of the live, thread-local node `payload` (not shared, checked
-    // above).
-    unsafe { set_color(h, COLOR_PURPLE) };
+    // A node already in the buffer had children when it went in, so it is
+    // marked again without walking its fields.
     // SAFETY: `h` is the header of the live node `payload`.
     if unsafe { is_buffered(h) } {
+        // SAFETY: `h` is the header of the live, thread-local node `payload`
+        // (not shared, checked above).
+        unsafe { set_color(h, COLOR_PURPLE) };
         return;
     }
+    // SAFETY: this `unsafe fn`'s caller passes `payload` a live node.
+    if !unsafe { has_rc_children(payload) } {
+        return;
+    }
+    // SAFETY: as above.
+    unsafe { set_color(h, COLOR_PURPLE) };
     // SAFETY: `h` is the header of the live, thread-local node `payload`.
     unsafe { set_buffered(h, true) };
     let over = ROOTS.with(|r| {
@@ -2314,7 +2352,7 @@ pub unsafe fn rc_strong_count(payload: *mut u8) -> i64 {
     let h = unsafe { header_ptr(payload) };
     // SAFETY: `h` is the header of the live node `payload`.
     let count = unsafe { strong_count(h) };
-    if count == STRONG_IMMORTAL {
+    if count >= STRONG_PINNED_MIN {
         return 0;
     }
     i64::from(count)
@@ -2429,6 +2467,9 @@ unsafe fn weak_upgrade_take(payload: *mut u8) -> *mut u8 {
         loop {
             if cur & STRONG_COUNT_MASK == 0 {
                 return std::ptr::null_mut();
+            }
+            if cur & STRONG_COUNT_MASK >= STRONG_PINNED_MIN {
+                break;
             }
             match a.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => break,

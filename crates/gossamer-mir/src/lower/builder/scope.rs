@@ -500,6 +500,23 @@ impl<'a> Builder<'a> {
             {
                 let _ = self.ensure_aggr_copy_meta(payload);
             }
+            // A container read of an element wider than a word hands over a
+            // counted copy of it, freed like one the program built.
+            if let Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(name)),
+                destination,
+                ..
+            } = &terminator
+                && gossamer_abi::answers_counted_element(name)
+                && destination.projection.is_empty()
+                && let Some(payload) =
+                    self.option_payload_of(self.locals[destination.local.0 as usize].ty)
+                && (self.is_result_or_option_adt(payload) || self.tcx.is_flat_enum_ty(payload))
+            {
+                let _ = self.ensure_aggr_copy_meta(payload);
+                let _ = self.ensure_aggr_struct_meta(payload);
+                self.ensure_map_carrier_box_meta(payload);
+            }
             let terminator_span = self.expr_span;
             let block = self.current_block();
             block.terminator = terminator;
@@ -891,10 +908,10 @@ impl<'a> Builder<'a> {
         Some(env_local)
     }
 
-    /// The environment child kind and retain for a captured value reached
-    /// through a handle that carries an owner count of its own rather than
+    /// The child kind and retain for a value stored in a closure's
+    /// environment or an enum node that is reached through a handle that carries an owner count of its own rather than
     /// an RC header: a map, a set, a deque, or a heap.
-    fn shared_handle_capture(&self, ty: Ty) -> Option<(i64, &'static str)> {
+    pub(crate) fn shared_handle_capture(&self, ty: Ty) -> Option<(i64, &'static str)> {
         use crate::lower::helpers::HandleContainer;
         use gossamer_abi::rc::{RC_CHILD_DEQUE, RC_CHILD_HEAP, RC_CHILD_MAP, RC_CHILD_SET};
         if matches!(self.tcx.kind_of(ty), gossamer_types::TyKind::HashMap { .. }) {
