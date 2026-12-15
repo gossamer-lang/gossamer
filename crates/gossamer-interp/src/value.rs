@@ -59,8 +59,8 @@ pub(crate) use native::{is_sync_handle_def, native_vec_struct_to_array};
 use render::repr_value;
 pub use render::uint_leaves;
 pub(crate) use render::{
-    ELEM_DESC_MARKER, described_set_order, error_chain_text, f32_render_slot, uint_desc,
-    vec_render_items, vec_render_text,
+    ELEM_DESC_MARKER, described_set_order, elem_desc_of, error_chain_text, f32_render_slot,
+    uint_desc, vec_render_items, vec_render_text,
 };
 pub use smol_str::SmolStr;
 #[cfg(not(target_arch = "wasm32"))]

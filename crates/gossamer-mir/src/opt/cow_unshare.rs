@@ -79,6 +79,23 @@ const COW_INLINE_WRITERS: &[&str] = &[
     "gos_rt_vec_fill_range_unchecked",
 ];
 
+/// Calls that write the vector in argument 0 and only read their other
+/// arguments.
+const COW_ELEMENT_WRITERS: &[&str] = &[
+    "gos_rt_vec_insert_at",
+    "gos_rt_vec_insert_safe",
+    "gos_rt_vec_insert_slots_safe",
+    "gos_rt_vec_push",
+    "gos_rt_vec_push_i128",
+    "gos_rt_vec_push_i64",
+    "gos_rt_vec_push_owned",
+    "gos_rt_vec_push_take",
+    "gos_rt_vec_set_i128",
+    "gos_rt_vec_set_i64",
+    "gos_rt_vec_set_i64_unchecked",
+    "gos_rt_vec_set_slots",
+];
+
 /// Reads answering an element of the vector in argument 0: its word (a
 /// nested vector's header) or its address.
 const COW_ELEMENT_READS: &[&str] = &[
@@ -98,7 +115,12 @@ const COW_PAYLOAD_READ: &str = "gos_rt_result_payload";
 #[derive(Clone, Copy)]
 enum CowOrigin {
     /// An element read of `container` at this site.
-    Element { container: Local, site: CowSite },
+    Element {
+        container: Local,
+        site: CowSite,
+        /// Whether the read answers the element's address rather than its word.
+        address: bool,
+    },
     /// A copy of another local.
     Copy(Local),
     /// A field read through another local, a pointer to an element.
@@ -337,6 +359,10 @@ fn cow_scan(body: &Body, tcx: &TyCtxt, effects: &ProgramEffects) -> CowScan {
                         inline_writes: &mut inline_writes,
                     };
                     notes.call(name, args, site, Some(place.local));
+                    if let Some(vec) = cow_released_element(body, tcx, name, args) {
+                        sinks.push((vec, site));
+                        inline_writes.push((vec, site));
+                    }
                 }
                 _ => {}
             }
@@ -391,6 +417,22 @@ fn cow_scan(body: &Body, tcx: &TyCtxt, effects: &ProgramEffects) -> CowScan {
     }
 }
 
+/// The vector whose element `name` releases before the element is replaced.
+///
+/// Copies may still use the old element through the shared buffer, so the
+/// vector needs its own buffer before the release, not only before the store.
+fn cow_released_element(body: &Body, tcx: &TyCtxt, name: &str, args: &[Operand]) -> Option<Local> {
+    if !name.starts_with("gos_rt_option_slot_release") && name != "gos_rt_result_payload_release" {
+        return None;
+    }
+    let Some(Operand::Copy(place)) = args.first() else {
+        return None;
+    };
+    (matches!(place.projection.as_slice(), [crate::ir::Projection::Index(_)])
+        && cow_ty_is_vec(tcx, body.locals[place.local.0 as usize].ty))
+    .then_some(place.local)
+}
+
 /// Each site and the vectors given a buffer of their own just before it.
 fn cow_unshare_sites(
     body: &Body,
@@ -408,14 +450,19 @@ fn cow_unshare_sites(
     let mut seen: HashSet<(Local, CowSite)> = HashSet::new();
     let mut work = sinks;
     while let Some((local, site)) = work.pop() {
+        // A loop keeps the address of the element it stands on in an integer,
+        // so what an element read answers is followed whatever its type says.
+        let element_address = origins
+            .get(&local)
+            .is_some_and(|from| from.iter().any(|o| matches!(o, CowOrigin::Element { address: true, .. })));
         if !seen.insert((local, site))
-            || !cow_ty_is_writable(tcx, body.locals[local.0 as usize].ty)
+            || !(element_address || cow_ty_is_writable(tcx, body.locals[local.0 as usize].ty))
         {
             continue;
         }
         for origin in origins.get(&local).into_iter().flatten() {
             match *origin {
-                CowOrigin::Element { container, site } => {
+                CowOrigin::Element { container, site, .. } => {
                     let at = cow_hoisted_site(body, effects, &loops, &origins, container, site).unwrap_or(site);
                     unshare_at.entry(at).or_default().push(container);
                     work.push((container, site));
@@ -424,12 +471,74 @@ fn cow_unshare_sites(
             }
         }
     }
+    // Data behind a `&` parameter is never written here, and other goroutines may
+    // be reading it. Giving it a new buffer would be a write, so leave it alone.
+    for vecs in unshare_at.values_mut() {
+        vecs.retain(|&vec| !cow_reached_by_unwritable_reference(body, tcx, &origins, vec));
+    }
+    unshare_at.retain(|_, vecs| !vecs.is_empty());
     for (vec, site) in inline_writes {
         let at = cow_hoisted_site(body, effects, &loops, &origins, vec, site).unwrap_or(site);
         unshare_at.entry(at).or_default().push(vec);
     }
     let hoists = cow_drop_repeated_checks(body, tcx, effects, &origins, &mut unshare_at);
     (unshare_at, hoists)
+}
+
+/// Whether `vec` is only ever read from a `&` parameter, through fields and
+/// elements.
+/// Code that writes such a vector copies it first, and the copy does not count.
+fn cow_reached_by_unwritable_reference(
+    body: &Body,
+    tcx: &TyCtxt,
+    origins: &HashMap<Local, Vec<CowOrigin>>,
+    vec: Local,
+) -> bool {
+    let mut seen = HashSet::from([vec]);
+    let mut work = vec![vec];
+    while let Some(local) = work.pop() {
+        if (1..=body.arity).contains(&local.0) {
+            let reference = matches!(
+                tcx.kind_of(body.locals[local.0 as usize].ty),
+                TyKind::Ref { mutability: gossamer_types::Mutbl::Not, .. }
+            );
+            if !reference {
+                return false;
+            }
+            continue;
+        }
+        let from = origins.get(&local).map_or(&[][..], Vec::as_slice);
+        if from.len() != cow_definitions(body, local) {
+            return false;
+        }
+        for origin in from {
+            let (CowOrigin::Element { container: source, .. }
+            | CowOrigin::Copy(source)
+            | CowOrigin::Through(source)) = *origin;
+            if seen.insert(source) {
+                work.push(source);
+            }
+        }
+    }
+    true
+}
+
+/// How many times `local` is assigned, not counting its initial zero.
+fn cow_definitions(body: &Body, local: Local) -> usize {
+    body.blocks
+        .iter()
+        .map(|block| {
+            let stmts = block.stmts.iter().filter(|stmt| {
+                matches!(&stmt.kind, StatementKind::Assign { place, rvalue }
+                    if place.local == local
+                        && place.projection.is_empty()
+                        && !matches!(rvalue, Rvalue::Use(Operand::Const(_))))
+            });
+            let call = matches!(&block.terminator, Terminator::Call { destination, .. }
+                if destination.local == local && destination.projection.is_empty());
+            stmts.count() + usize::from(call)
+        })
+        .sum()
 }
 
 /// Where a vector a check names was read from, so that two reads of the same
@@ -1213,6 +1322,15 @@ struct CowNotes<'a> {
     inline_writes: &'a mut Vec<(Local, CowSite)>,
 }
 
+/// Drop-pass calls on a struct held by value. They only update the children's
+/// reference counts or clear the struct's own fields, so they do not write the
+/// vector it was copied from.
+const COW_OWN_COPY_WALKS: &[&str] = &[
+    "gos_rt_aggr_release_children",
+    "gos_rt_aggr_retain_children",
+    "gos_rt_aggr_zero_guarded",
+];
+
 /// Whether the runtime call `name` only reads what its arguments reach: a
 /// query, a rendering, a copy, or a count change on the value itself. A call
 /// not known to be one of these is taken to write, which costs a check and
@@ -1245,6 +1363,7 @@ fn cow_call_only_reads(name: &str) -> bool {
                 | "gos_rt_result_disc"
                 | COW_PAYLOAD_READ
         )
+        || COW_OWN_COPY_WALKS.contains(&name)
         || READ_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
         || READ_PARTS.iter().any(|part| name.contains(part))
 }
@@ -1278,17 +1397,30 @@ fn cow_ty_is_vec(tcx: &TyCtxt, ty: Ty) -> bool {
 }
 
 /// Whether a store to `place` writes only the slots of a struct, tuple, or
-/// array the function holds by value in a local of its own: one field step
-/// from a local that is neither the return place nor a parameter, whose slots
-/// may be the caller's. Such a local is a copy, so its source is untouched.
+/// array the function holds by value in a local of its own: field steps from a
+/// local that is neither the return place nor a parameter, whose slots may be
+/// the caller's, each through an aggregate held inline in the one above it.
+/// Such a local is a copy, so its source is untouched.
 fn cow_store_stays_in_local(body: &Body, tcx: &TyCtxt, place: &Place) -> bool {
-    let own_local = place.local.0 > body.arity;
-    let inline = match tcx.kind_of(body.local_ty(place.local)) {
+    let inline = |ty: Ty| match tcx.kind_of(ty) {
         TyKind::Tuple(_) | TyKind::Array { .. } => true,
-        TyKind::Adt { def, .. } => def.local < u32::MAX - 16 && tcx.struct_field_tys(*def).is_some(),
+        TyKind::Adt { def, .. } => {
+            def.local < u32::MAX - 16
+                && !tcx.is_drop_type(*def)
+                && tcx.struct_field_tys(*def).is_some()
+        }
         _ => false,
     };
-    own_local && inline && matches!(place.projection.as_slice(), [Projection::Field(_)])
+    let own_local = place.local.0 > body.arity;
+    own_local
+        && place.projection.iter().enumerate().all(|(step, proj)| {
+            let holder = Place {
+                local: place.local,
+                projection: place.projection[..step].to_vec(),
+            };
+            matches!(proj, Projection::Field(_))
+                && crate::uniqueness::place_ty(tcx, body, &holder).is_some_and(inline)
+        })
 }
 
 /// Whether a value of `ty` can be written in place: a container or an
@@ -1331,8 +1463,14 @@ impl CowNotes<'_> {
         if (!cow_call_only_reads(name) && !is_gossamer_function_symbol(name))
             || name == "gos_rt_vec_retain"
         {
-            self.sinks
-                .extend(args.iter().filter_map(cow_operand_local).map(|l| (l, site)));
+            // These calls only read the element passed to them.
+            let written = COW_ELEMENT_WRITERS.contains(&name).then_some(1);
+            self.sinks.extend(
+                args.iter()
+                    .take(written.unwrap_or(args.len()))
+                    .filter_map(cow_operand_local)
+                    .map(|l| (l, site)),
+            );
         }
         if COW_ELEMENT_READS.contains(&name)
             && let (Some(dest), Some(container)) = (dest, args.first().and_then(cow_operand_local))
@@ -1340,9 +1478,15 @@ impl CowNotes<'_> {
             self.origins
                 .entry(dest)
                 .or_default()
-                .push(CowOrigin::Element { container, site });
+                .push(CowOrigin::Element {
+                    container,
+                    site,
+                    address: name.starts_with("gos_rt_vec_get_ptr"),
+                });
         }
-        if name == COW_PAYLOAD_READ
+        // A word read through a pointer, such as a field of the element a
+        // loop stands on.
+        if (name == COW_PAYLOAD_READ || name == "gos_load")
             && let (Some(dest), Some(cell)) = (dest, args.first().and_then(cow_operand_local))
         {
             self.origins

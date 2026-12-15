@@ -508,7 +508,10 @@ impl<'a> Builder<'a> {
                     // address of its storage, so the shim copies the block
                     // rather than storing the word.
                     let width = i128::from(self.elem_bytes_of(payload_ty));
-                    let by_block = i128::from(self.elem_is_slot_addressed(payload_ty));
+                    let by_block = i128::from(
+                        self.elem_is_slot_addressed(payload_ty)
+                            || self.elem_bytes_of(payload_ty) > 8,
+                    );
                     let kept = self.emit_iter_combinator_call(
                         "filter_map",
                         elem_abi,
@@ -1797,7 +1800,7 @@ impl<'a> Builder<'a> {
     /// The operand a combinator callback takes for `value`: the value itself,
     /// or its address for a two-word carrier the callback reads by reference
     /// (see [`Self::lower_iter_closure`]).
-    pub(super) fn fold_callback_arg(&mut self, value: Local, span: Span) -> Local {
+    pub(crate) fn fold_callback_arg(&mut self, value: Local, span: Span) -> Local {
         let ty = self.locals[value.0 as usize].ty;
         // A two-word value - a carrier or a 128-bit integer - reaches its
         // callback by reference, the shape `lower_iter_closure` gives it.
@@ -1807,11 +1810,10 @@ impl<'a> Builder<'a> {
         {
             return value;
         }
-        let ref_ty = self.tcx.intern(gossamer_types::TyKind::Ref {
-            mutability: gossamer_types::Mutbl::Not,
-            inner: ty,
-        });
-        let reference = self.fresh(ref_ty);
+        // A local of type `&Option<T>` stores the two words themselves, so the
+        // address goes in a plain word.
+        let word_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+        let reference = self.fresh(word_ty);
         self.emit_assign(
             Place::local(reference),
             Rvalue::Ref {

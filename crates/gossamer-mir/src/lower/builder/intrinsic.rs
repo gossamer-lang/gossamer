@@ -215,6 +215,18 @@ impl<'a> Builder<'a> {
             _ => return None,
         };
         let uses_vec_storage = matches!(recv_kind, TyKind::Slice(_) | TyKind::Vec(_));
+        // Read a vector field into a local first, as `self.xs[i] = v` does.
+        let recv_place = if uses_vec_storage && !recv_place.projection.is_empty() {
+            let base = self.fresh(recv_ty);
+            self.emit_assign(
+                Place::local(base),
+                Rvalue::Use(Operand::Copy(recv_place)),
+                span,
+            );
+            Place::local(base)
+        } else {
+            recv_place
+        };
         let value_local = self.lower_expr(value)?;
         let i64_ty = self.tcx.int_ty(IntTy::I64);
         let len_local = self.fresh(i64_ty);
@@ -269,40 +281,45 @@ impl<'a> Builder<'a> {
         });
 
         self.set_current(body);
-        let element = if uses_vec_storage {
-            // Vec and slice locals hold a GosVec header pointer, not an inline
-            // element buffer. Resolve the actual element address before the
-            // store. A flat Index projection would overwrite header fields,
-            // including `elem_bytes`, and corrupt every later access.
-            let ref_ty = self.tcx.intern(TyKind::Ref {
-                mutability: Mutbl::Mut,
-                inner: elem,
-            });
-            let ptr = self.fresh(ref_ty);
-            let after_ptr = self.new_block(span);
-            self.terminate(Terminator::Call {
-                callee: Operand::Const(ConstValue::Str("gos_rt_vec_get_ptr".to_string())),
-                args: vec![
-                    Operand::Copy(recv_place),
-                    Operand::Copy(Place::local(index)),
-                ],
-                destination: Place::local(ptr),
-                target: Some(after_ptr),
-            });
-            self.set_current(after_ptr);
-            let mut place = Place::local(ptr);
-            place.projection.push(crate::ir::Projection::Deref);
-            place
+        if uses_vec_storage && !self.tcx.is_plain_data(elem) {
+            // The element store releases each old value.
+            self.emit_vec_element_store(recv_place.local, index, value_local, elem, span);
         } else {
-            let mut place = recv_place;
-            place.projection.push(crate::ir::Projection::Index(index));
-            place
-        };
-        self.emit_assign(
-            element,
-            Rvalue::Use(Operand::Copy(Place::local(value_local))),
-            span,
-        );
+            let element = if uses_vec_storage {
+                // Vec and slice locals hold a GosVec header pointer, not an inline
+                // element buffer. Resolve the actual element address before the
+                // store. A flat Index projection would overwrite header fields,
+                // including `elem_bytes`, and corrupt every later access.
+                let ref_ty = self.tcx.intern(TyKind::Ref {
+                    mutability: Mutbl::Mut,
+                    inner: elem,
+                });
+                let ptr = self.fresh(ref_ty);
+                let after_ptr = self.new_block(span);
+                self.terminate(Terminator::Call {
+                    callee: Operand::Const(ConstValue::Str("gos_rt_vec_get_ptr".to_string())),
+                    args: vec![
+                        Operand::Copy(recv_place),
+                        Operand::Copy(Place::local(index)),
+                    ],
+                    destination: Place::local(ptr),
+                    target: Some(after_ptr),
+                });
+                self.set_current(after_ptr);
+                let mut place = Place::local(ptr);
+                place.projection.push(crate::ir::Projection::Deref);
+                place
+            } else {
+                let mut place = recv_place;
+                place.projection.push(crate::ir::Projection::Index(index));
+                place
+            };
+            self.emit_assign(
+                element,
+                Rvalue::Use(Operand::Copy(Place::local(value_local))),
+                span,
+            );
+        }
         let one = self.fresh(i64_ty);
         self.emit_assign(
             Place::local(one),
@@ -867,8 +884,8 @@ impl<'a> Builder<'a> {
         // A 128-bit element spans two slots, so it sorts the way a slot block
         // does, its comparator reading both elements through their addresses.
         let elem_is_wide = self.tcx.is_wide_int(elem_ty_concrete);
-        // A nested `Vec` element is one header word, read by the comparator
-        // as a `String` element is.
+        // A nested `Vec`, a map, and a dynamic value are each one word, like a
+        // `String`.
         let elem_is_scalar = !elem_is_wide
             && matches!(
                 elem_kind,
@@ -878,6 +895,8 @@ impl<'a> Builder<'a> {
                     | TyKind::Char
                     | TyKind::Float(_)
                     | TyKind::Vec(_)
+                    | TyKind::HashMap { .. }
+                    | TyKind::JsonValue
             )
             || elem_is_opaque_handle;
         let elem_is_aggregate = elem_is_wide

@@ -952,7 +952,7 @@ impl<'a> Builder<'a> {
                     {
                         let closure_local =
                             self.lower_iter_closure(&args[0], &[in_ty], out_ty, span)?;
-                        let iter_local = self.lower_lazy_iter_source(&args[1])?;
+                        let iter_local = self.lower_lazy_iter_source_aggr(&args[1])?;
                         let dest = self.fresh(ty);
                         let next = self.new_block(span);
                         self.terminate(Terminator::Call {

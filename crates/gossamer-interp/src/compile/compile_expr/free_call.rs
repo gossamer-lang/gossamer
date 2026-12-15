@@ -63,6 +63,7 @@ impl<'tcx> FnBuilder<'tcx> {
             let index = self.compile_expr(&args[1])?;
             if method.name == "insert" {
                 let value = self.compile_expr(&args[2])?;
+                let value = self.stored_value_reg(&args[2], value);
                 let dst = self.alloc_reg();
                 self.emit(Op::VecInsert {
                     dst,

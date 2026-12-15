@@ -218,32 +218,52 @@ impl<'tcx> FnBuilder<'tcx> {
         self.expr_holds_tables(expr) && self.expr_may_share_tables(expr)
     }
 
-    /// The register a function answers with, cloned when the answer is a
-    /// table, or a value holding one, read straight out of an aggregate's
-    /// field.
-    ///
-    /// The caller keeps the struct the field belongs to, so the value handed
-    /// back has to be one of its own - exactly what a `let` binding of the
-    /// same field takes. A bare local or parameter is not one: its own copy
-    /// discipline already ran where it was bound. A closure's capture is the
-    /// exception, since it names the enclosing binding itself, and so is a
-    /// `static mut`, which keeps naming its table after the call.
-    pub(crate) fn cloned_returned_field_container(
-        &mut self,
-        expr: &gossamer_hir::HirExpr,
-        reg: Reg,
-    ) -> Reg {
+    /// Whether returning `expr` would share a map or set with storage that outlives
+    /// the call (see [`Self::cloned_returned_field_container`]).
+    fn answers_kept_tables(&self, expr: &gossamer_hir::HirExpr) -> bool {
         use gossamer_hir::HirExprKind;
-        let place = match &expr.kind {
-            HirExprKind::Field { .. } | HirExprKind::TupleIndex { .. } => true,
+        match &expr.kind {
+            HirExprKind::Field { .. }
+            | HirExprKind::TupleIndex { .. }
+            | HirExprKind::Index { .. }
+            | HirExprKind::MethodCall { .. } => self.expr_may_share_tables(expr),
             HirExprKind::Path { segments, .. } => {
                 matches!(
                     segments.as_slice(),
                     [only] if self.closure_capture_names.contains(only.name.as_str())
                 ) || self.place_root_is_mut_static(expr)
             }
+            HirExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.answers_kept_tables(then_branch)
+                    || else_branch
+                        .as_deref()
+                        .is_some_and(|branch| self.answers_kept_tables(branch))
+            }
+            HirExprKind::Block(block) => block
+                .tail
+                .as_deref()
+                .is_some_and(|tail| self.answers_kept_tables(tail)),
             _ => false,
-        };
+        }
+    }
+
+    /// Returns the register holding a function's result, after cloning any map or
+    /// set the caller can still reach elsewhere.
+    /// A field or element still belongs to its struct or vector, so returning it
+    /// needs a copy, just as a `let` does. Library methods that return elements
+    /// need one too. Locals and parameters were already copied when they were
+    /// bound, except closure captures and `static mut`, which refer to the
+    /// original.
+    pub(crate) fn cloned_returned_field_container(
+        &mut self,
+        expr: &gossamer_hir::HirExpr,
+        reg: Reg,
+    ) -> Reg {
+        let place = self.answers_kept_tables(expr);
         if !place {
             return reg;
         }

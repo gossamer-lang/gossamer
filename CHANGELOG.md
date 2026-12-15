@@ -51,12 +51,33 @@
 - Reading `h.list[i]` through a `Frozen` value or a type with `impl Drop` no longer copies the whole vector.
 - `if` and `match` arms that return different functions with the same signature (`if pick { one } else { two }`) now type-check.
 - Fixed: native `-g` builds filed inlined code, methods, and code after a `comptime` constant under the wrong file or line, and merged two packages' files with the same relative path. Native panic lines after a `comptime` constant are right too.
-- New `server.listen_tls(addr, config)` on `http::Server` adds a TLS listener beside `listen(addr)`. One `serve(handler)` answers both with the same handler, body budget, timeouts, and shutdown.
+- New `server.listen_tls(addr, config)` on `http::Server` adds a TLS listener beside `listen(addr)`. One `serve(handler)` serves both with the same handler, body budget, timeouts, and shutdown.
 - `typeInfo::<T>()` works in a method of a generic struct and in a generic function called with another function's type parameter. Each call reflects the type `T` stands for there, on every tier.
 - A method's `where T: Bound` clause bounds its impl's type parameter, so `T::f()` in the method runs on the VM and natively. It crashed there.
 - `Form::<Login> { .. }` takes its type arguments from the turbofish. They were ignored, so a mismatched annotation was accepted.
-- `netip::normalize` answers `Result<String, errors::Error>` on every tier, as its signature says. The VM and native code answered a bare string, empty for text that is no IP address.
+- `netip::normalize` returns `Result<String, errors::Error>` on every tier, as its signature says. The VM and native code returned a bare string, empty for text that is no IP address.
+- Fixed: reading `self.rows[i]` copied the whole vector when its elements hold a nested struct or an optional struct, on the JIT and natively. Two goroutines reading it at once could crash.
 - Fixed: `compress_gzip` sent corrupted gzip bytes on the VM.
+- Fixed: in release builds, closures returning a `bool` could be read wrongly, so `xs.filter(|x| x % 2 == k % 2)` kept every element. `all`, `any`, `count`, `position`, `partition`, and `take_while` were affected too.
+- Fixed: vectors built from another vector's elements (`map`, `windows`, `chunks`, `partition`, `take`, `flat_map`, `extend`, `iter().collect()`) shared their nested vectors natively. Changing one changed the other, and some programs crashed.
+- Fixed: storing an element of one vector or map in another (`b[0] = c[0]`, `b.push(m[k])`) shared its nested vectors natively.
+- Fixed: `let c = if cond { #[..] } else { a }` did not copy `a` natively, so changing `c` changed `a`. `match`, assignment, and `push` had the same problem.
+- Fixed: assigning a struct that contains a vector (`t = u`) shared the vector natively. Assigning a value to itself (`t = t`) could crash.
+- Fixed: `extend`, `insert`, `resize`, `fill`, `copy_within`, and `copy_from_slice` shared maps and sets inside the elements on the VM and the JIT. So did methods returning `self.rows[i]` or `self.rows.filter(..)`.
+- Fixed: `fill` with strings, vectors, or maps leaked or crashed natively, and inserting a `Map` into a vector freed it twice.
+- Fixed: pushing or returning a struct read from a shared vector could race with other goroutines reading that vector natively.
+- Fixed: receiving a struct, tuple, or `Result` in a `select` arm leaked memory natively on every receive.
+- Fixed: functions returning a `Vec` parameter inside `Some` or `Ok` leaked it natively.
+- Fixed: replacing a stored `Result` that has a struct on one side (`v[0] = Err(e)`, `b.r = Ok(h)`, `*r = Ok(h)`, or from a closure) leaked the old value or freed the new one too early natively.
+- Fixed: `fold` over sets leaked memory natively.
+- Fixed: maps with vector, map, or float values printed wrongly natively when stored in a vector.
+- Fixed: `sort_by` on a vector of maps failed to build natively.
+- New `r.header_value(name)` on `http::Request` returns a header's value, ignoring case, or `""` if it is missing.
+- HTTP servers no longer update reference counts for data held by the handler, such as routes and data loaded at startup, so requests scale better across cores. That data is kept until the program exits. New `server.reloadable(true)` frees it when the server stops, for development servers that restart often.
+- `http::Server` now enforces its idle, header, and body timeouts natively. The idle timeout was ignored before.
+- Idle HTTP and HTTPS connections use less memory and one file descriptor instead of two. Large and chunked uploads are parsed faster.
+- Gzip and deflate responses use much less memory and CPU.
+- `xs.iter().map(f).collect()` over structs, copies of very short vectors, reads through `Frozen` values, and JSON encoding of strings are faster.
 - Fixed: `req.headers.push(..)` on an `http::Request` was lost natively.
 - Fixed: an `http::Request` literal that leaves out a field read the wrong fields on the VM after another literal had set them.
 - Fixed: a request with an empty `body` beside `raw_body` kept the empty body on the VM.
@@ -82,6 +103,29 @@
 - Fixed: a `json::Value` from `json::get` passed to `json::entries`, or to any function that only reads it and returns JSON values, leaked natively.
 - Fixed: `option.ok_or(e)` and `option.ok_or_else(f)` with a struct, tuple, 128-bit integer, or `Option` as the error returned a wrong or freed error on the JIT and natively. `ok_or_else` with a float error was wrong too.
 - Fixed: a `Result` with a number on the `Ok` side and a struct on the `Err` side crashed on the JIT and natively when the number looked like an address.
+- HTTP servers use less CPU per request. They read the clock less precisely where timeouts and the `Date` header allow it, and no longer copy a query string that needs no decoding.
+- `for (k, v) in list` no longer copies the whole list natively when the elements hold strings.
+- `Frozen` values print, compare, and sort by the value inside them on every tier, also when stored in a struct, list, or `Option`. A record with a `Frozen` field gets this too.
+- Fixed: replacing a `Frozen`, channel, lock, function, or error through a `&mut` parameter (`*h = other`) was lost or crashed on the JIT and natively.
+- Fixed: replacing an enum or `Option` passed by value inside a function (`o = None`) released the caller's value on the JIT and natively.
+- Fixed: replacing a field whose type has `impl Drop` leaked the old value or ran its `drop` at the wrong time natively.
+- Fixed: a list or map element returned from a function, or chosen with `or`, `filter`, or `fold`, could be freed while the list still used it on the JIT and natively.
+- Fixed: maps, sets, and queues inside an `Option`, `Result`, or enum leaked, or were freed twice, on the JIT and natively.
+- Fixed: assigning to an element of a fixed-size array leaked the old element natively.
+- Fixed: overwriting an `errors::Error` stored in a list leaked it natively.
+- Fixed: map literals with lists, maps, or structs as values leaked them natively.
+- Fixed: `Deque::from`, `Queue::from`, and `Stack::from` printed as plain lists.
+- Fixed: values with `impl Drop` in a temporary array were not dropped when the statement ended.
+- Fixed: changing a `mut` loop variable (`for mut x in xs`) changed the list natively.
+- Fixed: fields of a request or response stored in a list or struct (`rs[0].status`) read wrong values natively.
+- Fixed: JSON encoding and decoding in a generic function could use another type with the same name from a different module.
+- `html::unescape` reads every HTML5 named character reference (`&copy;`, `&ouml;`, `&NotEqualTilde;`), the legacy names and numeric references also without their `;`, and reads `&#0;`, surrogates, and values past U+10FFFF as U+FFFD, as an HTML parser does.
+- `{{range .xs}}..{{else}}..{{end}}` works in `text::template` and `html::template`. The `else` branch renders when there is nothing to walk.
+- `xs.iter()` chains (`find`, `filter`, `map`, `any`, `position`, `enumerate`, `zip`, `collect`) over strings, structs, lists, and map entries run as plain loops that read each element in place, as they already did over numbers. `find(p).map(f)` applies `f` where the element is found, so `list.iter().find(..).map(..)` costs what the `for` loop written by hand costs.
+- Fixed: an `http::Response` built with a byte body that is not UTF-8 read back natively as a broken `String` (`len()` of 0, raw bytes from `bytes()`). `r.body` now reads as the VM reads it, with U+FFFD for each invalid sequence. `r.raw_bytes` and the bytes sent are unchanged.
+- Fixed: `ok_or` or `filter` on an `Option` read through a `Frozen` value took no reference of its own natively, so the value the `Frozen` held was freed after a few calls.
+- Fixed: a tuple built from the parts of a `for` loop's element (`for (n, v) in a { e.push((n, v)) }`, or `(p.0, p.1)`) shared the element's vectors with the list on the JIT and natively, so writing one changed the other.
+- Fixed: a library module named like a module of a dependency it imports (`media` with `use dep::media`) made a reflecting generic of another package look for its type in the dependency.
 - CPU profiles on ARM64 Linux no longer charge samples to the scheduler's timer handler.
 
 ## 0.92.0 - Frozen values, copy-on-write maps and sets, faster copies, and middleware chains

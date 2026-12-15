@@ -138,9 +138,12 @@ enum Node {
         then_body: Vec<Node>,
         else_body: Vec<Node>,
     },
+    /// `{{range .xs}}..{{else}}..{{end}}` - renders the body once per
+    /// element or map entry, the else branch when there are none.
     Range {
         path: String,
         body: Vec<Node>,
+        else_body: Vec<Node>,
     },
     /// `{{with .x}}..{{else}}..{{end}}` - renders the body with `.x` as
     /// the dot when it is truthy, the else branch otherwise.
@@ -685,14 +688,24 @@ where
                 } else if let Some(rest) = trimmed.strip_prefix("range ") {
                     let path = rest.trim().to_string();
                     let body = parse_block(tokens, true, defines, known)?;
-                    let closer = tokens.next();
-                    match closer {
+                    let mut else_body = Vec::new();
+                    if let Some(Token::Action { body, .. }) = tokens.peek() {
+                        if body.trim() == "else" {
+                            tokens.next();
+                            else_body = parse_block(tokens, true, defines, known)?;
+                        }
+                    }
+                    match tokens.next() {
                         Some(Token::Action { body, .. }) if body.trim() == "end" => {}
                         _ => {
                             return Err((at, Error::Unbalanced("expected end after range".into())));
                         }
                     }
-                    nodes.push(Node::Range { path, body });
+                    nodes.push(Node::Range {
+                        path,
+                        body,
+                        else_body,
+                    });
                 } else if let Some(rest) = trimmed.strip_prefix("with ") {
                     let path = rest.trim().to_string();
                     let then_body = parse_block(tokens, true, defines, known)?;
@@ -888,9 +901,20 @@ fn render_nodes(
                     None => render_nodes(body, stack, ctx, sink)?,
                 }
             }
-            Node::Range { path, body } => {
+            Node::Range {
+                path,
+                body,
+                else_body,
+            } => {
                 let value = resolve(stack, path, ctx.missing)?;
-                if let Value::Seq(items) = value {
+                let empty = match &value {
+                    Value::Seq(items) => items.is_empty(),
+                    Value::Map(map) => map.is_empty(),
+                    _ => true,
+                };
+                if empty {
+                    render_nodes(else_body, stack, ctx, sink)?;
+                } else if let Value::Seq(items) = value {
                     for item in items {
                         let mut child_stack: Vec<Value> = stack.to_vec();
                         child_stack.push(item);
@@ -1011,6 +1035,17 @@ mod tests {
         )]);
         let tpl = "{{ range .items }}[{{ . }}]{{ end }}";
         assert_eq!(render(tpl, &data).unwrap(), "[a][b][c]");
+    }
+
+    #[test]
+    fn range_else_renders_when_there_is_nothing_to_walk() {
+        let tpl = "{{ range .items }}[{{ . }}]{{ else }}none{{ end }}";
+        let some = map(&[("items", Value::Seq(vec![Value::Int(1), Value::Int(2)]))]);
+        let empty = map(&[("items", Value::Seq(Vec::new()))]);
+        let no_entries = map(&[("items", map(&[]))]);
+        assert_eq!(render(tpl, &some).unwrap(), "[1][2]");
+        assert_eq!(render(tpl, &empty).unwrap(), "none");
+        assert_eq!(render(tpl, &no_entries).unwrap(), "none");
     }
 
     #[test]

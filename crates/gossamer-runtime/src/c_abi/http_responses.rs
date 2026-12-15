@@ -51,7 +51,9 @@ impl Held {
 /// `socket` is an open, non-blocking TCP socket for as long as the answer is
 /// used.
 #[cfg(unix)]
-unsafe fn borrow_stream(socket: RawPeerSocket) -> std::mem::ManuallyDrop<std::net::TcpStream> {
+pub(super) unsafe fn borrow_stream(
+    socket: RawPeerSocket,
+) -> std::mem::ManuallyDrop<std::net::TcpStream> {
     use std::os::fd::FromRawFd;
     // SAFETY: this function's contract is the one the callee states.
     std::mem::ManuallyDrop::new(unsafe { std::net::TcpStream::from_raw_fd(socket) })
@@ -64,7 +66,9 @@ unsafe fn borrow_stream(socket: RawPeerSocket) -> std::mem::ManuallyDrop<std::ne
 /// `socket` is an open, non-blocking TCP socket for as long as the answer is
 /// used.
 #[cfg(windows)]
-unsafe fn borrow_stream(socket: RawPeerSocket) -> std::mem::ManuallyDrop<std::net::TcpStream> {
+pub(super) unsafe fn borrow_stream(
+    socket: RawPeerSocket,
+) -> std::mem::ManuallyDrop<std::net::TcpStream> {
     use std::os::windows::io::FromRawSocket;
     // SAFETY: this function's contract is the one the callee states.
     std::mem::ManuallyDrop::new(unsafe { std::net::TcpStream::from_raw_socket(socket) })
@@ -145,6 +149,7 @@ impl Responses {
         }
         let written = write(&held.bytes[held.sent..]);
         held.bytes.clear();
+        super::http_server::release_idle_buffer(&mut held.bytes);
         held.sent = 0;
         *self.held.lock() = held;
         written

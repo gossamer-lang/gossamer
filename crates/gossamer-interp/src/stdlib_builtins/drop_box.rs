@@ -275,6 +275,15 @@ fn drop_box_of(value: &Value) -> Option<Arc<DropBox>> {
     crate::value::handle_state(value, BOX_NAME, BOX_FIELD)
 }
 
+/// A copy of the value the box `value` keeps, or `None` for any other value.
+pub(crate) fn boxed_value(value: &Value) -> Option<Value> {
+    let boxed = drop_box_of(value)?;
+    Some(match boxed.shared_record() {
+        Some((node, shape)) => shared_record_value(node, &shape),
+        None => boxed.value.lock().clone(),
+    })
+}
+
 /// The integer argument at `at`, as a position.
 fn position(args: &[Value], at: usize) -> Option<usize> {
     match args.get(at) {
@@ -476,12 +485,8 @@ fn values_reached(
 /// The value at the path the arguments after the box name, as pairs of a
 /// position and a name; the whole value for an empty path.
 fn builtin_drop_read(args: &[Value]) -> RuntimeResult<Value> {
-    let Some(boxed) = args.first().and_then(drop_box_of) else {
+    let Some(mut current) = args.first().and_then(boxed_value) else {
         return Ok(Value::Unit);
-    };
-    let mut current = match boxed.shared_record() {
-        Some((node, shape)) => shared_record_value(node, &shape),
-        None => boxed.value.lock().clone(),
     };
     for step in args[1..].chunks(2) {
         let (Some(Value::Int(at)), Some(Value::String(name))) = (step.first(), step.get(1)) else {

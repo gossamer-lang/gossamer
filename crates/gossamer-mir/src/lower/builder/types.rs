@@ -1139,10 +1139,10 @@ impl<'a> Builder<'a> {
                 // and the caller's binding has to end up holding that node. A
                 // fieldless enum is a discriminant word, rebound as an
                 // integer is.
+                _ if self.tcx.mut_ref_names_variable(ty) => true,
                 TyKind::Adt { def, .. } => {
                     def.local == u32::MAX
                         || def.local == u32::MAX - 1
-                        || self.tcx.is_payload_enum(ty)
                         || self
                             .tcx
                             .enum_variant_tys(*def)
@@ -1151,7 +1151,12 @@ impl<'a> Builder<'a> {
                 _ => false,
             }
         };
-        if matches!(self.tcx.kind_of(operand_ty), TyKind::Var(_)) {
+        // A function bound to a variable is held as a callable value, which the
+        // variable's own type says.
+        if matches!(
+            self.tcx.kind_of(operand_ty),
+            TyKind::Var(_) | TyKind::FnPtr(_) | TyKind::FnDef { .. }
+        ) {
             rebindable(local_ty)
         } else {
             rebindable(operand_ty)
@@ -1573,8 +1578,8 @@ impl<'a> Builder<'a> {
     ///
     /// A scalar, a `String`, an `Option` / `Result` carrier, an inline enum,
     /// and every opaque runtime handle (`Map`, `Set`, `fs::File`, a socket)
-    /// are one word each. A handle's Adt carries no field table, which is
-    /// what separates it from a struct here.
+    /// are one word each, `http::Response` included, whose fields are read
+    /// through runtime calls.
     pub(crate) fn is_inline_slot_block(&self, ty: Ty) -> bool {
         use gossamer_types::TyKind;
         let mut t = ty;
@@ -1587,6 +1592,7 @@ impl<'a> Builder<'a> {
                 def.local != u32::MAX
                     && def.local != u32::MAX - 1
                     && !self.tcx.is_inline_enum_ty(t)
+                    && !self.tcx.is_managed_handle(t)
                     && self.tcx.struct_field_tys(*def).is_some()
             }
             _ => false,
@@ -2350,9 +2356,12 @@ impl<'a> Builder<'a> {
                         out.push((gate, word, word + 1));
                     }
                 }
-                TyKind::Adt { .. } | TyKind::Tuple(_) | TyKind::Array { .. } if fwords > 1 => {
-                    // Multi-slot inline sub-struct, tuple, or array: its fields
-                    // occupy this aggregate's slots directly.
+                TyKind::Adt { .. } | TyKind::Tuple(_) | TyKind::Array { .. }
+                    if fwords > 1 || self.is_inline_aggregate_ty(fty) =>
+                {
+                    // Inline sub-struct, tuple, or array: its fields occupy
+                    // this aggregate's slots directly. One word is enough to
+                    // own something, since an `Option` field can be one.
                     self.collect_guarded_pairs(fty, word, depth + 1, out);
                 }
                 _ => {}

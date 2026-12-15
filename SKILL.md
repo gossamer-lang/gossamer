@@ -603,7 +603,10 @@ Discover signatures with `hover` / `gos doc std::<module>`. Areas:
   certificate reloads through `http::serve_tls_config(addr,
   tls::ServerConfig::new(cert, key, client_ca: Some(ca))?, handler)`; one
   `http::Server` takes `listen(addr)` and `listen_tls(addr, config)` and its
-  one `serve(handler)` answers both), `http::websocket` (`websocket::upgrade(r, handler)` inside an
+  one `serve(handler)` answers both, and `.reloadable(true)` frees a stopped
+  server's handler, for a development server that serves again;
+  `r.header_value(name)` reads a request header whatever its case, `""` when
+  absent), `http::websocket` (`websocket::upgrade(r, handler)` inside an
   `http::serve` handler turns that connection into a WebSocket), `mime`, and
   `text::template` / `html::template` (`Template::parse(src)?` then
   `t.render(value)?`, Go template syntax; a missing field is an `Err`;

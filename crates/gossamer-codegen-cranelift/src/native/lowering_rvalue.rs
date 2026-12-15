@@ -1237,7 +1237,7 @@ pub(super) fn lower_rvalue_into(
                         // rebinds whole (`*self = Variant(..)`), so it names a
                         // slot and the post-call reload carries the new node
                         // back into the Variable.
-                        || tcx.is_payload_enum(ty)));
+                        || tcx.mut_ref_names_variable(ty)));
                 // An `Option` / `Result` / inline user enum is the packed
                 // two-word carrier held in a register, so it has no machine
                 // address either. Its slot is the pair of words, and the
@@ -1276,7 +1276,8 @@ pub(super) fn lower_rvalue_into(
                     && matches!(
                         tcx.kind_of(leaf_ty),
                         gossamer_types::TyKind::String | gossamer_types::TyKind::JsonValue
-                    );
+                    )
+                    || *mutable && tcx.mut_ref_names_variable(leaf_ty);
                 // A runtime handle (a channel end, an atomic, a mutex, a
                 // file) is referred to by the handle itself, as a collection
                 // is.

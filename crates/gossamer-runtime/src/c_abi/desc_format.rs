@@ -323,8 +323,8 @@ unsafe fn skip_desc(tags: DescStream, cursor: &mut usize) {
                 unsafe { skip_desc(tags, cursor) };
             }
         }
-        // SAFETY: `cursor` addresses the element descriptor that follows.
-        gossamer_abi::DESC_VEC => unsafe { skip_desc(tags, cursor) },
+        // SAFETY: `cursor` addresses the element's, or the shared value's, descriptor.
+        gossamer_abi::DESC_VEC | gossamer_abi::DESC_FROZEN => unsafe { skip_desc(tags, cursor) },
         // SAFETY: `cursor` addresses the key and value descriptors that follow.
         gossamer_abi::DESC_MAP => unsafe {
             skip_desc(tags, cursor);
@@ -542,6 +542,20 @@ pub(crate) unsafe fn render_desc_storage(
         gossamer_abi::DESC_PACKED => unsafe {
             render_packed_tuple(out, slot, tags, cursor, storage);
         },
+        gossamer_abi::DESC_FROZEN => {
+            *cursor += 1;
+            // SAFETY: `slot` holds one word, the node's address.
+            let word = unsafe { (slot as *const i64).read_unaligned() };
+            if word == 0 {
+                // SAFETY: `cursor` addresses the shared value's descriptor.
+                unsafe { skip_desc(tags, cursor) };
+                return;
+            }
+            let record = std::ptr::with_exposed_provenance(word as usize);
+            // SAFETY: a non-zero word addresses a live node whose words are laid out as the
+            // descriptor at `cursor` describes.
+            unsafe { render_desc_value(out, record, tags, cursor) };
+        }
         gossamer_abi::DESC_VEC => {
             *cursor += 1;
             // SAFETY: `slot` holds one word, the `Vec`'s handle.

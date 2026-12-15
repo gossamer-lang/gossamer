@@ -328,7 +328,7 @@ pub(crate) fn release_mapped_payloads(body: &mut Body, tcx: &gossamer_types::TyC
                     return substs
                         .types()
                         .get(arm)
-                        .and_then(|payload| counted_payload_kind(tcx, *payload))
+                        .and_then(|payload| held_payload_kind(tcx, *payload))
                         .map(i64::from);
                 }
                 _ => return None,

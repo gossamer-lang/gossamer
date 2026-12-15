@@ -35,8 +35,7 @@ use crate::ids::HirIdGenerator;
 use crate::lift::collect_free_vars;
 use crate::tree::{
     HirArrayExpr, HirBinaryOp, HirBlock, HirExpr, HirExprKind, HirFn, HirItem, HirItemKind,
-    HirLiteral, HirMatchArm, HirParam, HirPat, HirPatKind, HirProgram, HirStmt, HirStmtKind,
-    HirUnaryOp,
+    HirLiteral, HirMatchArm, HirPat, HirPatKind, HirProgram, HirStmt, HirStmtKind, HirUnaryOp,
 };
 
 /// The binding a `for` loop over a stateful iterable keeps its cursor in.
@@ -143,6 +142,12 @@ enum ElemRead {
     Byte(HirExpr),
 }
 
+/// The sequence a fused loop walks in place, and its element type.
+struct SequenceWalk {
+    base: HirExpr,
+    elem_ty: Ty,
+}
+
 /// The parts of a `Map` walk the loop builder consumes.
 struct MapEntries {
     base: HirExpr,
@@ -191,6 +196,9 @@ enum Terminal {
     CountBy(HirExpr),
     /// `find(pred)` - the first element the predicate holds for.
     Find(HirExpr),
+    /// `find(pred).map(f)` - `f` of the first element the predicate holds
+    /// for, applied where the element is found.
+    FindMap(HirExpr, HirExpr),
     /// `position(pred)` - how many elements came before the first one the
     /// predicate holds for.
     Position(HirExpr),
@@ -332,6 +340,16 @@ impl Fuser<'_> {
     /// Post-order walk: fuse nested pipelines (including inside closure
     /// bodies) first, then attempt to fuse this node.
     fn visit_expr(&mut self, expr: &mut HirExpr) {
+        if find_then_map(expr).is_some() {
+            for closure in find_then_map_closures(expr) {
+                self.visit_expr(closure);
+            }
+            if let Some(plan) = self.plan_find_then_map(expr) {
+                let span = expr.span;
+                *expr = self.build(plan, span);
+                return;
+            }
+        }
         self.walk_children(expr);
         unwrap_pipe_step_block(expr);
         if let Some(plan) = self.plan(expr) {
@@ -806,6 +824,15 @@ impl Fuser<'_> {
                 }
                 expr_ty
             }
+            Terminal::FindMap(_, f) => {
+                let HirExprKind::Closure { body, .. } = &f.kind else {
+                    return None;
+                };
+                if option_payload(self.tcx, expr_ty)? != body.ty {
+                    return None;
+                }
+                expr_ty
+            }
             Terminal::Position(_) => {
                 if !is_i64(self.tcx, option_payload(self.tcx, expr_ty)?) {
                     return None;
@@ -841,6 +868,14 @@ impl Fuser<'_> {
 
     /// Recognises a method chain ending in a terminal whose receiver root is an
     /// `i64` range, `xs.iter()`, or a sequence binding an eager stage walks.
+    /// `chain.find(pred).map(f)`, fused into one terminal so the element found
+    /// is handed to `f` where it lies, never gathered into an `Option` first.
+    fn plan_find_then_map(&mut self, expr: &HirExpr) -> Option<Plan> {
+        let (chain, pred, f) = find_then_map(expr)?;
+        let terminal = Terminal::FindMap(one_closure(pred)?.clone(), one_closure(f)?.clone());
+        self.plan_chain(chain, terminal, expr.ty)
+    }
+
     fn plan_method_chain(&mut self, expr: &HirExpr) -> Option<Plan> {
         let HirExprKind::MethodCall {
             receiver,
@@ -1023,8 +1058,7 @@ impl Fuser<'_> {
         })
     }
 
-    /// A sequence binding of scalar elements, the only shape an index loop
-    /// reads with no share taken per element.
+    /// A sequence binding, which an index loop walks.
     fn indexed_source(&self, base: &HirExpr) -> Option<Source> {
         let HirExprKind::Path { segments, .. } = &base.kind else {
             return None;
@@ -1097,6 +1131,7 @@ impl Fuser<'_> {
                 return self.finish(stmts, has_acc, &acc, result_ty, span);
             }
         };
+        let in_place = self.in_place_walk(&source, &stages);
         let (start, end, inclusive, reversed, read) = match source {
             Source::Range {
                 start,
@@ -1119,18 +1154,6 @@ impl Fuser<'_> {
                 (zero, len, false, reversed, ElemRead::Byte(base))
             }
         };
-        // Both walks evaluate the start before the end.
-        if reversed {
-            let s = self.let_stmt(&end_name, false, i64_ty, start, span);
-            stmts.push(s);
-            let s = self.let_stmt(&counter, true, i64_ty, end, span);
-            stmts.push(s);
-        } else {
-            let s = self.let_stmt(&counter, true, i64_ty, start, span);
-            stmts.push(s);
-            let s = self.let_stmt(&end_name, false, i64_ty, end, span);
-            stmts.push(s);
-        }
         let mut stages = stages;
         let walk = ForwardWalk {
             counter: &counter,
@@ -1138,6 +1161,11 @@ impl Fuser<'_> {
             inclusive,
             reversed,
         };
+        // An in-place walk counts nothing; only a `collect` reads the length,
+        // to reserve room for it.
+        if in_place.is_none() || matches!(terminal, Terminal::Collect) {
+            self.bind_counter(&walk, start, end, &mut stmts, span);
+        }
         let collected = (&terminal, stages.as_slice());
         stmts.extend(self.collect_reserve(collected, &acc, result_ty, &walk, span));
         let steps_first = terminal.steps_first();
@@ -1154,7 +1182,13 @@ impl Fuser<'_> {
             stride,
             more,
         };
-        let while_expr = self.build_while(&shape, read, &steps, &terminal, &acc, result_ty, span);
+        let while_expr = match in_place {
+            Some((base, elem_ty)) => {
+                let walk = SequenceWalk { base, elem_ty };
+                self.build_sequence_loop(walk, &steps, &terminal, &acc, result_ty, span)
+            }
+            None => self.build_while(&shape, read, &steps, &terminal, &acc, result_ty, span),
+        };
         let s = self.expr_stmt(while_expr, span);
         stmts.push(s);
         self.finish(stmts, has_acc, &acc, result_ty, span)
@@ -1177,6 +1211,134 @@ impl Fuser<'_> {
             let unit_ty = self.tcx.unit();
             self.block(stmts, None, unit_ty, span)
         }
+    }
+
+    /// The sequence and element type of a forward walk over values with parts
+    /// of their own, which reads each element in place as the sequence's own
+    /// `for` loop does, when no stage steps the walk's counter.
+    fn in_place_walk(&mut self, source: &Source, stages: &[Stage]) -> Option<(HirExpr, Ty)> {
+        match source {
+            Source::Indexed {
+                base,
+                elem_ty,
+                reversed: false,
+            } if !is_scalar(self.tcx, *elem_ty)
+                && !matches!(stages.first(), Some(Stage::StepBy(_))) =>
+            {
+                Some((self.reclone(base), *elem_ty))
+            }
+            _ => None,
+        }
+    }
+
+    /// Binds a counted walk's counter and bound, evaluating `start` before
+    /// `end` whichever way it walks.
+    fn bind_counter(
+        &mut self,
+        walk: &ForwardWalk<'_>,
+        start: HirExpr,
+        end: HirExpr,
+        stmts: &mut Vec<HirStmt>,
+        span: Span,
+    ) {
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let (first, then) = if walk.reversed {
+            ((walk.bound, false, start), (walk.counter, true, end))
+        } else {
+            ((walk.counter, true, start), (walk.bound, false, end))
+        };
+        for (name, mutable, value) in [first, then] {
+            let s = self.let_stmt(name, mutable, i64_ty, value, span);
+            stmts.push(s);
+        }
+    }
+
+    /// `for e in base { .. }`, spelled as the `loop` / `match` on `next()` a
+    /// `for` lowers to, so each element is read in place as the sequence's own
+    /// `for` loop reads it.
+    fn build_sequence_loop(
+        &mut self,
+        walk: SequenceWalk,
+        steps: &[Step<'_>],
+        terminal: &Terminal,
+        acc: &str,
+        result_ty: Ty,
+        span: Span,
+    ) -> HirExpr {
+        let SequenceWalk { base, elem_ty } = walk;
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let unit_ty = self.tcx.unit();
+        let bool_ty = self.tcx.bool_ty();
+        let mut body_stmts = Vec::new();
+        for step in steps {
+            if let Step::Take { counter, limit } = step {
+                let taken = self.path(counter, i64_ty, span);
+                let limit = self.int_lit(*limit, i64_ty, span);
+                let done = self.binary(HirBinaryOp::Ge, taken, limit, bool_ty, span);
+                let stop = self.break_if(done, span);
+                body_stmts.push(stop);
+            }
+        }
+        let label = match terminal {
+            Terminal::Loop { label, .. } => label.clone(),
+            _ => None,
+        };
+        // A tuple element binds each part where it lies, as a `for (a, b)`
+        // loop does; the tuple itself is built only where a stage hands it
+        // on whole.
+        let (elem_pat, elem) = if let TyKind::Tuple(parts) = self.tcx.kind_of(elem_ty).clone() {
+            let mut pats = Vec::with_capacity(parts.len());
+            let mut values = Vec::with_capacity(parts.len());
+            for part_ty in parts {
+                let name = self.temp_name("p");
+                pats.push(self.entry_pat(Some(name.as_str()), part_ty, span));
+                values.push(self.path(&name, part_ty, span));
+            }
+            let pat = HirPat {
+                id: self.ids.next(),
+                span,
+                ty: elem_ty,
+                kind: HirPatKind::Tuple(pats),
+            };
+            (pat, self.expr(elem_ty, span, HirExprKind::Tuple(values)))
+        } else {
+            let elem_name = self.temp_name("e");
+            let pat = self.entry_pat(Some(elem_name.as_str()), elem_ty, span);
+            (pat, self.path(&elem_name, elem_ty, span))
+        };
+        body_stmts.extend(self.build_body(steps, 0, elem, terminal, acc, result_ty, span));
+        let body = self.block(body_stmts, None, unit_ty, span);
+        let (some_pat, none_pat) = self.some_none_pats(elem_pat, elem_ty, span);
+        let never = self.tcx.never();
+        let brk = self.expr(
+            never,
+            span,
+            HirExprKind::Break {
+                value: None,
+                label: None,
+            },
+        );
+        let next_call = self.expr(
+            elem_ty,
+            span,
+            HirExprKind::MethodCall {
+                receiver: Box::new(base),
+                name: Ident::new("next"),
+                args: Vec::new(),
+                owner: None,
+                bound_trait: None,
+            },
+        );
+        let match_expr = self.match_some(next_call, (some_pat, body), (none_pat, brk), span);
+        let loop_body = self.block(Vec::new(), Some(match_expr), unit_ty, span);
+        self.expr(
+            unit_ty,
+            span,
+            HirExprKind::Loop {
+                body: Box::new(loop_body),
+                label,
+            },
+        )
     }
 
     /// `for (key, value) in base { .. }`, spelled as the `loop` / `match` on
@@ -2236,6 +2398,15 @@ impl Fuser<'_> {
                 );
                 vec![self.expr_stmt(push, span)]
             }
+            Terminal::FindMap(p, f) => {
+                let elem_for_pred = self.reclone(&elem);
+                let holds = self.inline1(p, elem_for_pred, span);
+                let mapped = self.inline1(f, elem, span);
+                let found = self.some(mapped, ty, span);
+                let place = self.path(acc, ty, span);
+                let set = self.assign_stmt(place, found, span);
+                vec![self.set_and_break(holds, set, span)]
+            }
             Terminal::Find(p) => {
                 let elem_for_pred = self.reclone(&elem);
                 let holds = self.inline1(p, elem_for_pred, span);
@@ -2396,9 +2567,11 @@ impl Fuser<'_> {
             Terminal::Product | Terminal::ProductBy(_) if float => self.float_lit("1.0", ty, span),
             Terminal::Product | Terminal::ProductBy(_) => self.int_lit(1, ty, span),
             Terminal::Fold(init, _) => init.clone(),
-            Terminal::Find(_) | Terminal::Position(_) | Terminal::Min | Terminal::Max => {
-                self.path("None", ty, span)
-            }
+            Terminal::Find(_)
+            | Terminal::FindMap(..)
+            | Terminal::Position(_)
+            | Terminal::Min
+            | Terminal::Max => self.path("None", ty, span),
             Terminal::Collect => {
                 self.expr(ty, span, HirExprKind::Array(HirArrayExpr::List(Vec::new())))
             }
@@ -2430,33 +2603,113 @@ impl Fuser<'_> {
         let HirExprKind::Closure { params, body, .. } = &closure.kind else {
             return arg;
         };
-        let body = (**body).clone();
+        let mut body = (**body).clone();
         let ty = body.ty;
-        let stmt = self.param_let(&params[0], arg, span);
-        self.block(vec![stmt], Some(body), ty, span)
+        let mut stmts = Vec::new();
+        let mut renames = Vec::new();
+        let param = &params[0];
+        self.bind_pattern(
+            param.pattern.clone(),
+            param.ty,
+            arg,
+            &mut stmts,
+            &mut renames,
+            span,
+        );
+        rename_in(&mut body, &renames);
+        self.block(stmts, Some(body), ty, span)
     }
 
     fn inline2(&mut self, closure: &HirExpr, a: HirExpr, b: HirExpr, span: Span) -> HirExpr {
         let HirExprKind::Closure { params, body, .. } = &closure.kind else {
             return b;
         };
-        let body = (**body).clone();
+        let mut body = (**body).clone();
         let ty = body.ty;
-        let s0 = self.param_let(&params[0], a, span);
-        let s1 = self.param_let(&params[1], b, span);
-        self.block(vec![s0, s1], Some(body), ty, span)
+        let mut stmts = Vec::new();
+        let mut renames = Vec::new();
+        let (first, second) = (&params[0], &params[1]);
+        self.bind_pattern(
+            first.pattern.clone(),
+            first.ty,
+            a,
+            &mut stmts,
+            &mut renames,
+            span,
+        );
+        self.bind_pattern(
+            second.pattern.clone(),
+            second.ty,
+            b,
+            &mut stmts,
+            &mut renames,
+            span,
+        );
+        rename_in(&mut body, &renames);
+        self.block(stmts, Some(body), ty, span)
     }
 
-    fn param_let(&mut self, param: &HirParam, init: HirExpr, span: Span) -> HirStmt {
-        HirStmt {
+    /// `let pattern = init`. A tuple pattern given a tuple of names binds
+    /// each part from its name, so an element read in place is never
+    /// gathered into a tuple only to be taken apart again, and a name given
+    /// one of the loop's element bindings becomes that binding, which nothing
+    /// writes, rather than a copy of it (`renames` lists each).
+    fn bind_pattern(
+        &mut self,
+        pattern: HirPat,
+        ty: Ty,
+        init: HirExpr,
+        stmts: &mut Vec<HirStmt>,
+        renames: &mut Vec<(String, String)>,
+        span: Span,
+    ) {
+        if let HirPatKind::Binding {
+            name,
+            mutable: false,
+        } = &pattern.kind
+            && let HirExprKind::Path {
+                segments,
+                def: None,
+            } = &init.kind
+            && let [element] = segments.as_slice()
+            && is_element_binding(&element.name)
+        {
+            renames.push((name.name.clone(), element.name.clone()));
+            return;
+        }
+        if let (HirPatKind::Tuple(parts), HirExprKind::Tuple(values)) = (&pattern.kind, &init.kind)
+            && parts.len() == values.len()
+            && values.iter().all(|value| {
+                matches!(
+                    value.kind,
+                    HirExprKind::Path { .. } | HirExprKind::Literal(_)
+                )
+            })
+        {
+            let HirExprKind::Tuple(values) = init.kind else {
+                unreachable!("the init was matched as a tuple above")
+            };
+            let HirPatKind::Tuple(parts) = pattern.kind else {
+                unreachable!("the pattern was matched as a tuple above")
+            };
+            for (part, value) in parts.into_iter().zip(values) {
+                if matches!(part.kind, HirPatKind::Wildcard) {
+                    continue;
+                }
+                let part_ty = part.ty;
+                self.bind_pattern(part, part_ty, value, stmts, renames, span);
+            }
+            return;
+        }
+        stmts.push(HirStmt {
             id: self.ids.next(),
             span,
             kind: HirStmtKind::Let {
-                pattern: param.pattern.clone(),
-                ty: param.ty,
+                pattern,
+                ty,
                 init: Some(init),
             },
-        }
+        });
     }
 
     // ----- node constructors -----
@@ -2816,15 +3069,16 @@ fn option_payload(tcx: &TyCtxt, ty: Ty) -> Option<Ty> {
     }
 }
 
-/// Elements a fused loop may carry: plain values, and a type parameter. A
-/// generic body's fused loop is instantiated like the rest of the body, so
-/// each instantiation reads and hands on its elements with the ownership
-/// the concrete type takes, exactly as the loop written by hand would.
+/// Elements a fused loop may carry: any value. The fused loop reads each
+/// element as `base[i]` and binds it, as the loop written by hand does, so
+/// the element takes the ownership that read gives it; a type parameter is
+/// instantiated with the rest of the body. A reference is a place, not a
+/// value an element read can bind.
 fn is_walked_elem(tcx: &TyCtxt, ty: Ty) -> bool {
     match tcx.kind_of(ty) {
-        TyKind::Param { .. } => true,
+        TyKind::Ref { .. } => false,
         TyKind::Tuple(items) => items.iter().all(|item| is_walked_elem(tcx, *item)),
-        _ => is_scalar(tcx, ty),
+        _ => true,
     }
 }
 
@@ -2923,7 +3177,11 @@ fn eager_order_kept(stages: &[Stage], terminal: &Terminal) -> bool {
     !stops_later
         && !matches!(
             terminal,
-            Terminal::Any(_) | Terminal::All(_) | Terminal::Find(_) | Terminal::Position(_)
+            Terminal::Any(_)
+                | Terminal::All(_)
+                | Terminal::Find(_)
+                | Terminal::FindMap(..)
+                | Terminal::Position(_)
         )
 }
 
@@ -2933,6 +3191,70 @@ fn map_closure_returns_i64(tcx: &TyCtxt, closure: &HirExpr) -> bool {
     } else {
         false
     }
+}
+
+/// Whether `name` is one of the fused loop's element bindings, which hold an
+/// element or one of its parts and are never written.
+fn is_element_binding(name: &str) -> bool {
+    name.starts_with("__fuse_e_") || name.starts_with("__fuse_p_")
+}
+
+/// Renames each `(from, to)` local in `body`, where `from` is in scope.
+fn rename_in(body: &mut HirExpr, renames: &[(String, String)]) {
+    for (from, to) in renames {
+        crate::capture_cells::rename_expr(body, from, &mut |expr| {
+            if let HirExprKind::Path {
+                segments,
+                def: None,
+            } = &mut expr.kind
+                && let [only] = segments.as_mut_slice()
+                && only.name == *from
+            {
+                *only = Ident::new(to);
+            }
+        });
+    }
+}
+
+/// The chain, predicate, and mapping closure of `chain.find(pred).map(f)`.
+fn find_then_map(expr: &HirExpr) -> Option<(&HirExpr, &HirExpr, &HirExpr)> {
+    let HirExprKind::MethodCall {
+        receiver,
+        name,
+        args,
+        ..
+    } = &expr.kind
+    else {
+        return None;
+    };
+    let ("map", [f]) = (name.name.as_str(), args.as_slice()) else {
+        return None;
+    };
+    let HirExprKind::MethodCall {
+        receiver: chain,
+        name: find,
+        args: find_args,
+        ..
+    } = &receiver.kind
+    else {
+        return None;
+    };
+    let ("find", [pred]) = (find.name.as_str(), find_args.as_slice()) else {
+        return None;
+    };
+    Some((chain, pred, f))
+}
+
+/// The two closures of a `chain.find(pred).map(f)` expression.
+fn find_then_map_closures(expr: &mut HirExpr) -> Vec<&mut HirExpr> {
+    let HirExprKind::MethodCall { receiver, args, .. } = &mut expr.kind else {
+        return Vec::new();
+    };
+    let mut closures: Vec<&mut HirExpr> = args.iter_mut().collect();
+    if let HirExprKind::MethodCall { args, .. } = &mut receiver.kind {
+        closures.extend(args.iter_mut());
+    }
+    closures
 }
 
 /// The terminal a chain ends in, for the method name and arguments that name one.
@@ -2991,6 +3313,10 @@ fn closures_name_base(base: &HirExpr, stages: &[Stage], terminal: &Terminal) -> 
         | Terminal::Find(c)
         | Terminal::Position(c)
         | Terminal::Loop { body: c, .. } => closures.push(c),
+        Terminal::FindMap(pred, f) => {
+            closures.push(pred);
+            closures.push(f);
+        }
         Terminal::Sum
         | Terminal::Product
         | Terminal::Count

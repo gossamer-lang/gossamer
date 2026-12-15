@@ -64,6 +64,13 @@ pub(crate) fn install_http_request_values(globals: &mut Vec<(&'static str, Value
         ),
     ));
     globals.push((
+        "http::Request::header_value",
+        crate::builtins::builtin_pub(
+            "http::Request::header_value",
+            builtin_request_header_value as BuiltinFnPub,
+        ),
+    ));
+    globals.push((
         "http::Request::basic_auth",
         crate::builtins::builtin_pub(
             "http::Request::basic_auth",
@@ -142,6 +149,18 @@ pub(crate) fn builtin_request_form_value(args: &[Value]) -> RuntimeResult<Value>
         &body,
         key.as_str(),
     ))))
+}
+
+/// `Request::header_value(req, name) -> String`: the value of a header,
+/// ignoring case, or `""` if it is missing. Matches the compiled
+/// `gos_rt_http_request_get_header` shim.
+pub(crate) fn builtin_request_header_value(args: &[Value]) -> RuntimeResult<Value> {
+    let name = arg_str(args.get(1));
+    let value = args
+        .first()
+        .and_then(|req| request_header_value(req, name.as_str()))
+        .unwrap_or_default();
+    Ok(Value::String(SmolStr::from(value)))
 }
 
 /// `Request::basic_auth(req) -> Option<(String, String)>` - the decoded

@@ -152,7 +152,7 @@ sha2 = "0.10"
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 thiserror = "2"
 toml = "0.9"
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 jpeg-encoder = "0.6"
 png = "0.18"
 ureq = "3"

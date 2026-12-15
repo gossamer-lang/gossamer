@@ -1439,8 +1439,8 @@ impl GosChan {
 //
 // The compiled tiers lower a `select` to a builder: one `gos_rt_select_new`,
 // one `gos_rt_select_arm_*` per arm in source order, then `gos_rt_select_wait`
-// (poll + park), `gos_rt_select_value` and `gos_rt_select_closed` (what the
-// chosen recv arm received), and `gos_rt_select_free`. This
+// (poll + park), `gos_rt_chan_recv_selected` (what the chosen recv arm
+// received), and `gos_rt_select_free`. This
 // sequence-of-scalar-calls shape keeps the MIR lowering free of array
 // construction while the transfer stays atomic inside `wait` (no
 // recheck-after-return TOCTOU). Semantics match the VM walker: ready arms are
@@ -1665,7 +1665,7 @@ fn pass_on_wakes(arms: &[(u8, *mut GosChan, i64)], chosen: usize) {
 /// is ready when there is no default arm. Returns the chosen arm's source
 /// index (the default arm's index when nothing else is ready), or -1 on a null
 /// builder. The popped value of a chosen recv arm is stored for retrieval via
-/// `gos_rt_select_value`.
+/// `gos_rt_chan_recv_selected`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64 {
     ffi_entry_passthrough!({
@@ -1888,29 +1888,19 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
     })
 }
 
-/// Returns the value popped by the most recent `gos_rt_select_wait` recv
-/// outcome on this builder (0 for a send/default outcome or a null builder).
+/// What the recv arm chosen by `gos_rt_select_wait` received, in the same form
+/// as [`gos_rt_chan_recv_option`]: `Some(value)`, or `None` if the channel
+/// was closed. The caller owns the value.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_select_value(b: *mut SelectBuilder) -> i64 {
+pub unsafe extern "C" fn gos_rt_chan_recv_selected(b: *mut SelectBuilder) -> i128 {
     ffi_entry!({
-        if b.is_null() {
-            return 0;
+        // SAFETY: `b` is null or the live builder of this select (C-ABI contract).
+        match unsafe { b.as_mut() } {
+            Some(builder) if !builder.last_closed => {
+                crate::c_abi::result::pack_result(0, std::mem::take(&mut builder.last_value))
+            }
+            _ => crate::c_abi::result::pack_result(1, 0),
         }
-        // SAFETY: `b` is a handle from compiled code, checked non-null above and live for the whole call.
-        unsafe { &*b }.last_value
-    })
-}
-
-/// Whether the most recent `gos_rt_select_wait` recv outcome on this builder
-/// was the close of a drained channel (1) rather than a received value (0).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_select_closed(b: *mut SelectBuilder) -> i64 {
-    ffi_entry!({
-        if b.is_null() {
-            return 0;
-        }
-        // SAFETY: `b` is a handle from compiled code, checked non-null above and live for the whole call.
-        i64::from(unsafe { &*b }.last_closed)
     })
 }
 

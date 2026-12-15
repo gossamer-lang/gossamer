@@ -282,3 +282,79 @@ fn a_closure_built_each_iteration_is_released_when_its_call_returns() {
         "the closure should be released as the sort returns"
     );
 }
+
+/// The number of retains and releases in the optimised function `name`.
+fn node_counts(source: &str, name: &str) -> usize {
+    let (mut bodies, tcx) = lower(source);
+    for body in &mut bodies {
+        gossamer_mir::optimise(body, &tcx);
+    }
+    let body = body(&bodies, name);
+    count_calls(body, "gos_rt_rc_retain") + count_calls(body, "gos_rt_rc_release")
+}
+
+const FROZEN_SITE: &str = "use std::sync::MutexCell\n\
+     struct Site { names: Vec<String>, hits: MutexCell<i64>, limit: i64\n\
+     fn has(&self, name: String) -> bool { self.names.contains(name) }\n\
+     }\n\
+     struct App { site: Frozen<Site> }\n";
+
+#[test]
+fn reading_through_a_frozen_field_of_the_receiver_counts_nothing() {
+    let source = format!(
+        "{FROZEN_SITE}impl App {{\n\
+         fn pick(&self, name: String) -> i64 {{\n\
+         if self.site.names.is_empty() {{ return 0 }}\n\
+         if self.site.has(name) {{ self.site.limit }} else {{ self.site.names.len() }}\n\
+         }}\n\
+         }}\n"
+    );
+    assert_eq!(node_counts(&source, "App::pick"), 0);
+}
+
+#[test]
+fn a_frozen_value_kept_past_its_source_takes_a_share() {
+    let source = format!(
+        "{FROZEN_SITE}struct Ctx {{ site: Frozen<Site>, n: i64 }}\n\
+         impl App {{ fn ctx(&self) -> Ctx {{ Ctx {{ site: self.site, n: 1 }} }} }}\n\
+         fn swap(mut app: App, other: App) -> i64 {{\n\
+         let site = app.site\n\
+         app = other\n\
+         site.names.len() + app.site.names.len()\n\
+         }}\n"
+    );
+    assert!(node_counts(&source, "App::ctx") > 0);
+    assert!(node_counts(&source, "swap") > 0);
+}
+
+// A type with `impl Drop` can be written through another variable, so the
+// record must stay retained while its vector is in use.
+#[test]
+fn a_shared_record_that_can_change_is_still_counted() {
+    let source = "struct Log { lines: Vec<String> }\n\
+         impl Drop for Log { fn drop(&mut self) { println(\"closed\") } }\n\
+         struct App { log: Log }\n\
+         impl App {\n\
+         fn count(&self, reset: Fn() -> i64) -> i64 {\n\
+         let log = self.log\n\
+         let n = reset()\n\
+         n + log.lines.len()\n\
+         }\n\
+         }\n";
+    assert!(node_counts(source, "App::count") > 0);
+}
+
+#[test]
+fn a_string_searched_for_takes_no_share() {
+    let (mut bodies, tcx) = lower(
+        "struct Row { name: String, kind: String }\n\
+         struct Names { seen: Vec<String> }\n\
+         impl Names { fn has(&self, row: Row) -> bool { self.seen.contains(row.name) } }\n",
+    );
+    for body in &mut bodies {
+        gossamer_mir::optimise(body, &tcx);
+    }
+    let has = body(&bodies, "Names::has");
+    assert_eq!(count_calls(has, "gos_rt_vec_contains_str"), 1);
+    assert_eq!(count_calls(has, "gos_rt_str_retain_typed"), 0);
+}

@@ -14,14 +14,29 @@
 #[must_use]
 pub fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        out.push((decode_query_component(name), decode_query_component(value)));
-    }
+    for_each_query_pair(query, |name, value| {
+        out.push((name.to_string(), value.to_string()));
+    });
     out
+}
+
+/// Calls `visit` with each decoded pair of `query`, in order.
+pub(crate) fn for_each_query_pair(query: &str, mut visit: impl FnMut(&str, &str)) {
+    let mut rest = query.as_bytes();
+    let mut start = 0;
+    while start <= query.len() {
+        let len = memchr::memchr(b'&', rest).unwrap_or(rest.len());
+        let pair = &query[start..start + len];
+        if !pair.is_empty() {
+            let (name, value) = match memchr::memchr(b'=', pair.as_bytes()) {
+                Some(at) => (&pair[..at], &pair[at + 1..]),
+                None => (pair, ""),
+            };
+            visit(&decoded_component(name), &decoded_component(value));
+        }
+        start += len + 1;
+        rest = query.as_bytes().get(start..).unwrap_or_default();
+    }
 }
 
 /// The query string `pairs` spell, each name and value percent-encoded with
@@ -62,7 +77,15 @@ fn encode_query_component(text: &str, out: &mut String) {
 /// digits is left as written, which is what a browser does with it.
 #[must_use]
 pub fn decode_query_component(text: &str) -> String {
+    decoded_component(text).into_owned()
+}
+
+/// [`decode_query_component`] without a copy when there is nothing to decode.
+fn decoded_component(text: &str) -> std::borrow::Cow<'_, str> {
     let bytes = text.as_bytes();
+    if !bytes.iter().any(|b| matches!(b, b'+' | b'%')) {
+        return std::borrow::Cow::Borrowed(text);
+    }
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -87,5 +110,38 @@ pub fn decode_query_component(text: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_query_pairs;
+
+    fn pairs(query: &str) -> Vec<(String, String)> {
+        parse_query_pairs(query)
+    }
+
+    fn pair(name: &str, value: &str) -> (String, String) {
+        (name.to_string(), value.to_string())
+    }
+
+    #[test]
+    fn query_pairs_keep_order_and_skip_empty_parts() {
+        assert_eq!(pairs(""), []);
+        assert_eq!(pairs("&&"), []);
+        assert_eq!(pairs("a=1&&b=2&"), [pair("a", "1"), pair("b", "2")]);
+        assert_eq!(pairs("flag&x=a=b"), [pair("flag", ""), pair("x", "a=b")]);
+    }
+
+    #[test]
+    fn query_pairs_are_decoded() {
+        assert_eq!(
+            pairs("q=hello+world&n%20m=%C3%A9&bad=%zz"),
+            [
+                pair("q", "hello world"),
+                pair("n m", "\u{e9}"),
+                pair("bad", "%zz")
+            ]
+        );
+    }
 }

@@ -998,7 +998,7 @@ impl<'a> Builder<'a> {
                     && (matches!(
                         self.tcx.kind_of(receiver_inner),
                         TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
-                    ) || self.tcx.is_payload_enum(receiver_inner))
+                    ) || self.tcx.mut_ref_names_variable(receiver_inner))
                 {
                     self.mut_receiver_reloads
                         .insert(receiver_ref, receiver_place.local);

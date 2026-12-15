@@ -44,6 +44,11 @@ pub(crate) fn release_scope_bound_bindings(body: &mut Body, tcx: &gossamer_types
             } = &stmt.kind
                 && is_release_intrinsic(name)
                 && let Some(Operand::Copy(place)) = args.first()
+                // An indexed release gives back the element a store replaces,
+                // not what the binding holds when its scope ends.
+                && !place.projection.iter().any(|step| {
+                    matches!(step, crate::ir::Projection::Index(_))
+                })
             {
                 let list = releases.entry(place.local).or_default();
                 if !list.contains(rvalue) {

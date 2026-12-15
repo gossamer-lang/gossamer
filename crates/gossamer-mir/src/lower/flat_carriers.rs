@@ -85,11 +85,16 @@ impl CarrierAbi {
         }
     }
 
+    /// Whether `body` can be called indirectly: a closure, or a function whose
+    /// address is taken.
+    pub(crate) fn reached_by_address(&self, body: &Body) -> bool {
+        self.boxed_names.contains(&body.name)
+            || body.def.is_some_and(|def| self.boxed_defs.contains(&def))
+    }
+
     /// Whether `body` takes and answers flattened carriers.
     fn body_is_flat(&self, body: &Body) -> bool {
-        self.flat_calls
-            && !self.boxed_names.contains(&body.name)
-            && !body.def.is_some_and(|def| self.boxed_defs.contains(&def))
+        self.flat_calls && !self.reached_by_address(body)
     }
 
     /// Whether a call through `callee` reaches a body that takes and answers

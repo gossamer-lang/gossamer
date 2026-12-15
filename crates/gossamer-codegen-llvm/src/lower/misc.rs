@@ -984,6 +984,12 @@ impl<'a> Lowerer<'a> {
             Operand::Copy(p) => {
                 let ty = self.unwrap_ref(self.place_leaf_ty(p));
                 let ty = self.tcx.peel_nominal(ty);
+                // The operand is the address of the shared value's words.
+                if let Some(payload) = self.tcx.frozen_payload(ty) {
+                    return self
+                        .value_descriptor(payload, method)
+                        .map_or(ConcatKind::Unsupported, ConcatKind::TupleDesc);
+                }
                 // A container renders through its own runtime shim whether
                 // the local carries the container's type or the bare i64
                 // handle the constructor returned.
@@ -1148,7 +1154,16 @@ impl<'a> Lowerer<'a> {
                                         .map_or(ConcatKind::Unsupported, ConcatKind::VecDesc),
                                 }
                             }
-                            Some(TyKind::HashMap { .. }) => ConcatKind::VecMap,
+                            // The plain formatter only handles integer and string keys and
+                            // values. Other maps need a type descriptor.
+                            Some(TyKind::HashMap { .. })
+                                if self.tuple_elem_tag(elem) == Some(7) =>
+                            {
+                                ConcatKind::VecMap
+                            }
+                            Some(TyKind::HashMap { .. }) => self
+                                .value_descriptor(elem, method)
+                                .map_or(ConcatKind::Unsupported, ConcatKind::VecDesc),
                             Some(TyKind::Tuple(nested)) => {
                                 let arity = nested.len();
                                 match self.tuple_elem_tags(elem) {
@@ -1799,7 +1814,9 @@ impl<'a> Lowerer<'a> {
             Some(TyKind::Array { elem, len }) => {
                 let elem = *elem;
                 let count = u16::try_from(len.to_usize()).ok()?;
-                let span = u16::try_from(crate::ty::slot_count(self.tcx, elem)?.max(1)).ok()?;
+                // A runtime handle, which no layout describes, is one word.
+                let slots = crate::ty::slot_count(self.tcx, elem).unwrap_or(1).max(1);
+                let span = u16::try_from(slots).ok()?;
                 let mut out = vec![gossamer_abi::DESC_ARRAY];
                 out.extend(count.to_le_bytes());
                 out.extend(span.to_le_bytes());
@@ -1866,6 +1883,12 @@ impl<'a> Lowerer<'a> {
             Some(TyKind::DynError) => Some(vec![gossamer_abi::DESC_ERROR]),
             // A JSON value renders as the document it holds.
             Some(TyKind::JsonValue) => Some(vec![gossamer_abi::DESC_JSON]),
+            Some(TyKind::Adt { .. }) if self.tcx.frozen_payload(ty).is_some() => {
+                let payload = self.tcx.frozen_payload(ty)?;
+                let mut out = vec![gossamer_abi::DESC_FROZEN];
+                out.extend(self.value_descriptor_into(payload, fns, method)?);
+                Some(out)
+            }
             // A user struct or enum renders through the same derived `fmt`
             // the top-level path calls, reached by index through the
             // formatter table that travels with the descriptor.

@@ -150,6 +150,8 @@ pub unsafe extern "C-unwind" fn gos_rt_ws_serve(
         };
         let env_addr = handler_env as usize;
         let fn_addr = handler_fn as usize;
+        // SAFETY: the caller passes the live environment its handler takes (C-ABI contract).
+        let _serving = unsafe { super::http_server::begin_serving(env_addr, fn_addr, false) };
         super::http_server::accept_serve(
             listener,
             super::http_server::ConnHome::Thread,

@@ -1549,6 +1549,7 @@ pub(super) fn lower_intrinsic_call_io_math(
         "gos_rt_aggr_release_children"
         | "gos_rt_aggr_retain_children"
         | "gos_rt_aggr_mark_shared_children"
+        | "gos_rt_aggr_pin_children"
         | "gos_rt_aggr_zero_guarded"
         | "gos_rt_vec_set_elem_meta"
         | "gos_rt_lazy_iter_set_elem_meta" => {
@@ -1647,6 +1648,7 @@ pub(super) fn lower_intrinsic_call_io_math(
                 "gos_rt_aggr_release_children" => "gos_rt_aggr_release_children",
                 "gos_rt_aggr_retain_children" => "gos_rt_aggr_retain_children",
                 "gos_rt_aggr_mark_shared_children" => "gos_rt_aggr_mark_shared_children",
+                "gos_rt_aggr_pin_children" => "gos_rt_aggr_pin_children",
                 "gos_rt_aggr_zero_guarded" => "gos_rt_aggr_zero_guarded",
                 "gos_rt_lazy_iter_set_elem_meta" => "gos_rt_lazy_iter_set_elem_meta",
                 _ => "gos_rt_vec_set_elem_meta",
@@ -2959,11 +2961,11 @@ fn emit_rc_count_inline(
         .ins()
         .band_imm_u(strong, i64::from(header::STRONG_COUNT_MASK));
     let take = if retain {
-        // Below the immortal count by two, the bump stays an ordinary count.
+        // Below the pinned counts by two, the bump stays an ordinary count.
         let room = builder.ins().icmp_imm_u(
             IntCC::UnsignedLessThan,
             count,
-            i64::from(header::STRONG_IMMORTAL - 1),
+            i64::from(header::STRONG_PINNED_MIN - 1),
         );
         builder.ins().band(local, room)
     } else {
@@ -2975,7 +2977,7 @@ fn emit_rc_count_inline(
         let mortal = builder.ins().icmp_imm_u(
             IntCC::UnsignedLessThan,
             count,
-            i64::from(header::STRONG_IMMORTAL),
+            i64::from(header::STRONG_PINNED_MIN),
         );
         let meta_at = builder.ins().iadd_imm_s(payload, header::META_ID_OFFSET);
         let id = builder.ins().uload16(types::I64, flags, meta_at, 0);

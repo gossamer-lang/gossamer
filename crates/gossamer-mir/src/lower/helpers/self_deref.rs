@@ -31,9 +31,11 @@ use crate::ir::{
 /// Only `bodies[start..]` are rewritten; every body counts toward which
 /// methods take a reference receiver.
 pub(crate) fn load_reference_receiver_reads(bodies: &mut [Body], start: usize, tcx: &mut TyCtxt) {
-    let address_params = AddressParams::compute(bodies, tcx);
+    let mut address_params = AddressParams::compute(bodies, tcx);
     for index in start..bodies.len() {
         for (param, pointee) in loaded_reference_params(&bodies[index], tcx) {
+            // A rewrite adds locals, a loaded callable among them.
+            address_params.enter_body(&bodies[index], tcx);
             rewrite_body(&mut bodies[index], param, pointee, &address_params, tcx);
         }
     }
@@ -44,6 +46,8 @@ pub(crate) fn load_reference_receiver_reads(bodies: &mut [Body], start: usize, t
 struct AddressParams {
     by_name: HashMap<String, Vec<bool>>,
     def_to_name: HashMap<u32, String>,
+    /// The same for the callable values the body being rewritten holds.
+    callable_params: HashMap<Local, Vec<bool>>,
 }
 
 impl AddressParams {
@@ -68,6 +72,28 @@ impl AddressParams {
         Self {
             by_name,
             def_to_name,
+            callable_params: HashMap::new(),
+        }
+    }
+
+    /// Reads the parameters of the callable values `body` holds.
+    fn enter_body(&mut self, body: &Body, tcx: &TyCtxt) {
+        self.callable_params.clear();
+        for (index, decl) in body.locals.iter().enumerate() {
+            let mut ty = decl.ty;
+            while let TyKind::Ref { inner, .. } = tcx.kind_of(ty) {
+                ty = *inner;
+            }
+            let (TyKind::FnTrait(sig) | TyKind::FnPtr(sig)) = tcx.kind_of(ty) else {
+                continue;
+            };
+            let params = sig
+                .inputs
+                .iter()
+                .map(|param| receiver_is_address(*param, tcx))
+                .collect();
+            let local = Local(u32::try_from(index).expect("local index fits in u32"));
+            self.callable_params.insert(local, params);
         }
     }
 
@@ -79,7 +105,16 @@ impl AddressParams {
                 Some(name) => name.as_str(),
                 None => return false,
             },
-            _ => return false,
+            // A callable value's own type says which parameters are references.
+            Operand::Copy(place) => {
+                return self
+                    .callable_params
+                    .get(&place.local)
+                    .is_some_and(|params| {
+                        place.projection.is_empty() && params.get(index).copied().unwrap_or(false)
+                    });
+            }
+            Operand::Const(_) => return false,
         };
         self.by_name
             .get(name)
@@ -107,7 +142,7 @@ fn loaded_reference_params(body: &Body, tcx: &TyCtxt) -> Vec<(Local, Ty)> {
             mutability: gossamer_types::Mutbl::Mut,
             inner,
         } = tcx.kind_of(decl.ty)
-            && tcx.is_payload_enum(*inner)
+            && tcx.mut_ref_names_variable(*inner)
         {
             let local = Local(u32::try_from(index).expect("parameter index fits in u32"));
             params.push((local, *inner));
@@ -125,7 +160,7 @@ fn receiver_is_address(ty: Ty, tcx: &TyCtxt) -> bool {
     let TyKind::Ref { mutability, inner } = tcx.kind_of(ty) else {
         return false;
     };
-    !tcx.is_payload_enum(*inner) || matches!(mutability, gossamer_types::Mutbl::Mut)
+    !tcx.mut_ref_names_variable(*inner) || matches!(mutability, gossamer_types::Mutbl::Mut)
 }
 
 /// Whether `body` is a method, which is what makes local 1 its receiver.
@@ -152,7 +187,7 @@ fn scalar_reference_receiver(body: &Body, tcx: &TyCtxt) -> Option<Ty> {
     (matches!(
         tcx.kind_of(inner),
         TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
-    ) || (is_mut && tcx.is_payload_enum(inner)))
+    ) || (is_mut && tcx.mut_ref_names_variable(inner)))
     .then_some(inner)
 }
 
@@ -329,6 +364,7 @@ fn visit_terminator_operands(
                 }
                 replace_operand(operand, f);
             }
+            replace_operand(callee, f);
         }
         _ => {}
     }

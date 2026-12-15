@@ -1881,6 +1881,7 @@ dependencies = [
  "jpeg-encoder",
  "libc",
  "md-5",
+ "memchr",
  "mime",
  "mime_guess",
  "mio",

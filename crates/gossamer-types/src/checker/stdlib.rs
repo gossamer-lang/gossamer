@@ -1993,7 +1993,7 @@ impl TypeChecker<'_> {
             ("http::Request", "send" | "basic_auth") => vec![],
             (
                 "http::Request",
-                "path_value" | "value" | "form_value" | "path_int" | "path_float",
+                "path_value" | "value" | "form_value" | "header_value" | "path_int" | "path_float",
             ) => {
                 vec![s]
             }
@@ -2012,6 +2012,7 @@ impl TypeChecker<'_> {
                 | "max_connections"
                 | "request_timeout_ms",
             ) => vec![int],
+            ("http::Server", "reloadable") => vec![Some(self.tcx.bool_ty())],
             ("http::Server", "server_name" | "listen") => vec![s],
             ("http::Server", "listen_tls") => vec![s, int],
             ("http::Server", "serve") => vec![None],
@@ -2057,7 +2058,9 @@ impl TypeChecker<'_> {
         match method {
             "header" | "body" | "set_value" => Some(self.http_request_ty()),
             "send" => Some(self.result_response_error_ty()),
-            "path" | "path_value" | "method" | "value" | "form_value" => Some(self.tcx.string_ty()),
+            "path" | "path_value" | "method" | "value" | "form_value" | "header_value" => {
+                Some(self.tcx.string_ty())
+            }
             "path_int" => {
                 let i = self.tcx.int_ty(IntTy::I64);
                 Some(self.option_adt_ty(i))
@@ -2123,6 +2126,7 @@ impl TypeChecker<'_> {
                 | "max_body_bytes"
                 | "max_connections"
                 | "request_timeout_ms"
+                | "reloadable"
                 | "server_name" => Some(self.http_server_ty()),
                 "listen" | "listen_tls" => {
                     let unit = self.tcx.unit();

@@ -157,6 +157,49 @@ fn main() {
     );
 }
 
+/// A handler is pinned when a server keeps it, and not in calls that run once
+/// per request.
+#[test]
+fn a_handler_is_pinned_only_where_a_server_keeps_it() {
+    for (call, pinned) in [
+        ("let _ = http::serve(\"127.0.0.1:8080\", App { name: \"app\" })", true),
+        ("let _ = http::Server::new().serve(App { name: \"app\" })", true),
+        (
+            "let _ = http::serve(\"127.0.0.1:8080\", |_r| Ok(http::Response::text(200, name)))",
+            true,
+        ),
+        ("let _ = http::test::record(App { name: \"app\" }, \"GET\", \"/\", \"\")", false),
+    ] {
+        let source = format!(
+            r#"
+use std::http
+
+struct App {{ name: String }}
+
+impl http::Handler for App {{
+    fn serve(&self, _r: http::Request) -> http::Response {{
+        http::Response::text(200, self.name)
+    }}
+}}
+
+fn main() {{
+    let name = "app"
+    println(name)
+    {call}
+}}
+"#
+        );
+        let (bodies, _) = build(&source);
+        let body = bodies.iter().find(|body| body.name == "main").expect("body");
+        let names = call_symbol_names(body);
+        let pins = names
+            .iter()
+            .filter(|name| *name == "gos_rt_aggr_pin_children" || *name == "gos_rt_rc_pin")
+            .count();
+        assert_eq!(pins, usize::from(pinned), "{call}: {names:?}");
+    }
+}
+
 /// A handler wrapped in middleware, or served over h2c, is marked shared
 /// before it is wrapped: the server runs it through the wrapper on a
 /// goroutine per connection, as it runs a handler it is handed directly.

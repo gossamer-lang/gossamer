@@ -33,6 +33,21 @@ pub struct GosRouter {
     routes: Vec<GosRoute>,
 }
 
+/// Pins every route handler of `router` before a server starts using it.
+///
+/// # Safety
+///
+/// `router` is a live router nothing changes during the call.
+pub(crate) unsafe fn pin_routes(router: *const GosRouter) {
+    // SAFETY: `router` is live (the caller's contract).
+    for route in unsafe { &(*router).routes } {
+        // SAFETY: the router holds a share of each route's environment, a counted node or null.
+        unsafe {
+            crate::c_abi::rc::pin::gos_rt_rc_pin(std::ptr::with_exposed_provenance_mut(route.env));
+        }
+    }
+}
+
 struct GosRoute {
     method: String, // empty = any verb
     segments: Vec<RouteSegment>,

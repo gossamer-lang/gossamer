@@ -2005,7 +2005,16 @@ fn serde_symbol_index(sf: &SourceFile) -> std::collections::HashMap<String, Stri
             let Some(leaf) = target.segments.last().map(|seg| seg.name.name.clone()) else {
                 break;
             };
-            if let Some(symbol) = out.get(&leaf).cloned() {
+            // The whole path decides: another module may declare the same
+            // last name.
+            let path = target
+                .segments
+                .iter()
+                .map(|seg| seg.name.name.as_str())
+                .filter(|segment| !matches!(*segment, "crate" | "self" | "super" | "root"))
+                .collect::<Vec<_>>()
+                .join("::");
+            if let Some(symbol) = out.get(&path).or_else(|| out.get(&leaf)).cloned() {
                 out.entry(name.clone()).or_insert(symbol);
                 break;
             }

@@ -1,0 +1,47 @@
+// Fused iterator chains over strings, structs, lists and map entries keep each
+// element independent of the list it came from.
+use std::collections::BTreeMap
+
+#[derive(Debug, Default, PartialEq)]
+struct P { name: String, tags: Vec<String>, n: i64 }
+
+fn find_pair(list: Vec<(String, String)>, name: String) -> i64 {
+    list.iter().find(|(k, _)| k == name).map(|(_, v)| v.len()).unwrap_or(0)
+}
+
+fn main() {
+    let list = #[("alpha", "13"), ("beta", "42"), ("gamma", "777")]
+    let ps = #[P { name: "a", tags: #["x", "y"], n: 1 }, P { name: "b", tags: #[], n: 2 }, P { name: "c", tags: #["z"], n: 3 }]
+    let words = #["one", "two", "three", "four"]
+    let nested = #[#[1, 2], #[3], #[]]
+    let m = { "k1": #["a"], "k2": #["b", "c"] }
+    println(f"{find_pair(list, "beta")} {find_pair(list, "zeta")}")
+    let found = ps.iter().find(|p| p.n == 2)
+    println(f"{found:?}")
+    let names: Vec<String> = ps.iter().map(|p| p.name).collect()
+    println(f"{names}")
+    let tagged: Vec<P> = ps.iter().filter(|p| p.tags.len() > 0).collect()
+    println(f"{tagged.len()} {tagged[0].tags} {ps[0].tags}")
+    let mut changed = tagged
+    changed[0].tags.push("w")
+    println(f"{changed[0].tags} {ps[0].tags} {tagged[0].tags}")
+    println(f"{words.iter().filter(|w| w.len() > 3).count()} {words.iter().any(|w| w == "two")} {words.iter().all(|w| w.len() > 2)}")
+    println(f"{words.iter().position(|w| w == "three"):?} {words.iter().map(|w| w.len()).sum()}")
+    for (i, w) in words.iter().enumerate() { if i % 2 == 0 { print(f"{w} ") } }
+    println("")
+    let joined = words.iter().skip(1).take(2).map(|w| w.to_uppercase()).collect::<Vec<String>>()
+    println(f"{joined}")
+    println(f"{nested.iter().map(|v| v.len()).sum()} {nested.iter().filter(|v| v.len() > 0).count()}")
+    let mut longest = nested.iter().find(|v| v.len() == 2).unwrap_or(#[])
+    longest.push(9)
+    println(f"{longest} {nested}")
+    let firsts: Vec<i64> = nested.iter().filter_map(|v| v.first()).collect()
+    println(f"{firsts}")
+    let pairs: Vec<(String, i64)> = words.iter().zip(ps.iter()).map(|(w, p)| (w, p.n)).collect()
+    println(f"{pairs}")
+    let total = m.iter().map(|(k, v)| k.len() + v.len()).sum()
+    println(f"{total}")
+    let mut seen = BTreeMap::new()
+    for (i, p) in ps.iter().enumerate() { seen[p.name] = i }
+    println(f"{seen}")
+}

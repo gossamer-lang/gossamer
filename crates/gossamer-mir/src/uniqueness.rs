@@ -1152,6 +1152,8 @@ fn is_goroutine_publish(name: &str) -> bool {
         name,
         "gos_rt_rc_mark_shared"
             | "gos_rt_aggr_mark_shared_children"
+            | "gos_rt_rc_pin"
+            | "gos_rt_aggr_pin_children"
             | "gos_rt_vec_mark_shared"
             | "gos_rt_map_mark_shared"
             | "gos_rt_set_mark_shared"

@@ -25,6 +25,16 @@ pub(super) fn stored_origin(
     tcx: &gossamer_types::TyCtxt,
     local: Local,
 ) -> (StoredOrigin, Vec<Local>, Option<Place>) {
+    stored_origin_within(body, tcx, local, &mut std::collections::HashSet::new())
+}
+
+/// [`stored_origin`], skipping the temporaries in `joined` to avoid looping.
+fn stored_origin_within(
+    body: &Body,
+    tcx: &gossamer_types::TyCtxt,
+    local: Local,
+    joined: &mut std::collections::HashSet<Local>,
+) -> (StoredOrigin, Vec<Local>, Option<Place>) {
     let arity = body.arity as usize;
     let mut chain = vec![local];
     let mut current = local;
@@ -54,6 +64,18 @@ pub(super) fn stored_origin(
         {
             return (StoredOrigin::Place, chain, Some(vec));
         }
+        // A part loaded from an element's slot is that element's.
+        if writes == 0
+            && let Some(slot) = loaded_from_element(body, current)
+        {
+            return (StoredOrigin::Place, chain, Some(Place::local(slot)));
+        }
+        // The map still owns a value read from it.
+        if writes == 1
+            && let Some(map) = map_value_source(body, current)
+        {
+            return (StoredOrigin::Place, chain, Some(map));
+        }
         // A capture read names a slot of the closure's environment, which the
         // closure value keeps past this call.
         if writes == 0
@@ -64,6 +86,10 @@ pub(super) fn stored_origin(
         // A reference parameter names the caller's place.
         if (1..=arity).contains(&i) && reference_ty(tcx, body.locals[i].ty) {
             return (StoredOrigin::Place, chain, Some(Place::local(current)));
+        }
+        // This local is also set by a call, so it has more than one source.
+        if writes > 0 && answered_by_call(body, current) {
+            return (StoredOrigin::Binding, chain, None);
         }
         // A copy whose vectors were each replaced by a clone of its own holds
         // none of its source's vectors: what a store takes from it is fresh.
@@ -80,11 +106,43 @@ pub(super) fn stored_origin(
                 current = src.local;
             }
             _ if named => return (StoredOrigin::Binding, chain, None),
-            _ if writes > 1 => return (StoredOrigin::Binding, chain, None),
+            // A conditional's result has one definition per branch. Treat it as read from a
+            // place if any branch is.
+            _ if writes > 1 => {
+                if joined.insert(current) {
+                    for value in whole_copies_into(body, current) {
+                        let (origin, _, place) = stored_origin_within(body, tcx, value, joined);
+                        if matches!(origin, StoredOrigin::Place | StoredOrigin::Captured) {
+                            return (origin, chain, place);
+                        }
+                    }
+                }
+                return (StoredOrigin::Binding, chain, None);
+            }
             _ => return (StoredOrigin::Fresh, chain, None),
         }
     }
     (StoredOrigin::Binding, chain, None)
+}
+
+/// The locals copied whole into `local`.
+fn whole_copies_into(body: &Body, local: Local) -> Vec<Local> {
+    body.blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| match &stmt.kind {
+            StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Copy(source)),
+            } if place.local == local
+                && place.projection.is_empty()
+                && source.projection.is_empty() =>
+            {
+                Some(source.local)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether every vector field of the aggregate `local` is only ever given a
@@ -134,8 +192,8 @@ fn vectors_freshly_cloned(body: &Body, tcx: &gossamer_types::TyCtxt, local: Loca
     })
 }
 
-/// The vector `local` holds an element of, or the address of one, when its one
-/// definition is an element read.
+/// The vector or map `local` was read from, if its only definition reads an
+/// element.
 fn element_address_source(body: &Body, local: Local) -> Option<Place> {
     let mut source = None;
     for block in &body.blocks {
@@ -151,20 +209,61 @@ fn element_address_source(body: &Body, local: Local) -> Option<Place> {
             let Some(Operand::Copy(vec)) = args.first() else {
                 return None;
             };
-            if !matches!(
-                name.as_str(),
-                "gos_rt_vec_get_ptr"
-                    | "gos_rt_vec_get_ptr_unchecked"
-                    | "gos_rt_vec_get_i64"
-                    | "gos_rt_vec_get_i64_unchecked"
-            ) || source.is_some()
-            {
+            // These two do not read an element.
+            let reads_element = name == "gos_rt_vec_get_ptr_unchecked"
+                || (returns_borrowed_pointer(name)
+                    && !matches!(name.as_str(), "gos_load" | "gos_rt_os_args"));
+            if !reads_element || source.is_some() {
                 return None;
             }
             source = Some(Place::local(vec.local));
         }
     }
     source
+}
+
+/// The map `local` was read from, if it is the payload of a map lookup.
+fn map_value_source(body: &Body, local: Local) -> Option<Place> {
+    let carrier = body
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .find_map(|stmt| match &stmt.kind {
+            StatementKind::Assign {
+                place,
+                rvalue: Rvalue::CallIntrinsic { name, args },
+            } if place.local == local
+                && place.projection.is_empty()
+                && *name == "gos_rt_result_payload" =>
+            {
+                match args.first() {
+                    Some(Operand::Copy(carrier)) if carrier.projection.is_empty() => {
+                        Some(carrier.local)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })?;
+    body.blocks
+        .iter()
+        .find_map(|block| match &block.terminator {
+            Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(name)),
+                args,
+                destination,
+                ..
+            } if destination.local == carrier
+                && destination.projection.is_empty()
+                && name.starts_with("gos_rt_map_get_") =>
+            {
+                match args.first() {
+                    Some(Operand::Copy(map)) => Some(Place::local(map.local)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
 }
 
 /// The environment parameter `local` reads a capture out of, when its one
@@ -339,15 +438,23 @@ pub(super) fn read_after(body: &Body, local: Local, block: usize, stmt: usize) -
 /// Whether the value a store at `(block, stmt)` hands on is still observable
 /// through where it came from once the store has run. `ret` marks a copy
 /// into the return slot, past which this frame's own values are dead.
+/// `params_lent` says the runtime may be the caller: it passes elements of a
+/// vector that goes on holding them, where compiled code hands over a copy of
+/// any argument the body keeps.
 pub(super) fn source_outlives_store(
     body: &Body,
     tcx: &gossamer_types::TyCtxt,
     value: Local,
     (block, stmt): (usize, usize),
     ret: bool,
+    params_lent: bool,
 ) -> bool {
     let (origin, chain, place) = stored_origin(body, tcx, value);
     let chain_read = || chain.iter().any(|l| read_after(body, *l, block, stmt));
+    let read_from = place.as_ref().map(|p| p.local).or(chain.last().copied());
+    if params_lent && read_from.is_some_and(|l| (1..=body.arity).contains(&l.0)) {
+        return true;
+    }
     match origin {
         // A value built for the store that the frame still reads afterwards
         // is named after all: a call result taken straight into a binding.
@@ -361,11 +468,7 @@ pub(super) fn source_outlives_store(
                 .iter()
                 .any(|s| matches!(s, Projection::Deref))
                 || reference_ty(tcx, body.locals[place.local.0 as usize].ty);
-            // A vector parameter is the caller's value, lent for the call, so an
-            // element read out of it is the caller's too.
-            let parameter = place.projection.is_empty()
-                && (1..=body.arity as usize).contains(&(place.local.0 as usize));
-            if through_reference || parameter || container_belongs_elsewhere(body, tcx, &place) {
+            if through_reference || reads_vector_element(body, &place) {
                 return true;
             }
             !ret && (chain_read() || read_after(body, place.local, block, stmt))
@@ -373,72 +476,184 @@ pub(super) fn source_outlives_store(
     }
 }
 
-/// Whether `place`, a vector a stored element was read out of, is a local
-/// holding a vector something outside the frame keeps: one copied out of a
-/// referent's or a parameter's field, or out of a closure's capture. The
-/// element is that owner's, and outlives every use the frame makes of the
-/// local.
-fn container_belongs_elsewhere(body: &Body, tcx: &gossamer_types::TyCtxt, place: &Place) -> bool {
-    if !place.projection.is_empty() || (1..=body.arity as usize).contains(&(place.local.0 as usize))
-    {
-        return false;
-    }
-    match stored_origin(body, tcx, place.local) {
-        (StoredOrigin::Captured, ..) => true,
-        // A closure may answer storage its environment keeps (a field getter
-        // answers a copy-on-write clone of the field), so its answer's elements
-        // are that environment's too.
-        // A vector copy shares its elements with the vector it copied, and a
-        // `MutexCell`'s boxed value is a share of the cell's own box, so the
-        // elements of either belong to the storage that keeps them.
-        (StoredOrigin::Fresh, chain, _) => chain.last().is_some_and(|origin| {
-            answered_by_closure_value(body, *origin) || answered_by_vector_copy(body, *origin)
-        }),
-        (StoredOrigin::Binding, chain, _) => chain
-            .last()
-            .is_some_and(|origin| answered_by_vector_copy(body, *origin)),
-        (StoredOrigin::Place, _, Some(source)) => {
-            source
-                .projection
-                .iter()
-                .any(|s| matches!(s, Projection::Deref))
-                || reference_ty(tcx, body.locals[source.local.0 as usize].ty)
-                || (1..=body.arity as usize).contains(&(source.local.0 as usize))
+/// Whether `place` reads an element of a vector or a map, whole (`place` is
+/// then the container) or a field of one.
+/// Copies of a vector share its elements until one copy is written, and this
+/// function cannot see every copy. So an element read from a vector may always
+/// be shared.
+fn reads_vector_element(body: &Body, place: &Place) -> bool {
+    place.projection.is_empty() || element_address_through_copies(body, place.local)
+}
+
+/// Whether `local` holds the address of a vector element, directly or through
+/// whole copies of one.
+fn element_address_through_copies(body: &Body, local: Local) -> bool {
+    let mut current = local;
+    for _ in 0..body.locals.len() {
+        if element_address_source(body, current).is_some() {
+            return true;
         }
-        _ => false,
+        let mut sources = body
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .filter_map(|stmt| match &stmt.kind {
+                StatementKind::Assign { place, rvalue } if place.local == current => Some(rvalue),
+                _ => None,
+            });
+        match (sources.next(), sources.next()) {
+            (Some(Rvalue::Use(Operand::Copy(src))), None) if src.projection.is_empty() => {
+                current = src.local;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The vector `value` was read out of an element of, when that vector is a
+/// fresh one this frame owns and nothing reads it after the store at `site`.
+fn dying_element_container(
+    body: &Body,
+    tcx: &gossamer_types::TyCtxt,
+    value: Local,
+    (block, stmt): (usize, usize),
+) -> Option<Local> {
+    let (StoredOrigin::Place, _, Some(place)) = stored_origin(body, tcx, value) else {
+        return None;
+    };
+    let container = element_container(body, place.local)?;
+    let arity = body.arity as usize;
+    let owned = (container.0 as usize) > arity
+        && !body.locals[container.0 as usize].region
+        && fresh_vector(body, container);
+    (owned && !read_after(body, container, block, stmt)).then_some(container)
+}
+
+/// The vector whose element `local` holds the address of, directly or through
+/// whole copies.
+fn element_container(body: &Body, local: Local) -> Option<Local> {
+    let mut current = local;
+    for _ in 0..body.locals.len() {
+        if let Some(vec) = element_address_source(body, current) {
+            return vec.projection.is_empty().then_some(vec.local);
+        }
+        current = sole_copy_source(body, current)?;
+    }
+    None
+}
+
+/// The local `local` is a whole copy of, when that copy is its one value.
+fn sole_copy_source(body: &Body, local: Local) -> Option<Local> {
+    if answered_by_call(body, local) {
+        return None;
+    }
+    let mut sources = body
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| match &stmt.kind {
+            StatementKind::Assign { place, rvalue }
+                if place.local == local
+                    && !matches!(rvalue, Rvalue::Use(Operand::Const(ConstValue::Int(0)))) =>
+            {
+                Some((place, rvalue))
+            }
+            _ => None,
+        });
+    match (sources.next(), sources.next()) {
+        (Some((place, Rvalue::Use(Operand::Copy(src)))), None)
+            if place.projection.is_empty() && src.projection.is_empty() =>
+        {
+            Some(src.local)
+        }
+        _ => None,
     }
 }
 
-/// Whether `local` is defined by a copy of a vector, which shares its buffer
-/// and so its elements with the vector copied, or by a share of a
-/// `MutexCell`'s boxed value, whose elements the cell keeps.
-fn answered_by_vector_copy(body: &Body, local: Local) -> bool {
-    body.blocks.iter().any(|block| {
-        matches!(&block.terminator, Terminator::Call {
-            callee: Operand::Const(ConstValue::Str(name)),
-            destination,
-            ..
-        } if destination.local == local
-            && destination.projection.is_empty()
-            && matches!(
-                name.as_str(),
-                "gos_rt_vec_clone"
-                    | "gos_rt_vec_clone_field"
-                    | "gos_rt_mutex_cell_box_get"
-                    | "gos_rt_mutex_cell_box_lock"
-            ))
-    })
+/// Whether `local` holds, through whole copies, the vector one call answered
+/// as a value of its own: a function of the program, or a runtime entry that
+/// does not answer a view of storage something else keeps.
+fn fresh_vector(body: &Body, local: Local) -> bool {
+    let mut current = local;
+    for _ in 0..body.locals.len() {
+        let calls: Vec<&Operand> = body
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.terminator {
+                Terminator::Call {
+                    callee,
+                    destination,
+                    ..
+                } if destination.local == current && destination.projection.is_empty() => {
+                    Some(callee)
+                }
+                _ => None,
+            })
+            .collect();
+        match calls.as_slice() {
+            [] => match sole_copy_source(body, current) {
+                Some(src) => current = src,
+                None => return false,
+            },
+            [Operand::Const(ConstValue::Str(name))] => {
+                return !crate::lower::helpers::for_loop::returns_borrowed_pointer(name)
+                    && sole_copy_source_free(body, current);
+            }
+            [Operand::FnRef { .. }] => return sole_copy_source_free(body, current),
+            _ => return false,
+        }
+    }
+    false
 }
 
-/// Whether `local` is defined by a call through a closure value.
-fn answered_by_closure_value(body: &Body, local: Local) -> bool {
-    body.blocks.iter().any(|block| {
-        matches!(&block.terminator, Terminator::Call {
-            callee: Operand::Copy(_),
-            destination,
-            ..
-        } if destination.local == local && destination.projection.is_empty())
-    })
+/// Whether `local`, a call's destination, is given no other value.
+fn sole_copy_source_free(body: &Body, local: Local) -> bool {
+    !body
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .any(|stmt| {
+            matches!(&stmt.kind, StatementKind::Assign { place, rvalue }
+            if place.local == local
+                && place.projection.is_empty()
+                && !matches!(rvalue, Rvalue::Use(Operand::Const(ConstValue::Int(0)))))
+        })
+}
+
+/// The element address `local` was loaded from by `gos_load`, when it was.
+fn loaded_from_element(body: &Body, local: Local) -> Option<Local> {
+    body.blocks
+        .iter()
+        .find_map(|block| match &block.terminator {
+            Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(name)),
+                args,
+                destination,
+                ..
+            } if name == "gos_load"
+                && destination.local == local
+                && destination.projection.is_empty() =>
+            {
+                match args.first() {
+                    Some(Operand::Copy(slot))
+                        if slot.projection.is_empty()
+                            && element_address_through_copies(body, slot.local) =>
+                    {
+                        Some(slot.local)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+}
+
+/// Whether `local` is the destination of a call.
+fn answered_by_call(body: &Body, local: Local) -> bool {
+    body.blocks
+        .iter()
+        .any(|block| terminator_redefines(&block.terminator, local))
 }
 
 /// Which stores a statement makes of a whole local, as operand positions.
@@ -623,7 +838,11 @@ fn new_block(body: &mut Body, span: gossamer_lex::Span) -> usize {
 /// A vector's storage is shared by count and written in place, so a holder
 /// and a binding naming one buffer would each see the other's writes. A value
 /// nothing names after the store is handed over as it is.
-pub(crate) fn copy_values_into_holders(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
+pub(crate) fn copy_values_into_holders(
+    body: &mut Body,
+    tcx: &gossamer_types::TyCtxt,
+    params_lent: bool,
+) {
     let n_locals = body.locals.len();
     let bare = |op: &Operand| match op {
         Operand::Copy(p) if p.projection.is_empty() && (p.local.0 as usize) < n_locals => {
@@ -714,6 +933,11 @@ pub(crate) fn copy_values_into_holders(body: &mut Body, tcx: &gossamer_types::Ty
         }
     }
     let mut copies: Vec<(usize, usize, StoreSite, Local, CopyShape)> = Vec::new();
+    // The vector each copied element value was read from, when that vector
+    // dies with the store: the copy is then only needed when its storage turns
+    // out to be shared, which the runtime checks.
+    let mut dying: std::collections::HashMap<(usize, usize, Local), Local> =
+        std::collections::HashMap::new();
     for (bi, si, site, value, stored_again) in sites {
         let Some(shape) = copy_shape(tcx, body.locals[value.0 as usize].ty)
             .or_else(|| slot_table_shape(body, tcx, bi, si, site))
@@ -722,7 +946,12 @@ pub(crate) fn copy_values_into_holders(body: &mut Body, tcx: &gossamer_types::Ty
         };
 
         let ret = matches!(site, StoreSite::Return);
-        if stored_again || source_outlives_store(body, tcx, value, (bi, si), ret) {
+        if stored_again || source_outlives_store(body, tcx, value, (bi, si), ret, params_lent) {
+            if matches!(shape, CopyShape::Vector(_))
+                && let Some(container) = dying_element_container(body, tcx, value, (bi, si))
+            {
+                dying.insert((bi, si, value), container);
+            }
             copies.push((bi, si, site, value, shape));
         }
     }
@@ -733,6 +962,7 @@ pub(crate) fn copy_values_into_holders(body: &mut Body, tcx: &gossamer_types::Ty
     copies.sort_by_key(|&(bi, si, ..)| std::cmp::Reverse((bi, si)));
     let mut relocations: Vec<(usize, usize, usize)> = Vec::new();
     for (bi, si, site, value, shape) in copies {
+        let dying_container = dying.get(&(bi, si, value)).copied();
         let (bi, si) = relocations
             .iter()
             .fold((bi, si), |(b, s), &(from, start, to)| {
@@ -750,13 +980,17 @@ pub(crate) fn copy_values_into_holders(body: &mut Body, tcx: &gossamer_types::Ty
         // A copy made inside an arena region lives in that region too.
         let in_region = body.locals[value.0 as usize].region;
         body.locals[copy.0 as usize].region = in_region;
-        // An enum node takes its share of a vector payload by a retain the
+        // An enum node takes its share of a vector or table payload by a retain the
         // constructor places just before the store, which the copy then takes
         // instead.
         let node_retain = if matches!(site, StoreSite::Intrinsic(2)) {
             (0..si).rev().find(|&r| {
                 matches!(&body.blocks[bi].stmts[r].kind, StatementKind::Assign {
-                    rvalue: Rvalue::CallIntrinsic { name: "gos_rt_vec_retain", args }, ..
+                    rvalue: Rvalue::CallIntrinsic {
+                        name: "gos_rt_vec_retain" | "gos_rt_map_retain"
+                            | "gos_rt_set_retain" | "gos_rt_deque_retain",
+                        args,
+                    }, ..
                 } if matches!(args.as_slice(), [Operand::Copy(p)] if *p == Place::local(value)))
             })
         } else {
@@ -814,6 +1048,19 @@ pub(crate) fn copy_values_into_holders(body: &mut Body, tcx: &gossamer_types::Ty
             target: Some(BlockId(u32::try_from(target).expect("block overflow"))),
         };
         match shape {
+            CopyShape::Vector(_) if let Some(container) = dying_container => {
+                body.blocks[bi].terminator = Terminator::Call {
+                    callee: Operand::Const(ConstValue::Str(
+                        "gos_rt_vec_clone_from_dying".to_string(),
+                    )),
+                    args: vec![
+                        Operand::Copy(Place::local(value)),
+                        Operand::Copy(Place::local(container)),
+                    ],
+                    destination: Place::local(copy),
+                    target: Some(BlockId(u32::try_from(rest).expect("block overflow"))),
+                };
+            }
             CopyShape::Vector(_) => {
                 body.blocks[bi].terminator =
                     clone_call(Place::local(value), Place::local(copy), rest);
