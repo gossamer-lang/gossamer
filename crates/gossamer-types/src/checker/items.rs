@@ -418,10 +418,37 @@ impl TypeChecker<'_> {
         self.const_int_values.get(&def).copied()
     }
 
+    /// Records the defaults of `generics` for `def` when every parameter is a
+    /// type parameter with a default.
+    fn record_type_param_defaults(
+        &mut self,
+        def: gossamer_resolve::DefId,
+        generics: &gossamer_ast::Generics,
+    ) {
+        let defaults: Option<Vec<gossamer_ast::Type>> = generics
+            .params
+            .iter()
+            .filter(|p| !matches!(p, gossamer_ast::GenericParam::Lifetime { .. }))
+            .map(|p| match p {
+                gossamer_ast::GenericParam::Type {
+                    default: Some(ty), ..
+                } => Some(ty.clone()),
+                _ => None,
+            })
+            .collect();
+        if let Some(defaults) = defaults
+            && !defaults.is_empty()
+        {
+            self.type_param_defaults.insert(def, defaults);
+        }
+    }
+
     /// Records each `type X<..> = T` alias's type-parameter names and
-    /// right-hand side by `DefId`, recursing into inline modules. A use of
-    /// the alias expands to `T` (with the params substituted by the
-    /// use-site arguments for a generic alias) during type lowering.
+    /// right-hand side by `DefId`, and each struct's and enum's
+    /// type-parameter defaults, recursing into inline modules. A use of the
+    /// alias expands to `T` (with the params substituted by the use-site
+    /// arguments for a generic alias) during type lowering, and a type
+    /// written without arguments takes its defaults, wherever it is declared.
     pub(super) fn collect_type_aliases(&mut self, items: &[Item]) {
         for item in items {
             match &item.kind {
@@ -446,6 +473,16 @@ impl TypeChecker<'_> {
                             self.tcx.register_def_name(def, decl.name.name.clone());
                         }
                         self.alias_targets.insert(def, (params, decl.ty.clone()));
+                    }
+                }
+                ItemKind::Struct(decl) => {
+                    if let Some(def) = self.resolutions.definition_of(item.id) {
+                        self.record_type_param_defaults(def, &decl.generics);
+                    }
+                }
+                ItemKind::Enum(decl) => {
+                    if let Some(def) = self.resolutions.definition_of(item.id) {
+                        self.record_type_param_defaults(def, &decl.generics);
                     }
                 }
                 ItemKind::Mod(decl) => {
@@ -1202,6 +1239,13 @@ impl TypeChecker<'_> {
     ) {
         self.register_fn_sig_anonymous(fn_decl);
         self.register_method_arg_sig(fn_decl);
+        if !fn_decl.generics.params.is_empty() {
+            let bounds = Self::declared_param_bounds(&fn_decl.generics, &fn_decl.where_clause);
+            for name in self_names.into_iter().chain(owner_names).flatten() {
+                self.method_own_bounds
+                    .insert((name.clone(), fn_decl.name.name.clone()), bounds.clone());
+            }
+        }
         // A method with its own type parameters is registered too,
         // as long as its RETURN names none of them: `fn arg<T:
         // Arg>(self, v: T) -> Cmd` answers a `Cmd` at every call
@@ -1238,7 +1282,10 @@ impl TypeChecker<'_> {
             self.leave_generic_scope(scope);
             let arity = params.len();
             for name in names {
-                if !own_generics {
+                if own_generics {
+                    self.method_own_param_types
+                        .insert((name.clone(), fn_decl.name.name.clone()), params.clone());
+                } else {
                     self.method_param_types
                         .insert((name.clone(), fn_decl.name.name.clone()), params.clone());
                 }

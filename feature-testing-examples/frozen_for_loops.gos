@@ -1,0 +1,85 @@
+// A `for` loop over a `Frozen` list, map, or set, or over a list in one of its
+// fields, reads it in place without copying it. The value is unchanged after
+// any number of loops, from any number of goroutines, on every tier.
+
+use std::errors
+
+struct Route {
+    path: String
+    name: String
+}
+
+struct Site {
+    title: String
+    routes: Vec<Route>
+}
+
+fn names(site: Frozen<Site>) -> String {
+    let mut out = #[]
+    for route in site.routes {
+        out.push(route.name)
+    }
+    out.join(",")
+}
+
+fn first_long(words: Frozen<Vec<String>>) -> String {
+    for word in words {
+        if word.len() > 3 {
+            return word
+        }
+    }
+    ""
+}
+
+fn walk_in_goroutines(words: Frozen<Vec<String>>) -> Result<i64, errors::Error> {
+    let mut total = 0
+    cohort {
+        let a = spawn(|| {
+            let mut n = 0
+            for w in words { n += w.len() }
+            n
+        })
+        let b = spawn(|| {
+            let mut n = 0
+            for w in words { n += w.len() }
+            n
+        })
+        total = a.join()? + b.join()?
+    }?
+    Ok(total)
+}
+
+fn main() -> Result<(), errors::Error> {
+    let words = Frozen::new(#["ada", "brook", "cy"])
+    let mut total = 0
+    for _ in 0..1000 {
+        for w in words {
+            total += w.len()
+        }
+    }
+    println(total)
+    println(first_long(words))
+
+    let ports = Frozen::new({ "http": 80, "https": 443 })
+    let mut sum = 0
+    for (name, port) in ports {
+        sum += port + name.len()
+    }
+    println(sum)
+
+    let tags = Frozen::new(#{ "a", "b" })
+    let mut count = 0
+    for _ in tags {
+        count += 1
+    }
+    println(count)
+
+    let site = Frozen::new(Site {
+        title: "wings"
+        routes: #[Route { path: "/", name: "home" }, Route { path: "/a", name: "about" }]
+    })
+    println(names(site))
+    println(f"{site.title} {site.routes.len()} {words.len()} {words}")
+    println(walk_in_goroutines(words)?)
+    Ok(())
+}

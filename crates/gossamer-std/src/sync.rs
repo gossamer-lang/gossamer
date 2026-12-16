@@ -884,93 +884,6 @@ impl Barrier {
     }
 }
 
-// --- Concurrent Map (Go's sync.Map) ----------------------------------
-
-/// Goroutine-safe map. Mirrors Go's `sync.Map` shape.
-///
-/// `K` must be hashable and equality-comparable. Reads and
-/// writes serialise on a single `RwLock` (read-heavy traffic
-/// stays concurrent). For very-high-contention single-int
-/// access, prefer [`SyncIntVec`] or a sharded structure.
-pub struct SyncMap<K, V> {
-    inner: parking_lot::RwLock<std::collections::HashMap<K, V>>,
-}
-
-impl<K: std::hash::Hash + Eq, V: Clone> SyncMap<K, V> {
-    /// Empty map.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            inner: parking_lot::RwLock::new(std::collections::HashMap::new()),
-        }
-    }
-
-    /// Inserts or replaces the value for `key`.
-    pub fn store(&self, key: K, value: V) {
-        self.inner.write().insert(key, value);
-    }
-
-    /// Returns a clone of the value for `key`, if present.
-    pub fn load(&self, key: &K) -> Option<V> {
-        self.inner.read().get(key).cloned()
-    }
-
-    /// If `key` is absent, inserts `value` and returns the
-    /// inserted clone with `false`. If present, returns the
-    /// existing value with `true`. Mirrors Go's
-    /// `(*Map).LoadOrStore`.
-    pub fn load_or_store(&self, key: K, value: V) -> (V, bool) {
-        // Fast path: shared lock for hit.
-        if let Some(existing) = self.inner.read().get(&key) {
-            return (existing.clone(), true);
-        }
-        let mut w = self.inner.write();
-        if let Some(existing) = w.get(&key) {
-            return (existing.clone(), true);
-        }
-        w.insert(key, value.clone());
-        (value, false)
-    }
-
-    /// Removes `key`, returning the value if it was present.
-    pub fn delete(&self, key: &K) -> Option<V> {
-        self.inner.write().remove(key)
-    }
-
-    /// Returns `true` if `key` is present.
-    pub fn contains(&self, key: &K) -> bool {
-        self.inner.read().contains_key(key)
-    }
-
-    /// Returns the number of entries.
-    pub fn len(&self) -> usize {
-        self.inner.read().len()
-    }
-
-    /// Returns `true` when the map is empty.
-    pub fn is_empty(&self) -> bool {
-        self.inner.read().is_empty()
-    }
-
-    /// Calls `f` once per `(key, value)` pair. Iteration order
-    /// is unspecified. The map cannot be mutated from inside
-    /// `f` - `f` takes shared references.
-    pub fn range(&self, mut f: impl FnMut(&K, &V) -> bool) {
-        let g = self.inner.read();
-        for (k, v) in g.iter() {
-            if !f(k, v) {
-                break;
-            }
-        }
-    }
-}
-
-impl<K: std::hash::Hash + Eq, V: Clone> Default for SyncMap<K, V> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 // --- sync::Pool (per-process object freelist) ------------------------
 
 /// Goroutine-safe object pool. Mirrors Go's `sync.Pool` shape
@@ -1243,54 +1156,7 @@ mod tests {
         assert_eq!(r, Some(1));
     }
 
-    // --- P0 stdlib additions: SyncMap / Pool / Cond ------------
-
-    #[test]
-    fn sync_map_store_load_round_trip() {
-        let m: SyncMap<String, i64> = SyncMap::new();
-        m.store("count".into(), 1);
-        m.store("ttl".into(), 60);
-        assert_eq!(m.load(&"count".into()), Some(1));
-        assert_eq!(m.load(&"ttl".into()), Some(60));
-        assert_eq!(m.len(), 2);
-    }
-
-    #[test]
-    fn sync_map_load_or_store_returns_existing() {
-        let m: SyncMap<String, i64> = SyncMap::new();
-        let (v, loaded) = m.load_or_store("k".into(), 1);
-        assert_eq!(v, 1);
-        assert!(!loaded);
-        let (v, loaded) = m.load_or_store("k".into(), 999);
-        assert_eq!(v, 1);
-        assert!(loaded);
-    }
-
-    #[test]
-    fn sync_map_concurrent_inserts_settle() {
-        let m: Arc<SyncMap<i64, i64>> = Arc::new(SyncMap::new());
-        let mut handles = Vec::new();
-        for t in 0..8 {
-            let m = Arc::clone(&m);
-            handles.push(thread::spawn(move || {
-                for i in 0..1000 {
-                    m.store(t * 1000 + i, i);
-                }
-            }));
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
-        assert_eq!(m.len(), 8 * 1000);
-    }
-
-    #[test]
-    fn sync_map_delete_removes_entry() {
-        let m: SyncMap<String, i64> = SyncMap::new();
-        m.store("k".into(), 1);
-        assert_eq!(m.delete(&"k".into()), Some(1));
-        assert!(!m.contains(&"k".into()));
-    }
+    // --- P0 stdlib additions: Pool / Cond ------------
 
     #[test]
     fn pool_get_constructs_when_empty_put_caches() {

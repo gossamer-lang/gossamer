@@ -27,6 +27,12 @@ struct VmServer {
     bound_addr: parking_lot::Mutex<String>,
     shutdown: Arc<AtomicBool>,
     in_flight: Arc<InFlight>,
+    /// The `on_panic` hook: called with the request, the panic's message
+    /// and its call stack, it returns the response sent in place of the 500.
+    on_panic: parking_lot::Mutex<Option<Value>>,
+    /// Whether the program replaces the server while it runs, so a stopped
+    /// server keeps nothing its hook captured.
+    reloadable: AtomicBool,
 }
 
 /// Requests being answered, and the signal that the last one finished.
@@ -119,9 +125,18 @@ pub(crate) fn install_http_server(globals: &mut Vec<(&'static str, Value)>) {
             call,
         ));
     }
+    entries.push(("__gos_http_server_on_panic_raw", builtin_on_panic_raw));
     for (name, call) in entries {
         globals.push((name, crate::builtins::builtin_pub(name, call)));
     }
+}
+
+/// `__gos_http_server_on_panic_raw(server, hook)`, behind `server.on_panic(f)`.
+fn builtin_on_panic_raw(args: &[Value]) -> RuntimeResult<Value> {
+    if let Some(server) = server_of(args) {
+        *server.on_panic.lock() = args.get(1).cloned();
+    }
+    Ok(Value::Unit)
 }
 
 fn builtin_new(_args: &[Value]) -> RuntimeResult<Value> {
@@ -133,6 +148,8 @@ fn builtin_new(_args: &[Value]) -> RuntimeResult<Value> {
         bound_addr: parking_lot::Mutex::new(String::new()),
         shutdown: Arc::new(AtomicBool::new(false)),
         in_flight: Arc::new(InFlight::default()),
+        on_panic: parking_lot::Mutex::new(None),
+        reloadable: AtomicBool::new(false),
     };
     Ok(crate::value::state_handle(
         SERVER_NAME,
@@ -183,6 +200,10 @@ fn builtin_max_connections(args: &[Value]) -> RuntimeResult<Value> {
 
 /// The VM always frees the handler with its server, so this does nothing.
 fn builtin_reloadable(args: &[Value]) -> RuntimeResult<Value> {
+    if let Some(server) = server_of(args) {
+        let on = matches!(args.get(1), Some(Value::Bool(true)));
+        server.reloadable.store(on, Ordering::Release);
+    }
     Ok(receiver(args))
 }
 
@@ -299,6 +320,7 @@ pub(crate) fn native_http_server_serve(
     }
     let config = server.config.lock().clone();
     let request_timeout_ms = server.request_timeout_ms.load(Ordering::Acquire);
+    let on_panic = server.on_panic.lock().clone();
     gossamer_runtime::c_abi::lifecycle::register_shutdown_flag(&config.shutdown);
     let in_flight = Arc::clone(&server.in_flight);
     let (target, leading) = crate::value::SpawnTarget::for_handler(&handler);
@@ -324,24 +346,37 @@ pub(crate) fn native_http_server_serve(
                 }
             };
             let mut call_args = leading.clone();
-            call_args.push(crate::builtins::request_to_value_with_context(
-                &request, context,
-            ));
+            let request = crate::builtins::request_to_value_with_context(&request, context);
+            call_args.push(request.clone());
             in_flight.enter();
             let done = Arc::clone(&in_flight);
-            dispatch.spawn_with_outcome(
-                target.clone(),
-                call_args,
-                Box::new(move |outcome| {
-                    sink.send(crate::builtins::handler_outcome_to_response(
-                        outcome, &method, &path,
-                    ));
-                    crate::stdlib_builtins::context::cancel_request_context(context_id);
-                    done.leave();
-                }),
-            );
+            let answer = move |outcome, recovered| {
+                sink.send(crate::builtins::recovered_response(
+                    outcome, recovered, &method, &path,
+                ));
+                crate::stdlib_builtins::context::cancel_request_context(context_id);
+                done.leave();
+            };
+            match &on_panic {
+                Some(hook) => dispatch.spawn_with_recovery(
+                    target.clone(),
+                    call_args,
+                    (hook.clone(), vec![request]),
+                    Box::new(answer),
+                ),
+                None => dispatch.spawn_with_outcome(
+                    target.clone(),
+                    call_args,
+                    Box::new(move |outcome| answer(outcome, None)),
+                ),
+            }
         },
     );
+    // A reloadable server gives up its panic hook when it stops, as the
+    // compiled tiers do.
+    if server.reloadable.load(Ordering::Acquire) {
+        server.on_panic.lock().take();
+    }
     match result {
         Ok(()) => Ok(ok_variant(Value::Unit)),
         Err(e) => Ok(err_variant(format!("http::Server::serve: {e}"))),

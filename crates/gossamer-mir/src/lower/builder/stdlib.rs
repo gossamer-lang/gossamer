@@ -255,6 +255,7 @@ impl<'a> Builder<'a> {
         let real_fn_operand = if instantiated_item {
             Operand::Copy(Place::local(source_local))
         } else if let Some(name) = self.local_fn_name.get(&source_local).cloned() {
+            self.local_wrapped_fn.insert(env_local, name.clone());
             let addr_local = self.fresh(i64_ty);
             self.emit_assign(
                 Place::local(addr_local),
@@ -1381,6 +1382,7 @@ impl<'a> Builder<'a> {
         // (mutual recursion / forward reference).
         let mut payload_locals = Vec::with_capacity(n_args);
         let mut counted_payloads: Vec<Option<&'static str>> = vec![None; n_args];
+        let mut inline_payloads = vec![false; n_args];
         let mut blob_carrier_payloads = vec![false; n_args];
         let mut child_offsets: Vec<i64> = Vec::new();
         for (i, value) in payload.iter().copied().enumerate() {
@@ -1431,7 +1433,18 @@ impl<'a> Builder<'a> {
             // child release frees it. Sentinel ADTs (Option / Result) are
             // by-value 2-word values that occupy both of their words in
             // place, the way a struct field of the same type does.
-            if self.is_boxable_aggregate_payload(payload_ty) {
+            // A struct, tuple, or array payload is stored in the node itself:
+            // its words follow the fields before it, and the node's child
+            // entries name the strings, vectors, and nodes inside it.
+            if self.declared_inline_payload(&field_tys, i) {
+                // Both back ends read this type as an aggregate payload.
+                self.tcx.register_boxed_enum_payload(payload_ty);
+                child_offsets.extend(self.inline_payload_child_entries(payload_ty, child_word));
+                inline_payloads[i] = true;
+                payload_locals.push(payload_local);
+            } else if self.is_boxable_aggregate_payload(payload_ty) {
+                // A type parameter's payload takes one word, so a struct
+                // passed for it is boxed.
                 let boxed = self.box_aggregate_payload(payload_local, payload_ty, span);
                 child_offsets.push(child_word);
                 payload_locals.push(boxed);
@@ -1578,6 +1591,24 @@ impl<'a> Builder<'a> {
                 )))),
                 span,
             );
+            if inline_payloads[i] {
+                // The payload's words are written where they sit in the node.
+                let unit_ty = self.tcx.unit();
+                let sink = self.fresh(unit_ty);
+                self.emit_assign(
+                    Place::local(sink),
+                    Rvalue::CallIntrinsic {
+                        name: "gos_enum_init_aggr",
+                        args: vec![
+                            Operand::Copy(Place::local(dest)),
+                            Operand::Copy(Place::local(off_local)),
+                            Operand::Copy(Place::local(payload_local)),
+                        ],
+                    },
+                    span,
+                );
+                continue;
+            }
             // A two-word carrier field, or a 128-bit integer, owns both of
             // its words in the node, so its write takes the store sized for it.
             let payload_ty = self.locals[payload_local.0 as usize].ty;

@@ -195,6 +195,7 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem",
 time = { version = "0.3", default-features = false, features = ["std"] }
 signal-hook = { workspace = true }
 crossbeam-deque = { workspace = true }
+crossbeam-utils = { workspace = true }
 mio = { workspace = true }
 # `listen(2)` with the system's full accept queue, which `std::net` does
 # not expose.

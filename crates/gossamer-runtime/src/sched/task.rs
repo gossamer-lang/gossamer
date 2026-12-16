@@ -6,6 +6,31 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Gid(pub u32);
 
+/// Hashes a [`Gid`] with one multiplication: ids are small sequential
+/// integers, which a keyed hash buys nothing over.
+#[derive(Default, Clone, Copy)]
+pub struct GidHasher(u64);
+
+impl std::hash::Hasher for GidHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(byte)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_u32(&mut self, value: u32) {
+        self.0 = u64::from(value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+/// A map keyed by goroutine id.
+pub type GidMap<V> = std::collections::HashMap<Gid, V, std::hash::BuildHasherDefault<GidHasher>>;
+
+/// A set of goroutine ids.
+pub type GidSet = std::collections::HashSet<Gid, std::hash::BuildHasherDefault<GidHasher>>;
+
 impl Gid {
     /// Returns the raw numeric index of this goroutine.
     #[must_use]

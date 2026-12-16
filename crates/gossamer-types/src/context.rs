@@ -2331,7 +2331,7 @@ impl TyCtxt {
     /// `Receiver`, a `JoinHandle`, `http::Response` (sentinel offset 5),
     /// `context::Context` (11),
     /// the sockets `net::TcpStream` through `net::UnixListener` (12 to 16),
-    /// `bytes::Builder` (27), `sync::Map` (34),
+    /// `bytes::Builder` (27),
     /// `sync::RwLock` (35), `rand::Rng` (42), `fs::File` (44),
     /// `fs::OpenOptions` (45), `sync::MutexCell` (46), `runtime::Guard` (49),
     /// `regex::Pattern` (26), the band from
@@ -2345,7 +2345,7 @@ impl TyCtxt {
             Some(TyKind::Adt { def, .. }) => {
                 matches!(
                     u32::MAX - def.local,
-                    5 | 11..=16 | 26 | 27 | 34 | 35 | 42 | 44..=46 | 49 | 50..=57 | 59 | 60 | 62..=64
+                    5 | 11..=16 | 26 | 27 | 35 | 42 | 44..=46 | 49 | 50..=57 | 59 | 60 | 62..=64
                 )
             }
             _ => false,

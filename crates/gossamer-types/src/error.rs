@@ -2210,40 +2210,14 @@ impl TypeDiagnostic {
                 field_of_same_name,
                 free_fn_of_same_name,
             } => {
-                out = if (ty.starts_with("Set<") || ty.starts_with("BTreeSet<"))
-                    && crate::is_iterator_method(name)
-                {
-                    out.with_help(format!(
-                        "`{name}` is an iterator operation: write `<set>.iter().{name}(..)`"
-                    ))
-                    .with_note(
-                        "a set answers membership, cardinality, and set algebra; \
-                         traversal goes through `iter()`",
-                    )
-                } else if name == "set" && ty.starts_with("Map") {
-                    out.with_help(format!("`{ty}` writes with `insert(key, value)`"))
-                        .with_note(
-                            "`set` is the `json::Value` field-update helper, not a map method",
-                        )
-                } else if is_callable_ty_spelling(ty) {
-                    out.with_help(format!(
-                        "call it first and reach `{name}` on what it answers: `<call>(..).{name}(..)`"
-                    ))
-                    .with_note("a callable is a code address, not data, and declares no methods")
-                } else if *free_fn_of_same_name {
-                    out.with_help(format!(
-                        "`{name}` is a function, so it is written as the free call \
-                         `{name}(value)`"
-                    ))
-                    .with_note("a receiver reaches only the methods its own type declares")
-                } else if *field_of_same_name {
-                    out.with_help(format!(
-                        "`{name}` is a field of `{ty}`, so it is read without parentheses: \
-                         `value.{name}` - and `|v| v.{name}` where a callback is expected"
-                    ))
-                } else {
-                    unresolved_method_diagnostic(out, ty, name, available)
-                };
+                out = unresolved_method_help(
+                    out,
+                    ty,
+                    name,
+                    available,
+                    *field_of_same_name,
+                    *free_fn_of_same_name,
+                );
             }
             TypeError::PrivateMethod { ty, name, module } => {
                 out = out.with_help(format!(
@@ -2496,6 +2470,14 @@ impl TypeDiagnostic {
                     .with_help(format!(
                         "take the value first with {taken}, then iterate it"
                     ));
+            }
+            TypeError::TraitBoundNotSatisfied { ty, bound }
+                if bound == "Iterator"
+                    && matches!(ty.as_str(), "Vec" | "Map" | "BTreeMap" | "String") =>
+            {
+                out = out.with_help(format!(
+                    "a `{ty}` is walked, not stepped: pass `.iter()` of it for an iterator over its elements"
+                ));
             }
             TypeError::TraitBoundNotSatisfied { ty, bound } => {
                 out = out.with_help(format!(
@@ -3415,6 +3397,64 @@ fn unknown_field_diagnostic(
             "declared fields are {}",
             name_list(declared, declared.len())
         ))
+    }
+}
+
+/// The help a GT0002 for `name` on `ty` carries: the step the call lacks when
+/// one is plain (an iterator from a collection, a field without parentheses,
+/// a free call), and the receiver's methods otherwise.
+fn unresolved_method_help(
+    out: gossamer_diagnostics::Diagnostic,
+    ty: &str,
+    name: &str,
+    available: &[String],
+    field_of_same_name: bool,
+    free_fn_of_same_name: bool,
+) -> gossamer_diagnostics::Diagnostic {
+    if (ty.starts_with("Set<") || ty.starts_with("BTreeSet<")) && crate::is_iterator_method(name) {
+        out.with_help(format!(
+            "`{name}` is an iterator operation: write `<set>.iter().{name}(..)`"
+        ))
+        .with_note(
+            "a set answers membership, cardinality, and set algebra; \
+             traversal goes through `iter()`",
+        )
+    } else if crate::is_iterator_method(name) && available.iter().any(|method| method == "iter") {
+        // A sequence, a map, and a set walk through `iter()`; an
+        // iterator operation is reached from the iterator it
+        // answers, never from the collection itself.
+        let example = if name == "collect" {
+            "xs.iter().map(f).collect()".to_string()
+        } else {
+            format!("xs.iter().{name}(..)")
+        };
+        out.with_help(format!(
+            "`{name}` is an iterator operation: take `.iter()` first, as in `{example}`"
+        ))
+        .with_note(format!(
+            "`{ty}` is a collection; its iterator, from `iter()`, answers `{name}`"
+        ))
+    } else if name == "set" && ty.starts_with("Map") {
+        out.with_help(format!("`{ty}` writes with `insert(key, value)`"))
+            .with_note("`set` is the `json::Value` field-update helper, not a map method")
+    } else if is_callable_ty_spelling(ty) {
+        out.with_help(format!(
+            "call it first and reach `{name}` on what it answers: `<call>(..).{name}(..)`"
+        ))
+        .with_note("a callable is a code address, not data, and declares no methods")
+    } else if free_fn_of_same_name {
+        out.with_help(format!(
+            "`{name}` is a function, so it is written as the free call \
+             `{name}(value)`"
+        ))
+        .with_note("a receiver reaches only the methods its own type declares")
+    } else if field_of_same_name {
+        out.with_help(format!(
+            "`{name}` is a field of `{ty}`, so it is read without parentheses: \
+             `value.{name}` - and `|v| v.{name}` where a callback is expected"
+        ))
+    } else {
+        unresolved_method_diagnostic(out, ty, name, available)
     }
 }
 

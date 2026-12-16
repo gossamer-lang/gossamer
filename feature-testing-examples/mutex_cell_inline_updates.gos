@@ -1,0 +1,60 @@
+// MutexCell updates and reads whose closures are literals, which run in place
+// on the cell's map: an update answering the map it was given, one answering
+// another map, one whose result is used, a read through `with`, a closure
+// passed by name, and an update that panics and leaves the map as it was.
+// The same on every tier.
+
+use std::sync::MutexCell
+
+fn bump(mut m: Map<String, i64>) -> Map<String, i64> {
+    m.inc("named")
+    m
+}
+
+fn main() {
+    let cell = MutexCell::new({ "a": 0 })
+    for i in 0..10 {
+        let key = if i % 2 == 0 { "a" } else { "b" }
+        cell.update(|mut items| {
+            items.inc(key)
+            items
+        })
+    }
+    println(f"{cell.with(|items| items.get("a").unwrap_or(-1))} {cell.with(|items| items.get("b").unwrap_or(-1))}")
+
+    cell.update(|mut items| {
+        items["c"] = 3
+        let mut fresh = {}
+        for (k, v) in items {
+            fresh[k] = v * 10
+        }
+        fresh
+    })
+    let seen = cell.update(|mut items| {
+        items.inc("c")
+        items
+    })
+    println(f"{seen.get("c").unwrap_or(-1)} {cell.get().get("c").unwrap_or(-1)} {cell.get().len()}")
+
+    cell.update(bump)
+    println(f"{cell.with(|items| items.get("named").unwrap_or(-1))}")
+
+    let cell2 = cell
+    let worker = spawn(|| {
+        cell2.update(|mut items| {
+            items.inc("a")
+            items["d"] = 99
+            if items.len() > 0 {
+                panic("rolled back")
+            }
+            items
+        })
+    })
+    println(f"{worker.join().is_ok()}")
+    let sorted = cell.with(|items| {
+        let mut keys = items.keys()
+        keys.sort()
+        keys
+    })
+    println(f"{sorted} {cell.with(|items| items.get("a").unwrap_or(-1))} {cell.with(|items| items.get("d").unwrap_or(-1))}")
+}

@@ -77,6 +77,17 @@ impl NativeDispatch for VmDispatch<'_> {
         self.vm.spawn_with_outcome_native(target, args, sink);
     }
 
+    fn spawn_with_recovery(
+        &mut self,
+        target: crate::value::SpawnTarget,
+        args: Vec<Value>,
+        recovery: (Value, Vec<Value>),
+        sink: crate::value::RecoverySink,
+    ) {
+        self.vm
+            .spawn_with_recovery_native(target, args, Some(recovery), sink);
+    }
+
     fn spawn_task(&mut self, task: crate::value::NativeTask) -> bool {
         self.vm.spawn_native_task(task);
         true

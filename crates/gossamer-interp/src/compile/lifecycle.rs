@@ -122,6 +122,7 @@ impl<'tcx> FnBuilder<'tcx> {
         let inline_sites = crate::value::intern_inline_sites(&self.inline_sites);
         let mut chunk = FnChunk {
             name: self.name,
+            trace_name: self.name,
             arity,
             register_count: self.max_reg.max(self.next_reg),
             float_count: self.max_float_reg.max(self.next_float_reg),

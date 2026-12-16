@@ -65,6 +65,37 @@ impl PartialEq<&str> for TypeTag {
     }
 }
 
+/// The tag every value of the variant `variant` of the program enum `owner`
+/// carries: the variant's name, under an identity of its own, so a value
+/// knows its enum even where another enum declares a variant of that name.
+pub(crate) fn intern_owned_variant_tag(owner: &str, variant: &str) -> TypeTag {
+    type Owned = rustc_hash::FxHashMap<(String, String), TypeTag>;
+    static OWNED: OnceLock<parking_lot::Mutex<Owned>> = OnceLock::new();
+    let table = OWNED.get_or_init(|| parking_lot::Mutex::new(Owned::default()));
+    let mut guard = table.lock();
+    if let Some(tag) = guard.get(&(owner.to_string(), variant.to_string())) {
+        return tag.clone();
+    }
+    let tag = TypeTag(Arc::from(variant));
+    variant_owners()
+        .write()
+        .insert(tag.id(), intern_type_name(owner));
+    guard.insert((owner.to_string(), variant.to_string()), tag.clone());
+    tag
+}
+
+fn variant_owners() -> &'static parking_lot::RwLock<rustc_hash::FxHashMap<u64, &'static str>> {
+    static OWNERS: OnceLock<parking_lot::RwLock<rustc_hash::FxHashMap<u64, &'static str>>> =
+        OnceLock::new();
+    OWNERS.get_or_init(|| parking_lot::RwLock::new(rustc_hash::FxHashMap::default()))
+}
+
+/// The program enum a variant value with tag `tag` belongs to, when the tag
+/// came from [`intern_owned_variant_tag`].
+pub(crate) fn variant_tag_owner(tag: &TypeTag) -> Option<&'static str> {
+    variant_owners().read().get(&tag.id()).copied()
+}
+
 /// Returns a `&'static str` identity for `name`, allocating once
 /// per distinct byte sequence. Used by [`Value::variant`],
 /// [`Value::struct_`], and [`Value::float_array`] to deduplicate
@@ -191,16 +222,17 @@ const SMALL_VARIANT_INT_MAX: i64 = 1024;
 const SMALL_VARIANT_STR_MAX: usize = 16;
 
 /// Cache key for an interned single-small-scalar (or nullary) variant
-/// node. `name` is an interned `&'static str`, unique per distinct
-/// content, so it identifies the variant exactly.
+/// node. The tag is held by identity ([`TypeTag::id`]): two enums' variants
+/// of one name carry different tags, and a node of one is never a node of
+/// the other.
 #[derive(PartialEq, Eq, Hash)]
 enum SmallVariantKey {
-    Unit(TypeTag),
-    Int(TypeTag, i64),
-    Bool(TypeTag, bool),
+    Unit(u64),
+    Int(u64, i64),
+    Bool(u64, bool),
     /// A single short `String` payload. The `SmolStr` is inline (≤ the
     /// `SMALL_VARIANT_STR_MAX` bound) so the key holds no heap allocation.
-    Str(TypeTag, SmolStr),
+    Str(u64, SmolStr),
 }
 
 thread_local! {
@@ -224,16 +256,17 @@ thread_local! {
 /// range, or a single `Bool`. Everything else (multi-field nodes,
 /// large ints, aggregate payloads) returns `None` and allocates fresh.
 fn small_variant_key(name: &TypeTag, fields: &[Value]) -> Option<SmallVariantKey> {
+    let tag = name.id();
     match fields {
-        [] => Some(SmallVariantKey::Unit(name.clone())),
+        [] => Some(SmallVariantKey::Unit(tag)),
         [Value::Int(n)] if (SMALL_VARIANT_INT_MIN..=SMALL_VARIANT_INT_MAX).contains(n) => {
-            Some(SmallVariantKey::Int(name.clone(), *n))
+            Some(SmallVariantKey::Int(tag, *n))
         }
-        [Value::Bool(b)] => Some(SmallVariantKey::Bool(name.clone(), *b)),
+        [Value::Bool(b)] => Some(SmallVariantKey::Bool(tag, *b)),
         // A single short string payload: immutable, so sharing one node
         // across all identical occurrences is sound exactly as for scalars.
         [Value::String(s)] if s.byte_len() <= SMALL_VARIANT_STR_MAX => {
-            Some(SmallVariantKey::Str(name.clone(), s.clone()))
+            Some(SmallVariantKey::Str(tag, s.clone()))
         }
         _ => None,
     }

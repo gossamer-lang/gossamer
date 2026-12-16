@@ -138,12 +138,12 @@ pub const SYNC: StdModule = StdModule {
         StdItem {
             name: "RwLock",
             kind: StdItemKind::Type,
-            doc: "Reader-writer lock guarding an `i64`: `read`, `write`, `with_read` (calls back with the value read under the shared lock, released first), `with_write` (calls back holding the exclusive lock and stores the answer).",
+            doc: "A value of any type that many goroutines read at once and one at a time writes: `RwLock::new(v)`. `read()` returns a copy and `write(v)` replaces the value. `with_read(|v| ..)` runs the closure while other readers may run too and returns what it returns. `with_write(|mut v| { ..; v })` runs the closure alone and stores what it returns; if the closure panics, the value stays as it was. Use it over `MutexCell` when reads far outnumber writes.",
         },
         StdItem {
             name: "MutexCell",
             kind: StdItemKind::Type,
-            doc: "A value of any type several goroutines reach, every read and write taken under one lock: the place for state that must change together. Build with `MutexCell::new(v)`; read a copy with `get` or read under the lock with `with`, replace with `set`, and read-modify-write with `update(|mut v| { ..; v })`, which runs the callback on a copy under the lock and stores what it answers only when it returns, so a panic inside leaves the old value and the lock free. `x.set(x.get() + 1)` takes the lock twice and loses a write made in between (`GL0066`). When to use it over `Mutex` and `RwLock`: https://gossamer-lang.org/docs/stdlib/mutex_cell/.",
+            doc: "A value of any type several goroutines reach, every write taken under one lock that readers share while no write runs: the place for state that must change together. Build with `MutexCell::new(v)`; read a copy with `get` or read in place with `with`, which other readers may run beside, replace with `set`, and read-modify-write with `update(|mut v| { ..; v })`, which runs the callback on a copy under the lock and stores what it answers only when it returns, so a panic inside leaves the old value and the lock free. `x.set(x.get() + 1)` takes the lock twice and loses a write made in between (`GL0066`). When to use it over `Mutex` and `RwLock`: https://gossamer-lang.org/docs/stdlib/mutex_cell/.",
         },
         StdItem {
             name: "Once",
@@ -183,7 +183,7 @@ pub const SYNC: StdModule = StdModule {
         StdItem {
             name: "Map",
             kind: StdItemKind::Type,
-            doc: "Concurrent key/value map.",
+            doc: "A map of any key and value types that goroutines share: `sync::Map::new()`, then `insert(k, v)` or `set(k, v)`, `get(k) -> Option<V>` (a copy of the value), `remove(k)`, `contains_key`, `len`, `is_empty`, `keys()`, and `update(k, |v| ..)`, which replaces one value with what the closure returns. Reads run at the same time and each write runs alone; an `update` whose closure panics leaves the map as it was. `sync::Map` with no type arguments maps `String` to `String`.",
         },
         StdItem {
             name: "channel",

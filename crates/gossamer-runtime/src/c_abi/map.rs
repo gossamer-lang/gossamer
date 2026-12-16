@@ -55,19 +55,28 @@ use super::slot_key::UserCmp;
 /// sharing exists.
 struct BiasedLock<T> {
     shared: AtomicBool,
-    inner: parking_lot::Mutex<T>,
+    // Lookups on a shared map hold it shared, so goroutines read at once;
+    // anything that changes the table or the map holds it alone.
+    inner: parking_lot::RwLock<T>,
     /// The table of a pinned map ([`map_pin`]). Any thread may read it without a
     /// lock, because it is never written or freed. Null for other maps, and after
     /// the first write to a pinned map, which gives the map a new table.
     pinned: AtomicPtr<MapStorage>,
+    /// The table of a frozen map ([`map_freeze`]), whose reference the map holds
+    /// for its readers until the map itself is freed. Null for other maps.
+    frozen: AtomicPtr<MapStorage>,
+    /// The owner class of the frozen table's values.
+    frozen_owner: AtomicU8,
 }
 
 impl<T> BiasedLock<T> {
     fn new(value: T) -> Self {
         BiasedLock {
             shared: AtomicBool::new(false),
-            inner: parking_lot::Mutex::new(value),
+            inner: parking_lot::RwLock::new(value),
             pinned: AtomicPtr::new(std::ptr::null_mut()),
+            frozen: AtomicPtr::new(std::ptr::null_mut()),
+            frozen_owner: AtomicU8::new(0),
         }
     }
 
@@ -75,8 +84,8 @@ impl<T> BiasedLock<T> {
     /// goroutine-local map; takes the real lock once the map is shared.
     #[inline]
     fn lock_raw(&self) -> BiasedGuard<'_, T> {
-        if self.shared.load(Ordering::Acquire) {
-            BiasedGuard::Locked(self.inner.lock())
+        if self.shared.load(Ordering::Acquire) && !self.updated_here() {
+            BiasedGuard::Locked(self.inner.write())
         } else {
             // The map is owned by a single goroutine, so no other thread
             // can touch `inner` for the duration of this borrow. The flip
@@ -87,6 +96,15 @@ impl<T> BiasedLock<T> {
             // other borrow of `inner` exists while this guard lives.
             BiasedGuard::Local(unsafe { &mut *self.inner.data_ptr() })
         }
+    }
+
+    /// Whether the running goroutine holds this map's `MutexCell` alone for an
+    /// update. The cell's gate then keeps every other goroutine out, so the
+    /// map's own lock is not taken.
+    #[inline]
+    fn updated_here(&self) -> bool {
+        crate::c_abi::panic::has_map_journals()
+            && journal::is_cell_table(self.inner.data_ptr() as usize)
     }
 
     /// Marks the map shared so every subsequent operation synchronizes.
@@ -102,7 +120,7 @@ impl<T> BiasedLock<T> {
 /// variant releases the mutex on drop.
 enum BiasedGuard<'a, T> {
     Local(&'a mut T),
-    Locked(parking_lot::MutexGuard<'a, T>),
+    Locked(parking_lot::RwLockWriteGuard<'a, T>),
 }
 
 impl<T> Deref for BiasedGuard<'_, T> {
@@ -153,8 +171,18 @@ impl MapTable {
             if matches!(self.own, MapStorage::Empty) {
                 return Self::own(MapStorage::Empty);
             }
+            let me = std::ptr::from_ref(self) as usize;
+            let before = (journal::active() && journal::is_cell_table(me))
+                .then(|| journal::table_address(&self.own))
+                .flatten();
             let table = std::mem::replace(&mut self.own, MapStorage::Empty);
-            self.shared = Some((Arc::new(table), owner));
+            let table = Arc::new(table);
+            // A table an update journals now lives in the shared block, where
+            // the copy's writes still reach it until one of them unshares it.
+            if let Some(before) = before {
+                journal::moved(before, journal::table_address(&table));
+            }
+            self.shared = Some((table, owner));
         }
         Self {
             own: MapStorage::Empty,
@@ -198,7 +226,15 @@ impl DerefMut for MapTable {
     #[inline]
     fn deref_mut(&mut self) -> &mut MapStorage {
         if let Some((table, owner)) = self.shared.take() {
+            let me = std::ptr::from_ref(self) as usize;
+            let before = (journal::active() && journal::is_cell_table(me))
+                .then(|| journal::table_address(&table))
+                .flatten();
             self.own = unshared_table(table, owner);
+            // A table an update journals now lives here.
+            if let Some(before) = before {
+                journal::moved(before, journal::table_address(&self.own));
+            }
         }
         &mut self.own
     }
@@ -214,20 +250,27 @@ impl BiasedLock<MapTable> {
         }
     }
 
-    /// Read access to the entries. Takes no lock if the map is pinned.
+    /// Read access to the entries. Takes no lock if the map is pinned, and
+    /// the lock shared with other readers if the map is shared.
     #[inline]
     fn read(&self) -> MapRead<'_> {
         // SAFETY: a pinned table is never freed or written ([`map_pin`]).
-        match unsafe { self.pinned.load(Ordering::Acquire).as_ref() } {
-            Some(table) => MapRead::Pinned(table),
-            None => MapRead::Locked(self.lock()),
+        if let Some(table) = unsafe { self.pinned.load(Ordering::Acquire).as_ref() } {
+            return MapRead::Pinned(table);
         }
+        if self.shared.load(Ordering::Acquire) && !self.updated_here() {
+            // A reader on this goroutine may already hold it shared, so a
+            // waiting writer must not hold this one off.
+            return MapRead::Shared(self.inner.read_recursive());
+        }
+        MapRead::Locked(self.lock())
     }
 }
 
 /// Access to a map's entries for reading ([`BiasedLock::read`]).
 enum MapRead<'a> {
     Pinned(&'a MapStorage),
+    Shared(parking_lot::RwLockReadGuard<'a, MapTable>),
     Locked(MapGuard<'a>),
 }
 
@@ -237,6 +280,7 @@ impl Deref for MapRead<'_> {
     fn deref(&self) -> &MapStorage {
         match self {
             MapRead::Pinned(table) => table,
+            MapRead::Shared(guard) => guard,
             MapRead::Locked(guard) => guard,
         }
     }
@@ -294,6 +338,7 @@ fn unshared_table(mut table: Arc<MapStorage>, owner: u8) -> MapStorage {
         return std::mem::replace(alone, MapStorage::Empty);
     }
     let copy = clone_map_storage(&table, owner);
+    crate::c_abi::ledger::map_table_copy();
     // The other holders may have let go while the copy was made.
     if let Some(last) = Arc::into_inner(table) {
         // SAFETY: this holder held the last share of the table, whose values are of class
@@ -567,6 +612,20 @@ enum MapStorage {
 }
 
 impl MapStorage {
+    /// Removes every entry, keeping the kind of table, and so its place. The
+    /// caller has given back what the entries held.
+    fn empty_keeping_kind(&mut self) {
+        match self {
+            Self::I64I64(t) => *t = t.empty_like(),
+            Self::StrI64(t) => *t = t.empty_like(),
+            Self::StrStr(t) | Self::Bytes(t) => *t = t.empty_like(),
+            Self::I64Str(t) => *t = t.empty_like(),
+            Self::SkeyVal { entries, .. } => *entries = entries.empty_like(),
+            Self::EkeyVal { entries } => *entries = entries.empty_like(),
+            Self::Empty => {}
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Empty => 0,
@@ -665,7 +724,7 @@ impl MapStorage {
 
 /// One entry of an enum-keyed map: the stored value word and the retained
 /// key node the map hands back from `keys()` / `iter()`.
-struct EnumEntry {
+pub(crate) struct EnumEntry {
     value: i64,
     key_node: *mut u8,
 }
@@ -2098,6 +2157,40 @@ pub unsafe extern "C" fn gos_rt_map_get_typed_str_opt(
     unsafe { map_get_str_opt_impl(m, key) }
 }
 
+/// The address of the struct value `key` names in the string-keyed map `m`,
+/// read in place: no reference is taken, so the caller reads it only while
+/// the map stays alive and unwritten. Null when the map holds no such key.
+///
+/// # Safety
+///
+/// `m` is null or a live map whose values are struct copies, and `key` null
+/// or a live string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_map_get_typed_str_view(
+    m: *const GosMap,
+    key: *const c_char,
+) -> *const u8 {
+    if m.is_null() || key.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: `m` is a live map (this function's contract).
+    let map = unsafe { &*m };
+    // SAFETY: `key` is a live string (this function's contract).
+    let key_bytes = unsafe { crate::c_abi::gos_str_arg_bytes(key) };
+    if map_value_owner(map) != MAP_VALUE_RC {
+        return std::ptr::null();
+    }
+    let storage = map.storage.read();
+    match &*storage {
+        MapStorage::StrI64(inner) => inner
+            .get(ByteKeyRef::new(key_bytes))
+            .map_or(std::ptr::null(), |&word| {
+                std::ptr::with_exposed_provenance(word as usize)
+            }),
+        _ => std::ptr::null(),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_map_insert_str_str(
     m: *mut GosMap,
@@ -2996,6 +3089,27 @@ pub unsafe extern "C" fn gos_rt_map_clear(m: *mut GosMap) {
         // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
         let map = unsafe { &mut *m };
         let mut storage = map.storage.lock();
+        // A map a `MutexCell` update writes keeps its table, so the journal can
+        // put every entry back; it records them all first.
+        let journaled = journal::active() && {
+            let own: &MapStorage = &mut storage;
+            journal::covers(own)
+        };
+        if journaled {
+            journal::record_all(&storage);
+        }
+        // A table this map shares with its copies is theirs too: the map gives
+        // up its reference and starts empty, and the values go with the last reference.
+        if !journaled && storage.table().shared.is_some() {
+            storage.unpin();
+            let owner = map_value_owner(map);
+            let mut old = std::mem::replace(storage.table(), MapTable::own(MapStorage::Empty));
+            drop(storage);
+            // SAFETY: `old` is the reference this map held, of values of class `owner`.
+            unsafe { old.release_entries(owner) };
+            map.len_cache = 0;
+            return;
+        }
         if map_has_owned_values(map) {
             match &*storage {
                 MapStorage::I64I64(inner) => {
@@ -3038,7 +3152,11 @@ pub unsafe extern "C" fn gos_rt_map_clear(m: *mut GosMap) {
                 unsafe { crate::c_abi::rc::gos_rt_rc_release(entry.key_node) };
             }
         }
-        *storage = MapStorage::Empty;
+        if journaled {
+            storage.empty_keeping_kind();
+        } else {
+            *storage = MapStorage::Empty;
+        }
         map.len_cache = 0;
     });
 }
@@ -3664,7 +3782,7 @@ unsafe fn release_owned_value(m: &GosMap, word: i64) {
 /// Same as [`release_owned_value`], keyed directly by a `value_owner` tag -
 /// for storage that no longer sits under the `GosMap` whose tag it was
 /// built with.
-unsafe fn release_owned_value_tag(owner: u8, word: i64) {
+pub(crate) unsafe fn release_owned_value_tag(owner: u8, word: i64) {
     if word == 0 {
         return;
     }
@@ -3776,7 +3894,7 @@ unsafe fn share_owned_value(m: &GosMap, word: i64) -> i64 {
 /// Same as [`share_owned_value`], keyed directly by a `value_owner` tag
 /// instead of a live `GosMap` - used while building a cloned map's storage,
 /// before a `GosMap` wrapping it exists to read the tag from.
-unsafe fn share_owned_value_tag(owner: u8, word: i64) -> i64 {
+pub(crate) unsafe fn share_owned_value_tag(owner: u8, word: i64) -> i64 {
     if word == 0 {
         return word;
     }
@@ -4010,16 +4128,7 @@ pub unsafe extern "C" fn gos_rt_map_mark_shared(m: *mut GosMap) {
 /// `map` is live and not written during the call.
 pub(crate) unsafe fn visit_held(map: &GosMap, mut f: impl FnMut(i64, *mut u8)) {
     use gossamer_abi::rc;
-    let kind = match map_value_owner(map) {
-        MAP_VALUE_RC | MAP_VALUE_STR => Some(rc::RC_CHILD_RC),
-        MAP_VALUE_VEC => Some(rc::RC_CHILD_VEC),
-        MAP_VALUE_MAP => Some(rc::RC_CHILD_MAP),
-        MAP_VALUE_SET => Some(rc::RC_CHILD_SET),
-        MAP_VALUE_DEQUE => Some(rc::RC_CHILD_DEQUE),
-        MAP_VALUE_HEAP => Some(rc::RC_CHILD_HEAP),
-        MAP_VALUE_WEAK => Some(rc::RC_CHILD_WEAK),
-        _ => None,
-    };
+    let kind = owner_child_kind(map_value_owner(map));
     let mut value = |word: i64| {
         if let Some(kind) = kind
             && word != 0
@@ -4028,6 +4137,10 @@ pub(crate) unsafe fn visit_held(map: &GosMap, mut f: impl FnMut(i64, *mut u8)) {
         }
     };
     let storage = map.storage.read();
+    // Values that hold nothing leave only an enum key's node to visit.
+    if kind.is_none() && !matches!(&*storage, MapStorage::EkeyVal { .. }) {
+        return;
+    }
     match &*storage {
         MapStorage::I64I64(inner) => inner.values().for_each(|&v| value(v)),
         MapStorage::StrI64(inner) | MapStorage::SkeyVal { entries: inner, .. } => {
@@ -4045,6 +4158,42 @@ pub(crate) unsafe fn visit_held(map: &GosMap, mut f: impl FnMut(i64, *mut u8)) {
     }
 }
 
+/// The child kind ([`gossamer_abi::rc`]) of a value of the owner class
+/// `owner`, when such a value holds anything.
+pub(crate) fn owner_child_kind(owner: u8) -> Option<i64> {
+    use gossamer_abi::rc;
+    match owner {
+        MAP_VALUE_RC | MAP_VALUE_STR => Some(rc::RC_CHILD_RC),
+        MAP_VALUE_VEC => Some(rc::RC_CHILD_VEC),
+        MAP_VALUE_MAP => Some(rc::RC_CHILD_MAP),
+        MAP_VALUE_SET => Some(rc::RC_CHILD_SET),
+        MAP_VALUE_DEQUE => Some(rc::RC_CHILD_DEQUE),
+        MAP_VALUE_HEAP => Some(rc::RC_CHILD_HEAP),
+        MAP_VALUE_WEAK => Some(rc::RC_CHILD_WEAK),
+        _ => None,
+    }
+}
+
+/// Marks the value word `word` of the owner class `owner` shared across
+/// goroutines.
+///
+/// # Safety
+///
+/// `word` is a live value of the owner class `owner`, or 0.
+unsafe fn mark_value_shared(owner: u8, word: i64) {
+    if let Some(kind) = owner_child_kind(owner)
+        && word != 0
+    {
+        // SAFETY: as this function's contract states.
+        unsafe {
+            crate::c_abi::rc::mark_shared_child(
+                kind,
+                std::ptr::with_exposed_provenance_mut(word as usize),
+            );
+        }
+    }
+}
+
 /// Estimated size of a map's table in bytes, not counting key text.
 pub(crate) fn held_bytes(map: &GosMap) -> usize {
     const ENTRY_BYTES: usize = 48;
@@ -4054,6 +4203,55 @@ pub(crate) fn held_bytes(map: &GosMap) -> usize {
 /// Whether dropping a key of `map` runs any cleanup code.
 pub(crate) fn keys_clean_up(map: &GosMap) -> bool {
     map.held_keys.load(Ordering::Acquire)
+}
+
+/// Gives `map`, which `Frozen` holds and nothing writes, a table any thread
+/// reads without a lock. The map keeps a reference to the table until it is freed;
+/// a write would still take the lock and give the map a table of its own.
+pub(crate) fn map_freeze(map: &GosMap) {
+    let owner = map_value_owner(map);
+    let mut guard = map.storage.lock();
+    if !guard.pinned.load(Ordering::Relaxed).is_null() {
+        return;
+    }
+    let table = match guard.table().share(owner).shared {
+        Some((table, _)) => table,
+        // An empty map has no table to share.
+        None => Arc::new(MapStorage::Empty),
+    };
+    let raw = Arc::into_raw(table).cast_mut();
+    map.storage.frozen_owner.store(owner, Ordering::Relaxed);
+    map.storage.frozen.store(raw, Ordering::Release);
+    guard.pinned.store(raw, Ordering::Release);
+}
+
+/// Releases the reference to its frozen table a map being freed holds, releasing
+/// the table's values when that share was the last.
+///
+/// # Safety
+///
+/// `map` is being freed: nothing reads it any more.
+unsafe fn release_frozen_table(map: &GosMap) {
+    let frozen = map
+        .storage
+        .frozen
+        .swap(std::ptr::null_mut(), Ordering::AcqRel);
+    if frozen.is_null() {
+        return;
+    }
+    let _ = map.storage.pinned.compare_exchange(
+        frozen,
+        std::ptr::null_mut(),
+        Ordering::AcqRel,
+        Ordering::Relaxed,
+    );
+    // SAFETY: `frozen` is the reference `map_freeze` took with `Arc::into_raw`.
+    let table = unsafe { Arc::from_raw(frozen.cast_const()) };
+    if let Some(last) = Arc::into_inner(table) {
+        // SAFETY: this was the last reference of the table, whose values are of the class recorded
+        // when it was frozen.
+        unsafe { release_storage_entries(map.storage.frozen_owner.load(Ordering::Relaxed), &last) };
+    }
 }
 
 /// Pins `map` so any thread can read it without a lock. Its table is never
@@ -4105,6 +4303,8 @@ unsafe fn finalize_region_map(p: *mut u8) {
     {
         // SAFETY: `m` is the live map this finalizer was registered for.
         let map = unsafe { &*m };
+        // SAFETY: the map is being finalized.
+        unsafe { release_frozen_table(map) };
         let mut storage = map.storage.lock();
         // SAFETY: the table belongs to the map being finalized.
         unsafe { storage.table().release_entries(map_value_owner(map)) };
@@ -4128,6 +4328,8 @@ pub unsafe extern "C" fn gos_rt_map_free(m: *mut GosMap) {
         // SAFETY: `m` is non-null (checked above) and is the map `gos_rt_map_new` boxed, whose
         // last owner frees it here (C-ABI contract).
         let boxed = unsafe { Box::from_raw(m) };
+        // SAFETY: the map is being freed.
+        unsafe { release_frozen_table(&boxed) };
         {
             let mut storage = boxed.storage.lock();
             // SAFETY: the table belonged to the map being freed.
@@ -4529,6 +4731,15 @@ pub unsafe extern "C" fn gos_rt_map_retain(m: *mut GosMap) {
     }
     // SAFETY: `m` is non-null (checked above) and live (this shim's contract).
     unsafe { (*m).extra_holders.fetch_add(1, Ordering::AcqRel) };
+}
+
+/// Whether a holder other than the caller shares the map `m`.
+///
+/// # Safety
+/// `m` is a live map.
+pub(crate) unsafe fn map_has_other_holders(m: *const GosMap) -> bool {
+    // SAFETY: `m` is live (this function's contract).
+    unsafe { (*m).extra_holders.load(Ordering::Acquire) > 0 }
 }
 
 /// [`gos_rt_map_retain`] for a `Set`, given back by [`gos_rt_set_free`].
@@ -7299,5 +7510,498 @@ mod miri_core_tests {
         assert_eq!(unsafe { gos_rt_map_len(m) }, 2);
         // SAFETY: `m` is the live map this test owns, freed once.
         unsafe { gos_rt_map_free(m) };
+    }
+}
+
+/// Undo records for a `MutexCell::update` on a map.
+///
+/// The closure changes the cell's map directly. Before a key is first
+/// changed, its old value is saved. If the closure returns, the saved values
+/// are dropped; if it panics, they are put back, so the cell keeps its old
+/// value. This costs time per changed key, not per map entry. An ordered map
+/// (`BTreeMap`) saves a reference to its whole table instead.
+pub(crate) mod journal {
+    use super::super::map_table::{Table, TableKey};
+    use super::{EnumEntry, GosMap, MapStorage, MapTable};
+    use std::cell::Cell;
+    use std::hash::Hash;
+
+    thread_local! {
+        /// Set while records are put back, so the writes that do it are not
+        /// recorded themselves.
+        static REPLAYING: Cell<bool> = const { Cell::new(false) };
+        /// The emptied record list of this thread's last journal, kept for
+        /// the next so an update allocates none.
+        static SPARE_RECORDS: Cell<Vec<Box<dyn Record>>> = const { Cell::new(Vec::new()) };
+    }
+
+    /// A map value the journal can keep a reference to and release.
+    pub(crate) trait JournalValue: Sized + 'static {
+        /// A new reference to this value, as a read takes.
+        ///
+        /// # Safety
+        ///
+        /// The value is live and of the owner class `owner`.
+        unsafe fn snapshot(&self, owner: u8) -> Self;
+        /// Releases this value's reference.
+        ///
+        /// # Safety
+        ///
+        /// The value has a reference to the owner class `owner`.
+        unsafe fn release(self, owner: u8);
+        /// Marks what this value holds shared across goroutines.
+        ///
+        /// # Safety
+        ///
+        /// The value is live and of the owner class `owner`.
+        unsafe fn mark_shared(&self, owner: u8);
+        /// Whether a value of the owner class `owner` can hold anything to
+        /// mark shared.
+        fn may_hold(owner: u8) -> bool;
+    }
+
+    impl JournalValue for i64 {
+        unsafe fn snapshot(&self, owner: u8) -> Self {
+            // SAFETY: as this method's contract states.
+            unsafe { super::share_owned_value_tag(owner, *self) }
+        }
+        unsafe fn release(self, owner: u8) {
+            // SAFETY: as this method's contract states.
+            unsafe { super::release_owned_value_tag(owner, self) }
+        }
+        unsafe fn mark_shared(&self, owner: u8) {
+            // SAFETY: as this method's contract states.
+            unsafe { super::mark_value_shared(owner, *self) }
+        }
+        fn may_hold(owner: u8) -> bool {
+            super::owner_child_kind(owner).is_some()
+        }
+    }
+
+    impl JournalValue for Box<[u8]> {
+        unsafe fn snapshot(&self, _owner: u8) -> Self {
+            self.clone()
+        }
+        unsafe fn release(self, _owner: u8) {}
+        unsafe fn mark_shared(&self, _owner: u8) {}
+        fn may_hold(_owner: u8) -> bool {
+            false
+        }
+    }
+
+    impl JournalValue for EnumEntry {
+        unsafe fn snapshot(&self, owner: u8) -> Self {
+            if !self.key_node.is_null() {
+                // SAFETY: the entry has a reference to its live key node.
+                unsafe { crate::c_abi::rc::gos_rt_rc_retain(self.key_node) };
+            }
+            EnumEntry {
+                // SAFETY: as this method's contract states.
+                value: unsafe { super::share_owned_value_tag(owner, self.value) },
+                key_node: self.key_node,
+            }
+        }
+        unsafe fn release(self, owner: u8) {
+            // SAFETY: as this method's contract states.
+            unsafe { super::release_owned_value_tag(owner, self.value) };
+            if !self.key_node.is_null() {
+                // SAFETY: the entry had a reference to its key node.
+                unsafe { crate::c_abi::rc::gos_rt_rc_release(self.key_node) };
+            }
+        }
+        unsafe fn mark_shared(&self, owner: u8) {
+            // SAFETY: as this method's contract states.
+            unsafe { super::mark_value_shared(owner, self.value) };
+            if !self.key_node.is_null() {
+                // SAFETY: the entry has a reference to its live key node.
+                unsafe {
+                    crate::c_abi::rc::mark_shared_child(
+                        gossamer_abi::rc::RC_CHILD_RC,
+                        self.key_node,
+                    );
+                }
+            }
+        }
+        fn may_hold(_owner: u8) -> bool {
+            true
+        }
+    }
+
+    /// One key's state before the update first wrote it.
+    trait Record {
+        /// The key the record keeps, for a journal checking whether a key was
+        /// recorded already.
+        fn key(&self) -> &dyn std::any::Any;
+        /// Puts the key back as it was in the table at `table`.
+        ///
+        /// # Safety
+        ///
+        /// `table` is the live table of the key's type the cell's map holds,
+        /// and nothing else writes it.
+        unsafe fn undo(self: Box<Self>, table: usize);
+        /// Releases the reference to the old value.
+        ///
+        /// # Safety
+        ///
+        /// The record has not been undone.
+        unsafe fn commit(self: Box<Self>);
+        /// Marks the value the key now holds in the table at `table` shared
+        /// across goroutines.
+        ///
+        /// # Safety
+        ///
+        /// As for [`Record::undo`].
+        unsafe fn mark_written(&self, table: usize);
+    }
+
+    struct KeyRecord<K, V> {
+        key: K,
+        old: Option<V>,
+        owner: u8,
+        _table: std::marker::PhantomData<fn() -> Table<K, V>>,
+    }
+
+    impl<K: Hash + Eq + Clone + TableKey + 'static, V: JournalValue> Record for KeyRecord<K, V> {
+        fn key(&self) -> &dyn std::any::Any {
+            &self.key
+        }
+        unsafe fn undo(self: Box<Self>, table: usize) {
+            let KeyRecord {
+                key, old, owner, ..
+            } = *self;
+            // SAFETY: as this method's contract states.
+            let table = unsafe { &mut *(table as *mut Table<K, V>) };
+            if let Some(current) = table.remove(&key) {
+                // SAFETY: the table had a reference to the value it held.
+                unsafe { current.release(owner) };
+            }
+            if let Some(old) = old {
+                table.insert(key, old);
+            }
+        }
+        unsafe fn commit(self: Box<Self>) {
+            if let Some(old) = self.old {
+                // SAFETY: the record had a reference to the old value.
+                unsafe { old.release(self.owner) };
+            }
+        }
+        unsafe fn mark_written(&self, table: usize) {
+            if !V::may_hold(self.owner) {
+                return;
+            }
+            // SAFETY: as this method's contract states.
+            let table = unsafe { &*(table as *const Table<K, V>) };
+            if let Some(value) = table.get(&self.key) {
+                // SAFETY: the table holds the value, of its owner class.
+                unsafe { value.mark_shared(self.owner) };
+            }
+        }
+    }
+
+    /// The journal of one `MutexCell` update.
+    pub(crate) struct Journal {
+        /// The cell's own map.
+        cell_map: usize,
+        /// The address of that map's table slot.
+        cell_table: usize,
+        /// The address of its hashed table, whose writes are recorded; 0 when
+        /// it had none.
+        inner: usize,
+        /// The owner class of its values.
+        owner: u8,
+        /// The whole table, kept for a map whose writes are not recorded.
+        whole: Option<MapTable>,
+        /// The keys already recorded, as a `HashSet` of the table's key type.
+        touched: Option<Box<dyn std::any::Any>>,
+        records: Vec<Box<dyn Record>>,
+    }
+
+    /// Whether the running goroutine has a journal open.
+    #[inline]
+    pub(crate) fn active() -> bool {
+        crate::c_abi::panic::has_map_journals()
+    }
+
+    /// The address of the hashed table `storage` keeps its entries in, when
+    /// the journal records its writes.
+    pub(super) fn table_address(storage: &MapStorage) -> Option<usize> {
+        match storage {
+            MapStorage::I64I64(t) if !t.is_ordered() => Some(std::ptr::from_ref(t) as usize),
+            MapStorage::StrI64(t) if !t.is_ordered() => Some(std::ptr::from_ref(t) as usize),
+            MapStorage::StrStr(t) if !t.is_ordered() => Some(std::ptr::from_ref(t) as usize),
+            MapStorage::I64Str(t) if !t.is_ordered() => Some(std::ptr::from_ref(t) as usize),
+            MapStorage::Bytes(t) if !t.is_ordered() => Some(std::ptr::from_ref(t) as usize),
+            MapStorage::SkeyVal { entries, .. } if !entries.is_ordered() => {
+                Some(std::ptr::from_ref(entries) as usize)
+            }
+            MapStorage::EkeyVal { entries } if !entries.is_ordered() => {
+                Some(std::ptr::from_ref(entries) as usize)
+            }
+            _ => None,
+        }
+    }
+
+    /// Opens a journal for an update of the cell whose map is `cell_map`.
+    ///
+    /// # Safety
+    ///
+    /// `cell_map` is the live map the cell guards, and the cell's lock is held.
+    pub(crate) unsafe fn begin(cell_map: *const GosMap) {
+        // SAFETY: as this function's contract states.
+        let map = unsafe { &*cell_map };
+        let owner = super::map_value_owner(map);
+        // Registered first, so the map's own lock is skipped from here on.
+        crate::c_abi::panic::with_map_journals(|journals| {
+            journals.push(Journal {
+                cell_map: cell_map as usize,
+                cell_table: map.storage.inner.data_ptr() as usize,
+                inner: 0,
+                owner,
+                whole: None,
+                touched: None,
+                records: SPARE_RECORDS.take(),
+            });
+        });
+        let mut guard = map.storage.lock();
+        // The table becomes the map's own, so a write lands where the journal
+        // looks; a table only the cell holds moves without a copy.
+        let own: &mut MapStorage = &mut guard;
+        let (inner, whole) = match table_address(own) {
+            Some(address) => (address, None),
+            None if matches!(&*guard, MapStorage::Empty) => (0, None),
+            None => (0, Some(guard.table().share(owner))),
+        };
+        drop(guard);
+        crate::c_abi::panic::with_map_journals(|journals| {
+            if let Some(journal) = journals.last_mut() {
+                journal.inner = inner;
+                journal.whole = whole;
+            }
+        });
+    }
+
+    /// Whether the table slot at `slot` is that of a map an update journals.
+    pub(crate) fn is_cell_table(slot: usize) -> bool {
+        crate::c_abi::panic::with_map_journals(|journals| {
+            journals.iter().any(|j| j.cell_table == slot)
+        })
+    }
+
+    /// The table at `before`, which an update journals, now lives at `after`.
+    pub(crate) fn moved(before: usize, after: Option<usize>) {
+        crate::c_abi::panic::with_map_journals(|journals| {
+            for journal in journals.iter_mut().filter(|j| j.inner == before) {
+                journal.inner = after.unwrap_or(0);
+            }
+        });
+    }
+
+    /// Closes the journal of the update of `cell_map`: keeps what the update
+    /// wrote when `commit`, and puts the map back as it was otherwise.
+    ///
+    /// A commit also marks shared across goroutines each value the update
+    /// wrote, when it recorded every write key by key, and answers whether it
+    /// did: the rest of the map was marked when the cell was made.
+    ///
+    /// # Safety
+    ///
+    /// `cell_map` is live and the cell's lock is still held, so nothing else
+    /// writes its map.
+    pub(crate) unsafe fn finish(cell_map: *const GosMap, commit: bool) -> bool {
+        // The table the writes landed in, read where the map keeps it now and
+        // while the journal still marks the map as this goroutine's: a write
+        // may have given the map a table of its own since `begin`.
+        let current = if commit {
+            // SAFETY: as this function's contract states.
+            let map = unsafe { &*cell_map };
+            table_address(&map.storage.read())
+        } else {
+            None
+        };
+        let journal = crate::c_abi::panic::with_map_journals(|journals| {
+            let at = journals
+                .iter()
+                .rposition(|j| j.cell_map == cell_map as usize)?;
+            Some(journals.remove(at))
+        });
+        let Some(mut journal) = journal else {
+            return false;
+        };
+        if commit {
+            let table = if journal.whole.is_none() && journal.inner != 0 {
+                current
+            } else {
+                None
+            };
+            let recorded = table.is_some();
+            let mut records = std::mem::take(&mut journal.records);
+            for record in records.drain(..) {
+                if let Some(table) = table {
+                    // SAFETY: `table` is the map's live table, of the records'
+                    // key type, and the cell's lock keeps every other writer out.
+                    unsafe { record.mark_written(table) };
+                }
+                // SAFETY: no record of this journal was undone.
+                unsafe { record.commit() };
+            }
+            SPARE_RECORDS.set(records);
+            if let Some(mut whole) = journal.whole.take() {
+                // SAFETY: the journal had a reference to the whole table.
+                unsafe { whole.release_entries(journal.owner) };
+            }
+            return recorded;
+        }
+        // A hashed table nothing wrote has nothing to put back.
+        if journal.whole.is_none() && journal.inner != 0 && journal.records.is_empty() {
+            return false;
+        }
+        // SAFETY: as this function's contract states.
+        let map = unsafe { &mut *cell_map.cast_mut() };
+        let mut guard = map.storage.lock();
+        guard.unpin();
+        if let Some(whole) = journal.whole.take() {
+            let mut current = std::mem::replace(guard.table(), whole);
+            drop(guard);
+            // SAFETY: the map had a reference to the table it wrote.
+            unsafe { current.release_entries(journal.owner) };
+        } else if journal.inner == 0 && journal.records.is_empty() {
+            // The map was empty when the update began.
+            let mut current = std::mem::replace(guard.table(), MapTable::own(MapStorage::Empty));
+            drop(guard);
+            // SAFETY: the map had a reference to the table it wrote.
+            unsafe { current.release_entries(journal.owner) };
+        } else {
+            REPLAYING.with(|r| r.set(true));
+            // A table the closure's copies still share becomes the map's own
+            // first, so the records go back into the map alone.
+            let own: &mut MapStorage = &mut guard;
+            let address = table_address(own);
+            if let Some(address) = address {
+                for record in journal.records.into_iter().rev() {
+                    // SAFETY: the map's table is of the records' key type, and
+                    // the cell's lock keeps every other writer out.
+                    unsafe { record.undo(address) };
+                }
+            }
+            REPLAYING.with(|r| r.set(false));
+            drop(guard);
+        }
+        let len = map.storage.lock().len();
+        map.len_cache = i64::try_from(len).unwrap_or(i64::MAX);
+        false
+    }
+
+    /// Records the state of `key` in `table` before a write to it, when the
+    /// table is one an update journals and the key was not recorded yet.
+    /// `old` is the value the key holds now.
+    pub(crate) fn record<K, V>(table: &Table<K, V>, key: &K, old: Option<&V>)
+    where
+        K: Hash + Eq + Clone + TableKey + 'static,
+        V: JournalValue,
+    {
+        if REPLAYING.with(Cell::get) {
+            return;
+        }
+        let address = std::ptr::from_ref(table) as usize;
+        crate::c_abi::panic::with_map_journals(|journals| {
+            let Some(journal) = journals
+                .iter_mut()
+                .rev()
+                .find(|j| j.inner != 0 && j.inner == address)
+            else {
+                return;
+            };
+            if !first_write(journal, key) {
+                return;
+            }
+            let owner = journal.owner;
+            journal.records.push(Box::new(KeyRecord::<K, V> {
+                key: key.clone(),
+                // SAFETY: the value is live in the table, of the table's owner
+                // class.
+                old: old.map(|v| unsafe { v.snapshot(owner) }),
+                owner,
+                _table: std::marker::PhantomData,
+            }));
+        });
+    }
+
+    /// The writes an update records before its records are indexed by key;
+    /// most updates write a key or two, which a scan finds faster.
+    const SCANNED_RECORDS: usize = 8;
+
+    /// Whether `key` is written for the first time in the update `journal`
+    /// records, noting it as written.
+    fn first_write<K: Hash + Eq + Clone + 'static>(journal: &mut Journal, key: &K) -> bool {
+        if let Some(touched) = journal.touched.as_mut() {
+            return touched
+                .downcast_mut::<std::collections::HashSet<K>>()
+                .is_some_and(|touched| touched.insert(key.clone()));
+        }
+        if journal
+            .records
+            .iter()
+            .any(|record| record.key().downcast_ref::<K>() == Some(key))
+        {
+            return false;
+        }
+        if journal.records.len() >= SCANNED_RECORDS {
+            let mut touched: std::collections::HashSet<K> = journal
+                .records
+                .iter()
+                .filter_map(|record| record.key().downcast_ref::<K>().cloned())
+                .collect();
+            touched.insert(key.clone());
+            journal.touched = Some(Box::new(touched));
+        }
+        true
+    }
+
+    /// Whether the maps `a` and `b` hold one hashed table: a copy of a map
+    /// shares its table until one of the two writes.
+    ///
+    /// # Safety
+    ///
+    /// `a` and `b` are live maps.
+    pub(crate) unsafe fn same_table(a: *const GosMap, b: *const GosMap) -> bool {
+        // SAFETY: as this function's contract states.
+        let (a, b) = unsafe { (&*a, &*b) };
+        let first = table_address(&a.storage.read());
+        first.is_some() && first == table_address(&b.storage.read())
+    }
+
+    /// Whether `storage` is the table of a map an update journals.
+    pub(super) fn covers(storage: &MapStorage) -> bool {
+        let Some(address) = table_address(storage) else {
+            return false;
+        };
+        crate::c_abi::panic::with_map_journals(|journals| {
+            journals.iter().any(|j| j.inner == address)
+        })
+    }
+
+    /// Records every key of `storage` before a write that replaces them all.
+    pub(super) fn record_all(storage: &MapStorage) {
+        if !active() {
+            return;
+        }
+        fn each<K, V>(table: &Table<K, V>)
+        where
+            K: Hash + Eq + Clone + TableKey + 'static,
+            V: JournalValue,
+        {
+            for (k, v) in table {
+                record(table, k, Some(v));
+            }
+        }
+        match storage {
+            MapStorage::I64I64(t) => each(t),
+            MapStorage::StrI64(t) => each(t),
+            MapStorage::StrStr(t) | MapStorage::Bytes(t) => each(t),
+            MapStorage::I64Str(t) => each(t),
+            MapStorage::SkeyVal { entries, .. } => each(entries),
+            MapStorage::EkeyVal { entries } => each(entries),
+            MapStorage::Empty => {}
+        }
     }
 }

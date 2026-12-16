@@ -92,6 +92,11 @@ pub const VM_NATIVE_EXEMPT: &[(&str, &str)] = &[
          boxed-payload carrier to unpack",
     ),
     (
+        "gos_rt_carrier_payload_own",
+        "the VM holds an `Option` / `Result` payload as a `Value` the `&mut` binding \
+         writes through, with no payload word to make unique",
+    ),
+    (
         "gos_rt_chan_*",
         "the VM implements channels as its `channel` builtins and their send and \
          receive methods, parking a blocked goroutine in its own scheduler",
@@ -595,8 +600,8 @@ pub const VM_NATIVE_EXEMPT: &[(&str, &str)] = &[
     ),
     (
         "gos_rt_sync_*",
-        "the VM implements `sync::Map` and the shared vector handles in \
-         `stdlib_builtins/sync.rs` and `stdlib_builtins/mutex_cell.rs`",
+        "the VM implements the shared vector handles in `stdlib_builtins/sync.rs` and \
+         `stdlib_builtins/mutex_cell.rs`",
     ),
     (
         "gos_rt_tcp_*",

@@ -1873,6 +1873,283 @@ fn copy_chain(sources: &[Option<Local>], local: Local) -> impl Iterator<Item = L
     })
 }
 
+/// Turns into a no-op each release in `body`'s landing-pad code of a local
+/// that some path through the pad already gave back, with no assignment
+/// between: the passes that give back a pad's values place their releases
+/// separately, and a value is given back once.
+pub(crate) fn drop_repeated_pad_releases(body: &mut Body) {
+    use std::collections::HashSet;
+    let Some(pads) = crate::lower::builder::unwind::UnwindPads::of(body) else {
+        return;
+    };
+    let n = body.blocks.len();
+    let in_pad: Vec<bool> = body
+        .blocks
+        .iter()
+        .map(|b| pads.pad_code.contains(&b.id))
+        .collect();
+    let released_by = |stmt: &Statement| -> Option<Local> {
+        match &stmt.kind {
+            StatementKind::Assign {
+                rvalue: Rvalue::CallIntrinsic { name, args },
+                ..
+            } if crate::uniqueness::is_release_intrinsic(name) => match args.first() {
+                Some(Operand::Copy(place)) if place.projection.is_empty() => Some(place.local),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let assigned_by = |stmt: &Statement| -> Option<Local> {
+        match &stmt.kind {
+            StatementKind::Assign { place, rvalue }
+                if place.projection.is_empty()
+                    && !matches!(rvalue, Rvalue::Use(Operand::Const(_))) =>
+            {
+                Some(place.local)
+            }
+            _ => None,
+        }
+    };
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for bi in (0..n).filter(|&bi| in_pad[bi]) {
+        for succ in terminator_successors(&body.blocks[bi].terminator) {
+            let si = succ.0 as usize;
+            if si < n && in_pad[si] {
+                preds[si].push(bi);
+            }
+        }
+    }
+    // Locals some path has given back since it last assigned them.
+    let mut out: Vec<HashSet<Local>> = vec![HashSet::new(); n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..n).filter(|&bi| in_pad[bi]) {
+            let mut given: HashSet<Local> = preds[bi]
+                .iter()
+                .flat_map(|&p| out[p].iter().copied())
+                .collect();
+            for stmt in &body.blocks[bi].stmts {
+                if let Some(local) = released_by(stmt) {
+                    given.insert(local);
+                } else if let Some(local) = assigned_by(stmt) {
+                    given.remove(&local);
+                }
+            }
+            if let Terminator::Call { destination, .. } = &body.blocks[bi].terminator
+                && destination.projection.is_empty()
+            {
+                given.remove(&destination.local);
+            }
+            if out[bi] != given {
+                out[bi] = given;
+                changed = true;
+            }
+        }
+    }
+    for bi in (0..n).filter(|&bi| in_pad[bi]) {
+        let mut given: HashSet<Local> = preds[bi]
+            .iter()
+            .flat_map(|&p| out[p].iter().copied())
+            .collect();
+        for stmt in &mut body.blocks[bi].stmts {
+            if let Some(local) = released_by(stmt) {
+                if !given.insert(local) {
+                    stmt.kind = StatementKind::Nop;
+                }
+            } else if let Some(local) = assigned_by(stmt) {
+                given.remove(&local);
+            }
+        }
+    }
+}
+
+/// The landing-pad temporaries each `Resume` block of `body` holds, by block:
+/// those some path through the pad's code assigns and none gives back since,
+/// by a release already made (a statement) or placed (`gaps`, `field_gaps`).
+/// A path that never assigns one leaves it null, which a release ignores; a
+/// path that gave one back already rules out a second release.
+fn pad_owned_at_resume(
+    body: &Body,
+    pad_code: &std::collections::HashSet<crate::ir::BlockId>,
+    pad_only: &std::collections::HashSet<Local>,
+    gaps: &[Vec<Vec<(bool, Local)>>],
+    field_gaps: &[Vec<Vec<FieldGap>>],
+) -> Vec<(usize, std::collections::HashSet<Local>)> {
+    use std::collections::HashSet;
+    /// Held and given-back temporaries on some path to a point.
+    #[derive(Clone, Default, PartialEq)]
+    struct State {
+        held: HashSet<Local>,
+        given_back: HashSet<Local>,
+    }
+    let n = body.blocks.len();
+    let in_pad = |bi: usize| pad_code.contains(&body.blocks[bi].id);
+    let released_at = |bi: usize, at: usize| -> Vec<Local> {
+        let mut out: Vec<Local> = gaps[bi][at]
+            .iter()
+            .filter(|(is_retain, _)| !is_retain)
+            .map(|(_, local)| *local)
+            .collect();
+        out.extend(
+            field_gaps[bi][at]
+                .iter()
+                .filter(|(is_retain, ..)| !is_retain)
+                .map(|(_, local, ..)| *local),
+        );
+        out
+    };
+    let give_back = |state: &mut State, local: Local| {
+        if state.held.remove(&local) {
+            state.given_back.insert(local);
+        }
+    };
+    let transfer = |bi: usize, mut state: State| -> State {
+        let block = &body.blocks[bi];
+        for (si, stmt) in block.stmts.iter().enumerate() {
+            for local in released_at(bi, si) {
+                give_back(&mut state, local);
+            }
+            if let StatementKind::Assign { place, rvalue } = &stmt.kind {
+                if let Rvalue::CallIntrinsic { name, args } = rvalue
+                    && crate::uniqueness::is_release_intrinsic(name)
+                    && let Some(Operand::Copy(released)) = args.first()
+                {
+                    give_back(&mut state, released.local);
+                } else if place.projection.is_empty() && pad_only.contains(&place.local) {
+                    // A constant (the null a release leaves) holds nothing.
+                    if matches!(rvalue, Rvalue::Use(Operand::Const(_))) {
+                        state.held.remove(&place.local);
+                    } else {
+                        state.held.insert(place.local);
+                    }
+                }
+            }
+        }
+        for local in released_at(bi, block.stmts.len()) {
+            give_back(&mut state, local);
+        }
+        if let Terminator::Call { destination, .. } = &block.terminator
+            && destination.projection.is_empty()
+            && pad_only.contains(&destination.local)
+        {
+            state.held.insert(destination.local);
+        }
+        state
+    };
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (bi, block) in body.blocks.iter().enumerate() {
+        if !in_pad(bi) {
+            continue;
+        }
+        for succ in terminator_successors(&block.terminator) {
+            let si = succ.0 as usize;
+            if si < n && in_pad(si) {
+                preds[si].push(bi);
+            }
+        }
+    }
+    let mut out: Vec<State> = vec![State::default(); n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..n).filter(|&bi| in_pad(bi)) {
+            let mut start = State::default();
+            for &p in &preds[bi] {
+                start.held.extend(out[p].held.iter().copied());
+                start.given_back.extend(out[p].given_back.iter().copied());
+            }
+            let end = transfer(bi, start);
+            if out[bi] != end {
+                out[bi] = end;
+                changed = true;
+            }
+        }
+    }
+    (0..n)
+        .filter(|&bi| in_pad(bi) && matches!(body.blocks[bi].terminator, Terminator::Resume))
+        .map(|bi| {
+            let state = &out[bi];
+            let held: HashSet<Local> = state.held.difference(&state.given_back).copied().collect();
+            (bi, held)
+        })
+        .filter(|(_, held)| !held.is_empty())
+        .collect()
+}
+
+/// The blocks a terminator continues in.
+fn terminator_successors(terminator: &Terminator) -> Vec<crate::ir::BlockId> {
+    match terminator {
+        Terminator::Goto { target } | Terminator::Drop { target, .. } => vec![*target],
+        Terminator::SwitchInt { arms, default, .. } => arms
+            .iter()
+            .map(|(_, block)| *block)
+            .chain(std::iter::once(*default))
+            .collect(),
+        Terminator::Call { target, .. } => target.iter().copied().collect(),
+        Terminator::Assert { target, .. } => vec![*target],
+        Terminator::Return
+        | Terminator::Resume
+        | Terminator::Unreachable
+        | Terminator::Panic { .. } => Vec::new(),
+    }
+}
+
+/// The locals only a body's landing-pad code names: the values a pending
+/// deferred expression makes while a fault unwinds the frame.
+fn pad_only_locals(body: &Body) -> std::collections::HashSet<Local> {
+    let Some(pads) = crate::lower::builder::unwind::UnwindPads::of(body) else {
+        return std::collections::HashSet::new();
+    };
+    let mut outside = std::collections::HashSet::new();
+    for block in body
+        .blocks
+        .iter()
+        .filter(|b| !pads.pad_code.contains(&b.id))
+    {
+        for stmt in &block.stmts {
+            outside.extend(crate::lower::builder::unwind::statement_locals(stmt));
+        }
+        outside.extend(terminator_mentions(&block.terminator));
+    }
+    pads.pad_locals(body)
+        .into_iter()
+        .filter(|local| !outside.contains(local))
+        .collect()
+}
+
+/// The locals a terminator names.
+fn terminator_mentions(terminator: &Terminator) -> Vec<Local> {
+    let mut out = Vec::new();
+    let mut operand = |op: &Operand| {
+        if let Operand::Copy(place) = op {
+            out.push(place.local);
+        }
+    };
+    match terminator {
+        Terminator::SwitchInt { discriminant, .. } => operand(discriminant),
+        Terminator::Call {
+            callee,
+            args,
+            destination,
+            ..
+        } => {
+            operand(callee);
+            args.iter().for_each(&mut operand);
+            out.push(destination.local);
+        }
+        Terminator::Assert { cond, .. } => operand(cond),
+        Terminator::Drop { place, .. } => out.push(place.local),
+        Terminator::Goto { .. }
+        | Terminator::Return
+        | Terminator::Resume
+        | Terminator::Unreachable
+        | Terminator::Panic { .. } => {}
+    }
+    out
+}
+
 /// `callees` names the user functions' `&mut` parameters: MIR hands a whole
 /// aggregate local to one as the bare local, so the argument is a write of
 /// it only by the callee's signature.
@@ -2127,6 +2404,7 @@ pub(crate) fn insert_rc_releases(
     // `gos_rt_result_new` payload mints this pass may still owe, decided once
     // the release schedule is known.
     let mut carrier_vec_sites: Vec<(usize, usize, Local)> = Vec::new();
+    let kept_carriers = bare_copies(body);
     // Retains to emit at the end of a block (just before a consuming
     // terminator call), `(block, local)`.
     let mut terminator_retains: Vec<(usize, Local)> = Vec::new();
@@ -2387,7 +2665,7 @@ pub(crate) fn insert_rc_releases(
             } = &block.terminator
                 && is_consuming_call(name)
             {
-                for arg in args.iter().skip(1) {
+                for arg in args.iter().skip(first_consumed_arg(name)) {
                     mark_stored(arg, &mut stored_into_aggregate);
                 }
             }
@@ -2939,7 +3217,10 @@ pub(crate) fn insert_rc_releases(
                         // one of its own exactly as returning the parameter
                         // whole does.
                         let parameter = (1..=arity).contains(&(l.0 as usize));
-                        if vec_released.contains(&l.0) || parameter {
+                        if vec_released.contains(&l.0)
+                            || parameter
+                            || lent_by_kept_carrier(body, &kept_carriers, arity, l)
+                        {
                             retain_sites.push((block_idx, stmt_idx, l, 1));
                         } else {
                             // This pass schedules releases of its own, and a
@@ -2984,7 +3265,7 @@ pub(crate) fn insert_rc_releases(
             // in place) - only the value argument(s) (arg1..) are consumed and
             // gain a stored reference. Retaining the receiver too (now that it
             // is RC-managed) would over-retain it and leak it.
-            for (arg_idx, arg) in args.iter().enumerate().skip(1) {
+            for (arg_idx, arg) in args.iter().enumerate().skip(first_consumed_arg(name)) {
                 // Vec elements pushed into a Vec are handled by the dedicated
                 // `insert_drops_at_returns` block below. Letting this generic
                 // consuming-call path retain them too leaves the inner Vec at
@@ -5251,6 +5532,12 @@ pub(crate) fn insert_rc_releases(
     }
 
     let releasable_set: std::collections::HashSet<u32> = releasable.iter().map(|l| l.0).collect();
+    // A landing pad ends in `Resume`, not a return: the values its own code
+    // made are given back there, as a return gives back the body's.
+    let pad_only = pad_only_locals(body);
+    let pad_code = crate::lower::builder::unwind::UnwindPads::of(body)
+        .map(|pads| pads.pad_code)
+        .unwrap_or_default();
     let overwrite_releasable: std::collections::HashSet<u32> = releasable_set
         .iter()
         .copied()
@@ -5982,13 +6269,9 @@ pub(crate) fn insert_rc_releases(
                 .chain(param_agg_locals.iter())
                 .chain(borrow_copy_agg_locals.iter())
             {
+                let local = Local(u32::try_from(*li).unwrap_or(0));
                 for (f, w) in fields {
-                    field_gaps[bi][len].push((
-                        false,
-                        Local(u32::try_from(*li).unwrap_or(0)),
-                        f.clone(),
-                        *w,
-                    ));
+                    field_gaps[bi][len].push((false, local, f.clone(), *w));
                 }
             }
         }
@@ -6083,6 +6366,31 @@ pub(crate) fn insert_rc_releases(
     for (li, fields) in param_agg_locals.iter().filter(|_| has_entry_gap) {
         for (f, w) in fields {
             field_gaps[0][0].push((true, Local(u32::try_from(*li).unwrap_or(0)), f.clone(), *w));
+        }
+    }
+
+    // A landing pad ends in `Resume`, not a return: the values its own code
+    // made, which nothing in the pad gives back, are given back there, as a
+    // return gives back the body's. Decided once every other release is
+    // placed, so none is given back twice.
+    if !pad_only.is_empty() {
+        let still_owned = pad_owned_at_resume(body, &pad_code, &pad_only, &gaps, &field_gaps);
+        for (bi, owned) in still_owned {
+            let len = body.blocks[bi].stmts.len();
+            for &local in &releasable {
+                if owned.contains(&local) {
+                    gaps[bi][len].push((false, local));
+                }
+            }
+            for (li, fields) in agg_locals.iter().chain(borrow_copy_agg_locals.iter()) {
+                let local = Local(u32::try_from(*li).unwrap_or(0));
+                if !owned.contains(&local) {
+                    continue;
+                }
+                for (f, w) in fields {
+                    field_gaps[bi][len].push((false, local, f.clone(), *w));
+                }
+            }
         }
     }
 
@@ -6336,9 +6644,9 @@ fn mints_owned_node(name: &str) -> bool {
             | "gos_rt_ctx_with_cancel"
             | "gos_rt_ctx_with_timeout"
             | "gos_rt_rwlock_new"
-            | "gos_rt_sync_map_new"
             | "gos_rt_mutex_cell_new"
             | "gos_rt_mutex_cell_box_new"
+            | "gos_rt_rwlock_box_new"
             | "gos_rt_runtime_guard_new"
             | "gos_rt_runtime_guard_new_owned"
             | "gos_rt_drop_box_new"
@@ -6530,4 +6838,35 @@ fn walks_a_cursor(root: usize, view: &[bool], copy_edges: &[(usize, usize)]) -> 
         }
     }
     false
+}
+
+/// Whether `payload` is read out of a carrier that keeps its own share of it:
+/// a parameter, or a carrier copied to or from another binding, whose read is
+/// not a move (see `bare_copies`). The carrier still frees the payload, so a
+/// new holder needs its own reference.
+fn lent_by_kept_carrier(body: &Body, kept: &BareCopies, arity: usize, payload: Local) -> bool {
+    body.blocks.iter().flat_map(|b| &b.stmts).any(|stmt| {
+        let StatementKind::Assign {
+            place,
+            rvalue: Rvalue::CallIntrinsic { name, args },
+        } = &stmt.kind
+        else {
+            return false;
+        };
+        if place.local != payload
+            || !place.projection.is_empty()
+            || *name != "gos_rt_result_payload"
+        {
+            return false;
+        }
+        let Some(Operand::Copy(carrier)) = args.first() else {
+            return false;
+        };
+        let c = carrier.local.0 as usize;
+        carrier.projection.is_empty()
+            && ((1..=arity).contains(&c)
+                || kept.sourced.get(c).copied().unwrap_or(false)
+                || kept.target.get(c).copied().unwrap_or(false)
+                || kept.extracted_twice.get(c).copied().unwrap_or(false))
+    })
 }

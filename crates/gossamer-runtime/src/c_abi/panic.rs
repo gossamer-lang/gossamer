@@ -52,6 +52,15 @@ struct FaultState {
     /// The cleanups released on this goroutine and not yet run, oldest
     /// first.
     cleanups: std::collections::VecDeque<Cleanup>,
+    /// Whether a panic raised here records its call stack, for a server
+    /// whose `on_panic` hook shows it.
+    keeps_trace: bool,
+    /// The call stack of the last panic raised here while `keeps_trace`
+    /// held, read where the stack still stood.
+    trace: Option<String>,
+    /// The undo journals of the `MutexCell` updates running here, innermost
+    /// last.
+    map_journals: Vec<super::map::journal::Journal>,
 }
 
 /// Runs `f` on the running goroutine's [`FaultState`], creating it first.
@@ -148,6 +157,39 @@ pub(crate) fn take_last_goroutine_panic() -> Option<String> {
 /// failure and the join handle still delivers the message.
 pub(crate) fn peek_last_goroutine_panic() -> Option<String> {
     with_fault_state(|state| state.last_panic.clone())
+}
+
+/// Makes every later panic raised on the running goroutine record its call
+/// stack for [`take_fault_trace`].
+pub fn keep_fault_traces() {
+    with_fault_state(|state| state.keeps_trace = true);
+}
+
+/// Whether the running goroutine has a `MutexCell` update's undo journal
+/// open.
+#[inline]
+pub(crate) fn has_map_journals() -> bool {
+    let word = gossamer_coro::local_word();
+    // SAFETY: a nonzero local word is the running goroutine's live
+    // `Box<FaultState>` (see `with_fault_state`), read and not borrowed on.
+    word != 0 && unsafe { !(*(word as *const FaultState)).map_journals.is_empty() }
+}
+
+/// Runs `f` on the undo journals of the running goroutine's `MutexCell`
+/// updates. `f` runs no Gossamer code.
+pub(crate) fn with_map_journals<R>(
+    f: impl FnOnce(&mut Vec<super::map::journal::Journal>) -> R,
+) -> R {
+    with_fault_state(|state| f(&mut state.map_journals))
+}
+
+/// Takes the call stack recorded by the running goroutine's last panic, in
+/// the form [`backtrace_text`] returns.
+pub fn take_fault_trace() -> Option<String> {
+    if gossamer_coro::local_word() == 0 {
+        return None;
+    }
+    with_fault_state(|state| state.trace.take())
 }
 
 /// The report line a panic a deferred expression raised while another
@@ -724,10 +766,15 @@ pub unsafe extern "C" fn gos_rt_runtime_backtrace_at(
 /// as a Rust string.
 #[must_use]
 pub fn backtrace_text() -> String {
-    let trace = fault_trace();
+    trace_lines(&fault_trace())
+}
+
+/// `trace`, a rendered call stack, as one `at function (file:line:column)`
+/// line per frame with each file reduced to its name.
+pub fn trace_lines(trace: &str) -> String {
     let frames = trace
         .strip_prefix(crate::sigquit::PANIC_TRACE_HEADER)
-        .unwrap_or(&trace);
+        .unwrap_or(trace);
     let mut out = String::with_capacity(frames.len());
     for line in frames.lines() {
         out.push_str(&frame_with_file_name(line.trim_start()));
@@ -758,6 +805,10 @@ fn raise_with_trace(code: &str, prefix: &str, text: String, trace: Option<String
     let text = text.trim_end_matches('\n').to_string();
     install_silent_gos_hook();
     let nested = record_raise(&text);
+    if !nested && with_fault_state(|state| state.keeps_trace) {
+        let frames = trace_lines(&trace.clone().unwrap_or_else(fault_trace));
+        with_fault_state(|state| state.trace = Some(frames));
+    }
     // A frame's deferred expressions run before its main-thread fault is
     // reported, so the fault unwinds to `gos_rt_call_main` like a deferred
     // one; the report, the hook, and the exit happen there.

@@ -365,13 +365,17 @@ impl<'a> Builder<'a> {
                     self.emit_writer_call("gos_rt_json_writer_str", vec![writer, name_local], span);
                 }
                 1 => {
-                    let payload = self.read_enum_payload(local, payload_tys[0], offsets[0], span);
+                    let in_node = self.declared_inline_payload(&payload_tys, 0);
+                    let payload =
+                        self.read_enum_payload(local, payload_tys[0], offsets[0], in_node, span);
                     self.stream_json_member(writer, payload, payload_tys[0], span);
                 }
                 _ => {
                     self.emit_writer_call("gos_rt_json_writer_begin_array", vec![writer], span);
                     for (i, payload_ty) in payload_tys.iter().enumerate() {
-                        let payload = self.read_enum_payload(local, *payload_ty, offsets[i], span);
+                        let in_node = self.declared_inline_payload(&payload_tys, i);
+                        let payload =
+                            self.read_enum_payload(local, *payload_ty, offsets[i], in_node, span);
                         self.stream_json_member(writer, payload, *payload_ty, span);
                     }
                     self.emit_writer_call("gos_rt_json_writer_end_array", vec![writer], span);
@@ -382,8 +386,16 @@ impl<'a> Builder<'a> {
         self.set_current(join);
     }
 
-    /// Reads one payload word of a heap enum value at its byte offset.
-    fn read_enum_payload(&mut self, enum_local: Local, ty: Ty, offset: i64, span: Span) -> Local {
+    /// Reads one payload of a heap enum value at its byte offset; `in_node`
+    /// says the payload is a struct stored in the node.
+    fn read_enum_payload(
+        &mut self,
+        enum_local: Local,
+        ty: Ty,
+        offset: i64,
+        in_node: bool,
+        span: Span,
+    ) -> Local {
         let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
         let off_local = self.fresh(i64_ty);
         self.emit_assign(
@@ -392,6 +404,10 @@ impl<'a> Builder<'a> {
             span,
         );
         let payload = self.fresh(ty);
+        if in_node {
+            self.copy_inline_payload(payload, enum_local, off_local, span);
+            return payload;
+        }
         self.emit_assign(
             Place::local(payload),
             Rvalue::CallIntrinsic {

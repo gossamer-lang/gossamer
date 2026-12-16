@@ -1016,8 +1016,19 @@ impl<'a> Builder<'a> {
             "__gos_mutex_cell_box_get" => "gos_rt_mutex_cell_box_get",
             "__gos_mutex_cell_box_set" => "gos_rt_mutex_cell_box_set",
             "__gos_mutex_cell_box_lock" => "gos_rt_mutex_cell_box_lock",
+            "__gos_mutex_cell_box_lock_read" => "gos_rt_mutex_cell_box_lock_read",
             "__gos_mutex_cell_box_store_unlock" => "gos_rt_mutex_cell_box_store_unlock",
             "__gos_mutex_cell_box_unlock" => "gos_rt_mutex_cell_box_unlock",
+            "__gos_mutex_cell_box_commit_unlock" => "gos_rt_mutex_cell_box_commit_unlock",
+            "__gos_rwlock_box_new" => "gos_rt_rwlock_box_new",
+            "__gos_rwlock_box_get" => "gos_rt_rwlock_box_get",
+            "__gos_rwlock_box_set" => "gos_rt_rwlock_box_set",
+            "__gos_rwlock_box_read_lock" => "gos_rt_rwlock_box_read_lock",
+            "__gos_rwlock_box_read_unlock" => "gos_rt_rwlock_box_read_unlock",
+            "__gos_rwlock_box_write_lock" => "gos_rt_rwlock_box_write_lock",
+            "__gos_rwlock_box_store_unlock" => "gos_rt_rwlock_box_store_unlock",
+            "__gos_rwlock_box_write_unlock" => "gos_rt_rwlock_box_write_unlock",
+            "__gos_rwlock_box_commit_unlock" => "gos_rt_rwlock_box_commit_unlock",
             _ => return None,
         })
     }
@@ -1038,6 +1049,13 @@ impl<'a> Builder<'a> {
             return None;
         };
         let joined = Self::stdlib_free_path(segments);
+        // The closure of an update gets the cell's value itself, so the
+        // argument is passed without a copy.
+        if joined == "__gos_mutex_cell_box_lent"
+            && let [value] = args
+        {
+            return self.lower_expr(value);
+        }
         // `runtime::Guard::new(f)`: the guard keeps the closure until its
         // cleanup runs, so it crosses as the `Fn()` environment the runtime
         // calls, one that captures nothing included.
@@ -1081,10 +1099,13 @@ impl<'a> Builder<'a> {
         if Self::is_drop_box_call(joined.as_str()) {
             return self.lower_drop_box_call(joined.as_str(), args, result_ty, span);
         }
-        // A `MutexCell` of a value wider than a word, which HIR lowering spells
-        // through these leaves with the value boxed in a one-element `Vec`.
-        // Each answers the type the call has, and a handle or a boxed value
-        // it answers is a share the caller owns.
+        // A `MutexCell` or `RwLock` of a value wider than a word, which HIR
+        // lowering spells through these leaves with the value boxed in a
+        // one-element `Vec`. Each returns the type the call has. A handle or a
+        // boxed value from `new` or `get` belongs to the caller; the box a
+        // lock call returns is the lock's own (`returns_borrowed_pointer`), so
+        // its binding is that box, not a copy that would share the guarded
+        // value and make the closure's first write copy it.
         if let Some(symbol) = Self::mutex_cell_box_symbol(joined.as_str()) {
             let mut operands = Vec::with_capacity(args.len());
             for arg in args {
@@ -1105,6 +1126,11 @@ impl<'a> Builder<'a> {
                 "gos_rt_mutex_cell_box_new"
                     | "gos_rt_mutex_cell_box_get"
                     | "gos_rt_mutex_cell_box_lock"
+                    | "gos_rt_mutex_cell_box_lock_read"
+                    | "gos_rt_rwlock_box_new"
+                    | "gos_rt_rwlock_box_get"
+                    | "gos_rt_rwlock_box_read_lock"
+                    | "gos_rt_rwlock_box_write_lock"
             ) {
                 self.fresh_results.insert(dest);
             }
@@ -2409,22 +2435,6 @@ impl<'a> Builder<'a> {
         _args: &[HirExpr],
     ) -> Option<(&'static str, gossamer_types::Ty)> {
         Some(match joined {
-            "sync::Map::new" => ("gos_rt_sync_map_new", self.sync_handle_ty(34)),
-            "sync::Map::insert" => ("gos_rt_sync_map_set", self.tcx.unit()),
-            "sync::Map::remove" => ("gos_rt_sync_map_delete", self.tcx.unit()),
-            "sync::Map::get" => ("gos_rt_sync_map_get", self.option_string_adt_ty()),
-            "sync::Map::len" => (
-                "gos_rt_sync_map_len",
-                self.tcx.int_ty(gossamer_types::IntTy::I64),
-            ),
-            "sync::Map::contains_key" => ("gos_rt_sync_map_contains", self.tcx.bool_ty()),
-            "sync::Map::keys" => {
-                let str_ty = self.tcx.string_ty();
-                (
-                    "gos_rt_sync_map_keys",
-                    self.tcx.intern(gossamer_types::TyKind::Vec(str_ty)),
-                )
-            }
             // Qualified-atomic free-call spellings route to the existing
             // AtomicI64 shims (the method form already lowered).
             "sync::AtomicI64::new" | "AtomicI64::new" => {
@@ -3192,7 +3202,6 @@ impl<'a> Builder<'a> {
             "gos_rt_bheap_min_new_i64" | "gos_rt_bheap_min_from_vec_i64" => {
                 Some("collections::MinHeap")
             }
-            "gos_rt_sync_map_new" => Some("sync::Map"),
             "gos_rt_math_rng_new" => Some("math::rand::Rng"),
             "gos_rt_once_new" => Some("sync::Once"),
             "gos_rt_rwlock_new" => Some("sync::RwLock"),

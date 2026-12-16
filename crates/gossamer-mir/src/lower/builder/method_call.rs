@@ -875,7 +875,7 @@ impl<'a> Builder<'a> {
         // address of the actual place. Lowering `items[index]` as an ordinary
         // expression creates a value copy, so mutations would disappear and
         // native calls could use the wrong ABI.
-        let user_receiver_ref_ty = owner
+        let declared_receiver = owner
             .map(|owner| owner.name.clone())
             .or_else(|| self.struct_name_of(receiver_ty))
             // An enum is not in the struct index, so its impl is reached
@@ -889,7 +889,8 @@ impl<'a> Builder<'a> {
                 self.impl_method_receivers
                     .get(&format!("{name}::{}", method.name))
                     .copied()
-            })
+            });
+        let user_receiver_ref_ty = declared_receiver
             .filter(|declared| matches!(self.tcx.kind_of(*declared), TyKind::Ref { .. }))
             // A shared receiver is borrowed only where the value and the
             // address differ, which is a scalar. Everything else - an enum, a
@@ -1014,7 +1015,36 @@ impl<'a> Builder<'a> {
                 receiver_ref
             }
         } else {
-            self.lower_expr(receiver)?
+            let local = self.lower_expr(receiver)?;
+            // A method taking `self` by value reads the value a `&mut` of a
+            // slot-addressed type (a payload enum, a scalar) names, not the
+            // slot's address.
+            match self.tcx.kind_of(self.locals[local.0 as usize].ty) {
+                TyKind::Ref {
+                    mutability: gossamer_types::Mutbl::Mut,
+                    inner,
+                } if declared_receiver.is_some_and(|declared| {
+                    !matches!(self.tcx.kind_of(declared), TyKind::Ref { .. })
+                }) && (self.tcx.mut_ref_names_variable(*inner)
+                    || matches!(
+                        self.tcx.kind_of(*inner),
+                        TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
+                    )) =>
+                {
+                    let inner = *inner;
+                    let value = self.fresh(inner);
+                    self.emit_assign(
+                        Place::local(value),
+                        Rvalue::Use(Operand::Copy(Place {
+                            local,
+                            projection: vec![crate::ir::Projection::Deref],
+                        })),
+                        span,
+                    );
+                    value
+                }
+                _ => local,
+            }
         };
         // `contains` / `index_of` / `count_of` over an element type the
         // flat-slot search shims cannot compare: scan with the language's own

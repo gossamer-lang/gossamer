@@ -345,6 +345,11 @@ impl TypeChecker<'_> {
         };
         let mut cur = starting;
         loop {
+            // A `Frozen` value walks the sequence or map it shares, in place.
+            if let Some(payload) = self.tcx.frozen_payload(cur) {
+                cur = self.infer.resolve(self.tcx, payload);
+                continue;
+            }
             match self.tcx.kind_of(cur).clone() {
                 TyKind::Ref { inner, mutability } => {
                     // Resolve the referent first: a `&mut` to a container
@@ -1152,14 +1157,9 @@ impl TypeChecker<'_> {
         }
     }
 
-    pub(super) fn check_closure(
-        &mut self,
-        params: &[ClosureParam],
-        ret: Option<&AstType>,
-        body: &Expr,
-        expected: Expectation,
-    ) -> Ty {
-        let runs_in_place = std::mem::take(&mut self.closure_run) == super::ClosureRun::InPlace;
+    /// The names of the enclosing scopes that hold a reference, but those the
+    /// closure's own parameters rebind.
+    fn closure_outer_references(&mut self, params: &[ClosureParam]) -> HashSet<String> {
         let mut outer_references: HashSet<String> = self
             .scopes
             .iter()
@@ -1176,6 +1176,18 @@ impl TypeChecker<'_> {
                 outer_references.remove(&name);
             }
         }
+        outer_references
+    }
+
+    pub(super) fn check_closure(
+        &mut self,
+        params: &[ClosureParam],
+        ret: Option<&AstType>,
+        body: &Expr,
+        expected: Expectation,
+    ) -> Ty {
+        let runs_in_place = std::mem::take(&mut self.closure_run) == super::ClosureRun::InPlace;
+        let outer_references = self.closure_outer_references(params);
         self.push_scope();
         // When the call site expects a function of a known shape (e.g. a
         // `Vec<T>` comparator pins `Fn(T, T) -> _`), unify each unannotated
@@ -1197,6 +1209,7 @@ impl TypeChecker<'_> {
         } else {
             None
         };
+        let takes_handler = handler_input.is_some();
         let expected_inputs: Option<Vec<Ty>> = match handler_input {
             Some(inputs) => Some(inputs),
             None => expected_target.and_then(|t| match self.tcx.kind(t) {
@@ -1229,11 +1242,26 @@ impl TypeChecker<'_> {
                 ty
             })
             .collect();
-        let output = match ret {
-            Some(ty) => self.type_from_ast(ty),
-            None => self.fresh(),
+        // A closure passed where a function of a known result is taken
+        // answers that result, so a `?` in its body converts to it.
+        let expected_output = if takes_handler {
+            None
+        } else {
+            expected_target.and_then(|t| match self.tcx.kind(t) {
+                Some(TyKind::FnPtr(sig) | TyKind::FnTrait(sig))
+                    if sig.inputs.len() == params.len() =>
+                {
+                    Some(sig.output)
+                }
+                _ => None,
+            })
         };
-        let body_expected = if ret.is_some() {
+        let output = match (ret, expected_output) {
+            (Some(ty), _) => self.type_from_ast(ty),
+            (None, Some(want)) => want,
+            (None, None) => self.fresh(),
+        };
+        let body_expected = if ret.is_some() || expected_output.is_some() {
             Expectation::HasType(output)
         } else {
             Expectation::None

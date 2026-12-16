@@ -80,6 +80,13 @@ pub(crate) fn deref_carrier_reads(body: &mut Body, tcx: &TyCtxt) {
                 continue;
             };
             match rvalue {
+                // These read the words at an address, which a reference to a
+                // carrier is: `[disc, payload]`.
+                Rvalue::CallIntrinsic { name, .. }
+                    if matches!(
+                        *name,
+                        "gos_enum_slot_ptr" | "gos_enum_word_addr" | "gos_enum_load"
+                    ) => {}
                 Rvalue::CallIntrinsic { args, .. } => args.iter_mut().for_each(&mut deref),
                 Rvalue::Use(operand) => deref(operand),
                 Rvalue::BinaryOp { lhs, rhs, .. } => {

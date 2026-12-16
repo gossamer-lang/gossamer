@@ -44,6 +44,8 @@ pub(super) struct UnwindLowering {
     written_on_entry: HashMap<BlockId, Vec<Local>>,
     /// The Cranelift blocks a pad's code was lowered into.
     pad_blocks: HashSet<ir::Block>,
+    /// The Cranelift blocks lowered from blocks whose calls need no pad.
+    quiet_blocks: HashSet<ir::Block>,
     ptr_ty: ir::Type,
 }
 
@@ -52,6 +54,7 @@ pub(crate) struct UnwindRewrite {
     cleanup_pad: ir::Block,
     note_pad: ir::Block,
     pad_blocks: HashSet<ir::Block>,
+    quiet_blocks: HashSet<ir::Block>,
 }
 
 impl UnwindLowering {
@@ -101,6 +104,7 @@ impl UnwindLowering {
             spill,
             written_on_entry,
             pad_blocks: HashSet::new(),
+            quiet_blocks: HashSet::new(),
             ptr_ty: module.target_config().pointer_type(),
         })
     }
@@ -110,8 +114,9 @@ impl UnwindLowering {
         self.pads.pad_code.contains(&block)
     }
 
-    /// Records the Cranelift blocks lowering `block` produced: its own and
-    /// the ones created from index `first_new` on.
+    /// Records the Cranelift blocks lowering `block` produced, its own and the
+    /// ones created from index `first_new` on, when `block` is a pad's code or
+    /// a block whose calls need no pad.
     pub(super) fn note_lowered(
         &mut self,
         block: BlockId,
@@ -119,13 +124,16 @@ impl UnwindLowering {
         first_new: usize,
         func: &Function,
     ) {
-        if !self.is_pad_code(block) {
+        let into = if self.is_pad_code(block) {
+            &mut self.pad_blocks
+        } else if self.pads.quiet_blocks.contains(&block) {
+            &mut self.quiet_blocks
+        } else {
             return;
-        }
-        self.pad_blocks.insert(own);
+        };
+        into.insert(own);
         let created = func.dfg.num_blocks();
-        self.pad_blocks
-            .extend((first_new..created).map(|index| ir::Block::from_u32(index as u32)));
+        into.extend((first_new..created).map(|index| ir::Block::from_u32(index as u32)));
     }
 
     /// Keeps the current value of each local in `written` that a pad names.
@@ -231,6 +239,7 @@ impl UnwindLowering {
             cleanup_pad: pad(self.pads.cleanup_pad)?,
             note_pad: pad(self.pads.note_pad)?,
             pad_blocks: self.pad_blocks,
+            quiet_blocks: self.quiet_blocks,
         })
     }
 }
@@ -256,6 +265,9 @@ fn catching_sites(
 ) -> Vec<CatchingSite> {
     let mut sites = Vec::new();
     for block in func.layout.blocks() {
+        if rewrite.quiet_blocks.contains(&block) {
+            continue;
+        }
         let in_pad = rewrite.pad_blocks.contains(&block);
         for inst in func.layout.block_insts(block) {
             let is_call = match &func.dfg.insts[inst] {
@@ -311,11 +323,11 @@ impl CatchingThunks {
         let ptr_ty = module.target_config().pointer_type();
         let mut thunk_sig = module.make_signature();
         thunk_sig.params.push(AbiParam::new(ptr_ty));
-        let name: &'static str =
-            Box::leak(format!("__gos_unwind_thunk_{}", self.by_signature.len()).into_boxed_str());
+        // Each thunk is a fresh declaration: a name would find a thunk an
+        // earlier compile in the same module made for another signature.
         let id = module
-            .declare_function(name, Linkage::Local, &thunk_sig)
-            .map_err(|e| anyhow!("declare {name}: {e}"))?;
+            .declare_anonymous_function(&thunk_sig)
+            .map_err(|e| anyhow!("declare a catching thunk: {e}"))?;
         let mut func = Function::with_name_signature(UserFuncName::user(0, id.as_u32()), thunk_sig);
         let mut fb_ctx = FunctionBuilderContext::new();
         {
@@ -352,7 +364,7 @@ impl CatchingThunks {
         let mut ctx = Context::for_function(func);
         module
             .define_function(id, &mut ctx)
-            .map_err(|e| anyhow!("define {name}: {e}"))?;
+            .map_err(|e| anyhow!("define a catching thunk: {e}"))?;
         if let Some(code) = ctx.compiled_code() {
             self.defined.push(crate::jit_frames::FunctionFrames {
                 id,
@@ -441,6 +453,17 @@ pub(crate) fn rewrite_unwinding_calls(
             Callee::Indirect(_) => func.dfg.inst_args(inst)[1..].to_vec(),
         };
         let results: Vec<ir::Value> = func.dfg.inst_results(inst).to_vec();
+        // The thunk lays the call out by its signature, so the arguments the
+        // call passes must be the ones the signature declares.
+        if args.len() != sig.params.len() || results.len() != sig.returns.len() {
+            return Err(anyhow!(
+                "a call passes {} arguments and takes {} results where its signature has {} and {}",
+                args.len(),
+                results.len(),
+                sig.params.len(),
+                sig.returns.len()
+            ));
+        }
         let thunk = thunks.for_signature(module, &sig)?;
         let thunk = module.declare_func_in_func(thunk, func);
         let words = 1 + args.len() + results.len();

@@ -1493,8 +1493,13 @@ impl<'a> Builder<'a> {
                                 )))),
                                 span,
                             );
-                            let bound_local =
-                                self.payload_field_through_mut(node, off_local, field_ty, span);
+                            let in_node = self.declared_inline_payload(
+                                declared_tys.as_deref().unwrap_or(&[]),
+                                pos,
+                            );
+                            let bound_local = self.payload_field_through_mut(
+                                node, off_local, field_ty, in_node, span,
+                            );
                             self.bind_local(&bound, bound_local);
                             continue;
                         }
@@ -1528,17 +1533,24 @@ impl<'a> Builder<'a> {
                                 )))),
                                 span,
                             );
-                            self.emit_assign(
-                                Place::local(elem),
-                                Rvalue::CallIntrinsic {
-                                    name: "gos_enum_load",
-                                    args: vec![
-                                        Operand::Copy(Place::local(scrutinee)),
-                                        Operand::Copy(Place::local(off_local)),
-                                    ],
-                                },
-                                span,
-                            );
+                            if self.declared_inline_payload(
+                                declared_tys.as_deref().unwrap_or(&[]),
+                                pos,
+                            ) {
+                                self.copy_inline_payload(elem, scrutinee, off_local, span);
+                            } else {
+                                self.emit_assign(
+                                    Place::local(elem),
+                                    Rvalue::CallIntrinsic {
+                                        name: "gos_enum_load",
+                                        args: vec![
+                                            Operand::Copy(Place::local(scrutinee)),
+                                            Operand::Copy(Place::local(off_local)),
+                                        ],
+                                    },
+                                    span,
+                                );
+                            }
                         } else {
                             // Bare-disc enum variant or unknown
                             // shape: bind to zero so the body
@@ -1820,8 +1832,13 @@ impl<'a> Builder<'a> {
                                     .as_ref()
                                     .and_then(|tys| tys.get(i).copied())
                                     .unwrap_or(i64_ty);
-                                let payload_local = self
-                                    .payload_field_through_mut(node, off_local, binding_ty, span);
+                                let in_node = self.declared_inline_payload(
+                                    declared_tys.as_deref().unwrap_or(&[]),
+                                    i,
+                                );
+                                let payload_local = self.payload_field_through_mut(
+                                    node, off_local, binding_ty, in_node, span,
+                                );
                                 self.bind_local(&bname.name, payload_local);
                             } else if any_payload || !fields.is_empty() {
                                 let off_local = self.fresh(i64_ty);
@@ -1854,17 +1871,29 @@ impl<'a> Builder<'a> {
                                     })
                                     .unwrap_or(i64_ty);
                                 let payload_local = self.fresh(binding_ty);
-                                self.emit_assign(
-                                    Place::local(payload_local),
-                                    Rvalue::CallIntrinsic {
-                                        name: "gos_enum_load",
-                                        args: vec![
-                                            Operand::Copy(Place::local(scrutinee)),
-                                            Operand::Copy(Place::local(off_local)),
-                                        ],
-                                    },
-                                    span,
-                                );
+                                if self.declared_inline_payload(
+                                    declared_tys.as_deref().unwrap_or(&[]),
+                                    i,
+                                ) {
+                                    self.copy_inline_payload(
+                                        payload_local,
+                                        scrutinee,
+                                        off_local,
+                                        span,
+                                    );
+                                } else {
+                                    self.emit_assign(
+                                        Place::local(payload_local),
+                                        Rvalue::CallIntrinsic {
+                                            name: "gos_enum_load",
+                                            args: vec![
+                                                Operand::Copy(Place::local(scrutinee)),
+                                                Operand::Copy(Place::local(off_local)),
+                                            ],
+                                        },
+                                        span,
+                                    );
+                                }
                                 self.bind_local(&bname.name, payload_local);
                             } else {
                                 self.bind_local(&bname.name, scrutinee);
@@ -1991,17 +2020,31 @@ impl<'a> Builder<'a> {
                                     self.set_current(guarded);
                                     (answer, merge)
                                 });
-                                self.emit_assign(
-                                    Place::local(field_local),
-                                    Rvalue::CallIntrinsic {
-                                        name: "gos_enum_load",
-                                        args: vec![
-                                            Operand::Copy(Place::local(scrutinee)),
-                                            Operand::Copy(Place::local(off_local)),
-                                        ],
-                                    },
-                                    span,
-                                );
+                                if nested_ty.is_some()
+                                    && self.declared_inline_payload(
+                                        declared_tys.as_deref().unwrap_or(&[]),
+                                        i,
+                                    )
+                                {
+                                    self.copy_inline_payload(
+                                        field_local,
+                                        scrutinee,
+                                        off_local,
+                                        span,
+                                    );
+                                } else {
+                                    self.emit_assign(
+                                        Place::local(field_local),
+                                        Rvalue::CallIntrinsic {
+                                            name: "gos_enum_load",
+                                            args: vec![
+                                                Operand::Copy(Place::local(scrutinee)),
+                                                Operand::Copy(Place::local(off_local)),
+                                            ],
+                                        },
+                                        span,
+                                    );
+                                }
                                 let sub = self.lower_pattern_predicate(field_local, field, span);
                                 if let Some((answer, merge)) = guard {
                                     // Inside the guarded block `acc` is known
@@ -2171,7 +2214,26 @@ impl<'a> Builder<'a> {
                         if let Some(defer) = self.payload_defer_block {
                             self.current = Some(defer);
                         }
-                        let payload_local = if real_disc {
+                        // A pattern the program writes binds a `&mut` there; a
+                        // desugared read (`f.expect(..)`) binds the value.
+                        let binds_reference = matches!(
+                            self.tcx.kind_of(first.ty),
+                            gossamer_types::TyKind::Ref {
+                                mutability: gossamer_types::Mutbl::Mut,
+                                ..
+                            }
+                        );
+                        let payload_local = if real_disc
+                            && is_binding
+                            && binds_reference
+                            && self.binds_carrier_payload_through_mut(scrut_ty, payload_ty)
+                        {
+                            // Through a `&mut` the arm writes the payload in
+                            // place: the carrier is `[disc, payload]` at the
+                            // reference's address, read as a node whose one
+                            // payload word sits past the discriminant.
+                            self.carrier_payload_through_mut(scrutinee, payload_ty, span)
+                        } else if real_disc {
                             let p = self.fresh(payload_ty);
                             // For Ok(f64) / Some(f64) payloads the
                             // i64 bit-pattern packing must be unpacked
@@ -2988,13 +3050,15 @@ impl<'a> Builder<'a> {
     /// scrutinee's slot holds and has made its own, for a binding of
     /// `binding_ty` the arm may write: a nested node or a string by the
     /// address of its word, a boxed aggregate by its box (made the node's
-    /// alone first), a slot-resident aggregate by each back end's slot form,
+    /// alone first), an aggregate stored in the node (`in_node`) or in its
+    /// slot by each back end's slot form,
     /// and anything else - a vector, a scalar - by value.
     fn payload_field_through_mut(
         &mut self,
         node: Local,
         off_local: Local,
         binding_ty: gossamer_types::Ty,
+        in_node: bool,
         span: Span,
     ) -> Local {
         use gossamer_types::TyKind;
@@ -3031,7 +3095,7 @@ impl<'a> Builder<'a> {
         let dest = self.fresh(ref_ty);
         if by_word {
             read(self, "gos_enum_word_addr", dest, node);
-        } else if self.is_boxable_aggregate_payload(binding_ty) {
+        } else if !in_node && self.is_boxable_aggregate_payload(binding_ty) {
             let ptr_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
             let box_slot = self.fresh(ptr_ty);
             read(self, "gos_enum_word_addr", box_slot, node);
@@ -3058,6 +3122,175 @@ impl<'a> Builder<'a> {
             read(self, "gos_enum_slot_ptr", dest, node);
         }
         dest
+    }
+
+    /// Binds the payload of the carrier the `&mut` `carrier` names, for an arm
+    /// that writes it in place. The carrier is `[disc, payload]` at the
+    /// reference's address, read as a node whose one payload word sits past
+    /// the discriminant. A struct, tuple, or array payload is a box the carrier
+    /// holds, made its alone and bound as a `&mut` to its value; a string or a
+    /// counted enum is bound by the address of its word; a container is made
+    /// the carrier's alone and bound as its handle.
+    fn carrier_payload_through_mut(
+        &mut self,
+        carrier: Local,
+        payload: gossamer_types::Ty,
+        span: Span,
+    ) -> Local {
+        use gossamer_types::TyKind;
+        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+        let unit_ty = self.tcx.unit();
+        let off = self.fresh(i64_ty);
+        self.emit_assign(
+            Place::local(off),
+            Rvalue::Use(Operand::Const(ConstValue::Int(8))),
+            span,
+        );
+        let word_addr = |b: &mut Self, dest: Local| {
+            b.emit_assign(
+                Place::local(dest),
+                Rvalue::CallIntrinsic {
+                    name: "gos_enum_word_addr",
+                    args: vec![
+                        Operand::Copy(Place::local(carrier)),
+                        Operand::Copy(Place::local(off)),
+                    ],
+                },
+                span,
+            );
+        };
+        let ref_ty = self.tcx.intern(TyKind::Ref {
+            mutability: gossamer_types::Mutbl::Mut,
+            inner: payload,
+        });
+        // A counted enum node, a string, and a `Frozen` box are each one
+        // counted word, bound by its slot.
+        if self.tcx.is_payload_enum(payload)
+            || matches!(self.tcx.kind_of(payload), TyKind::String)
+            || self.tcx.frozen_payload(payload).is_some()
+        {
+            let dest = self.fresh(ref_ty);
+            word_addr(self, dest);
+            return dest;
+        }
+        if self.is_aggregate_payload(payload) {
+            let box_slot = self.fresh(i64_ty);
+            word_addr(self, box_slot);
+            let bytes = i128::from(self.type_slot_bytes(payload));
+            self.emit_make_unique(box_slot, bytes, span);
+            let zero = self.fresh(i64_ty);
+            self.emit_assign(
+                Place::local(zero),
+                Rvalue::Use(Operand::Const(ConstValue::Int(0))),
+                span,
+            );
+            let dest = self.fresh(ref_ty);
+            self.emit_assign(
+                Place::local(dest),
+                Rvalue::CallIntrinsic {
+                    name: "gos_load",
+                    args: vec![
+                        Operand::Copy(Place::local(box_slot)),
+                        Operand::Copy(Place::local(zero)),
+                    ],
+                },
+                span,
+            );
+            return dest;
+        }
+        if let Some(kind) = crate::lower::helpers::held_payload_kind(self.tcx, payload)
+            && matches!(kind, 2 | 5 | 6 | 7 | 9)
+        {
+            let slot = self.fresh(i64_ty);
+            word_addr(self, slot);
+            let sink = self.fresh(unit_ty);
+            self.emit_assign(
+                Place::local(sink),
+                Rvalue::CallIntrinsic {
+                    name: "gos_rt_carrier_payload_own",
+                    args: vec![
+                        Operand::Copy(Place::local(slot)),
+                        Operand::Const(ConstValue::Int(i128::from(kind))),
+                    ],
+                },
+                span,
+            );
+        }
+        let dest = self.fresh(payload);
+        self.emit_assign(
+            Place::local(dest),
+            Rvalue::CallIntrinsic {
+                name: "gos_enum_load",
+                args: vec![
+                    Operand::Copy(Place::local(carrier)),
+                    Operand::Copy(Place::local(off)),
+                ],
+            },
+            span,
+        );
+        dest
+    }
+
+    /// Whether a `Some` / `Ok` / `Err` payload of type `payload` binds as a
+    /// `&mut` to the payload of the carrier `scrut_ty` names: the scrutinee is
+    /// a `&mut` of the carrier, and the payload is not a scalar, which binds
+    /// as a copy.
+    fn binds_carrier_payload_through_mut(
+        &self,
+        scrut_ty: gossamer_types::Ty,
+        payload: gossamer_types::Ty,
+    ) -> bool {
+        use gossamer_types::TyKind;
+        matches!(
+            self.tcx.kind_of(scrut_ty),
+            TyKind::Ref { mutability: gossamer_types::Mutbl::Mut, inner }
+                if self.is_result_or_option_adt(*inner)
+        ) && !matches!(
+            self.tcx.kind_of(payload),
+            TyKind::Int(_)
+                | TyKind::Float(_)
+                | TyKind::Bool
+                | TyKind::Char
+                | TyKind::Var(_)
+                | TyKind::Error
+        ) && !self.is_by_value_enum_ty(payload)
+    }
+
+    /// Copies the struct, tuple, or array stored at byte `offset` of the enum
+    /// node `node` into `dest`, through its address in the node.
+    pub(crate) fn copy_inline_payload(
+        &mut self,
+        dest: Local,
+        node: Local,
+        offset: Local,
+        span: Span,
+    ) {
+        use gossamer_types::TyKind;
+        let ty = self.locals[dest.0 as usize].ty;
+        let ref_ty = self.tcx.intern(TyKind::Ref {
+            mutability: gossamer_types::Mutbl::Mut,
+            inner: ty,
+        });
+        let at = self.fresh(ref_ty);
+        self.emit_assign(
+            Place::local(at),
+            Rvalue::CallIntrinsic {
+                name: "gos_enum_slot_ptr",
+                args: vec![
+                    Operand::Copy(Place::local(node)),
+                    Operand::Copy(Place::local(offset)),
+                ],
+            },
+            span,
+        );
+        self.emit_assign(
+            Place::local(dest),
+            Rvalue::Use(Operand::Copy(Place {
+                local: at,
+                projection: vec![crate::ir::Projection::Deref],
+            })),
+            span,
+        );
     }
 
     /// Whether `scrutinee` is a `&mut` naming the slot of a counted enum
@@ -3258,13 +3491,17 @@ impl<'a> Builder<'a> {
                     )))),
                     span,
                 );
+                let inline_struct =
+                    self.declared_inline_payload(declared_tys.as_deref().unwrap_or(&[]), i);
                 // A boxed payload's slot holds the block its words live in,
-                // which the load answers. A slot-resident payload's words are
-                // the slot, whose home each back end names for itself.
-                let boxed = self.is_boxable_aggregate_payload(binding_ty)
+                // which the load answers.
+                let boxed = !inline_struct
+                    && self.is_boxable_aggregate_payload(binding_ty)
                     && !self.tcx.is_payload_enum(binding_ty)
                     && !matches!(self.tcx.kind_of(binding_ty), TyKind::String);
-                if through_mut_slot && bind_in_place && boxed {
+                if !bind_in_place && inline_struct {
+                    self.copy_inline_payload(payload_local, source, off_local, span);
+                } else if through_mut_slot && bind_in_place && boxed {
                     // The box the node holds is written in place too, so it is
                     // made the node's alone before the binding names it.
                     let ptr_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);

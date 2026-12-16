@@ -668,6 +668,7 @@ fn compile_fn_body(
     let Some(body) = decl.body.as_ref() else {
         return Ok(FnChunk {
             name,
+            trace_name: name,
             arity: u16::try_from(decl.params.len()).unwrap_or(u16::MAX),
             register_count: 0,
             float_count: 0,

@@ -1987,6 +1987,40 @@ impl<'a> Lowerer<'a> {
                 self.store_value_to_place(destination, "ptr", &slot_ptr);
                 return Ok(());
             }
+            "gos_enum_init_aggr" | "gos_enum_init_aggr_take" => {
+                // Copies the aggregate's words to (ptr & !7) + off in a fresh
+                // node; the plain spelling also adds the node's references to
+                // the counted fields, the `_take` one keeps the source's.
+                let [node, off, Operand::Copy(src)] = args else {
+                    return Err(BuildError::InternalLoweringBug("gos_enum_init_aggr operands"));
+                };
+                let src_ty = self.place_leaf_ty(src);
+                let Some(words) = slot_count(self.tcx, src_ty) else {
+                    return Err(BuildError::InternalLoweringBug("gos_enum_init_aggr type"));
+                };
+                let pv = self.lower_operand(node)?;
+                let p_ty = self.operand_llvm_ty(node);
+                let p64 = self.coerce_llvm_value(&pv, &p_ty, "i64");
+                let off_v = self.lower_operand(off)?;
+                let off_ty = self.operand_llvm_ty(off);
+                let off64 = self.coerce_llvm_value(&off_v, &off_ty, "i64");
+                let m = self.fresh();
+                writeln!(self.out, "  {m} = and i64 {p64}, -8").unwrap();
+                let base = self.fresh();
+                writeln!(self.out, "  {base} = inttoptr i64 {m} to ptr").unwrap();
+                let dst = self.fresh();
+                writeln!(self.out, "  {dst} = getelementptr i8, ptr {base}, i64 {off64}").unwrap();
+                let from = self.lower_place_address(src);
+                let bytes = u64::from(words) * 8;
+                writeln!(
+                    self.out,
+                    "  call void @llvm.memcpy.p0.p0.i64(ptr {dst}, ptr {from}, i64 {bytes}, i1 false)"
+                )
+                .unwrap();
+                if name == "gos_enum_init_aggr" {
+                    self.static_aggregate_children(src_ty, &dst, true, true);
+                }
+            }
             "gos_enum_load" => {
                 // gos_enum_load(ptr, off) -> i64 at (ptr & !7) + off.
                 // Enum payload read: the mask strips a tagged repr's disc

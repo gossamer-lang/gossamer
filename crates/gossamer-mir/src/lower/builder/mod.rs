@@ -145,6 +145,9 @@ pub(crate) struct Builder<'a> {
     /// direct call rather than treating the local as a closure env
     /// pointer.
     pub(crate) local_fn_name: HashMap<Local, String>,
+    /// The function each closure environment wraps, by local, so a call
+    /// through the local calls that function directly.
+    pub(crate) local_wrapped_fn: HashMap<Local, String>,
     /// Runtime-shape tag for locals whose static MIR type doesn't
     /// distinguish the stdlib type behind them (everything ends
     /// up as `i64` / pointer once erased). Method dispatch reads

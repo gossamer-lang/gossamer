@@ -860,6 +860,68 @@ pub unsafe extern "C" fn gos_rt_result_payload_retain(r: i128, ok_kind: i64, err
     }
 }
 
+/// Makes the container in the payload word at `slot` one the carrier holds
+/// alone before a write through a `&mut` reaches it: a container another
+/// holder shares is replaced by a copy, and the shared one gives up the
+/// carrier's share. `kind` is a payload kind as
+/// [`gos_rt_result_payload_retain`] takes it; other kinds are left as they are.
+///
+/// # Safety
+///
+/// `slot` is null or the live payload word of a carrier whose arm holds a
+/// value of `kind`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_carrier_payload_own(slot: *mut i64, kind: i64) {
+    if slot.is_null() {
+        return;
+    }
+    // SAFETY: `slot` is a live payload word (this shim's contract).
+    let word = unsafe { slot.read() };
+    if word == 0 {
+        return;
+    }
+    // SAFETY: each arm reads the live container of the kind the word holds,
+    // stores a copy of its own in the slot, and gives back the slot's share
+    // of the shared one.
+    unsafe {
+        match kind {
+            2 | 9 => {
+                let v = word as usize as *mut GosVec;
+                if crate::c_abi::vec::vec_rc(&*v) > 1 {
+                    slot.write(crate::c_abi::string::gos_rt_vec_clone(v) as i64);
+                    crate::c_abi::map::gos_rt_vec_free(v);
+                }
+            }
+            5 => {
+                let m = word as usize as *mut crate::c_abi::map::GosMap;
+                if crate::c_abi::map::map_has_other_holders(m) {
+                    slot.write(crate::c_abi::map::gos_rt_map_clone(m) as i64);
+                    crate::c_abi::map::gos_rt_map_free(m);
+                }
+            }
+            6 => {
+                let s = word as usize as *mut crate::c_abi::set::GosSet;
+                if (*s)
+                    .extra_holders()
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    > 0
+                {
+                    slot.write(crate::c_abi::set::gos_rt_set_clone(s) as i64);
+                    crate::c_abi::map::gos_rt_set_free(s);
+                }
+            }
+            7 => {
+                let d = word as usize as *mut crate::c_abi::deque::GosDeque;
+                if crate::c_abi::deque::deque_has_other_holders(d) {
+                    slot.write(crate::c_abi::deque::gos_rt_deque_clone(d) as i64);
+                    crate::c_abi::deque::gos_rt_deque_free(d);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// `unwrap_or` where the payload is itself a `Result` / `Option` carrier -
 /// `spawn(f).join().unwrap_or(Ok(v))` is the shape that reaches it.
 ///

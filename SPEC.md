@@ -3313,12 +3313,9 @@ its own reports `GX0015` and never answers a value. `runtime::set_panic_hook`
 observes one before it unwinds.
 
 A contained panic runs every `defer` of the frames it leaves, on every
-tier. The bytecode VM also reclaims the values those frames held; compiled
-code does not reclaim heap values held by the frames a contained panic
-unwinds (their `String`s, `Vec`s, and other counted values stay allocated),
-because releasing them would cost every call that does not panic. A
-program that must give back a resource on a panicking path does so in a
-`defer`.
+tier, and then gives back the values those frames held (their `String`s,
+`Vec`s, and other counted values), as a normal return would. A server
+that answers a panicking request and goes on keeps its memory bounded.
 
 ### 8.6 Two concurrency primitives
 
@@ -3757,10 +3754,10 @@ removed twin (`strings::trim(s)`) is `GL0079`, rewritten to `s.trim()` by
 ### 10.8 `std::sync`
 
 - `MutexCell<T>`, a value of any type that goroutines share and that must
-  change together, every access taken under one exclusive lock:
+  change together, every write taken under one exclusive lock:
   `MutexCell::new(v)`, `get()`, which answers a copy, `set(v)`, `with(f)`,
-  which calls `f` with the value under the lock and answers what `f`
-  answers, and `update(f)`, which calls `f` on a copy, stores what `f`
+  which calls `f` with the value under a lock other `with` and `get`
+  readers share and answers what `f` answers, and `update(f)`, which calls `f` on a copy, stores what `f`
   answers, answers it, and holds the lock across the read and the write; a
   panic in `f` stores nothing and releases the lock without poisoning it, so
   the value is the one the update began with. `x.set(x.get() + 1)` takes

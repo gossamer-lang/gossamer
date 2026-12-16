@@ -95,8 +95,7 @@ impl gossamer_ast::VisitorMut for TupleCtorRewriter<'_> {
             && path.segments[1].name.name == "Response"
             && args.len() == 3
         {
-            let ExprKind::Call { callee, args } =
-                std::mem::replace(&mut e.kind, ExprKind::Error)
+            let ExprKind::Call { callee, args } = std::mem::replace(&mut e.kind, ExprKind::Error)
             else {
                 unreachable!("matched call expression")
             };
@@ -205,7 +204,8 @@ fn import_wrapper_modules(source: &str, sf: &mut SourceFile) {
     let span = gossamer_lex::Span::new(sf.file, offset, offset);
     for (module, alias) in modules {
         let path = gossamer_ast::ModulePath::from_names(module.split("::"));
-        let mut decl = gossamer_ast::UseDecl::synthetic(span, gossamer_ast::UseTarget::Module(path));
+        let mut decl =
+            gossamer_ast::UseDecl::synthetic(span, gossamer_ast::UseTarget::Module(path));
         decl.alias = alias.map(gossamer_ast::Ident::new);
         sf.uses.push(decl);
     }
@@ -342,18 +342,10 @@ fn number_synthesized_nodes(sf: &mut SourceFile) {
     sf.next_node_id = numberer.next;
 }
 
-/// Reports serde turbofish calls (`to_json::<T>(v)`, `from_json::<T>(s)`, and
-/// the toml/yaml forms) whose struct `T` has a field serde cannot classify.
-/// Such a struct gets no stub from `synthesize_serde_impls`, so without this
-/// the call would surface only as an opaque unknown-name error.
-/// Gated on use - a struct with an unsupported field is fine until it actually
-/// flows through a serde call - and deduplicated to one diagnostic per struct,
-/// pointing at the first offending field.
-fn serde_unsupported_field_diags(sf: &SourceFile) -> Vec<ParseDiagnostic> {
-    let struct_names = struct_identities(sf);
-    let aliases = alias_targets(&sf.items);
-    // Keyed by both the module-folded symbol and the bare name; a bare name
-    // two modules share keeps its first declaration.
+/// The program's non-generic structs with the module declaring each, keyed by
+/// both the module-folded symbol and the bare name; a bare name two modules
+/// share keeps its first declaration.
+fn non_generic_struct_decls(sf: &SourceFile) -> HashMap<String, (String, &StructDecl)> {
     let mut decls: HashMap<String, (String, &StructDecl)> = HashMap::new();
     for (module, item) in flatten_items_with_modules(&sf.items) {
         let ItemKind::Struct(decl) = &item.kind else {
@@ -370,6 +362,20 @@ fn serde_unsupported_field_diags(sf: &SourceFile) -> Vec<ParseDiagnostic> {
             .entry(decl.name.name.clone())
             .or_insert_with(|| (module, decl));
     }
+    decls
+}
+
+/// Reports serde turbofish calls (`to_json::<T>(v)`, `from_json::<T>(s)`, and
+/// the toml/yaml forms) whose struct `T` has a field serde cannot classify.
+/// Such a struct gets no stub from `synthesize_serde_impls`, so without this
+/// the call would surface only as an opaque unknown-name error.
+/// Gated on use - a struct with an unsupported field is fine until it actually
+/// flows through a serde call - and deduplicated to one diagnostic per struct,
+/// pointing at the first offending field.
+fn serde_unsupported_field_diags(sf: &SourceFile) -> Vec<ParseDiagnostic> {
+    let struct_names = struct_identities(sf);
+    let aliases = alias_targets(&sf.items);
+    let decls = non_generic_struct_decls(sf);
     // `augment_source` has already declared a `__gos_serde_to_json_<T>` for every
     // named type serde accepts (and the user may hand-provide one), so its
     // presence means the type is serializable - only its absence is a dropped
@@ -414,7 +420,9 @@ fn serde_unsupported_field_diags(sf: &SourceFile) -> Vec<ParseDiagnostic> {
         if reported.contains(&ty_name) || synthesized.contains(symbol.as_str()) {
             continue;
         }
-        let Some((module, decl)) = decls.get(symbol.as_str()).or_else(|| decls.get(ty_name.as_str()))
+        let Some((module, decl)) = decls
+            .get(symbol.as_str())
+            .or_else(|| decls.get(ty_name.as_str()))
         else {
             // No concrete struct behind the spelling. Naming which shape it is
             // beats the alternative, which is the absent synthesized function
@@ -474,15 +482,17 @@ fn serde_unsupported_field_diags(sf: &SourceFile) -> Vec<ParseDiagnostic> {
 /// synthesized codec exists for it. A named target is a declared struct or
 /// enum, so the only question is whether it was named without its arguments.
 fn refusal_for(sf: &SourceFile, symbol: &str) -> SerdeTargetRefusal {
-    let generic = flatten_items_with_modules(&sf.items).iter().any(|(module, item)| {
-        let (name, generics) = match &item.kind {
-            ItemKind::Struct(decl) => (&decl.name.name, &decl.generics),
-            ItemKind::Enum(decl) => (&decl.name.name, &decl.generics),
-            _ => return false,
-        };
-        (TyId::new(module, name).symbol == symbol || name == symbol)
-            && !generics.params.is_empty()
-    });
+    let generic = flatten_items_with_modules(&sf.items)
+        .iter()
+        .any(|(module, item)| {
+            let (name, generics) = match &item.kind {
+                ItemKind::Struct(decl) => (&decl.name.name, &decl.generics),
+                ItemKind::Enum(decl) => (&decl.name.name, &decl.generics),
+                _ => return false,
+            };
+            (TyId::new(module, name).symbol == symbol || name == symbol)
+                && !generics.params.is_empty()
+        });
     if generic {
         SerdeTargetRefusal::Generic
     } else {
@@ -502,6 +512,17 @@ enum SerdeCallTarget {
     /// A type parameter of the enclosing function.
     TypeParameter(String),
 }
+
+/// The serde calls whose turbofish names the type they code.
+const SERDE_TURBOFISH_OPS: &[&str] = &[
+    "to_json",
+    "from_json",
+    "to_toml",
+    "from_toml",
+    "to_yaml",
+    "from_yaml",
+    "from_value",
+];
 
 /// Collects `(op, target, span, module)` for every serde turbofish call in
 /// `sf` (`to_json::<T>` / `from_json::<T>`, the toml/yaml forms, and
@@ -556,12 +577,7 @@ fn collect_serde_turbofish_calls(sf: &SourceFile) -> Vec<(String, SerdeCallTarge
             };
             let seg = &path.segments[seg_idx];
             let op = qualified_op.unwrap_or(seg.name.name.as_str()).to_string();
-            if !matches!(
-                op.as_str(),
-                "to_json" | "from_json" | "to_toml" | "from_toml" | "to_yaml" | "from_yaml"
-                    | "from_value"
-            ) || seg.generics.len() != 1
-            {
+            if !SERDE_TURBOFISH_OPS.contains(&op.as_str()) || seg.generics.len() != 1 {
                 return;
             }
             let GenericArg::Type(ty) = &seg.generics[0] else {
@@ -570,20 +586,28 @@ fn collect_serde_turbofish_calls(sf: &SourceFile) -> Vec<(String, SerdeCallTarge
             let module = self.module.join("::");
             let scope: Vec<&str> = self.params.iter().flatten().map(String::as_str).collect();
             if let Some(param) = mentioned_type_param(ty, &scope) {
-                self.calls.push((op, SerdeCallTarget::TypeParameter(param), callee.span, module));
+                self.calls.push((
+                    op,
+                    SerdeCallTarget::TypeParameter(param),
+                    callee.span,
+                    module,
+                ));
                 return;
             }
             match self.types.target(ty, &module) {
                 SerdeTarget::Named(_) | SerdeTarget::GenericBare => {
                     if let Some(written) = written_path(ty) {
-                        self.calls.push((op, SerdeCallTarget::Named(written), callee.span, module));
+                        self.calls
+                            .push((op, SerdeCallTarget::Named(written), callee.span, module));
                     }
                 }
                 SerdeTarget::Site => {
                     for inner in type_paths(ty) {
                         let written = inner.join("::");
                         let symbol = serde_symbol_for(&self.types.symbols, &module, &written);
-                        if self.types.user.contains(&symbol) && !self.types.generic.contains(&symbol)
+                        if self.types.user.contains(&symbol)
+                            && !self.types.generic.contains(&symbol)
+                            && !self.types.site_coded.contains(&symbol)
                         {
                             self.calls.push((
                                 op.clone(),
@@ -670,7 +694,11 @@ const MANGLED_STDLIB_NAMES: &[(&str, &str, &str)] = &[
     ("image", "Image", "__gos_image_Image"),
     ("image", "Rgba", "__gos_image_Rgba"),
     ("mail", "parse_address", "__gos_mail_parse_address"),
-    ("mail", "parse_address_list", "__gos_mail_parse_address_list"),
+    (
+        "mail",
+        "parse_address_list",
+        "__gos_mail_parse_address_list",
+    ),
     ("mail", "Address", "__gos_mail_Address"),
     ("json", "DuplicateKeys", "__gos_json_DuplicateKeys"),
     ("yaml", "DuplicateKeys", "__gos_json_DuplicateKeys"),
@@ -724,6 +752,7 @@ const MANGLED_STDLIB_NAMES: &[(&str, &str, &str)] = &[
     ("fs", "TempDir", "__gos_fs_TempDir"),
     ("fs", "TempFile", "__gos_fs_TempFile"),
     ("http", "Http2Config", "__gos_http_Http2Config"),
+    ("http", "Panic", "__gos_http_Panic"),
     ("Http2Config", "default", "__gos_http_Http2Config_default"),
     ("time", "Location", "__gos_time_Location"),
     ("time", "Time", "__gos_time_Time"),
@@ -771,6 +800,7 @@ const MANGLED_STDLIB_NAMES: &[(&str, &str, &str)] = &[
     ("sync", "with_timeout", "__gos_sync_with_timeout"),
     ("sync", "Semaphore", "__gos_sync_Semaphore"),
     ("sync", "Pool", "__gos_sync_Pool"),
+    ("sync", "Map", "__gos_sync_Map"),
     ("time", "Ticker", "__gos_time_Ticker"),
     ("sync", "Permit", "__gos_sync_Permit"),
     // std::http::form url-encoded parser.
@@ -819,7 +849,11 @@ const MANGLED_STDLIB_NAMES: &[(&str, &str, &str)] = &[
     ("ffi", "atomic_load", "__gos_ffi_atomic_load"),
     ("ffi", "atomic_store", "__gos_ffi_atomic_store"),
     ("ffi", "atomic_swap", "__gos_ffi_atomic_swap"),
-    ("ffi", "atomic_compare_exchange", "__gos_ffi_atomic_compare_exchange"),
+    (
+        "ffi",
+        "atomic_compare_exchange",
+        "__gos_ffi_atomic_compare_exchange",
+    ),
     ("ffi", "atomic_fetch_add", "__gos_ffi_atomic_fetch_add"),
     ("ffi", "atomic_fetch_sub", "__gos_ffi_atomic_fetch_sub"),
     ("ffi", "atomic_fetch_and", "__gos_ffi_atomic_fetch_and"),
@@ -907,7 +941,11 @@ pub fn stdlib_wrapper_type_outline(module_path: &str, name: &str) -> Option<Stri
     let parsed = clean_parse(&source)?;
     let text = |span: Span| {
         let end = (span.end as usize).min(source.len());
-        source.get(span.start as usize..end).unwrap_or_default().trim().to_string()
+        source
+            .get(span.start as usize..end)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let shape = |body: &StructBody| match body {
         StructBody::Named(fields) => {
@@ -915,14 +953,23 @@ pub fn stdlib_wrapper_type_outline(module_path: &str, name: &str) -> Option<Stri
                 .iter()
                 .map(|f| {
                     let default = f.default.as_ref().map(|d| format!(" = {}", text(d.span)));
-                    format!("{}: {}{}", f.name.name, text(f.ty.span), default.unwrap_or_default())
+                    format!(
+                        "{}: {}{}",
+                        f.name.name,
+                        text(f.ty.span),
+                        default.unwrap_or_default()
+                    )
                 })
                 .collect();
             Some(fields)
         }
-        StructBody::Tuple(fields) => {
-            Some(vec![fields.iter().map(|f| text(f.ty.span)).collect::<Vec<_>>().join(", ")])
-        }
+        StructBody::Tuple(fields) => Some(vec![
+            fields
+                .iter()
+                .map(|f| text(f.ty.span))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ]),
         StructBody::Unit => None,
     };
     let mut out = String::new();
@@ -945,8 +992,10 @@ pub fn stdlib_wrapper_type_outline(module_path: &str, name: &str) -> Option<Stri
                 // A field whose name starts `__` is the type's own state, which
                 // a program reaches through the methods.
                 let fields = shape(&decl.body).unwrap_or_default();
-                let public: Vec<&String> =
-                    fields.iter().filter(|field| !field.starts_with("__")).collect();
+                let public: Vec<&String> = fields
+                    .iter()
+                    .filter(|field| !field.starts_with("__"))
+                    .collect();
                 for field in &public {
                     out.push_str(&format!("    {field}\n"));
                 }
@@ -959,7 +1008,9 @@ pub fn stdlib_wrapper_type_outline(module_path: &str, name: &str) -> Option<Stri
                 out.push_str(&format!("enum {name} {{\n"));
                 for variant in &decl.variants {
                     let payload = match (&variant.body, shape(&variant.body)) {
-                        (StructBody::Named(_), Some(fields)) => format!(" {{ {} }}", fields.join(", ")),
+                        (StructBody::Named(_), Some(fields)) => {
+                            format!(" {{ {} }}", fields.join(", "))
+                        }
                         (StructBody::Tuple(_), Some(fields)) => format!("({})", fields.join(", ")),
                         _ => String::new(),
                     };
@@ -986,7 +1037,9 @@ pub fn stdlib_wrapper_type_outline(module_path: &str, name: &str) -> Option<Stri
 /// The generic parameters a declaration's text `decl` writes after the name
 /// `mangled`, or an empty string when it declares none.
 fn declared_generics(decl: &str, mangled: &str) -> String {
-    let after = decl.find(mangled).map_or("", |at| &decl[at + mangled.len()..]);
+    let after = decl
+        .find(mangled)
+        .map_or("", |at| &decl[at + mangled.len()..]);
     if !after.starts_with('<') {
         return String::new();
     }
@@ -1067,7 +1120,9 @@ pub fn demangle_wrapper_names(text: &str) -> String {
 fn public_stdlib_type_spelling(mangled: &str) -> Option<String> {
     MANGLED_STDLIB_NAMES
         .iter()
-        .find(|(_, item, name)| *name == mangled && item.starts_with(|c: char| c.is_ascii_uppercase()))
+        .find(|(_, item, name)| {
+            *name == mangled && item.starts_with(|c: char| c.is_ascii_uppercase())
+        })
         .map(|(parent, item, _)| format!("{}::{item}", spelled_module(parent)))
 }
 
@@ -1312,7 +1367,7 @@ pub fn rewrite_range_contains(sf: &mut SourceFile) {
     use gossamer_ast::expr::{Block, Expr, ExprKind};
     use gossamer_ast::visitor::walk_expr_mut;
 
-    use range_contains_nodes::{bind, binary, name_expr};
+    use range_contains_nodes::{binary, bind, name_expr};
 
     struct Rewriter;
     impl VisitorMut for Rewriter {
@@ -1465,7 +1520,9 @@ pub fn rewrite_duplicate_keys_args(sf: &mut SourceFile) {
             let parses = op == "parse";
             let decodes = matches!(
                 (module, op),
-                (Some(_), "decode") | (Some("json") | None, "from_json") | (Some("yaml") | None, "from_yaml")
+                (Some(_), "decode")
+                    | (Some("json") | None, "from_json")
+                    | (Some("yaml") | None, "from_yaml")
             );
             if !(parses || decodes) || args.len() != 2 {
                 return;
@@ -1492,7 +1549,10 @@ pub fn rewrite_duplicate_keys_args(sf: &mut SourceFile) {
             }
             let slot = if parses { 1 } else { index };
             let span = args[slot].span;
-            let value = std::mem::replace(&mut args[slot], Expr::new(NodeId::DUMMY, span, ExprKind::Tuple(Vec::new())));
+            let value = std::mem::replace(
+                &mut args[slot],
+                Expr::new(NodeId::DUMMY, span, ExprKind::Tuple(Vec::new())),
+            );
             let helper = Expr::new(
                 NodeId::DUMMY,
                 span,
@@ -1544,8 +1604,10 @@ pub fn rewrite_serve_tls_config(sf: &mut SourceFile) {
                 last.name.name = "__serve_tls_live".to_string();
             }
             let span = args[1].span;
-            let config =
-                std::mem::replace(&mut args[1], Expr::new(NodeId::DUMMY, span, ExprKind::Tuple(Vec::new())));
+            let config = std::mem::replace(
+                &mut args[1],
+                Expr::new(NodeId::DUMMY, span, ExprKind::Tuple(Vec::new())),
+            );
             args[1] = Expr::new(
                 NodeId::DUMMY,
                 span,
@@ -1582,8 +1644,10 @@ fn rewrite_listen_tls_config(sf: &mut SourceFile) {
                 return;
             }
             let span = args[1].span;
-            let config =
-                std::mem::replace(&mut args[1], Expr::new(NodeId::DUMMY, span, ExprKind::Tuple(Vec::new())));
+            let config = std::mem::replace(
+                &mut args[1],
+                Expr::new(NodeId::DUMMY, span, ExprKind::Tuple(Vec::new())),
+            );
             args[1] = Expr::new(
                 NodeId::DUMMY,
                 span,

@@ -1596,6 +1596,30 @@ impl Resolver {
             );
             return;
         }
+        // A dependency inlines at the root after the package's modules, so a
+        // name an item of the package already holds there (an import of the
+        // dependency itself is no such item) is the package's: report
+        // the clash as the manifest pairing it is, anchored where the reader
+        // can open it, rather than as a duplicate in generated text.
+        if let Some(id) = dependency_id
+            && module_path.is_empty()
+            && !self.dependency_modules.contains_key(&decl.name.name)
+            && self
+                .scopes
+                .module_mut()
+                .lookup_type(&decl.name.name)
+                .is_some_and(|binding| matches!(binding.resolution, Resolution::Def { .. }))
+        {
+            let anchor = Span::new(item.span.file, 0, 0);
+            self.emit(
+                ResolveError::DependencyNameTaken {
+                    module: decl.name.name.clone(),
+                    dependency: id.to_string(),
+                },
+                anchor,
+            );
+            return;
+        }
         // A module declared inside another one belongs to its parent's
         // scope, so two sibling modules may each declare a `mod tests`
         // exactly as they may each declare a `fn helper`.

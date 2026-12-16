@@ -1,0 +1,25 @@
+// A `Frozen` value is indexed in place, like the value it shares: a list by
+// position, a map by key, and a list or map field below it the same way.
+// Each index reads one element, and a key the map does not hold panics as it
+// does on the map itself.
+
+struct Site {
+    urls: Vec<String>
+    prices: Map<String, i64>
+}
+
+fn total(v: Frozen<Vec<i64>>) -> i64 {
+    let mut sum = 0
+    for i in 0..v.len() { sum += v[i] }
+    sum
+}
+
+fn main() {
+    let v = Frozen::new(#[10, 20, 30])
+    let m = Frozen::new({ "a": 1, "b": 2 })
+    let s = Frozen::new(Site { urls: #["x", "y"], prices: { "tea": 3 } })
+    let names = Frozen::new(#[#["p", "q"], #["r"]])
+    println(f"{v[1]} {m["b"]} {s.urls[1]} {s.prices["tea"]} {names[0][1]}")
+    println(total(v))
+    println(f"{v} {m["a"] + m["b"]}")
+}

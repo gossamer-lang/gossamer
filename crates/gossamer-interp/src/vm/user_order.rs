@@ -72,7 +72,8 @@ pub(crate) fn comparator_for(key: &MapKey) -> Option<&'static str> {
     // variant is what names the comparator.
     let name = match agg.shape {
         AggShape::Struct(_) => Some(agg.name.as_str()),
-        AggShape::Variant => crate::builtins::variant_owner_of(agg.name.as_str()),
+        AggShape::Variant => crate::value::variant_tag_owner(&agg.name)
+            .or_else(|| crate::builtins::variant_owner_of(agg.name.as_str())),
         AggShape::Tuple | AggShape::Array => None,
     }?;
     with_host(|vm| vm.user_comparator(name, agg.name.id())).flatten()

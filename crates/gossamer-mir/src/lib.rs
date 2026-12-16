@@ -21,6 +21,7 @@ pub mod preempt;
 pub mod rc_verify;
 pub mod remarks;
 pub mod uniqueness;
+pub mod unwind_releases;
 pub mod verify;
 
 pub use cleanup::{
@@ -66,6 +67,7 @@ pub use opt::{
     optimise_debug, optimise_for_jit, optimise_for_jit_with_effects, optimise_with_effects,
     propagate_entry_bounds, report_bounds_sites, share_exit_tails, statement_count,
 };
+pub use unwind_releases::{UNWIND_RELEASES_NAME, add_unwind_releases};
 
 /// Whether any of `bodies` calls a `[rust-bindings]` item, which a native
 /// entry point then initialises before `main` runs.

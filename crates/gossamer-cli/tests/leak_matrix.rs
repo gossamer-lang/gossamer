@@ -6,9 +6,7 @@
 //! past the cap. Every shape is gated three ways: peak RSS under the cap, no
 //! reference-counted object left at exit (`RC_LIVE_AT_EXIT`), and the leak
 //! ledger at the compiled baseline - one counter family alone misses leaks
-//! the others see. The caught-panic shape is the one documented exemption:
-//! compiled code does not reclaim the values of frames a contained panic
-//! unwinds, and the gate pins that to the exact counts so it cannot grow.
+//! the others see.
 //!
 //! Run just this gate: `cargo test -p gossamer-cli --test leak_matrix -- --nocapture`
 
@@ -55,14 +53,6 @@ const BASELINE: Allowance = Allowance {
 /// counts the gate holds them to.
 fn allowance(name: &str) -> Allowance {
     match name {
-        // Forty contained panics, each unwinding a frame that holds two
-        // strings in a vector: compiled code does not reclaim them (SPEC
-        // section 8.5), and these counts must not grow.
-        "caught_panic_frames" => Allowance {
-            strings: 81,
-            vecs: 41,
-            ..BASELINE
-        },
         // The first handler: its `Frozen` site, 4000 pages, and their vector
         // and map.
         "servers_that_come_and_go_keep_one_handler" => Allowance {

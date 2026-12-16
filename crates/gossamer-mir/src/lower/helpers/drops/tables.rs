@@ -259,7 +259,9 @@ pub(super) fn answers_owned_table_carrier(
     user_fn_names: &std::collections::HashSet<String>,
 ) -> bool {
     match callee {
-        Operand::FnRef { .. } => true,
+        // A function named directly, or a closure called through its `Fn`
+        // value: either answers a value of its own.
+        Operand::FnRef { .. } | Operand::Copy(_) => true,
         // A Gossamer function called by name: a method, or one the compiler
         // writes (a decode root).
         Operand::Const(ConstValue::Str(name)) => {
@@ -269,7 +271,7 @@ pub(super) fn answers_owned_table_carrier(
                 || name.starts_with("gos_rt_chan_recv")
                 || name.starts_with("gos_rt_chan_try_recv")
         }
-        _ => false,
+        Operand::Const(_) => false,
     }
 }
 
@@ -1045,7 +1047,7 @@ pub(crate) fn insert_drops_at_returns(
             } = &block.terminator
                 && is_consuming_call(name)
             {
-                for arg in args.iter().skip(1) {
+                for arg in args.iter().skip(first_consumed_arg(name)) {
                     if let Operand::Copy(p) = arg
                         && p.projection.is_empty()
                         && (p.local.0 as usize) < aliased.len()
@@ -1221,7 +1223,7 @@ pub(crate) fn insert_drops_at_returns(
             } = &block.terminator
                 && is_consuming_call(name)
             {
-                for op in args.iter().skip(1) {
+                for op in args.iter().skip(first_consumed_arg(name)) {
                     bump_op_read(&mut handoff_reads, op);
                 }
             }

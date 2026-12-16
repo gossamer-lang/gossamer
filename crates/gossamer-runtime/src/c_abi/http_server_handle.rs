@@ -169,6 +169,34 @@ pub extern "C" fn gos_rt_http_server_reloadable(handle: i64, on: i64) -> i64 {
 
 /// Whether the server is reloadable. Always false for -1, which means there is
 /// no server object.
+/// `__gos_http_server_on_panic_raw(server, hook)`, behind
+/// `server.on_panic(f)`: the hook builds the response for a request whose
+/// handler panicked.
+/// The server keeps a reference to `env` and releases the hook it replaces.
+///
+/// # Safety
+///
+/// `env` is a live counted closure environment compiled as the server's
+/// panic hook.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_http_server_on_panic(handle: i64, env: *mut u8) -> i64 {
+    ffi_entry!({
+        let Some(server) = server_at(handle) else {
+            return handle;
+        };
+        if !env.is_null() {
+            // SAFETY: `env` is a live counted environment (contract).
+            unsafe { super::rc::gos_rt_rc_retain(env) };
+        }
+        let previous = std::mem::replace(&mut server.limits.lock().on_panic, env as usize);
+        if previous != 0 {
+            // SAFETY: `previous` is the environment an earlier call added a reference to.
+            unsafe { super::rc::gos_rt_rc_release(previous as *mut u8) };
+        }
+        handle
+    })
+}
+
 pub(super) fn is_reloadable(handle: i64) -> bool {
     server_at(handle).is_some_and(|server| server.limits.lock().reloadable)
 }
@@ -363,6 +391,17 @@ pub unsafe extern "C" fn gos_rt_http_server_serve(
         let mut served = served;
         for tls_loop in tls_loops {
             served &= tls_loop.join().unwrap_or(false);
+        }
+        // A reloadable server gives up its panic hook when it stops, as its
+        // caller gives up the handler, so a replaced server keeps nothing the
+        // hook captured.
+        if limits.reloadable {
+            let hook = std::mem::take(&mut server.limits.lock().on_panic);
+            if hook != 0 {
+                // SAFETY: `hook` is the environment `gos_rt_http_server_on_panic` added a reference to,
+                // and no connection of this server runs any more.
+                unsafe { super::rc::gos_rt_rc_release(hook as *mut u8) };
+            }
         }
         if !served {
             return err_result("http::Server::serve: the listener stopped accepting");

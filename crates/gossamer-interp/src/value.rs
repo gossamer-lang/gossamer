@@ -67,7 +67,8 @@ pub use smol_str::SmolStr;
 pub(crate) use type_tag::empty_struct_fields;
 pub use type_tag::{TypeTag, intern_field_name};
 pub(crate) use type_tag::{
-    empty_value_arc, intern_inline_sites, intern_type_name, intern_type_tag,
+    empty_value_arc, intern_inline_sites, intern_owned_variant_tag, intern_type_name,
+    intern_type_tag, variant_tag_owner,
 };
 use type_tag::{
     intern_struct_field_names, intern_struct_field_names_2, type_tag_from_static, variant_fields,
@@ -1838,6 +1839,20 @@ pub trait NativeDispatch {
         args: Vec<Value>,
         sink: Box<dyn FnOnce(RuntimeResult<Value>) + Send>,
     );
+    /// As [`Self::spawn_with_outcome`]; when the call faults, the hook
+    /// `recovery` names is called with its arguments followed by the fault's
+    /// message and call stack, and the sink gets the hook's outcome beside the
+    /// fault: `None` when the call succeeded or the implementor has no hooks.
+    fn spawn_with_recovery(
+        &mut self,
+        target: SpawnTarget,
+        args: Vec<Value>,
+        recovery: (Value, Vec<Value>),
+        sink: RecoverySink,
+    ) {
+        let _ = recovery;
+        self.spawn_with_outcome(target, args, Box::new(move |outcome| sink(outcome, None)));
+    }
     /// Runs `task` on a pool worker with a dispatch of its own, for a builtin
     /// that spreads its work over several workers. Answers whether the task
     /// was queued; an implementor with no pool answers `false`, and the
@@ -1862,6 +1877,11 @@ pub type NativeTask = Box<dyn FnOnce(&mut dyn NativeDispatch) + Send>;
 /// program did not start reaches a callback.
 pub type ForeignThreadRunner =
     Arc<dyn Fn(&Value, Vec<Value>) -> RuntimeResult<Value> + Send + Sync>;
+
+/// Receives a spawned call's outcome and, when a recovery hook ran after a
+/// fault, the hook's outcome beside it.
+pub(crate) type RecoverySink =
+    Box<dyn FnOnce(RuntimeResult<Value>, Option<RuntimeResult<Value>>) + Send>;
 
 /// What a spawned dispatch invokes.
 #[derive(Debug, Clone)]

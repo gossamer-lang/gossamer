@@ -1,0 +1,65 @@
+// A struct read out of a map with `if let Some(h) = m.get(k)` stays whole for
+// the rest of the arm, even when the arm removes that entry, and when the
+// struct holds a value with `impl Drop` (through `sync::Pool`). The same on
+// every tier.
+
+use std::sync
+use std::sync::{AtomicI64, MutexCell}
+
+struct Conn { id: i64 }
+impl Drop for Conn { fn drop(&mut self) { println("conn dropped") } }
+
+struct Shared {
+    tx: sync::Sender<i64>
+    rx: sync::Receiver<i64>
+}
+
+struct Hub {
+    shared: Vec<Shared>
+    spare: sync::Pool<Conn>
+    next: AtomicI64
+    users: AtomicI64
+}
+
+static HUBS: MutexCell<Map<String, Hub>> = MutexCell::new({})
+
+fn join(url: String) {
+    let _ = HUBS.update(|mut hubs| {
+        if let Some(h) = hubs.get(url) {
+            let _ = h.users.fetch_add(1)
+        } else {
+            let mut shared: Vec<Shared> = #[]
+            for _ in 0..2 {
+                let tx, rx = sync::channel(4)
+                shared.push(Shared { tx, rx })
+            }
+            let _ = hubs.insert(url, Hub { shared, spare: sync::Pool::new(), next: AtomicI64::new(0), users: AtomicI64::new(1) })
+        }
+        hubs
+    })
+}
+
+fn leave(url: String) {
+    let mut emptied: Option<Hub> = None
+    let _ = HUBS.update(|mut hubs| {
+        if let Some(h) = hubs.get(url) && h.users.fetch_sub(1) == 1 {
+            let _ = hubs.remove(url)
+            emptied = Some(h)
+        }
+        hubs
+    })
+    if let Some(h) = emptied {
+        println(f"emptied {h.shared.len()}")
+        for s in h.shared { s.tx.close() }
+    }
+}
+
+fn main() {
+    for _ in 0..3 {
+        join("a")
+        join("a")
+        leave("a")
+        leave("a")
+        println("closed")
+    }
+}

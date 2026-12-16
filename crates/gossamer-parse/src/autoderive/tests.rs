@@ -358,11 +358,20 @@ mod autoderive_tests {
 
     #[test]
     fn unserializable_field_used_in_serde_is_reported() {
+        let src = "struct Paint { name: String, mix: Fn(i64) -> i64 }\n\
+                   fn main() { let _ = to_json::<Paint>(Paint { name: \"w\", mix: |x| x }); }";
+        let errs = serde_field_errors(src);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, "mix");
+    }
+
+    #[test]
+    fn a_field_of_a_generic_type_is_coded_at_the_call() {
         let src = "enum Tint<T> { Of(T) }\n\
                    struct Paint { name: String, shade: Tint<i64> }\n\
-                   fn main() { let _ = to_json::<Paint>(Paint { name: \"w\", shade: Tint::Of(1) }); }";
-        let errs = serde_field_errors(src);
-        assert_eq!(errs, vec![("shade".to_string(), "Tint<i64>".to_string())]);
+                   struct Can { paint: Paint }\n\
+                   fn main() { let _ = to_json::<Can>(Can { paint: Paint { name: \"w\", shade: Tint::Of(1) } }); }";
+        assert!(serde_field_errors(src).is_empty());
     }
 
     #[test]

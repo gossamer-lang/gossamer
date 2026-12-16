@@ -883,6 +883,19 @@ pub(crate) unsafe fn deque_mark_shared(d: *mut GosDeque) {
     }
 }
 
+/// Whether a holder other than the caller shares the deque `d`.
+///
+/// # Safety
+/// `d` is a live `GosDeque`.
+pub(crate) unsafe fn deque_has_other_holders(d: *const GosDeque) -> bool {
+    // SAFETY: `d` is live (this function's contract).
+    unsafe {
+        (*d).extra_holders
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    }
+}
+
 /// The vector a deque keeps its elements in.
 ///
 /// # Safety

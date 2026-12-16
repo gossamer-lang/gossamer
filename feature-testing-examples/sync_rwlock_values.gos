@@ -1,0 +1,100 @@
+// `sync::RwLock<T>` guards a value of any type. `read` and `write` copy the
+// value out and in; `with_read` runs a closure while other readers may run at
+// the same time and returns what the closure returns; `with_write` runs a
+// closure alone and stores what it returns. A `with_write` whose closure
+// panics leaves the value as it was. The same output on every tier.
+use {std::errors, std::sync::RwLock}
+
+struct Config {
+    name: String
+    ports: Vec<i64>
+}
+
+fn spoil_counts(lock: RwLock<Map<String, i64>>) -> Result<(), errors::Error> {
+    cohort {
+        spawn(|| {
+            lock.with_write(|mut counts| {
+                counts.inc("ada")
+                counts.insert("brook", 7)
+                if counts.len() > 0 {
+                    panic("stop")
+                }
+                counts
+            })
+        })
+    }
+}
+
+fn spoil_list(lock: RwLock<Vec<i64>>) -> Result<(), errors::Error> {
+    cohort {
+        spawn(|| {
+            lock.with_write(|mut xs| {
+                xs.push(99)
+                if xs.len() > 0 {
+                    panic("stop")
+                }
+                xs
+            })
+        })
+    }
+}
+
+fn count_words(lock: RwLock<Map<String, i64>>, words: Vec<String>) -> Result<(), errors::Error> {
+    cohort {
+        for word in words {
+            spawn(|| {
+                for _ in 0..100 {
+                    lock.with_write(|mut counts| {
+                        counts.inc(word)
+                        counts
+                    })
+                }
+            })
+        }
+    }
+}
+
+fn sum_readers(lock: RwLock<Map<String, i64>>) -> i64 {
+    let mut handles = #[]
+    let result = cohort {
+        for _ in 0..4 {
+            handles.push(spawn(|| lock.with_read(|counts| counts.len())))
+        }
+    }
+    let mut total = 0
+    for handle in handles {
+        total += handle.join().unwrap_or(0)
+    }
+    if result.is_ok() { total } else { -1 }
+}
+
+fn main() {
+    let config = RwLock::new(Config { name: "site", ports: #[80] })
+    let name = config.with_read(|c| c.name)
+    println(f"name: {name}")
+    let ports = config.with_write(|mut c| {
+        c.ports.push(443)
+        c
+    })
+    println(f"ports: {ports.ports} {config.read().ports.len()}")
+    config.write(Config { name: "other", ports: #[] })
+    println(f"after write: {config.read().name} {config.read().ports.len()}")
+
+    let title = RwLock::new("draft")
+    let _ = RwLock::with_write(title, |t| f"{t} two")
+    println(f"title: {RwLock::read(title)} {RwLock::with_read(title, |t| t.len())}")
+
+    let counts: RwLock<Map<String, i64>> = RwLock::new({ "ada": 1 })
+    let _ = spoil_counts(counts)
+    println(f"counts after a panic: {counts.read()}")
+    let _ = count_words(counts, #["x", "y", "z"])
+    println(f"counted: {counts.with_read(|c| c["x"] + c["y"] + c["z"])}")
+    println(f"readers: {sum_readers(counts)}")
+
+    let list = RwLock::new(#[1, 2])
+    let _ = spoil_list(list)
+    println(f"list after a panic: {list.read()}")
+
+    let number = RwLock::new(5)
+    println(f"number: {number.with_write(|n| n * 2)} {number.read()}")
+}

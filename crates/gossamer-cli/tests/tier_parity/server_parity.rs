@@ -142,7 +142,22 @@ fn http_middleware_compose_parity_across_tiers() {
 fn served_handler_state_parity_across_tiers() {
     self_terminating_server_parity(
         "feature-testing-examples/http_served_handler_state.gos",
-        &["/0 ice #[\"seen\"] None 1 plain", "/1 tea #[\"hot\", \"seen\"] Some(\"green\") 3 plain", "/2 ice #[\"seen\"] None 1 plain", "/3 tea #[\"hot\", \"seen\"] Some(\"green\") 3 plain", "closed plain", "served plain", "drained true", "/0 ice #[\"seen\"] None 1 wrapped", "/1 tea #[\"hot\", \"seen\"] Some(\"green\") 3 wrapped", "/2 ice #[\"seen\"] None 1 wrapped", "/3 tea #[\"hot\", \"seen\"] Some(\"green\") 3 wrapped", "closed wrapped", "served wrapped", "drained true"],
+        &[
+            "/0 ice #[\"seen\"] None 1 plain",
+            "/1 tea #[\"hot\", \"seen\"] Some(\"green\") 3 plain",
+            "/2 ice #[\"seen\"] None 1 plain",
+            "/3 tea #[\"hot\", \"seen\"] Some(\"green\") 3 plain",
+            "closed plain",
+            "served plain",
+            "drained true",
+            "/0 ice #[\"seen\"] None 1 wrapped",
+            "/1 tea #[\"hot\", \"seen\"] Some(\"green\") 3 wrapped",
+            "/2 ice #[\"seen\"] None 1 wrapped",
+            "/3 tea #[\"hot\", \"seen\"] Some(\"green\") 3 wrapped",
+            "closed wrapped",
+            "served wrapped",
+            "drained true",
+        ],
     );
 }
 
@@ -256,6 +271,26 @@ fn http_handler_closure_params_parity_across_tiers() {
             "object status=404 body=object miss",
             "routed status=201 body={\"path\":\"/r/j\"}",
             "free status=201 body={\"path\":\"/f/j\"}",
+        ],
+    );
+}
+
+/// A server's `on_panic` hook answers a request whose handler panicked with
+/// the panic's message and the call stack where it was raised; a
+/// hook that panics too, and a server with none, keep the plain 500.
+#[test]
+fn http_server_on_panic_parity_across_tiers() {
+    self_terminating_server_parity(
+        "feature-testing-examples/http_server_on_panic.gos",
+        &[
+            "hooked status=200 body=fine",
+            "hooked status=500 body=debug /a/boom: no route for /a/boom (traced: true, generated: false)",
+            "hooked status=500 body=debug /b/boom: no route for /b/boom (traced: true, generated: false)",
+            "closure status=503 body=closure saw no route for /c/boom at /c/boom",
+            "failing status=500 body=internal server error",
+            "bare status=500 body=internal server error",
+            "bare status=200 body=fine",
+            "plain status=500 body=debug /f/boom: no route for /f/boom (traced: true, generated: false)",
         ],
     );
 }
@@ -1224,7 +1259,10 @@ fn channel_pool_smoke(tier: Tier) {
             let scratch = fresh_dir(&format!("chanpool-{}", compiled.label()));
             let bin = match build_native(&src, release, &scratch) {
                 Ok(p) => p,
-                Err(e) => panic!("{} build of http_channel_pool.gos failed: {e}", compiled.label()),
+                Err(e) => panic!(
+                    "{} build of http_channel_pool.gos failed: {e}",
+                    compiled.label()
+                ),
             };
             let child = Command::new(&bin)
                 .arg(ANY_LOOPBACK_PORT)
@@ -1246,7 +1284,10 @@ fn channel_pool_smoke(tier: Tier) {
             let handles: Vec<_> = (0..POOL_CLIENTS)
                 .map(|_| scope.spawn(|| http_probe(addr, "/pool", deadline)))
                 .collect();
-            handles.into_iter().map(|h| h.join().expect("probe")).collect()
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("probe"))
+                .collect()
         }),
         Err(e) => vec![Err(e.clone())],
     };

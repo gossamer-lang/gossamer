@@ -844,7 +844,7 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
             && !push_takes_share(name, args)
             && !boxes_its_values(name, args)
         {
-            for arg in args.iter().skip(1) {
+            for arg in args.iter().skip(first_consumed_arg(name)) {
                 let Operand::Copy(p) = arg else { continue };
                 // A parameter, or an element read from another vector, still
                 // belongs to its owner, so the stored copy needs a reference.

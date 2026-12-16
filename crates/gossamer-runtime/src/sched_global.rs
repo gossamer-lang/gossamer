@@ -39,7 +39,7 @@ use crate::sched::{Gid, MultiScheduler, OsPoller, ParkReason, Poller, Readiness,
 
 /// Wakers registered with the global poller. Keyed by [`Gid`], the
 /// closure invoked when the poller delivers a readiness for that gid.
-type WakerMap = std::collections::HashMap<Gid, Box<dyn Fn() + Send + Sync>>;
+type WakerMap = crate::sched::task::GidMap<Box<dyn Fn() + Send + Sync>>;
 
 struct Globals {
     scheduler: MultiScheduler,
@@ -87,6 +87,9 @@ struct Booted {
     /// when every goroutine is parked on the program itself; `None`
     /// otherwise.
     blocked_on_program: fn() -> Option<usize>,
+    /// Whether every live goroutine is parked on a channel or a lock, read
+    /// from counters alone: false means the program can still move.
+    all_parked_on_program: fn() -> bool,
     /// Stops the pool, the workers, and the netpoller once they are idle;
     /// false when one is still busy.
     finish_idle: fn() -> bool,
@@ -104,6 +107,7 @@ fn globals() -> &'static Globals {
                 globals().scheduler.unpark(gid);
             },
             unpark_where: |woken| globals().scheduler.unpark_parked_where(woken),
+            all_parked_on_program: || globals().scheduler.all_parked_on_program(),
             blocked_on_program: || {
                 let g = globals();
                 if wakers_idle(g) {
@@ -129,7 +133,7 @@ fn globals() -> &'static Globals {
             scheduler,
             poller,
             poller_interrupt,
-            wakers: Mutex::new(WakerMap::new()),
+            wakers: Mutex::new(WakerMap::default()),
             gid_alloc: AtomicU64::new(1_000_000),
             poller_started: AtomicBool::new(false),
             poller_thread: Mutex::new(None),
@@ -140,6 +144,13 @@ fn globals() -> &'static Globals {
 
 /// The worker cap `set_max_procs` set, or `0` for the default.
 static MAX_PROCS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a goroutine other than the caller's could run now
+/// ([`MultiScheduler::others_runnable`]).
+#[must_use]
+pub fn others_runnable() -> bool {
+    scheduler().others_runnable()
+}
 
 /// The index of the thread running the caller: a scheduler worker's place in
 /// the pool, or, for any other thread, a number of its own taken on first use.
@@ -984,6 +995,13 @@ pub fn check_program_blocked() {
     let Some(epoch) = settled_epoch() else {
         return;
     };
+    // Most calls come from a goroutine parking while others still run.
+    if BOOTED
+        .get()
+        .is_some_and(|booted| !(booted.all_parked_on_program)())
+    {
+        return;
+    }
     let (op, on_channel, still_waiting, on_blocked) = {
         let wait = MAIN_WAIT.lock();
         let Some(wait) = wait.as_ref() else {

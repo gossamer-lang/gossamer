@@ -1,0 +1,34 @@
+// A struct whose field is a generic struct, and a struct holding that one, code
+// through json::encode::<T> and json::decode::<T>, called directly and through a
+// generic function, on every tier.
+
+use std::encoding::json
+
+struct Page<T> {
+    items: Vec<T>
+    number: i64
+}
+
+struct Wrap {
+    posts: Page<String>
+}
+
+struct Outer {
+    w: Wrap
+    tag: String
+}
+
+fn encode<T>(value: T) -> String {
+    json::encode::<T>(value).unwrap_or("failed")
+}
+
+fn main() {
+    let w = Wrap { posts: Page { items: #["a"], number: 1 } }
+    println(encode::<Wrap>(w))
+    println(json::encode::<Wrap>(w).unwrap_or("f"))
+    println(encode::<Outer>(Outer { w, tag: "t" }))
+    match json::decode::<Outer>("{\"w\":{\"posts\":{\"items\":[\"z\"],\"number\":3}},\"tag\":\"q\"}") {
+        Ok(o) => println(f"{o.w.posts.items} {o.w.posts.number} {o.tag}")
+        Err(e) => println(f"error {e}")
+    }
+}

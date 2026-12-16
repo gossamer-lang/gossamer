@@ -136,9 +136,15 @@ unsafe fn release_touched(start: usize, end: usize) {
 }
 
 /// Returns the pages of the running stack between `floor`, just above the guard
-/// page, and the frame at `sp`.
+/// page, and the current frame. `origin` is the top of the stack; a stack
+/// pointer outside `[floor, origin]` releases nothing.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
-pub(crate) fn release_range_below(floor: usize, sp: usize) {
+#[inline(never)]
+pub(crate) fn release_range_below(floor: usize, origin: usize) {
+    let sp = crate::current_stack_ptr();
+    if !(floor..=origin).contains(&sp) {
+        return;
+    }
     let page = page_size();
     let start = floor.div_ceil(page) * page;
     // Keep the page under the current one, because the calls below use it for their

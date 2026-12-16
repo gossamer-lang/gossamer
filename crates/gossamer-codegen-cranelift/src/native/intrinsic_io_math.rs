@@ -1753,9 +1753,41 @@ pub(super) fn lower_intrinsic_call_io_math(
             );
             Ok(true)
         }
-        // The cranelift tier writes a payload aggregate into the slot as the
-        // address of the block carrying its words, so the slot's own contents
-        // are already where those words live.
+        "gos_enum_init_aggr" | "gos_enum_init_aggr_take" => {
+            // Copies the aggregate's words to (ptr & !7) + off in a fresh node;
+            // the plain spelling also adds the node's references to the
+            // counted fields, the `_take` one keeps the source's.
+            let [node, off, src @ Operand::Copy(src_place)] = args else {
+                bail!("native codegen: gos_enum_init_aggr operands");
+            };
+            let src_ty = body.local_ty(src_place.local);
+            let words = super::ty_layout::type_slot_count(tcx, src_ty);
+            let p = lower_operand(module, builder, locals, body, tcx, node, None, intrinsics)?;
+            let off = lower_operand(module, builder, locals, body, tcx, off, None, intrinsics)?;
+            let from = lower_operand(module, builder, locals, body, tcx, src, None, intrinsics)?;
+            let base = builder.ins().band_imm_s(p, -8);
+            let dst = builder.ins().iadd(base, off);
+            for word in 0..words {
+                let at = ir::immediates::Offset32::new(i32::try_from(word * 8).unwrap_or(0));
+                let w = builder.ins().load(
+                    types::I64,
+                    cranelift_codegen::ir::MemFlagsData::trusted(),
+                    from,
+                    at,
+                );
+                builder
+                    .ins()
+                    .store(cranelift_codegen::ir::MemFlagsData::trusted(), w, dst, at);
+            }
+            if name == "gos_enum_init_aggr" {
+                super::lowering_stmt_term::static_aggregate_children(
+                    module, builder, intrinsics, tcx, src_ty, dst, true, true,
+                )?;
+            }
+            Ok(true)
+        }
+        // A payload aggregate a node boxes is read through the box its slot
+        // holds; one stored in the node is named by its address there.
         "gos_enum_load" | "gos_enum_slot_ptr" => {
             // Load i64 at ((ptr & !7) + off) - enum payload read; mask is
             // a no-op for header-repr (aligned) pointers. A two-word
@@ -1874,7 +1906,15 @@ pub(super) fn lower_intrinsic_call_io_math(
                 TyKind::Ref { inner, .. } => *inner,
                 _ => dest_ty,
             };
-            let v = if !inline_word_aggregate(tcx, bound_ty) {
+            let in_node =
+                name == "gos_enum_slot_ptr" && boxed_payload_slots(tcx, bound_ty).is_some();
+            let v = if in_node {
+                // A struct payload's words are in the node: an in-place binding
+                // is their address (null for a tagged-null unit variant).
+                let slot = builder.ins().iadd(base, off);
+                let zero = builder.ins().iconst(types::I64, 0);
+                builder.ins().select(base, slot, zero)
+            } else if !inline_word_aggregate(tcx, bound_ty) {
                 v
             } else if name == "gos_enum_slot_ptr" {
                 let slot = builder.ins().iadd(base, off);

@@ -97,7 +97,6 @@ pub(super) enum Shape {
     U32,
     F64,
     Str,
-    StrVec,
     F64Vec,
     OptStr,
     /// `&mut String`, a buffer the method appends to.
@@ -202,18 +201,6 @@ pub(super) const HANDLE_METHODS: &[(&str, &str, &[Shape], Shape)] = &[
     ("bufio::Scanner", "scan", &[], Shape::Bool),
     ("bufio::Scanner", "next", &[], Shape::OptStr),
     ("bufio::Scanner", "text", &[], Shape::Str),
-    ("sync::Map", "new", &[], Shape::Handle(34, "sync::Map")),
-    (
-        "sync::Map",
-        "insert",
-        &[Shape::Str, Shape::Str],
-        Shape::Unit,
-    ),
-    ("sync::Map", "get", &[Shape::Str], Shape::OptStr),
-    ("sync::Map", "remove", &[Shape::Str], Shape::Unit),
-    ("sync::Map", "len", &[], Shape::I64),
-    ("sync::Map", "contains_key", &[Shape::Str], Shape::Bool),
-    ("sync::Map", "keys", &[], Shape::StrVec),
     ("io::Stream", "write_byte", &[Shape::I64], Shape::Unit),
     ("io::Stream", "write", &[Shape::Str], Shape::Unit),
     ("io::Stream", "write_str", &[Shape::Str], Shape::Unit),
@@ -242,10 +229,8 @@ pub(super) fn table_handle_owner(module: &[&str]) -> Option<&'static str> {
             let (Some(head), Some(tail)) = (parts.next(), parts.next()) else {
                 return false;
             };
-            // A bare `Map` is the collections map, so the concurrent one is
-            // reached only through `sync::Map`.
             matches!(module, [m, t] if *m == head && *t == tail)
-                || (*owner != "sync::Map" && matches!(module, [t] if *t == tail))
+                || matches!(module, [t] if *t == tail)
         })
 }
 
@@ -273,12 +258,6 @@ pub(super) fn atomic_method(
 pub(super) fn is_sync_primitive_def(local: u32) -> bool {
     let offset = u32::MAX - local;
     offset == 35 || (SYNC_HANDLE_LO_OFFSET..SYNC_HANDLE_HI_OFFSET).contains(&offset)
-}
-
-/// True when `def` names a handle whose methods change only the state it
-/// shares, never the place holding it: a sync primitive or a `sync::Map`.
-pub(super) fn is_shared_state_handle_def(local: u32) -> bool {
-    is_sync_primitive_def(local) || u32::MAX - local == 34
 }
 
 /// True when `def` names a runtime handle rather than a value with a

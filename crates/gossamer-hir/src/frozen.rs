@@ -9,9 +9,11 @@
 //! - a path of fields below one (`f.a.b`) reads that field where it lies, a
 //!   copy of its own (`__gos_drop_get(f, a, b)`), without copying `a` first;
 //! - `f.get()` copies the whole value out;
-//! - a method called on one or on a field below one, an operand of a
-//!   comparison, and a value a print renders read in place, with no copy
-//!   (`__gos_drop_peek`), as a `&self` method reads a struct.
+//! - a method called on one or on a field below one, the base of an index
+//!   (`f[i]`, `f.items[k]`), an operand of a comparison, a value a print
+//!   renders, and the sequence or map a `for` loop walks (`for x in f`,
+//!   `for x in f.items`) read in place, with no copy (`__gos_drop_peek`), as a
+//!   `&self` method reads a struct.
 //!
 //! Each step of a path is two literals: the field's position, which the
 //! compiled tiers address the record by, and its name, which the bytecode VM
@@ -135,6 +137,12 @@ impl FrozenPass<'_> {
                 self.peek(receiver);
                 return;
             }
+            // `f[i]` reads one element of the value in place.
+            HirExprKind::Index { base, index } => {
+                self.peek(base);
+                self.visit_expr(index);
+                return;
+            }
             HirExprKind::Binary {
                 op:
                     HirBinaryOp::Eq
@@ -151,6 +159,18 @@ impl FrozenPass<'_> {
                 return;
             }
             HirExprKind::Call { callee, args } => {
+                // A loop over a path of fields below a `Frozen` value walks
+                // the field where it lies (see `lower_for`).
+                if is_path(callee, &[DROP_PEEK])
+                    && let [field] = args.as_mut_slice()
+                    && self.frozen_path_depth(field).is_some()
+                {
+                    let mut read = field.clone();
+                    if self.read_path(&mut read, DROP_PEEK) {
+                        *expr = read;
+                        return;
+                    }
+                }
                 if is_path(callee, &["Frozen", "new"]) {
                     for arg in args.iter_mut() {
                         self.visit_expr(arg);

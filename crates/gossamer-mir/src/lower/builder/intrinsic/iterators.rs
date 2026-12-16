@@ -946,6 +946,9 @@ impl<'a> Builder<'a> {
                         .is_some_and(|family| family != LazyElemFamily::Float)
                 {
                     let holder = self.tcx.intern(TyKind::Tuple(vec![out_ty]));
+                    // Each element a pull answers is a counted box of its own,
+                    // so a carrier holding one is an owner of that box.
+                    let _ = self.ensure_aggr_copy_meta(out_ty);
                     if let Some(meta) = self
                         .ensure_aggr_struct_meta(holder)
                         .or_else(|| self.ensure_aggr_copy_meta(holder))

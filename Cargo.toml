@@ -139,6 +139,7 @@ jiff = "1.0.0"
 jiff-tzdb = "1.0.0"
 crossbeam-channel = "0.5"
 crossbeam-deque = "0.8"
+crossbeam-utils = "0.8"
 indexmap = "2"
 insta = { version = "1", features = ["yaml"] }
 similar = "2.7"

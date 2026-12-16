@@ -411,6 +411,38 @@ impl<'a> Builder<'a> {
                 {
                     base = sequence;
                 }
+                // A map's entry below an unwritable map is as unwritable.
+                HirExprKind::Index { base: map, .. }
+                    if matches!(
+                        self.tcx
+                            .kind_of(self.frozen_payload_ty(self.referent_ty(map.ty))),
+                        gossamer_types::TyKind::HashMap { .. }
+                    ) =>
+                {
+                    base = map;
+                }
+                // An accessor returns a part of its receiver: an element, an
+                // entry, or a carrier's payload, which an unwritable receiver
+                // keeps unchanged for as long as the binding reads it.
+                HirExprKind::MethodCall { receiver, name, .. }
+                    if matches!(
+                        name.name.as_str(),
+                        "get" | "expect" | "unwrap" | "first" | "last"
+                    ) && self.is_builtin_container_ty(receiver.ty) =>
+                {
+                    base = receiver;
+                }
+                // `opt.expect(..)` and `res.unwrap()` arrive as a `match`
+                // answering the carrier's payload or panicking.
+                HirExprKind::Match { scrutinee, arms } if answers_carrier_payload(arms) => {
+                    base = scrutinee;
+                }
+                // A `Frozen` value read in place.
+                HirExprKind::Call { callee, args }
+                    if args.len() == 1 && is_single_path(callee, "__gos_drop_peek") =>
+                {
+                    base = &args[0];
+                }
                 _ => break,
             }
             through_field = true;
@@ -453,6 +485,256 @@ impl<'a> Builder<'a> {
                 .as_ref()
                 .is_some_and(|writes| !writes.written_after(&segment.name, init.span.end));
         reference_ok && (declared_unwritable || unwritten_from_here)
+    }
+
+    /// Lowers the key of a map lookup. `xs.get(i).expect(..)` on a vector of
+    /// strings this body cannot write is read where the vector keeps it,
+    /// with no count of its own: the lookup only reads the key, and the
+    /// vector keeps it alive and unchanged. Any other key lowers as a value.
+    fn lower_lent_key(
+        &mut self,
+        key: &HirExpr,
+        binding: Local,
+        pattern: &HirPat,
+        span: Span,
+    ) -> Option<Local> {
+        use gossamer_types::TyKind;
+        let HirExprKind::Match { scrutinee, arms } = &key.kind else {
+            return self.lower_expr(key);
+        };
+        let HirExprKind::MethodCall {
+            receiver,
+            name,
+            args,
+            ..
+        } = &scrutinee.kind
+        else {
+            return self.lower_expr(key);
+        };
+        let ([index], [_, missing]) = (args.as_slice(), arms.as_slice()) else {
+            return self.lower_expr(key);
+        };
+        let seq_ty = self.frozen_payload_ty(self.referent_ty(receiver.ty));
+        let string_elements = matches!(
+            self.tcx.kind_of(seq_ty),
+            TyKind::Vec(elem) if matches!(self.tcx.kind_of(*elem), TyKind::String)
+        );
+        if name.name != "get"
+            || !string_elements
+            || !answers_carrier_payload(arms)
+            || !matches!(self.tcx.kind_of(index.ty), TyKind::Int(_))
+            || !self.shares_unwritable_source(key, binding, pattern)
+        {
+            return self.lower_expr(key);
+        }
+        let sequence = self.lower_expr(receiver)?;
+        let index = self.lower_expr(index)?;
+        let carrier = self.fresh(scrutinee.ty);
+        let fetched = self.new_block(span);
+        self.terminate(Terminator::Call {
+            callee: Operand::Const(ConstValue::Str("gos_rt_vec_get_opt".to_string())),
+            args: vec![
+                Operand::Copy(Place::local(sequence)),
+                Operand::Copy(Place::local(index)),
+            ],
+            destination: Place::local(carrier),
+            target: Some(fetched),
+        });
+        self.set_current(fetched);
+        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+        let disc = self.fresh(i64_ty);
+        self.emit_assign(
+            Place::local(disc),
+            Rvalue::CallIntrinsic {
+                name: "gos_rt_result_disc",
+                args: vec![Operand::Copy(Place::local(carrier))],
+            },
+            span,
+        );
+        let found = self.new_block(span);
+        let not_found = self.new_block(span);
+        self.terminate(Terminator::SwitchInt {
+            discriminant: Operand::Copy(Place::local(disc)),
+            arms: vec![(0, found)],
+            default: not_found,
+        });
+        self.set_current(not_found);
+        let _ = self.lower_expr(&missing.body);
+        if self.current.is_some() {
+            self.terminate(Terminator::Unreachable);
+        }
+        self.set_current(found);
+        // The vector keeps the string, so the key is its word alone, which
+        // holds no count to give back.
+        let word = self.fresh(i64_ty);
+        self.emit_assign(
+            Place::local(word),
+            Rvalue::CallIntrinsic {
+                name: "gos_rt_result_payload",
+                args: vec![Operand::Copy(Place::local(carrier))],
+            },
+            span,
+        );
+        Some(word)
+    }
+
+    /// Lowers `let x = m.get(k).expect(..)` as a read in place when `m` is a
+    /// string-keyed map of structs this body cannot write and `x` is not
+    /// `mut`: `x` takes the struct's words where the map keeps them, without a
+    /// reference of its own unless it escapes, and a missing key panics as
+    /// `expect` does. Answers whether it lowered the binding.
+    fn lower_map_view_binding(
+        &mut self,
+        local: Local,
+        pattern: &HirPat,
+        init: &HirExpr,
+        span: Span,
+    ) -> bool {
+        use gossamer_types::TyKind;
+        let HirPatKind::Binding { mutable: false, .. } = &pattern.kind else {
+            return false;
+        };
+        let HirExprKind::Match { scrutinee, arms } = &init.kind else {
+            return false;
+        };
+        let [_, missing] = arms.as_slice() else {
+            return false;
+        };
+        let HirExprKind::MethodCall {
+            receiver,
+            name,
+            args,
+            ..
+        } = &scrutinee.kind
+        else {
+            return false;
+        };
+        let [key] = args.as_slice() else {
+            return false;
+        };
+        let map_ty = self.frozen_payload_ty(self.referent_ty(receiver.ty));
+        let TyKind::HashMap {
+            key: key_ty,
+            value: value_ty,
+            ..
+        } = self.tcx.kind_of(map_ty).clone()
+        else {
+            return false;
+        };
+        if name.name != "get"
+            || !answers_carrier_payload(arms)
+            || !matches!(self.tcx.kind_of(key_ty), TyKind::String)
+            || !matches!(
+                self.tcx.kind_of(value_ty),
+                TyKind::Adt { .. } | TyKind::Tuple(_)
+            )
+            || self.tcx.aggr_copy_meta(value_ty).is_none()
+            || self.locals[local.0 as usize].ty != value_ty
+            || !self.shares_unwritable_source(init, local, pattern)
+        {
+            return false;
+        }
+        let Some(map) = self.lower_expr(receiver) else {
+            return false;
+        };
+        let Some(key) = self.lower_lent_key(key, local, pattern, span) else {
+            return false;
+        };
+        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+        let address = self.fresh(i64_ty);
+        let looked_up = self.new_block(span);
+        self.terminate(Terminator::Call {
+            callee: Operand::Const(ConstValue::Str("gos_rt_map_get_typed_str_view".to_string())),
+            args: vec![
+                Operand::Copy(Place::local(map)),
+                Operand::Copy(Place::local(key)),
+            ],
+            destination: Place::local(address),
+            target: Some(looked_up),
+        });
+        self.set_current(looked_up);
+        let bool_ty = self.tcx.bool_ty();
+        let absent = self.fresh(bool_ty);
+        self.emit_assign(
+            Place::local(absent),
+            Rvalue::BinaryOp {
+                op: crate::ir::BinOp::Eq,
+                lhs: Operand::Copy(Place::local(address)),
+                rhs: Operand::Const(ConstValue::Int(0)),
+            },
+            span,
+        );
+        let found = self.new_block(span);
+        let not_found = self.new_block(span);
+        self.terminate(Terminator::SwitchInt {
+            discriminant: Operand::Copy(Place::local(absent)),
+            arms: vec![(0, found)],
+            default: not_found,
+        });
+        self.set_current(not_found);
+        let _ = self.lower_expr(&missing.body);
+        if self.current.is_some() {
+            self.terminate(Terminator::Unreachable);
+        }
+        self.set_current(found);
+        let zero = self.fresh(i64_ty);
+        self.emit_assign(
+            Place::local(zero),
+            Rvalue::Use(Operand::Const(ConstValue::Int(0))),
+            span,
+        );
+        let ref_ty = self.tcx.intern(TyKind::Ref {
+            mutability: gossamer_types::Mutbl::Mut,
+            inner: value_ty,
+        });
+        let at = self.fresh(ref_ty);
+        self.emit_assign(
+            Place::local(at),
+            Rvalue::CallIntrinsic {
+                name: "gos_enum_slot_ptr",
+                args: vec![
+                    Operand::Copy(Place::local(address)),
+                    Operand::Copy(Place::local(zero)),
+                ],
+            },
+            span,
+        );
+        self.emit_assign(
+            Place::local(local),
+            Rvalue::Use(Operand::Copy(Place {
+                local: at,
+                projection: vec![crate::ir::Projection::Deref],
+            })),
+            span,
+        );
+        // The binding reads the map's own struct, which stays as it is for as
+        // long as the map does.
+        self.lent_copies.push(local);
+        if !self.lent_copy_sources.contains(&map) {
+            self.lent_copy_sources.push(map);
+        }
+        true
+    }
+
+    /// `ty` without its `Frozen` wrapper.
+    fn frozen_payload_ty(&self, ty: gossamer_types::Ty) -> gossamer_types::Ty {
+        self.tcx.frozen_payload(ty).unwrap_or(ty)
+    }
+
+    /// Whether `ty`, through references and `Frozen`, is a built-in sequence,
+    /// map, `Option`, or `Result`, whose accessors return a part of it.
+    fn is_builtin_container_ty(&self, ty: gossamer_types::Ty) -> bool {
+        let ty = self.frozen_payload_ty(self.referent_ty(ty));
+        match self.tcx.kind_of(ty) {
+            gossamer_types::TyKind::Vec(_)
+            | gossamer_types::TyKind::Slice(_)
+            | gossamer_types::TyKind::Array { .. }
+            | gossamer_types::TyKind::HashMap { .. } => true,
+            gossamer_types::TyKind::Adt { def, .. } => {
+                matches!(self.tcx.def_name(*def), Some("Option" | "Result"))
+            }
+            _ => false,
+        }
     }
 
     /// Marks `copy`, a struct or tuple just copied whole from the local
@@ -984,6 +1266,12 @@ impl<'a> Builder<'a> {
                         }
                         return;
                     }
+                    if self.lower_map_view_binding(local, pattern, init, stmt.span) {
+                        if let HirPatKind::Binding { name, .. } = &pattern.kind {
+                            self.bind_local(&name.name, local);
+                        }
+                        return;
+                    }
                     if let Some(mut value) = self.lower_expr(init) {
                         // A captured handle carries the runtime kind its
                         // creator recorded, as the binding it captures does.
@@ -1182,6 +1470,13 @@ impl<'a> Builder<'a> {
                         }
                         if let Some(fn_name) = self.local_fn_name.get(&value).cloned() {
                             self.record_fn_name(local, fn_name);
+                        }
+                        // Only a binding that is never reassigned keeps
+                        // calling the same function.
+                        if !self.locals[local.0 as usize].mutable
+                            && let Some(fn_name) = self.local_wrapped_fn.get(&value).cloned()
+                        {
+                            self.local_wrapped_fn.insert(local, fn_name);
                         }
                         if let Some(rk) = self.local_runtime_kind.get(&value).copied() {
                             self.local_runtime_kind.insert(local, rk);
@@ -1527,4 +1822,19 @@ fn is_cleanup_op(stmt: &HirStmt) -> bool {
             if only.name == "__gos_run_cleanups"
                 || only.name == "__gos_release_binding"
                 || only.name == "__gos_release_answered"))
+}
+
+/// Whether `arms` are those of a desugared `expect` or `unwrap`: the first
+/// answers the payload it binds, the other panics.
+fn answers_carrier_payload(arms: &[gossamer_hir::HirMatchArm]) -> bool {
+    let [found, _missing] = arms else {
+        return false;
+    };
+    found.guard.is_none() && is_single_path(&found.body, "__gos_expect_value")
+}
+
+/// Whether `expr` is the one-segment path `name`.
+fn is_single_path(expr: &HirExpr, name: &str) -> bool {
+    matches!(&expr.kind, HirExprKind::Path { segments, .. }
+        if matches!(segments.as_slice(), [segment] if segment.name == name))
 }

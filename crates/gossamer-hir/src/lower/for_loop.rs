@@ -98,6 +98,14 @@ impl Lowerer<'_> {
     ) -> HirExprKind {
         let snapshot = self.body_writes_iterated_binding(iter, body);
         let mut iter_expr = self.lower_expr(iter);
+        // A `Frozen` sequence or map is walked where it lies: the loop reads
+        // the value it shares through a peek, as an index does, never a copy.
+        if let Some(payload) = self.tcx.frozen_payload(iter_expr.ty) {
+            iter_expr = self.peek_frozen(iter_expr, payload);
+        } else if self.is_frozen_field_path(&iter_expr) {
+            let ty = iter_expr.ty;
+            iter_expr = self.peek_frozen(iter_expr, ty);
+        }
         let Some(source) = snapshot
             .then(|| self.bind_iterated_source(&mut iter_expr))
             .flatten()
@@ -122,6 +130,45 @@ impl Lowerer<'_> {
             ty: unit,
             is_comptime: false,
         })
+    }
+
+    /// Whether `expr` is a path of fields below a `Frozen` value (`site.routes`),
+    /// which the `Frozen` pass reads where it lies when a peek wraps it.
+    fn is_frozen_field_path(&self, expr: &HirExpr) -> bool {
+        let mut current = expr;
+        while let HirExprKind::Field { receiver, .. } | HirExprKind::TupleIndex { receiver, .. } =
+            &current.kind
+        {
+            if self.tcx.frozen_payload(receiver.ty).is_some() {
+                return true;
+            }
+            current = receiver;
+        }
+        false
+    }
+
+    /// `frozen`, a `Frozen` value or a path of fields below one, read in place
+    /// as the `payload` it holds.
+    fn peek_frozen(&mut self, frozen: HirExpr, payload: gossamer_types::Ty) -> HirExpr {
+        let span = frozen.span;
+        let error = self.tcx.error_ty();
+        HirExpr {
+            id: self.fresh(),
+            span,
+            ty: payload,
+            kind: HirExprKind::Call {
+                callee: Box::new(HirExpr {
+                    id: self.fresh(),
+                    span,
+                    ty: error,
+                    kind: HirExprKind::Path {
+                        segments: vec![Ident::new("__gos_drop_peek")],
+                        def: None,
+                    },
+                }),
+                args: vec![frozen],
+            },
+        }
     }
 
     /// `true` when `iter` walks a place rooted at a local binding (`xs`,
@@ -519,7 +566,7 @@ impl Lowerer<'_> {
                 fields: Vec::new(),
             },
         };
-        let written_body = self.lower_expr(body);
+        let written_body = self.lower_discarded(body);
         let body_expr = if destructures.is_empty() {
             written_body
         } else {
