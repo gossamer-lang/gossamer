@@ -27,7 +27,7 @@
 - Printing a `sync::Map` or `sync::Pool` with `{}` now names that type in the error.
 - Fixed: compiled code crashed on a map built with `collections::Map::new()` that held vectors.
 - Fixed: on the VM, a panic inside `MutexCell::update` or `RwLock::with_write` now leaves the value as it was, as native code already did.
-- Fixed: when a panic is caught (by `spawn`, or a server's `on_panic`), compiled code now frees the strings, vectors, and other values held by the functions the panic passed through, including values made by a `defer` that runs during the panic. Before, they stayed allocated.
+- Fixed: when a panic is caught (by `spawn`, or a server's `on_panic`), native code, and JIT-compiled functions that use `defer`, now free the strings, vectors, and other values held by the functions the panic passed through, including values made by a `defer` that runs during the panic. Before, they stayed allocated.
 - Goroutines passing values over channels are faster: a waiting worker no longer goes to sleep between each value.
 - `gos test` treats each file in `tests/` on its own. A test file no longer hides a module or dependency with the same name, and each test runs once.
 - A dependency whose name the package already uses is reported as `GR0019`, naming the dependency. It used to be `GR0003` pointing at a line that doesn't exist.
@@ -129,6 +129,7 @@
 - Sending a struct over a channel copies it once instead of twice when the sender no longer uses it.
 - Sending a value over a channel no longer locks or allocates to record the element's shape, and marking a string as shared skips one already marked.
 - Fixed: under `gos run`, a function with a `defer` that made a `BTreeMap` crashed.
+- Fixed: under `gos run`, cancelling a cohort did not cut short a `time::sleep` in a function the JIT had compiled, so the sleep ran its full length.
 - Fixed: `server.serve` could return while a connection was still open, so a reloadable server could free its handler or panic hook while that connection used it. It now closes idle connections and waits for the rest to finish.
 - Idle HTTP and HTTPS connections use less memory and one file descriptor instead of two. Large and chunked uploads are parsed faster.
 - Gzip and deflate responses use much less memory and CPU.
