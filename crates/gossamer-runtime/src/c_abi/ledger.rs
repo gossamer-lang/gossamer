@@ -221,6 +221,8 @@ pub static MAP_STR_KEY_COPIES: AtomicU64 = AtomicU64::new(0);
 pub static MAP_STR_KEY_COPY_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static MAP_FORMAT_CALLS: AtomicU64 = AtomicU64::new(0);
 pub static MAP_FORMAT_ENTRIES: AtomicU64 = AtomicU64::new(0);
+/// Map tables copied because a write found another map still using them.
+pub static MAP_TABLE_COPIES: AtomicU64 = AtomicU64::new(0);
 
 static VEC_ALLOC_STATS_ENABLED: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("GOS_VEC_ALLOC_STATS").is_some());
@@ -298,6 +300,10 @@ extern "C" fn report() {
             MAP_STR_KEY_COPY_BYTES.load(Ordering::Relaxed),
             MAP_FORMAT_CALLS.load(Ordering::Relaxed),
             MAP_FORMAT_ENTRIES.load(Ordering::Relaxed),
+        );
+        eprintln!(
+            "MAP TABLE STATS: copies={}",
+            MAP_TABLE_COPIES.load(Ordering::Relaxed)
         );
     }
 }
@@ -596,6 +602,25 @@ fn map_str_key_copy_slow(bytes: usize) {
     arm();
     MAP_STR_KEY_COPIES.fetch_add(1, Ordering::Relaxed);
     MAP_STR_KEY_COPY_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+/// Counts one map table copied before a write.
+#[inline]
+pub fn map_table_copy() {
+    if !instrumentation_armed() {
+        return;
+    }
+    map_table_copy_slow();
+}
+
+#[cold]
+#[inline(never)]
+fn map_table_copy_slow() {
+    if !map_alloc_stats_enabled() {
+        return;
+    }
+    arm();
+    MAP_TABLE_COPIES.fetch_add(1, Ordering::Relaxed);
 }
 
 #[inline]

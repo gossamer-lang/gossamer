@@ -107,6 +107,7 @@ impl<'a> Builder<'a> {
             local_elem_struct: HashMap::new(),
             local_closure: HashMap::new(),
             local_fn_name: HashMap::new(),
+            local_wrapped_fn: HashMap::new(),
             local_runtime_kind: HashMap::new(),
             capture_kinds,
             local_binary_heap_min_i64: std::collections::HashSet::new(),
@@ -1976,40 +1977,67 @@ impl<'a> Builder<'a> {
     /// Construction and every match site must agree on these offsets, so both
     /// ends compute them from the same declared field types.
     pub(crate) fn variant_payload_offsets(&self, field_tys: &[Ty], n_fields: usize) -> Vec<i64> {
-        use gossamer_types::TyKind;
         let mut offsets = Vec::with_capacity(n_fields);
         let mut byte = 0i64;
         for i in 0..n_fields {
             offsets.push(byte);
-            let wide = field_tys
-                .get(i)
-                .copied()
-                .filter(|&t| !matches!(self.tcx.kind_of(t), TyKind::Var(_) | TyKind::Error))
-                .is_some_and(|t| {
-                    crate::lower::carrier_ref::is_two_word_carrier(self.tcx, t)
-                        || self.tcx.is_wide_int(t)
-                });
-            byte += if wide { 16 } else { 8 };
+            byte += self.payload_field_bytes(field_tys.get(i).copied());
         }
         offsets
     }
 
     /// Total payload bytes of a variant whose fields have these offsets.
     pub(crate) fn variant_payload_bytes(&self, field_tys: &[Ty], n_fields: usize) -> i64 {
-        use gossamer_types::TyKind;
-        let mut byte = 0i64;
-        for i in 0..n_fields {
-            let wide = field_tys
-                .get(i)
-                .copied()
-                .filter(|&t| !matches!(self.tcx.kind_of(t), TyKind::Var(_) | TyKind::Error))
-                .is_some_and(|t| {
-                    crate::lower::carrier_ref::is_two_word_carrier(self.tcx, t)
-                        || self.tcx.is_wide_int(t)
-                });
-            byte += if wide { 16 } else { 8 };
-        }
+        let byte: i64 = (0..n_fields)
+            .map(|i| self.payload_field_bytes(field_tys.get(i).copied()))
+            .sum();
         byte.max(8)
+    }
+
+    /// The bytes one payload field takes in an enum node: a struct, tuple, or
+    /// array is stored in the node, word-aligned; a two-word `Option`,
+    /// `Result`, or 128-bit integer takes two words; anything else one.
+    fn payload_field_bytes(&self, ty: Option<Ty>) -> i64 {
+        use gossamer_types::TyKind;
+        let Some(t) =
+            ty.filter(|&t| !matches!(self.tcx.kind_of(t), TyKind::Var(_) | TyKind::Error))
+        else {
+            return 8;
+        };
+        if !self.tcx.ty_contains_param(t) && self.is_inline_aggregate_payload(t) {
+            return (i64::from(self.type_slot_bytes(t)) + 7) / 8 * 8;
+        }
+        if crate::lower::carrier_ref::is_two_word_carrier(self.tcx, t) || self.tcx.is_wide_int(t) {
+            16
+        } else {
+            8
+        }
+    }
+
+    /// Whether a payload of type `ty` is a struct, tuple, or array stored in
+    /// the enum node itself: one wider than a word, or one holding strings,
+    /// vectors, or other counted values.
+    pub(crate) fn is_inline_aggregate_payload(&self, ty: Ty) -> bool {
+        self.is_aggregate_payload(ty)
+            && !self.tcx.is_payload_enum(ty)
+            && (self.type_slot_bytes(ty) > 8 || !self.aggr_child_entries(ty).is_empty())
+    }
+
+    /// Whether field `i` of a variant whose declared field types are
+    /// `declared` is a struct, tuple, or array stored in the node. A field
+    /// declared as a type parameter takes one word, whatever fills it.
+    pub(crate) fn declared_inline_payload(&self, declared: &[Ty], i: usize) -> bool {
+        declared
+            .get(i)
+            .is_some_and(|&t| !self.tcx.ty_contains_param(t) && self.is_inline_aggregate_payload(t))
+    }
+
+    /// The child entries of an inline payload of type `ty` that starts at
+    /// word `word` of the node.
+    pub(crate) fn inline_payload_child_entries(&self, ty: Ty, word: i64) -> Vec<i64> {
+        let mut out = Vec::new();
+        self.collect_aggr_child_entries(ty, word, 0, &mut out);
+        out
     }
 
     /// Whether `ty`'s Ok / Some payload is itself a `Result` or `Option`.
@@ -3083,8 +3111,7 @@ impl<'a> Builder<'a> {
 }
 
 /// The runtime kind of a stdlib handle type, by the name its sentinel type
-/// registers. The rendered tail is not enough: a user type may share it, and
-/// `sync::Map` renders as the collections map's name.
+/// registers. The rendered tail is not enough: a user type may share it.
 fn sentinel_runtime_kind(name: &str) -> Option<&'static str> {
     Some(match name {
         "sync::Mutex" => "sync::Mutex",
@@ -3096,7 +3123,6 @@ fn sentinel_runtime_kind(name: &str) -> Option<&'static str> {
         "sync::AtomicU64" => "sync::AtomicU64",
         "sync::AtomicBool" => "sync::AtomicBool",
         "sync::RwLock" => "sync::RwLock",
-        "sync::Map" => "sync::Map",
         "metrics::Counter" => "metrics::Counter",
         "metrics::Gauge" => "metrics::Gauge",
         "metrics::Histogram" => "metrics::Histogram",

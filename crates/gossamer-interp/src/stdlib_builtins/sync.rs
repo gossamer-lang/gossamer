@@ -130,22 +130,11 @@ pub(crate) fn install_sync_extras(globals: &mut Vec<(&'static str, Value)>) {
         ("Mutex::__acquire", builtin_mutex_acquire),
         ("Mutex::__release", builtin_mutex_release),
         ("Once::new", builtin_once_new),
-        ("Map::new", builtin_sync_map_new),
-        ("Map::insert", builtin_sync_map_set),
-        ("Map::get", builtin_sync_map_get),
-        ("Map::remove", builtin_sync_map_delete),
-        ("Map::len", builtin_sync_map_len),
-        ("Map::contains_key", builtin_sync_map_contains),
-        ("Map::keys", builtin_sync_map_keys),
     ];
     for (name, call) in entries {
         let qualified: &'static str = Box::leak(format!("sync::{name}").into_boxed_str());
         globals.push((qualified, crate::builtins::builtin_pub(qualified, *call)));
-        // The bare `Map::*` spellings name the collections map, so the
-        // concurrent map is reachable only through `sync::Map::*`.
-        if !name.starts_with("Map::") {
-            globals.push((*name, crate::builtins::builtin_pub(name, *call)));
-        }
+        globals.push((*name, crate::builtins::builtin_pub(name, *call)));
     }
 
     // `Once::call(o, || ...)` runs a closure, so it must be a `native`
@@ -156,77 +145,6 @@ pub(crate) fn install_sync_extras(globals: &mut Vec<(&'static str, Value)>) {
     for name in once_call_entries {
         globals.push((*name, Value::native(name, native_once_call)));
     }
-}
-
-type SyncMapState = parking_lot::RwLock<StdHashMap<String, String>>;
-
-fn sync_map_of(value: &Value) -> Option<Arc<SyncMapState>> {
-    crate::value::handle_state(value, "sync::Map", "__map")
-}
-
-pub(crate) fn builtin_sync_map_new(_args: &[Value]) -> RuntimeResult<Value> {
-    Ok(crate::value::state_handle(
-        "sync::Map",
-        "__map",
-        Arc::new(SyncMapState::new(StdHashMap::new())),
-    ))
-}
-
-pub(crate) fn builtin_sync_map_set(args: &[Value]) -> RuntimeResult<Value> {
-    let Some(m) = args.first().and_then(sync_map_of) else {
-        return Ok(Value::Unit);
-    };
-    let key = args.get(1).and_then(as_str).unwrap_or("").to_string();
-    let val = args.get(2).and_then(as_str).unwrap_or("").to_string();
-    m.write().insert(key, val);
-    Ok(Value::Unit)
-}
-
-pub(crate) fn builtin_sync_map_get(args: &[Value]) -> RuntimeResult<Value> {
-    let Some(m) = args.first().and_then(sync_map_of) else {
-        return Ok(none_variant());
-    };
-    let key = args.get(1).and_then(as_str).unwrap_or("");
-    Ok(match m.read().get(key) {
-        Some(v) => some_variant(Value::String(v.clone().into())),
-        None => none_variant(),
-    })
-}
-
-pub(crate) fn builtin_sync_map_delete(args: &[Value]) -> RuntimeResult<Value> {
-    let Some(m) = args.first().and_then(sync_map_of) else {
-        return Ok(Value::Unit);
-    };
-    let key = args.get(1).and_then(as_str).unwrap_or("");
-    m.write().remove(key);
-    Ok(Value::Unit)
-}
-
-pub(crate) fn builtin_sync_map_len(args: &[Value]) -> RuntimeResult<Value> {
-    let Some(m) = args.first().and_then(sync_map_of) else {
-        return Ok(Value::Int(0));
-    };
-    Ok(Value::Int(m.read().len() as i64))
-}
-
-pub(crate) fn builtin_sync_map_contains(args: &[Value]) -> RuntimeResult<Value> {
-    let Some(m) = args.first().and_then(sync_map_of) else {
-        return Ok(Value::Bool(false));
-    };
-    let key = args.get(1).and_then(as_str).unwrap_or("");
-    Ok(Value::Bool(m.read().contains_key(key)))
-}
-
-pub(crate) fn builtin_sync_map_keys(args: &[Value]) -> RuntimeResult<Value> {
-    let Some(m) = args.first().and_then(sync_map_of) else {
-        return Ok(Value::Array(Arc::new(Vec::new())));
-    };
-    Ok(Value::Array(Arc::new(
-        m.read()
-            .keys()
-            .map(|k| Value::String(k.clone().into()))
-            .collect(),
-    )))
 }
 
 /// An atomic cell the bytecode VM shares with compiled code: one share of

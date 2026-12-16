@@ -1,0 +1,58 @@
+// A method's frame is named `Type::method` on every tier: an inherent
+// method, a trait method, and the `From` conversion a `?` runs. Only the
+// innermost frame is checked, since an optimized build keeps the frames above
+// it as the platform's symbols allow. The frame of the function the `?` is in
+// names the `?` expression's position, the call the conversion runs from.
+
+use std::{errors, runtime}
+
+struct Failure {
+    trace: String
+}
+
+impl Failure {
+    fn here(&self) -> String { runtime::backtrace() }
+}
+
+trait Traced {
+    fn traced(&self) -> String
+}
+
+impl Traced for Failure {
+    fn traced(&self) -> String { runtime::backtrace() }
+}
+
+impl From<errors::Error> for Failure {
+    fn from(e: errors::Error) -> Failure {
+        Failure { trace: runtime::backtrace() }
+    }
+}
+
+fn fails() -> Result<i64, Failure> {
+    let n: i64 = Err(errors::new("bad"))?
+    Ok(n)
+}
+
+// Every frame of `fails` in `trace` names line 32, column 18: the start of
+// the `?` expression. An optimized build may inline `fails` and show none.
+fn at_the_question_mark(trace: String) -> bool {
+    trace.lines().filter(|line| line.contains("at fails (")).all(|line| line.contains(":32:18)"))
+}
+
+fn innermost(trace: String) -> String {
+    let last = trace.lines().filter(|line| line.trim() != "").last().unwrap_or("")
+    last.split(" (").first().unwrap_or("")
+}
+
+fn main() {
+    let f = Failure { trace: "" }
+    println(innermost(f.here()))
+    println(innermost(f.traced()))
+    match fails() {
+        Ok(_) => println("no error")
+        Err(failure) => {
+            println(innermost(failure.trace))
+            println(at_the_question_mark(failure.trace))
+        }
+    }
+}

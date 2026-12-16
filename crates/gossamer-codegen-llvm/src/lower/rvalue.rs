@@ -1224,7 +1224,10 @@ impl<'a> Lowerer<'a> {
         // backend.
         let chan_send_spill = matches!(
             name,
-            "gos_rt_chan_send" | "gos_rt_chan_try_send" | "gos_rt_chan_send_select_arm"
+            "gos_rt_chan_send"
+                | "gos_rt_chan_send_take"
+                | "gos_rt_chan_try_send"
+                | "gos_rt_chan_send_select_arm"
         );
         // `gos_rt_result_new(disc, payload)` stores `payload` as an
         // i64. For aggregate payloads (struct literals, tuples,
@@ -1367,8 +1370,11 @@ impl<'a> Lowerer<'a> {
                 // no 8-byte channel slot holds. It boxes the way a value enum
                 // does everywhere else a single word must carry one, so the
                 // element word is the address of the carrier.
+                // A taken element's copy adopts the fields' shares the
+                // sender no longer releases.
+                let taken = name == "gos_rt_chan_send_take";
                 if let Some(heap_v) = self
-                    .maybe_heap_copy_aggregate_for_map(arg)
+                    .maybe_heap_copy_aggregate_moved(arg, taken)
                     .or_else(|| self.maybe_heap_copy_value_enum(arg))
                 {
                     let slot = self.entry_alloca("i64");
@@ -1962,6 +1968,7 @@ impl<'a> Lowerer<'a> {
             }
             RawIntrinsic::EnumLoad
             | RawIntrinsic::EnumSlotPtr
+            | RawIntrinsic::EnumInitAggr
             | RawIntrinsic::EnumWordAddr
             | RawIntrinsic::EnumTag
             | RawIntrinsic::EnumDiscTag

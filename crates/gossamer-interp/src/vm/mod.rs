@@ -1592,11 +1592,12 @@ impl Vm {
             Value::Float(_) => Some(self.intern_qualified("f64", method)),
             Value::Bool(_) => Some(self.intern_qualified("bool", method)),
             Value::Char(_) => Some(self.intern_qualified("char", method)),
-            // An enum receiver resolves through the enum that declares the
-            // variant, which the variant value itself does not carry.
-            Value::Variant(inner) => {
-                variant_owner(inner.name.as_str()).map(|owner| self.intern_qualified(owner, method))
-            }
+            // A program enum's value carries its enum in its tag; any other
+            // variant is a prelude carrier or a standard-library enum, which
+            // the name alone never ties to a program enum.
+            Value::Variant(inner) => crate::value::variant_tag_owner(&inner.name)
+                .or_else(|| variant_owner(inner.name.as_str()))
+                .map(|owner| self.intern_qualified(owner, method)),
             Value::Weak(_) => Some(self.intern_qualified("Weak", method)),
             Value::Unit | Value::Void => None,
             Value::Closure(_)
@@ -2666,6 +2667,7 @@ mod tests {
     fn empty_chunk(register_count: u16) -> FnChunk {
         FnChunk {
             name: "vm_test",
+            trace_name: "vm_test",
             arity: 0,
             register_count,
             float_count: 0,
@@ -2813,16 +2815,14 @@ mod tests {
     }
 }
 
-/// The enum that declares `variant`, when the program declared one.
-///
-/// A `Value::Variant` carries only the variant's own name, so the declaring
-/// enum is looked up rather than stored on every value. `Some` / `None` /
-/// `Ok` / `Err` are built in and answer their own types.
+/// The prelude carrier a variant named `variant` belongs to: `Some` / `None`
+/// are `Option`, `Ok` / `Err` are `Result`. A program enum's variant names
+/// its enum through its tag instead.
 fn variant_owner(variant: &str) -> Option<&'static str> {
     match variant {
         "Some" | "None" => Some("Option"),
         "Ok" | "Err" => Some("Result"),
-        _ => crate::builtins::variant_owner_of(variant),
+        _ => None,
     }
 }
 

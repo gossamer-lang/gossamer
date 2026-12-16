@@ -2394,7 +2394,7 @@ impl Vm {
             }
             HirItemKind::Impl(decl) => {
                 for method in &decl.methods {
-                    let chunk = compile_fn(
+                    let mut chunk = compile_fn(
                         method,
                         tcx,
                         layouts,
@@ -2411,6 +2411,14 @@ impl Vm {
                         Some((&dispatch, "")),
                         self.cell_variants,
                     )?;
+                    // The type's name already carries the module path an
+                    // `impl` in a module names it through.
+                    if let Some(type_name) = &decl.self_name {
+                        chunk.trace_name = crate::value::intern_type_name(&format!(
+                            "{}::{}",
+                            type_name.name, method.name.name
+                        ));
+                    }
                     validate_chunk_for_execution(&chunk)?;
                     let shared = chunk.into_shared();
                     // A core type's own surface answers a call before any
@@ -2524,7 +2532,10 @@ impl Vm {
                     for variant in variants {
                         let variant_name = variant.name.name.as_str();
                         let qualified = format!("{type_name}::{variant_name}");
-                        let sentinel = Value::variant(variant_name, Vec::new());
+                        let sentinel = Value::variant_with_tag(
+                            crate::value::intern_owned_variant_tag(type_name, variant_name),
+                            Vec::new(),
+                        );
                         if let Some(prefix) = &module_prefix {
                             globals.insert(
                                 intern(&format!("{prefix}::{qualified}")),
@@ -2722,6 +2733,10 @@ fn prepare_jit(
             return PreparedJit::Nothing { collect: true };
         }
         compact_jit_bodies(&mut bodies);
+        // A body releases what it owns when a panic leaves it.
+        for body in &mut bodies {
+            gossamer_mir::add_unwind_releases(body, &jit_tcx);
+        }
         // The same gate `gos build` runs before any native backend
         // sees MIR. A Cranelift lowering failure degrades silently to
         // bytecode, so without this a malformed body would be a
@@ -3161,8 +3176,8 @@ fn build_native_enum_shapes(
         (scalar && shape.words == 1 && tcx.slot_bytes(t) <= 8 && !tcx.is_boxed_enum_payload(t))
             .then_some(index)
     };
-    // A struct of scalars of any width, which a variant holds in a box of its
-    // own when it is wider than a slot and a `Vec` holds inline.
+    // A struct of scalars of any width, which a variant and a `Vec` hold
+    // inline.
     let scalar_struct = |t: gossamer_types::Ty| -> Option<u32> {
         let index = *struct_shapes.get(&t)?;
         let shape = crate::value::native_struct_shape(index)?;
@@ -3315,10 +3330,15 @@ fn build_native_enum_shapes(
                                     Some(index) => NativeFieldKind::Enum(*index),
                                     None => match inline_struct(*t) {
                                         Some(index) => NativeFieldKind::Struct(index),
-                                        None => NativeFieldKind::BoxedStruct(
-                                            scalar_struct(*t)
-                                                .expect("filtered by the supported fixpoint"),
-                                        ),
+                                        None => {
+                                            let shape = scalar_struct(*t)
+                                                .expect("filtered by the supported fixpoint");
+                                            NativeFieldKind::InlineStruct {
+                                                shape,
+                                                words: crate::value::native_struct_shape(shape)
+                                                    .map_or(1, |s| s.words as u32),
+                                            }
+                                        }
                                     },
                                 },
                                 TyKind::Vec(inner) | TyKind::Slice(inner) => {

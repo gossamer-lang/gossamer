@@ -201,6 +201,7 @@ impl<'a> Lowerer<'a> {
         block: &gossamer_mir::BasicBlock,
     ) -> Result<(), BuildError> {
         writeln!(self.out, "bb{}:", block.id.as_u32()).unwrap();
+        self.enter_frame_line(block.id.as_u32() as usize);
         self.emit_landing_pad(block.id.as_u32());
         if self.preempt_headers.contains(&block.id.as_u32()) {
             self.emit_preempt_poll();
@@ -228,7 +229,37 @@ impl<'a> Lowerer<'a> {
             self.with_frame_line(|lowerer| lowerer.lower_terminator(&block.terminator))?;
         }
         self.current_block = None;
+        let id = block.id.as_u32() as usize;
+        if let (Some(lowered), Some(out)) = (
+            self.frame_line_lowered.get_mut(id),
+            self.frame_line_out.get_mut(id),
+        ) {
+            *lowered = true;
+            *out = self.last_frame_line;
+        }
         Ok(())
+    }
+
+    /// Sets the frame position a block starts from: the one every block that
+    /// jumps to it ended on, when they all are lowered and agree, and none
+    /// otherwise, so the block's first call writes its own. The entry block
+    /// starts from the frame's entry position.
+    fn enter_frame_line(&mut self, id: usize) {
+        if id == 0 {
+            return;
+        }
+        let preds = self.frame_line_preds.get(id).cloned().unwrap_or_default();
+        let lowered = |pred: &usize| self.frame_line_lowered.get(*pred).copied().unwrap_or(false);
+        let ends: Vec<Option<(u32, u32)>> = preds
+            .iter()
+            .map(|pred| self.frame_line_out.get(*pred).copied().flatten())
+            .collect();
+        self.last_frame_line = match ends.first() {
+            Some(first) if preds.iter().all(lowered) && ends.iter().all(|end| end == first) => {
+                *first
+            }
+            _ => None,
+        };
     }
 
     /// Branches on `lhs == rhs` with the two successors exchanged, the form
@@ -419,6 +450,8 @@ impl<'a> Lowerer<'a> {
                         | "gos_enum_load"
                         | "gos_enum_slot_ptr"
                         | "gos_enum_word_addr"
+                        | "gos_enum_init_aggr"
+                        | "gos_enum_init_aggr_take"
                 )
             {
                 return self.lower_raw_intrinsic(name, args, place, None);
@@ -531,6 +564,8 @@ impl<'a> Lowerer<'a> {
                         | "gos_enum_load"
                         | "gos_enum_slot_ptr"
                         | "gos_enum_word_addr"
+                        | "gos_enum_init_aggr"
+                        | "gos_enum_init_aggr_take"
                 ) =>
             {
                 return self.lower_raw_intrinsic(name, args, place, None);

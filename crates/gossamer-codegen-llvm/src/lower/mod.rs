@@ -130,8 +130,16 @@ pub(crate) struct Lowerer<'a> {
     /// enclosing module can emit the matching `declare`s.
     pub(crate) runtime_refs: std::collections::BTreeSet<String>,
     /// Line and column this body's call-stack frame was last moved to, so a
-    /// run of statements at one source position emits a single update.
+    /// run of statements at one source position emits a single update. It
+    /// holds only a position every path into the current block set, so a
+    /// call reached from elsewhere never inherits a line its path skipped.
     pub(crate) last_frame_line: Option<(u32, u32)>,
+    /// The blocks that jump to each block, by block id.
+    pub(crate) frame_line_preds: Vec<Vec<usize>>,
+    /// Whether each block is lowered yet, by block id.
+    pub(crate) frame_line_lowered: Vec<bool>,
+    /// The frame position each lowered block ends on, by block id.
+    pub(crate) frame_line_out: Vec<Option<(u32, u32)>>,
     /// Line and column of the statement being lowered. The frame update itself is
     /// written only where a report can read it - ahead of a call, and inside
     /// a panic's cold block - so arithmetic between two calls costs nothing.
@@ -895,7 +903,6 @@ fn map_prelude_symbol(name: &str) -> &str {
         "math::ceil" => "gos_rt_math_ceil",
         "sync::yield_now" | "runtime::yield_now" => "gos_rt_go_yield",
         "Mutex::new" | "sync::Mutex::new" | "mutex::new" => "gos_rt_mutex_new",
-        "sync::Map::new" => "gos_rt_sync_map_new",
         "WaitGroup::new" | "sync::WaitGroup::new" | "wg::new" => "gos_rt_wg_new",
         "I64Vec::new" | "heap_i64::new" => "gos_rt_heap_i64_new",
         "U8Vec::new" | "heap_u8::new" => "gos_rt_heap_u8_new",

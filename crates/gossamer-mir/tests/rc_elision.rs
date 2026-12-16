@@ -358,3 +358,22 @@ fn a_string_searched_for_takes_no_share() {
     assert_eq!(count_calls(has, "gos_rt_vec_contains_str"), 1);
     assert_eq!(count_calls(has, "gos_rt_str_retain_typed"), 0);
 }
+
+#[test]
+fn a_vector_field_lent_as_mut_on_every_iteration_takes_no_share() {
+    let source = "struct P { x: f64, v: f64 }\n\
+         fn step(ps: &mut [P], i: i64) { ps[i].x += ps[i].v }\n\
+         struct Sim { ps: Vec<P> }\n\
+         impl Sim {\n\
+         fn run(&mut self) { for i in 0..self.ps.len() { step(&mut self.ps, i) } }\n\
+         }\n\
+         fn main() { let mut s = Sim { ps: #[P { x: 1.0, v: 2.0 }] }\n\
+         s.run()\n\
+         println(s.ps[0].x) }\n";
+    let (mut bodies, tcx) = lower(source);
+    for body in &mut bodies {
+        gossamer_mir::optimise(body, &tcx);
+    }
+    let run = body(&bodies, "Sim::run");
+    assert_eq!(count_calls(run, "gos_rt_vec_retain"), 0);
+}

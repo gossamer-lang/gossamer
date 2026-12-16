@@ -1,0 +1,49 @@
+// Writing a closure's `mut` parameter does not change the caller's map,
+// vector, or struct, as with any function, whether the closure captures
+// something or nothing.
+
+struct Tally {
+    names: Vec<String>
+    seen: Map<String, i64>
+}
+
+fn main() {
+    let step = 5
+    let scores = { "ada": 1 }
+    let record = |mut table: Map<String, i64>| {
+        table.insert("brook", step)
+        table.len()
+    }
+    println(f"{record(scores)} {scores.len()}")
+
+    let plain = |mut table: Map<String, i64>| {
+        table.insert("cy", 1)
+        table.len()
+    }
+    println(f"{plain(scores)} {scores.len()}")
+
+    let values = #[1, 2]
+    let grow = |mut xs: Vec<i64>| {
+        xs.push(step)
+        xs.len()
+    }
+    println(f"{grow(values)} {values.len()}")
+
+    let tally = Tally { names: #["ada"], seen: { "ada": 1 } }
+    let note = |mut t: Tally| {
+        t.names.push("brook")
+        t.seen.insert("brook", step)
+        t.names.len() + t.seen.len()
+    }
+    println(f"{note(tally)} {tally.names.len()} {tally.seen.len()}")
+
+    let mut kept = #[]
+    for round in 0..3 {
+        let add = |mut xs: Vec<i64>| {
+            xs.push(round + step)
+            xs
+        }
+        kept = add(values)
+    }
+    println(f"{kept} {values}")
+}

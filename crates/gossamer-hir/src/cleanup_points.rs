@@ -86,6 +86,21 @@ struct CleanupPass<'a> {
 }
 
 impl CleanupPass<'_> {
+    /// Whether a carrier payload of type `ty` is a struct, tuple, or array its
+    /// bindings read in place: a value of its own, not a counted handle.
+    fn payload_is_lent(&self, ty: Ty) -> bool {
+        match self.tcx.kind_of(ty) {
+            gossamer_types::TyKind::Tuple(elems) => !elems.is_empty(),
+            gossamer_types::TyKind::Array { .. } => true,
+            gossamer_types::TyKind::Adt { def, .. } => {
+                self.tcx.struct_field_tys(*def).is_some()
+                    && !self.tcx.is_rc_managed(ty)
+                    && !self.tcx.is_drop_type(*def)
+            }
+            _ => false,
+        }
+    }
+
     fn holds(&mut self, ty: Ty) -> bool {
         if let Some(&known) = self.holds.get(&ty) {
             return known;
@@ -238,6 +253,16 @@ impl CleanupPass<'_> {
             return;
         }
         let id = scrutinee.id.0;
+        // A struct, tuple, or array payload is bound where the temporary's box
+        // holds it, with no share of its own, so the temporary is given back
+        // once the arm is done with it rather than as the arm starts.
+        let lent = match self.tcx.kind_of(scrutinee.ty) {
+            gossamer_types::TyKind::Adt { substs, .. } => substs
+                .types()
+                .into_iter()
+                .any(|payload| self.payload_is_lent(payload)),
+            _ => false,
+        };
         for arm in arms.iter_mut() {
             let span = arm.body.span;
             let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
@@ -249,6 +274,11 @@ impl CleanupPass<'_> {
             };
             let release = self.call("__gos_release_scrutinee", vec![literal], span);
             let release = self.expr_stmt(release);
+            let release = if lent {
+                self.defer(vec![release], span)
+            } else {
+                release
+            };
             let ty = arm.body.ty;
             if let HirExprKind::Block(block) = &mut arm.body.kind {
                 block.stmts.insert(0, release);

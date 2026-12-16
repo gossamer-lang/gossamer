@@ -230,7 +230,7 @@ async fn serve_one_connection(io: AsyncTcpStream, env_addr: usize, fn_addr: usiz
 
 async fn serve_one_stream(
     h2_req: http::Request<h2::RecvStream>,
-    mut respond: h2::server::SendResponse<Bytes>,
+    respond: h2::server::SendResponse<Bytes>,
     env_addr: usize,
     fn_addr: usize,
 ) -> Result<(), String> {
@@ -268,8 +268,8 @@ async fn serve_one_stream(
     }
     let mut gos_req = GosHttpRequest::for_h2(method, path_and_query, headers, body);
 
-    let (status, response_body) = if fn_addr == 0 {
-        (200u16, b"ok".to_vec())
+    let (status, response_headers, response_body) = if fn_addr == 0 {
+        (200u16, Vec::new(), b"ok".to_vec())
     } else {
         // SAFETY: fn_addr / env_addr come from a `gos_fn_addr`
         // intrinsic at the user's call site. The handler ABI is
@@ -291,7 +291,27 @@ async fn serve_one_stream(
         // SAFETY: env_ptr and req_ptr are valid for the duration of
         // this call frame; the handler is required to either
         // consume them inline or copy.
-        let result_ptr = unsafe { handler(env_ptr, req_ptr) };
+        // A panicking handler is a server fault, not the program's: the
+        // client gets a 500 and the operator the record naming the request.
+        let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            handler(env_ptr, req_ptr)
+        }));
+        let result_ptr = match handled {
+            Ok(result) => result,
+            Err(payload) => {
+                crate::c_abi::http_server::report_request_panic(
+                    &crate::c_abi::http_server::panic_message(&payload),
+                    &gos_req,
+                );
+                gos_rt_gc_reset();
+                return send_whole_response(
+                    respond,
+                    parse_http1_wire_buf(crate::c_abi::http_server::RESPONSE_500_BYTES),
+                    deadline,
+                )
+                .await;
+            }
+        };
         let mut wire_buf: Vec<u8> = Vec::with_capacity(256);
         // HTTP/2 frames each stream itself and carries no connection
         // header, so the h1 writer is asked for its keep-alive form and
@@ -299,6 +319,11 @@ async fn serve_one_stream(
         // SAFETY: the compiled handler answered `result_ptr`, a
         // `Result<http::Response, _>` carrier.
         let ok = unsafe { extract_response_into(result_ptr, &mut wire_buf, &mut true, false) };
+        if !ok {
+            // SAFETY: the compiled handler returned `result_ptr`, a
+            // `Result<http::Response, _>` carrier whose `Err` payload is live.
+            unsafe { crate::c_abi::http_server::report_request_error(result_ptr, &gos_req) };
+        }
         // SAFETY: drop_handler_result frees the GosResult* the
         // handler returned. result_ptr is non-null and owned by
         // this frame (extracted above without taking ownership).
@@ -307,10 +332,18 @@ async fn serve_one_stream(
         if ok {
             parse_http1_wire_buf(&wire_buf)
         } else {
-            (500u16, b"handler error".to_vec())
+            parse_http1_wire_buf(crate::c_abi::http_server::RESPONSE_500_BYTES)
         }
     };
+    send_whole_response(respond, (status, response_headers, response_body), deadline).await
+}
 
+/// Sends a status, its headers, and a complete body on `respond`.
+async fn send_whole_response(
+    mut respond: h2::server::SendResponse<Bytes>,
+    (status, response_headers, response_body): (u16, Vec<(String, String)>, Vec<u8>),
+    deadline: Instant,
+) -> Result<(), String> {
     if response_body.len() > MAX_RESPONSE_BODY_BYTES {
         return Err(format!(
             "response body exceeds {MAX_RESPONSE_BODY_BYTES}-byte cap"
@@ -318,7 +351,26 @@ async fn serve_one_stream(
     }
 
     let status_code = http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::OK);
-    let head = match http::Response::builder().status(status_code).body(()) {
+    let mut builder = http::Response::builder().status(status_code);
+    if let Some(headers) = builder.headers_mut() {
+        for (name, value) in response_headers {
+            // HTTP/2 refuses the connection-specific headers of HTTP/1.1
+            // (RFC 9113 section 8.2.2); the stream itself carries framing.
+            if CONNECTION_SPECIFIC_HEADERS
+                .iter()
+                .any(|h| name.eq_ignore_ascii_case(h))
+            {
+                continue;
+            }
+            if let (Ok(n), Ok(v)) = (
+                http::HeaderName::from_bytes(name.as_bytes()),
+                http::HeaderValue::from_str(&value),
+            ) {
+                headers.append(n, v);
+            }
+        }
+    }
+    let head = match builder.body(()) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("h2 response build: {e}");
@@ -381,31 +433,35 @@ async fn send_response_body(
 
 type HandlerFn = unsafe extern "C-unwind" fn(env: *mut u8, req: *mut GosHttpRequest) -> i128;
 
-/// Parses the HTTP/1.1 wire buffer `extract_response_into`
-/// emits - `HTTP/1.1 <status> <reason>\r\n[headers]\r\n\r\n<body>` -
-/// into `(status, body)`.
-fn parse_http1_wire_buf(buf: &[u8]) -> (u16, Vec<u8>) {
+/// The HTTP/1.1 headers HTTP/2 refuses.
+const CONNECTION_SPECIFIC_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Splits the HTTP/1.1 wire buffer `extract_response_into` writes into its
+/// status, its headers in order, and its body.
+fn parse_http1_wire_buf(buf: &[u8]) -> (u16, Vec<(String, String)>, Vec<u8>) {
     let header_end = buf
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .map(|p| p + 4)
-        .unwrap_or(buf.len());
-    let body = if header_end < buf.len() {
-        buf[header_end..].to_vec()
-    } else {
-        Vec::new()
-    };
-    let status = buf
-        .split(|&b| b == b'\n')
+        .map_or(buf.len(), |p| p + 4);
+    let body = buf.get(header_end..).unwrap_or_default().to_vec();
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = head.split("\r\n");
+    let status = lines
         .next()
-        .and_then(|line| {
-            let s = std::str::from_utf8(line).ok()?;
-            let mut parts = s.split_whitespace();
-            let _version = parts.next()?;
-            parts.next().and_then(|c| c.parse::<u16>().ok())
-        })
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
         .unwrap_or(200);
-    (status, body)
+    let headers = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .collect();
+    (status, headers, body)
 }
 
 // ---------------------------------------------------------------------------

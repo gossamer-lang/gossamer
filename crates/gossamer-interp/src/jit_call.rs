@@ -555,7 +555,6 @@ fn intern_enum_meta(shape: &crate::value::NativeEnumShape) -> &'static [i64] {
                 K::VecStr | K::VecStruct(_) => {
                     children.push((RC_CHILD_VEC << RC_CHILD_KIND_SHIFT) | slot);
                 }
-                K::BoxedStruct(_) => children.push(slot),
                 // The payload word, after the discriminant, is counted on an
                 // arm whose payload is a string or a node.
                 K::Carrier(carrier) => {
@@ -650,6 +649,8 @@ struct BuiltField {
     word: i64,
     /// The payload word of a two-word carrier field; zero for any other.
     high: i64,
+    /// The words of a struct stored in the node; empty for any other field.
+    inline: Vec<i64>,
     ownership: BuiltFieldOwnership,
 }
 
@@ -737,36 +738,42 @@ fn build_variant_to_native_enum_inner(
                 kind: *kind,
                 word: *n,
                 high: 0,
+                inline: Vec::new(),
                 ownership: BuiltFieldOwnership::Scalar,
             }),
             (NativeFieldKind::I64, Value::Uint(u)) => Some(BuiltField {
                 kind: *kind,
                 word: *u as i64,
                 high: 0,
+                inline: Vec::new(),
                 ownership: BuiltFieldOwnership::Scalar,
             }),
             (NativeFieldKind::F64, Value::Float(f)) => Some(BuiltField {
                 kind: *kind,
                 word: f.to_bits() as i64,
                 high: 0,
+                inline: Vec::new(),
                 ownership: BuiltFieldOwnership::Scalar,
             }),
             (NativeFieldKind::Bool, Value::Bool(b)) => Some(BuiltField {
                 kind: *kind,
                 word: i64::from(*b),
                 high: 0,
+                inline: Vec::new(),
                 ownership: BuiltFieldOwnership::Scalar,
             }),
             (NativeFieldKind::Char, Value::Char(c)) => Some(BuiltField {
                 kind: *kind,
                 word: *c as i64,
                 high: 0,
+                inline: Vec::new(),
                 ownership: BuiltFieldOwnership::Scalar,
             }),
             (NativeFieldKind::Str, Value::String(s)) => Some(BuiltField {
                 kind: *kind,
                 word: rt::alloc_cstring(s.as_str().as_bytes()) as i64,
                 high: 0,
+                inline: Vec::new(),
                 ownership: BuiltFieldOwnership::FreshOwned,
             }),
             // A one-word scalar struct is its own word in the slot.
@@ -777,6 +784,7 @@ fn build_variant_to_native_enum_inner(
                         kind: *kind,
                         word: word[0],
                         high: 0,
+                        inline: Vec::new(),
                         ownership: BuiltFieldOwnership::Scalar,
                     })
                 }),
@@ -789,6 +797,7 @@ fn build_variant_to_native_enum_inner(
                         kind: *kind,
                         word: built.ptr,
                         high: 0,
+                        inline: Vec::new(),
                         ownership: BuiltFieldOwnership::FreshOwned,
                     }
                 })
@@ -804,6 +813,7 @@ fn build_variant_to_native_enum_inner(
                         kind: *kind,
                         word: h.ptr as i64,
                         high: 0,
+                        inline: Vec::new(),
                         ownership: BuiltFieldOwnership::BorrowedForTransfer,
                     })
                 } else {
@@ -818,6 +828,7 @@ fn build_variant_to_native_enum_inner(
                         kind: *kind,
                         word: h.ptr as i64,
                         high: 0,
+                        inline: Vec::new(),
                         ownership: BuiltFieldOwnership::RetainedOne,
                     })
                 }
@@ -828,6 +839,7 @@ fn build_variant_to_native_enum_inner(
                     kind: *kind,
                     word,
                     high: 0,
+                    inline: Vec::new(),
                     ownership: BuiltFieldOwnership::FreshOwned,
                 })
             }
@@ -837,6 +849,7 @@ fn build_variant_to_native_enum_inner(
                     kind: *kind,
                     word,
                     high: 0,
+                    inline: Vec::new(),
                     ownership: BuiltFieldOwnership::FreshOwned,
                 })
             }
@@ -845,14 +858,16 @@ fn build_variant_to_native_enum_inner(
                     kind: *kind,
                     word,
                     high: 0,
+                    inline: Vec::new(),
                     ownership: BuiltFieldOwnership::FreshOwned,
                 })
             }
-            (NativeFieldKind::BoxedStruct(sidx), value @ Value::Struct(_)) => {
-                build_boxed_scalar_struct(value, *sidx).map(|word| BuiltField {
+            (NativeFieldKind::InlineStruct { shape, .. }, value @ Value::Struct(_)) => {
+                scalar_struct_words(value, *shape).map(|words| BuiltField {
                     kind: *kind,
-                    word,
+                    word: 0,
                     high: 0,
+                    inline: words,
                     ownership: BuiltFieldOwnership::FreshOwned,
                 })
             }
@@ -861,6 +876,7 @@ fn build_variant_to_native_enum_inner(
                     kind: *kind,
                     word,
                     high: 0,
+                    inline: Vec::new(),
                     ownership: BuiltFieldOwnership::FreshOwned,
                 })
             }
@@ -870,6 +886,7 @@ fn build_variant_to_native_enum_inner(
                     kind: *kind,
                     word: disc,
                     high: payload,
+                    inline: Vec::new(),
                     ownership: BuiltFieldOwnership::FreshOwned,
                 })
             }
@@ -888,6 +905,17 @@ fn build_variant_to_native_enum_inner(
     }
     for (i, built) in fields.iter().enumerate() {
         let at = base + vshape.slot(i) * 8;
+        if !built.inline.is_empty() {
+            // SAFETY: an inline struct's words are within the payload.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    built.inline.as_ptr(),
+                    at as *mut i64,
+                    built.inline.len(),
+                );
+            }
+            continue;
+        }
         // SAFETY: the field's words are within the just-allocated payload.
         unsafe { *(at as *mut i64) = built.word };
         if built.kind.words() == 2 {
@@ -1044,12 +1072,6 @@ fn free_built_field(kind: NativeFieldKind, word: i64, high: i64, ownership: Buil
         (NativeFieldKind::Carrier(carrier), BuiltFieldOwnership::FreshOwned) => {
             release_carrier_words(carrier, 0, word, high);
         }
-        (NativeFieldKind::BoxedStruct(_), BuiltFieldOwnership::FreshOwned) => {
-            if word != 0 {
-                // SAFETY: the box built for this field, holding scalars only.
-                unsafe { rt::gos_rt_rc_release(word as *mut u8) };
-            }
-        }
         (NativeFieldKind::VecStruct(_), BuiltFieldOwnership::FreshOwned) => {
             if word != 0 {
                 // SAFETY: the vector built for this field; its elements own nothing.
@@ -1067,7 +1089,7 @@ fn free_built_field(kind: NativeFieldKind, word: i64, high: i64, ownership: Buil
             | NativeFieldKind::Struct(_)
             | NativeFieldKind::SyncHandle(_)
             | NativeFieldKind::VecStr
-            | NativeFieldKind::BoxedStruct(_)
+            | NativeFieldKind::InlineStruct { .. }
             | NativeFieldKind::VecStruct(_)
             | NativeFieldKind::VecI64
             | NativeFieldKind::VecF64
@@ -1080,23 +1102,11 @@ fn free_built_field(kind: NativeFieldKind, word: i64, high: i64, ownership: Buil
 
 /// A counted box holding the scalar struct `value` of shape `sidx`, laid out
 /// as the struct's slots, the form a variant payload wider than a slot takes.
-fn build_boxed_scalar_struct(value: &Value, sidx: u32) -> Option<i64> {
+/// The words of the scalar struct `value` of shape `sidx`, as a node stores it.
+fn scalar_struct_words(value: &Value, sidx: u32) -> Option<Vec<i64>> {
     let shape = native_struct_shape(sidx)?;
     let mut slots = vec![0i64; shape.words];
-    if !write_nested_struct(&mut slots, 0, &shape, value) {
-        return None;
-    }
-    // SAFETY: a fresh leaf box of the struct's size; its words are scalars,
-    // so it needs no child layout.
-    let payload = unsafe { rt::gos_rt_rc_alloc((shape.words * 8) as u64, std::ptr::null()) };
-    if payload.is_null() {
-        return None;
-    }
-    // SAFETY: `payload` holds `shape.words` slots.
-    unsafe {
-        std::ptr::copy_nonoverlapping(slots.as_ptr().cast::<u8>(), payload, shape.words * 8);
-    };
-    Some(payload as i64)
+    write_nested_struct(&mut slots, 0, &shape, value).then_some(slots)
 }
 
 /// A native `Vec` of the scalar structs of shape `sidx` in `elems`, each held
@@ -1423,7 +1433,7 @@ fn decode_struct_field(slots: &[i64], shape: &NativeStructShape, index: usize) -
         // structs, fieldless enums, and atomics only.
         NativeFieldKind::VecEnum(_)
         | NativeFieldKind::VecStrEnumTuple(_)
-        | NativeFieldKind::BoxedStruct(_)
+        | NativeFieldKind::InlineStruct { .. }
         | NativeFieldKind::VecStruct(_)
         | NativeFieldKind::Carrier(_) => Value::Unit,
     }
@@ -1725,7 +1735,7 @@ fn free_native_enum(ptr: i64, shape: &crate::value::NativeEnumShape) {
                 kind,
                 NativeFieldKind::VecStr
                     | NativeFieldKind::Carrier(_)
-                    | NativeFieldKind::BoxedStruct(_)
+                    | NativeFieldKind::InlineStruct { .. }
                     | NativeFieldKind::VecStruct(_)
                     | NativeFieldKind::VecI64
                     | NativeFieldKind::VecF64
@@ -1759,7 +1769,7 @@ fn free_native_enum(ptr: i64, shape: &crate::value::NativeEnumShape) {
                 | NativeFieldKind::Struct(_)
                 | NativeFieldKind::SyncHandle(_)
                 | NativeFieldKind::VecStr
-                | NativeFieldKind::BoxedStruct(_)
+                | NativeFieldKind::InlineStruct { .. }
                 | NativeFieldKind::VecStruct(_)
                 | NativeFieldKind::VecI64
                 | NativeFieldKind::VecF64

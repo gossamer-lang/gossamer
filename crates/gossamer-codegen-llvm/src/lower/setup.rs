@@ -83,6 +83,9 @@ impl<'a> Lowerer<'a> {
             next_ssa: 0,
             runtime_refs: std::collections::BTreeSet::new(),
             last_frame_line: None,
+            frame_line_preds: Vec::new(),
+            frame_line_lowered: Vec::new(),
+            frame_line_out: Vec::new(),
             pending_frame_line: None,
             cold_spans: Vec::new(),
             check_fail_edges: Vec::new(),
@@ -281,6 +284,9 @@ impl<'a> Lowerer<'a> {
         let entry_end = self.out.len();
         // Unconditional jump into the MIR entry block.
         writeln!(self.out, "  br label %bb0").unwrap();
+        self.frame_line_preds = block_predecessors(self.body);
+        self.frame_line_lowered = vec![false; self.body.blocks.len()];
+        self.frame_line_out = vec![None; self.body.blocks.len()];
         for block in &self.body.blocks {
             self.lower_block(block)?;
         }
@@ -868,6 +874,36 @@ impl<'a> Lowerer<'a> {
 /// An LLVM intrinsic is excluded too - it runs no Gossamer code, so no report
 /// reads a frame while it runs. A call through a value is included, since a
 /// closure body raises like any other callee.
+/// The blocks that jump to each block of `body`, by block id. A landing pad,
+/// which only an unwinding call reaches, has none.
+fn block_predecessors(body: &gossamer_mir::Body) -> Vec<Vec<usize>> {
+    use gossamer_mir::Terminator;
+    let mut preds = vec![Vec::new(); body.blocks.len()];
+    for (index, block) in body.blocks.iter().enumerate() {
+        let targets: Vec<usize> = match &block.terminator {
+            Terminator::Goto { target }
+            | Terminator::Assert { target, .. }
+            | Terminator::Drop { target, .. } => vec![target.as_u32() as usize],
+            Terminator::SwitchInt { arms, default, .. } => arms
+                .iter()
+                .map(|(_, target)| target.as_u32() as usize)
+                .chain(std::iter::once(default.as_u32() as usize))
+                .collect(),
+            Terminator::Call { target, .. } => target
+                .iter()
+                .map(|target| target.as_u32() as usize)
+                .collect(),
+            _ => Vec::new(),
+        };
+        for target in targets {
+            if let Some(list) = preds.get_mut(target) {
+                list.push(index);
+            }
+        }
+    }
+    preds
+}
+
 fn text_reads_frame_line(text: &str) -> bool {
     text.lines().any(|line| {
         let trimmed = line.trim_start();

@@ -21,6 +21,10 @@ struct GoroutineOrigin {
 impl Vm {
     /// Invokes a top-level function by name.
     pub fn call(&self, name: &str, args: Vec<Value>) -> RuntimeResult<Value> {
+        // Every entry into the VM marks it active, so `runtime::backtrace()`
+        // and a fault in compiled code name the interpreted frames whichever
+        // host (`gos run`, `gos test`, a doc test) made the call.
+        let _active = ActiveVm::enter(self);
         let callee = self
             .lookup_global(name)
             .ok_or_else(|| self.unresolved(name))?;
@@ -28,7 +32,7 @@ impl Vm {
         // through an alias (a test inside `mod tests` called by its bare
         // name) is one frame rather than the alias and the body.
         let interned = match &callee {
-            Global::Fn(chunk) => chunk.name,
+            Global::Fn(chunk) => chunk.trace_name,
             _ => crate::value::intern_type_name(name),
         };
         self.call_stack.borrow_mut().clear();
@@ -238,7 +242,7 @@ impl Vm {
                 if pushed_frame {
                     self.call_stack
                         .borrow_mut()
-                        .push(VmCallStackFrame::new(chunk.name));
+                        .push(VmCallStackFrame::new(chunk.trace_name));
                 }
                 // Tail calls reuse the native frame but retain their logical
                 // frames for panic diagnostics. Successful completion removes
@@ -555,10 +559,10 @@ impl Vm {
                                     Some(top)
                                         if recursing || tail_frames >= MAX_TAIL_TRACE_FRAMES =>
                                     {
-                                        *top = VmCallStackFrame::new(next_chunk.name);
+                                        *top = VmCallStackFrame::new(next_chunk.trace_name);
                                     }
                                     _ => {
-                                        stack.push(VmCallStackFrame::new(next_chunk.name));
+                                        stack.push(VmCallStackFrame::new(next_chunk.trace_name));
                                         tail_frames += 1;
                                     }
                                 }
@@ -590,7 +594,7 @@ impl Vm {
                             self.call_depth.set(depth + 1);
                             self.call_stack
                                 .borrow_mut()
-                                .push(VmCallStackFrame::new(next_chunk.name));
+                                .push(VmCallStackFrame::new(next_chunk.trace_name));
                             suspended.push((dst, parent, bytes, tail_frames));
                             chunk = next_chunk;
                             args = call_args;
@@ -615,7 +619,7 @@ impl Vm {
                     .0
                 }
                 Value::Closure(closure) => self.invoke_closure(&closure, args),
-                Value::Variant(inner) if inner.fields.is_empty() => Ok(Value::variant(
+                Value::Variant(inner) if inner.fields.is_empty() => Ok(Value::variant_with_tag(
                     inner.name.clone(),
                     Arc::unwrap_or_clone(std::sync::Arc::new(args)),
                 )),
@@ -902,6 +906,25 @@ impl Vm {
         args: Vec<Value>,
         sink: Box<dyn FnOnce(RuntimeResult<Value>) + Send>,
     ) {
+        self.spawn_with_recovery_native(
+            target,
+            args,
+            None,
+            Box::new(move |outcome, _| sink(outcome)),
+        );
+    }
+
+    /// As [`Self::spawn_with_outcome_native`]; when the call faults and
+    /// `recovery` names a hook, the hook is called on the same goroutine with
+    /// its arguments, the fault's message and the call stack where it was
+    /// raised, and the sink gets the hook's outcome beside the fault.
+    pub(crate) fn spawn_with_recovery_native(
+        &self,
+        target: crate::value::SpawnTarget,
+        args: Vec<Value>,
+        recovery: Option<(Value, Vec<Value>)>,
+        sink: crate::value::RecoverySink,
+    ) {
         use crate::value::SpawnTarget;
         let origin = match &target {
             SpawnTarget::Named(name) => GoroutineOrigin {
@@ -912,6 +935,10 @@ impl Vm {
             SpawnTarget::Callable(callee) => Self::goroutine_origin(callee),
         };
         self.spawn_on_pool(origin, 0, move |vm| {
+            if recovery.is_some() {
+                gossamer_runtime::c_abi::keep_fault_traces();
+                let _ = gossamer_runtime::c_abi::take_fault_trace();
+            }
             let outcome = match target {
                 SpawnTarget::Named(name) => match vm.lookup_global(&name) {
                     Some(global) => vm.apply(global, args),
@@ -920,7 +947,22 @@ impl Vm {
                 SpawnTarget::Callable(callee) => vm.dispatch_call(&callee, args),
             };
             end_program_if_fatal(vm, &outcome);
-            sink(outcome);
+            let recovered = match (&outcome, recovery) {
+                (Err(fault), Some((hook, mut hook_args))) => {
+                    // A fault raised in compiled code recorded its stack where
+                    // it stood; one raised here left its frames on the stack.
+                    let trace = gossamer_runtime::c_abi::take_fault_trace().unwrap_or_else(|| {
+                        vm_trace_text(vm)
+                            .map(|text| gossamer_runtime::c_abi::trace_lines(&text))
+                            .unwrap_or_default()
+                    });
+                    hook_args.push(Value::String(fault.report_text().into()));
+                    hook_args.push(Value::String(trace.into()));
+                    Some(vm.dispatch_call(&hook, hook_args))
+                }
+                _ => None,
+            };
+            sink(outcome, recovered);
         });
     }
 
@@ -1023,7 +1065,7 @@ impl Vm {
             // Calling a zero-field variant value acts as that variant's
             // constructor: `Circle(1.5)` produces
             // `Value::variant("Circle", [1.5])`.
-            Value::Variant(inner) if inner.fields.is_empty() => Ok(Value::variant(
+            Value::Variant(inner) if inner.fields.is_empty() => Ok(Value::variant_with_tag(
                 inner.name.clone(),
                 Arc::unwrap_or_clone(std::sync::Arc::new(args)),
             )),
@@ -1199,6 +1241,15 @@ extern "C" fn render_active_vm_trace() -> *mut std::ffi::c_char {
     // SAFETY: the slot holds a borrow of a VM live for the whole of the
     // `ActiveVm` guard that set it, the only window the slot is non-null.
     let vm = unsafe { &*ptr };
+    match vm_trace_text(vm) {
+        Some(out) => gossamer_runtime::c_abi::string::alloc_cstring(out.as_bytes()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// `vm`'s call stack, with the compiled frames running beneath it, in the
+/// shape `gos` prints for an interpreted fault; `None` when it is empty.
+fn vm_trace_text(vm: &Vm) -> Option<String> {
     let mut frames = vm.call_stack_frames();
     // A JIT-compiled body runs on the machine stack beneath the bytecode frame
     // that dispatched into it, so the frames found there continue the chain;
@@ -1218,8 +1269,23 @@ extern "C" fn render_active_vm_trace() -> *mut std::ffi::c_char {
         frames.pop();
     }
     frames.append(&mut native);
+    // A frame the compiler made shows as the function it wraps, or not at all
+    // when that function's own frame follows with its position, as every
+    // tier's trace does.
+    let shown: Vec<Option<String>> = {
+        let names: Vec<&str> = frames.iter().map(|frame| frame.function.as_str()).collect();
+        gossamer_abi::program_symbol::shown_frames(&names)
+            .into_iter()
+            .map(|name| name.map(str::to_string))
+            .collect()
+    };
+    let frames: Vec<CallStackFrame> = frames
+        .into_iter()
+        .zip(shown)
+        .filter_map(|(frame, name)| name.map(|function| CallStackFrame { function, ..frame }))
+        .collect();
     if frames.is_empty() {
-        return std::ptr::null_mut();
+        return None;
     }
     let mut out = String::from("  call stack (outermost first):\n");
     let mut index = 0usize;
@@ -1245,7 +1311,7 @@ extern "C" fn render_active_vm_trace() -> *mut std::ffi::c_char {
         out.push('\n');
         index += repeats;
     }
-    gossamer_runtime::c_abi::string::alloc_cstring(out.as_bytes())
+    Some(out)
 }
 
 /// Ends the program when a goroutine's recursion outgrew its stack. A stack

@@ -140,7 +140,12 @@ pub const HTTP: StdModule = StdModule {
         StdItem {
             name: "Server",
             kind: StdItemKind::Type,
-            doc: "A configured server. `http::serve(addr, handler)` keeps every default; build a `Server` when a deployment needs its own budgets, its bound address read back, or a shutdown it drives. Setters chain and answer the server: `read_header_timeout_ms`, `read_body_timeout_ms`, `write_timeout_ms`, `idle_timeout_ms`, `request_timeout_ms`, `max_header_bytes`, `max_body_bytes`, `max_connections` (no limit unless set), `server_name`, and `reloadable(true)` for a server the program replaces while it runs, whose handler is then freed when it stops. Then `listen(addr) -> Result<(), Error>` binds - so `addr() -> String` reads back a port-0 assignment before `serve(handler)` blocks - and `shutdown(deadline_ms) -> bool` stops accepting, closes idle keep-alive connections, and waits for in-flight requests, answering whether the drain finished.",
+            doc: "A configured server. `http::serve(addr, handler)` keeps every default; build a `Server` when a deployment needs its own budgets, its bound address read back, or a shutdown it drives. Setters chain and answer the server: `read_header_timeout_ms`, `read_body_timeout_ms`, `write_timeout_ms`, `idle_timeout_ms`, `request_timeout_ms`, `max_header_bytes`, `max_body_bytes`, `max_connections` (no limit unless set), `server_name`, `reloadable(true)` for a server the program replaces while it runs, whose handler is then freed when it stops, and `on_panic(f)`, where `f(request, panic) -> Response` answers a request whose handler panicked (a hook that panics too, or none, leaves the plain 500). Then `listen(addr) -> Result<(), Error>` binds - so `addr() -> String` reads back a port-0 assignment before `serve(handler)` blocks - and `shutdown(deadline_ms) -> bool` stops accepting, closes idle keep-alive connections, and waits for in-flight requests, answering whether the drain finished.",
+        },
+        StdItem {
+            name: "Panic",
+            kind: StdItemKind::Type,
+            doc: "What a server's `on_panic` hook reads about a handler's panic: `message`, the panic's text, and `backtrace`, the call stack where it was raised, one `at function (file:line:column)` line per frame.",
         },
         StdItem {
             name: "serve",
@@ -385,7 +390,7 @@ pub const HTTP_MIDDLEWARE: StdModule = StdModule {
         StdItem {
             name: "compress_gzip",
             kind: StdItemKind::Function,
-            doc: "`compress_gzip(inner) -> Chain` - advertises negotiated compression with `Vary: Accept-Encoding`; pair with `middleware::accepts_gzip` to decide per request.",
+            doc: "`compress_gzip(inner) -> Chain` - gzips a response body of 1 KiB or more for a client whose `Accept-Encoding` takes gzip, setting `Content-Encoding: gzip`; every response gets `Vary: Accept-Encoding`.",
         },
         StdItem {
             name: "logger",

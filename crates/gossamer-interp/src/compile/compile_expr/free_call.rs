@@ -1034,9 +1034,13 @@ impl<'tcx> FnBuilder<'tcx> {
             return Ok(None);
         }
 
+        let owner = self.tcx.def_name(*def).unwrap_or_default().to_string();
         let name_idx = self.const_idx(
-            ConstKey::Variant(variant.name.clone()),
-            Value::variant(variant.name.as_str(), Vec::new()),
+            ConstKey::Variant(format!("{owner}::{}", variant.name)),
+            Value::variant_with_tag(
+                crate::value::intern_owned_variant_tag(&owner, &variant.name),
+                Vec::new(),
+            ),
         );
         let first = self.compile_expr(&args[0])?;
         let take_first = matches!(args[0].kind, HirExprKind::Call { .. })

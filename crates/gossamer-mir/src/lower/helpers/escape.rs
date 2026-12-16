@@ -278,14 +278,42 @@ impl<'a> LoopEligibility<'a> {
     /// An `Option` or `Result` is carried inline as two words, so it lives on
     /// the heap only through its payload: a heap payload, or one that is
     /// itself two words wide and so boxed (`Option<Option<T>>`, `Option<i128>`).
+    ///
+    /// A struct the program declares without `impl Drop` is laid out in slots
+    /// the way a tuple is, so it too lives on the heap only through a field.
     fn is_alloc_ty(&self, ty: Ty) -> bool {
+        self.is_alloc_ty_within(ty, &mut Vec::new())
+    }
+
+    /// [`Self::is_alloc_ty`], with `open` the structs whose fields are being
+    /// read: one reached again through its own fields counts as allocating.
+    fn is_alloc_ty_within(&self, ty: Ty, open: &mut Vec<gossamer_resolve::DefId>) -> bool {
         match self.tcx.kind_of(ty) {
             TyKind::Adt { substs, .. } if self.tcx.is_carrier(ty) => {
                 substs.types().into_iter().any(|payload| {
-                    self.is_alloc_ty(payload)
+                    self.is_alloc_ty_within(payload, open)
                         || self.tcx.is_two_word_value(payload)
                         || self.tcx.is_wide_int(payload)
                 })
+            }
+            TyKind::Adt { def, substs }
+                if substs.types().is_empty()
+                    && self.tcx.is_program_adt(ty)
+                    && !self.tcx.is_drop_type(*def)
+                    && !self.tcx.is_rc_managed(ty)
+                    && self.tcx.struct_field_tys(*def).is_some() =>
+            {
+                if open.contains(def) {
+                    return true;
+                }
+                open.push(*def);
+                let fields = self.tcx.struct_field_tys(*def).map(<[Ty]>::to_vec);
+                let allocates = fields
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|field| self.is_alloc_ty_within(field, open));
+                open.pop();
+                allocates
             }
             TyKind::Adt { .. }
             | TyKind::Vec(_)
@@ -294,7 +322,7 @@ impl<'a> LoopEligibility<'a> {
             | TyKind::String
             | TyKind::DynError
             | TyKind::JsonValue => true,
-            TyKind::Tuple(elems) => elems.iter().any(|t| self.is_alloc_ty(*t)),
+            TyKind::Tuple(elems) => elems.iter().any(|t| self.is_alloc_ty_within(*t, open)),
             _ => false,
         }
     }

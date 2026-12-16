@@ -392,6 +392,76 @@ const CORE_OPERATORS: &[CoreOperatorHelp] = &[
 // `"123".parse()` are not hidden from `%help` and `%info`.
 const CORE_METHODS: &[CoreMethodHelp] = &[
     CoreMethodHelp {
+        owner: "sync::Map",
+        name: "new",
+        kind: "assoc",
+        signature: "fn new() -> sync::Map<K, V>",
+        doc: "Creates an empty map. `sync::Map::new()` with no type arguments maps `String` to `String`.",
+    },
+    CoreMethodHelp {
+        owner: "sync::Map",
+        name: "insert",
+        kind: "method",
+        signature: "fn insert(self: sync::Map<K, V>, key: K, value: V) -> Option<V>",
+        doc: "Stores a value under a key and returns the value it replaced, if any.",
+    },
+    CoreMethodHelp {
+        owner: "sync::Map",
+        name: "set",
+        kind: "method",
+        signature: "fn set(self: sync::Map<K, V>, key: K, value: V) -> Option<V>",
+        doc: "Stores a value under a key and returns the value it replaced, if any.",
+    },
+    CoreMethodHelp {
+        owner: "sync::Map",
+        name: "get",
+        kind: "method",
+        signature: "fn get(self: sync::Map<K, V>, key: K) -> Option<V>",
+        doc: "Returns a copy of the value for a key, or None when absent.",
+    },
+    CoreMethodHelp {
+        owner: "sync::Map",
+        name: "remove",
+        kind: "method",
+        signature: "fn remove(self: sync::Map<K, V>, key: K) -> Option<V>",
+        doc: "Removes a key and returns its value, or None when absent.",
+    },
+    CoreMethodHelp {
+        owner: "sync::Map",
+        name: "update",
+        kind: "method",
+        signature: "fn update(self: sync::Map<K, V>, key: K, f: Fn(V) -> V) -> Option<V>",
+        doc: "Replaces the value for a key with what the closure returns, and returns it; None when the key is absent. If the closure panics, the map stays as it was.",
+    },
+    CoreMethodHelp {
+        owner: "sync::Map",
+        name: "len",
+        kind: "method",
+        signature: "fn len(self: sync::Map<K, V>) -> i64",
+        doc: "Returns the number of entries.",
+    },
+    CoreMethodHelp {
+        owner: "sync::Map",
+        name: "is_empty",
+        kind: "method",
+        signature: "fn is_empty(self: sync::Map<K, V>) -> bool",
+        doc: "Reports whether the map has no entries.",
+    },
+    CoreMethodHelp {
+        owner: "sync::Map",
+        name: "contains_key",
+        kind: "method",
+        signature: "fn contains_key(self: sync::Map<K, V>, key: K) -> bool",
+        doc: "Reports whether the map contains a key.",
+    },
+    CoreMethodHelp {
+        owner: "sync::Map",
+        name: "keys",
+        kind: "method",
+        signature: "fn keys(self: sync::Map<K, V>) -> Vec<K>",
+        doc: "Returns the current keys, in no particular order.",
+    },
+    CoreMethodHelp {
         owner: "Simd",
         name: "splat",
         kind: "assoc",
@@ -2892,7 +2962,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             entries.len(),
-            7,
+            10,
             "incomplete sync::Map surface: {entries:?}"
         );
         assert!(
@@ -2905,13 +2975,16 @@ mod tests {
         );
         let rendered = render_catalog_query_matches("sync::Map", false);
         for expected in [
-            "sync::Map::new() -> sync::Map [associated function]",
-            "sync::Map::insert(self: sync::Map, key: String, value: String) -> () [method]",
-            "sync::Map::get(self: sync::Map, key: String) -> Option<String> [method]",
-            "sync::Map::remove(self: sync::Map, key: String) -> () [method]",
-            "sync::Map::len(self: sync::Map) -> i64 [method]",
-            "sync::Map::contains_key(self: sync::Map, key: String) -> bool [method]",
-            "sync::Map::keys(self: sync::Map) -> Vec<String> [method]",
+            "sync::Map::new() -> sync::Map<K, V> [associated function]",
+            "sync::Map::insert(self: sync::Map<K, V>, key: K, value: V) -> Option<V> [method]",
+            "sync::Map::set(self: sync::Map<K, V>, key: K, value: V) -> Option<V> [method]",
+            "sync::Map::get(self: sync::Map<K, V>, key: K) -> Option<V> [method]",
+            "sync::Map::remove(self: sync::Map<K, V>, key: K) -> Option<V> [method]",
+            "sync::Map::update(self: sync::Map<K, V>, key: K, f: Fn(V) -> V) -> Option<V> [method]",
+            "sync::Map::len(self: sync::Map<K, V>) -> i64 [method]",
+            "sync::Map::is_empty(self: sync::Map<K, V>) -> bool [method]",
+            "sync::Map::contains_key(self: sync::Map<K, V>, key: K) -> bool [method]",
+            "sync::Map::keys(self: sync::Map<K, V>) -> Vec<K> [method]",
         ] {
             assert!(
                 rendered.contains(expected),

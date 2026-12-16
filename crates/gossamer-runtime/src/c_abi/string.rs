@@ -1979,15 +1979,41 @@ pub unsafe extern "C" fn gos_rt_str_clone(s: *const c_char) -> *const c_char {
 /// retain/release use atomic counting. No-op for other string kinds (static /
 /// region / fixed `STR_ALLOC` strings carry no refcount). Called from
 /// `gos_rt_rc_mark_shared` when a string escapes to another goroutine.
+///
+/// Every caller holds a typed string body, a runtime string or a literal and
+/// never a foreign pointer, so its kind is read from its own header rather
+/// than looked up in the allocator's region map.
+///
+/// # Safety
+///
+/// `s` is null or a live string body.
 pub(crate) unsafe fn gos_rt_str_mark_shared(s: *const c_char) {
-    if !is_managed_string(s) {
-        return;
+    // SAFETY: `s` is null or a live string body (this `unsafe fn`'s contract).
+    let managed = unsafe { typed_managed_string_owner(s) }.is_some()
+        // SAFETY: a managed string's tag byte precedes its body.
+        && unsafe { *s.cast::<u8>().sub(1) == STR_BUILDER_TAG };
+    if managed {
+        // SAFETY: `s` is a managed string (checked above).
+        unsafe { mark_managed_string_shared(s) };
     }
-    // SAFETY: `s` is a managed string (checked above), whose 13-byte header precedes the body.
+}
+
+/// Sets the shared bit of the managed string `s`. A string already shared is
+/// only read: it is sent again and again, and other threads update its count.
+///
+/// # Safety
+///
+/// `s` is a live managed string.
+unsafe fn mark_managed_string_shared(s: *const c_char) {
+    // SAFETY: `s` is a managed string, whose 13-byte header precedes the body.
     let hdr = unsafe { s.cast::<u8>().sub(13) };
     // SAFETY: `hdr` is the allocation-aligned count word, accessed atomically from here on.
     let cell = unsafe { AtomicU32::from_ptr(hdr.cast_mut().cast::<u32>()) };
-    cell.fetch_or(STR_SHARED, Ordering::Relaxed);
+    // Only the owning thread writes a string that is not shared yet, so a
+    // clear bit read here stays clear until this thread sets it.
+    if cell.load(Ordering::Relaxed) & STR_SHARED == 0 {
+        cell.fetch_or(STR_SHARED, Ordering::Relaxed);
+    }
 }
 
 /// The size of a string's allocation, or 0 if it has none.

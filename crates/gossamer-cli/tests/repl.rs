@@ -3205,13 +3205,16 @@ fn repl_info_shows_every_sync_map_method_signature() {
         let out = run_repl(&format!("%i {query}\n"));
         assert!(out.success, "repl should exit zero; stderr: {}", out.stderr);
         for expected in [
-            "contains_key(self: sync::Map, key: String) -> bool [method]",
-            "get(self: sync::Map, key: String) -> Option<String> [method]",
-            "insert(self: sync::Map, key: String, value: String) -> () [method]",
-            "keys(self: sync::Map) -> Vec<String> [method]",
-            "len(self: sync::Map) -> i64 [method]",
-            "new() -> sync::Map [associated function]",
-            "remove(self: sync::Map, key: String) -> () [method]",
+            "contains_key(self: sync::Map<K, V>, key: K) -> bool [method]",
+            "get(self: sync::Map<K, V>, key: K) -> Option<V> [method]",
+            "insert(self: sync::Map<K, V>, key: K, value: V) -> Option<V> [method]",
+            "is_empty(self: sync::Map<K, V>) -> bool [method]",
+            "keys(self: sync::Map<K, V>) -> Vec<K> [method]",
+            "len(self: sync::Map<K, V>) -> i64 [method]",
+            "new() -> sync::Map<K, V> [associated function]",
+            "remove(self: sync::Map<K, V>, key: K) -> Option<V> [method]",
+            "set(self: sync::Map<K, V>, key: K, value: V) -> Option<V> [method]",
+            "update(self: sync::Map<K, V>, key: K, f: Fn(V) -> V) -> Option<V> [method]",
         ] {
             assert!(
                 out.stdout.contains(expected),

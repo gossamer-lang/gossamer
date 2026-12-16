@@ -431,6 +431,10 @@ fn lower_to_mir_reporting_prune(
         gossamer_mir::share_exit_tails(body);
     }
     gossamer_mir::rc_verify::check_program(&bodies);
+    // Last: the pads repeat the releases every pass above has settled.
+    for body in &mut bodies {
+        gossamer_mir::add_unwind_releases(body, &tcx);
+    }
     phases.passes = started.elapsed();
     (bodies, tcx, prune, phases)
 }

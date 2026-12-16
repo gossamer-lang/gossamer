@@ -95,6 +95,12 @@ pub(crate) fn returns_borrowed_pointer(name: &str) -> bool {
             // inner Vec) or a `Vec<String>` (the element string) frees memory
             // the outer container reclaims again at scope end.
             | "gos_rt_vec_get_i64"
+            // A `MutexCell`'s lock returns the cell's vector, which the cell
+            // keeps alive until the unlock.
+            | "gos_rt_mutex_cell_box_lock"
+            | "gos_rt_mutex_cell_box_lock_read"
+            | "gos_rt_rwlock_box_read_lock"
+            | "gos_rt_rwlock_box_write_lock"
             // Same interior-borrow contract as the checked reader; the
             // counted-loop element read emits this when the index is
             // provably in range.

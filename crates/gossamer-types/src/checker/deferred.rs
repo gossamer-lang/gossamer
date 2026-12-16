@@ -1560,6 +1560,10 @@ impl TypeChecker<'_> {
         loop {
             match self.tcx.kind_of(cur).clone() {
                 TyKind::Ref { inner, .. } => cur = inner,
+                // A `Frozen` value is indexed as the value it shares.
+                TyKind::Adt { .. } if let Some(payload) = self.tcx.frozen_payload(cur) => {
+                    cur = self.infer.resolve(self.tcx, payload);
+                }
                 // `m[k]` reads the value stored under `k`; a key the map does
                 // not hold panics, as an index past a vector's end does.
                 TyKind::HashMap { key, value, .. } if !range_index => {

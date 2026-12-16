@@ -1294,9 +1294,15 @@ pub(super) fn lower_intrinsic_call_collections(
         "BTreeMap::new" | "collections::BTreeMap::new" => {
             // A `BTreeMap` is the ordinary map runtime with key-sorted
             // snapshots, so its constructor allocates the same `GosMap`.
-            let new_fn = intrinsics.extern_fn_by_name(module, "gos_rt_map_new")?;
+            let new_fn = intrinsics.extern_fn(
+                module,
+                "gos_rt_map_new",
+                &[types::I32, types::I32],
+                &[ptr_ty],
+            )?;
             let fref = module.declare_func_in_func(new_fn, builder.func);
-            let call = builder.ins().call(fref, &[]);
+            let width = builder.ins().iconst(types::I32, 8);
+            let call = builder.ins().call(fref, &[width, width]);
             let ptr = builder.inst_results(call)[0];
             define_var_to(
                 builder,

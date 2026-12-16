@@ -910,6 +910,8 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
         // Follows the drop passes, so the carrier releases they place are part
         // of what it accounts for.
         crate::opt::pop_scalar_aggregates_in_place(body, tcx);
+        // After every pass that gives back a landing pad's values.
+        drop_repeated_pad_releases(body);
         hold_region_node_shares(body);
     });
     if std::env::var("GOS_DUMP_MIR_RC").is_ok() {
@@ -963,7 +965,8 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
                         + crate::opt::transfer_carrier_payload_shares(body, tcx, &summaries)
                         + crate::opt::take_boxed_payload_children(body, tcx, &summaries)
                         + crate::opt::move_boxed_payload_sources(body, tcx, &summaries)
-                        + crate::opt::move_pushed_aggregate_children(body, tcx, &summaries),
+                        + crate::opt::move_pushed_aggregate_children(body, tcx, &summaries)
+                        + crate::opt::move_sent_aggregates(body, tcx),
                     clones_moved: crate::opt::move_unique_clones(body, tcx, &summaries),
                 };
             });

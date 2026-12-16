@@ -1144,12 +1144,6 @@ impl<'a> Builder<'a> {
             return Some(symbol);
         }
         match (rk, method.name.as_str()) {
-            (Some("sync::Map"), "insert") => Some("gos_rt_sync_map_set"),
-            (Some("sync::Map"), "get") => Some("gos_rt_sync_map_get"),
-            (Some("sync::Map"), "remove") => Some("gos_rt_sync_map_delete"),
-            (Some("sync::Map"), "len") => Some("gos_rt_sync_map_len"),
-            (Some("sync::Map"), "contains_key") => Some("gos_rt_sync_map_contains"),
-            (Some("sync::Map"), "keys") => Some("gos_rt_sync_map_keys"),
             (Some("math::rand::Rng"), "next_u64") => Some("gos_rt_math_rng_next_u64"),
             (Some("math::rand::Rng"), "next_u32") => Some("gos_rt_math_rng_next_u32"),
             (Some("math::rand::Rng"), "range_u64") => Some("gos_rt_math_rng_range_u64"),

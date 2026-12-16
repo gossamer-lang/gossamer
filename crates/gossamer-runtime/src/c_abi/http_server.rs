@@ -36,7 +36,7 @@ use super::*;
 
 pub(crate) const STATIC_OK_RESPONSE: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
-const RESPONSE_500_BYTES: &[u8] = b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 21\r\nConnection: keep-alive\r\n\r\ninternal server error";
+pub(crate) const RESPONSE_500_BYTES: &[u8] = b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 21\r\nConnection: keep-alive\r\n\r\ninternal server error";
 /// The same answer for a connection that ends with it, so the header a
 /// client reads is the one the socket then does.
 const RESPONSE_500_CLOSE_BYTES: &[u8] = b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 21\r\nConnection: close\r\n\r\ninternal server error";
@@ -109,6 +109,9 @@ pub struct ServerLimits {
     /// Whether the server may be replaced while the process runs. If so, its
     /// handler is freed when it stops.
     pub reloadable: bool,
+    /// The environment of the `on_panic` hook, a closure compiled as
+    /// `PanicHookFn`, or 0 for none. The server holds its reference.
+    pub on_panic: usize,
 }
 
 impl Default for ServerLimits {
@@ -124,6 +127,7 @@ impl Default for ServerLimits {
             server_name: concat!("gossamer/", env!("CARGO_PKG_VERSION")).to_string(),
             request_timeout_ms: 0,
             reloadable: false,
+            on_panic: 0,
         }
     }
 }
@@ -1287,6 +1291,15 @@ fn build_server_config_from_pem(
 
 type HandlerFn = unsafe extern "C-unwind" fn(env: *mut u8, req: *mut GosHttpRequest) -> i128;
 
+/// A server's `on_panic` hook: the request, the panic's message and its
+/// call stack, returning the response sent in place of the fixed 500.
+type PanicHookFn = unsafe extern "C-unwind" fn(
+    env: *mut u8,
+    req: *mut GosHttpRequest,
+    message: *mut c_char,
+    backtrace: *mut c_char,
+) -> *mut GosHttpResponse;
+
 /// HTTP/2 cleartext server. Mirror of [`gos_rt_http_serve`] for
 /// HTTP/2 - the MIR lowerer emits this call when the compiled
 /// program invokes `http2::bind_and_run_h2c(addr, app, config)`.
@@ -1898,6 +1911,9 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
     output: &mut Output<'a>,
 ) -> Option<ConnTakeover> {
     let mut scratch = ConnScratch::new();
+    if limits.on_panic != 0 {
+        super::panic::keep_fault_traces();
+    }
     let upgrade_slot = crate::ws_upgrade::UpgradeSlot::new();
     let mut accum: Vec<u8> = Vec::new();
     // The peer watch is registered once for the connection; each request
@@ -2057,19 +2073,28 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             let result_ptr = match handled {
                 Ok(result) => result,
                 Err(payload) => {
-                    report_request_panic(&payload, &scratch.request);
-                    end_request_context(&mut scratch.request, &watch_ctx);
-                    gos_rt_gc_reset();
-                    let response = if keep_alive {
-                        RESPONSE_500_BYTES
+                    let message = panic_message(&payload);
+                    report_request_panic(&message, &scratch.request);
+                    // SAFETY: `on_panic` is 0 or the live hook environment the server holds a
+                    // share of, and `req_ptr` is this connection's own request.
+                    let recovered =
+                        unsafe { recover_with_hook(limits.on_panic, &message, req_ptr) };
+                    if let Some(result) = recovered {
+                        result
                     } else {
-                        RESPONSE_500_CLOSE_BYTES
-                    };
-                    if output.finish(conn, response, more).is_err() || !keep_alive {
-                        return None;
+                        end_request_context(&mut scratch.request, &watch_ctx);
+                        gos_rt_gc_reset();
+                        let response = if keep_alive {
+                            RESPONSE_500_BYTES
+                        } else {
+                            RESPONSE_500_CLOSE_BYTES
+                        };
+                        if output.finish(conn, response, more).is_err() || !keep_alive {
+                            return None;
+                        }
+                        accum.drain(..req_end);
+                        continue;
                     }
-                    accum.drain(..req_end);
-                    continue;
                 }
             };
             // SAFETY: the compiled handler answered `result_ptr`, a `Result<http::Response, _>` carrier.
@@ -2693,8 +2718,8 @@ fn end_request_context(request: &mut GosHttpRequest, watch_ctx: &std::sync::atom
 
 /// Reports a handler panic in the `slog` record shape every tier's server
 /// path uses, naming the request that provoked it.
-fn report_request_panic(payload: &Box<dyn std::any::Any + Send>, req: &GosHttpRequest) {
-    let message = payload
+pub(crate) fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    payload
         .downcast_ref::<&'static str>()
         .map(|s| (*s).to_string())
         .or_else(|| payload.downcast_ref::<String>().cloned())
@@ -2703,7 +2728,51 @@ fn report_request_panic(payload: &Box<dyn std::any::Any + Send>, req: &GosHttpRe
                 .downcast_ref::<gossamer_coro::GosPanic>()
                 .map(|p| p.0.clone())
         })
-        .unwrap_or_else(|| "(non-string panic payload)".to_string());
+        .unwrap_or_else(|| "(non-string panic payload)".to_string())
+}
+
+/// The `Ok` result holding the response a server's `on_panic` hook builds for
+/// the request whose handler panicked with `message`. `None` when no hook is
+/// set or the hook panics too, which leaves the fixed 500.
+///
+/// # Safety
+///
+/// `env` is 0 or a live hook environment compiled as [`PanicHookFn`], and
+/// `req` is the live request the handler was given.
+unsafe fn recover_with_hook(env: usize, message: &str, req: *mut GosHttpRequest) -> Option<i128> {
+    if env == 0 {
+        return None;
+    }
+    let trace = super::panic::take_fault_trace().unwrap_or_default();
+    // SAFETY: the closure ABI places the body address at env[0].
+    let code = unsafe { (env as *const usize).read() };
+    // SAFETY: `code` is the hook's body, compiled to `PanicHookFn`.
+    let hook: PanicHookFn =
+        unsafe { std::mem::transmute::<*const (), PanicHookFn>(crate::c_abi::code_address(code)) };
+    let message_ptr = super::alloc_cstring(message.as_bytes());
+    let trace_ptr = super::alloc_cstring(trace.as_bytes());
+    // SAFETY: the hook borrows its arguments for the call; both strings are
+    // fresh and `req` is live (this function's contract).
+    let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        hook(env as *mut u8, req, message_ptr, trace_ptr)
+    }));
+    // SAFETY: both strings were allocated above and the hook only borrowed them.
+    unsafe {
+        super::string::gos_rt_str_free(message_ptr);
+        super::string::gos_rt_str_free(trace_ptr);
+    }
+    match answered {
+        Ok(response) if !response.is_null() => Some(super::result::pack_result(0, response as i64)),
+        Ok(_) => None,
+        Err(payload) => {
+            // SAFETY: `req` is live (this function's contract).
+            report_request_panic(&panic_message(&payload), unsafe { &*req });
+            None
+        }
+    }
+}
+
+pub(crate) fn report_request_panic(message: &str, req: &GosHttpRequest) {
     crate::c_abi::slog::emit_json_line(
         "ERROR",
         "http: handler failed",
@@ -2711,7 +2780,7 @@ fn report_request_panic(payload: &Box<dyn std::any::Any + Send>, req: &GosHttpRe
             ("method", req.method.as_str()),
             ("path", req.url_path_only()),
             ("status", "500"),
-            ("error", &message),
+            ("error", message),
         ],
     );
 }

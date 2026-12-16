@@ -1149,7 +1149,11 @@ pub const REGISTRY: &[(&str, &str)] = &[
             which two packages can share (`a/pgsql-gos` and `b/pgsql_gos`\n\
             both become `pgsql_gos`). Every path headed by that name would be\n\
             ambiguous. Give one of them a name of its own in\n\
-            `[dependencies]`, or import each through `use \"id\" as name`.",
+            `[dependencies]`, or import each through `use \"id\" as name`.\n\
+            The same holds for a dependency reached under a name the package\n\
+            already gives a module or an item at its root (`src/trace.gos`\n\
+            beside a dependency named `trace`): rename the module, or give\n\
+            the dependency another name in `[dependencies]`.",
     ),
     (
         "GR0020",

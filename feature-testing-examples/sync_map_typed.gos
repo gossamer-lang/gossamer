@@ -1,0 +1,101 @@
+// `sync::Map<K, V>` takes any hashable key and any value. Goroutines read it
+// at the same time and write it one at a time. `get` returns a copy of the
+// value, `update` changes one entry in place, and an `update` whose closure
+// panics leaves the entry as it was. `sync::Map` with no type arguments maps
+// `String` to `String`. The same output on every tier.
+use {std::errors, std::sync}
+
+struct Account {
+    owner: String
+    balance: i64
+}
+
+fn deposit_all(accounts: sync::Map<i64, Account>) -> Result<(), errors::Error> {
+    cohort {
+        for worker in 0..4 {
+            spawn(|| {
+                for id in 0..10 {
+                    let _ = accounts.update(id, |mut a| {
+                        a.balance += worker + 1
+                        a
+                    })
+                }
+            })
+        }
+    }
+}
+
+fn read_all(accounts: sync::Map<i64, Account>) -> i64 {
+    let mut handles = #[]
+    let finished = cohort {
+        for _ in 0..4 {
+            handles.push(spawn(|| {
+                let mut total = 0
+                for id in 0..10 {
+                    if let Some(a) = accounts.get(id) {
+                        total += a.balance
+                    }
+                }
+                total
+            }))
+        }
+    }
+    let mut sum = 0
+    for handle in handles {
+        sum += handle.join().unwrap_or(0)
+    }
+    if finished.is_ok() { sum } else { -1 }
+}
+
+fn refuse(accounts: sync::Map<i64, Account>) -> Result<(), errors::Error> {
+    cohort {
+        spawn(|| {
+            let _ = accounts.update(0, |mut a| {
+                a.balance = 1_000_000
+                if a.balance > 0 {
+                    panic("refused")
+                }
+                a
+            })
+        })
+    }
+}
+
+fn names(table: sync::Map) -> Vec<String> {
+    let mut keys = table.keys()
+    keys.sort()
+    keys
+}
+
+fn main() {
+    let accounts: sync::Map<i64, Account> = sync::Map::new()
+    for id in 0..10 {
+        let _ = accounts.insert(id, Account { owner: f"owner{id}", balance: 0 })
+    }
+    let _ = deposit_all(accounts)
+    println(f"each account: {accounts.get(3).map(|a| a.balance).unwrap_or(-1)}")
+    println(f"readers saw: {read_all(accounts)}")
+    let _ = refuse(accounts)
+    println(f"after a panic: {accounts.get(0).map(|a| a.balance).unwrap_or(-1)}")
+
+    let Some(mut copy) = accounts.get(1) else { return }
+    copy.balance = 0
+    println(f"a copy is separate: {accounts.get(1).map(|a| a.balance).unwrap_or(-1)}")
+
+    let removed = accounts.remove(9)
+    println(f"removed: {removed.map(|a| a.owner).unwrap_or("none")} {accounts.len()} {accounts.contains_key(9)}")
+    println(f"missing: {accounts.update(42, |a| a).is_none()}")
+
+    let words: sync::Map<String, Vec<i64>> = sync::Map::new()
+    let _ = words.set("ada", #[1])
+    let _ = words.update("ada", |mut xs| {
+        xs.push(2)
+        xs
+    })
+    println(f"lists: {words.get("ada").unwrap_or(#[])} {words.is_empty()}")
+
+    let plain = sync::Map::new()
+    let _ = plain.insert("b", "2")
+    let _ = plain.insert("a", "1")
+    println(f"plain: {names(plain)} {plain.get("a").unwrap_or("?")}")
+}

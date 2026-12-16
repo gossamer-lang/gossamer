@@ -756,6 +756,19 @@ fn bundle_sibling_modules_inner(
     }
     let entry_stem = entry.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let mut modules = collect_package_modules(dir, Some(entry_stem), overlay);
+    if crate_src_dir_for_tests(dir).is_some() {
+        // Each file under `tests/` is a test root of its own, so the files
+        // beside it are other roots, not its modules: inlining them would
+        // run their tests again here and let a file's name hide a package
+        // module of that name. A folder with a `mod.gos`, such as shared
+        // helpers, is a module.
+        modules.retain(|module| {
+            module
+                .origin
+                .file_name()
+                .is_some_and(|name| name == "mod.gos")
+        });
+    }
     // An integration test lives beside the package rather than inside it, so
     // the crate's own modules are not its siblings. A package without a
     // library has them bundled too, which is what `use crate::<module>` in a

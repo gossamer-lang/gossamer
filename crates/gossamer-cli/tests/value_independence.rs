@@ -1789,6 +1789,8 @@ fn a_value_replaced_through_a_reference_reaches_the_callers_variable() {
 
 const OPTION_THROUGH_REFERENCE: &str = r#"
 struct Row { n: i64, v: Vec<i64> }
+struct Dd: Drop { n: i64
+    fn drop(&mut self) {} }
 enum T { L, N(i64, T) }
 impl T { fn num(self) -> i64 { match self { T::N(a, b) => a, T::L => 0 } } }
 fn mk(i: i64) -> TYPE { MAKE }
@@ -2017,6 +2019,7 @@ fn an_option_read_through_a_reference_keeps_its_payload() {
             r"Frozen::new(Row { n: i, v: #[i] })",
             r"v.n",
         ),
+        ("drop", r"Dd", r"Dd { n: i }", r"v.n"),
         ("int", r"i64", r"i", r"v"),
     ];
     common::par_map_ordered(&payloads, |(name, ty, make, read)| {
@@ -3811,4 +3814,138 @@ fn main() {
         out,
         format!("{}{}", round.repeat(3), "{\"a\": #{1}} {1: {\"x\": 1}}\n")
     );
+}
+
+#[test]
+fn a_map_built_with_capacity_keeps_the_vectors_its_values_hold() {
+    let program = r#"
+struct User { id: i64, name: String, tags: Vec<String>, score: i64 }
+fn build(count: i64) -> Map<String, User> {
+    let mut users = Map::with_capacity(count)
+    for i in 0..count {
+        let name = f"user{i}"
+        users[f"user{i}"] = User { id: i, name, tags: #[f"t{i}"], score: i }
+    }
+    users
+}
+fn work(users: Frozen<Map<String, User>>, keys: Frozen<Vec<String>>) -> i64 {
+    let user = users.get("user1").expect("user")
+    user.tags.len() + user.score + keys.len()
+}
+fn main() {
+    let users = Frozen::new(build(2))
+    let keys = Frozen::new((0..10).map(|i| f"user{i}").collect::<Vec<String>>())
+    println(work(users, keys))
+    let mut plain: Map<i64, Vec<i64>> = Map::with_capacity(4)
+    for i in 0..4 { plain[i] = #[i, i] }
+    println(f"{plain[3]}")
+}
+"#;
+    let out = same_on_every_tier("map_built_with_capacity", program);
+    assert_eq!(out, "12\n#[3, 3]\n");
+}
+
+#[test]
+fn a_lazy_map_answering_carriers_gives_back_each_element() {
+    let program = r#"
+struct Fail { status: i64, message: String }
+fn res(i: i64) -> Result<i64, String> { if i == 2 { Err(f"m{i}") } else { Ok(i) } }
+fn opt(i: i64) -> Option<Fail> { if i == 2 { Some(Fail { status: 1, message: f"m{i}" }) } else { None } }
+fn both(i: i64) -> Result<i64, Fail> { if i == 2 { Err(Fail { status: 1, message: f"m{i}" }) } else { Ok(i) } }
+fn main() {
+    let mut total = 0
+    let mut keep: Vec<String> = #[]
+    let a = (1..4).map(|i| res(i))
+    for r in a { match r { Ok(v) => total += v, Err(e) => keep.push(e) } }
+    let b = (1..4).map(|i| opt(i))
+    for r in b { if let Some(f) = r { total += f.status } }
+    let c = (1..4).map(|i| both(i))
+    for r in c { match r { Ok(v) => total += v, Err(f) => keep.push(f.message) } }
+    let d = (1..4).map(|i| res(i))
+    let mut n = 0
+    for _ in d { n += 1 }
+    println(f"{total} {keep} {n}")
+}
+"#;
+    let out = same_on_every_tier("lazy_map_of_carriers", program);
+    assert_eq!(out, "9 #[\"m2\", \"m2\"] 3\n");
+}
+
+/// A carrier a closure answers keeps its payload when a match takes it apart
+/// and builds a new carrier from it, and the closure's own carrier gives back
+/// its share: the vector, map, and struct payloads stay alive and none leaks.
+#[test]
+fn a_carrier_a_closure_answers_is_rebuilt_from_its_payload() {
+    let program = r#"
+struct P { tags: Vec<String>, n: i64 }
+fn vec_of(f: Fn() -> Result<Vec<String>, String>) -> Result<Vec<String>, String> {
+    let r = f()
+    match r { Ok(v) => Ok(v), Err(e) => Err(e) }
+}
+fn map_of(f: Fn() -> Result<Map<String, i64>, String>) -> Result<Map<String, i64>, String> {
+    let r = f()
+    match r { Ok(v) => Ok(v), Err(e) => Err(e) }
+}
+fn opt_of(f: Fn() -> Option<Vec<i64>>) -> Option<Vec<i64>> {
+    let r = f()
+    match r { Some(v) => Some(v), None => None }
+}
+fn struct_of(f: Fn() -> Result<P, String>) -> Result<P, String> {
+    let r = f()
+    match r { Ok(v) => Ok(v), Err(e) => Err(e) }
+}
+fn main() {
+    let tag = "x"
+    let a = vec_of(|| Ok(#[tag, "y"]))
+    let m = (|| -> Result<Map<String, i64>, String> { Ok({"k": 1}) })()
+    let b = map_of(|| Ok({"j": 2}))
+    let c = opt_of(|| Some(#[3, 4]))
+    let d = struct_of(|| Ok(P { tags: #["t"], n: 5 }))
+    println(f"{a:?} {m:?} {b:?} {c:?} {d:?}")
+}
+"#;
+    let out = same_on_every_tier("closure_carrier_rebuilt", program);
+    assert_eq!(
+        out,
+        "Ok(#[\"x\", \"y\"]) Ok({\"k\": 1}) Ok({\"j\": 2}) Some(#[3, 4]) Ok(P { tags: #[\"t\"], n: 5 })\n"
+    );
+}
+
+/// A `Frozen` map is read from several goroutines without a lock, a value
+/// bound from it shares what it holds instead of copying it, and the frozen
+/// copy keeps its entries when the map it was made from changes; a value read
+/// out of a map the body writes later still takes a copy of its own.
+#[test]
+fn a_frozen_map_is_shared_by_its_readers_and_kept_apart_from_writes() {
+    let program = r#"
+struct User { name: String, tags: Vec<String> }
+struct Config { routes: Map<String, i64>, title: String }
+
+fn count(users: Frozen<Map<String, User>>, cfg: Frozen<Config>, k: String) -> i64 {
+    let user = users.get(k).expect("user")
+    let tags = users[k].tags
+    user.tags.len() + tags.len() + cfg.routes.get("a").unwrap_or(0)
+}
+
+fn main() {
+    let mut users: Map<String, User> = {}
+    users["a"] = User { name: "a", tags: #["x", "y"] }
+    users["b"] = User { name: "b", tags: #["z"] }
+    let frozen = Frozen::new(users)
+    let cfg = Frozen::new(Config { routes: {"a": 10}, title: "t" })
+    let workers = (0..4).map(|i| spawn(|| count(frozen, cfg, if i % 2 == 0 { "a" } else { "b" }))).collect::<Vec<_>>()
+    let mut total = 0
+    for w in workers { total += w.join().expect("worker") }
+    users["a"].tags.push("w")
+    println(f"{total} {users["a"].tags.len()} {frozen.get("a").expect("a").tags.len()}")
+
+    let mut m: Map<String, User> = {}
+    m["a"] = User { name: "a", tags: #["x"] }
+    let u = m.get("a").unwrap()
+    m["a"].tags.push("y")
+    println(f"{u.tags.len()} {m["a"].tags.len()}")
+}
+"#;
+    let out = same_on_every_tier("frozen_map_readers", program);
+    assert_eq!(out, "52 3 2\n1 2\n");
 }

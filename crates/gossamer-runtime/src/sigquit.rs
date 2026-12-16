@@ -404,10 +404,17 @@ pub fn render_active_panic_trace() -> String {
     if frames.is_empty() {
         return String::new();
     }
+    let names: Vec<&str> = frames.iter().map(|frame| frame.function.as_str()).collect();
+    let shown = gossamer_abi::program_symbol::shown_frames(&names);
     let mut out = String::from(PANIC_TRACE_HEADER);
-    for frame in &frames {
+    for (frame, name) in frames.iter().zip(shown) {
+        // A frame the compiler made shows as the function it wraps, or not at
+        // all when that function's own frame follows with its position.
+        let Some(name) = name else {
+            continue;
+        };
         out.push_str("    at ");
-        out.push_str(frame.function.as_str());
+        out.push_str(name);
         if !frame.file.is_empty() {
             out.push_str(" (");
             out.push_str(frame.file.as_str());
@@ -468,7 +475,7 @@ pub fn render_native_panic_trace() -> String {
     // symbolizer out of the binary.
     let captured = std::backtrace::Backtrace::force_capture();
     let symbols = backtrace_symbols(&format!("{captured:#}"));
-    let mut lines: Vec<String> = Vec::new();
+    let mut frames: Vec<(&str, Option<&String>)> = Vec::new();
     for (sym, location) in &symbols {
         // Runtime / unwinder machinery is filtered everywhere, not just
         // at the top: a goroutine stack bottoms out in coroutine
@@ -481,28 +488,36 @@ pub fn render_native_panic_trace() -> String {
         // symbol the build gave it; an optimised build may inline `main`
         // into the shim the C `main` runs it through.
         let name = gossamer_abi::program_symbol::source_name(sym);
-        let entry = name == "main";
-        let mut line = format!("    at {name}");
-        if let Some(location) = location {
-            line.push_str(" (");
-            line.push_str(location);
-            line.push(')');
-        }
-        line.push('\n');
-        lines.push(line);
+        frames.push((name, location.as_ref()));
         // The program entry frame is the natural bottom of the gos
         // chain; everything below is libc / rt startup.
-        if entry {
+        if name == "main" {
             break;
         }
     }
-    if lines.is_empty() {
+    frames.reverse();
+    let names: Vec<&str> = frames.iter().map(|(name, _)| *name).collect();
+    let shown = gossamer_abi::program_symbol::shown_frames(&names);
+    let mut out = String::new();
+    for ((_, location), name) in frames.iter().zip(shown) {
+        // A frame the compiler made shows as the function it wraps, or not at
+        // all when that function's own frame follows with its position.
+        let Some(name) = name else {
+            continue;
+        };
+        out.push_str("    at ");
+        out.push_str(name);
+        if let Some(location) = location {
+            out.push_str(" (");
+            out.push_str(location);
+            out.push(')');
+        }
+        out.push('\n');
+    }
+    if out.is_empty() {
         return String::new();
     }
-    let mut out = String::from(PANIC_TRACE_HEADER);
-    for line in lines.iter().rev() {
-        out.push_str(line);
-    }
+    out.insert_str(0, PANIC_TRACE_HEADER);
     out
 }
 

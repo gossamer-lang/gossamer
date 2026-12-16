@@ -197,10 +197,14 @@ pub enum NativeFieldKind {
     /// discriminant then payload; the shape names what each arm's payload
     /// word holds.
     Carrier(gossamer_abi::jit_carrier::CarrierShape),
-    /// A struct of scalars wider than a slot, held in a counted box of its
-    /// own that the payload word points at, as every tier boxes a variant
-    /// payload wider than one word; the index is its struct shape.
-    BoxedStruct(u32),
+    /// A struct of scalars wider than a slot, stored in the node as its
+    /// `words` words, as every tier stores a struct payload.
+    InlineStruct {
+        /// The struct's shape index.
+        shape: u32,
+        /// Words the struct takes.
+        words: u32,
+    },
     /// A `Vec` of a struct of scalars: the slot holds a `*mut GosVec` whose
     /// elements are the struct's words, inline; the index is its struct shape.
     VecStruct(u32),
@@ -221,6 +225,7 @@ impl NativeFieldKind {
     pub fn words(self) -> usize {
         match self {
             Self::Carrier(_) => 2,
+            Self::InlineStruct { words, .. } => words as usize,
             _ => 1,
         }
     }
@@ -344,7 +349,7 @@ fn release_native_enum_tree(ptr: usize, shape: &NativeEnumShape) {
                     NativeFieldKind::Enum(_)
                     | NativeFieldKind::VecStr
                     | NativeFieldKind::Carrier(_)
-                    | NativeFieldKind::BoxedStruct(_)
+                    | NativeFieldKind::InlineStruct { .. }
                     | NativeFieldKind::VecStruct(_)
                     | NativeFieldKind::VecI64
                     | NativeFieldKind::VecF64
@@ -529,14 +534,6 @@ fn free_exclusive_enum_tree(root_ptr: usize, root_shape: Arc<NativeEnumShape>) {
                         unsafe { *slot = 0 };
                     }
                 }
-                NativeFieldKind::BoxedStruct(_) => {
-                    if payload_word != 0 {
-                        // SAFETY: the node's own share of a live struct box.
-                        unsafe { rt::gos_rt_rc_release(payload_word as *mut u8) };
-                        // SAFETY: writing a slot we own.
-                        unsafe { *slot = 0 };
-                    }
-                }
                 NativeFieldKind::Carrier(carrier) => {
                     // SAFETY: a carrier field spans two payload words.
                     let high = unsafe { *slot.add(1) };
@@ -552,6 +549,7 @@ fn free_exclusive_enum_tree(root_ptr: usize, root_shape: Arc<NativeEnumShape>) {
                 | NativeFieldKind::Bool
                 | NativeFieldKind::Char
                 | NativeFieldKind::Struct(_)
+                | NativeFieldKind::InlineStruct { .. }
                 | NativeFieldKind::SyncHandle(_) => {}
             }
         }
@@ -780,14 +778,19 @@ pub fn native_enum_field(owner: &NativeEnumOwner, idx: usize) -> Value {
             Some(child) => crate::jit_call::read_nested_struct(&[word], 0, &child),
             None => Value::Unit,
         },
-        NativeFieldKind::BoxedStruct(sidx) => match native_struct_shape(*sidx) {
-            Some(child) if word != 0 => {
-                // SAFETY: the payload word points at the box's `child.words`
-                // initialised slots.
-                let slots = unsafe { std::slice::from_raw_parts(word as *const i64, child.words) };
+        NativeFieldKind::InlineStruct { shape, .. } => match native_struct_shape(*shape) {
+            Some(child) => {
+                // SAFETY: the node holds the struct's `child.words` words
+                // from this field's slot on.
+                let slots = unsafe {
+                    std::slice::from_raw_parts(
+                        (base + variant.slot(idx) * 8) as *const i64,
+                        child.words,
+                    )
+                };
                 crate::jit_call::read_nested_struct(slots, 0, &child)
             }
-            _ => Value::Unit,
+            None => Value::Unit,
         },
         NativeFieldKind::VecStruct(sidx) => native_vec_struct_to_array(word, *sidx),
         // Enum shapes never name a sync handle field or a scalar vector,

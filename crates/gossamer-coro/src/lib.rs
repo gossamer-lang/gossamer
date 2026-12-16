@@ -241,14 +241,49 @@ thread_local! {
     static STACK_BUDGET: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Current stack pointer, approximated by the address of a stack
-/// local. Stacks grow downward on every platform Gossamer targets, so
-/// a larger value is a shallower stack.
+/// Current stack pointer. Stacks grow downward on every platform Gossamer
+/// targets, so a larger value is a shallower stack.
+///
+/// The register is read where the architecture allows it: an address
+/// sanitizer may keep locals on a heap stack of its own, so a local's address
+/// is not always on the stack. Elsewhere a local's address stands in for it.
 #[inline(never)]
 #[must_use]
 pub fn current_stack_ptr() -> usize {
-    let probe = 0u8;
-    std::ptr::from_ref(&probe) as usize
+    #[cfg(all(
+        not(miri),
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    {
+        let sp: usize;
+        // SAFETY: the instruction copies the stack pointer into a register and
+        // touches neither memory nor flags.
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            std::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+            #[cfg(target_arch = "aarch64")]
+            std::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+            #[cfg(target_arch = "riscv64")]
+            std::arch::asm!("mv {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        sp
+    }
+    #[cfg(not(all(
+        not(miri),
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )))]
+    {
+        let probe = 0u8;
+        std::ptr::from_ref(&probe) as usize
+    }
 }
 
 /// Arms the byte-budget recursion guard on the current thread:
@@ -318,9 +353,9 @@ pub fn goroutine_stack_bounds() -> Option<(usize, usize)> {
 pub fn release_unused_stack() {
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     if in_goroutine()
-        && let Some((floor, _)) = goroutine_stack_bounds()
+        && let Some((floor, origin)) = goroutine_stack_bounds()
     {
-        stacks::release_range_below(floor, current_stack_ptr());
+        stacks::release_range_below(floor, origin);
     }
 }
 

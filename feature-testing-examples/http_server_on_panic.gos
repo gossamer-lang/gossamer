@@ -1,0 +1,97 @@
+// `server.on_panic(f)` answers a request whose handler panicked with the
+// response `f` builds from the request and the panic: its message and the
+// call stack where it was raised. A hook that panics too, and a server with
+// no hook, keep the fixed 500. The call stack names only functions the program
+// wrote, never a wrapper the compiler made for a handler. The same on every
+// tier.
+//
+// Self-terminating: the client runs in main and exits explicitly.
+
+use {std::errors, std::http, std::process, std::time}
+
+fn explode(path: String) -> String {
+    if path.ends_with("/boom") {
+        panic(f"no route for {path}")
+    }
+    "fine"
+}
+
+fn handle(r: http::Request) -> Result<http::Response, errors::Error> {
+    Ok(http::Response::text(200, explode(r.path)))
+}
+
+// A handler answering a bare `Response` is wrapped by the compiler to answer
+// a `Result`; the wrapper never shows in a call stack.
+struct Plain {}
+
+impl http::Handler for Plain {
+    fn serve(&self, r: http::Request) -> http::Response {
+        http::Response::text(200, explode(r.path))
+    }
+}
+
+fn debug_page(r: http::Request, p: http::Panic) -> http::Response {
+    // An optimized build names only the frames its symbols resolve, so the
+    // call stack is checked for its shape rather than for a function name.
+    let traced = p.backtrace.starts_with("at ")
+    let generated = p.backtrace.contains("__")
+    http::Response::text(500, f"debug {r.path}: {p.message} (traced: {traced}, generated: {generated})")
+}
+
+fn await_ready(url: String) {
+    let mut tries = 0
+    while tries < 400 {
+        if let Ok(_) = http::get(url, Vec::from([])) {
+            return
+        }
+        time::sleep(25)
+        tries += 1
+    }
+}
+
+fn probe(label: String, url: String) {
+    match http::get(url, Vec::from([])) {
+        Ok(r) => println("{label} status={} body={}", r.status, r.body)
+        Err(e) => println("{label} error: {e}")
+    }
+}
+
+fn bind(s: http::Server) -> Result<String, errors::Error> {
+    s.listen("127.0.0.1:0")?
+    Ok("http://" + s.addr())
+}
+
+fn main() -> Result<(), errors::Error> {
+    let servers = #[
+        http::Server::new().on_panic(debug_page)
+        http::Server::new().on_panic(|r, p| {
+            http::Response::text(503, f"closure saw {p.message} at {r.path}")
+        })
+        http::Server::new().on_panic(|_r, p| panic(f"the hook failed too: {p.message}"))
+        http::Server::new()
+    ]
+    let urls = servers.iter().map(bind).collect::<Result<Vec<String>, errors::Error>>()?
+    for s in servers {
+        spawn(|| s.serve(handle))
+    }
+    let plain_server = http::Server::new().on_panic(debug_page)
+    let plain = bind(plain_server)?
+    spawn(|| plain_server.serve(Plain {}))
+    for url in urls {
+        await_ready(url + "/up")
+    }
+    await_ready(plain + "/up")
+    let hooked = urls[0]
+    let closure = urls[1]
+    let failing = urls[2]
+    let bare = urls[3]
+    probe("hooked", hooked + "/ok")
+    probe("hooked", hooked + "/a/boom")
+    probe("hooked", hooked + "/b/boom")
+    probe("closure", closure + "/c/boom")
+    probe("failing", failing + "/d/boom")
+    probe("bare", bare + "/e/boom")
+    probe("bare", bare + "/ok")
+    probe("plain", plain + "/f/boom")
+    process::exit(0)
+}

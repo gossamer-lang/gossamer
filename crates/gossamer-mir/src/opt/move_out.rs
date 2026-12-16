@@ -154,7 +154,12 @@ fn only_walked(body: &Body, src: Local, idx: Local) -> bool {
         };
         let names_src = |op: &Operand| matches!(op, Operand::Copy(p) if p.local == src);
         if destination.local == src {
-            if !destination.projection.is_empty() || args.iter().any(names_src) {
+            // A vector returned borrowed still belongs to the callee, which
+            // keeps its elements.
+            if !destination.projection.is_empty()
+                || args.iter().any(names_src)
+                || crate::lower::returns_borrowed_pointer(name)
+            {
                 return false;
             }
             continue;

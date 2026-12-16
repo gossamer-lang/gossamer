@@ -1594,6 +1594,15 @@ fn releases_origin(stmt: &Statement, class: &Class, outside: &dyn Fn(&Place) -> 
                 && !outside(place))))
 }
 
+/// Whether a `&mut` of a value of type `ty` passes the value's handle rather
+/// than the address of its slot: a vector, map, or container handle.
+fn mut_ref_is_handle(tcx: &TyCtxt, ty: Ty) -> bool {
+    matches!(
+        tcx.kind_of(ty),
+        TyKind::Vec(_) | TyKind::Slice(_) | TyKind::HashMap { .. }
+    ) || tcx.is_container_handle(ty)
+}
+
 /// Walks forward from the holder's definition and answers `true` when every
 /// read of the holder, or of a value it reached, happens before anything could
 /// disturb the structure it borrows from. A bare write of the holder ends the window on that path.
@@ -1677,8 +1686,11 @@ fn holder_window_is_clean(
             continue;
         }
         // A callee given the holder as `&mut` can replace its owned fields, as
-        // the field store above does.
+        // the field store above does. A vector, map, or other container handle
+        // crosses as the handle itself, which the callee changes in place, so
+        // the holder keeps the value it read.
         if let Terminator::Call { callee, args, .. } = t
+            && !mut_ref_is_handle(tcx, body.locals[holder.0 as usize].ty)
             && args.iter().enumerate().any(|(i, arg)| {
                 matches!(arg, Operand::Copy(p)
                     if p.local == holder

@@ -883,7 +883,7 @@ pub(crate) fn copy_values_into_holders(
                 Rvalue::CallIntrinsic { name, args } => {
                     let index = match *name {
                         "gos_rt_result_new" | "gos_rt_result_new_owned" => 1,
-                        "gos_store" | "gos_rt_enum_box_aggr" => 2,
+                        "gos_store" | "gos_rt_enum_box_aggr" | "gos_enum_init_aggr" => 2,
                         _ => continue,
                     };
                     // A closure names its captures rather than copying them:

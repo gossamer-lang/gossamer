@@ -371,6 +371,15 @@ pub(super) fn stores_owned_vec_value(name: &str) -> bool {
         || name.starts_with("gos_rt_set_insert")
         || name.starts_with("gos_rt_ovec_insert")
         || name.starts_with("gos_rt_vec_insert")
+        || matches!(
+            name,
+            "gos_rt_mutex_cell_box_new"
+                | "gos_rt_mutex_cell_box_set"
+                | "gos_rt_mutex_cell_box_store_unlock"
+                | "gos_rt_rwlock_box_new"
+                | "gos_rt_rwlock_box_set"
+                | "gos_rt_rwlock_box_store_unlock"
+        )
 }
 
 /// Consuming calls whose container keeps the ARGUMENT'S OWN aggregate word,
@@ -922,6 +931,25 @@ pub(crate) fn is_consuming_call(name: &str) -> bool {
         // answers without taking a share of its own, so the carrier's
         // payload release is the error cell's only give-back.
         || name == "gos_rt_result_ok_or"
+        // A `MutexCell` or an `RwLock` keeps the boxed value passed to it.
+        || matches!(
+            name,
+            "gos_rt_mutex_cell_box_new"
+                | "gos_rt_mutex_cell_box_set"
+                | "gos_rt_mutex_cell_box_store_unlock"
+                | "gos_rt_rwlock_box_new"
+                | "gos_rt_rwlock_box_set"
+                | "gos_rt_rwlock_box_store_unlock"
+        )
+}
+
+/// The index of the first argument a consuming call keeps. Arguments before it
+/// name the container it stores into, which the call only reads.
+pub(crate) fn first_consumed_arg(name: &str) -> usize {
+    usize::from(!matches!(
+        name,
+        "gos_rt_mutex_cell_box_new" | "gos_rt_rwlock_box_new"
+    ))
 }
 
 /// Picks the retain/release runtime helper for a heap value by its type. Vecs

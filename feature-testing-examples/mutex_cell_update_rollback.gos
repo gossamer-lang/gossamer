@@ -1,0 +1,67 @@
+// When an update's closure writes a vector, or a struct with a vector in it,
+// and then panics, the cell keeps the value it had before the update, on
+// every tier. The closure works on a copy, which the panic throws away.
+
+use {std::errors, std::sync::MutexCell}
+
+struct Book {
+    pages: Vec<i64>
+    title: String
+}
+
+fn spoil_list(cell: MutexCell<Vec<i64>>) -> Result<(), errors::Error> {
+    cohort {
+        spawn(|| {
+            cell.update(|mut xs| {
+                xs.push(99)
+                if xs.len() > 0 {
+                    panic("stop")
+                }
+                xs
+            })
+        })
+    }
+}
+
+fn spoil_book(cell: MutexCell<Book>) -> Result<(), errors::Error> {
+    cohort {
+        spawn(|| {
+            cell.update(|mut b| {
+                b.pages.push(99)
+                b.title = "changed"
+                if b.pages.len() > 0 {
+                    panic("stop")
+                }
+                b
+            })
+        })
+    }
+}
+
+fn spoil_counts(cell: MutexCell<Map<String, i64>>) -> Result<(), errors::Error> {
+    cohort {
+        spawn(|| {
+            cell.update(|mut counts| {
+                counts.inc("ada")
+                counts.insert("brook", 7)
+                if counts.len() > 0 {
+                    panic("stop")
+                }
+                counts
+            })
+        })
+    }
+}
+
+fn main() {
+    let list = MutexCell::new(#[1, 2])
+    let _ = spoil_list(list)
+    println(list.get())
+    let book = MutexCell::new(Book { pages: #[1], title: "first" })
+    let _ = spoil_book(book)
+    let b = book.get()
+    println(f"{b.pages} {b.title}")
+    let counts = MutexCell::new({ "ada": 1 })
+    let _ = spoil_counts(counts)
+    println(counts.get())
+}

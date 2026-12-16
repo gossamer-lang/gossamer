@@ -69,6 +69,8 @@ pub(crate) struct UnwindPlan {
     pub(crate) pad_code: HashSet<u32>,
     /// How the body's own calls reach the cleanup pad.
     pub(crate) entry: PadEntry,
+    /// The blocks whose calls need no pad.
+    pub(crate) quiet_blocks: HashSet<u32>,
 }
 
 impl UnwindPlan {
@@ -81,6 +83,11 @@ impl UnwindPlan {
             note_pad: pads.note_pad.as_u32(),
             pad_code: pads.pad_code.iter().map(|block| block.as_u32()).collect(),
             entry: PadEntry::for_target(),
+            quiet_blocks: pads
+                .quiet_blocks
+                .iter()
+                .map(|block| block.as_u32())
+                .collect(),
         })
     }
 }
@@ -513,9 +520,12 @@ fn connect_calls(text: &str, plan: &UnwindPlan) -> Option<Connected> {
             out.push('\n');
             continue;
         };
-        let pad_block = block == plan.cleanup_pad || block == plan.note_pad;
+        // A pad's entry and a block with nothing to release call as usual.
+        let plain = block == plan.cleanup_pad
+            || block == plan.note_pad
+            || plan.quiet_blocks.contains(&block);
         let call = CallLine::parse(trimmed);
-        let skip = pad_block
+        let skip = plain
             || call.as_ref().is_some_and(|call| {
                 call.direct_name().is_some_and(|name| {
                     name.starts_with("llvm.") || name.starts_with("gos_rt_unwind_")
@@ -616,6 +626,7 @@ mod tests {
             note_pad: 2,
             pad_code: HashSet::from([1, 2]),
             entry: PadEntry::Landing,
+            quiet_blocks: HashSet::new(),
         };
         let text = "bb0:\n  br i1 %c, label %fast, label %slow\nfast:\n  br label %join\nslow:\n  %r = call i64 @gos_rt_pop(ptr %h)\n  br label %join\njoin:\n  %a = phi i64 [0, %fast], [%r, %slow]\n  %b = phi i64 [ 0, %fast ], [ %r, %slow ]\n";
         let connected = connect_calls(text, &plan).expect("connects");

@@ -55,6 +55,20 @@ pub struct GosRwLock {
     state: parking_lot::Mutex<RwState>,
     /// Signalled on release for a waiting thread that is not a goroutine.
     released: parking_lot::Condvar,
+    /// Whether the value is a one-element `Vec` the lock keeps alive, rather
+    /// than an integer.
+    boxed: bool,
+}
+
+impl Drop for GosRwLock {
+    fn drop(&mut self) {
+        if self.boxed {
+            let value = self.state.get_mut().value;
+            // SAFETY: the lock's last reference is going, and with it the
+            // reference to the boxed value the lock kept.
+            unsafe { super::map::gos_rt_vec_free(value as *mut super::vec::GosVec) };
+        }
+    }
 }
 
 struct RwState {
@@ -204,6 +218,7 @@ pub extern "C" fn gos_rt_rwlock_new(value: i64) -> *mut GosRwLock {
                 parked: std::collections::VecDeque::new(),
             }),
             released: parking_lot::Condvar::new(),
+            boxed: false,
         })
     })
 }
@@ -282,4 +297,302 @@ pub unsafe extern "C-unwind" fn gos_rt_rwlock_with_write(
         lock.state.lock().value = next;
         next
     })
+}
+
+// An `RwLock<T>` whose value is not an integer keeps the value boxed in a
+// one-element `Vec<T>`. `with_read` and `with_write` take the lock in one call
+// and release it in another, with the program's closure running between, so a
+// panic in the closure releases the lock through the unlock a `defer` runs,
+// and a write the closure made to a map is undone there.
+
+/// The map a boxed value is, when it is one.
+///
+/// # Safety
+///
+/// `boxed` is null or a live one-element vector.
+unsafe fn boxed_map(boxed: *mut super::vec::GosVec) -> Option<*const super::map::GosMap> {
+    if boxed.is_null() {
+        return None;
+    }
+    // SAFETY: `boxed` is a live vector (this function's contract).
+    let vec = unsafe { &*boxed };
+    if vec.elem_kind != super::vec::vec_elem_kind::MAP || vec.len < 1 || vec.ptr.is_null() {
+        return None;
+    }
+    // SAFETY: a non-empty map-element vector holds a map handle in its first word.
+    let map = unsafe { vec.ptr.cast::<*const super::map::GosMap>().read() };
+    (!map.is_null()).then_some(map)
+}
+
+/// Releases the access an earlier `acquire` took and did not release.
+fn release(lock: &GosRwLock, exclusive: bool) {
+    drop(Held { lock, exclusive });
+}
+
+/// The vector a boxed lock's value is in.
+fn boxed_value(lock: &GosRwLock) -> *mut super::vec::GosVec {
+    lock.state.lock().value as *mut super::vec::GosVec
+}
+
+/// Replaces a boxed lock's value with `boxed`, which the lock keeps, and
+/// answers the vector it replaced.
+fn replace_boxed(lock: &GosRwLock, boxed: *mut super::vec::GosVec) -> *mut super::vec::GosVec {
+    // SAFETY: `boxed` is a live vector (callers' contract); every goroutine
+    // that reaches the lock reaches the value, so its counts become atomic.
+    unsafe { super::vec::gos_rt_vec_mark_shared(boxed) };
+    swap_boxed(lock, boxed)
+}
+
+/// Replaces a boxed lock's value with `boxed`, which the lock keeps, and
+/// returns the vector it replaced. The caller marks `boxed` shared before
+/// the lock is released.
+fn swap_boxed(lock: &GosRwLock, boxed: *mut super::vec::GosVec) -> *mut super::vec::GosVec {
+    std::mem::replace(&mut lock.state.lock().value, boxed as i64) as *mut super::vec::GosVec
+}
+
+/// `RwLock::new(value)` for a value boxed in the one-element vector `boxed`,
+/// which the lock keeps.
+///
+/// # Safety
+///
+/// `boxed` is a live `Vec` whose reference the caller passes to the lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_rwlock_box_new(boxed: *mut super::vec::GosVec) -> *mut GosRwLock {
+    ffi_entry!({
+        // SAFETY: as this function's contract states.
+        unsafe { super::vec::gos_rt_vec_mark_shared(boxed) };
+        super::rc::alloc_managed(GosRwLock {
+            state: parking_lot::Mutex::new(RwState {
+                value: boxed as i64,
+                readers: 0,
+                writer: false,
+                parked: std::collections::VecDeque::new(),
+            }),
+            released: parking_lot::Condvar::new(),
+            boxed: true,
+        })
+    })
+}
+
+/// `lock.read()` for a boxed lock: the vector the value is in, read under the
+/// shared lock, as a new reference the caller releases.
+///
+/// # Safety
+///
+/// `lock` is null or a handle `gos_rt_rwlock_box_new` returned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_rwlock_box_get(
+    lock: *mut GosRwLock,
+) -> *mut super::vec::GosVec {
+    ffi_entry_passthrough!({
+        if lock.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: `lock` is a live handle (caller).
+        let lock = unsafe { &*lock };
+        let _held = acquire(lock, false);
+        let boxed = boxed_value(lock);
+        // SAFETY: the lock keeps `boxed` alive while it is held.
+        unsafe { super::vec::gos_rt_vec_retain(boxed) };
+        boxed
+    })
+}
+
+/// `lock.write(value)` for a boxed lock: stores `boxed`, which the lock keeps,
+/// under the exclusive lock.
+///
+/// # Safety
+///
+/// `lock` is null or a handle `gos_rt_rwlock_box_new` returned, and `boxed` a
+/// live `Vec` whose reference the caller passes to the lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_rwlock_box_set(
+    lock: *mut GosRwLock,
+    boxed: *mut super::vec::GosVec,
+) {
+    ffi_entry_passthrough!({
+        if lock.is_null() {
+            return;
+        }
+        // SAFETY: `lock` is a live handle (caller).
+        let lock = unsafe { &*lock };
+        let held = acquire(lock, true);
+        let old = replace_boxed(lock, boxed);
+        // SAFETY: `old` was the lock's value; freed before the lock is released
+        // so the next holder finds no other map using its table.
+        unsafe { super::map::gos_rt_vec_free(old) };
+        drop(held);
+    });
+}
+
+/// Takes the shared lock and returns the vector the value is in, which stays
+/// alive until `gos_rt_rwlock_box_read_unlock` releases the lock.
+///
+/// # Safety
+///
+/// `lock` is null or a handle `gos_rt_rwlock_box_new` returned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_rwlock_box_read_lock(
+    lock: *mut GosRwLock,
+) -> *mut super::vec::GosVec {
+    ffi_entry_passthrough!({
+        if lock.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: `lock` is a live handle (caller).
+        let lock = unsafe { &*lock };
+        std::mem::forget(acquire(lock, false));
+        boxed_value(lock)
+    })
+}
+
+/// Releases the shared lock `gos_rt_rwlock_box_read_lock` took.
+///
+/// # Safety
+///
+/// `lock` is null or a handle whose shared lock the caller took through
+/// `gos_rt_rwlock_box_read_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_rwlock_box_read_unlock(lock: *mut GosRwLock) {
+    ffi_entry!({
+        if lock.is_null() {
+            return;
+        }
+        // SAFETY: `lock` is a live handle (caller).
+        release(unsafe { &*lock }, false);
+    });
+}
+
+/// Takes the exclusive lock and returns the vector the value is in, which
+/// stays alive until `gos_rt_rwlock_box_store_unlock` or
+/// `gos_rt_rwlock_box_write_unlock` releases the lock. Writes to a map value
+/// are recorded, so the unlock can undo them.
+///
+/// # Safety
+///
+/// `lock` is null or a handle `gos_rt_rwlock_box_new` returned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_rwlock_box_write_lock(
+    lock: *mut GosRwLock,
+) -> *mut super::vec::GosVec {
+    ffi_entry_passthrough!({
+        if lock.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: `lock` is a live handle (caller).
+        let lock = unsafe { &*lock };
+        std::mem::forget(acquire(lock, true));
+        let boxed = boxed_value(lock);
+        // SAFETY: the lock keeps `boxed` alive and is held exclusively.
+        if let Some(map) = unsafe { boxed_map(boxed) } {
+            // SAFETY: the map is the lock's value, and the lock is held.
+            unsafe { super::map::journal::begin(map) };
+        }
+        boxed
+    })
+}
+
+/// Stores `boxed`, which the lock keeps, and releases the exclusive lock
+/// `gos_rt_rwlock_box_write_lock` took.
+///
+/// # Safety
+///
+/// `lock` is null or a handle whose exclusive lock the caller took through
+/// `gos_rt_rwlock_box_write_lock`, and `boxed` a live `Vec` whose reference
+/// the caller passes to the lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_rwlock_box_store_unlock(
+    lock: *mut GosRwLock,
+    boxed: *mut super::vec::GosVec,
+) {
+    ffi_entry!({
+        if lock.is_null() {
+            return;
+        }
+        // SAFETY: `lock` is a live handle (caller).
+        let lock = unsafe { &*lock };
+        let old = swap_boxed(lock, boxed);
+        // SAFETY: `old` is the value the write began with, and the lock is held.
+        let journaled = unsafe { boxed_map(old) };
+        // SAFETY: as above.
+        let marked = journaled.is_some_and(|map| unsafe { super::map::journal::finish(map, true) });
+        // The value is marked shared before the lock that publishes it is
+        // released. A write that changed the lock's own map in place marked
+        // the values it wrote; the rest were marked when they were stored.
+        // SAFETY: `boxed` is a live vector (caller).
+        let same_map = marked
+            && match (journaled, unsafe { boxed_map(boxed) }) {
+                (Some(before), Some(after)) => {
+                    // SAFETY: both maps are live: the old box is freed below.
+                    before == after || unsafe { super::map::journal::same_table(before, after) }
+                }
+                _ => false,
+            };
+        if !same_map {
+            // SAFETY: as above.
+            unsafe { super::vec::gos_rt_vec_mark_shared(boxed) };
+        }
+        // SAFETY: `old` was the lock's value; freed before the lock is released
+        // so the next holder finds no other map using its table.
+        unsafe { super::map::gos_rt_vec_free(old) };
+        release(lock, true);
+    });
+}
+
+/// Keeps what a write made to the lock's own map in place and releases the
+/// exclusive lock `gos_rt_rwlock_box_write_lock` took, storing nothing.
+/// `_boxed` is the vector that lock call returned, which the lock already
+/// keeps; the VM, whose values are copies, stores it instead.
+///
+/// # Safety
+///
+/// `lock` is null or a handle whose exclusive lock the caller took through
+/// `gos_rt_rwlock_box_write_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_rwlock_box_commit_unlock(
+    lock: *mut GosRwLock,
+    _boxed: *mut super::vec::GosVec,
+) {
+    ffi_entry!({
+        if lock.is_null() {
+            return;
+        }
+        // SAFETY: `lock` is a live handle (caller).
+        let lock = unsafe { &*lock };
+        let boxed = boxed_value(lock);
+        // SAFETY: the lock keeps `boxed` alive and is held exclusively.
+        let marked = unsafe { boxed_map(boxed) }
+            .is_some_and(|map| unsafe { super::map::journal::finish(map, true) });
+        // The values the write changed are marked shared before the lock is
+        // released; a write the journal did not record marks the whole value.
+        if !marked {
+            // SAFETY: as above.
+            unsafe { super::vec::gos_rt_vec_mark_shared(boxed) };
+        }
+        release(lock, true);
+    });
+}
+
+/// Releases the exclusive lock `gos_rt_rwlock_box_write_lock` took, storing
+/// nothing and undoing any write made to a map value.
+///
+/// # Safety
+///
+/// `lock` is null or a handle whose exclusive lock the caller took through
+/// `gos_rt_rwlock_box_write_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_rwlock_box_write_unlock(lock: *mut GosRwLock) {
+    ffi_entry!({
+        if lock.is_null() {
+            return;
+        }
+        // SAFETY: `lock` is a live handle (caller).
+        let lock = unsafe { &*lock };
+        // SAFETY: the lock keeps its value alive and is held exclusively.
+        if let Some(map) = unsafe { boxed_map(boxed_value(lock)) } {
+            // SAFETY: as above.
+            unsafe { super::map::journal::finish(map, false) };
+        }
+        release(lock, true);
+    });
 }

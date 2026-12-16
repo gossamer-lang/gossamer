@@ -342,6 +342,7 @@ const BARE_PREFIX_CAPABILITIES: &[(&str, Capability)] = &[
     ("__gos_bufio_", Capability::Write),
     // DNS lookups and the TLS server configuration a listener serves with.
     ("__gos_net_", Capability::Network),
+    ("__gos_http_server_", Capability::Network),
     ("__gos_tls_", Capability::Network),
 ];
 
@@ -583,6 +584,7 @@ mod comptime_gate_tests {
             "__gos_run_cleanups",
             "__gos_serde_",
             "__gos_mutex_cell_box_",
+            "__gos_rwlock_box_",
             "__gos_strconv_",
             "__gos_tar_",
             "__gos_template_",

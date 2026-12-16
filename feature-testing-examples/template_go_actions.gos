@@ -1,0 +1,38 @@
+// `text::template` and `html::template` speak Go's template language: the
+// comparison and logic functions, `index`, `slice`, `len`, `printf`, `$` and
+// declared variables, `range $k, $v :=`, and `else if`. A function nothing
+// defines is a parse error naming it.
+use std::{errors, encoding::json, html::template}
+use std::text::template as text
+
+fn show(src: String, data: json::Value) {
+    let h = match template::render(src, data) {
+        Ok(s) => f"[{s}]"
+        Err(e) => f"error: {e}"
+    }
+    let t = match text::Template::parse(src) {
+        Ok(p) => match p.render(data) {
+            Ok(s) => f"[{s}]"
+            Err(e) => f"error: {e}"
+        }
+        Err(e) => f"parse error: {e}"
+    }
+    println(f"{src} => html {h} text {t}")
+}
+
+fn main() -> Result<(), errors::Error> {
+    let data = json::parse(
+        "{\"a\": \"x\", \"on\": false, \"n\": 3, \"items\": [{\"n\": 1}, {\"n\": 2}], \"root\": \"R\", \"m\": {\"k\": \"v<\"}}"
+    )?
+    show("{{if eq .a \"x\"}}EQ{{end}}", data)
+    show("{{if not .on}}NOT{{end}} {{and .a .root}} {{or .on .a}}", data)
+    show("{{lt .n 4}} {{ge .n 9}} {{ne .a \"y\"}}", data)
+    show("{{index .m \"k\"}} {{len .items}} {{slice \"hello\" 1 3}}", data)
+    show("{{range .items}}{{$.root}}{{.n}}{{end}}", data)
+    show("{{range $i, $v := .items}}{{$i}}:{{$v.n}} {{end}}", data)
+    show("{{$x := .a}}{{$x}}{{$x = .root}}{{$x}}", data)
+    show("{{if eq .n 1}}one{{else if eq .n 3}}three{{else}}other{{end}}", data)
+    show("{{printf \"%03d|%-3s|%q\" .n .a .a}}", data)
+    show("{{nosuchfunc .a}}", data)
+    Ok(())
+}

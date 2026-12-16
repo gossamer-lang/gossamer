@@ -795,7 +795,20 @@ pub unsafe extern "C" fn gos_rt_drop_box_new(
 ) -> *mut u8 {
     if glue == 0 {
         // SAFETY: this shim's caller passes `meta` and `src` as `gos_rt_enum_box_aggr` takes them.
-        return unsafe { gos_rt_enum_box_aggr(size, meta, src) };
+        let payload = unsafe { gos_rt_enum_box_aggr(size, meta, src) };
+        // A box without drop glue is a `Frozen` value, which nothing writes, so
+        // every thread reads the maps it holds without taking their locks.
+        if !payload.is_null() && !meta.is_null() {
+            // SAFETY: `payload` is the record just boxed, laid out as `meta` describes.
+            unsafe {
+                visit_layout_entry_slots(payload, meta, 0, |kind, _slot, child| {
+                    if kind == gossamer_abi::rc::RC_CHILD_MAP && !child.is_null() {
+                        crate::c_abi::map::map_freeze(&*child.cast());
+                    }
+                });
+            }
+        }
+        return payload;
     }
     // A box whose `drop` must run lives on the heap even inside a region,
     // which would free it at its exit without running anything. One word
@@ -904,7 +917,25 @@ pub unsafe extern "C" fn gos_rt_rc_make_unique(slot: *mut u64, size: u64) {
     let h = unsafe { header_ptr(node) };
     // SAFETY: `h` is the header of the live node `node`.
     let held_elsewhere = unsafe { strong_count(h) > 1 || is_shared(h) };
-    let node = if held_elsewhere {
+    // SAFETY: `node` is a live counted node (checked above).
+    let node = if held_elsewhere && unsafe { is_copy_blob(node) } {
+        // A carrier's payload is a copy blob, which the slot's holders give
+        // back by its owner mark, so its copy is a copy blob too.
+        // SAFETY: `h` is the header of the live node `node`.
+        let meta = unsafe { meta_of(h) };
+        // SAFETY: `node` holds `size` payload bytes laid out for `meta`; the
+        // copy retains the children it now shares.
+        let copy = unsafe { gos_rt_rc_alloc_copy(size, meta, node) };
+        if copy.is_null() {
+            return;
+        }
+        // SAFETY: the slot is live, and its reference of `node` passes to `copy`.
+        unsafe {
+            slot.write(copy as u64 | (word & 6));
+            gos_rt_rc_release(node);
+        }
+        copy
+    } else if held_elsewhere {
         // SAFETY: `h` is the header of the live node `node`.
         let meta = unsafe { meta_of(h) };
         // SAFETY: `meta` is the node's own meta table.

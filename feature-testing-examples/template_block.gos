@@ -1,0 +1,26 @@
+// `{{block "name" pipeline}}..{{end}}` renders the named template where it
+// stands, its body the default a `define` of the name replaces, on every tier
+// and in both template packages.
+
+use std::html::template as html
+use std::text::template
+use std::errors
+
+struct Page {
+    title: String
+}
+
+fn show(result: Result<String, errors::Error>) {
+    match result {
+        Ok(text) => println(text)
+        Err(e) => println(f"error: {e}")
+    }
+}
+
+fn main() {
+    let page = Page { title: "a <b>" }
+    let base = "<h1>{{block \"title\" .}}untitled{{end}}</h1>"
+    show(template::render(base, page))
+    show(template::render(base + "{{define \"title\"}}{{.title}}{{end}}", page))
+    show(html::render(base + "{{define \"title\"}}{{.title}}{{end}}", page))
+}

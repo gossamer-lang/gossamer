@@ -3057,6 +3057,42 @@ fn a_hyphenated_use_path_is_rejected_with_the_module_spelling() {
     );
 }
 
+/// A dependency reached under a name the package already gives a module of
+/// its own is reported as that pairing, naming the dependency, at a place in
+/// a file the reader can open rather than in the bundler's text.
+#[test]
+fn a_dependency_named_like_a_package_module_is_reported_by_name() {
+    let root = fresh_dir("dep-named-like-module");
+    write_dep_project(
+        &root,
+        "trace",
+        "example.com/trace",
+        "pub fn level() -> i64 { 3 }\n",
+    );
+    let app = write_app_project(
+        &root,
+        "\"example.com/trace\" = { path = \"../trace\" }\n",
+        "use trace\n\nfn main() { println(\"{}\", trace::level()) }\n",
+    );
+    fs::write(app.join("trace.gos"), "pub fn level() -> i64 { 1 }\n").unwrap();
+    let out = project_run_vm(&app);
+    let _ = fs::remove_dir_all(&root);
+    assert_ne!(out.2, Some(0), "a name claimed twice must not run");
+    let combined = format!("{}{}", out.0, out.1);
+    assert!(
+        combined.contains("GR0019"),
+        "expected GR0019, got: {combined}"
+    );
+    assert!(
+        combined.contains("example.com/trace") && combined.contains("already uses"),
+        "the diagnostic names the dependency and the clash: {combined}"
+    );
+    assert!(
+        !combined.contains("GR0003"),
+        "the clash is not a duplicate the reader wrote: {combined}"
+    );
+}
+
 /// Two packages whose names normalize to one module name are reported as
 /// the collision they are, naming both ids.
 #[test]

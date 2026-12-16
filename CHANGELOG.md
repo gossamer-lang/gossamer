@@ -2,41 +2,86 @@
 
 ## 0.93.0 - sync::Pool, scalable shared vectors, faster sockets, and pooled-connection fixes
 
+- New `server.on_panic(f)` on `http::Server`. When a handler panics, `f` gets the request and an `http::Panic` with the panic message and call stack, and returns the response to send. Without a hook, or if the hook panics too, the client gets a plain 500 as before.
+- Templates (`text::template`, `html::template`) now support Go's template language: variables, pipes, `if`/`else if`/`with`/`range` with `else`, `block`, and functions such as `eq`, `and`, `index`, `len`, and `printf`. A map or struct prints like Go's `%v`.
+- `match` on a `&mut Option` or `&mut Result` now lets you change the value inside, as it already did for your own enums.
+- `?` inside a closure now converts the error with `From`, as it does in a function.
+- You can index a `Frozen` value (`f[k]`, `f.items[i]`) and loop over it with `for`. Reading a `Frozen` map no longer takes a lock.
+- Reading a struct out of a `Frozen` map no longer copies its vectors.
+- `json::encode::<T>` and `json::decode::<T>` now work for a struct with a field like `Page<Post>`.
+- A generic method now checks the bounds on its own type parameters (`GT0017`).
+- `MutexCell::update` on a map no longer copies the whole map each time, including when the update is the last line of a loop. If the closure panics, the map is left as it was.
+- `GOS_MAP_ALLOC_STATS=1` also reports how many times a map's contents were copied.
+- An enum variant that holds a struct keeps it inside the enum value instead of in a separate allocation, so trees built from such enums use one allocation per node and less memory.
+- `MutexCell::update(|mut m| { ..; m })` with a closure written in place changes the cell's map where it is: no closure, box, or copy of the map is made, and only the values the update wrote are marked shared.
+- `MutexCell::with` no longer copies the value it reads, and keeps no undo record.
+- `RwLock::with_write` and the `sync::Map` methods built on it change the map in place instead of copying it on every write.
+- `MutexCell::update` and `RwLock::with_write` written as the last line of an `if` branch or a `match` arm, or as `let _ = ...`, no longer copy the map.
+- `let x = m.get(k).expect(..)` on a `Frozen` map, or one the function cannot change, reads the struct where the map keeps it instead of copying it.
+- `sync::Mutex` and `MutexCell` locks are taken and given back without an internal lock when nobody waits, and a waiter retries briefly before it sleeps.
+- A goroutine that finds a buffered channel empty (or full) waits briefly before it sleeps, so a producer and consumer pair runs faster. Sends and receives take one lock when nobody waits.
+- Checking for a deadlock no longer takes a global lock each time a goroutine waits.
+- `sync::RwLock<T>` holds a value of any type. Readers run at the same time, `with_read(|v| ..)` returns what the closure returns, and `with_write(|mut v| { ..; v })` stores what it returns. A panic in `with_write` leaves the value as it was.
+- `sync::Map<K, V>` takes any key and value types, with `get`, `insert`/`set`, `remove`, `update(k, |v| ..)`, `contains_key`, `len`, `is_empty`, and `keys`. Reads run at the same time. `sync::Map` without type arguments still maps `String` to `String`.
+- A struct or enum can give its type parameters defaults (`struct M<K = String>`), and a type written without arguments uses them.
+- Printing a `sync::Map` or `sync::Pool` with `{}` now names that type in the error.
+- Fixed: compiled code crashed on a map built with `collections::Map::new()` that held vectors.
+- Fixed: on the VM, a panic inside `MutexCell::update` or `RwLock::with_write` now leaves the value as it was, as native code already did.
+- Fixed: when a panic is caught (by `spawn`, or a server's `on_panic`), compiled code now frees the strings, vectors, and other values held by the functions the panic passed through, including values made by a `defer` that runs during the panic. Before, they stayed allocated.
+- Goroutines passing values over channels are faster: a waiting worker no longer goes to sleep between each value.
+- `gos test` treats each file in `tests/` on its own. A test file no longer hides a module or dependency with the same name, and each test runs once.
+- A dependency whose name the package already uses is reported as `GR0019`, naming the dependency. It used to be `GR0003` pointing at a line that doesn't exist.
+- Call stacks show only functions you wrote, on every tier. Wrappers the compiler adds for a handler show as the handler, and `gos test` frames are left out.
+- `runtime::backtrace()` shows your functions under `gos test` and in doc tests on the VM.
+- On the VM, a method shows as `Type::method` in call stacks, as it does natively.
+- In debug builds, a function that converts an error with `?` reports the line and column of the `?`.
+- Calling `collect` or another iterator method on a `Vec`, map, or set now tells you to call `.iter()` first. Before, collecting a `Vec` into a `Result` was accepted and then hung.
+- The `gos doc` text for `compress_gzip` now says it gzips responses of 1 KiB or more for clients that accept gzip.
+- Fixed: two enums with a variant of the same name could be mixed up on the VM.
+- Fixed: `Map::with_capacity(n)` lost vectors stored in its values natively.
+- Fixed: removing an `Option` or `Result` from a map inside a `match` on it freed its contents too early natively.
+- Fixed: `.map(f)` on an iterator, where `f` returns an `Option` or `Result`, leaked memory natively.
+- Fixed: calling a method that takes `self` by value on a value reached through `&mut` read zero natively.
+- Fixed: `multipart::parse` corrupted uploaded files that aren't text.
+- Fixed: `match r { Ok(v) => Ok(v), .. }` on a closure's result crashed natively when `v` was a vector, and a closure returning `Ok(map)` leaked the map.
+- Fixed: a closure with a `mut` parameter changed the caller's map, vector, or struct natively.
+- Fixed: native `serve_h2c` dropped all response headers, and sent nothing when a handler panicked.
+- Fixed: `clear()` on a copied map leaked memory natively.
 - A struct with `impl Drop` works as a `Set` element or a `Map` key on every tier. It hashes and compares by its fields, and the container keeps a reference to it, so its `drop` runs when it is removed or the container is freed. Natively it was read as a string, and the VM kept every such key in one entry.
-- Functions taking a `Frozen<T>` or a type with `impl Drop` now run compiled under `gos run`. One whose record holds a `Map` still runs on the VM.
+- Functions taking a `Frozen<T>` or a type with `impl Drop` now run compiled under `gos run`, unless the value contains a `Map`.
 - `json::set(doc, key, v)` now writes through a `&mut json::Value` parameter. It was rejected as a discarded value.
 - Reading `xs[i]` from a `Vec` of `MutexCell`s, locks, or other shared handles no longer copies the vector first.
 - A closure storing a captured struct (`m[k] = v`) copies it once instead of twice.
-- A struct unpacked from an `Option` or `Result` at the carrier's last read, such as `let Some(mut c) = rx.recv()` in a receive loop, takes over its vector and string fields instead of copying a vector before its first write.
-- Storing a `MutexCell` update no longer walks values that are already shared.
+- `let Some(mut c) = rx.recv()` and similar code that unpacks a struct from an `Option` or `Result` no longer copies the struct's vectors.
+- `MutexCell::update` is faster when the stored value contains many strings or vectors.
 - A value bound from a method's result through `?`, `.unwrap()`, or `let .. else` is no longer copied when the method builds the value itself.
 - Passing a struct to a function that keeps only its strings or numbers no longer copies the struct's vectors.
-- A struct field passed to a function that only reads it is passed in place, without a copy, unless the function reaches a static or calls a function value.
+- Passing a struct field to a function that only reads it no longer copies the field.
 - The runtime's database handles no longer share one lock across goroutines.
 - Fixed: a `mut` parameter given a value read from a collection (`v[0]`, `m[k]`, `m.get(k).unwrap()`) or an `if` or `match` arm wrote into the caller's value on the JIT and natively.
 - Fixed: a panic inside `MutexCell::update` on a `Map` kept the half-done change on the JIT and natively.
 - Fixed: a trait default method taking `Self::Item` read the associated type of another impl when two modules or packages name their types the same (`driver::Driver`).
-- New `sync::Pool<T>` keeps idle values, such as connections, for reuse, one shard per worker thread. `get()` returns one or `None`, and `put(v)` gives one back.
+- New `sync::Pool<T>` keeps idle values, such as connections, for reuse. `get()` returns one or `None`, and `put(v)` returns one to the pool.
 - New `runtime::worker_index()` returns the index of the worker thread running the caller.
 - A vector of structs or enums holding strings, vectors, or maps no longer slows down as more goroutines create and free such vectors. Vector headers are 40 bytes and hold five elements inline.
 - Passing `*self`, `self.field`, or `v[i]` to a function or method that only reads it no longer copies it.
 - Socket reads no longer zero a buffer of the requested size or ask the kernel for the timeout on every read and write.
 - `T::default()` works in a generic function with a `T: Default` bound. Calling one with a type that has no default is `GT0017`.
-- A reflecting generic's copy reads its type parameter in `T::f()` paths and `T { .. }` literals. A call names its type parameters only up to the last one the body reflects on.
+- In a generic function that uses `typeInfo::<T>()`, `T::f()` and `T { .. }` now work.
 - `continue` and `break` work inside a `for` over `typeInfo::<T>()`.
 - The same diagnostic is reported once, not once per specialised copy.
 - Fixed: `&mut s.field.inner` passed to a method of another field of a type with `impl Drop` crashed natively and lost the write on the VM. A call passing two such places kept only the first write.
-- Fixed: a method on a lock, atomic, or channel field of a type with `impl Drop` rewrote the shared record, racing other goroutines.
+- Fixed: calling a method on a lock, atomic, or channel field of a type with `impl Drop` could corrupt the value when several goroutines used it.
 - Fixed: `let h = r` of a type with `impl Drop` freed `r` when `h` went out of scope, on the JIT and natively.
 - Fixed: an `Option` holding a type with `impl Drop`, sent through a channel, crashed natively under load.
 - Fixed: reading a field after a nested struct through `&self` or `&mut` read the wrong field natively.
 - Copying a `sync::Pool` no longer copies its shards.
-- Vectors shared by many copies at once no longer wait on one global lock.
+- Copying the same vector from many goroutines at once is faster.
 - Calling a `&self` method on a `Frozen` value, or on a field below one, no longer copies the value.
 - Fixed: a `select` arm receiving an `Option`, `Result`, or float read a wrong value natively.
 - Fixed: a struct literal naming its type through `use "id" as alias` failed to build natively.
 - Fixed: a generic struct whose field is an associated type (`D::Conn`) was copied with the wrong layout natively.
-- Fixed: two instantiations of one generic closure with different captures shared one layout natively.
+- Fixed: a generic closure used with two different sets of captured variables crashed natively.
 - `match s.field { .. }` as the last expression of a loop body releases the value it reads when the `match` ends, not on the next iteration.
 - Fixed: `Ok(v) => v`, `?`, or `{ let v = make(); v }` kept `v` alive until the function returned on the JIT and natively, so a guard inside it ran late. A pool of one connection deadlocked on the second `acquire`.
 - Fixed: `let x = match o { Some(c) => c  None => open()? }` freed a vector twice on the JIT and natively when `x` was then stored in a struct.
@@ -75,6 +120,15 @@
 - New `r.header_value(name)` on `http::Request` returns a header's value, ignoring case, or `""` if it is missing.
 - HTTP servers no longer update reference counts for data held by the handler, such as routes and data loaded at startup, so requests scale better across cores. That data is kept until the program exits. New `server.reloadable(true)` frees it when the server stops, for development servers that restart often.
 - `http::Server` now enforces its idle, header, and body timeouts natively. The idle timeout was ignored before.
+- `MutexCell::with` takes a shared lock, so readers run at the same time. `update` and `set` still take it alone, and a waiting update holds off new readers.
+- A goroutine waiting for a `sync::Mutex` or `MutexCell` keeps watching for the next release when another goroutine takes the one it saw, instead of going to sleep.
+- Lookups in a map that several goroutines share run at the same time instead of one at a time.
+- Inside `MutexCell::update`, operations on the cell's map no longer take the map's own lock, and starting and finishing an update no longer touches a counter shared by the whole process.
+- `m.get(keys.get(i).expect(..))`, where `keys` is a `Frozen` or unchanged `Vec<String>`, reads the key where the vector keeps it.
+- A goroutine waiting on a channel spins for about the cost of a sleep and wake-up before it sleeps, and only while nothing else could run on its worker, so a producer rarely has to wake a sleeping consumer.
+- Sending a struct over a channel copies it once instead of twice when the sender no longer uses it.
+- Sending a value over a channel no longer locks or allocates to record the element's shape, and marking a string as shared skips one already marked.
+- Fixed: under `gos run`, a function with a `defer` that made a `BTreeMap` crashed.
 - Idle HTTP and HTTPS connections use less memory and one file descriptor instead of two. Large and chunked uploads are parsed faster.
 - Gzip and deflate responses use much less memory and CPU.
 - `xs.iter().map(f).collect()` over structs, copies of very short vectors, reads through `Frozen` values, and JSON encoding of strings are faster.
@@ -85,7 +139,7 @@
 - Fixed: a serialized field typed through an imported module (`form: form::View`) was refused with GP0022. A derived type named like another package's alias read the alias.
 - Fixed: a program that imports its own `path`, `fs`, or `errors` broke the standard code behind `fs::TempDir` and similar types.
 - Fixed: a value stored into a field of an `impl Drop` handle that other goroutines hold was counted without atomics natively, which crashed under load.
-- Fixed: a reader of a `Frozen` value copied out of a shared handle could release it before its last read natively.
+- Fixed: reading a `Frozen` value taken from a shared handle could free it too early natively.
 - Fixed: a function that writes an `Option` field of a struct it was given by value (`st.user = next`, a `MutexCell::update` closure) released the caller's old value natively, which could free it while still in use, and leaked the new one.
 - Fixed: returning a vector read out of another (`MutexCell<Vec<T>>::get()` inside a `match`) freed it on return natively.
 - Fixed: a `Frozen` value bound by `if let Some(v)` and read through `v.get()` leaked natively.

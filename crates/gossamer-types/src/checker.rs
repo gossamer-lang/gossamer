@@ -269,7 +269,7 @@ const OPTION_DEF_LOCAL: u32 = u32::MAX - 1;
 /// nothing but their i64 slot: no field layout, no text form. The band is
 /// contiguous so both the checker's display gate and the MIR's
 /// representation rule recognise the whole family by range.
-const PURE_HANDLE_LO_OFFSET: u32 = 34;
+const PURE_HANDLE_LO_OFFSET: u32 = 35;
 const PURE_HANDLE_HI_OFFSET: u32 = 49;
 
 /// Sentinel-offset band of the `std::sync` handles (`sync::RwLock` predates
@@ -319,7 +319,6 @@ type HandleRow = (u32, &'static str, &'static [HandleCtor]);
 /// the type so a format macro can name it and refuse it; its method
 /// surface is still resolved by the tier lowerings, not here.
 const PURE_HANDLES: &[HandleRow] = &[
-    (34, "sync::Map", &[(&["sync", "Map"], "new")]),
     (35, "sync::RwLock", &[(&["sync", "RwLock"], "new")]),
     (36, "metrics::Counter", &[(&["metrics", "Counter"], "new")]),
     (37, "metrics::Gauge", &[(&["metrics", "Gauge"], "new")]),
@@ -1181,12 +1180,22 @@ struct TypeChecker<'a> {
     /// `String` and surface a confusing `type mismatch` against
     /// the rigid `Param`.
     struct_generic_arity: HashMap<gossamer_resolve::DefId, usize>,
+    /// The default of each type parameter of a struct or enum whose every
+    /// parameter has one (`struct M<K = String, V = String>`), so a type
+    /// written without arguments (`M`) means the defaults.
+    type_param_defaults: HashMap<gossamer_resolve::DefId, Vec<gossamer_ast::Type>>,
     /// Generic type-parameter count for every named function, keyed by
     /// `DefId`. Drives per-call-site instantiation: each call to a
     /// generic function gets one fresh inference variable per parameter,
     /// substituted into the signature before unifying with the arguments,
     /// so distinct call sites bind the parameters independently.
     fn_generic_arity: HashMap<gossamer_resolve::DefId, usize>,
+    /// The bounds a method declares on its own type parameters, by position,
+    /// keyed by `(type name, method name)`.
+    method_own_bounds: HashMap<(String, String), Vec<Vec<String>>>,
+    /// The parameter types of a method with type parameters of its own, with
+    /// those parameters left as `Param` slots, keyed by `(type, method)`.
+    method_own_param_types: HashMap<(String, String), Vec<Ty>>,
     /// Declared trait bounds on each generic function's type parameters,
     /// keyed by `DefId`, outer index = parameter index, inner = bound
     /// trait names. After a call's parameters resolve to concrete types,
@@ -1593,7 +1602,10 @@ impl<'a> TypeChecker<'a> {
             alias_expanding: std::collections::HashSet::new(),
             nominal_aliases: std::collections::HashSet::new(),
             struct_generic_arity: HashMap::new(),
+            type_param_defaults: HashMap::new(),
             fn_generic_arity: HashMap::new(),
+            method_own_bounds: HashMap::new(),
+            method_own_param_types: HashMap::new(),
             fn_param_bounds: HashMap::new(),
             fn_assoc_constraints: HashMap::new(),
             method_assoc_constraints: HashMap::new(),
@@ -2075,6 +2087,12 @@ impl<'a> TypeChecker<'a> {
         let Some(bounds) = self.fn_param_bounds.get(&def).cloned() else {
             return;
         };
+        self.check_bound_vars(&bounds, vars, span);
+    }
+
+    /// Checks each type `vars` instantiates against the bounds `bounds`
+    /// declares for its position.
+    fn check_bound_vars(&mut self, bounds: &[Vec<String>], vars: &[Ty], span: Span) {
         for (i, var) in vars.iter().enumerate() {
             let resolved = self.infer.resolve(self.tcx, *var);
             let wanted = bounds.get(i).cloned().unwrap_or_default();
@@ -2761,6 +2779,25 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Checks the types `vars` a call gives `method`'s own type parameters, on
+    /// a receiver of the user type `owner`, against the bounds it declares.
+    pub(super) fn check_method_own_bounds(
+        &mut self,
+        owner: &str,
+        method: &str,
+        vars: &[Ty],
+        span: Span,
+    ) {
+        let Some(bounds) = self
+            .method_own_bounds
+            .get(&(owner.to_string(), method.to_string()))
+            .cloned()
+        else {
+            return;
+        };
+        self.check_bound_vars(&bounds, vars, span);
+    }
+
     /// Checks the call-site bounds deferred while their argument types were
     /// still being inferred.
     fn check_deferred_call_bounds(&mut self) {
@@ -2820,6 +2857,14 @@ impl<'a> TypeChecker<'a> {
             && let Some(def) = self.user_type_defs.get(ty_name)
         {
             return self.user_type_has_order(*def);
+        }
+        // A built-in collection is walked by `for` but has no `next`: only an
+        // iterator, or a type that implements one, steps itself.
+        if bound == "Iterator"
+            && is_builtin_type_name(ty_name)
+            && !self.declared_trait_names.contains(bound)
+        {
+            return false;
         }
         if known_builtin_trait(bound)
             && !self.declared_trait_names.contains(bound)
