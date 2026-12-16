@@ -629,6 +629,11 @@ mod conn_state {
 pub struct OpenConns {
     next_id: std::sync::atomic::AtomicU64,
     conns: parking_lot::Mutex<std::collections::HashMap<u64, OpenConn>>,
+    /// Goroutines parked in [`OpenConns::wait_drained`], woken when the last
+    /// connection leaves.
+    drained_waiters: parking_lot::Mutex<Vec<crate::sched::Gid>>,
+    /// Threads outside any goroutine waiting the same way.
+    drained: parking_lot::Condvar,
 }
 
 /// The socket used to close an idle connection at shutdown.
@@ -678,6 +683,44 @@ impl OpenConns {
     #[cfg(any(unix, windows))]
     unsafe fn track_borrowed(self: &std::sync::Arc<Self>, socket: RawPeerSocket) -> TrackedConn {
         self.enter(OpenSocket::Borrowed(socket))
+    }
+
+    /// Waits until every tracked connection has ended. A goroutine parks and
+    /// gives its worker back; any other thread waits on a condvar.
+    pub fn wait_drained(&self) {
+        if gossamer_coro::in_goroutine() {
+            loop {
+                let conns = self.conns.lock();
+                if conns.is_empty() {
+                    return;
+                }
+                // The waiter is listed before the table's lock is given back,
+                // so the connection that empties it afterwards wakes it.
+                let mut guard = Some(conns);
+                let mut parked_as = None;
+                crate::sched_global::park(crate::sched::ParkReason::Sync, |parker| {
+                    parked_as = Some(parker.gid);
+                    self.drained_waiters.lock().push(parker.gid);
+                    drop(guard.take());
+                });
+                if let Some(gid) = parked_as {
+                    self.drained_waiters.lock().retain(|waiter| *waiter != gid);
+                }
+            }
+        }
+        let mut conns = self.conns.lock();
+        while !conns.is_empty() {
+            self.drained.wait(&mut conns);
+        }
+    }
+
+    /// Wakes every [`OpenConns::wait_drained`] waiter.
+    fn wake_drained(&self) {
+        let waiters = std::mem::take(&mut *self.drained_waiters.lock());
+        for gid in waiters {
+            crate::sched_global::unpark(gid);
+        }
+        self.drained.notify_all();
     }
 
     /// The number of connections handling a request.
@@ -757,7 +800,12 @@ impl TrackedConn {
 
 impl Drop for TrackedConn {
     fn drop(&mut self) {
-        self.conns.conns.lock().remove(&self.id);
+        let mut conns = self.conns.conns.lock();
+        conns.remove(&self.id);
+        if conns.is_empty() {
+            drop(conns);
+            self.conns.wake_drained();
+        }
     }
 }
 

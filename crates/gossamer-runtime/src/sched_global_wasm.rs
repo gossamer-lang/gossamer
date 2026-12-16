@@ -41,6 +41,13 @@ pub fn request_shutdown() {
     SHUTDOWN_REQUESTED.store(true, Ordering::Release);
 }
 
+/// Whether a goroutine other than the caller's could run now: never on wasm,
+/// where each goroutine runs to completion when it is spawned.
+#[must_use]
+pub fn others_runnable() -> bool {
+    false
+}
+
 /// No-op: every goroutine has already run to completion eagerly, so
 /// there is nothing outstanding to drain at exit.
 pub fn drain_goroutines_for_exit() {}

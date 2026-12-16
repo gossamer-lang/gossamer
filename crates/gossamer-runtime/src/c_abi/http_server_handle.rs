@@ -392,6 +392,12 @@ pub unsafe extern "C" fn gos_rt_http_server_serve(
         for tls_loop in tls_loops {
             served &= tls_loop.join().unwrap_or(false);
         }
+        // The server has stopped serving: a connection waiting between
+        // requests closes now and one answering a request closes after its
+        // response. The handler and the hook outlive every connection.
+        server.shutdown.store(true, Ordering::SeqCst);
+        server.conns.close_idle();
+        server.conns.wait_drained();
         // A reloadable server gives up its panic hook when it stops, as its
         // caller gives up the handler, so a replaced server keeps nothing the
         // hook captured.
