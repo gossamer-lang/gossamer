@@ -1406,7 +1406,7 @@ pub(crate) fn collect_item(
                 if let Some(body) = lower_fn(
                     &mangled,
                     None,
-                    item.span,
+                    method.span,
                     tcx,
                     structs,
                     struct_defs,
@@ -1426,7 +1426,7 @@ pub(crate) fn collect_item(
                 ) {
                     out.push(body);
                     if method.name.name == "serve" {
-                        maybe_push_handler_ok_wrap(&mangled, 2, tcx, item.span, out);
+                        maybe_push_handler_ok_wrap(&mangled, 2, tcx, method.span, out);
                     }
                 }
             }
@@ -1437,7 +1437,7 @@ pub(crate) fn collect_item(
                     if let Some(body) = lower_fn(
                         method,
                         None,
-                        item.span,
+                        method.span,
                         tcx,
                         structs,
                         struct_defs,

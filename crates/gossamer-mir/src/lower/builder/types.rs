@@ -107,6 +107,7 @@ impl<'a> Builder<'a> {
             local_elem_struct: HashMap::new(),
             local_closure: HashMap::new(),
             local_fn_name: HashMap::new(),
+            local_wrapped_fn: HashMap::new(),
             local_runtime_kind: HashMap::new(),
             capture_kinds,
             local_binary_heap_min_i64: std::collections::HashSet::new(),
@@ -701,6 +702,9 @@ impl<'a> Builder<'a> {
                 TyKind::Adt { .. } if self.tcx.is_flat_enum_ty(cur) => {
                     return self.key_descriptor(cur).is_some();
                 }
+                TyKind::Adt { def, .. } if self.tcx.is_drop_type(*def) => {
+                    return self.key_descriptor(cur).is_some();
+                }
                 TyKind::Adt { .. } => return self.struct_name_of(cur).is_some(),
                 _ => return false,
             }
@@ -897,6 +901,28 @@ impl<'a> Builder<'a> {
                 });
                 out.push_str("ss");
                 scalar_payloads
+            }
+            // A type with `impl Drop` is the node holding its record. It keys by
+            // the record's fields, and a container holding it keeps a reference
+            // to the node.
+            TyKind::Adt { def, substs } if self.tcx.is_drop_type(*def) => {
+                let Some(record) = self
+                    .tcx
+                    .adt_field_tys(*def, substs)
+                    .and_then(|fields| fields.first().copied())
+                    .and_then(|boxed| match self.tcx.kind_of(boxed) {
+                        TyKind::Adt { substs, .. } => substs.types().first().copied(),
+                        _ => None,
+                    })
+                else {
+                    return false;
+                };
+                let Some(inner) = self.key_descriptor(record) else {
+                    return false;
+                };
+                out.push('R');
+                boxed.push(inner);
+                true
             }
             TyKind::Adt { def, substs } => {
                 if self.struct_name_of(ty).is_none() {
@@ -1114,10 +1140,10 @@ impl<'a> Builder<'a> {
                 // and the caller's binding has to end up holding that node. A
                 // fieldless enum is a discriminant word, rebound as an
                 // integer is.
+                _ if self.tcx.mut_ref_names_variable(ty) => true,
                 TyKind::Adt { def, .. } => {
                     def.local == u32::MAX
                         || def.local == u32::MAX - 1
-                        || self.tcx.is_payload_enum(ty)
                         || self
                             .tcx
                             .enum_variant_tys(*def)
@@ -1126,7 +1152,12 @@ impl<'a> Builder<'a> {
                 _ => false,
             }
         };
-        if matches!(self.tcx.kind_of(operand_ty), TyKind::Var(_)) {
+        // A function bound to a variable is held as a callable value, which the
+        // variable's own type says.
+        if matches!(
+            self.tcx.kind_of(operand_ty),
+            TyKind::Var(_) | TyKind::FnPtr(_) | TyKind::FnDef { .. }
+        ) {
             rebindable(local_ty)
         } else {
             rebindable(operand_ty)
@@ -1548,8 +1579,8 @@ impl<'a> Builder<'a> {
     ///
     /// A scalar, a `String`, an `Option` / `Result` carrier, an inline enum,
     /// and every opaque runtime handle (`Map`, `Set`, `fs::File`, a socket)
-    /// are one word each. A handle's Adt carries no field table, which is
-    /// what separates it from a struct here.
+    /// are one word each, `http::Response` included, whose fields are read
+    /// through runtime calls.
     pub(crate) fn is_inline_slot_block(&self, ty: Ty) -> bool {
         use gossamer_types::TyKind;
         let mut t = ty;
@@ -1562,6 +1593,7 @@ impl<'a> Builder<'a> {
                 def.local != u32::MAX
                     && def.local != u32::MAX - 1
                     && !self.tcx.is_inline_enum_ty(t)
+                    && !self.tcx.is_managed_handle(t)
                     && self.tcx.struct_field_tys(*def).is_some()
             }
             _ => false,
@@ -1945,40 +1977,67 @@ impl<'a> Builder<'a> {
     /// Construction and every match site must agree on these offsets, so both
     /// ends compute them from the same declared field types.
     pub(crate) fn variant_payload_offsets(&self, field_tys: &[Ty], n_fields: usize) -> Vec<i64> {
-        use gossamer_types::TyKind;
         let mut offsets = Vec::with_capacity(n_fields);
         let mut byte = 0i64;
         for i in 0..n_fields {
             offsets.push(byte);
-            let wide = field_tys
-                .get(i)
-                .copied()
-                .filter(|&t| !matches!(self.tcx.kind_of(t), TyKind::Var(_) | TyKind::Error))
-                .is_some_and(|t| {
-                    crate::lower::carrier_ref::is_two_word_carrier(self.tcx, t)
-                        || self.tcx.is_wide_int(t)
-                });
-            byte += if wide { 16 } else { 8 };
+            byte += self.payload_field_bytes(field_tys.get(i).copied());
         }
         offsets
     }
 
     /// Total payload bytes of a variant whose fields have these offsets.
     pub(crate) fn variant_payload_bytes(&self, field_tys: &[Ty], n_fields: usize) -> i64 {
-        use gossamer_types::TyKind;
-        let mut byte = 0i64;
-        for i in 0..n_fields {
-            let wide = field_tys
-                .get(i)
-                .copied()
-                .filter(|&t| !matches!(self.tcx.kind_of(t), TyKind::Var(_) | TyKind::Error))
-                .is_some_and(|t| {
-                    crate::lower::carrier_ref::is_two_word_carrier(self.tcx, t)
-                        || self.tcx.is_wide_int(t)
-                });
-            byte += if wide { 16 } else { 8 };
-        }
+        let byte: i64 = (0..n_fields)
+            .map(|i| self.payload_field_bytes(field_tys.get(i).copied()))
+            .sum();
         byte.max(8)
+    }
+
+    /// The bytes one payload field takes in an enum node: a struct, tuple, or
+    /// array is stored in the node, word-aligned; a two-word `Option`,
+    /// `Result`, or 128-bit integer takes two words; anything else one.
+    fn payload_field_bytes(&self, ty: Option<Ty>) -> i64 {
+        use gossamer_types::TyKind;
+        let Some(t) =
+            ty.filter(|&t| !matches!(self.tcx.kind_of(t), TyKind::Var(_) | TyKind::Error))
+        else {
+            return 8;
+        };
+        if !self.tcx.ty_contains_param(t) && self.is_inline_aggregate_payload(t) {
+            return (i64::from(self.type_slot_bytes(t)) + 7) / 8 * 8;
+        }
+        if crate::lower::carrier_ref::is_two_word_carrier(self.tcx, t) || self.tcx.is_wide_int(t) {
+            16
+        } else {
+            8
+        }
+    }
+
+    /// Whether a payload of type `ty` is a struct, tuple, or array stored in
+    /// the enum node itself: one wider than a word, or one holding strings,
+    /// vectors, or other counted values.
+    pub(crate) fn is_inline_aggregate_payload(&self, ty: Ty) -> bool {
+        self.is_aggregate_payload(ty)
+            && !self.tcx.is_payload_enum(ty)
+            && (self.type_slot_bytes(ty) > 8 || !self.aggr_child_entries(ty).is_empty())
+    }
+
+    /// Whether field `i` of a variant whose declared field types are
+    /// `declared` is a struct, tuple, or array stored in the node. A field
+    /// declared as a type parameter takes one word, whatever fills it.
+    pub(crate) fn declared_inline_payload(&self, declared: &[Ty], i: usize) -> bool {
+        declared
+            .get(i)
+            .is_some_and(|&t| !self.tcx.ty_contains_param(t) && self.is_inline_aggregate_payload(t))
+    }
+
+    /// The child entries of an inline payload of type `ty` that starts at
+    /// word `word` of the node.
+    pub(crate) fn inline_payload_child_entries(&self, ty: Ty, word: i64) -> Vec<i64> {
+        let mut out = Vec::new();
+        self.collect_aggr_child_entries(ty, word, 0, &mut out);
+        out
     }
 
     /// Whether `ty`'s Ok / Some payload is itself a `Result` or `Option`.
@@ -2212,6 +2271,28 @@ impl<'a> Builder<'a> {
     /// so a field declared as `T` reads as the type an instantiation gives it.
     /// The rebuilt type is one the program already interned wherever it holds
     /// a value of it; a shape nothing interned keeps its declared spelling.
+    /// The field types of struct `def` instantiated with `substs`: the
+    /// instantiation's own field table, the one its layout was built from,
+    /// with associated types (`D::Conn`) resolved, else the declared fields
+    /// with the type arguments substituted.
+    fn instance_field_tys_of(
+        &self,
+        def: gossamer_resolve::DefId,
+        substs: &gossamer_types::Substs,
+    ) -> Option<Vec<Ty>> {
+        if let Some(fields) = self.tcx.struct_fields_instance(def, substs) {
+            return Some(fields.to_vec());
+        }
+        let type_args = crate::monomorph::subst_type_arguments(substs);
+        Some(
+            self.tcx
+                .struct_field_tys(def)?
+                .iter()
+                .map(|field| self.instantiated_ty(*field, &type_args))
+                .collect(),
+        )
+    }
+
     fn instantiated_ty(&self, ty: Ty, type_args: &[Option<Ty>]) -> Ty {
         use gossamer_types::TyKind;
         let rebuilt = match self.tcx.kind_of(ty).clone() {
@@ -2264,14 +2345,10 @@ impl<'a> Builder<'a> {
         let field_tys: Vec<Ty> = match self.tcx.kind_of(ty) {
             TyKind::Tuple(elems) => elems.clone(),
             TyKind::Adt { def, substs } if def.local != u32::MAX && def.local != u32::MAX - 1 => {
-                let Some(field_tys) = self.tcx.struct_field_tys(*def) else {
+                let Some(field_tys) = self.instance_field_tys_of(*def, substs) else {
                     return;
                 };
-                let type_args = crate::monomorph::subst_type_arguments(substs);
                 field_tys
-                    .iter()
-                    .map(|field| self.instantiated_ty(*field, &type_args))
-                    .collect()
             }
             TyKind::Array {
                 elem,
@@ -2307,9 +2384,12 @@ impl<'a> Builder<'a> {
                         out.push((gate, word, word + 1));
                     }
                 }
-                TyKind::Adt { .. } | TyKind::Tuple(_) | TyKind::Array { .. } if fwords > 1 => {
-                    // Multi-slot inline sub-struct, tuple, or array: its fields
-                    // occupy this aggregate's slots directly.
+                TyKind::Adt { .. } | TyKind::Tuple(_) | TyKind::Array { .. }
+                    if fwords > 1 || self.is_inline_aggregate_ty(fty) =>
+                {
+                    // Inline sub-struct, tuple, or array: its fields occupy
+                    // this aggregate's slots directly. One word is enough to
+                    // own something, since an `Option` field can be one.
                     self.collect_guarded_pairs(fty, word, depth + 1, out);
                 }
                 _ => {}
@@ -2483,12 +2563,8 @@ impl<'a> Builder<'a> {
             TyKind::Adt { def, substs }
                 if def.local < u32::MAX - 16 && !self.tcx.is_inline_enum_ty(ty) =>
             {
-                let type_args = crate::monomorph::subst_type_arguments(substs);
-                match self.tcx.struct_field_tys(*def) {
-                    Some(fields) => fields
-                        .iter()
-                        .map(|field| self.instantiated_ty(*field, &type_args))
-                        .collect(),
+                match self.instance_field_tys_of(*def, substs) {
+                    Some(fields) => fields,
                     None => return,
                 }
             }
@@ -3035,8 +3111,7 @@ impl<'a> Builder<'a> {
 }
 
 /// The runtime kind of a stdlib handle type, by the name its sentinel type
-/// registers. The rendered tail is not enough: a user type may share it, and
-/// `sync::Map` renders as the collections map's name.
+/// registers. The rendered tail is not enough: a user type may share it.
 fn sentinel_runtime_kind(name: &str) -> Option<&'static str> {
     Some(match name {
         "sync::Mutex" => "sync::Mutex",
@@ -3048,7 +3123,6 @@ fn sentinel_runtime_kind(name: &str) -> Option<&'static str> {
         "sync::AtomicU64" => "sync::AtomicU64",
         "sync::AtomicBool" => "sync::AtomicBool",
         "sync::RwLock" => "sync::RwLock",
-        "sync::Map" => "sync::Map",
         "metrics::Counter" => "metrics::Counter",
         "metrics::Gauge" => "metrics::Gauge",
         "metrics::Histogram" => "metrics::Histogram",

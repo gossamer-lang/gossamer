@@ -2394,7 +2394,7 @@ impl Vm {
             }
             HirItemKind::Impl(decl) => {
                 for method in &decl.methods {
-                    let chunk = compile_fn(
+                    let mut chunk = compile_fn(
                         method,
                         tcx,
                         layouts,
@@ -2411,6 +2411,14 @@ impl Vm {
                         Some((&dispatch, "")),
                         self.cell_variants,
                     )?;
+                    // The type's name already carries the module path an
+                    // `impl` in a module names it through.
+                    if let Some(type_name) = &decl.self_name {
+                        chunk.trace_name = crate::value::intern_type_name(&format!(
+                            "{}::{}",
+                            type_name.name, method.name.name
+                        ));
+                    }
                     validate_chunk_for_execution(&chunk)?;
                     let shared = chunk.into_shared();
                     // A core type's own surface answers a call before any
@@ -2524,7 +2532,10 @@ impl Vm {
                     for variant in variants {
                         let variant_name = variant.name.name.as_str();
                         let qualified = format!("{type_name}::{variant_name}");
-                        let sentinel = Value::variant(variant_name, Vec::new());
+                        let sentinel = Value::variant_with_tag(
+                            crate::value::intern_owned_variant_tag(type_name, variant_name),
+                            Vec::new(),
+                        );
                         if let Some(prefix) = &module_prefix {
                             globals.insert(
                                 intern(&format!("{prefix}::{qualified}")),
@@ -2650,6 +2661,19 @@ fn prepare_jit(
     if !roots.is_empty() {
         gossamer_mir::prune_unreachable(&mut bodies, roots, &jit_tcx);
     }
+    // A `Frozen` or drop-type parameter crosses as the box its record lies
+    // in, which the record's shape lays out.
+    let (box_shapes, box_handles) = build_box_record_shapes(&bodies, &jit_tcx, &struct_shapes);
+    if !box_shapes.is_empty() {
+        struct_shapes.extend(box_shapes);
+        struct_shape_handles = Arc::new(
+            struct_shape_handles
+                .iter()
+                .chain(box_handles.iter())
+                .cloned()
+                .collect(),
+        );
+    }
     // The in-process JIT's win is eliding repeated bytecode dispatch
     // inside native recursion. Gate the compile snapshot on that
     // shape so programs that cannot promote a useful body do not
@@ -2709,6 +2733,15 @@ fn prepare_jit(
             return PreparedJit::Nothing { collect: true };
         }
         compact_jit_bodies(&mut bodies);
+        // A body the JIT already gives landing pads, for its deferred
+        // expressions, releases what it owns on the way out as well. Pads
+        // make every call a catching call here, so a body without a `defer`
+        // keeps plain calls.
+        for body in &mut bodies {
+            if gossamer_mir::UnwindPads::of(body).is_some() {
+                gossamer_mir::add_unwind_releases(body, &jit_tcx);
+            }
+        }
         // The same gate `gos build` runs before any native backend
         // sees MIR. A Cranelift lowering failure degrades silently to
         // bytecode, so without this a malformed body would be a
@@ -3148,8 +3181,8 @@ fn build_native_enum_shapes(
         (scalar && shape.words == 1 && tcx.slot_bytes(t) <= 8 && !tcx.is_boxed_enum_payload(t))
             .then_some(index)
     };
-    // A struct of scalars of any width, which a variant holds in a box of its
-    // own when it is wider than a slot and a `Vec` holds inline.
+    // A struct of scalars of any width, which a variant and a `Vec` hold
+    // inline.
     let scalar_struct = |t: gossamer_types::Ty| -> Option<u32> {
         let index = *struct_shapes.get(&t)?;
         let shape = crate::value::native_struct_shape(index)?;
@@ -3302,10 +3335,15 @@ fn build_native_enum_shapes(
                                     Some(index) => NativeFieldKind::Enum(*index),
                                     None => match inline_struct(*t) {
                                         Some(index) => NativeFieldKind::Struct(index),
-                                        None => NativeFieldKind::BoxedStruct(
-                                            scalar_struct(*t)
-                                                .expect("filtered by the supported fixpoint"),
-                                        ),
+                                        None => {
+                                            let shape = scalar_struct(*t)
+                                                .expect("filtered by the supported fixpoint");
+                                            NativeFieldKind::InlineStruct {
+                                                shape,
+                                                words: crate::value::native_struct_shape(shape)
+                                                    .map_or(1, |s| s.words as u32),
+                                            }
+                                        }
                                     },
                                 },
                                 TyKind::Vec(inner) | TyKind::Slice(inner) => {
@@ -3662,6 +3700,191 @@ fn build_native_struct_shapes(
                 Some((ty, idx_of[&c.def_local]))
             })
             .collect();
+        (shapes, (parameters, handles))
+    })
+}
+
+/// The shapes of the records boxed by the `Frozen` and drop-type parameters
+/// of `bodies`, keyed by the box's type. A record is the boxed struct or
+/// tuple itself, or a one-element tuple of any other value, and takes a shape
+/// when every field is a scalar, a `String`, a `Vec` of `i64`, `f64`, `u8`,
+/// or `String`, or a struct of scalars already shaped.
+fn build_box_record_shapes(
+    bodies: &[gossamer_mir::Body],
+    tcx: &TyCtxt,
+    struct_shapes: &std::collections::HashMap<Ty, u32>,
+) -> (
+    std::collections::HashMap<Ty, u32>,
+    Arc<Vec<Arc<crate::value::NativeStructShape>>>,
+) {
+    use crate::value::{
+        NativeFieldKind, NativeFieldPlacement, NativeStructShape, intern_type_name,
+        register_native_struct_shapes,
+    };
+    use gossamer_types::{FloatTy, IntTy, TyKind};
+    const FROZEN_DEF_LOCAL: u32 = u32::MAX - 60;
+    let is_box = |ty: Ty| matches!(tcx.kind_of(ty), TyKind::Adt { def, .. } if def.local == FROZEN_DEF_LOCAL);
+    let mut boxes: Vec<Ty> = Vec::new();
+    for body in bodies {
+        for param in 1..=body.arity {
+            let mut ty = body.local_ty(gossamer_mir::Local(param));
+            while let TyKind::Ref { inner, .. } = tcx.kind_of(ty) {
+                ty = *inner;
+            }
+            let box_ty = match tcx.kind_of(ty) {
+                _ if is_box(ty) => Some(ty),
+                TyKind::Adt { def, substs } if tcx.is_drop_type(*def) => tcx
+                    .adt_field_tys(*def, substs)
+                    .and_then(|fields| fields.first().copied())
+                    .filter(|field| is_box(*field)),
+                _ => None,
+            };
+            if let Some(box_ty) = box_ty
+                && !boxes.contains(&box_ty)
+            {
+                boxes.push(box_ty);
+            }
+        }
+    }
+    let field_kind = |t: Ty| -> Option<(NativeFieldKind, u32)> {
+        match tcx.kind_of(t) {
+            TyKind::Int(int) if !int.is_wide() => Some((NativeFieldKind::I64, 1)),
+            TyKind::Float(_) => Some((NativeFieldKind::F64, 1)),
+            TyKind::Bool => Some((NativeFieldKind::Bool, 1)),
+            TyKind::Char => Some((NativeFieldKind::Char, 1)),
+            TyKind::String => Some((NativeFieldKind::Str, 1)),
+            TyKind::Vec(elem) => match tcx.kind_of(*elem) {
+                TyKind::Int(IntTy::I64) => Some((NativeFieldKind::VecI64, 1)),
+                TyKind::Float(FloatTy::F64) => Some((NativeFieldKind::VecF64, 1)),
+                TyKind::Int(IntTy::U8) => Some((NativeFieldKind::VecU8, 1)),
+                TyKind::String => Some((NativeFieldKind::VecStr, 1)),
+                _ => None,
+            },
+            TyKind::Adt { .. } => struct_shapes
+                .get(&t)
+                .and_then(|index| crate::value::native_struct_shape(*index))
+                .filter(|shape| {
+                    shape.fields.iter().all(|(_, kind)| {
+                        matches!(
+                            kind,
+                            NativeFieldKind::I64
+                                | NativeFieldKind::F64
+                                | NativeFieldKind::Bool
+                                | NativeFieldKind::Char
+                        )
+                    })
+                })
+                .map(|shape| {
+                    (
+                        NativeFieldKind::Struct(shape.index),
+                        u32::try_from(shape.words).unwrap_or(u32::MAX),
+                    )
+                }),
+            _ => None,
+        }
+    };
+    struct Cand {
+        box_ty: Ty,
+        fields: Vec<NativeFieldKind>,
+        placements: Vec<NativeFieldPlacement>,
+        words: usize,
+    }
+    let mut cands: Vec<Cand> = Vec::new();
+    for box_ty in boxes {
+        let TyKind::Adt { substs, .. } = tcx.kind_of(box_ty) else {
+            continue;
+        };
+        let Some(payload) = substs.types().first().copied() else {
+            continue;
+        };
+        let (record, field_tys) = match tcx.kind_of(payload) {
+            TyKind::Tuple(elems) => (payload, elems.clone()),
+            TyKind::Adt { def, substs } if tcx.struct_field_tys(*def).is_some() => {
+                let Some(fields) = tcx.adt_field_tys(*def, substs) else {
+                    continue;
+                };
+                (payload, fields.to_vec())
+            }
+            _ => match tcx.interned(&TyKind::Tuple(vec![payload])) {
+                Some(record) => (record, vec![payload]),
+                None => continue,
+            },
+        };
+        let Some(kinds) = field_tys
+            .iter()
+            .map(|t| field_kind(*t))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let (placements, words) = match tcx.packed_layout(record) {
+            Some(layout) => (
+                field_tys
+                    .iter()
+                    .zip(layout.field_offsets.iter().zip(&layout.field_bytes))
+                    .map(|(ty, (offset, bytes))| NativeFieldPlacement {
+                        offset: *offset,
+                        bytes: u8::try_from(*bytes).unwrap_or(8),
+                        signed: matches!(
+                            tcx.kind_of(*ty),
+                            TyKind::Int(IntTy::I8 | IntTy::I16 | IntTy::I32)
+                        ),
+                    })
+                    .collect(),
+                (layout.size as usize).div_ceil(8),
+            ),
+            None => {
+                let mut at = 0u32;
+                let placements = kinds
+                    .iter()
+                    .map(|(_, width)| {
+                        let place = NativeFieldPlacement {
+                            offset: at * 8,
+                            bytes: u8::try_from(width * 8).unwrap_or(u8::MAX),
+                            signed: true,
+                        };
+                        at += width;
+                        place
+                    })
+                    .collect();
+                (placements, at as usize)
+            }
+        };
+        cands.push(Cand {
+            box_ty,
+            fields: kinds.into_iter().map(|(kind, _)| kind).collect(),
+            placements,
+            words,
+        });
+    }
+    if cands.is_empty() {
+        return (std::collections::HashMap::new(), Arc::new(Vec::new()));
+    }
+    register_native_struct_shapes(|base| {
+        let shapes: Vec<Arc<NativeStructShape>> = cands
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                Arc::new(NativeStructShape {
+                    struct_name: intern_type_name("record"),
+                    index: base + u32::try_from(i).unwrap_or(0),
+                    fields: c
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .map(|(at, kind)| (intern_type_name(&at.to_string()), *kind))
+                        .collect(),
+                    placements: c.placements.clone(),
+                    words: c.words,
+                })
+            })
+            .collect();
+        let parameters = cands
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.box_ty, base + u32::try_from(i).unwrap_or(0)))
+            .collect();
+        let handles = Arc::new(shapes.clone());
         (shapes, (parameters, handles))
     })
 }

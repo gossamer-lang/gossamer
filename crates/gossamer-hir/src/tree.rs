@@ -90,6 +90,9 @@ pub struct HirFn {
     /// The C symbol an `#[export]` attribute gives the function, which a
     /// native build defines as a C-ABI entry running it.
     pub export_symbol: Option<String>,
+    /// Source range of the declaration, so a method is placed at its own
+    /// `fn` rather than at the `impl` around it.
+    pub span: Span,
 }
 
 /// Whether a function was written as a `fn` item or synthesized from a

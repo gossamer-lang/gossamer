@@ -1,0 +1,53 @@
+use std::sync::MutexCell
+
+struct Entry {
+    key: i64
+    name: String
+    data: Vec<i64>
+}
+
+fn entry(key: i64, round: i64) -> Entry {
+    Entry { key, name: f"entry{key}", data: #[key, round, key + round] }
+}
+
+// Each worker writes the slots it owns and reads every slot, so readers
+// share the cell while writers take it alone; a reader sees whole entries.
+fn work(cache: MutexCell<Map<i64, Entry>>, total: MutexCell<i64>, worker: i64, rounds: i64) -> i64 {
+    let mut seen = 0
+    for round in 0..rounds {
+        let key = worker + 4 * (round % 8)
+        let fresh = entry(key, round)
+        cache.update(|mut items| {
+            items[key] = fresh
+            items
+        })
+        for probe in 0..32 {
+            if let Some(found) = cache.with(|items| items.get(probe)) {
+                assert_eq(found.data[0], found.key)
+                assert_eq(found.data[2], found.key + found.data[1])
+                seen += 1
+            }
+        }
+        total.update(|n| n + 1)
+    }
+    seen
+}
+
+fn main() {
+    let mut items = {}
+    for i in 0..32 {
+        items[i] = entry(i, 0)
+    }
+    let cache = MutexCell::new(items)
+    let total = MutexCell::new(0)
+    let workers = (0..4).map(|w| spawn(|| work(cache, total, w, 500))).collect::<Vec<_>>()
+    let mut seen = 0
+    for worker in workers {
+        seen += worker.join().expect("worker")
+    }
+    // A read inside a read of the same cell shares it too.
+    let nested = cache.with(|outer| cache.with(|inner| outer.len() + inner.len()))
+    let names = cache.with(|items| items.get(7).map(|e| e.name).unwrap_or(""))
+    println(f"seen {seen} updates {total.get()} nested {nested} name {names}")
+    println(f"scalar {total.with(|n| n * 2)}")
+}

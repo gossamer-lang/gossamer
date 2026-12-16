@@ -1,0 +1,16 @@
+// A program may import its own `path` beside `fs::TempDir`: the code the
+// toolchain writes for `TempDir::join` still calls the standard `path::join`.
+
+use std::fs
+use routes::path
+
+mod routes {
+    pub fn path(route: String) -> String { f"/{route}/" }
+}
+
+fn main() {
+    let dir = fs::TempDir::new("shadow").unwrap()
+    let file = dir.join("a.txt")
+    println(f"{file.ends_with("/a.txt")} {file.starts_with(dir.path())}")
+    println(path("hi"))
+}

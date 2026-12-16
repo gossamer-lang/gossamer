@@ -1,0 +1,22 @@
+// A template writes an object value as Go's `%v` does, `map[key:value ...]`,
+// on every tier, whether the value is a field or an item `index` reaches.
+
+use std::text::template
+
+struct Post {
+    title: String
+    n: i64
+}
+
+struct Page {
+    post: Post
+    posts: Vec<Post>
+}
+
+fn main() {
+    let page = Page { post: Post { title: "b", n: 2 }, posts: #[Post { title: "a", n: 1 }] }
+    match template::render("{{ .post }} / {{ index .posts 0 }}", page) {
+        Ok(text) => println(text)
+        Err(e) => println(f"error: {e}")
+    }
+}

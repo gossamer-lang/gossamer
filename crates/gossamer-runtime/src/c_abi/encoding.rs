@@ -750,20 +750,10 @@ pub unsafe extern "C" fn gos_rt_pem_decode_raw(s: *const c_char) -> i128 {
 /// Slot layout of the [`gos_rt_pem_decode_all_raw`] Ok-payload vec:
 /// the block label string at word 0 and the body byte-vec at word 1,
 /// both owned by the vec.
-static PEM_SLOT_CHILDREN: [crate::c_abi::vec::VecSlotChild; 2] = [
-    crate::c_abi::vec::VecSlotChild {
-        gate: -1,
-        disc_word: 0,
-        word: 0,
-        kind: crate::c_abi::vec::vec_elem_kind::STRING,
-    },
-    crate::c_abi::vec::VecSlotChild {
-        gate: -1,
-        disc_word: 0,
-        word: 1,
-        kind: crate::c_abi::vec::vec_elem_kind::VEC,
-    },
-];
+static PEM_SLOT_CHILDREN: crate::c_abi::vec::SlotLayout<2> = crate::c_abi::vec::SlotLayout::new([
+    crate::c_abi::vec::VecSlotChild::new(-1, 0, 0, crate::c_abi::vec::vec_elem_kind::STRING),
+    crate::c_abi::vec::VecSlotChild::new(-1, 0, 1, crate::c_abi::vec::vec_elem_kind::VEC),
+]);
 
 /// `__gos_pem_decode_all_raw(s) -> Result<[(String, [u8])], errors::Error>`.
 /// The Ok payload is a `GosVec` of inline 2-slot `(String, [u8])`

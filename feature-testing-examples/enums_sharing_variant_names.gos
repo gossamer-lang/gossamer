@@ -1,0 +1,76 @@
+// Two enums may declare a variant of the same name, and the standard
+// library's enums share names with program enums (`sql::Value::Int`). Each
+// value still belongs to its own enum: a trait method called through a
+// generic parameter reaches the impl for that enum, and equal-looking unit
+// variants of different enums stay apart.
+use std::database::sql
+
+enum Conn {
+    Ready
+    Busy(i64)
+}
+
+enum Job {
+    Ready
+    Done(i64)
+}
+
+enum Column {
+    Id
+    Int
+    Text
+}
+
+trait Describe {
+    fn describe(self) -> String
+}
+
+impl Describe for Conn {
+    fn describe(self) -> String {
+        match self {
+            Conn::Ready => "conn ready"
+            Conn::Busy(n) => f"conn busy {n}"
+        }
+    }
+}
+
+impl Describe for Job {
+    fn describe(self) -> String {
+        match self {
+            Job::Ready => "job ready"
+            Job::Done(n) => f"job done {n}"
+        }
+    }
+}
+
+impl Describe for sql::Value {
+    fn describe(self) -> String {
+        match self {
+            sql::Value::Int(n) => f"sql int {n}"
+            _ => "sql other"
+        }
+    }
+}
+
+impl Describe for Column {
+    fn describe(self) -> String {
+        match self {
+            Column::Int => "column int"
+            _ => "column other"
+        }
+    }
+}
+
+fn show<T: Describe>(x: T) -> String { x.describe() }
+
+fn main() {
+    println(show(Conn::Ready))
+    println(show(Job::Ready))
+    println(show(Conn::Busy(2)))
+    println(show(Job::Done(3)))
+    println(show(sql::Value::Int(1)))
+    println(show(Column::Int))
+    for _ in 0..2 {
+        println(f"{show(Job::Ready)} {show(Conn::Ready)}")
+    }
+}

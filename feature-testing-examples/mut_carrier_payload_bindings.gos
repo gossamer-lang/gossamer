@@ -1,0 +1,111 @@
+// A `match` or `if let` on a `&mut Option<T>` or `&mut Result<T, E>` binds a
+// payload that is not a number as a `&mut`, as it does for any enum: the arm
+// writes the payload in place, and a copy of the carrier taken before keeps
+// its own value. A number binds as a copy.
+
+struct Node {
+    hash: i64 = 0
+}
+
+struct Pair {
+    a: i64
+    b: String
+}
+
+enum Tree {
+    Leaf
+    Node(i64, Tree)
+}
+
+impl Tree {
+    fn top(self) -> i64 {
+        match self {
+            Tree::Node(n, _) => n
+            Tree::Leaf => 0
+        }
+    }
+}
+
+enum Slot {
+    Full(Tree)
+    Empty
+}
+
+fn bump(n: &mut Node) { n.hash += 1 }
+
+fn tree_top(o: &mut Option<Tree>) -> i64 {
+    match o {
+        Some(t) => t.top()
+        None => -1
+    }
+}
+
+fn slot_top(s: &mut Slot) -> i64 {
+    match s {
+        Slot::Full(t) => t.top()
+        Slot::Empty => -1
+    }
+}
+
+fn grow(p: &mut Pair) {
+    p.a += 5
+    p.b += "!"
+}
+
+fn via_option(o: &mut Option<Node>) {
+    match o {
+        Some(n) => bump(n)
+        None => {}
+    }
+}
+
+fn via_pair(o: &mut Option<Pair>) {
+    if let Some(p) = o { grow(p) }
+}
+
+fn via_text(r: &mut Result<String, i64>) {
+    match r {
+        Ok(s) => s.push_str("x")
+        Err(code) => println(f"code {code}")
+    }
+}
+
+fn via_list(o: &mut Option<Vec<i64>>) {
+    if let Some(v) = o { v.push(9) }
+}
+
+fn via_map(o: &mut Option<Map<String, i64>>) {
+    if let Some(m) = o { m.insert("b", 2) }
+}
+
+fn via_count(o: &mut Option<i64>) {
+    if let Some(n) = o { println(f"read {n}") }
+}
+
+fn main() {
+    let mut node = Some(Node {})
+    via_option(&mut node)
+    via_option(&mut node)
+    let mut pair = Some(Pair { a: 1, b: "hi" })
+    let kept = pair
+    via_pair(&mut pair)
+    let mut text: Result<String, i64> = Ok("ab")
+    via_text(&mut text)
+    let mut failed: Result<String, i64> = Err(7)
+    via_text(&mut failed)
+    let mut list = Some(#[1])
+    let before = list
+    via_list(&mut list)
+    let mut map = Some({ "a": 1 })
+    via_map(&mut map)
+    let mut count = Some(3)
+    via_count(&mut count)
+    let mut empty: Option<Node> = None
+    via_option(&mut empty)
+    println(f"{node:?} {pair:?} {kept:?}")
+    println(f"{text:?} {failed:?} {list:?} {before:?}")
+    println(f"{map:?} {count:?} {empty:?}")
+    let mut tree = Some(Tree::Node(5, Tree::Leaf))
+    let mut slot = Slot::Full(Tree::Node(6, Tree::Leaf))
+    println(f"{tree_top(&mut tree)} {slot_top(&mut slot)}")
+}

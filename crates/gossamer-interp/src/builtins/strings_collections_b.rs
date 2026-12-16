@@ -121,7 +121,10 @@ fn builtin_copy_within(args: &[Value]) -> RuntimeResult<Value> {
         ));
     }
     let staged: Vec<Value> = values[src as usize..(src + len) as usize].to_vec();
-    values[dest as usize..(dest + len) as usize].clone_from_slice(&staged);
+    // Maps and sets inside an element must be copied, not shared.
+    for (slot, value) in values[dest as usize..].iter_mut().zip(&staged) {
+        *slot = crate::vm::run::map_like_deep_clone(value);
+    }
     Ok(rebuild_sequence(receiver, values))
 }
 
@@ -160,7 +163,7 @@ pub(crate) fn builtin_resize(args: &[Value]) -> RuntimeResult<Value> {
         ));
     }
     let fill = args.get(2).cloned().unwrap_or(Value::Unit);
-    values.resize(new_len as usize, fill);
+    values.resize_with(new_len as usize, || crate::vm::run::map_like_deep_clone(&fill));
     Ok(rebuild_sequence(receiver, values))
 }
 
@@ -680,7 +683,8 @@ fn builtin_fill(args: &[Value]) -> RuntimeResult<Value> {
     match args.first() {
         Some(Value::Array(parts)) => {
             let mut owned = crate::value::copy_with_capacity(parts);
-            owned.fill(value.clone());
+            // Maps and sets inside the value must be copied for each slot, not shared.
+            owned.fill_with(|| crate::vm::run::map_like_deep_clone(value));
             Ok(Value::Array(Arc::new(owned)))
         }
         Some(Value::IntArray(parts)) => {
@@ -1339,12 +1343,14 @@ fn render_nested(
     }
 }
 
-fn render_display(
+/// The text a struct's or variant's own `method` (or the alias registered for
+/// its type) renders, when its type has one.
+fn render_own(
     dispatch: &mut dyn NativeDispatch,
     value: &Value,
     aliases: &std::collections::HashMap<String, String>,
     method: &str,
-) -> RuntimeResult<String> {
+) -> RuntimeResult<Option<String>> {
     let own_name = match value {
         Value::Struct(inner) => Some(inner.name.to_string()),
         Value::Variant(inner) => Some(inner.name.to_string()),
@@ -1356,11 +1362,28 @@ fn render_display(
             dispatch.has_fn(&qualified).then_some(qualified)
         })
     });
-    if let Some(method) = own_method {
-        return Ok(match dispatch.call_fn(&method, vec![value.clone()])? {
-            Value::String(s) => s.as_str().to_string(),
-            other => format!("{other}"),
-        });
+    let Some(method) = own_method else {
+        return Ok(None);
+    };
+    Ok(Some(match dispatch.call_fn(&method, vec![value.clone()])? {
+        Value::String(s) => s.as_str().to_string(),
+        other => format!("{other}"),
+    }))
+}
+
+fn render_display(
+    dispatch: &mut dyn NativeDispatch,
+    value: &Value,
+    aliases: &std::collections::HashMap<String, String>,
+    method: &str,
+) -> RuntimeResult<String> {
+    if let Value::Struct(_) = value
+        && let Some(shared) = crate::stdlib_builtins::drop_box::boxed_value(value)
+    {
+        return render_display(dispatch, &shared, aliases, method);
+    }
+    if let Some(text) = render_own(dispatch, value, aliases, method)? {
+        return Ok(text);
     }
     let joined = |dispatch: &mut dyn NativeDispatch, items: &[Value]| -> RuntimeResult<Vec<String>> {
         let mut out = Vec::with_capacity(items.len());
@@ -1370,6 +1393,17 @@ fn render_display(
             out.push(render_nested(dispatch, item, aliases, method)?);
         }
         Ok(out)
+    };
+    // A container's handle carries what its elements' types say about how
+    // they are spelled.
+    let described = |items: Vec<Value>| -> Vec<Value> {
+        match crate::value::elem_desc_of(value) {
+            Some(desc) => items
+                .iter()
+                .map(|item| crate::value::uint_leaves(item, desc.as_bytes()))
+                .collect(),
+            None => items,
+        }
     };
     match value {
         Value::Array(items) => Ok(format!("[{}]", joined(dispatch, items)?.join(", "))),
@@ -1391,7 +1425,7 @@ fn render_display(
             Ok(format!(
                 "{} [{}]",
                 inner.name,
-                joined(dispatch, &items)?.join(", ")
+                joined(dispatch, &described(items))?.join(", ")
             ))
         }
         Value::Struct(inner)
@@ -1402,7 +1436,7 @@ fn render_display(
             Ok(format!(
                 "{} [{}]",
                 inner.name,
-                joined(dispatch, &items)?.join(", ")
+                joined(dispatch, &described(items))?.join(", ")
             ))
         }
         // A set renders in the literal spelling that builds it, the same
@@ -1412,7 +1446,7 @@ fn render_display(
                 && let Some(items) =
                     crate::stdlib_builtins::set::set_display_snapshot(value) =>
         {
-            Ok(format!("#{{{}}}", joined(dispatch, &items)?.join(", ")))
+            Ok(format!("#{{{}}}", joined(dispatch, &described(items))?.join(", ")))
         }
         // The renderer's copy of a `Vec` arrives inside a wrapper naming
         // it as one, since a `Vec` and a fixed array are one value shape.
@@ -1512,7 +1546,9 @@ fn native_join_rendered(
         .unwrap_or_default();
     let mut parts: Vec<String> = Vec::with_capacity(elements.len());
     for element in elements {
-        let rendered = dispatch.call_fn(&method, vec![element.clone()])?;
+        // The method belongs to the value a `Frozen` element shares.
+        let element = crate::stdlib_builtins::drop_box::boxed_value(&element).unwrap_or(element);
+        let rendered = dispatch.call_fn(&method, vec![element])?;
         parts.push(match rendered {
             Value::String(s) => s.as_str().to_string(),
             other => format!("{other}"),

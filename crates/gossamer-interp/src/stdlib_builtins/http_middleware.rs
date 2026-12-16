@@ -485,11 +485,18 @@ pub(crate) fn native_middleware_serve(
         headers: header_pairs(field("headers").as_ref()),
     };
     mw_std::apply_with_request(kind, &config, &mut parts, accepts_gzip);
+    // A transform may answer bytes that are no text (a gzip body); the
+    // response carries them whole in `raw_bytes`, which the server writes.
+    let out = std::mem::take(&mut parts.body);
+    let raw = Value::Array(Arc::new(
+        out.iter().map(|b| Value::Int(i64::from(*b))).collect(),
+    ));
     let mut new_fields: Vec<(&'static str, Value)> = resp_inner
         .fields
         .iter()
         .map(|(f, v)| match *f {
-            "body" => (*f, body_value(&body_field, std::mem::take(&mut parts.body))),
+            "body" => (*f, body_value(&body_field, out.clone())),
+            "raw_bytes" => (*f, raw.clone()),
             "status" => (*f, Value::Int(parts.status)),
             "headers" => (*f, header_value(&parts.headers)),
             _ => (*f, v.clone()),

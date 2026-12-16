@@ -8,6 +8,20 @@
 /// Public members implemented by parse-time injected Gossamer wrappers rather
 /// than direct interpreter registrations.
 const SOURCE_VISIBLE_VIA_REWRITE: &[&str] = &[
+    // `sync::Map` is the injected `__gos_sync_Map` wrapper over an `RwLock`.
+    "sync::Map::contains_key",
+    "sync::Map::get",
+    "sync::Map::insert",
+    "sync::Map::is_empty",
+    "sync::Map::keys",
+    "sync::Map::len",
+    "sync::Map::new",
+    "sync::Map::remove",
+    "sync::Map::set",
+    "sync::Map::update",
+    // `server.on_panic(f)` comes with the injected `http::Panic` wrappers,
+    // over the `__gos_http_server_on_panic_raw` leaf.
+    "http::Server::on_panic",
     // `TAR_WRAPPERS` / `ZIP_WRAPPERS`: the bounded reads fold the
     // `__gos_*_read_raw` leaf, which takes the three limits, into entries.
     "archive::tar::read_limited",
@@ -20,6 +34,9 @@ const SOURCE_VISIBLE_VIA_REWRITE: &[&str] = &[
     "collections::BitSet",
     "encoding::json::Decoder",
     "json::Decoder",
+    // `SYNC_POOL_WRAPPERS`: a per-worker pool written in Gossamer over a
+    // `Frozen` record of shards.
+    "sync::Pool",
     // `ECDH_WRAPPERS` / `MLKEM_WRAPPERS` / `XWING_WRAPPERS` /
     // `SHARED_SECRET_WRAPPERS`: key
     // agreement and encapsulation answering a `SharedSecret` written in

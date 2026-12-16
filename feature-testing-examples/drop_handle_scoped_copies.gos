@@ -1,0 +1,41 @@
+// A copy of a shared handle (a type with `impl Drop`) in an inner scope or a
+// loop body shares the record without ending the original: the original is
+// read after the copy's scope ends, on every pass of the loop.
+
+struct Rec {
+    items: Vec<i64>
+}
+
+impl Drop for Rec {
+    fn drop(&mut self) {}
+}
+
+fn twice(r: Rec) -> i64 {
+    let a = {
+        let h = r
+        h.items.len()
+    }
+    a + r.items.len()
+}
+
+fn copier(r: Rec, k: i64) -> i64 {
+    let mut acc = 0
+    for _ in 0..k {
+        let h = r
+        acc += h.items.len()
+    }
+    acc
+}
+
+fn main() {
+    let r = Rec { items: #[1, 2] }
+    println(twice(r))
+    println(copier(r, 3))
+    let mut n = 0
+    for _ in 0..3 {
+        let mut h = r
+        h.items.push(n)
+        n += h.items.len()
+    }
+    println(f"{n} {r.items}")
+}

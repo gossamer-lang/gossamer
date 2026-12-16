@@ -1,0 +1,18 @@
+// `multipart::parse` answers each part's bytes exactly as sent: a file part
+// that is not UTF-8, a part ending in a CR LF of its own, and the text fields
+// around them, on every tier.
+
+use std::http::multipart
+
+fn main() {
+    let png: Vec<u8> = #[0x89, 0x50, 0x4E, 0x47, 0, 0xFF, 13, 10]
+    let mut body: Vec<u8> = "--XX\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello".bytes()
+    body.extend("\r\n--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.png\"\r\n".bytes())
+    body.extend("Content-Type: image/png\r\n\r\n".bytes())
+    body.extend(png)
+    body.extend("\r\n--XX\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\ncafé\r\n--XX--\r\n".bytes())
+    for part in multipart::parse(body, "XX") {
+        println(f"{part.name} file={part.filename} type={part.content_type} bytes={part.content}")
+    }
+    println(multipart::parse(body, "XX")[1].content == png)
+}

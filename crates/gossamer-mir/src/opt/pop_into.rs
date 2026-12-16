@@ -169,7 +169,7 @@ fn settles_carrier(stmt: &StatementKind, carrier: Local) -> bool {
                 *name,
                 "gos_rt_option_slot_release"
                     | "gos_rt_option_slot_retain"
-                    | "gos_rt_option_slot_retain_ok"
+                    | "gos_rt_option_slot_retain_ok" | "gos_rt_option_slot_retain_err"
             )
                 && args.len() == 1
                 && whole_copy_local(&args[0]) == Some(carrier)

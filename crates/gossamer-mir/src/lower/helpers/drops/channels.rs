@@ -5,7 +5,7 @@ use super::*;
 /// The runtime call that marks a value of type `ty` shared as it is sent to
 /// another goroutine, with the layout meta symbol an in-place aggregate walk
 /// reads, or `None` when the value counts nothing.
-pub(super) fn send_mark_shared_call(
+pub(crate) fn send_mark_shared_call(
     tcx: &mut gossamer_types::TyCtxt,
     ty: gossamer_types::Ty,
 ) -> Option<(&'static str, Option<String>)> {
@@ -24,6 +24,21 @@ pub(super) fn send_mark_shared_call(
     }
     if tcx.is_rc_managed(cur) {
         return Some(("gos_rt_rc_mark_shared", None));
+    }
+    // A carrier is walked as the two words it is: its payload word holds
+    // whatever counted value the payload is.
+    if let TyKind::Adt { def, substs } = tcx.kind_of(cur).clone()
+        && is_carrier_def(def)
+    {
+        let kind = carrier_payload_kind(tcx, &substs.types(), 0)?;
+        let entries = [(kind << gossamer_abi::rc::RC_CHILD_KIND_SHIFT) | 1];
+        let symbol = format!("gos_rc_meta_sendmark_{}", cur.as_u32());
+        if tcx.rc_meta(&symbol).is_none() {
+            let mut blob = vec![gossamer_abi::rc::RC_KIND_STRUCT, 1, 0, entries.len() as i64];
+            blob.extend_from_slice(&entries);
+            tcx.register_rc_meta(symbol.clone(), blob);
+        }
+        return Some(("gos_rt_aggr_mark_shared_children", Some(symbol)));
     }
     let inline = match tcx.kind_of(cur) {
         TyKind::Tuple(_) | TyKind::Array { .. } => true,
@@ -53,6 +68,71 @@ pub(super) fn send_mark_shared_call(
 pub(super) fn is_set_def(tcx: &gossamer_types::TyCtxt, def: gossamer_resolve::DefId) -> bool {
     tcx.def_name(def)
         .is_some_and(|name| matches!(name, "Set" | "BTreeSet"))
+}
+
+/// Whether `def` is `Option` or `Result`, whose values travel as a two-word
+/// carrier: the discriminant, then the payload word.
+fn is_carrier_def(def: gossamer_resolve::DefId) -> bool {
+    def.local == u32::MAX || def.local == u32::MAX - 1
+}
+
+/// Whether a map read by `name` answers a `Map`, `Set`, or deque value as the
+/// table the map stores, so the carrier views it and holds no share.
+fn lends_table_values(name: &str) -> bool {
+    matches!(
+        name,
+        "gos_rt_map_get_ekey_opt"
+            | "gos_rt_map_get_i64_opt"
+            | "gos_rt_map_get_opt_substring_str"
+            | "gos_rt_map_get_skey_opt"
+            | "gos_rt_map_get_str_opt"
+            | "gos_rt_map_get_typed_str_opt"
+    )
+}
+
+/// The child kind of the payload word of a carrier whose payload types are
+/// `payloads`, or `None` when that word never holds a counted value. Every
+/// payload that is not `()` must hold the same kind, since one word carries
+/// either side. A payload wider than a word travels as a counted copy.
+fn carrier_payload_kind(
+    tcx: &gossamer_types::TyCtxt,
+    payloads: &[gossamer_types::Ty],
+    depth: u32,
+) -> Option<i64> {
+    use gossamer_abi::rc::{RC_CHILD_MAP, RC_CHILD_RC, RC_CHILD_SET, RC_CHILD_VEC, RC_CHILD_WEAK};
+    use gossamer_types::TyKind;
+    let kind_of = |t: gossamer_types::Ty| -> Option<i64> {
+        match tcx.kind_of(t) {
+            _ if tcx.is_weak_ty(t) => Some(RC_CHILD_WEAK),
+            _ if tcx.is_counted_node(t) => Some(RC_CHILD_RC),
+            TyKind::String => Some(RC_CHILD_RC),
+            TyKind::Vec(_) | TyKind::Slice(_) => Some(RC_CHILD_VEC),
+            TyKind::HashMap { .. } => Some(RC_CHILD_MAP),
+            TyKind::Adt { def, .. } if is_set_def(tcx, *def) => Some(RC_CHILD_SET),
+            TyKind::Tuple(_) | TyKind::Array { .. } | TyKind::Adt { .. } => {
+                let mut inner = Vec::new();
+                send_layout_entries(tcx, t, 0, depth + 1, &mut inner);
+                if inner.is_empty() {
+                    None
+                } else if tcx.slot_bytes(t) > 8 {
+                    Some(RC_CHILD_RC)
+                } else {
+                    // A one-word aggregate is its one word, stored in place.
+                    inner
+                        .first()
+                        .map(|entry| entry >> gossamer_abi::rc::RC_CHILD_KIND_SHIFT)
+                }
+            }
+            _ if tcx.is_rc_managed(t) => Some(RC_CHILD_RC),
+            _ => None,
+        }
+    };
+    let mut kinds = payloads
+        .iter()
+        .filter(|t| !matches!(tcx.kind_of(**t), TyKind::Unit))
+        .map(|t| kind_of(*t));
+    let first = kinds.next()??;
+    kinds.all(|kind| kind == Some(first)).then_some(first)
 }
 
 /// Child-word entries naming every counted word of the by-value aggregate `ty`
@@ -114,38 +194,8 @@ pub(super) fn send_layout_entries(
             // An `Option` / `Result` holds its payload in the word after the
             // discriminant; a `None` payload word is zero, which the walk
             // skips, and a scalar payload is never a counted kind.
-            TyKind::Adt { def, substs } if def.local == u32::MAX || def.local == u32::MAX - 1 => {
-                let payload_kind = substs.types().iter().find_map(|t| match tcx.kind_of(*t) {
-                    _ if tcx.is_weak_ty(*t) => Some(gossamer_abi::rc::RC_CHILD_WEAK),
-                    _ if tcx.is_counted_node(*t) => Some(RC_CHILD_RC),
-                    TyKind::String => Some(RC_CHILD_RC),
-                    TyKind::Vec(_) | TyKind::Slice(_) => Some(RC_CHILD_VEC),
-                    _ => None,
-                });
-                let uniform = substs.types().iter().all(|t| {
-                    tcx.is_counted_node(*t)
-                        || tcx.is_weak_ty(*t)
-                        || matches!(
-                            tcx.kind_of(*t),
-                            TyKind::String | TyKind::Vec(_) | TyKind::Slice(_) | TyKind::Unit
-                        )
-                });
-                if let Some(kind) = payload_kind
-                    && uniform
-                    && substs
-                        .types()
-                        .iter()
-                        .filter(|t| !matches!(tcx.kind_of(**t), TyKind::Unit))
-                        .all(|t| {
-                            let same = match tcx.kind_of(*t) {
-                                _ if tcx.is_weak_ty(*t) => gossamer_abi::rc::RC_CHILD_WEAK,
-                                _ if tcx.is_counted_node(*t) => RC_CHILD_RC,
-                                TyKind::String => RC_CHILD_RC,
-                                _ => RC_CHILD_VEC,
-                            };
-                            same == kind
-                        })
-                {
+            TyKind::Adt { def, substs } if is_carrier_def(def) => {
+                if let Some(kind) = carrier_payload_kind(tcx, &substs.types(), depth) {
                     out.push(entry(kind, word + 1));
                 }
             }
@@ -352,6 +402,13 @@ pub(crate) fn record_channel_elem_kind(body: &mut Body, tcx: &mut gossamer_types
     }
 }
 
+/// Combinators whose answer is one of their carrier arguments whole, or
+/// `None`: `a.or(b)` and `a.filter(f)`. The argument not answered still holds
+/// a payload someone has to give back.
+fn answers_argument_or_none(name: &str) -> bool {
+    matches!(name, "gos_rt_option_or" | "gos_rt_option_filter")
+}
+
 /// Gives back the `String` / `Vec` payload of every carrier local the frame
 /// owns, on every path.
 ///
@@ -401,12 +458,7 @@ pub(crate) fn own_carrier_payloads(
     // whose payload the helper does not own. `None` when neither arm is one.
     let payload_kind = |ty: gossamer_types::Ty| -> Option<(i64, i64)> {
         let arm = |payload: Option<&gossamer_types::Ty>| {
-            payload.map_or(0, |t| {
-                counted_payload_kind(tcx, *t)
-                    .map(i64::from)
-                    .or_else(|| table_payload_kind(tcx, *t))
-                    .unwrap_or(0)
-            })
+            payload.map_or(0, |t| held_payload_kind(tcx, *t).map_or(0, i64::from))
         };
         match tcx.kind_of(ty) {
             TyKind::Adt { def, substs } if def.local == u32::MAX || def.local == u32::MAX - 1 => {
@@ -465,10 +517,8 @@ pub(crate) fn own_carrier_payloads(
         return;
     }
     let is_carrier = |local: usize| local < n_locals && kinds[local].is_some();
-    // A table is not counted, so a carrier holding one either owns it outright
-    // or not at all: it is owned only when a call answered it fresh, and it
-    // leaves the frame only through a mention that moves the whole payload.
-    // Every site that would share the payload instead withdraws the carrier.
+    // A call that is not known to answer a fresh table may lend one a container
+    // keeps, so only a known one makes its carrier an owner.
     let holds_table = |local: usize| {
         local < n_locals
             && kinds[local].is_some_and(|(ok, err)| is_table_kind(ok) || is_table_kind(err))
@@ -505,7 +555,9 @@ pub(crate) fn own_carrier_payloads(
         } = &block.terminator
             && destination.projection.is_empty()
             && (destination.local.0 as usize) < n_locals
-            && (answers_borrowed_element(name) || returns_borrowed_pointer(name))
+            && (answers_borrowed_element(name)
+                || returns_borrowed_pointer(name)
+                || (lends_table_values(name) && holds_table(destination.local.0 as usize)))
         {
             borrowed_answer[destination.local.0 as usize] = true;
         }
@@ -687,6 +739,9 @@ pub(crate) fn own_carrier_payloads(
     // share of the carrier's payload.
     let mut aggregate_shares: Vec<(usize, usize, usize)> = Vec::new();
     let mut withdrawn = vec![false; n_locals];
+    // `(carrier, block, stmt)`: stores and returns whose source keeps the
+    // share it holds, so the copy takes one.
+    let mut shared_copies: Vec<(usize, usize, usize)> = Vec::new();
     let mut copies: Vec<(usize, usize)> = Vec::new();
     let mut consumes: Vec<(usize, Site)> = Vec::new();
     // Mentions that hand a lent parameter on, each taking a share first.
@@ -727,8 +782,9 @@ pub(crate) fn own_carrier_payloads(
             if is_carrier(dest) {
                 if place.projection.is_empty() {
                     let owned_def = match rvalue {
-                        // A carrier copied out of an aggregate's field, or
-                        // read through a reference, leaves that place holding
+                        // A carrier copied out of an aggregate's field or an
+                        // array's element, or read through a reference, leaves
+                        // that place holding
                         // its share, so the binding takes one of its own and
                         // gives it back like any owner.
                         Rvalue::Use(Operand::Copy(src))
@@ -738,6 +794,7 @@ pub(crate) fn own_carrier_payloads(
                                     matches!(
                                         p,
                                         crate::ir::Projection::Field(_)
+                                            | crate::ir::Projection::Index(_)
                                             | crate::ir::Projection::Deref
                                     )
                                 }) =>
@@ -796,9 +853,7 @@ pub(crate) fn own_carrier_payloads(
                     {
                         views.push((dest, Site::Stmt(bi, si)));
                     }
-                    let bare_copy = matches!(rvalue,
-                        Rvalue::Use(Operand::Copy(src)) if src.projection.is_empty());
-                    if owned_def && (bare_copy || !holds_table(dest)) {
+                    if owned_def {
                         redefinitions.push((dest, bi, Some(si)));
                     } else {
                         withdrawn[dest] = true;
@@ -812,6 +867,14 @@ pub(crate) fn own_carrier_payloads(
                     if src.projection.is_empty() && is_carrier(src.local.0 as usize) =>
                 {
                     let s = src.local.0 as usize;
+                    // An element answered out of a container that the frame
+                    // frees takes a share of its own for the caller.
+                    if place.local == Local::RETURN
+                        && place.projection.is_empty()
+                        && reads_borrowed(s)
+                    {
+                        shared_copies.push((s, bi, si));
+                    }
                     if lent_param(s) {
                         escapes.push((s, Site::Stmt(bi, si)));
                     } else {
@@ -826,6 +889,12 @@ pub(crate) fn own_carrier_payloads(
                         consumes.push((s, Site::Stmt(bi, si)));
                     }
                 }
+                // A release marker stands for the releases the body gives its
+                // local, placed later (`release_scope_bound_bindings`): it
+                // hands the payload to nothing, so the carrier keeps owning it.
+                Rvalue::CallIntrinsic { name, .. }
+                    if *name == crate::lower::RELEASE_TEMP_MARKER
+                        || *name == crate::lower::RELEASE_BINDING_MARKER => {}
                 Rvalue::CallIntrinsic { name, args } => {
                     let mut locals = Vec::new();
                     for (idx, arg) in args.iter().enumerate() {
@@ -853,18 +922,21 @@ pub(crate) fn own_carrier_payloads(
                         // The release pass takes no share out of the extraction
                         // of an aliased carrier or of a parameter, so the carrier
                         // keeps its own.
-                        // A table read out of its carrier is always handed
-                        // over whole: the binding owns it (see
-                        // `insert_drops_at_returns`), so the carrier must not.
-                        let moves_table = *name == "gos_rt_result_payload"
+                        // A table read out of its carrier takes a share of its
+                        // own (`share_extracted_tables`), so the carrier keeps
+                        // the one it has.
+                        if idx == 0
+                            && *name == "gos_rt_result_payload"
                             && place.projection.is_empty()
-                            && table_payload_kind(tcx, body.locals[dest].ty).is_some();
+                            && table_payload_kind(tcx, body.locals[dest].ty).is_some()
+                        {
+                            continue;
+                        }
                         // A binding whose type holds a cleanup lives to the end
                         // of its block, so its payload's binding takes a share
                         // of its own and the carrier keeps the one it has.
                         if idx == 0
                             && *name == "gos_rt_result_payload"
-                            && !moves_table
                             && matches!(arg, Operand::Copy(p)
                                 if p.projection.is_empty()
                                     && (p.local.0 as usize) < n_locals
@@ -874,17 +946,6 @@ pub(crate) fn own_carrier_payloads(
                                         || is_param(p.local.0 as usize)
                                         || scope_bound_bindings[p.local.0 as usize]))
                         {
-                            continue;
-                        }
-                        // Any other runtime entry could keep or free the table
-                        // a carrier holds, so the carrier is left alone.
-                        if let Operand::Copy(p) = arg
-                            && p.projection.is_empty()
-                            && holds_table(p.local.0 as usize)
-                            && !(idx == 0
-                                && (*name == "gos_rt_result_payload" || queries_arm(name)))
-                        {
-                            withdrawn[p.local.0 as usize] = true;
                             continue;
                         }
                         mentions_of(arg, &mut locals);
@@ -997,31 +1058,13 @@ pub(crate) fn own_carrier_payloads(
                                     .is_some()
                                     || tcx.aggr_copy_meta(ty).is_some()
                             });
-                    // A table carrier is lent to a callee that only reads it,
-                    // handed over by an unwrap that answers the payload whole,
-                    // and withdrawn from any other runtime entry, which could
-                    // keep or free the table.
-                    // A push onto a heap vec clones the element's table in,
-                    // so the carrier keeps the one it holds; a region vec
-                    // owns no children and takes nothing of its own.
-                    let push_copies_table = name.starts_with("gos_rt_vec_push")
-                        && idx == 1
-                        && matches!(args.first(), Some(Operand::Copy(v))
-                            if v.projection.is_empty()
-                                && (v.local.0 as usize) < n_locals
-                                && !body.locals[v.local.0 as usize].region);
-                    if holds_table(l)
-                        && !gossamer_callee
-                        && !renders_args(name)
-                        && !(idx == 0 && queries_arm(name))
-                        && !reads_table_carrier(name)
-                        && !push_copies_table
+                    // An unwrapped table takes a share of its own, as above.
+                    if idx == 0
+                        && moves_table_carrier(name)
+                        && destination.projection.is_empty()
+                        && dest < n_locals
+                        && table_payload_kind(tcx, body.locals[dest].ty).is_some()
                     {
-                        if (moves_table_carrier(name) || passes_table_through(name)) && idx == 0 {
-                            consumed_here.push(l);
-                        } else {
-                            withdrawn[l] = true;
-                        }
                         continue;
                     }
                     // A boxed-carrier reader answers words the box still owns
@@ -1037,6 +1080,7 @@ pub(crate) fn own_carrier_payloads(
                         || map_copies_value
                         || reads_boxed_carrier(name)
                         || gossamer_callee
+                        || answers_argument_or_none(name)
                     {
                         continue;
                     }
@@ -1074,6 +1118,15 @@ pub(crate) fn own_carrier_payloads(
                         withdrawn[dest] = true;
                     }
                 }
+                // The arguments keep what they hold, so the answer takes a
+                // share of its own.
+                if answers_argument_or_none(name)
+                    && is_carrier(dest)
+                    && destination.projection.is_empty()
+                    && target.is_some()
+                {
+                    views.push((dest, Site::Call(bi)));
+                }
                 if is_carrier(dest) {
                     // A carrier read out of a container slot borrows the
                     // payload the container still owns, and a table carrier
@@ -1082,9 +1135,11 @@ pub(crate) fn own_carrier_payloads(
                         && target.is_some()
                         && !answers_borrowed_element(name)
                         && !returns_borrowed_pointer(name)
+                        && name != "gos_load"
                         && (!holds_table(dest)
                             || answers_owned_table_carrier(callee, user_fn_names)
-                            || passes_table_through(name))
+                            || name.starts_with("gos_rt_result_")
+                            || name.starts_with("gos_rt_option_"))
                     {
                         // The answer holds the argument's table, so the two
                         // share whatever the walk decides for either.
@@ -1174,7 +1229,7 @@ pub(crate) fn own_carrier_payloads(
     let mut handed_shares: Vec<(usize, usize, Option<usize>)> = Vec::new();
     for &(local, site) in &consumes {
         let last_use = match site {
-            Site::Stmt(bi, si) => copy_is_last_use(body, (bi, si), Local(local as u32)),
+            Site::Stmt(bi, si) => consume_is_last_use(body, (bi, si), Local(local as u32)),
             Site::Call(bi) => {
                 let single_entry = match &body.blocks[bi].terminator {
                     Terminator::Call {
@@ -1240,14 +1295,38 @@ pub(crate) fn own_carrier_payloads(
                 && place.projection.iter().all(|p| matches!(p, crate::ir::Projection::Field(_)))
                 && src.projection.is_empty()
                 && src.local.0 as usize == local));
-        if field_store && !holds_table(local) {
+        if field_store {
+            continue;
+        }
+        // An enum node or a sequence element holds its payload's share beside
+        // a carrier read again later, so the store takes one for it.
+        let keeps_beside = |stmt: &Statement| match &stmt.kind {
+            StatementKind::Assign {
+                rvalue:
+                    Rvalue::CallIntrinsic {
+                        name: "gos_store_i128",
+                        ..
+                    },
+                ..
+            } => true,
+            StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Copy(_)),
+            } => {
+                matches!(
+                    place.projection.last(),
+                    Some(crate::ir::Projection::Index(_))
+                ) && !reads_borrowed(local)
+            }
+            _ => false,
+        };
+        if let Site::Stmt(bi, si) = site
+            && keeps_beside(&body.blocks[bi].stmts[si])
+        {
+            shared_copies.push((local, bi, si));
             continue;
         }
         match shared_copy {
-            Some(dest) if holds_table(local) => {
-                withdrawn[local] = true;
-                withdrawn[dest] = true;
-            }
             Some(dest) => {
                 views.push((dest, site));
                 copies.retain(|&pair| pair != (dest, local));
@@ -1259,30 +1338,6 @@ pub(crate) fn own_carrier_payloads(
         }
     }
     consumes = kept_consumes;
-    // A table cannot be shared, so a table carrier on any site that takes a
-    // share of its payload is left to whatever holds the table now.
-    for &(local, _) in views.iter().chain(&escapes) {
-        if holds_table(local) {
-            withdrawn[local] = true;
-        }
-    }
-    for &(local, _, _) in &aggregate_shares {
-        if holds_table(local) {
-            withdrawn[local] = true;
-        }
-    }
-    for &(local, _, _) in &handed_shares {
-        if holds_table(local) {
-            withdrawn[local] = true;
-        }
-    }
-    for local in (0..n_locals).filter(|&l| is_param(l) && holds_table(l)) {
-        withdrawn[local] = true;
-    }
-    views.retain(|&(local, _)| !holds_table(local));
-    escapes.retain(|&(local, _)| !holds_table(local));
-    aggregate_shares.retain(|&(local, _, _)| !holds_table(local));
-    handed_shares.retain(|&(local, _, _)| !holds_table(local));
     // Two carriers that exchange a value share its fate.
     loop {
         let mut changed = false;
@@ -1307,7 +1362,7 @@ pub(crate) fn own_carrier_payloads(
                 if place.projection.as_slice() == [crate::ir::Projection::Deref])
         }) || block.stmts.iter().any(|stmt| {
             matches!(&stmt.kind, StatementKind::Assign { place, .. }
-                if matches!(place.projection.as_slice(), [crate::ir::Projection::Index(_)]))
+                if matches!(place.projection.last(), Some(crate::ir::Projection::Index(_))))
         }) || matches!(&block.terminator, Terminator::Call {
             callee: Operand::Const(ConstValue::Str(name)), ..
         } if name == "gos_rt_vec_set_i128")
@@ -1317,6 +1372,7 @@ pub(crate) fn own_carrier_payloads(
         && views.is_empty()
         && escapes.is_empty()
         && handed_shares.is_empty()
+        && shared_copies.is_empty()
         && !replaces_slot
     {
         return;
@@ -1393,6 +1449,11 @@ pub(crate) fn own_carrier_payloads(
     let mut inserts: Vec<(usize, usize, u8, Statement)> = Vec::new();
     // The aggregate's field walk gives back both arms' payloads, so the share
     // it takes covers both arms too.
+    for &(local, bi, si) in &shared_copies {
+        let sink = new_local(body);
+        let span = body.blocks[bi].span;
+        inserts.push((bi, si + 1, RETAIN, retain_stmt(sink, local, span)));
+    }
     for &(local, bi, si) in &aggregate_shares {
         let sink = new_local(body);
         let span = body.blocks[bi].span;
@@ -1402,7 +1463,16 @@ pub(crate) fn own_carrier_payloads(
     // counted payload goes back first; the stored value's share is handed
     // over with it.
     let mut deref_stores: Vec<(usize, usize, Local, (i64, i64))> = Vec::new();
-    let mut element_stores: Vec<(usize, Place, (i64, i64))> = Vec::new();
+    // A store into an element of a vector of carriers: its block, the
+    // element, the payload kinds of its arms, and the local stored when that
+    // is a view of a container's element.
+    struct ElementStore {
+        block: usize,
+        slot: Place,
+        kinds: (i64, i64),
+        view: Option<usize>,
+    }
+    let mut element_stores: Vec<ElementStore> = Vec::new();
     for (bi, block) in body.blocks.iter().enumerate() {
         for (si, stmt) in block.stmts.iter().enumerate() {
             if let StatementKind::Assign {
@@ -1414,8 +1484,6 @@ pub(crate) fn own_carrier_payloads(
                 && let gossamer_types::TyKind::Ref { inner, .. } =
                     tcx.kind_of(body.locals[place.local.0 as usize].ty)
                 && let Some((ok, err)) = payload_kind(*inner)
-                && !is_table_kind(ok)
-                && !is_table_kind(err)
             {
                 deref_stores.push((bi, si, place.local, (ok, err)));
             }
@@ -1430,26 +1498,50 @@ pub(crate) fn own_carrier_payloads(
             ..
         } = &block.terminator
             && name == "gos_rt_vec_set_i128"
-            && let [Operand::Copy(vec), Operand::Copy(index), _] = args.as_slice()
+            && let [Operand::Copy(vec), Operand::Copy(index), stored] = args.as_slice()
             && vec.projection.is_empty()
             && index.projection.is_empty()
             && (vec.local.0 as usize) < n_locals
             && let gossamer_types::TyKind::Vec(elem) | gossamer_types::TyKind::Slice(elem) =
                 tcx.kind_of(body.locals[vec.local.0 as usize].ty)
             && let Some((ok, err)) = payload_kind(*elem)
-            && !is_table_kind(ok)
-            && !is_table_kind(err)
         {
             let slot = Place {
                 local: vec.local,
                 projection: vec![crate::ir::Projection::Index(index.local)].into(),
             };
-            element_stores.push((bi, slot, (ok, err)));
+            // An element read out of a container (`v[0] = v[1]`) is still the
+            // container's, so the new place takes a share of its own.
+            let view = match stored {
+                Operand::Copy(p)
+                    if p.projection.is_empty() && reads_borrowed(p.local.0 as usize) =>
+                {
+                    Some(p.local.0 as usize)
+                }
+                _ => None,
+            };
+            element_stores.push(ElementStore {
+                block: bi,
+                slot,
+                kinds: (ok, err),
+                view,
+            });
         }
     }
     // Each element store is its block's call, so its release goes last.
-    for (bi, slot, (ok, err)) in element_stores {
+    for ElementStore {
+        block: bi,
+        slot,
+        kinds: (ok, err),
+        view,
+    } in element_stores
+    {
         let si = body.blocks[bi].stmts.len();
+        if let Some(view) = view {
+            let sink = new_local(body);
+            let span = body.blocks[bi].span;
+            inserts.push((bi, si, RETAIN, retain_stmt(sink, view, span)));
+        }
         let sink = new_local(body);
         let span = body.blocks[bi].span;
         inserts.push((
@@ -1482,16 +1574,8 @@ pub(crate) fn own_carrier_payloads(
                 place,
                 rvalue: Rvalue::Use(Operand::Copy(_)),
             } = &stmt.kind
-                && matches!(
-                    place.projection.as_slice(),
-                    [crate::ir::Projection::Index(_)]
-                )
-                && (place.local.0 as usize) < n_locals
-                && let gossamer_types::TyKind::Array { elem, .. } =
-                    tcx.kind_of(body.locals[place.local.0 as usize].ty)
-                && let Some((ok, err)) = payload_kind(*elem)
-                && !is_table_kind(ok)
-                && !is_table_kind(err)
+                && let Some(elem) = super::slots::replaced_array_element(tcx, &body.locals, place)
+                && let Some((ok, err)) = payload_kind(elem)
             {
                 array_stores.push((bi, si, place.clone(), (ok, err)));
             }

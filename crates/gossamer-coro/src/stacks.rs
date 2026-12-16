@@ -102,6 +102,62 @@ fn physical_memory_bytes() -> Option<u64> {
     None
 }
 
+/// Returns the stack pages in `[start, end)` to the system if the stack ever
+/// used them.
+///
+/// # Safety
+///
+/// The range is page aligned, not empty, inside one stack's writable mapping,
+/// and holds no live frame.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+unsafe fn release_touched(start: usize, end: usize) {
+    let page = page_size();
+    // Stacks grow one page at a time, so if the page just under `end` was never
+    // touched, none of the range was. Checking that one page is enough.
+    let mut resident = 0u8;
+    // SAFETY: the page `[end - page, end)` lies inside the mapping (the
+    // caller's contract), and `resident` holds the one byte `mincore` writes
+    // for one page.
+    let probed = unsafe {
+        libc::mincore(
+            (end - page) as *mut libc::c_void,
+            page,
+            std::ptr::from_mut(&mut resident).cast(),
+        )
+    };
+    if probed == 0 && resident & 1 == 0 {
+        return;
+    }
+    // SAFETY: the caller's contract: the range is writable stack with no live
+    // frame.
+    unsafe {
+        libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_DONTNEED);
+    }
+}
+
+/// Returns the pages of the running stack between `floor`, just above the guard
+/// page, and the current frame. `origin` is the top of the stack; a stack
+/// pointer outside `[floor, origin]` releases nothing.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[inline(never)]
+pub(crate) fn release_range_below(floor: usize, origin: usize) {
+    let sp = crate::current_stack_ptr();
+    if !(floor..=origin).contains(&sp) {
+        return;
+    }
+    let page = page_size();
+    let start = floor.div_ceil(page) * page;
+    // Keep the page under the current one, because the calls below use it for their
+    // own frames.
+    let end = (sp / page * page).saturating_sub(page);
+    if end > start {
+        // SAFETY: `floor` and `sp` bound the running stack, so the range lies
+        // inside its mapping, and it ends a page below the deepest live frame.
+        // A signal handler's frames are gone whenever this code runs.
+        unsafe { release_touched(start, end) };
+    }
+}
+
 /// A stack reserved as address space and committed as frames reach it, with
 /// an inaccessible guard page below it.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -196,27 +252,9 @@ impl GrowableStack {
         if end <= start {
             return;
         }
-        // Every frame, compiled code's included, probes the pages it spans
-        // from the top down, so a stack that reached below `end` touched the
-        // page just under it. One page's residency answers for the range.
-        let mut resident = 0u8;
-        // SAFETY: the page `[end - page, end)` lies inside this mapping, and
-        // `resident` holds the one byte `mincore` writes for one page.
-        let probed = unsafe {
-            libc::mincore(
-                (end - page) as *mut libc::c_void,
-                page,
-                std::ptr::from_mut(&mut resident).cast(),
-            )
-        };
-        if probed == 0 && resident & 1 == 0 {
-            return;
-        }
         // SAFETY: `[start, end)` lies inside this stack's writable mapping,
         // and no frame is live there: the stack is idle.
-        unsafe {
-            libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_DONTNEED);
-        }
+        unsafe { release_touched(start, end) };
     }
 }
 

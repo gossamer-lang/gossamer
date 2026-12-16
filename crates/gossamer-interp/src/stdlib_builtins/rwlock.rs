@@ -9,7 +9,7 @@
     clippy::needless_pass_by_value
 )]
 //! `std::sync::RwLock` builtins for the bytecode VM - a reader-writer
-//! lock guarding a single `i64`. The handle is a struct whose one field
+//! lock guarding one value of any type. The handle is a struct whose one field
 //! holds the lock's state, shared by every copy of the handle and freed
 //! with the last one, so a handle minted on one goroutine worker thread
 //! reaches the same lock on another.
@@ -28,19 +28,17 @@ use std::sync::Arc;
 use crate::builtins::{BuiltinFnPub, value_to_int};
 use crate::value::{NativeDispatch, RuntimeResult, Value};
 
-/// A reader-writer lock over one `i64`. A waiting goroutine is counted
+/// A reader-writer lock over one value. A waiting goroutine is counted
 /// among the program's waiters, so a lock nothing left can release is
 /// reported as a deadlock, and the lock is held as a flag rather than an
 /// OS guard, so a callback run under it may block or panic.
-#[derive(Default)]
 struct Lock {
     state: parking_lot::Mutex<RwState>,
     released: parking_lot::Condvar,
 }
 
-#[derive(Default)]
 struct RwState {
-    value: i64,
+    value: Value,
     readers: usize,
     writer: bool,
     /// Acquirers waiting for the lock.
@@ -75,14 +73,25 @@ impl Drop for Held<'_> {
 }
 
 impl Lock {
-    fn new(value: i64) -> Self {
+    fn new(value: Value) -> Self {
         Self {
             state: parking_lot::Mutex::new(RwState {
                 value,
-                ..RwState::default()
+                readers: 0,
+                writer: false,
+                waiting: 0,
+                ready: false,
             }),
             released: parking_lot::Condvar::new(),
         }
+    }
+
+    /// Releases access an earlier `acquire` took and did not release.
+    fn release(&self, exclusive: bool) {
+        drop(Held {
+            lock: self,
+            exclusive,
+        });
     }
 
     /// Takes the lock for shared or exclusive access, waiting until it is
@@ -143,6 +152,28 @@ pub(crate) fn install_rwlock(globals: &mut Vec<(&'static str, Value)>) {
         ("RwLock::read", builtin_rwlock_get),
         ("sync::RwLock::write", builtin_rwlock_set),
         ("RwLock::write", builtin_rwlock_set),
+        ("__gos_rwlock_box_new", builtin_rwlock_new),
+        ("__gos_rwlock_box_get", builtin_rwlock_get),
+        ("__gos_rwlock_box_set", builtin_rwlock_set),
+        ("__gos_rwlock_box_read_lock", builtin_rwlock_box_read_lock),
+        (
+            "__gos_rwlock_box_read_unlock",
+            builtin_rwlock_box_read_unlock,
+        ),
+        ("__gos_rwlock_box_write_lock", builtin_rwlock_box_write_lock),
+        (
+            "__gos_rwlock_box_store_unlock",
+            builtin_rwlock_box_store_unlock,
+        ),
+        (
+            "__gos_rwlock_box_write_unlock",
+            builtin_rwlock_box_write_unlock,
+        ),
+        // The VM's lock hands out a copy, so the box the call wrote is stored.
+        (
+            "__gos_rwlock_box_commit_unlock",
+            builtin_rwlock_box_store_unlock,
+        ),
     ];
     for (name, call) in plain {
         globals.push((*name, crate::builtins::builtin_pub(name, *call)));
@@ -173,30 +204,73 @@ fn lock_of(value: &Value) -> Option<Arc<Lock>> {
 }
 
 pub(crate) fn builtin_rwlock_new(args: &[Value]) -> RuntimeResult<Value> {
-    let init = args.first().and_then(value_to_int).unwrap_or(0);
+    let init = args.first().cloned().unwrap_or(Value::Int(0));
     Ok(lock_handle(Lock::new(init)))
 }
 
 pub(crate) fn builtin_rwlock_get(args: &[Value]) -> RuntimeResult<Value> {
-    let v = args
-        .first()
-        .and_then(lock_of)
-        .map(|lock| {
-            let held = lock.acquire(false).ok_or_else(blocked)?;
-            let value = lock.state.lock().value;
-            drop(held);
-            Ok::<i64, crate::value::RuntimeError>(value)
-        })
-        .transpose()?
-        .unwrap_or(0);
-    Ok(Value::Int(v))
+    let Some(lock) = args.first().and_then(lock_of) else {
+        return Ok(Value::Int(0));
+    };
+    let held = lock.acquire(false).ok_or_else(blocked)?;
+    let value = lock.state.lock().value.clone();
+    drop(held);
+    Ok(value)
 }
 
 pub(crate) fn builtin_rwlock_set(args: &[Value]) -> RuntimeResult<Value> {
-    let val = args.get(1).and_then(value_to_int).unwrap_or(0);
+    let value = args.get(1).cloned().unwrap_or(Value::Int(0));
     if let Some(lock) = args.first().and_then(lock_of) {
         let _held = lock.acquire(true).ok_or_else(blocked)?;
-        lock.state.lock().value = val;
+        lock.state.lock().value = value;
+    }
+    Ok(Value::Unit)
+}
+
+/// Takes the shared lock and returns the value; `read_unlock` releases it.
+fn builtin_rwlock_box_read_lock(args: &[Value]) -> RuntimeResult<Value> {
+    lock_and_read(args, false)
+}
+
+/// Takes the exclusive lock and returns the value; `store_unlock` or
+/// `write_unlock` releases it.
+fn builtin_rwlock_box_write_lock(args: &[Value]) -> RuntimeResult<Value> {
+    lock_and_read(args, true)
+}
+
+fn lock_and_read(args: &[Value], exclusive: bool) -> RuntimeResult<Value> {
+    let Some(lock) = args.first().and_then(lock_of) else {
+        return Ok(Value::Unit);
+    };
+    std::mem::forget(lock.acquire(exclusive).ok_or_else(blocked)?);
+    let state = lock.state.lock();
+    // A write works on a copy of its own, which the unlock stores; a panic
+    // before then leaves the lock's value as it was.
+    if exclusive {
+        Ok(crate::vm::run::map_like_deep_clone(&state.value))
+    } else {
+        Ok(state.value.clone())
+    }
+}
+
+fn builtin_rwlock_box_read_unlock(args: &[Value]) -> RuntimeResult<Value> {
+    if let Some(lock) = args.first().and_then(lock_of) {
+        lock.release(false);
+    }
+    Ok(Value::Unit)
+}
+
+fn builtin_rwlock_box_store_unlock(args: &[Value]) -> RuntimeResult<Value> {
+    if let (Some(lock), Some(value)) = (args.first().and_then(lock_of), args.get(1)) {
+        lock.state.lock().value = value.clone();
+        lock.release(true);
+    }
+    Ok(Value::Unit)
+}
+
+fn builtin_rwlock_box_write_unlock(args: &[Value]) -> RuntimeResult<Value> {
+    if let Some(lock) = args.first().and_then(lock_of) {
+        lock.release(true);
     }
     Ok(Value::Unit)
 }
@@ -213,9 +287,9 @@ pub(crate) fn native_rwlock_with_read(
     };
     let value = {
         let _held = arc.acquire(false).ok_or_else(blocked)?;
-        arc.state.lock().value
+        arc.state.lock().value.clone()
     };
-    dispatch.call_value(&f, vec![Value::Int(value)])
+    dispatch.call_value(&f, vec![value])
 }
 
 pub(crate) fn native_rwlock_with_write(
@@ -229,11 +303,10 @@ pub(crate) fn native_rwlock_with_write(
         return Ok(Value::Int(0));
     };
     let _held = arc.acquire(true).ok_or_else(blocked)?;
-    let current = arc.state.lock().value;
-    let result = dispatch.call_value(&f, vec![Value::Int(current)])?;
-    let next = value_to_int(&result).unwrap_or(current);
-    arc.state.lock().value = next;
-    Ok(Value::Int(next))
+    let current = arc.state.lock().value.clone();
+    let next = dispatch.call_value(&f, vec![current])?;
+    arc.state.lock().value = next.clone();
+    Ok(next)
 }
 
 #[cfg(test)]
@@ -245,7 +318,7 @@ mod tests {
         let handle = builtin_rwlock_new(&[Value::Int(7)]).expect("RwLock::new");
         let copy = handle.clone();
         let lock = lock_of(&handle).expect("a lock handle");
-        assert_eq!(lock.state.lock().value, 7);
+        assert!(matches!(lock.state.lock().value, Value::Int(7)));
         drop(handle);
         drop(copy);
         assert_eq!(

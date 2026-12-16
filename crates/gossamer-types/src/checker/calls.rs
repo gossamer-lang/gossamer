@@ -944,6 +944,25 @@ impl TypeChecker<'_> {
         // rather than a module member, so it has no catalogue row; pin
         // its `Result` here or `?` sees an unresolved variable.
         if module == ["String"] && last == "from_utf8" {
+            // Any sequence of bytes will do. Anything else, a `String` above
+            // all, is not one and would be read as if it were.
+            if let (Some(&given), Some(arg)) = (arg_tys.first(), args.first()) {
+                let mut bytes = self.infer.resolve(self.tcx, given);
+                while let TyKind::Ref { inner, .. } = self.tcx.kind_of(bytes) {
+                    bytes = self.infer.resolve(self.tcx, *inner);
+                }
+                let byte = self.tcx.int_ty(IntTy::U8);
+                match self.tcx.kind_of(bytes) {
+                    TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. } => {
+                        self.unify(byte, *elem, arg.span);
+                    }
+                    TyKind::Error => {}
+                    _ => {
+                        let expected = self.tcx.intern(TyKind::Vec(byte));
+                        self.unify(expected, bytes, arg.span);
+                    }
+                }
+            }
             let string_ty = self.tcx.string_ty();
             let err = self.tcx.dyn_error_ty();
             return Some(self.result_adt_ty(string_ty, err));

@@ -107,13 +107,8 @@ fn subst_projection(
     subst_tys: &[Option<Ty>],
 ) -> Ty {
     let base = subst_param_ty(tcx, base, subst_tys);
-    let owner = if tcx.ty_contains_param(base) {
-        None
-    } else {
-        crate::printer::impl_owner_name(tcx, base)
-    };
-    if let Some(owner) = owner
-        && let Some(resolved) = tcx.impl_assoc_type(&owner, &name, base)
+    if !tcx.ty_contains_param(base)
+        && let Some(resolved) = tcx.impl_assoc_type(&name, base)
     {
         return resolved;
     }

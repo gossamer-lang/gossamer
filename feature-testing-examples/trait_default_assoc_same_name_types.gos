@@ -1,0 +1,47 @@
+// A trait default method written against `Self::Item` reads the associated
+// type of the impl it was copied into, also when another module declares a
+// type of the same name implementing the same trait.
+
+trait Store {
+    type Item
+
+    fn make(&self) -> Self::Item
+    fn describe(&self, item: Self::Item) -> String {
+        f"{item}"
+    }
+}
+
+mod alpha {
+    pub struct Item {
+        pub n: i64
+    }
+
+    pub struct Driver {}
+
+    impl super::Store for Driver {
+        type Item = Item
+
+        fn make(&self) -> Item { Item { n: 1 } }
+    }
+}
+
+mod beta {
+    pub struct Item {
+        pub label: String
+    }
+
+    pub struct Driver {}
+
+    impl super::Store for Driver {
+        type Item = Item
+
+        fn make(&self) -> Item { Item { label: "b" } }
+    }
+}
+
+fn main() {
+    let a = alpha::Driver {}
+    let b = beta::Driver {}
+    println(a.describe(a.make()))
+    println(b.describe(b.make()))
+}

@@ -173,29 +173,6 @@ pub unsafe extern "C" fn gos_rt_bheap_field_release(slot: *mut *mut GosVec) {
     });
 }
 
-/// A word-wide copy of `v`'s elements, the layout the scalar heaps sift over.
-/// A byte-packed `Vec<u8>` or `Vec<bool>` widens each element to a word.
-///
-/// # Safety
-/// `v` is null or a live `GosVec`.
-unsafe fn heap_words_from(v: *mut GosVec) -> *mut GosVec {
-    // SAFETY: this `unsafe fn`'s caller passes `v` null or a live `Vec`.
-    let Some(src) = (unsafe { crate::c_abi::vec::VecView::of(v) }) else {
-        return gos_rt_vec_new(8);
-    };
-    if src.width() == 8 {
-        // SAFETY: `v` is non-null here and live (this `unsafe fn`'s contract).
-        return unsafe { gos_rt_vec_clone(v) };
-    }
-    let out = crate::c_abi::vec::gos_rt_vec_with_capacity(8, src.header().len.max(0));
-    for word in src.words() {
-        // SAFETY: `out` is the fresh word vec made above, or null, which `gos_rt_vec_push_i64`
-        // accepts.
-        unsafe { crate::c_abi::vec::gos_rt_vec_push_i64(out, word) };
-    }
-    out
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_bheap_max_new_i64() -> *mut GosVec {
     ffi_entry!({ gos_rt_vec_new(8) })
@@ -205,8 +182,8 @@ pub unsafe extern "C" fn gos_rt_bheap_max_new_i64() -> *mut GosVec {
 pub unsafe extern "C" fn gos_rt_bheap_max_from_vec_i64(v: *mut GosVec) -> *mut GosVec {
     ffi_entry!({
         // SAFETY: `v` is this shim's argument, null or live for the call (C-ABI contract).
-        let heap = unsafe { heap_words_from(v) };
-        // SAFETY: `heap` is the fresh word vec `heap_words_from` made.
+        let heap = unsafe { crate::c_abi::vec::vec_word_copy(v) };
+        // SAFETY: `heap` is the fresh word vec `vec_word_copy` made.
         let vec = unsafe { &*heap };
         let len = vec.len as usize;
         if len > 1 {
@@ -298,8 +275,8 @@ pub unsafe extern "C" fn gos_rt_bheap_min_new_i64() -> *mut GosVec {
 pub unsafe extern "C" fn gos_rt_bheap_min_from_vec_i64(v: *mut GosVec) -> *mut GosVec {
     ffi_entry!({
         // SAFETY: `v` is this shim's argument, null or live for the call (C-ABI contract).
-        let heap = unsafe { heap_words_from(v) };
-        // SAFETY: `heap` is the fresh word vec `heap_words_from` made.
+        let heap = unsafe { crate::c_abi::vec::vec_word_copy(v) };
+        // SAFETY: `heap` is the fresh word vec `vec_word_copy` made.
         let vec = unsafe { &*heap };
         let len = vec.len as usize;
         if len > 1 {

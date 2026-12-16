@@ -1355,7 +1355,9 @@ impl Vm {
                             Op::ClearRegs { start, count } => {
                                 let from = start as usize;
                                 let to = from + count as usize;
-                                for slot in &mut registers[from..to] {
+                                // Newest first, as a statement's temporaries
+                                // are given back.
+                                for slot in registers[from..to].iter_mut().rev() {
                                     *slot = Value::Void;
                                 }
                             }
@@ -5750,7 +5752,7 @@ pub(super) fn index_set_value(b: &mut Value, raw: i64, new_value: Value) -> Runt
 pub(super) fn vec_resize_value(recv: &mut Value, new_len: usize, fill: Value) -> RuntimeResult<()> {
     match (&mut *recv, &fill) {
         (Value::Array(items), _) if !items.is_empty() => {
-            Arc::make_mut(items).resize(new_len, fill);
+            Arc::make_mut(items).resize_with(new_len, || map_like_deep_clone(&fill));
             return Ok(());
         }
         (Value::IntArray(data), Value::Int(n)) => {

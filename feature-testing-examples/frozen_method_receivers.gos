@@ -1,0 +1,63 @@
+// A `&self` method called on a `Frozen` value reads the shared value where it
+// lies, and what the method answers is a value of its own: a field it copies
+// out outlives the call and every other holder.
+
+use std::sync
+
+struct Inner {
+    idle: sync::Pool<i64>
+    tag: Vec<String>
+    n: i64
+}
+
+impl Inner {
+    fn touch(&self) -> i64 { self.n + self.tag.len() }
+
+    fn first_tag(&self) -> String { self.tag[0] }
+}
+
+struct Site {
+    name: String
+    pool: Option<Inner>
+    plain: Inner
+}
+
+impl Site {
+    fn via_field(&self) -> i64 { self.plain.touch() }
+
+    fn via_match(&self) -> i64 {
+        match self.pool {
+            Some(p) => p.touch()
+            None => 0
+        }
+    }
+
+    fn tags(&self) -> Vec<String> { self.plain.tag }
+
+    fn label(&self) -> String { f"{self.name}:{self.plain.first_tag()}" }
+}
+
+fn reads(site: Frozen<Site>, k: i64) -> i64 {
+    let mut acc = 0
+    for _ in 0..k {
+        acc += site.via_field() + site.via_match()
+    }
+    acc
+}
+
+fn main() {
+    let mk = |t: String| Inner { idle: sync::Pool::new(), tag: #[t, "b"], n: 1 }
+    let site = Frozen::new(Site { name: "s", pool: Some(mk("p")), plain: mk("a") })
+    let mut kept = site.tags()
+    kept.push("c")
+    let label = site.label()
+    let mut hs = #[]
+    for _ in 0..4 {
+        hs.push(spawn(|| reads(site, 10_000)))
+    }
+    let mut total = 0
+    for h in hs {
+        total += h.join().unwrap_or(-1)
+    }
+    println(f"{total} {kept} {site.tags()} {label}")
+}

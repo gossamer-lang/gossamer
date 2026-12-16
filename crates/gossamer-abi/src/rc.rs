@@ -157,10 +157,17 @@ pub const RC_CHILD_WEAK_ERR: i64 = 18;
 /// Child entry naming an owned JSON handle. A copied field clones the handle
 /// onto the same document, and release drops that independent handle.
 pub const RC_CHILD_JSON: i64 = 19;
+/// Child kind: a `Map` in a carrier field's payload word on the `Ok` arm. The
+/// seven kinds after it are the `Err` arm, then both arms of a `Set`, a deque,
+/// and a heap.
+pub const RC_CHILD_MAP_OK: i64 = 20;
+/// The tables a carrier can hold, in the order of the kinds from
+/// [`RC_CHILD_MAP_OK`] on.
+const GATED_TABLES: [i64; 4] = [RC_CHILD_MAP, RC_CHILD_SET, RC_CHILD_DEQUE, RC_CHILD_HEAP];
 
 /// The child kind for a carrier field whose payload is a heap value of child
-/// kind `base` (`RC_CHILD_RC`, `RC_CHILD_VEC`, or `RC_CHILD_WEAK`) on the arm
-/// `gate` names (0 or 1), or `None` for another base kind.
+/// kind `base` (`RC_CHILD_RC`, `RC_CHILD_VEC`, `RC_CHILD_WEAK`, or a table) on
+/// the arm `gate` names (0 or 1), or `None` for another base kind.
 #[must_use]
 pub const fn rc_child_gated_heap_kind(gate: i64, base: i64) -> Option<i64> {
     match (base, gate) {
@@ -170,6 +177,16 @@ pub const fn rc_child_gated_heap_kind(gate: i64, base: i64) -> Option<i64> {
         (RC_CHILD_VEC, 1) => Some(RC_CHILD_VEC_ERR),
         (RC_CHILD_WEAK, 0) => Some(RC_CHILD_WEAK_OK),
         (RC_CHILD_WEAK, 1) => Some(RC_CHILD_WEAK_ERR),
+        (_, 0 | 1) => {
+            let mut table = 0;
+            while table < GATED_TABLES.len() {
+                if GATED_TABLES[table] == base {
+                    return Some(RC_CHILD_MAP_OK + 2 * table as i64 + gate);
+                }
+                table += 1;
+            }
+            None
+        }
         _ => None,
     }
 }
@@ -186,7 +203,13 @@ pub const fn rc_child_gated_heap(kind: i64) -> Option<(i64, i64)> {
         RC_CHILD_VEC_ERR => Some((1, RC_CHILD_VEC)),
         RC_CHILD_WEAK_OK => Some((0, RC_CHILD_WEAK)),
         RC_CHILD_WEAK_ERR => Some((1, RC_CHILD_WEAK)),
-        _ => None,
+        _ => {
+            let at = kind - RC_CHILD_MAP_OK;
+            if at < 0 || at >= 2 * GATED_TABLES.len() as i64 {
+                return None;
+            }
+            Some((at % 2, GATED_TABLES[(at / 2) as usize]))
+        }
     }
 }
 
@@ -323,6 +346,12 @@ pub mod header {
     pub const BUFFERED_BIT: u32 = 1 << 31;
     /// A strong count that never moves.
     pub const STRONG_IMMORTAL: u32 = STRONG_COUNT_MASK;
+    /// Strong counts at or above this are pinned: retain and release leave them
+    /// alone.
+    pub const STRONG_PINNED_MIN: u32 = 1 << 26;
+    /// The count given to a pinned object. A retain or release already in progress
+    /// may still change it by one, so it sits well inside the pinned range.
+    pub const STRONG_PINNED: u32 = STRONG_PINNED_MIN | 1 << 25;
     /// Bits per word of the acyclic-type table.
     pub const ACYCLIC_WORD_BITS: u32 = 64;
     /// Nonzero while any counter, ledger, sampler, or trace is armed; every

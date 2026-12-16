@@ -98,10 +98,11 @@ pub struct GosHttpRequest {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     /// Offset of the body region within `body`. The h1 server path
-    /// (`parse_request_into`) stores the full raw request - header
-    /// section + body - in `body` so headers can be scanned lazily,
-    /// and points this at the first body byte. Every other
-    /// constructor stores the body alone and leaves this 0.
+    /// (`parse_request_into_pooled`) stores the body bytes alone at
+    /// offset 0 - the header section is parsed in place and never
+    /// copied - and every other constructor stores the body alone
+    /// and leaves this 0. The accessors slice through
+    /// `request_body_slice`, which both shapes answer identically.
     pub body_offset: usize,
     /// Router-captured path parameters (`/users/{id}` matched against
     /// `/users/42` yields `[("id", "42")]`). Empty unless the request
@@ -619,15 +620,15 @@ pub unsafe extern "C" fn gos_rt_http_request_get_header(
             return alloc_cstring(b"");
         }
         // SAFETY: `name` is a String argument from compiled code, null or a live string body for the whole call.
-        let n = unsafe { crate::c_abi::gos_str_arg_string(name) };
+        let wanted = unsafe { crate::c_abi::gos_str_arg_bytes(name) };
         // SAFETY: `req` is a handle from compiled code, checked non-null above and live for the whole call.
         let req = unsafe { &*req };
         let found = req
             .headers
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&n))
-            .map_or(String::new(), |(_, v)| v.clone());
-        alloc_cstring(found.as_bytes())
+            .find(|(k, _)| k.as_bytes().eq_ignore_ascii_case(wanted))
+            .map_or(b"".as_slice(), |(_, v)| v.as_bytes());
+        alloc_cstring(found)
     })
 }
 
@@ -790,6 +791,25 @@ pub unsafe extern "C" fn gos_rt_http_request_raw_body(
     })
 }
 
+/// The path and query of a request target: what follows the host of an
+/// absolute URL, or the whole of an origin-form target (`/a?b`).
+fn request_target_path(url: &str) -> &[u8] {
+    let origin_form = url.as_bytes();
+    if origin_form.first() == Some(&b'/') {
+        return origin_form;
+    }
+    let Some(rest) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    else {
+        return origin_form;
+    };
+    match rest.find('/') {
+        Some(at) => &rest.as_bytes()[at..],
+        None => b"/",
+    }
+}
+
 /// Returns the request's URL path (the part after the host).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_http_request_path(req: *const GosHttpRequest) -> *mut c_char {
@@ -799,26 +819,12 @@ pub unsafe extern "C" fn gos_rt_http_request_path(req: *const GosHttpRequest) ->
         }
         // SAFETY: `req` is a handle from compiled code, checked non-null above and live for the whole call.
         let r = unsafe { &*req };
-        let path = if let Some(rest) = r
-            .url
-            .strip_prefix("http://")
-            .or_else(|| r.url.strip_prefix("https://"))
-        {
-            match rest.find('/') {
-                Some(i) => &rest[i..],
-                None => "/",
-            }
-        } else {
-            r.url.as_str()
-        };
-        // The interp tier serves `path` query-stripped (Go's
-        // `URL.Path`); the raw request-target keeps `?query`, so
-        // cut it here for tier parity. `request.query` carries it.
-        let path = match path.split_once('?') {
-            Some((bare, _)) => bare,
-            None => path,
-        };
-        alloc_cstring(path.as_bytes())
+        // The interp tier serves `path` query-stripped (Go's `URL.Path`); the
+        // raw request-target keeps `?query`, so cut it here for tier parity.
+        // `request.query` carries it.
+        let target = request_target_path(&r.url);
+        let path = target.split(|b| *b == b'?').next().unwrap_or(target);
+        alloc_cstring(path)
     })
 }
 
@@ -1417,20 +1423,11 @@ pub unsafe extern "C" fn gos_rt_http_response_location(
 /// Slot layout of the header vecs returned by
 /// [`gos_rt_http_response_headers`]: 16-byte `(name, value)` tuples whose
 /// two words both own fresh c-strings, unconditionally.
-static HEADER_SLOT_CHILDREN: [crate::c_abi::vec::VecSlotChild; 2] = [
-    crate::c_abi::vec::VecSlotChild {
-        gate: -1,
-        disc_word: 0,
-        word: 0,
-        kind: crate::c_abi::vec::vec_elem_kind::STRING,
-    },
-    crate::c_abi::vec::VecSlotChild {
-        gate: -1,
-        disc_word: 0,
-        word: 1,
-        kind: crate::c_abi::vec::vec_elem_kind::STRING,
-    },
-];
+static HEADER_SLOT_CHILDREN: crate::c_abi::vec::SlotLayout<2> =
+    crate::c_abi::vec::SlotLayout::new([
+        crate::c_abi::vec::VecSlotChild::new(-1, 0, 0, crate::c_abi::vec::vec_elem_kind::STRING),
+        crate::c_abi::vec::VecSlotChild::new(-1, 0, 1, crate::c_abi::vec::vec_elem_kind::STRING),
+    ]);
 
 /// Builds the `GosVec` of 16-byte `(*c_char, *c_char)` slots shared by
 /// the request/response header accessors. The vec owns the slot
@@ -1438,13 +1435,26 @@ static HEADER_SLOT_CHILDREN: [crate::c_abi::vec::VecSlotChild; 2] = [
 /// every slot via the registered slot-children layout, including slots
 /// an early `break` never reached.
 fn header_pairs_to_gosvec(pairs: &[(String, String)]) -> *mut crate::c_abi::vec::GosVec {
+    pairs_to_gosvec(pairs.len(), |push| {
+        for (name, value) in pairs {
+            push(name, value);
+        }
+    })
+}
+
+/// A `Vec<(String, String)>` of the pairs `fill` hands to the push it is
+/// given, about `count` of them.
+fn pairs_to_gosvec(
+    count: usize,
+    fill: impl FnOnce(&mut dyn FnMut(&str, &str)),
+) -> *mut crate::c_abi::vec::GosVec {
     #[repr(C)]
     struct Pair {
         name: i64,
         value: i64,
     }
-    let v = crate::c_abi::vec::gos_rt_vec_with_capacity(16, pairs.len() as i64);
-    for (name, value) in pairs {
+    let v = crate::c_abi::vec::gos_rt_vec_with_capacity(16, count as i64);
+    fill(&mut |name, value| {
         let entry = Pair {
             name: alloc_cstring(name.as_bytes()) as i64,
             value: alloc_cstring(value.as_bytes()) as i64,
@@ -1454,7 +1464,7 @@ fn header_pairs_to_gosvec(pairs: &[(String, String)]) -> *mut crate::c_abi::vec:
         unsafe {
             crate::c_abi::vec::gos_rt_vec_push(v, std::ptr::addr_of!(entry).cast::<u8>());
         }
-    }
+    });
     // Tagged after the pushes - the vec owns the fresh strings.
     // SAFETY: `v` is the live vec built above.
     unsafe { crate::c_abi::vec::vec_set_slot_children(v, &HEADER_SLOT_CHILDREN) };
@@ -1513,9 +1523,14 @@ pub unsafe extern "C" fn gos_rt_http_request_query_pairs(
         }
         // SAFETY: `req` is a handle from compiled code, checked non-null above and live for the whole call.
         let url = &unsafe { &*req }.url;
-        let query = url.find('?').map_or("", |pos| &url[pos + 1..]);
-        let pairs = parse_query_pairs(query);
-        header_pairs_to_gosvec(&pairs)
+        let query = memchr::memchr(b'?', url.as_bytes()).map_or("", |pos| &url[pos + 1..]);
+        if query.is_empty() {
+            return header_pairs_to_gosvec(&[]);
+        }
+        let count = memchr::memchr_iter(b'&', query.as_bytes()).count() + 1;
+        pairs_to_gosvec(count, |push| {
+            super::http_query::for_each_query_pair(query, push);
+        })
     })
 }
 
@@ -1596,6 +1611,13 @@ pub unsafe extern "C" fn gos_rt_http_response_set_content_type(
     });
 }
 
+/// The `body` text of a response whose exact bytes are `bytes`: each byte
+/// sequence that is not UTF-8 reads as U+FFFD, as on the VM. The server sends
+/// the bytes themselves.
+pub(crate) fn body_text(bytes: &[u8]) -> *mut c_char {
+    alloc_cstring(String::from_utf8_lossy(bytes).as_bytes())
+}
+
 /// Replaces the response body with the bytes of a `GosVec`. Emitted by
 /// the `http::Response { body: [104u8, …] }` struct-literal lowering on
 /// the compiled tiers (the interp's `value_to_response` accepts byte
@@ -1623,7 +1645,7 @@ pub unsafe extern "C" fn gos_rt_http_response_set_body_bytes(
             // SAFETY: `old` is the non-null body string the response owned, replaced below.
             unsafe { crate::c_abi::string::gos_rt_str_free(old) };
         }
-        r.body = SyncRawPtr::new(alloc_cstring(&collected));
+        r.body = SyncRawPtr::new(body_text(&collected));
         r.body_bytes = Some(collected);
     });
 }
@@ -1885,7 +1907,7 @@ fn http_response_with_agent(
     Ok(crate::c_abi::http_client::response_handle(
         GosHttpResponse {
             status: response.status,
-            body: SyncRawPtr::new(alloc_cstring(response.body.as_slice())),
+            body: SyncRawPtr::new(body_text(&response.body)),
             headers: response.headers,
             body_bytes: Some(response.body),
             content_type: response.content_type.into(),
@@ -2771,6 +2793,14 @@ pub unsafe extern "C" fn gos_rt_http_stream_next_chunk(rs: *const i64, max_bytes
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    #[test]
+    fn a_request_target_path_drops_the_scheme_and_host() {
+        assert_eq!(request_target_path("/a/b?c=1"), b"/a/b?c=1");
+        assert_eq!(request_target_path("http://h:80/a?b"), b"/a?b");
+        assert_eq!(request_target_path("https://h"), b"/");
+        assert_eq!(request_target_path("*"), b"*");
+    }
 
     #[test]
     fn response_body_over_cap_is_rejected() {

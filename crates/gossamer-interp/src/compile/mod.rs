@@ -163,8 +163,9 @@ pub(crate) fn is_mut_ref_writeback(tcx: &TyCtxt, ty: Ty) -> bool {
 /// for these types, because only for these does the callee's parameter
 /// register unwrap one. A container reaches its storage through a handle,
 /// but `*p = v` replaces the binding the handle came from, so every
-/// container rides the protocol; a channel endpoint or a lazy iterator has
-/// no rebinding form and crosses the call boundary as the bare handle.
+/// container rides the protocol, as a channel end, a task's handle, and a
+/// callable value do. A lazy iterator crosses the call boundary as the bare
+/// handle.
 pub(crate) fn is_writeback_pointee(tcx: &TyCtxt, ty: Ty) -> bool {
     matches!(
         tcx.kind(ty),
@@ -185,6 +186,10 @@ pub(crate) fn is_writeback_pointee(tcx: &TyCtxt, ty: Ty) -> bool {
                 | TyKind::Adt { .. }
                 | TyKind::Param { .. }
                 | TyKind::Projection { .. }
+                | TyKind::Sender(_)
+                | TyKind::Receiver(_)
+                | TyKind::JoinHandle(_)
+                | TyKind::FnTrait(_)
         )
     )
 }
@@ -663,6 +668,7 @@ fn compile_fn_body(
     let Some(body) = decl.body.as_ref() else {
         return Ok(FnChunk {
             name,
+            trace_name: name,
             arity: u16::try_from(decl.params.len()).unwrap_or(u16::MAX),
             register_count: 0,
             float_count: 0,

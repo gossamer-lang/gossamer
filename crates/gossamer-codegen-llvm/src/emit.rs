@@ -14,8 +14,8 @@ use crate::lower::{Lowerer, StringPool};
 mod debug_info;
 use debug_info::emit_dwarf_metadata;
 mod settings;
-pub(crate) use gossamer_lex::source_position;
 pub use gossamer_lex::{SourcePositions, set_source_positions};
+pub(crate) use gossamer_lex::{source_file, source_location, source_position};
 pub(crate) use settings::{
     DEBUG_LOCATION_MARKER, DEBUG_VARIABLE_MARKER, opt_profile, want_dwarf, want_stack_frames,
 };

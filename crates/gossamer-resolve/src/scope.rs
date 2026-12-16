@@ -483,6 +483,7 @@ const PRELUDE_VALUES: &[&str] = &[
     "__gos_sql_native_set_notification",
     "__gos_sql_native_set_last_insert_id",
     "__gos_sql_register_dispatch_raw",
+    "__gos_http_server_on_panic_raw",
     "__gos_sql_native_value_null",
     "__gos_sql_native_value_bool",
     "__gos_sql_native_value_int",

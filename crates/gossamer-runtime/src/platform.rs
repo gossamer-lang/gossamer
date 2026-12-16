@@ -33,6 +33,74 @@ pub use std::time::Instant;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use web_time::Instant;
 
+/// The most the kernel's coarse clocks lag the precise ones: one timer tick,
+/// at the slowest rate a kernel is built with.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const COARSE_TICK: std::time::Duration = std::time::Duration::from_millis(10);
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const COARSE_TICK: std::time::Duration = std::time::Duration::ZERO;
+
+/// Reads one of the kernel's coarse clocks: the time of the last timer tick,
+/// read without the hardware counter.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn coarse_clock(clock: libc::clockid_t) -> std::time::Duration {
+    let mut at = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `at` is a writable `timespec` for the call.
+    unsafe { libc::clock_gettime(clock, &raw mut at) };
+    std::time::Duration::new(
+        u64::try_from(at.tv_sec).unwrap_or(0),
+        u32::try_from(at.tv_nsec).unwrap_or(0),
+    )
+}
+
+/// The monotonic time to within a timer tick, for work done on every request
+/// that needs no more: statistics, and timeouts of many ticks.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[must_use]
+pub fn coarse_now() -> Instant {
+    static START: std::sync::OnceLock<(Instant, std::time::Duration)> = std::sync::OnceLock::new();
+    let (start, at) = *START.get_or_init(|| {
+        let at = coarse_clock(libc::CLOCK_MONOTONIC_COARSE);
+        (Instant::now(), at)
+    });
+    start + coarse_clock(libc::CLOCK_MONOTONIC_COARSE).saturating_sub(at)
+}
+
+/// The monotonic time, on a platform with no cheaper clock.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[must_use]
+pub fn coarse_now() -> Instant {
+    Instant::now()
+}
+
+/// The time `after` from now, up to two timer ticks late and never early.
+#[must_use]
+pub fn coarse_deadline(after: std::time::Duration) -> Instant {
+    coarse_now() + after + COARSE_TICK
+}
+
+/// Whether `at` has passed. Exact, and reads the precise clock only when `at`
+/// is within a tick.
+#[must_use]
+pub fn is_past(at: Instant) -> bool {
+    coarse_now() + COARSE_TICK >= at && Instant::now() >= at
+}
+
+/// Seconds since the Unix epoch, to within a timer tick.
+#[must_use]
+pub fn coarse_unix_secs() -> i64 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let since = coarse_clock(libc::CLOCK_REALTIME_COARSE);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let since = system_time_now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+}
+
 /// Current wall-clock time.
 ///
 /// The answer is a `std::time::SystemTime` on every target: a wall
@@ -316,6 +384,49 @@ fn read_physical_cores() -> Option<usize> {
 ))]
 fn read_physical_cores() -> Option<usize> {
     None
+}
+
+#[cfg(test)]
+mod coarse_clock_tests {
+    use std::time::Duration;
+
+    use super::{COARSE_TICK, Instant, coarse_deadline, coarse_now, coarse_unix_secs, is_past};
+
+    #[test]
+    fn a_coarse_reading_is_within_a_tick_of_the_precise_clock() {
+        let before = Instant::now();
+        let coarse = coarse_now();
+        let after = Instant::now();
+        assert!(coarse + COARSE_TICK >= before);
+        assert!(coarse <= after + COARSE_TICK);
+    }
+
+    #[test]
+    fn a_coarse_deadline_is_never_early() {
+        let wait = Duration::from_millis(50);
+        let earliest = Instant::now() + wait;
+        assert!(coarse_deadline(wait) >= earliest);
+    }
+
+    #[test]
+    fn a_deadline_passes_when_the_precise_clock_reaches_it() {
+        let now = Instant::now();
+        assert!(is_past(now));
+        assert!(!is_past(now + Duration::from_mins(1)));
+        let at = Instant::now() + Duration::from_millis(20);
+        while !is_past(at) {
+            std::hint::spin_loop();
+        }
+        assert!(Instant::now() >= at);
+    }
+
+    #[test]
+    fn coarse_unix_seconds_match_the_wall_clock() {
+        let exact = super::system_time_now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs().cast_signed());
+        assert!((coarse_unix_secs() - exact).abs() <= 1);
+    }
 }
 
 #[cfg(test)]

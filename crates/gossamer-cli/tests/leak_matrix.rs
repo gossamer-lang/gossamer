@@ -6,9 +6,7 @@
 //! past the cap. Every shape is gated three ways: peak RSS under the cap, no
 //! reference-counted object left at exit (`RC_LIVE_AT_EXIT`), and the leak
 //! ledger at the compiled baseline - one counter family alone misses leaks
-//! the others see. The caught-panic shape is the one documented exemption:
-//! compiled code does not reclaim the values of frames a contained panic
-//! unwinds, and the gate pins that to the exact counts so it cannot grow.
+//! the others see.
 //!
 //! Run just this gate: `cargo test -p gossamer-cli --test leak_matrix -- --nocapture`
 
@@ -37,24 +35,31 @@ struct Allowance {
     strings: u64,
     /// Live `Vec`s the leak ledger may report.
     vecs: u64,
+    /// Live `Map`s the leak ledger may report.
+    maps: u64,
+    /// Live reference-counted objects at exit.
+    nodes: u64,
 }
 
 /// The compiled baseline: the runtime keeps one string and one vector.
 const BASELINE: Allowance = Allowance {
     strings: 1,
     vecs: 1,
+    maps: 0,
+    nodes: 0,
 };
 
 /// Shapes whose residue is documented rather than reclaimed, with the exact
 /// counts the gate holds them to.
 fn allowance(name: &str) -> Allowance {
     match name {
-        // Forty contained panics, each unwinding a frame that holds two
-        // strings in a vector: compiled code does not reclaim them (SPEC
-        // section 8.5), and these counts must not grow.
-        "caught_panic_frames" => Allowance {
-            strings: 81,
-            vecs: 41,
+        // The first handler: its `Frozen` site, 4000 pages, and their vector
+        // and map.
+        "servers_that_come_and_go_keep_one_handler" => Allowance {
+            strings: 4001,
+            vecs: 2,
+            maps: 1,
+            nodes: 1,
         },
         _ => BASELINE,
     }
@@ -62,6 +67,176 @@ fn allowance(name: &str) -> Allowance {
 
 /// (name, source). N is baked into each source, sized so a leak clears the cap.
 const SHAPES: &[(&str, &str)] = &[
+    (
+        "a_select_arm_frees_each_struct_it_receives",
+        r#"
+use std::sync
+
+struct Reading { name: String, values: Vec<i64>, a: i64, b: i64, c: i64 }
+
+fn main() {
+    let tx, rx = sync::channel_unbounded()
+    let idle_tx, idle_rx = sync::channel_unbounded()
+    let mut total = 0
+    for i in 0..1_000_000 {
+        tx.send(Reading { name: "reading", values: #[i], a: i, b: 1, c: 2 })
+        select {
+            Some(r) = rx.recv() => total += r.values.len() + r.b
+            Some(n) = idle_rx.recv() => total += n
+        }
+        if i % 4 == 0 {
+            tx.send(Reading { name: "unread", values: #[i], a: i, b: 1, c: 2 })
+            select { _ = rx.recv() => total += 1 }
+        }
+    }
+    idle_tx.send(1)
+    println(total)
+}
+"#,
+    ),
+    (
+        // A development server that rebuilds its site: each handler goes when
+        // its server stops.
+        "a_reloadable_server_frees_each_handler",
+        r#"
+use std::http
+
+struct Site { pages: Vec<String>, titles: Map<String, String> }
+
+struct App { site: Frozen<Site> }
+
+impl http::Handler for App {
+    fn serve(&self, r: http::Request) -> http::Response {
+        http::Response::text(200, f"{self.site.pages.len()} {self.site.titles.get(r.path).unwrap_or("")}")
+    }
+}
+
+fn app(round: i64) -> App {
+    let pages = (0..4000).map(|i| f"page {i} of round {round}, long enough to be a block of its own").collect()
+    App { site: Frozen::new(Site { pages, titles: {"/": f"round {round}"} }) }
+}
+
+fn once(server: http::Server, round: i64) -> i64 {
+    if let Err(e) = server.serve(app(round)) { println(f"{e}") }
+    round
+}
+
+fn main() {
+    let mut answered = 0
+    for round in 0..60 {
+        let server = http::Server::new().reloadable(true)
+        if let Err(e) = server.listen("127.0.0.1:0") { println(f"{e}") }
+        let served = spawn(|| once(server, round))
+        match http::get(f"http://{server.addr()}/", #[]) {
+            Ok(page) => if page.body == f"4000 round {round}" { answered += 1 }
+            Err(e) => println(f"{e}")
+        }
+        server.shutdown(2000)
+        let _ = served.join()
+    }
+    println(answered)
+}
+"#,
+    ),
+    (
+        // The same without `reloadable`: only the first handler is kept, because
+        // pinning stops after the first server stops.
+        "servers_that_come_and_go_keep_one_handler",
+        r#"
+use std::http
+
+struct Site { pages: Vec<String>, titles: Map<String, String> }
+
+struct App { site: Frozen<Site> }
+
+impl http::Handler for App {
+    fn serve(&self, r: http::Request) -> http::Response {
+        http::Response::text(200, f"{self.site.pages.len()} {self.site.titles.get(r.path).unwrap_or("")}")
+    }
+}
+
+fn app(round: i64) -> App {
+    let pages = (0..4000).map(|i| f"page {i} of round {round}, long enough to be a block of its own").collect()
+    App { site: Frozen::new(Site { pages, titles: {"/": f"round {round}"} }) }
+}
+
+fn once(server: http::Server, round: i64) -> i64 {
+    if let Err(e) = server.serve(app(round)) { println(f"{e}") }
+    round
+}
+
+fn main() {
+    let mut answered = 0
+    for round in 0..60 {
+        let server = http::Server::new()
+        if let Err(e) = server.listen("127.0.0.1:0") { println(f"{e}") }
+        let served = spawn(|| once(server, round))
+        match http::get(f"http://{server.addr()}/", #[]) {
+            Ok(page) => if page.body == f"4000 round {round}" { answered += 1 }
+            Err(e) => println(f"{e}")
+        }
+        server.shutdown(2000)
+        let _ = served.join()
+    }
+    println(answered)
+}
+"#,
+    ),
+    (
+        // Object literals, and handles `json::get` answers handed to a wrapper.
+        "json_objects_and_borrowed_handles",
+        r#"
+use std::encoding::json
+
+fn entries(schema: json::Value) -> i64 {
+    let Some(p) = json::get(schema, "properties") else { return 0 }
+    let direct = if let Some(e) = json::entries(p) { e.len() } else { 0 }
+    direct + json::get(schema, "properties").and_then(|v| json::entries(v)).unwrap_or(#[]).len()
+}
+
+fn main() {
+    let schema = json::parse("{\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":[1]}}").unwrap()
+    let mut total = 0
+    for i in 0..300000 {
+        let empty = json::Value::object(#[])
+        let doc = json::Value::object(#[
+            (f"k{i}", json::Value::object(#[("n", json::Value::Int(i))]))
+            ("text", json::Value::String(f"v{i}"))
+        ])
+        if json::get(empty, "a").is_none() && json::get(doc, "text").is_some() { total += 1 }
+        total += entries(schema)
+    }
+    println(total)
+}
+"#,
+    ),
+    (
+        // An error struct boxed by `ok_or` / `ok_or_else`, used and unused.
+        "option_to_result_with_a_struct_error",
+        r#"
+struct Bad {
+    status: i64
+    message: String
+}
+
+fn main() {
+    let mut total = 0
+    for i in 0..400000 {
+        let text = if i % 2 == 0 { "4612811918334230528" } else { "x" }
+        let eager = text.to_i64().ok_or(Bad { status: i, message: f"bad {i}" })
+        let lazy = text.to_i64().ok_or_else(|| Bad { status: i, message: f"late {i}" })
+        let kept = #[eager, lazy]
+        for r in kept {
+            match r {
+                Ok(n) => total += n >> 60
+                Err(e) => total += e.message.len()
+            }
+        }
+    }
+    println(total)
+}
+"#,
+    ),
     (
         // Each `update` answers the map it stored, which the loop drops.
         "mutex_cell_update_in_a_loop",
@@ -1576,6 +1751,58 @@ fn main() {
 ",
     ),
     (
+        // A literal takes a share of each mapped vector whose elements the
+        // runtime tags after the call; the frame gives its own share back.
+        "mapped_string_and_map_vectors_in_a_struct_literal",
+        r#"
+struct Column { name: String, oid: i64 }
+struct Answer { columns: Vec<Column>, count: i64 }
+struct Rows { names: Vec<String>, tables: Vec<Map<String, i64>> }
+
+fn answer(i: i64) -> Result<Answer, String> {
+    Ok(Answer { columns: #[Column { name: f"c{i}", oid: i }, Column { name: "n", oid: 20 }], count: 1 })
+}
+
+fn rows(i: i64) -> Result<Rows, String> {
+    let a = answer(i)?
+    Ok(Rows { names: a.columns.map(|c| c.name), tables: a.columns.map(|c| {"oid": c.oid}) })
+}
+
+fn main() {
+    let mut total = 0
+    for i in 0..200000 { total += rows(i).map(|r| r.names.len() + r.tables.len()).unwrap_or(0) }
+    println(total)
+}
+"#,
+    ),
+    (
+        // A `Result` whose `Err` arm is a struct kept in a counted copy holds
+        // its counted `Ok` payload too, and gives it back with the carrier.
+        "counted_ok_beside_struct_err",
+        r#"
+struct Failure { status: i64, message: String }
+enum Node { Leaf(String), Pair(Node, Node) }
+
+fn text(i: i64) -> Result<String, Failure> { Ok(f"t{i}") }
+fn items(i: i64) -> Result<Vec<String>, Failure> { Ok(#[f"v{i}"]) }
+fn node(i: i64) -> Result<Node, Failure> { Ok(Node::Leaf(f"n{i}")) }
+fn chained(i: i64) -> Result<String, Failure> { let t = text(i)?; Ok(t + "!") }
+
+fn main() {
+    let mut total = 0
+    for i in 0..100000 {
+        total += text(i).map(|t| t.len()).unwrap_or(0)
+        total += items(i).map(|v| v.len()).unwrap_or(0)
+        total += node(i).map(|n| match n { Node::Leaf(s) => s.len()
+            Node::Pair(_, _) => 0 }).unwrap_or(0)
+        total += match chained(i) { Ok(t) => t.len()
+            Err(e) => e.status }
+    }
+    println(total)
+}
+"#,
+    ),
+    (
         "propagated_error_through_option_answer",
         r#"
 use std::errors
@@ -1645,6 +1872,160 @@ fn main() {
 }
 "#,
     ),
+    (
+        // A block whose value keeps a `Frozen` box of channels and is never
+        // read: the box lives outside any region, so the block is not one.
+        "frozen_field_in_an_unread_block_value",
+        r#"
+use std::sync
+
+struct Shards { puts: Vec<sync::Sender<i64>>, gets: Vec<sync::Receiver<i64>> }
+struct Pool { shards: Frozen<Shards> }
+
+impl Pool {
+    fn make() -> Pool {
+        let tx, rx = sync::channel_unbounded()
+        Pool { shards: Frozen::new(Shards { puts: #[tx], gets: #[rx] }) }
+    }
+}
+
+fn main() {
+    for _ in 0..20000 {
+        let _p = Pool::make()
+    }
+    println("done")
+}
+"#,
+    ),
+    (
+        // A one-field instantiation of a generic struct in a `Result`: the
+        // carrier boxes the payload, and the box gives its `Frozen` back.
+        "generic_one_field_struct_in_a_result",
+        r#"
+use std::errors
+
+struct Inner<T> { items: Vec<T> }
+struct Holder<T> { shards: Frozen<Inner<T>> }
+
+impl<T> Holder<T> {
+    fn new() -> Holder<T> { Holder { shards: Frozen::new(Inner { items: #[] }) } }
+}
+
+fn made() -> Result<Holder<String>, errors::Error> { Ok(Holder::new()) }
+
+fn main() {
+    for _ in 0..20000 {
+        let _r = made()
+    }
+    println("done")
+}
+"#,
+    ),
+    (
+        // Each `OpenOptions` setter answers the handle with a share of its own.
+        "open_options_setters",
+        r#"
+use std::fs
+
+fn main() {
+    for _ in 0..20000 {
+        let _o = fs::OpenOptions::new().read(true).write(true).create(true)
+    }
+    println("done")
+}
+"#,
+    ),
+    (
+        // A drop type's carrier field read out and cleared, as a database
+        // takes its engine out of a folder: the field copy's share comes back.
+        "drop_type_carrier_field_taken_out",
+        r#"
+struct Engine { rows: Vec<String> }
+
+impl Drop for Engine {
+    fn drop(&mut self) -> () {}
+}
+
+struct Folder { eng: Option<Frozen<Engine>> }
+
+impl Drop for Folder {
+    fn drop(&mut self) -> () {}
+}
+
+fn take(mut folder: Folder) -> Option<Engine> {
+    let current = match folder.eng {
+        Some(e) => e
+        None => return None
+    }
+    folder.eng = None
+    Some(current.get())
+}
+
+fn main() {
+    for i in 0..20000 {
+        let f = Folder { eng: Some(Frozen::new(Engine { rows: #[f"r{i}"] })) }
+        let _ = take(f)
+    }
+    println("done")
+}
+"#,
+    ),
+    (
+        // `and_then` lends the payload of a carrier read out of a field: the
+        // field copy's share is given back at the call.
+        "and_then_on_a_field_carrier",
+        r#"
+use std::sync::MutexCell
+
+struct St { user: Option<String> = None }
+struct Ctx { state: Option<MutexCell<St>> = None }
+
+impl Ctx {
+    fn user(&self) -> Option<String> { self.state.and_then(|s| s.with(|st| st.user)) }
+}
+
+fn main() {
+    let mut n = 0
+    for i in 0..20000 {
+        let c = Ctx { state: Some(MutexCell::new(St { user: Some(f"u{i}") })) }
+        if c.user().is_some() { n += 1 }
+    }
+    println(f"{n}")
+}
+"#,
+    ),
+    (
+        // The payload of a scope-bound carrier copied into a binding: each
+        // holds a share of its own and gives it back.
+        "scope_bound_payload_copied_to_a_binding",
+        r#"
+struct Engine { rows: Vec<String> }
+
+impl Drop for Engine {
+    fn drop(&mut self) -> () {}
+}
+
+struct H { eng: Option<Frozen<Engine>> }
+
+fn bind(h: H) -> i64 {
+    match h.eng {
+        Some(e) => {
+            let kept = e
+            kept.rows.len()
+        }
+        None => 0
+    }
+}
+
+fn main() {
+    let mut total = 0
+    for i in 0..20000 {
+        total += bind(H { eng: Some(Frozen::new(Engine { rows: #[f"r{i}"] })) })
+    }
+    println(f"{total}")
+}
+"#,
+    ),
 ];
 
 fn gnu_time_ok() -> bool {
@@ -1685,6 +2066,7 @@ fn build_release(root: &Path, name: &str, source: &str) -> Option<PathBuf> {
 struct Residue {
     rss_kb: u64,
     rc_live: u64,
+    maps: u64,
     strings: u64,
     vecs: u64,
     ledger: String,
@@ -1730,13 +2112,14 @@ fn measure(bin: &Path) -> Residue {
         .find(|line| line.starts_with("LEAK LEDGER"))
         .unwrap_or("")
         .to_string();
-    let others_clear = ["aggr", "rc", "map", "set", "deque"]
+    let others_clear = ["aggr", "rc", "set", "deque"]
         .iter()
         .all(|name| ledger_field(&ledger, name) == 0);
     Residue {
         rss_kb,
         rc_live,
         strings: ledger_field(&ledger, "str"),
+        maps: ledger_field(&ledger, "map"),
         vecs: if others_clear {
             ledger_field(&ledger, "vec")
         } else {
@@ -1776,7 +2159,8 @@ fn leak_matrix_report() {
         };
         let allowed = allowance(name);
         let ok = residue.rss_kb < CAP_KB
-            && residue.rc_live == 0
+            && residue.rc_live <= allowed.nodes
+            && residue.maps <= allowed.maps
             && residue.strings <= allowed.strings
             && residue.vecs <= allowed.vecs;
         eprintln!(

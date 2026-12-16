@@ -104,7 +104,7 @@ pub(super) fn ty_reaches_json_value(tcx: &gossamer_types::TyCtxt, ty: gossamer_t
 pub(crate) fn insert_json_frees(
     body: &mut Body,
     tcx: &gossamer_types::TyCtxt,
-    json_borrowing_fns: &std::collections::HashSet<String>,
+    json_borrowing_fns: &JsonBorrowingFns,
 ) {
     use gossamer_types::TyKind;
     let n_locals = body.locals.len();
@@ -239,7 +239,7 @@ pub(crate) fn insert_json_frees(
             .get(&env.local.0)
             .copied()
             .flatten()
-            .is_some_and(|n| json_borrowing_fns.contains(n))
+            .is_some_and(|n| json_borrowing_fns.has_name(n))
     };
     // A handle read out of a container is the container's, not the frame's:
     // the container hands back the slot's word and reclaims it at its own
@@ -614,10 +614,15 @@ pub(crate) fn insert_json_frees(
                 // stores the handle in takes a handle of its own. The shape
                 // that would alias is a callee whose answer can carry the
                 // handle back out, so a destination type reaching a
-                // `json::Value` leaves the frame's handle disowned.
+                // `json::Value` leaves the frame's handle disowned unless
+                // the callee is known to hand out none of its parameters.
                 let user_call_borrows = matches!(callee, Operand::FnRef { .. })
-                    && (destination.local.0 as usize) < n_locals
-                    && !ty_reaches_json_value(tcx, body.locals[destination.local.0 as usize].ty);
+                    && (json_borrowing_fns.has_callee(callee)
+                        || ((destination.local.0 as usize) < n_locals
+                            && !ty_reaches_json_value(
+                                tcx,
+                                body.locals[destination.local.0 as usize].ty,
+                            )));
                 let allowed = callee_name.is_some_and(is_json_rt) || user_call_borrows;
                 let queries = callee_name.is_some_and(carrier_query);
                 for a in args {

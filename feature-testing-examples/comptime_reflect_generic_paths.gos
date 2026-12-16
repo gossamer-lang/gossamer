@@ -1,0 +1,122 @@
+// A reflecting generic's copy for one type reads its type parameter wherever
+// the body names it: in a static call (`T::blank()`, `T::default()`) and in a
+// struct literal, not only in types. A call names its type parameters up to
+// the last one the body reflects on; the ones after it stay generic in the
+// copy and are inferred from the arguments. A field loop's body may leave a
+// field early with `continue` and the loop with `break`, and a reflecting
+// helper reads and writes the fields of a struct private to another module.
+
+trait Blank {
+    fn blank() -> Self
+}
+
+struct Point { x: i64, y: i64 }
+
+impl Blank for Point {
+    fn blank() -> Point { Point { x: 0, y: 0 } }
+}
+
+#[derive(Default)]
+struct User { id: i64, name: String, score: f64 }
+
+struct Pair { a: i64, b: i64 }
+
+fn filled<T: Blank>(n: i64) -> T {
+    let mut t = T::blank()
+    for (name, _ty) in typeInfo::<T>() {
+        field_of(t, name) = n
+    }
+    t
+}
+
+fn from_row<T: Default>(ints: Vec<i64>, texts: Vec<String>, floats: Vec<f64>) -> T {
+    let mut t = T::default()
+    let mut i = 0
+    for (name, ty) in typeInfo::<T>() {
+        match ty {
+            "String" => field_of(t, name) = texts[i]
+            "f64" => field_of(t, name) = floats[i]
+            _ => field_of(t, name) = ints[i]
+        }
+        i += 1
+    }
+    t
+}
+
+fn literal<T>(a: i64, b: i64) -> T {
+    let mut width = 0
+    for (_name, _ty) in typeInfo::<T>() {
+        width += 1
+    }
+    T { a: a * width, b: b * width }
+}
+
+trait Source {
+    type Conn
+    fn ints(&self, conn: Self::Conn) -> Vec<i64>
+}
+
+struct Counter {}
+struct Base { at: i64 }
+
+impl Source for Counter {
+    type Conn = Base
+    fn ints(&self, conn: Base) -> Vec<i64> { #[conn.at, conn.at + 1] }
+}
+
+struct Db<S: Source> {
+    source: S
+    conn: S::Conn
+}
+
+fn one<T: Blank, S: Source>(db: &mut Db<S>) -> T {
+    let vals = db.source.ints(db.conn)
+    let mut t = T::blank()
+    let mut i = 0
+    for (name, _ty) in typeInfo::<T>() {
+        field_of(t, name) = vals[i]
+        i += 1
+    }
+    t
+}
+
+// Fields named by `names` are set to `n`; the loop skips the others and stops
+// at the first field named `stop`.
+fn set_named<T: Default>(names: Vec<String>, n: i64) -> T {
+    let mut t = T::default()
+    for (name, _ty) in typeInfo::<T>() {
+        if name == "stop" { break }
+        if !names.contains(name) { continue }
+        field_of(t, name) = n
+    }
+    t
+}
+
+#[derive(Default)]
+struct Wide { a: i64, b: i64, stop: i64, c: i64 }
+
+mod private {
+    #[derive(Default)]
+    pub struct Hidden {
+        x: i64
+        y: i64
+    }
+
+    pub fn sum(h: Hidden) -> i64 { h.x + h.y }
+}
+
+fn main() {
+    let w = set_named::<Wide>(#["a", "c"], 5)
+    println(f"{w.a} {w.b} {w.stop} {w.c}")
+    let h = from_row::<private::Hidden>(#[2, 3], #[], #[])
+    println(private::sum(h))
+    let p = filled::<Point>(7)
+    println(f"{p.x} {p.y}")
+    let u = from_row::<User>(#[3, 0, 0], #["", "ann", ""], #[0.0, 0.0, 2.5])
+    println(f"{u.id} {u.name} {u.score}")
+    let q = literal::<Pair>(1, 2)
+    println(f"{q.a} {q.b}")
+    let mut db = Db { source: Counter {}, conn: Base { at: 40 } }
+    let r = one::<Point>(&mut db)
+    println(f"{r.x} {r.y}")
+}

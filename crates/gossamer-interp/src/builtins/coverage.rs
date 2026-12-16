@@ -14,6 +14,17 @@
 /// longest matching entry is the one that answers for a helper.
 pub const VM_NATIVE_EXEMPT: &[(&str, &str)] = &[
     (
+        "gos_rt_netip_normalize_result",
+        "the VM's `netip::normalize` builtin answers the same `Result` from \
+         `gossamer_std::net_ip_typed::normalize`",
+    ),
+    (
+        "gos_rt_runtime_guard_new_owned",
+        "the VM's `runtime::Guard::new` holds the closure value itself, so a \
+         guard built over a closure written as the argument needs no separate \
+         environment handover",
+    ),
+    (
         "gos_rt_aggr_*",
         "the VM holds structs and tuples as reference-counted `Value::Struct` / \
          `Value::Tuple` payloads, so allocating, freeing, and sharing their \
@@ -81,9 +92,9 @@ pub const VM_NATIVE_EXEMPT: &[(&str, &str)] = &[
          boxed-payload carrier to unpack",
     ),
     (
-        "gos_rt_carrier_own_map",
-        "the VM copies a shared map when a payload is taken out of its carrier \
-         (`payload_own_storage` in `vm/run.rs`), so the binding holds a table of its own",
+        "gos_rt_carrier_payload_own",
+        "the VM holds an `Option` / `Result` payload as a `Value` the `&mut` binding \
+         writes through, with no payload word to make unique",
     ),
     (
         "gos_rt_chan_*",
@@ -589,8 +600,8 @@ pub const VM_NATIVE_EXEMPT: &[(&str, &str)] = &[
     ),
     (
         "gos_rt_sync_*",
-        "the VM implements `sync::Map` and the shared vector handles in \
-         `stdlib_builtins/sync.rs` and `stdlib_builtins/mutex_cell.rs`",
+        "the VM implements the shared vector handles in `stdlib_builtins/sync.rs` and \
+         `stdlib_builtins/mutex_cell.rs`",
     ),
     (
         "gos_rt_tcp_*",

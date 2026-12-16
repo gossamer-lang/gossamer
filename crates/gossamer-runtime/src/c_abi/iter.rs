@@ -467,9 +467,23 @@ pub struct GosLazyIterI64 {
     kind: LazyStateKind,
     inner: Box<dyn Iterator<Item = i64>>,
     tag: LazyElemTag,
+    /// Lets a consumer skip the counted copy normally made for each element.
+    direct: Option<DirectElements>,
     /// Holders of this handle. A frame owns the one it builds; an aggregate
     /// field copied from storage that keeps its own adds one.
     shares: AtomicUsize,
+}
+
+/// How to read a stream's elements without a counted copy. The consumer sets
+/// the flag before its first pull.
+enum DirectElements {
+    /// Elements of a vector. With the flag set, each pull returns the element's
+    /// address in the vector's buffer. The consumer must not release it.
+    Source(std::sync::Arc<std::sync::atomic::AtomicBool>),
+    /// Blocks returned by a callback, with their size in bytes. With the flag set,
+    /// each pull returns the block itself. The consumer takes its contents and
+    /// frees it.
+    Block(std::sync::Arc<std::sync::atomic::AtomicBool>, u64),
 }
 
 /// Opaque lazy `Iterator<(i64, i64)>` state used by enumerate and zip.
@@ -638,10 +652,23 @@ fn lazy_tagged<I>(tag: LazyElemTag, iter: I) -> *mut GosLazyIterI64
 where
     I: Iterator<Item = i64> + 'static,
 {
+    lazy_tagged_direct(tag, None, iter)
+}
+
+/// [`lazy_tagged`] for a stream that supports [`DirectElements`].
+fn lazy_tagged_direct<I>(
+    tag: LazyElemTag,
+    direct: Option<DirectElements>,
+    iter: I,
+) -> *mut GosLazyIterI64
+where
+    I: Iterator<Item = i64> + 'static,
+{
     let state = GosLazyIterI64 {
         kind: LazyStateKind::Word,
         inner: Box::new(iter),
         tag,
+        direct,
         shares: AtomicUsize::new(1),
     };
     crate::c_abi::rc::region_alloc_handle(state, finalize_region_iter::<GosLazyIterI64>)
@@ -873,24 +900,67 @@ impl Drop for RepeatStr {
 unsafe fn take_lazy_tagged(
     iter: *mut GosLazyIterI64,
 ) -> (Box<dyn Iterator<Item = i64>>, LazyElemTag) {
+    // SAFETY: forwarded from the caller.
+    let (inner, tag, _) = unsafe { take_lazy_direct(iter) };
+    (inner, tag)
+}
+
+/// [`take_lazy_tagged`] that also returns the stream's [`DirectElements`], or
+/// `None` if something else is still using the stream.
+///
+/// # Safety
+///
+/// As [`take_lazy_tagged`].
+unsafe fn take_lazy_direct(
+    iter: *mut GosLazyIterI64,
+) -> (
+    Box<dyn Iterator<Item = i64>>,
+    LazyElemTag,
+    Option<DirectElements>,
+) {
     if iter.is_null() {
-        (
+        return (
             Box::new(std::iter::empty()),
             LazyElemTag::scalar(lazy_elem_class::WORD),
-        )
-    } else {
-        // SAFETY: the caller hands over its share of a live handle.
-        let held = unsafe { &mut *iter };
-        // A handle in region storage counts no holders and is dropped by its
-        // pop, so its consumer reads through a cursor shared with it.
-        if crate::c_abi::rc::in_region_arena(iter.cast()) || !release_share(&held.shares) {
-            // Another holder keeps the handle, so both read one cursor.
-            return (share_cursor(&mut held.inner), held.tag);
-        }
-        // SAFETY: that share was the last, so the state is this function's.
-        let state = unsafe { Box::from_raw(iter) };
-        (state.inner, state.tag)
+            None,
+        );
     }
+    // SAFETY: the caller hands over its share of a live handle.
+    let held = unsafe { &mut *iter };
+    // A handle in region storage counts no holders and is dropped by its
+    // pop, so its consumer reads through a cursor shared with it.
+    if crate::c_abi::rc::in_region_arena(iter.cast()) || !release_share(&held.shares) {
+        // Another holder keeps the handle, so both read one cursor.
+        return (share_cursor(&mut held.inner), held.tag, None);
+    }
+    // SAFETY: that share was the last, so the state is this function's.
+    let state = unsafe { Box::from_raw(iter) };
+    (state.inner, state.tag, state.direct)
+}
+
+/// [`take_lazy_word`] for a consumer that only reads each element briefly.
+/// Elements of a vector arrive as addresses into it, with class
+/// [`lazy_elem_class::AGGR`], and need no release.
+///
+/// # Safety
+///
+/// As [`take_lazy_tagged`].
+unsafe fn take_lazy_read(
+    iter: *mut GosLazyIterI64,
+) -> (Box<dyn Iterator<Item = i64>>, LazyElemTag) {
+    // SAFETY: forwarded from the caller.
+    let direct = unsafe { iter.as_ref() }.is_some_and(|state| state.direct.is_some());
+    if !direct {
+        // SAFETY: forwarded from the caller.
+        return unsafe { take_lazy_word(iter) };
+    }
+    // SAFETY: forwarded from the caller.
+    let (inner, mut tag, direct) = unsafe { take_lazy_direct(iter) };
+    if let Some(DirectElements::Source(asked)) = direct {
+        asked.store(true, std::sync::atomic::Ordering::Relaxed);
+        tag.class = lazy_elem_class::AGGR;
+    }
+    (inner, tag)
 }
 
 /// Consume a handle whose slots are integer-register words: an element value
@@ -1351,6 +1421,11 @@ pub unsafe extern "C" fn gos_rt_lazy_iter_from_vec_str(source: *mut GosVec) -> *
 /// sequence receives.
 struct BorrowedGosVecAggr {
     source: *mut GosVec,
+    /// A copy-on-write copy of the source, made when elements are read in place.
+    /// Writes to the source cannot change or free it.
+    lent: *mut GosVec,
+    /// The flag of [`DirectElements::Source`].
+    asked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     _watch: crate::c_abi::vec::MutationWatch,
     counted: bool,
     generation: u64,
@@ -1379,7 +1454,10 @@ impl Iterator for BorrowedGosVecAggr {
                 "borrowed Vec source was structurally mutated during iteration",
             );
         }
-        let slot = if self.counted {
+        let slot = if self.counted && self.asked.load(std::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: `source` is live (above).
+            unsafe { self.lend() }
+        } else if self.counted {
             // SAFETY: `index` is in `[0, len)` against this same live header.
             unsafe { crate::c_abi::vec::vec_elem_shared_payload_word(source, self.index) }
         } else {
@@ -1391,8 +1469,26 @@ impl Iterator for BorrowedGosVecAggr {
     }
 }
 
+impl BorrowedGosVecAggr {
+    /// The address of the current element in `lent`.
+    ///
+    /// # Safety
+    ///
+    /// The source is live and `index` is below its length.
+    unsafe fn lend(&mut self) -> i64 {
+        if self.lent.is_null() {
+            // SAFETY: the source is live (caller).
+            self.lent = unsafe { crate::c_abi::string::gos_rt_vec_clone(self.source) };
+        }
+        // SAFETY: `lent` holds the source's elements, as many as it has.
+        unsafe { crate::c_abi::signal::gos_rt_vec_get_ptr(self.lent, self.index) as i64 }
+    }
+}
+
 impl Drop for BorrowedGosVecAggr {
     fn drop(&mut self) {
+        // SAFETY: `lent` is null or the copy this state made, which it alone holds.
+        unsafe { crate::c_abi::map::gos_rt_vec_free(self.lent) };
         // SAFETY: construction retained exactly one source share.
         unsafe { crate::c_abi::map::gos_rt_vec_free(self.source) };
     }
@@ -1423,8 +1519,6 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_from_vec_aggr(
         let stamp = crate::c_abi::vec::vec_mutation_stamp(header);
         let counted = crate::c_abi::vec::vec_elem_is_inline_aggregate(header)
             && !crate::c_abi::vec::vec_elem_is_handle(header);
-        // A counted copy carries its own shares, so a collecting terminal
-        // takes none from the source.
         let tag = LazyElemTag {
             class: if counted {
                 lazy_elem_class::AGGR_COUNTED
@@ -1433,19 +1527,22 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_from_vec_aggr(
             },
             elem_bytes: header.elem_bytes,
             elem_kind: header.elem_kind,
-            source: if counted {
-                0
-            } else {
-                source.expose_provenance()
-            },
+            source: source.expose_provenance(),
         };
         // SAFETY: retaining the header gives the iterator state its own share
         // until `BorrowedGosVecAggr::drop`.
         unsafe { gos_rt_vec_retain(source) };
-        lazy_tagged(
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Not worth it for a short vector, or one whose buffer cannot be shared.
+        let direct = (counted && crate::c_abi::vec::vec_lends_cheaply(header))
+            .then(|| DirectElements::Source(std::sync::Arc::clone(&asked)));
+        lazy_tagged_direct(
             tag,
+            direct,
             BorrowedGosVecAggr {
                 source,
+                lent: std::ptr::null_mut(),
+                asked,
                 _watch: watch,
                 counted,
                 generation: stamp.0,
@@ -1468,7 +1565,15 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_collect_aggr(
     ffi_entry_passthrough!({
         // SAFETY: `iter` is this shim's lazy iterator argument, whose share this call consumes
         // (C-ABI contract).
-        let (upstream, tag) = unsafe { take_lazy_tagged(iter) };
+        let (upstream, tag, direct) = unsafe { take_lazy_direct(iter) };
+        // Blocks returned by a callback are moved straight into the vec.
+        let block_bytes = match direct {
+            Some(DirectElements::Block(asked, bytes)) => {
+                asked.store(true, std::sync::atomic::Ordering::Relaxed);
+                Some(bytes)
+            }
+            _ => None,
+        };
         debug_assert!(
             matches!(
                 tag.class,
@@ -1488,7 +1593,11 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_collect_aggr(
             // SAFETY: every yielded address points at one element of a live
             // source whose width is the one the output vec was built with.
             unsafe { gos_rt_vec_push(out, addr) };
-            if tag.class == lazy_elem_class::AGGR_COUNTED {
+            if let Some(bytes) = block_bytes {
+                // SAFETY: `addr` is the block the callback answered, `bytes` long, whose words
+                // the vec now holds and nothing else frees.
+                unsafe { crate::c_abi::gc::gos_rt_aggr_free(addr.cast_mut(), bytes) };
+            } else if tag.class == lazy_elem_class::AGGR_COUNTED {
                 // The element's words, and the child shares they carry, now
                 // live in the vec, so the blob goes back without its children.
                 // SAFETY: `addr` is a counted blob whose words the vec now holds.
@@ -1503,7 +1612,14 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_collect_aggr(
             let source: *const GosVec = std::ptr::with_exposed_provenance(tag.source);
             // SAFETY: the source header is retained by the upstream state,
             // which is dropped only after this call.
-            unsafe { crate::c_abi::vec::vec_share_owned_elements(source, out) };
+            unsafe {
+                if tag.class == lazy_elem_class::AGGR_COUNTED {
+                    // Counted copies already hold their own references.
+                    crate::c_abi::vec::vec_own_moved_elements(source, out);
+                } else {
+                    crate::c_abi::vec::vec_share_owned_elements(source, out);
+                }
+            }
         }
         drop(upstream);
         out
@@ -1653,8 +1769,8 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_take_i64(
         let n = usize::try_from(n).unwrap_or(0);
         // SAFETY: `iter` is this shim's lazy iterator argument, whose share this call consumes
         // (C-ABI contract).
-        let (upstream, tag) = unsafe { take_lazy_tagged(iter) };
-        lazy_tagged(tag, upstream.take(n))
+        let (upstream, tag, direct) = unsafe { take_lazy_direct(iter) };
+        lazy_tagged_direct(tag, direct, upstream.take(n))
     })
 }
 
@@ -1840,7 +1956,7 @@ unsafe fn lazy_map_word(
 ) -> *mut GosLazyIterI64 {
     type CallFn = unsafe extern "C-unwind" fn(env: *const u8, x: i64) -> i64;
     // SAFETY: this `unsafe fn`'s caller passes `iter` a lazy iterator whose share it consumes.
-    let (upstream, tag) = unsafe { take_lazy_word(iter) };
+    let (upstream, tag) = unsafe { take_lazy_read(iter) };
     // SAFETY: this `unsafe fn`'s caller passes `env` live or null, which `lazy_callback` accepts.
     let Some(f) = (unsafe { lazy_callback::<CallFn>(env) }) else {
         return lazy_classed(out_class, std::iter::empty());
@@ -1899,7 +2015,7 @@ unsafe fn lazy_filter_map_word(
 ) -> *mut GosLazyIterI64 {
     type OptionFn = unsafe extern "C-unwind" fn(env: *const u8, x: i64) -> i128;
     // SAFETY: this `unsafe fn`'s caller passes `iter` a lazy iterator whose share it consumes.
-    let (upstream, tag) = unsafe { take_lazy_word(iter) };
+    let (upstream, tag) = unsafe { take_lazy_read(iter) };
     // SAFETY: this `unsafe fn`'s caller passes `env` live or null, which `lazy_callback` accepts.
     let Some(f) = (unsafe { lazy_callback::<OptionFn>(env) }) else {
         return lazy_classed(out_class, std::iter::empty());
@@ -1962,7 +2078,7 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_map_aggr(
     ffi_entry_passthrough!({
         // SAFETY: `iter` is this shim's lazy iterator argument, whose share this call consumes
         // (C-ABI contract).
-        let (upstream, in_tag) = unsafe { take_lazy_word(iter) };
+        let (upstream, in_tag) = unsafe { take_lazy_read(iter) };
         let elem_bytes = mapped_stride(out_bytes);
         // An aggregate one word wide is still addressed, which only its kind
         // tells a rebuilt vec; a wider one is inline by its width.
@@ -2015,7 +2131,7 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_map_carrier(
         type CarrierFn = unsafe extern "C-unwind" fn(env: *const u8, x: i64) -> i128;
         // SAFETY: `iter` is this shim's lazy iterator argument, whose share this call consumes
         // (C-ABI contract).
-        let (upstream, in_tag) = unsafe { take_lazy_word(iter) };
+        let (upstream, in_tag) = unsafe { take_lazy_read(iter) };
         let tag = LazyElemTag {
             class: lazy_elem_class::AGGR_COUNTED,
             elem_bytes: 16,
@@ -2081,9 +2197,11 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_set_elem_meta(
         let bytes = u64::from(state.tag.elem_bytes).div_ceil(8) * 8;
         let meta_addr = meta.expose_provenance();
         let upstream = std::mem::replace(&mut state.inner, Box::new(std::iter::empty()));
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        state.direct = Some(DirectElements::Block(std::sync::Arc::clone(&asked), bytes));
         state.inner = Box::new(upstream.map(move |word| {
             let block: *mut u8 = std::ptr::with_exposed_provenance_mut(word as usize);
-            if block.is_null() {
+            if block.is_null() || asked.load(std::sync::atomic::Ordering::Relaxed) {
                 return word;
             }
             let meta: *const i64 = std::ptr::with_exposed_provenance(meta_addr);

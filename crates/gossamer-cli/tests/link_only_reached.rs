@@ -70,7 +70,7 @@ fn a_program_links_only_the_subsystems_it_reaches() {
         "MultiScheduler",
         "blocking_pool",
         "collect_cycles_budgeted",
-        "clone_map_storage",
+        "unshared_table",
     ] {
         assert!(!links(&hello, absent), "a plain program links {absent}");
     }
@@ -97,7 +97,7 @@ fn a_program_links_only_the_subsystems_it_reaches() {
         "fn main() {\n    let mut rows = #[{\"a\": 1}]\n    rows.push({\"b\": 2})\n    println(rows.len())\n}\n",
         "2\n",
     );
-    assert!(links(&mapping, "clone_map_storage"));
+    assert!(links(&mapping, "unshared_table"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

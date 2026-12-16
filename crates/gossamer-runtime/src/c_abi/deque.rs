@@ -32,7 +32,8 @@ pub(crate) const DEQUE_OPS: crate::c_abi::kind_ops::KindOps = crate::c_abi::kind
     clone: |handle| unsafe { gos_rt_deque_clone(handle.cast()).cast() },
     // SAFETY: the walks pass a live deque handle (`KindOps`).
     free: |handle| unsafe { gos_rt_deque_free(handle.cast()) },
-    mark_shared: None,
+    // SAFETY: the walks pass a live deque handle (`KindOps`).
+    mark_shared: Some(|handle| unsafe { deque_mark_shared(handle.cast()) }),
 };
 
 /// Boxes a deque over `vec` as a runtime handle, or places it in the
@@ -188,9 +189,8 @@ pub unsafe extern "C" fn gos_rt_deque_from_vec(v: *const GosVec) -> *mut GosDequ
         let vec = if v.is_null() {
             crate::c_abi::vec::gos_rt_vec_new_typed(8u32, vec_elem_kind::PRIMITIVE)
         } else {
-            // SAFETY: `v` is this shim's argument, live for the call (C-ABI contract) or null,
-            // which `gos_rt_vec_clone` accepts.
-            unsafe { crate::c_abi::string::gos_rt_vec_clone(v) }
+            // SAFETY: `v` is this shim's argument, live for the call (C-ABI contract).
+            unsafe { crate::c_abi::vec::vec_word_copy(v) }
         };
         deque_handle(vec)
     })
@@ -881,6 +881,28 @@ pub(crate) unsafe fn deque_mark_shared(d: *mut GosDeque) {
         // SAFETY: `vec` is the deque's non-null store (checked above), live while the deque is.
         unsafe { crate::c_abi::vec::gos_rt_vec_mark_shared(vec) };
     }
+}
+
+/// Whether a holder other than the caller shares the deque `d`.
+///
+/// # Safety
+/// `d` is a live `GosDeque`.
+pub(crate) unsafe fn deque_has_other_holders(d: *const GosDeque) -> bool {
+    // SAFETY: `d` is live (this function's contract).
+    unsafe {
+        (*d).extra_holders
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    }
+}
+
+/// The vector a deque keeps its elements in.
+///
+/// # Safety
+/// `d` is a live `GosDeque`.
+pub(crate) unsafe fn store_of(d: *mut GosDeque) -> *mut GosVec {
+    // SAFETY: `d` is live (this `unsafe fn`'s contract).
+    unsafe { (*d).vec }
 }
 
 /// `Queue::clone` - the same header a deque has.

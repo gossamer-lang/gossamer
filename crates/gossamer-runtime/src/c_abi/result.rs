@@ -729,36 +729,6 @@ pub unsafe extern "C" fn gos_rt_option_vec_payload_release(r: i128) {
     unsafe { gos_rt_result_ok_payload_release(r, 2) };
 }
 
-/// The carrier with its map payload replaced by a table of its own, so a
-/// carrier a function answers owns the map it holds and the caller is the
-/// one that frees it.
-///
-/// `ok_is_map` / `err_is_map` say which arm holds a `GosMap` word; the live
-/// arm decides which one is read, and an arm holding anything else passes
-/// through untouched.
-///
-/// # Safety
-///
-/// The payload of an arm `ok_is_map` / `err_is_map` names is a live `Map`
-/// handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_carrier_own_map(r: i128, ok_is_map: i64, err_is_map: i64) -> i128 {
-    let disc = result_disc_of(r);
-    let is_map = match disc {
-        0 => ok_is_map != 0,
-        1 => err_is_map != 0,
-        _ => false,
-    };
-    let payload = result_payload_of(r);
-    if !is_map || payload == 0 {
-        return r;
-    }
-    // SAFETY: the arm's payload word of a carrier whose static type names a
-    // map is a live `GosMap` the caller still holds.
-    let cloned = unsafe { crate::c_abi::map::gos_rt_map_clone(payload as usize as *mut _) };
-    gos_rt_result_new(disc, cloned as usize as i64)
-}
-
 /// Releases the heap payload of a carrier's `Ok` / `Some` arm, and nothing on
 /// the other arm, whose payload word belongs to the error value.
 ///
@@ -800,10 +770,8 @@ pub unsafe extern "C" fn gos_rt_result_ok_payload_release(r: i128, kind: i64) {
         },
         // SAFETY: as above, for an error cell.
         4 => unsafe { crate::c_abi::rc::gos_rt_rc_release(payload as usize as *mut u8) },
-        // SAFETY: as above, for a table the carrier owns outright: a `Map`
-        // (5), a `Set` (6), or a `Deque` / `Queue` / `Stack` (7). Tables are
-        // not counted, so only a carrier that is the table's sole owner is
-        // ever released with these kinds.
+        // SAFETY: as above, for a table the carrier holds a share of: a `Map`
+        // (5), a `Set` (6), or a `Deque` / `Queue` / `Stack` (7).
         5 => unsafe {
             crate::c_abi::map::gos_rt_map_free(payload as usize as *mut crate::c_abi::map::GosMap);
         },
@@ -849,8 +817,8 @@ pub unsafe extern "C" fn gos_rt_result_payload_release(r: i128, ok_kind: i64, er
 
 /// Takes a share of the heap payload of whichever arm a carrier holds, by the
 /// kinds [`gos_rt_result_payload_release`] takes: 1 a `String`, 2 a `Vec`, 4 an
-/// `errors::Error` cell or other counted node, 8 a `Weak`, 0 an arm with
-/// nothing to share.
+/// `errors::Error` cell or other counted node, 5 a `Map`, 6 a `Set`, 7 a deque,
+/// 8 a `Weak`, 9 a heap, 0 an arm with nothing to share.
 ///
 /// # Safety
 ///
@@ -878,9 +846,79 @@ pub unsafe extern "C" fn gos_rt_result_payload_retain(r: i128, ok_kind: i64, err
         2 => unsafe { crate::c_abi::gos_rt_vec_retain(payload as usize as *mut GosVec) },
         // SAFETY: as above, for a live error cell.
         4 => unsafe { crate::c_abi::rc::gos_rt_rc_retain(payload as usize as *mut u8) },
+        // SAFETY: as above, for a live `Map`.
+        5 => unsafe { crate::c_abi::map::gos_rt_map_retain(payload as usize as *mut _) },
+        // SAFETY: as above, for a live `Set`.
+        6 => unsafe { crate::c_abi::map::gos_rt_set_retain(payload as usize as *mut _) },
+        // SAFETY: as above, for a live `Deque`, `Queue`, or `Stack`.
+        7 => unsafe { crate::c_abi::deque::gos_rt_deque_retain(payload as usize as *mut _) },
+        // SAFETY: as above, for a live heap, which is a `GosVec`.
+        9 => unsafe { crate::c_abi::gos_rt_vec_retain(payload as usize as *mut GosVec) },
         // SAFETY: as above, for a block a `Weak` payload keeps allocated.
         8 => unsafe { crate::c_abi::rc::gos_rt_rc_weak_retain(payload as usize as *mut u8) },
         _ => {}
+    }
+}
+
+/// Makes the container in the payload word at `slot` one the carrier holds
+/// alone before a write through a `&mut` reaches it: a container another
+/// holder shares is replaced by a copy, and the shared one gives up the
+/// carrier's share. `kind` is a payload kind as
+/// [`gos_rt_result_payload_retain`] takes it; other kinds are left as they are.
+///
+/// # Safety
+///
+/// `slot` is null or the live payload word of a carrier whose arm holds a
+/// value of `kind`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_carrier_payload_own(slot: *mut i64, kind: i64) {
+    if slot.is_null() {
+        return;
+    }
+    // SAFETY: `slot` is a live payload word (this shim's contract).
+    let word = unsafe { slot.read() };
+    if word == 0 {
+        return;
+    }
+    // SAFETY: each arm reads the live container of the kind the word holds,
+    // stores a copy of its own in the slot, and gives back the slot's share
+    // of the shared one.
+    unsafe {
+        match kind {
+            2 | 9 => {
+                let v = word as usize as *mut GosVec;
+                if crate::c_abi::vec::vec_rc(&*v) > 1 {
+                    slot.write(crate::c_abi::string::gos_rt_vec_clone(v) as i64);
+                    crate::c_abi::map::gos_rt_vec_free(v);
+                }
+            }
+            5 => {
+                let m = word as usize as *mut crate::c_abi::map::GosMap;
+                if crate::c_abi::map::map_has_other_holders(m) {
+                    slot.write(crate::c_abi::map::gos_rt_map_clone(m) as i64);
+                    crate::c_abi::map::gos_rt_map_free(m);
+                }
+            }
+            6 => {
+                let s = word as usize as *mut crate::c_abi::set::GosSet;
+                if (*s)
+                    .extra_holders()
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    > 0
+                {
+                    slot.write(crate::c_abi::set::gos_rt_set_clone(s) as i64);
+                    crate::c_abi::map::gos_rt_set_free(s);
+                }
+            }
+            7 => {
+                let d = word as usize as *mut crate::c_abi::deque::GosDeque;
+                if crate::c_abi::deque::deque_has_other_holders(d) {
+                    slot.write(crate::c_abi::deque::gos_rt_deque_clone(d) as i64);
+                    crate::c_abi::deque::gos_rt_deque_free(d);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

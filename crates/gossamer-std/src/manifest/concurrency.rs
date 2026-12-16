@@ -101,6 +101,11 @@ pub const SYNC: StdModule = StdModule {
     summary: "Synchronisation primitives beyond channels. State goroutines share and change together lives in a `MutexCell`; `Mutex` guards code. See https://gossamer-lang.org/docs/stdlib/mutex_cell/.",
     items: &[
         StdItem {
+            name: "Pool",
+            kind: StdItemKind::Type,
+            doc: "Idle values kept for reuse, sharded by worker thread: `Pool::new()`; `get()` answers one from the calling worker's shard, or another's, or `None` when every shard is empty, and `put(v)` returns one to the caller's shard. A pool never drops what it holds, so it suits connections.",
+        },
+        StdItem {
             name: "Semaphore",
             kind: StdItemKind::Type,
             doc: "A weighted counting semaphore: `Semaphore::new(n)`; `acquire(weight = 1)` waits for that many permits and answers a `Permit`, `try_acquire(weight = 1)` answers `None` at once when they are not free, `size()`. The permits go back when the last reference to the `Permit` goes, so an early `return` or `?` cannot leak one.",
@@ -133,12 +138,12 @@ pub const SYNC: StdModule = StdModule {
         StdItem {
             name: "RwLock",
             kind: StdItemKind::Type,
-            doc: "Reader-writer lock guarding an `i64`: `read`, `write`, `with_read` (calls back with the value read under the shared lock, released first), `with_write` (calls back holding the exclusive lock and stores the answer).",
+            doc: "A value of any type that many goroutines read at once and one at a time writes: `RwLock::new(v)`. `read()` returns a copy and `write(v)` replaces the value. `with_read(|v| ..)` runs the closure while other readers may run too and returns what it returns. `with_write(|mut v| { ..; v })` runs the closure alone and stores what it returns; if the closure panics, the value stays as it was. Use it over `MutexCell` when reads far outnumber writes.",
         },
         StdItem {
             name: "MutexCell",
             kind: StdItemKind::Type,
-            doc: "A value of any type several goroutines reach, every read and write taken under one lock: the place for state that must change together. Build with `MutexCell::new(v)`; read a copy with `get` or read under the lock with `with`, replace with `set`, and read-modify-write with `update(|mut v| { ..; v })`, which runs the callback on a copy under the lock and stores what it answers only when it returns, so a panic inside leaves the old value and the lock free. `x.set(x.get() + 1)` takes the lock twice and loses a write made in between (`GL0066`). When to use it over `Mutex` and `RwLock`: https://gossamer-lang.org/docs/stdlib/mutex_cell/.",
+            doc: "A value of any type several goroutines reach, every write taken under one lock that readers share while no write runs: the place for state that must change together. Build with `MutexCell::new(v)`; read a copy with `get` or read in place with `with`, which other readers may run beside, replace with `set`, and read-modify-write with `update(|mut v| { ..; v })`, which runs the callback on a copy under the lock and stores what it answers only when it returns, so a panic inside leaves the old value and the lock free. `x.set(x.get() + 1)` takes the lock twice and loses a write made in between (`GL0066`). When to use it over `Mutex` and `RwLock`: https://gossamer-lang.org/docs/stdlib/mutex_cell/.",
         },
         StdItem {
             name: "Once",
@@ -178,7 +183,7 @@ pub const SYNC: StdModule = StdModule {
         StdItem {
             name: "Map",
             kind: StdItemKind::Type,
-            doc: "Concurrent key/value map.",
+            doc: "A map of any key and value types that goroutines share: `sync::Map::new()`, then `insert(k, v)` or `set(k, v)`, `get(k) -> Option<V>` (a copy of the value), `remove(k)`, `contains_key`, `len`, `is_empty`, `keys()`, and `update(k, |v| ..)`, which replaces one value with what the closure returns. Reads run at the same time and each write runs alone; an `update` whose closure panics leaves the map as it was. `sync::Map` with no type arguments maps `String` to `String`.",
         },
         StdItem {
             name: "channel",

@@ -1596,6 +1596,30 @@ impl Resolver {
             );
             return;
         }
+        // A dependency inlines at the root after the package's modules, so a
+        // name an item of the package already holds there (an import of the
+        // dependency itself is no such item) is the package's: report
+        // the clash as the manifest pairing it is, anchored where the reader
+        // can open it, rather than as a duplicate in generated text.
+        if let Some(id) = dependency_id
+            && module_path.is_empty()
+            && !self.dependency_modules.contains_key(&decl.name.name)
+            && self
+                .scopes
+                .module_mut()
+                .lookup_type(&decl.name.name)
+                .is_some_and(|binding| matches!(binding.resolution, Resolution::Def { .. }))
+        {
+            let anchor = Span::new(item.span.file, 0, 0);
+            self.emit(
+                ResolveError::DependencyNameTaken {
+                    module: decl.name.name.clone(),
+                    dependency: id.to_string(),
+                },
+                anchor,
+            );
+            return;
+        }
         // A module declared inside another one belongs to its parent's
         // scope, so two sibling modules may each declare a `mod tests`
         // exactly as they may each declare a `fn helper`.
@@ -3365,6 +3389,7 @@ impl Resolver {
             .then(|| {
                 self.lookup_qualified_type(&written)
                     .or_else(|| self.resolve_through_import_head(&effective))
+                    .or_else(|| self.lookup_through_project_alias(&effective))
             })
             .flatten()
             .or_else(|| self.lookup_anchored_item(&written, false));
@@ -3381,6 +3406,16 @@ impl Resolver {
         for segment in &path.segments {
             self.resolve_generic_args(&segment.generics);
         }
+    }
+
+    /// The type a path headed by a `use "id" as alias` binding names: its items
+    /// register under the dependency module's real name, so the head is
+    /// respelled as that name.
+    fn lookup_through_project_alias(&self, effective: &[&str]) -> Option<Resolution> {
+        let real = self.project_alias_modules.get(*effective.first()?)?;
+        let mut rejoined: Vec<&str> = vec![real.as_str()];
+        rejoined.extend_from_slice(&effective[1..]);
+        self.lookup_qualified_type(&rejoined)
     }
 
     /// Fully-qualified keys to try for `segments`, most specific first.

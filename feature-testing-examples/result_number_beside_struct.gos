@@ -1,0 +1,98 @@
+// A `Result` with a number on one side and a struct on the other keeps the
+// number whatever its bits are, through every way of making and reading one.
+
+struct Bad {
+    status: i64
+    message: String
+}
+
+struct Held {
+    first: Result<i64, Bad>
+    second: Result<Bad, f64>
+}
+
+fn bad(status: i64) -> Bad { Bad { status, message: f"bad {status}" } }
+
+fn parse(text: String) -> Result<i64, Bad> { text.to_i64().ok_or(bad(400)) }
+
+fn parse_lazy(text: String) -> Result<f64, Bad> { text.to_f64().ok_or_else(|| bad(401)) }
+
+fn parse_char(text: String, at: i64) -> Result<char, Bad> {
+    if at < text.len() { Ok(text[at]) } else { Err(bad(402)) }
+}
+
+fn doubled(text: String) -> Result<i64, Bad> {
+    let n = parse(text)?
+    Ok(n +% n)
+}
+
+fn flipped(text: String) -> Result<Bad, i64> {
+    match parse(text) {
+        Ok(n) => Err(n)
+        Err(e) => Ok(e)
+    }
+}
+
+fn describe(r: Result<i64, Bad>) -> String {
+    match r {
+        Ok(n) => f"{n}"
+        Err(e) => e.message
+    }
+}
+
+fn chained(text: String) -> String {
+    let mapped = parse(text).map(|n| n ^ 1).map_err(|e| Bad { status: e.status + 1, message: e.message })
+    let next = mapped.and_then(|n| if n == 0 { Err(bad(0)) } else { Ok(n) })
+    let again = next.or_else(|e| if e.status == 0 { Ok(5) } else { Err(e) })
+    describe(again)
+}
+
+fn round(texts: [String]) -> i64 {
+    let mut total = 0
+    let mut kept: Vec<Result<i64, Bad>> = #[]
+    let mut named: Map<String, Result<i64, Bad>> = {}
+    for text in texts {
+        let r = parse(text)
+        let copy = r
+        kept.push(copy)
+        named[text] = r
+        total = total +% parse(text).unwrap_or(1)
+        total = total +% parse(text).ok().unwrap_or(2)
+        if let Err(n) = flipped(text) { total = total +% n }
+        if let Ok(x) = parse_lazy(text) { if x > 0.0 { total = total +% 3 } }
+        let held = Held { first: doubled(text), second: Err(2.25) }
+        if let Ok(n) = held.first { total = total +% n }
+        if let Err(f) = held.second { total = total +% (f * 4.0) as i64 }
+    }
+    for r in kept { total = total +% describe(r).len() }
+    for text in texts { total = total +% describe(named[text]).len() }
+    total
+}
+
+fn main() {
+    let texts = [
+        "7"
+        "4294967296000"
+        "4612811918334230528"
+        "140737488355320"
+        "9223372036854775807"
+        "-8"
+        "2.25"
+        "none"
+    ]
+    for text in texts {
+        println(describe(parse(text)))
+        println(f"{parse_lazy(text).map_err(|e| e.status):?}")
+        println(describe(doubled(text)))
+        println(chained(text))
+        match flipped(text) {
+            Ok(b) => println(b.message)
+            Err(n) => println(n)
+        }
+    }
+    println(parse_char("名", 0).unwrap_or('?'))
+    println(parse_char("名", 1).is_err())
+    let mut total = 0
+    for _ in 0..400 { total = total +% round(texts) }
+    println(total)
+}

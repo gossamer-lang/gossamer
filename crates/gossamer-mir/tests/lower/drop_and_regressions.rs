@@ -1621,6 +1621,43 @@ fn main() {
 }
 
 #[test]
+fn loop_over_scalar_structs_gets_no_region() {
+    let source = r"
+struct V { x: f64, y: f64, z: f64 }
+
+impl V {
+    fn unit(self) -> V {
+        let n = (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
+        V { x: self.x / n, y: self.y / n, z: self.z / n }
+    }
+}
+
+fn shade(v: V) -> Option<f64> { if v.z > 0.5 { Some(v.z) } else { None } }
+
+fn scan(n: i64) -> f64 {
+    let mut total = 0.0
+    for i in 0..n {
+        let dir = V { x: i as f64, y: 1.0, z: 2.0 }.unit()
+        if let Some(t) = shade(dir) { total += t }
+    }
+    total
+}
+
+fn main() { println(scan(4)) }
+";
+    let (bodies, _) = build(source);
+    let body = bodies
+        .iter()
+        .find(|body| body.name == "scan")
+        .expect("loop function");
+    let names = call_names(body);
+    assert!(
+        !names.iter().any(|call| call == "gos_rt_arena_push"),
+        "a struct of scalars is held in slots, so the loop needs no region: {names:?}"
+    );
+}
+
+#[test]
 fn loop_over_string_options_keeps_its_region() {
     let source = r#"
 fn total(n: i64) -> i64 {
@@ -2984,7 +3021,14 @@ fn values(items: Items) -> Vec<String> {
             _ => None,
         }).collect();
     assert!(!extracts.is_empty(), "{body:#?}");
-    assert!(extracts.iter().any(|local| rc_calls_on(body, "gos_rt_vec_retain", *local) > 0), "{body:#?}");
+    // The caller gets a reference to the enum's vector, or a copy.
+    let copied = |local: Local| body.blocks.iter().any(|block| matches!(&block.terminator,
+        Terminator::Call { callee: Operand::Const(ConstValue::Str(name)), args, .. }
+            if name == "gos_rt_vec_clone"
+                && matches!(args.first(), Some(Operand::Copy(p)) if p.local == local)));
+    assert!(extracts.iter().any(|local| {
+        rc_calls_on(body, "gos_rt_vec_retain", *local) > 0 || copied(*local)
+    }), "{body:#?}");
 }
 
 #[test]
@@ -3477,6 +3521,8 @@ fn walk(n: i64) -> i64 {
     assert!(rc_count_calls(body) > 1, "{body:#?}");
 }
 
+/// Copies of a vector field. `gos_rt_vec_own_field` copies too, whenever the
+/// field is not the vector's only holder.
 fn vec_clone_calls(body: &gossamer_mir::Body) -> usize {
     body.blocks
         .iter()
@@ -3486,7 +3532,7 @@ fn vec_clone_calls(body: &gossamer_mir::Body) -> usize {
                 Terminator::Call {
                     callee: Operand::Const(ConstValue::Str(name)),
                     ..
-                } if name == "gos_rt_vec_clone_field"
+                } if name == "gos_rt_vec_clone_field" || name == "gos_rt_vec_own_field"
             )
         })
         .count()

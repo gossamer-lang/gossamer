@@ -1,0 +1,41 @@
+// A method on a lock, an atomic, or another shared handle kept in a field of
+// a type with `impl Drop` acts behind the handle and leaves the record alone,
+// so goroutines that share the record do not write over each other.
+
+use std::sync::{AtomicI64, Mutex}
+
+struct Rec {
+    items: Vec<i64>
+    n: AtomicI64
+    lock: Mutex
+}
+
+impl Drop for Rec {
+    fn drop(&mut self) {}
+}
+
+fn pusher(r: Rec, k: i64) -> i64 {
+    for i in 0..k {
+        r.lock.lock()
+        let mut h = r
+        h.items.push(i)
+        r.lock.unlock()
+    }
+    0
+}
+
+fn counter(r: Rec, k: i64) -> i64 {
+    for _ in 0..k {
+        let _ = r.n.fetch_add(1)
+    }
+    0
+}
+
+fn main() {
+    let r = Rec { items: #[], n: AtomicI64::new(0), lock: Mutex::new() }
+    let a = spawn(|| pusher(r, 50_000))
+    let b = spawn(|| counter(r, 50_000))
+    let _ = a.join()
+    let _ = b.join()
+    println(f"{r.items.len()} {r.n.load()}")
+}

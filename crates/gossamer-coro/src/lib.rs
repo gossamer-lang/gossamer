@@ -241,14 +241,49 @@ thread_local! {
     static STACK_BUDGET: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Current stack pointer, approximated by the address of a stack
-/// local. Stacks grow downward on every platform Gossamer targets, so
-/// a larger value is a shallower stack.
+/// Current stack pointer. Stacks grow downward on every platform Gossamer
+/// targets, so a larger value is a shallower stack.
+///
+/// The register is read where the architecture allows it: an address
+/// sanitizer may keep locals on a heap stack of its own, so a local's address
+/// is not always on the stack. Elsewhere a local's address stands in for it.
 #[inline(never)]
 #[must_use]
 pub fn current_stack_ptr() -> usize {
-    let probe = 0u8;
-    std::ptr::from_ref(&probe) as usize
+    #[cfg(all(
+        not(miri),
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    {
+        let sp: usize;
+        // SAFETY: the instruction copies the stack pointer into a register and
+        // touches neither memory nor flags.
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            std::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+            #[cfg(target_arch = "aarch64")]
+            std::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+            #[cfg(target_arch = "riscv64")]
+            std::arch::asm!("mv {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        sp
+    }
+    #[cfg(not(all(
+        not(miri),
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )))]
+    {
+        let probe = 0u8;
+        std::ptr::from_ref(&probe) as usize
+    }
 }
 
 /// Arms the byte-budget recursion guard on the current thread:
@@ -309,6 +344,19 @@ pub fn goroutine_stack_bounds() -> Option<(usize, usize)> {
     }
     let budget = STACK_BUDGET.with(Cell::get);
     Some((origin.saturating_sub(budget), origin))
+}
+
+/// Returns the unused stack pages below the current frame to the system. Useful
+/// after a call that went much deeper than any later one will. Does nothing
+/// outside a goroutine.
+#[inline(never)]
+pub fn release_unused_stack() {
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    if in_goroutine()
+        && let Some((floor, origin)) = goroutine_stack_bounds()
+    {
+        stacks::release_range_below(floor, origin);
+    }
 }
 
 /// Whether `addr` lies in the band an armed guard reserves below its budget:
@@ -698,6 +746,59 @@ mod tests {
         clear_current_yielder();
         assert!(done);
         assert_eq!(*trace.lock().unwrap(), vec!["a"]);
+    }
+
+    /// Runs a call that touches `bytes` of stack.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[inline(never)]
+    fn touch_stack(bytes: usize) -> u8 {
+        let frame = std::hint::black_box([1u8; 4096]);
+        let below = if bytes > frame.len() {
+            touch_stack(bytes - frame.len())
+        } else {
+            0
+        };
+        frame[0] ^ below
+    }
+
+    /// Bytes resident in the mapping `addr` lies in.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn resident_around(addr: usize) -> usize {
+        let maps = std::fs::read_to_string("/proc/self/smaps").expect("smaps");
+        let mut inside = false;
+        for line in maps.lines() {
+            if let Some((range, _)) = line.split_once(' ')
+                && let Some((lo, hi)) = range.split_once('-')
+                && let (Ok(lo), Ok(hi)) =
+                    (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+            {
+                inside = (lo..hi).contains(&addr);
+            } else if inside && let Some(kib) = line.strip_prefix("Rss:") {
+                let kib = kib.trim().trim_end_matches(" kB").trim();
+                return kib.parse::<usize>().expect("a size") * 1024;
+            }
+        }
+        panic!("no mapping holds {addr:x}");
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn a_goroutine_gives_back_the_stack_a_deep_call_used() {
+        let seen = Arc::new(std::sync::Mutex::new((0, 0, 0)));
+        let out = Arc::clone(&seen);
+        let mut goroutine = Goroutine::new(Box::new(move || {
+            let kept = std::hint::black_box([7u8; 512]);
+            std::hint::black_box(touch_stack(512 * 1024));
+            let deep = resident_around(current_stack_ptr());
+            release_unused_stack();
+            let after = resident_around(current_stack_ptr());
+            *out.lock().expect("lock") = (deep, after, kept[511]);
+        }));
+        while !goroutine.resume() {}
+        let (deep, after, kept) = *seen.lock().expect("lock");
+        assert!(deep >= 512 * 1024, "{deep}");
+        assert!(after <= 128 * 1024, "{after}");
+        assert_eq!(kept, 7, "a live frame keeps its bytes");
     }
 
     #[test]

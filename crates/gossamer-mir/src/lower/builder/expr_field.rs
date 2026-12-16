@@ -494,6 +494,18 @@ impl<'a> Builder<'a> {
             // through a `let`. Without this the `.headers` / `.body` field
             // projection falls through to a positional struct read against a
             // handle the codegen treats as an opaque pointer.
+            let handle_ty = self.peel_ref_ty(receiver.ty);
+            if !place.projection.is_empty() && self.http_kind_of_ty(handle_ty).is_some() {
+                // A handle's fields are read by its runtime calls, which take
+                // the handle itself rather than the place that stores it.
+                let handle = self.fresh(handle_ty);
+                self.emit_assign(
+                    Place::local(handle),
+                    Rvalue::Use(Operand::Copy(place)),
+                    span,
+                );
+                place = Place::local(handle);
+            }
             let rk = self.http_runtime_kind(place.local);
             if let Some(rk) = rk {
                 let helper: Option<(&'static str, Ty)> = match (rk, name.name.as_str()) {
@@ -1211,30 +1223,31 @@ impl<'a> Builder<'a> {
     /// the `http::Response` / `http::Request` its type names. The tag is gone
     /// for a handle a function returned or a parameter brought in.
     pub(crate) fn http_runtime_kind(&self, local: Local) -> Option<&'static str> {
-        self.local_runtime_kind.get(&local).copied().or_else(|| {
-            let lty = self.locals[local.0 as usize].ty;
-            let inner = match self.tcx.kind_of(lty) {
-                gossamer_types::TyKind::Ref { inner, .. } => *inner,
-                _ => lty,
-            };
-            // A standard handle's type is a sentinel definition the checker
-            // names, so its name comes from there when no struct declares it.
-            let name = self
-                .struct_name_of(inner)
-                .or_else(|| match self.tcx.kind_of(inner) {
-                    gossamer_types::TyKind::Adt { def, .. } => {
-                        self.tcx.def_name(*def).map(str::to_string)
-                    }
-                    _ => None,
-                })?;
-            match name.as_str() {
-                "http::Response" => Some("http::Response"),
-                "http::Request" => Some("http::Request"),
-                "Response" if self.is_std_http_handle("Response") => Some("http::Response"),
-                "Request" if self.is_std_http_handle("Request") => Some("http::Request"),
+        self.local_runtime_kind
+            .get(&local)
+            .copied()
+            .or_else(|| self.http_kind_of_ty(self.peel_ref_ty(self.locals[local.0 as usize].ty)))
+    }
+
+    /// The `http` handle `ty` is, or `None` for any other type.
+    fn http_kind_of_ty(&self, inner: Ty) -> Option<&'static str> {
+        // A standard handle's type is a sentinel definition the checker
+        // names, so its name comes from there when no struct declares it.
+        let name = self
+            .struct_name_of(inner)
+            .or_else(|| match self.tcx.kind_of(inner) {
+                gossamer_types::TyKind::Adt { def, .. } => {
+                    self.tcx.def_name(*def).map(str::to_string)
+                }
                 _ => None,
-            }
-        })
+            })?;
+        match name.as_str() {
+            "http::Response" => Some("http::Response"),
+            "http::Request" => Some("http::Request"),
+            "Response" if self.is_std_http_handle("Response") => Some("http::Response"),
+            "Request" if self.is_std_http_handle("Request") => Some("http::Request"),
+            _ => None,
+        }
     }
 
     /// `http::Request { method, path, query, headers, body, raw_body,

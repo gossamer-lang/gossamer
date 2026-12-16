@@ -1,10 +1,10 @@
 // Cross-tier regression for the request-side conveniences
-// `r.form_value(key)` and `r.basic_auth()`. The handler reads two
-// fields out of an `application/x-www-form-urlencoded` body and the
+// `r.form_value(key)`, `r.header_value(name)`, and `r.basic_auth()`. The
+// handler reads a header in any case and two fields out of an `application/x-www-form-urlencoded` body and the
 // `(user, password)` out of an `Authorization: Basic` header, then
 // echoes them. Both reads lower identically on the bytecode VM
-// (`gos`) and LLVM AOT (`gos build`): `form_value` returns a
-// `String` (empty when absent), `basic_auth` returns
+// (`gos`) and LLVM AOT (`gos build`): `form_value` and
+// `header_value` return a `String` (empty when absent), `basic_auth` returns
 // `Option<(String, String)>` packed as the same 2-word shape
 // `split_once` uses.
 //
@@ -25,6 +25,8 @@ impl http::Handler for App {
         let user = r.form_value("user")
         let role = r.form_value("role")
         let missing = r.form_value("nope")
+        let kind = r.header_value("CONTENT-type")
+        let absent = r.header_value("x-none")
         let auth = match r.basic_auth() {
             Some((u, p)) => "auth=" + u + ":" + p
             None => "auth=none"
@@ -32,7 +34,7 @@ impl http::Handler for App {
         http::Response::text(
             200
             "form_user=" + user + " form_role=" + role +
-                " missing=[" + missing + "] " + auth
+                " missing=[" + missing + "] " + auth + f" kind={kind} absent=[{absent}]"
         )
     }
 }

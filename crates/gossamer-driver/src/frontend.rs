@@ -197,7 +197,10 @@ pub fn check_frontend_with_program(
         &mut clock,
     );
     diagnostics.extend(checks.fatal);
-    let warnings = checks.advisory;
+    // A function specialised per call site is checked once per copy, and
+    // every copy reports a fault of its source at the same place.
+    let diagnostics = without_repeats(diagnostics);
+    let warnings = without_repeats(checks.advisory);
     let table = checks.table;
 
     // The blob is the sole cache-validity marker, and publishing it is what
@@ -295,4 +298,15 @@ impl PhaseObserver for PhaseClock {
             CheckPhase::Analysis => self.analysis = spent,
         }
     }
+}
+
+/// `diagnostics` with each one that repeats an earlier one dropped, in order.
+fn without_repeats(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let mut kept: Vec<Diagnostic> = Vec::with_capacity(diagnostics.len());
+    for diag in diagnostics {
+        if !kept.contains(&diag) {
+            kept.push(diag);
+        }
+    }
+    kept
 }

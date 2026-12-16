@@ -1653,6 +1653,7 @@ impl<'tcx> FnBuilder<'tcx> {
                     return Ok(false);
                 };
                 let items = self.compile_expr(&args[0])?;
+                let items = self.stored_value_reg(&args[0], items);
                 let idx = u16::try_from(self.wide_ops.len()).expect("wide_ops index overflow");
                 self.wide_ops
                     .push(crate::bytecode::WideOp::PlaceVecExtend { root, path, items });
@@ -1783,6 +1784,7 @@ impl<'tcx> FnBuilder<'tcx> {
             }
             ("extend" | "extend_from_slice", 1) => {
                 let items = self.compile_expr(&args[0])?;
+                let items = self.stored_value_reg(&args[0], items);
                 self.emit(Op::VecExtend {
                     receiver: target_reg,
                     items,

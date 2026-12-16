@@ -856,6 +856,43 @@ pub(crate) fn handler_outcome_to_response(
         Err(RuntimeError::Panic(message)) => message,
         Err(err) => format!("{err}"),
     };
+    report_handler_fault(&fault, method, path);
+    http_std::Response::text(
+        http_std::StatusCode::INTERNAL_SERVER_ERROR,
+        "internal server error",
+    )
+}
+
+/// The response for a handler outcome when a server's `on_panic` hook may
+/// have built for a fault: the hook's response, with the fault still
+/// reported, or what [`handler_outcome_to_response`] returns.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn recovered_response(
+    outcome: RuntimeResult<Value>,
+    recovered: Option<RuntimeResult<Value>>,
+    method: &str,
+    path: &str,
+) -> http_std::Response {
+    let Err(fault) = &outcome else {
+        return handler_outcome_to_response(outcome, method, path);
+    };
+    match recovered {
+        Some(Ok(answer)) if let Some(response) = value_to_response(&answer) => {
+            report_handler_fault(&fault.report_text(), method, path);
+            response
+        }
+        Some(Err(hook_fault)) => {
+            report_handler_fault(&fault.report_text(), method, path);
+            handler_outcome_to_response(Err(hook_fault), method, path)
+        }
+        _ => handler_outcome_to_response(outcome, method, path),
+    }
+}
+
+/// Writes the `slog` record of a handler fault, the shape every tier's
+/// server path uses.
+#[cfg(not(target_arch = "wasm32"))]
+fn report_handler_fault(fault: &str, method: &str, path: &str) {
     slog_record(
         gossamer_std::slog::Level::Error,
         "http: handler failed",
@@ -863,13 +900,9 @@ pub(crate) fn handler_outcome_to_response(
             ("method".to_string(), method.to_string()),
             ("path".to_string(), path.to_string()),
             ("status".to_string(), "500".to_string()),
-            ("error".to_string(), fault),
+            ("error".to_string(), fault.to_string()),
         ],
     );
-    http_std::Response::text(
-        http_std::StatusCode::INTERNAL_SERVER_ERROR,
-        "internal server error",
-    )
 }
 
 /// `http::serve(addr: String, handler: Value) -> Result<(), Error>`.
@@ -1462,6 +1495,9 @@ fn value_to_response(value: &Value) -> Option<http_std::Response> {
     let mut content_type = String::new();
     let mut header_pairs: Vec<(String, String)> = Vec::new();
     let mut stream_slot = None;
+    let has_raw_bytes = fields
+        .iter()
+        .any(|(ident, v)| *ident == "raw_bytes" && matches!(v, Value::Array(_) | Value::IntArray(_)));
     for (ident, v) in fields {
         match *ident {
             "__stream_handle" => {
@@ -1479,7 +1515,10 @@ fn value_to_response(value: &Value) -> Option<http_std::Response> {
                     _ => 200,
                 };
             }
-            "body" => body = v.bytes_or_empty(),
+            // `raw_bytes` holds the body whole, text or not; `body` is its
+            // text, which loses bytes that are no UTF-8.
+            "body" if !has_raw_bytes => body = v.bytes_or_empty(),
+            "raw_bytes" => body = v.bytes_or_empty(),
             "content_type" => {
                 if let Value::String(s) = v {
                     content_type.clear();

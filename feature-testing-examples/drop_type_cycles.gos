@@ -1,0 +1,53 @@
+// Values of a type with `impl Drop` that only a reference cycle of their own
+// holds run `drop` when `runtime::collect_cycles()` reclaims the cycle, in
+// the order they were made, before the statement that collects ends. Each
+// `drop` still reads the value's fields, the other members of the cycle
+// included; then the cycle is freed.
+use std::runtime
+
+struct Node: Drop {
+    name: String
+    next: Option<Node> = None
+
+    fn drop(&mut self) {
+        let next = match self.next {
+            Some(n) => n.name
+            None => "nothing"
+        }
+        println(f"drop {self.name}, next {next}")
+    }
+}
+
+fn pair() {
+    let mut a = Node { name: "a" }
+    let b = Node { name: "b", next: Some(a) }
+    a.next = Some(b)
+    println("made a pair")
+}
+
+fn ring() {
+    let mut x = Node { name: "x" }
+    let y = Node { name: "y", next: Some(x) }
+    let z = Node { name: "z", next: Some(y) }
+    x.next = Some(z)
+    println("made a ring of three")
+}
+
+fn held() -> Node {
+    let mut p = Node { name: "p" }
+    let q = Node { name: "q", next: Some(p) }
+    p.next = Some(q)
+    p
+}
+
+fn main() {
+    pair()
+    runtime::collect_cycles()
+    println("collected the pair")
+    ring()
+    runtime::collect_cycles()
+    println("collected the ring")
+    let kept = held()
+    runtime::collect_cycles()
+    println(f"a held cycle stays: {kept.name}")
+}

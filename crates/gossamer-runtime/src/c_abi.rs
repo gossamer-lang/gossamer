@@ -303,6 +303,8 @@ pub mod http_query;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http_request_values;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod http_responses;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod http_security;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http_server;
@@ -343,6 +345,8 @@ pub mod net_ip;
 pub mod net_tcp;
 pub mod net_udp;
 pub mod net_unix;
+#[cfg(unix)]
+pub mod net_wait;
 pub mod netip;
 pub mod netip_prefix;
 pub mod os_user;
@@ -368,7 +372,6 @@ pub mod stream;
 pub mod string;
 pub mod strings;
 pub mod sync_extra;
-pub mod sync_map;
 pub mod sync_vec;
 pub mod testing;
 pub mod thread_rt;
@@ -491,7 +494,6 @@ pub use stream::*;
 pub use string::*;
 pub use strings::*;
 pub use sync_extra::*;
-pub use sync_map::*;
 pub use sync_vec::*;
 pub use testing::*;
 pub use thread_rt::*;
@@ -508,13 +510,15 @@ pub use x509::*;
 pub use xml_codec::*;
 pub use yaml_enc::*;
 
-/// Wakes every signal and descriptor wait so each re-checks whether the
-/// cohort it runs under was cancelled. Cohort cancellation on every tier
-/// calls this: those waits block outside the scheduler's parking, where a
-/// cohort's own waiter list cannot reach them.
+/// Wakes every signal, descriptor, and sleep wait that blocks outside the
+/// scheduler, so each re-checks whether the cohort it runs under was
+/// cancelled. Cohort cancellation on every tier calls this: those waits
+/// block outside the scheduler's parking, where a cohort's own waiter list
+/// cannot reach them.
 pub fn wake_cancellable_waits() {
     signal::wake_waiters();
     fd::wake_waits();
+    go::wake_outside_sleeps();
 }
 
 #[cfg(test)]

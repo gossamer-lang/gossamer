@@ -580,6 +580,44 @@ impl<'a> Lowerer<'a> {
     /// SLOT ADDRESS is passed (the runtime walks the aggregate's flat
     /// words in place); the optional second argument names the
     /// module-global guarded meta blob.
+    /// Lowers `gos_rt_option_slot_take`, which reads the carrier at its
+    /// address and answers whether it moved the payload's references.
+    pub(crate) fn lower_option_slot_take(
+        &mut self,
+        args: &[Operand],
+        dest: &Place,
+    ) -> Result<(), BuildError> {
+        let Some(Operand::Copy(p)) = args.first() else {
+            return Ok(());
+        };
+        let base = if p.projection.is_empty() {
+            local_slot(p.local)
+        } else {
+            self.lower_place_address(p)
+        };
+        // A reference local holds the carrier's address rather than the carrier.
+        let slot = if p.projection.is_empty()
+            && matches!(
+                self.tcx.kind(self.body.local_ty(p.local)),
+                Some(TyKind::Ref { .. })
+            ) {
+            let loaded = self.fresh();
+            writeln!(self.out, "  {loaded} = load ptr, ptr {base}").unwrap();
+            loaded
+        } else {
+            base
+        };
+        declare_rt(&mut self.runtime_refs, "gos_rt_option_slot_take");
+        let took = self.fresh();
+        writeln!(
+            self.out,
+            "  {took} = call i64 @gos_rt_option_slot_take(ptr {slot})"
+        )
+        .unwrap();
+        self.store_value_to_place(dest, "i64", &took);
+        Ok(())
+    }
+
     pub(crate) fn lower_guarded_walk_intrinsic(
         &mut self,
         name: &str,
@@ -706,8 +744,10 @@ impl<'a> Lowerer<'a> {
             name,
             "gos_rt_option_slot_retain"
                 | "gos_rt_option_slot_retain_ok"
+                | "gos_rt_option_slot_retain_err"
                 | "gos_rt_option_slot_release"
                 | "gos_rt_option_slot_release_ok"
+                | "gos_rt_option_slot_release_err"
                 | "gos_rt_map_field_release"
                 | "gos_rt_map_field_clone"
                 | "gos_rt_json_field_clone"
@@ -736,7 +776,9 @@ impl<'a> Lowerer<'a> {
             };
             if matches!(
                 name,
-                "gos_rt_option_slot_release" | "gos_rt_option_slot_release_ok"
+                "gos_rt_option_slot_release"
+                    | "gos_rt_option_slot_release_ok"
+                    | "gos_rt_option_slot_release_err"
             ) {
                 // A carrier whose payload word is null - a `None`, an arm the
                 // frame did not take - has nothing to give back.
@@ -942,6 +984,12 @@ impl<'a> Lowerer<'a> {
             Operand::Copy(p) => {
                 let ty = self.unwrap_ref(self.place_leaf_ty(p));
                 let ty = self.tcx.peel_nominal(ty);
+                // The operand is the address of the shared value's words.
+                if let Some(payload) = self.tcx.frozen_payload(ty) {
+                    return self
+                        .value_descriptor(payload, method)
+                        .map_or(ConcatKind::Unsupported, ConcatKind::TupleDesc);
+                }
                 // A container renders through its own runtime shim whether
                 // the local carries the container's type or the bare i64
                 // handle the constructor returned.
@@ -1106,7 +1154,16 @@ impl<'a> Lowerer<'a> {
                                         .map_or(ConcatKind::Unsupported, ConcatKind::VecDesc),
                                 }
                             }
-                            Some(TyKind::HashMap { .. }) => ConcatKind::VecMap,
+                            // The plain formatter only handles integer and string keys and
+                            // values. Other maps need a type descriptor.
+                            Some(TyKind::HashMap { .. })
+                                if self.tuple_elem_tag(elem) == Some(7) =>
+                            {
+                                ConcatKind::VecMap
+                            }
+                            Some(TyKind::HashMap { .. }) => self
+                                .value_descriptor(elem, method)
+                                .map_or(ConcatKind::Unsupported, ConcatKind::VecDesc),
                             Some(TyKind::Tuple(nested)) => {
                                 let arity = nested.len();
                                 match self.tuple_elem_tags(elem) {
@@ -1757,7 +1814,9 @@ impl<'a> Lowerer<'a> {
             Some(TyKind::Array { elem, len }) => {
                 let elem = *elem;
                 let count = u16::try_from(len.to_usize()).ok()?;
-                let span = u16::try_from(crate::ty::slot_count(self.tcx, elem)?.max(1)).ok()?;
+                // A runtime handle, which no layout describes, is one word.
+                let slots = crate::ty::slot_count(self.tcx, elem).unwrap_or(1).max(1);
+                let span = u16::try_from(slots).ok()?;
                 let mut out = vec![gossamer_abi::DESC_ARRAY];
                 out.extend(count.to_le_bytes());
                 out.extend(span.to_le_bytes());
@@ -1824,6 +1883,12 @@ impl<'a> Lowerer<'a> {
             Some(TyKind::DynError) => Some(vec![gossamer_abi::DESC_ERROR]),
             // A JSON value renders as the document it holds.
             Some(TyKind::JsonValue) => Some(vec![gossamer_abi::DESC_JSON]),
+            Some(TyKind::Adt { .. }) if self.tcx.frozen_payload(ty).is_some() => {
+                let payload = self.tcx.frozen_payload(ty)?;
+                let mut out = vec![gossamer_abi::DESC_FROZEN];
+                out.extend(self.value_descriptor_into(payload, fns, method)?);
+                Some(out)
+            }
             // A user struct or enum renders through the same derived `fmt`
             // the top-level path calls, reached by index through the
             // formatter table that travels with the descriptor.

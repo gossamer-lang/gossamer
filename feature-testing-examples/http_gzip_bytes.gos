@@ -1,0 +1,24 @@
+// `middleware::compress_gzip` answers the same compressed bytes on every
+// tier, carried whole in the response's `raw_bytes`, and leaves a request
+// that does not accept gzip alone.
+
+use std::{http, http::middleware, compress, hash::crc32}
+
+struct App {}
+
+impl http::Handler for App {
+    fn serve(&self, _r: http::Request) -> http::Response {
+        http::Response::text(200, "hello ".repeat(400))
+    }
+}
+
+fn main() {
+    let chain = middleware::compress_gzip(App {})
+    let zipped = chain.serve(http::Request { method: "GET", path: "/", headers: #[("Accept-Encoding", "gzip, br")] })
+    let bytes = zipped.raw_bytes
+    println(f"gzip {bytes.len()} {crc32::checksum(bytes)} {bytes[0]} {bytes[1]}")
+    let back = compress::gzip::decode(bytes).unwrap_or(#[])
+    println(f"decoded {back.len()}")
+    let plain = chain.serve(http::Request { method: "GET", path: "/" })
+    println(f"plain {plain.raw_bytes.len()} {plain.body.len()}")
+}

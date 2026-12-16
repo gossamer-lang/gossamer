@@ -9,6 +9,7 @@ use std::hash::Hash;
 use hashbrown::hash_map::EntryRef;
 use rustc_hash::FxBuildHasher;
 
+use super::map::journal::{self, JournalValue};
 use super::map::{ByteKey, ByteKeyRef, KeyOrder, skey_order_cmp};
 use super::slot_key::UserCmp;
 use crate::ordered::{Cursor, Iter as TreeIter, OrderedTree};
@@ -26,6 +27,9 @@ pub(crate) enum TableOrder {
     /// The order the key type writes for itself, reached through its own
     /// `cmp`. The key's stored bytes are the slots that comparator reads.
     User(UserCmp),
+    /// An aggregate key holding a value of a type with `impl Drop`, stored as
+    /// its own slots and ordered by their content under its slot descriptor.
+    Held(Box<[u8]>),
 }
 
 /// A key an ordered table can compare under a [`TableOrder`].
@@ -52,6 +56,9 @@ impl TableKey for ByteKeyRef {
             // SAFETY: a user-ordered map stores the slots its key type's own
             // `cmp` reads, so the comparator is called on what it expects.
             TableOrder::User(cmp) => unsafe { cmp.order(self.as_slice(), other.as_slice()) },
+            TableOrder::Held(desc) => {
+                crate::c_abi::map::held_key_cmp(self.as_slice(), other.as_slice(), desc)
+            }
             _ => self.as_slice().cmp(other.as_slice()),
         }
     }
@@ -137,7 +144,7 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
     /// Whether the keys are the slots a user comparator reads, which the
     /// table owns a share of each counted word of.
     pub(crate) fn keys_own_slots(&self) -> bool {
-        matches!(self, Self::Tree(o) if matches!(o.1, TableOrder::User(_)))
+        matches!(self, Self::Tree(o) if matches!(o.1, TableOrder::User(_) | TableOrder::Held(_)))
     }
 
     /// Whether traversal already yields key order.
@@ -168,12 +175,51 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
         }
     }
 
+    /// Records the state of `key` for an open `MutexCell` journal before a
+    /// write to it ([`journal::record`]).
+    #[inline]
+    fn note<Q>(&self, key: &Q)
+    where
+        K: Borrow<Q> + 'static,
+        Q: Hash + Eq + TableKey + ?Sized,
+        V: JournalValue,
+    {
+        if !journal::active() {
+            return;
+        }
+        if let Self::Hash(h) = self
+            && let Some((k, v)) = h.get_key_value(key)
+        {
+            journal::record(self, k, Some(v));
+        }
+    }
+
+    /// As [`Self::note`] for an owned key, which may be absent.
+    #[inline]
+    fn note_owned(&self, key: &K)
+    where
+        K: 'static,
+        V: JournalValue,
+    {
+        if !journal::active() {
+            return;
+        }
+        if let Self::Hash(h) = self {
+            match h.get_key_value(key) {
+                Some((k, v)) => journal::record(self, k, Some(v)),
+                None => journal::record(self, key, None),
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
     where
-        K: Borrow<Q>,
+        K: Borrow<Q> + 'static,
         Q: Hash + Eq + TableKey + ?Sized,
+        V: JournalValue,
     {
+        self.note(key);
         match self {
             Self::Hash(h) => h.get_mut(key),
             Self::Tree(o) => {
@@ -198,7 +244,12 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
     /// Stores `val` under `key`, answering the value it replaced; an equal
     /// key already stored is kept.
     #[inline]
-    pub(crate) fn insert(&mut self, key: K, val: V) -> Option<V> {
+    pub(crate) fn insert(&mut self, key: K, val: V) -> Option<V>
+    where
+        K: 'static,
+        V: JournalValue,
+    {
+        self.note_owned(&key);
         match self {
             Self::Hash(h) => h.insert(key, val),
             Self::Tree(o) => {
@@ -211,8 +262,9 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
     #[inline]
     pub(crate) fn remove<Q>(&mut self, key: &Q) -> Option<V>
     where
-        K: Borrow<Q>,
+        K: Borrow<Q> + 'static,
         Q: Hash + Eq + TableKey + ?Sized,
+        V: JournalValue,
     {
         self.remove_entry(key).map(|(_, v)| v)
     }
@@ -220,9 +272,11 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
     #[inline]
     pub(crate) fn remove_entry<Q>(&mut self, key: &Q) -> Option<(K, V)>
     where
-        K: Borrow<Q>,
+        K: Borrow<Q> + 'static,
         Q: Hash + Eq + TableKey + ?Sized,
+        V: JournalValue,
     {
+        self.note(key);
         match self {
             Self::Hash(h) => h.remove_entry(key),
             Self::Tree(o) => {
@@ -233,7 +287,12 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
     }
 
     /// The value under `key`, inserting `make()` first when there is none.
-    pub(crate) fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &mut V {
+    pub(crate) fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &mut V
+    where
+        K: 'static,
+        V: JournalValue,
+    {
+        self.note_owned(&key);
         match self {
             Self::Hash(h) => h.entry(key).or_insert_with(make),
             Self::Tree(o) => {
@@ -258,9 +317,22 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
         make: impl FnOnce() -> V,
     ) -> &mut V
     where
-        K: Borrow<Q>,
+        K: Borrow<Q> + 'static,
         Q: Hash + Eq + TableKey + ?Sized,
+        V: JournalValue,
     {
+        if journal::active()
+            && let Self::Hash(h) = &*self
+        {
+            // One lookup finds the entry to record or shows the key is new.
+            if let Some((k, v)) = h.get_key_value(key) {
+                journal::record(&*self, k, Some(v));
+            } else {
+                let owned = own();
+                self.note_owned(&owned);
+                return self.get_or_insert_with(owned, make);
+            }
+        }
         match self {
             Self::Hash(h) => match h.entry_ref(key) {
                 EntryRef::Occupied(entry) => entry.into_mut(),
@@ -343,14 +415,29 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
     }
 
     /// Every entry with its value writable, in no particular order.
-    pub(crate) fn iter_mut(&mut self) -> Box<dyn Iterator<Item = (&K, &mut V)> + '_> {
+    pub(crate) fn iter_mut(&mut self) -> Box<dyn Iterator<Item = (&K, &mut V)> + '_>
+    where
+        K: 'static,
+        V: JournalValue,
+    {
+        if journal::active()
+            && let Self::Hash(h) = &*self
+        {
+            for (k, v) in h {
+                journal::record(self, k, Some(v));
+            }
+        }
         match self {
             Self::Hash(h) => Box::new(h.iter_mut()),
             Self::Tree(o) => Box::new(o.0.iter_mut()),
         }
     }
 
-    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut V>
+    where
+        K: 'static,
+        V: JournalValue,
+    {
         self.iter_mut().map(|(_, v)| v)
     }
 }

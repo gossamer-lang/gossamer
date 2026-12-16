@@ -1007,6 +1007,17 @@ impl TypeChecker<'_> {
                                     }
                                 })
                                 .collect();
+                            // `Form::<Login> { .. }` names its type arguments.
+                            if let Some(segment) =
+                                path.segments.iter().rev().find(|s| !s.generics.is_empty())
+                            {
+                                for (arg, slot) in segment.generics.iter().zip(substs.clone()) {
+                                    if let gossamer_ast::GenericArg::Type(t) = arg {
+                                        let ty = self.type_from_ast(t);
+                                        self.unify(slot, ty, expr.span);
+                                    }
+                                }
+                            }
                             let substs_obj = crate::Substs::from_types(substs.iter().copied());
                             self.defer_adt_bounds(def, &substs, expr.span);
                             (
@@ -1549,6 +1560,10 @@ impl TypeChecker<'_> {
         loop {
             match self.tcx.kind_of(cur).clone() {
                 TyKind::Ref { inner, .. } => cur = inner,
+                // A `Frozen` value is indexed as the value it shares.
+                TyKind::Adt { .. } if let Some(payload) = self.tcx.frozen_payload(cur) => {
+                    cur = self.infer.resolve(self.tcx, payload);
+                }
                 // `m[k]` reads the value stored under `k`; a key the map does
                 // not hold panics, as an index past a vector's end does.
                 TyKind::HashMap { key, value, .. } if !range_index => {

@@ -324,8 +324,11 @@ impl TypeChecker<'_> {
         // A `MutexCell<T>` hands its value to the closure an update or a read
         // under its lock runs.
         if let Some(TyKind::Adt { def, substs }) = self.tcx.kind(resolved)
-            && self.tcx.def_name(*def) == Some("sync::MutexCell")
-            && matches!(method, "update" | "with")
+            && matches!(
+                (self.tcx.def_name(*def), method),
+                (Some("sync::MutexCell"), "update" | "with")
+                    | (Some("sync::RwLock"), "with_read" | "with_write")
+            )
             && let Some(&guarded) = substs.types().first()
         {
             return Some(vec![guarded]);
@@ -971,7 +974,10 @@ impl TypeChecker<'_> {
         if let Some(ty) = self.std_handle_call(method, resolved, (args, &arg_tys), name_span) {
             return ty;
         }
-        if let Some(ty) = self.mutex_cell_method_ret(method, resolved, args, receiver.span) {
+        if let Some(ty) = self
+            .mutex_cell_method_ret(method, resolved, args, receiver.span)
+            .or_else(|| self.rwlock_method_ret(method, resolved, args, receiver.span))
+        {
             return ty;
         }
         if let Some(ty) = self.handle_family_method_ret(method, args, &arg_tys, resolved, receiver)
@@ -2909,7 +2915,7 @@ impl TypeChecker<'_> {
             resolved = self.infer.resolve(self.tcx, *inner);
         }
         if let Some(TyKind::Adt { def, .. }) = self.tcx.kind(resolved)
-            && super::handles::is_shared_state_handle_def(def.local)
+            && super::handles::is_sync_primitive_def(def.local)
         {
             return false;
         }
@@ -3049,6 +3055,7 @@ impl TypeChecker<'_> {
         for (param, (arg_ty, arg)) in params.iter().zip(arg_tys.iter().zip(args)) {
             self.check_sig_param_arg(*param, *arg_ty, arg);
         }
+        self.check_method_own_bounds(owner, method, &vars, span);
         if let Some(constraints) = self
             .method_assoc_constraints
             .get(&(owner.to_string(), method.to_string()))
@@ -3071,6 +3078,7 @@ impl TypeChecker<'_> {
         explicit: &[Ty],
     ) -> Vec<Ty> {
         let Some(params) = self.user_method_params_for(receiver_ty, method) else {
+            self.check_own_generic_bounds(receiver_ty, (method, span), arg_tys, explicit);
             return Vec::new();
         };
         // The receiver's type arguments are already in `params`; what is left
@@ -3110,7 +3118,65 @@ impl TypeChecker<'_> {
             let param = self.subst_params_in_ty(*param, &method_substs);
             self.check_sig_param_arg(param, *arg_ty, arg);
         }
+        if let Some(owner) = self.receiver_type_name(receiver_ty)
+            && let Some(own) = method_substs.get(impl_slots..)
+        {
+            let own = own.to_vec();
+            self.check_method_own_bounds(&owner, method, &own, span);
+        }
         method_substs
+    }
+
+    /// Checks the bounds a method with type parameters of its own declares,
+    /// against the types this call's turbofish and arguments give them.
+    fn check_own_generic_bounds(
+        &mut self,
+        receiver_ty: Ty,
+        (method, span): (&str, Span),
+        arg_tys: &[Ty],
+        explicit: &[Ty],
+    ) {
+        let Some(owner) = self.receiver_type_name(receiver_ty) else {
+            return;
+        };
+        let key = (owner.clone(), method.to_string());
+        if !self.method_own_bounds.contains_key(&key) {
+            return;
+        }
+        let Some(params) = self.method_own_param_types.get(&key).cloned() else {
+            return;
+        };
+        let slots = params
+            .iter()
+            .map(|param| self.param_slots(*param))
+            .max()
+            .unwrap_or(0)
+            .max(explicit.len());
+        let mut bound = vec![None; slots];
+        for (position, ty) in explicit.iter().enumerate() {
+            bound[position] = Some(*ty);
+        }
+        for (param, arg_ty) in params.iter().zip(arg_tys) {
+            self.bind_type_params(*param, *arg_ty, &mut bound);
+        }
+        let vars: Vec<Ty> = bound
+            .into_iter()
+            .map(|ty| ty.unwrap_or_else(|| self.fresh()))
+            .collect();
+        self.check_method_own_bounds(&owner, method, &vars, span);
+    }
+
+    /// The name of the user type a method receiver of type `ty` is, through
+    /// references.
+    fn receiver_type_name(&mut self, ty: Ty) -> Option<String> {
+        let mut resolved = self.infer.resolve(self.tcx, ty);
+        while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(resolved) {
+            resolved = self.infer.resolve(self.tcx, *inner);
+        }
+        match self.tcx.kind(resolved) {
+            Some(TyKind::Adt { def, .. }) => self.tcx.def_name(*def).map(str::to_string),
+            _ => None,
+        }
     }
 
     /// Applies a user method's `Name = Type` constraints to one call: the
@@ -4118,8 +4184,17 @@ impl TypeChecker<'_> {
         let deferred = std::mem::take(&mut self.deferred_structural);
         for d in deferred {
             let mut resolved = self.infer.resolve(self.tcx, d.ty);
-            while let TyKind::Ref { inner, .. } = self.tcx.kind_of(resolved).clone() {
-                resolved = self.infer.resolve(self.tcx, inner);
+            loop {
+                if let TyKind::Ref { inner, .. } = self.tcx.kind_of(resolved).clone() {
+                    resolved = self.infer.resolve(self.tcx, inner);
+                } else if matches!(d.kind, DeferredStructuralKind::Index)
+                    && let Some(payload) = self.tcx.frozen_payload(resolved)
+                {
+                    // A `Frozen` value is indexed as the value it shares.
+                    resolved = self.infer.resolve(self.tcx, payload);
+                } else {
+                    break;
+                }
             }
             let kind = self.tcx.kind_of(resolved).clone();
             match d.kind {
@@ -4665,11 +4740,16 @@ impl TypeChecker<'_> {
     /// the module its struct was declared in. A `pub` struct may keep
     /// private fields: the type is API, its representation need not be.
     pub(super) fn reject_private_field(&mut self, receiver_ty: Ty, field: &str, span: Span) {
+        // Compiler-made code reaches every field, including through a
+        // receiver whose type is settled only after the item is checked.
+        if self.synthesized_depth > 0 {
+            return;
+        }
         let mut peeled = self.infer.resolve(self.tcx, receiver_ty);
         while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(peeled) {
             peeled = self.infer.resolve(self.tcx, *inner);
         }
-        if self.synthesized_depth == 0 && matches!(self.tcx.kind(peeled), Some(TyKind::Var(_))) {
+        if matches!(self.tcx.kind(peeled), Some(TyKind::Var(_))) {
             self.deferred_field_receivers
                 .push((receiver_ty, field.to_string(), span));
         }

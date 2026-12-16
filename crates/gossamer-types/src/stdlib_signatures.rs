@@ -3603,6 +3603,11 @@ pub const STD_FUNCTION_SIGNATURES: &[StdFunctionSignature] = &[
     },
     StdFunctionSignature {
         module_path: "std::runtime",
+        name: "worker_index",
+        signature: "fn worker_index() -> i64",
+    },
+    StdFunctionSignature {
+        module_path: "std::runtime",
         name: "set_max_procs",
         signature: "fn set_max_procs(n: i64) -> i64",
     },

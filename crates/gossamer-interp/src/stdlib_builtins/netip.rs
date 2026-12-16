@@ -165,9 +165,12 @@ pub(crate) fn builtin_netip_is_private(args: &[Value]) -> RuntimeResult<Value> {
     )))
 }
 pub(crate) fn builtin_netip_normalize(args: &[Value]) -> RuntimeResult<Value> {
-    Ok(Value::String(
-        gossamer_std::net_ip_typed::normalize(netip_arg(args)).into(),
-    ))
+    Ok(
+        match gossamer_std::net_ip_typed::normalize(netip_arg(args)) {
+            Ok(text) => ok_variant(Value::String(text.into())),
+            Err(message) => err_variant(message),
+        },
+    )
 }
 pub(crate) fn builtin_netip_host_of(args: &[Value]) -> RuntimeResult<Value> {
     Ok(Value::String(

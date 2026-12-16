@@ -201,6 +201,7 @@ impl<'a> Lowerer<'a> {
         block: &gossamer_mir::BasicBlock,
     ) -> Result<(), BuildError> {
         writeln!(self.out, "bb{}:", block.id.as_u32()).unwrap();
+        self.enter_frame_line(block.id.as_u32() as usize);
         self.emit_landing_pad(block.id.as_u32());
         if self.preempt_headers.contains(&block.id.as_u32()) {
             self.emit_preempt_poll();
@@ -228,7 +229,37 @@ impl<'a> Lowerer<'a> {
             self.with_frame_line(|lowerer| lowerer.lower_terminator(&block.terminator))?;
         }
         self.current_block = None;
+        let id = block.id.as_u32() as usize;
+        if let (Some(lowered), Some(out)) = (
+            self.frame_line_lowered.get_mut(id),
+            self.frame_line_out.get_mut(id),
+        ) {
+            *lowered = true;
+            *out = self.last_frame_line;
+        }
         Ok(())
+    }
+
+    /// Sets the frame position a block starts from: the one every block that
+    /// jumps to it ended on, when they all are lowered and agree, and none
+    /// otherwise, so the block's first call writes its own. The entry block
+    /// starts from the frame's entry position.
+    fn enter_frame_line(&mut self, id: usize) {
+        if id == 0 {
+            return;
+        }
+        let preds = self.frame_line_preds.get(id).cloned().unwrap_or_default();
+        let lowered = |pred: &usize| self.frame_line_lowered.get(*pred).copied().unwrap_or(false);
+        let ends: Vec<Option<(u32, u32)>> = preds
+            .iter()
+            .map(|pred| self.frame_line_out.get(*pred).copied().flatten())
+            .collect();
+        self.last_frame_line = match ends.first() {
+            Some(first) if preds.iter().all(lowered) && ends.iter().all(|end| end == first) => {
+                *first
+            }
+            _ => None,
+        };
     }
 
     /// Branches on `lhs == rhs` with the two successors exchanged, the form
@@ -387,6 +418,13 @@ impl<'a> Lowerer<'a> {
             writeln!(self.out, "  store ptr {addr}, ptr {view}").unwrap();
             return Ok(());
         }
+        if let Rvalue::CallIntrinsic {
+            name: "gos_rt_option_slot_take",
+            args,
+        } = rvalue
+        {
+            return self.lower_option_slot_take(args, place);
+        }
         let dest_ty_mir = self.body.local_ty(place.local);
         if is_unit(self.tcx, dest_ty_mir) {
             // Even when the destination's MIR type is unit, the
@@ -412,6 +450,8 @@ impl<'a> Lowerer<'a> {
                         | "gos_enum_load"
                         | "gos_enum_slot_ptr"
                         | "gos_enum_word_addr"
+                        | "gos_enum_init_aggr"
+                        | "gos_enum_init_aggr_take"
                 )
             {
                 return self.lower_raw_intrinsic(name, args, place, None);
@@ -524,6 +564,8 @@ impl<'a> Lowerer<'a> {
                         | "gos_enum_load"
                         | "gos_enum_slot_ptr"
                         | "gos_enum_word_addr"
+                        | "gos_enum_init_aggr"
+                        | "gos_enum_init_aggr_take"
                 ) =>
             {
                 return self.lower_raw_intrinsic(name, args, place, None);
@@ -687,8 +729,8 @@ impl<'a> Lowerer<'a> {
         // A single word stored into a *multi-slot* aggregate is a pointer to a
         // heap copy of that aggregate (a genuine multi-slot value is
         // materialised slot-by-slot, never as one word), so its contents are
-        // copied in. Covers a boxed pointer carried as `i64` - e.g.
-        // `gos_rt_select_value` for a struct channel payload.
+        // copied in. Covers a boxed pointer carried as `i64`, such as
+        // a struct payload passed as one word.
         let heap_aggregate_store = place.projection.is_empty()
             && is_aggregate(self.tcx, dest_ty_mir)
             && dest_slots.is_some_and(|n| n >= 1)
@@ -883,11 +925,15 @@ pub(crate) fn takes_slot_address(name: &str) -> bool {
         "gos_rt_aggr_release_children"
             | "gos_rt_aggr_retain_children"
             | "gos_rt_aggr_mark_shared_children"
+            | "gos_rt_aggr_pin_children"
             | "gos_rt_aggr_zero_guarded"
             | "gos_rt_option_slot_retain"
             | "gos_rt_option_slot_retain_ok"
+            | "gos_rt_option_slot_retain_err"
             | "gos_rt_option_slot_release"
             | "gos_rt_option_slot_release_ok"
+            | "gos_rt_option_slot_release_err"
+            | "gos_rt_option_slot_take"
             | "gos_rt_vec_set_elem_meta"
             | "gos_rt_lazy_iter_set_elem_meta"
             | "gos_rt_vec_set_slot_children"

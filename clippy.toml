@@ -1,0 +1,4 @@
+# `HeldValue` rides along inside a map key but takes no part in its hashing,
+# equality, or ordering, so the interior mutability of the value it keeps
+# cannot move a key inside a table.
+ignore-interior-mutability = ["gossamer_interp::value::HeldValue"]

@@ -3380,6 +3380,8 @@ impl TypeChecker<'_> {
                 return self.tcx.unit();
             }
             let joined = self.join_branch_tys(then_ty, else_ty, branch_value_span(else_branch));
+            self.record_fn_item_coercion(then_branch, joined);
+            self.record_fn_item_coercion(else_branch, joined);
             // When the branches joined to a Vec/slice, re-record each
             // array-literal branch to that shape so an unannotated
             // `let v = if c { [1, 2] } else { [3, 4, 5] }` lowers both
@@ -3452,7 +3454,37 @@ impl TypeChecker<'_> {
         Some(self.tcx.intern(TyKind::FnPtr(sig)))
     }
 
+    /// The callable type two branches share when either answers a function
+    /// item and they are not the same item: each item is its own type, so the
+    /// branches meet at their common signature, as a sequence of items does.
+    /// `None` when neither branch is a function item, or both are one item.
+    fn join_fn_items(&mut self, a: Ty, b: Ty, span: Span) -> Option<Ty> {
+        let a = self.infer.resolve(self.tcx, a);
+        let b = self.infer.resolve(self.tcx, b);
+        if a == b {
+            return None;
+        }
+        let callable = |this: &mut Self, ty: Ty| -> Option<Ty> {
+            match this.tcx.kind(ty)? {
+                TyKind::FnDef { .. } => this.fn_item_value_ty(ty),
+                TyKind::FnPtr(_) | TyKind::FnTrait(_) => Some(ty),
+                _ => None,
+            }
+        };
+        let is_item = |this: &Self, ty: Ty| matches!(this.tcx.kind(ty), Some(TyKind::FnDef { .. }));
+        if !is_item(self, a) && !is_item(self, b) {
+            return None;
+        }
+        let a_callable = callable(self, a)?;
+        let b_callable = callable(self, b)?;
+        self.unify(a_callable, b_callable, span);
+        Some(a_callable)
+    }
+
     pub(super) fn join_branch_tys(&mut self, a: Ty, b: Ty, span: Span) -> Ty {
+        if let Some(callable) = self.join_fn_items(a, b, span) {
+            return callable;
+        }
         self.unify(a, b, span);
         // A branch that never finishes answers nothing; the `if` has the
         // type of the one that does.
@@ -3540,6 +3572,7 @@ impl TypeChecker<'_> {
         // arm as a heap Vec, matching the joined result slot.
         for arm in arms {
             self.adjust_literal_to_join(&arm.body, result_ty);
+            self.record_fn_item_coercion(&arm.body, result_ty);
         }
         result_ty
     }

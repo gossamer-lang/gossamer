@@ -133,8 +133,10 @@ impl<'a> Lowerer<'a> {
                 // (`*self = Variant(..)`), so it names the caller's slot and
                 // the store lands where the caller reads its binding back.
                 let bare_mut_enum = *mutable
-                    && place.projection.is_empty()
-                    && self.tcx.is_payload_enum(self.body.local_ty(place.local));
+                    && ((place.projection.is_empty()
+                        && self.tcx.is_payload_enum(self.body.local_ty(place.local)))
+                        || (!self.tcx.is_payload_enum(leaf_ty)
+                            && self.tcx.mut_ref_names_variable(leaf_ty)));
                 if !bare_mut_string
                     && !bare_mut_enum
                     && (leaf_is_heap_value
@@ -1055,7 +1057,7 @@ impl<'a> Lowerer<'a> {
         .unwrap();
         let next = self.fresh();
         if retain {
-            // Below the immortal count by two, the bump stays an ordinary count.
+            // Below the pinned counts by two, the bump stays an ordinary count.
             let room = self.fresh();
             let take = self.fresh();
             let buffered = self.fresh();
@@ -1063,7 +1065,7 @@ impl<'a> Lowerer<'a> {
             writeln!(
                 self.out,
                 "  {room} = icmp ult i32 {count}, {}",
-                header::STRONG_IMMORTAL - 1
+                header::STRONG_PINNED_MIN - 1
             )
             .unwrap();
             writeln!(self.out, "  {take} = and i1 {local}, {room}").unwrap();
@@ -1103,7 +1105,7 @@ impl<'a> Lowerer<'a> {
             writeln!(
                 self.out,
                 "  {mortal} = icmp ult i32 {count}, {}",
-                header::STRONG_IMMORTAL
+                header::STRONG_PINNED_MIN
             )
             .unwrap();
             writeln!(
@@ -1222,7 +1224,10 @@ impl<'a> Lowerer<'a> {
         // backend.
         let chan_send_spill = matches!(
             name,
-            "gos_rt_chan_send" | "gos_rt_chan_try_send" | "gos_rt_chan_send_select_arm"
+            "gos_rt_chan_send"
+                | "gos_rt_chan_send_take"
+                | "gos_rt_chan_try_send"
+                | "gos_rt_chan_send_select_arm"
         );
         // `gos_rt_result_new(disc, payload)` stores `payload` as an
         // i64. For aggregate payloads (struct literals, tuples,
@@ -1365,8 +1370,11 @@ impl<'a> Lowerer<'a> {
                 // no 8-byte channel slot holds. It boxes the way a value enum
                 // does everywhere else a single word must carry one, so the
                 // element word is the address of the carrier.
+                // A taken element's copy adopts the fields' shares the
+                // sender no longer releases.
+                let taken = name == "gos_rt_chan_send_take";
                 if let Some(heap_v) = self
-                    .maybe_heap_copy_aggregate_for_map(arg)
+                    .maybe_heap_copy_aggregate_moved(arg, taken)
                     .or_else(|| self.maybe_heap_copy_value_enum(arg))
                 {
                     let slot = self.entry_alloca("i64");
@@ -1960,6 +1968,7 @@ impl<'a> Lowerer<'a> {
             }
             RawIntrinsic::EnumLoad
             | RawIntrinsic::EnumSlotPtr
+            | RawIntrinsic::EnumInitAggr
             | RawIntrinsic::EnumWordAddr
             | RawIntrinsic::EnumTag
             | RawIntrinsic::EnumDiscTag

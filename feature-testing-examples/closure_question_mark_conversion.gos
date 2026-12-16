@@ -1,0 +1,43 @@
+// `?` in a closure leaves the closure, so it converts the error to the
+// closure's own result type through `From`, as it does in a named function.
+// A closure passed where a function is taken has that function's result type,
+// with or without an annotation of its own.
+use std::errors
+
+struct Fail {
+    status: i64
+    message: String
+}
+
+impl From<errors::Error> for Fail {
+    fn from(e: errors::Error) -> Fail { Fail { status: 500, message: f"{e}" } }
+}
+
+fn lookup(ok: bool) -> Result<i64, errors::Error> {
+    if ok { Ok(7) } else { Err(errors::new("missing")) }
+}
+
+fn named() -> Result<i64, Fail> { Ok(lookup(false)?) }
+
+fn run(f: Fn() -> Result<i64, Fail>) -> String {
+    match f() {
+        Ok(v) => f"ok {v}"
+        Err(e) => f"err {e.status} {e.message}"
+    }
+}
+
+fn main() {
+    println(run(named))
+    println(run(|| -> Result<i64, Fail> { Ok(lookup(false)?) }))
+    println(run(|| Ok(lookup(false)?)))
+    println(run(|| Ok(lookup(true)? + 1)))
+    let bound = || -> Result<i64, Fail> { Ok(lookup(false)?) }
+    println(run(bound))
+    let total = (1..4).map(|i| -> Result<i64, Fail> { Ok(lookup(i != 2)? * i) })
+    for r in total {
+        match r {
+            Ok(v) => println(f"ok {v}")
+            Err(e) => println(f"err {e.status}")
+        }
+    }
+}

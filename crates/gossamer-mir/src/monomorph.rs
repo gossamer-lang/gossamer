@@ -147,7 +147,7 @@ impl<'p> Instantiator<'p> {
                             Some(owner) => format!("{}::{}", owner.name, method.name.name),
                             None => method.name.name.clone(),
                         };
-                        decls.insert(name, (method, item.span));
+                        decls.insert(name, (method, method.span));
                     }
                 }
                 HirItemKind::Const(_)
@@ -881,7 +881,7 @@ fn substs_contain_param(tcx: &TyCtxt, substs: &Substs) -> bool {
 }
 
 /// `true` if `ty` mentions a generic `Param` anywhere in its structure.
-fn ty_contains_param(tcx: &TyCtxt, ty: Ty) -> bool {
+pub(crate) fn ty_contains_param(tcx: &TyCtxt, ty: Ty) -> bool {
     tcx.ty_contains_param(ty)
 }
 
@@ -1289,7 +1289,17 @@ fn ty_names_const_param(tcx: &TyCtxt, ty: Ty) -> bool {
 /// generic template (a method on a generic struct, or a generic function)
 /// that needs a per-instantiation copy before codegen.
 pub(crate) fn body_has_param(body: &Body, tcx: &TyCtxt) -> bool {
-    body.locals.iter().any(|l| ty_contains_param(tcx, l.ty))
+    if body.locals.iter().any(|l| ty_contains_param(tcx, l.ty)) {
+        return true;
+    }
+    // A body may name a type parameter only in what it calls: `T::count()`
+    // or `typeInfo::<T>()` answering a concrete type.
+    body.blocks.iter().any(|block| {
+        matches!(&block.terminator, Terminator::Call { callee: Operand::Const(ConstValue::Str(name)), .. }
+            if parse_param_assoc_callee(name).is_some())
+            || matches!(&block.terminator, Terminator::Call { callee: Operand::FnRef { substs, .. }, .. }
+                if substs.types().iter().any(|t| ty_contains_param(tcx, *t)))
+    })
 }
 
 /// Peels a single layer of `&T` / `&mut T`, returning the pointee. A method
@@ -1451,10 +1461,17 @@ fn rewrite_trait_method_calls(
         if let Operand::Const(ConstValue::Str(name)) = operand
             && let Some((index, function)) = parse_param_assoc_callee(name)
             && let Some(Some(concrete)) = subst_tys.get(index)
-            && let Some(owner) = adt_name(tcx, *concrete)
         {
-            *name = format!("{owner}::{function}");
-            rewrote = true;
+            // `typeInfo::<T>()` reaches the concrete type's reflection.
+            let resolved = if function == gossamer_ast::common::TYPE_INFO_PARAM_FN {
+                gossamer_types::printer::type_info_symbol(tcx, *concrete)
+            } else {
+                adt_name(tcx, *concrete).map(|owner| format!("{owner}::{function}"))
+            };
+            if let Some(resolved) = resolved {
+                *name = resolved;
+                rewrote = true;
+            }
         }
     });
     for block in &mut copy.blocks {

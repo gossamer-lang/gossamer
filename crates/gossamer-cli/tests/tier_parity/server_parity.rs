@@ -136,6 +136,31 @@ fn http_middleware_compose_parity_across_tiers() {
     );
 }
 
+/// Every request can read a handler's state, and its `drop` still runs after
+/// the server stops, on every tier.
+#[test]
+fn served_handler_state_parity_across_tiers() {
+    self_terminating_server_parity(
+        "feature-testing-examples/http_served_handler_state.gos",
+        &[
+            "/0 ice #[\"seen\"] None 1 plain",
+            "/1 tea #[\"hot\", \"seen\"] Some(\"green\") 3 plain",
+            "/2 ice #[\"seen\"] None 1 plain",
+            "/3 tea #[\"hot\", \"seen\"] Some(\"green\") 3 plain",
+            "closed plain",
+            "served plain",
+            "drained true",
+            "/0 ice #[\"seen\"] None 1 wrapped",
+            "/1 tea #[\"hot\", \"seen\"] Some(\"green\") 3 wrapped",
+            "/2 ice #[\"seen\"] None 1 wrapped",
+            "/3 tea #[\"hot\", \"seen\"] Some(\"green\") 3 wrapped",
+            "closed wrapped",
+            "served wrapped",
+            "drained true",
+        ],
+    );
+}
+
 /// The composable middleware stack - `cors` + `security_headers` + `etag` +
 /// `hsts` + `cache_control` + `compress_gzip` + `timeout` wrapped in a
 /// `rate_limit` - must produce the same headers, statuses, and bodies on
@@ -250,6 +275,26 @@ fn http_handler_closure_params_parity_across_tiers() {
     );
 }
 
+/// A server's `on_panic` hook answers a request whose handler panicked with
+/// the panic's message and the call stack where it was raised; a
+/// hook that panics too, and a server with none, keep the plain 500.
+#[test]
+fn http_server_on_panic_parity_across_tiers() {
+    self_terminating_server_parity(
+        "feature-testing-examples/http_server_on_panic.gos",
+        &[
+            "hooked status=200 body=fine",
+            "hooked status=500 body=debug /a/boom: no route for /a/boom (traced: true, generated: false)",
+            "hooked status=500 body=debug /b/boom: no route for /b/boom (traced: true, generated: false)",
+            "closure status=503 body=closure saw no route for /c/boom at /c/boom",
+            "failing status=500 body=internal server error",
+            "bare status=500 body=internal server error",
+            "bare status=200 body=fine",
+            "plain status=500 body=debug /f/boom: no route for /f/boom (traced: true, generated: false)",
+        ],
+    );
+}
+
 /// The status line carries the phrase the code is registered under on every
 /// tier, and an empty one for a code with none - never a borrowed `OK`.
 #[test]
@@ -321,6 +366,22 @@ fn http_server_object_parity_across_tiers() {
 /// A request carries a `Context` that the server's `request_timeout_ms`
 /// deadline cancels, identically on every tier. A handler that watches it
 /// stops on time instead of running to completion.
+/// A finished response reaches a client that pipelined another request
+/// behind it while that request's handler still waits, and only a server
+/// that asked for a connection limit refuses one.
+#[test]
+fn http_pipelined_responses_parity_across_tiers() {
+    self_terminating_server_parity(
+        "feature-testing-examples/http_pipelined_responses.gos",
+        &[
+            "first: true, second waits: true",
+            "second: true",
+            "in order: true",
+            "over the limit: true",
+        ],
+    );
+}
+
 #[test]
 fn http_request_context_parity_across_tiers() {
     self_terminating_server_parity(
@@ -443,8 +504,8 @@ fn http_request_form_auth_parity_across_tiers() {
     self_terminating_server_parity(
         "feature-testing-examples/http_request_form_auth.gos",
         &[
-            "status=200 body=form_user=alice form_role=admin missing=[] auth=admin:s3cret",
-            "status=200 body=form_user= form_role= missing=[] auth=none",
+            "status=200 body=form_user=alice form_role=admin missing=[] auth=admin:s3cret kind=application/x-www-form-urlencoded absent=[]",
+            "status=200 body=form_user= form_role= missing=[] auth=none kind= absent=[]",
         ],
     );
 }
@@ -1198,7 +1259,10 @@ fn channel_pool_smoke(tier: Tier) {
             let scratch = fresh_dir(&format!("chanpool-{}", compiled.label()));
             let bin = match build_native(&src, release, &scratch) {
                 Ok(p) => p,
-                Err(e) => panic!("{} build of http_channel_pool.gos failed: {e}", compiled.label()),
+                Err(e) => panic!(
+                    "{} build of http_channel_pool.gos failed: {e}",
+                    compiled.label()
+                ),
             };
             let child = Command::new(&bin)
                 .arg(ANY_LOOPBACK_PORT)
@@ -1220,7 +1284,10 @@ fn channel_pool_smoke(tier: Tier) {
             let handles: Vec<_> = (0..POOL_CLIENTS)
                 .map(|_| scope.spawn(|| http_probe(addr, "/pool", deadline)))
                 .collect();
-            handles.into_iter().map(|h| h.join().expect("probe")).collect()
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("probe"))
+                .collect()
         }),
         Err(e) => vec![Err(e.clone())],
     };

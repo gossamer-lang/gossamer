@@ -23,6 +23,7 @@ impl<'tcx> FnBuilder<'tcx> {
             Some(TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. }) => *elem,
             _ => return Ok(None),
         };
+        let elem_ty = self.tcx.frozen_payload(elem_ty).unwrap_or(elem_ty);
         let Some(method) = self.user_rendering_qualified_name(elem_ty, "to_string") else {
             return Ok(None);
         };

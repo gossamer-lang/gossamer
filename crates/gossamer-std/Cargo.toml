@@ -37,7 +37,7 @@ crossbeam-channel = { workspace = true }
 regex = { version = "1", default-features = false, features = ["std", "unicode", "perf"] }
 
 # Compression (`std::compress::{gzip,flate,zlib}`). The pure-Rust
-# `flate2` rust_backend covers gzip/flate/zlib on every target; the C
+# `flate2` `zlib-rs` backend covers gzip/flate/zlib on every target; the C
 # `bzip2`/`zstd` codecs are native-only (gated below).
 flate2 = { workspace = true }
 

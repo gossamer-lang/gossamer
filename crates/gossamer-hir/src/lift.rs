@@ -812,6 +812,7 @@ impl Lifter<'_> {
             foreign_link: None,
             foreign_symbol: None,
             export_symbol: None,
+            span,
         };
         self.lifted.push(HirItem {
             id: self.ids.next(),
@@ -931,6 +932,7 @@ impl Lifter<'_> {
             foreign_link: None,
             foreign_symbol: None,
             export_symbol: None,
+            span,
         };
         self.lifted.push(HirItem {
             id: self.ids.next(),

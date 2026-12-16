@@ -9,10 +9,11 @@
 //! goes, it gives back its share of a boxed value.
 //!
 //! The guarded payload is one word: a scalar, or the handle a `String`,
-//! `Vec`, `Map`, or `Set` is carried by. Every read and every write goes
-//! through the same `parking_lot::Mutex`, so two goroutines never observe
-//! a half-written update, and `update` holds the lock across the callback
-//! so a read-modify-write cannot interleave with another one.
+//! `Vec`, `Map`, or `Set` is carried by. Every write is made under the
+//! cell's gate taken alone, so two goroutines never observe a half-written
+//! update, and `update` holds it across the callback so a read-modify-write
+//! cannot interleave with another one. `with`, whose callback cannot write,
+//! shares the gate with other readers.
 //!
 //! `with` / `update` cross the C-ABI through the callable convention the
 //! `iter::*` and `RwLock` combinators use: `env` is a heap blob whose
@@ -80,24 +81,52 @@ super::rc::managed_handle!(GosMutexCell);
 
 /// A taken [`GosMutexCell`] gate, given back when it goes, a panic unwinding
 /// through the holder included.
-struct CellHold<'a>(&'a GosMutexCell);
+struct CellHold<'a> {
+    cell: &'a GosMutexCell,
+    access: super::mutex::Access,
+}
 
 impl Drop for CellHold<'_> {
     fn drop(&mut self) {
-        self.0.gate.release();
+        match self.access {
+            super::mutex::Access::Exclusive => self.cell.gate.release(),
+            super::mutex::Access::Shared => self.cell.gate.release_shared(),
+        }
     }
 }
 
 impl GosMutexCell {
-    /// Takes the gate for `what`, which a deadlock report names.
+    /// Takes the gate alone for `what`, which a deadlock report names.
     fn hold(&self, what: &'static str) -> CellHold<'_> {
-        if self.gate.acquire(what).is_err() {
-            crate::c_abi::panic::panic_text(&super::mutex::deadlock_message(what));
-        }
-        CellHold(self)
+        self.hold_as(super::mutex::Access::Exclusive, what)
     }
 
+    /// Takes the gate for `access`.
+    fn hold_as(&self, access: super::mutex::Access, what: &'static str) -> CellHold<'_> {
+        if self.gate.acquire_as(access, what).is_err() {
+            crate::c_abi::panic::panic_text(&super::mutex::deadlock_message(what));
+        }
+        CellHold { cell: self, access }
+    }
+
+    /// The guarded word, read by a holder of the gate.
+    ///
+    /// # Safety
+    ///
+    /// The caller holds the gate, shared or alone. Every store to the word
+    /// is made under the exclusive hold, so none runs while the caller reads.
+    unsafe fn held_value(&self) -> i64 {
+        // SAFETY: as above; the gate's acquire ordered the last store before
+        // this read.
+        unsafe { *self.inner.data_ptr() }
+    }
+
+    // The race detector's edges are kept only while it runs: the store a
+    // release makes would otherwise be a write every holder contends for.
     fn record_acquire(&self) {
+        if !crate::race::is_enabled() {
+            return;
+        }
         let from = self.last_release_gid.load(Ordering::Acquire);
         if from >= 0 {
             crate::race::record_sync(u32::try_from(from).unwrap_or(0), crate::race::current_gid());
@@ -105,6 +134,9 @@ impl GosMutexCell {
     }
 
     fn record_release(&self) {
+        if !crate::race::is_enabled() {
+            return;
+        }
         self.last_release_gid
             .store(i64::from(crate::race::current_gid()), Ordering::Release);
     }
@@ -167,9 +199,11 @@ pub unsafe extern "C-unwind" fn gos_rt_mutex_cell_with(
         // SAFETY: `shared` is a handle from compiled code, checked non-null above and live for the whole call.
         let shared = unsafe { &*shared };
         // The hold spans the callback: a reader must see one whole value,
-        // not a state another goroutine is midway through.
-        let _hold = shared.hold("MutexCell::with");
-        let value = *shared.inner.lock();
+        // not a state another goroutine is midway through. The callback
+        // cannot write the value, so readers share it.
+        let _hold = shared.hold_as(super::mutex::Access::Shared, "MutexCell::with");
+        // SAFETY: the gate is held.
+        let value = unsafe { shared.held_value() };
         shared.record_acquire();
         // SAFETY: `env` is this shim's argument, as `env_fn_addr` requires (C-ABI contract).
         match unsafe { env_fn_addr(env) } {
@@ -201,7 +235,8 @@ pub unsafe extern "C-unwind" fn gos_rt_mutex_cell_update(
         // SAFETY: `shared` is a handle from compiled code, checked non-null above and live for the whole call.
         let shared = unsafe { &*shared };
         let hold = shared.hold("MutexCell::update");
-        let current = *shared.inner.lock();
+        // SAFETY: the gate is held.
+        let current = unsafe { shared.held_value() };
         shared.record_acquire();
         // SAFETY: `env` is this shim's argument, as `env_fn_addr` requires (C-ABI contract).
         let next = match unsafe { env_fn_addr(env) } {
@@ -234,14 +269,13 @@ pub unsafe extern "C-unwind" fn gos_rt_mutex_cell_update(
 ///
 /// # Safety
 ///
-/// `boxed` is a live `Vec` handle the caller keeps its own share of.
+/// `boxed` is a live `Vec` handle whose reference the caller hands over, which the
+/// cell keeps.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_mutex_cell_box_new(
     boxed: *mut super::vec::GosVec,
 ) -> *mut GosMutexCell {
     ffi_entry!({
-        // SAFETY: `boxed` is a live vector (caller); the slot takes a share.
-        unsafe { super::vec::gos_rt_vec_retain(boxed) };
         // Every goroutine that reaches the cell reaches the value, so its
         // counts are atomic from the moment it is published.
         // SAFETY: as above.
@@ -270,6 +304,20 @@ pub unsafe extern "C" fn gos_rt_mutex_cell_box_get(
         }
         // SAFETY: `shared` is a live handle (caller).
         let shared = unsafe { &*shared };
+        // An update writes the cell's map without the map's own lock, so a
+        // map is copied for the caller while the gate keeps updates out.
+        {
+            let _hold = shared.hold_as(super::mutex::Access::Shared, "MutexCell::get");
+            // SAFETY: the gate is held.
+            let boxed = unsafe { shared.held_value() } as *mut super::vec::GosVec;
+            // SAFETY: the slot holds a live vector.
+            if let Some(map) = unsafe { boxed_map(boxed) } {
+                // SAFETY: `boxed` is live, and `map` its live first element.
+                let copy = unsafe { copy_map_box(boxed, map) };
+                shared.record_acquire();
+                return copy;
+            }
+        }
         let guard = shared.inner.lock();
         let boxed = *guard as *mut super::vec::GosVec;
         // SAFETY: the slot holds a live vector, shared with the caller here.
@@ -285,7 +333,7 @@ pub unsafe extern "C" fn gos_rt_mutex_cell_box_get(
 /// # Safety
 ///
 /// `shared` is null or a handle `gos_rt_mutex_cell_box_new` answered, and
-/// `boxed` a live `Vec` the caller keeps its own share of.
+/// `boxed` a live `Vec` whose reference the caller hands over.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn gos_rt_mutex_cell_box_set(
     shared: *mut GosMutexCell,
@@ -297,23 +345,66 @@ pub unsafe extern "C-unwind" fn gos_rt_mutex_cell_box_set(
         }
         // SAFETY: `shared` is a live handle (caller).
         let shared = unsafe { &*shared };
-        // SAFETY: `boxed` is a live vector (caller); the slot takes a share,
-        // and every goroutine that reaches the cell reaches the value.
-        unsafe {
-            super::vec::gos_rt_vec_retain(boxed);
-            super::vec::gos_rt_vec_mark_shared(boxed);
-        }
+        // SAFETY: `boxed` is a live vector (caller); the slot keeps the reference
+        // the caller hands over, and every goroutine that reaches the cell
+        // reaches the value.
+        unsafe { super::vec::gos_rt_vec_mark_shared(boxed) };
         let hold = shared.hold("MutexCell::set");
         let old = std::mem::replace(&mut *shared.inner.lock(), boxed as i64);
-        drop(hold);
         shared.record_release();
-        // SAFETY: `old` is the share the slot held, given up here.
+        // SAFETY: `old` is the reference the slot held, released here, before the
+        // lock, as in `gos_rt_mutex_cell_box_store_unlock`.
         unsafe { super::map::gos_rt_vec_free(old as *mut super::vec::GosVec) };
+        drop(hold);
     });
 }
 
-/// Takes the lock of a `MutexCell` and answers a share of the boxed value it
-/// guards. The lock stays held until `gos_rt_mutex_cell_box_store_unlock` or
+/// A one-element box like `boxed` holding a copy of `map`, its element.
+///
+/// # Safety
+///
+/// `boxed` is a live map-element vector whose first element is `map`.
+unsafe fn copy_map_box(
+    boxed: *mut super::vec::GosVec,
+    map: *const super::map::GosMap,
+) -> *mut super::vec::GosVec {
+    // SAFETY: `boxed` is live (this function's contract).
+    let vec = unsafe { &*boxed };
+    // SAFETY: `map` is a live map (this function's contract).
+    let copy = unsafe { super::map::gos_rt_map_clone(map) };
+    let out = super::vec::alloc_vec_with_capacity(vec.elem_bytes, vec.elem_kind, 1);
+    if out.is_null() {
+        return out;
+    }
+    // SAFETY: `out` is the vector just made, with room for one element.
+    unsafe {
+        super::vec::slot_write_word((*out).ptr.as_ptr(), copy.cast());
+        (*out).len = 1;
+    }
+    out
+}
+
+/// The map a boxed `MutexCell` guards, when its value is one.
+///
+/// # Safety
+///
+/// `boxed` is null or a live one-element vector.
+unsafe fn boxed_map(boxed: *mut super::vec::GosVec) -> Option<*const super::map::GosMap> {
+    if boxed.is_null() {
+        return None;
+    }
+    // SAFETY: `boxed` is a live vector (this function's contract).
+    let vec = unsafe { &*boxed };
+    if vec.elem_kind != super::vec::vec_elem_kind::MAP || vec.len < 1 || vec.ptr.is_null() {
+        return None;
+    }
+    // SAFETY: a non-empty map-element vector holds a map handle in its first word.
+    let map = unsafe { vec.ptr.cast::<*const super::map::GosMap>().read() };
+    (!map.is_null()).then_some(map)
+}
+
+/// Takes the lock of a `MutexCell` and passes the boxed value it guards, which
+/// stays live until the unlock. The lock stays held until `gos_rt_mutex_cell_box_store_unlock` or
 /// `gos_rt_mutex_cell_box_unlock`.
 ///
 /// # Safety
@@ -331,11 +422,44 @@ pub unsafe extern "C-unwind" fn gos_rt_mutex_cell_box_lock(
         let shared = unsafe { &*shared };
         // The hold outlives this call; one of the two releases below ends it.
         std::mem::forget(shared.hold("MutexCell::update"));
-        let boxed = *shared.inner.lock() as *mut super::vec::GosVec;
-        // SAFETY: the slot holds a live vector, shared with the caller here.
-        unsafe { super::vec::gos_rt_vec_retain(boxed) };
+        // SAFETY: the gate is held.
+        let boxed = unsafe { shared.held_value() } as *mut super::vec::GosVec;
         shared.record_acquire();
+        // An update writes a guarded map in place, with a journal that
+        // puts it back if the closure panics.
+        // SAFETY: the slot holds a live vector.
+        if let Some(map) = unsafe { boxed_map(boxed) } {
+            // SAFETY: the map is the live value the cell guards, and the hold
+            // is taken.
+            unsafe { super::map::journal::begin(map) };
+        }
         boxed
+    })
+}
+
+/// [`gos_rt_mutex_cell_box_lock`] for `with`, whose closure cannot write the
+/// value: the lock is shared with other readers and no journal is kept;
+/// `gos_rt_mutex_cell_box_unlock` gives the lock back.
+///
+/// # Safety
+///
+/// `shared` is null or a handle `gos_rt_mutex_cell_box_new` answered.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_mutex_cell_box_lock_read(
+    shared: *mut GosMutexCell,
+) -> *mut super::vec::GosVec {
+    ffi_entry_passthrough!({
+        if shared.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: `shared` is a live handle (caller).
+        let shared = unsafe { &*shared };
+        // The hold outlives this call; the unlock ends it. The closure cannot
+        // write the value, so readers share it.
+        std::mem::forget(shared.hold_as(super::mutex::Access::Shared, "MutexCell::with"));
+        shared.record_acquire();
+        // SAFETY: the gate is held.
+        unsafe { shared.held_value() as *mut super::vec::GosVec }
     })
 }
 
@@ -345,8 +469,8 @@ pub unsafe extern "C-unwind" fn gos_rt_mutex_cell_box_lock(
 /// # Safety
 ///
 /// `shared` is null or a handle whose lock the caller holds through
-/// `gos_rt_mutex_cell_box_lock`, and `boxed` a live `Vec` the caller keeps its
-/// own share of.
+/// `gos_rt_mutex_cell_box_lock`, and `boxed` a live `Vec` whose reference the
+/// caller hands over.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_mutex_cell_box_store_unlock(
     shared: *mut GosMutexCell,
@@ -358,29 +482,89 @@ pub unsafe extern "C" fn gos_rt_mutex_cell_box_store_unlock(
         }
         // SAFETY: `shared` is a live handle (caller).
         let shared = unsafe { &*shared };
-        // SAFETY: `boxed` is a live vector (caller); the slot takes a share,
-        // and the value is marked shared before the lock that publishes it is
+        // The slot's own lock is taken for the swap alone: `box_get` reads and
+        // shares the box under it without the gate, so the old box is never
+        // freed between that read and its share.
+        let old = std::mem::replace(&mut *shared.inner.lock(), boxed as i64);
+        // SAFETY: `old` is the live vector the update began with, and the hold
+        // is still taken.
+        let journaled = unsafe { boxed_map(old as *mut super::vec::GosVec) };
+        // SAFETY: as above.
+        let marked = journaled.is_some_and(|map| unsafe { super::map::journal::finish(map, true) });
+        // The value is marked shared before the lock that publishes it is
         // given back, so the old value's release below and another
         // goroutine's next update count the children both reach atomically.
-        unsafe {
-            super::vec::gos_rt_vec_retain(boxed);
-            super::vec::gos_rt_vec_mark_shared(boxed);
+        // An update that wrote the cell's own map in place marked the values
+        // it wrote; the rest were marked when the cell was made.
+        // SAFETY: `boxed` is a live vector (caller); the slot keeps the reference
+        // the caller hands over.
+        // The map stored may be a copy of the journaled one that shares its
+        // table, as a closure answering the map it was given makes.
+        let same_map = marked
+            && match (journaled, unsafe { boxed_map(boxed) }) {
+                (Some(before), Some(after)) => {
+                    // SAFETY: both maps are live: the old box is freed below.
+                    before == after || unsafe { super::map::journal::same_table(before, after) }
+                }
+                _ => false,
+            };
+        if !same_map {
+            // SAFETY: as above.
+            unsafe { super::vec::gos_rt_vec_mark_shared(boxed) };
         }
-        let old = std::mem::replace(&mut *shared.inner.lock(), boxed as i64);
         shared.record_release();
+        // The old value is freed before the lock is released, so the next
+        // update finds the new map's table unshared and doesn't copy it.
+        // SAFETY: `old` is the reference the slot held, released here.
+        unsafe { super::map::gos_rt_vec_free(old as *mut super::vec::GosVec) };
         // The caller's hold is the one `gos_rt_mutex_cell_box_lock` took.
         shared.gate.release();
-        // SAFETY: `old` is the share the slot held, given up here.
-        unsafe { super::map::gos_rt_vec_free(old as *mut super::vec::GosVec) };
     });
 }
 
-/// Gives back the lock `gos_rt_mutex_cell_box_lock` took, storing nothing.
+/// Keeps what an update wrote into the cell's own map in place and gives back
+/// the lock `gos_rt_mutex_cell_box_lock` took. `_boxed` is the box the update
+/// wrote, which here is the cell's own, so nothing is stored.
 ///
 /// # Safety
 ///
 /// `shared` is null or a handle whose lock the caller holds through
 /// `gos_rt_mutex_cell_box_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_mutex_cell_box_commit_unlock(
+    shared: *mut GosMutexCell,
+    _boxed: *mut super::vec::GosVec,
+) {
+    ffi_entry!({
+        if shared.is_null() {
+            return;
+        }
+        // SAFETY: `shared` is a live handle (caller).
+        let shared = unsafe { &*shared };
+        // SAFETY: the gate is held.
+        let boxed = unsafe { shared.held_value() } as *mut super::vec::GosVec;
+        // SAFETY: the slot holds a live vector, and the hold is still taken.
+        let marked = unsafe { boxed_map(boxed) }
+            .is_some_and(|map| unsafe { super::map::journal::finish(map, true) });
+        // The values the update wrote are shared before the lock is given
+        // back; an update the journal did not record marks the whole value.
+        if !marked {
+            // SAFETY: as above.
+            unsafe { super::vec::gos_rt_vec_mark_shared(boxed) };
+        }
+        shared.record_release();
+        // The caller's hold is the one `gos_rt_mutex_cell_box_lock` took.
+        shared.gate.release();
+    });
+}
+
+/// Gives back the lock `gos_rt_mutex_cell_box_lock` or
+/// `gos_rt_mutex_cell_box_lock_read` took, storing nothing.
+///
+/// # Safety
+///
+/// `shared` is null or a handle whose lock the caller holds through one of
+/// those two.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_mutex_cell_box_unlock(shared: *mut GosMutexCell) {
     ffi_entry!({
@@ -389,6 +573,21 @@ pub unsafe extern "C" fn gos_rt_mutex_cell_box_unlock(shared: *mut GosMutexCell)
         }
         // SAFETY: `shared` is a live handle (caller).
         let shared = unsafe { &*shared };
+        // A shared hold excludes an exclusive one, so the gate's state tells
+        // a `with` reader's hold from an update's.
+        if !shared.gate.is_exclusive() {
+            shared.gate.release_shared();
+            return;
+        }
+        // SAFETY: the gate is held.
+        let boxed = unsafe { shared.held_value() } as *mut super::vec::GosVec;
+        // Nothing is stored: what the update wrote into the guarded map is
+        // put back.
+        // SAFETY: the slot holds a live vector, and the hold is still taken.
+        if let Some(map) = unsafe { boxed_map(boxed) } {
+            // SAFETY: as above.
+            unsafe { super::map::journal::finish(map, false) };
+        }
         // The caller's hold is the one `gos_rt_mutex_cell_box_lock` took.
         shared.gate.release();
     });

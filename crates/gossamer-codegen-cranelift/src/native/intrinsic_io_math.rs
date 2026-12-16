@@ -1465,10 +1465,49 @@ pub(super) fn lower_intrinsic_call_io_math(
             builder.ins().call(fref, &[m, flag]);
             Ok(true)
         }
+        "gos_rt_option_slot_take" => {
+            // The take reads the carrier at its address and clears its payload
+            // word when it moves the payload, so a spilled carrier is read back.
+            let Some(Operand::Copy(place)) = args.first() else {
+                return Ok(true);
+            };
+            if !destination.projection.is_empty() {
+                bail!("native codegen: {name} destination cannot have projections");
+            }
+            let f = intrinsics.extern_fn(
+                module,
+                "gos_rt_option_slot_take",
+                &[ptr_ty],
+                &[types::I64],
+            )?;
+            let fref = module.declare_func_in_func(f, builder.func);
+            let call = if let Some((var, addr)) =
+                spill_carrier_local(module, builder, locals, body, tcx, place, intrinsics)
+            {
+                let call = builder.ins().call(fref, &[addr]);
+                reload_carrier_local(builder, var, addr);
+                call
+            } else {
+                let slot =
+                    lower_place_address(module, builder, locals, body, tcx, place, intrinsics)?;
+                builder.ins().call(fref, &[slot])
+            };
+            let took = builder.inst_results(call)[0];
+            define_var_to(
+                builder,
+                locals,
+                &intrinsics.body_cl_types,
+                destination.local,
+                took,
+            );
+            Ok(true)
+        }
         "gos_rt_option_slot_retain"
         | "gos_rt_option_slot_retain_ok"
+        | "gos_rt_option_slot_retain_err"
         | "gos_rt_option_slot_release"
-        | "gos_rt_option_slot_release_ok" => {
+        | "gos_rt_option_slot_release_ok"
+        | "gos_rt_option_slot_release_err" => {
             // The helpers read the payload word beside the discriminant, so
             // they take the carrier's address. A carrier this backend holds by
             // value is spilled to a slot for the call, and a release reads it
@@ -1480,7 +1519,9 @@ pub(super) fn lower_intrinsic_call_io_math(
             let sym: &'static str = match name {
                 "gos_rt_option_slot_retain" => "gos_rt_option_slot_retain",
                 "gos_rt_option_slot_retain_ok" => "gos_rt_option_slot_retain_ok",
+                "gos_rt_option_slot_retain_err" => "gos_rt_option_slot_retain_err",
                 "gos_rt_option_slot_release_ok" => "gos_rt_option_slot_release_ok",
+                "gos_rt_option_slot_release_err" => "gos_rt_option_slot_release_err",
                 _ => "gos_rt_option_slot_release",
             };
             let f = intrinsics.extern_fn(module, sym, &[ptr_ty], &[])?;
@@ -1491,7 +1532,9 @@ pub(super) fn lower_intrinsic_call_io_math(
                 builder.ins().call(fref, &[addr]);
                 if matches!(
                     sym,
-                    "gos_rt_option_slot_release" | "gos_rt_option_slot_release_ok"
+                    "gos_rt_option_slot_release"
+                        | "gos_rt_option_slot_release_ok"
+                        | "gos_rt_option_slot_release_err"
                 ) {
                     reload_carrier_local(builder, var, addr);
                 }
@@ -1506,6 +1549,7 @@ pub(super) fn lower_intrinsic_call_io_math(
         "gos_rt_aggr_release_children"
         | "gos_rt_aggr_retain_children"
         | "gos_rt_aggr_mark_shared_children"
+        | "gos_rt_aggr_pin_children"
         | "gos_rt_aggr_zero_guarded"
         | "gos_rt_vec_set_elem_meta"
         | "gos_rt_lazy_iter_set_elem_meta" => {
@@ -1604,6 +1648,7 @@ pub(super) fn lower_intrinsic_call_io_math(
                 "gos_rt_aggr_release_children" => "gos_rt_aggr_release_children",
                 "gos_rt_aggr_retain_children" => "gos_rt_aggr_retain_children",
                 "gos_rt_aggr_mark_shared_children" => "gos_rt_aggr_mark_shared_children",
+                "gos_rt_aggr_pin_children" => "gos_rt_aggr_pin_children",
                 "gos_rt_aggr_zero_guarded" => "gos_rt_aggr_zero_guarded",
                 "gos_rt_lazy_iter_set_elem_meta" => "gos_rt_lazy_iter_set_elem_meta",
                 _ => "gos_rt_vec_set_elem_meta",
@@ -1708,9 +1753,41 @@ pub(super) fn lower_intrinsic_call_io_math(
             );
             Ok(true)
         }
-        // The cranelift tier writes a payload aggregate into the slot as the
-        // address of the block carrying its words, so the slot's own contents
-        // are already where those words live.
+        "gos_enum_init_aggr" | "gos_enum_init_aggr_take" => {
+            // Copies the aggregate's words to (ptr & !7) + off in a fresh node;
+            // the plain spelling also adds the node's references to the
+            // counted fields, the `_take` one keeps the source's.
+            let [node, off, src @ Operand::Copy(src_place)] = args else {
+                bail!("native codegen: gos_enum_init_aggr operands");
+            };
+            let src_ty = body.local_ty(src_place.local);
+            let words = super::ty_layout::type_slot_count(tcx, src_ty);
+            let p = lower_operand(module, builder, locals, body, tcx, node, None, intrinsics)?;
+            let off = lower_operand(module, builder, locals, body, tcx, off, None, intrinsics)?;
+            let from = lower_operand(module, builder, locals, body, tcx, src, None, intrinsics)?;
+            let base = builder.ins().band_imm_s(p, -8);
+            let dst = builder.ins().iadd(base, off);
+            for word in 0..words {
+                let at = ir::immediates::Offset32::new(i32::try_from(word * 8).unwrap_or(0));
+                let w = builder.ins().load(
+                    types::I64,
+                    cranelift_codegen::ir::MemFlagsData::trusted(),
+                    from,
+                    at,
+                );
+                builder
+                    .ins()
+                    .store(cranelift_codegen::ir::MemFlagsData::trusted(), w, dst, at);
+            }
+            if name == "gos_enum_init_aggr" {
+                super::lowering_stmt_term::static_aggregate_children(
+                    module, builder, intrinsics, tcx, src_ty, dst, true, true,
+                )?;
+            }
+            Ok(true)
+        }
+        // A payload aggregate a node boxes is read through the box its slot
+        // holds; one stored in the node is named by its address there.
         "gos_enum_load" | "gos_enum_slot_ptr" => {
             // Load i64 at ((ptr & !7) + off) - enum payload read; mask is
             // a no-op for header-repr (aligned) pointers. A two-word
@@ -1829,7 +1906,15 @@ pub(super) fn lower_intrinsic_call_io_math(
                 TyKind::Ref { inner, .. } => *inner,
                 _ => dest_ty,
             };
-            let v = if !inline_word_aggregate(tcx, bound_ty) {
+            let in_node =
+                name == "gos_enum_slot_ptr" && boxed_payload_slots(tcx, bound_ty).is_some();
+            let v = if in_node {
+                // A struct payload's words are in the node: an in-place binding
+                // is their address (null for a tagged-null unit variant).
+                let slot = builder.ins().iadd(base, off);
+                let zero = builder.ins().iconst(types::I64, 0);
+                builder.ins().select(base, slot, zero)
+            } else if !inline_word_aggregate(tcx, bound_ty) {
                 v
             } else if name == "gos_enum_slot_ptr" {
                 let slot = builder.ins().iadd(base, off);
@@ -2916,11 +3001,11 @@ fn emit_rc_count_inline(
         .ins()
         .band_imm_u(strong, i64::from(header::STRONG_COUNT_MASK));
     let take = if retain {
-        // Below the immortal count by two, the bump stays an ordinary count.
+        // Below the pinned counts by two, the bump stays an ordinary count.
         let room = builder.ins().icmp_imm_u(
             IntCC::UnsignedLessThan,
             count,
-            i64::from(header::STRONG_IMMORTAL - 1),
+            i64::from(header::STRONG_PINNED_MIN - 1),
         );
         builder.ins().band(local, room)
     } else {
@@ -2932,7 +3017,7 @@ fn emit_rc_count_inline(
         let mortal = builder.ins().icmp_imm_u(
             IntCC::UnsignedLessThan,
             count,
-            i64::from(header::STRONG_IMMORTAL),
+            i64::from(header::STRONG_PINNED_MIN),
         );
         let meta_at = builder.ins().iadd_imm_s(payload, header::META_ID_OFFSET);
         let id = builder.ins().uload16(types::I64, flags, meta_at, 0);

@@ -259,6 +259,37 @@ impl<'a> Builder<'a> {
         Some(self.lower_unit(span))
     }
 
+    /// `__gos_http_server_on_panic_raw(server, hook)`: the server keeps a
+    /// share of the hook's environment.
+    fn lower_http_server_on_panic(
+        &mut self,
+        server: &HirExpr,
+        hook: &HirExpr,
+        span: Span,
+    ) -> Option<Local> {
+        let server = self.lower_expr(server)?;
+        let raw = self.lower_expr(hook)?;
+        let fn_ty = match self.tcx.kind_of(hook.ty).clone() {
+            TyKind::FnTrait(sig) | TyKind::FnPtr(sig) => self.tcx.intern(TyKind::FnTrait(sig)),
+            _ => hook.ty,
+        };
+        let env = self.coerce_to_fn_trait_if_needed(raw, fn_ty, span);
+        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+        let dest = self.fresh(i64_ty);
+        let next = self.new_block(span);
+        self.terminate(Terminator::Call {
+            callee: Operand::Const(ConstValue::Str("gos_rt_http_server_on_panic".to_string())),
+            args: vec![
+                Operand::Copy(Place::local(server)),
+                Operand::Copy(Place::local(env)),
+            ],
+            destination: Place::local(dest),
+            target: Some(next),
+        });
+        self.set_current(next);
+        Some(self.lower_unit(span))
+    }
+
     pub(crate) fn lower_call(
         &mut self,
         call: gossamer_hir::HirId,
@@ -450,6 +481,14 @@ impl<'a> Builder<'a> {
             {
                 return self.lower_sql_register_dispatch(name, dispatch, span);
             }
+            // The injected `server.on_panic(f)` hands the runtime the closure
+            // it calls with the request, the panic's message and its call
+            // stack, as the environment of that `Fn`.
+            if joined == "__gos_http_server_on_panic_raw"
+                && let [server, hook] = args
+            {
+                return self.lower_http_server_on_panic(server, hook, span);
+            }
             // `http::serve_h2c(addr, handler, config)` - ignore the
             // config argument in compiled mode and use the runtime
             // default; reuses the same handler-fn-ptr dispatch as
@@ -636,7 +675,13 @@ impl<'a> Builder<'a> {
                 {
                     source = self.coerce_array_to_vec(source, elem, len, span);
                 }
-                let handle_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+                // The container's own type says what its elements are, which a
+                // rendering reads.
+                let handle_ty = if self.tcx.is_container_handle(ty) {
+                    ty
+                } else {
+                    self.tcx.int_ty(gossamer_types::IntTy::I64)
+                };
                 let dest = self.fresh(handle_ty);
                 let next = self.new_block(span);
                 self.terminate(Terminator::Call {
@@ -777,6 +822,56 @@ impl<'a> Builder<'a> {
                     Rvalue::Use(Operand::Const(ConstValue::Str(String::new()))),
                     span,
                 );
+                return Some(dest);
+            }
+            // Every spelling of the empty map's constructor is the one name the
+            // ownership passes read as a fresh map of the frame's own, which
+            // also records how the map keeps vector or string values.
+            if matches!(
+                joined.as_str(),
+                "collections::Map::new"
+                    | "std::collections::Map::new"
+                    | "HashMap::new"
+                    | "collections::HashMap::new"
+                    | "std::collections::HashMap::new"
+            ) && args.is_empty()
+                && matches!(self.tcx.kind_of(ty), gossamer_types::TyKind::HashMap { .. })
+            {
+                let mut renamed = callee.clone();
+                if let HirExprKind::Path { segments, .. } = &mut renamed.kind {
+                    *segments = vec![
+                        gossamer_ast::Ident::new("Map"),
+                        gossamer_ast::Ident::new("new"),
+                    ];
+                }
+                return self.lower_call(call, &renamed, args, ty, span);
+            }
+            // `Map::with_capacity(n)` is the constructor `{}` lowers to once a
+            // capacity is known, so it takes the runtime name every ownership
+            // pass reads as a fresh map of the frame's own.
+            if matches!(
+                joined.as_str(),
+                "Map::with_capacity"
+                    | "collections::Map::with_capacity"
+                    | "std::collections::Map::with_capacity"
+                    | "HashMap::with_capacity"
+                    | "collections::HashMap::with_capacity"
+                    | "std::collections::HashMap::with_capacity"
+            ) && args.len() == 1
+                && matches!(self.tcx.kind_of(ty), gossamer_types::TyKind::HashMap { .. })
+            {
+                let cap_local = self.lower_expr(&args[0])?;
+                let dest = self.fresh(ty);
+                let after = self.new_block(span);
+                self.terminate(Terminator::Call {
+                    callee: Operand::Const(ConstValue::Str(
+                        "gos_rt_map_new_with_capacity".to_string(),
+                    )),
+                    args: vec![Operand::Copy(Place::local(cap_local))],
+                    destination: Place::local(dest),
+                    target: Some(after),
+                });
+                self.set_current(after);
                 return Some(dest);
             }
             // `Vec::with_capacity(n)` / `Vec::<T>::with_capacity(n)` reserves
@@ -1036,63 +1131,22 @@ impl<'a> Builder<'a> {
         if !user_fn && let Some(local) = self.lower_stdlib_free_call(callee, args, ty, span) {
             return Some(local);
         }
-        // If the callee is a bare path that resolves to a local
-        // previously registered as a lifted closure, dispatch
-        // statically to that closure's top-level function and pass
-        // the env pointer as the implicit first argument.
-        if let HirExprKind::Path {
-            segments,
-            def: None,
-            ..
-        } = &callee.kind
-        {
-            if segments.len() == 1 {
-                if let Some(local) = self.lookup_local(&segments[0].name) {
-                    if let Some(fn_name) = self.local_closure.get(&local).cloned() {
-                        let param_tys = match self.tcx.kind_of(callee.ty) {
-                            gossamer_types::TyKind::FnPtr(sig)
-                            | gossamer_types::TyKind::FnTrait(sig) => sig.inputs.clone(),
-                            _ => Vec::new(),
-                        };
-                        let mut arg_operands = Vec::with_capacity(args.len() + 1);
-                        arg_operands.push(Operand::Copy(Place::local(local)));
-                        for (idx, arg) in args.iter().enumerate() {
-                            let a = self.lower_expr(arg)?;
-                            let a = self.auto_deref_cell(a, span);
-                            // A callable argument crosses as an environment, as
-                            // it does into any other call: a raw function name
-                            // (a lifted closure that captures nothing, or a
-                            // named `fn`) is wrapped in one.
-                            let a = match param_tys.get(idx) {
-                                Some(&expected)
-                                    if !self.local_closure.contains_key(&a)
-                                        && (self.local_fn_name.contains_key(&a)
-                                            || matches!(
-                                                self.tcx.kind_of(self.locals[a.0 as usize].ty),
-                                                gossamer_types::TyKind::FnDef { .. }
-                                                    | gossamer_types::TyKind::FnPtr(_)
-                                            )) =>
-                                {
-                                    self.coerce_to_fn_trait_if_needed(a, expected, span)
-                                }
-                                _ => a,
-                            };
-                            arg_operands.push(Operand::Copy(Place::local(a)));
-                        }
-                        let dest = self.fresh(ty);
-                        let next = self.new_block(span);
-                        self.terminate(Terminator::Call {
-                            callee: Operand::Const(ConstValue::Str(fn_name)),
-                            args: arg_operands,
-                            destination: Place::local(dest),
-                            target: Some(next),
-                        });
-                        self.set_current(next);
-                        return Some(dest);
-                    }
-                }
-            }
-        }
+        // A call through a local that holds a closure calls the closure's
+        // function directly, with the environment as the first argument. The
+        // other arguments are passed as in any call.
+        let closure_env: Option<(Local, String)> = match &callee.kind {
+            HirExprKind::Path {
+                segments,
+                def: None,
+                ..
+            } if segments.len() == 1 => self.lookup_local(&segments[0].name).and_then(|local| {
+                self.local_closure
+                    .get(&local)
+                    .cloned()
+                    .map(|fn_name| (local, fn_name))
+            }),
+            _ => None,
+        };
         // Pre-compute the joined path name for impl-method detection
         // and destination-type pinning (used twice below).
         let joined_path = match &callee.kind {
@@ -1124,6 +1178,29 @@ impl<'a> Builder<'a> {
             ty
         };
         let callee_operand = match &callee.kind {
+            // `typeInfo::<T>()` on a type parameter: the concrete type's own
+            // reflection, resolved in each specialised copy as `T::name(..)`
+            // is.
+            HirExprKind::Path {
+                def: Some(_),
+                segments,
+            } if segments
+                .last()
+                .is_some_and(|s| s.name == gossamer_ast::common::TYPE_INFO_PARAM_FN) =>
+            {
+                let arg = self.substs_of(callee.ty).types().first().copied()?;
+                let name = if matches!(self.tcx.kind_of(arg), gossamer_types::TyKind::Param { .. })
+                {
+                    crate::monomorph::param_assoc_callee(
+                        self.tcx,
+                        arg,
+                        gossamer_ast::common::TYPE_INFO_PARAM_FN,
+                    )?
+                } else {
+                    gossamer_types::printer::type_info_symbol(self.tcx, arg)?
+                };
+                Operand::Const(ConstValue::Str(name))
+            }
             // `T::name(..)` names a trait function through a type parameter.
             // Which impl it reaches depends on the instantiation, so the
             // callee records the parameter's position and monomorphisation
@@ -1152,6 +1229,10 @@ impl<'a> Builder<'a> {
                 def: *def,
                 substs: self.substs_of(callee.ty),
             },
+            HirExprKind::Path { def: None, .. } if closure_env.is_some() => {
+                let (_, fn_name) = closure_env.clone().expect("guarded by `is_some` above");
+                Operand::Const(ConstValue::Str(fn_name))
+            }
             HirExprKind::Path {
                 segments,
                 def: None,
@@ -1180,7 +1261,12 @@ impl<'a> Builder<'a> {
                             // that instantiation, as a direct call to the item
                             // with the same arguments would.
                             Operand::FnRef { def, substs }
-                        } else if let Some(name) = self.local_fn_name.get(&local).cloned() {
+                        } else if let Some(name) = self
+                            .local_fn_name
+                            .get(&local)
+                            .or_else(|| self.local_wrapped_fn.get(&local))
+                            .cloned()
+                        {
                             Operand::Const(ConstValue::Str(name))
                         } else if self.param_locals.contains(&local) {
                             Operand::Copy(Place::local(local))
@@ -1574,7 +1660,20 @@ impl<'a> Builder<'a> {
             // behavior.
             let local = {
                 use gossamer_types::TyKind;
-                let source_ty = self.locals[local.0 as usize].ty;
+                // A handle read out of a container (`v[0]` of a `Vec<Map<..>>`)
+                // is a bare word in MIR; the argument's own type says it is a
+                // table the copy below has to clone.
+                let source_ty = {
+                    let word_ty = self.locals[local.0 as usize].ty;
+                    if self.map_or_set_clone_symbol(word_ty).is_none()
+                        && self.set_clone_symbol_for_local(local).is_none()
+                        && self.map_or_set_clone_symbol(arg.ty).is_some()
+                    {
+                        arg.ty
+                    } else {
+                        word_ty
+                    }
+                };
                 // A generic parameter takes the argument's own type.
                 let expected_ty = callee_param_tys
                     .as_ref()
@@ -1589,6 +1688,21 @@ impl<'a> Builder<'a> {
                 let callee_shares_storage = callee_param_shareable
                     .as_ref()
                     .is_some_and(|flags| flags.get(idx).copied().unwrap_or(false));
+                // A struct or tuple read out of a place (`*self`, `self.eng`,
+                // `rows[i]`) for a parameter the callee only reads and does not
+                // keep is lent to the call where it lies: the place holds its
+                // children for the whole call, so the read takes no shares. A
+                // callee that reaches shared storage (a static, a closure, a
+                // goroutine) could change the place, and takes a copy.
+                if callee_shares_storage
+                    && Self::frame_view_ok(callee_effects, idx)
+                    && Self::is_place_read(arg)
+                    && self.is_inline_aggregate_ty(self.locals[local.0 as usize].ty)
+                    && !self.named_locals.contains(&local)
+                    && !Self::call_may_write_place(arg, None, args)
+                {
+                    self.lent_slots.push(local);
+                }
                 // A Gossamer callee's own frame swaps every value-container
                 // field of a by-value aggregate parameter - a `Map`, `Set`,
                 // `Deque`, or heap, none of which carries a reference count -
@@ -1618,15 +1732,8 @@ impl<'a> Builder<'a> {
                                     | TyKind::HashMap { .. }
                             )
                     });
-                let caller_visible_place = matches!(
-                    &arg.kind,
-                    HirExprKind::Path { .. }
-                        | HirExprKind::Field { .. }
-                        | HirExprKind::TupleIndex { .. }
-                        | HirExprKind::Index { .. }
-                );
                 if owned_clone_parameter
-                    && caller_visible_place
+                    && !is_fresh_value(arg)
                     && (matches!(
                         self.tcx.kind_of(source_ty),
                         TyKind::Vec(_)
@@ -1730,6 +1837,9 @@ impl<'a> Builder<'a> {
         // partially elaborated.
         if let Some(sname) = self.struct_name_of(ty) {
             self.local_struct.insert(dest, sname);
+        }
+        if let Some((env, _)) = closure_env {
+            arg_operands.insert(0, Operand::Copy(Place::local(env)));
         }
         let next = self.new_block(span);
         self.terminate(Terminator::Call {
@@ -2291,6 +2401,26 @@ fn ty_carries_callable(tcx: &gossamer_types::TyCtxt, ty: Ty, depth: u8) -> bool 
             ty_carries_callable(tcx, *key, depth + 1) || ty_carries_callable(tcx, *value, depth + 1)
         }
         TyKind::Adt { .. } | TyKind::Alias { .. } | TyKind::Nominal { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether `expr` makes a value nothing else holds: a literal, a tuple or
+/// array built here, a call's answer, a closure, or arithmetic. Any other
+/// expression - a place, a block, an `if` or `match` arm, a method that
+/// answers a stored value (`m.get(k).unwrap()`) - may answer the caller's own
+/// storage, which a parameter the callee writes must not reach.
+fn is_fresh_value(expr: &HirExpr) -> bool {
+    match &expr.kind {
+        HirExprKind::Literal(_)
+        | HirExprKind::Tuple(_)
+        | HirExprKind::Array(_)
+        | HirExprKind::Call { .. }
+        | HirExprKind::Closure { .. }
+        | HirExprKind::LiftedClosure { .. }
+        | HirExprKind::Binary { .. }
+        | HirExprKind::Range { .. } => true,
+        HirExprKind::Cast { value, .. } => is_fresh_value(value),
         _ => false,
     }
 }

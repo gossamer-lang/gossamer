@@ -1,0 +1,99 @@
+// What a served handler holds lives as long as its server: startup data is
+// read by every request, a `MutexCell` is updated by them, and a value with
+// `impl Drop` still runs its `drop` once the server has stopped and the
+// handler is gone. The same on every tier.
+
+use {
+    std::http
+    std::http::middleware
+    std::sync::MutexCell
+}
+
+struct Session { name: String }
+
+impl Drop for Session {
+    fn drop(&mut self) { println(f"closed {self.name}") }
+}
+
+struct Item {
+    name: String
+    tags: Vec<String>
+    note: Option<String>
+}
+
+struct Site {
+    items: Vec<Item>
+    prices: Map<String, i64>
+}
+
+struct App {
+    site: Frozen<Site>
+    hits: MutexCell<i64>
+    session: Session
+}
+
+impl http::Handler for App {
+    fn serve(&self, r: http::Request) -> http::Response {
+        let hits = self.hits.update(|n| n + 1)
+        let mut picked = self.site.items[hits % 2]
+        picked.tags.push("seen")
+        let price = self.site.prices.get(picked.name).unwrap_or(0)
+        http::Response::text(200, f"{r.path} {picked.name} {picked.tags} {picked.note:?} {price} {self.session.name}")
+    }
+}
+
+fn app(name: String) -> App {
+    let items = #[
+        Item { name: "tea", tags: #["hot"], note: Some("green") }
+        Item { name: "ice", tags: #[], note: None }
+    ]
+    App {
+        site: Frozen::new(Site { items, prices: { "tea": 3, "ice": 1 } })
+        hits: MutexCell::new(0)
+        session: Session { name }
+    }
+}
+
+fn ask(server: http::Server) -> bool {
+    let base = server.addr()
+    for i in 0..4 {
+        match http::get(f"http://{base}/{i}", #[]) {
+            Ok(answer) => println(answer.body)
+            Err(e) => println(f"{e}")
+        }
+    }
+    server.shutdown(2000)
+}
+
+fn plain(server: http::Server) -> String {
+    match server.serve(app("plain")) {
+        Ok(_) => "served plain"
+        Err(e) => f"{e}"
+    }
+}
+
+fn wrapped(server: http::Server) -> String {
+    match server.serve(middleware::request_id(app("wrapped"))) {
+        Ok(_) => "served wrapped"
+        Err(e) => f"{e}"
+    }
+}
+
+fn listening() -> http::Server {
+    let server = http::Server::new()
+    if let Err(e) = server.listen("127.0.0.1:0") { println(f"{e}") }
+    server
+}
+
+fn main() {
+    let first = listening()
+    let a = spawn(|| plain(first))
+    let drained = ask(first)
+    println(a.join().unwrap_or("panicked"))
+    println(f"drained {drained}")
+    let second = listening()
+    let b = spawn(|| wrapped(second))
+    let drained = ask(second)
+    println(b.join().unwrap_or("panicked"))
+    println(f"drained {drained}")
+}

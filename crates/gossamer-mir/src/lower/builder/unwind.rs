@@ -282,6 +282,10 @@ pub struct UnwindPads {
     pub note_pad: BlockId,
     /// The blocks a pad's code runs in, the pads included.
     pub pad_code: HashSet<BlockId>,
+    /// The blocks whose calls leave nothing for a pad to do: the body has no
+    /// deferred expressions and owns nothing a release would give back
+    /// there, so a fault in them unwinds the frame as a plain call would.
+    pub quiet_blocks: HashSet<BlockId>,
 }
 
 impl UnwindPads {
@@ -322,11 +326,13 @@ impl UnwindPads {
                 pending.extend(successors(&found.terminator));
             }
         }
+        let quiet_blocks = quiet_blocks(body, &pad_code);
         Some(Self {
             probe,
             cleanup_pad,
             note_pad,
             pad_code,
+            quiet_blocks,
         })
     }
 
@@ -343,6 +349,52 @@ impl UnwindPads {
         }
         locals
     }
+}
+
+/// The blocks outside `pad_code` where every write of the unwind-release
+/// local sets it to 0, in a body with no deferred expressions.
+fn quiet_blocks(body: &Body, pad_code: &HashSet<BlockId>) -> HashSet<BlockId> {
+    let has_region = body.locals.iter().any(|decl| {
+        decl.debug_name
+            .as_ref()
+            .is_some_and(|ident| ident.name == UNWIND_REGION_NAME)
+    });
+    if has_region {
+        return HashSet::new();
+    }
+    // The bitmask locals, which every block with a call writes in full before
+    // its first one.
+    let prefix = format!("{}_", crate::unwind_releases::UNWIND_RELEASES_NAME);
+    let masks: HashSet<Local> = body
+        .locals
+        .iter()
+        .enumerate()
+        .filter(|(_, decl)| {
+            decl.debug_name.as_ref().is_some_and(|ident| {
+                ident
+                    .name
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit()))
+            })
+        })
+        .filter_map(|(i, _)| u32::try_from(i).ok().map(Local))
+        .collect();
+    if masks.is_empty() {
+        return HashSet::new();
+    }
+    body.blocks
+        .iter()
+        .filter(|block| !pad_code.contains(&block.id) && block.id.as_u32() != 0)
+        .filter(|block| {
+            block.stmts.iter().all(|stmt| match &stmt.kind {
+                StatementKind::Assign { place, rvalue } if masks.contains(&place.local) => {
+                    matches!(rvalue, Rvalue::Use(Operand::Const(ConstValue::Int(0))))
+                }
+                _ => true,
+            })
+        })
+        .map(|block| block.id)
+        .collect()
 }
 
 /// The blocks `terminator` may continue in.
