@@ -3363,11 +3363,6 @@ impl Parser<'_> {
         Expr::new(id, span, ExprKind::Path(PathExpr::single(name.to_string())))
     }
 
-    /// Where the capture `name` is written inside the template literal at
-    /// `literal`, searched from `cursor` so repeated captures are found in
-    /// order: the span of the name itself, so an editor's references and
-    /// rename reach it. A `{{` escape is literal text, never a capture. The
-    /// whole literal when the source spells the capture differently.
     /// The offset just inside the next `{}` placeholder of the template at
     /// `literal`, searched from `cursor`, skipping an escaped `{{}}`.
     fn positional_fix_point(&self, literal: Span, cursor: &mut usize) -> Option<u32> {
@@ -3390,6 +3385,11 @@ impl Parser<'_> {
         None
     }
 
+    /// Where the capture `name` is written inside the template literal at
+    /// `literal`, searched from `cursor` so repeated captures are found in
+    /// order: the span of the name itself, so an editor's references and
+    /// rename reach it. A `{{` escape is literal text, never a capture. The
+    /// whole literal when the source spells the capture differently.
     fn capture_span(&self, literal: Span, name: &str, cursor: &mut usize) -> Span {
         let end = (literal.end as usize).min(self.source.len());
         let bytes = self.source.as_bytes();
@@ -3679,9 +3679,6 @@ impl VisitorMut for ReassignIds<'_> {
     }
 }
 
-/// Returns `true` for patterns that always match, so a `let` clause
-/// using them binds unconditionally and lowers to a plain binding with
-/// no failure edge.
 /// Whether an `else if` chain written after an `if let` ends with no final
 /// `else`, so some path through it runs no branch.
 fn ends_without_else(expr: &Expr) -> bool {
@@ -3701,6 +3698,9 @@ fn ends_without_else(expr: &Expr) -> bool {
     }
 }
 
+/// Returns `true` for patterns that always match, so a `let` clause
+/// using them binds unconditionally and lowers to a plain binding with
+/// no failure edge.
 fn is_irrefutable_binding(pattern: &Pattern) -> bool {
     match &pattern.kind {
         PatternKind::Wildcard => true,

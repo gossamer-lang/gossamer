@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A byte range of an assembled unit and the file its bytes were read
 /// from. Bodies are inlined verbatim - `neutralize_external_mod_decls`
@@ -32,4 +32,100 @@ pub fn comptime_origins(spans: &[BundledSpan]) -> Vec<(u32, u32, String)> {
             )
         })
         .collect()
+}
+
+/// `spans` as they lie in a unit a compile-time fold rewrote. `splices` are
+/// the `(start, end, len)` stretches the fold replaced, in source order:
+/// bytes `start..end` of the text before it became `len` bytes. Each range
+/// moves by what the splices ahead of it added or removed, a range a splice
+/// falls in is cut around it, and each splice's own text is attributed to
+/// `generated`, after every other range so it outranks the ones around it.
+#[must_use]
+pub fn spliced_spans(
+    spans: &[BundledSpan],
+    splices: &[(u32, u32, u32)],
+    generated: &Path,
+) -> Vec<BundledSpan> {
+    // Where `offset`, a position no splice replaced, lies after the fold.
+    let moved = |offset: u32| -> u32 {
+        let delta: i64 = splices
+            .iter()
+            .filter(|&&(_, end, _)| end <= offset)
+            .map(|&(start, end, len)| i64::from(len) - i64::from(end - start))
+            .sum();
+        u32::try_from(i64::from(offset) + delta).unwrap_or(u32::MAX)
+    };
+    let mut out = Vec::with_capacity(spans.len() + splices.len());
+    for span in spans {
+        let mut from = span.start;
+        let mut keep = |start: u32, end: u32| {
+            if start < end {
+                out.push(BundledSpan {
+                    start: moved(start),
+                    end: moved(end),
+                    origin: span.origin.clone(),
+                    origin_start: span.origin_start + (start - span.start),
+                });
+            }
+        };
+        for &(start, end, _) in splices {
+            if start < span.end && end > span.start {
+                keep(from, start.max(from));
+                from = from.max(end);
+            }
+        }
+        keep(from, span.end);
+    }
+    for &(start, _, len) in splices {
+        if len > 0 {
+            let at = moved(start);
+            out.push(BundledSpan {
+                start: at,
+                end: at + len,
+                origin: generated.to_path_buf(),
+                origin_start: 0,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(start: u32, end: u32, origin: &str, origin_start: u32) -> BundledSpan {
+        BundledSpan {
+            start,
+            end,
+            origin: PathBuf::from(origin),
+            origin_start,
+        }
+    }
+
+    #[test]
+    fn a_splice_moves_the_ranges_after_it_and_cuts_the_range_it_falls_in() {
+        // `a.gos` is bytes 0..100 and `b.gos` bytes 100..200; a fold turned
+        // bytes 10..30 of `a.gos` into 5 bytes.
+        let spans = [span(0, 200, "a.gos", 0), span(100, 200, "b.gos", 0)];
+        let got = spliced_spans(&spans, &[(10, 30, 5)], Path::new("<generated>"));
+        assert_eq!(
+            got,
+            vec![
+                span(0, 10, "a.gos", 0),
+                span(15, 185, "a.gos", 30),
+                span(85, 185, "b.gos", 0),
+                span(10, 15, "<generated>", 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_splices_leave_the_ranges_as_they_are() {
+        let spans = [span(0, 50, "a.gos", 0), span(20, 40, "b.gos", 3)];
+        assert_eq!(
+            spliced_spans(&spans, &[], Path::new("<generated>")),
+            spans.to_vec()
+        );
+    }
 }

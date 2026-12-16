@@ -116,6 +116,17 @@ fn unused_mut_variable_silent_when_field_place_is_written() {
 }
 
 #[test]
+fn unused_mut_variable_silent_when_a_reflected_field_is_written() {
+    let diags = lint(
+        "#[derive(Default)]\nstruct P { x: i64 }\n\
+         fn fill<T: Default>() -> T {\n let mut t = T::default()\n\
+         for (name, _ty) in typeInfo::<T>() { field_of(t, name) = 1 }\n t\n}\n\
+         fn main() { let _p = fill::<P>() }\n",
+    );
+    assert!(!has_code(&diags, "GL0003"), "{:?}", diags_codes(&diags));
+}
+
+#[test]
 fn unused_mut_variable_silent_when_passed_by_mutable_reference() {
     let diags = lint(
         "fn change(value: &mut i64) { *value = 0 }\n\

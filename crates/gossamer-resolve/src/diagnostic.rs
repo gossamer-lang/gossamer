@@ -406,6 +406,17 @@ pub enum ResolveError {
         /// Project id of the package that collides with it.
         second: String,
     },
+    /// A dependency reached under a name this package's own root already
+    /// gives a module or an item.
+    #[error(
+        "the dependency `{dependency}` is reached as `{module}`, a name this package already uses"
+    )]
+    DependencyNameTaken {
+        /// The name both claim.
+        module: String,
+        /// Project id of the dependency.
+        dependency: String,
+    },
     /// A `mod name;` declaration with no source behind it.
     #[error("no source file for module `{name}`")]
     MissingModuleSource {
@@ -448,6 +459,7 @@ impl ResolveError {
             Self::NotImported { .. } => "not-imported",
             Self::DependencyNotImported { .. } => "dependency-not-imported",
             Self::DependencyModuleCollision { .. } => "dependency-module-collision",
+            Self::DependencyNameTaken { .. } => "dependency-name-taken",
             Self::MissingModuleSource { .. } => "missing-module-source",
             Self::LoopControlOutsideLoop { .. } => "loop-control-outside-loop",
             Self::UnknownLoopLabel { .. } => "unknown-loop-label",
@@ -493,7 +505,8 @@ impl ResolveError {
             | Self::FieldDefaultReadsValue { .. }
             | Self::UnknownLoopLabel { .. } => return false,
             Self::DependencyNotImported { module, .. } => module,
-            Self::DependencyModuleCollision { module, .. } => module,
+            Self::DependencyModuleCollision { module, .. }
+            | Self::DependencyNameTaken { module, .. } => module,
             Self::AmbiguousNamedArgument { method, .. } => method,
             Self::UnknownModulePath { path }
             | Self::RemovedStdItem { path, .. }
@@ -542,7 +555,7 @@ impl ResolveError {
             Self::DependencyNotImported { .. } => "GR0016",
             Self::LoopControlOutsideLoop { .. } | Self::UnknownLoopLabel { .. } => "GR0017",
             Self::StdMacroAsValue { .. } => "GR0018",
-            Self::DependencyModuleCollision { .. } => "GR0019",
+            Self::DependencyModuleCollision { .. } | Self::DependencyNameTaken { .. } => "GR0019",
             Self::ReservedCallName { .. } => "GR0020",
             Self::DataLastCallOrder { .. } => "GR0021",
             Self::UppercaseBindingPattern { .. } => "GR0022",
@@ -717,6 +730,11 @@ impl ResolveDiagnostic {
                      source as `{module}`; the pairing is declared in `project.toml`, \
                      not in this file"
                 )),
+            ResolveError::DependencyNameTaken { module, dependency } => out.with_help(format!(
+                "rename this package's `{module}` (a module is named by its file or \
+                 folder), or reach the dependency under another name in the manifest: \
+                 `\"{dependency}\" = {{ .., module = \"..\" }}`"
+            )),
             _ => out,
         }
     }
@@ -852,7 +870,8 @@ impl ResolveDiagnostic {
                      `use {module}::{name}` to name it directly"
                 )),
             ResolveError::DependencyNotImported { .. }
-            | ResolveError::DependencyModuleCollision { .. } => self.with_dependency_help(out),
+            | ResolveError::DependencyModuleCollision { .. }
+            | ResolveError::DependencyNameTaken { .. } => self.with_dependency_help(out),
             ResolveError::MissingModuleSource { name } => out.with_help(format!(
                 "`mod {name};` names a module whose source the build never supplied; \
                  add `{name}.gos` (or `{name}/mod.gos`) beside the entry inside a \

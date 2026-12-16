@@ -6,7 +6,7 @@
 //! at run time. Changing one is a deliberate act: the commit that does it
 //! says which handoff it gained or lost and why.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -65,28 +65,28 @@ fn rc_call_counts(benchmark: &str, functions: &[&str]) -> BTreeMap<String, RcCou
     );
     let dump = String::from_utf8_lossy(&output.stderr);
     let mut counts: BTreeMap<String, RcCounts> = BTreeMap::new();
-    let mut current: Option<&str> = None;
-    for line in dump.lines() {
-        if let Some(name) = line
-            .strip_prefix("=== MIR ")
-            .and_then(|rest| rest.strip_suffix(" ==="))
-        {
-            current = functions.iter().copied().find(|f| *f == name);
+    for (name, blocks) in mir_functions(&dump) {
+        if !functions.contains(&name) {
             continue;
         }
-        let Some(function) = current else {
-            continue;
-        };
-        let entry = counts.entry(function.to_string()).or_default();
-        let calls = |names: &[&str]| {
-            names
-                .iter()
-                .filter(|name| line.contains(&format!("\"{name}\"")))
-                .count()
-        };
-        entry.retain += calls(RETAINS);
-        entry.release += calls(RELEASES);
-        entry.clone += calls(CLONES);
+        let pads = landing_pad_blocks(&blocks);
+        let entry = counts.entry(name.to_string()).or_default();
+        for line in blocks
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !pads.contains(index))
+            .flat_map(|(_, lines)| lines.iter())
+        {
+            let calls = |names: &[&str]| {
+                names
+                    .iter()
+                    .filter(|name| line.contains(&format!("\"{name}\"")))
+                    .count()
+            };
+            entry.retain += calls(RETAINS);
+            entry.release += calls(RELEASES);
+            entry.clone += calls(CLONES);
+        }
     }
     for function in functions {
         assert!(
@@ -95,6 +95,65 @@ fn rc_call_counts(benchmark: &str, functions: &[&str]) -> BTreeMap<String, RcCou
         );
     }
     counts
+}
+
+/// Each function of a MIR dump with its blocks, each block's lines in order.
+fn mir_functions(dump: &str) -> Vec<(&str, Vec<Vec<&str>>)> {
+    let mut out: Vec<(&str, Vec<Vec<&str>>)> = Vec::new();
+    for line in dump.lines() {
+        if let Some(name) = line
+            .strip_prefix("=== MIR ")
+            .and_then(|rest| rest.strip_suffix(" ==="))
+        {
+            out.push((name, Vec::new()));
+            continue;
+        }
+        let Some((_, blocks)) = out.last_mut() else {
+            continue;
+        };
+        if line.trim_start().starts_with("bb") && line.trim_end().ends_with(':') {
+            blocks.push(Vec::new());
+        } else if let Some(block) = blocks.last_mut() {
+            block.push(line);
+        }
+    }
+    out
+}
+
+/// The blocks of a function's landing pads: those reachable from the two pad
+/// arms of its unwind probe, which run only when a panic leaves the function.
+fn landing_pad_blocks(blocks: &[Vec<&str>]) -> BTreeSet<usize> {
+    let targets = |line: &str| -> Vec<usize> {
+        line.split("BlockId(")
+            .skip(1)
+            .filter_map(|rest| rest.split(')').next()?.parse().ok())
+            .collect()
+    };
+    let arms = |line: &str, arm: &str| -> Option<usize> {
+        let rest = &line[line.find(&format!("({arm}, BlockId("))? + arm.len() + 11..];
+        rest.split(')').next()?.parse().ok()
+    };
+    let mut stack: Vec<usize> = Vec::new();
+    for block in blocks {
+        if block
+            .iter()
+            .any(|line| line.contains("\"gos_unwind_probe\""))
+        {
+            let terminator = block.last().copied().unwrap_or_default();
+            stack.extend(arms(terminator, "1"));
+            stack.extend(arms(terminator, "2"));
+        }
+    }
+    let mut pads = BTreeSet::new();
+    while let Some(index) = stack.pop() {
+        if index >= blocks.len() || !pads.insert(index) {
+            continue;
+        }
+        if let Some(terminator) = blocks[index].last() {
+            stack.extend(targets(terminator));
+        }
+    }
+    pads
 }
 
 fn expect(benchmark: &str, pinned: &[(&str, RcCounts)]) {

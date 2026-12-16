@@ -668,6 +668,7 @@ impl ProgramTables {
         // remove them from the const-inline map so their reads load the
         // live cell instead of freezing at the declaration value.
         let mut_statics = collect_mut_static_defs(program, tcx, &consts);
+        let fn_param_shareable = collect_shareable_params(program, tcx);
         for def in mut_statics.keys() {
             consts.remove(def);
         }
@@ -685,8 +686,12 @@ impl ProgramTables {
             mut_statics,
             const_inits: collect_const_init_exprs(program),
             // Conservative escape summary driving automatic arena regions.
-            region_effects: crate::lower::helpers::effects::collect_program_effects(program, tcx),
-            fn_param_shareable: collect_shareable_params(program, tcx),
+            region_effects: crate::lower::helpers::effects::collect_program_effects_with(
+                program,
+                tcx,
+                &fn_param_shareable,
+            ),
+            fn_param_shareable,
             effect_free_pair_keys: collect_effect_free_pair_keys(program),
         }
     }
@@ -830,8 +835,9 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
         flat_carriers::flatten_carriers(body, &carrier_abi, tcx);
     }
     for_each_body(rest, tcx, |body, tcx| {
-        copy_stored_containers(body, tcx);
-        copy_values_into_holders(body, tcx);
+        let params_lent = carrier_abi.reached_by_address(body);
+        copy_stored_containers(body, tcx, params_lent);
+        copy_values_into_holders(body, tcx, params_lent);
         borrow_lent_payload_reads(body, tcx);
         copy_returned_lent_tables(body, tcx, &user_fn_names);
         rewrite_str_concat_consuming(body);
@@ -859,15 +865,15 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
         record_channel_elem_kind(body, tcx);
     }
     for_each_body(rest, tcx, |body, tcx| {
-        shadow_rebound_string_parameters(body, tcx);
+        shadow_rebound_counted_parameters(body, tcx);
         clear_region_on_call_results(body);
         free_overwritten_ctor_values(body, tcx, &container_ctor_free);
-        own_returned_map_payloads(body, tcx, &user_fn_names);
         own_sequence_slot_stores(body, tcx);
         insert_drops_at_returns(body, tcx, &user_fn_names);
         complete_ok_or_err_kind(body, tcx);
         clone_json_field_reads(body, tcx);
         insert_rc_releases(body, tcx, &callee_params);
+        own_array_element_stores(body, tcx);
         retain_borrowed_fallback_payloads(body, tcx);
         insert_aggr_copy_drops(body, tcx);
         insert_json_frees(body, tcx, &json_borrowing_fns);
@@ -904,6 +910,8 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
         // Follows the drop passes, so the carrier releases they place are part
         // of what it accounts for.
         crate::opt::pop_scalar_aggregates_in_place(body, tcx);
+        // After every pass that gives back a landing pad's values.
+        drop_repeated_pad_releases(body);
         hold_region_node_shares(body);
     });
     if std::env::var("GOS_DUMP_MIR_RC").is_ok() {
@@ -955,8 +963,10 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
                 *report = crate::opt::UniquenessReport {
                     shares_transferred: crate::opt::transfer_last_use_shares(body, tcx, &summaries)
                         + crate::opt::transfer_carrier_payload_shares(body, tcx, &summaries)
+                        + crate::opt::take_boxed_payload_children(body, tcx, &summaries)
                         + crate::opt::move_boxed_payload_sources(body, tcx, &summaries)
-                        + crate::opt::move_pushed_aggregate_children(body, tcx, &summaries),
+                        + crate::opt::move_pushed_aggregate_children(body, tcx, &summaries)
+                        + crate::opt::move_sent_aggregates(body, tcx),
                     clones_moved: crate::opt::move_unique_clones(body, tcx, &summaries),
                 };
             });
@@ -1026,6 +1036,11 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
     // so each of them sees an `Option` field as the carrier it stands for.
     for body in &mut bodies[start..] {
         niche_fields::encode_niche_fields(body, tcx);
+    }
+    // After every pass that places a release, so the free a rewritten copy
+    // relies on is the final one.
+    for body in &mut bodies[start..] {
+        crate::opt::own_self_replaced_vec_fields(body);
     }
     // Last, so a closure it copies is copied whole and finished.
     address_params::mark_carrier_address_params(bodies, start, tcx);

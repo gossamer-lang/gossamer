@@ -596,10 +596,6 @@ fn sync_handle_methods_are_typed() {
             "GT0001",
         ),
         ("let r = rand::Rng::seeded(1)", "GT0002"),
-        (
-            "let m = sync::Map::new()\n let s: i64 = m.get(\"k\")",
-            "GT0001",
-        ),
         ("let x = sync::MutexCell::new(1)\n x.frob()", "GT0002"),
     ] {
         let d = diagnostics_for(&format!(
@@ -714,7 +710,7 @@ fn formatting_a_range_reports_the_iterator_remedy() {
 
 #[test]
 fn formatting_a_runtime_handle_names_the_handle() {
-    let checked = run("use std::sync\nfn main() { println(\"{}\", sync::Map::new()) }\n");
+    let checked = run("use std::sync\nfn main() { println(\"{}\", sync::Mutex::new()) }\n");
     let diagnostic = checked
         .diagnostics
         .iter()
@@ -726,7 +722,7 @@ fn formatting_a_runtime_handle_names_the_handle() {
         diagnostic
             .helps
             .iter()
-            .any(|help| help.contains("sync::Map")),
+            .any(|help| help.contains("sync::Mutex")),
         "{diagnostic:?}"
     );
 }
@@ -3682,6 +3678,37 @@ fn multi_bound_reports_the_violated_bound_at_the_call_site() {
 }
 
 #[test]
+fn a_method_checks_the_bounds_of_its_own_type_parameters() {
+    let checked = run("trait Arg { fn value(self) -> i64 }\n\
+         impl Arg for String { fn value(self) -> i64 { self.len() } }\n\
+         struct Q { n: i64 }\n\
+         impl Q {\n\
+             fn set<A: Arg>(self, v: A) -> Q { Q { n: v.value() } }\n\
+             fn pick<A: Arg>(self, v: A) -> A { v }\n\
+         }\n\
+         fn main() {\n\
+             let q = Q { n: 0 }\n\
+             let _ = q.set(\"ok\")\n\
+             let _ = q.set(true)\n\
+             let _ = q.pick(1.5)\n\
+         }\n");
+    let bounds: Vec<(String, String)> = checked
+        .diagnostics
+        .iter()
+        .filter_map(|d| match &d.error {
+            TypeError::TraitBoundNotSatisfied { ty, bound } => Some((ty.clone(), bound.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        bounds,
+        vec![("bool".into(), "Arg".into()), ("f64".into(), "Arg".into())],
+        "{:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
 fn unknown_trait_in_a_struct_bound_is_reported() {
     let checked = run("struct S<T: Hashabel> { v: T }\n\
          fn main() { let _ = S { v: 1 } }\n");
@@ -3773,6 +3800,32 @@ fn builtin_operator_bound_is_enforced_against_the_impl_table() {
         "{:?}",
         checked.diagnostics
     );
+}
+
+#[test]
+fn default_bound_needs_a_type_that_answers_default() {
+    let checked = run("struct Point { x: i64 }\n\
+         fn fresh<T: Default>() -> T { T::default() }\n\
+         fn main() { let _ = fresh::<Point>(); let _ = fresh::<i64>() }\n");
+    for ty_name in ["Point", "i64"] {
+        assert!(
+            checked.diagnostics.iter().any(|d| matches!(
+                &d.error,
+                TypeError::TraitBoundNotSatisfied { ty, bound } if ty == ty_name && bound == "Default"
+            )),
+            "{ty_name}: {:?}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
+fn default_bound_holds_for_a_type_that_writes_default() {
+    let checked = run("struct Seeded { seed: i64 }\n\
+         impl Default for Seeded { fn default() -> Seeded { Seeded { seed: 4 } } }\n\
+         fn fresh<T: Default>() -> T { T::default() }\n\
+         fn main() { let s = fresh::<Seeded>(); let _ = s.seed }\n");
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
 }
 
 #[test]
@@ -5870,20 +5923,6 @@ fn writes_no_tier_can_perform_are_rejected_at_check() {
 }
 
 #[test]
-fn an_imported_sync_map_is_the_shared_handle_wherever_it_is_named() {
-    let checked = run("use std::sync::Map\n\
-         fn fill(m: Map) { m.insert(\"k\", \"v\") }\n\
-         fn main() {\n\
-         let m = Map::new()\n\
-         fill(m)\n\
-         m.remove(\"k\")\n\
-         let plain = {\"a\": 1}\n\
-         println(f\"{m.len()} {plain}\")\n\
-         }\n");
-    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-}
-
-#[test]
 fn error_methods_answer_their_declared_types() {
     let checked = run("use std::errors\n\
          fn main() {\n\
@@ -5933,9 +5972,8 @@ fn a_closed_receiver_surface_rejects_names_another_type_declares() {
          let h = spawn(|| 1)\n\
          let e = h.is_finished()\n\
          let f = bytes::Builder::new().to_string()\n\
-         let g = sync::Map::new().to_string()\n\
          let ok: bool = tx.try_send(1)\n\
-         println(f\"{a} {b} {c} {e} {f} {g} {ok}\")\n\
+         println(f\"{a} {b} {c} {e} {f} {ok}\")\n\
          }\n");
     let found: Vec<String> = checked
         .diagnostics
@@ -5954,7 +5992,6 @@ fn a_closed_receiver_surface_rejects_names_another_type_declares() {
             "unknown recv_timeout",
             "unknown is_finished",
             "no text bytes::Builder",
-            "unknown to_string",
         ],
         "{:?}",
         checked.diagnostics
@@ -5965,12 +6002,10 @@ fn a_closed_receiver_surface_rejects_names_another_type_declares() {
 fn an_imported_standard_type_annotates_as_its_full_path() {
     let checked = run("use std::time::{Duration, Instant}\n\
          use std::encoding::json::Value\n\
-         use std::sync\n\
-         fn f(d: Duration, i: Instant, v: Value, m: sync::Map) {\n\
+         fn f(d: Duration, i: Instant, v: Value) {\n\
          let a: bool = d\n\
          let b: bool = i\n\
          let c: bool = v\n\
-         let e: bool = m\n\
          }\n\
          fn main() {}\n");
     let found: Vec<String> = checked
@@ -5983,12 +6018,7 @@ fn an_imported_standard_type_annotates_as_its_full_path() {
         .collect();
     assert_eq!(
         found,
-        vec![
-            "time::Duration",
-            "time::Instant",
-            "json::Value",
-            "sync::Map"
-        ],
+        vec!["time::Duration", "time::Instant", "json::Value",],
         "{:?}",
         checked.diagnostics
     );

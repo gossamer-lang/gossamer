@@ -45,6 +45,55 @@ pub fn key_id(h: i64) -> i64 {
     unsafe { (*node).id }
 }
 
+/// How many locks a [`Shards`] registry is split across.
+const SHARDS: usize = 64;
+
+/// A registry of runtime objects by id, split across shards that each have
+/// a lock of their own, so calls on different objects neither wait on one
+/// another nor share a contended cache line.
+pub struct Shards<T> {
+    shards: [parking_lot::Mutex<Option<std::collections::HashMap<i64, T>>>; SHARDS],
+}
+
+impl<T: Clone> Shards<T> {
+    /// An empty registry.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            shards: [const { parking_lot::Mutex::new(None) }; SHARDS],
+        }
+    }
+
+    fn shard(&self, id: i64) -> &parking_lot::Mutex<Option<std::collections::HashMap<i64, T>>> {
+        // `rem_euclid` by a positive divisor answers `0..SHARDS`.
+        &self.shards[id.rem_euclid(SHARDS as i64) as usize]
+    }
+
+    /// The object registered under `id`.
+    pub fn get(&self, id: i64) -> Option<T> {
+        self.shard(id).lock().as_ref()?.get(&id).cloned()
+    }
+
+    /// Registers `value` under `id`.
+    pub fn insert(&self, id: i64, value: T) {
+        self.shard(id)
+            .lock()
+            .get_or_insert_with(std::collections::HashMap::new)
+            .insert(id, value);
+    }
+
+    /// Removes and answers the object registered under `id`.
+    pub fn remove(&self, id: i64) -> Option<T> {
+        self.shard(id).lock().as_mut()?.remove(&id)
+    }
+}
+
+impl<T: Clone> Default for Shards<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicI64, Ordering};

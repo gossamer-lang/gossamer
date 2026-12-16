@@ -17,6 +17,7 @@ pub mod compress;
 pub mod csv;
 pub mod hex;
 pub mod html;
+mod html_entities;
 pub mod json_convert;
 pub mod pem;
 pub mod percent;

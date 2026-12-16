@@ -118,6 +118,86 @@ pub(super) fn param_fields_only_read(
         _ => false,
     };
 
+    // `prepare(eng, src)` copies `eng` whole into a temporary and passes
+    // that; `rows::read(eng.store, ..)` builds the argument from field copies.
+    // A temporary defined only that way and used only as an argument to
+    // Gossamer callees that do not take it `&mut` is the parameter handed
+    // over, which is a read.
+    let passed_on = |t: Local| -> bool {
+        let mut defs = 0;
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                    continue;
+                };
+                if place.local == t {
+                    match rvalue {
+                        Rvalue::Use(op) if place.projection.is_empty() && copies_whole(op) => {
+                            defs += 1;
+                        }
+                        // `rows::read(eng.store, ..)` builds the argument a
+                        // field at a time, each field copy with its own
+                        // reference.
+                        Rvalue::Aggregate { .. } if place.projection.is_empty() => defs += 1,
+                        // The entry zeroing of the copy's slots, or a field
+                        // the copy is given a buffer of its own for.
+                        Rvalue::Use(_) if !place.projection.is_empty() => {}
+                        Rvalue::Use(Operand::Const(ConstValue::Int(0))) => {}
+                        _ => return false,
+                    }
+                    continue;
+                }
+                let mentions = |op: &Operand| matches!(op, Operand::Copy(pl) if pl.local == t);
+                let used = match rvalue {
+                    Rvalue::Use(op)
+                    | Rvalue::UnaryOp { operand: op, .. }
+                    | Rvalue::Cast { operand: op, .. }
+                    | Rvalue::Repeat { value: op, .. } => mentions(op),
+                    Rvalue::BinaryOp { lhs, rhs, .. } => mentions(lhs) || mentions(rhs),
+                    Rvalue::Aggregate { operands, .. } => operands.iter().any(mentions),
+                    // The copy's own retains and releases balance its own
+                    // references and hand nothing on.
+                    Rvalue::CallIntrinsic { name, .. } if is_share_op(name) => false,
+                    Rvalue::CallIntrinsic { args, .. } => args.iter().any(mentions),
+                    Rvalue::Ref { place: pl, .. } => pl.local == t,
+                    Rvalue::Len(pl) => pl.local == t,
+                    Rvalue::StaticLoad(_) => false,
+                };
+                if used {
+                    return false;
+                }
+            }
+            if let Terminator::Call {
+                callee,
+                args,
+                destination,
+                ..
+            } = &block.terminator
+            {
+                if destination.local == t {
+                    return false;
+                }
+                // `gos_rt_vec_clone_field(t.f)` gives the copy a buffer of its
+                // own, which shares nothing with the parameter.
+                let clones_own_field = matches!(callee,
+                    Operand::Const(ConstValue::Str(name)) if is_value_clone(name));
+                for (n, op) in args.iter().enumerate() {
+                    if clones_own_field
+                        && matches!(op, Operand::Copy(pl) if pl.local == t && !pl.projection.is_empty())
+                    {
+                        continue;
+                    }
+                    if matches!(op, Operand::Copy(pl) if pl.local == t)
+                        && (!user_callee(callee) || callees.takes_mut(callee, n))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        defs == 1
+    };
+
     for block in &body.blocks {
         for stmt in &block.stmts {
             match &stmt.kind {
@@ -130,7 +210,9 @@ pub(super) fn param_fields_only_read(
                     let stores_into_slot = !place.projection.is_empty();
                     match rvalue {
                         Rvalue::Use(op) => {
-                            if copies_whole(op) || (stores_into_slot && reads(op)) {
+                            let handed_on =
+                                copies_whole(op) && !stores_into_slot && passed_on(place.local);
+                            if (copies_whole(op) && !handed_on) || (stores_into_slot && reads(op)) {
                                 return false;
                             }
                         }
@@ -156,7 +238,9 @@ pub(super) fn param_fields_only_read(
                             }
                         }
                         Rvalue::Aggregate { operands, .. } => {
-                            if operands.iter().any(&reads) {
+                            if operands.iter().any(&reads)
+                                && !(place.projection.is_empty() && passed_on(place.local))
+                            {
                                 return false;
                             }
                         }
@@ -287,6 +371,15 @@ pub(super) fn stores_owned_vec_value(name: &str) -> bool {
         || name.starts_with("gos_rt_set_insert")
         || name.starts_with("gos_rt_ovec_insert")
         || name.starts_with("gos_rt_vec_insert")
+        || matches!(
+            name,
+            "gos_rt_mutex_cell_box_new"
+                | "gos_rt_mutex_cell_box_set"
+                | "gos_rt_mutex_cell_box_store_unlock"
+                | "gos_rt_rwlock_box_new"
+                | "gos_rt_rwlock_box_set"
+                | "gos_rt_rwlock_box_store_unlock"
+        )
 }
 
 /// Consuming calls whose container keeps the ARGUMENT'S OWN aggregate word,
@@ -382,7 +475,11 @@ pub(super) fn stores_table_value_copy(
 /// nothing. A map that owns its table values copies them itself. A channel
 /// send stores its value the same way: the receiver reads what was sent, not
 /// what the sender later writes.
-pub(crate) fn copy_stored_containers(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
+pub(crate) fn copy_stored_containers(
+    body: &mut Body,
+    tcx: &gossamer_types::TyCtxt,
+    params_lent: bool,
+) {
     use gossamer_types::TyKind;
     let n_blocks = body.blocks.len();
     for bi in 0..n_blocks {
@@ -411,13 +508,22 @@ pub(crate) fn copy_stored_containers(body: &mut Body, tcx: &gossamer_types::TyCt
         // A binding or a parameter names a value something else can still
         // reach, and so does a temporary read out of another place; a
         // temporary the lowering built for this store does not.
+        // A table read out of a field is freed with the field, whether or not
+        // the program reads the field again.
+        let field_table = table_payload_kind(tcx, decl.ty).is_some()
+            && matches!(
+                super::holder_copies::stored_origin(body, tcx, value_local).0,
+                super::holder_copies::StoredOrigin::Place
+            );
         if decl.debug_name.is_none()
+            && !field_table
             && !super::holder_copies::source_outlives_store(
                 body,
                 tcx,
                 value_local,
                 (bi, body.blocks[bi].stmts.len()),
                 false,
+                params_lent,
             )
         {
             continue;
@@ -663,6 +769,11 @@ pub(crate) fn copy_returned_lent_tables(
                     }
                     // A `static mut` keeps the table a read of it names.
                     Rvalue::StaticLoad(_) if place.projection.is_empty() => LentDef::Lent,
+                    // An enum node keeps the payload a match arm binds.
+                    Rvalue::CallIntrinsic {
+                        name: "gos_enum_load",
+                        ..
+                    } if place.projection.is_empty() => LentDef::Lent,
                     Rvalue::CallIntrinsic {
                         name: "gos_rt_result_payload",
                         args,
@@ -820,6 +931,25 @@ pub(crate) fn is_consuming_call(name: &str) -> bool {
         // answers without taking a share of its own, so the carrier's
         // payload release is the error cell's only give-back.
         || name == "gos_rt_result_ok_or"
+        // A `MutexCell` or an `RwLock` keeps the boxed value passed to it.
+        || matches!(
+            name,
+            "gos_rt_mutex_cell_box_new"
+                | "gos_rt_mutex_cell_box_set"
+                | "gos_rt_mutex_cell_box_store_unlock"
+                | "gos_rt_rwlock_box_new"
+                | "gos_rt_rwlock_box_set"
+                | "gos_rt_rwlock_box_store_unlock"
+        )
+}
+
+/// The index of the first argument a consuming call keeps. Arguments before it
+/// name the container it stores into, which the call only reads.
+pub(crate) fn first_consumed_arg(name: &str) -> usize {
+    usize::from(!matches!(
+        name,
+        "gos_rt_mutex_cell_box_new" | "gos_rt_rwlock_box_new"
+    ))
 }
 
 /// Picks the retain/release runtime helper for a heap value by its type. Vecs
@@ -834,6 +964,9 @@ pub(super) fn rc_helper(
     is_retain: bool,
 ) -> &'static str {
     use gossamer_types::TyKind;
+    if let Some((share, free)) = table_share_helpers(tcx, ty) {
+        return if is_retain { share } else { free };
+    }
     match tcx.kind_of(ty) {
         TyKind::String => {
             if is_retain {
@@ -876,4 +1009,36 @@ pub(super) fn rc_helper(
             }
         }
     }
+}
+
+/// Whether `name` only adds or gives back references to what its argument
+/// names: a retain, a release, a free, or a field clone or release.
+fn is_share_op(name: &str) -> bool {
+    name.ends_with("_retain")
+        || name.ends_with("_retain_typed")
+        || name.ends_with("_release")
+        || name.ends_with("_free")
+        || name.ends_with("_free_typed")
+        || name.ends_with("_field_clone")
+        || name == "gos_rt_aggr_release_children"
+        || name == "gos_rt_aggr_zero_guarded"
+        || name.starts_with("gos_rt_option_slot_")
+        || name.starts_with("gos_rt_result_payload_retain")
+        || name.starts_with("gos_rt_result_payload_release")
+        || name == crate::lower::RELEASE_TEMP_MARKER
+        || name == crate::lower::RELEASE_BINDING_MARKER
+}
+
+/// Whether `name` copies the container its argument names into new storage.
+fn is_value_clone(name: &str) -> bool {
+    matches!(
+        name,
+        "gos_rt_vec_clone"
+            | "gos_rt_vec_clone_field"
+            | "gos_rt_map_clone"
+            | "gos_rt_set_clone"
+            | "gos_rt_deque_clone"
+            | "gos_rt_queue_clone"
+            | "gos_rt_stack_clone"
+    )
 }

@@ -1114,6 +1114,7 @@ pub(crate) fn is_share_neutral_intrinsic(name: &str) -> bool {
                 | "gos_rt_aggr_retain_children"
                 | "gos_rt_option_slot_retain"
                 | "gos_rt_option_slot_retain_ok"
+                | "gos_rt_option_slot_retain_err"
                 | "gos_rt_result_payload_retain"
         )
 }
@@ -1139,6 +1140,7 @@ pub(crate) fn is_release_intrinsic(name: &str) -> bool {
             | "gos_rt_aggr_release_children"
             | "gos_rt_option_slot_release"
             | "gos_rt_option_slot_release_ok"
+            | "gos_rt_option_slot_release_err"
             | "gos_rt_result_payload_release"
             | "gos_rt_result_ok_payload_release"
     )
@@ -1150,6 +1152,8 @@ fn is_goroutine_publish(name: &str) -> bool {
         name,
         "gos_rt_rc_mark_shared"
             | "gos_rt_aggr_mark_shared_children"
+            | "gos_rt_rc_pin"
+            | "gos_rt_aggr_pin_children"
             | "gos_rt_vec_mark_shared"
             | "gos_rt_map_mark_shared"
             | "gos_rt_set_mark_shared"

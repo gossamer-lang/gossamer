@@ -12,6 +12,9 @@ use super::{
     stdlib_handle_def_offset, stdlib_net_handle, strip_catalog_wrapper, table_handle_owner,
 };
 
+/// The injected struct `http::Panic` names.
+pub(crate) const HTTP_PANIC_TYPE: &str = "__gos_http_Panic";
+
 impl TypeChecker<'_> {
     /// The vector type of `lanes` lanes of `elem`, reporting an element type or
     /// lane count outside the supported set.
@@ -902,6 +905,18 @@ impl TypeChecker<'_> {
         })
     }
 
+    /// `sync::RwLock<T>` guarding `guarded`, or the integer an `RwLock` written
+    /// without its type argument guards.
+    pub(super) fn rwlock_ty(&mut self, guarded: Option<Ty>) -> Ty {
+        let def = gossamer_resolve::DefId::local(u32::MAX - 35);
+        self.tcx.register_def_name(def, "sync::RwLock");
+        let guarded = guarded.unwrap_or_else(|| self.tcx.int_ty(IntTy::I64));
+        self.tcx.intern(TyKind::Adt {
+            def,
+            substs: crate::Substs::from_types([guarded]),
+        })
+    }
+
     pub(super) fn stdlib_handle_ty(&mut self, offset: u32, name: &str) -> Ty {
         let def = gossamer_resolve::DefId::local(u32::MAX - offset);
         self.tcx.register_def_name(def, name);
@@ -969,7 +984,27 @@ impl TypeChecker<'_> {
                 return None;
             }
         }
-        self.not_displayable_within(ty, &mut Vec::new())
+        let (inner, class) = self.not_displayable_within(ty, &mut Vec::new())?;
+        // A standard type written in Gossamer (`sync::Map`) is named for
+        // itself: the program never wrote the handle it keeps inside.
+        let peeled = self.peel_refs(ty);
+        let peeled = self.infer.resolve(self.tcx, peeled);
+        if let Some(TyKind::Adt { def, .. }) = self.tcx.kind(peeled).cloned()
+            && self
+                .tcx
+                .def_name(def)
+                .is_some_and(|name| name.starts_with("__gos_"))
+        {
+            let bare = self.tcx.intern(TyKind::Adt {
+                def,
+                substs: crate::Substs::new(),
+            });
+            return Some((
+                crate::render_ty(self.tcx, bare),
+                crate::NotDisplayableClass::Handle,
+            ));
+        }
+        Some((inner, class))
     }
 
     /// [`Self::not_displayable`] through what a value holds: a struct or an
@@ -1382,10 +1417,6 @@ impl TypeChecker<'_> {
             Shape::U32 => self.tcx.int_ty(IntTy::U32),
             Shape::F64 => self.tcx.float_ty(FloatTy::F64),
             Shape::Str => self.tcx.string_ty(),
-            Shape::StrVec => {
-                let s = self.tcx.string_ty();
-                self.tcx.intern(TyKind::Vec(s))
-            }
             Shape::F64Vec => {
                 let f = self.tcx.float_ty(FloatTy::F64);
                 self.tcx.intern(TyKind::Vec(f))
@@ -1684,6 +1715,9 @@ impl TypeChecker<'_> {
             return Some(self.mutex_cell_ty(Some(*value)));
         }
         let (offset, owner) = Self::sync_handle_of_path(module)?;
+        if owner == "sync::RwLock" {
+            return Some(self.rwlock_call_ret_ty(last, args, arg_tys, span));
+        }
         let handle = self.stdlib_handle_ty(offset, owner);
         if last != "new" {
             let (Some(receiver_ty), Some(receiver)) = (arg_tys.first(), args.first()) else {
@@ -1701,7 +1735,7 @@ impl TypeChecker<'_> {
             return self.sync_handle_method_ret(last, &args[1..], &arg_tys[1..], handle, span);
         }
         let params = match owner {
-            "sync::RwLock" | "sync::Barrier" | "sync::AtomicI64" => {
+            "sync::Barrier" | "sync::AtomicI64" => {
                 vec![self.tcx.int_ty(IntTy::I64)]
             }
             "sync::AtomicI32" => vec![self.tcx.int_ty(IntTy::I32)],
@@ -1743,9 +1777,7 @@ impl TypeChecker<'_> {
     }
 
     /// Types a method on a `std::sync` handle. The table is the handle's
-    /// whole surface on every tier: an atomic holds a word of its own
-    /// width, and an `RwLock` guards an `i64`, the one word its compiled
-    /// form stores.
+    /// whole surface on every tier: an atomic keeps a word of its width.
     pub(super) fn sync_handle_method_ret(
         &mut self,
         method: &str,
@@ -1789,15 +1821,6 @@ impl TypeChecker<'_> {
                     output: self.fresh(),
                 };
                 (vec![self.tcx.intern(TyKind::FnTrait(body))], bool_ty)
-            }
-            ("sync::RwLock", "read") => (Vec::new(), i64_ty),
-            ("sync::RwLock", "write") => (vec![i64_ty], unit),
-            ("sync::RwLock", "with_read" | "with_write") => {
-                let body = FnSig {
-                    inputs: vec![i64_ty],
-                    output: i64_ty,
-                };
-                (vec![self.tcx.intern(TyKind::FnTrait(body))], i64_ty)
             }
             _ => {
                 let Some(signature) =
@@ -1993,7 +2016,7 @@ impl TypeChecker<'_> {
             ("http::Request", "send" | "basic_auth") => vec![],
             (
                 "http::Request",
-                "path_value" | "value" | "form_value" | "path_int" | "path_float",
+                "path_value" | "value" | "form_value" | "header_value" | "path_int" | "path_float",
             ) => {
                 vec![s]
             }
@@ -2012,7 +2035,10 @@ impl TypeChecker<'_> {
                 | "max_connections"
                 | "request_timeout_ms",
             ) => vec![int],
+            ("http::Server", "reloadable") => vec![Some(self.tcx.bool_ty())],
+            ("http::Server", "on_panic") => vec![self.http_panic_hook_ty()],
             ("http::Server", "server_name" | "listen") => vec![s],
+            ("http::Server", "listen_tls") => vec![s, int],
             ("http::Server", "serve") => vec![None],
             ("http::Server", "addr") => vec![],
             ("http::Server", "shutdown") => vec![int],
@@ -2056,7 +2082,9 @@ impl TypeChecker<'_> {
         match method {
             "header" | "body" | "set_value" => Some(self.http_request_ty()),
             "send" => Some(self.result_response_error_ty()),
-            "path" | "path_value" | "method" | "value" | "form_value" => Some(self.tcx.string_ty()),
+            "path" | "path_value" | "method" | "value" | "form_value" | "header_value" => {
+                Some(self.tcx.string_ty())
+            }
             "path_int" => {
                 let i = self.tcx.int_ty(IntTy::I64);
                 Some(self.option_adt_ty(i))
@@ -2122,8 +2150,10 @@ impl TypeChecker<'_> {
                 | "max_body_bytes"
                 | "max_connections"
                 | "request_timeout_ms"
+                | "reloadable"
+                | "on_panic"
                 | "server_name" => Some(self.http_server_ty()),
-                "listen" => {
+                "listen" | "listen_tls" => {
                     let unit = self.tcx.unit();
                     Some(self.fallible(unit))
                 }
@@ -2230,12 +2260,132 @@ impl TypeChecker<'_> {
         }
     }
 
+    /// Types `RwLock::new(v)`, or a method written in its qualified form,
+    /// `RwLock::with_read(lock, f)`, with the lock first.
+    fn rwlock_call_ret_ty(&mut self, last: &str, args: &[Expr], arg_tys: &[Ty], span: Span) -> Ty {
+        if last == "new" {
+            if let [value] = arg_tys {
+                return self.rwlock_ty(Some(*value));
+            }
+            self.emit(
+                TypeError::CallArityMismatch {
+                    callee: "sync::RwLock::new".to_string(),
+                    expected: 1,
+                    found: args.len(),
+                },
+                span,
+            );
+            return self.tcx.error_ty();
+        }
+        let (Some(receiver_ty), Some(receiver)) = (arg_tys.first(), args.first()) else {
+            self.emit(
+                TypeError::CallArityMismatch {
+                    callee: format!("sync::RwLock::{last}"),
+                    expected: 1,
+                    found: 0,
+                },
+                span,
+            );
+            return self.tcx.error_ty();
+        };
+        let guarded = self.fresh();
+        let lock = self.rwlock_ty(Some(guarded));
+        self.check_sig_param_arg(lock, *receiver_ty, receiver);
+        let lock = self.infer.resolve(self.tcx, lock);
+        self.rwlock_method_ret(last, lock, &args[1..], span)
+            .unwrap_or_else(|| self.tcx.error_ty())
+    }
+
+    /// Types a method on a `sync::RwLock<T>`: `read() -> T`, `write(v)`,
+    /// `with_read(|v| ..)`, which returns what the closure returns, and
+    /// `with_write(|v| ..)`, whose closure returns the new value.
+    pub(super) fn rwlock_method_ret(
+        &mut self,
+        method: &str,
+        resolved: Ty,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        let TyKind::Adt { def, substs } = self.tcx.kind_of(resolved).clone() else {
+            return None;
+        };
+        if self.tcx.def_name(def) != Some("sync::RwLock") {
+            return None;
+        }
+        let declared = substs
+            .types()
+            .first()
+            .map(|t| self.infer.resolve(self.tcx, *t))
+            .filter(|t| self.is_concrete(*t));
+        let elem = declared.unwrap_or_else(|| self.tcx.int_ty(IntTy::I64));
+        let (params, ret) = match method {
+            "read" => (Vec::new(), elem),
+            "write" => (vec![elem], self.tcx.unit()),
+            "with_read" | "with_write" => {
+                let output = if method == "with_write" {
+                    elem
+                } else {
+                    self.fresh()
+                };
+                let sig = FnSig {
+                    inputs: vec![elem],
+                    output,
+                };
+                (vec![self.tcx.intern(TyKind::FnTrait(sig))], output)
+            }
+            "clone" => (Vec::new(), resolved),
+            _ => {
+                let error = self.unresolved_method_call(
+                    "sync::RwLock".to_string(),
+                    method,
+                    resolved,
+                    args.len(),
+                );
+                self.emit(error, span);
+                return Some(self.tcx.error_ty());
+            }
+        };
+        if args.len() != params.len() {
+            self.emit(
+                TypeError::CallArityMismatch {
+                    callee: format!("sync::RwLock::{method}"),
+                    expected: params.len(),
+                    found: args.len(),
+                },
+                span,
+            );
+            return Some(self.tcx.error_ty());
+        }
+        for (param, arg) in params.iter().zip(args) {
+            let got = self.check_expr_expecting(arg, Expectation::HasType(*param));
+            self.unify(*param, got, arg.span);
+        }
+        Some(ret)
+    }
+
     pub(super) fn http_router_ty(&mut self) -> Ty {
         self.stdlib_handle_ty(41, "http::Router")
     }
 
     pub(super) fn http_server_ty(&mut self) -> Ty {
         self.stdlib_handle_ty(48, "http::Server")
+    }
+
+    /// `Fn(http::Request, http::Panic) -> http::Response`, the hook
+    /// `server.on_panic` takes; `None` where the program declares no
+    /// `http::Panic`.
+    fn http_panic_hook_ty(&mut self) -> Option<Ty> {
+        let def = *self.user_type_defs.get(HTTP_PANIC_TYPE)?;
+        let panic = self.tcx.intern(TyKind::Adt {
+            def,
+            substs: crate::Substs::new(),
+        });
+        let request = self.http_request_ty();
+        let output = self.http_response_ty();
+        Some(self.tcx.intern(TyKind::FnTrait(FnSig {
+            inputs: vec![request, panic],
+            output,
+        })))
     }
 
     #[allow(
@@ -3376,7 +3526,12 @@ impl TypeChecker<'_> {
         // which lowering converts by its own unit.
         let waits =
             matches!(module, ["time"] | ["std", "time"]) && matches!(name, "sleep" | "sleep_ctx");
-        for (param, (arg, &arg_ty)) in shape.params.iter().zip(args.iter().zip(arg_tys)) {
+        for (index, (param, (arg, &arg_ty))) in shape
+            .params
+            .iter()
+            .zip(args.iter().zip(arg_tys))
+            .enumerate()
+        {
             if waits
                 && matches!(
                     self.tcx.kind(self.infer.resolve(self.tcx, arg_ty)),
@@ -3386,6 +3541,24 @@ impl TypeChecker<'_> {
                 continue;
             }
             if let Some(param_ty) = self.stdlib_signature_arg_ty(param.ty) {
+                // `json::set(doc, ..)` on a `&mut json::Value` writes the
+                // document through the reference, as `json::set(&mut place,
+                // ..)` writes `place`; HIR lowering spells out the store.
+                if index == 0
+                    && name == "set"
+                    && matches!(
+                        module,
+                        ["json"] | ["encoding", "json"] | ["std", "encoding", "json"]
+                    )
+                    && let Some(TyKind::Ref {
+                        mutability: Mutbl::Mut,
+                        inner,
+                    }) = self.tcx.kind(self.infer.resolve(self.tcx, arg_ty))
+                {
+                    let inner = *inner;
+                    self.unify(param_ty, inner, arg.span);
+                    continue;
+                }
                 if param.ty == "http::websocket::Conn" && self.integer_param_for_conn(arg, arg_ty) {
                     continue;
                 }

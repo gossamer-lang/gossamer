@@ -2088,6 +2088,10 @@ pub struct FnChunk {
     /// process-global pool at construction so recursive call stacks
     /// don't allocate a heap String per frame.
     pub name: &'static str,
+    /// The name a call stack shows for this function: [`Self::name`], or
+    /// `Type::method` (with the module path) for a method, as every tier
+    /// names a method's frame.
+    pub trace_name: &'static str,
     /// Number of parameters the function takes.
     pub arity: u16,
     /// Total Value register file size reserved per call.

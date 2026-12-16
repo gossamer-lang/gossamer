@@ -523,7 +523,9 @@ impl CellPass<'_> {
             // of the cell; the closures keep theirs.
             if let HirExprKind::Call { callee, args } = &mut expr.kind
                 && matches!(&callee.kind, HirExprKind::Path { segments, .. }
-                    if matches!(segments.as_slice(), [only] if only.name == "__gos_release_binding"))
+                    if matches!(segments.as_slice(), [only]
+                        if only.name == "__gos_release_binding"
+                            || only.name == "__gos_release_answered"))
                 && let [released] = args.as_mut_slice()
                 && is_name(released, name)
             {
@@ -912,7 +914,7 @@ fn rename_stmts(
 }
 
 /// [`rename_stmts`] for one expression.
-fn rename_expr(expr: &mut HirExpr, name: &str, rewrite: &mut impl FnMut(&mut HirExpr)) {
+pub(crate) fn rename_expr(expr: &mut HirExpr, name: &str, rewrite: &mut impl FnMut(&mut HirExpr)) {
     rewrite(expr);
     match &mut expr.kind {
         HirExprKind::Block(block) => {

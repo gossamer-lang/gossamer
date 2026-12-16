@@ -340,7 +340,7 @@ pub(super) fn lower_place_address(
                     TyKind::Ref {
                         mutability: gossamer_types::Mutbl::Mut,
                         inner,
-                    } if tcx.is_payload_enum(*inner)
+                    } if tcx.mut_ref_names_variable(*inner)
                         || matches!(tcx.kind_of(*inner), TyKind::JsonValue)
                 );
                 // A runtime-managed handle reached through an element address

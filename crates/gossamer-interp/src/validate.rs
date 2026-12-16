@@ -2755,6 +2755,7 @@ mod tests {
     fn minimal_chunk() -> FnChunk {
         FnChunk {
             name: "test",
+            trace_name: "test",
             arity: 0,
             register_count: 2,
             float_count: 1,

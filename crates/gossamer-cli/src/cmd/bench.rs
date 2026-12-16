@@ -330,7 +330,12 @@ fn load_bench_unit(
             file.display()
         ));
     }
-    let (map, file_id) =
-        super::test::unit_source_map(file, &unit, prepared.source.clone(), prepared.generated_len);
+    let (map, file_id) = super::test::unit_source_map(
+        file,
+        &unit,
+        prepared.source.clone(),
+        prepared.generated_len,
+        &prepared.origins,
+    );
     load_and_check_with_sf(&prepared.source, file_id, &map, prepared.program)
 }

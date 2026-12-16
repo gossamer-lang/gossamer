@@ -497,7 +497,8 @@ pub(super) fn example_receiver(owner: &str) -> &'static str {
 
 pub(super) fn core_namespace_description(owner: &str) -> &'static str {
     if owner == "sync::Map" {
-        return "Concurrent string-to-string map shared across goroutines.";
+        return "A map of any key and value types that goroutines share: reads run at the same \
+                time and each write runs alone.";
     }
     match owner.rsplit("::").next().unwrap_or(owner) {
         "Array" => {
@@ -1374,20 +1375,9 @@ pub(super) fn runtime_core_method_signature(owner: &str, name: &str, kind: &str)
         ("AtomicU64", "new") => Some("fn new(value: u64) -> AtomicU64"),
         ("Barrier", "new") => Some("fn new(parties: i64) -> Barrier"),
         ("Mutex", "new") => Some("fn new() -> Mutex"),
-        ("RwLock", "new") => Some("fn new(value: i64) -> RwLock"),
+        ("RwLock", "new") => Some("fn new(value: T) -> RwLock<T>"),
         ("Once", "new") => Some("fn new() -> Once"),
         ("WaitGroup", "new") => Some("fn new() -> WaitGroup"),
-        ("sync::Map", "new") => Some("fn new() -> sync::Map"),
-        ("sync::Map", "insert") => {
-            Some("fn insert(self: sync::Map, key: String, value: String) -> ()")
-        }
-        ("sync::Map", "get") => Some("fn get(self: sync::Map, key: String) -> Option<String>"),
-        ("sync::Map", "remove") => Some("fn remove(self: sync::Map, key: String) -> ()"),
-        ("sync::Map", "len") => Some("fn len(self: sync::Map) -> i64"),
-        ("sync::Map", "contains_key") => {
-            Some("fn contains_key(self: sync::Map, key: String) -> bool")
-        }
-        ("sync::Map", "keys") => Some("fn keys(self: sync::Map) -> Vec<String>"),
         ("http::Client", "new") => Some("fn new() -> http::Client"),
         ("http::Client", "builder") => Some("fn builder() -> http::ClientBuilder"),
         _ => None,
@@ -1434,18 +1424,6 @@ pub(super) fn runtime_core_method_doc(owner: &str, name: &str) -> Option<&'stati
         return Some(
             "Advances the iterator and returns its next value, or None when it is exhausted.",
         );
-    }
-    if owner == "sync::Map" {
-        return match name {
-            "new" => Some("Creates an empty concurrent string map."),
-            "insert" => Some("Associates a string key with a string value."),
-            "get" => Some("Returns the value for a key, or None when absent."),
-            "remove" => Some("Removes a key and its value when present."),
-            "len" => Some("Returns the number of entries."),
-            "contains_key" => Some("Reports whether the map contains a key."),
-            "keys" => Some("Returns a snapshot of the current keys."),
-            _ => None,
-        };
     }
     match (owner, name) {
         ("String", "byte_at") => Some("Returns the byte at an index, or -1 when out of range."),

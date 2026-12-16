@@ -1283,6 +1283,114 @@ for src in ["2 + 3 * 4", "(2 + 3) * 4", "10 - 2 - 3", "2 * 3 + 4 * 5", "100 / 5 
     }
 
     #[test]
+    fn unannotated_mut_vec_offers_in_place_methods() {
+        let mut state = ServerState::new();
+        let labels = complete_at(
+            &mut state,
+            "fn main() {\n    let mut xs = #[1, 2]\n    xs.|\n}\n",
+            "file:///mutvec.gos",
+        );
+        for name in ["push", "pop", "insert", "sort", "len", "map", "filter"] {
+            assert!(labels.iter().any(|l| l == name), "expected `{name}` in {labels:?}");
+        }
+    }
+
+    #[test]
+    fn unannotated_immutable_vec_hides_in_place_methods() {
+        let mut state = ServerState::new();
+        let labels = complete_at(
+            &mut state,
+            "fn main() {\n    let xs = #[1, 2]\n    xs.|\n}\n",
+            "file:///vec_ro.gos",
+        );
+        assert!(labels.iter().all(|l| l != "push"), "unexpected `push` in {labels:?}");
+        assert!(labels.iter().any(|l| l == "len"), "expected `len` in {labels:?}");
+    }
+
+    #[test]
+    fn mut_reference_parameter_offers_in_place_methods() {
+        let mut state = ServerState::new();
+        let labels = complete_at(
+            &mut state,
+            "fn grow(xs: &mut Vec<i64>) {\n    xs.|\n}\nfn main() {}\n",
+            "file:///mutref.gos",
+        );
+        assert!(labels.iter().any(|l| l == "push"), "expected `push` in {labels:?}");
+    }
+
+    #[test]
+    fn vec_completion_lists_every_method_the_checker_admits() {
+        let mut state = ServerState::new();
+        let labels = complete_at(
+            &mut state,
+            "fn main() {\n    let mut xs = #[1, 2]\n    xs.|\n}\n",
+            "file:///allvec.gos",
+        );
+        let catalog = gossamer_types::builtin_method_names("Vec").expect("Vec catalog");
+        let missing: Vec<&str> = catalog
+            .into_iter()
+            .filter(|name| !labels.iter().any(|l| l == name))
+            .collect();
+        assert!(missing.is_empty(), "Vec methods missing from completion: {missing:?}");
+    }
+
+    #[test]
+    fn option_and_result_catalogs_cover_their_std_modules() {
+        for (owner, module) in [("Option", "std::option"), ("Result", "std::result")] {
+            let catalog = gossamer_types::builtin_method_names(owner).expect("catalog");
+            let missing: Vec<&str> = gossamer_std::registry::module(module)
+                .expect("std module")
+                .items
+                .iter()
+                .filter(|item| item.kind == gossamer_std::registry::StdItemKind::Function)
+                .map(|item| item.name)
+                .filter(|name| !catalog.contains(name))
+                .collect();
+            assert!(missing.is_empty(), "{owner} methods missing from the catalog: {missing:?}");
+        }
+    }
+
+    #[test]
+    fn completion_labels_arrive_sorted() {
+        let mut state = ServerState::new();
+        let labels = complete_at(
+            &mut state,
+            "fn main() {\n    let mut xs = #[1, 2]\n    xs.|\n}\n",
+            "file:///sorted.gos",
+        );
+        let mut sorted = labels.clone();
+        sorted.sort();
+        assert_eq!(labels, sorted);
+    }
+
+    #[test]
+    fn completion_without_client_snippet_support_is_plain_text() {
+        let mut state = ServerState::new();
+        let response = complete_full(
+            &mut state,
+            "fn main() {\n    let mut xs = #[1, 2]\n    xs.pu|\n}\n",
+            "file:///plain.gos",
+        );
+        let Value::Array(items) = response else {
+            panic!("expected array");
+        };
+        let push = items
+            .iter()
+            .find(|item| matches!(field(item, "label"), Value::String(l) if l == "push"))
+            .expect("push completion");
+        assert!(matches!(field(push, "insertTextFormat"), Value::Null));
+        assert!(matches!(field(push, "insertText"), Value::String(t) if t == "push()"));
+    }
+
+    #[test]
+    fn snippet_plain_text_drops_tabstops_and_keeps_placeholders() {
+        assert_eq!(snippet_plain_text("push($0)"), "push()");
+        assert_eq!(snippet_plain_text("f($1, $2)$0"), "f(, )");
+        assert_eq!(snippet_plain_text("g(${1:value})"), "g(value)");
+        assert_eq!(snippet_plain_text("cost \\$5"), "cost $5");
+    }
+
+    #[test]
     fn string_method_completion_includes_to_uppercase() {
         let mut state = ServerState::new();
         let labels = complete_at(&mut state, "fn main() { \"hi\".to_u| }\n", "file:///s.gos");
@@ -1356,6 +1464,7 @@ fn main() { Color::R| }
     #[test]
     fn function_completion_carries_snippet_insert_text() {
         let mut state = ServerState::new();
+        state.snippet_support = true;
         let response = complete_full(&mut state, "fn main() { printl| }\n", "file:///snippet.gos");
         let Value::Array(items) = response else {
             panic!("expected array");

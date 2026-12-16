@@ -41,6 +41,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use gossamer_runtime::codec::compress;
 use gossamer_runtime::platform::Instant;
 
 use crate::http::{Headers, Request, Response, StatusCode};
@@ -339,19 +340,16 @@ pub fn compress_gzip<H: Handler + 'static>(min_bytes: usize, inner: H) -> impl H
         {
             return resp;
         }
-        {
-            use std::io::Write;
-            let mut encoder =
-                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-            if encoder.write_all(&resp.body).is_ok()
-                && let Ok(compressed) = encoder.finish()
-            {
-                resp.body = compressed;
-                resp.headers.insert("content-encoding", "gzip");
-                resp.headers.remove("content-length");
-                let len = resp.body.len().to_string();
-                resp.headers.insert("content-length", &len);
-            }
+        if let Ok(compressed) = compress::compress(
+            compress::Format::Gzip,
+            &resp.body,
+            compress::DEFLATE_DEFAULT_LEVEL,
+        ) {
+            resp.body = compressed;
+            resp.headers.insert("content-encoding", "gzip");
+            resp.headers.remove("content-length");
+            let len = resp.body.len().to_string();
+            resp.headers.insert("content-length", &len);
         }
         resp
     }

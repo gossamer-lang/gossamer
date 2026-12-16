@@ -218,16 +218,14 @@ fn iterator_completion_matches_the_checker_surface() {
         "windows",
         "chunks",
         "rev",
+        "next",
+        "for_each",
+        "position",
+        "max_by_key",
     ] {
         assert!(
             labels.iter().any(|label| label == expected),
             "missing Iterator method {expected}: {labels:?}"
-        );
-    }
-    for unavailable in ["next", "for_each", "position", "max_by_key"] {
-        assert!(
-            !labels.iter().any(|label| label == unavailable),
-            "unavailable Iterator method {unavailable} was offered: {labels:?}"
         );
     }
 }

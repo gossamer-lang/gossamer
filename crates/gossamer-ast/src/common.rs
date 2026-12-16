@@ -325,6 +325,24 @@ impl Ident {
 /// resolver reports the missing turbofish at that name.
 pub const REFLECTING_CALL_WITHOUT_TYPE_PREFIX: &str = "__gos_reflect_untyped_";
 
+/// The generic function `typeInfo::<T>()` on a type parameter calls: each
+/// tier's copy for a concrete `T` calls [`type_info_fn_symbol`] for that type
+/// instead.
+pub const TYPE_INFO_PARAM_FN: &str = "__gos_typeinfo_param";
+
+/// The function that answers the reflection of the non-generic type `name`
+/// declared in `module` (outermost first, empty at the root), which a copy of
+/// [`TYPE_INFO_PARAM_FN`]'s caller for that type calls.
+#[must_use]
+pub fn type_info_fn_symbol(module: &[String], name: &str) -> String {
+    let mut out = format!("__gos_typeinfo_{name}");
+    if !module.is_empty() {
+        out.push_str("__in__");
+        out.push_str(&module.join("__"));
+    }
+    out
+}
+
 /// Whether a raw name spelling is a parse-error placeholder.
 #[must_use]
 pub fn is_error_name(name: &str) -> bool {

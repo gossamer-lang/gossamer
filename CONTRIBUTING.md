@@ -7,6 +7,17 @@ Thanks for your interest.
 LLM code and analysis is welcome. It is held to the same standard
 as manually written code, analysis, or tickets.
 
+### Authorship & Ownership
+
+Do not give AI agents co-authorship. Use of agents is acceptable, but only
+humans may be authors of submitted code. Most importantly, the submitter owns 
+the contribution and is responsible for its 
+correctness, quality, and maintenance.
+
+LLM usage is encouraged, but comes with the responsibility of additional human
+oversight. The submitter must understand, review, and 
+stand behind the submitted code.
+
 ## Github Issues
 
 Github issues must:

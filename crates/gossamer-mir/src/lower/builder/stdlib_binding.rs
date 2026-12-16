@@ -1055,13 +1055,54 @@ impl<'a> Builder<'a> {
     /// Whether an array argument at `pos` may be viewed through a header in
     /// this frame: the callee lets nothing escape, and neither keeps, stores
     /// into, nor resizes that parameter.
+    /// Whether `arg` reads a struct or tuple out of a place: `*self`,
+    /// `self.eng`, `pair.0`, or `rows[i]`.
+    pub(crate) fn is_place_read(arg: &HirExpr) -> bool {
+        matches!(
+            arg.kind,
+            HirExprKind::Unary {
+                op: HirUnaryOp::Deref,
+                ..
+            } | HirExprKind::Field { .. }
+                | HirExprKind::TupleIndex { .. }
+                | HirExprKind::Index { .. }
+        )
+    }
+
+    /// Whether a `&mut` operand of the same call may write the place `arg`
+    /// reads. `rows[i].absorb(rows[j])` may (`i` can equal `j`);
+    /// `link.plans[0].run(link.folder.eng)` cannot (the paths split at a
+    /// field). Places under different variables never overlap: the
+    /// exclusivity check rejects such a call.
+    pub(crate) fn call_may_write_place(
+        arg: &HirExpr,
+        written_receiver: Option<&HirExpr>,
+        args: &[HirExpr],
+    ) -> bool {
+        let Some(read) = place_path(arg) else {
+            return true;
+        };
+        let mut_args = args.iter().filter_map(|other| match &other.kind {
+            HirExprKind::Unary {
+                op: HirUnaryOp::RefMut,
+                operand,
+            } => Some(&**operand),
+            _ => None,
+        });
+        written_receiver
+            .into_iter()
+            .chain(mut_args)
+            .filter_map(place_path)
+            .any(|written| paths_may_overlap(&read, &written))
+    }
+
     pub(crate) fn frame_view_ok(
         summary: Option<&crate::lower::helpers::effects::FnEffects>,
         pos: usize,
     ) -> bool {
         summary.is_some_and(|s| {
             let param = s.param(pos);
-            !s.escapes && param.leaves_untouched() && !param.resizes
+            !s.opaque && !param.escapes && param.leaves_untouched() && !param.resizes
         })
     }
 
@@ -1108,4 +1149,61 @@ impl<'a> Builder<'a> {
         }
         None
     }
+}
+
+/// One step of a place path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathStep<'a> {
+    /// `.name`
+    Field(&'a str),
+    /// `.0`
+    Tuple(u32),
+    /// `[i]`: which element is not known.
+    Element,
+}
+
+/// The variable a place expression starts at and the steps below it:
+/// `link.folder.eng` is `link`, `[folder, eng]`. `None` for anything else.
+fn place_path(expr: &HirExpr) -> Option<(&str, Vec<PathStep<'_>>)> {
+    match &expr.kind {
+        HirExprKind::Path { segments, .. } => match segments.as_slice() {
+            [only] => Some((only.name.as_str(), Vec::new())),
+            _ => None,
+        },
+        HirExprKind::Field { receiver, name } => {
+            let (root, mut steps) = place_path(receiver)?;
+            steps.push(PathStep::Field(name.name.as_str()));
+            Some((root, steps))
+        }
+        HirExprKind::TupleIndex { receiver, index } => {
+            let (root, mut steps) = place_path(receiver)?;
+            steps.push(PathStep::Tuple(*index));
+            Some((root, steps))
+        }
+        HirExprKind::Index { base, .. } => {
+            let (root, mut steps) = place_path(base)?;
+            steps.push(PathStep::Element);
+            Some((root, steps))
+        }
+        HirExprKind::Unary {
+            op: HirUnaryOp::Deref | HirUnaryOp::RefMut,
+            operand,
+        } => place_path(operand),
+        _ => None,
+    }
+}
+
+/// Whether two place paths can name overlapping storage.
+fn paths_may_overlap(a: &(&str, Vec<PathStep<'_>>), b: &(&str, Vec<PathStep<'_>>)) -> bool {
+    if a.0 != b.0 {
+        return false;
+    }
+    for (x, y) in a.1.iter().zip(&b.1) {
+        match (x, y) {
+            (PathStep::Element, _) | (_, PathStep::Element) => {}
+            _ if x != y => return false,
+            _ => {}
+        }
+    }
+    true
 }

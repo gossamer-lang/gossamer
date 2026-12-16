@@ -32,8 +32,9 @@ pub const VEC_HEADER_BYTES: usize = 64;
 /// Byte offset in a `GosVec` header of its flag byte.
 pub const VEC_FLAGS_OFFSET: u64 = 21;
 
-/// The flag-byte bit of a `GosVec` header with a side record: code that grows
-/// or shrinks a vector inline calls `gos_rt_vec_note_mutation` when it is set.
+/// The flag-byte bit of a `GosVec` header a lazy iterator has watched: code
+/// that grows or shrinks a vector inline calls `gos_rt_vec_note_mutation` when
+/// it is set.
 pub const VEC_SIDE_FLAG: u8 = 4;
 
 /// The element kinds `gos_rt_vec_settle_narrow` takes: how a one-word element
@@ -152,6 +153,10 @@ pub const DESC_ENUM_REF: u8 = 28;
 /// and two values are equal when they hold the same JSON, object entries in
 /// any order.
 pub const DESC_JSON: u8 = 29;
+
+/// Descriptor tag for a `Frozen<T>`: the slot holds the address of the node
+/// keeping the shared value, whose own descriptor follows this byte.
+pub const DESC_FROZEN: u8 = 31;
 
 /// Rendering tag for an `f32` leaf: the slot holds the value at double width,
 /// and it renders with the shortest digits that read back as the

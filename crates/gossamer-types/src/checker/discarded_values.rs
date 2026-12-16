@@ -3,7 +3,7 @@
 use gossamer_ast::{Expr, ExprKind};
 
 use super::{BTREE_SET_DEF_LOCAL, HASH_SET_DEF_LOCAL, TypeChecker};
-use crate::{Ty, TyKind, TypeError};
+use crate::{Mutbl, Ty, TyKind, TypeError};
 
 /// `String` methods that answer a value and leave the receiver as it was.
 const STRING_VALUE_METHODS: &[&str] = &[
@@ -301,7 +301,24 @@ impl TypeChecker<'_> {
     /// a new value and writes nothing, on a receiver whose evaluation has no
     /// effect either, so the statement does nothing.
     pub(super) fn report_discarded_pure_value(&mut self, expr: &Expr) {
-        if let Some(target) = discarded_json_set(expr) {
+        if let Some(document) = discarded_json_set(expr) {
+            // A `&mut json::Value` first argument is written through, so the
+            // call changes the document it names.
+            if let Some(ty) = self.table.get(document.id)
+                && matches!(
+                    self.tcx.kind(ty),
+                    Some(TyKind::Ref {
+                        mutability: Mutbl::Mut,
+                        ..
+                    })
+                )
+            {
+                return;
+            }
+            let target = match &document.kind {
+                ExprKind::Path(p) if p.segments.len() == 1 => p.segments[0].name.name.clone(),
+                _ => String::new(),
+            };
             self.emit(
                 TypeError::DiscardedPureValue {
                     method: JSON_SET.to_string(),
@@ -436,23 +453,12 @@ pub(crate) const JSON_SET: &str = "json::set";
 /// `json::set` answers the updated document and leaves `value` as it was; the
 /// in-place `json::set(&mut value, ..)` spelling is a write-back block by the
 /// time the checker sees it, so a call left here only computes.
-fn discarded_json_set(expr: &Expr) -> Option<String> {
+fn discarded_json_set(expr: &Expr) -> Option<&Expr> {
     let ExprKind::Call { callee, args } = &expr.kind else {
         return None;
     };
-    let ExprKind::Path(path) = &callee.kind else {
-        return None;
-    };
-    let names: Vec<&str> = path.segments.iter().map(|s| s.name.name.as_str()).collect();
-    if !matches!(
-        names.as_slice(),
-        ["json", "set"] | ["encoding", "json", "set"] | ["std", "encoding", "json", "set"]
-    ) || args.len() != 3
-    {
+    if !callee.is_json_set_callee() || args.len() != 3 {
         return None;
     }
-    Some(match &args[0].kind {
-        ExprKind::Path(p) if p.segments.len() == 1 => p.segments[0].name.name.clone(),
-        _ => String::new(),
-    })
+    Some(&args[0])
 }

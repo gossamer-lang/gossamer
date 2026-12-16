@@ -1,0 +1,121 @@
+// Enum variants holding structs and generic payloads: matching by value,
+// by pattern, and through &mut, equality, sorting, sets, JSON, Frozen and Drop
+// payloads, with the same output on every tier.
+
+use std::encoding::json
+
+struct Info {
+    name: String
+    tags: Vec<String>
+    weight: i64
+}
+
+#[derive(PartialOrd, Ord)]
+struct Pt {
+    x: i64
+    y: i64
+}
+
+struct Res {
+    id: i64
+}
+
+impl Drop for Res {
+    fn drop(&mut self) {
+        println(f"drop {self.id}")
+    }
+}
+
+enum Shape {
+    Dot(Pt)
+    Named(Info, Pt)
+    Plain
+}
+
+#[derive(PartialOrd, Ord)]
+enum Key {
+    At(Pt)
+    None
+}
+
+enum Wrap<T> {
+    One(T)
+    Zero
+}
+
+enum Held {
+    R(Res)
+    F(Frozen<Info>)
+    Empty
+}
+
+fn describe(s: Shape) -> String {
+    match s {
+        Shape::Dot(Pt { x, y }) if x == y => f"diag {x}"
+        Shape::Dot(p) => f"dot {p.x},{p.y}"
+        Shape::Named(Info { name, tags, .. }, Pt { x, .. }) => f"{name} {tags.len()} {x}"
+        Shape::Plain => "plain"
+    }
+}
+
+fn rename(s: &mut Shape, to: String) {
+    match s {
+        Shape::Named(info, p) => {
+            info.name = to
+            info.tags.push("renamed")
+            p.y += 1
+        }
+        _ => {}
+    }
+}
+
+fn main() {
+    let shapes = #[
+        Shape::Dot(Pt { x: 2, y: 2 })
+        Shape::Dot(Pt { x: 1, y: 3 })
+        Shape::Named(Info { name: "a", tags: #["t"], weight: 4 }, Pt { x: 5, y: 6 })
+        Shape::Plain
+    ]
+    for s in shapes {
+        println(describe(s))
+    }
+    let mut n = shapes[2]
+    rename(&mut n, "b")
+    println(f"{n}")
+    println(f"{shapes[2]}")
+    println(f"{n == shapes[2]} {shapes[0] == Shape::Dot(Pt { x: 2, y: 2 })}")
+
+    let mut keys = #[Key::At(Pt { x: 3, y: 1 }), Key::None, Key::At(Pt { x: 1, y: 9 })]
+    keys.sort()
+    println(f"{keys}")
+    let set = #{ Key::At(Pt { x: 1, y: 1 }), Key::At(Pt { x: 1, y: 1 }) }
+    println(f"{set.len()}")
+
+    let w = Wrap::One(Info { name: "g", tags: #["x", "y"], weight: 1 })
+    match w {
+        Wrap::One(i) => println(f"{i.name} {i.tags}")
+        Wrap::Zero => println("zero")
+    }
+    let wp: Wrap<Pt> = Wrap::One(Pt { x: 7, y: 8 })
+    if let Wrap::One(p) = wp {
+        println(f"{p.x + p.y}")
+    }
+
+    let text = json::encode(shapes).unwrap()
+    println(text)
+    let back = json::decode::<Vec<Shape>>(text).unwrap()
+    println(f"{back == shapes}")
+
+    let h = Held::F(Frozen::new(Info { name: "f", tags: #[], weight: 9 }))
+    if let Held::F(f) = h {
+        println(f"{f.name} {f.weight}")
+    }
+    {
+        let r = Held::R(Res { id: 1 })
+        let r2 = r
+        if let Held::R(x) = r2 {
+            println(f"res {x.id}")
+        }
+    }
+    println("end")
+}

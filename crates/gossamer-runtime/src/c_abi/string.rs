@@ -652,6 +652,13 @@ const STR_BUILDER_TAG: u8 = gossamer_abi::string_layout::TAG_BUILDER;
 /// collides with a real count.
 pub(crate) const STR_SHARED: u32 = 1 << 31;
 
+/// With [`STR_SHARED`] set, counts at or above this are pinned ([`str_pin`]).
+const STR_PINNED_MIN: u32 = 1 << 30;
+
+/// The count given to a pinned string. A retain or release already in progress
+/// may still change it by one, so it sits well inside the pinned range.
+const STR_PINNED: u32 = STR_PINNED_MIN | 1 << 29;
+
 /// Tag for static string literals emitted into compiler-owned rodata.
 /// `is_gos_string` uses this only on values already known by typed runtime RC
 /// metadata to be Gossamer values; public raw-string entry points never probe
@@ -1778,6 +1785,9 @@ unsafe fn str_free_impl(s: *mut c_char, typed: bool) {
     // SAFETY: `hdr` addresses the header's count word.
     let rc = unsafe { str_count(hdr) };
     if rc & STR_SHARED != 0 {
+        if rc & !STR_SHARED >= STR_PINNED_MIN {
+            return;
+        }
         // SAFETY: `hdr` is the allocation-aligned count word, only ever accessed atomically
         // once shared.
         let cell = unsafe { AtomicU32::from_ptr(hdr.cast::<u32>()) };
@@ -1914,6 +1924,9 @@ unsafe fn str_retain_impl(s: *const c_char, typed: bool) {
     // SAFETY: `hdr` addresses the header's count word.
     let rc = unsafe { str_count(hdr) };
     if rc & STR_SHARED != 0 {
+        if rc & !STR_SHARED >= STR_PINNED_MIN {
+            return;
+        }
         // Goroutine-shared: atomic increment of the low-31-bit count. `hdr` is
         // the allocation base (allocator-aligned >= 4), so the cast is sound;
         // the count cannot reach the shared bit, so `fetch_add` preserves it.
@@ -1966,15 +1979,79 @@ pub unsafe extern "C" fn gos_rt_str_clone(s: *const c_char) -> *const c_char {
 /// retain/release use atomic counting. No-op for other string kinds (static /
 /// region / fixed `STR_ALLOC` strings carry no refcount). Called from
 /// `gos_rt_rc_mark_shared` when a string escapes to another goroutine.
+///
+/// Every caller holds a typed string body, a runtime string or a literal and
+/// never a foreign pointer, so its kind is read from its own header rather
+/// than looked up in the allocator's region map.
+///
+/// # Safety
+///
+/// `s` is null or a live string body.
 pub(crate) unsafe fn gos_rt_str_mark_shared(s: *const c_char) {
-    if !is_managed_string(s) {
-        return;
+    // SAFETY: `s` is null or a live string body (this `unsafe fn`'s contract).
+    let managed = unsafe { typed_managed_string_owner(s) }.is_some()
+        // SAFETY: a managed string's tag byte precedes its body.
+        && unsafe { *s.cast::<u8>().sub(1) == STR_BUILDER_TAG };
+    if managed {
+        // SAFETY: `s` is a managed string (checked above).
+        unsafe { mark_managed_string_shared(s) };
     }
-    // SAFETY: `s` is a managed string (checked above), whose 13-byte header precedes the body.
+}
+
+/// Sets the shared bit of the managed string `s`. A string already shared is
+/// only read: it is sent again and again, and other threads update its count.
+///
+/// # Safety
+///
+/// `s` is a live managed string.
+unsafe fn mark_managed_string_shared(s: *const c_char) {
+    // SAFETY: `s` is a managed string, whose 13-byte header precedes the body.
     let hdr = unsafe { s.cast::<u8>().sub(13) };
     // SAFETY: `hdr` is the allocation-aligned count word, accessed atomically from here on.
     let cell = unsafe { AtomicU32::from_ptr(hdr.cast_mut().cast::<u32>()) };
-    cell.fetch_or(STR_SHARED, Ordering::Relaxed);
+    // Only the owning thread writes a string that is not shared yet, so a
+    // clear bit read here stays clear until this thread sets it.
+    if cell.load(Ordering::Relaxed) & STR_SHARED == 0 {
+        cell.fetch_or(STR_SHARED, Ordering::Relaxed);
+    }
+}
+
+/// The size of a string's allocation, or 0 if it has none.
+///
+/// # Safety
+///
+/// `s` is a live string.
+pub(crate) unsafe fn held_bytes(s: *const c_char) -> usize {
+    if !is_managed_string(s) {
+        return 0;
+    }
+    // SAFETY: `s` is a managed string (checked above), whose capacity is the second word of the
+    // 13-byte header before the body.
+    let capacity = unsafe { s.cast::<u8>().sub(9).cast::<[u8; 4]>().read() };
+    STRING_BODY_OFFSET + u32::from_le_bytes(capacity) as usize
+}
+
+/// Pins a managed string, so its count no longer changes. Does nothing for
+/// strings without a count.
+///
+/// # Safety
+///
+/// `s` is a live string.
+pub(crate) unsafe fn str_pin(s: *const c_char) {
+    if !is_managed_string(s) {
+        return;
+    }
+    // SAFETY: `s` is a managed string (checked above), whose 13-byte header precedes the body
+    // and starts with its count word, accessed atomically from here on.
+    let cell = unsafe { AtomicU32::from_ptr(s.cast::<u8>().sub(13).cast_mut().cast::<u32>()) };
+    cell.store(STR_SHARED | STR_PINNED, Ordering::Release);
+}
+
+/// The count word of the managed string `s`.
+#[cfg(test)]
+pub(crate) unsafe fn str_count_word(s: *const c_char) -> u32 {
+    // SAFETY: the caller passes a live managed string.
+    unsafe { str_count(s.cast::<u8>().sub(13)) }
 }
 
 /// Allocate an owned, NUL-terminated heap string holding `s`'s bytes (the
@@ -2337,6 +2414,44 @@ pub unsafe extern "C" fn gos_rt_vec_clone_field(src: *const GosVec) -> *mut GosV
     unsafe { gos_rt_vec_clone(src) }
 }
 
+/// [`gos_rt_vec_clone_field`] for a field the caller is about to replace with
+/// the copy, releasing its own share of `src` first:
+///
+/// ```text
+/// t = gos_rt_vec_own_field(x.f)
+/// gos_rt_vec_free(x.f)
+/// x.f = t
+/// ```
+///
+/// When `x.f` is the only holder of the vector, the copy would be read by
+/// nothing but `x.f` again, so the vector itself comes back with one more
+/// share, which the free that follows gives back. Otherwise it is a copy, as
+/// `gos_rt_vec_clone_field` makes.
+///
+/// # Safety
+/// `src` is null or a live vec.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_vec_own_field(src: *mut GosVec) -> *mut GosVec {
+    if src.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `src` is this shim's argument, a live vec (C-ABI contract), non-null above.
+    let vec = unsafe { &*src };
+    let sole_holder = crate::c_abi::vec::vec_rc(vec) == 1
+        && !crate::c_abi::vec::vec_is_region(vec)
+        && !crate::c_abi::vec::vec_is_frame(vec)
+        && !crate::c_abi::vec::vec_is_window(vec)
+        && !crate::c_abi::vec::vec_is_str_view(vec)
+        && !crate::c_abi::rc::in_region_arena(src.cast());
+    if sole_holder {
+        // SAFETY: `src` is a live vec; the caller's free gives this share back.
+        unsafe { crate::c_abi::vec::gos_rt_vec_retain(src) };
+        return src;
+    }
+    // SAFETY: `src` is live, which the copy accepts.
+    unsafe { gos_rt_vec_clone(src) }
+}
+
 /// Clones a `*mut GosVec` element-by-element. Used by
 /// `xs.to_vec()` so the result is independent of the source -
 /// without this, the previous identity lowering aliased the
@@ -2394,6 +2509,41 @@ pub unsafe extern "C" fn gos_rt_vec_take_vec_elem(
                     crate::c_abi::vec::bump_vec_mutation_generation(vec);
                     return elem.cast_mut();
                 }
+            }
+        }
+        // SAFETY: `elem` is null or live (contract), which the copy accepts.
+        unsafe { gos_rt_vec_clone(elem) }
+    })
+}
+
+/// A vector of its own for a holder storing `elem`, which was read out of an
+/// element of `container`, a vector the caller reads no more. When `container`
+/// holds its storage and its header alone, nothing else can reach `elem`, so
+/// the holder takes a share of `elem` itself; otherwise it takes a copy.
+///
+/// # Safety
+///
+/// `container` is null or a live vector, and `elem` null or a live vector.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_vec_clone_from_dying(
+    elem: *mut GosVec,
+    container: *const GosVec,
+) -> *mut GosVec {
+    ffi_entry!({
+        if !elem.is_null() && !container.is_null() {
+            // SAFETY: `container` is a live vector (contract), checked non-null above.
+            let holder = unsafe { &*container };
+            let alone = crate::c_abi::vec::vec_rc(holder) == 1
+                && crate::c_abi::vec::vec_holds_buffer_alone(holder)
+                && !crate::c_abi::vec::vec_is_region(holder)
+                && !crate::c_abi::vec::vec_is_frame(holder)
+                && !crate::c_abi::vec::vec_is_window(holder)
+                && !crate::c_abi::vec::vec_is_str_view(holder)
+                && !crate::c_abi::rc::in_region_arena(elem.cast());
+            if alone {
+                // SAFETY: `elem` is a live vector (contract), checked non-null above.
+                unsafe { crate::c_abi::vec::gos_rt_vec_retain(elem) };
+                return elem;
             }
         }
         // SAFETY: `elem` is null or live (contract), which the copy accepts.

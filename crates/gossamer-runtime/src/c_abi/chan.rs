@@ -13,7 +13,7 @@
 #![allow(static_mut_refs)]
 #![allow(clippy::wildcard_imports)]
 
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
 // ---------------------------------------------------------------
 // Channel runtime - bounded MPMC via parking_lot Mutex<VecDeque>
@@ -41,19 +41,26 @@ enum ChanStorage {
 pub struct GosChan {
     pub elem_bytes: u32,
     pub cap: i64, // 0 = unbuffered, >0 = bounded, <0 = unbounded
-    pub closed: PlMutex<bool>,
-    buf: PlMutex<ChanStorage>,
+    pub closed: AtomicBool,
+    /// The buffer and its lock, on a cache line of their own: a receiver
+    /// waiting briefly reads [`Self::queued`] instead, so its reads never
+    /// move the line the sender locks.
+    buf: Isolated<PlMutex<ChanStorage>>,
+    /// How many values `buf` holds, published as each lock on it is released
+    /// ([`BufGuard`]), so a receiver waiting briefly can watch for a value
+    /// without taking the lock.
+    queued: Isolated<AtomicUsize>,
     pub not_empty: PlCondvar,
     pub not_full: PlCondvar,
     /// Gids of goroutines parked on a recv (channel was empty). The
     /// next sender pops one and unparks it. Empty when no
     /// goroutines are waiting, in which case the OS-thread
     /// `not_empty` Condvar is the only waker path.
-    parked_recv: parking_lot::Mutex<std::collections::VecDeque<crate::sched::Gid>>,
+    parked_recv: WaiterQueue<crate::sched::Gid>,
     /// Goroutines parked on a send, each tagged with the value it is
     /// waiting to hand off. See [`SendWaiter`] for why the tag is
     /// needed to route a wake.
-    parked_send: parking_lot::Mutex<std::collections::VecDeque<SendWaiter>>,
+    parked_send: WaiterQueue<SendWaiter>,
     /// Goroutine id of the most recent sender. Read by recv to
     /// record a happens-before edge into the race detector. `-1`
     /// means "no sender yet observed".
@@ -74,7 +81,7 @@ pub struct GosChan {
     /// slot owns: `s` nothing, `S` a `String`, `V` a `Vec`, `R` a counted node.
     /// This is the ownership descriptor a value nobody received is given back
     /// through. Empty until a send records it.
-    elem_desc: PlMutex<Vec<u8>>,
+    elem_desc: std::sync::OnceLock<Box<[u8]>>,
     /// OS threads waiting on this channel among other sources, raised on
     /// every change a waiter could be waiting for.
     wakers: crate::wake::WakerSet,
@@ -220,12 +227,173 @@ struct SendWaiter {
     send_id: u64,
 }
 
+/// A field kept off the cache lines of its neighbours by a line of padding
+/// on each side. A channel lives in a counted node, which cannot ask for the
+/// alignment `CachePadded` would, so the separation comes from size.
+struct Isolated<T> {
+    _before: [u8; 64],
+    value: T,
+    _after: [u8; 64],
+}
+
+impl<T> Isolated<T> {
+    const fn new(value: T) -> Self {
+        Self {
+            _before: [0; 64],
+            value,
+            _after: [0; 64],
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Isolated<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T> std::ops::DerefMut for Isolated<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.value
+    }
+}
+
+/// The lock on a channel's buffer, which publishes how many values the
+/// buffer holds as it is released.
+struct BufGuard<'a> {
+    guard: parking_lot::MutexGuard<'a, ChanStorage>,
+    queued: &'a AtomicUsize,
+}
+
+impl std::ops::Deref for BufGuard<'_> {
+    type Target = ChanStorage;
+    fn deref(&self) -> &ChanStorage {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for BufGuard<'_> {
+    fn deref_mut(&mut self) -> &mut ChanStorage {
+        &mut self.guard
+    }
+}
+
+impl Drop for BufGuard<'_> {
+    fn drop(&mut self) {
+        // The fields drop after this body, so the store happens under the lock.
+        self.queued
+            .store(storage_len(&self.guard), Ordering::Release);
+    }
+}
+
+/// A goroutine's short wait on a channel before it parks. Parking and being
+/// woken costs both goroutines more than a short wait, so a goroutine waits
+/// about that long first ([`Backoff::BUDGET`]), spinning in rounds that double
+/// up to 64 pauses. It waits only while nothing else could run on its worker.
+#[derive(Default)]
+struct Backoff {
+    step: u32,
+    started: Option<crate::platform::Instant>,
+}
+
+impl Backoff {
+    /// About what a park and the wake that ends it cost together: a goroutine
+    /// handing a value to another on the same worker and back takes about
+    /// 2.2 us, two parks and two wakes. Waiting longer than a park costs is
+    /// never cheaper than parking, and waiting as long bounds the loss at
+    /// twice the better choice.
+    const BUDGET: std::time::Duration = std::time::Duration::from_micros(2);
+
+    /// Whether to keep waiting rather than park.
+    fn keep_spinning(&mut self) -> bool {
+        if crate::sched_global::others_runnable() {
+            return false;
+        }
+        let now = crate::platform::Instant::now();
+        let started = *self.started.get_or_insert(now);
+        now.saturating_duration_since(started) < Self::BUDGET
+    }
+
+    fn snooze(&mut self) {
+        for _ in 0..1u32 << self.step.min(6) {
+            std::hint::spin_loop();
+        }
+        self.step += 1;
+    }
+}
+
+/// Goroutines parked on one side of a channel. The length is published
+/// whenever the queue changes, under its lock, so a waker can skip the lock
+/// when nothing waits: a waiter publishes its entry before its readiness
+/// recheck takes the channel's `buf` lock, so a waker whose `buf` section
+/// came later sees the entry, and one whose section came earlier left the
+/// value or room that the recheck finds.
+struct WaiterQueue<T> {
+    queue: PlMutex<VecDeque<T>>,
+    len: AtomicUsize,
+}
+
+impl<T> WaiterQueue<T> {
+    fn new() -> Self {
+        Self {
+            queue: PlMutex::new(VecDeque::new()),
+            len: AtomicUsize::new(0),
+        }
+    }
+
+    fn lock(&self) -> WaiterQueueGuard<'_, T> {
+        WaiterQueueGuard {
+            queue: self.queue.lock(),
+            len: &self.len,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len.load(Ordering::Acquire) == 0
+    }
+}
+
+/// The lock on a [`WaiterQueue`], which publishes the queue's length as it is
+/// released.
+struct WaiterQueueGuard<'a, T> {
+    queue: parking_lot::MutexGuard<'a, VecDeque<T>>,
+    len: &'a AtomicUsize,
+}
+
+impl<T> std::ops::Deref for WaiterQueueGuard<'_, T> {
+    type Target = VecDeque<T>;
+    fn deref(&self) -> &VecDeque<T> {
+        &self.queue
+    }
+}
+
+impl<T> std::ops::DerefMut for WaiterQueueGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut VecDeque<T> {
+        &mut self.queue
+    }
+}
+
+impl<T> Drop for WaiterQueueGuard<'_, T> {
+    fn drop(&mut self) {
+        // The fields drop after this body, so the store happens under the lock.
+        self.len.store(self.queue.len(), Ordering::Release);
+    }
+}
+
 /// `send_id` of a waiter that is released by any consumption rather
 /// than by one specific value. Never collides with a real send id:
 /// [`GosChan::next_send_id`] starts at 1.
 const ANY_SEND: u64 = 0;
 
 impl GosChan {
+    fn lock_buf(&self) -> BufGuard<'_> {
+        BufGuard {
+            guard: self.buf.lock(),
+            queued: &self.queued,
+        }
+    }
+
     /// True when a waiter already on this channel would complete if it woke
     /// now: a queued value with a receiver to take it, or room (or a
     /// receiver) for a blocked sender's value. A closed channel releases
@@ -233,7 +401,7 @@ impl GosChan {
     fn has_ready_waiter(&self, queued: usize) -> bool {
         let recvs = self.recv_waiters.load(Ordering::Acquire);
         let sends = self.send_waiters.load(Ordering::Acquire);
-        if *self.closed.lock() && (recvs > 0 || sends > 0) {
+        if self.closed.load(Ordering::Acquire) && (recvs > 0 || sends > 0) {
             return true;
         }
         if sends > 0 && self.receivers_gone.load(Ordering::Acquire) {
@@ -260,7 +428,7 @@ impl GosChan {
     fn receivers_left(&self) {
         self.receivers_gone.store(true, Ordering::Release);
         {
-            let queued = storage_len(&self.buf.lock());
+            let queued = storage_len(&self.lock_buf());
             self.sync_ready(queued);
         }
         wake_all(self);
@@ -273,10 +441,10 @@ impl GosChan {
         if kind == 0 || word == 0 {
             return;
         }
-        let desc = self.elem_desc.lock().clone();
+        let desc = self.elem_desc.get().map_or(&[][..], |d| &d[..]);
         // SAFETY: the kind and descriptor the send recorded name the shape of
         // the share `word` holds.
-        unsafe { release_sent_word(kind, &desc, word) };
+        unsafe { release_sent_word(kind, desc, word) };
     }
 
     /// [`Self::give_back`] for the element `val` addresses, which a send was
@@ -300,7 +468,11 @@ impl GosChan {
     /// buffer, the waiter counts, or the closed flag.
     fn sync_ready(&self, queued: usize) {
         let ready = self.has_ready_waiter(queued);
-        if ready == self.counted_ready.swap(ready, Ordering::AcqRel) {
+        // Every call holds the `buf` lock, so the flag only changes here and a
+        // read that finds it current needs no write to the shared line.
+        if ready == self.counted_ready.load(Ordering::Acquire)
+            || ready == self.counted_ready.swap(ready, Ordering::AcqRel)
+        {
             return;
         }
         crate::sched_global::adjust_pending_handoffs(ready);
@@ -322,19 +494,20 @@ pub extern "C" fn gos_rt_chan_new(elem_bytes: u32, cap: i64) -> *mut GosChan {
         let chan = super::rc::alloc_managed(GosChan {
             elem_bytes,
             cap,
-            closed: PlMutex::new(false),
-            buf: PlMutex::new(buf),
+            closed: AtomicBool::new(false),
+            buf: Isolated::new(PlMutex::new(buf)),
+            queued: Isolated::new(AtomicUsize::new(0)),
             not_empty: PlCondvar::new(),
             not_full: PlCondvar::new(),
-            parked_recv: parking_lot::Mutex::new(std::collections::VecDeque::new()),
-            parked_send: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            parked_recv: WaiterQueue::new(),
+            parked_send: WaiterQueue::new(),
             last_sender: AtomicI64::new(-1),
             next_send_id: AtomicU64::new(1),
             recv_waiters: AtomicUsize::new(0),
             send_waiters: AtomicUsize::new(0),
             counted_ready: std::sync::atomic::AtomicBool::new(false),
             elem_kind: AtomicI64::new(0),
-            elem_desc: PlMutex::new(Vec::new()),
+            elem_desc: std::sync::OnceLock::new(),
             wakers: crate::wake::WakerSet::new(),
             receivers_gone: std::sync::atomic::AtomicBool::new(false),
         });
@@ -343,6 +516,20 @@ pub extern "C" fn gos_rt_chan_new(elem_bytes: u32, cap: i64) -> *mut GosChan {
         unsafe { super::rc::gos_rt_rc_mark_shared(chan.cast()) };
         chan
     })
+}
+
+/// [`gos_rt_chan_send`] for an aggregate element the sender no longer uses.
+/// The compiled send copies such an element with the allocator that takes
+/// over its fields' shares, so the channel's copy owns them and the sender
+/// releases nothing afterwards; the channel takes it as any other send.
+///
+/// # Safety
+///
+/// As [`gos_rt_chan_send`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_chan_send_take(c: *mut GosChan, val: *const u8) {
+    // SAFETY: as this function's contract states.
+    unsafe { gos_rt_chan_send(c, val) }
 }
 
 /// Sends a value, blocking until the channel can take it.
@@ -364,7 +551,7 @@ pub unsafe extern "C-unwind" fn gos_rt_chan_send(c: *mut GosChan, val: *const u8
         // SAFETY: `c` is this shim's channel argument, non-null (checked above), live for the
         // call (C-ABI contract).
         let chan = unsafe { &*c };
-        if *chan.closed.lock() {
+        if chan.closed.load(Ordering::Acquire) {
             return true;
         }
         // No receiver can ever take the value, so the send completes and
@@ -376,13 +563,14 @@ pub unsafe extern "C-unwind" fn gos_rt_chan_send(c: *mut GosChan, val: *const u8
         }
         let bytes_len = chan.elem_bytes as usize;
         let mut queued_unbuffered = false;
+        let mut backoff = Backoff::default();
         let send_id = if chan.cap == 0 {
             chan.next_send_id.fetch_add(1, Ordering::Relaxed).max(1)
         } else {
             0
         };
         loop {
-            let mut guard = chan.buf.lock();
+            let mut guard = chan.lock_buf();
             // A queued value that is no longer in the queue was taken by a
             // receiver, which completes this send. The check comes before the
             // closed check because a close that lands after the handoff says
@@ -398,7 +586,7 @@ pub unsafe extern "C-unwind" fn gos_rt_chan_send(c: *mut GosChan, val: *const u8
             // A channel closed while this send was parked has no reader
             // left expecting the value, which is the same program error as
             // sending into one already closed.
-            if *chan.closed.lock() {
+            if chan.closed.load(Ordering::Acquire) {
                 return true;
             }
             // Every receiver went while this send waited: its value is taken
@@ -428,8 +616,7 @@ pub unsafe extern "C-unwind" fn gos_rt_chan_send(c: *mut GosChan, val: *const u8
                 queued_unbuffered = true;
                 chan.sync_ready(storage_len(&guard));
                 drop(guard);
-                chan.last_sender
-                    .store(i64::from(crate::race::current_gid()), Ordering::Release);
+                record_sender(chan);
                 wake_one_recv(chan);
                 continue;
             } else if chan.cap != 0 && (chan.cap < 0 || (storage_len(&guard) as i64) < chan.cap) {
@@ -438,8 +625,7 @@ pub unsafe extern "C-unwind" fn gos_rt_chan_send(c: *mut GosChan, val: *const u8
                 unsafe { push_back(&mut guard, 0, val, bytes_len) };
                 chan.sync_ready(storage_len(&guard));
                 drop(guard);
-                chan.last_sender
-                    .store(i64::from(crate::race::current_gid()), Ordering::Release);
+                record_sender(chan);
                 wake_one_recv(chan);
                 return false;
             }
@@ -450,6 +636,24 @@ pub unsafe extern "C-unwind" fn gos_rt_chan_send(c: *mut GosChan, val: *const u8
             // channel could already take.
             if super::cohort::current_is_cancelled() {
                 return false;
+            }
+            // A receiver running on another thread usually makes room sooner
+            // than a park and its unpark take, so a goroutine waits briefly
+            // first. An unbuffered send waits for its own value to be taken,
+            // which only a park observes.
+            if chan.cap > 0 && gossamer_coro::in_goroutine() && backoff.keep_spinning() {
+                drop(guard);
+                loop {
+                    backoff.snooze();
+                    if (chan.queued.load(Ordering::Acquire) as i64) < chan.cap
+                        || chan.closed.load(Ordering::Acquire)
+                        || chan.receivers_gone.load(Ordering::Acquire)
+                        || !backoff.keep_spinning()
+                    {
+                        break;
+                    }
+                }
+                continue;
             }
             // Buffer full. Goroutines park; OS threads block. Either way,
             // a runtime with nothing left able to run cannot deliver the
@@ -492,7 +696,7 @@ pub unsafe extern "C-unwind" fn gos_rt_chan_send(c: *mut GosChan, val: *const u8
                 // parking_lot's `wait` takes &mut guard and re-acquires
                 // on wakeup; drop the guard explicitly after so clippy
                 // doesn't flag a let-underscore-lock pattern.
-                chan.not_full.wait(&mut guard);
+                chan.not_full.wait(&mut guard.guard);
                 drop(guard);
             }
         }
@@ -532,7 +736,9 @@ impl Drop for RecvWaiterGuard<'_> {
 }
 
 fn wake_one_recv(chan: &GosChan) {
-    if let Some(gid) = chan.parked_recv.lock().pop_front() {
+    if !chan.parked_recv.is_empty()
+        && let Some(gid) = chan.parked_recv.lock().pop_front()
+    {
         crate::sched_global::unpark(gid);
     }
     chan.not_empty.notify_one();
@@ -569,10 +775,14 @@ fn take_released_senders(
 /// `consumed_id` (`ANY_SEND` when the value carries no tag, which is
 /// every buffered send).
 fn wake_send_after_consume(chan: &GosChan, consumed_id: u64) {
-    let released = take_released_senders(&mut chan.parked_send.lock(), consumed_id);
-    let sched = crate::sched_global::scheduler();
-    for gid in released {
-        sched.unpark(gid);
+    if !chan.parked_send.is_empty() {
+        let released = take_released_senders(&mut chan.parked_send.lock(), consumed_id);
+        if !released.is_empty() {
+            let sched = crate::sched_global::scheduler();
+            for gid in released {
+                sched.unpark(gid);
+            }
+        }
     }
     if chan.cap == 0 {
         // An OS-thread sender on an unbuffered channel waits on the same
@@ -611,14 +821,14 @@ pub unsafe extern "C-unwind" fn gos_rt_chan_try_send(c: *mut GosChan, val: *cons
         // SAFETY: `c` is this shim's channel argument, non-null (checked above), live for the
         // call (C-ABI contract).
         let chan = unsafe { &*c };
-        if *chan.closed.lock() {
+        if chan.closed.load(Ordering::Acquire) {
             return CLOSED_SEND;
         }
         if chan.receivers_gone.load(Ordering::Acquire) {
             return 0;
         }
         let bytes_len = chan.elem_bytes as usize;
-        let mut guard = chan.buf.lock();
+        let mut guard = chan.lock_buf();
         if chan.cap == 0 {
             let has_receiver = chan.recv_waiters.load(Ordering::Acquire) > 0
                 || !chan.parked_recv.lock().is_empty();
@@ -637,8 +847,7 @@ pub unsafe extern "C-unwind" fn gos_rt_chan_try_send(c: *mut GosChan, val: *cons
             unsafe { push_back(&mut guard, 0, val, bytes_len) };
         }
         drop(guard);
-        chan.last_sender
-            .store(i64::from(crate::race::current_gid()), Ordering::Release);
+        record_sender(chan);
         wake_one_recv(chan);
         1
     });
@@ -679,6 +888,7 @@ pub(crate) unsafe fn chan_recv(c: *mut GosChan, out: *mut u8, observe_cancel: bo
         // SAFETY: `c` is a handle from compiled code, checked non-null above and live for the whole call.
         let chan = unsafe { &*c };
         let bytes_len = chan.elem_bytes as usize;
+        let mut backoff = Backoff::default();
         loop {
             // A cancelled cohort answers its children the way a closed
             // channel does: nothing more is coming. What already arrived is
@@ -686,7 +896,7 @@ pub(crate) unsafe fn chan_recv(c: *mut GosChan, out: *mut u8, observe_cancel: bo
             // answers, and cancellation says no more will be sent rather
             // than that a delivered value is dropped.
             if observe_cancel && super::cohort::current_is_cancelled() {
-                let mut guard = chan.buf.lock();
+                let mut guard = chan.lock_buf();
                 chan.sync_ready(storage_len(&guard));
                 // SAFETY: `out` is this shim's receive slot, one element of the channel's width
                 // (C-ABI contract).
@@ -699,7 +909,7 @@ pub(crate) unsafe fn chan_recv(c: *mut GosChan, out: *mut u8, observe_cancel: bo
                 }
                 return 0;
             }
-            let mut guard = chan.buf.lock();
+            let mut guard = chan.lock_buf();
             chan.sync_ready(storage_len(&guard));
             // SAFETY: `out` is this shim's receive slot, one element of the channel's width
             // (C-ABI contract).
@@ -710,8 +920,24 @@ pub(crate) unsafe fn chan_recv(c: *mut GosChan, out: *mut u8, observe_cancel: bo
                 wake_send_after_consume(chan, consumed_id);
                 return 1;
             }
-            if *chan.closed.lock() {
+            if chan.closed.load(Ordering::Acquire) {
                 return 0;
+            }
+            // A sender running on another thread usually fills the channel
+            // sooner than a park and its unpark take, so a goroutine waits
+            // briefly first.
+            if gossamer_coro::in_goroutine() && backoff.keep_spinning() {
+                drop(guard);
+                loop {
+                    backoff.snooze();
+                    if chan.queued.load(Ordering::Acquire) > 0
+                        || chan.closed.load(Ordering::Acquire)
+                        || !backoff.keep_spinning()
+                    {
+                        break;
+                    }
+                }
+                continue;
             }
             // Empty channel. Goroutines park; OS threads block. An empty
             // channel that no runnable goroutine can fill stays empty.
@@ -744,7 +970,7 @@ pub(crate) unsafe fn chan_recv(c: *mut GosChan, out: *mut u8, observe_cancel: bo
                 }
             } else {
                 chan.recv_waiters.fetch_add(1, Ordering::AcqRel);
-                chan.not_empty.wait(&mut guard);
+                chan.not_empty.wait(&mut guard.guard);
                 chan.recv_waiters.fetch_sub(1, Ordering::AcqRel);
                 drop(guard);
             }
@@ -763,7 +989,7 @@ pub unsafe extern "C" fn gos_rt_chan_try_recv(c: *mut GosChan, out: *mut u8) -> 
         // SAFETY: `c` is a handle from compiled code, checked non-null above and live for the whole call.
         let chan = unsafe { &*c };
         let bytes_len = chan.elem_bytes as usize;
-        let mut guard = chan.buf.lock();
+        let mut guard = chan.lock_buf();
         // SAFETY: `out` is this shim's receive slot, one element of the channel's width (C-ABI
         // contract).
         if let Some(consumed_id) = unsafe { pop_front(&mut guard, out, bytes_len) } {
@@ -985,7 +1211,7 @@ pub unsafe fn chan_recv_cancellable(c: *mut GosChan, source: &impl CancelSource)
         let mut out_val = 0i64;
         let out_ptr = std::ptr::addr_of_mut!(out_val).cast::<u8>();
         let (result_disc, result_payload) = loop {
-            let mut guard = chan.buf.lock();
+            let mut guard = chan.lock_buf();
             chan.sync_ready(storage_len(&guard));
             // SAFETY: `out_ptr` addresses the live local `out_val`, `bytes_len`
             // bytes wide.
@@ -996,7 +1222,7 @@ pub unsafe fn chan_recv_cancellable(c: *mut GosChan, source: &impl CancelSource)
                 wake_send_after_consume(chan, consumed_id);
                 break (0i64, out_val);
             }
-            if *chan.closed.lock() {
+            if chan.closed.load(Ordering::Acquire) {
                 break (1i64, 0i64);
             }
             chan.recv_waiters.fetch_add(1, Ordering::AcqRel);
@@ -1158,7 +1384,19 @@ unsafe fn pop_front(storage: &mut ChanStorage, out: *mut u8, bytes_len: usize) -
 /// Records the sender->receiver synchronisation edge into the race
 /// detector. Called immediately after a successful recv. No-op
 /// when the race detector is disabled.
+/// Records the sending goroutine for the race detector, which reads it at
+/// the handoff. Without the detector the shared word is left alone.
+fn record_sender(chan: &GosChan) {
+    if crate::race::is_enabled() {
+        chan.last_sender
+            .store(i64::from(crate::race::current_gid()), Ordering::Release);
+    }
+}
+
 fn record_chan_handoff(chan: &GosChan) {
+    if !crate::race::is_enabled() {
+        return;
+    }
     let from = chan.last_sender.load(Ordering::Acquire);
     if from < 0 {
         return;
@@ -1173,19 +1411,15 @@ fn record_chan_handoff(chan: &GosChan) {
 /// closes through here so a channel the user already closed
 /// explicitly is reclaimed without a spurious double-close panic.
 pub(crate) fn chan_close_idempotent(chan: &GosChan) -> bool {
-    {
-        let mut guard = chan.closed.lock();
-        if *guard {
-            return false;
-        }
-        *guard = true;
+    if chan.closed.swap(true, Ordering::AcqRel) {
+        return false;
     }
     // A close releases every waiter, so the channel becomes one that can
     // make progress. Recording that before the wake keeps a waiter elsewhere
     // from reading the program as stuck while these waiters are on their way
     // to being resumed.
     {
-        let queued = storage_len(&chan.buf.lock());
+        let queued = storage_len(&chan.lock_buf());
         chan.sync_ready(queued);
     }
     wake_all(chan);
@@ -1250,7 +1484,12 @@ pub unsafe extern "C" fn gos_rt_chan_set_elem_kind(c: *mut GosChan, kind: i64) {
             return;
         }
         // SAFETY: `c` is a handle from compiled code, checked non-null above and live for the whole call.
-        unsafe { &*c }.elem_kind.store(kind, Ordering::Relaxed);
+        let chan = unsafe { &*c };
+        // Every send of the channel records the same kind, so only the first
+        // writes the word the receiving side also reads.
+        if chan.elem_kind.load(Ordering::Relaxed) != kind {
+            chan.elem_kind.store(kind, Ordering::Relaxed);
+        }
     });
 }
 
@@ -1267,12 +1506,16 @@ pub unsafe extern "C" fn gos_rt_chan_set_elem_desc(c: *mut GosChan, desc: *const
         if c.is_null() || desc.is_null() {
             return;
         }
-        // SAFETY: `desc` is the descriptor string the compiler emitted for this
-        // element type; read through the length header like any other string
-        // argument.
-        let bytes = unsafe { crate::c_abi::string::gos_str_arg_bytes(desc) }.to_vec();
         // SAFETY: `c` is a handle from compiled code, checked non-null above and live for the whole call.
-        *unsafe { &*c }.elem_desc.lock() = bytes;
+        let chan = unsafe { &*c };
+        // A channel carries one element type, so the first send's descriptor
+        // is every send's.
+        chan.elem_desc.get_or_init(|| {
+            // SAFETY: `desc` is the descriptor string the compiler emitted for
+            // this element type; read through the length header like any
+            // other string argument.
+            unsafe { crate::c_abi::string::gos_str_arg_bytes(desc) }.into()
+        });
     });
 }
 
@@ -1381,7 +1624,7 @@ impl Drop for GosChan {
                 })
                 .collect(),
         };
-        let desc = std::mem::take(self.elem_desc.get_mut());
+        let desc = self.elem_desc.take().unwrap_or_default();
         for word in queued {
             // SAFETY: the kind and descriptor the send recorded name the shape
             // of the share it queued.
@@ -1426,10 +1669,10 @@ impl GosChan {
         if kind == 0 {
             return;
         }
-        let desc = self.elem_desc.lock().clone();
+        let desc = self.elem_desc.get().map_or(&[][..], |d| &d[..]);
         // SAFETY: the kind and descriptor the send sites recorded name the
         // element's shape (this function's contract).
-        unsafe { release_sent_word(kind, &desc, word) };
+        unsafe { release_sent_word(kind, desc, word) };
     }
 }
 
@@ -1439,8 +1682,8 @@ impl GosChan {
 //
 // The compiled tiers lower a `select` to a builder: one `gos_rt_select_new`,
 // one `gos_rt_select_arm_*` per arm in source order, then `gos_rt_select_wait`
-// (poll + park), `gos_rt_select_value` and `gos_rt_select_closed` (what the
-// chosen recv arm received), and `gos_rt_select_free`. This
+// (poll + park), `gos_rt_chan_recv_selected` (what the chosen recv arm
+// received), and `gos_rt_select_free`. This
 // sequence-of-scalar-calls shape keeps the MIR lowering free of array
 // construction while the transfer stays atomic inside `wait` (no
 // recheck-after-return TOCTOU). Semantics match the VM walker: ready arms are
@@ -1621,12 +1864,12 @@ pub unsafe extern "C" fn gos_rt_select_arm_default(b: *mut SelectBuilder) {
 /// so a readiness transition cannot be lost between the main select poll and
 /// suspension.
 fn select_arm_is_ready(kind: u8, accepts: i64, chan: &GosChan) -> bool {
-    let guard = chan.buf.lock();
+    let guard = chan.lock_buf();
     match kind {
         // Receive is ready for a queued value or a closed-and-drained channel,
         // whichever its pattern takes.
         0 if storage_len(&guard) != 0 => accepts & RECV_TAKES_VALUE != 0,
-        0 => accepts & RECV_TAKES_CLOSE != 0 && *chan.closed.lock(),
+        0 => accepts & RECV_TAKES_CLOSE != 0 && chan.closed.load(Ordering::Acquire),
         // Send is ready when buffer space exists. An unbuffered send instead
         // needs a receiver that has already published its interest.
         1 if chan.cap == 0 => {
@@ -1637,11 +1880,35 @@ fn select_arm_is_ready(kind: u8, accepts: i64, chan: &GosChan) -> bool {
     }
 }
 
+/// Passes on the wakes a select used up without taking from their channels.
+///
+/// A send or a consume wakes one parked waiter of the channel. When that
+/// waiter is a select which then takes another arm, the value or room it was
+/// woken for is still there, and the channel's other waiters stay parked.
+/// Each arm but `chosen` that is still ready wakes one waiter of its channel.
+fn pass_on_wakes(arms: &[(u8, *mut GosChan, i64)], chosen: usize) {
+    for (index, (kind, c, v)) in arms.iter().enumerate() {
+        if index == chosen || c.is_null() {
+            continue;
+        }
+        // SAFETY: a non-null arm channel is live for the select (C-ABI contract).
+        let chan = unsafe { &**c };
+        if !select_arm_is_ready(*kind, *v, chan) {
+            continue;
+        }
+        match kind {
+            0 => wake_one_recv(chan),
+            1 => wake_send_after_consume(chan, ANY_SEND),
+            _ => {}
+        }
+    }
+}
+
 /// Polls the registered arms in pseudo-random order, parking the goroutine until one
 /// is ready when there is no default arm. Returns the chosen arm's source
 /// index (the default arm's index when nothing else is ready), or -1 on a null
 /// builder. The popped value of a chosen recv arm is stored for retrieval via
-/// `gos_rt_select_value`.
+/// `gos_rt_chan_recv_selected`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64 {
     ffi_entry_passthrough!({
@@ -1669,6 +1936,9 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
             })
             .collect();
         let default_index = arms.iter().position(|(k, _, _)| *k == 2);
+        // Set once the goroutine has parked: a wake may have been meant for an
+        // arm this select then does not take.
+        let mut woken = false;
         loop {
             for i in select_shuffle_indices(arms.len()) {
                 let (kind, c, v) = arms[i];
@@ -1680,7 +1950,7 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
                     let chan = unsafe { &*c };
                     let width = one_word_width(chan);
                     let mut tmp = 0i64;
-                    let mut guard = chan.buf.lock();
+                    let mut guard = chan.lock_buf();
                     if v & RECV_TAKES_VALUE != 0 {
                         // SAFETY: `tmp` is a live local of `width` bytes.
                         if let Some(consumed_id) = unsafe {
@@ -1691,6 +1961,9 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
                             wake_send_after_consume(chan, consumed_id);
                             builder.last_value = tmp;
                             builder.last_closed = false;
+                            if woken {
+                                pass_on_wakes(&arms, i);
+                            }
                             return i as i64;
                         }
                     }
@@ -1698,11 +1971,16 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
                     // Hold the `buf` lock while reading `closed` (same lock
                     // order as `gos_rt_chan_recv`) so an empty-then-closed
                     // transition is observed atomically.
-                    if v & RECV_TAKES_CLOSE != 0 && storage_len(&guard) == 0 && *chan.closed.lock()
+                    if v & RECV_TAKES_CLOSE != 0
+                        && storage_len(&guard) == 0
+                        && chan.closed.load(Ordering::Acquire)
                     {
                         drop(guard);
                         builder.last_value = 0;
                         builder.last_closed = true;
+                        if woken {
+                            pass_on_wakes(&arms, i);
+                        }
                         return i as i64;
                     }
                 } else if kind == 1 {
@@ -1714,6 +1992,9 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
                     // element width of bytes the builder keeps.
                     if unsafe { gos_rt_chan_try_send(c, v as usize as *const u8) } == 1 {
                         builder.sent = Some(i);
+                        if woken {
+                            pass_on_wakes(&arms, i);
+                        }
                         return i as i64;
                     }
                 }
@@ -1737,6 +2018,9 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
             {
                 builder.last_value = 0;
                 builder.last_closed = true;
+                if woken {
+                    pass_on_wakes(&arms, index);
+                }
                 return index as i64;
             }
             // Nothing ready, no default: block until a channel changes, then
@@ -1781,6 +2065,7 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
                         crate::sched_global::unpark(parker.gid);
                     }
                 });
+                woken = true;
                 if let Some(gid) = parked_as {
                     super::cohort::deregister_waiter(cohort_wait, gid);
                     for (kind, c, _) in &arms {
@@ -1816,7 +2101,7 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
                     .map(|(kind, c, v)| (*kind, *v, unsafe { &**c }))
                     .collect();
                 for (kind, _, chan) in &waits {
-                    let guard = chan.buf.lock();
+                    let guard = chan.lock_buf();
                     if *kind == 0 {
                         chan.recv_waiters.fetch_add(1, Ordering::AcqRel);
                     }
@@ -1835,7 +2120,7 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
                 }
                 crate::sched_global::adjust_channel_waiters(false);
                 for (kind, _, chan) in &waits {
-                    let guard = chan.buf.lock();
+                    let guard = chan.lock_buf();
                     if *kind == 0 {
                         chan.recv_waiters.fetch_sub(1, Ordering::AcqRel);
                     }
@@ -1848,29 +2133,19 @@ pub unsafe extern "C-unwind" fn gos_rt_select_wait(b: *mut SelectBuilder) -> i64
     })
 }
 
-/// Returns the value popped by the most recent `gos_rt_select_wait` recv
-/// outcome on this builder (0 for a send/default outcome or a null builder).
+/// What the recv arm chosen by `gos_rt_select_wait` received, in the same form
+/// as [`gos_rt_chan_recv_option`]: `Some(value)`, or `None` if the channel
+/// was closed. The caller owns the value.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_select_value(b: *mut SelectBuilder) -> i64 {
+pub unsafe extern "C" fn gos_rt_chan_recv_selected(b: *mut SelectBuilder) -> i128 {
     ffi_entry!({
-        if b.is_null() {
-            return 0;
+        // SAFETY: `b` is null or the live builder of this select (C-ABI contract).
+        match unsafe { b.as_mut() } {
+            Some(builder) if !builder.last_closed => {
+                crate::c_abi::result::pack_result(0, std::mem::take(&mut builder.last_value))
+            }
+            _ => crate::c_abi::result::pack_result(1, 0),
         }
-        // SAFETY: `b` is a handle from compiled code, checked non-null above and live for the whole call.
-        unsafe { &*b }.last_value
-    })
-}
-
-/// Whether the most recent `gos_rt_select_wait` recv outcome on this builder
-/// was the close of a drained channel (1) rather than a received value (0).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_select_closed(b: *mut SelectBuilder) -> i64 {
-    ffi_entry!({
-        if b.is_null() {
-            return 0;
-        }
-        // SAFETY: `b` is a handle from compiled code, checked non-null above and live for the whole call.
-        i64::from(unsafe { &*b }.last_closed)
     })
 }
 

@@ -1186,7 +1186,7 @@ pub(super) fn lower_intrinsic_call_handles(
             );
             Ok(true)
         }
-        "gos_rt_chan_send" | "send" | "gos_rt_chan_send_select_arm" => {
+        "gos_rt_chan_send" | "gos_rt_chan_send_take" | "send" | "gos_rt_chan_send_select_arm" => {
             // Stack-spill the value word so the runtime's
             // `gos_rt_chan_send(chan, *const u8)` can memcpy it in. A select's
             // send arm reads its element the same way, with the builder last.
@@ -1215,8 +1215,12 @@ pub(super) fn lower_intrinsic_call_handles(
             if let Some(arg) = args.get(1)
                 && let Some(slots) = operand_aggregate_slots(body, tcx, arg)
             {
-                value =
-                    sent_aggregate_copy(module, builder, intrinsics, body, tcx, arg, value, slots)?;
+                // A taken element's copy adopts the fields' shares the sender
+                // no longer releases.
+                let taken = name == "gos_rt_chan_send_take";
+                value = sent_aggregate_copy(
+                    module, builder, intrinsics, body, tcx, arg, value, slots, taken,
+                )?;
             }
             let v64 = coerce_arg_to(builder, value, types::I64)?;
             let slot = builder.create_sized_stack_slot(StackSlotData::new(
@@ -1281,8 +1285,12 @@ pub(super) fn lower_intrinsic_call_handles(
             if let Some(arg) = args.get(1)
                 && let Some(slots) = operand_aggregate_slots(body, tcx, arg)
             {
-                value =
-                    sent_aggregate_copy(module, builder, intrinsics, body, tcx, arg, value, slots)?;
+                // A taken element's copy adopts the fields' shares the sender
+                // no longer releases.
+                let taken = name == "gos_rt_chan_send_take";
+                value = sent_aggregate_copy(
+                    module, builder, intrinsics, body, tcx, arg, value, slots, taken,
+                )?;
             }
             let v64 = coerce_arg_to(builder, value, types::I64)?;
             let slot = builder.create_sized_stack_slot(StackSlotData::new(
@@ -1681,6 +1689,7 @@ fn sent_aggregate_copy(
     arg: &Operand,
     value: ir::Value,
     slots: u32,
+    moved: bool,
 ) -> Result<ir::Value> {
     let copy_meta = match arg {
         Operand::Copy(place) if place.projection.is_empty() => {
@@ -1704,7 +1713,7 @@ fn sent_aggregate_copy(
     let meta = builder.ins().symbol_value(ptr_ty, gv);
     let alloc_fn = intrinsics.extern_fn(
         module,
-        gossamer_abi::rc::rc_alloc_entry(false, Some(blob)),
+        gossamer_abi::rc::rc_alloc_entry(moved, Some(blob)),
         &[types::I64, ptr_ty, ptr_ty],
         &[ptr_ty],
     )?;

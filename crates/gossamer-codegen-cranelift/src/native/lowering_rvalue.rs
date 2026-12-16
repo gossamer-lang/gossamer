@@ -540,19 +540,17 @@ pub(super) fn lower_rvalue_into(
                         builder.ins().smin(lifted, high_v)
                     }
                 }
-                // `u8 as char`: mask to the declared u8 width before
-                // narrowing into the char's i32 code-point slot -
-                // matches the VM's `cast_scalar` and the LLVM tier.
+                // An integer holds the code point of the `char` it
+                // converts to, which fills the char's i32 slot.
                 (s, d)
                     if s.is_int() && d.is_int() && matches!(tcx.kind_of(*target), TyKind::Char) =>
                 {
-                    let masked = builder.ins().band_imm_s(src_v, 0xFF);
                     if d.bits() < s.bits() {
-                        builder.ins().ireduce(d, masked)
+                        builder.ins().ireduce(d, src_v)
                     } else if d.bits() > s.bits() {
-                        builder.ins().uextend(d, masked)
+                        builder.ins().uextend(d, src_v)
                     } else {
-                        masked
+                        src_v
                     }
                 }
                 // Integer width adjustments.
@@ -1239,7 +1237,7 @@ pub(super) fn lower_rvalue_into(
                         // rebinds whole (`*self = Variant(..)`), so it names a
                         // slot and the post-call reload carries the new node
                         // back into the Variable.
-                        || tcx.is_payload_enum(ty)));
+                        || tcx.mut_ref_names_variable(ty)));
                 // An `Option` / `Result` / inline user enum is the packed
                 // two-word carrier held in a register, so it has no machine
                 // address either. Its slot is the pair of words, and the
@@ -1278,7 +1276,8 @@ pub(super) fn lower_rvalue_into(
                     && matches!(
                         tcx.kind_of(leaf_ty),
                         gossamer_types::TyKind::String | gossamer_types::TyKind::JsonValue
-                    );
+                    )
+                    || *mutable && tcx.mut_ref_names_variable(leaf_ty);
                 // A runtime handle (a channel end, an atomic, a mutex, a
                 // file) is referred to by the handle itself, as a collection
                 // is.

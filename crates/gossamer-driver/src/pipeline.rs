@@ -431,6 +431,10 @@ fn lower_to_mir_reporting_prune(
         gossamer_mir::share_exit_tails(body);
     }
     gossamer_mir::rc_verify::check_program(&bodies);
+    // Last: the pads repeat the releases every pass above has settled.
+    for body in &mut bodies {
+        gossamer_mir::add_unwind_releases(body, &tcx);
+    }
     phases.passes = started.elapsed();
     (bodies, tcx, prune, phases)
 }
@@ -527,6 +531,7 @@ pub use gossamer_lex::GENERATED_FILE;
 /// than threaded through.
 pub fn register_source_positions(unit_name: &str, map: &SourceMap, file: FileId) {
     let mut positions = gossamer_codegen_llvm::SourcePositions::new(unit_name, map.source(file));
+    positions.set_unit_path(map.file_name(file));
     for region in map.origins(file) {
         // A region read from the unit's own entry file keeps the unit's
         // positions, as `SourceMap::origin_of` does.
@@ -544,6 +549,7 @@ pub fn register_source_positions(unit_name: &str, map: &SourceMap, file: FileId)
             region.end,
             region.origin_start,
             &name,
+            path,
             map.source(region.origin),
         );
     }

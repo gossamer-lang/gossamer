@@ -156,6 +156,22 @@ pub(crate) fn feature_request() -> gossamer_pkg::features::FeatureRequest {
     FEATURE_REQUEST.lock().clone().unwrap_or_default()
 }
 
+/// Hands a child `gos` the feature selection and `--comptime-io` level this
+/// command line was given, so the child compiles the same program. Call it
+/// before the child's subcommand is added.
+pub(crate) fn forward_program_flags(command: &mut std::process::Command) {
+    let request = feature_request();
+    if !request.features.is_empty() {
+        command.arg("--features").arg(request.features.join(","));
+    }
+    if request.no_default {
+        command.arg("--no-default-features");
+    }
+    if let Some(level) = crate::comptime_fold::command_line_flag() {
+        command.arg("--comptime-io").arg(level);
+    }
+}
+
 /// Resolves the features of `entry`'s program from the command line's
 /// request and installs them for the bundler (which optional dependencies
 /// it includes) and for `#[cfg(feature = "..")]`.
@@ -196,7 +212,8 @@ fn install_embedded_zones(entry: &Path) {
 /// Registers every file `unit` was assembled from and records which of
 /// its regions came from which, so a diagnostic raised against the unit
 /// resolves to the file the user wrote. Regions from the entry itself
-/// already carry the right name and stay pointed at `unit`.
+/// already carry the right name and stay pointed at `unit`, unless the
+/// comptime fold rewrote it.
 pub(crate) fn register_unit_origins(
     map: &mut gossamer_lex::SourceMap,
     unit: gossamer_lex::FileId,
@@ -206,9 +223,34 @@ pub(crate) fn register_unit_origins(
     if spans.iter().all(|span| span.origin == entry) {
         return;
     }
-    let mut ids: Vec<(PathBuf, gossamer_lex::FileId)> = vec![(entry.to_path_buf(), unit)];
+    let generated = Path::new(gossamer_lex::GENERATED_FILE);
+    // A unit the comptime fold rewrote no longer holds the entry's text at
+    // the entry's offsets, so its regions resolve through the entry file.
+    let folded = spans.iter().any(|span| span.origin == generated);
+    let mut ids: Vec<(PathBuf, gossamer_lex::FileId)> = if folded {
+        Vec::new()
+    } else {
+        vec![(entry.to_path_buf(), unit)]
+    };
     let mut origins = Vec::with_capacity(spans.len());
     for span in spans {
+        if span.origin == generated {
+            // A splice's text is its own file, so a position in it resolves
+            // to a line of what the fold wrote.
+            let text = map
+                .source(unit)
+                .get(span.start as usize..span.end as usize)
+                .unwrap_or_default()
+                .to_string();
+            let id = map.add_file(gossamer_lex::GENERATED_FILE, text);
+            origins.push(gossamer_lex::OriginSpan {
+                start: span.start,
+                end: span.end,
+                origin: id,
+                origin_start: 0,
+            });
+            continue;
+        }
         let known = ids
             .iter()
             .find(|(path, _)| *path == span.origin)

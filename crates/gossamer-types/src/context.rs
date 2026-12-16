@@ -1523,20 +1523,31 @@ impl TyCtxt {
         })
     }
 
-    /// Records that the impl for `self_ty`, filed under `owner`, supplies
-    /// associated type `name` as `ty`.
-    pub fn record_impl_assoc_type(&mut self, owner: &str, name: &str, self_ty: Ty, ty: Ty) {
-        self.impl_assoc_types
-            .insert((owner.to_string(), name.to_string()), (self_ty, ty));
+    /// The key an impl's associated types are filed under for its self type:
+    /// the definition of a declared type, so two packages' types of one name
+    /// stay apart, and the built-in name of any other.
+    fn assoc_owner_key(&self, ty: Ty) -> Option<String> {
+        match self.kind_of(ty) {
+            TyKind::Adt { def, .. } => Some(format!("{}#{}", def.krate.as_u32(), def.local)),
+            _ => crate::printer::impl_owner_name(self, ty),
+        }
     }
 
-    /// The associated type `name` the impl for `owner` supplies, with the
-    /// impl's own parameters bound to `base`'s type arguments; `None` when no
-    /// impl filed under `owner` supplies it.
-    pub fn impl_assoc_type(&mut self, owner: &str, name: &str, base: Ty) -> Option<Ty> {
-        let (template, ty) = *self
-            .impl_assoc_types
-            .get(&(owner.to_string(), name.to_string()))?;
+    /// Records that the impl for `self_ty` supplies associated type `name`
+    /// as `ty`.
+    pub fn record_impl_assoc_type(&mut self, name: &str, self_ty: Ty, ty: Ty) {
+        if let Some(owner) = self.assoc_owner_key(self_ty) {
+            self.impl_assoc_types
+                .insert((owner, name.to_string()), (self_ty, ty));
+        }
+    }
+
+    /// The associated type `name` the impl for `base`'s type supplies, with
+    /// the impl's own parameters bound to `base`'s type arguments; `None` when
+    /// no impl for that type supplies it.
+    pub fn impl_assoc_type(&mut self, name: &str, base: Ty) -> Option<Ty> {
+        let owner = self.assoc_owner_key(base)?;
+        let (template, ty) = *self.impl_assoc_types.get(&(owner, name.to_string()))?;
         let bound: Vec<(u32, Ty)> = match (self.kind_of(template), self.kind_of(base)) {
             (TyKind::Adt { substs: params, .. }, TyKind::Adt { substs: args, .. }) => params
                 .types()
@@ -2320,7 +2331,7 @@ impl TyCtxt {
     /// `Receiver`, a `JoinHandle`, `http::Response` (sentinel offset 5),
     /// `context::Context` (11),
     /// the sockets `net::TcpStream` through `net::UnixListener` (12 to 16),
-    /// `bytes::Builder` (27), `sync::Map` (34),
+    /// `bytes::Builder` (27),
     /// `sync::RwLock` (35), `rand::Rng` (42), `fs::File` (44),
     /// `fs::OpenOptions` (45), `sync::MutexCell` (46), `runtime::Guard` (49),
     /// `regex::Pattern` (26), the band from
@@ -2334,7 +2345,7 @@ impl TyCtxt {
             Some(TyKind::Adt { def, .. }) => {
                 matches!(
                     u32::MAX - def.local,
-                    5 | 11..=16 | 26 | 27 | 34 | 35 | 42 | 44..=46 | 49 | 50..=57 | 59 | 60 | 62..=64
+                    5 | 11..=16 | 26 | 27 | 35 | 42 | 44..=46 | 49 | 50..=57 | 59 | 60 | 62..=64
                 )
             }
             _ => false,
@@ -2500,6 +2511,16 @@ impl TyCtxt {
             self.kind(ty),
             Some(TyKind::Adt { def, .. }) if self.rc_managed_enum_defs.contains(&def.local)
         )
+    }
+
+    /// Whether a `&mut` of `ty` is the address of the variable holding the
+    /// value, though the value is itself a pointer: assigning through the
+    /// reference (`*r = v`) puts a new node in the variable and leaves the old
+    /// one to whoever else shares it. A `String` and a `json::Value` follow the
+    /// same rule under their own types.
+    #[must_use]
+    pub fn mut_ref_names_variable(&self, ty: Ty) -> bool {
+        self.is_counted_node(ty)
     }
 
     /// Whether a value of `ty` is one word pointing at a counted heap node that

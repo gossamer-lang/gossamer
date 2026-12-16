@@ -1,0 +1,56 @@
+// `sync::Pool` keeps idle values for reuse: `get` takes one, from the calling
+// worker's shard first and then any other, and `put` returns one to the
+// caller's shard. Values of any type, shared handles included, go through it
+// from many goroutines at once.
+
+use std::{runtime, sync}
+
+struct Conn {
+    id: i64
+    uses: i64
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {}
+}
+
+fn serve(pool: sync::Pool<Conn>, made: sync::AtomicI64, n: i64) -> i64 {
+    let mut done = 0
+    for _ in 0..n {
+        let mut conn = match pool.get() {
+            Some(c) => c
+            None => Conn { id: made.fetch_add(1), uses: 0 }
+        }
+        conn.uses += 1
+        done += 1
+        pool.put(conn)
+    }
+    done
+}
+
+fn main() {
+    let empty: sync::Pool<i64> = sync::Pool::new()
+    println(empty.get().is_none())
+    empty.put(7)
+    println(empty.get().unwrap_or(0))
+    println(empty.get().is_none())
+
+    let pool: sync::Pool<Conn> = sync::Pool::new()
+    let made = sync::AtomicI64::new(0)
+    let mut hs = #[]
+    for _ in 0..8 {
+        hs.push(spawn(|| serve(pool, made, 10_000)))
+    }
+    let mut total = 0
+    for h in hs {
+        total += h.join().unwrap_or(-1)
+    }
+    let mut uses = 0
+    let mut idle = 0
+    while let Some(c) = pool.get() {
+        uses += c.uses
+        idle += 1
+    }
+    println(f"{total} {uses} {idle == made.load()} {made.load() <= 8}")
+    println(runtime::worker_index() >= 0)
+}

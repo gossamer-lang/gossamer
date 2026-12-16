@@ -1593,6 +1593,10 @@ pub(crate) struct SerdeTypes {
     user: std::collections::HashSet<String>,
     /// Those of them with type parameters.
     generic: std::collections::HashSet<String>,
+    /// Those without type parameters whose fields reach one with them
+    /// (`posts: Page<Post>`), directly or through another such type: the
+    /// synthesized codecs cannot spell them, so a call codes them at its site.
+    site_coded: std::collections::HashSet<String>,
     /// Every type alias's name.
     aliases: std::collections::HashSet<String>,
     /// The `::`-joined path of every inline module the program declares.
@@ -1604,26 +1608,79 @@ impl SerdeTypes {
         let mut user = std::collections::HashSet::new();
         let mut generic = std::collections::HashSet::new();
         let mut modules = std::collections::HashSet::new();
+        let symbols = serde_symbol_index(sf);
+        // The types each non-generic struct or enum's fields name, by symbol.
+        let mut reaches: Vec<(String, std::collections::HashSet<String>)> = Vec::new();
         for (module, item) in flatten_items_with_modules(&sf.items) {
             if let Some(name) = inline_module_name(item) {
                 modules.insert(TyId::new(&module, &name).path);
                 continue;
             }
-            let (name, params) = match &item.kind {
-                ItemKind::Struct(decl) => (&decl.name.name, decl.generics.params.len()),
-                ItemKind::Enum(decl) => (&decl.name.name, decl.generics.params.len()),
+            let (name, params, field_tys): (_, _, Vec<&gossamer_ast::Type>) = match &item.kind {
+                ItemKind::Struct(decl) => (
+                    &decl.name.name,
+                    decl.generics.params.len(),
+                    match &decl.body {
+                        gossamer_ast::StructBody::Named(fields) => {
+                            fields.iter().map(|f| &f.ty).collect()
+                        }
+                        gossamer_ast::StructBody::Tuple(fields) => {
+                            fields.iter().map(|f| &f.ty).collect()
+                        }
+                        gossamer_ast::StructBody::Unit => Vec::new(),
+                    },
+                ),
+                ItemKind::Enum(decl) => (
+                    &decl.name.name,
+                    decl.generics.params.len(),
+                    decl.variants
+                        .iter()
+                        .flat_map(|v| match &v.body {
+                            gossamer_ast::StructBody::Named(fields) => {
+                                fields.iter().map(|f| &f.ty).collect::<Vec<_>>()
+                            }
+                            gossamer_ast::StructBody::Tuple(fields) => {
+                                fields.iter().map(|f| &f.ty).collect::<Vec<_>>()
+                            }
+                            gossamer_ast::StructBody::Unit => Vec::new(),
+                        })
+                        .collect(),
+                ),
                 _ => continue,
             };
             let symbol = TyId::new(&module, name).symbol;
             if params > 0 {
                 generic.insert(symbol.clone());
+            } else {
+                let named = field_tys
+                    .iter()
+                    .flat_map(|ty| type_paths(ty))
+                    .map(|path| serde_symbol_for(&symbols, &module, &path.join("::")))
+                    .collect();
+                reaches.push((symbol.clone(), named));
             }
             user.insert(symbol);
         }
+        let mut site_coded: std::collections::HashSet<String> = std::collections::HashSet::new();
+        loop {
+            let before = site_coded.len();
+            for (symbol, named) in &reaches {
+                if named
+                    .iter()
+                    .any(|n| generic.contains(n) || site_coded.contains(n))
+                {
+                    site_coded.insert(symbol.clone());
+                }
+            }
+            if site_coded.len() == before {
+                break;
+            }
+        }
         Self {
-            symbols: serde_symbol_index(sf),
+            symbols,
             user,
             generic,
+            site_coded,
             aliases: alias_targets(&sf.items).into_keys().collect(),
             modules,
         }
@@ -1671,6 +1728,9 @@ impl SerdeTypes {
         }
         if self.generic.contains(&symbol) {
             return SerdeTarget::GenericBare;
+        }
+        if self.site_coded.contains(&symbol) {
+            return SerdeTarget::Site;
         }
         SerdeTarget::Named(symbol)
     }
@@ -2005,7 +2065,16 @@ fn serde_symbol_index(sf: &SourceFile) -> std::collections::HashMap<String, Stri
             let Some(leaf) = target.segments.last().map(|seg| seg.name.name.clone()) else {
                 break;
             };
-            if let Some(symbol) = out.get(&leaf).cloned() {
+            // The whole path decides: another module may declare the same
+            // last name.
+            let path = target
+                .segments
+                .iter()
+                .map(|seg| seg.name.name.as_str())
+                .filter(|segment| !matches!(*segment, "crate" | "self" | "super" | "root"))
+                .collect::<Vec<_>>()
+                .join("::");
+            if let Some(symbol) = out.get(&path).or_else(|| out.get(&leaf)).cloned() {
                 out.entry(name.clone()).or_insert(symbol);
                 break;
             }

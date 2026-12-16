@@ -110,6 +110,7 @@ impl<'tcx> FnBuilder<'tcx> {
                 let receiver_reg = self.compile_expr(receiver)?;
                 let index = self.compile_expr(&args[0])?;
                 let value = self.compile_expr(&args[1])?;
+                let value = self.stored_value_reg(&args[1], value);
                 let dst = self.alloc_reg();
                 self.emit(Op::VecInsert {
                     dst,
@@ -585,7 +586,14 @@ impl<'tcx> FnBuilder<'tcx> {
         // The value a storing method keeps is a value of its own.
         let stores = matches!(
             name.name.as_str(),
-            "push" | "push_back" | "push_front" | "insert" | "or_insert"
+            "push"
+                | "push_back"
+                | "push_front"
+                | "insert"
+                | "or_insert"
+                | "extend"
+                | "extend_from_slice"
+                | "copy_from_slice"
         );
         // A program method's by-value parameter is a value of its own, as a
         // free function's is: a table the caller still reaches crosses as a

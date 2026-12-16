@@ -7,14 +7,17 @@ use gossamer_mir::Body;
 
 use super::{
     DEBUG_LOCATION_MARKER, DEBUG_VARIABLE_MARKER, OptProfile, first_llvm_symbol, opt_profile,
-    source_position, want_reproducible,
+    source_file, source_location, want_reproducible,
 };
 
 /// Debug-info metadata nodes numbered as they are first needed.
 struct DebugMetadata {
     directory: String,
     lines: Vec<String>,
-    files: HashMap<String, u32>,
+    files: HashMap<usize, u32>,
+    /// The `DILexicalBlockFile` that places a subprogram's instructions in
+    /// another file, by subprogram and file node.
+    block_files: HashMap<(u32, u32), u32>,
     locations: HashMap<(u32, u32, u32), u32>,
     types: HashMap<String, u32>,
     next_id: u32,
@@ -85,18 +88,58 @@ impl DebugMetadata {
         id
     }
 
-    fn file(&mut self, name: &str) -> u32 {
-        if let Some(&id) = self.files.get(name) {
+    /// The file node for entry `index` of the source-position table, or for
+    /// the unit's fallback name when the table has no such entry.
+    fn file(&mut self, index: usize) -> u32 {
+        if let Some(&id) = self.files.get(&index) {
             return id;
         }
+        let (name, directory) = match source_file(index) {
+            Some((name, directory)) if !directory.is_empty() => {
+                (name, self.file_directory(&directory))
+            }
+            Some((name, _)) => (name, self.directory.clone()),
+            None => ("main.gos".to_string(), self.directory.clone()),
+        };
         let id = self.next_id;
         self.next_id += 1;
         self.lines.push(format!(
             "!{id} = !DIFile(filename: \"{}\", directory: \"{}\")",
-            escape_metadata_string(name),
-            escape_metadata_string(&self.directory),
+            escape_metadata_string(&name),
+            escape_metadata_string(&directory),
         ));
-        self.files.insert(name.to_string(), id);
+        self.files.insert(index, id);
+        id
+    }
+
+    /// The directory a file node names: the folder itself, or in a
+    /// reproducible build the folder relative to the one the build runs in,
+    /// so the output names no machine's absolute paths.
+    fn file_directory(&self, folder: &str) -> String {
+        if !want_reproducible() {
+            return folder.to_string();
+        }
+        std::env::current_dir().ok().map_or_else(
+            || ".".to_string(),
+            |cwd| relative_folder(std::path::Path::new(folder), &cwd),
+        )
+    }
+
+    /// The scope an instruction of `subprogram` written in `file` takes: the
+    /// subprogram itself in its own file, a block naming the other file when
+    /// the body holds code written elsewhere.
+    fn scope_in(&mut self, subprogram: u32, subprogram_file: u32, file: u32) -> u32 {
+        if file == subprogram_file {
+            return subprogram;
+        }
+        if let Some(&id) = self.block_files.get(&(subprogram, file)) {
+            return id;
+        }
+        let id = self.fresh();
+        self.lines.push(format!(
+            "!{id} = !DILexicalBlockFile(scope: !{subprogram}, file: !{file}, discriminator: 0)"
+        ));
+        self.block_files.insert((subprogram, file), id);
         id
     }
 
@@ -111,6 +154,26 @@ impl DebugMetadata {
         ));
         self.locations.insert((line, column, scope), id);
         id
+    }
+}
+
+/// `folder` named from `base` by `..` steps and the parts below their common
+/// ancestor, `.` when they are the same folder.
+fn relative_folder(folder: &std::path::Path, base: &std::path::Path) -> String {
+    let folder: Vec<_> = folder.components().collect();
+    let base: Vec<_> = base.components().collect();
+    let common = folder.iter().zip(&base).take_while(|(a, b)| a == b).count();
+    let parts: Vec<String> = std::iter::repeat_n("..".to_string(), base.len() - common)
+        .chain(
+            folder[common..]
+                .iter()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned()),
+        )
+        .collect();
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
     }
 }
 
@@ -168,19 +231,19 @@ pub(super) fn emit_dwarf_metadata(out: &mut String, bodies: &[Body]) {
         directory,
         lines: Vec::new(),
         files: HashMap::new(),
+        block_files: HashMap::new(),
         locations: HashMap::new(),
         types: HashMap::new(),
         next_id: first_free,
     };
     let mut declares_variables = false;
-    let mut subprograms: HashMap<String, (u32, u32, u32)> = HashMap::new();
-    let mut subprogram_files: HashMap<u32, u32> = HashMap::new();
+    let mut subprograms: HashMap<String, (u32, u32, u32, u32)> = HashMap::new();
     let mut unit_file = None;
     for (idx, body) in bodies.iter().enumerate() {
         let id = 100u32 + u32::try_from(idx).unwrap_or(u32::MAX);
-        let (file, line, column) =
-            source_position(body.span.start).unwrap_or_else(|| ("main.gos".to_string(), 1, 1));
-        let file_id = meta.file(&file);
+        let (file, line, column) = source_location(body.span.start)
+            .map_or((usize::MAX, 1, 1), |at| (at.file, at.line, at.column));
+        let file_id = meta.file(file);
         if body.name == "main" || unit_file.is_none() {
             unit_file = Some(file_id);
         }
@@ -192,22 +255,22 @@ pub(super) fn emit_dwarf_metadata(out: &mut String, bodies: &[Body]) {
             name = escape_metadata_string(&body.name),
             lname = escape_metadata_string(&llvm_name),
         ));
-        subprograms.insert(llvm_name, (id, line, column));
-        subprogram_files.insert(id, file_id);
+        subprograms.insert(llvm_name, (id, line, column, file_id));
     }
-    let unit_file = unit_file.unwrap_or_else(|| meta.file("main.gos"));
+    let unit_file = unit_file.unwrap_or_else(|| meta.file(usize::MAX));
 
     let mut rewritten = String::with_capacity(out.len() + out.len() / 3);
-    // The subprogram of the function being walked and the position its next
-    // instruction is at.
-    let mut current: Option<(u32, u32, u32)> = None;
+    // The subprogram of the function being walked, its file, and the line,
+    // column, and file its next instruction is at.
+    let mut current: Option<(u32, u32, u32, u32, u32)> = None;
     let mut in_switch = false;
     for line in out.lines() {
         if line.starts_with("define ") {
             current = first_llvm_symbol(line)
                 .and_then(|symbol| subprograms.get(&symbol).copied())
+                .map(|(id, line, column, file)| (id, file, line, column, file))
                 .filter(|_| line.ends_with(" {"));
-            if let (Some((scope, _, _)), Some(head)) = (current, line.strip_suffix(" {")) {
+            if let (Some((scope, ..)), Some(head)) = (current, line.strip_suffix(" {")) {
                 let _ = writeln!(rewritten, "{head} !dbg !{scope} {{");
             } else {
                 rewritten.push_str(line);
@@ -215,7 +278,7 @@ pub(super) fn emit_dwarf_metadata(out: &mut String, bodies: &[Body]) {
             }
             continue;
         }
-        let Some((scope, at_line, at_column)) = current.as_mut() else {
+        let Some((scope, scope_file, at_line, at_column, at_file)) = current.as_mut() else {
             rewritten.push_str(line);
             rewritten.push('\n');
             continue;
@@ -226,18 +289,16 @@ pub(super) fn emit_dwarf_metadata(out: &mut String, bodies: &[Body]) {
             in_switch = false;
         } else if let Some(variable) = trimmed.strip_prefix(DEBUG_VARIABLE_MARKER) {
             let parts: Vec<&str> = variable.split_whitespace().collect();
-            if let [slot, arg, var_line, var_column, ty, name] = parts.as_slice()
-                && let (Ok(arg), Ok(var_line), Ok(var_column)) = (
+            if let [slot, arg, var_line, var_column, var_file, ty, name] = parts.as_slice()
+                && let (Ok(arg), Ok(var_line), Ok(var_column), Ok(var_file)) = (
                     arg.parse::<u32>(),
                     var_line.parse::<u32>(),
                     var_column.parse::<u32>(),
+                    var_file.parse::<usize>(),
                 )
             {
-                let scope_id = *scope;
-                let file = subprogram_files
-                    .get(&scope_id)
-                    .copied()
-                    .unwrap_or(unit_file);
+                let file = meta.file(var_file);
+                let scope_id = meta.scope_in(*scope, *scope_file, file);
                 let type_id = meta.debug_type(ty);
                 let var_id = meta.fresh();
                 let arg_field = if arg > 0 {
@@ -260,10 +321,12 @@ pub(super) fn emit_dwarf_metadata(out: &mut String, bodies: &[Body]) {
             }
             continue;
         } else if let Some(position) = trimmed.strip_prefix(DEBUG_LOCATION_MARKER) {
-            let mut parts = position.split_whitespace().map(str::parse::<u32>);
-            if let (Some(Ok(l)), Some(Ok(c))) = (parts.next(), parts.next()) {
-                *at_line = l;
-                *at_column = c;
+            let mut parts = position.split_whitespace();
+            let mut number = || parts.next().and_then(|part| part.parse::<usize>().ok());
+            if let (Some(l), Some(c), Some(f)) = (number(), number(), number()) {
+                *at_line = u32::try_from(l).unwrap_or(u32::MAX);
+                *at_column = u32::try_from(c).unwrap_or(u32::MAX);
+                *at_file = meta.file(f);
             }
             continue;
         } else if in_switch {
@@ -271,7 +334,8 @@ pub(super) fn emit_dwarf_metadata(out: &mut String, bodies: &[Body]) {
             // closing bracket.
             if trimmed == "]" {
                 in_switch = false;
-                let id = meta.location(*at_line, *at_column, *scope);
+                let at_scope = meta.scope_in(*scope, *scope_file, *at_file);
+                let id = meta.location(*at_line, *at_column, at_scope);
                 let _ = writeln!(rewritten, "{line}, !dbg !{id}");
                 continue;
             }
@@ -281,7 +345,8 @@ pub(super) fn emit_dwarf_metadata(out: &mut String, bodies: &[Body]) {
             if code.ends_with('[') {
                 in_switch = true;
             } else {
-                let id = meta.location(*at_line, *at_column, *scope);
+                let at_scope = meta.scope_in(*scope, *scope_file, *at_file);
+                let id = meta.location(*at_line, *at_column, at_scope);
                 let _ = writeln!(rewritten, "{code}, !dbg !{id}{}", &line[end..]);
                 continue;
             }

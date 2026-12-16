@@ -1,7 +1,7 @@
 //! Compression codecs: gzip, zlib, and raw deflate everywhere; bzip2 and
 //! zstd where their C libraries link.
 
-use std::io::{Read, Write};
+use std::io::Read;
 
 /// A compressed stream format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +51,95 @@ pub const fn level_range(format: Format) -> (i64, i64) {
     }
 }
 
+/// The default level.
+pub const DEFLATE_DEFAULT_LEVEL: i64 = 6;
+
+/// A deflate compressor kept for reuse.
+struct Deflater {
+    level: u32,
+    state: flate2::Compress,
+}
+
+thread_local! {
+    /// This thread's compressors, for raw deflate and zlib. Reusing them avoids
+    /// allocating a few hundred KiB per stream.
+    static DEFLATERS: std::cell::RefCell<[Option<Deflater>; 2]> =
+        const { std::cell::RefCell::new([None, None]) };
+}
+
+/// Compresses `data` at `level` and appends it to `out`, as zlib if `zlib` is
+/// set and raw deflate otherwise.
+///
+/// The thread's compressor is borrowed for the whole stream, which nothing
+/// here suspends.
+fn deflate(
+    data: &[u8],
+    level: u32,
+    zlib: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), flate2::CompressError> {
+    let fresh = || Deflater {
+        level,
+        state: flate2::Compress::new(flate2::Compression::new(level), zlib),
+    };
+    DEFLATERS
+        .try_with(|kept| {
+            let mut kept = kept.borrow_mut();
+            let slot = &mut kept[usize::from(zlib)];
+            if slot.as_ref().is_some_and(|held| held.level != level) {
+                *slot = None;
+            }
+            deflate_with(&mut slot.get_or_insert_with(fresh).state, data, out)
+        })
+        // The thread is exiting and its compressors are gone.
+        .unwrap_or_else(|_| deflate_with(&mut fresh().state, data, out))
+}
+
+/// Compresses `data` as one stream and appends it to `out`.
+fn deflate_with(
+    state: &mut flate2::Compress,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), flate2::CompressError> {
+    state.reset();
+    // Text usually shrinks to under half. The buffer grows below if needed.
+    out.reserve(data.len() / 2 + 64);
+    loop {
+        // `total_in` counts bytes of `data`, so it fits a `usize`.
+        let rest = &data[usize::try_from(state.total_in()).unwrap_or(data.len())..];
+        if state.compress_vec(rest, out, flate2::FlushCompress::Finish)?
+            == flate2::Status::StreamEnd
+        {
+            return Ok(());
+        }
+        out.reserve(out.len().max(64));
+    }
+}
+
+/// Compresses `data` as one gzip member (RFC 1952).
+fn gzip(data: &[u8], level: u32) -> Result<Vec<u8>, flate2::CompressError> {
+    // The extra-flags byte marks the fastest and best levels.
+    let extra = match level {
+        9.. => 2,
+        1 => 4,
+        _ => 0,
+    };
+    let mut out = Vec::with_capacity(data.len() / 2 + 96);
+    out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, extra, 0xff]);
+    deflate(data, level, false, &mut out)?;
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    out.extend_from_slice(&crc.sum().to_le_bytes());
+    // The trailer holds the length modulo 2^32.
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    Ok(out)
+}
+
+/// Codec error message.
+fn failed(format: Format, error: impl std::fmt::Display) -> String {
+    format!("{}: {error}", format.name())
+}
+
 /// `data` compressed in `format` at `level`, which must lie in the format's
 /// [`level_range`].
 pub fn compress(format: Format, data: &[u8], level: i64) -> Result<Vec<u8>, String> {
@@ -67,40 +156,27 @@ pub fn compress(format: Format, data: &[u8], level: i64) -> Result<Vec<u8>, Stri
             "compress::{name}::{op}: level must be between {lo} and {hi}, got {level}"
         ));
     }
-    let fail = |e: std::io::Error| format!("{name}: {e}");
     // In range for every format, checked above.
     let small = u32::try_from(level).unwrap_or(0);
     match format {
-        Format::Gzip => {
-            let mut enc =
-                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(small));
-            enc.write_all(data).map_err(fail)?;
-            enc.finish().map_err(fail)
-        }
-        Format::Zlib => {
-            let mut enc =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(small));
-            enc.write_all(data).map_err(fail)?;
-            enc.finish().map_err(fail)
-        }
-        Format::Deflate => {
-            let mut enc =
-                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(small));
-            enc.write_all(data).map_err(fail)?;
-            enc.finish().map_err(fail)
+        Format::Gzip => gzip(data, small).map_err(|e| failed(format, e)),
+        Format::Zlib | Format::Deflate => {
+            let mut out = Vec::new();
+            deflate(data, small, format == Format::Zlib, &mut out)
+                .map_err(|e| failed(format, e))?;
+            Ok(out)
         }
         #[cfg(not(target_arch = "wasm32"))]
         Format::Bzip2 => {
             let mut out = Vec::new();
             bzip2::read::BzEncoder::new(data, bzip2::Compression::new(small))
                 .read_to_end(&mut out)
-                .map_err(fail)?;
+                .map_err(|e| failed(format, e))?;
             Ok(out)
         }
         #[cfg(not(target_arch = "wasm32"))]
-        Format::Zstd => {
-            zstd::stream::encode_all(data, i32::try_from(level).unwrap_or(3)).map_err(fail)
-        }
+        Format::Zstd => zstd::stream::encode_all(data, i32::try_from(level).unwrap_or(3))
+            .map_err(|e| failed(format, e)),
     }
 }
 
@@ -187,6 +263,65 @@ mod tests {
                 decompress(format, &packed, None).as_deref(),
                 Ok(data.as_slice())
             );
+        }
+    }
+
+    // A goroutine keeps every stack page its deepest call touched, so a
+    // compressor holds its tables on the heap.
+    #[test]
+    #[cfg(not(any(target_arch = "wasm32", miri)))]
+    fn a_stream_is_compressed_on_a_small_stack() {
+        let data: Vec<u8> = (0..20_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        for format in [Format::Gzip, Format::Zlib, Format::Deflate] {
+            for level in [1, 6, 9] {
+                let given = data.clone();
+                let packed = std::thread::Builder::new()
+                    .stack_size(32 * 1024)
+                    .spawn(move || compress(format, &given, level).expect("compresses"))
+                    .expect("starts")
+                    .join()
+                    .expect("stays within its stack");
+                assert_eq!(
+                    decompress(format, &packed, None).as_deref(),
+                    Ok(data.as_slice())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_compressor_serves_one_stream_after_another() {
+        let first: Vec<u8> = (0..9000u32).map(|i| (i % 7) as u8).collect();
+        let second = b"a short stream after a long one".to_vec();
+        for format in [Format::Gzip, Format::Zlib, Format::Deflate] {
+            let alone = compress(format, &second, 6).expect("compresses");
+            for level in [6, 1, 6] {
+                let packed = compress(format, &first, level).expect("compresses");
+                assert_eq!(
+                    decompress(format, &packed, None).as_deref(),
+                    Ok(first.as_slice())
+                );
+            }
+            assert_eq!(compress(format, &second, 6).as_ref(), Ok(&alone));
+        }
+    }
+
+    #[test]
+    fn data_that_does_not_shrink_still_round_trips() {
+        let mut state = 0x9E37_79B9_u32;
+        let noise: Vec<u8> = (0..70_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        for format in [Format::Gzip, Format::Zlib, Format::Deflate] {
+            for data in [noise.as_slice(), b"".as_slice()] {
+                let packed = compress(format, data, 6).expect("compresses");
+                assert_eq!(decompress(format, &packed, None).as_deref(), Ok(data));
+            }
         }
     }
 

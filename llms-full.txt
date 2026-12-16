@@ -112,8 +112,9 @@ about values.
   write. Passing a value twice needs no clone.
 - **`Frozen<T>` shares one read-only value**: `Frozen::new(site)`. A copy
   costs one count, so use it for large values many places read
-  (configuration in every request). `site.name` and `site.urls.resolve(p)`
-  read in place; `site.get()` copies it out. Writing through it is GT0159.
+  (configuration in every request). `site.name`, `site.urls.resolve(p)`,
+  `site.routes[i]`, and `for r in site.routes` read in place; `site.get()`
+  copies it out. Writing through it is GT0159.
   Use `impl Drop` for cleanup, not for sharing.
 - **A closure names its captures**: it reads their current values and its
   writes reach them, whatever the type (`xs.for_each(|x| count += x)`). No
@@ -336,7 +337,9 @@ extend(&mut items)     // items is now #[1, 2, 1]
   (`impl Mul<f64> for V2` beside `impl Mul for V2`).
 - A struct with `impl Drop` (`fn drop(&mut self)`) is a shared handle:
   `let b = a` shares one value, a write through either name shows through
-  both, and `drop` runs once, when the last reference goes. A binding holding
+  both, and `drop` runs once, when the last reference goes. Values only a
+  cycle of their own holds run `drop` when `runtime::collect_cycles()`
+  reclaims it, in the order they were made. A binding holding
   one (or a `runtime::Guard`, an `fs::File`, or a container of any of these)
   lives to the end of its block; the cleanup runs when the statement that
   released the last reference ends. `let _g = lock()` keeps it,
@@ -377,7 +380,9 @@ extend(&mut items)     // items is now #[1, 2, 1]
   terminals (`collect sum count min max fold reduce any all find position
   join min_by_key`) end the chain. An adapter consumes its iterator - take a
   fresh `.iter()` per pipeline; `it.next()` advances in place. `collect()`
-  into `Result<Vec<T>, E>` / `Option<Vec<T>>` stops at the first failure.
+  ends an iterator, so a `Vec` has none (GT0002): write
+  `xs.iter().map(f).collect()`. `collect()` into `Result<Vec<T>, E>` /
+  `Option<Vec<T>>` stops at the first failure.
   `to_vec()` copies an array, slice, or set into a `Vec`.
 - A type with `impl Iterator for T { type Item = X; fn next(&mut self) ->
   Option<X> }` works in `for` and gains the same adapters and terminals.
@@ -496,10 +501,10 @@ fn main() {
 - State that goroutines share and that must change together lives in one
   `sync::MutexCell<T>`, of any type; a `sync::Mutex` guards code only.
   `update` runs its closure on a copy under the lock and stores the copy
-  only when the closure returns, so a panic inside leaves the old value and
-  the lock free for the next goroutine, never poisoned: a half-done change
-  never lands. `get()` answers a copy, `set(v)` replaces the value,
-  `with(f)` reads it under the lock. Read-modify-write through `update`,
+  only when the closure returns, and `with(f)` reads the value under a
+  lock other readers share, so a panic inside either leaves the value as it was and the lock
+  free for the next goroutine, never poisoned: a half-done change never
+  lands. `get()` answers a copy, `set(v)` replaces the value. Read-modify-write through `update`,
   never `x.set(x.get() + 1)`, which loses concurrent writes (GL0066), and
   hold no `Mutex` around a cell's calls (GL0070).
 
@@ -537,8 +542,14 @@ fn main() {
   while a panic unwinds is poisoned: every later `lock()` panics naming
   that panic, which is why state a lock protects belongs in a `MutexCell`.
 
-- `std::sync` also has `Mutex` (a lock around code, not a value), `RwLock`,
-  atomics, `WaitGroup`, and `Once`; `sync::with_timeout(f, ms)`,
+- `sync::RwLock<T>` keeps a value many goroutines read at once and one at a
+  time writes: `with_read(|v| ..)` returns what the closure returns, and
+  `with_write(|mut v| { ..; v })` stores what it returns, leaving the value as
+  it was if the closure panics.
+- `sync::Map<K, V>` is a map goroutines share: `get(k)` returns a copy,
+  `insert(k, v)` stores, and `update(k, |v| ..)` replaces one value in place.
+- `std::sync` also has `Mutex` (a lock around code, not a value), atomics,
+  `WaitGroup`, and `Once`; `sync::with_timeout(f, ms)`,
   `sync::shield(f)`. There is no OS-thread spawn API.
 - Worker threads start as goroutines call for them, up to one per core
   (`runtime::set_max_procs(n)` sets the cap, as Go's `GOMAXPROCS`), and an
@@ -605,7 +616,15 @@ Discover signatures with `hover` / `gos doc std::<module>`. Areas:
   `lookup_cname` / `lookup_addr` for DNS records), `http` (client `http::get`, server `http::serve(addr,
   handler)`, `http::router`; HTTPS with mutual TLS, SNI, and live
   certificate reloads through `http::serve_tls_config(addr,
-  tls::ServerConfig::new(cert, key, client_ca: Some(ca))?, handler)`), `http::websocket` (`websocket::upgrade(r, handler)` inside an
+  tls::ServerConfig::new(cert, key, client_ca: Some(ca))?, handler)`; one
+  `http::Server` takes `listen(addr)` and `listen_tls(addr, config)` and its
+  one `serve(handler)` answers both, `.reloadable(true)` frees a stopped
+  server's handler, for a development server that serves again, and
+  `.on_panic(|r, p| ..)` answers a request whose handler panicked from the
+  `http::Panic`'s `message` and `backtrace` (no hook, or one that panics
+  too, leaves the plain 500);
+  `r.header_value(name)` reads a request header whatever its case, `""` when
+  absent), `http::websocket` (`websocket::upgrade(r, handler)` inside an
   `http::serve` handler turns that connection into a WebSocket), `mime`, and
   `text::template` / `html::template` (`Template::parse(src)?` then
   `t.render(value)?`, Go template syntax; a missing field is an `Err`;

@@ -627,6 +627,15 @@ fn keyword_arguments_and_defaults() {
                 &format!("{DECL}fn main() {{ let _ = wow(9, 1) == 28 }}"),
                 Expect::Accept,
             ),
+            (
+                "a method no candidate declares, on a receiver not yet typed",
+                "use std::errors\n\
+                 struct Words {\n items: Vec<String>\n fn join(&self, sep: String = \",\") -> String { self.items.join(sep) }\n}\n\
+                 struct Sum {\n base: i64\n fn join(&self, n: i64, m: i64 = 1) -> i64 { self.base + n + m }\n}\n\
+                 fn run() -> Result<(), errors::Error> {\n cohort {\n let w = Words { items: #[\"a\"] }\n let handle = spawn(|| w.join())\n let _ = handle.join()\n }?\n Ok(())\n}\n\
+                 fn main() { let _ = run()\n println(\"{}\", Sum { base: 1 }.join(2)) }\n",
+                Expect::Accept,
+            ),
         ],
     );
 }

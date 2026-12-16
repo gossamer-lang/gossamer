@@ -593,6 +593,7 @@ fn install_module_builtins(globals: &mut Vec<(&'static str, Value)>) {
         &[
             ("collect_cycles", builtin_runtime_collect_cycles),
             ("max_procs", builtin_runtime_max_procs),
+            ("worker_index", builtin_runtime_worker_index),
             ("set_max_procs", builtin_runtime_set_max_procs),
             (
                 "cycle_collection_supported",

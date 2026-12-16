@@ -13,6 +13,7 @@
 // keeps the safe-Rust discipline.
 #![allow(unsafe_code)]
 
+use crate::stdlib_builtins::drop_box::drop_record_fields;
 use std::borrow::Cow;
 use std::cell::{Cell, UnsafeCell};
 use std::fmt;
@@ -58,15 +59,16 @@ pub(crate) use native::{is_sync_handle_def, native_vec_struct_to_array};
 use render::repr_value;
 pub use render::uint_leaves;
 pub(crate) use render::{
-    ELEM_DESC_MARKER, described_set_order, error_chain_text, f32_render_slot, uint_desc,
-    vec_render_items, vec_render_text,
+    ELEM_DESC_MARKER, described_set_order, elem_desc_of, error_chain_text, f32_render_slot,
+    uint_desc, vec_render_items, vec_render_text,
 };
 pub use smol_str::SmolStr;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use type_tag::empty_struct_fields;
 pub use type_tag::{TypeTag, intern_field_name};
 pub(crate) use type_tag::{
-    empty_value_arc, intern_inline_sites, intern_type_name, intern_type_tag,
+    empty_value_arc, intern_inline_sites, intern_owned_variant_tag, intern_type_name,
+    intern_type_tag, variant_tag_owner,
 };
 use type_tag::{
     intern_struct_field_names, intern_struct_field_names_2, type_tag_from_static, variant_fields,
@@ -1117,6 +1119,39 @@ pub struct AggKey {
     pub fields: Box<[MapKey]>,
     /// How to rebuild the original value from `name` and `fields`.
     pub shape: AggShape,
+    /// The value itself, for a key that must stay the value the program
+    /// inserted rather than a rebuilt copy: a struct with `impl Drop`, which
+    /// the map or set keeps one reference to while it holds the key.
+    pub held: HeldValue,
+}
+
+/// A value an aggregate key carries beside its fields. It never takes part
+/// in equality, hashing, or ordering: the fields already decide those.
+#[derive(Debug, Clone, Default)]
+pub struct HeldValue(pub Option<Value>);
+
+impl PartialEq for HeldValue {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for HeldValue {}
+
+impl PartialOrd for HeldValue {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeldValue {
+    fn cmp(&self, _: &Self) -> std::cmp::Ordering {
+        std::cmp::Ordering::Equal
+    }
+}
+
+impl std::hash::Hash for HeldValue {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
 }
 
 impl MapKey {
@@ -1144,36 +1179,42 @@ impl MapKey {
                 name: intern_type_tag(""),
                 fields: vals.iter().map(Self::from_value).collect(),
                 shape: AggShape::Tuple,
+                held: HeldValue::default(),
             })),
             Value::Array(vals) => Self::Agg(Box::new(AggKey {
                 rank: 0,
                 name: intern_type_tag("[]"),
                 fields: vals.iter().map(Self::from_value).collect(),
                 shape: AggShape::Array,
+                held: HeldValue::default(),
             })),
             Value::IntArray(ns) => Self::Agg(Box::new(AggKey {
                 rank: 0,
                 name: intern_type_tag("[]"),
                 fields: ns.iter().map(|n| Self::Int(*n)).collect(),
                 shape: AggShape::Array,
+                held: HeldValue::default(),
             })),
             Value::ByteArray(bytes) => Self::Agg(Box::new(AggKey {
                 rank: 0,
                 name: intern_type_tag("[]"),
                 fields: bytes.iter().map(|n| Self::Int(i64::from(*n))).collect(),
                 shape: AggShape::Array,
+                held: HeldValue::default(),
             })),
             Value::InlineByteArray(bytes) => Self::Agg(Box::new(AggKey {
                 rank: 0,
                 name: intern_type_tag("[]"),
                 fields: bytes.iter().map(|n| Self::Int(i64::from(*n))).collect(),
                 shape: AggShape::Array,
+                held: HeldValue::default(),
             })),
             Value::ByteVec(bytes) => Self::Agg(Box::new(AggKey {
                 rank: 0,
                 name: intern_type_tag("[]"),
                 fields: bytes.iter().map(|n| Self::Int(i64::from(*n))).collect(),
                 shape: AggShape::Array,
+                held: HeldValue::default(),
             })),
             Value::FloatVec(xs) => Self::Agg(Box::new(AggKey {
                 rank: 0,
@@ -1183,19 +1224,23 @@ impl MapKey {
                     .map(|f| Self::Float(FloatBits(f.to_bits())))
                     .collect(),
                 shape: AggShape::Array,
+                held: HeldValue::default(),
             })),
             Value::CharVec(cs) => Self::Agg(Box::new(AggKey {
                 rank: 0,
                 name: intern_type_tag("[]"),
                 fields: cs.iter().map(|c| Self::Char(*c)).collect(),
                 shape: AggShape::Array,
+                held: HeldValue::default(),
             })),
             Value::BoolVec(bs) => Self::Agg(Box::new(AggKey {
                 rank: 0,
                 name: intern_type_tag("[]"),
                 fields: bs.iter().map(|b| Self::Bool(*b)).collect(),
                 shape: AggShape::Array,
+                held: HeldValue::default(),
             })),
+            Value::Struct(inner) if let Some(key) = Self::held_drop_key(v, &inner.name) => key,
             // A variant with named fields is held as a struct of the
             // variant's name, and orders by its rank as any variant does.
             Value::Struct(inner) => Self::Agg(Box::new(AggKey {
@@ -1207,12 +1252,14 @@ impl MapKey {
                     .map(|(_, fv)| Self::from_value(fv))
                     .collect(),
                 shape: AggShape::Struct(inner.fields.field_names()),
+                held: HeldValue::default(),
             })),
             Value::Variant(inner) => Self::Agg(Box::new(AggKey {
                 rank: crate::builtins::variant_rank_of(inner.name.as_str()).unwrap_or(0),
                 name: inner.name.clone(),
                 fields: inner.fields.iter().map(Self::from_value).collect(),
                 shape: AggShape::Variant,
+                held: HeldValue::default(),
             })),
             // A native enum hashes through its boxed shape so a user enum used
             // as a map key keeps working after Step 8 (VM-built enums are
@@ -1222,12 +1269,30 @@ impl MapKey {
         }
     }
 
+    /// The key of a value of a type with `impl Drop`: its fields, with the
+    /// value itself kept beside them, so the container holds one reference to
+    /// it and its `drop` runs when the container lets the key go. `None` for
+    /// any other value.
+    fn held_drop_key(v: &Value, name: &TypeTag) -> Option<Self> {
+        let record = drop_record_fields(v)?;
+        Some(Self::Agg(Box::new(AggKey {
+            rank: 0,
+            name: name.clone(),
+            fields: record.iter().map(Self::from_value).collect(),
+            shape: AggShape::Tuple,
+            held: HeldValue(Some(v.clone())),
+        })))
+    }
+
     /// The key a rendered copy stores for `value`: [`Self::from_value`],
     /// except that an unsigned integer anywhere inside stays
     /// [`Self::Uint`], so it reads back as the decimal its type spells.
     /// Only a renderer's private copy holds one.
     #[must_use]
     pub(crate) fn rendered(value: &Value) -> Self {
+        if drop_record_fields(value).is_some() {
+            return Self::from_value(value);
+        }
         match value {
             Value::Uint(n) => Self::Uint(*n),
             Value::Tuple(vals) => Self::Agg(Box::new(AggKey {
@@ -1235,12 +1300,14 @@ impl MapKey {
                 name: intern_type_tag(""),
                 fields: vals.iter().map(Self::rendered).collect(),
                 shape: AggShape::Tuple,
+                held: HeldValue::default(),
             })),
             Value::Array(vals) => Self::Agg(Box::new(AggKey {
                 rank: 0,
                 name: intern_type_tag("[]"),
                 fields: vals.iter().map(Self::rendered).collect(),
                 shape: AggShape::Array,
+                held: HeldValue::default(),
             })),
             Value::Struct(inner) => Self::Agg(Box::new(AggKey {
                 rank: crate::builtins::variant_rank_of(inner.name.as_str()).unwrap_or(0),
@@ -1251,12 +1318,14 @@ impl MapKey {
                     .map(|(_, field)| Self::rendered(field))
                     .collect(),
                 shape: AggShape::Struct(inner.fields.field_names()),
+                held: HeldValue::default(),
             })),
             Value::Variant(inner) => Self::Agg(Box::new(AggKey {
                 rank: crate::builtins::variant_rank_of(inner.name.as_str()).unwrap_or(0),
                 name: inner.name.clone(),
                 fields: inner.fields.iter().map(Self::rendered).collect(),
                 shape: AggShape::Variant,
+                held: HeldValue::default(),
             })),
             other => Self::from_value(other),
         }
@@ -1279,6 +1348,7 @@ impl MapKey {
             Self::Str(s) => Value::String(s.clone()),
             // An aggregate key retains the shape it was hashed from, so it
             // rebuilds as the value the program wrote.
+            Self::Agg(agg) if let Some(value) = &agg.held.0 => value.clone(),
             Self::Agg(agg) => {
                 let fields: Vec<Value> = agg.fields.iter().map(Self::to_value).collect();
                 match &agg.shape {
@@ -1769,6 +1839,20 @@ pub trait NativeDispatch {
         args: Vec<Value>,
         sink: Box<dyn FnOnce(RuntimeResult<Value>) + Send>,
     );
+    /// As [`Self::spawn_with_outcome`]; when the call faults, the hook
+    /// `recovery` names is called with its arguments followed by the fault's
+    /// message and call stack, and the sink gets the hook's outcome beside the
+    /// fault: `None` when the call succeeded or the implementor has no hooks.
+    fn spawn_with_recovery(
+        &mut self,
+        target: SpawnTarget,
+        args: Vec<Value>,
+        recovery: (Value, Vec<Value>),
+        sink: RecoverySink,
+    ) {
+        let _ = recovery;
+        self.spawn_with_outcome(target, args, Box::new(move |outcome| sink(outcome, None)));
+    }
     /// Runs `task` on a pool worker with a dispatch of its own, for a builtin
     /// that spreads its work over several workers. Answers whether the task
     /// was queued; an implementor with no pool answers `false`, and the
@@ -1793,6 +1877,11 @@ pub type NativeTask = Box<dyn FnOnce(&mut dyn NativeDispatch) + Send>;
 /// program did not start reaches a callback.
 pub type ForeignThreadRunner =
     Arc<dyn Fn(&Value, Vec<Value>) -> RuntimeResult<Value> + Send + Sync>;
+
+/// Receives a spawned call's outcome and, when a recovery hook ran after a
+/// fault, the hook's outcome beside it.
+pub(crate) type RecoverySink =
+    Box<dyn FnOnce(RuntimeResult<Value>, Option<RuntimeResult<Value>>) + Send>;
 
 /// What a spawned dispatch invokes.
 #[derive(Debug, Clone)]

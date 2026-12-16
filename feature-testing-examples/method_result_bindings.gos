@@ -1,0 +1,54 @@
+// A binding takes a method's result through `?`, `.unwrap()`, or `let .. else`.
+// When the method builds its answer, the binding owns it without a copy; when
+// the method answers part of its receiver, the binding still gets a value of
+// its own, so writing it never changes the receiver.
+
+struct Row {
+    vals: Vec<i64>
+    name: String
+}
+
+struct Rows {
+    list: Vec<Row>
+    at: i64 = 0
+}
+
+impl Rows {
+    fn next_built(&mut self) -> Result<Option<Row>, String> {
+        if self.at >= self.list.len() { return Ok(None) }
+        let r = self.list[self.at]
+        self.at += 1
+        Ok(Some(Row { vals: #[r.vals[0] * 10], name: f"built {r.name}" }))
+    }
+
+    fn first_part(&self) -> Option<Row> {
+        if self.list.len() == 0 { return None }
+        Some(self.list[0])
+    }
+
+    fn sum(&self) -> i64 {
+        let mut s = 0
+        for r in self.list { s += r.vals[0] }
+        s
+    }
+}
+
+fn walk(rows: &mut Rows) -> Result<i64, String> {
+    let mut total = 0
+    loop {
+        let Some(mut row) = rows.next_built()? else { break }
+        row.vals.push(1)
+        total += row.vals.len() + row.vals[0]
+    }
+    Ok(total)
+}
+
+fn main() {
+    let mut rows = Rows { list: #[Row { vals: #[1], name: "a" }, Row { vals: #[2], name: "b" }] }
+    println(f"walk {walk(&mut rows).unwrap_or(-1)}")
+    let mut part = rows.first_part().unwrap()
+    part.vals.push(99)
+    part.name = "changed"
+    println(f"part {part.vals} {part.name}")
+    println(f"rows {rows.list[0].vals} {rows.list[0].name} sum {rows.sum()}")
+}

@@ -448,7 +448,7 @@ fn send_head(
                 ::http::HeaderName::from_bytes(name.as_bytes()),
                 ::http::HeaderValue::from_str(value),
             ) {
-                h.insert(n, v);
+                h.append(n, v);
             }
         }
     }
@@ -1175,7 +1175,7 @@ where
                 ::http::HeaderName::from_bytes(name.as_bytes()),
                 ::http::HeaderValue::from_str(value),
             ) {
-                h.insert(n, v);
+                h.append(n, v);
             }
         }
     }

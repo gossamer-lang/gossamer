@@ -132,6 +132,11 @@ fn descriptor_into(
         }
         TyKind::DynError => Some(vec![gossamer_abi::DESC_ERROR]),
         TyKind::JsonValue => Some(vec![gossamer_abi::DESC_JSON]),
+        TyKind::Adt { .. } if tcx.frozen_payload(ty).is_some() => {
+            let mut out = vec![gossamer_abi::DESC_FROZEN];
+            out.extend(descriptor_into(tcx, tcx.frozen_payload(ty)?, fns, method)?);
+            Some(out)
+        }
         // A program's struct or enum renders through the formatter a bare
         // print of it calls, reached by index through the formatter table.
         _ => {

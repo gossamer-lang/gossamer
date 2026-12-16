@@ -561,7 +561,7 @@ impl Registration {
             return true;
         }
         if let Some(at) = deadline {
-            if Instant::now() >= at {
+            if crate::platform::is_past(at) {
                 return false;
             }
             deadline_slot.store(nanos_at(at), Ordering::Release);
@@ -583,7 +583,7 @@ impl Registration {
             deadline_slot.store(0, Ordering::Release);
             self.poller.armed_deadlines.fetch_sub(1, Ordering::AcqRel);
         }
-        deadline.is_none_or(|at| Instant::now() < at)
+        deadline.is_none_or(|at| !crate::platform::is_past(at))
     }
 }
 

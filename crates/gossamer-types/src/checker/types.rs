@@ -298,7 +298,7 @@ impl TypeChecker<'_> {
                     {
                         return ty;
                     }
-                    let substs = self.substs_from_ast(path);
+                    let substs = self.adt_substs_from_ast(def, path);
                     return self.tcx.intern(TyKind::Adt { def, substs });
                 }
                 // A `use` of this unit's own type keeps its `Import`
@@ -310,7 +310,7 @@ impl TypeChecker<'_> {
                             Some(
                                 gossamer_resolve::DefKind::Struct | gossamer_resolve::DefKind::Enum,
                             ) => {
-                                let substs = self.substs_from_ast(path);
+                                let substs = self.adt_substs_from_ast(def, path);
                                 return self.tcx.intern(TyKind::Adt { def, substs });
                             }
                             Some(gossamer_resolve::DefKind::TypeAlias) => {
@@ -719,7 +719,7 @@ impl TypeChecker<'_> {
         if self.resolutions.get(node).is_none()
             && let Some(def) = self.adt_def_by_name.get(tail).copied()
         {
-            let substs = self.substs_from_ast(path);
+            let substs = self.adt_substs_from_ast(def, path);
             return self.tcx.intern(TyKind::Adt { def, substs });
         }
         // Every other opaque runtime handle, named where no constructor
@@ -824,6 +824,10 @@ impl TypeChecker<'_> {
         if name == "sync::MutexCell" {
             let guarded = self.substs_from_ast(path).types().first().copied();
             return self.mutex_cell_ty(guarded);
+        }
+        if name == "sync::RwLock" {
+            let guarded = self.substs_from_ast(path).types().first().copied();
+            return self.rwlock_ty(guarded);
         }
         self.stdlib_handle_ty(offset, name)
     }
@@ -930,6 +934,9 @@ impl TypeChecker<'_> {
             .cloned()
         {
             return self.type_from_ast(&bound_ty);
+        }
+        if is_self && let Some(ast_ty) = self.current_impl_assoc.ty(name).cloned() {
+            return self.type_from_ast(&ast_ty);
         }
         let concrete_base = if is_self {
             self.current_self_ty_name.clone()
@@ -1043,6 +1050,9 @@ impl TypeChecker<'_> {
         let name = path.segments.last()?.name.name.clone();
         let is_param = self.current_generic_scope.contains_key(&base);
         let is_self = base == "Self";
+        if is_self && let Some(ast_ty) = self.current_impl_assoc.const_ty(&name).cloned() {
+            return Some(self.type_from_ast(&ast_ty));
+        }
         let concrete_base = if is_self {
             self.current_self_ty_name.clone()
         } else if is_param {
@@ -1088,6 +1098,26 @@ impl TypeChecker<'_> {
                 Some(self.tcx.error_ty())
             }
             gossamer_ast::AssocResolution::Unknown => None,
+        }
+    }
+
+    /// The arguments a path to the struct or enum `def` gives it: the ones
+    /// written, or the declared defaults when none are written.
+    fn adt_substs_from_ast(
+        &mut self,
+        def: gossamer_resolve::DefId,
+        path: &TypePath,
+    ) -> crate::Substs {
+        let written = path
+            .segments
+            .iter()
+            .any(|segment| !segment.generics.is_empty());
+        match self.type_param_defaults.get(&def).cloned() {
+            Some(defaults) if !written => {
+                let tys: Vec<Ty> = defaults.iter().map(|ty| self.type_from_ast(ty)).collect();
+                crate::Substs::from_types(tys)
+            }
+            _ => self.substs_from_ast(path),
         }
     }
 
@@ -1942,10 +1972,16 @@ impl TypeChecker<'_> {
         };
         let last = path.segments.last()?.name.name.as_str();
         let args: Vec<Ty> = substs.types();
+        // Through a `&mut` scrutinee a carrier's payload binds as a user
+        // enum's does: a scalar as a copy, anything else as a `&mut`.
+        let through = |this: &mut Self, payload: Ty| match ref_mutability {
+            Some(mutability) => this.reference_binding_ty(payload, mutability),
+            None => payload,
+        };
         match (last, args.as_slice()) {
-            ("Some", [t]) => Some(vec![*t]),
-            ("Ok", [t, _]) => Some(vec![*t]),
-            ("Err", [_, e]) => Some(vec![*e]),
+            ("Some", [t]) => Some(vec![through(self, *t)]),
+            ("Ok", [t, _]) => Some(vec![through(self, *t)]),
+            ("Err", [_, e]) => Some(vec![through(self, *e)]),
             _ => {
                 // User enums: bind the declared tuple-variant payload
                 // types, keyed by the scrutinee's own resolved enum name

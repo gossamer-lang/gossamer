@@ -38,6 +38,20 @@ impl Expr {
                 && path.segments[0].name.name == "_")
     }
 
+    /// Whether this expression is the path of `json::set`, written as
+    /// `json::set`, `encoding::json::set`, or `std::encoding::json::set`.
+    #[must_use]
+    pub fn is_json_set_callee(&self) -> bool {
+        let ExprKind::Path(path) = &self.kind else {
+            return false;
+        };
+        let names: Vec<&str> = path.segments.iter().map(|s| s.name.name.as_str()).collect();
+        matches!(
+            names.as_slice(),
+            ["json", "set"] | ["encoding", "json", "set"] | ["std", "encoding", "json", "set"]
+        )
+    }
+
     /// Whether this expression names a place an assignment can write
     /// through: a binding or item path, a field, an index, or a
     /// dereference. Every other expression answers a temporary.

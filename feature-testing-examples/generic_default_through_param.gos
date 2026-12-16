@@ -1,0 +1,36 @@
+// `T::default()` in a generic function reaches the `Default` of the type each
+// call names: a derived one, a written one, and one a field default implies.
+
+#[derive(Default)]
+struct Counter {
+    hits: i64
+    label: String
+}
+
+struct Seeded {
+    seed: i64
+}
+
+impl Default for Seeded {
+    fn default() -> Seeded { Seeded { seed: 42 } }
+}
+
+struct Limits {
+    low: i64 = 1
+    high: i64 = 9
+}
+
+fn fresh<T: Default>() -> T { T::default() }
+
+fn fresh_pair<A: Default, B: Default>() -> (A, B) { (A::default(), B::default()) }
+
+fn main() {
+    let c = fresh::<Counter>()
+    println(f"{c.hits} [{c.label}]")
+    let s: Seeded = fresh()
+    println(f"{s.seed}")
+    let l = fresh::<Limits>()
+    println(f"{l.low} {l.high}")
+    let a, b = fresh_pair::<Seeded, Counter>()
+    println(f"{a.seed} {b.hits}")
+}

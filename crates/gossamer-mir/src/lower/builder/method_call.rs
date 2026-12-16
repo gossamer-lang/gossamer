@@ -222,6 +222,35 @@ impl<'a> Builder<'a> {
             self.emit_static_store(sref, Operand::Copy(Place::local(held)), span);
             return result;
         }
+        // A call that writes a field of a value kept as a runtime handle
+        // (`req.headers.push(h)` on an `http::Request`) works on the field's
+        // value, which is then set back on the handle, as `req.headers = v`
+        // sets it.
+        if gossamer_types::is_mutating_method_name(method.name.as_str())
+            && let HirExprKind::Field {
+                receiver: base,
+                name: field,
+            } = &receiver.kind
+            && let Some((setter, code)) = self.std_handle_field_setter(base.ty, &field.name)
+        {
+            let held = self.lower_expr(receiver)?;
+            let name = format!("__handle_field_{}", receiver.id.0);
+            self.push_scope();
+            self.bind_local(&name, held);
+            let path = HirExpr {
+                id: receiver.id,
+                span: receiver.span,
+                ty: receiver.ty,
+                kind: HirExprKind::Path {
+                    segments: vec![Ident::new(name)],
+                    def: None,
+                },
+            };
+            let result = self.lower_method_call(&path, method, args, ty, span, owner);
+            self.lower_std_handle_field_store(base, setter, code, &path, span);
+            self.pop_scope();
+            return result;
+        }
         // A `&mut <scalar / String>` reference is the address of the
         // caller's slot, so a method on it dispatches on the value the slot
         // holds, exactly as `(*x).m()` does. The rebinding string methods
@@ -743,6 +772,19 @@ impl<'a> Builder<'a> {
             ));
         }
 
+        if method.name.as_str() == "ok_or"
+            && args.len() == 1
+            && matches!(receiver_kind_flat, TyKind::Adt { .. })
+            && self.is_option_adt(receiver_ty)
+            && let Some(err_ty) = self.ok_or_wide_error(ty)
+        {
+            let recv = self.lower_expr(receiver)?;
+            let err = crate::lower::builder::intrinsic::CarrierFallback::Value(
+                self.lower_expr(&args[0])?,
+            );
+            return Some(self.lower_ok_or_inline(recv, err, err_ty, receiver_ty, ty, span));
+        }
+
         // `a.or(b)` on an `Option` receiver answers `a` when it holds a value
         // and `b` otherwise. The generic table has no row for it, so route it
         // to the intrinsic the `option::or` free form takes, whose arguments
@@ -833,7 +875,7 @@ impl<'a> Builder<'a> {
         // address of the actual place. Lowering `items[index]` as an ordinary
         // expression creates a value copy, so mutations would disappear and
         // native calls could use the wrong ABI.
-        let user_receiver_ref_ty = owner
+        let declared_receiver = owner
             .map(|owner| owner.name.clone())
             .or_else(|| self.struct_name_of(receiver_ty))
             // An enum is not in the struct index, so its impl is reached
@@ -847,7 +889,8 @@ impl<'a> Builder<'a> {
                 self.impl_method_receivers
                     .get(&format!("{name}::{}", method.name))
                     .copied()
-            })
+            });
+        let user_receiver_ref_ty = declared_receiver
             .filter(|declared| matches!(self.tcx.kind_of(*declared), TyKind::Ref { .. }))
             // A shared receiver is borrowed only where the value and the
             // address differ, which is a scalar. Everything else - an enum, a
@@ -956,7 +999,7 @@ impl<'a> Builder<'a> {
                     && (matches!(
                         self.tcx.kind_of(receiver_inner),
                         TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
-                    ) || self.tcx.is_payload_enum(receiver_inner))
+                    ) || self.tcx.mut_ref_names_variable(receiver_inner))
                 {
                     self.mut_receiver_reloads
                         .insert(receiver_ref, receiver_place.local);
@@ -972,7 +1015,36 @@ impl<'a> Builder<'a> {
                 receiver_ref
             }
         } else {
-            self.lower_expr(receiver)?
+            let local = self.lower_expr(receiver)?;
+            // A method taking `self` by value reads the value a `&mut` of a
+            // slot-addressed type (a payload enum, a scalar) names, not the
+            // slot's address.
+            match self.tcx.kind_of(self.locals[local.0 as usize].ty) {
+                TyKind::Ref {
+                    mutability: gossamer_types::Mutbl::Mut,
+                    inner,
+                } if declared_receiver.is_some_and(|declared| {
+                    !matches!(self.tcx.kind_of(declared), TyKind::Ref { .. })
+                }) && (self.tcx.mut_ref_names_variable(*inner)
+                    || matches!(
+                        self.tcx.kind_of(*inner),
+                        TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
+                    )) =>
+                {
+                    let inner = *inner;
+                    let value = self.fresh(inner);
+                    self.emit_assign(
+                        Place::local(value),
+                        Rvalue::Use(Operand::Copy(Place {
+                            local,
+                            projection: vec![crate::ir::Projection::Deref],
+                        })),
+                        span,
+                    );
+                    value
+                }
+                _ => local,
+            }
         };
         // `contains` / `index_of` / `count_of` over an element type the
         // flat-slot search shims cannot compare: scan with the language's own

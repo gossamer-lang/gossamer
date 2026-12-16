@@ -4,5 +4,6 @@
 //! (`gossamer_runtime::templates`), which every tier renders through, can
 //! use it without a dependency cycle through `gossamer-std`.
 
+mod action;
 pub mod html;
 pub mod text;

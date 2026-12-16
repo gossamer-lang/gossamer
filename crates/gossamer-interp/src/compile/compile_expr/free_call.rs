@@ -9,6 +9,14 @@ impl<'tcx> FnBuilder<'tcx> {
         args: &[HirExpr],
         result_ty: Ty,
     ) -> RuntimeResult<Reg> {
+        // The release of a binding its block or arm answers: the register
+        // holds the answered value, so it stays as it is.
+        if let HirExprKind::Path { segments, .. } = &callee.kind
+            && let [only] = segments.as_slice()
+            && only.name == "__gos_release_answered"
+        {
+            return Ok(self.load_unit());
+        }
         // A scope-bound binding's release empties its register, which gives
         // back the binding's share there, as the compiled tiers do.
         if let HirExprKind::Path { segments, .. } = &callee.kind
@@ -55,6 +63,7 @@ impl<'tcx> FnBuilder<'tcx> {
             let index = self.compile_expr(&args[1])?;
             if method.name == "insert" {
                 let value = self.compile_expr(&args[2])?;
+                let value = self.stored_value_reg(&args[2], value);
                 let dst = self.alloc_reg();
                 self.emit(Op::VecInsert {
                     dst,
@@ -1025,9 +1034,13 @@ impl<'tcx> FnBuilder<'tcx> {
             return Ok(None);
         }
 
+        let owner = self.tcx.def_name(*def).unwrap_or_default().to_string();
         let name_idx = self.const_idx(
-            ConstKey::Variant(variant.name.clone()),
-            Value::variant(variant.name.as_str(), Vec::new()),
+            ConstKey::Variant(format!("{owner}::{}", variant.name)),
+            Value::variant_with_tag(
+                crate::value::intern_owned_variant_tag(&owner, &variant.name),
+                Vec::new(),
+            ),
         );
         let first = self.compile_expr(&args[0])?;
         let take_first = matches!(args[0].kind, HirExprKind::Call { .. })

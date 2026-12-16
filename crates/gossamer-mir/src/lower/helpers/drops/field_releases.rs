@@ -155,6 +155,33 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
             walk_meta(body.locals[i].ty).map(|sym| (Local(u32::try_from(i).unwrap_or(0)), sym))
         })
         .collect();
+    // A by-value parameter whose counted-blob fields the body writes
+    // (`st.user = user`) owns those fields from entry to return, as a written
+    // aggregate parameter owns its other counted fields: the frame's copy of
+    // the parameter shares the caller's children, so it takes a share of each
+    // at entry and gives the current ones back at every return. A store then
+    // releases a child the frame holds, never one only the caller does.
+    let written_guarded_params: Vec<(Local, String)> = (1..=arity.min(n_locals.saturating_sub(1)))
+        .filter(|&i| {
+            !body.locals[i].region
+                && !matches!(
+                    tcx.kind_of(body.locals[i].ty),
+                    gossamer_types::TyKind::Ref { .. }
+                )
+                && body.blocks.iter().flat_map(|b| &b.stmts).any(|stmt| {
+                    matches!(&stmt.kind, StatementKind::Assign { place, .. }
+                        if place.local.0 as usize == i
+                            && !place.projection.is_empty()
+                            && place
+                                .projection
+                                .iter()
+                                .all(|p| matches!(p, crate::ir::Projection::Field(_))))
+                })
+        })
+        .filter_map(|i| {
+            walk_meta(body.locals[i].ty).map(|sym| (Local(u32::try_from(i).unwrap_or(0)), sym))
+        })
+        .collect();
     // The return slot participates in retains only: a return-copy mints
     // the caller's share (released by the caller), but the slot itself
     // is never released here.
@@ -535,14 +562,13 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
             Some(crate::ir::Projection::Deref) => &place.projection[1..],
             _ => &place.projection[..],
         };
-        if steps.is_empty()
-            || !steps.iter().all(|p| {
-                matches!(
-                    p,
-                    crate::ir::Projection::Field(_) | crate::ir::Projection::Index(_)
-                )
-            })
-        {
+        // With no steps left, `*p = value` replaces the whole aggregate.
+        if !steps.iter().all(|p| {
+            matches!(
+                p,
+                crate::ir::Projection::Field(_) | crate::ir::Projection::Index(_)
+            )
+        }) {
             return None;
         }
         let slot_ty = projected_field_ty(body.locals[i].ty, steps)?;
@@ -765,17 +791,33 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
         // the return sweep. `xs[i] = v` also drops what the element held.
         // A by-value parameter is lent, so the caller keeps its share and the
         // container takes one of its own exactly as from a local.
-        // A push onto a vector whose slot layout owns the carrier's payload
-        // takes the vector's share itself.
+        // A push onto, or an insert into, a vector whose slot layout owns the
+        // carrier's payload takes the vector's share itself.
         let push_takes_share = |name: &str, args: &[Operand]| {
-            is_element_push(name)
-                && name.starts_with("gos_rt_vec_push")
-                && matches!(args.first(), Some(Operand::Copy(recv))
-                    if recv.projection.is_empty()
-                        && (recv.local.0 as usize) < n_locals
-                        && matches!(tcx.kind_of(body.locals[recv.local.0 as usize].ty),
-                            gossamer_types::TyKind::Vec(elem)
-                                if super::slots::owned_slot_children(tcx, *elem).is_some()))
+            let Some(Operand::Copy(recv)) = args.first() else {
+                return false;
+            };
+            if !recv.projection.is_empty() || (recv.local.0 as usize) >= n_locals {
+                return false;
+            }
+            let store = super::pointee_of(tcx, body.locals[recv.local.0 as usize].ty);
+            let elem = match tcx.kind_of(store) {
+                gossamer_types::TyKind::Vec(elem)
+                    if is_element_push(name) && name.starts_with("gos_rt_vec_push")
+                        || name.starts_with("gos_rt_vec_insert") =>
+                {
+                    Some(*elem)
+                }
+                gossamer_types::TyKind::Adt { substs, .. }
+                    if name.starts_with("gos_rt_deque_push")
+                        && super::slots::handle_container(tcx, store)
+                            == Some(HandleContainer::Deque) =>
+                {
+                    substs.types().first().copied()
+                }
+                _ => None,
+            };
+            elem.is_some_and(|elem| super::slots::owned_slot_children(tcx, elem).is_some())
         };
         // A map whose values are blobs, or a channel, stores a boxed copy of
         // the carrier, and the box takes its own share of the payload.
@@ -787,7 +829,7 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
                     if recv.projection.is_empty()
                         && (recv.local.0 as usize) < n_locals
                         && matches!(
-                            tcx.kind_of(body.locals[recv.local.0 as usize].ty),
+                            tcx.kind_of(pointee_of(tcx, body.locals[recv.local.0 as usize].ty)),
                             gossamer_types::TyKind::HashMap { value, .. }
                                 if super::slots::map_value_owner_marker(tcx, *value)
                                     == Some("gos_rt_map_set_blob_values")
@@ -802,12 +844,16 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
             && !push_takes_share(name, args)
             && !boxes_its_values(name, args)
         {
-            for arg in args.iter().skip(1) {
+            for arg in args.iter().skip(first_consumed_arg(name)) {
                 let Operand::Copy(p) = arg else { continue };
-                let lent_param = (1..=arity).contains(&(p.local.0 as usize))
-                    && (p.local.0 as usize) < n_locals
-                    && is_guarded_option(body.locals[p.local.0 as usize].ty);
-                if !p.projection.is_empty() || !(option_holder(p.local) || lent_param) {
+                // A parameter, or an element read from another vector, still
+                // belongs to its owner, so the stored copy needs a reference.
+                let borrowed = (p.local.0 as usize) < n_locals
+                    && !body.locals[p.local.0 as usize].region
+                    && is_guarded_option(body.locals[p.local.0 as usize].ty)
+                    && ((1..=arity).contains(&(p.local.0 as usize))
+                        || reads_borrowed_element(body, p.local));
+                if !p.projection.is_empty() || !(option_holder(p.local) || borrowed) {
                     continue;
                 }
                 if name.starts_with("gos_rt_vec_set")
@@ -946,9 +992,11 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
         // A combinator that answers its receiver's `Ok` / `Some` payload as it
         // is leaves that one blob named by two holders, each of which gives a
         // share back at its death, so the second holder takes a share of its
-        // own. When the answer can instead be a payload a closure built, the
-        // share is taken on the receiver before the call, where it names the
-        // receiver's payload only.
+        // own. A receiver lent from a place this frame does not own (a field
+        // read through a `Frozen`) gives nothing back, and the answer still
+        // does, so it takes the same share. When the answer can instead be a
+        // payload a closure built, the share is taken on the receiver before
+        // the call, where it names the receiver's payload only.
         if let Terminator::Call {
             callee: Operand::Const(ConstValue::Str(name)),
             args,
@@ -964,6 +1012,7 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
                     if carrier.projection.is_empty()
                         && (carrier.local.0 as usize) < n_locals
                         && (option_holder(carrier.local)
+                            || lent[carrier.local.0 as usize]
                             || ((1..=arity).contains(&(carrier.local.0 as usize))
                                 && is_guarded_option(body.locals[carrier.local.0 as usize].ty))))
             })
@@ -991,7 +1040,7 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
             }
         }
         if matches!(block.terminator, Terminator::Return) {
-            for (l, sym) in &guarded_locals {
+            for (l, sym) in guarded_locals.iter().chain(written_guarded_params.iter()) {
                 gaps[bi][len].push(call_stmt(
                     "gos_rt_aggr_release_children",
                     walk_args(*l, sym),
@@ -1012,6 +1061,21 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
         }
     }
 
+    if let Some(entry) = gaps.first_mut().and_then(|block| block.first_mut()) {
+        let span = body
+            .blocks
+            .first()
+            .map_or_else(Default::default, |b| b.span);
+        for (l, sym) in &written_guarded_params {
+            entry.push(call_stmt(
+                "gos_rt_aggr_retain_children",
+                walk_args(*l, sym),
+                span,
+                &mut next_unit,
+                &mut extra_locals,
+            ));
+        }
+    }
     if extra_locals == 0 && guarded_locals.is_empty() && option_holders.is_empty() {
         return;
     }
@@ -1078,4 +1142,26 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
         }
         body.blocks[bi].stmts = new_stmts;
     }
+}
+
+/// Whether `local` is only set by calls that return an element a container
+/// still owns.
+fn reads_borrowed_element(body: &Body, local: Local) -> bool {
+    let mut definitions = body
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.terminator {
+            Terminator::Call {
+                callee,
+                destination,
+                ..
+            } if destination.local == local && destination.projection.is_empty() => Some(callee),
+            _ => None,
+        })
+        .peekable();
+    definitions.peek().is_some()
+        && definitions.all(|callee| {
+            matches!(callee, Operand::Const(ConstValue::Str(name))
+                if super::answers_borrowed_element(name))
+        })
 }

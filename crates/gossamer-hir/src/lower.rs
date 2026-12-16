@@ -60,6 +60,7 @@ pub fn lower_source_file(
         entry_arg_targets: std::collections::HashMap::new(),
         entry_arg_values: std::collections::HashMap::new(),
         current_fn_ret_ty: None,
+        discarded_value: None,
         current_generic_names: Vec::new(),
         import_targets: collect_import_targets(&source.uses),
         ctor_arity: collect_ctor_arities(&source.items),
@@ -796,10 +797,12 @@ mod int_conversion;
 mod items;
 mod literals;
 pub use literals::is_map_literal_block;
+mod json_set;
 mod map_index;
 mod mutex_cell;
 mod mutex_guard;
 mod patterns;
+mod rwlock;
 mod simd;
 mod template_render;
 mod testing_checks;
@@ -830,6 +833,9 @@ struct Lowerer<'a> {
     /// `?` propagation works across different error types - the
     /// SPEC §4.5 `E: Into<E2>` semantic.
     current_fn_ret_ty: Option<gossamer_types::Ty>,
+    /// The expression whose value the statement being lowered discards, so a
+    /// lowering that would keep a share only for that value need not.
+    discarded_value: Option<NodeId>,
     /// The generic parameter names of the function being lowered, at the
     /// positions the checker numbers them (an impl's first, a lifetime taking a
     /// position with an empty name), so a `ParamIdx` names its parameter.
@@ -1403,6 +1409,12 @@ impl Lowerer<'_> {
         if let Some(shared) = self.lower_mutex_cell_payload(expr) {
             return shared;
         }
+        if let Some(locked) = self.lower_rwlock_payload(expr) {
+            return locked;
+        }
+        if let Some(written) = self.lower_json_set_through_ref(expr) {
+            return written;
+        }
         let lowered = self.lower_expr_plain(expr);
         if matches!(
             expr.kind,
@@ -1517,6 +1529,46 @@ impl Lowerer<'_> {
         }
     }
 
+    /// `server.on_panic(f)` on an `http::Server`, as the injected wrapper's
+    /// call: the wrapper builds the `http::Panic` value `f` reads from the two
+    /// strings the runtime hands over.
+    fn lower_on_panic(
+        &mut self,
+        receiver: &AstExpr,
+        name: &Ident,
+        args: &[AstExpr],
+        span: Span,
+    ) -> Option<HirExprKind> {
+        let [hook] = args else {
+            return None;
+        };
+        if name.name != "on_panic" {
+            return None;
+        }
+        let receiver_ty = self.ty_of(receiver.id);
+        if !matches!(
+            self.tcx.kind_of(receiver_ty),
+            gossamer_types::TyKind::Adt { def, .. }
+                if self.tcx.def_name(*def) == Some("http::Server")
+        ) {
+            return None;
+        }
+        let mut callee = self.conv_path_of(&["__gos_http_server_on_panic"], span);
+        // The wrapper's own definition, so a named fn passed as the hook is
+        // made the `Fn` value its parameter declares.
+        if let HirExprKind::Path { def, .. } = &mut callee.kind {
+            *def = self
+                .resolutions
+                .paths()
+                .find(|(_, path)| path == &["__gos_http_server_on_panic"])
+                .map(|(found, _)| found);
+        }
+        Some(HirExprKind::Call {
+            callee: Box::new(callee),
+            args: vec![self.lower_expr(receiver), self.lower_expr(hook)],
+        })
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "single dispatch match over every AST expression kind; splitting it would scatter the one-to-one HIR mapping"
@@ -1582,6 +1634,9 @@ impl Lowerer<'_> {
                     .or_else(|| self.desugar_int_min_max(expr))
                 {
                     return desugared.kind;
+                }
+                if let Some(call) = self.lower_on_panic(receiver, name, args, expr.span) {
+                    return call;
                 }
                 // `it.join(sep)` on an iterator joins what it yields: the
                 // elements are collected first, and a sequence joins them.
@@ -1851,21 +1906,35 @@ impl Lowerer<'_> {
             AstExprKind::Cast {
                 value, ty: ast_ty, ..
             } => self.lower_cast(expr, value, ast_ty.id),
+            // A branch of an `if` or `match` whose value nothing reads is
+            // itself unread.
             AstExprKind::If {
                 condition,
                 then_branch,
                 else_branch,
-            } => HirExprKind::If {
-                condition: Box::new(self.lower_expr(condition)),
-                then_branch: Box::new(self.lower_expr(then_branch)),
-                else_branch: else_branch.as_ref().map(|e| Box::new(self.lower_expr(e))),
-            },
-            AstExprKind::Match { scrutinee, arms } => HirExprKind::Match {
-                scrutinee: Box::new(self.lower_expr(scrutinee)),
-                arms: arms.iter().map(|arm| self.lower_match_arm(arm)).collect(),
-            },
+            } => {
+                let discarded = self.discarded_value == Some(expr.id);
+                let condition = Box::new(self.lower_expr(condition));
+                HirExprKind::If {
+                    condition,
+                    then_branch: Box::new(self.lower_branch(then_branch, discarded)),
+                    else_branch: else_branch
+                        .as_ref()
+                        .map(|e| Box::new(self.lower_branch(e, discarded))),
+                }
+            }
+            AstExprKind::Match { scrutinee, arms } => {
+                let discarded = self.discarded_value == Some(expr.id);
+                HirExprKind::Match {
+                    scrutinee: Box::new(self.lower_expr(scrutinee)),
+                    arms: arms
+                        .iter()
+                        .map(|arm| self.lower_match_arm(arm, discarded))
+                        .collect(),
+                }
+            }
             AstExprKind::Loop { body, label } => HirExprKind::Loop {
-                body: Box::new(self.lower_expr(body)),
+                body: Box::new(self.lower_discarded(body)),
                 label: label.as_ref().map(|l| l.name.clone()),
             },
             AstExprKind::While {
@@ -1874,7 +1943,7 @@ impl Lowerer<'_> {
                 label,
             } => HirExprKind::While {
                 condition: Box::new(self.lower_expr(condition)),
-                body: Box::new(self.lower_expr(body)),
+                body: Box::new(self.lower_discarded(body)),
                 label: label.as_ref().map(|l| l.name.clone()),
             },
             AstExprKind::For {
@@ -1890,13 +1959,21 @@ impl Lowerer<'_> {
                 expr.span,
             ),
             AstExprKind::Block(block) | AstExprKind::Unsafe(block) => {
-                HirExprKind::Block(self.lower_block(block, expr.span))
+                let discarded = self.discarded_value == Some(expr.id);
+                HirExprKind::Block(self.lower_block_valued(block, expr.span, !discarded))
             }
-            AstExprKind::Closure { params, ret, body } => HirExprKind::Closure {
-                params: self.lower_closure_params(params),
-                ret: ret.as_ref().map(|ty| self.ty_of(ty.id)),
-                body: Box::new(self.lower_expr(body)),
-            },
+            AstExprKind::Closure { params, ret, body } => {
+                let params = self.lower_closure_params(params);
+                let ret = ret.as_ref().map(|ty| self.ty_of(ty.id));
+                // A `?` or `return` in the body leaves the closure, so the
+                // closure's own result type is what they convert to.
+                let closure_ty = self.ty_of(expr.id);
+                let own_ret = ret.or_else(|| self.fn_output(closure_ty));
+                let saved_ret = std::mem::replace(&mut self.current_fn_ret_ty, own_ret);
+                let body = Box::new(self.lower_expr(body));
+                self.current_fn_ret_ty = saved_ret;
+                HirExprKind::Closure { params, ret, body }
+            }
             AstExprKind::Return(value) => {
                 HirExprKind::Return(value.as_ref().map(|v| Box::new(self.lower_expr(v))))
             }
@@ -2139,6 +2216,16 @@ impl Lowerer<'_> {
     /// `break` or `continue` targeting an outer loop - keeps the closure it
     /// was written against, since those target the closure rather than the
     /// enclosing function.
+    /// The result type of a callable of type `ty`.
+    fn fn_output(&self, ty: gossamer_types::Ty) -> Option<gossamer_types::Ty> {
+        match self.tcx.kind_of(ty) {
+            gossamer_types::TyKind::FnPtr(sig) | gossamer_types::TyKind::FnTrait(sig) => {
+                Some(sig.output)
+            }
+            _ => None,
+        }
+    }
+
     fn lower_closure_pipe_step(
         &mut self,
         param: &AstClosureParam,
@@ -2152,7 +2239,14 @@ impl Lowerer<'_> {
             None => self.ty_of(param.pattern.id),
         };
         let pattern = self.lower_pat_with_ty(&param.pattern, ty);
+        // A `return` in the body keeps it a closure of its own (see
+        // `inline_safe`), so a `?` there converts to the closure's result.
+        let declared_ret = ret.map(|ty| self.ty_of(ty.id));
+        let closure_ty = self.ty_of(rhs.id);
+        let own_ret = declared_ret.or_else(|| self.fn_output(closure_ty));
+        let saved_ret = std::mem::replace(&mut self.current_fn_ret_ty, own_ret);
         let lowered_body = self.lower_expr(body);
+        self.current_fn_ret_ty = saved_ret;
         if !matches!(pattern.kind, HirPatKind::Binding { .. })
             || !crate::fuse::inline_safe(&lowered_body, 0)
         {
@@ -2575,11 +2669,21 @@ impl Lowerer<'_> {
         }
     }
 
-    fn lower_match_arm(&mut self, arm: &MatchArm) -> HirMatchArm {
+    fn lower_match_arm(&mut self, arm: &MatchArm, discarded: bool) -> HirMatchArm {
         HirMatchArm {
             pattern: self.lower_pat(&arm.pattern),
             guard: arm.guard.as_ref().map(|g| self.lower_expr(g)),
-            body: self.lower_expr(&arm.body),
+            body: self.lower_branch(&arm.body, discarded),
+        }
+    }
+
+    /// Lowers a branch of an `if` or `match`, as an unread value when the
+    /// whole expression is unread.
+    fn lower_branch(&mut self, branch: &AstExpr, discarded: bool) -> HirExpr {
+        if discarded {
+            self.lower_discarded(branch)
+        } else {
+            self.lower_expr(branch)
         }
     }
 
@@ -3123,6 +3227,7 @@ impl Lowerer<'_> {
         // name.
         if !anchored
             && !qualified_spelling
+            && !through_alias
             && segments.len() > 1
             && let Some(full) = self.imported_std_module_path(node, &segments)
         {
@@ -3132,8 +3237,10 @@ impl Lowerer<'_> {
         // registered under the dependency module's real name, so the
         // head is respelled before any name-keyed dispatch sees it. An
         // anchored path already spells its module from the unit root, so
-        // its head is that module, not a name an import bound.
+        // its head is that module, not a name an import bound, and so does a
+        // path respelled through an alias.
         if !anchored
+            && !through_alias
             && segments.len() > 1
             && let Some(real) = self
                 .resolutions
@@ -3184,6 +3291,20 @@ impl Lowerer<'_> {
     }
 
     fn lower_block(&mut self, block: &AstBlock, span: Span) -> HirBlock {
+        self.lower_block_valued(block, span, true)
+    }
+
+    /// Lowers `expr`, whose value nothing reads: a statement, or a loop's body.
+    pub(super) fn lower_discarded(&mut self, expr: &AstExpr) -> HirExpr {
+        let outer = self.discarded_value.replace(expr.id);
+        let lowered = self.lower_expr(expr);
+        self.discarded_value = outer;
+        lowered
+    }
+
+    /// Lowers `block`; `valued` says whether anything reads the value of its
+    /// tail.
+    fn lower_block_valued(&mut self, block: &AstBlock, span: Span, valued: bool) -> HirBlock {
         let mut stmts = Vec::new();
         for stmt in &block.stmts {
             if let Some(guard) = self.lower_guard_let(stmt) {
@@ -3206,7 +3327,13 @@ impl Lowerer<'_> {
             } else {
                 None
             };
-            Box::new(lowered.unwrap_or_else(|| self.lower_expr(tail)))
+            Box::new(lowered.unwrap_or_else(|| {
+                if valued {
+                    self.lower_expr(tail)
+                } else {
+                    self.lower_discarded(tail)
+                }
+            }))
         });
         let ty = match tail.as_ref() {
             Some(expr) => expr.ty,
@@ -3258,6 +3385,21 @@ impl Lowerer<'_> {
 
     fn lower_stmt(&mut self, stmt: &AstStmt) -> HirStmt {
         let kind = match &stmt.kind {
+            AstStmtKind::Let {
+                pattern,
+                ty: None,
+                init: Some(init),
+            } if matches!(pattern.kind, gossamer_ast::PatternKind::Wildcard)
+                && self.is_locked_store_call(init) =>
+            {
+                self.discarded_value = Some(init.id);
+                let expr = self.lower_expr(init);
+                self.discarded_value = None;
+                HirStmtKind::Expr {
+                    expr,
+                    has_semi: true,
+                }
+            }
             AstStmtKind::Let { pattern, ty, init } => {
                 let declared_ty = match ty.as_ref() {
                     Some(ast_ty) => self.ty_of(ast_ty.id),
@@ -3292,11 +3434,14 @@ impl Lowerer<'_> {
                 }
             }
             AstStmtKind::Expr { expr, has_semi } => {
+                // Only a block's tail is its value, so a statement's is never read.
+                self.discarded_value = Some(expr.id);
                 let expr = self
                     .desugar_or_insert_mutation(expr)
                     .or_else(|| self.desugar_map_index_mutation(expr))
                     .or_else(|| self.desugar_counter_insert(expr))
                     .unwrap_or_else(|| self.lower_expr(expr));
+                self.discarded_value = None;
                 HirStmtKind::Expr {
                     expr,
                     has_semi: *has_semi,
@@ -3487,10 +3632,18 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Whether `ty` is a map, through references and a `Frozen` share, which
+    /// `m[k]` reads like the map it holds.
     fn is_map_ty(&self, ty: gossamer_types::Ty) -> bool {
         let mut ty = ty;
-        while let gossamer_types::TyKind::Ref { inner, .. } = self.tcx.kind_of(ty) {
-            ty = *inner;
+        loop {
+            if let gossamer_types::TyKind::Ref { inner, .. } = self.tcx.kind_of(ty) {
+                ty = *inner;
+            } else if let Some(payload) = self.tcx.frozen_payload(ty) {
+                ty = payload;
+            } else {
+                break;
+            }
         }
         matches!(self.tcx.kind_of(ty), gossamer_types::TyKind::HashMap { .. })
     }

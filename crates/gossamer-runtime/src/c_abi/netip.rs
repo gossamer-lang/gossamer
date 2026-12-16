@@ -115,6 +115,30 @@ pub unsafe extern "C" fn gos_rt_netip_normalize(s: *const c_char) -> *mut c_char
     })
 }
 
+/// `netip::normalize(s) -> Result<String, errors::Error>`: the canonical form
+/// of an IP address, or an error naming the text that is not one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_netip_normalize_result(s: *const c_char) -> i128 {
+    ffi_entry!({
+        // SAFETY: `s` is this shim's argument, as `netip_parse_ip` requires (C-ABI contract).
+        if let Some(ip) = unsafe { netip_parse_ip(s) } {
+            let text = alloc_cstring(ip.to_string().as_bytes());
+            return gos_rt_result_new(0, text as i64);
+        }
+        let given = if s.is_null() {
+            ""
+        } else {
+            // SAFETY: `s` is a String argument from compiled code, a live string body for the
+            // whole call (checked non-null above).
+            unsafe { crate::c_abi::gos_str_arg_text(s) }
+        };
+        // The same text as `gossamer_std::net_ip_typed::normalize_error`.
+        let message = format!("netip::normalize: {given:?} is not an IP address");
+        let err = crate::c_abi::errors::error_new_from_bytes(message.as_bytes());
+        gos_rt_result_new(1, err as i64)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_netip_host_of(s: *const c_char) -> *mut c_char {
     ffi_entry!({

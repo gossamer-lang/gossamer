@@ -1,6 +1,7 @@
 //! What a linked binary carries: a release build keeps no exception table of
 //! a function the link dropped, and a `-g` build's line table names the
-//! Gossamer source it was built from.
+//! Gossamer source it was built from, each function at the file and line it
+//! was written at.
 #![cfg(target_os = "linux")]
 
 use std::io::Read;
@@ -119,5 +120,195 @@ fn a_debug_info_build_has_a_line_table_for_the_gossamer_source() {
         );
         let _ = std::fs::remove_dir_all(dir.join("out-lines"));
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every function a binary's debug info declares, as `(name, file, line)`
+/// with `file` the full path, and every `(file, line)` its line table names.
+type DebugLines = (
+    Vec<(String, String, u64)>,
+    std::collections::BTreeSet<(String, u64)>,
+);
+
+fn debug_lines(binary: &[u8]) -> DebugLines {
+    use gimli::{EndianSlice, RunTimeEndian};
+    let load = |id: gimli::SectionId| -> Result<std::borrow::Cow<'_, [u8]>, gimli::Error> {
+        Ok(section(binary, id.name())
+            .map_or(std::borrow::Cow::Borrowed(&[][..]), std::borrow::Cow::Owned))
+    };
+    let owned = gimli::DwarfSections::load(load).expect("load debug sections");
+    let dwarf = owned.borrow(|bytes| EndianSlice::new(bytes, RunTimeEndian::Little));
+    let text = |value: gimli::AttributeValue<EndianSlice<'_, RunTimeEndian>>,
+                unit: &gimli::Unit<EndianSlice<'_, RunTimeEndian>>| {
+        dwarf
+            .attr_string(unit, value)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let mut functions = Vec::new();
+    let mut rows = std::collections::BTreeSet::new();
+    let mut units = dwarf.units();
+    while let Some(header) = units.next().expect("read a unit header") {
+        let unit = dwarf.unit(header).expect("read a unit");
+        let Some(program) = unit.line_program.clone() else {
+            continue;
+        };
+        let file_path = |index: u64| -> String {
+            let header = program.header();
+            let Some(file) = header.file(index) else {
+                return String::new();
+            };
+            let name = text(file.path_name(), &unit);
+            if name.starts_with('/') {
+                return name;
+            }
+            let dir = file
+                .directory(header)
+                .map(|dir| text(dir, &unit))
+                .unwrap_or_default();
+            // A relative directory is relative to the unit's build folder.
+            if dir.starts_with('/') {
+                format!("{dir}/{name}")
+            } else {
+                let base = unit
+                    .comp_dir
+                    .map(|dir| dir.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                format!("{base}/{dir}/{name}")
+            }
+        };
+        let mut entries = unit.entries();
+        while let Some((_, entry)) = entries.next_dfs().expect("walk the entries") {
+            if entry.tag() != gimli::DW_TAG_subprogram {
+                continue;
+            }
+            let attr = |at| entry.attr_value(at).ok().flatten();
+            let (Some(name), Some(gimli::AttributeValue::FileIndex(file)), Some(line)) = (
+                attr(gimli::DW_AT_name),
+                attr(gimli::DW_AT_decl_file),
+                attr(gimli::DW_AT_decl_line).and_then(|v| v.udata_value()),
+            ) else {
+                continue;
+            };
+            functions.push((text(name, &unit), file_path(file), line));
+        }
+        let mut walk = program.clone().rows();
+        while let Some((_, row)) = walk.next_row().expect("read a line row") {
+            if let Some(line) = row.line() {
+                rows.insert((file_path(row.file_index()), line.get()));
+            }
+        }
+    }
+    (functions, rows)
+}
+
+/// The one-based line of the first line of `source` that contains `text`.
+fn line_of(source: &str, text: &str) -> u64 {
+    source
+        .lines()
+        .position(|line| line.contains(text))
+        .map_or_else(
+            || panic!("`{text}` is not in the source"),
+            |index| index as u64 + 1,
+        )
+}
+
+#[test]
+fn a_debug_info_build_places_each_function_in_the_file_and_at_the_line_it_was_written() {
+    let dir = scratch("dwarf-files");
+    // Two packages each hold a `src/lib.gos`; a compile-time constant ahead
+    // of the dependency's methods changes the length of the text it folds.
+    let dep = r"/// Ten, counted while compiling.
+pub const SCALE: i64 = comptime {
+    let mut s = 0
+    for _ in 0..10 {
+        s += 1
+    }
+    s
+}
+
+pub struct Acc {
+    total: i64
+}
+
+impl Acc {
+    pub fn new() -> Acc { Acc { total: 0 } }
+
+    pub fn add(&mut self, n: i64) -> i64 {
+        self.total += n * SCALE
+        self.total
+    }
+}
+";
+    let lib = "/// Twice `n`.\npub fn twice(n: i64) -> i64 {\n    n * 2\n}\n";
+    let main = "use {dep, lib}\n\nfn main() {\n    let mut acc = dep::Acc::new()\n    println(f\"{acc.add(lib::twice(2))}\")\n}\n";
+    let write = |path: &str, text: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).expect("create a folder");
+        std::fs::write(path, text).expect("write a file");
+    };
+    write(
+        "dep/project.toml",
+        "[project]\nid = \"example.com/dep\"\nversion = \"0.1.0\"\n",
+    );
+    write("dep/src/lib.gos", dep);
+    write(
+        "app/project.toml",
+        "[project]\nid = \"example.com/app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"example.com/dep\" = { path = \"../dep\" }\n",
+    );
+    write("app/src/lib.gos", lib);
+    write("app/src/main.gos", main);
+    let output = Command::new(gos_bin())
+        .current_dir(dir.join("app"))
+        .env("GOSSAMER_CACHE_DIR", dir.join("cache"))
+        .args(["build", "-g", "--out-dir", "out"])
+        .output()
+        .expect("spawn gos build");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let binary = std::fs::read(dir.join("app/out/app")).expect("read the artifact");
+    let (functions, rows) = debug_lines(&binary);
+    let declared = |suffix: &str| {
+        functions
+            .iter()
+            .find(|(name, ..)| name.ends_with(suffix))
+            .map_or_else(
+                || panic!("no function `{suffix}` in {functions:?}"),
+                |(_, file, line)| (file.clone(), *line),
+            )
+    };
+    let (file, line) = declared("Acc::add");
+    assert!(
+        file.ends_with("dep/src/lib.gos"),
+        "Acc::add is filed under {file}"
+    );
+    assert_eq!(line, line_of(dep, "pub fn add"));
+    let (file, line) = declared("twice");
+    assert!(
+        file.ends_with("app/src/lib.gos"),
+        "twice is filed under {file}"
+    );
+    assert_eq!(line, line_of(lib, "pub fn twice"));
+    let (file, line) = declared("main");
+    assert!(
+        file.ends_with("app/src/main.gos"),
+        "main is filed under {file}"
+    );
+    assert_eq!(line, line_of(main, "fn main"));
+    let added = line_of(dep, "self.total += n * SCALE");
+    assert!(
+        rows.iter()
+            .any(|(file, line)| file.ends_with("dep/src/lib.gos") && *line == added),
+        "no line row at dep/src/lib.gos:{added}: {rows:?}"
+    );
+    let main_lines = main.lines().count() as u64;
+    let stray: Vec<_> = rows
+        .iter()
+        .filter(|(file, line)| file.ends_with("app/src/main.gos") && *line > main_lines)
+        .collect();
+    assert!(stray.is_empty(), "rows past the end of main.gos: {stray:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

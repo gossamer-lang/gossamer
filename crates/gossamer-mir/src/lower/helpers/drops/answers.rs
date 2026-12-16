@@ -265,6 +265,92 @@ fn moved_out_at(block: &BasicBlock, si: usize, local: Local, field: Option<u32>)
         })
 }
 
+/// `(source, alias)` for each local copied, whole or through its fields, built
+/// into an aggregate, or referred to, by another local that is never released:
+/// the alias holds no reference of its own (a lent method receiver, a peeked
+/// binding, the vector read out of a borrowed box, a struct peeked whole), so a
+/// read of it is a read of the source, and the source's release must follow it.
+fn borrowed_aliases(body: &Body) -> Vec<(Local, Local)> {
+    let n = body.locals.len();
+    let mut released = vec![false; n];
+    let mut releases_fields = vec![false; n];
+    let mut note = |name: &str, args: &[Operand]| {
+        if crate::uniqueness::is_release_intrinsic(name)
+            && let Some(Operand::Copy(p)) = args.first()
+        {
+            let flags = if p.projection.is_empty() {
+                &mut released
+            } else {
+                &mut releases_fields
+            };
+            if let Some(flag) = flags.get_mut(p.local.0 as usize) {
+                *flag = true;
+            }
+        }
+    };
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if let StatementKind::Assign {
+                rvalue: Rvalue::CallIntrinsic { name, args },
+                ..
+            } = &stmt.kind
+            {
+                note(name, args);
+            }
+        }
+        if let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            args,
+            ..
+        } = &block.terminator
+        {
+            note(name, args);
+        }
+    }
+    let fields_only = |p: &Place| {
+        p.projection
+            .iter()
+            .all(|step| matches!(step, crate::ir::Projection::Field(_)))
+    };
+    let mut pairs = Vec::new();
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                continue;
+            };
+            let alias = place.local.0 as usize;
+            if !place.projection.is_empty()
+                || place.local == Local::RETURN
+                || alias >= n
+                || released[alias]
+            {
+                continue;
+            }
+            let sources: Vec<Local> = match rvalue {
+                Rvalue::Use(Operand::Copy(src)) if fields_only(src) => vec![src.local],
+                Rvalue::Ref { place: src, .. } if fields_only(src) => vec![src.local],
+                Rvalue::Aggregate { operands, .. } if !releases_fields[alias] => operands
+                    .iter()
+                    .filter_map(|op| match op {
+                        Operand::Copy(src) if fields_only(src) => Some(src.local),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for src in sources {
+                if src != place.local
+                    && (src.0 as usize) < n
+                    && !pairs.contains(&(src, place.local))
+                {
+                    pairs.push((src, place.local));
+                }
+            }
+        }
+    }
+    pairs
+}
+
 pub(crate) fn insert_early_releases(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
     // Locals a payload read lends out of: the read borrows the value's
     // children, and that borrow's lifetime is invisible to the mention
@@ -272,6 +358,7 @@ pub(crate) fn insert_early_releases(body: &mut Body, tcx: &gossamer_types::TyCtx
     // candidate match below).
     // So are the roots other locals view the children of.
     let lenders = payload_lenders(body);
+    let aliases = borrowed_aliases(body);
     let lends = |local: Local| {
         lenders.get(local.0 as usize).copied().unwrap_or(false) || body.view_roots.contains(&local)
     };
@@ -700,6 +787,51 @@ pub(crate) fn insert_early_releases(body: &mut Body, tcx: &gossamer_types::TyCtx
             }
         }
     }
+    // A borrowed alias's reads are reads of its source, so the source stays
+    // live through the alias's last one, and through the last read of any
+    // alias of that alias.
+    let mut reach: Vec<(Local, Local)> = Vec::new();
+    for &(source, _) in &aliases {
+        let mut stack = vec![source];
+        let mut seen: Vec<Local> = Vec::new();
+        while let Some(at) = stack.pop() {
+            for &(s, a) in &aliases {
+                if s == at && a != source && !seen.contains(&a) {
+                    seen.push(a);
+                    stack.push(a);
+                }
+            }
+        }
+        for a in seen {
+            if !reach.contains(&(source, a)) {
+                reach.push((source, a));
+            }
+        }
+    }
+    for (source, alias) in &reach {
+        let (si, ai) = (source.0 as usize, alias.0 as usize);
+        if si >= n_locals || ai >= n_locals || si == ai {
+            continue;
+        }
+        let extra = mentioned[ai].clone();
+        let list = &mut mentioned[si];
+        for m in extra {
+            match list.iter_mut().find(|own| own.block == m.block) {
+                Some(own) => {
+                    own.last_stmt = match (own.last_stmt, m.last_stmt) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    own.term |= m.term;
+                }
+                None => list.push(BlockMention {
+                    rebinds_first: false,
+                    ..m
+                }),
+            }
+        }
+        list.sort_by_key(|m| m.block);
+    }
 
     // Successor map.
     let succs: Vec<Vec<usize>> = body
@@ -957,10 +1089,19 @@ fn channel_end_field(tcx: &gossamer_types::TyCtxt, ty: gossamer_types::Ty, field
 
 /// The `gos_rt_result_payload_release` kind of an option holder's `Err`
 /// payload, for a `Result` whose `Ok` arm is an aggregate the holder walk owns
-/// and whose `Err` arm is a counted value: `1` a `String`, `4` an
-/// `errors::Error` cell. A `Vec` error payload is owned by the binding that
-/// extracts it, through the vector's own release.
+/// and whose `Err` arm is a counted value: `1` a `String`, `2` a `Vec`, `4` an
+/// `errors::Error` cell.
 pub(crate) fn holder_err_kind(tcx: &gossamer_types::TyCtxt, ty: gossamer_types::Ty) -> Option<i64> {
+    holder_counted_arm_kinds(tcx, ty).and_then(|(ok, err)| (ok == 0).then_some(err))
+}
+
+/// For a `Result` holder with one struct arm and one counted arm, such as
+/// `Result<String, HttpError>` or `Result<Page, String>`, the payload kinds
+/// `(ok, err)` to free with the holder. The struct arm's kind is `0`.
+pub(crate) fn holder_counted_arm_kinds(
+    tcx: &gossamer_types::TyCtxt,
+    ty: gossamer_types::Ty,
+) -> Option<(i64, i64)> {
     use gossamer_types::TyKind;
     let TyKind::Adt { def, substs } = tcx.kind_of(ty) else {
         return None;
@@ -970,22 +1111,26 @@ pub(crate) fn holder_err_kind(tcx: &gossamer_types::TyCtxt, ty: gossamer_types::
     }
     let types = substs.types();
     let ok = *types.first()?;
-    // Every `Ok` payload the holder walk keeps as a copy blob (see
-    // `is_option_slot_holder`), an `Option` among them, makes the binding a
-    // holder whose `Err` arm is paired here.
-    let ok_is_aggregate = match tcx.kind_of(ok) {
-        TyKind::Adt { def, .. } => def.local < u32::MAX - 16 && !tcx.is_inline_enum_ty(ok),
-        TyKind::Tuple(_) | TyKind::Array { .. } => true,
-        _ => false,
-    } || super::has_counted_blob_meta(tcx, ok);
-    if !ok_is_aggregate {
-        return None;
-    }
     let err = *types.get(1)?;
-    // A `Vec` error payload is owned by the binding that extracts it.
-    counted_payload_kind(tcx, err)
-        .filter(|kind| *kind != 2)
-        .map(i64::from)
+    let is_aggregate = |t: gossamer_types::Ty| {
+        let inline = match tcx.kind_of(t) {
+            TyKind::Adt { def, .. } => def.local < u32::MAX - 16 && !tcx.is_inline_enum_ty(t),
+            TyKind::Tuple(_) | TyKind::Array { .. } => true,
+            _ => false,
+        };
+        inline || super::has_counted_blob_meta(tcx, t)
+    };
+    // A counted node is an enum the shape test above also accepts, so the
+    // counted `Ok` arm beside a copy-blob `Err` is recognised first.
+    if super::has_counted_blob_meta(tcx, err)
+        && let Some(kind) = counted_payload_kind(tcx, ok)
+    {
+        return Some((i64::from(kind), 0));
+    }
+    if is_aggregate(ok) {
+        return counted_payload_kind(tcx, err).map(|kind| (0, i64::from(kind)));
+    }
+    None
 }
 
 /// The storage kind of an `ok_or` replacement error, in the kinds
@@ -1079,50 +1224,25 @@ pub(crate) fn lead_passthrough_shares(body: &mut Body) {
     }
 }
 
-/// Pairs each option-holder share with the share of its `Err` payload.
+/// Counts the `Err` payload of a `Result` wherever its `Ok` struct is counted.
 ///
-/// The holder helpers account for the copy blob an aggregate arm holds; an
-/// `Err` arm holding a string, vector, or error cell is owned by the same
-/// holder, so every retain and release the holder walk makes on a holder local
-/// takes or gives back that payload too. The helper acts on the `Err` arm only,
-/// so on an `Ok` value it does nothing.
+/// The option slot helpers only count a struct payload. If the other side holds
+/// a string, vector, or error, each of those calls needs a matching
+/// `gos_rt_result_payload_retain` or release for it. This covers variables,
+/// values behind `&mut`, vector and array elements, and `Result` values stored
+/// in a new struct. Struct fields are already handled with the struct.
 pub(crate) fn pair_holder_err_arm_calls(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
     let n_locals = body.locals.len();
     let unit_ty = tcx.unit_interned().unwrap_or(body.locals[0].ty);
+    let local_tys: Vec<gossamer_types::Ty> = body.locals.iter().map(|l| l.ty).collect();
     let mut sinks = 0usize;
     for block in &mut body.blocks {
-        let mut stmts = Vec::with_capacity(block.stmts.len());
+        let mut stmts: Vec<Statement> = Vec::with_capacity(block.stmts.len());
         for stmt in std::mem::take(&mut block.stmts) {
-            let paired = match &stmt.kind {
-                StatementKind::Assign {
-                    rvalue: Rvalue::CallIntrinsic { name, args },
-                    ..
-                } if matches!(
-                    *name,
-                    "gos_rt_option_slot_release" | "gos_rt_option_slot_retain"
-                ) =>
-                {
-                    match args.as_slice() {
-                        [Operand::Copy(p)]
-                            if p.projection.is_empty() && (p.local.0 as usize) < n_locals =>
-                        {
-                            holder_err_kind(tcx, body.locals[p.local.0 as usize].ty).map(|kind| {
-                                let helper = if *name == "gos_rt_option_slot_release" {
-                                    "gos_rt_result_payload_release"
-                                } else {
-                                    "gos_rt_result_payload_retain"
-                                };
-                                (helper, p.local, kind)
-                            })
-                        }
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
+            let paired = paired_err_arm_calls(&stmt, stmts.last(), &local_tys, tcx);
             let span = stmt.span;
             stmts.push(stmt);
-            if let Some((helper, local, kind)) = paired {
+            for (helper, place, (ok_kind, err_kind)) in paired {
                 let sink = Local(u32::try_from(n_locals + sinks).expect("local overflow"));
                 sinks += 1;
                 stmts.push(Statement {
@@ -1131,9 +1251,9 @@ pub(crate) fn pair_holder_err_arm_calls(body: &mut Body, tcx: &gossamer_types::T
                         rvalue: Rvalue::CallIntrinsic {
                             name: helper,
                             args: vec![
-                                Operand::Copy(Place::local(local)),
-                                Operand::Const(ConstValue::Int(0)),
-                                Operand::Const(ConstValue::Int(i128::from(kind))),
+                                Operand::Copy(place),
+                                Operand::Const(ConstValue::Int(i128::from(ok_kind))),
+                                Operand::Const(ConstValue::Int(i128::from(err_kind))),
                             ],
                         },
                     },
@@ -1154,7 +1274,97 @@ pub(crate) fn pair_holder_err_arm_calls(body: &mut Body, tcx: &gossamer_types::T
     }
 }
 
-/// Gives a `String` parameter the body rebinds an owned local in its place.
+/// The calls [`pair_holder_err_arm_calls`] adds after `stmt`, each with its
+/// place and payload kinds. `previous` is the statement before `stmt`.
+fn paired_err_arm_calls(
+    stmt: &Statement,
+    previous: Option<&Statement>,
+    local_tys: &[gossamer_types::Ty],
+    tcx: &gossamer_types::TyCtxt,
+) -> Vec<(&'static str, Place, (i64, i64))> {
+    const RETAIN: &str = "gos_rt_result_payload_retain";
+    const RELEASE: &str = "gos_rt_result_payload_release";
+    let StatementKind::Assign {
+        rvalue: Rvalue::CallIntrinsic { name, args },
+        ..
+    } = &stmt.kind
+    else {
+        return Vec::new();
+    };
+    let Some(Operand::Copy(counted)) = args.first() else {
+        return Vec::new();
+    };
+    let helper = match *name {
+        "gos_rt_option_slot_release" => RELEASE,
+        "gos_rt_option_slot_retain" => RETAIN,
+        "gos_rt_aggr_retain_children" => {
+            // A struct that was just built from its field values.
+            let Some(StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Aggregate { operands, .. },
+            }) = previous.map(|s| &s.kind)
+            else {
+                return Vec::new();
+            };
+            if place != counted {
+                return Vec::new();
+            }
+            return operands
+                .iter()
+                .enumerate()
+                .filter_map(|(index, operand)| {
+                    let Operand::Copy(value) = operand else {
+                        return None;
+                    };
+                    if !value.projection.is_empty() {
+                        return None;
+                    }
+                    let ty = *local_tys.get(value.local.0 as usize)?;
+                    // Other carriers are counted when the struct is built.
+                    if !is_option_slot_holder(tcx, ty) {
+                        return None;
+                    }
+                    let kinds = holder_counted_arm_kinds(tcx, ty)?;
+                    let mut field = counted.clone();
+                    field
+                        .projection
+                        .push(crate::ir::Projection::Field(u32::try_from(index).ok()?));
+                    Some((RETAIN, field, kinds))
+                })
+                .collect();
+        }
+        _ => return Vec::new(),
+    };
+    let Some(&ty) = local_tys.get(counted.local.0 as usize) else {
+        return Vec::new();
+    };
+    use gossamer_types::TyKind;
+    let mut place = counted.clone();
+    let slot_ty = match (counted.projection.as_slice(), tcx.kind_of(ty)) {
+        ([], TyKind::Ref { inner, .. }) => {
+            place.projection.push(crate::ir::Projection::Deref);
+            *inner
+        }
+        ([], _) => ty,
+        ([crate::ir::Projection::Deref], TyKind::Ref { inner, .. }) => *inner,
+        // An element reached through fields or a reference. A field itself is
+        // counted with the struct it belongs to.
+        ([.., crate::ir::Projection::Index(_)], _) => {
+            match super::slots::projected_ty(tcx, ty, &counted.projection) {
+                Some(slot_ty) => slot_ty,
+                None => return Vec::new(),
+            }
+        }
+        _ => return Vec::new(),
+    };
+    holder_counted_arm_kinds(tcx, slot_ty)
+        .map(|kinds| (helper, place, kinds))
+        .into_iter()
+        .collect()
+}
+
+/// Gives a `String` or boxed enum parameter the body rebinds an owned local in
+/// its place.
 ///
 /// A parameter is the caller's value, borrowed for the call, while a value the
 /// body assigns to it (`s = f"{s}!"`, `s += "z"`) is the frame's own. The body
@@ -1162,7 +1372,7 @@ pub(crate) fn pair_holder_err_arm_calls(body: &mut Body, tcx: &gossamer_types::T
 /// owner rule applies to it: the value it holds when rebound or when the frame
 /// returns is released, and an in-place append never writes the caller's
 /// string, since the local's share keeps the count above one.
-pub(crate) fn shadow_rebound_string_parameters(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
+pub(crate) fn shadow_rebound_counted_parameters(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
     let arity = body.arity as usize;
     if arity == 0 || body.blocks.is_empty() {
         return;
@@ -1178,7 +1388,9 @@ pub(crate) fn shadow_rebound_string_parameters(body: &mut Body, tcx: &gossamer_t
     };
     for i in 1..=arity.min(n_locals.saturating_sub(1)) {
         let decl = &body.locals[i];
-        if decl.region || !matches!(tcx.kind_of(decl.ty), gossamer_types::TyKind::String) {
+        let counted = matches!(tcx.kind_of(decl.ty), gossamer_types::TyKind::String)
+            || (tcx.is_payload_enum(decl.ty) && tcx.is_rc_managed(decl.ty));
+        if decl.region || !counted {
             continue;
         }
         let param = Local(u32::try_from(i).expect("local index fits in u32"));
@@ -1300,7 +1512,7 @@ pub(crate) fn release_displaced_enum_targets(body: &mut Body, tcx: &gossamer_typ
         else {
             return None;
         };
-        tcx.is_payload_enum(*inner).then_some(*inner)
+        tcx.mut_ref_names_variable(*inner).then_some(*inner)
     };
     let mut sites: Vec<(usize, usize, Local, gossamer_types::Ty)> = Vec::new();
     for (bi, block) in body.blocks.iter().enumerate() {

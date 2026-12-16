@@ -1,0 +1,59 @@
+// A value stored into a field of an `impl Drop` handle that other goroutines
+// already hold is shared with them from that point on, and a value a reader
+// copied out stays alive while it reads it, even after the writer replaces it.
+
+use std::sync
+
+struct Board {
+    snap: Option<Frozen<Vec<i64>>>
+    last: Frozen<Vec<i64>>
+    lock: sync::Mutex
+
+    fn read(&self) -> i64 {
+        self.lock.lock()
+        let s = self.snap
+        let l = self.last
+        self.lock.unlock()
+        let from_snap = match s {
+            Some(v) => v.get()[0] + v.get()[1]
+            None => 0
+        }
+        from_snap + l.get()[0] + l.get()[1]
+    }
+}
+
+impl Drop for Board {
+    fn drop(&mut self) {}
+}
+
+fn main() {
+    let mut board = Board {
+        snap: Some(Frozen::new(#[0, 0]))
+        last: Frozen::new(#[0, 0])
+        lock: sync::Mutex::new()
+    }
+    let mut readers = #[]
+    for _ in 0..4 {
+        readers.push(spawn(|| {
+            let mut odd = 0
+            for _ in 0..3000 {
+                if board.read() % 2 != 0 { odd += 1 }
+            }
+            odd
+        }))
+    }
+    for i in 0..3000 {
+        board.lock.lock()
+        board.snap = Some(Frozen::new(#[i, i]))
+        board.last = Frozen::new(#[i, i])
+        board.lock.unlock()
+    }
+    let mut odd = 0
+    for r in readers {
+        match r.join() {
+            Ok(n) => odd += n
+            Err(e) => println(f"reader failed: {e}")
+        }
+    }
+    println(f"odd {odd} last {board.read()}")
+}

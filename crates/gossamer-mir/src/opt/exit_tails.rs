@@ -52,6 +52,7 @@ struct TailNode {
 /// every path gives back exactly what it gave back before. Runs of fewer than
 /// two releases stay as they are, since one costs no more than the jump.
 pub fn share_exit_tails(body: &mut Body) {
+    let drain = take_exit_drains(body);
     let mentions = local_mentions(body);
     let exits = take_exit_runs(body, &mentions);
     let (nodes, paths) = tail_trie(&exits);
@@ -101,7 +102,9 @@ pub fn share_exit_tails(body: &mut Body) {
     for (exit, cut) in exits.into_iter().zip(cuts) {
         let block = &mut body.blocks[exit.block];
         let Some(cut) = cut else {
-            block.stmts.extend(exit.run.into_iter().map(|(_, stmt)| stmt));
+            block
+                .stmts
+                .extend(exit.run.into_iter().map(|(_, stmt)| stmt));
             continue;
         };
         let kept = exit.order.len() - nodes[cut].depth;
@@ -115,6 +118,78 @@ pub fn share_exit_tails(body: &mut Body) {
         };
     }
     body.blocks.extend(new_blocks);
+    if let Some(drain) = drain {
+        put_exit_drains(body, &drain);
+    }
+}
+
+/// Whether `stmt` runs the cleanups the releases before it queued, answering
+/// a unit nothing reads.
+fn is_exit_drain(stmt: &Statement, mentions: &[u32]) -> bool {
+    matches!(
+        &stmt.kind,
+        StatementKind::Assign {
+            place,
+            rvalue: Rvalue::CallIntrinsic { name: "gos_rt_runtime_run_cleanups", args },
+        } if args.is_empty()
+            && place.projection.is_empty()
+            && mentions.get(place.local.0 as usize) == Some(&1)
+    )
+}
+
+/// Takes off the cleanup drain every returning block ends with, after its
+/// releases, so the releases before it can be shared; `None`, taking nothing,
+/// unless every returning block ends with one.
+fn take_exit_drains(body: &mut Body) -> Option<Statement> {
+    let mentions = local_mentions(body);
+    let last_of = |block: &BasicBlock| {
+        block
+            .stmts
+            .iter()
+            .rposition(|stmt| !matches!(stmt.kind, StatementKind::Nop))
+    };
+    let mut returning = body
+        .blocks
+        .iter()
+        .filter(|block| matches!(block.terminator, Terminator::Return))
+        .peekable();
+    returning.peek()?;
+    let all_drain = returning
+        .all(|block| last_of(block).is_some_and(|at| is_exit_drain(&block.stmts[at], &mentions)));
+    if !all_drain {
+        return None;
+    }
+    let mut drain = None;
+    for block in &mut body.blocks {
+        if !matches!(block.terminator, Terminator::Return) {
+            continue;
+        }
+        if let Some(at) = last_of(block) {
+            drain = Some(block.stmts.remove(at));
+        }
+    }
+    drain
+}
+
+/// Ends every block that returns with its own copy of `drain`, so each path
+/// runs its cleanups after its last release, as it did before sharing.
+fn put_exit_drains(body: &mut Body, drain: &Statement) {
+    let mut fresh = Vec::new();
+    for block in &mut body.blocks {
+        if !matches!(block.terminator, Terminator::Return) {
+            continue;
+        }
+        let mut stmt = drain.clone();
+        stmt.span = block.span;
+        if let StatementKind::Assign { place, .. } = &mut stmt.kind {
+            let decl = body.locals[place.local.0 as usize].clone();
+            place.local =
+                Local(u32::try_from(body.locals.len() + fresh.len()).unwrap_or(u32::MAX));
+            fresh.push(decl);
+        }
+        block.stmts.push(stmt);
+    }
+    body.locals.extend(fresh);
 }
 
 /// How many statements and terminators of `body` mention each local.

@@ -1,35 +1,27 @@
-//! Plain-text templates.
+//! Plain-text templates in Go's `text/template` language.
 //!
-//! Source-compatible enough with Go's `text/template` for most simple
-//! interpolation and conditional flows, without dragging in a full
-//! action language. Supported syntax:
+//! - `{{ .field }}`, `{{ .a.b }}` - a field of the dot; a field the
+//!   innermost frame does not hold is read from the frames around it.
+//! - `{{ $ }}`, `{{ $x := pipeline }}`, `{{ $x = pipeline }}`, `{{ $x.a }}`
+//!   - variables, scoped to the `if`, `with`, or `range` that declares them.
+//! - Pipelines: `{{ printf "%s!" .a | upper }}`, `{{ (index .m "k").x }}`.
+//! - `{{ if }}`, `{{ else if }}`, `{{ else }}`, `{{ with }}`, `{{ range }}`
+//!   (with `$v :=` / `$k, $v :=`), `{{ define }}`, `{{ template }}`, and
+//!   `{{ block }}`, a `template` whose body is the default a `define` of the
+//!   name replaces.
+//! - Go's functions: `and or not eq ne lt le gt ge index slice len print
+//!   printf println html js urlquery`, plus `upper lower trim default
+//!   html_escape safe` and any a [`FuncMap`] adds. A function nothing
+//!   defines is a parse error.
+//! - `{{- .x -}}` strips the whitespace around an action; `{{/* .. */}}`
+//!   is a comment.
 //!
-//! - `{{ .field }}` - looks up `field` in the data map.
-//! - `{{ .a.b }}` - chained map lookups.
-//! - `{{ if .x }}…{{ else }}…{{ end }}` - boolean branch.
-//! - `{{ range .items }}…{{ end }}` - iterate a sequence; inside the
-//!   loop, `.` refers to the current item and parent fields are still
-//!   reachable via stack-search.
-//! - `{{ "literal" }}` - string literal.
-//! - `{{- .x -}}` / `{{- if -}}` - strip surrounding whitespace.
-//! - Comments: `{{/* anything */}}`.
-//!
-//! No custom function pipelines, no auto-escape (use
-//! [`crate::html`] when emitting HTML).
-
-#![forbid(unsafe_code)]
-// The render loop walks one byte at a time over the template body,
-// branching per `{{ }}` action shape; the flat match-on-action keeps
-// the parser's intent in a single readable scan.
-#![allow(
-    clippy::too_many_lines,
-    clippy::type_complexity,
-    clippy::doc_markdown,
-    clippy::missing_errors_doc
-)]
+//! Nothing is escaped (use [`crate::html`] when emitting HTML).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+use crate::action::{Env, Pipe};
 
 use thiserror::Error;
 
@@ -73,7 +65,8 @@ impl Value {
                 }
                 out
             }
-            Value::Map(_) => format!("{self:?}"),
+            // An object writes as Go's `%v` does: `map[key:value ...]`.
+            Value::Map(_) => crate::action::display(self),
         }
     }
 
@@ -132,20 +125,25 @@ pub struct Template {
 #[derive(Debug, Clone)]
 enum Node {
     Text(String),
-    Substitute(Pipeline),
+    Substitute(Pipe),
     If {
-        cond: String,
+        cond: Pipe,
         then_body: Vec<Node>,
         else_body: Vec<Node>,
     },
+    /// `{{range .xs}}..{{else}}..{{end}}` - renders the body once per
+    /// element or map entry, the else branch when there are none.
     Range {
-        path: String,
+        pipe: Pipe,
+        /// `$v` or `$k, $v` the loop declares for each entry.
+        vars: Vec<String>,
         body: Vec<Node>,
+        else_body: Vec<Node>,
     },
     /// `{{with .x}}..{{else}}..{{end}}` - renders the body with `.x` as
     /// the dot when it is truthy, the else branch otherwise.
     With {
-        path: String,
+        pipe: Pipe,
         then_body: Vec<Node>,
         else_body: Vec<Node>,
     },
@@ -153,72 +151,22 @@ enum Node {
     /// template `{{define}}` bound, with the argument as its dot.
     Invoke {
         name: String,
-        arg: Option<String>,
+        arg: Option<Pipe>,
     },
 }
 
-/// One stage in a `{{ expr | f1 | f2 arg }}` pipeline.
-#[derive(Debug, Clone)]
-struct PipelineStage {
-    func: String,
-    args: Vec<String>,
-}
-
-/// Parsed pipeline: an initial field path, then zero-or-more
-/// function applications. `{{ .name }}` is a pipeline with no
-/// stages; `{{ .name | upper }}` has one stage.
-#[derive(Debug, Clone)]
-struct Pipeline {
-    source: String,
-    stages: Vec<PipelineStage>,
-    /// The substitution asked to be written through unescaped, spelled
-    /// `{{ safe .x }}` or `{{ .x | safe }}`. Only an escaping renderer
-    /// acts on it; the text engine escapes nothing either way.
-    raw: bool,
-}
-
-fn parse_pipeline(expr: &str) -> Pipeline {
-    let mut parts = expr.split('|').map(str::trim);
-    let mut source = parts.next().unwrap_or("").to_string();
-    let mut raw = false;
-    if let Some(rest) = source.strip_prefix("safe ") {
-        raw = true;
-        source = rest.trim().to_string();
-    }
-    let stages: Vec<PipelineStage> = parts
-        .filter(|seg| {
-            if seg.trim() == "safe" {
-                raw = true;
-                return false;
-            }
-            true
-        })
-        .map(|seg| {
-            let mut tokens = seg.split_whitespace();
-            let func = tokens.next().unwrap_or("").to_string();
-            let args: Vec<String> = tokens.map(str::to_string).collect();
-            PipelineStage { func, args }
-        })
-        .collect();
-    Pipeline {
-        source,
-        stages,
-        raw,
-    }
-}
+/// A function a template pipeline calls by name.
+pub type TemplateFn = Arc<dyn Fn(&[Value]) -> Result<Value, Error> + Send + Sync>;
 
 /// Registry of named functions usable inside `{{ ... }}`
 /// pipelines. Mirrors Go's `template.FuncMap`.
 #[derive(Default)]
 pub struct FuncMap {
-    funcs: std::collections::HashMap<
-        String,
-        Arc<dyn Fn(&[Value]) -> Result<Value, Error> + Send + Sync>,
-    >,
+    funcs: std::collections::HashMap<String, TemplateFn>,
 }
 
 impl FuncMap {
-    /// Empty FuncMap.
+    /// Empty `FuncMap`.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -236,14 +184,11 @@ impl FuncMap {
 
     /// Looks up a function.
     #[must_use]
-    pub fn get(
-        &self,
-        name: &str,
-    ) -> Option<Arc<dyn Fn(&[Value]) -> Result<Value, Error> + Send + Sync>> {
+    pub fn get(&self, name: &str) -> Option<TemplateFn> {
         self.funcs.get(name).cloned()
     }
 
-    /// Default FuncMap with the common helpers
+    /// Default `FuncMap` with the common helpers
     /// (`upper`/`lower`/`trim`/`len`/`default`/`html_escape`).
     #[must_use]
     pub fn defaults() -> Self {
@@ -353,7 +298,11 @@ pub fn parse(source: &str) -> Result<Template, Error> {
 /// functions.
 pub fn parse_with_funcs(source: &str, funcs: &FuncMap) -> Result<Template, Error> {
     let defaults = FuncMap::defaults();
-    let known = |name: &str| funcs.get(name).is_some() || defaults.get(name).is_some();
+    let known = |name: &str| {
+        funcs.get(name).is_some()
+            || defaults.get(name).is_some()
+            || crate::action::BUILTINS.contains(&name)
+    };
     let tokens = tokenize(source);
     let mut iter = tokens.into_iter().peekable();
     let mut defines = std::collections::HashMap::new();
@@ -392,7 +341,7 @@ impl Template {
         parse(source)
     }
 
-    /// Renders the template against `data` with no FuncMap.
+    /// Renders the template against `data` with no `FuncMap`.
     pub fn render(&self, data: &Value) -> Result<String, Error> {
         let empty = FuncMap::new();
         self.render_with_funcs(data, &empty)
@@ -441,7 +390,14 @@ impl Template {
             out: String::with_capacity(64),
             literal: String::new(),
         };
-        render_nodes(&self.nodes, std::slice::from_ref(data), &ctx, &mut sink)?;
+        let mut vars = vec![("$".to_string(), data.clone())];
+        render_nodes(
+            &self.nodes,
+            std::slice::from_ref(data),
+            &mut vars,
+            &ctx,
+            &mut sink,
+        )?;
         Ok(sink.out)
     }
 }
@@ -652,7 +608,7 @@ where
                 let body = body.clone();
                 let at = *at;
                 let trimmed = body.trim();
-                if trimmed == "end" || trimmed == "else" {
+                if trimmed == "end" || trimmed == "else" || trimmed.starts_with("else ") {
                     if !inside_block {
                         return Err((at, Error::Unbalanced(trimmed.to_string())));
                     }
@@ -663,100 +619,176 @@ where
                     continue;
                 }
                 if let Some(rest) = trimmed.strip_prefix("if ") {
-                    let cond = rest.trim().to_string();
-                    let then_body = parse_block(tokens, true, defines, known)?;
-                    let mut else_body = Vec::new();
-                    if let Some(Token::Action { body, .. }) = tokens.peek() {
-                        if body.trim() == "else" {
-                            tokens.next();
-                            else_body = parse_block(tokens, true, defines, known)?;
-                        }
-                    }
-                    let closer = tokens.next();
-                    match closer {
-                        Some(Token::Action { body, .. }) if body.trim() == "end" => {}
-                        _ => return Err((at, Error::Unbalanced("expected end after if".into()))),
-                    }
-                    nodes.push(Node::If {
-                        cond,
-                        then_body,
-                        else_body,
-                    });
+                    nodes.push(parse_if(rest, at, tokens, defines, known)?);
                 } else if let Some(rest) = trimmed.strip_prefix("range ") {
-                    let path = rest.trim().to_string();
+                    let mut pipe = pipe_at(rest, at, known)?;
+                    if pipe.assign || pipe.decl.len() > 2 {
+                        return Err((
+                            at,
+                            Error::Parse("range can only declare $v or $k, $v".into()),
+                        ));
+                    }
+                    let vars = std::mem::take(&mut pipe.decl);
                     let body = parse_block(tokens, true, defines, known)?;
-                    let closer = tokens.next();
-                    match closer {
-                        Some(Token::Action { body, .. }) if body.trim() == "end" => {}
-                        _ => {
-                            return Err((at, Error::Unbalanced("expected end after range".into())));
-                        }
-                    }
-                    nodes.push(Node::Range { path, body });
-                } else if let Some(rest) = trimmed.strip_prefix("with ") {
-                    let path = rest.trim().to_string();
-                    let then_body = parse_block(tokens, true, defines, known)?;
-                    let mut else_body = Vec::new();
-                    if let Some(Token::Action { body, .. }) = tokens.peek() {
-                        if body.trim() == "else" {
-                            tokens.next();
-                            else_body = parse_block(tokens, true, defines, known)?;
-                        }
-                    }
-                    match tokens.next() {
-                        Some(Token::Action { body, .. }) if body.trim() == "end" => {}
-                        _ => return Err((at, Error::Unbalanced("expected end after with".into()))),
-                    }
-                    nodes.push(Node::With {
-                        path,
-                        then_body,
+                    let else_body = parse_else(tokens, at, "range", defines, known)?;
+                    nodes.push(Node::Range {
+                        pipe,
+                        vars,
+                        body,
                         else_body,
                     });
+                } else if let Some(rest) = trimmed.strip_prefix("with ") {
+                    nodes.push(parse_with(rest, at, tokens, defines, known)?);
                 } else if let Some(rest) = trimmed.strip_prefix("define ") {
                     let name = unquote(rest.trim());
                     let body = parse_block(tokens, true, defines, known)?;
-                    match tokens.next() {
-                        Some(Token::Action { body, .. }) if body.trim() == "end" => {}
-                        _ => {
-                            return Err((
-                                at,
-                                Error::Unbalanced("expected end after define".into()),
-                            ));
-                        }
-                    }
+                    expect_end(tokens, at, "define")?;
                     // A definition contributes no output where it is
                     // written; it is reachable by name from anywhere.
                     defines.insert(name, body);
                 } else if let Some(rest) = trimmed.strip_prefix("template ") {
-                    let mut parts = rest.trim().splitn(2, char::is_whitespace);
-                    let name = unquote(parts.next().unwrap_or("").trim());
-                    let arg = parts
-                        .next()
-                        .map(str::trim)
-                        .filter(|a| !a.is_empty())
-                        .map(str::to_string);
+                    let (name, arg) = invocation(rest, at, known)?;
                     nodes.push(Node::Invoke { name, arg });
-                } else if trimmed == "block" || trimmed.starts_with("block ") {
-                    return Err((
-                        at,
-                        Error::Unbalanced(
-                            "block is not supported; write define plus template".into(),
-                        ),
-                    ));
+                } else if let Some(rest) = trimmed.strip_prefix("block ") {
+                    // `block` is `define` plus `template` where it stands. Its
+                    // body is a default: a `define` of the name, before or
+                    // after it, replaces the body, as Go's does.
+                    let (name, arg) = invocation(rest, at, known)?;
+                    let body = parse_block(tokens, true, defines, known)?;
+                    expect_end(tokens, at, "block")?;
+                    defines.entry(name.clone()).or_insert(body);
+                    nodes.push(Node::Invoke { name, arg });
                 } else {
-                    let pipeline = parse_pipeline(trimmed);
-                    if let Some(stage) = pipeline.stages.iter().find(|stage| !known(&stage.func)) {
-                        return Err((
-                            at,
-                            Error::Parse(format!("function {:?} not defined", stage.func)),
-                        ));
-                    }
-                    nodes.push(Node::Substitute(pipeline));
+                    nodes.push(Node::Substitute(pipe_at(trimmed, at, known)?));
                 }
             }
         }
     }
     Ok(nodes)
+}
+
+/// The quoted name and the optional pipeline of a `template` or `block`
+/// action at byte `at`.
+fn invocation(
+    rest: &str,
+    at: usize,
+    known: &dyn Fn(&str) -> bool,
+) -> Result<(String, Option<Pipe>), (usize, Error)> {
+    let rest = rest.trim();
+    let Some((name, arg)) = rest.strip_prefix('"').and_then(|r| r.split_once('"')) else {
+        return Err((at, Error::Parse("template name must be quoted".into())));
+    };
+    let arg = arg.trim();
+    let arg = if arg.is_empty() {
+        None
+    } else {
+        Some(pipe_at(arg, at, known)?)
+    };
+    Ok((name.to_string(), arg))
+}
+
+/// The pipeline `text` of the action at byte `at`.
+fn pipe_at(text: &str, at: usize, known: &dyn Fn(&str) -> bool) -> Result<Pipe, (usize, Error)> {
+    crate::action::parse_pipe(text, known).map_err(|e| (at, e))
+}
+
+/// Consumes the `{{end}}` closing a `what` opened at byte `at`.
+fn expect_end<I>(
+    tokens: &mut std::iter::Peekable<I>,
+    at: usize,
+    what: &str,
+) -> Result<(), (usize, Error)>
+where
+    I: Iterator<Item = Token>,
+{
+    match tokens.next() {
+        Some(Token::Action { body, .. }) if body.trim() == "end" => Ok(()),
+        _ => Err((at, Error::Unbalanced(format!("expected end after {what}")))),
+    }
+}
+
+/// The `{{else}}` branch after a body, through its `{{end}}`.
+fn parse_else<I>(
+    tokens: &mut std::iter::Peekable<I>,
+    at: usize,
+    what: &str,
+    defines: &mut std::collections::HashMap<String, Vec<Node>>,
+    known: &dyn Fn(&str) -> bool,
+) -> Result<Vec<Node>, (usize, Error)>
+where
+    I: Iterator<Item = Token>,
+{
+    let mut else_body = Vec::new();
+    if let Some(Token::Action { body, .. }) = tokens.peek()
+        && body.trim() == "else"
+    {
+        tokens.next();
+        else_body = parse_block(tokens, true, defines, known)?;
+    }
+    expect_end(tokens, at, what)?;
+    Ok(else_body)
+}
+
+/// `{{if cond}}`, its branches, and the `{{end}}` it shares with any
+/// `{{else if}}` after it.
+fn parse_if<I>(
+    cond: &str,
+    at: usize,
+    tokens: &mut std::iter::Peekable<I>,
+    defines: &mut std::collections::HashMap<String, Vec<Node>>,
+    known: &dyn Fn(&str) -> bool,
+) -> Result<Node, (usize, Error)>
+where
+    I: Iterator<Item = Token>,
+{
+    let cond = pipe_at(cond, at, known)?;
+    let then_body = parse_block(tokens, true, defines, known)?;
+    let else_body = match tokens.peek() {
+        Some(Token::Action {
+            body, at: else_at, ..
+        }) if body.trim().starts_with("else if ") => {
+            let (rest, else_at) = (body.trim()["else if ".len()..].to_string(), *else_at);
+            tokens.next();
+            vec![parse_if(&rest, else_at, tokens, defines, known)?]
+        }
+        _ => parse_else(tokens, at, "if", defines, known)?,
+    };
+    Ok(Node::If {
+        cond,
+        then_body,
+        else_body,
+    })
+}
+
+/// `{{with pipeline}}`, its branches, and the `{{end}}` it shares with any
+/// `{{else with}}` after it.
+fn parse_with<I>(
+    text: &str,
+    at: usize,
+    tokens: &mut std::iter::Peekable<I>,
+    defines: &mut std::collections::HashMap<String, Vec<Node>>,
+    known: &dyn Fn(&str) -> bool,
+) -> Result<Node, (usize, Error)>
+where
+    I: Iterator<Item = Token>,
+{
+    let pipe = pipe_at(text, at, known)?;
+    let then_body = parse_block(tokens, true, defines, known)?;
+    let else_body = match tokens.peek() {
+        Some(Token::Action {
+            body, at: else_at, ..
+        }) if body.trim().starts_with("else with ") => {
+            let (rest, else_at) = (body.trim()["else with ".len()..].to_string(), *else_at);
+            tokens.next();
+            vec![parse_with(&rest, else_at, tokens, defines, known)?]
+        }
+        _ => parse_else(tokens, at, "with", defines, known)?,
+    };
+    Ok(Node::With {
+        pipe,
+        then_body,
+        else_body,
+    })
 }
 
 /// Strips one layer of matching double quotes, for a `{{define "x"}}` or
@@ -768,34 +800,27 @@ fn unquote(text: &str) -> String {
         .to_string()
 }
 
-fn resolve(stack: &[Value], expr: &str, missing: MissingKey) -> Result<Value, Error> {
-    let expr = expr.trim();
-    if expr.starts_with('"') && expr.ends_with('"') && expr.len() >= 2 {
-        return Ok(Value::String(expr[1..expr.len() - 1].to_string()));
-    }
-    if let Ok(n) = expr.parse::<i64>() {
-        return Ok(Value::Int(n));
-    }
-    if expr == "." {
-        return Ok(stack.last().cloned().unwrap_or(Value::Null));
-    }
-    if let Some(rest) = expr.strip_prefix('.') {
-        // The innermost frame that holds the path answers; a `null` there
-        // lets an outer frame's value through, as an empty field does.
-        let mut held = false;
-        for frame in stack.iter().rev() {
-            match frame.find(rest) {
-                Some(Value::Null) => held = true,
-                Some(value) => return Ok(value),
-                None => {}
-            }
+/// The field path `path` (`.a.b`) of the dot. The innermost frame that
+/// holds the path answers; a `null` there lets an outer frame's value
+/// through, as an empty field does.
+pub(crate) fn resolve_field(
+    stack: &[Value],
+    path: &str,
+    missing: MissingKey,
+) -> Result<Value, Error> {
+    let rest = path.trim_start_matches('.');
+    let mut held = false;
+    for frame in stack.iter().rev() {
+        match frame.find(rest) {
+            Some(Value::Null) => held = true,
+            Some(value) => return Ok(value),
+            None => {}
         }
-        return match (held, missing) {
-            (false, MissingKey::Error) => Err(Error::Missing(expr.to_string())),
-            _ => Ok(Value::Null),
-        };
     }
-    Ok(Value::Null)
+    match (held, missing) {
+        (false, MissingKey::Error) => Err(Error::Missing(path.to_string())),
+        _ => Ok(Value::Null),
+    }
 }
 
 /// Transforms one substituted value before it is written out.
@@ -832,6 +857,7 @@ struct Sink {
 fn render_nodes(
     nodes: &[Node],
     stack: &[Value],
+    vars: &mut Vec<(String, Value)>,
     ctx: &RenderCtx<'_>,
     sink: &mut Sink,
 ) -> Result<(), Error> {
@@ -842,7 +868,11 @@ fn render_nodes(
                 sink.literal.push_str(t);
             }
             Node::Substitute(pipe) => {
-                let value = apply_pipeline(stack, pipe, ctx)?;
+                let value = run(pipe, stack, vars, ctx)?;
+                // A declaration or assignment writes nothing.
+                if !pipe.decl.is_empty() {
+                    continue;
+                }
                 let text = value.to_text();
                 match ctx.escaper {
                     Some(escape) => sink.out.push_str(&escape(&sink.literal, &text, pipe.raw)),
@@ -854,115 +884,119 @@ fn render_nodes(
                 then_body,
                 else_body,
             } => {
-                let value = resolve(stack, cond, ctx.missing)?;
-                if value.truthy() {
-                    render_nodes(then_body, stack, ctx, sink)?;
-                } else {
-                    render_nodes(else_body, stack, ctx, sink)?;
-                }
+                let mark = vars.len();
+                let value = run(cond, stack, vars, ctx)?;
+                let body = if value.truthy() { then_body } else { else_body };
+                let rendered = render_nodes(body, stack, vars, ctx, sink);
+                vars.truncate(mark);
+                rendered?;
             }
             Node::With {
-                path,
+                pipe,
                 then_body,
                 else_body,
             } => {
-                let value = resolve(stack, path, ctx.missing)?;
-                if value.truthy() {
+                let mark = vars.len();
+                let value = run(pipe, stack, vars, ctx)?;
+                let rendered = if value.truthy() {
                     let mut child_stack: Vec<Value> = stack.to_vec();
                     child_stack.push(value);
-                    render_nodes(then_body, &child_stack, ctx, sink)?;
+                    render_nodes(then_body, &child_stack, vars, ctx, sink)
                 } else {
-                    render_nodes(else_body, stack, ctx, sink)?;
-                }
+                    render_nodes(else_body, stack, vars, ctx, sink)
+                };
+                vars.truncate(mark);
+                rendered?;
             }
             Node::Invoke { name, arg } => {
-                let Some(body) = ctx.defines.get(name) else {
-                    return Err(Error::Parse(format!("template {name:?} is not defined")));
-                };
-                match arg {
-                    Some(expr) => {
-                        let mut child_stack: Vec<Value> = stack.to_vec();
-                        child_stack.push(resolve(stack, expr, ctx.missing)?);
-                        render_nodes(body, &child_stack, ctx, sink)?;
-                    }
-                    None => render_nodes(body, stack, ctx, sink)?,
-                }
+                render_invoke(name, arg.as_ref(), stack, vars, ctx, sink)?;
             }
-            Node::Range { path, body } => {
-                let value = resolve(stack, path, ctx.missing)?;
-                if let Value::Seq(items) = value {
-                    for item in items {
+            Node::Range {
+                pipe,
+                vars: names,
+                body,
+                else_body,
+            } => {
+                let mark = vars.len();
+                let value = run(pipe, stack, vars, ctx)?;
+                let Some(entries) = crate::action::range_entries(&value) else {
+                    vars.truncate(mark);
+                    return Err(Error::Parse(format!(
+                        "range can't iterate over {}",
+                        value.to_text()
+                    )));
+                };
+                let rendered = if entries.is_empty() {
+                    render_nodes(else_body, stack, vars, ctx, sink)
+                } else {
+                    let mut result = Ok(());
+                    for (key, item) in entries {
+                        vars.truncate(mark);
+                        match names.as_slice() {
+                            [v] => vars.push((v.clone(), item.clone())),
+                            [k, v] => {
+                                vars.push((k.clone(), key));
+                                vars.push((v.clone(), item.clone()));
+                            }
+                            _ => {}
+                        }
                         let mut child_stack: Vec<Value> = stack.to_vec();
                         child_stack.push(item);
-                        render_nodes(body, &child_stack, ctx, sink)?;
+                        result = render_nodes(body, &child_stack, vars, ctx, sink);
+                        if result.is_err() {
+                            break;
+                        }
                     }
-                } else if let Value::Map(map) = value {
-                    for (k, v) in map {
-                        let mut framed = BTreeMap::new();
-                        framed.insert("Key".to_string(), Value::String(k));
-                        framed.insert("Value".to_string(), v);
-                        let mut child_stack: Vec<Value> = stack.to_vec();
-                        child_stack.push(Value::Map(framed));
-                        render_nodes(body, &child_stack, ctx, sink)?;
-                    }
-                }
+                    result
+                };
+                vars.truncate(mark);
+                rendered?;
             }
         }
     }
     Ok(())
 }
 
-fn apply_pipeline(stack: &[Value], pipe: &Pipeline, ctx: &RenderCtx<'_>) -> Result<Value, Error> {
-    let (funcs, defaults) = (ctx.funcs, ctx.defaults);
-    let mut value = resolve_source(stack, &pipe.source, ctx)?;
-    for stage in &pipe.stages {
-        let f = lookup_func(stage.func.as_str(), funcs, defaults)?;
-        let mut args: Vec<Value> = Vec::with_capacity(1 + stage.args.len());
-        args.push(value);
-        for a in &stage.args {
-            args.push(resolve(stack, a, ctx.missing)?);
-        }
-        value = f(&args)?;
-    }
-    Ok(value)
-}
-
-/// Resolves a pipeline's head.
-///
-/// A head is normally a field path or a literal. Go also spells a call
-/// prefix-first - `{{ len .items }}` - so a head whose first word names a
-/// function is that call over the words after it. `{{ .items | len }}` is
-/// the same call written pipe-first.
-fn resolve_source(stack: &[Value], source: &str, ctx: &RenderCtx<'_>) -> Result<Value, Error> {
-    let source = source.trim();
-    let Some((head, rest)) = source.split_once(char::is_whitespace) else {
-        return resolve(stack, source, ctx.missing);
-    };
-    let rest = rest.trim();
-    if rest.is_empty() || head.starts_with('.') || head.starts_with('"') {
-        return resolve(stack, source, ctx.missing);
-    }
-    let Ok(f) = lookup_func(head, ctx.funcs, ctx.defaults) else {
-        return resolve(stack, source, ctx.missing);
-    };
-    let args = rest
-        .split_whitespace()
-        .map(|a| resolve(stack, a, ctx.missing))
-        .collect::<Result<Vec<Value>, Error>>()?;
-    f(&args)
-}
-
-fn lookup_func(
+/// `{{ template "name" pipe }}`: the define `name` rendered with the pipe's
+/// value as both `.` and `$`, or with the current dot when there is no pipe.
+fn render_invoke(
     name: &str,
-    funcs: &FuncMap,
-    defaults: &FuncMap,
-) -> Result<Arc<dyn Fn(&[Value]) -> Result<Value, Error> + Send + Sync>, Error> {
-    if let Some(f) = funcs.get(name) {
-        return Ok(f);
+    arg: Option<&Pipe>,
+    stack: &[Value],
+    vars: &mut Vec<(String, Value)>,
+    ctx: &RenderCtx<'_>,
+    sink: &mut Sink,
+) -> Result<(), Error> {
+    let Some(body) = ctx.defines.get(name) else {
+        return Err(Error::Parse(format!("template {name:?} is not defined")));
+    };
+    let Some(pipe) = arg else {
+        let dot = stack.last().cloned().unwrap_or(Value::Null);
+        let mut own = vec![("$".to_string(), dot)];
+        return render_nodes(body, stack, &mut own, ctx, sink);
+    };
+    let value = run(pipe, stack, vars, ctx)?;
+    let mut own = vec![("$".to_string(), value.clone())];
+    let mut child_stack: Vec<Value> = stack.to_vec();
+    child_stack.push(value);
+    render_nodes(body, &child_stack, &mut own, ctx, sink)
+}
+
+/// Evaluates `pipe` against the dot frames `stack` and the variables `vars`.
+fn run(
+    pipe: &Pipe,
+    stack: &[Value],
+    vars: &mut Vec<(String, Value)>,
+    ctx: &RenderCtx<'_>,
+) -> Result<Value, Error> {
+    Env {
+        stack,
+        vars,
+        funcs: ctx.funcs,
+        defaults: ctx.defaults,
+        missing: ctx.missing,
     }
-    defaults
-        .get(name)
-        .ok_or_else(|| Error::Parse(format!("unknown template function {name:?}")))
+    .run(pipe)
 }
 
 #[cfg(test)]
@@ -981,6 +1015,17 @@ mod tests {
     fn renders_plain_text() {
         let out = render("hello world", &Value::Null).unwrap();
         assert_eq!(out, "hello world");
+    }
+
+    #[test]
+    fn an_object_renders_as_go_writes_it() {
+        let post = map(&[("title", Value::String("b".into())), ("n", Value::Int(2))]);
+        let data = map(&[("posts", Value::Seq(vec![post.clone()])), ("post", post)]);
+        assert_eq!(render("{{ .post }}", &data).unwrap(), "map[n:2 title:b]");
+        assert_eq!(
+            render("{{ index .posts 0 }}", &data).unwrap(),
+            "map[n:2 title:b]"
+        );
     }
 
     #[test]
@@ -1011,6 +1056,17 @@ mod tests {
         )]);
         let tpl = "{{ range .items }}[{{ . }}]{{ end }}";
         assert_eq!(render(tpl, &data).unwrap(), "[a][b][c]");
+    }
+
+    #[test]
+    fn range_else_renders_when_there_is_nothing_to_walk() {
+        let tpl = "{{ range .items }}[{{ . }}]{{ else }}none{{ end }}";
+        let some = map(&[("items", Value::Seq(vec![Value::Int(1), Value::Int(2)]))]);
+        let empty = map(&[("items", Value::Seq(Vec::new()))]);
+        let no_entries = map(&[("items", map(&[]))]);
+        assert_eq!(render(tpl, &some).unwrap(), "[1][2]");
+        assert_eq!(render(tpl, &empty).unwrap(), "none");
+        assert_eq!(render(tpl, &no_entries).unwrap(), "none");
     }
 
     #[test]
@@ -1129,5 +1185,107 @@ mod tests {
         let data = map(&[("n", Value::Int(21))]);
         let out = render_with_funcs("{{ .n | double }}", &data, &fm).unwrap();
         assert_eq!(out, "42");
+    }
+
+    fn data() -> Value {
+        json_to_value(
+            r#"{"a": "x", "on": false, "n": 3, "items": [{"n": 1}, {"n": 2}],
+                "root": "R", "m": {"k": "v", "j": "w"}, "f": 1.5}"#,
+        )
+        .expect("json")
+    }
+
+    fn go(src: &str) -> String {
+        parse(src)
+            .and_then(|t| t.render(&data()))
+            .unwrap_or_else(|e| format!("error: {e}"))
+    }
+
+    #[test]
+    fn a_block_renders_its_body_until_a_define_replaces_it() {
+        assert_eq!(go(r#"<{{block "t" .}}[{{.a}}]{{end}}>"#), "<[x]>");
+        assert_eq!(
+            go(r#"<{{block "t" .}}[{{.a}}]{{end}}>{{define "t"}}({{.a}}){{end}}"#),
+            "<(x)>"
+        );
+        assert_eq!(
+            go(r#"{{define "t"}}({{.a}}){{end}}<{{block "t" .}}[{{.a}}]{{end}}>"#),
+            "<(x)>"
+        );
+        assert_eq!(
+            go(r#"{{block "t" .}}[{{.a}}]{{end}} {{template "t" .}}"#),
+            "[x] [x]"
+        );
+        assert!(go("{{block t .}}x{{end}}").starts_with("error"));
+        assert!(go(r#"{{block "t" .}}x"#).starts_with("error"));
+    }
+
+    #[test]
+    fn comparison_and_logic_functions_follow_go() {
+        assert_eq!(go(r#"{{if eq .a "x"}}EQ{{end}}"#), "EQ");
+        assert_eq!(go(r#"{{eq .a "y" "x"}}"#), "true");
+        assert_eq!(
+            go("{{ne .n 3}} {{lt .n 4}} {{le .n 3}} {{gt .f 1}} {{ge .n 9}}"),
+            "false true true true false"
+        );
+        assert_eq!(
+            go("{{not .on}} {{and .a .root}} {{or .on .a}} {{and .on .a}}"),
+            "true R x false"
+        );
+        assert_eq!(go("{{if and .a (not .on)}}both{{end}}"), "both");
+    }
+
+    #[test]
+    fn index_slice_len_and_printf_follow_go() {
+        assert_eq!(go(r#"{{index .m "k"}} {{index .items 1 | len}}"#), "v 1");
+        assert_eq!(
+            go(r#"{{(index .items 0).n}} {{slice "hello" 1 3}} {{len .items}}"#),
+            "1 el 2"
+        );
+        assert_eq!(
+            go(r#"{{printf "%s!" .a}} {{printf "%03d|%-4s|%.2f|%x|%q" .n .a .f 255 .a}}"#),
+            "x! 003|x   |1.50|ff|\"x\""
+        );
+        assert_eq!(
+            go(r#"{{print .n "a" 2}} {{.a | printf "<%s>"}}"#),
+            "3a2 <x>"
+        );
+        assert_eq!(
+            go(r#"{{html "<a&b>"}} {{urlquery "a b&c"}} {{js "it's"}}"#),
+            "&lt;a&amp;b&gt; a+b%26c it\\'s"
+        );
+    }
+
+    #[test]
+    fn variables_are_scoped_and_dollar_is_the_data() {
+        assert_eq!(go("{{range .items}}{{$.root}}{{.n}}{{end}}"), "R1R2");
+        assert_eq!(go("{{$x := .a}}{{$x}}{{$x = .root}}{{$x}}"), "xR");
+        assert_eq!(
+            go("{{range $i, $v := .items}}{{$i}}{{$v.n}},{{end}}"),
+            "01,12,"
+        );
+        assert_eq!(go("{{range $v := .items}}{{$v.n}}{{end}}"), "12");
+        assert_eq!(
+            go("{{range $k, $v := .m}}{{$k}}={{$v}};{{end}}"),
+            "j=w;k=v;"
+        );
+        assert_eq!(go("{{range .m}}{{.}}{{end}}"), "wv");
+        assert_eq!(go("{{range 3}}{{.}}{{end}}"), "012");
+        assert_eq!(go("{{with $y := .a}}{{$y}}{{end}}"), "x");
+        assert!(go("{{if .a}}{{$z := 1}}{{end}}{{$z}}").starts_with("error"));
+    }
+
+    #[test]
+    fn else_if_and_else_with_chain() {
+        let src = "{{if eq .n 1}}one{{else if eq .n 3}}three{{else}}other{{end}}";
+        assert_eq!(go(src), "three");
+        assert_eq!(go("{{with .missing}}a{{else with .a}}{{.}}{{end}}"), "x");
+    }
+
+    #[test]
+    fn an_unknown_function_or_a_bad_pipeline_is_an_error() {
+        assert!(go("{{nosuchfunc .a}}").contains("nosuchfunc"));
+        assert!(go("{{.a .root}}").starts_with("error"));
+        assert!(go("{{lt .a 1}}").starts_with("error"));
     }
 }

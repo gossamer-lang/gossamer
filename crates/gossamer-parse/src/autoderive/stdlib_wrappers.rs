@@ -46,7 +46,9 @@ fn clean_parse(source: &str) -> Option<SourceFile> {
 }
 
 /// [`clean_parse`] that also answers the significant tokens of `source`.
-pub(super) fn clean_parse_with_tokens(source: &str) -> (Option<SourceFile>, Vec<gossamer_lex::Token>) {
+pub(super) fn clean_parse_with_tokens(
+    source: &str,
+) -> (Option<SourceFile>, Vec<gossamer_lex::Token>) {
     let mut probe = SourceMap::new();
     let file = probe.add_file("<autoderive-probe>", String::new());
     let (parsed, diags, tokens) = crate::parse_source_file_with_tokens(source, file);
@@ -91,23 +93,108 @@ fn declared_wrapper_names(wrappers: &str) -> impl Iterator<Item = &str> {
 /// names one of the listed items of the std module they belong to.
 const MODULE_ITEM_WRAPPERS: &[(&str, &[&str], &str)] = &[
     ("time", &["after"], TIME_TIMER_WRAPPERS),
-    ("image", &["decode", "set_max_pixels", "Image", "Rgba"], IMAGE_WRAPPERS),
+    (
+        "image",
+        &["decode", "set_max_pixels", "Image", "Rgba"],
+        IMAGE_WRAPPERS,
+    ),
     ("netip", &["Prefix"], NETIP_PREFIX_WRAPPERS),
-    ("mail", &["parse_address", "parse_address_list", "Address"], MAIL_WRAPPERS),
+    (
+        "mail",
+        &["parse_address", "parse_address_list", "Address"],
+        MAIL_WRAPPERS,
+    ),
     ("json", &["Decoder"], JSON_DECODER_WRAPPERS),
     ("json", &["entries"], JSON_ENTRIES_WRAPPERS),
     ("tls", &["ServerConfig"], TLS_SERVER_CONFIG_WRAPPERS),
     (
         "net",
-        &["lookup_mx", "lookup_txt", "lookup_srv", "lookup_cname", "lookup_addr", "Mx", "Srv"],
+        &[
+            "lookup_mx",
+            "lookup_txt",
+            "lookup_srv",
+            "lookup_cname",
+            "lookup_addr",
+            "Mx",
+            "Srv",
+        ],
         NET_DNS_WRAPPERS,
     ),
-    ("fs", &["chown", "disk_space", "DiskSpace"], FS_ADMIN_WRAPPERS),
+    (
+        "fs",
+        &["chown", "disk_space", "DiskSpace"],
+        FS_ADMIN_WRAPPERS,
+    ),
     ("sync", &["shield"], SYNC_SHIELD_WRAPPERS),
     ("sync", &["with_timeout"], SYNC_TIMEOUT_WRAPPERS),
     ("time", &["Ticker"], TIME_TICKER_WRAPPERS),
     ("sync", &["Semaphore"], SYNC_SEMAPHORE_WRAPPERS),
+    ("sync", &["Pool"], SYNC_POOL_WRAPPERS),
+    ("sync", &["Map"], SYNC_MAP_WRAPPERS),
 ];
+
+/// The `http` structs a program builds as values: `Http2Config` and the
+/// `Panic` an `on_panic` hook reads.
+fn http_value_wrappers(source: &str, out: &mut String) {
+    if source.contains("Http2Config") {
+        out.push_str(HTTP2_CONFIG_WRAPPERS);
+    }
+    if source.contains("on_panic") || source.contains("http::Panic") {
+        out.push_str(HTTP_PANIC_WRAPPERS);
+    }
+}
+
+/// The key agreement and key encapsulation wrappers the source reaches.
+/// Both answer the same `SharedSecret`, so its definition comes in once for
+/// any of them.
+fn key_exchange_wrappers(
+    source: &str,
+    from_std: &impl Fn(&str) -> bool,
+    item_imported: &impl Fn(&str) -> bool,
+    out: &mut String,
+) {
+    let wants_ecdh = item_imported(ECDH_WRAPPERS)
+        || ([
+            "x25519_keypair",
+            "x25519",
+            "p256_keypair",
+            "p256",
+            "p384_keypair",
+            "p384",
+        ]
+        .iter()
+        .any(|item| mentions_module_item(source, "ecdh", item))
+            && from_std("ecdh"));
+    let wants_mlkem = item_imported(MLKEM_WRAPPERS)
+        || ([
+            "keypair_768",
+            "encapsulate_768",
+            "decapsulate_768",
+            "keypair_1024",
+            "encapsulate_1024",
+            "decapsulate_1024",
+        ]
+        .iter()
+        .any(|item| mentions_module_item(source, "mlkem", item))
+            && from_std("mlkem"));
+    let wants_xwing = item_imported(XWING_WRAPPERS)
+        || (["keypair", "encapsulate", "decapsulate"]
+            .iter()
+            .any(|item| mentions_module_item(source, "xwing", item))
+            && from_std("xwing"));
+    if wants_ecdh || wants_mlkem || wants_xwing || item_imported(SHARED_SECRET_WRAPPERS) {
+        out.push_str(SHARED_SECRET_WRAPPERS);
+    }
+    if wants_ecdh {
+        out.push_str(ECDH_WRAPPERS);
+    }
+    if wants_mlkem {
+        out.push_str(MLKEM_WRAPPERS);
+    }
+    if wants_xwing {
+        out.push_str(XWING_WRAPPERS);
+    }
+}
 
 fn synthesize_stdlib_wrappers(source: &str, parsed: Option<&SourceFile>) -> String {
     // A wrapper set declares top-level items, so it is injected only for a
@@ -144,13 +231,18 @@ fn synthesize_stdlib_wrappers(source: &str, parsed: Option<&SourceFile>) -> Stri
             }
         }
     };
-    by_path(&[("pem", PEM_WRAPPERS), ("x509", X509_WRAPPERS)], &mut stdlib_wrappers);
-    system_wrappers(source, &from_std, &item_imported, &mut stdlib_wrappers);
-    if source.contains("Http2Config") {
-        stdlib_wrappers.push_str(HTTP2_CONFIG_WRAPPERS);
-    }
     by_path(
-        &[("tar", TAR_WRAPPERS), ("zip", ZIP_WRAPPERS), ("sql", SQL_WRAPPERS)],
+        &[("pem", PEM_WRAPPERS), ("x509", X509_WRAPPERS)],
+        &mut stdlib_wrappers,
+    );
+    system_wrappers(source, &from_std, &item_imported, &mut stdlib_wrappers);
+    http_value_wrappers(source, &mut stdlib_wrappers);
+    by_path(
+        &[
+            ("tar", TAR_WRAPPERS),
+            ("zip", ZIP_WRAPPERS),
+            ("sql", SQL_WRAPPERS),
+        ],
         &mut stdlib_wrappers,
     );
     if HTTP_SECURITY_MARKERS.iter().any(|m| source.contains(m)) {
@@ -158,39 +250,21 @@ fn synthesize_stdlib_wrappers(source: &str, parsed: Option<&SourceFile>) -> Stri
     }
     for (module, items, wrappers) in MODULE_ITEM_WRAPPERS {
         if item_imported(wrappers)
-            || (items.iter().any(|item| mentions_module_item(source, module, item))
+            || (items
+                .iter()
+                .any(|item| mentions_module_item(source, module, item))
                 && from_std(module))
         {
             stdlib_wrappers.push_str(wrappers);
         }
     }
-    // Key agreement and key encapsulation answer the same `SharedSecret`, so
-    // its definition comes in once for either module.
-    let wants_ecdh = item_imported(ECDH_WRAPPERS)
-        || (["x25519_keypair", "x25519", "p256_keypair", "p256", "p384_keypair", "p384"].iter().any(|item| mentions_module_item(source, "ecdh", item))
-            && from_std("ecdh"));
-    let wants_mlkem = item_imported(MLKEM_WRAPPERS)
-        || (["keypair_768", "encapsulate_768", "decapsulate_768", "keypair_1024", "encapsulate_1024", "decapsulate_1024"].iter().any(|item| mentions_module_item(source, "mlkem", item))
-            && from_std("mlkem"));
-    let wants_xwing = item_imported(XWING_WRAPPERS)
-        || (["keypair", "encapsulate", "decapsulate"].iter().any(|item| mentions_module_item(source, "xwing", item))
-            && from_std("xwing"));
-    if wants_ecdh || wants_mlkem || wants_xwing || item_imported(SHARED_SECRET_WRAPPERS) {
-        stdlib_wrappers.push_str(SHARED_SECRET_WRAPPERS);
-    }
-    if wants_ecdh {
-        stdlib_wrappers.push_str(ECDH_WRAPPERS);
-    }
-    if wants_mlkem {
-        stdlib_wrappers.push_str(MLKEM_WRAPPERS);
-    }
-    if wants_xwing {
-        stdlib_wrappers.push_str(XWING_WRAPPERS);
-    }
+    key_exchange_wrappers(source, &from_std, &item_imported, &mut stdlib_wrappers);
     // The two template modules share the leaf name `template`, so both come in
     // whichever one the program reaches.
     if item_imported(TEMPLATE_WRAPPERS)
-        || (["text_template", "html_template"].iter().any(|m| from_std(m))
+        || (["text_template", "html_template"]
+            .iter()
+            .any(|m| from_std(m))
             && mentions_path(source, "template::"))
         || (mentions_path(source, "text::template::") && from_std("text"))
         || (mentions_path(source, "html::template::") && from_std("html"))
@@ -208,7 +282,9 @@ fn synthesize_stdlib_wrappers(source: &str, parsed: Option<&SourceFile>) -> Stri
             && from_std("time"));
     if wants_time
         || item_imported(TIME_CIVIL_WRAPPERS)
-        || (TIME_CIVIL_MARKERS.iter().any(|marker| source.contains(marker))
+        || (TIME_CIVIL_MARKERS
+            .iter()
+            .any(|marker| source.contains(marker))
             && from_std("time"))
     {
         stdlib_wrappers.push_str(TIME_CIVIL_WRAPPERS);
@@ -217,12 +293,148 @@ fn synthesize_stdlib_wrappers(source: &str, parsed: Option<&SourceFile>) -> Stri
     if wants_time {
         stdlib_wrappers.push_str(TIME_TIME_WRAPPERS);
     }
-    stdlib_wrappers
+    let taken: Vec<&str> = WRAPPER_MODULES
+        .iter()
+        .filter(|(binding, module)| {
+            parsed.is_some_and(|sf| program_binds_otherwise(sf, binding, module))
+        })
+        .map(|(binding, _)| *binding)
+        .collect();
+    reserve_std_module_heads(&stdlib_wrappers, &taken)
+}
+
+/// Whether `parsed` binds `name` at its root to something other than the
+/// standard module `module`: an import of another path (`use
+/// wings::urls::path`) or an item of its own.
+fn program_binds_otherwise(parsed: &SourceFile, name: &str, module: &str) -> bool {
+    use gossamer_ast::UseTarget;
+    let imports_std = parsed
+        .uses
+        .iter()
+        .filter(|decl| decl.module.is_empty())
+        .any(|decl| {
+            let UseTarget::Module(path) = &decl.target else {
+                return false;
+            };
+            let base: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
+            if let Some(entries) = &decl.list {
+                entries.iter().any(|entry| {
+                    let bound = entry.alias.as_ref().unwrap_or(&entry.name).name.as_str();
+                    let mut full = base.clone();
+                    full.extend(entry.prefix.iter().map(|s| s.name.as_str()));
+                    full.push(entry.name.name.as_str());
+                    bound == name && full.join("::") == module
+                })
+            } else {
+                let bound = decl
+                    .alias
+                    .as_ref()
+                    .map(|a| a.name.as_str())
+                    .or(base.last().copied());
+                bound == Some(name) && base.join("::") == module
+            }
+        });
+    program_binds(parsed, name) && !imports_std
+}
+
+/// The name the wrapper sources reach the standard module `binding` stands
+/// for through, one no program can declare or import.
+fn reserved_std_head(binding: &str) -> String {
+    format!("__gos_std_{binding}")
+}
+
+/// `text`, a wrapper source, with each standard module in `taken` that it
+/// calls through (`path::join`) spelled by its reserved name: the program
+/// binds that name to something else (`use wings::urls::path`), which would
+/// otherwise capture the call. String text is left as written; an f-string's `{..}`
+/// parts are code and are renamed.
+fn reserve_std_module_heads(text: &str, taken: &[&str]) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Ctx {
+        Str { interpolates: bool },
+        Brace,
+    }
+    if taken.is_empty() {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    let mut stack: Vec<Ctx> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        let in_code = matches!(stack.last(), None | Some(Ctx::Brace));
+        if in_code {
+            if c == b'"' {
+                let interpolates = i > 0
+                    && bytes[i - 1] == b'f'
+                    && (i < 2 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
+                stack.push(Ctx::Str { interpolates });
+                out.push('"');
+                i += 1;
+                continue;
+            }
+            if c == b'{' && matches!(stack.last(), Some(Ctx::Brace)) {
+                stack.push(Ctx::Brace);
+            } else if c == b'}' && matches!(stack.last(), Some(Ctx::Brace)) {
+                stack.pop();
+                out.push('}');
+                i += 1;
+                continue;
+            }
+            let starts_word = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b':');
+            if starts_word
+                && let Some(binding) = taken.iter().find(|binding| {
+                    text[i..].starts_with(*binding) && text[i + binding.len()..].starts_with("::")
+                })
+            {
+                out.push_str(&reserved_std_head(binding));
+                i += binding.len();
+                continue;
+            }
+            let ch = text[i..].chars().next().unwrap_or_default();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        // Inside a string.
+        let interpolates = matches!(stack.last(), Some(Ctx::Str { interpolates: true }));
+        if c == b'\\' && i + 1 < bytes.len() {
+            out.push_str(&text[i..i + 2]);
+            i += 2;
+            continue;
+        }
+        if c == b'"' {
+            stack.pop();
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if interpolates && c == b'{' {
+            if bytes.get(i + 1) == Some(&b'{') {
+                out.push_str("{{");
+                i += 2;
+                continue;
+            }
+            stack.push(Ctx::Brace);
+            out.push('{');
+            i += 1;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap_or_default();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// The standard module each name the wrapper sources call through stands for.
 const WRAPPER_MODULES: &[(&str, &str)] = &[
     ("big", "std::math::big"),
+    ("collections", "std::collections"),
     ("context", "std::context"),
     ("crypto", "std::crypto"),
     ("errors", "std::errors"),
@@ -248,14 +460,25 @@ const WRAPPER_MODULES: &[(&str, &str)] = &[
 /// wrapper by an item import alone (`use std::path::Path`), which leaves the
 /// module the wrapper's body names out of scope. A name the program binds to
 /// anything else, an import or an item of its own, is left to it.
-fn wrapper_module_paths(generated: &str, parsed: &SourceFile) -> Vec<&'static str> {
-    WRAPPER_MODULES
+fn wrapper_module_paths(
+    generated: &str,
+    parsed: &SourceFile,
+) -> Vec<(&'static str, Option<String>)> {
+    let mut out: Vec<(&'static str, Option<String>)> = WRAPPER_MODULES
         .iter()
         .filter(|(binding, _)| {
             mentions_path(generated, &format!("{binding}::")) && !program_binds(parsed, binding)
         })
-        .map(|(_, module)| *module)
-        .collect()
+        .map(|(_, module)| (*module, None))
+        .collect();
+    // The wrapper sources reach each module through its reserved name.
+    for (binding, module) in WRAPPER_MODULES {
+        let reserved = reserved_std_head(binding);
+        if generated.contains(&format!("{reserved}::")) {
+            out.push((module, Some(reserved)));
+        }
+    }
+    out
 }
 
 /// Whether a `use` or a top-level item of `parsed` binds `name` as the head
@@ -265,19 +488,30 @@ fn program_binds(parsed: &SourceFile, name: &str) -> bool {
 
     // An import inside an inline module binds the name there only, while the
     // generated source sits at the file root.
-    let imported = parsed.uses.iter().filter(|decl| decl.module.is_empty()).any(|decl| {
-        if let Some(entries) = &decl.list {
-            return entries.iter().any(|entry| {
-                entry.alias.as_ref().map_or(entry.name.name.as_str(), |alias| alias.name.as_str())
-                    == name
-            });
-        }
-        let last = match &decl.target {
-            UseTarget::Module(path) => path.segments.last().map(|s| s.name.as_str()),
-            UseTarget::Project { .. } => None,
-        };
-        decl.alias.as_ref().map(|alias| alias.name.as_str()).or(last) == Some(name)
-    });
+    let imported = parsed
+        .uses
+        .iter()
+        .filter(|decl| decl.module.is_empty())
+        .any(|decl| {
+            if let Some(entries) = &decl.list {
+                return entries.iter().any(|entry| {
+                    entry
+                        .alias
+                        .as_ref()
+                        .map_or(entry.name.name.as_str(), |alias| alias.name.as_str())
+                        == name
+                });
+            }
+            let last = match &decl.target {
+                UseTarget::Module(path) => path.segments.last().map(|s| s.name.as_str()),
+                UseTarget::Project { .. } => None,
+            };
+            decl.alias
+                .as_ref()
+                .map(|alias| alias.name.as_str())
+                .or(last)
+                == Some(name)
+        });
     imported
         || parsed.items.iter().any(|item| {
             // A function, constant, or static is a value: `time::sleep` still
@@ -329,12 +563,10 @@ fn system_wrappers(
         out.push_str(FS_DIR_WRAPPERS);
     }
     let wants_command = item_imported(PROCESS_COMMAND_WRAPPERS)
-        || (PROCESS_COMMAND_MARKERS.iter().any(|m| source.contains(m))
-            && from_std("process"));
+        || (PROCESS_COMMAND_MARKERS.iter().any(|m| source.contains(m)) && from_std("process"));
     if wants_command
         || item_imported(PROCESS_WRAPPERS)
-        || (PROCESS_MARKERS.iter().any(|m| source.contains(m))
-            && from_std("process"))
+        || (PROCESS_MARKERS.iter().any(|m| source.contains(m)) && from_std("process"))
     {
         out.push_str(PROCESS_WRAPPERS);
     }
@@ -384,25 +616,15 @@ fn value_type_wrappers(
     if (source.contains("path::Path") && from_std("path")) || item_imported(PATH_WRAPPERS) {
         out.push_str(PATH_WRAPPERS);
     }
-    if (mentions_path(source, "collections::IndexMap") && from_std("collections"))
-        || item_imported(INDEX_MAP_WRAPPERS)
-    {
-        out.push_str(INDEX_MAP_WRAPPERS);
-    }
-    if (mentions_path(source, "collections::BitSet") && from_std("collections"))
-        || item_imported(BIT_SET_WRAPPERS)
-    {
-        out.push_str(BIT_SET_WRAPPERS);
-    }
-    if (mentions_path(source, "bufio::Writer") && from_std("bufio"))
-        || item_imported(BUFIO_WRITER_WRAPPERS)
-    {
-        out.push_str(BUFIO_WRITER_WRAPPERS);
-    }
-    if (mentions_path(source, "bufio::Reader") && from_std("bufio"))
-        || item_imported(BUFIO_READER_WRAPPERS)
-    {
-        out.push_str(BUFIO_READER_WRAPPERS);
+    for (path, module, wrappers) in [
+        ("collections::IndexMap", "collections", INDEX_MAP_WRAPPERS),
+        ("collections::BitSet", "collections", BIT_SET_WRAPPERS),
+        ("bufio::Writer", "bufio", BUFIO_WRITER_WRAPPERS),
+        ("bufio::Reader", "bufio", BUFIO_READER_WRAPPERS),
+    ] {
+        if (mentions_path(source, path) && from_std(module)) || item_imported(wrappers) {
+            out.push_str(wrappers);
+        }
     }
     let rational = (mentions_path(source, "math::Rational") && from_std("math"))
         || item_imported(RATIONAL_WRAPPERS);
@@ -417,7 +639,10 @@ fn value_type_wrappers(
         out.push_str(RATIONAL_WRAPPERS);
     }
     let math_calls = |names: &[&str]| {
-        from_std("math") && names.iter().any(|name| mentions_module_item(source, "math", name))
+        from_std("math")
+            && names
+                .iter()
+                .any(|name| mentions_module_item(source, "math", name))
     };
     if (from_std("strings")
         && ["shell_split", "shell_quote", "shell_join"]
@@ -427,21 +652,46 @@ fn value_type_wrappers(
     {
         out.push_str(STRINGS_SHELL_WRAPPERS);
     }
-    if math_calls(&["mean", "median", "variance", "stdev", "pvariance", "pstdev", "quantiles"])
-        || item_imported(MATH_STATS_WRAPPERS)
+    if math_calls(&[
+        "mean",
+        "median",
+        "variance",
+        "stdev",
+        "pvariance",
+        "pstdev",
+        "quantiles",
+    ]) || item_imported(MATH_STATS_WRAPPERS)
     {
         out.push_str(MATH_STATS_WRAPPERS);
     }
-    if math_calls(&["erf", "erfc", "gamma", "lgamma", "factorial", "comb", "perm"])
-        || item_imported(MATH_SPECIAL_WRAPPERS)
+    if math_calls(&[
+        "erf",
+        "erfc",
+        "gamma",
+        "lgamma",
+        "factorial",
+        "comb",
+        "perm",
+    ]) || item_imported(MATH_SPECIAL_WRAPPERS)
     {
         out.push_str(MATH_SPECIAL_WRAPPERS);
     }
     let rand_names = [
-        "range", "range_f64", "chance", "choose", "shuffle", "sample", "weighted", "normal",
-        "exponential", "from_os",
+        "range",
+        "range_f64",
+        "chance",
+        "choose",
+        "shuffle",
+        "sample",
+        "weighted",
+        "normal",
+        "exponential",
+        "from_os",
     ];
-    if (from_std("rand") && rand_names.iter().any(|name| mentions_module_item(source, "rand", name)))
+    if (from_std("rand")
+        && rand_names
+            .iter()
+            .any(|name| mentions_module_item(source, "rand", name)))
         || item_imported(MATH_RAND_WRAPPERS)
     {
         out.push_str(MATH_RAND_WRAPPERS);
@@ -1915,11 +2165,14 @@ struct __gos_time_Ticker: Drop {
 "#;
 
 /// `sync::Semaphore`: a weighted counting semaphore. Its permits are tokens
-/// in a channel the semaphore fills when it is made; `acquire(n)` takes `n`
-/// of them, one acquirer at a time so two weighted waits cannot split the
-/// pool between them, and answers a `Permit` that puts them back when its
-/// last reference goes. A wait a cancelled cohort ends answers a permit for
-/// the tokens it took.
+/// in a channel the semaphore fills when it is made, and `acquire(n)` answers
+/// a `Permit` that puts its tokens back when its last reference goes.
+///
+/// A weight-1 acquire takes one token straight from the channel. An acquire
+/// of more takes the semaphore's turn first, so two of them cannot each end
+/// up holding part of what they need. While one waits, weight-1 acquires
+/// queue for the turn too, so they cannot keep it waiting forever. A wait a
+/// cancelled cohort ends answers a permit for the tokens it took.
 const SYNC_SEMAPHORE_WRAPPERS: &str = r#"
 struct __gos_sync_Permit: Drop {
     tokens: Sender<i64>
@@ -1941,6 +2194,9 @@ struct __gos_sync_Semaphore {
     pool: Receiver<i64>
     turn: Sender<i64>
     waiting: Receiver<i64>
+    /// How many acquires of more than one token are waiting for the turn or
+    /// holding it.
+    weighted: sync::AtomicI64
     size: i64
 
     fn new(permits: i64) -> __gos_sync_Semaphore {
@@ -1953,7 +2209,14 @@ struct __gos_sync_Semaphore {
         }
         let turn, waiting = channel(1)
         turn.send(1)
-        __gos_sync_Semaphore { tokens: tokens, pool: pool, turn: turn, waiting: waiting, size: permits }
+        __gos_sync_Semaphore {
+            tokens: tokens,
+            pool: pool,
+            turn: turn,
+            waiting: waiting,
+            weighted: sync::AtomicI64::new(0),
+            size: permits,
+        }
     }
 
     fn size(&self) -> i64 { self.size }
@@ -1962,6 +2225,14 @@ struct __gos_sync_Semaphore {
         if weight < 0 || weight > self.size {
             panic(f"sync::Semaphore::acquire: weight {weight} is outside 0..={self.size}")
         }
+        if weight == 1 && self.weighted.load() == 0 {
+            let taken = match self.pool.recv() {
+                Some(_) => 1,
+                None => 0,
+            }
+            return __gos_sync_Permit { tokens: self.tokens, weight: taken }
+        }
+        if weight > 1 { let _ = self.weighted.fetch_add(1) }
         let _ = self.waiting.recv()
         let mut taken = 0
         while taken < weight {
@@ -1971,12 +2242,21 @@ struct __gos_sync_Semaphore {
             }
         }
         self.turn.send(1)
+        if weight > 1 { let _ = self.weighted.fetch_sub(1) }
         __gos_sync_Permit { tokens: self.tokens, weight: taken }
     }
 
     fn try_acquire(&self, weight: i64 = 1) -> Option<__gos_sync_Permit> {
         if weight < 0 || weight > self.size { return None }
-        let _ = self.waiting.recv()
+        if weight == 1 && self.weighted.load() == 0 {
+            return match self.pool.try_recv() {
+                Some(_) => Some(__gos_sync_Permit { tokens: self.tokens, weight: 1 }),
+                None => None,
+            }
+        }
+        // Another acquire holding the turn may be waiting for tokens, so a
+        // try that finds the turn taken answers at once instead of waiting.
+        if self.waiting.try_recv().is_none() { return None }
         let mut taken = 0
         while taken < weight {
             match self.pool.try_recv() {
@@ -1991,6 +2271,119 @@ struct __gos_sync_Semaphore {
     }
 }
 "#;
+
+/// `sync::Map<K, V>`: a map many goroutines share. The map is kept in an
+/// `RwLock`, so reads run at the same time and each write runs alone; a write
+/// that panics leaves the map as it was. Written in Gossamer so it behaves the
+/// same on every tier. `sync::Map` with no type arguments maps `String` to
+/// `String`. The built-in map is named `collections::Map`, since a program
+/// that imports `std::sync::Map` binds the bare `Map` to this type.
+const SYNC_MAP_WRAPPERS: &str = r"
+struct __gos_sync_Map<K = String, V = String> {
+    lock: sync::RwLock<collections::Map<K, V>>
+}
+
+impl<K, V> __gos_sync_Map<K, V> {
+    fn new() -> __gos_sync_Map<K, V> {
+        __gos_sync_Map { lock: sync::RwLock::new(collections::Map::new()) }
+    }
+
+    fn insert(&self, key: K, value: V) -> Option<V> {
+        let mut previous = None
+        let _ = self.lock.with_write(|mut entries| {
+            previous = entries.insert(key, value)
+            entries
+        })
+        previous
+    }
+
+    fn set(&self, key: K, value: V) -> Option<V> {
+        self.insert(key, value)
+    }
+
+    fn get(&self, key: K) -> Option<V> {
+        self.lock.with_read(|entries| entries.get(key))
+    }
+
+    fn contains_key(&self, key: K) -> bool {
+        self.lock.with_read(|entries| entries.contains_key(key))
+    }
+
+    fn len(&self) -> i64 {
+        self.lock.with_read(|entries| entries.len())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lock.with_read(|entries| entries.is_empty())
+    }
+
+    fn remove(&self, key: K) -> Option<V> {
+        let mut removed = None
+        let _ = self.lock.with_write(|mut entries| {
+            removed = entries.remove(key)
+            entries
+        })
+        removed
+    }
+
+    fn keys(&self) -> Vec<K> {
+        self.lock.with_read(|entries| entries.keys())
+    }
+
+    fn update(&self, key: K, f: Fn(V) -> V) -> Option<V> {
+        let mut written = None
+        let _ = self.lock.with_write(|mut entries| {
+            if let Some(value) = entries.get(key) {
+                let next = f(value)
+                entries.insert(key, next)
+                written = Some(next)
+            }
+            entries
+        })
+        written
+    }
+}
+";
+
+const SYNC_POOL_WRAPPERS: &str = r"
+struct __gos_sync_PoolShards<T> {
+    puts: Vec<Sender<T>>
+    gets: Vec<Receiver<T>>
+}
+
+struct __gos_sync_Pool<T> {
+    shards: Frozen<__gos_sync_PoolShards<T>>
+}
+
+impl<T> __gos_sync_Pool<T> {
+    fn new() -> __gos_sync_Pool<T> {
+        let mut puts = #[]
+        let mut gets = #[]
+        for _ in 0..runtime::max_procs().max(1) {
+            let tx, rx = sync::channel_unbounded()
+            puts.push(tx)
+            gets.push(rx)
+        }
+        __gos_sync_Pool { shards: Frozen::new(__gos_sync_PoolShards { puts: puts, gets: gets }) }
+    }
+
+    fn get(&self) -> Option<T> {
+        let shards = self.shards.gets.len()
+        let home = runtime::worker_index() % shards
+        for step in 0..shards {
+            if let Some(value) = self.shards.gets[(home + step) % shards].try_recv() {
+                return Some(value)
+            }
+        }
+        None
+    }
+
+    fn put(&self, value: T) {
+        let shards = self.shards.puts.len()
+        self.shards.puts[runtime::worker_index() % shards].send(value)
+    }
+}
+";
 
 const TIME_CIVIL_WRAPPERS: &str = r#"
 struct __gos_time_CivilTime { year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, nanosecond: i64 = 0, offset_seconds: i64 = 0, weekday: i64 = 0 }
@@ -3692,11 +4085,7 @@ const PROCESS_COMMAND_MARKERS: &[&str] = &[
 ];
 
 /// Spellings that reach the `process` wrappers.
-const PROCESS_MARKERS: &[&str] = &[
-    "process::run",
-    "process::pipeline_run",
-    "process::Output",
-];
+const PROCESS_MARKERS: &[&str] = &["process::run", "process::pipeline_run", "process::Output"];
 
 /// `http::Http2Config` as a real Gossamer struct, so the tuning fields
 /// read the same words on every tier instead of leaving the compiled
@@ -3707,6 +4096,17 @@ const HTTP2_CONFIG_WRAPPERS: &str = r"
 struct __gos_http_Http2Config { max_concurrent_streams: i64, initial_window_size: i64, initial_connection_window_size: i64, max_frame_size: i64, max_header_list_size: i64 }
 fn __gos_http_Http2Config_default() -> __gos_http_Http2Config {
     __gos_http_Http2Config { max_concurrent_streams: 100, initial_window_size: 1048576, initial_connection_window_size: 8388608, max_frame_size: 16384, max_header_list_size: 16384 }
+}
+";
+
+/// `http::Panic` and `server.on_panic(f)`: the runtime hands the hook the
+/// request with the panic's message and call stack as two strings, and the
+/// wrapper builds the value `f` reads.
+const HTTP_PANIC_WRAPPERS: &str = r"
+struct __gos_http_Panic { message: String, backtrace: String }
+fn __gos_http_server_on_panic(server: http::Server, f: Fn(http::Request, __gos_http_Panic) -> http::Response) -> http::Server {
+    __gos_http_server_on_panic_raw(server, |r: http::Request, message: String, backtrace: String| f(r, __gos_http_Panic { message, backtrace }))
+    server
 }
 ";
 
@@ -4685,34 +5085,39 @@ fn __gos_http_multipart_disp_param(disp: String, key: String) -> String {
         None => "",
     }
 }
+fn __gos_http_multipart_find(body: [u8], needle: Vec<u8>, from: i64) -> i64 {
+    if from >= body.len() { return -1 }
+    match bytes::index_of(body[from..body.len()].to_vec(), needle) {
+        Some(at) => from + at,
+        None => -1,
+    }
+}
 fn __gos_http_multipart_parse(body: [u8], boundary: String) -> Vec<__gos_http_multipart_Part> {
-    let text = __gos_http_bytes_to_str(body)
-    let delim = "--" + boundary
-    let segments: Vec<String> = text.split(delim)
+    let delim: Vec<u8> = ("--" + boundary).bytes()
+    let blank: Vec<u8> = "\r\n\r\n".bytes()
     let mut parts: Vec<__gos_http_multipart_Part> = Vec::from([])
-    for seg in segments {
-        let s: String = seg
-        let trimmed = s.trim()
-        if trimmed == "" || trimmed == "--" { continue }
-        match s.split_once("\r\n\r\n") {
-            Some((head, rest)) => {
-                let mut content_str: String = rest
-                if content_str.ends_with("\r\n") {
-                    content_str = content_str.substring(0, content_str.len() - 2)
-                }
-                let disp = __gos_http_multipart_header_value(head, "content-disposition")
-                let name = __gos_http_multipart_disp_param(disp, "name")
-                let filename = __gos_http_multipart_disp_param(disp, "filename")
-                let ctype = __gos_http_multipart_header_value(head, "content-type")
-                parts.push(__gos_http_multipart_Part {
-                    name: name,
-                    filename: filename,
-                    content_type: ctype,
-                    content: content_str.as_bytes(),
-                })
-            },
-            None => {},
+    let mut at = __gos_http_multipart_find(body, delim, 0)
+    while at >= 0 {
+        let start = at + delim.len()
+        if start + 1 < body.len() && body[start] == 45 && body[start + 1] == 45 { break }
+        let next = __gos_http_multipart_find(body, delim, start)
+        let end = if next < 0 { body.len() } else { next }
+        let head_end = __gos_http_multipart_find(body, blank, start)
+        if head_end >= 0 && head_end + 4 <= end {
+            let head = __gos_http_bytes_to_str(body[start..head_end].to_vec())
+            let mut content_end = end
+            if content_end >= head_end + 6 && body[content_end - 2] == 13 && body[content_end - 1] == 10 {
+                content_end -= 2
+            }
+            let disp = __gos_http_multipart_header_value(head, "content-disposition")
+            parts.push(__gos_http_multipart_Part {
+                name: __gos_http_multipart_disp_param(disp, "name"),
+                filename: __gos_http_multipart_disp_param(disp, "filename"),
+                content_type: __gos_http_multipart_header_value(head, "content-type"),
+                content: body[head_end + 4..content_end].to_vec(),
+            })
         }
+        at = next
     }
     parts
 }

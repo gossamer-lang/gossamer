@@ -164,7 +164,7 @@ fn typed_lint_diagnostics(
     let source = prepared.source;
     let mut map = gossamer_lex::SourceMap::new();
     let file_id = map.add_file(entry.to_string_lossy().into_owned(), source.clone());
-    crate::paths::register_unit_origins(&mut map, file_id, &unit.entry, &unit.origins);
+    crate::paths::register_unit_origins(&mut map, file_id, &unit.entry, &prepared.origins);
     crate::paths::register_generated_tail(&mut map, file_id, prepared.generated_len);
     let outcome = gossamer_driver::check_frontend_with_program(&source, file_id, prepared.program);
     let mut linted_ids = Vec::new();

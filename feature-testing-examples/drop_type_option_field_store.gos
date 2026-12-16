@@ -1,0 +1,44 @@
+// A binding whose type reaches a value with `impl Drop` lives to the end of
+// its block. One built empty, given a struct through an `Option` field store,
+// and answered inside `Ok(..)` hands its value on whole: the shared record
+// the stored struct holds is read afterwards, once, by the caller.
+
+struct Link {
+    id: i64
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        println(f"link {self.id} closed")
+    }
+}
+
+struct Shards {
+    links: Vec<Link>
+}
+
+struct Holder {
+    n: i64
+    shards: Frozen<Shards>
+}
+
+struct Site {
+    name: String
+    pool: Option<Holder>
+}
+
+fn site(id: i64) -> Result<Site, String> {
+    let mut s = Site { name: f"site {id}", pool: None }
+    s.pool = Some(Holder { n: id, shards: Frozen::new(Shards { links: #[Link { id: id }] }) })
+    Ok(s)
+}
+
+fn main() {
+    for id in 1..4 {
+        let s = site(id).unwrap()
+        match s.pool {
+            Some(h) => println(f"{s.name}: holder {h.n}, link {h.shards.links[0].id}")
+            None => println(f"{s.name}: empty")
+        }
+    }
+}

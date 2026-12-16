@@ -383,6 +383,7 @@ impl<'a> Builder<'a> {
             | "gos_rt_http_request_path_value"
             | "gos_rt_http_request_value"
             | "gos_rt_http_request_form_value"
+            | "gos_rt_http_request_get_header"
             | "gos_rt_http_request_method"
             | "gos_rt_regex_find"
             | "gos_rt_regex_replace"
@@ -704,6 +705,13 @@ impl<'a> Builder<'a> {
                 let file = self.sync_handle_ty(44);
                 self.result_of(file)
             }
+            // Each setter answers the options handle with a share of its own.
+            "gos_rt_fs_open_options_read"
+            | "gos_rt_fs_open_options_write"
+            | "gos_rt_fs_open_options_append"
+            | "gos_rt_fs_open_options_truncate"
+            | "gos_rt_fs_open_options_create"
+            | "gos_rt_fs_open_options_create_new" => self.sync_handle_ty(45),
             "gos_rt_tcp_start_tls"
             | "gos_rt_tcp_start_tls_insecure"
             | "gos_rt_tcp_start_tls_ca"
@@ -817,6 +825,7 @@ impl<'a> Builder<'a> {
             | "gos_rt_http_server_max_body_bytes"
             | "gos_rt_http_server_max_connections"
             | "gos_rt_http_server_request_timeout_ms"
+            | "gos_rt_http_server_reloadable"
             | "gos_rt_http_server_server_name" => Some("http::Server"),
             "gos_rt_http_response_with_header" => Some("http::Response"),
             "gos_rt_middleware_chain_serve" => Some("http::Response"),
@@ -1031,6 +1040,7 @@ impl<'a> Builder<'a> {
             (Some("http::Request"), "value") => Some("gos_rt_http_request_value"),
             (Some("http::Request"), "set_value") => Some("gos_rt_http_request_set_value"),
             (Some("http::Request"), "form_value") => Some("gos_rt_http_request_form_value"),
+            (Some("http::Request"), "header_value") => Some("gos_rt_http_request_get_header"),
             (Some("http::Request"), "basic_auth") => Some("gos_rt_http_request_basic_auth"),
             (Some("http::Response"), "with_header") => Some("gos_rt_http_response_with_header"),
             (Some("http::Response"), "bytes") => Some("gos_rt_http_response_raw_bytes"),
@@ -1134,12 +1144,6 @@ impl<'a> Builder<'a> {
             return Some(symbol);
         }
         match (rk, method.name.as_str()) {
-            (Some("sync::Map"), "insert") => Some("gos_rt_sync_map_set"),
-            (Some("sync::Map"), "get") => Some("gos_rt_sync_map_get"),
-            (Some("sync::Map"), "remove") => Some("gos_rt_sync_map_delete"),
-            (Some("sync::Map"), "len") => Some("gos_rt_sync_map_len"),
-            (Some("sync::Map"), "contains_key") => Some("gos_rt_sync_map_contains"),
-            (Some("sync::Map"), "keys") => Some("gos_rt_sync_map_keys"),
             (Some("math::rand::Rng"), "next_u64") => Some("gos_rt_math_rng_next_u64"),
             (Some("math::rand::Rng"), "next_u32") => Some("gos_rt_math_rng_next_u32"),
             (Some("math::rand::Rng"), "range_u64") => Some("gos_rt_math_rng_range_u64"),
@@ -1464,16 +1468,14 @@ impl<'a> Builder<'a> {
         } else {
             None
         };
-        // An element read out of a sequence for a method that only reads its
-        // receiver - lets nothing escape, keeps nothing of it, and so cannot
-        // reach the sequence either - is lent to the call in place: it owns
-        // none of the element's heap fields, so none are copied for it.
-        if matches!(receiver.kind, HirExprKind::Index { .. })
+        // `rows[i].total()` or `link.folder.eng.run_plan(..)`: a struct read
+        // from a place, for a method that neither writes its receiver nor
+        // keeps any part of it, is passed without a copy, unless a `&mut`
+        // argument of the same call may write that place.
+        if Self::is_place_read(receiver)
+            && !Self::call_may_write_place(receiver, None, args)
             && self.is_inline_aggregate_ty(self.locals[receiver_local.0 as usize].ty)
-            && callee_effects.as_ref().is_some_and(|summary| {
-                let recv = summary.param(0);
-                !summary.escapes && recv.leaves_untouched() && !recv.resizes
-            })
+            && Self::frame_view_ok(callee_effects.as_ref(), 0)
         {
             self.lent_slots.push(receiver_local);
         }
@@ -2017,13 +2019,33 @@ impl<'a> Builder<'a> {
             } else {
                 a
             };
+            // `p.run(*self, rid)`: a struct read from a place, for a method
+            // that neither writes it nor keeps any part of it, is passed
+            // without a copy.
+            if runtime_symbol.is_none()
+                && expected_args.is_some()
+                && Self::frame_view_ok(callee_effects, index + 1)
+                && Self::is_place_read(arg)
+                && self.is_inline_aggregate_ty(self.locals[a.0 as usize].ty)
+                && !self.named_locals.contains(&a)
+                && !Self::call_may_write_place(
+                    arg,
+                    callee_effects
+                        .is_none_or(|summary| !summary.param(0).leaves_untouched())
+                        .then_some(receiver),
+                    args,
+                )
+            {
+                self.lent_slots.push(a);
+            }
             let a = if runtime_symbol.is_none()
                 && self.method_param_takes_own_copy(
                     arg,
                     a,
                     expected_args.and_then(|tys| tys.get(index)).copied(),
                     callee_effects.map(|summary| summary.param(index + 1)),
-                    callee_effects.is_some_and(|summary| summary.escapes),
+                    callee_effects
+                        .is_some_and(|summary| summary.opaque || summary.param(index + 1).escapes),
                 ) {
                 let cloned = self.fresh(self.locals[a.0 as usize].ty);
                 self.emit_owned_clone_binding(a, cloned, span);
@@ -2048,6 +2070,15 @@ impl<'a> Builder<'a> {
             if runtime_symbol.is_some_and(|rt| rt.starts_with("gos_rt_chan_")) {
                 self.ensure_sent_carrier_metas(a);
             }
+            // An inserted `Option` or `Result` goes by address.
+            let a = if index + 1 == args.len()
+                && runtime_symbol == Some("gos_rt_vec_insert_slots_safe")
+                && self.tcx.is_two_word_value(self.locals[a.0 as usize].ty)
+            {
+                self.fold_callback_arg(a, span)
+            } else {
+                a
+            };
             arg_operands.push(Operand::Copy(Place::local(a)));
         }
         Some((receiver_local, arg_operands, writebacks))

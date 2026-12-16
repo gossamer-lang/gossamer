@@ -278,14 +278,42 @@ impl<'a> LoopEligibility<'a> {
     /// An `Option` or `Result` is carried inline as two words, so it lives on
     /// the heap only through its payload: a heap payload, or one that is
     /// itself two words wide and so boxed (`Option<Option<T>>`, `Option<i128>`).
+    ///
+    /// A struct the program declares without `impl Drop` is laid out in slots
+    /// the way a tuple is, so it too lives on the heap only through a field.
     fn is_alloc_ty(&self, ty: Ty) -> bool {
+        self.is_alloc_ty_within(ty, &mut Vec::new())
+    }
+
+    /// [`Self::is_alloc_ty`], with `open` the structs whose fields are being
+    /// read: one reached again through its own fields counts as allocating.
+    fn is_alloc_ty_within(&self, ty: Ty, open: &mut Vec<gossamer_resolve::DefId>) -> bool {
         match self.tcx.kind_of(ty) {
             TyKind::Adt { substs, .. } if self.tcx.is_carrier(ty) => {
                 substs.types().into_iter().any(|payload| {
-                    self.is_alloc_ty(payload)
+                    self.is_alloc_ty_within(payload, open)
                         || self.tcx.is_two_word_value(payload)
                         || self.tcx.is_wide_int(payload)
                 })
+            }
+            TyKind::Adt { def, substs }
+                if substs.types().is_empty()
+                    && self.tcx.is_program_adt(ty)
+                    && !self.tcx.is_drop_type(*def)
+                    && !self.tcx.is_rc_managed(ty)
+                    && self.tcx.struct_field_tys(*def).is_some() =>
+            {
+                if open.contains(def) {
+                    return true;
+                }
+                open.push(*def);
+                let fields = self.tcx.struct_field_tys(*def).map(<[Ty]>::to_vec);
+                let allocates = fields
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|field| self.is_alloc_ty_within(field, open));
+                open.pop();
+                allocates
             }
             TyKind::Adt { .. }
             | TyKind::Vec(_)
@@ -294,7 +322,7 @@ impl<'a> LoopEligibility<'a> {
             | TyKind::String
             | TyKind::DynError
             | TyKind::JsonValue => true,
-            TyKind::Tuple(elems) => elems.iter().any(|t| self.is_alloc_ty(*t)),
+            TyKind::Tuple(elems) => elems.iter().any(|t| self.is_alloc_ty_within(*t, open)),
             _ => false,
         }
     }
@@ -1349,6 +1377,20 @@ fn std_call_reads_args(tcx: &TyCtxt, callee: &HirExpr, answer: Ty) -> bool {
     else {
         return false;
     };
+    // The cleanup points: `__gos_keep(p)` holds a parameter to the end of its
+    // call, and the releases give back a binding's own reference.
+    if let [only] = segments.as_slice()
+        && matches!(
+            only.name.as_str(),
+            "__gos_keep"
+                | "__gos_release_binding"
+                | "__gos_release_answered"
+                | "__gos_release_scrutinee"
+                | "__gos_run_cleanups"
+        )
+    {
+        return true;
+    }
     let [.., module, _] = segments.as_slice() else {
         return false;
     };
@@ -1356,7 +1398,8 @@ fn std_call_reads_args(tcx: &TyCtxt, callee: &HirExpr, answer: Ty) -> bool {
 }
 
 /// Whether a value of `ty` has nowhere to hold a container: a scalar, a
-/// `String`, or an `Option`, `Result`, or tuple built only from those.
+/// `String`, an `Option`, `Result`, tuple, or struct built only from those,
+/// or an enum whose payloads are scalars and strings.
 pub(crate) fn cannot_carry(tcx: &TyCtxt, ty: Ty) -> bool {
     cannot_carry_within(tcx, ty, 0)
 }
@@ -1384,13 +1427,64 @@ fn cannot_carry_within(tcx: &TyCtxt, ty: Ty, depth: u32) -> bool {
             .all(|t| cannot_carry_within(tcx, *t, depth + 1)),
         // A struct of such fields has nowhere to hold one either.
         TyKind::Adt { def, substs } if substs.types().is_empty() => {
-            tcx.struct_field_tys(*def).is_some_and(|fields| {
-                !fields.is_empty()
+            if let Some(fields) = tcx.struct_field_tys(*def) {
+                return !fields.is_empty()
                     && fields
                         .iter()
-                        .all(|t| cannot_carry_within(tcx, *t, depth + 1))
+                        .all(|t| cannot_carry_within(tcx, *t, depth + 1));
+            }
+            // Nor an enum whose payloads are scalars and strings: a `&mut`
+            // match binds a number as a copy, so the node is replaced, never
+            // written in place. A struct or tuple payload is bound as a
+            // `&mut` and written inside the node, so it does not qualify.
+            tcx.enum_variant_tys(*def).is_some_and(|variants| {
+                variants.iter().flatten().all(|t| {
+                    matches!(
+                        tcx.kind_of(*t),
+                        TyKind::Int(_)
+                            | TyKind::Float(_)
+                            | TyKind::Bool
+                            | TyKind::Char
+                            | TyKind::Unit
+                            | TyKind::String
+                    )
+                })
             })
         }
+        _ => false,
+    }
+}
+
+/// Whether `method` on a receiver of `receiver_ty` answers elements copied
+/// into storage of their own: `slice`, `to_vec`, or `clone` of a sequence of
+/// scalars or strings.
+pub(crate) fn fresh_copy_of(tcx: &TyCtxt, receiver_ty: Ty, method: &str) -> bool {
+    if !FRESH_COPY_METHODS.contains(&method) {
+        return false;
+    }
+    let elem = match tcx.kind_of(receiver_ty) {
+        TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. } => *elem,
+        _ => return false,
+    };
+    matches!(tcx.kind_of(elem), TyKind::String) || is_copy_ty(tcx, elem)
+}
+
+/// Whether every copy of a value of `ty` shares one counted object by design,
+/// such as an `fs::File`, a channel end, or a struct with `impl Drop`, or an
+/// `Option` of one. Handing one out of a call shares the object, which is
+/// what a copy of it means, so it carries none of the parameter's own
+/// storage.
+pub(crate) fn is_shared_handle(tcx: &TyCtxt, ty: Ty) -> bool {
+    if tcx.is_managed_handle(ty) {
+        return true;
+    }
+    match tcx.kind_of(ty) {
+        TyKind::Adt { def, .. } if tcx.is_drop_type(*def) => true,
+        // `Option<T>` (sentinel `u32::MAX - 1`) of a handle.
+        TyKind::Adt { def, substs } if def.local == u32::MAX - 1 => substs
+            .types()
+            .first()
+            .is_some_and(|t| is_shared_handle(tcx, *t)),
         _ => false,
     }
 }
@@ -1906,6 +2000,7 @@ impl<'a> ShareScan<'a> {
         matches!(self.tcx.kind_of(ty), TyKind::String)
             || self.copy(ty)
             || cannot_carry(self.tcx, ty)
+            || is_shared_handle(self.tcx, ty)
     }
 
     /// Whether `receiver.method(..)` answers elements copied out of the
@@ -2060,6 +2155,14 @@ impl<'a> ShareScan<'a> {
                 self.may_alias(receiver)
             }
             HirExprKind::Index { base, .. } => self.may_alias(base),
+            // `st.bytes.slice(a, b)` answers storage of its own, and a shared
+            // handle's method answers nothing of the parameter's storage.
+            HirExprKind::MethodCall { receiver, name, .. }
+                if fresh_copy_of(self.tcx, receiver.ty, &name.name)
+                    || is_shared_handle(self.tcx, receiver.ty) =>
+            {
+                false
+            }
             HirExprKind::MethodCall { receiver, args, .. } => {
                 self.may_alias(receiver)
                     || args.iter().any(|a| {
@@ -2453,9 +2556,11 @@ impl<'a> ShareScan<'a> {
                 // a value unable to hold its argument can only read it.
                 let std_reads = std_call_reads_args(self.tcx, callee, e.ty);
                 for (idx, a) in args.iter().enumerate() {
+                    // `crc32::update_window(crc, st.bytes, ..)` reads the
+                    // parameter or a field of it and keeps nothing.
                     if std_reads
-                        && let HirExprKind::Path { segments, .. } = &a.kind
-                        && self.is_tracked(segments)
+                        && (matches!(&a.kind, HirExprKind::Path { segments, .. } if self.is_tracked(segments))
+                            || self.projection_of_tracked(a))
                     {
                         continue;
                     }
@@ -2675,21 +2780,23 @@ impl<'a> ShareScan<'a> {
         !self.copy(elem)
     }
 
-    /// Tracks the name a `Some(name)` arm binds; any other shape binding a
-    /// walked element is an escape, since this walk does not follow it.
+    /// Tracks the names a `Some(pattern)` arm binds out of a walked element.
     fn track_some_binding(&mut self, pattern: &gossamer_hir::HirPat) {
         use gossamer_hir::HirPatKind;
         match &pattern.kind {
             HirPatKind::Variant { fields, .. } => match fields.as_slice() {
                 [] => {}
-                [field] => match &field.kind {
-                    HirPatKind::Binding {
-                        name,
-                        mutable: false,
-                    } => self.names.push(name.name.as_str().to_string()),
-                    HirPatKind::Wildcard => {}
-                    _ => self.escaped = true,
-                },
+                [
+                    HirPat {
+                        kind:
+                            HirPatKind::Binding {
+                                name,
+                                mutable: false,
+                            },
+                        ..
+                    },
+                ] => self.names.push(name.name.as_str().to_string()),
+                [field] => self.track_pattern_bindings(field),
                 _ => self.escaped = true,
             },
             HirPatKind::Wildcard => {}

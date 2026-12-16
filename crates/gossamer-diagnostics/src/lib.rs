@@ -116,7 +116,7 @@ impl Location {
 }
 
 /// One label attached to a diagnostic.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 // The AST's loop `Label` shares the name; the blob schema names each once.
 #[serde(rename = "DiagnosticLabel")]
 pub struct Label {
@@ -151,7 +151,7 @@ impl Label {
 }
 
 /// A structured fix-it the formatter (or `gos lint --fix`) can apply.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Suggestion {
     /// Where the replacement applies.
     pub location: Location,
@@ -178,7 +178,7 @@ impl Suggestion {
 }
 
 /// One diagnostic emitted by the compiler.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Diagnostic {
     /// Severity of the diagnostic.
     pub severity: Severity,

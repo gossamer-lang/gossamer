@@ -1172,13 +1172,14 @@ fn validate_source(
         return Err(err);
     }
     let generated_len = prepared.generated_len;
+    let unit_origins = prepared.origins;
     let comptime_inputs = prepared.comptime_inputs;
     let program = prepared.program;
     let augmented = prepared.source;
     let program_end = gossamer_parse::autoderive::program_source_end(&augmented);
     let mut map = gossamer_lex::SourceMap::new();
     let file_id = map.add_file(file.to_string_lossy().into_owned(), augmented);
-    crate::paths::register_unit_origins(&mut map, file_id, origins.0, origins.1);
+    crate::paths::register_unit_origins(&mut map, file_id, origins.0, &unit_origins);
     crate::paths::register_generated_tail(&mut map, file_id, generated_len);
     let render_opts = gossamer_diagnostics::RenderOptions {
         colour: crate::paths::stderr_supports_colour(),

@@ -120,7 +120,7 @@ fn is_unsigned64(tcx: &gossamer_types::TyCtxt, ty: gossamer_types::Ty) -> bool {
 fn describes_something(byte: u8) -> bool {
     matches!(
         byte,
-        uint_desc::UINT | uint_desc::SET | uint_desc::VEC | uint_desc::F32
+        uint_desc::UINT | uint_desc::SET | uint_desc::VEC | uint_desc::F32 | uint_desc::FROZEN
     )
 }
 
@@ -172,6 +172,21 @@ fn push_render_desc(
     push_desc(tcx, ty, out, depth, Walk::Render, &[]);
 }
 
+/// [`push_desc`] of `ty`, or the descriptor of nothing when there is none.
+fn push_desc_or_none(
+    tcx: &gossamer_types::TyCtxt,
+    ty: Option<gossamer_types::Ty>,
+    out: &mut Vec<u8>,
+    depth: u8,
+    walk: Walk,
+    params: &[gossamer_types::Ty],
+) {
+    match ty {
+        Some(ty) => push_desc(tcx, ty, out, depth, walk, params),
+        None => out.push(uint_desc::NONE),
+    }
+}
+
 fn push_desc(
     tcx: &gossamer_types::TyCtxt,
     ty: gossamer_types::Ty,
@@ -204,10 +219,16 @@ fn push_desc(
         return;
     }
     match tcx.kind(peeled) {
-        Some(TyKind::Param { idx, .. }) => match params.get(idx.0 as usize) {
-            Some(arg) => push_desc(tcx, *arg, out, depth, walk, &[]),
-            None => out.push(uint_desc::NONE),
-        },
+        Some(TyKind::Param { idx, .. }) => {
+            push_desc_or_none(
+                tcx,
+                params.get(idx.0 as usize).copied(),
+                out,
+                depth,
+                walk,
+                &[],
+            );
+        }
         // A `Vec` renders in its own spelling; a fixed array and a slice
         // are written in bare brackets and render that way.
         Some(TyKind::Vec(elem)) if walk.vecs() => {
@@ -247,20 +268,14 @@ fn push_desc(
         Some(TyKind::Adt { def, substs }) if def.local == u32::MAX - 1 => {
             let payload = substs.types().first().copied();
             out.push(uint_desc::OPTION);
-            match payload {
-                Some(payload) => push_desc(tcx, payload, out, depth, walk, params),
-                None => out.push(uint_desc::NONE),
-            }
+            push_desc_or_none(tcx, payload, out, depth, walk, params);
         }
         Some(TyKind::Adt { def, substs }) if def.local == u32::MAX => {
             let tys = substs.types();
             let (ok, err) = (tys.first().copied(), tys.get(1).copied());
             out.push(uint_desc::RESULT);
             for arm in [ok, err] {
-                match arm {
-                    Some(arm) => push_desc(tcx, arm, out, depth, walk, params),
-                    None => out.push(uint_desc::NONE),
-                }
+                push_desc_or_none(tcx, arm, out, depth, walk, params);
             }
         }
         // `Deque` (-19), `MaxHeap` (-28), `MinHeap` (-30), `Queue` (-31),
@@ -271,16 +286,19 @@ fn push_desc(
         {
             let elem = substs.types().first().copied();
             out.push(uint_desc::CONTAINER);
-            match elem {
-                Some(elem) => push_desc(tcx, elem, out, depth, walk, params),
-                None => out.push(uint_desc::NONE),
-            }
+            push_desc_or_none(tcx, elem, out, depth, walk, params);
         }
         Some(TyKind::Adt { def, substs })
             if def.local == u32::MAX - 7 || def.local == u32::MAX - 18 =>
         {
             let elem = substs.types().first().copied();
             push_set_render_desc(tcx, elem, out, depth, walk, params);
+        }
+        Some(TyKind::Adt { .. }) if tcx.frozen_payload(peeled).is_some() => {
+            out.push(uint_desc::FROZEN);
+            if let Some(payload) = tcx.frozen_payload(peeled) {
+                push_desc(tcx, payload, out, depth, walk, params);
+            }
         }
         // A program renders a struct through the `to_string` synthesized for
         // its type, which describes each field at the format site inside it.

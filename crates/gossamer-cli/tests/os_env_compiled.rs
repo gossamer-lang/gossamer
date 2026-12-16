@@ -241,3 +241,38 @@ fn main() {
         "GOS_PROBE_CHILD_2026=propagated",
     );
 }
+
+#[test]
+fn a_program_gos_runs_finds_the_running_toolchain_in_gos() {
+    let dir = fresh_dir("gos_var");
+    let src = dir.join("gos_var.gos");
+    fs::write(
+        &src,
+        "use std::env\n\nfn main() {\n    println(env::var(\"GOS\").unwrap_or(\"unset\"))\n}\n",
+    )
+    .expect("write src");
+    let expected = fs::canonicalize(gos_bin()).expect("canonical gos path");
+    for native in [false, true] {
+        let mut cmd = Command::new(gos_bin());
+        cmd.arg("run");
+        if native {
+            cmd.arg("--native");
+        }
+        let child = cmd
+            .arg(&src)
+            .env_remove("GOS")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn gos");
+        let (stdout, stderr, code) = run_with_timeout(child);
+        assert_eq!(code, Some(0), "native={native}: {stderr}");
+        assert_eq!(
+            fs::canonicalize(stdout.trim()).ok(),
+            Some(expected.clone()),
+            "native={native}: GOS read {stdout:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

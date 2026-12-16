@@ -80,6 +80,13 @@ pub(crate) fn deref_carrier_reads(body: &mut Body, tcx: &TyCtxt) {
                 continue;
             };
             match rvalue {
+                // These read the words at an address, which a reference to a
+                // carrier is: `[disc, payload]`.
+                Rvalue::CallIntrinsic { name, .. }
+                    if matches!(
+                        *name,
+                        "gos_enum_slot_ptr" | "gos_enum_word_addr" | "gos_enum_load"
+                    ) => {}
                 Rvalue::CallIntrinsic { args, .. } => args.iter_mut().for_each(&mut deref),
                 Rvalue::Use(operand) => deref(operand),
                 Rvalue::BinaryOp { lhs, rhs, .. } => {
@@ -93,7 +100,44 @@ pub(crate) fn deref_carrier_reads(body: &mut Body, tcx: &TyCtxt) {
         }
         match &mut block.terminator {
             Terminator::Call { callee, args, .. } if consumes_carrier_by_value(callee) => {
-                args.iter_mut().for_each(&mut deref);
+                for arg in args {
+                    deref(arg);
+                    let Operand::Copy(place) = arg else { continue };
+                    if place.projection.as_slice() != [Projection::Deref]
+                        || !carrier_ref
+                            .get(place.local.0 as usize)
+                            .copied()
+                            .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    // The call may keep or hand on the payload, which the
+                    // ownership passes count for a local, not for a place
+                    // behind a reference.
+                    let TyKind::Ref { inner, .. } =
+                        tcx.kind_of(body.locals[place.local.0 as usize].ty)
+                    else {
+                        continue;
+                    };
+                    let value = crate::ir::Local(
+                        u32::try_from(body.locals.len()).expect("local index fits in u32"),
+                    );
+                    body.locals.push(LocalDecl {
+                        ty: *inner,
+                        debug_name: None,
+                        mutable: false,
+                        region: false,
+                    });
+                    let read = std::mem::replace(place, Place::local(value));
+                    block.stmts.push(Statement {
+                        kind: StatementKind::Assign {
+                            place: Place::local(value),
+                            rvalue: Rvalue::Use(Operand::Copy(read)),
+                        },
+                        span: block.span,
+                        inlined: None,
+                    });
+                }
             }
             Terminator::SwitchInt { discriminant, .. } => deref(discriminant),
             _ => {}

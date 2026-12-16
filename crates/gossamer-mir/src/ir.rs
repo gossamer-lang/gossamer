@@ -525,7 +525,8 @@ pub enum Rvalue {
     /// `expr as T`. Converts the operand to the target type. Same-
     /// width integer casts are identity; narrowing, widening, and
     /// float conversions are representation changes that codegen must
-    /// materialise.
+    /// materialise. An integer cast to `char` is the code point the integer
+    /// holds, as a `char` stored in a wider word reads back.
     Cast {
         /// Operand being converted.
         operand: Operand,
@@ -586,6 +587,11 @@ pub enum RawIntrinsic {
     /// `gos_enum_word_addr(ptr, offset)` - the address of the payload word at
     /// `offset`, the same on every back end.
     EnumWordAddr,
+    /// `gos_enum_init_aggr(ptr, offset, value)` - writes the struct, tuple,
+    /// or array `value` into a fresh node's payload at `offset`, adding a
+    /// reference to each counted field; the `_take` spelling moves the
+    /// references `value` held instead.
+    EnumInitAggr,
     /// `gos_enum_tag(ptr, disc)`.
     EnumTag,
     /// `gos_enum_disc_tag(ptr)`.
@@ -1133,6 +1139,7 @@ impl RawIntrinsic {
         let intrinsic = match name {
             "gos_enum_load" => Self::EnumLoad,
             "gos_enum_slot_ptr" => Self::EnumSlotPtr,
+            "gos_enum_init_aggr" | "gos_enum_init_aggr_take" => Self::EnumInitAggr,
             "gos_enum_word_addr" => Self::EnumWordAddr,
             "gos_enum_tag" => Self::EnumTag,
             "gos_enum_disc_tag" => Self::EnumDiscTag,
@@ -1196,9 +1203,11 @@ impl RawIntrinsic {
             | Self::EnumTag
             | Self::EnumSetDisc
             | Self::Load => RawIntrinsicArity::Exact(2),
-            Self::Store | Self::StoreI128 | Self::RcAllocReuse | Self::EnumStructEq => {
-                RawIntrinsicArity::Exact(3)
-            }
+            Self::Store
+            | Self::StoreI128
+            | Self::RcAllocReuse
+            | Self::EnumStructEq
+            | Self::EnumInitAggr => RawIntrinsicArity::Exact(3),
             Self::MapEnumKey => RawIntrinsicArity::Range { min: 3, max: 5 },
             Self::EnumDiscTag
             | Self::EnumUntag

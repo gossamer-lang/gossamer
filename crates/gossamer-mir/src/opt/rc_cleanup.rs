@@ -687,6 +687,16 @@ fn helper_reads_only(name: &str, index: usize) -> bool {
                 | "gos_rt_str_equal_fold"
                 | "gos_rt_str_find"
                 | "gos_rt_str_find_opt"
+                | "gos_rt_vec_contains_str"
+        )
+    {
+        return true;
+    }
+    // The JSON writer only copies the text in argument 1.
+    if index == 1
+        && matches!(
+            name,
+            "gos_rt_serde_wr_str" | "gos_rt_serde_wr_text" | "gos_rt_serde_wr_raw"
         )
     {
         return true;
@@ -802,6 +812,16 @@ fn holder_rc_names(tcx: &TyCtxt, ty: Ty) -> Option<HolderRc> {
             if def.local < u32::MAX - 16
                 && tcx.is_rc_managed(ty)
                 && !tcx.is_inline_enum_ty(ty) =>
+        {
+            plain(&["gos_rt_rc_retain"], &["gos_rt_rc_release"])
+        }
+        // A `Frozen` value is one counted node that is never written. A type with `impl
+        // Drop` looks the same but stores its fields in a tuple and can be written, so
+        // it is excluded.
+        TyKind::Adt { .. }
+            if tcx
+                .frozen_payload(ty)
+                .is_some_and(|payload| !matches!(tcx.kind_of(payload), TyKind::Tuple(_))) =>
         {
             plain(&["gos_rt_rc_retain"], &["gos_rt_rc_release"])
         }
@@ -1531,6 +1551,8 @@ struct Class {
     rcs: Vec<Option<HolderRc>>,
     root: Local,
     chain: Vec<bool>,
+    /// See [`same_origin`].
+    same_origin: Vec<bool>,
     /// Each local's field path from its alias root, where one is known.
     paths: std::rc::Rc<Vec<Option<Vec<u32>>>>,
 }
@@ -1550,18 +1572,53 @@ impl Class {
     }
 }
 
+/// The holder [`holder_window_is_clean`] checks, where it is defined, and the
+/// values read through it.
+struct HolderWindow<'a> {
+    holder: Local,
+    def: HolderDef,
+    reached: &'a [Local],
+}
+
+/// Whether `stmt` gives back the share of a local the class's root was copied
+/// from. The root may be a plain copy with no share of its own, so that can be
+/// the last one.
+fn releases_origin(stmt: &Statement, class: &Class, outside: &dyn Fn(&Place) -> bool) -> bool {
+    matches!(&stmt.kind, StatementKind::Assign {
+        rvalue: Rvalue::CallIntrinsic { name, args },
+        ..
+    } if is_rc_release_name(name)
+        && args.iter().any(|arg| matches!(arg, Operand::Copy(place)
+            if class.same_origin[place.local.0 as usize]
+                && !class.is_member[place.local.0 as usize]
+                && !outside(place))))
+}
+
+/// Whether a `&mut` of a value of type `ty` passes the value's handle rather
+/// than the address of its slot: a vector, map, or container handle.
+fn mut_ref_is_handle(tcx: &TyCtxt, ty: Ty) -> bool {
+    matches!(
+        tcx.kind_of(ty),
+        TyKind::Vec(_) | TyKind::Slice(_) | TyKind::HashMap { .. }
+    ) || tcx.is_container_handle(ty)
+}
+
 /// Walks forward from the holder's definition and answers `true` when every
-/// read of the holder happens before anything could disturb the structure
-/// it borrows from. A bare write of the holder ends the window on that path.
+/// read of the holder, or of a value it reached, happens before anything could
+/// disturb the structure it borrows from. A bare write of the holder ends the window on that path.
 fn holder_window_is_clean(
     body: &Body,
     tcx: &TyCtxt,
     callees: &CalleeParams,
     succs: &[Vec<usize>],
-    def: HolderDef,
-    holder: Local,
     class: &Class,
+    window: &HolderWindow<'_>,
 ) -> bool {
+    let &HolderWindow {
+        holder,
+        def,
+        reached,
+    } = window;
     let root = class.root;
     let chain = &class.chain[..];
     let holder_path = class.paths.get(holder.0 as usize).cloned().flatten();
@@ -1599,10 +1656,19 @@ fn holder_window_is_clean(
             {
                 return false;
             }
-            if stmt_mentions_local(stmt, holder) && dirty {
+            if dirty
+                && (stmt_mentions_local(stmt, holder)
+                    || reached.iter().any(|&l| stmt_mentions_local(stmt, l)))
+            {
                 return false;
             }
-            if stmt_disturbs_chain(stmt, chain, root, &class.is_member, &outside) {
+            if stmt_disturbs_chain(stmt, chain, root, &class.is_member, &outside)
+                || matches!(&stmt.kind, StatementKind::Assign { place, .. }
+                    if !place.projection.is_empty()
+                        && class.same_origin[place.local.0 as usize]
+                        && !outside(place))
+                || releases_origin(stmt, class, &outside)
+            {
                 dirty = true;
             }
         }
@@ -1610,13 +1676,33 @@ fn holder_window_is_clean(
             continue;
         }
         let t = &blk.terminator;
-        if term_mentions_local(t, holder) && dirty {
+        if dirty
+            && (term_mentions_local(t, holder)
+                || reached.iter().any(|&l| term_mentions_local(t, l)))
+        {
             return false;
         }
         if term_writes_bare(t, holder) {
             continue;
         }
-        if term_disturbs_chain(body, tcx, callees, t, chain, root, &outside) {
+        // A callee given the holder as `&mut` can replace its owned fields, as
+        // the field store above does. A vector, map, or other container handle
+        // crosses as the handle itself, which the callee changes in place, so
+        // the holder keeps the value it read.
+        if let Terminator::Call { callee, args, .. } = t
+            && !mut_ref_is_handle(tcx, body.locals[holder.0 as usize].ty)
+            && args.iter().enumerate().any(|(i, arg)| {
+                matches!(arg, Operand::Copy(p)
+                    if p.local == holder
+                        && p.projection.is_empty()
+                        && callees.takes_mut(callee, i))
+            })
+        {
+            return false;
+        }
+        if term_disturbs_chain(body, tcx, callees, t, chain, root, &outside)
+            || term_disturbs_chain(body, tcx, callees, t, &class.same_origin, root, &outside)
+        {
             dirty = true;
         }
         for &s in &succs[b] {
@@ -1725,6 +1811,104 @@ fn classify_holder_stmt(
     }
 }
 
+/// The uncounted references to a holder's node, and the values read through
+/// them.
+/// Reading a field of a `Frozen` value goes through a reference local, so that
+/// local is another name for the holder.
+#[derive(Default)]
+struct HolderViews {
+    /// The references themselves.
+    refs: Vec<Local>,
+    /// The references and every value read through one, directly or not.
+    reached: Vec<Local>,
+}
+
+impl HolderViews {
+    /// The views of `holder`, or `None` if one is copied, captured, stored, or
+    /// reassigned.
+    fn of(
+        body: &Body,
+        tcx: &TyCtxt,
+        mentions: &Mentions,
+        holder: Local,
+        is_member: &[bool],
+    ) -> Option<Self> {
+        let mut views = Self::default();
+        for &(bi, at) in mentions.of_local(holder) {
+            let Some(stmt) = at.and_then(|si| body.blocks[bi].stmts.get(si)) else {
+                continue;
+            };
+            if let Some(view) = Self::taken_by(body, tcx, stmt, holder) {
+                views.refs.push(view);
+            }
+        }
+        for &view in &views.refs {
+            let mut taken = 0;
+            for &(bi, at) in mentions.of_local(view) {
+                let block = &body.blocks[bi];
+                let borrows = match at {
+                    Some(si) if Self::taken_by(body, tcx, &block.stmts[si], holder) == Some(view) => {
+                        taken += 1;
+                        true
+                    }
+                    Some(si) => stmt_use_is_borrow(&block.stmts[si], view, is_member),
+                    None => term_use_is_borrow(&block.terminator, view, is_member),
+                };
+                if !borrows {
+                    return None;
+                }
+            }
+            if taken != 1 {
+                return None;
+            }
+        }
+        views.reached.clone_from(&views.refs);
+        let mut at = 0;
+        while at < views.reached.len() {
+            let from = views.reached[at];
+            at += 1;
+            for &(bi, si) in mentions.of_local(from) {
+                if let Some(StatementKind::Assign {
+                    place,
+                    rvalue: Rvalue::Use(Operand::Copy(src)),
+                }) = si.map(|si| &body.blocks[bi].stmts[si].kind)
+                    && src.local == from
+                    && place.local != from
+                    && !views.reached.contains(&place.local)
+                {
+                    views.reached.push(place.local);
+                }
+            }
+        }
+        Some(views)
+    }
+
+    /// The local that `stmt` makes a reference to `holder`'s node.
+    fn taken_by(body: &Body, tcx: &TyCtxt, stmt: &Statement, holder: Local) -> Option<Local> {
+        let payload = tcx.frozen_payload(body.locals[holder.0 as usize].ty)?;
+        let StatementKind::Assign {
+            place,
+            rvalue: Rvalue::Use(Operand::Copy(src)),
+        } = &stmt.kind
+        else {
+            return None;
+        };
+        let taken = place.projection.is_empty()
+            && src.projection.is_empty()
+            && src.local == holder
+            && place.local.0 > body.arity
+            && match tcx.kind_of(body.locals[place.local.0 as usize].ty) {
+                // A non-aggregate payload is wrapped in a tuple.
+                TyKind::Ref { inner, .. } => {
+                    *inner == payload
+                        || matches!(tcx.kind_of(*inner), TyKind::Tuple(of) if *of == [payload])
+                }
+                _ => false,
+            };
+        taken.then_some(place.local)
+    }
+}
+
 /// Classifies every mention of `holder`: its definitions out of the class or
 /// its root, its retains and releases, and reads that are borrows. `None` when
 /// any mention is of another shape.
@@ -1735,6 +1919,7 @@ fn classify_holder_uses(
     rc: &HolderRc,
     is_member: &[bool],
     chain: &[bool],
+    views: &HolderViews,
 ) -> Option<HolderUses> {
     let mut defs = Vec::new();
     let mut retains = 0usize;
@@ -1754,7 +1939,10 @@ fn classify_holder_uses(
                 HolderStmt::Bookkeeping => {}
                 HolderStmt::Define => defs.push(HolderDef::Stmt(bi, si)),
                 HolderStmt::Other => {
+                    let takes_view = matches!(&stmt.kind, StatementKind::Assign { place, .. }
+                        if place.projection.is_empty() && views.refs.contains(&place.local));
                     if stmt_mentions_local(stmt, holder)
+                        && !takes_view
                         && !stmt_use_is_borrow(stmt, holder, is_member)
                     {
                         return None;
@@ -2907,8 +3095,13 @@ pub(crate) fn elide_borrowed_holder_rc(body: &mut Body, tcx: &TyCtxt, callees: &
                 && rcs[i].is_some()
                 && !body.locals[i].region
                 // A holder whose release can run a cleanup keeps its counts,
-                // so the cleanup runs where the program placed it.
-                && !tcx.is_scope_bound(body.locals[i].ty)
+                // so the cleanup runs where the program placed it. A `Frozen`
+                // value read out of an unwritable reference is held by what
+                // the reference names for the whole body, so no release here
+                // is its last.
+                && (!tcx.is_scope_bound(body.locals[i].ty)
+                    || (tcx.frozen_payload(body.locals[i].ty).is_some()
+                        && is_unwritable_reference(body, tcx, roots[i])))
                 && !share.is_goroutine_shared(local)
                 && !edges[i].opaque
                 && !edges[i].sources.is_empty()
@@ -2961,6 +3154,18 @@ pub(crate) fn elide_borrowed_holder_rc(body: &mut Body, tcx: &TyCtxt, callees: &
     }
 }
 
+/// Whether `root` is a `&` parameter, which is never written in this function.
+fn is_unwritable_reference(body: &Body, tcx: &TyCtxt, root: Local) -> bool {
+    (1..=body.arity).contains(&root.0)
+        && matches!(
+            tcx.kind_of(body.locals[root.0 as usize].ty),
+            TyKind::Ref {
+                mutability: gossamer_types::Mutbl::Not,
+                ..
+            }
+        )
+}
+
 /// How many counted fields a struct books a share on one at a time; zero for
 /// any other type.
 fn counted_field_count(tcx: &TyCtxt, ty: Ty) -> usize {
@@ -3000,7 +3205,11 @@ fn try_elide_class(body: &mut Body, facts: &ElideFacts<'_>, class: &Class) -> bo
     let mut retains = 0usize;
     let mut releases = 0usize;
     let mut sites: Vec<(Local, HolderDef)> = Vec::new();
+    let mut reached: Vec<Local> = Vec::new();
     for &member in &class.members {
+        let Some(views) = HolderViews::of(body, tcx, mentions, member, &class.is_member) else {
+            return false;
+        };
         let Some(uses) = classify_holder_uses(
             body,
             mentions,
@@ -3008,6 +3217,7 @@ fn try_elide_class(body: &mut Body, facts: &ElideFacts<'_>, class: &Class) -> bo
             class.rc_of(member),
             &class.is_member,
             &class.chain,
+            &views,
         ) else {
             return false;
         };
@@ -3025,13 +3235,21 @@ fn try_elide_class(body: &mut Body, facts: &ElideFacts<'_>, class: &Class) -> bo
         retains += uses.retains;
         releases += uses.releases;
         sites.extend(uses.defs.iter().map(|&d| (member, d)));
+        reached.extend(views.reached);
     }
     if retains == 0 || releases == 0 {
         return false;
     }
     if !sites
         .iter()
-        .all(|&(member, def)| holder_window_is_clean(body, tcx, callees, succs, def, member, class))
+        .all(|&(member, def)| {
+            let window = HolderWindow {
+                holder: member,
+                def,
+                reached: &reached,
+            };
+            holder_window_is_clean(body, tcx, callees, succs, class, &window)
+        })
     {
         return false;
     }
@@ -3122,11 +3340,22 @@ fn singleton_class(
         rcs: rcs.to_vec(),
         root,
         chain,
+        same_origin: same_origin(roots, root),
         paths: paths.clone(),
     })
 }
 
-/// Grows the alias class containing `seed`/// Grows the alias class containing `seed`: every local reachable by following
+/// Per local, whether it starts from the same value `root` does. Two pointers
+/// to one box can be loaded separately (`self.f` twice), so a write through
+/// either changes what both read.
+fn same_origin(roots: &[Local], root: Local) -> Vec<bool> {
+    let origin = roots[root.0 as usize];
+    (0..roots.len())
+        .map(|i| roots[i] == origin || Local(i as u32) == origin)
+        .collect()
+}
+
+/// Grows the alias class containing `seed`: every local reachable by following
 /// definition edges out of a member, stopping at the one local outside the set
 /// that feeds it.
 ///
@@ -3179,6 +3408,7 @@ fn build_class(
         rcs: rcs.to_vec(),
         root,
         chain,
+        same_origin: same_origin(roots, root),
         paths: paths.clone(),
     })
 }

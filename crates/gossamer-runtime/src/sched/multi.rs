@@ -25,7 +25,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -35,7 +34,7 @@ use std::time::Duration;
 use crossbeam_deque::{Injector, Steal, Stealer, Worker as Deque};
 use parking_lot::{Condvar, Mutex};
 
-use super::task::{Gid, Step, Task};
+use super::task::{Gid, GidMap, GidSet, Step, Task};
 use crate::platform::Instant;
 
 /// Monotonic process-start anchor. Yield timestamps are encoded as
@@ -47,12 +46,22 @@ fn process_start() -> &'static Instant {
     PROCESS_START.get_or_init(Instant::now)
 }
 
-#[inline]
-fn now_micros_since_start() -> u64 {
-    Instant::now()
-        .duration_since(*process_start())
+/// How long ago `parked_at`, a coarse reading, was.
+fn waited_since(parked_at: Instant) -> Duration {
+    crate::platform::coarse_now().saturating_duration_since(parked_at)
+}
+
+fn micros_since_start(at: Instant) -> u64 {
+    at.saturating_duration_since(*process_start())
         .as_micros()
         .min(u128::from(u64::MAX)) as u64
+}
+
+/// The time a worker records at each change of goroutine, to within a timer
+/// tick. The watchdog compares it with a reading of the same clock.
+#[inline]
+fn now_micros_since_start() -> u64 {
+    micros_since_start(crate::platform::coarse_now())
 }
 
 /// Task stored in the multi-M scheduler. Requires `Send` so workers
@@ -237,6 +246,9 @@ struct WorkerSlot {
     /// `true` while the OS thread for this worker is parked on the
     /// `cv` waiting for new work.
     parked: AtomicBool,
+    /// `true` while the worker waits briefly for work before it parks
+    /// ([`work_arrives_soon`]): it runs no goroutine, as a parked one does.
+    spinning: AtomicBool,
     /// `true` while the parked worker waits in its poller rather than on
     /// `cv`, so a wake reaches it through the poller's waker.
     polling: AtomicBool,
@@ -329,6 +341,8 @@ pub fn on_worker() -> bool {
 /// Marks the worker on this thread, if any, as inside a blocking system call
 /// until the matching [`syscall_unmark`] on the same thread.
 pub fn syscall_mark() {
+    // The goroutine blocks its thread without suspending.
+    crate::c_abi::http_responses::send_held();
     if !ON_WORKER.with(std::cell::Cell::get) {
         return;
     }
@@ -415,8 +429,8 @@ const PARK_SHARDS: usize = 64;
 /// wake-before-park race window.
 #[derive(Default)]
 struct ParkShard {
-    entries: HashMap<Gid, ParkedEntry>,
-    early: std::collections::HashSet<Gid>,
+    entries: GidMap<ParkedEntry>,
+    early: GidSet,
 }
 
 /// State shared across every worker thread plus user-facing handles.
@@ -428,6 +442,12 @@ struct Shared {
     /// Live (spawned but not yet finished) goroutine count. The
     /// scheduler refuses new spawns above `max_live`.
     live_goroutines: AtomicUsize,
+    /// Goroutines parked on a channel or a lock, which only the program can
+    /// wake; the deadlock check reads every shard only once it reaches the
+    /// live count.
+    parked_on_program: AtomicUsize,
+    /// Workers waiting for work in [`work_arrives_soon`].
+    spinners: AtomicUsize,
     /// Live goroutines the runtime runs on the program's behalf, such as one
     /// serving an accepted connection. Counted in `live_goroutines` as well;
     /// process exit does not wait for them.
@@ -587,6 +607,8 @@ impl MultiScheduler {
                 .collect(),
 
             live_goroutines: AtomicUsize::new(0),
+            parked_on_program: AtomicUsize::new(0),
+            spinners: AtomicUsize::new(0),
             service_goroutines: Arc::new(AtomicUsize::new(0)),
             max_live: AtomicUsize::new(default_max_live()),
             stats: AtomicStats::default(),
@@ -767,6 +789,22 @@ impl MultiScheduler {
         self.inner.target_workers.load(Ordering::Relaxed)
     }
 
+    /// Whether a goroutine other than the caller's could run now: one queued
+    /// on the caller's worker, or one in the global queue. A goroutine about
+    /// to wait parks at once then, so its worker runs that one, instead of
+    /// spinning first.
+    #[must_use]
+    pub fn others_runnable(&self) -> bool {
+        !self.inner.injector.is_empty()
+            || (ON_WORKER.with(std::cell::Cell::get)
+                && CURRENT_SLOT.with(|current| {
+                    current
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|slot| !slot.inbox.is_empty() || !slot.stealer.is_empty())
+                }))
+    }
+
     /// Snapshot of scheduler statistics.
     #[must_use]
     pub fn stats(&self) -> MultiStats {
@@ -856,6 +894,7 @@ impl MultiScheduler {
         for shard in &self.inner.parked {
             let mut shard = shard.lock();
             shard.entries.clear();
+            self.inner.parked_on_program.store(0, Ordering::Release);
             shard.entries.shrink_to_fit();
             shard.early.clear();
             shard.early.shrink_to_fit();
@@ -869,19 +908,45 @@ impl MultiScheduler {
     /// indicates which worker should pick the task back up; values
     /// outside the worker count fall through to the injector.
     pub fn park(&self, gid: Gid, reason: ParkReason, home: usize, task: SendTask) {
-        self.inner.park_shard(gid).lock().entries.insert(
+        let mut shard = self.inner.park_shard(gid).lock();
+        self.inner.note_parked(reason);
+        shard.entries.insert(
             gid,
             ParkedEntry {
                 task,
                 reason,
                 home,
-                parked_at: Instant::now(),
+                parked_at: crate::platform::coarse_now(),
             },
         );
+        drop(shard);
         self.inner.stats.parks.fetch_add(1, Ordering::Relaxed);
         self.trace_event("park", gid, Some(reason));
     }
 
+    /// Wakes every parked task whose [`Task::waiting_under`] cohort `woken`
+    /// answers true for.
+    pub fn unpark_parked_where(&self, woken: fn(i64) -> bool) {
+        let mut found = Vec::new();
+        for shard in &self.inner.parked {
+            let shard = shard.lock();
+            found.extend(
+                shard
+                    .entries
+                    .iter()
+                    .filter(|(_, entry)| woken(entry.task.waiting_under()))
+                    .map(|(gid, _)| *gid),
+            );
+        }
+        for gid in found {
+            self.unpark(gid);
+        }
+    }
+
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "called for its side effect; the bool (found-parked vs pre-unpark) is informational and most call sites are fire-and-forget"
+    )]
     /// Resurrects a previously parked goroutine. Returns `true` when a
     /// parked entry was found and re-enqueued.
     ///
@@ -890,10 +955,6 @@ impl MultiScheduler {
     /// recorded in `pre_unpark`. The worker that's about to park the
     /// task checks this set and, if the gid is present, re-ejects
     /// the task to the injector instead of leaving it parked.
-    #[allow(
-        clippy::must_use_candidate,
-        reason = "called for its side effect; the bool (found-parked vs pre-unpark) is informational and most call sites are fire-and-forget"
-    )]
     pub fn unpark(&self, gid: Gid) -> bool {
         // The wake is under way from before the parked entry goes until the
         // task is queued to run, so a deadlock check that counted the entry
@@ -913,10 +974,11 @@ impl MultiScheduler {
             shard.early.insert(gid);
             return false;
         };
+        self.inner.note_unparked(entry.reason);
         drop(shard);
         self.inner
             .park_wait
-            .add(entry.reason, entry.parked_at.elapsed());
+            .add(entry.reason, waited_since(entry.parked_at));
         self.trace_event("unpark", gid, None);
         let home = entry.home;
         // INVARIANT (retired-inbox handoff): an inbox push for a
@@ -960,6 +1022,9 @@ impl MultiScheduler {
     /// them, answers how many of them wait on a channel; `None` otherwise.
     #[must_use]
     pub fn blocked_on_program(&self) -> Option<usize> {
+        if !self.all_parked_on_program() {
+            return None;
+        }
         let mut parked = 0usize;
         let mut on_channels = 0usize;
         for shard in &self.inner.parked {
@@ -977,6 +1042,14 @@ impl MultiScheduler {
             }
         }
         (parked == self.live_goroutines()).then_some(on_channels)
+    }
+
+    /// Whether every live goroutine is parked on a channel or a lock, read
+    /// from counters alone: a goroutine not parked that way can still move
+    /// the program.
+    #[must_use]
+    pub fn all_parked_on_program(&self) -> bool {
+        self.inner.parked_on_program.load(Ordering::Acquire) >= self.live_goroutines()
     }
 
     /// Returns the number of currently parked goroutines. Exposed for
@@ -1103,6 +1176,7 @@ impl MultiScheduler {
             stealer,
             inbox: Injector::new(),
             parked: AtomicBool::new(false),
+            spinning: AtomicBool::new(false),
             polling: AtomicBool::new(false),
             homed: Arc::new(AtomicUsize::new(0)),
             cv: Condvar::new(),
@@ -1130,6 +1204,7 @@ impl MultiScheduler {
                         stealer: Deque::<SendTask>::new_fifo().stealer(),
                         inbox: Injector::new(),
                         parked: AtomicBool::new(false),
+                        spinning: AtomicBool::new(false),
                         polling: AtomicBool::new(false),
                         homed: Arc::new(AtomicUsize::new(0)),
                         cv: Condvar::new(),
@@ -1349,8 +1424,14 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                 shared.notify_idle();
                 return;
             }
+            // Work tends to follow work: a worker that just ran a goroutine
+            // waits briefly for the next one, but one already idle parks.
+            let just_ran = idle_since.is_none();
             let since = *idle_since.get_or_insert_with(Instant::now);
             if retire_when_idle(&slot, &deque, &shared, since) {
+                continue;
+            }
+            if just_ran && work_arrives_soon(&slot, &deque, &shared) {
                 continue;
             }
             // About to park: tell wait_until_idle to re-snapshot.
@@ -1403,14 +1484,16 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                 // looping back through the run queue.
                 if let Some((gid, reason)) = crate::sched_global::take_pending_park() {
                     let blocked_on_program = matches!(reason, ParkReason::Chan | ParkReason::Sync);
+                    let waiting_under = task.waiting_under();
                     let mut parked = shared.park_shard(gid).lock();
+                    shared.note_parked(reason);
                     parked.entries.insert(
                         gid,
                         ParkedEntry {
                             task,
                             reason,
                             home: index,
-                            parked_at: Instant::now(),
+                            parked_at: crate::platform::coarse_now(),
                         },
                     );
                     shared.stats.parks.fetch_add(1, Ordering::Relaxed);
@@ -1420,13 +1503,19 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                     // `arm()` and the park insertion), the gid is
                     // queued in `pre_unpark`. Drain that and, if
                     // our gid is in it, immediately re-eject the
-                    // task.
-                    if parked.early.remove(&gid) {
+                    // task. A cohort cancelled since the goroutine
+                    // checked it is read here, after the insertion, so
+                    // a cancellation that scanned this shard before
+                    // the insertion is not missed either.
+                    if parked.early.remove(&gid)
+                        || crate::c_abi::cohort::waits_under_cancelled(waiting_under)
+                    {
                         if let Some(entry) = parked.entries.remove(&gid) {
+                            shared.note_unparked(entry.reason);
                             drop(parked);
                             shared
                                 .park_wait
-                                .add(entry.reason, entry.parked_at.elapsed());
+                                .add(entry.reason, waited_since(entry.parked_at));
                             shared.trace_event("unpark", gid, None);
                             // Back onto this worker's own deque, never the
                             // global injector. This goroutine parked on this
@@ -1465,6 +1554,20 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
 }
 
 impl Shared {
+    /// Counts a goroutine entering the parked set for `reason`.
+    fn note_parked(&self, reason: ParkReason) {
+        if matches!(reason, ParkReason::Chan | ParkReason::Sync) {
+            self.parked_on_program.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Counts a goroutine leaving the parked set it entered for `reason`.
+    fn note_unparked(&self, reason: ParkReason) {
+        if matches!(reason, ParkReason::Chan | ParkReason::Sync) {
+            self.parked_on_program.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     fn park_shard(&self, gid: Gid) -> &Mutex<ParkShard> {
         &self.parked[gid.as_u32() as usize % PARK_SHARDS]
     }
@@ -1482,7 +1585,7 @@ impl Shared {
         }
         if let Some(events) = self.trace.lock().as_mut() {
             events.push(ExecutionTraceEvent {
-                timestamp_micros: now_micros_since_start(),
+                timestamp_micros: micros_since_start(Instant::now()),
                 name,
                 gid: gid.as_u32(),
                 reason,
@@ -1532,10 +1635,11 @@ impl Shared {
     /// Whether a live worker is running a goroutine rather than parked.
     #[cfg(not(miri))]
     fn any_worker_running(&self) -> bool {
-        self.workers
-            .lock()
-            .iter()
-            .any(|slot| !slot.retired.load(Ordering::SeqCst) && !slot.parked.load(Ordering::SeqCst))
+        self.workers.lock().iter().any(|slot| {
+            !slot.retired.load(Ordering::SeqCst)
+                && !slot.parked.load(Ordering::SeqCst)
+                && !slot.spinning.load(Ordering::SeqCst)
+        })
     }
 
     /// Whether the watchdog has nothing to watch: no worker sits in a system
@@ -1551,16 +1655,20 @@ impl Shared {
         // while it runs; only a blocking call is left to watch.
         let all_parked = workers.iter().all(|slot| {
             slot.retired.load(Ordering::SeqCst)
-                || ((crate::preempt::cpu_time_slices() || slot.parked.load(Ordering::SeqCst))
+                || ((crate::preempt::cpu_time_slices()
+                    || slot.parked.load(Ordering::SeqCst)
+                    || slot.spinning.load(Ordering::SeqCst))
                     && slot.syscall_pass.load(Ordering::SeqCst) == 0)
         });
         if !all_parked {
             return false;
         }
+        // Only a poller at one of this pool's slots was left by its workers;
+        // the list keeps every slot it ever started until shutdown.
         crate::netpoll::worker_poller_indices().all(|(index, poller)| {
             let vacant = workers
                 .get(index)
-                .is_none_or(|slot| slot.retired.load(Ordering::SeqCst));
+                .is_some_and(|slot| slot.retired.load(Ordering::SeqCst));
             !vacant || !poller.holds_waiters()
         })
     }
@@ -1911,6 +2019,38 @@ fn next_task(
     None
 }
 
+/// Waits a few microseconds for work before the worker sleeps, spinning and
+/// then yielding its core: a goroutine woken a moment later, such as a
+/// receiver whose sender is about to send again, then runs with no thread
+/// put to sleep and woken on either side. Answers whether work arrived.
+fn work_arrives_soon(slot: &WorkerSlot, deque: &Deque<SendTask>, shared: &Shared) -> bool {
+    // At most half the workers wait this way at once, so idle workers never
+    // take the cores of the ones running goroutines; one always may.
+    let allowed = (shared.live_workers.load(Ordering::Relaxed) / 2).max(1);
+    if shared.spinners.fetch_add(1, Ordering::AcqRel) >= allowed {
+        shared.spinners.fetch_sub(1, Ordering::AcqRel);
+        return false;
+    }
+    slot.spinning.store(true, Ordering::SeqCst);
+    let backoff = crossbeam_utils::Backoff::new();
+    let mut arrived = false;
+    while !backoff.is_completed() {
+        backoff.snooze();
+        if !slot.inbox.is_empty()
+            || !deque.is_empty()
+            || !shared.injector.is_empty()
+            || slot.retired.load(Ordering::Acquire)
+            || shared.stopping.load(Ordering::Acquire)
+        {
+            arrived = true;
+            break;
+        }
+    }
+    slot.spinning.store(false, Ordering::SeqCst);
+    shared.spinners.fetch_sub(1, Ordering::AcqRel);
+    arrived
+}
+
 fn park_worker(slot: &Arc<WorkerSlot>, shared: &Arc<Shared>, retire_in: Option<Duration>) -> Park {
     // A collect the allocator's window deferred bounds the park, so it runs
     // when the window closes, and so does the moment this worker may retire;
@@ -2093,6 +2233,10 @@ impl<T: Task> Task for GidStamped<T> {
         self.inner.started()
     }
 
+    fn waiting_under(&self) -> i64 {
+        self.inner.waiting_under()
+    }
+
     fn release_placement(&mut self) {
         if let Some(homed) = self.homed.take() {
             homed.fetch_sub(1, Ordering::Relaxed);
@@ -2224,6 +2368,7 @@ mod tests {
             stealer: deque.stealer(),
             inbox: Injector::new(),
             parked: AtomicBool::new(false),
+            spinning: AtomicBool::new(false),
             polling: AtomicBool::new(false),
             homed: Arc::new(AtomicUsize::new(0)),
             cv: Condvar::new(),

@@ -44,6 +44,16 @@ use crate::ir::{
     Statement, StatementKind, Terminator, UnOp,
 };
 
+/// The runtime calls that serve a handler until the server stops. The others
+/// that take a handler run once per request or per test.
+const SERVES_UNTIL_SHUTDOWN: &[&str] = &[
+    "gos_rt_http_serve",
+    "gos_rt_http_serve_tls",
+    "gos_rt_http_serve_tls_live",
+    "gos_rt_http_server_serve",
+    "gos_rt_ws_serve",
+];
+
 /// What the runtime's stored handler answers when a dispatch shim calls it.
 ///
 /// Win64 returns a `Result` carrier through xmm0 rather than the general
@@ -245,6 +255,7 @@ impl<'a> Builder<'a> {
         let real_fn_operand = if instantiated_item {
             Operand::Copy(Place::local(source_local))
         } else if let Some(name) = self.local_fn_name.get(&source_local).cloned() {
+            self.local_wrapped_fn.insert(env_local, name.clone());
             let addr_local = self.fresh(i64_ty);
             self.emit_assign(
                 Place::local(addr_local),
@@ -558,6 +569,10 @@ impl<'a> Builder<'a> {
              I128_HANDLER_REGISTRATIONS at address index {addr_index}"
         );
         self.mark_handler_shared(handler_local, span);
+        if SERVES_UNTIL_SHUTDOWN.contains(&symbol) {
+            let server = (symbol == "gos_rt_http_server_serve").then(|| leading[0]);
+            self.pin_handler(handler_local, server, span);
+        }
         let mut args: Vec<Operand> = leading
             .iter()
             .map(|local| Operand::Copy(Place::local(*local)))
@@ -576,6 +591,85 @@ impl<'a> Builder<'a> {
         dest
     }
 
+    /// Pins a handler's data before a server starts using it.
+    /// Requests on every core read the same routes, settings, and startup data.
+    /// Without pinning, each copy would update a reference count shared by all
+    /// cores. Pinned data is never freed, so this is only for calls that serve
+    /// until the server stops. The runtime pins its own handlers (routers and
+    /// middleware), because it knows their layout.
+    /// The runtime decides whether pinning is allowed, since a program that keeps
+    /// replacing its server must free the old handlers. `server` is the
+    /// `http::Server`, if there is one.
+    fn pin_handler(&mut self, handler_local: Local, server: Option<Local>, span: Span) {
+        if self.is_runtime_handler(handler_local) {
+            return;
+        }
+        let ty = self.locals[handler_local.0 as usize].ty;
+        let value = Operand::Copy(Place::local(handler_local));
+        let (name, args) = if self.is_closure_handler(handler_local) || self.tcx.is_rc_managed(ty) {
+            ("gos_rt_rc_pin", vec![value])
+        } else if self.is_inline_aggregate_ty(ty)
+            && let Some(meta) = self.ensure_aggr_struct_meta(ty)
+        {
+            let meta = Operand::Const(ConstValue::Str(meta));
+            ("gos_rt_aggr_pin_children", vec![value, meta])
+        } else {
+            return;
+        };
+        let int_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+        let keeps = self.fresh(int_ty);
+        let asked = self.new_block(span);
+        self.terminate(Terminator::Call {
+            callee: Operand::Const(ConstValue::Str("gos_rt_http_keeps_handler".to_string())),
+            args: vec![
+                server.map_or(Operand::Const(ConstValue::Int(-1)), |server| {
+                    Operand::Copy(Place::local(server))
+                }),
+            ],
+            destination: Place::local(keeps),
+            target: Some(asked),
+        });
+        self.set_current(asked);
+        let pins = self.new_block(span);
+        let next = self.new_block(span);
+        self.terminate(Terminator::SwitchInt {
+            discriminant: Operand::Copy(Place::local(keeps)),
+            arms: vec![(0, next)],
+            default: pins,
+        });
+        self.set_current(pins);
+        let unit_ty = self.tcx.unit();
+        let dest = self.fresh(unit_ty);
+        self.emit_assign(
+            Place::local(dest),
+            Rvalue::CallIntrinsic { name, args },
+            span,
+        );
+        self.terminate(Terminator::Goto { target: next });
+        self.set_current(next);
+    }
+
+    /// Whether a handler is the runtime's own (a router, a middleware) or a
+    /// named function, which holds nothing.
+    fn is_runtime_handler(&self, handler_local: Local) -> bool {
+        let handler_ty = self.locals[handler_local.0 as usize].ty;
+        self.local_runtime_kind
+            .get(&handler_local)
+            .copied()
+            .or_else(|| self.runtime_kind_from_ty(handler_ty))
+            .is_some()
+            || self.local_fn_name.contains_key(&handler_local)
+    }
+
+    /// Whether a handler is a closure, whose value is its environment.
+    fn is_closure_handler(&self, handler_local: Local) -> bool {
+        self.local_closure.contains_key(&handler_local)
+            || matches!(
+                self.tcx.kind_of(self.locals[handler_local.0 as usize].ty),
+                gossamer_types::TyKind::FnTrait(_) | gossamer_types::TyKind::Closure { .. }
+            )
+    }
+
     /// Marks what a handler holds as shared before a server is handed it.
     ///
     /// A server runs the handler for each connection on a goroutine of its
@@ -586,23 +680,10 @@ impl<'a> Builder<'a> {
     /// fields; a runtime handler (a router, a middleware) was marked when the
     /// handler it wraps was registered with it.
     pub(crate) fn mark_handler_shared(&mut self, handler_local: Local, span: Span) {
-        let handler_ty = self.locals[handler_local.0 as usize].ty;
-        if self
-            .local_runtime_kind
-            .get(&handler_local)
-            .copied()
-            .or_else(|| self.runtime_kind_from_ty(handler_ty))
-            .is_some()
-            || self.local_fn_name.contains_key(&handler_local)
-        {
+        if self.is_runtime_handler(handler_local) {
             return;
         }
-        let is_closure = self.local_closure.contains_key(&handler_local)
-            || matches!(
-                self.tcx.kind_of(handler_ty),
-                gossamer_types::TyKind::FnTrait(_) | gossamer_types::TyKind::Closure { .. }
-            );
-        if !is_closure {
+        if !self.is_closure_handler(handler_local) {
             self.emit_mark_shared_if_rc(handler_local, span);
             return;
         }
@@ -744,6 +825,7 @@ impl<'a> Builder<'a> {
         let handler_struct = self.struct_name_of(handler_ty)?;
         let serve_fn_name = self.handler_dispatch_symbol(format!("{handler_struct}::serve"));
         self.mark_handler_shared(handler_local, span);
+        self.pin_handler(handler_local, None, span);
         let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
         let fn_addr_local = self.fresh(i64_ty);
         self.emit_assign(
@@ -1299,7 +1381,8 @@ impl<'a> Builder<'a> {
         // same enum (direct recursion) or an already-registered RC enum
         // (mutual recursion / forward reference).
         let mut payload_locals = Vec::with_capacity(n_args);
-        let mut vec_payloads = vec![false; n_args];
+        let mut counted_payloads: Vec<Option<&'static str>> = vec![None; n_args];
+        let mut inline_payloads = vec![false; n_args];
         let mut blob_carrier_payloads = vec![false; n_args];
         let mut child_offsets: Vec<i64> = Vec::new();
         for (i, value) in payload.iter().copied().enumerate() {
@@ -1350,7 +1433,18 @@ impl<'a> Builder<'a> {
             // child release frees it. Sentinel ADTs (Option / Result) are
             // by-value 2-word values that occupy both of their words in
             // place, the way a struct field of the same type does.
-            if self.is_boxable_aggregate_payload(payload_ty) {
+            // A struct, tuple, or array payload is stored in the node itself:
+            // its words follow the fields before it, and the node's child
+            // entries name the strings, vectors, and nodes inside it.
+            if self.declared_inline_payload(&field_tys, i) {
+                // Both back ends read this type as an aggregate payload.
+                self.tcx.register_boxed_enum_payload(payload_ty);
+                child_offsets.extend(self.inline_payload_child_entries(payload_ty, child_word));
+                inline_payloads[i] = true;
+                payload_locals.push(payload_local);
+            } else if self.is_boxable_aggregate_payload(payload_ty) {
+                // A type parameter's payload takes one word, so a struct
+                // passed for it is boxed.
                 let boxed = self.box_aggregate_payload(payload_local, payload_ty, span);
                 child_offsets.push(child_word);
                 payload_locals.push(boxed);
@@ -1373,7 +1467,13 @@ impl<'a> Builder<'a> {
                     // the node escapes (return, call argument, container).
                     use gossamer_abi::rc::{RC_CHILD_KIND_SHIFT, RC_CHILD_VEC};
                     child_offsets.push(child_word | (RC_CHILD_VEC << RC_CHILD_KIND_SHIFT));
-                    vec_payloads[i] = true;
+                    counted_payloads[i] = Some("gos_rt_vec_retain");
+                } else if let Some((kind, retain)) = self.shared_handle_capture(payload_ty) {
+                    // A map, set, deque, or heap is owned by the node the same
+                    // way, through the count its handle keeps.
+                    use gossamer_abi::rc::RC_CHILD_KIND_SHIFT;
+                    child_offsets.push(child_word | (kind << RC_CHILD_KIND_SHIFT));
+                    counted_payloads[i] = Some(retain);
                 } else if let Some(gate) = self.carrier_blob_gate(payload_ty) {
                     // An `Option` / `Result` holding an aggregate: the payload
                     // word names a counted blob on the gated arm, and the node
@@ -1455,15 +1555,16 @@ impl<'a> Builder<'a> {
         }
         // Write each payload at offset i*8 (already lowered above).
         for (i, payload_local) in payload_locals.into_iter().enumerate() {
-            // The node's share of a Vec payload (see the kind-tagged meta
-            // entry above); the constructing frame keeps its own release,
-            // so the count stays balanced whether or not the node escapes.
-            if vec_payloads[i] {
+            // The node's share of a sequence or table payload (see the
+            // kind-tagged meta entry above); the constructing frame keeps its
+            // own release, so the count stays balanced whether or not the node
+            // escapes.
+            if let Some(retain) = counted_payloads[i] {
                 let retain_dest = self.fresh(unit_ty);
                 self.emit_assign(
                     Place::local(retain_dest),
                     Rvalue::CallIntrinsic {
-                        name: "gos_rt_vec_retain",
+                        name: retain,
                         args: vec![Operand::Copy(Place::local(payload_local))],
                     },
                     span,
@@ -1490,6 +1591,24 @@ impl<'a> Builder<'a> {
                 )))),
                 span,
             );
+            if inline_payloads[i] {
+                // The payload's words are written where they sit in the node.
+                let unit_ty = self.tcx.unit();
+                let sink = self.fresh(unit_ty);
+                self.emit_assign(
+                    Place::local(sink),
+                    Rvalue::CallIntrinsic {
+                        name: "gos_enum_init_aggr",
+                        args: vec![
+                            Operand::Copy(Place::local(dest)),
+                            Operand::Copy(Place::local(off_local)),
+                            Operand::Copy(Place::local(payload_local)),
+                        ],
+                    },
+                    span,
+                );
+                continue;
+            }
             // A two-word carrier field, or a 128-bit integer, owns both of
             // its words in the node, so its write takes the store sized for it.
             let payload_ty = self.locals[payload_local.0 as usize].ty;
@@ -1693,12 +1812,14 @@ impl<'a> Builder<'a> {
                 | gossamer_types::TyKind::Array { .. }
         );
         // A one-slot struct is boxed like any other aggregate, so its box owns
-        // its heap field the same way.
+        // its heap field the same way, and the carrier owns the box: the copy
+        // meta is what makes the drop pass give the box back.
         if aggregate_payload
             && self.type_slot_bytes(payload_ty) == 8
             && !self.is_result_or_option_adt(payload_ty)
             && !self.tcx.is_inline_enum_ty(payload_ty)
         {
+            let _ = self.ensure_aggr_copy_meta(payload_ty);
             let _ = self.ensure_aggr_struct_meta(payload_ty);
         }
         // A 128-bit payload is boxed the same way, into a copy with no

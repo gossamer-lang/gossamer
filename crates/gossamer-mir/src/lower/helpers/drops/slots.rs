@@ -51,6 +51,126 @@ pub(crate) fn own_sequence_slot_stores(body: &mut Body, tcx: &TyCtxt) {
     }
 }
 
+/// Counts the references an element of a fixed array holds when the element is
+/// replaced (`row[i] = v`): the old element's are released before the store,
+/// and the array takes its own to the new one after it.
+///
+/// Runs after `insert_rc_releases`, which already counts a copied `String` or
+/// node, so only the release is added for those.
+pub(crate) fn own_array_element_stores(body: &mut Body, tcx: &TyCtxt) {
+    let unit_ty = tcx.unit_interned().unwrap_or(body.locals[0].ty);
+    let mut fresh: Vec<LocalDecl> = Vec::new();
+    let first_fresh = body.locals.len();
+    for block in &mut body.blocks {
+        let original = std::mem::take(&mut block.stmts);
+        for stmt in original {
+            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                block.stmts.push(stmt);
+                continue;
+            };
+            let Some(elem) = replaced_array_element(tcx, &body.locals, place) else {
+                block.stmts.push(stmt);
+                continue;
+            };
+            let whole = value_field_kind(tcx, elem);
+            // `own_carrier_payloads` counts an `Option` or `Result` element.
+            if matches!(whole, Some(FieldRcKind::Carrier { .. })) {
+                block.stmts.push(stmt);
+                continue;
+            }
+            let leaves = match whole {
+                Some(kind) => vec![(Vec::new(), kind)],
+                None => aggregate_rc_field_paths(tcx, elem),
+            };
+            let copies = matches!(rvalue, Rvalue::Use(Operand::Copy(_)));
+            let mut count = |leaf: &[u32], kind: FieldRcKind, retain: bool| {
+                let mut slot = place.clone();
+                slot.projection.extend(
+                    leaf.iter()
+                        .map(|field| crate::ir::Projection::Field(*field)),
+                );
+                let (share, release) = kind.helpers();
+                let dest = Local(u32::try_from(first_fresh + fresh.len()).expect("local overflow"));
+                fresh.push(LocalDecl {
+                    ty: unit_ty,
+                    debug_name: None,
+                    mutable: false,
+                    region: false,
+                });
+                let mut call = Statement {
+                    kind: StatementKind::Assign {
+                        place: Place::local(dest),
+                        rvalue: Rvalue::CallIntrinsic {
+                            name: if retain { share } else { release },
+                            args: vec![Operand::Copy(slot)],
+                        },
+                    },
+                    span: stmt.span,
+                    inlined: None,
+                };
+                push_carrier_kinds(&mut call, kind);
+                call
+            };
+            let before: Vec<Statement> = leaves
+                .iter()
+                .map(|(leaf, kind)| count(leaf, *kind, false))
+                .collect();
+            let counted_already = matches!(whole, Some(FieldRcKind::Rc | FieldRcKind::Weak));
+            let after: Vec<Statement> = leaves
+                .iter()
+                .filter(|_| copies && !counted_already)
+                .map(|(leaf, kind)| count(leaf, *kind, true))
+                .collect();
+            block.stmts.extend(before);
+            block.stmts.push(stmt);
+            block.stmts.extend(after);
+        }
+    }
+    body.locals.extend(fresh);
+}
+
+/// The type `path` reaches from a value of type `base`, seeing through a
+/// reference at each step.
+pub(super) fn projected_ty(tcx: &TyCtxt, base: Ty, path: &[crate::ir::Projection]) -> Option<Ty> {
+    use gossamer_types::TyKind;
+    let mut ty = pointee_of(tcx, base);
+    for step in path {
+        ty = match (step, tcx.kind_of(ty)) {
+            (crate::ir::Projection::Field(field), _) => {
+                holder_copies::field_ty_at(tcx, ty, &[*field])?
+            }
+            (
+                crate::ir::Projection::Index(_),
+                TyKind::Array { elem, .. } | TyKind::Vec(elem) | TyKind::Slice(elem),
+            ) => *elem,
+            (crate::ir::Projection::Deref, _) => ty,
+            _ => return None,
+        };
+        ty = pointee_of(tcx, ty);
+    }
+    Some(ty)
+}
+
+/// The element type when `place` names a whole element of a fixed array.
+pub(super) fn replaced_array_element(
+    tcx: &TyCtxt,
+    locals: &[LocalDecl],
+    place: &Place,
+) -> Option<Ty> {
+    use gossamer_types::TyKind;
+    let (crate::ir::Projection::Index(_), path) = place.projection.split_last()? else {
+        return None;
+    };
+    let decl = locals
+        .get(place.local.0 as usize)
+        .filter(|decl| !decl.region)?;
+    let ty = projected_ty(tcx, decl.ty, path)?;
+    match tcx.kind_of(ty) {
+        TyKind::Array { elem, .. } => Some(*elem),
+        _ => None,
+    }
+}
+
 // Slot-child kinds, mirroring `gossamer_runtime::c_abi::vec::vec_elem_kind`
 // (kept in sync by value). `RC_NODE` covers user enum / struct heap
 // pointers (tag-bit-encoded) released via `gos_rt_rc_release`.
@@ -551,6 +671,8 @@ pub(crate) fn insert_vec_elem_metas(
                 | "gos_rt_vec_repeat_primitive"
                 | "gos_rt_vec_from_arr"
                 | "gos_rt_nested_arr_to_vec"
+                | "gos_rt_map_values_carrier"
+                | "gos_rt_map_values_carrier_u64"
         )
     };
     let is_map_ctor = |name: &str| -> bool {
@@ -764,11 +886,14 @@ pub(crate) fn insert_vec_elem_metas(
         None
     };
 
-    // A vec built from an array holds raw copies of elements the array still
-    // owns. Each list below is inserted in reverse, so the share call is
+    // A vec built from an array, or from a map's values, holds raw copies of
+    // elements the array or map still owns. Each list below is inserted in reverse, so the share call is
     // queued ahead of the tag it has to follow.
     let copies_elements = |name: &str, meta: &VecMeta| {
-        name == "gos_rt_vec_from_arr" && matches!(meta, VecMeta::Owned(_) | VecMeta::Guarded(_))
+        matches!(
+            name,
+            "gos_rt_vec_from_arr" | "gos_rt_map_values_carrier" | "gos_rt_map_values_carrier_u64"
+        ) && matches!(meta, VecMeta::Owned(_) | VecMeta::Guarded(_))
     };
     // (block, stmt-gap, dest local, meta) for statement ctors; block-head
     // inserts at the call target for terminator ctors.
@@ -1462,6 +1587,7 @@ pub(super) fn is_rc_retain_intrinsic(name: &str) -> bool {
             | "gos_rt_str_retain_typed"
             | "gos_rt_aggr_retain_children"
             | "gos_rt_option_slot_retain"
+            | "gos_rt_result_payload_retain"
     )
 }
 

@@ -318,6 +318,9 @@ unsafe extern "C" fn on_sigprof(
     // SAFETY: this handler's contract makes `context` the kernel's `ucontext_t` or null, as
     // `interrupted_registers` requires.
     let (pc, frame_pointer, stack_pointer) = unsafe { interrupted_registers(context) };
+    // SAFETY: the registers are the ones this handler interrupted.
+    let (pc, frame_pointer, stack_pointer) =
+        unsafe { past_slice_handler(pc, frame_pointer, stack_pointer) };
     if pc != 0 {
         sample.frames[0] = pc;
         sample.len = 1;
@@ -327,6 +330,47 @@ unsafe extern "C" fn on_sigprof(
         return;
     }
     let _ = SAMPLES.push(&sample);
+}
+
+/// Bytes from a signal handler's stack pointer on entry to the `ucontext_t`
+/// the kernel delivered, which follows the handler's return address.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
+const SIGNAL_CONTEXT_OFFSET: usize = std::mem::size_of::<usize>();
+
+/// Bytes from a signal handler's stack pointer on entry to the `ucontext_t`
+/// the kernel delivered, which follows the `siginfo_t`; the return address
+/// is in a register.
+#[cfg(all(target_os = "linux", target_arch = "aarch64", not(miri)))]
+const SIGNAL_CONTEXT_OFFSET: usize = std::mem::size_of::<libc::siginfo_t>();
+
+/// The registers of the code a sample interrupted. When the slice timer
+/// expired with the sample, the kernel set up the timer's handler first, so
+/// the sample interrupts that handler's first instruction and the code that
+/// was running lies in the handler's signal frame, whose `ucontext_t` sits
+/// [`SIGNAL_CONTEXT_OFFSET`] bytes above the handler's stack pointer.
+///
+/// # Safety
+///
+/// `pc`, `frame_pointer` and `stack_pointer` are the registers the running
+/// SIGPROF handler interrupted.
+#[cfg(all(unix, not(miri), not(target_arch = "wasm32")))]
+unsafe fn past_slice_handler(
+    pc: usize,
+    frame_pointer: usize,
+    stack_pointer: usize,
+) -> (usize, usize, usize) {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if pc == crate::preempt::slice_handler_address() && stack_pointer != 0 {
+        let context = (stack_pointer + SIGNAL_CONTEXT_OFFSET) as *mut libc::c_void;
+        // SAFETY: the handler has not run an instruction, so its stack
+        // pointer is where the kernel left its frame, which holds the live
+        // `ucontext_t` of the interrupted code at that offset.
+        return unsafe { interrupted_registers(context) };
+    }
+    (pc, frame_pointer, stack_pointer)
 }
 
 /// Program counter, frame pointer and stack pointer of the interrupted
@@ -1066,5 +1110,55 @@ mod tests {
         let _ = drain_heap();
         record_allocation(HEAP_SAMPLE_BYTES * 4);
         assert!(drain_heap().is_empty());
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(miri)
+    ))]
+    #[test]
+    fn a_sample_landing_on_the_slice_handler_reads_the_code_it_interrupted() {
+        // The frame the kernel leaves at the handler's stack pointer: what
+        // precedes the context, then the context it was delivered.
+        #[repr(C)]
+        struct SignalFrame {
+            before: [u8; SIGNAL_CONTEXT_OFFSET],
+            context: libc::ucontext_t,
+        }
+        assert_eq!(
+            std::mem::offset_of!(SignalFrame, context),
+            SIGNAL_CONTEXT_OFFSET
+        );
+        // SAFETY: a zeroed `ucontext_t` is a valid value; the registers the
+        // reader looks at are set below.
+        let context: libc::ucontext_t = unsafe { std::mem::zeroed() };
+        let mut frame = SignalFrame {
+            before: [0; SIGNAL_CONTEXT_OFFSET],
+            context,
+        };
+        #[cfg(target_arch = "x86_64")]
+        {
+            let registers = &mut frame.context.uc_mcontext.gregs;
+            registers[libc::REG_RIP as usize] = 0x4000;
+            registers[libc::REG_RBP as usize] = 0x5000;
+            registers[libc::REG_RSP as usize] = 0x6000;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let machine = &mut frame.context.uc_mcontext;
+            machine.pc = 0x4000;
+            machine.regs[29] = 0x5000;
+            machine.sp = 0x6000;
+        }
+        let stack_pointer = std::ptr::addr_of!(frame) as usize;
+        let handler = crate::preempt::slice_handler_address();
+        // SAFETY: `stack_pointer` names a frame laid out as the kernel's.
+        let read = unsafe { past_slice_handler(handler, 0x10, stack_pointer) };
+        assert_eq!(read, (0x4000, 0x5000, 0x6000));
+        // Any other program counter is the interrupted code itself.
+        // SAFETY: the registers are passed through unread.
+        let kept = unsafe { past_slice_handler(0x7000, 0x10, stack_pointer) };
+        assert_eq!(kept, (0x7000, 0x10, stack_pointer));
     }
 }

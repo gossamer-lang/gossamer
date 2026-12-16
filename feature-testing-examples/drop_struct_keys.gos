@@ -1,0 +1,59 @@
+// A struct with `impl Drop` as a set element or a map key.
+//
+//     let mut s = #{Res { id: 2 }}
+//     s.insert(Res { id: 3 })
+//     s.insert(Res { id: 2 })      // equal fields: the set keeps the first
+//
+// The value hashes and compares by its fields, as any struct does. The set or
+// map keeps one reference to each element or key, so a value's `drop` runs when
+// its last reference goes: when it is removed, when an equal value is not
+// stored, or when the container is freed at the end of its block.
+
+use std::collections::BTreeSet
+
+#[derive(PartialOrd, Ord)]
+struct Res {
+    id: i64
+}
+
+impl Drop for Res {
+    fn drop(&mut self) { println(f"drop {self.id}") }
+}
+
+fn main() {
+    {
+        let mut s = #{ Res { id: 2 } }
+        s.insert(Res { id: 3 })
+        println("insert 2 again")
+        s.insert(Res { id: 2 })
+        let three = Res { id: 3 }
+        let nine = Res { id: 9 }
+        println(f"set {s.len()} {s.contains(three)} {s.contains(nine)}")
+        println("remove 3")
+        s.remove(Res { id: 3 })
+        println(f"set {s.len()}")
+    }
+    println("after set")
+    {
+        let mut m = { Res { id: 5 }: "five" }
+        m[Res { id: 6 }] = "six"
+        println("overwrite 5")
+        m[Res { id: 5 }] = "FIVE"
+        let five = Res { id: 5 }
+        let six = Res { id: 6 }
+        println(f"map {m.len()} {m[five]} {m.contains_key(six)}")
+        println("remove 6")
+        m.remove(Res { id: 6 })
+        println(f"map {m.len()}")
+    }
+    println("after map")
+    {
+        let mut ordered = BTreeSet::new()
+        ordered.insert(Res { id: 8 })
+        ordered.insert(Res { id: 7 })
+        for r in ordered {
+            println(f"ordered {r.id}")
+        }
+    }
+    println("after ordered")
+}
