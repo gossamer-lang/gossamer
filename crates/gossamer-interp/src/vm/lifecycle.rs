@@ -2733,9 +2733,14 @@ fn prepare_jit(
             return PreparedJit::Nothing { collect: true };
         }
         compact_jit_bodies(&mut bodies);
-        // A body releases what it owns when a panic leaves it.
+        // A body the JIT already gives landing pads, for its deferred
+        // expressions, releases what it owns on the way out as well. Pads
+        // make every call a catching call here, so a body without a `defer`
+        // keeps plain calls.
         for body in &mut bodies {
-            gossamer_mir::add_unwind_releases(body, &jit_tcx);
+            if gossamer_mir::UnwindPads::of(body).is_some() {
+                gossamer_mir::add_unwind_releases(body, &jit_tcx);
+            }
         }
         // The same gate `gos build` runs before any native backend
         // sees MIR. A Cranelift lowering failure degrades silently to

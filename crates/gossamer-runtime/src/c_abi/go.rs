@@ -474,6 +474,14 @@ pub extern "C" fn gos_rt_sleep_ns(ns: i64) {
             return;
         }
         let deadline = crate::platform::Instant::now() + std::time::Duration::from_nanos(ns as u64);
+        // A thread outside the scheduler, such as a goroutine of the bytecode
+        // tier running compiled code, sleeps where its tier's cancellation
+        // reaches it. Wasm has one thread, which a wait would only block.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !gossamer_coro::in_goroutine() {
+            sleep_outside_scheduler(deadline);
+            return;
+        }
         // Park on the netpoller's timer wheel so a sleeping goroutine
         // does not consume a worker slot for the full duration. The
         // worker thread is still parked on a Condvar, but the
@@ -502,6 +510,43 @@ pub extern "C" fn gos_rt_sleep_ns(ns: i64) {
             }
         }
     });
+}
+
+/// Taken by the sleeps below around their check and by the wake around its
+/// notify, so no wake falls between a check and its wait.
+#[cfg(not(target_arch = "wasm32"))]
+static OUTSIDE_SLEEP_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+/// Wakes the sleeps below to re-check their cohort.
+#[cfg(not(target_arch = "wasm32"))]
+static OUTSIDE_SLEEP_WAKE: parking_lot::Condvar = parking_lot::Condvar::new();
+
+/// Sleeps a thread that is not a scheduler goroutine until `deadline`, or
+/// until the cohort it runs under, in this tier or the one that registered
+/// a probe, is cancelled. The check runs under the lock the wake takes, so
+/// a cancellation between the check and the wait still wakes it.
+#[cfg(not(target_arch = "wasm32"))]
+fn sleep_outside_scheduler(deadline: crate::platform::Instant) {
+    let mut held = OUTSIDE_SLEEP_LOCK.lock();
+    loop {
+        if super::cohort::caller_is_cancelled() {
+            return;
+        }
+        let now = crate::platform::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        OUTSIDE_SLEEP_WAKE.wait_for(&mut held, deadline.saturating_duration_since(now));
+    }
+}
+
+/// Wakes every [`sleep_outside_scheduler`] sleep to re-check its cohort.
+pub(crate) fn wake_outside_sleeps() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let held = OUTSIDE_SLEEP_LOCK.lock();
+        drop(held);
+        OUTSIDE_SLEEP_WAKE.notify_all();
+    }
 }
 
 /// `time::sleep_ctx(ctx, ms)` - sleeps for `ms` milliseconds unless the
