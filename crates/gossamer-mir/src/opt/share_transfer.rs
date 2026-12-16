@@ -1676,8 +1676,31 @@ pub(crate) fn move_sent_aggregates(body: &mut Body, tcx: &TyCtxt) -> usize {
         if !aggregate || tcx.aggr_copy_meta(ty).is_none() || body.locals[index].region {
             continue;
         }
-        let fields = released_fields(body, local);
-        if fields.is_empty() || !sent_value_ends_released(body, bi, local, &fields) {
+        let Some(fields) = released_fields(body, local) else {
+            continue;
+        };
+        let mut paths = Vec::with_capacity(fields.len());
+        for place in &fields {
+            let path: Option<Vec<u32>> = place
+                .projection
+                .iter()
+                .map(|step| match step {
+                    crate::ir::Projection::Field(index) => Some(*index),
+                    _ => None,
+                })
+                .collect();
+            match path {
+                Some(path) => paths.push(path),
+                None => break,
+            }
+        }
+        // The channel's copy takes every share the value holds, so each of
+        // its heap children must be a field this frame gives back itself.
+        if fields.is_empty()
+            || paths.len() != fields.len()
+            || !children_all_listed(tcx, ty, &mut Vec::new(), &paths)
+            || !sent_value_ends_released(body, bi, local, &fields)
+        {
             continue;
         }
         moves.push((bi, fields));
@@ -1720,25 +1743,46 @@ pub(crate) fn move_sent_aggregates(body: &mut Body, tcx: &TyCtxt) -> usize {
     count
 }
 
-/// The fields of `local` some release in `body` gives back: what the drop
-/// passes found the local owns.
-fn released_fields(body: &Body, local: Local) -> Vec<Place> {
+/// The releases of one counted word, which a field set to null makes do
+/// nothing. A carrier's or an aggregate's release reads more than one word.
+const PLAIN_FIELD_RELEASES: &[&str] = &[
+    "gos_rt_rc_release",
+    "gos_rt_vec_free",
+    "gos_rt_str_free",
+    "gos_rt_str_free_typed",
+    "gos_rt_map_free",
+    "gos_rt_set_free",
+    "gos_rt_deque_free",
+    "gos_rt_map_field_release",
+    "gos_rt_set_field_release",
+    "gos_rt_deque_field_release",
+    "gos_rt_bheap_field_release",
+];
+
+/// The fields of `local` some release in `body` gives back, which is what
+/// the drop passes found the local owns, or `None` when one of them is
+/// released in a way a null field does not make a no-op, or the local is
+/// released whole.
+fn released_fields(body: &Body, local: Local) -> Option<Vec<Place>> {
     let mut fields: Vec<Place> = Vec::new();
     for stmt in body.blocks.iter().flat_map(|b| b.stmts.iter()) {
         if let StatementKind::Assign {
             rvalue: Rvalue::CallIntrinsic { name, args },
             ..
         } = &stmt.kind
-            && is_rc_release_name(name)
+            && crate::uniqueness::is_release_intrinsic(name)
             && let Some(Operand::Copy(place)) = args.first()
             && place.local == local
-            && !place.projection.is_empty()
-            && !fields.contains(place)
         {
-            fields.push(place.clone());
+            if place.projection.is_empty() || !PLAIN_FIELD_RELEASES.contains(name) {
+                return None;
+            }
+            if !fields.contains(place) {
+                fields.push(place.clone());
+            }
         }
     }
-    fields
+    Some(fields)
 }
 
 /// Whether every path from the end of block `send` gives back each of
@@ -1759,7 +1803,7 @@ fn sent_value_ends_released(body: &Body, send: usize, local: Local, fields: &[Pl
         else {
             return None;
         };
-        if !is_rc_release_name(name) {
+        if !crate::uniqueness::is_release_intrinsic(name) {
             return None;
         }
         let Some(Operand::Copy(place)) = args.first() else {
