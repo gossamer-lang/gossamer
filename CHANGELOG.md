@@ -129,6 +129,7 @@
 - Sending a struct over a channel copies it once instead of twice when the sender no longer uses it.
 - Sending a value over a channel no longer locks or allocates to record the element's shape, and marking a string as shared skips one already marked.
 - Fixed: under `gos run`, a function with a `defer` that made a `BTreeMap` crashed.
+- Fixed: `server.serve` could return while a connection was still open, so a reloadable server could free its handler or panic hook while that connection used it. It now closes idle connections and waits for the rest to finish.
 - Idle HTTP and HTTPS connections use less memory and one file descriptor instead of two. Large and chunked uploads are parsed faster.
 - Gzip and deflate responses use much less memory and CPU.
 - `xs.iter().map(f).collect()` over structs, copies of very short vectors, reads through `Frozen` values, and JSON encoding of strings are faster.

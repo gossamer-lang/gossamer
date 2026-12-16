@@ -283,11 +283,14 @@ fn mangled_wrapper_pairs(root: &std::path::Path) -> BTreeSet<(String, String)> {
         ..text[start..]
             .find("];")
             .map_or(text.len(), |end| start + end)];
+    // A row may span several lines once rustfmt wraps it, so each row is
+    // read from its opening parenthesis to its closing one.
     table
-        .lines()
-        .filter_map(|line| {
-            let row = line.trim().strip_prefix("(\"")?;
-            let mut cells = row.split('"').step_by(2);
+        .split('(')
+        .skip(1)
+        .filter_map(|row| {
+            let row = &row[..row.find(')')?];
+            let mut cells = row.split('"').skip(1).step_by(2);
             let module = cells.next()?;
             let item = cells.next()?;
             Some((module.to_string(), item.to_string()))
