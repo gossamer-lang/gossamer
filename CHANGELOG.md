@@ -130,6 +130,7 @@
 - Sending a value over a channel no longer locks or allocates to record the element's shape, and marking a string as shared skips one already marked.
 - Fixed: under `gos run`, a function with a `defer` that made a `BTreeMap` crashed.
 - Fixed: under `gos run`, cancelling a cohort did not cut short a `time::sleep` in a function the JIT had compiled, so the sleep ran its full length.
+- Fixed: on macOS arm64, a panic or `process::exit` inside a function the JIT had compiled could not unwind out of it.
 - Fixed: `server.serve` could return while a connection was still open, so a reloadable server could free its handler or panic hook while that connection used it. It now closes idle connections and waits for the rest to finish.
 - Idle HTTP and HTTPS connections use less memory and one file descriptor instead of two. Large and chunked uploads are parsed faster.
 - Gzip and deflate responses use much less memory and CPU.
