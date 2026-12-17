@@ -4452,12 +4452,14 @@ impl<'a> Builder<'a> {
     /// Whether `struct_name` names the standard `http::Response` or
     /// `http::Request` handle rather than a struct the program declares.
     pub(crate) fn is_std_http_handle(&self, struct_name: &str) -> bool {
-        matches!(struct_name, "http::Response" | "http::Request")
-            || matches!(struct_name, "Response" | "Request")
-                && !self
-                    .struct_defs
-                    .iter()
-                    .any(|(def, name)| name == struct_name && def.local < u32::MAX - 16)
+        matches!(
+            struct_name,
+            "http::Response" | "http::Request" | "http::ResponseStream"
+        ) || matches!(struct_name, "Response" | "Request" | "ResponseStream")
+            && !self
+                .struct_defs
+                .iter()
+                .any(|(def, name)| name == struct_name && def.local < u32::MAX - 16)
     }
 
     pub(crate) fn lower_place_expr(&mut self, expr: &HirExpr) -> Option<Place> {
