@@ -1,0 +1,45 @@
+type View = Fn(i64, String) -> Result<String, String>
+
+enum Match {
+    Found(View, Vec<(String, String)>, i64)
+    Wrong(Vec<String>)
+    Missing
+}
+
+fn route(views: Vec<View>, n: i64) -> Match {
+    if n.rem_euclid(3) == 0 {
+        return Match::Missing
+    }
+    if n.rem_euclid(3) == 1 {
+        return Match::Wrong(#["GET", f"POST{n}"])
+    }
+    let view = views[n % views.len()]
+    Match::Found(view, #[("id", f"{n}")], n)
+}
+
+fn serve(views: Vec<View>, n: i64) -> String {
+    match route(views, n) {
+        Match::Found(view, params, index) => match view(index, params[0].1) {
+            Ok(text) => f"found {text}"
+            Err(e) => f"failed {e}"
+        }
+        Match::Wrong(allowed) => f"wrong {allowed.join(",")}"
+        Match::Missing => "missing"
+    }
+}
+
+fn main() {
+    let prefix = "page"
+    let views: Vec<View> = #[
+        |i, id| Ok(f"{prefix} {i} {id}"),
+        |i, id| if i % 2 == 0 { Err(f"even {id}") } else { Ok(f"odd {id}") },
+    ]
+    let kept = route(views, 5)
+    for n in 0..9 {
+        println(serve(views, n))
+    }
+    match kept {
+        Match::Found(view, params, index) => println(f"kept {index} {params} {view(1, "x").is_ok()}")
+        _ => println("kept nothing")
+    }
+}

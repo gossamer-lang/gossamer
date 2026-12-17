@@ -3026,7 +3026,7 @@ fn extract(rows: Vec<(i64, (String, Vec<String>))>) -> Vec<(String, Vec<String>)
 #[test]
 fn returned_heap_enum_vector_field_keeps_its_owners_share() {
     let (bodies, tcx) = build(r"
-enum Items { Values { label: String, values: Vec<String> }, Callback(Fn() -> i64) }
+enum Items { Values { label: String, values: Vec<String> }, Nested(Items) }
 fn values(items: Items) -> Vec<String> {
     match items { Items::Values { values, .. } => values, _ => #[] }
 }
