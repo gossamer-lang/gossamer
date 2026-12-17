@@ -2003,6 +2003,8 @@ pub(crate) unsafe fn gos_rt_str_mark_shared(s: *const c_char) {
 
 /// A string holding `bytes` that holds `shares` references, counted without
 /// atomics. The count is set before any other holder can see the string.
+// Only the HTTP client, which wasm builds leave out, keeps such a string.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn alloc_counted_cstring(bytes: &[u8], shares: u32) -> *mut c_char {
     let s = alloc_cstring(bytes);
     // SAFETY: `s` is null or the live string just allocated.
@@ -4959,17 +4961,22 @@ const fn ascii_string_blobs() -> [[u8; STATIC_CHAR_BLOB]; 128] {
     blobs
 }
 
+// Static words serve the HTTP client, which wasm builds leave out.
 /// The longest word a static word blob holds.
+#[cfg(not(target_arch = "wasm32"))]
 const STATIC_WORD_MAX: usize = 7;
 
 /// Bytes of one static word blob: the header, the word, its NUL, and the
 /// four-byte footer, rounded up to the eight-byte alignment.
+#[cfg(not(target_arch = "wasm32"))]
 const STATIC_WORD_BLOB: usize = 48;
 
 /// A short ASCII word laid out as the compiler lays out a string literal.
+#[cfg(not(target_arch = "wasm32"))]
 #[repr(C, align(8))]
 struct StaticWord([u8; STATIC_WORD_BLOB]);
 
+#[cfg(not(target_arch = "wasm32"))]
 const fn static_word_blob(word: &[u8]) -> StaticWord {
     let mut blob = [0u8; STATIC_WORD_BLOB];
     // The owner record a literal carries: ABI version 1, kind 2,
@@ -5000,6 +5007,7 @@ const fn static_word_blob(word: &[u8]) -> StaticWord {
 
 /// The request methods a server sees, as static strings: reading a request's
 /// method hands out one of these and allocates nothing.
+#[cfg(not(target_arch = "wasm32"))]
 static HTTP_METHODS: [StaticWord; 9] = [
     static_word_blob(b"GET"),
     static_word_blob(b"POST"),
@@ -5013,6 +5021,7 @@ static HTTP_METHODS: [StaticWord; 9] = [
 ];
 
 /// The static string holding `word`, when it is one of [`HTTP_METHODS`].
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn http_method_string(word: &[u8]) -> Option<*mut c_char> {
     HTTP_METHODS.iter().find_map(|blob| {
         let len = usize::from(
