@@ -3286,10 +3286,10 @@ mod tests {
             ("/", "/"),
         ];
         for (url, want) in cases {
-            let req = mk(url);
-            // SAFETY: every pointer argument is a value this test built above and still holds
-            // live; a null one is accepted by the callee.
-            let p = unsafe { gos_rt_http_request_path(std::ptr::from_ref(&req)) };
+            // A request is a counted value, as compiled code builds one.
+            let req = request_handle(mk(url));
+            // SAFETY: `req` is the live counted request built above.
+            let p = unsafe { gos_rt_http_request_path(req) };
             assert_eq!(
                 // SAFETY: every pointer argument is a value this test built above and still holds
                 // live; a null one is accepted by the callee.
@@ -3300,6 +3300,8 @@ mod tests {
             // SAFETY: every pointer argument is a value this test built above and still holds
             // live; a null one is accepted by the callee.
             unsafe { crate::c_abi::string::gos_rt_str_free(p) };
+            // SAFETY: the test holds the request's one share.
+            unsafe { crate::c_abi::rc::gos_rt_rc_release(req.cast()) };
         }
     }
 

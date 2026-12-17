@@ -426,6 +426,8 @@ const COLOR_PURPLE: u32 = 3;
 /// # Safety
 ///
 /// `payload` is a live counted node.
+// Only the HTTP client, which wasm builds leave out, asks.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) unsafe fn node_is_shared(payload: *mut u8) -> bool {
     let payload = payload.map_addr(|addr| addr & !7);
     if payload.is_null() || in_region_arena(payload) {

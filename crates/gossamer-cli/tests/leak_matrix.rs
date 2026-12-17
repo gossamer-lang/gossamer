@@ -56,8 +56,8 @@ fn allowance(name: &str) -> Allowance {
         // The first handler: its `Frozen` site, 4000 pages, and their vector
         // and map.
         "servers_that_come_and_go_keep_one_handler" => Allowance {
-            strings: 4001,
-            vecs: 2,
+            strings: 4000,
+            vecs: 1,
             maps: 1,
             nodes: 1,
         },
@@ -2112,7 +2112,7 @@ fn measure(bin: &Path) -> Residue {
         .find(|line| line.starts_with("LEAK LEDGER"))
         .unwrap_or("")
         .to_string();
-    let others_clear = ["aggr", "rc", "set", "deque"]
+    let others_clear = ["aggr", "set", "deque"]
         .iter()
         .all(|name| ledger_field(&ledger, name) == 0);
     Residue {
@@ -2160,6 +2160,7 @@ fn leak_matrix_report() {
         let allowed = allowance(name);
         let ok = residue.rss_kb < CAP_KB
             && residue.rc_live <= allowed.nodes
+            && ledger_field(&residue.ledger, "rc") <= allowed.nodes
             && residue.maps <= allowed.maps
             && residue.strings <= allowed.strings
             && residue.vecs <= allowed.vecs;
