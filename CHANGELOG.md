@@ -29,6 +29,7 @@
 - Fixed: a goroutine calling `get` on a `MutexCell` while another updated it could free the value twice natively.
 - Fixed: strings and other counted values stored in a `static` were counted without atomic instructions while several goroutines read them.
 - Fixed: a `defer` or `Drop` value whose cleanup itself contained a block was treated as pending again on the rest of the exit path, so a panic later on that path ran cleanup code for it a second time.
+- Fixed: `filter_map` over a vector of structs leaked one value per element it kept, and each `regex::compile` leaked its pattern.
 - Fixed: a `comptime` block or `comptime fn` could not read a const whose value came from another `comptime fn` (`GX0002`).
 - Fixed: a struct field typed through an imported module, such as `posts: paginate::Page<Summary>` after `use wings::{paginate}`, failed to encode (`GP0022`) when another module declared a type of the same name.
 

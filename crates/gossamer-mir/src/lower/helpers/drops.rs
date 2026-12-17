@@ -6632,6 +6632,7 @@ fn mints_owned_node(name: &str) -> bool {
             | "gos_rt_http_client_options"
             | "gos_rt_http_client_delete"
             | "gos_rt_http_client_head"
+            | "gos_rt_regex_compile"
             | "gos_rt_io_string_reader"
             | "gos_rt_io_buffer_writer"
             | "gos_rt_io_limit_reader"
