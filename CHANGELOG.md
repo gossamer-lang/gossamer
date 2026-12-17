@@ -5,6 +5,7 @@
 - New `GOS_RC_CHECK=1` stops a program at the first retain or release of a counted value or vector after its last release, on every tier; `GOS_RC_CHECK=trace` also shows where that last release happened.
 - A string read out of a `Frozen` collection and only passed to a lookup (`m.get(k)`, `m.inc(k)`, `m.contains_key(k)`, `m.remove(k)`) takes no count of its own, also when an `expect` on the way can panic.
 - A vector created with a known capacity smaller than its inline buffer (`#[x, y]`, `Vec::with_capacity(2)`) takes a block sized to it, so many small vectors use less memory.
+- A cleanup point (after a statement that may release a `Drop` value or a `runtime::Guard`) returns at once when no cleanup is queued, which saves work on every request a server answers.
 - Code after a call that never returns (`panic`, a failed `expect`) is no longer compiled, which makes native binaries smaller.
 - Fixed: `Vec`, `Deque`, `Queue`, `Stack`, `Set`, and `MinHeap` built `from` an array of counted values (`Frozen`, enums, strings, vectors) gave each element back once too often, which could crash a program as it exited.
 - Fixed: a map keyed by a struct holding an `Option` of a struct gave that field back once too often.
