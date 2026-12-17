@@ -1722,9 +1722,10 @@ impl TyCtxt {
     /// Inline slot size in bytes of a value of type `ty` on the compiled
     /// tiers, where every slot is 8-byte-aligned. Aggregates sum their
     /// fields' rounded-up slot widths; `Option`/`Result` are the 2-word
-    /// (16-byte) by-value representation; opaque stdlib handles are one
-    /// slot. The MIR builder's `type_slot_bytes` delegates here so the
-    /// vec-element-layout passes and the builder agree exactly.
+    /// (16-byte) by-value representation; opaque stdlib handles
+    /// (`http::ResponseStream` included) are one slot. The MIR builder's
+    /// `type_slot_bytes` delegates here so the vec-element-layout passes
+    /// and the builder agree exactly.
     #[must_use]
     pub fn slot_bytes(&self, ty: Ty) -> u32 {
         match self.kind_of(ty) {
@@ -2328,7 +2329,8 @@ impl TyCtxt {
 
     /// Returns true when `ty` is a stdlib handle the runtime allocates as a
     /// counted node and frees with its last share: a channel's `Sender` and
-    /// `Receiver`, a `JoinHandle`, `http::Response` (sentinel offset 5),
+    /// `Receiver`, a `JoinHandle`, `http::ResponseStream` (sentinel offset 4),
+    /// `http::Response` (sentinel offset 5),
     /// `http::Request` (24), `context::Context` (11),
     /// the sockets `net::TcpStream` through `net::UnixListener` (12 to 16),
     /// `bytes::Builder` (27),
@@ -2345,7 +2347,7 @@ impl TyCtxt {
             Some(TyKind::Adt { def, .. }) => {
                 matches!(
                     u32::MAX - def.local,
-                    5 | 11..=16 | 24 | 26 | 27 | 35 | 42 | 44..=46 | 49 | 50..=57 | 59 | 60 | 62..=64
+                    4..=5 | 11..=16 | 24 | 26 | 27 | 35 | 42 | 44..=46 | 49 | 50..=57 | 59 | 60 | 62..=64
                 )
             }
             _ => false,

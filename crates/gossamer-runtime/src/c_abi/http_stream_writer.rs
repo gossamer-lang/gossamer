@@ -192,6 +192,39 @@ pub unsafe extern "C" fn gos_rt_http_response_stream_is_open(rs: *const i64) -> 
     })
 }
 
+/// `stream.status` - the status the stream blob carries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_http_response_stream_status(rs: *const i64) -> i64 {
+    ffi_entry!({
+        if rs.is_null() {
+            return 0;
+        }
+        // SAFETY: `rs` is null-checked above and, per the C-ABI contract,
+        // addresses a live response-stream cell whose second word is the status.
+        unsafe { *rs.add(1) }
+    })
+}
+
+/// `stream.content_type` - a share of the blob's content-type string, which
+/// the caller owns and gives back.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_http_response_stream_content_type(rs: *const i64) -> *mut c_char {
+    ffi_entry!({
+        if rs.is_null() {
+            return crate::c_abi::string::alloc_cstring(b"");
+        }
+        // SAFETY: as above; the third word holds the content-type c-string.
+        let content_type = unsafe { *rs.add(2) } as *const c_char;
+        if content_type.is_null() {
+            return crate::c_abi::string::alloc_cstring(b"");
+        }
+        // SAFETY: the blob's content type is a live c-string and the caller
+        // takes its own share of it.
+        unsafe { crate::c_abi::string::gos_rt_str_retain(content_type) };
+        content_type.cast_mut()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Read as _;
