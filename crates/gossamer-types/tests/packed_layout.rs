@@ -88,3 +88,15 @@ fn a_struct_the_packing_would_not_change_or_cannot_hold_keeps_its_words() {
     assert_eq!(tcx.packed_layout(pair), None);
     assert_eq!(tcx.slot_bytes(pair), 16);
 }
+
+/// `http::ResponseStream` is sentinel def `u32::MAX - 4`, an opaque
+/// handle: the runtime answers the blob pointer and takes it as one word,
+/// so MIR lays it out as one slot however its fields are declared.
+#[test]
+fn response_stream_sentinel_is_a_one_word_handle() {
+    let mut tcx = TyCtxt::new();
+    let i64_ty = tcx.int_ty(IntTy::I64);
+    let string = tcx.string_ty();
+    let stream = strukt(&mut tcx, u32::MAX - 4, vec![i64_ty, i64_ty, string]);
+    assert_eq!(tcx.slot_bytes(stream), 8);
+}
