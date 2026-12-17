@@ -4541,7 +4541,7 @@ pub unsafe extern "C" fn gos_rt_vec_free(v: *mut GosVec) {
         // Arc drop discipline, without which a weakly-ordered target (aarch64,
         // a shipped tier) could reclaim a buffer while a peer's store is still
         // in flight.
-        // SAFETY: `v` is a handle from compiled code, checked non-null above and live for the whole call.
+        // SAFETY: as above.
         let Some(old_rc) = crate::c_abi::vec::vec_release_count(unsafe { &*v }) else {
             return;
         };
@@ -4553,6 +4553,9 @@ pub unsafe extern "C" fn gos_rt_vec_free(v: *mut GosVec) {
         // second time, so the release stops here; `GOS_RC_DEBUG` names the
         // site so the ownership lowering that produced it can be found.
         if old_rc == 0 {
+            // A header `GOS_RC_CHECK` kept after its last release reads zero.
+            // SAFETY: as above.
+            crate::c_abi::vec::check_vec_live(unsafe { &*v }, "released");
             if std::env::var_os("GOS_RC_DEBUG").is_some() {
                 eprintln!(
                     "gos_rt_vec_free: released a Vec whose count was already zero ({v:p})\n{}",
@@ -4620,6 +4623,18 @@ unsafe fn reclaim_vec(v: *mut GosVec) {
     // never finds a record once the allocator hands it out again.
     // SAFETY: `v` is the vec being freed, held alone here.
     unsafe { crate::c_abi::vec::drop_vec_side(&mut *v) };
+    if crate::c_abi::rc::rc_check_enabled() {
+        // `GOS_RC_CHECK` keeps the header, its count poisoned, so a later
+        // retain or release of it is caught rather than reaching memory the
+        // allocator handed out again.
+        // SAFETY: the header stays allocated; only its count changes.
+        crate::c_abi::vec::vec_rc_atomic(unsafe { &*v }).store(
+            crate::c_abi::vec::VEC_CHECK_POISON,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        crate::c_abi::rc::record_last_release(v.addr());
+        return;
+    }
     // Reconstruct the owning box now that the self-referential walk is
     // done, so its drop reclaims the header block (and any inline buffer).
     if tail_header {

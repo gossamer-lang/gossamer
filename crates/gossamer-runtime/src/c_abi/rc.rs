@@ -544,6 +544,9 @@ unsafe fn inc_strong(h: *mut RcHeader) {
     // SAFETY: `h` is the header of a live node (this `unsafe fn`'s caller).
     let s = unsafe { load_strong(h) };
     if s & REGION_BIT != 0 || s & STRONG_COUNT_MASK >= STRONG_PINNED_MIN {
+        if s == RC_CHECK_POISON {
+            report_released_node(h, "retained");
+        }
         return;
     }
     if s & SHARED_BIT != 0 {
@@ -582,6 +585,9 @@ unsafe fn dec_strong(h: *mut RcHeader) -> DecOutcome {
     // SAFETY: `h` is the header of a live node (this `unsafe fn`'s caller).
     let s = unsafe { load_strong(h) };
     if s & REGION_BIT != 0 || s & STRONG_COUNT_MASK >= STRONG_PINNED_MIN {
+        if s == RC_CHECK_POISON {
+            report_released_node(h, "released");
+        }
         return DecOutcome {
             next: 1,
             shared: false,
@@ -3096,7 +3102,7 @@ unsafe fn reclaim_dead(payload: *mut u8, h: *mut RcHeader, shared: bool) {
         rc_live_dec();
         // SAFETY: the node is thread-local, unbuffered, and weak-free (checked above), so this
         // frees its last reference.
-        unsafe { rc_block_free(block_base(h)) };
+        unsafe { free_node_block(h) };
         return;
     }
     // SAFETY: `payload` is a dead node.
@@ -3114,6 +3120,89 @@ unsafe fn block_base(h: *mut RcHeader) -> *mut u8 {
         unsafe { (h as *mut u8).sub(COPY_BLOB_OWNER_BYTES) }
     } else {
         h.cast::<u8>()
+    }
+}
+
+/// Gives back the block of the node with header `h`, which nothing holds.
+/// Under `GOS_RC_CHECK` the block is kept instead and its count poisoned, so
+/// a retain or release that reaches it later stops the program rather than
+/// writing into memory the allocator has handed out again.
+///
+/// # Safety
+///
+/// `h` is the header of a node whose last share is gone.
+unsafe fn free_node_block(h: *mut RcHeader) {
+    if rc_check_enabled() {
+        // SAFETY: the node is dead and its header still mapped.
+        unsafe { (*h).strong = RC_CHECK_POISON };
+        record_last_release(h.addr());
+        return;
+    }
+    // SAFETY: as this function's contract states.
+    unsafe { rc_block_free(block_base(h)) };
+}
+
+/// The count a node freed under `GOS_RC_CHECK` holds. It lies in the pinned
+/// range, which retains and releases already leave on their rare branch, and
+/// below `STRONG_PINNED`, so no live node's count takes it.
+const RC_CHECK_POISON: u32 = STRONG_PINNED_MIN | 0x00BA_D00D;
+
+#[cfg(not(test))]
+static RC_CHECK_ENABLED: AtomicU8 = AtomicU8::new(0);
+
+/// Whether `GOS_RC_CHECK` is set.
+#[inline]
+pub(crate) fn rc_check_enabled() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        match RC_CHECK_ENABLED.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let on = std::env::var_os("GOS_RC_CHECK").is_some();
+                RC_CHECK_ENABLED.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+                on
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn report_released_node(h: *mut RcHeader, what: &str) -> ! {
+    eprintln!(
+        "gossamer: GOS_RC_CHECK: a counted value at {:p} was {what} after its last release\n{}",
+        h.cast::<u8>().wrapping_add(RC_HEADER_SIZE),
+        std::backtrace::Backtrace::force_capture()
+    );
+    print_last_release(h.addr());
+    std::process::abort()
+}
+
+/// Prints where the value at `addr` was last released, when
+/// `GOS_RC_CHECK=trace` recorded it.
+pub(crate) fn print_last_release(addr: usize) {
+    if let Some(last) = LAST_RELEASES.lock().get(&addr) {
+        eprintln!("gossamer: GOS_RC_CHECK: its last release was at\n{last}");
+    }
+}
+
+/// The backtrace of each node's last release, kept under
+/// `GOS_RC_CHECK=trace` for the report of a later retain or release.
+static LAST_RELEASES: parking_lot::Mutex<std::collections::BTreeMap<usize, String>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// Keeps the backtrace of the last release of the node with header address
+/// `addr`, when `GOS_RC_CHECK=trace` asks for it.
+pub(crate) fn record_last_release(addr: usize) {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE.get_or_init(|| std::env::var("GOS_RC_CHECK").is_ok_and(|v| v == "trace")) {
+        let trace = std::backtrace::Backtrace::force_capture().to_string();
+        LAST_RELEASES.lock().insert(addr, trace);
     }
 }
 
@@ -3788,8 +3877,6 @@ unsafe fn free_block(payload: *mut u8) {
         // what the non-zero exit count surfaces.)
         rc_shared_dec();
     }
-    // SAFETY: `h` is that node's header.
-    let base = unsafe { block_base(h) };
     rc_live_dec();
     if crate::c_abi::vec::rc_trace_enabled() {
         eprintln!("FREE {payload:p}");
@@ -3797,8 +3884,8 @@ unsafe fn free_block(payload: *mut u8) {
     // Straight back to mimalloc - see `gos_rt_rc_alloc` for why a custom
     // slab/pool is not used (measured net-neutral), and
     // `rc_block_alloc_zeroed` for why the call is direct.
-    // SAFETY: `base` is the node's block, which nothing references.
-    unsafe { rc_block_free(base) };
+    // SAFETY: `h` is the header of the node, which nothing references.
+    unsafe { free_node_block(h) };
 }
 
 #[cfg(test)]

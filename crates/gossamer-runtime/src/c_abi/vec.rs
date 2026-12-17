@@ -1012,7 +1012,12 @@ pub(crate) fn alloc_box_vec(elem_bytes: u32, elem_kind: u8, cap: i64, len: i64) 
     // capacity splits the vec as one past the inline buffer would.
     let bytes = checked_buffer_bytes(cap as usize, elem_bytes as usize);
     let nests = elem_kind_nests(elem_kind);
-    if cap > icap && !nests && tail_block_fits(bytes) {
+    // A known capacity below the inline buffer's takes a smaller block of its
+    // own: a two-element vec is a header and two words, not a header and
+    // five.
+    let smaller_than_inline =
+        cap > 0 && TAIL_PREFIX_BYTES + bytes < std::mem::size_of::<InlineVec>();
+    if (cap > icap || smaller_than_inline) && !nests && tail_block_fits(bytes) {
         let tail = alloc_tail_vec_with_cap(
             elem_bytes,
             elem_kind,
@@ -2470,6 +2475,9 @@ pub(crate) unsafe fn vec_retain_header(v: *mut GosVec) {
         atomic.store(next(current), std::sync::atomic::Ordering::Relaxed);
         return;
     }
+    // A header `GOS_RC_CHECK` kept reads as shared, so only this branch can
+    // meet one.
+    check_vec_live(vec, "retained");
     let _ = atomic.fetch_update(
         std::sync::atomic::Ordering::Relaxed,
         std::sync::atomic::Ordering::Relaxed,
@@ -2521,6 +2529,67 @@ pub(crate) unsafe fn vec_adopt_element_shares(src: *const GosVec, out: *mut GosV
     unsafe { vec_share_owned_elements(src, out) };
 }
 
+/// Gives each of the first `len` elements of `out`, one-word elements of
+/// `kind` that it holds as raw copies, a share of its own: a count for a
+/// string, node, or vector, a weak share for a `Weak`, and a copy of its own
+/// for a map or a JSON handle, which carry no count.
+///
+/// # Safety
+///
+/// `out` is a live `Vec` of at least `len` elements of `kind`, accessed by
+/// nothing else during the call.
+unsafe fn take_word_element_shares(out: *mut GosVec, kind: u8, len: usize) {
+    for i in 0..len {
+        // Exposed-integer slot (flat-slot ABI); recover provenance.
+        // SAFETY: `out` is live (this `unsafe fn`'s contract).
+        let slot = unsafe { (*out).ptr.add(i * 8) };
+        // SAFETY: `slot` is an element of `out` below its length.
+        let child = unsafe { slot_read_word(slot) };
+        if child.is_null() {
+            continue;
+        }
+        match kind {
+            // SAFETY: a non-null element of a `STRING` vec is a live string body.
+            vec_elem_kind::STRING => unsafe {
+                crate::c_abi::string::gos_rt_str_retain(child.cast());
+            },
+            // SAFETY: a non-null element of an `RC_ENUM` vec is a live node.
+            vec_elem_kind::RC_ENUM => unsafe {
+                crate::c_abi::rc::gos_rt_rc_retain(child);
+            },
+            // SAFETY: a non-null element of a `WEAK` vec is a block its weak share keeps
+            // allocated.
+            vec_elem_kind::WEAK => unsafe {
+                crate::c_abi::rc::gos_rt_rc_weak_retain(child);
+            },
+            // A JSON handle carries no count, so the copy takes a box
+            // of its own onto the same document.
+            // SAFETY: a non-null element of a `JSON` vec is a live handle.
+            vec_elem_kind::JSON => unsafe {
+                let cloned = kind_ops::clone(Kind::Json, child.cast());
+                slot_write_word(slot, cloned);
+            },
+            // A `GosMap` carries no reference count, so a map element
+            // cannot be shared: the copy takes a table of its own and
+            // the new handle goes back into the slot, leaving the
+            // source's table to the source. Both vectors free their
+            // elements, so one table under two of them is freed twice.
+            // SAFETY: a non-null element of a `MAP` vec is a live `Map`, and `slot` is
+            // its word in `out`.
+            vec_elem_kind::MAP => unsafe {
+                let cloned = kind_ops::clone(Kind::Map, child.cast());
+                slot_write_word(slot, cloned);
+            },
+            // SAFETY: a non-null element of a container vec is a live `Vec`, and `slot`
+            // is its word in `out`.
+            _ => unsafe {
+                let cloned = crate::c_abi::gos_rt_vec_clone(child.cast());
+                slot_write_word(slot, cloned.cast::<u8>());
+            },
+        }
+    }
+}
+
 pub(crate) unsafe fn vec_share_owned_elements(src: *const GosVec, out: *mut GosVec) {
     if src.is_null() || out.is_null() {
         return;
@@ -2564,56 +2633,8 @@ pub(crate) unsafe fn vec_share_owned_elements(src: *const GosVec, out: *mut GosV
             // SAFETY: `out` is non-null (checked above), and this `unsafe fn`'s caller passes a
             // live `Vec`.
             let len = unsafe { (*out).len.max(0) as usize };
-            for i in 0..len {
-                // Exposed-integer slot (flat-slot ABI); recover provenance.
-                // SAFETY: `out` is non-null (checked above), and this `unsafe fn`'s caller passes
-                // a live `Vec`.
-                let slot = unsafe { (*out).ptr.add(i * 8) };
-                // SAFETY: `slot` is an element of `out` below its length.
-                let child = unsafe { slot_read_word(slot) };
-                if child.is_null() {
-                    continue;
-                }
-                match s.elem_kind {
-                    // SAFETY: a non-null element of a `STRING` vec is a live string body.
-                    vec_elem_kind::STRING => unsafe {
-                        crate::c_abi::string::gos_rt_str_retain(child.cast());
-                    },
-                    // SAFETY: a non-null element of an `RC_ENUM` vec is a live node.
-                    vec_elem_kind::RC_ENUM => unsafe {
-                        crate::c_abi::rc::gos_rt_rc_retain(child);
-                    },
-                    // SAFETY: a non-null element of a `WEAK` vec is a block its weak share keeps
-                    // allocated.
-                    vec_elem_kind::WEAK => unsafe {
-                        crate::c_abi::rc::gos_rt_rc_weak_retain(child);
-                    },
-                    // A JSON handle carries no count, so the copy takes a box
-                    // of its own onto the same document.
-                    // SAFETY: a non-null element of a `JSON` vec is a live handle.
-                    vec_elem_kind::JSON => unsafe {
-                        let cloned = kind_ops::clone(Kind::Json, child.cast());
-                        slot_write_word(slot, cloned);
-                    },
-                    // A `GosMap` carries no reference count, so a map element
-                    // cannot be shared: the copy takes a table of its own and
-                    // the new handle goes back into the slot, leaving the
-                    // source's table to the source. Both vectors free their
-                    // elements, so one table under two of them is freed twice.
-                    // SAFETY: a non-null element of a `MAP` vec is a live `Map`, and `slot` is
-                    // its word in `out`.
-                    vec_elem_kind::MAP => unsafe {
-                        let cloned = kind_ops::clone(Kind::Map, child.cast());
-                        slot_write_word(slot, cloned);
-                    },
-                    // SAFETY: a non-null element of a container vec is a live `Vec`, and `slot`
-                    // is its word in `out`.
-                    _ => unsafe {
-                        let cloned = crate::c_abi::gos_rt_vec_clone(child.cast());
-                        slot_write_word(slot, cloned.cast::<u8>());
-                    },
-                }
-            }
+            // SAFETY: `out` is live and holds raw copies of elements of kind `s.elem_kind`.
+            unsafe { take_word_element_shares(out, s.elem_kind, len) };
         }
         vec_elem_kind::AGGR_OWNED => {
             if rc_trace_enabled() {
@@ -3357,6 +3378,21 @@ pub unsafe extern "C" fn gos_rt_vec_share_elements(v: *mut GosVec) {
     if stride == 0 {
         return;
     }
+    if stride == 8
+        && matches!(
+            vec.elem_kind,
+            vec_elem_kind::STRING
+                | vec_elem_kind::VEC
+                | vec_elem_kind::RC_ENUM
+                | vec_elem_kind::WEAK
+                | vec_elem_kind::MAP
+                | vec_elem_kind::JSON
+        )
+    {
+        // SAFETY: `v` is live and holds raw copies of its one-word elements.
+        unsafe { take_word_element_shares(v, vec.elem_kind, vec.len.max(0) as usize) };
+        return;
+    }
     let base = vec.ptr.as_ptr();
     for i in 0..vec.len.max(0) as usize {
         // SAFETY: element `i` lies inside the vector's buffer of `len` elements.
@@ -3975,6 +4011,32 @@ const VEC_RC_THREADS: u16 = 0x8000;
 /// the count stays at: a pinned header, or one with more holders than the
 /// field holds.
 const VEC_RC_COUNT: u16 = 0x7FFF;
+
+/// The count word of a vector header `GOS_RC_CHECK` kept after its last
+/// release: shared with no holders, which no live header is.
+pub(crate) const VEC_CHECK_POISON: u16 = VEC_RC_THREADS;
+
+/// Stops the program when `vec` is a header `GOS_RC_CHECK` kept after its
+/// last release: `what` names the operation that reached it.
+pub(crate) fn check_vec_live(vec: &GosVec, what: &str) {
+    if crate::c_abi::rc::rc_check_enabled()
+        && vec_rc_atomic(vec).load(std::sync::atomic::Ordering::Relaxed) == VEC_CHECK_POISON
+    {
+        report_released_vec(vec, what);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn report_released_vec(vec: &GosVec, what: &str) -> ! {
+    eprintln!(
+        "gossamer: GOS_RC_CHECK: a Vec at {:p} was {what} after its last release\n{}",
+        std::ptr::from_ref(vec),
+        std::backtrace::Backtrace::force_capture()
+    );
+    crate::c_abi::rc::print_last_release(std::ptr::from_ref(vec).addr());
+    std::process::abort()
+}
 
 /// Marks the header `vec` as counted from more than one thread. Only the
 /// thread that holds a header nothing has marked yet reaches it, so the bit

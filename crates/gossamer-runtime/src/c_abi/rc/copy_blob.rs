@@ -671,7 +671,7 @@ pub(crate) unsafe fn release_blob_moved(payload: *mut u8) {
         rc_live_dec();
         // SAFETY: the count is one and thread-local, and no weak reference or
         // collector buffer pins the block, so this is its last reference.
-        unsafe { rc_block_free(block_base(h)) };
+        unsafe { free_node_block(h) };
         return;
     }
     // SAFETY: `h` is the header of the live node `payload`.

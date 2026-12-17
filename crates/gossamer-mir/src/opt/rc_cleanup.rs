@@ -799,9 +799,28 @@ fn helper_reads_only(name: &str, index: usize) -> bool {
                 | "gos_rt_option_unwrap_carrier"
                 | "gos_rt_result_unwrap_carrier"
         ),
+        // A string key is looked up, counted, or removed by its bytes; a
+        // new entry copies them.
         1 => matches!(
             name,
-            "gos_rt_hash_crc32_update"
+            "gos_rt_map_get_or_str_i64"
+                | "gos_rt_map_get_or_typed_str_i64"
+                | "gos_rt_map_get_or_str_str"
+                | "gos_rt_map_get_str_i64"
+                | "gos_rt_map_get_typed_str_i64"
+                | "gos_rt_map_get_str_opt"
+                | "gos_rt_map_get_typed_str_opt"
+                | "gos_rt_map_get_typed_str_view"
+                | "gos_rt_map_get_str_str"
+                | "gos_rt_map_contains_key_str"
+                | "gos_rt_map_contains_key_typed_str"
+                | "gos_rt_map_remove_str"
+                | "gos_rt_map_remove_typed_str"
+                | "gos_rt_map_pop_str"
+                | "gos_rt_map_pop_typed_str"
+                | "gos_rt_map_inc_str_i64"
+                | "gos_rt_map_inc_typed_str_i64"
+                | "gos_rt_hash_crc32_update"
                 | "gos_rt_hash_crc32_update_window"
                 | "gos_rt_hash_crc32c_update"
                 | "gos_rt_hash_crc32c_update_window"

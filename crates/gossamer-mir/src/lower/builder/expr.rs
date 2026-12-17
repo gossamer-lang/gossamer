@@ -5346,10 +5346,14 @@ impl<'a> Builder<'a> {
                     .values()
                     .any(|struct_name| struct_name == &name)
             });
+            // A runtime handle declares its fields too, but it is one word
+            // that names its value, read like any other handle.
             let elem_is_struct_adt = matches!(
                 self.tcx.kind_of(elem_unwrapped),
                 TyKind::Adt { def, .. }
-                    if elem_is_user_struct && self.tcx.struct_field_tys(*def).is_some()
+                    if elem_is_user_struct
+                        && self.tcx.struct_field_tys(*def).is_some()
+                        && !self.tcx.is_managed_handle(elem_unwrapped)
             );
             // A tuple element is address-is-value at any width, exactly like a
             // user struct - a single-element tuple `(T,)` occupies one 8-byte
