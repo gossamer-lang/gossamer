@@ -2263,12 +2263,12 @@ impl TyCtxt {
         ) {
             return false;
         }
-        // HTTP client builder/request handles and io stream handles are
+        // HTTP client and client-builder handles and io stream handles are
         // runtime-owned opaque pointers, not reference-counted user aggregates.
         if matches!(
             self.kind(ty),
             Some(TyKind::Adt { def, .. })
-                if (u32::MAX - 24..=u32::MAX - 22).contains(&def.local)
+                if (u32::MAX - 23..=u32::MAX - 22).contains(&def.local)
                     || def.local == u32::MAX - 25
         ) {
             return false;
@@ -2329,7 +2329,7 @@ impl TyCtxt {
     /// Returns true when `ty` is a stdlib handle the runtime allocates as a
     /// counted node and frees with its last share: a channel's `Sender` and
     /// `Receiver`, a `JoinHandle`, `http::Response` (sentinel offset 5),
-    /// `context::Context` (11),
+    /// `http::Request` (24), `context::Context` (11),
     /// the sockets `net::TcpStream` through `net::UnixListener` (12 to 16),
     /// `bytes::Builder` (27),
     /// `sync::RwLock` (35), `rand::Rng` (42), `fs::File` (44),
@@ -2345,7 +2345,7 @@ impl TyCtxt {
             Some(TyKind::Adt { def, .. }) => {
                 matches!(
                     u32::MAX - def.local,
-                    5 | 11..=16 | 26 | 27 | 35 | 42 | 44..=46 | 49 | 50..=57 | 59 | 60 | 62..=64
+                    5 | 11..=16 | 24 | 26 | 27 | 35 | 42 | 44..=46 | 49 | 50..=57 | 59 | 60 | 62..=64
                 )
             }
             _ => false,

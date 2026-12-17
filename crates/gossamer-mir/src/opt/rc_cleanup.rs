@@ -431,19 +431,15 @@ pub(crate) fn elide_unit_variant_rc(body: &mut Body) {
 /// Drops RC accounting on a place already set to the null constant. Every
 /// `gos_rt_*` release null-checks its argument, so such a call cannot do
 /// anything; removing it is a pure win at the drop-elaboration entry a
-/// constructor emits. A write reaching the place, inside it, or around it
-/// forgets the fact. The facts a block ends with carry into a successor it
-/// alone reaches, through a jump or a call, except for locals something
-/// borrows or the call is handed, which it could write through.
+/// constructor emits, and at a return reached only on paths that gave the
+/// value back early and nulled its place. A write reaching the place, inside
+/// it, or around it forgets the fact. Facts flow forward along every edge and
+/// meet as the intersection of a block's predecessors; a call forgets the
+/// places it is handed or writes. A local whose address is ever taken is
+/// never known null, since a write through the address would not show here.
 pub(crate) fn elide_null_rc_accounting(body: &mut Body) {
-    let n_blocks = body.blocks.len();
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
-    for (bi, block) in body.blocks.iter().enumerate() {
-        for succ in successor_indices(&block.terminator) {
-            if let Some(list) = preds.get_mut(succ) {
-                list.push(bi);
-            }
-        }
+    if body.blocks.is_empty() {
+        return;
     }
     let mut borrowed: Vec<Local> = Vec::new();
     for block in &body.blocks {
@@ -457,55 +453,127 @@ pub(crate) fn elide_null_rc_accounting(body: &mut Body) {
             }
         }
     }
-    let mut exit_facts: Vec<Option<Vec<Place>>> = vec![None; n_blocks];
-    for bi in 0..n_blocks {
-        let mut null_places: Vec<Place> = match preds[bi].as_slice() {
-            [pred] if *pred < bi => exit_facts[*pred].clone().unwrap_or_default(),
-            _ => Vec::new(),
+    let entry = null_entry_facts(body, &borrowed);
+    for (bi, block) in body.blocks.iter_mut().enumerate() {
+        let Some(mut null_places) = entry[bi].clone() else {
+            continue;
         };
-        let block = &mut body.blocks[bi];
         let mut drop_at: Vec<usize> = Vec::new();
         for (index, stmt) in block.stmts.iter().enumerate() {
-            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
-                continue;
-            };
-            if let Rvalue::CallIntrinsic { name, args } = rvalue
-                && rc_release_only(name)
-                && let [Operand::Copy(target)] = args.as_slice()
-                && null_places.iter().any(|known| known == target)
-            {
+            if null_place_step(stmt, &mut null_places, &borrowed) {
                 drop_at.push(index);
-                continue;
-            }
-            // The statement writes `place`; anything previously known about
-            // it, or about a place inside it or around it, no longer holds.
-            null_places.retain(|known| !places_overlap(known, place));
-            if matches!(rvalue, Rvalue::Use(Operand::Const(ConstValue::Int(0)))) {
-                null_places.push(place.clone());
             }
         }
         for index in drop_at.into_iter().rev() {
             block.stmts.remove(index);
         }
-        exit_facts[bi] = match &block.terminator {
-            Terminator::Goto { .. } => Some(null_places),
-            Terminator::Call {
-                destination, args, ..
-            } => {
-                // A callee may write a local it is handed by slot address.
-                let handed = |local: Local| {
-                    args.iter().any(|arg| matches!(arg, Operand::Copy(p) if p.local == local))
-                };
-                null_places.retain(|known| {
-                    !places_overlap(known, destination)
-                        && !borrowed.contains(&known.local)
-                        && !handed(known.local)
-                });
-                Some(null_places)
-            }
-            _ => None,
-        };
     }
+}
+
+/// Moves the null places past `stmt`, answering whether `stmt` releases one
+/// of them and so does nothing.
+fn null_place_step(stmt: &Statement, null_places: &mut Vec<Place>, borrowed: &[Local]) -> bool {
+    match &stmt.kind {
+        StatementKind::Assign { place, rvalue } => {
+            if let Rvalue::CallIntrinsic { name, args } = rvalue
+                && rc_release_only(name)
+                && let [Operand::Copy(target)] = args.as_slice()
+                && null_places.iter().any(|known| known == target)
+            {
+                return true;
+            }
+            null_places.retain(|known| !places_overlap(known, place));
+            if matches!(rvalue, Rvalue::Use(Operand::Const(ConstValue::Int(0))))
+                && !borrowed.contains(&place.local)
+            {
+                null_places.push(place.clone());
+            }
+        }
+        StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
+        _ => null_places.clear(),
+    }
+    false
+}
+
+/// The null places left after `terminator` runs.
+fn null_exit(terminator: &Terminator, null_places: &mut Vec<Place>) {
+    match terminator {
+        Terminator::Goto { .. } | Terminator::SwitchInt { .. } | Terminator::Assert { .. } => {}
+        Terminator::Call {
+            destination, args, ..
+        } => {
+            // A callee may write a local it is handed by slot address.
+            let handed = |local: Local| {
+                args.iter()
+                    .any(|arg| matches!(arg, Operand::Copy(p) if p.local == local))
+            };
+            null_places.retain(|known| !places_overlap(known, destination) && !handed(known.local));
+        }
+        Terminator::Drop { place, .. } => {
+            null_places.retain(|known| !places_overlap(known, place));
+        }
+        Terminator::Return | Terminator::Resume | Terminator::Unreachable | Terminator::Panic { .. } => {
+            null_places.clear();
+        }
+    }
+}
+
+/// The places known null on entry to each block, the intersection over its
+/// predecessors; `None` for a block never reached.
+fn null_entry_facts(body: &Body, borrowed: &[Local]) -> Vec<Option<Vec<Place>>> {
+    let n_blocks = body.blocks.len();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+    for (bi, block) in body.blocks.iter().enumerate() {
+        for succ in successor_indices(&block.terminator) {
+            if let Some(list) = preds.get_mut(succ) {
+                list.push(bi);
+            }
+        }
+    }
+    let mut entry: Vec<Option<Vec<Place>>> = vec![None; n_blocks];
+    entry[0] = Some(Vec::new());
+    let mut exit: Vec<Option<Vec<Place>>> = vec![None; n_blocks];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in 0..n_blocks {
+            let incoming = if bi == 0 {
+                Some(Vec::new())
+            } else {
+                let mut met: Option<Vec<Place>> = None;
+                for &pred in &preds[bi] {
+                    let Some(facts) = &exit[pred] else {
+                        continue;
+                    };
+                    met = Some(match met {
+                        None => facts.clone(),
+                        Some(mut so_far) => {
+                            so_far.retain(|place| facts.contains(place));
+                            so_far
+                        }
+                    });
+                }
+                met
+            };
+            let Some(incoming) = incoming else {
+                continue;
+            };
+            if entry[bi].as_ref() == Some(&incoming) && exit[bi].is_some() {
+                continue;
+            }
+            let mut after = incoming.clone();
+            for stmt in &body.blocks[bi].stmts {
+                null_place_step(stmt, &mut after, borrowed);
+            }
+            null_exit(&body.blocks[bi].terminator, &mut after);
+            entry[bi] = Some(incoming);
+            if exit[bi].as_ref() != Some(&after) {
+                exit[bi] = Some(after);
+                changed = true;
+            }
+        }
+    }
+    entry
 }
 
 /// Whether `name` is an RC release whose argument the runtime null-checks.
@@ -711,6 +779,7 @@ fn helper_reads_only(name: &str, index: usize) -> bool {
                 | "gos_rt_vec_get_f64"
                 | "gos_rt_vec_get_i128"
                 | "gos_rt_vec_get_ptr"
+                | "gos_rt_vec_get_opt"
                 | "gos_rt_vec_is_empty"
                 | "gos_rt_str_len"
                 | "gos_rt_str_byte_len"
@@ -970,7 +1039,7 @@ fn alias_defs(body: &Body) -> Vec<AliasDef> {
         {
             let def = match (callee, args.first()) {
                 (Operand::Const(ConstValue::Str(name)), Some(Operand::Copy(vec)))
-                    if name == "gos_rt_vec_get_ptr" =>
+                    if views_vec_element(name) =>
                 {
                     AliasDef::ElementPtr(vec.local)
                 }
@@ -987,6 +1056,13 @@ fn alias_defs(body: &Body) -> Vec<AliasDef> {
         }
     }
     defs
+}
+
+/// Whether a call of `name` answers a view of an element of the vector it is
+/// handed, taking no share of it: the element's address, or an `Option` whose
+/// payload is the element itself.
+fn views_vec_element(name: &str) -> bool {
+    matches!(name, "gos_rt_vec_get_ptr" | "gos_rt_vec_get_opt")
 }
 
 /// Every value a local may take on: the locals a write copies or extracts a
@@ -1040,7 +1116,7 @@ fn def_edges(body: &Body) -> Vec<DefEdges> {
         {
             let source = match (callee, args.first()) {
                 (Operand::Const(ConstValue::Str(name)), Some(Operand::Copy(src)))
-                    if (name == "gos_rt_vec_get_ptr" || extracts_carrier_payload(name))
+                    if (views_vec_element(name) || extracts_carrier_payload(name))
                         && src.projection.is_empty() =>
                 {
                     Some(src.local)
@@ -1115,7 +1191,7 @@ fn alias_field_paths(body: &Body, roots: &[Local]) -> Vec<Option<Vec<u32>>> {
             let next = match args.first() {
                 Some(Operand::Copy(src))
                     if src.projection.is_empty()
-                        && (name == "gos_rt_vec_get_ptr" || extracts_carrier_payload(name)) =>
+                        && (views_vec_element(name) || extracts_carrier_payload(name)) =>
                 {
                     Some((src.local, vec![INSIDE_FIELD]))
                 }
@@ -3411,4 +3487,512 @@ fn build_class(
         same_origin: same_origin(roots, root),
         paths: paths.clone(),
     })
+}
+
+/// Drops the count an aggregate takes on a field it copies out of a
+/// parameter the body never writes, when the aggregate is only lent.
+///
+/// `Ctx { site: self.site, .. }` passed to a call lowers to a copy of
+/// `self.site` into a local, a retain of it, the aggregate built from that
+/// local, and a release of the aggregate's field on every exit. The
+/// parameter's holder keeps the value alive for the whole body, and a program
+/// call borrows its arguments, so as long as the aggregate is only handed to
+/// such calls or read field by field, the retain and the field's releases
+/// balance a count nothing needed. A value shared across goroutines gains the
+/// most: its count is a cache line every core writes.
+pub(crate) fn elide_lent_parameter_fields(body: &mut Body, tcx: &TyCtxt) {
+    let (mut unwritten, defs) = unwritten_parameters(body);
+    // A `&mut` parameter's fields can be replaced by any call it is handed.
+    for (flag, decl) in unwritten.iter_mut().zip(&body.locals) {
+        if matches!(
+            tcx.kind_of(decl.ty),
+            gossamer_types::TyKind::Ref {
+                mutability: gossamer_types::Mutbl::Mut,
+                ..
+            }
+        ) {
+            *flag = false;
+        }
+    }
+    for (aggregate, field, copy) in lent_field_candidates(body, tcx, &unwritten, &defs) {
+        if let Some(sites) = lent_field_accounting(body, aggregate, field, copy) {
+            for (bi, si) in sites {
+                body.blocks[bi].stmts[si].kind = StatementKind::Nop;
+            }
+        }
+    }
+}
+
+/// Which locals are parameters nothing in the body writes or takes a
+/// reference to, and how many times each local is given a whole value.
+fn unwritten_parameters(body: &Body) -> (Vec<bool>, Vec<usize>) {
+    let n_locals = body.locals.len();
+    let mut unwritten: Vec<bool> = (0..n_locals)
+        .map(|i| i >= 1 && i <= body.arity as usize)
+        .collect();
+    let mut defs: Vec<usize> = vec![0; n_locals];
+    let clear = |local: Local, unwritten: &mut Vec<bool>| {
+        if let Some(flag) = unwritten.get_mut(local.0 as usize) {
+            *flag = false;
+        }
+    };
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                StatementKind::Assign { place, rvalue } => {
+                    clear(place.local, &mut unwritten);
+                    if place.projection.is_empty() {
+                        defs[place.local.0 as usize] += 1;
+                    }
+                    if let Rvalue::Ref { place, .. } = rvalue {
+                        clear(place.local, &mut unwritten);
+                    }
+                }
+                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
+                _ => {
+                    for local in stmt_mentioned_locals(stmt) {
+                        clear(local, &mut unwritten);
+                    }
+                }
+            }
+        }
+        match &block.terminator {
+            Terminator::Call { destination, .. } => {
+                clear(destination.local, &mut unwritten);
+                if destination.projection.is_empty() {
+                    defs[destination.local.0 as usize] += 1;
+                }
+            }
+            Terminator::Drop { place, .. } => clear(place.local, &mut unwritten),
+            _ => {}
+        }
+    }
+    (unwritten, defs)
+}
+
+/// Each `(aggregate, field, copy)` where `copy` takes its one value from the
+/// fields of an unwritten parameter, holds a counted value with no cleanup of
+/// its own, and is operand `field` of the one value `aggregate` takes.
+fn lent_field_candidates(
+    body: &Body,
+    tcx: &TyCtxt,
+    unwritten: &[bool],
+    defs: &[usize],
+) -> Vec<(Local, usize, Local)> {
+    let n_locals = body.locals.len();
+    let mut copied = vec![false; n_locals];
+    let stmts = || body.blocks.iter().flat_map(|block| &block.stmts);
+    for stmt in stmts() {
+        if let StatementKind::Assign {
+            place,
+            rvalue: Rvalue::Use(Operand::Copy(source)),
+        } = &stmt.kind
+            && place.projection.is_empty()
+            && defs[place.local.0 as usize] == 1
+            && unwritten.get(source.local.0 as usize).copied().unwrap_or(false)
+            && source
+                .projection
+                .iter()
+                .all(|p| matches!(p, crate::ir::Projection::Field(_)))
+        {
+            let ty = body.locals[place.local.0 as usize].ty;
+            copied[place.local.0 as usize] = tcx.is_rc_managed(ty) && !tcx.is_scope_bound(ty);
+        }
+    }
+    let mut out = Vec::new();
+    for stmt in stmts() {
+        if let StatementKind::Assign {
+            place,
+            rvalue: Rvalue::Aggregate { operands, .. },
+        } = &stmt.kind
+            && place.projection.is_empty()
+            && defs[place.local.0 as usize] == 1
+            && place.local.0 > body.arity
+            && !body.locals[place.local.0 as usize].region
+        {
+            for (field, operand) in operands.iter().enumerate() {
+                if let Operand::Copy(copy) = operand
+                    && copy.projection.is_empty()
+                    && copied[copy.local.0 as usize]
+                {
+                    out.push((place.local, field, copy.local));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The retain of `copy` and the releases of `aggregate.field`, when those are
+/// the only counts either takes and `aggregate` is only lent: handed whole to
+/// program calls or read through its other fields.
+fn lent_field_accounting(
+    body: &Body,
+    aggregate: Local,
+    field: usize,
+    copy: Local,
+) -> Option<Vec<(usize, usize)>> {
+    let field_place = Place {
+        local: aggregate,
+        projection: vec![crate::ir::Projection::Field(u32::try_from(field).ok()?)],
+    };
+    let mut retains = Vec::new();
+    let mut releases = Vec::new();
+    for (bi, block) in body.blocks.iter().enumerate() {
+        for (si, stmt) in block.stmts.iter().enumerate() {
+            match lent_field_use(stmt, aggregate, field, &field_place, copy)? {
+                LentUse::Retain => retains.push((bi, si)),
+                LentUse::Release => releases.push((bi, si)),
+                LentUse::Other => {}
+            }
+        }
+        if !lent_terminator(&block.terminator, aggregate, field, copy) {
+            return None;
+        }
+    }
+    (retains.len() == 1 && !releases.is_empty()).then(|| {
+        retains.extend(releases);
+        retains
+    })
+}
+
+/// What one statement does with a lent aggregate's field.
+enum LentUse {
+    Retain,
+    Release,
+    Other,
+}
+
+/// `None` when `stmt` uses `aggregate` or `copy` in a way that is not a lend.
+fn lent_field_use(
+    stmt: &Statement,
+    aggregate: Local,
+    field: usize,
+    field_place: &Place,
+    copy: Local,
+) -> Option<LentUse> {
+    let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+        let touched = stmt_mentions_local(stmt, aggregate) || stmt_mentions_local(stmt, copy);
+        return (!touched || matches!(stmt.kind, StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop))
+            .then_some(LentUse::Other);
+    };
+    if let Rvalue::CallIntrinsic { name, args } = rvalue
+        && let [Operand::Copy(arg)] = args.as_slice()
+    {
+        if arg.local == copy && arg.projection.is_empty() {
+            return (*name == "gos_rt_rc_retain").then_some(LentUse::Retain);
+        }
+        if arg == field_place {
+            return (*name == "gos_rt_rc_release").then_some(LentUse::Release);
+        }
+    }
+    if place.local == aggregate {
+        // Its one definition, naming `copy` as this field alone.
+        let Rvalue::Aggregate { operands, .. } = rvalue else {
+            return None;
+        };
+        let elsewhere = operands.iter().enumerate().any(|(at, op)| {
+            at != field && matches!(op, Operand::Copy(p) if p.local == copy)
+        });
+        return (!elsewhere).then_some(LentUse::Other);
+    }
+    if place.local == copy {
+        // Its one definition, the copy out of the parameter.
+        return matches!(rvalue, Rvalue::Use(Operand::Copy(_))).then_some(LentUse::Other);
+    }
+    if rvalue_mentions_local(rvalue, copy) && !matches!(rvalue, Rvalue::Aggregate { .. }) {
+        return None;
+    }
+    if place_mentions_local(place, aggregate) || place_mentions_local(place, copy) {
+        return None;
+    }
+    let reads_aggregate = rvalue_mentions_local(rvalue, aggregate);
+    (!reads_aggregate || reads_other_field(rvalue, aggregate, field)).then_some(LentUse::Other)
+}
+
+/// Whether `terminator` only lends `aggregate`, and leaves `copy` alone.
+fn lent_terminator(terminator: &Terminator, aggregate: Local, field: usize, copy: Local) -> bool {
+    let Terminator::Call {
+        callee,
+        args,
+        destination,
+        ..
+    } = terminator
+    else {
+        return !term_mentions_local(terminator, aggregate) && !term_mentions_local(terminator, copy);
+    };
+    let program_call = matches!(callee, Operand::FnRef { .. })
+        || matches!(callee, Operand::Copy(p) if p.local != aggregate && p.local != copy);
+    let args_lend = args.iter().all(|arg| match arg {
+        Operand::Copy(p) if p.local == aggregate => {
+            (program_call && p.projection.is_empty())
+                || matches!(p.projection.as_slice(), [crate::ir::Projection::Field(f)] if *f as usize != field)
+        }
+        Operand::Copy(p) => p.local != copy,
+        _ => true,
+    });
+    args_lend && destination.local != aggregate && destination.local != copy
+}
+
+/// Whether every mention of `aggregate` in `rvalue` reads a field of it
+/// other than `field`.
+fn reads_other_field(rvalue: &Rvalue, aggregate: Local, field: usize) -> bool {
+    let operand_ok = |op: &Operand| match op {
+        Operand::Copy(p) if p.local == aggregate => p.projection.first().is_some_and(|first| {
+            matches!(first, crate::ir::Projection::Field(f) if *f as usize != field)
+        }),
+        _ => true,
+    };
+    match rvalue {
+        Rvalue::Use(op) => operand_ok(op),
+        Rvalue::CallIntrinsic { args, .. } => args.iter().all(operand_ok),
+        Rvalue::BinaryOp { lhs, rhs, .. } => operand_ok(lhs) && operand_ok(rhs),
+        Rvalue::UnaryOp { operand, .. } => operand_ok(operand),
+        _ => false,
+    }
+}
+
+/// Removes each `local = 0` that no path reads before the local is written
+/// whole again: a null a later release or read can never see.
+///
+/// The drop passes null a releasable local at entry and after an early
+/// release, so the releases at each exit stay safe on every path. In a body
+/// with many locals most of those nulls are overwritten before anything reads
+/// them, and a burst of them at entry fills the store buffer. Liveness over
+/// the body's edges decides: a null is kept where the local is live after it.
+/// A local whose address is taken, a parameter, and the return slot keep
+/// every write. Runs before the unwind releases are added, which name a
+/// local only where a release of it is reachable without a write first,
+/// exactly where the null stays live; the pads of deferred expressions are
+/// reached from the entry probe, so what they read stays live from entry.
+pub fn remove_dead_zero_stores(body: &mut Body) {
+    let n_blocks = body.blocks.len();
+    let n_locals = body.locals.len();
+    if n_blocks == 0 || n_locals == 0 {
+        return;
+    }
+    let mut kept = LocalBits::new(n_locals);
+    for i in 0..=body.arity as usize {
+        kept.insert(Local(u32::try_from(i).unwrap_or(u32::MAX)));
+    }
+    for stmt in body.blocks.iter().flat_map(|b| &b.stmts) {
+        if let StatementKind::Assign {
+            rvalue: Rvalue::Ref { place, .. },
+            ..
+        } = &stmt.kind
+        {
+            kept.insert(place.local);
+        }
+    }
+    let succs: Vec<Vec<usize>> = body
+        .blocks
+        .iter()
+        .map(|b| successor_indices(&b.terminator))
+        .collect();
+    let live_in = live_locals_in(body, &succs);
+    for (bi, block) in body.blocks.iter_mut().enumerate() {
+        let mut live = LocalBits::new(n_locals);
+        for &s in &succs[bi] {
+            if let Some(next) = live_in.get(s) {
+                live.union_with(next);
+            }
+        }
+        live.step_term(&block.terminator);
+        let mut dead: Vec<usize> = Vec::new();
+        for (si, stmt) in block.stmts.iter().enumerate().rev() {
+            if let StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::Int(0))),
+            } = &stmt.kind
+                && place.projection.is_empty()
+                && !kept.contains(place.local)
+                && !live.contains(place.local)
+            {
+                dead.push(si);
+                continue;
+            }
+            live.step_stmt(stmt);
+        }
+        for si in dead {
+            block.stmts[si].kind = StatementKind::Nop;
+        }
+    }
+}
+
+/// The locals live on entry to each block of `body`, to a fixed point.
+fn live_locals_in(body: &Body, succs: &[Vec<usize>]) -> Vec<LocalBits> {
+    let n_locals = body.locals.len();
+    let mut live_in = vec![LocalBits::new(n_locals); body.blocks.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (bi, block) in body.blocks.iter().enumerate().rev() {
+            let mut live = LocalBits::new(n_locals);
+            for &s in &succs[bi] {
+                if let Some(next) = live_in.get(s) {
+                    live.union_with(next);
+                }
+            }
+            live.step_term(&block.terminator);
+            for stmt in block.stmts.iter().rev() {
+                live.step_stmt(stmt);
+            }
+            if live != live_in[bi] {
+                live_in[bi] = live;
+                changed = true;
+            }
+        }
+    }
+    live_in
+}
+
+/// A set of a body's locals, stepped backward over its code as liveness.
+#[derive(Clone, PartialEq, Eq)]
+struct LocalBits {
+    words: Vec<u64>,
+    n: usize,
+}
+
+impl LocalBits {
+    fn new(n: usize) -> Self {
+        Self {
+            words: vec![0; n.div_ceil(64)],
+            n,
+        }
+    }
+
+    fn insert(&mut self, local: Local) {
+        let i = local.0 as usize;
+        if i < self.n {
+            self.words[i / 64] |= 1 << (i % 64);
+        }
+    }
+
+    fn remove(&mut self, local: Local) {
+        let i = local.0 as usize;
+        if i < self.n {
+            self.words[i / 64] &= !(1 << (i % 64));
+        }
+    }
+
+    fn contains(&self, local: Local) -> bool {
+        let i = local.0 as usize;
+        i < self.n && self.words[i / 64] & (1 << (i % 64)) != 0
+    }
+
+    fn union_with(&mut self, other: &Self) {
+        for (w, v) in self.words.iter_mut().zip(&other.words) {
+            *w |= v;
+        }
+    }
+
+    fn read_place(&mut self, place: &Place) {
+        self.insert(place.local);
+        for p in &place.projection {
+            if let Projection::Index(l) = p {
+                self.insert(*l);
+            }
+        }
+    }
+
+    /// `place` written: a whole write ends the local's liveness, a write
+    /// into part of it reads the rest.
+    fn write_place(&mut self, place: &Place) {
+        if place.projection.is_empty() {
+            self.remove(place.local);
+        } else {
+            self.read_place(place);
+        }
+    }
+
+    fn read_operand(&mut self, op: &Operand) {
+        if let Operand::Copy(p) = op {
+            self.read_place(p);
+        }
+    }
+
+    fn step_stmt(&mut self, stmt: &Statement) {
+        match &stmt.kind {
+            StatementKind::Assign { place, rvalue } => {
+                self.write_place(place);
+                for local in rvalue_locals(rvalue) {
+                    self.insert(local);
+                }
+            }
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
+            _ => {
+                for local in stmt_mentioned_locals(stmt) {
+                    self.insert(local);
+                }
+            }
+        }
+    }
+
+    fn step_term(&mut self, term: &Terminator) {
+        match term {
+            Terminator::Call {
+                callee,
+                args,
+                destination,
+                ..
+            } => {
+                self.write_place(destination);
+                self.read_operand(callee);
+                for arg in args {
+                    self.read_operand(arg);
+                }
+            }
+            Terminator::SwitchInt { discriminant, .. } => self.read_operand(discriminant),
+            Terminator::Return => self.insert(Local(0)),
+            Terminator::Goto { .. }
+            | Terminator::Resume
+            | Terminator::Unreachable
+            | Terminator::Panic { .. } => {}
+            other => {
+                for i in 0..self.n {
+                    let local = Local(u32::try_from(i).unwrap_or(u32::MAX));
+                    if term_mentions_local(other, local) {
+                        self.insert(local);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The locals `rvalue` reads, `Index` projections included.
+fn rvalue_locals(rvalue: &Rvalue) -> Vec<Local> {
+    let mut out = Vec::new();
+    let mut operand = |op: &Operand| {
+        if let Operand::Copy(p) = op {
+            out.push(p.local);
+            for proj in &p.projection {
+                if let Projection::Index(l) = proj {
+                    out.push(*l);
+                }
+            }
+        }
+    };
+    match rvalue {
+        Rvalue::Use(op) | Rvalue::UnaryOp { operand: op, .. } | Rvalue::Cast { operand: op, .. } => {
+            operand(op);
+        }
+        Rvalue::BinaryOp { lhs, rhs, .. } => {
+            operand(lhs);
+            operand(rhs);
+        }
+        Rvalue::Aggregate { operands, .. } => operands.iter().for_each(&mut operand),
+        Rvalue::Repeat { value, .. } => operand(value),
+        Rvalue::CallIntrinsic { args, .. } => args.iter().for_each(&mut operand),
+        Rvalue::Len(p) | Rvalue::Ref { place: p, .. } => {
+            out.push(p.local);
+            for proj in &p.projection {
+                if let Projection::Index(l) = proj {
+                    out.push(*l);
+                }
+            }
+        }
+        Rvalue::StaticLoad(_) => {}
+    }
+    out
 }

@@ -703,6 +703,11 @@ pub const HANDLE_SIGNATURES: &[(&str, &str, &str)] = &[
     ),
     (
         "Response",
+        "with_added_header",
+        "fn with_added_header(self: http::Response, name: String, value: String) -> http::Response",
+    ),
+    (
+        "Response",
         "with_header",
         "fn with_header(self: http::Response, name: String, value: String) -> http::Response",
     ),

@@ -45,6 +45,12 @@ pub(crate) fn install_mutex_cell(globals: &mut Vec<(&'static str, Value)>) {
         ("__gos_mutex_cell_box_get", builtin_mutex_cell_box_get),
         ("__gos_mutex_cell_box_set", builtin_mutex_cell_box_set),
         ("__gos_mutex_cell_box_lock", builtin_mutex_cell_box_lock),
+        // The VM's update runs on a copy of the value, so it keeps no journal
+        // to skip.
+        (
+            "__gos_mutex_cell_box_lock_write_last",
+            builtin_mutex_cell_box_lock,
+        ),
         (
             "__gos_mutex_cell_box_lock_read",
             builtin_mutex_cell_box_lock_read,

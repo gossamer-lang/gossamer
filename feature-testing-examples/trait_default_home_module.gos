@@ -1,0 +1,45 @@
+// A trait's default method names what the trait's own module sees - its
+// imports, a sibling module, a private helper - wherever the type that
+// inherits it is declared. Same output on every tier.
+
+use frame::Page
+
+mod seo {
+    pub fn tag(title: String) -> String {
+        f"<{title}>"
+    }
+}
+
+mod frame {
+    use crate::seo
+
+    fn decorate(text: String) -> String {
+        f"[{text}]"
+    }
+
+    pub trait Page {
+        fn title(&self) -> String
+
+        fn share(&self) -> String {
+            decorate(seo::tag(self.title()))
+        }
+    }
+}
+
+mod app {
+    pub struct Probe {
+        pub name: String
+    }
+
+    impl crate::frame::Page for Probe {
+        fn title(&self) -> String {
+            self.name
+        }
+    }
+}
+
+
+fn main() {
+    let p = app::Probe { name: "home" }
+    println(p.share())
+}

@@ -278,6 +278,18 @@ impl TypeChecker<'_> {
             );
             return Some((self.tcx.error_ty(), Vec::new()));
         }
+        // `http::Handler` has no declaration in the program: its `serve`
+        // answers a `Result` through a bound, whichever form an implementing
+        // handler writes, and a bare `Response` handler is reached through
+        // the adapter that packs it into `Ok`.
+        if method == "serve"
+            && !self.declared_trait_names.contains("Handler")
+            && bounds.iter().any(|bound| bound == "Handler")
+        {
+            let ret = self.result_response_error_ty();
+            let request = self.http_request_ty();
+            return Some((ret, vec![request]));
+        }
         for bound in bounds {
             let key = (bound, method.to_string());
             if let Some(sig) = self.bound_method_sig(&key, t, &param_name) {

@@ -721,6 +721,52 @@ fn builtin_http_response_stream(args: &[Value]) -> RuntimeResult<Value> {
     Ok(Value::struct_("http::Response", fields))
 }
 
+/// The global the VM compiler calls on the answer of a `serve` reached
+/// through an `http::Handler` bound.
+pub(crate) const HANDLER_RESULT_BUILTIN: &str = "__gos_handler_result";
+
+/// The answer of a `serve` reached through an `http::Handler` bound, which
+/// is a `Result`: a handler written to answer a bare `Response` has it
+/// packed into `Ok`, as the compiled tiers' adapter does.
+pub(crate) fn builtin_handler_result(args: &[Value]) -> RuntimeResult<Value> {
+    match args.first() {
+        Some(value @ Value::Struct(inner)) if inner.name == "http::Response" => {
+            Ok(ok_variant(value.clone()))
+        }
+        Some(value) => Ok(value.clone()),
+        None => Ok(Value::Unit),
+    }
+}
+
+/// `resp.with_added_header(name, value) -> Response` - the header added
+/// after any of the same name, for one that repeats (`Set-Cookie`),
+/// mirroring the compiled tier's `gos_rt_http_response_with_added_header`.
+fn builtin_http_response_with_added_header(args: &[Value]) -> RuntimeResult<Value> {
+    let Some(Value::Struct(inner)) = args.first() else {
+        return Err(RuntimeError::Type(
+            "Response::with_added_header expects a Response receiver".to_string(),
+        ));
+    };
+    let name = args.get(1).map(render_one).unwrap_or_default();
+    let value = args.get(2).map(render_one).unwrap_or_default();
+    let pair = Value::Tuple(Arc::from(vec![
+        Value::String(SmolStr::from(name)),
+        Value::String(SmolStr::from(value)),
+    ]));
+    let mut fields = inner.fields.to_vec();
+    if let Some((_, slot)) = fields.iter_mut().find(|(ident, _)| (*ident) == "headers") {
+        let mut items = match slot {
+            Value::Array(existing) => existing.as_ref().clone(),
+            _ => Vec::new(),
+        };
+        items.push(pair);
+        *slot = Value::Array(Arc::new(items));
+    } else {
+        fields.push(("headers", Value::Array(Arc::new(vec![pair]))));
+    }
+    Ok(Value::struct_(inner.name.clone(), fields))
+}
+
 /// `resp.with_header(name, value) -> Response` - chainable header
 /// attach. Replace-then-push, mirroring the compiled tier's
 /// `gos_rt_http_response_with_header`: any prior header with the
@@ -1558,9 +1604,9 @@ fn value_to_response(value: &Value) -> Option<http_std::Response> {
         body_stream,
         raw_header_pairs: Vec::new(),
     };
-    // Handler-set headers go in first; `Headers::insert` keys by
-    // lowercased name, so a later same-name pair replaces the
-    // earlier one - matching the compiled tier's replace-then-push.
+    // Handler-set headers go in first, every pair kept as the compiled tier
+    // writes them: `with_header` already replaced a same-name pair in the
+    // list, and `with_added_header` repeats one on purpose.
     let mut has_content_type = false;
     let mut has_content_length = false;
     for (name, value) in &header_pairs {
@@ -1570,7 +1616,7 @@ fn value_to_response(value: &Value) -> Option<http_std::Response> {
         if name.eq_ignore_ascii_case("content-length") {
             has_content_length = true;
         }
-        response.headers.insert(name, value);
+        response.headers.append(name, value);
     }
     // Precedence (mirrors the compiled tier's
     // `extract_response_into`): explicit content-type header >

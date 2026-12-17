@@ -140,8 +140,9 @@ impl<'a> Builder<'a> {
         if self.current.is_some()
             && let Some(frame_idx) = self.defer_stack.len().checked_sub(1)
         {
+            let running = self.running_defers.len();
             self.emit_defer_frame(frame_idx);
-            self.finish_defer_edge();
+            self.finish_defer_edge(running);
         }
         self.pop_defer_frame(block.span);
         self.pop_scope();

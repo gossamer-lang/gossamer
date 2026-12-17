@@ -43,10 +43,10 @@ unsafe fn cstr_to_string(p: *const c_char) -> String {
     unsafe { crate::c_abi::gos_str_arg_string(p) }
 }
 
-/// `Request.set_value(key, value) -> Request` - attach a
-/// request-scoped string value, replacing any prior value under the
-/// same key. Mutates in place and returns `req` for chaining (the
-/// `with_header` pattern). A null request passes through unchanged.
+/// `Request.set_value(key, value) -> Request` - a request of its own
+/// carrying a request-scoped string value, replacing any prior value
+/// under the same key; `req` is left as it was (the `with_header`
+/// pattern). A null request passes through unchanged.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_http_request_set_value(
     req: *mut GosHttpRequest,
@@ -62,10 +62,10 @@ pub unsafe extern "C" fn gos_rt_http_request_set_value(
         // SAFETY: `value` is this shim's argument, as `cstr_to_string` requires (C-ABI contract).
         let v = unsafe { cstr_to_string(value) };
         // SAFETY: `req` is a handle from compiled code, checked non-null above and live for the whole call.
-        let r = unsafe { &mut *req };
-        r.values.retain(|(ek, _)| *ek != k);
-        r.values.push((k, v));
-        req
+        let mut copy = crate::c_abi::http_client::request_copy(unsafe { &*req });
+        copy.values.retain(|(ek, _)| *ek != k);
+        copy.values.push((k, v));
+        crate::c_abi::http_client::request_handle(copy)
     })
 }
 

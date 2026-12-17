@@ -743,7 +743,27 @@ fn specialise_methods_step(
             }
         }
     }
-    let made = !to_create.is_empty();
+    // A handler's `serve` is reached through the address the server takes,
+    // not a call, so an address naming a copy asks for that copy - and for
+    // its Ok-packing adapter when the handler answers a bare `Response`.
+    let mut adapters: Vec<String> = Vec::new();
+    for body in &bodies[scan_start..scan_end] {
+        for (base_name, substs, adapter) in address_instantiations(body, method_bases, tcx) {
+            let spec_name = method_mangled_name(&base_name, &substs);
+            if let Some(&base_idx) = method_bases.get(&base_name)
+                && state.emitted.insert(spec_name.clone())
+            {
+                to_create.push((base_idx, substs, spec_name.clone(), base_name));
+            }
+            if adapter {
+                let adapter_name = crate::lower::helpers::handler_ok_wrap_name(&spec_name);
+                if state.emitted.insert(adapter_name) {
+                    adapters.push(spec_name);
+                }
+            }
+        }
+    }
+    let made = !to_create.is_empty() || !adapters.is_empty();
     for (base_idx, substs, spec_name, base_name) in to_create {
         // A method on a bounded `impl<T: Trait>` block calls the trait method
         // through its type parameter, which leaves the template with a callee
@@ -769,7 +789,77 @@ fn specialise_methods_step(
             *callee = Operand::Const(ConstValue::Str(spec_name));
         }
     }
+    for spec_name in adapters {
+        let Some(copy) = bodies.iter().find(|body| body.name == spec_name) else {
+            continue;
+        };
+        let arity = copy.arity as usize;
+        let param_tys: Vec<Ty> = copy.locals[1..=arity].iter().map(|l| l.ty).collect();
+        let ret_ty = copy.locals[0].ty;
+        let span = copy.span;
+        let adapter =
+            crate::lower::helpers::handler_ok_wrap_body(tcx, &spec_name, &param_tys, ret_ty, span);
+        bodies.push(adapter);
+    }
     (made, scan_end)
+}
+
+/// The method copies `body` takes the address of by name, with the type
+/// arguments each is made for and whether the address is the copy's
+/// Ok-packing adapter: a server or middleware holding a generic handler names
+/// the copy of its `serve` for the handler's type.
+fn address_instantiations(
+    body: &Body,
+    method_bases: &HashMap<String, usize>,
+    tcx: &TyCtxt,
+) -> Vec<(String, Substs, bool)> {
+    let mut out = Vec::new();
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            let StatementKind::Assign {
+                rvalue:
+                    Rvalue::CallIntrinsic {
+                        name: "gos_fn_addr",
+                        args,
+                    },
+                ..
+            } = &stmt.kind
+            else {
+                continue;
+            };
+            let [Operand::Const(ConstValue::Str(named))] = args.as_slice() else {
+                continue;
+            };
+            let (copy, adapter) = match named.strip_suffix("::__ok_wrap") {
+                Some(copy) => (copy, true),
+                None => (named.as_str(), false),
+            };
+            let Some(Template::Method(base)) = template_of(copy) else {
+                continue;
+            };
+            if !method_bases.contains_key(base) {
+                continue;
+            }
+            let found = body.locals.iter().find_map(|local| {
+                let mut ty = local.ty;
+                while let TyKind::Ref { inner, .. } = tcx.kind_of(ty) {
+                    ty = *inner;
+                }
+                match tcx.kind_of(ty) {
+                    TyKind::Adt { substs, .. }
+                        if !substs.is_empty() && method_mangled_name(base, substs) == copy =>
+                    {
+                        Some(substs.clone())
+                    }
+                    _ => None,
+                }
+            });
+            if let Some(substs) = found {
+                out.push((base.to_string(), substs, adapter));
+            }
+        }
+    }
+    out
 }
 
 /// The field types of the struct `def` instantiated at `substs`. A concrete
@@ -1507,6 +1597,30 @@ fn rewrite_trait_method_calls(
                 *callee = Operand::Const(ConstValue::Str(resolved));
                 rewrote = true;
             }
+        }
+    }
+    // A `serve` reached through an `http::Handler` bound answers a `Result`;
+    // a handler written to answer a bare `Response` has an Ok-packing
+    // adapter, which such a call goes through instead.
+    for block in &mut copy.blocks {
+        let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            destination,
+            ..
+        } = &mut block.terminator
+        else {
+            continue;
+        };
+        if !name.ends_with("::serve") {
+            continue;
+        }
+        let adapter = crate::lower::helpers::handler_ok_wrap_name(name);
+        let answers_result = local_tys
+            .get(destination.local.0 as usize)
+            .is_some_and(|ty| !crate::lower::helpers::is_bare_response_ty(tcx, *ty));
+        if destination.projection.is_empty() && answers_result && receivers.declares(&adapter) {
+            *name = adapter;
+            rewrote = true;
         }
     }
     rewrote

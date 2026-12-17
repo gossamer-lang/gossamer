@@ -99,8 +99,10 @@ pub(crate) fn returns_borrowed_pointer(name: &str) -> bool {
             // keeps alive until the unlock.
             | "gos_rt_mutex_cell_box_lock"
             | "gos_rt_mutex_cell_box_lock_read"
+            | "gos_rt_mutex_cell_box_lock_write_last"
             | "gos_rt_rwlock_box_read_lock"
             | "gos_rt_rwlock_box_write_lock"
+            | "gos_rt_rwlock_box_write_lock_write_last"
             // Same interior-borrow contract as the checked reader; the
             // counted-loop element read emits this when the index is
             // provably in range.

@@ -32,6 +32,9 @@ pub(super) struct CellLeaves {
     /// Keeps what a call wrote into the lock's own map in place and releases
     /// the lock, storing nothing.
     pub(super) commit_unlock: &'static str,
+    /// Takes the lock for an update that keeps no journal ([`writes_last`]),
+    /// when the call has such a form.
+    pub(super) write_last_lock: Option<&'static str>,
 }
 
 /// How a locked call runs: which leaves, whether it stores what the closure
@@ -50,11 +53,13 @@ const MUTEX_CELL_WRITE: CellLeaves = CellLeaves {
     unlock: "__gos_mutex_cell_box_unlock",
     store_unlock: "__gos_mutex_cell_box_store_unlock",
     commit_unlock: "__gos_mutex_cell_box_commit_unlock",
+    write_last_lock: Some("__gos_mutex_cell_box_lock_write_last"),
 };
 
 /// `with` takes the lock without a journal: its closure cannot write.
 const MUTEX_CELL_READ: CellLeaves = CellLeaves {
     lock: "__gos_mutex_cell_box_lock_read",
+    write_last_lock: None,
     ..MUTEX_CELL_WRITE
 };
 
@@ -108,6 +113,77 @@ fn inline_closure(f: &AstExpr) -> Option<InlineClosure<'_>> {
         body,
         answers_parameter,
     })
+}
+
+/// Whether `inline`'s only write to its parameter is the last statement of its
+/// body and nothing after that write can panic, so an update that panics has
+/// written nothing: the body is a block whose earlier statements never name
+/// the parameter, whose last statement is one `inc`, `insert`, or `remove`
+/// on it or one assignment to an element of it, with arguments that do not
+/// name it, and whose tail is the parameter itself.
+fn writes_last(inline: &InlineClosure<'_>) -> bool {
+    let AstExprKind::Block(block) = &inline.body.kind else {
+        return false;
+    };
+    let Some((last, before)) = block.stmts.split_last() else {
+        return false;
+    };
+    let name = inline.name;
+    if !inline.answers_parameter || before.iter().any(|stmt| stmt_names(stmt, name)) {
+        return false;
+    }
+    let gossamer_ast::StmtKind::Expr { expr, .. } = &last.kind else {
+        return false;
+    };
+    match &expr.kind {
+        AstExprKind::MethodCall {
+            receiver,
+            name: method,
+            generics,
+            args,
+            ..
+        } => {
+            is_name(receiver, name)
+                && generics.is_empty()
+                && matches!(method.name.as_str(), "inc" | "insert" | "remove")
+                && !args.iter().any(|arg| names(arg, name))
+        }
+        AstExprKind::Assign { place, value, .. } => {
+            matches!(&place.kind, AstExprKind::Index { base, index }
+                if is_name(base, name) && !names(index, name))
+                && !names(value, name)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` names the binding `name` anywhere.
+fn names(expr: &AstExpr, name: &str) -> bool {
+    let mut find = NameFind { name, found: false };
+    gossamer_ast::Visitor::visit_expr(&mut find, expr);
+    find.found
+}
+
+/// Whether `stmt` names the binding `name` anywhere.
+fn stmt_names(stmt: &gossamer_ast::Stmt, name: &str) -> bool {
+    let mut find = NameFind { name, found: false };
+    gossamer_ast::Visitor::visit_stmt(&mut find, stmt);
+    find.found
+}
+
+struct NameFind<'a> {
+    name: &'a str,
+    found: bool,
+}
+
+impl gossamer_ast::Visitor for NameFind<'_> {
+    fn visit_expr(&mut self, expr: &AstExpr) {
+        if is_name(expr, self.name) {
+            self.found = true;
+            return;
+        }
+        gossamer_ast::visitor::walk_expr(self, expr);
+    }
 }
 
 /// Whether `expr` is the path `name`.
@@ -304,6 +380,21 @@ impl Lowerer<'_> {
         matches!(tcx.kind(guarded), Some(TyKind::HashMap { .. }))
     }
 
+    /// Whether `guarded` is a map whose keys and values hold nothing a
+    /// goroutine must be told it shares: integer or string keys, and values
+    /// of a plain scalar type. Such a map is marked shared without a walk of
+    /// its entries, so an update that keeps no journal stays constant-time.
+    fn plain_map(tcx: &gossamer_types::TyCtxt, guarded: Ty) -> bool {
+        let Some(TyKind::HashMap { key, value, .. }) = tcx.kind(guarded) else {
+            return false;
+        };
+        matches!(tcx.kind(*key), Some(TyKind::Int(_) | TyKind::String))
+            && matches!(
+                tcx.kind(*value),
+                Some(TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char)
+            )
+    }
+
     /// A locked call on a boxed value: the lock is taken, `f` runs on the
     /// value, and the lock is released, storing what `f` returned when
     /// `call.store` is set. A `defer` releases the lock, storing nothing,
@@ -350,9 +441,13 @@ impl Lowerer<'_> {
 
         stmts.push(self.cell_unlock_on_panic(&handle, &held, leaves.unlock, receiver_ty, span));
 
+        let in_place = inline
+            .as_ref()
+            .is_some_and(|inline| store && discarded && inline.answers_parameter);
+        let lock = self.update_lock(leaves, inline.as_ref().filter(|_| in_place), guarded);
         let locked = {
             let shared = self.conv_path(&handle, receiver_ty, span);
-            self.cell_leaf(leaves.lock, vec![shared], vec_ty, span)
+            self.cell_leaf(lock, vec![shared], vec_ty, span)
         };
         stmts.push(self.cell_let(&current, false, locked, span));
         let value = {
@@ -368,9 +463,6 @@ impl Lowerer<'_> {
                 held
             }
         };
-        let in_place = inline
-            .as_ref()
-            .is_some_and(|inline| store && discarded && inline.answers_parameter);
         let called = match &inline {
             Some(inline) => {
                 self.cell_inline_body(inline, &current, (vec_ty, guarded), in_place, span)
@@ -426,6 +518,26 @@ impl Lowerer<'_> {
         }
         let tail = self.conv_path(&answer, ty, span);
         self.cell_block(stmts, Some(tail), ty, span)
+    }
+
+    /// The leaf an update takes its lock through: one that keeps no journal
+    /// when the update runs `inline` in place, writes only as its last step
+    /// that can panic, and guards a map of plain values; the journaling one
+    /// otherwise.
+    fn update_lock(
+        &self,
+        leaves: &CellLeaves,
+        inline: Option<&InlineClosure<'_>>,
+        guarded: Ty,
+    ) -> &'static str {
+        match (inline, leaves.write_last_lock) {
+            (Some(inline), Some(write_last))
+                if writes_last(inline) && Self::plain_map(self.tcx, guarded) =>
+            {
+                write_last
+            }
+            _ => leaves.lock,
+        }
     }
 
     /// Whether `expr` is a locked call that stores what its closure returns:

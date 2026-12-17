@@ -885,6 +885,12 @@ fn render_ref_bytes(value: JsonRef<'_>, pretty: bool) -> Vec<u8> {
     let Some(text) = value.source_text() else {
         return render_json_direct_bytes(&value.as_value(), pretty);
     };
+    if !pretty && let JsonRef::Tape(doc, index) = value {
+        let mut out = Vec::with_capacity(text.len());
+        if render_tape_compact(doc, index, &mut out) {
+            return out;
+        }
+    }
     let rendered = if pretty {
         transcode_canonical(
             text,
@@ -894,6 +900,65 @@ fn render_ref_bytes(value: JsonRef<'_>, pretty: bool) -> Vec<u8> {
         transcode_canonical(text, LanguageFloatsCompact)
     };
     rendered.unwrap_or_default()
+}
+
+/// Writes the compact canonical rendering of node `index` of `doc` to `out`,
+/// as [`transcode_canonical`] spells it: each object's members in key order
+/// with the last of a repeated key kept, and strings HTML-safe. Answers
+/// `false`, leaving `out` partly written, for a value whose spelling the tape
+/// does not hold: a float, or a string with an escape.
+fn render_tape_compact(doc: &super::json_ref::ParsedTape, index: u32, out: &mut Vec<u8>) -> bool {
+    use gossamer_core::json::TapeKind;
+    use std::io::Write as _;
+    let quoted = |index: u32, out: &mut Vec<u8>| {
+        let span = doc.span(index).as_bytes();
+        out.push(b'"');
+        write_html_safe(&span[1..span.len() - 1], |part| out.extend_from_slice(part));
+        out.push(b'"');
+    };
+    match doc.node(index).kind() {
+        TapeKind::Null => out.extend_from_slice(b"null"),
+        TapeKind::False => out.extend_from_slice(b"false"),
+        TapeKind::True => out.extend_from_slice(b"true"),
+        TapeKind::Int => {
+            let _ = write!(out, "{}", doc.tape().word(index).cast_signed());
+        }
+        TapeKind::Uint => {
+            let _ = write!(out, "{}", doc.tape().word(index));
+        }
+        TapeKind::Str => quoted(index, out),
+        TapeKind::Float | TapeKind::StrEscaped => return false,
+        TapeKind::Array => {
+            out.push(b'[');
+            for (at, element) in doc.children(index).enumerate() {
+                if at > 0 {
+                    out.push(b',');
+                }
+                if !render_tape_compact(doc, element, out) {
+                    return false;
+                }
+            }
+            out.push(b']');
+        }
+        TapeKind::Object => {
+            out.push(b'{');
+            for (at, &key) in doc.members(index).iter().enumerate() {
+                if doc.node(key).kind() != TapeKind::Str {
+                    return false;
+                }
+                if at > 0 {
+                    out.push(b',');
+                }
+                quoted(key, out);
+                out.push(b':');
+                if !render_tape_compact(doc, doc.tape().extent(key), out) {
+                    return false;
+                }
+            }
+            out.push(b'}');
+        }
+    }
+    true
 }
 
 /// A handle onto `text`, a document [`gossamer_core::json::validate`]
@@ -2282,6 +2347,43 @@ pub unsafe extern "C" fn gos_rt_json_writer_finish(w: *mut JsonTokenWriter) -> *
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_parsed_document_renders_from_its_tape_as_the_transcoder_does() {
+        let samples = [
+            r#"{"name":"Alice","age":30,"email":"alice@example.com"}"#,
+            r#"[1,-2,0,true,false,null,"x",{"b":[],"a":{"":1,"c":2}}]"#,
+            r#"{ "a" : 1 , "b":[ 1, 2 ] }"#,
+            r#"{"a":1,"a":2,"b":3}"#,
+            "{\"a\":\"<b>&\u{2028}\"}",
+            r"[18446744073709551615,-9223372036854775808,0,-0]",
+            r#"{"a":1.5}"#,
+            r#"{"a":"q\"t"}"#,
+            r#"{"A":1}"#,
+            "\"caf\u{e9}\"",
+            r#"[[],{},[{}],""]"#,
+        ];
+        let mut rendered = 0;
+        for text in samples {
+            let expected = transcode_canonical(text, LanguageFloatsCompact).expect("valid");
+            let (source, tape) =
+                gossamer_core::json::validate_to_tape(text.as_bytes()).expect("valid");
+            let doc = super::super::json_ref::ParsedTape::new(source, tape.expect("short"));
+            let mut out = Vec::new();
+            if render_tape_compact(&doc, 0, &mut out) {
+                rendered += 1;
+                assert_eq!(
+                    String::from_utf8_lossy(&out),
+                    String::from_utf8_lossy(&expected),
+                    "{text}"
+                );
+            }
+        }
+        assert_eq!(
+            rendered, 8,
+            "floats and escaped strings take the transcoder"
+        );
+    }
+
     use super::*;
     use std::ffi::CStr;
 

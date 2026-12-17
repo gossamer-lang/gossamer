@@ -60,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [general-0, general-1, general-2, parity-0-1, parity-2-3, parity-4-5]
+        suite: [general-0, general-1, general-2, parity-0-1, parity-2-3, parity-4-5, parity-dedicated]
     steps:
       - uses: actions/checkout@v7
       # The shards compile nothing of the workspace, but the binding fixtures

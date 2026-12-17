@@ -371,20 +371,23 @@ pub unsafe extern "C" fn gos_rt_httptest_record(
             }
         };
         let body_bytes = text(body).into_bytes();
-        let mut request = crate::c_abi::http_client::GosHttpRequest {
-            method: text(method),
-            url: text(path),
-            headers: Vec::new(),
-            body: body_bytes,
-            body_offset: 0,
-            params: Vec::new(),
-            values: Vec::new(),
-            agent: None,
-            peer: String::new(),
-            context_site: None,
-            upgrade: None,
-            context: crate::c_abi::context::open_request_context(0),
-        };
+        let mut request = crate::c_abi::http_client::HeldRequest::new(
+            crate::c_abi::http_client::GosHttpRequest {
+                method: text(method),
+                url: text(path),
+                path_text: crate::c_abi::http_client::PathText::default(),
+                headers: Vec::new(),
+                body: body_bytes,
+                body_offset: 0,
+                params: Vec::new(),
+                values: Vec::new(),
+                agent: None,
+                peer: String::new(),
+                context_site: None,
+                upgrade: None,
+                context: crate::c_abi::context::open_request_context(0),
+            },
+        );
         type HandlerFn = unsafe extern "C-unwind" fn(
             env: *mut u8,
             req: *mut crate::c_abi::http_client::GosHttpRequest,
@@ -393,12 +396,12 @@ pub unsafe extern "C" fn gos_rt_httptest_record(
         // dispatch symbol at the call site, with `handler_env` alongside.
         let handler: HandlerFn =
             unsafe { std::mem::transmute(crate::c_abi::code_address(handler_fn as usize)) };
-        let req_ptr: *mut crate::c_abi::http_client::GosHttpRequest = &raw mut request;
+        let req_ptr: *mut crate::c_abi::http_client::GosHttpRequest = request.as_ptr();
         // SAFETY: `handler` is the compiled handler at `handler_fn`, whose environment
         // `handler_env` is live for the call (C-ABI contract), and `req_ptr` is this frame's own
         // request.
         let result = unsafe { handler(handler_env, req_ptr) };
-        crate::c_abi::context::close_request_context(std::mem::replace(&mut request.context, 0));
+        request.end_context();
         result
     })
 }

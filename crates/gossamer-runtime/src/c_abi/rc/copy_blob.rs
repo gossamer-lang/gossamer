@@ -973,7 +973,7 @@ pub unsafe extern "C" fn gos_rt_rc_make_unique(slot: *mut u64, size: u64) {
                 return;
             }
             let vec = child.cast::<crate::c_abi::vec::GosVec>();
-            if (*vec).rc.load(std::sync::atomic::Ordering::Relaxed) <= 1 {
+            if crate::c_abi::vec::vec_rc(&*vec) <= 1 {
                 return;
             }
             let own = crate::c_abi::string::gos_rt_vec_clone(vec);
@@ -1145,7 +1145,7 @@ pub unsafe extern "C" fn gos_rt_option_slot_release(slot: *const i64) {
     }
     // SAFETY: `slot` is this shim's two-word carrier argument, non-null (checked above; C-ABI
     // contract).
-    let payload = unsafe { *(slot.add(1) as *const *mut u8) };
+    let payload = unsafe { slot_payload(slot) };
     // SAFETY: `payload` is non-null, a candidate the blob probe accepts.
     if !payload.is_null() && unsafe { is_copy_blob(payload) } {
         // SAFETY: `payload` is a copy blob whose share the slot held.
@@ -1162,6 +1162,17 @@ pub unsafe extern "C" fn gos_rt_option_slot_release(slot: *const i64) {
     }
 }
 
+/// The payload word of the two-word carrier at `slot`, as the pointer compiled
+/// code stored there as an integer.
+///
+/// # Safety
+/// `slot` addresses two readable words.
+unsafe fn slot_payload(slot: *const i64) -> *mut u8 {
+    // SAFETY: as this function's contract states.
+    let word = unsafe { *slot.add(1) };
+    std::ptr::with_exposed_provenance_mut(word as usize)
+}
+
 /// Moves the copy blob in the by-value `{disc, payload}` Option/Result at
 /// `slot` to the binding its payload words were just copied into: the binding
 /// takes the blob's child references, the slot's payload word is cleared, and
@@ -1175,7 +1186,7 @@ pub unsafe extern "C" fn gos_rt_option_slot_take(slot: *mut i64) -> i64 {
     }
     // SAFETY: `slot` is this shim's two-word carrier argument, non-null (checked above; C-ABI
     // contract).
-    let payload = unsafe { *(slot.add(1) as *const *mut u8) };
+    let payload = unsafe { slot_payload(slot) };
     // SAFETY: `payload` is non-null, a candidate the blob probe accepts.
     if payload.is_null() || !unsafe { is_copy_blob(payload) } {
         return 0;
@@ -1209,7 +1220,7 @@ pub unsafe extern "C" fn gos_rt_option_slot_retain(slot: *const i64) {
     }
     // SAFETY: `slot` is this shim's two-word carrier argument, non-null (checked above; C-ABI
     // contract).
-    let payload = unsafe { *(slot.add(1) as *const *mut u8) };
+    let payload = unsafe { slot_payload(slot) };
     // SAFETY: `payload` is non-null, a candidate the blob probe accepts.
     if !payload.is_null() && unsafe { is_copy_blob(payload) } {
         // SAFETY: `payload` is a live copy blob.

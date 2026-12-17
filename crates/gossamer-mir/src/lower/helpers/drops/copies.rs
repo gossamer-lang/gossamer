@@ -1021,6 +1021,5 @@ pub(super) fn transferable_by_move(free: &str) -> bool {
             | "gos_rt_lazy_iter_drop_i64"
             | "gos_rt_lazy_iter_drop_pair_i64"
             | "gos_rt_http_response_free"
-            | "gos_rt_http_request_free"
     )
 }

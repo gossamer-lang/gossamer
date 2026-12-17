@@ -261,7 +261,7 @@ impl<'a> Builder<'a> {
     pub(crate) fn emit_defer_frame(&mut self, frame_idx: usize) {
         let frame = self.defer_stack.get(frame_idx).cloned().unwrap_or_default();
         let region_depth = self.region_depth;
-        for (expr_idx, expr) in frame.iter().enumerate().rev() {
+        for (expr_idx, (_, expr)) in frame.iter().enumerate().rev() {
             if self.current.is_none() {
                 break;
             }
@@ -277,10 +277,11 @@ impl<'a> Builder<'a> {
     /// pass the target loop's `defer_depth` (only the frames inside the loop).
     pub(crate) fn emit_defers_above(&mut self, from_depth: usize) {
         let depth = self.defer_stack.len();
+        let running = self.running_defers.len();
         for i in (from_depth..depth).rev() {
             self.emit_defer_frame(i);
         }
-        self.finish_defer_edge();
+        self.finish_defer_edge(running);
     }
 
     pub(crate) fn new_block(&mut self, span: Span) -> BlockId {
@@ -353,6 +354,18 @@ impl<'a> Builder<'a> {
             );
             value = Operand::Copy(Place::local(owned));
         }
+        // Every goroutine reads a static, so the counted values it holds
+        // switch to atomic counting before the cell publishes them.
+        let held = match &value {
+            Operand::Copy(place) if place.projection.is_empty() => place.local,
+            _ => {
+                let held = self.fresh(target.ty);
+                self.emit_assign(Place::local(held), Rvalue::Use(value), span);
+                held
+            }
+        };
+        self.emit_mark_shared_if_rc(held, span);
+        let value = Operand::Copy(Place::local(held));
         let stmt = Statement {
             kind: StatementKind::StaticStore { target, value },
             span,

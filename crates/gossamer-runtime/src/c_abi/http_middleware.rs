@@ -265,6 +265,9 @@ pub struct ResponseParts {
     pub status: i64,
     /// Response body bytes.
     pub body: Vec<u8>,
+    /// The body's length, which `body` holds unless a caller left the bytes
+    /// out for a transform that does not read them.
+    pub body_len: usize,
     /// Response headers in emission order.
     pub headers: Vec<(String, String)>,
 }
@@ -406,6 +409,7 @@ fn shed(status: i64, body: &[u8], headers: &[(&str, String)]) -> ResponseParts {
     let mut out = ResponseParts {
         status,
         body: body.to_vec(),
+        body_len: body.len(),
         headers: vec![(
             "Content-Type".to_string(),
             "text/plain; charset=utf-8".to_string(),
@@ -525,6 +529,17 @@ fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
     {
         Some((_, current)) => *current = value.to_string(),
         None => headers.push((name.to_string(), value.to_string())),
+    }
+}
+
+/// Sets `name` to `value` only when the response has no such header, so a
+/// value the handler chose stands.
+fn fill_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+    if !headers
+        .iter()
+        .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+    {
+        headers.push((name.to_string(), value.to_string()));
     }
 }
 
@@ -659,7 +674,7 @@ pub fn apply_with_request(
         }
         middleware_kind::SECURITY_HEADERS => {
             for (name, value) in security_header_set(config) {
-                set_header(&mut parts.headers, name, value);
+                fill_header(&mut parts.headers, name, value);
             }
         }
         middleware_kind::ETAG => {
@@ -676,12 +691,11 @@ pub fn apply_with_request(
             set_header(&mut parts.headers, "Strict-Transport-Security", config);
         }
         middleware_kind::CACHE_CONTROL => set_header(&mut parts.headers, "Cache-Control", config),
-        middleware_kind::COMPRESS_GZIP => {
+        // A body too small to compress goes out the same whatever the client
+        // accepts, so only a larger one varies by `Accept-Encoding`.
+        middleware_kind::COMPRESS_GZIP if parts.body_len >= GZIP_MIN_BYTES => {
             set_header(&mut parts.headers, "Vary", "Accept-Encoding");
-            if accepts_gzip
-                && parts.body.len() >= GZIP_MIN_BYTES
-                && !has_header(&parts.headers, "Content-Encoding")
-            {
+            if accepts_gzip && !has_header(&parts.headers, "Content-Encoding") {
                 if let Ok(encoded) = compress::compress(
                     compress::Format::Gzip,
                     &parts.body,
@@ -837,6 +851,15 @@ pub(crate) unsafe fn wrapped_handler(chain: *const u8) -> (usize, usize) {
     (chain.inner_env as usize, chain.inner_serve_addr as usize)
 }
 
+/// Whether the response transform of middleware `kind` reads the body.
+fn reads_body(kind: i64, accepts_gzip: bool) -> bool {
+    match kind {
+        middleware_kind::TAG | middleware_kind::ETAG | middleware_kind::LOGGER => true,
+        middleware_kind::COMPRESS_GZIP => accepts_gzip,
+        _ => false,
+    }
+}
+
 /// `HandlerFn` for a composed middleware: runs the inner handler then
 /// applies the response transform. Passed to `gos_rt_http_serve` as the
 /// serve fn when the handler is a `GosMiddleware`.
@@ -913,27 +936,48 @@ pub unsafe extern "C-unwind" fn gos_rt_middleware_serve(
         // SAFETY: `resp_ptr` is the inner handler's non-null `Ok` payload (checked above), a live
         // response this call owns.
         let response = unsafe { &mut *resp_ptr };
-        let existing = match &response.body_bytes {
-            Some(b) => b.clone(),
-            None if response.body.as_ptr().is_null() => Vec::new(),
+        // The body's bytes move through the transform rather than being
+        // copied, and a body kept as a string is copied out only for a
+        // transform that reads it.
+        let kept_bytes = response.body_bytes.take();
+        let had_bytes = kept_bytes.is_some();
+        let existing = match kept_bytes {
+            Some(bytes) => bytes,
+            None if !reads_body(m.kind, accepts_gzip) || response.body.as_ptr().is_null() => {
+                Vec::new()
+            }
             // SAFETY: a live response's non-null `body` is the string it owns.
             None => unsafe { crate::c_abi::gos_str_arg_bytes(response.body.as_ptr()) }.to_vec(),
+        };
+        let given = (existing.as_ptr(), existing.len());
+        let body_len = if had_bytes || !existing.is_empty() || response.body.as_ptr().is_null() {
+            existing.len()
+        } else {
+            // SAFETY: a live response's non-null `body` is the string it owns.
+            unsafe { crate::c_abi::string::gos_str_arg_len(response.body.as_ptr()) }
         };
         let mut parts = ResponseParts {
             status: response.status,
             body: existing,
+            body_len,
             headers: std::mem::take(&mut response.headers),
         };
         apply_with_request(m.kind, m.config(), &mut parts, accepts_gzip);
         response.status = parts.status;
         response.headers = parts.headers;
-        let replaced = std::mem::replace(
-            &mut response.body,
-            SyncRawPtr::new(crate::c_abi::http_client::body_text(&parts.body)),
-        );
-        // SAFETY: `replaced` is null or the body string the response owned.
-        unsafe { crate::c_abi::string::gos_rt_str_free(replaced.as_ptr()) };
-        response.body_bytes = Some(parts.body);
+        // A transform that changes the body gives it a new vector; one that
+        // leaves it alone leaves the response's body as it was.
+        if (parts.body.as_ptr(), parts.body.len()) != given {
+            let replaced = std::mem::replace(
+                &mut response.body,
+                SyncRawPtr::new(crate::c_abi::http_client::body_text(&parts.body)),
+            );
+            // SAFETY: `replaced` is null or the body string the response owned.
+            unsafe { crate::c_abi::string::gos_rt_str_free(replaced.as_ptr()) };
+            response.body_bytes = Some(parts.body);
+        } else if had_bytes {
+            response.body_bytes = Some(parts.body);
+        }
         inner_result
     })
 }

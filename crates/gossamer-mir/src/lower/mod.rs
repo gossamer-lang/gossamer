@@ -838,6 +838,7 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
         let params_lent = carrier_abi.reached_by_address(body);
         copy_stored_containers(body, tcx, params_lent);
         copy_values_into_holders(body, tcx, params_lent);
+        hand_over_dying_payload_clones(body);
         borrow_lent_payload_reads(body, tcx);
         copy_returned_lent_tables(body, tcx, &user_fn_names);
         rewrite_str_concat_consuming(body);
@@ -983,6 +984,7 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
             crate::opt::elide_null_rc_accounting(body);
             crate::opt::elide_redundant_rc_pairs(body, tcx);
             crate::opt::elide_borrowed_holder_rc(body, tcx, &callees);
+            crate::opt::elide_lent_parameter_fields(body, tcx);
             if observes_releases(body, tcx) {
                 return;
             }

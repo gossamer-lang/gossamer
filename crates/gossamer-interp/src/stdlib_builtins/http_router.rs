@@ -484,41 +484,10 @@ pub(crate) fn builtin_router_lookup(args: &[Value]) -> RuntimeResult<Value> {
 }
 
 /// Match `path` against a route `pattern`, collecting `{name}` and
-/// `{name...}` captures. `Some(params)` on a match (empty for a fully
-/// literal pattern), `None` otherwise. Mirrors the compiled tier's
-/// `route_segments_match` in `runtime::c_abi::http_bridges` so route
-/// selection and captures agree bit-for-bit across tiers.
+/// `{name...}` captures: the compiled tier's matcher, so route selection
+/// and captures agree across tiers.
 pub(crate) fn pattern_captures(pattern: &str, path: &str) -> Option<Vec<(String, String)>> {
-    let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let mut params: Vec<(String, String)> = Vec::new();
-    let mut i = 0;
-    let mut j = 0;
-    while i < pat_segs.len() {
-        let p = pat_segs[i];
-        if p.starts_with('{') && p.ends_with("...}") {
-            params.push((p[1..p.len() - 4].to_string(), path_segs[j..].join("/")));
-            return Some(params);
-        } else if p.starts_with('{') && p.ends_with('}') {
-            if j >= path_segs.len() {
-                return None;
-            }
-            params.push((p[1..p.len() - 1].to_string(), path_segs[j].to_string()));
-            i += 1;
-            j += 1;
-        } else {
-            if j >= path_segs.len() || path_segs[j] != p {
-                return None;
-            }
-            i += 1;
-            j += 1;
-        }
-    }
-    if j == path_segs.len() {
-        Some(params)
-    } else {
-        None
-    }
+    gossamer_runtime::c_abi::http_bridges::route_captures(pattern, path)
 }
 
 pub(crate) fn pattern_matches(pattern: &str, path: &str) -> bool {

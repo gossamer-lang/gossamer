@@ -9,7 +9,7 @@ use std::hash::Hash;
 use hashbrown::hash_map::EntryRef;
 use rustc_hash::FxBuildHasher;
 
-use super::map::journal::{self, JournalValue};
+use super::map::journal::{self, JournalKey, JournalValue};
 use super::map::{ByteKey, ByteKeyRef, KeyOrder, skey_order_cmp};
 use super::slot_key::UserCmp;
 use crate::ordered::{Cursor, Iter as TreeIter, OrderedTree};
@@ -180,7 +180,7 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
     #[inline]
     fn note<Q>(&self, key: &Q)
     where
-        K: Borrow<Q> + 'static,
+        K: Borrow<Q> + JournalKey,
         Q: Hash + Eq + TableKey + ?Sized,
         V: JournalValue,
     {
@@ -198,7 +198,7 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
     #[inline]
     fn note_owned(&self, key: &K)
     where
-        K: 'static,
+        K: JournalKey,
         V: JournalValue,
     {
         if !journal::active() {
@@ -215,7 +215,7 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
     #[inline]
     pub(crate) fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
     where
-        K: Borrow<Q> + 'static,
+        K: Borrow<Q> + JournalKey,
         Q: Hash + Eq + TableKey + ?Sized,
         V: JournalValue,
     {
@@ -246,7 +246,7 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
     #[inline]
     pub(crate) fn insert(&mut self, key: K, val: V) -> Option<V>
     where
-        K: 'static,
+        K: JournalKey,
         V: JournalValue,
     {
         self.note_owned(&key);
@@ -262,7 +262,7 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
     #[inline]
     pub(crate) fn remove<Q>(&mut self, key: &Q) -> Option<V>
     where
-        K: Borrow<Q> + 'static,
+        K: Borrow<Q> + JournalKey,
         Q: Hash + Eq + TableKey + ?Sized,
         V: JournalValue,
     {
@@ -272,7 +272,7 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
     #[inline]
     pub(crate) fn remove_entry<Q>(&mut self, key: &Q) -> Option<(K, V)>
     where
-        K: Borrow<Q> + 'static,
+        K: Borrow<Q> + JournalKey,
         Q: Hash + Eq + TableKey + ?Sized,
         V: JournalValue,
     {
@@ -289,7 +289,7 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
     /// The value under `key`, inserting `make()` first when there is none.
     pub(crate) fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &mut V
     where
-        K: 'static,
+        K: JournalKey,
         V: JournalValue,
     {
         self.note_owned(&key);
@@ -317,21 +317,26 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
         make: impl FnOnce() -> V,
     ) -> &mut V
     where
-        K: Borrow<Q> + 'static,
+        K: Borrow<Q> + JournalKey,
         Q: Hash + Eq + TableKey + ?Sized,
         V: JournalValue,
     {
+        let address = std::ptr::from_ref(&*self) as usize;
         if journal::active()
-            && let Self::Hash(h) = &*self
+            && let Self::Hash(h) = self
         {
             // One lookup finds the entry to record or shows the key is new.
-            if let Some((k, v)) = h.get_key_value(key) {
-                journal::record(&*self, k, Some(v));
-            } else {
-                let owned = own();
-                self.note_owned(&owned);
-                return self.get_or_insert_with(owned, make);
-            }
+            return match h.entry_ref(key) {
+                EntryRef::Occupied(entry) => {
+                    journal::record_at(address, entry.key(), Some(entry.get()));
+                    entry.into_mut()
+                }
+                EntryRef::Vacant(entry) => {
+                    let owned = own();
+                    journal::record_at::<K, V>(address, &owned, None);
+                    entry.insert_with_key(owned, make())
+                }
+            };
         }
         match self {
             Self::Hash(h) => match h.entry_ref(key) {
@@ -417,7 +422,7 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
     /// Every entry with its value writable, in no particular order.
     pub(crate) fn iter_mut(&mut self) -> Box<dyn Iterator<Item = (&K, &mut V)> + '_>
     where
-        K: 'static,
+        K: JournalKey,
         V: JournalValue,
     {
         if journal::active()
@@ -435,7 +440,7 @@ impl<K: Hash + Eq + Clone + TableKey, V> Table<K, V> {
 
     pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut V>
     where
-        K: 'static,
+        K: JournalKey,
         V: JournalValue,
     {
         self.iter_mut().map(|(_, v)| v)

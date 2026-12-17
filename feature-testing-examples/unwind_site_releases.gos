@@ -1,0 +1,46 @@
+use std::runtime
+
+struct Box2 {
+    name: String
+    items: Vec<String>
+}
+
+impl Drop for Box2 {
+    fn drop(&mut self) {
+        println(f"drop {self.name} with {self.items.len()}")
+    }
+}
+
+fn risky(n: i64, tag: String) -> String {
+    let a = f"{tag}-a"
+    let mut xs = #[a, f"{tag}-b"]
+    let guard = Box2 { name: tag, items: xs }
+    if n == 3 {
+        panic(f"boom at {n}")
+    }
+    xs.push(f"{tag}-c")
+    let b = f"{xs.len()}"
+    if n == 5 {
+        panic("late boom")
+    }
+    f"{a}{b}{guard.name}"
+}
+
+fn run(n: i64) -> Result<String, String> {
+    let mut out = Err("none")
+    let _ = cohort(policy: Policy::CollectAll) {
+        let h = spawn(|| risky(n, f"t{n}"))
+        out = h.join()
+    }
+    out
+}
+
+fn main() {
+    for n in 0..7 {
+        match run(n) {
+            Ok(s) => println(f"ok {s}")
+            Err(e) => println(f"err {e}")
+        }
+    }
+    runtime::collect_cycles()
+}

@@ -175,6 +175,18 @@ impl ScopeStack {
         self.layers.push(scope);
     }
 
+    /// Takes every layer above the module-level one, leaving that one alone.
+    pub(crate) fn take_inner(&mut self) -> Vec<Scope> {
+        self.layers.split_off(1)
+    }
+
+    /// Puts back the layers [`Self::take_inner`] took, dropping any pushed
+    /// since.
+    pub(crate) fn restore_inner(&mut self, inner: Vec<Scope>) {
+        self.layers.truncate(1);
+        self.layers.extend(inner);
+    }
+
     /// Pops the top scope. Panics in debug builds if the stack is empty
     /// (callers must balance push/pop).
     pub(crate) fn pop(&mut self) {

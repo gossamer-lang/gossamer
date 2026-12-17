@@ -1,0 +1,82 @@
+// A generic handler wrapping another - `Guard<H: http::Handler>` - serves on
+// every tier, whether the handler it wraps answers a `Result` or a bare
+// `Response`, and so does a guard holding a `middleware::Chain` in a field.
+// Binds port 0; self-terminating.
+
+use std::{errors, http, http::middleware, time}
+
+struct Guard<H> {
+    inner: H
+}
+
+impl<H: http::Handler> http::Handler for Guard<H> {
+    fn serve(&self, r: http::Request) -> Result<http::Response, errors::Error> {
+        let resp = self.inner.serve(r)?
+        Ok(resp.with_header("X-Guard", "1"))
+    }
+}
+
+struct Fallible {}
+
+impl http::Handler for Fallible {
+    fn serve(&self, _r: http::Request) -> Result<http::Response, errors::Error> {
+        Ok(http::Response::text(200, "fallible"))
+    }
+}
+
+struct Plain {}
+
+impl http::Handler for Plain {
+    fn serve(&self, _r: http::Request) -> http::Response {
+        http::Response::text(200, "plain")
+    }
+}
+
+struct Stack {
+    chain: middleware::Chain
+}
+
+impl http::Handler for Stack {
+    fn serve(&self, r: http::Request) -> Result<http::Response, errors::Error> {
+        Ok(self.chain.serve(r))
+    }
+}
+
+fn hello(_r: http::Request) -> Result<http::Response, errors::Error> {
+    Ok(http::Response::text(200, "chained"))
+}
+
+fn fetch(addr: String) -> Result<String, errors::Error> {
+    let r = http::get(f"http://{addr}/", #[])?
+    let guard = r.headers.iter().any(|(k, _)| k == "x-guard")
+    let framed = r.headers.iter().any(|(k, _)| k == "x-frame-options")
+    Ok(f"{r.status} {r.body} guard={guard} framed={framed}")
+}
+
+fn main() -> Result<(), errors::Error> {
+    let a = http::Server::new()
+    a.listen("127.0.0.1:0")?
+    let b = http::Server::new()
+    b.listen("127.0.0.1:0")?
+    let c = http::Server::new()
+    c.listen("127.0.0.1:0")?
+    let addr_a, addr_b, addr_c = a.addr(), b.addr(), c.addr()
+    spawn(|| run_fallible(a, Guard { inner: Fallible {} }))
+    spawn(|| run_plain(b, Guard { inner: Plain {} }))
+    let stack = Stack { chain: middleware::security_headers(hello, middleware::SecurityHeaders::strict()) }
+    spawn(|| run_stack(c, stack))
+    time::sleep(300)
+    println(fetch(addr_a)?)
+    println(fetch(addr_b)?)
+    println(fetch(addr_c)?)
+    let _ = a.shutdown(1000)
+    let _ = b.shutdown(1000)
+    let _ = c.shutdown(1000)
+    Ok(())
+}
+
+fn run_fallible(s: http::Server, app: Guard<Fallible>) { let _ = s.serve(app) }
+
+fn run_plain(s: http::Server, app: Guard<Plain>) { let _ = s.serve(app) }
+
+fn run_stack(s: http::Server, app: Stack) { let _ = s.serve(app) }

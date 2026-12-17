@@ -1,0 +1,22 @@
+// A comptime region reads a const whose own initializer calls a
+// `comptime fn`, in a block and in another `comptime fn`, on every tier.
+
+comptime fn seed() -> i64 {
+    7
+}
+
+const SEED: i64 = seed()
+
+const NEXT: i64 = comptime { SEED + 1 }
+
+comptime fn doubled() -> i64 {
+    SEED * 2 + NEXT
+}
+
+const LABEL: String = comptime { f"seed-{SEED}" }
+
+const OUT: i64 = doubled()
+
+fn main() {
+    println(f"{SEED} {NEXT} {OUT} {LABEL}")
+}
