@@ -206,6 +206,11 @@ pub(crate) fn numeric_kind(tcx: &TyCtxt, ty: Ty) -> NumericKind {
 /// count as 1. When the shape isn't statically determinable
 /// (an inference variable, an unknown `Adt` def) we return
 /// `None` so the caller can fall back to scalar handling.
+///
+/// A sentinel stdlib struct backed by a runtime heap struct
+/// (`http::Response`, `http::ResponseStream`) also answers `None`:
+/// its value is the raw pointer the runtime accessors take, so
+/// callers pick the heap-pointer path.
 pub(crate) fn slot_count(tcx: &TyCtxt, ty: Ty) -> Option<u32> {
     match tcx.kind(ty)? {
         TyKind::Unit => Some(0),
@@ -268,23 +273,7 @@ pub(crate) fn slot_count(tcx: &TyCtxt, ty: Ty) -> Option<u32> {
             if def.local == u32::MAX || def.local == u32::MAX - 1 || tcx.is_inline_enum_ty(ty) {
                 return Some(2);
             }
-            // `http::Response` is the only sentinel stdlib struct
-            // backed by a `repr(Rust)` runtime struct (`GosHttpResponse`)
-            // rather than an inline-flat heap blob. Its accessors
-            // (`gos_rt_http_response_*`) take `*const GosHttpResponse`
-            // and read fields at Rust-decided offsets, so the local
-            // must round-trip the raw pointer instead of memcpy'ing
-            // an inline view (which would truncate / clobber given
-            // the field reordering Rust applies). Reporting `None`
-            // here picks the heap-pointer code path in
-            // `lower_call_arg` and the assignment-of-Ok-payload sites.
-            //
-            // The sibling sentinel ResponseStream @ u32::MAX-4 IS an
-            // inline heap blob the runtime allocates with raw `*mut i64`
-            // sized for the declared field count - their fields are
-            // read by `Field(idx)` projection, so the existing
-            // inline slot_count path is correct.
-            if def.local == u32::MAX - 5 {
+            if def.local == u32::MAX - 5 || def.local == u32::MAX - 4 {
                 return None;
             }
             // `struct_field_tys` returning `None` is the
