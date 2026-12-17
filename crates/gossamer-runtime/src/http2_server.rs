@@ -266,7 +266,12 @@ async fn serve_one_stream(
         }
         body.extend_from_slice(&chunk);
     }
-    let mut gos_req = GosHttpRequest::for_h2(method, path_and_query, headers, body);
+    let gos_req = crate::c_abi::http_client::HeldRequest::new(GosHttpRequest::for_h2(
+        method,
+        path_and_query,
+        headers,
+        body,
+    ));
 
     let (status, response_headers, response_body) = if fn_addr == 0 {
         (200u16, Vec::new(), b"ok".to_vec())
@@ -287,7 +292,7 @@ async fn serve_one_stream(
         let handler: HandlerFn =
             unsafe { std::mem::transmute(crate::c_abi::code_address(fn_addr)) };
         let env_ptr = env_addr as *mut u8;
-        let req_ptr: *mut GosHttpRequest = &raw mut gos_req;
+        let req_ptr: *mut GosHttpRequest = gos_req.as_ptr();
         // SAFETY: env_ptr and req_ptr are valid for the duration of
         // this call frame; the handler is required to either
         // consume them inline or copy.

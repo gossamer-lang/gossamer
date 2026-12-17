@@ -282,12 +282,18 @@ pub fn open_request_context_at(deadline: Option<Instant>) -> CtxHandle {
 /// Cancels a request's context, stops tracking it, and gives back the share
 /// [`open_request_context`] handed out.
 pub fn close_request_context(handle: CtxHandle) {
-    // SAFETY: the caller passes the handle it opened and still holds.
+    retire_request_context(handle);
+    release_handle(handle);
+}
+
+/// Cancels the request context `handle` names and takes it out of the live
+/// requests, for a request that has ended. The caller keeps its share.
+pub fn retire_request_context(handle: CtxHandle) {
+    // SAFETY: the caller passes a handle it opened and still holds.
     if let Some(node) = unsafe { node_of(handle) } {
         LIVE_REQUESTS.lock().remove(&node.id);
         cancel_node(&node);
     }
-    release_handle(handle);
 }
 
 /// Cancels the context `handle` names. The caller keeps its share.

@@ -1,0 +1,35 @@
+// A router's path parameters arrive decoded, as Go's `PathValue` gives them:
+// `/company/caf%C3%A9` names `café`, and an encoded `/` stays inside its
+// segment. A literal segment matches its decoded form. Same on every tier.
+// Binds port 0; self-terminating.
+
+use std::{errors, http, http::router, time}
+
+fn company(r: http::Request) -> Result<http::Response, errors::Error> {
+    Ok(http::Response::text(200, f"company={r.path_value("name")}"))
+}
+
+fn files(r: http::Request) -> Result<http::Response, errors::Error> {
+    Ok(http::Response::text(200, f"rest={r.path_value("rest")}"))
+}
+
+fn main() -> Result<(), errors::Error> {
+    let s = http::Server::new()
+    s.listen("127.0.0.1:0")?
+    let addr = s.addr()
+    spawn(|| run(s))
+    time::sleep(300)
+    for path in #["/company/caf%C3%A9", "/company/a%2Fb", "/compan%79/plain", "/files/x%20y/z"] {
+        let r = http::get(f"http://{addr}{path}", #[])?
+        println(f"{r.status} {r.body}")
+    }
+    let _ = s.shutdown(1000)
+    Ok(())
+}
+
+fn run(s: http::Server) {
+    let app = router::Router::new()
+        .get("/company/{name}", company)
+        .get("/files/{rest...}", files)
+    let _ = s.serve(app)
+}

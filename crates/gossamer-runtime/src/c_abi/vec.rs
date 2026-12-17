@@ -292,10 +292,28 @@ impl SideWord {
         (word.addr() & SIDE_OWNER_TAG != 0).then(|| unsafe { Self::owner_at(word) })
     }
 
+    /// [`Self::set_layout`] where the caller has the header to itself, so
+    /// no other thread can install an owner meanwhile.
+    pub(crate) fn set_layout_mut(&mut self, layout: *const i64) {
+        let word = *self.0.get_mut();
+        if word.addr() & SIDE_OWNER_TAG != 0 {
+            // SAFETY: `word` is this live header's tagged side word.
+            let owner = unsafe { Self::owner_at(word) };
+            owner
+                .layout
+                .store(layout.cast_mut(), std::sync::atomic::Ordering::Release);
+            return;
+        }
+        *self.0.get_mut() = layout.cast_mut().cast();
+    }
+
     /// Names `layout` as the vector's static element layout.
     pub(crate) fn set_layout(&self, layout: *const i64) {
         let layout = layout.cast_mut();
         let mut word = self.0.load(std::sync::atomic::Ordering::Acquire);
+        if word == layout.cast() {
+            return;
+        }
         loop {
             if word.addr() & SIDE_OWNER_TAG != 0 {
                 // SAFETY: `word` is this live header's tagged side word.
@@ -2283,11 +2301,10 @@ pub unsafe extern "C" fn gos_rt_vec_retain(v: *mut GosVec) {
     });
 }
 
-/// Marks every reference-counted value reachable from a Vec as shared before
-/// the Vec is published to another goroutine. Vec headers already use an
-/// atomic count, but String and RC-node elements must switch their own headers
-/// to atomic mode as well. Nested Vecs and aggregate-owned element slots are
-/// walked recursively.
+/// Marks a Vec and every counted value reachable from it as shared before
+/// the Vec is published to another goroutine: its header and its String and
+/// node elements switch to atomic counting. Nested Vecs and aggregate-owned
+/// element slots are walked recursively.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_vec_mark_shared(v: *mut GosVec) {
     ffi_entry!({
@@ -2296,6 +2313,9 @@ pub unsafe extern "C" fn gos_rt_vec_mark_shared(v: *mut GosVec) {
         }
         // SAFETY: `v` is a handle from compiled code, checked non-null above and live for the whole call.
         let vec = unsafe { &*v };
+        if !vec_is_region(vec) {
+            vec_mark_header_shared(vec);
+        }
         if vec.ptr.is_null() || vec.len <= 0 {
             return;
         }
@@ -2424,10 +2444,6 @@ pub(crate) fn rc_trace_enabled() -> bool {
 /// Bump a non-region `GosVec`'s strong count by one (the header-RC
 /// counterpart of `gos_rt_str_retain` for nested-vec children).
 pub(crate) unsafe fn vec_retain_header(v: *mut GosVec) {
-    // A count at `u16::MAX` stays there: `saturating_add` keeps it, and
-    // `vec_release_count` never takes it down, so a header with more holders
-    // than the count holds outlives them all rather than being freed under
-    // one of them.
     if v.is_null() {
         return;
     }
@@ -2439,27 +2455,26 @@ pub(crate) unsafe fn vec_retain_header(v: *mut GosVec) {
     if vec_is_region(vec) {
         return;
     }
-    // Headers from constructors that never wrote a count read 0; in that
-    // case a simple +1 would bring it to 1, and the next release would
-    // reclaim a still-live header. Use a CAS loop to atomically jump from
-    // 0 to 2 (treating 0 as the same as 1), while a normal retain is +1.
+    // A header that constructors never counted reads 0 and is treated as
+    // held once, so a retain takes it to 2. A count at its ceiling stays
+    // there ([`vec_release_count`]).
     let atomic = vec_rc_atomic(vec);
-    let mut current = atomic.load(std::sync::atomic::Ordering::Relaxed);
-    loop {
-        if current == u16::MAX {
-            return;
-        }
-        let next = current.max(1).saturating_add(1);
-        match atomic.compare_exchange_weak(
-            current,
-            next,
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-        ) {
-            Ok(_) => break,
-            Err(actual) => current = actual,
-        }
+    let current = atomic.load(std::sync::atomic::Ordering::Relaxed);
+    if current & VEC_RC_COUNT == VEC_RC_COUNT {
+        return;
     }
+    let next = |word: u16| (word & VEC_RC_THREADS) | ((word & VEC_RC_COUNT).max(1) + 1);
+    if current & VEC_RC_THREADS == 0 {
+        // Only the thread that holds a header nothing has marked shared
+        // counts it, so a plain store cannot lose another holder's update.
+        atomic.store(next(current), std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    let _ = atomic.fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |word| (word & VEC_RC_COUNT != VEC_RC_COUNT).then(|| next(word)),
+    );
 }
 
 /// Propagates ownership-bearing element kinds from `src` to `out`
@@ -3393,7 +3408,7 @@ pub(crate) unsafe fn vec_own_slot_layout(v: *mut GosVec, layout: *const i64) {
     }
     vec.elem_kind = vec_elem_kind::AGGR_OWNED;
     vec_move_to_buffer(vec);
-    vec.side.set_layout(layout);
+    vec.side.set_layout_mut(layout);
 }
 
 /// Release the guarded children of every element of an
@@ -3917,43 +3932,70 @@ pub fn vec_rc_atomic(v: &GosVec) -> &std::sync::atomic::AtomicU16 {
 }
 
 /// Takes one share off `v`'s count and answers the count it had, or `None`
-/// when the count is saturated at `u16::MAX`: a header more holders retained
-/// than the count can hold is never reclaimed, since the count no longer says
-/// how many remain. Answers 0, leaving the count at 0, for a header released
-/// once too often. The decrement is `Release`, as an `Arc` drop's is.
+/// when the count is at its ceiling: a header more holders retained than the
+/// count can hold, or one pinned, is never reclaimed, since the count no
+/// longer says how many remain. Answers 0, leaving the count at 0, for a
+/// header released once too often. A header marked shared between threads
+/// is counted down with a `Release` read-modify-write, as an `Arc` drop is;
+/// any other only its own thread counts, with plain loads and stores.
 pub fn vec_release_count(v: &GosVec) -> Option<u16> {
     let atomic = vec_rc_atomic(v);
-    let mut current = atomic.load(std::sync::atomic::Ordering::Relaxed);
-    loop {
-        if current == u16::MAX {
-            return None;
-        }
-        if current == 0 {
-            return Some(0);
-        }
-        match atomic.compare_exchange_weak(
-            current,
-            current - 1,
-            std::sync::atomic::Ordering::Release,
+    let current = atomic.load(std::sync::atomic::Ordering::Relaxed);
+    let count = current & VEC_RC_COUNT;
+    if count == VEC_RC_COUNT {
+        return None;
+    }
+    if count == 0 {
+        return Some(0);
+    }
+    if current & VEC_RC_THREADS == 0 {
+        atomic.store(current - 1, std::sync::atomic::Ordering::Relaxed);
+        return Some(count);
+    }
+    match atomic.fetch_update(
+        std::sync::atomic::Ordering::Release,
+        std::sync::atomic::Ordering::Relaxed,
+        |word| {
+            let count = word & VEC_RC_COUNT;
+            (count != VEC_RC_COUNT && count != 0).then(|| word - 1)
+        },
+    ) {
+        Ok(word) => Some(word & VEC_RC_COUNT),
+        Err(word) if word & VEC_RC_COUNT == 0 => Some(0),
+        Err(_) => None,
+    }
+}
+
+/// The bit of a vector's count word marking a header other threads may count
+/// too, set by [`gos_rt_vec_mark_shared`] before the header is published.
+/// Once set, every count change is an atomic read-modify-write.
+const VEC_RC_THREADS: u16 = 0x8000;
+
+/// The holder count in a vector's count word. At this value it is a ceiling
+/// the count stays at: a pinned header, or one with more holders than the
+/// field holds.
+const VEC_RC_COUNT: u16 = 0x7FFF;
+
+/// Marks the header `vec` as counted from more than one thread. Only the
+/// thread that holds a header nothing has marked yet reaches it, so the bit
+/// is read and set with no other writer in between.
+pub(crate) fn vec_mark_header_shared(vec: &GosVec) {
+    let atomic = vec_rc_atomic(vec);
+    let current = atomic.load(std::sync::atomic::Ordering::Relaxed);
+    if current & VEC_RC_THREADS == 0 {
+        atomic.store(
+            current | VEC_RC_THREADS,
             std::sync::atomic::Ordering::Relaxed,
-        ) {
-            Ok(_) => return Some(current),
-            Err(actual) => current = actual,
-        }
+        );
     }
 }
 
 /// Strong refcount of a non-region Vec, stored in the `rc` atomic field. It
-/// saturates at `u16::MAX`, where it stays ([`vec_release_count`]). Region
+/// saturates at its ceiling, where it stays ([`vec_release_count`]). Region
 /// Vecs ignore it (they are freed wholesale at region pop).
 #[inline]
 pub fn vec_rc(v: &GosVec) -> u16 {
-    vec_rc_atomic(v).load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[inline]
-pub fn vec_set_rc(v: &GosVec, rc: u16) {
-    vec_rc_atomic(v).store(rc, std::sync::atomic::Ordering::Relaxed);
+    vec_rc_atomic(v).load(std::sync::atomic::Ordering::Relaxed) & VEC_RC_COUNT
 }
 
 #[unsafe(no_mangle)]
@@ -5329,7 +5371,7 @@ unsafe fn vec_push_elem(v: *mut GosVec, elem: *const u8, children: PushedChildre
     // when the source dies); the vec's copy must hold its own.
     if vec.elem_kind == vec_elem_kind::AGGR_GUARDED && children != PushedChildren::Taken {
         // SAFETY: `v` is this shim's argument, as `vec_elem_meta` requires (C-ABI contract).
-        let meta = unsafe { vec_elem_meta(v) };
+        let meta = unsafe { vec_elem_meta(std::ptr::from_mut(vec)) };
         if !meta.is_null() {
             // SAFETY: `dst` is the new element, laid out as `meta` describes.
             unsafe { crate::c_abi::rc::gos_rt_aggr_retain_children(dst, meta) };
@@ -5341,7 +5383,9 @@ unsafe fn vec_push_elem(v: *mut GosVec, elem: *const u8, children: PushedChildre
         match children {
             // SAFETY: `v` is live, and `dst` the new element laid out as its slot children
             // describe.
-            PushedChildren::Shared => unsafe { vec_retain_slot_children(v, dst) },
+            PushedChildren::Shared => unsafe {
+                vec_retain_slot_children(std::ptr::from_mut(vec), dst);
+            },
             PushedChildren::Taken => {}
             PushedChildren::Copied => {
                 if let Some(layout) = vec_slot_children(vec) {
@@ -5357,12 +5401,12 @@ unsafe fn vec_push_elem(v: *mut GosVec, elem: *const u8, children: PushedChildre
             SlotVecs::Held
         };
         // SAFETY: `v` is a live region vec, and `dst` its new element.
-        unsafe { hold_slot_children(v, dst, vecs) };
+        unsafe { hold_slot_children(std::ptr::from_mut(vec), dst, vecs) };
         // A region's hold is the copy's own share, so the shares handed over
         // are given back here, unless a guarded copy already kept them.
         if children == PushedChildren::Taken && vec.elem_kind != vec_elem_kind::AGGR_GUARDED {
             // SAFETY: `elem` is the caller's element, laid out as `v`'s slot children describe.
-            unsafe { vec_release_slot_children(v, elem) };
+            unsafe { vec_release_slot_children(std::ptr::from_mut(vec), elem) };
         }
     }
 }

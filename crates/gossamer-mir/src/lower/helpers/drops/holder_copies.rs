@@ -530,6 +530,91 @@ fn dying_element_container(
     (owned && !read_after(body, container, block, stmt)).then_some(container)
 }
 
+/// Hands a vector read out of a dying enum node to the copy a call site makes
+/// of it: `gos_rt_vec_clone(x)` of an `x` the node's payload holds, when
+/// neither the node nor `x` is read again, becomes
+/// `gos_rt_vec_clone_from_dying_node`, which the runtime answers with the
+/// vector itself when the node and the vector are each held alone.
+pub(crate) fn hand_over_dying_payload_clones(body: &mut Body) {
+    let sites: Vec<(usize, Local, Local)> = body
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(bi, block)| match &block.terminator {
+            Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(name)),
+                args,
+                ..
+            } if name == "gos_rt_vec_clone" => match args.as_slice() {
+                [Operand::Copy(value)] if value.projection.is_empty() => {
+                    dying_payload_node(body, value.local, (bi, block.stmts.len()))
+                        .map(|node| (bi, value.local, node))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    for (bi, value, node) in sites {
+        if let Terminator::Call { callee, args, .. } = &mut body.blocks[bi].terminator {
+            *callee = Operand::Const(ConstValue::Str(
+                "gos_rt_vec_clone_from_dying_node".to_string(),
+            ));
+            *args = vec![
+                Operand::Copy(Place::local(value)),
+                Operand::Copy(Place::local(node)),
+            ];
+        }
+    }
+}
+
+/// The enum node `value` was read out of the payload of, directly or through
+/// whole copies, when one call answered that node to this frame and nothing
+/// reads the node or `value` after the store at `site`.
+fn dying_payload_node(body: &Body, value: Local, (block, stmt): (usize, usize)) -> Option<Local> {
+    let mut current = value;
+    let mut node = None;
+    for _ in 0..body.locals.len() {
+        let mut writes = body
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .filter_map(|stmt| match &stmt.kind {
+                StatementKind::Assign { place, rvalue }
+                    if place.local == current
+                        && !matches!(rvalue, Rvalue::Use(Operand::Const(ConstValue::Int(0)))) =>
+                {
+                    Some((place, rvalue))
+                }
+                _ => None,
+            });
+        match (writes.next(), writes.next()) {
+            (Some((place, Rvalue::CallIntrinsic { name, args })), None)
+                if *name == "gos_enum_load" && place.projection.is_empty() =>
+            {
+                if let [Operand::Copy(from), Operand::Const(ConstValue::Int(_))] = args.as_slice()
+                    && from.projection.is_empty()
+                {
+                    node = Some(from.local);
+                }
+                break;
+            }
+            (Some((place, Rvalue::Use(Operand::Copy(src)))), None)
+                if place.projection.is_empty() && src.projection.is_empty() =>
+            {
+                current = src.local;
+            }
+            _ => return None,
+        }
+    }
+    let node = node?;
+    let owned = (node.0 as usize) > body.arity as usize
+        && !body.locals[node.0 as usize].region
+        && fresh_vector(body, node);
+    (owned && !read_after(body, node, block, stmt) && !read_after(body, value, block, stmt))
+        .then_some(node)
+}
+
 /// The vector whose element `local` holds the address of, directly or through
 /// whole copies.
 fn element_container(body: &Body, local: Local) -> Option<Local> {
@@ -936,7 +1021,7 @@ pub(crate) fn copy_values_into_holders(
     // The vector each copied element value was read from, when that vector
     // dies with the store: the copy is then only needed when its storage turns
     // out to be shared, which the runtime checks.
-    let mut dying: std::collections::HashMap<(usize, usize, Local), Local> =
+    let mut dying: std::collections::HashMap<(usize, usize, Local), (Local, &'static str)> =
         std::collections::HashMap::new();
     for (bi, si, site, value, stored_again) in sites {
         let Some(shape) = copy_shape(tcx, body.locals[value.0 as usize].ty)
@@ -947,10 +1032,12 @@ pub(crate) fn copy_values_into_holders(
 
         let ret = matches!(site, StoreSite::Return);
         if stored_again || source_outlives_store(body, tcx, value, (bi, si), ret, params_lent) {
-            if matches!(shape, CopyShape::Vector(_))
-                && let Some(container) = dying_element_container(body, tcx, value, (bi, si))
-            {
-                dying.insert((bi, si, value), container);
+            if matches!(shape, CopyShape::Vector(_)) {
+                if let Some(container) = dying_element_container(body, tcx, value, (bi, si)) {
+                    dying.insert((bi, si, value), (container, "gos_rt_vec_clone_from_dying"));
+                } else if let Some(node) = dying_payload_node(body, value, (bi, si)) {
+                    dying.insert((bi, si, value), (node, "gos_rt_vec_clone_from_dying_node"));
+                }
             }
             copies.push((bi, si, site, value, shape));
         }
@@ -1048,11 +1135,9 @@ pub(crate) fn copy_values_into_holders(
             target: Some(BlockId(u32::try_from(target).expect("block overflow"))),
         };
         match shape {
-            CopyShape::Vector(_) if let Some(container) = dying_container => {
+            CopyShape::Vector(_) if let Some((container, symbol)) = dying_container => {
                 body.blocks[bi].terminator = Terminator::Call {
-                    callee: Operand::Const(ConstValue::Str(
-                        "gos_rt_vec_clone_from_dying".to_string(),
-                    )),
+                    callee: Operand::Const(ConstValue::Str(symbol.to_string())),
                     args: vec![
                         Operand::Copy(Place::local(value)),
                         Operand::Copy(Place::local(container)),

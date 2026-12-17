@@ -1,0 +1,179 @@
+struct Tag {
+    n: i64
+}
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        println(f"drop {self.n}")
+    }
+}
+
+fn hold(stop: i64) -> i64 {
+    let mut total = 0
+    let g0 = Tag { n: 0 }
+    total += g0.n
+    if stop == 0 { panic(f"stop at {stop}") }
+    let g1 = Tag { n: 1 }
+    total += g1.n
+    if stop == 1 { panic(f"stop at {stop}") }
+    let g2 = Tag { n: 2 }
+    total += g2.n
+    let g3 = Tag { n: 3 }
+    total += g3.n
+    let g4 = Tag { n: 4 }
+    total += g4.n
+    let g5 = Tag { n: 5 }
+    total += g5.n
+    let g6 = Tag { n: 6 }
+    total += g6.n
+    let g7 = Tag { n: 7 }
+    total += g7.n
+    let g8 = Tag { n: 8 }
+    total += g8.n
+    let g9 = Tag { n: 9 }
+    total += g9.n
+    let g10 = Tag { n: 10 }
+    total += g10.n
+    let g11 = Tag { n: 11 }
+    total += g11.n
+    let g12 = Tag { n: 12 }
+    total += g12.n
+    let g13 = Tag { n: 13 }
+    total += g13.n
+    let g14 = Tag { n: 14 }
+    total += g14.n
+    let g15 = Tag { n: 15 }
+    total += g15.n
+    let g16 = Tag { n: 16 }
+    total += g16.n
+    let g17 = Tag { n: 17 }
+    total += g17.n
+    let g18 = Tag { n: 18 }
+    total += g18.n
+    let g19 = Tag { n: 19 }
+    total += g19.n
+    let g20 = Tag { n: 20 }
+    total += g20.n
+    let g21 = Tag { n: 21 }
+    total += g21.n
+    let g22 = Tag { n: 22 }
+    total += g22.n
+    let g23 = Tag { n: 23 }
+    total += g23.n
+    let g24 = Tag { n: 24 }
+    total += g24.n
+    let g25 = Tag { n: 25 }
+    total += g25.n
+    let g26 = Tag { n: 26 }
+    total += g26.n
+    let g27 = Tag { n: 27 }
+    total += g27.n
+    let g28 = Tag { n: 28 }
+    total += g28.n
+    let g29 = Tag { n: 29 }
+    total += g29.n
+    let g30 = Tag { n: 30 }
+    total += g30.n
+    let g31 = Tag { n: 31 }
+    total += g31.n
+    let g32 = Tag { n: 32 }
+    total += g32.n
+    let g33 = Tag { n: 33 }
+    total += g33.n
+    let g34 = Tag { n: 34 }
+    total += g34.n
+    let g35 = Tag { n: 35 }
+    total += g35.n
+    let g36 = Tag { n: 36 }
+    total += g36.n
+    let g37 = Tag { n: 37 }
+    total += g37.n
+    let g38 = Tag { n: 38 }
+    total += g38.n
+    let g39 = Tag { n: 39 }
+    total += g39.n
+    let g40 = Tag { n: 40 }
+    total += g40.n
+    let g41 = Tag { n: 41 }
+    total += g41.n
+    let g42 = Tag { n: 42 }
+    total += g42.n
+    let g43 = Tag { n: 43 }
+    total += g43.n
+    let g44 = Tag { n: 44 }
+    total += g44.n
+    let g45 = Tag { n: 45 }
+    total += g45.n
+    let g46 = Tag { n: 46 }
+    total += g46.n
+    let g47 = Tag { n: 47 }
+    total += g47.n
+    let g48 = Tag { n: 48 }
+    total += g48.n
+    let g49 = Tag { n: 49 }
+    total += g49.n
+    let g50 = Tag { n: 50 }
+    total += g50.n
+    let g51 = Tag { n: 51 }
+    total += g51.n
+    let g52 = Tag { n: 52 }
+    total += g52.n
+    let g53 = Tag { n: 53 }
+    total += g53.n
+    let g54 = Tag { n: 54 }
+    total += g54.n
+    let g55 = Tag { n: 55 }
+    total += g55.n
+    let g56 = Tag { n: 56 }
+    total += g56.n
+    let g57 = Tag { n: 57 }
+    total += g57.n
+    let g58 = Tag { n: 58 }
+    total += g58.n
+    let g59 = Tag { n: 59 }
+    total += g59.n
+    let g60 = Tag { n: 60 }
+    total += g60.n
+    let g61 = Tag { n: 61 }
+    total += g61.n
+    let g62 = Tag { n: 62 }
+    total += g62.n
+    if stop == 62 { panic(f"stop at {stop}") }
+    let g63 = Tag { n: 63 }
+    total += g63.n
+    if stop == 63 { panic(f"stop at {stop}") }
+    let g64 = Tag { n: 64 }
+    total += g64.n
+    if stop == 64 { panic(f"stop at {stop}") }
+    let g65 = Tag { n: 65 }
+    total += g65.n
+    if stop == 65 { panic(f"stop at {stop}") }
+    let g66 = Tag { n: 66 }
+    total += g66.n
+    let g67 = Tag { n: 67 }
+    total += g67.n
+    let g68 = Tag { n: 68 }
+    total += g68.n
+    let g69 = Tag { n: 69 }
+    total += g69.n
+    if stop == 69 { panic(f"stop at {stop}") }
+    total
+}
+
+fn run(stop: i64) -> Result<i64, String> {
+    let mut out = Err("none")
+    let _ = cohort(policy: Policy::CollectAll) {
+        let h = spawn(|| hold(stop))
+        out = h.join()
+    }
+    out
+}
+
+fn main() {
+    for stop in #[0, 1, 62, 63, 64, 65, 69, 70] {
+        match run(stop) {
+            Ok(t) => println(f"ok {t}")
+            Err(e) => println(f"err {e}")
+        }
+    }
+}

@@ -234,6 +234,9 @@ fn typed_body_is_known(s: *const c_char) -> bool {
             .0
             .iter()
             .any(|blob| blob[STATIC_BODY_AT..].as_ptr().cast::<c_char>() == s)
+        || HTTP_METHODS
+            .iter()
+            .any(|blob| blob.0[STATIC_BODY_AT..].as_ptr().cast::<c_char>() == s)
 }
 
 // Compiled code's static literals are bodies the runtime cannot enumerate, so
@@ -1998,6 +2001,32 @@ pub(crate) unsafe fn gos_rt_str_mark_shared(s: *const c_char) {
     }
 }
 
+/// A string holding `bytes` that holds `shares` references, counted without
+/// atomics. The count is set before any other holder can see the string.
+pub(crate) fn alloc_counted_cstring(bytes: &[u8], shares: u32) -> *mut c_char {
+    let s = alloc_cstring(bytes);
+    // SAFETY: `s` is null or the live string just allocated.
+    let managed = unsafe { typed_managed_string_owner(s) }.is_some()
+        // SAFETY: a managed string's tag byte precedes its body.
+        && unsafe { *s.cast::<u8>().sub(1) == STR_BUILDER_TAG };
+    if managed {
+        // SAFETY: a managed string's 13-byte header precedes its body and starts with its count
+        // word, which no other holder can reach yet.
+        unsafe {
+            s.cast::<u8>()
+                .sub(13)
+                .cast::<u32>()
+                .write(shares.clamp(1, STR_PINNED_MIN - 1));
+        }
+    } else {
+        for _ in 1..shares {
+            // SAFETY: `s` is null or the live string just allocated.
+            unsafe { gos_rt_str_retain_typed(s) };
+        }
+    }
+    s
+}
+
 /// Sets the shared bit of the managed string `s`. A string already shared is
 /// only read: it is sent again and again, and other threads update its count.
 ///
@@ -2009,10 +2038,11 @@ unsafe fn mark_managed_string_shared(s: *const c_char) {
     let hdr = unsafe { s.cast::<u8>().sub(13) };
     // SAFETY: `hdr` is the allocation-aligned count word, accessed atomically from here on.
     let cell = unsafe { AtomicU32::from_ptr(hdr.cast_mut().cast::<u32>()) };
-    // Only the owning thread writes a string that is not shared yet, so a
-    // clear bit read here stays clear until this thread sets it.
-    if cell.load(Ordering::Relaxed) & STR_SHARED == 0 {
-        cell.fetch_or(STR_SHARED, Ordering::Relaxed);
+    // Only the owning thread reaches a string that is not shared yet, so its
+    // count is read and the bit set with no other writer in between.
+    let count = cell.load(Ordering::Relaxed);
+    if count & STR_SHARED == 0 {
+        cell.store(count | STR_SHARED, Ordering::Relaxed);
     }
 }
 
@@ -2539,6 +2569,43 @@ pub unsafe extern "C" fn gos_rt_vec_clone_from_dying(
                 && !crate::c_abi::vec::vec_is_frame(holder)
                 && !crate::c_abi::vec::vec_is_window(holder)
                 && !crate::c_abi::vec::vec_is_str_view(holder)
+                && !crate::c_abi::rc::in_region_arena(elem.cast());
+            if alone {
+                // SAFETY: `elem` is a live vector (contract), checked non-null above.
+                unsafe { crate::c_abi::vec::gos_rt_vec_retain(elem) };
+                return elem;
+            }
+        }
+        // SAFETY: `elem` is null or live (contract), which the copy accepts.
+        unsafe { gos_rt_vec_clone(elem) }
+    })
+}
+
+/// A vector for a new holder, read out of the payload of an enum node the
+/// caller reads no more: the vector itself, with a share taken, when the node
+/// and the vector are each held alone, otherwise a copy. The node's own share
+/// goes when it is released, so the new holder is then the only one.
+///
+/// # Safety
+///
+/// `node` is null or a live counted node, and `elem` null or a live vector it
+/// holds.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_vec_clone_from_dying_node(
+    elem: *mut GosVec,
+    node: *mut u8,
+) -> *mut GosVec {
+    ffi_entry!({
+        // SAFETY: `node` is null or a live node (contract).
+        if !elem.is_null() && unsafe { crate::c_abi::rc::node_held_alone(node) } {
+            // SAFETY: `elem` is a live vector (contract), checked non-null above.
+            let held = unsafe { &*elem };
+            let alone = crate::c_abi::vec::vec_rc(held) == 1
+                && crate::c_abi::vec::vec_holds_buffer_alone(held)
+                && !crate::c_abi::vec::vec_is_region(held)
+                && !crate::c_abi::vec::vec_is_frame(held)
+                && !crate::c_abi::vec::vec_is_window(held)
+                && !crate::c_abi::vec::vec_is_str_view(held)
                 && !crate::c_abi::rc::in_region_arena(elem.cast());
             if alone {
                 // SAFETY: `elem` is a live vector (contract), checked non-null above.
@@ -4890,6 +4957,77 @@ const fn ascii_string_blobs() -> [[u8; STATIC_CHAR_BLOB]; 128] {
         c += 1;
     }
     blobs
+}
+
+/// The longest word a static word blob holds.
+const STATIC_WORD_MAX: usize = 7;
+
+/// Bytes of one static word blob: the header, the word, its NUL, and the
+/// four-byte footer, rounded up to the eight-byte alignment.
+const STATIC_WORD_BLOB: usize = 48;
+
+/// A short ASCII word laid out as the compiler lays out a string literal.
+#[repr(C, align(8))]
+struct StaticWord([u8; STATIC_WORD_BLOB]);
+
+const fn static_word_blob(word: &[u8]) -> StaticWord {
+    let mut blob = [0u8; STATIC_WORD_BLOB];
+    // The owner record a literal carries: ABI version 1, kind 2,
+    // destructor 3.
+    blob[0] = 1;
+    blob[2] = 2;
+    blob[4] = 3;
+    let cap = (STATIC_BODY_AT as i64 + gossamer_abi::string_layout::CAP_OFFSET) as usize;
+    let len = (STATIC_BODY_AT as i64 + gossamer_abi::string_layout::LEN_OFFSET) as usize;
+    let tag = (STATIC_BODY_AT as i64 + gossamer_abi::string_layout::TAG_OFFSET) as usize;
+    assert!(word.len() <= STATIC_WORD_MAX);
+    blob[cap] = word.len() as u8;
+    blob[len] = word.len() as u8;
+    blob[tag] = STR_STATIC_TAG;
+    let mut i = 0;
+    while i < word.len() {
+        blob[STATIC_BODY_AT + i] = word[i];
+        i += 1;
+    }
+    let index = gossamer_abi::string_layout::INDEX_ASCII.to_le_bytes();
+    let footer = STATIC_BODY_AT + word.len() + 1;
+    blob[footer] = index[0];
+    blob[footer + 1] = index[1];
+    blob[footer + 2] = index[2];
+    blob[footer + 3] = index[3];
+    StaticWord(blob)
+}
+
+/// The request methods a server sees, as static strings: reading a request's
+/// method hands out one of these and allocates nothing.
+static HTTP_METHODS: [StaticWord; 9] = [
+    static_word_blob(b"GET"),
+    static_word_blob(b"POST"),
+    static_word_blob(b"PUT"),
+    static_word_blob(b"DELETE"),
+    static_word_blob(b"PATCH"),
+    static_word_blob(b"HEAD"),
+    static_word_blob(b"OPTIONS"),
+    static_word_blob(b"CONNECT"),
+    static_word_blob(b"TRACE"),
+];
+
+/// The static string holding `word`, when it is one of [`HTTP_METHODS`].
+pub(crate) fn http_method_string(word: &[u8]) -> Option<*mut c_char> {
+    HTTP_METHODS.iter().find_map(|blob| {
+        let len = usize::from(
+            blob.0[(STATIC_BODY_AT as i64 + gossamer_abi::string_layout::LEN_OFFSET) as usize],
+        );
+        (blob.0[STATIC_BODY_AT..STATIC_BODY_AT + len] == *word).then(|| {
+            // A static body is never written: every path that grows or
+            // releases a string copies or skips one, as it does a literal.
+            blob.0
+                .as_ptr()
+                .wrapping_add(STATIC_BODY_AT)
+                .cast::<c_char>()
+                .cast_mut()
+        })
+    })
 }
 
 #[cfg(test)]

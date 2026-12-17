@@ -141,6 +141,11 @@ mod tests {
         for text in samples {
             let expected = text.parse::<f32>().ok();
             let found = parse_f32(text);
+            // A NaN's bits are not specified, so two parses agree when both are NaN.
+            if expected.is_some_and(f32::is_nan) {
+                assert!(found.is_some_and(f32::is_nan), "{text}: {found:?}");
+                continue;
+            }
             assert_eq!(
                 found.map(f32::to_bits),
                 expected.map(f32::to_bits),
@@ -160,7 +165,9 @@ mod tests {
             state ^= state << 17;
             state
         };
-        for _ in 0..200_000 {
+        // Miri checks each path for undefined behaviour; the numeric sweep runs natively.
+        let rounds = if cfg!(miri) { 40 } else { 200_000 };
+        for _ in 0..rounds {
             let bits = u32::try_from(next() >> 33).unwrap_or(0);
             let low = f32::from_bits(bits);
             if !low.is_finite() || low == f32::MAX {

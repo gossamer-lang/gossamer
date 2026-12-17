@@ -185,10 +185,13 @@ jobs:
           - general-0
           - general-1
           - general-2
-          - parity-0-0 parity-4-5
+          - parity-0-0
           - parity-1-1
           - parity-2-2
           - parity-3-3
+          - parity-4-4
+          - parity-5-5
+          - parity-dedicated
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8

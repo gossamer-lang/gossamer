@@ -199,7 +199,13 @@ impl Walk {
                         let meta = meta_of(header_ptr(value));
                         self.bytes += NODE_BYTES;
                         let finalized = !meta.is_null() && rc_kind(*meta) == RC_KIND_FINALIZED;
-                        if finalized || is_armed(header_ptr(value)) {
+                        // A cell whose value can hold nothing with a cleanup
+                        // only frees memory when released, so it does not keep
+                        // its holders from being pinned; its value changes, so
+                        // the walk does not enter it.
+                        let quiet_cell =
+                            finalized && crate::c_abi::mutex_cell::guards_no_cleanup(value);
+                        if (finalized && !quiet_cell) || is_armed(header_ptr(value)) {
                             self.found[at].cleans_up = true;
                         }
                         if !finalized {
@@ -366,8 +372,13 @@ mod tests {
         // SAFETY: the layout describes the two words written below.
         unsafe {
             let holder = gos_rt_rc_alloc(16, VEC_AND_NODE.as_ptr());
-            holder.cast::<*mut u8>().write(vec);
-            holder.add(8).cast::<*mut u8>().write(node);
+            // Payload words hold children as exposed addresses, as compiled
+            // code stores them.
+            holder.cast::<usize>().write(vec.expose_provenance());
+            holder
+                .add(8)
+                .cast::<usize>()
+                .write(node.expose_provenance());
             holder
         }
     }
@@ -521,7 +532,7 @@ mod tests {
                 gos_rt_map_insert_i64_i64(map, key, key * 10);
             }
             let root = gos_rt_rc_alloc(8, MAP_ONLY.as_ptr());
-            root.cast::<*mut u8>().write(map.cast());
+            root.cast::<usize>().write(map.expose_provenance());
             gos_rt_rc_pin(root);
             let shared = &crate::c_abi::SyncRawPtr::new(map);
             std::thread::scope(|threads| {

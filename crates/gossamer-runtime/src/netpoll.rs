@@ -21,7 +21,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -94,8 +94,10 @@ pub(crate) struct Poller {
     /// Deadline, in nanoseconds past [`epoch`], a blocked pass sleeps until,
     /// or 0 while no pass is blocked.
     sleeping_until: AtomicU64,
-    /// Waits currently carrying an I/O deadline; the sweep is skipped at 0.
-    armed_deadlines: AtomicUsize,
+    /// Whether a wait may carry an I/O deadline; the sweep is skipped while
+    /// clear. A wait sets it and the sweep clears it, never counting, so the
+    /// waits of every core never write one line between them.
+    deadlines_armed: AtomicBool,
     /// When the next deadline sweep is due, in nanoseconds past [`epoch`].
     next_sweep: AtomicU64,
     /// The worker index this poller belongs to, or `None` for the one the
@@ -221,7 +223,7 @@ impl Poller {
             descs: Mutex::new(Slab::default()),
             timers: Mutex::new(Timers::default()),
             sleeping_until: AtomicU64::new(0),
-            armed_deadlines: AtomicUsize::new(0),
+            deadlines_armed: AtomicBool::new(false),
             next_sweep: AtomicU64::new(0),
             index,
         })
@@ -304,7 +306,7 @@ impl Poller {
             .heap
             .peek()
             .map_or(u64::MAX, |Reverse(t)| t.at);
-        if self.armed_deadlines.load(Ordering::Acquire) > 0 {
+        if self.deadlines_armed.load(Ordering::Acquire) {
             next_timer.min(self.next_sweep.load(Ordering::Acquire))
         } else {
             next_timer
@@ -325,13 +327,19 @@ impl Poller {
                 }
             }
         }
-        if self.armed_deadlines.load(Ordering::Acquire) == 0
+        if !self.deadlines_armed.load(Ordering::Acquire)
             || now < self.next_sweep.load(Ordering::Acquire)
         {
             return;
         }
         self.next_sweep
             .store(now + SWEEP.as_nanos() as u64, Ordering::Release);
+        // Cleared before the scan, with a fence that pairs with the one in
+        // `arm_deadline`: a deadline set after this scan reads it finds the
+        // flag clear and sets it again.
+        self.deadlines_armed.store(false, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let mut pending = false;
         let descs = self.descs.lock();
         for desc in descs.entries.iter().flatten() {
             for (slot, deadline) in [
@@ -339,18 +347,24 @@ impl Poller {
                 (&desc.write, &desc.write_deadline),
             ] {
                 let at = deadline.load(Ordering::Acquire);
-                if at == 0 || at > now {
+                if at == 0 {
                     continue;
                 }
                 let waiter = slot.load(Ordering::Acquire);
-                if waiter >= WAITER
+                if at <= now
+                    && waiter >= WAITER
                     && slot
                         .compare_exchange(waiter, EMPTY, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                 {
                     woken.push(u32::try_from(waiter - WAITER).unwrap_or(u32::MAX));
+                } else {
+                    pending = true;
                 }
             }
+        }
+        if pending {
+            self.deadlines_armed.store(true, Ordering::Release);
         }
     }
 
@@ -385,10 +399,15 @@ impl Poller {
         }
     }
 
+    /// Makes sure a sweep runs for the deadline the caller just stored.
     fn arm_deadline(&self) {
-        if self.armed_deadlines.fetch_add(1, Ordering::AcqRel) == 0 {
+        // Pairs with the fence in `fire_due`: either the sweep clearing the
+        // flag reads the deadline just stored, or this reads the flag clear.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if !self.deadlines_armed.load(Ordering::Relaxed) {
             self.next_sweep
                 .store(now_nanos() + SWEEP.as_nanos() as u64, Ordering::Release);
+            self.deadlines_armed.store(true, Ordering::Release);
         }
     }
 }
@@ -581,7 +600,6 @@ impl Registration {
         slot.store(EMPTY, Ordering::Release);
         if deadline.is_some() {
             deadline_slot.store(0, Ordering::Release);
-            self.poller.armed_deadlines.fetch_sub(1, Ordering::AcqRel);
         }
         deadline.is_none_or(|at| !crate::platform::is_past(at))
     }

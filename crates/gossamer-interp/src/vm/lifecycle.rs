@@ -770,9 +770,12 @@ impl Vm {
                         // While collecting comptime folds, functions are
                         // not yet loaded (pass C), so an initializer that
                         // calls a non-inlinable function cannot evaluate
-                        // here. Its comptime regions are evaluated in
-                        // pass D regardless, so skip rather than abort.
-                        Err(_) if self.collect_comptime.get() => continue,
+                        // here. It is tried again once they are, so a
+                        // comptime region that reads the const finds it.
+                        Err(_) if self.collect_comptime.get() => {
+                            deferred_initializers.push(item);
+                            continue;
+                        }
                         // Functions load in pass C, so an initializer that
                         // calls one the compiler does not inline evaluates
                         // after it, and readers reach the value by name.
@@ -819,7 +822,10 @@ impl Vm {
                         &mut_statics,
                     ) {
                         Ok(value) => value,
-                        Err(_) if self.collect_comptime.get() => continue,
+                        Err(_) if self.collect_comptime.get() => {
+                            deferred_initializers.push(item);
+                            continue;
+                        }
                         Err(RuntimeError::UnresolvedName(_)) => {
                             deferred_initializers.push(item);
                             continue;
@@ -1008,12 +1014,19 @@ impl Vm {
                         last_err = Some(err);
                         pending.push(item);
                     }
+                    // A comptime fold reads only what compile time can know;
+                    // an initializer that needs the running program is left
+                    // for it, and a region that reads one reports that.
+                    Err(_) if self.collect_comptime.get() => {}
                     Err(err) => return Err(err),
                 }
             }
             if let Some(err) = last_err
                 && pending.len() == round_len
             {
+                if self.collect_comptime.get() {
+                    break;
+                }
                 return Err(err);
             }
             deferred_initializers = pending;

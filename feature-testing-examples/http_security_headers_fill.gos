@@ -1,0 +1,36 @@
+// `middleware::security_headers` fills only the headers a response lacks: a
+// policy the handler set, such as a hash-based CSP, stands. Same on every
+// tier. Binds port 0; self-terminating.
+
+use std::{errors, http, http::middleware, time}
+
+fn page(_r: http::Request) -> Result<http::Response, errors::Error> {
+    Ok(http::Response::text(200, "ok")
+        .with_header("Content-Security-Policy", "default-src 'self'; script-src 'sha256-abc'")
+        .with_header("X-Frame-Options", "SAMEORIGIN"))
+}
+
+fn header(r: http::Response, name: String) -> String {
+    match r.headers.iter().find(|(k, _)| k == name) {
+        Some((_, v)) => v
+        None => "-"
+    }
+}
+
+fn main() -> Result<(), errors::Error> {
+    let s = http::Server::new()
+    s.listen("127.0.0.1:0")?
+    let addr = s.addr()
+    spawn(|| run(s))
+    time::sleep(300)
+    let r = http::get(f"http://{addr}/", #[])?
+    println(header(r, "content-security-policy"))
+    println(header(r, "x-frame-options"))
+    println(header(r, "referrer-policy"))
+    let _ = s.shutdown(1000)
+    Ok(())
+}
+
+fn run(s: http::Server) {
+    let _ = s.serve(middleware::security_headers(page, middleware::SecurityHeaders::strict()))
+}

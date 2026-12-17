@@ -1429,6 +1429,7 @@ mod transform_tests {
         ResponseParts {
             status: 200,
             body: body.as_bytes().to_vec(),
+            body_len: body.len(),
             headers: Vec::new(),
         }
     }

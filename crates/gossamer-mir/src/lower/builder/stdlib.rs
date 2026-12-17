@@ -741,8 +741,7 @@ impl<'a> Builder<'a> {
                     return Some(fn_addr_local);
                 } else {
                     let handler_ty = self.locals[handler_local.0 as usize].ty;
-                    let handler_struct = self.struct_name_of(handler_ty)?;
-                    self.handler_dispatch_symbol(format!("{handler_struct}::{method}"))
+                    self.handler_method_symbol(handler_ty, method)?
                 }
             }
         };
@@ -822,8 +821,7 @@ impl<'a> Builder<'a> {
         let addr_local = self.lower_expr(addr_expr)?;
         let handler_local = self.lower_expr(handler_expr)?;
         let handler_ty = self.locals[handler_local.0 as usize].ty;
-        let handler_struct = self.struct_name_of(handler_ty)?;
-        let serve_fn_name = self.handler_dispatch_symbol(format!("{handler_struct}::serve"));
+        let serve_fn_name = self.handler_serve_symbol(handler_ty)?;
         self.mark_handler_shared(handler_local, span);
         self.pin_handler(handler_local, None, span);
         let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);

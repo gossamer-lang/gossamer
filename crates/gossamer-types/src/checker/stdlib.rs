@@ -2050,7 +2050,7 @@ impl TypeChecker<'_> {
                 vec![Some(self.http_request_ty())]
             }
             ("Notifier", "wait" | "try_wait" | "stop") => vec![],
-            ("http::Response", "with_header") => vec![s, s],
+            ("http::Response", "with_header" | "with_added_header") => vec![s, s],
             ("http::Response", "bytes") => vec![],
             _ => return None,
         })
@@ -2184,7 +2184,7 @@ impl TypeChecker<'_> {
                 _ => None,
             },
             Some("http::Response") => match method {
-                "with_header" => Some(self.http_response_ty()),
+                "with_header" | "with_added_header" => Some(self.http_response_ty()),
                 "bytes" => {
                     let byte = self.tcx.int_ty(IntTy::U8);
                     Some(self.tcx.intern(TyKind::Vec(byte)))

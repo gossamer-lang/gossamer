@@ -476,20 +476,54 @@ pub unsafe extern "C-unwind" fn gos_rt_rwlock_box_write_lock(
     lock: *mut GosRwLock,
 ) -> *mut super::vec::GosVec {
     ffi_entry_passthrough!({
-        if lock.is_null() {
-            return std::ptr::null_mut();
-        }
-        // SAFETY: `lock` is a live handle (caller).
-        let lock = unsafe { &*lock };
-        std::mem::forget(acquire(lock, true));
-        let boxed = boxed_value(lock);
-        // SAFETY: the lock keeps `boxed` alive and is held exclusively.
-        if let Some(map) = unsafe { boxed_map(boxed) } {
-            // SAFETY: the map is the lock's value, and the lock is held.
-            unsafe { super::map::journal::begin(map) };
-        }
-        boxed
+        // SAFETY: as this function's contract states.
+        unsafe { write_lock(lock, true) }
     })
+}
+
+/// [`gos_rt_rwlock_box_write_lock`] for a `with_write` whose only write to a
+/// map of plain values is the last thing it does that can panic: no journal
+/// is kept, since a panic leaves nothing written to undo.
+///
+/// # Safety
+///
+/// As for [`gos_rt_rwlock_box_write_lock`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_rwlock_box_write_lock_write_last(
+    lock: *mut GosRwLock,
+) -> *mut super::vec::GosVec {
+    ffi_entry_passthrough!({
+        // SAFETY: as this function's contract states.
+        unsafe { write_lock(lock, false) }
+    })
+}
+
+/// Takes `lock` exclusively and answers its box, opening a journal for a map
+/// value when `journal`.
+///
+/// # Safety
+///
+/// `lock` is null or a handle `gos_rt_rwlock_box_new` returned.
+unsafe fn write_lock(lock: *mut GosRwLock, journal: bool) -> *mut super::vec::GosVec {
+    if lock.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `lock` is a live handle (caller).
+    let lock = unsafe { &*lock };
+    std::mem::forget(acquire(lock, true));
+    let boxed = boxed_value(lock);
+    // SAFETY: the lock keeps `boxed` alive and is held exclusively.
+    if let Some(map) = unsafe { boxed_map(boxed) } {
+        // SAFETY: the map is the lock's value, and the lock is held.
+        unsafe {
+            if journal {
+                super::map::journal::begin(map);
+            } else {
+                super::map::journal::hold(map);
+            }
+        }
+    }
+    boxed
 }
 
 /// Stores `boxed`, which the lock keeps, and releases the exclusive lock
@@ -528,7 +562,11 @@ pub unsafe extern "C" fn gos_rt_rwlock_box_store_unlock(
                 }
                 _ => false,
             };
-        if !same_map {
+        // Readers share the box itself, which is new.
+        if same_map {
+            // SAFETY: as above.
+            super::vec::vec_mark_header_shared(unsafe { &*boxed });
+        } else {
             // SAFETY: as above.
             unsafe { super::vec::gos_rt_vec_mark_shared(boxed) };
         }

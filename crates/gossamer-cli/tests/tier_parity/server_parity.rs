@@ -390,6 +390,51 @@ fn http_request_context_parity_across_tiers() {
     );
 }
 
+/// `with_added_header` repeats a header, two `Set-Cookie` lines, while
+/// `with_header` replaces, identically on every tier.
+#[test]
+fn http_added_header_parity_across_tiers() {
+    self_terminating_server_parity(
+        "feature-testing-examples/http_added_header.gos",
+        &["status=200 cookies=2", "session=abc; Path=/", "modes=#[\"second\"]"],
+    );
+}
+
+/// A generic guard serves a handler that answers a `Result` and one that
+/// answers a bare `Response`, and a guard holding a `middleware::Chain`
+/// serves through it, identically on every tier.
+#[test]
+fn http_generic_guard_parity_across_tiers() {
+    self_terminating_server_parity(
+        "feature-testing-examples/http_generic_guard.gos",
+        &[
+            "200 fallible guard=true framed=false",
+            "200 plain guard=true framed=false",
+            "200 chained guard=false framed=true",
+        ],
+    );
+}
+
+/// `security_headers` keeps the policy a handler set and fills the rest,
+/// identically on every tier.
+#[test]
+fn http_security_headers_fill_parity_across_tiers() {
+    self_terminating_server_parity(
+        "feature-testing-examples/http_security_headers_fill.gos",
+        &["default-src 'self'; script-src 'sha256-abc'", "SAMEORIGIN", "no-referrer"],
+    );
+}
+
+/// A router hands its handlers decoded path parameters, identically on every
+/// tier.
+#[test]
+fn http_path_params_decoded_parity_across_tiers() {
+    self_terminating_server_parity(
+        "feature-testing-examples/http_path_params_decoded.gos",
+        &["200 company=café", "200 company=a/b", "200 company=plain", "200 rest=x y/z"],
+    );
+}
+
 /// A handler may write its response body as it goes, and the server
 /// frames each write to the client, identically on every tier.
 #[test]
@@ -1077,11 +1122,20 @@ fn probe_once(
 /// One round-robin group of the strict-lowering battery (invoked by the
 /// `llvm_strict_lower_group_N` tests). Builds only (to fresh per-spec
 /// dirs), so groups can run concurrently without the parity lock.
+///
+/// The LLVM parity walk already builds every fixture it compares with
+/// `gos build --release`, where a lowering gap fails the build, so this
+/// battery builds the fixtures that walk leaves out: those whose parity is
+/// skipped and the servers.
 fn strict_lowering_group(group: usize) {
     let specs: Vec<&Spec> = SPECS
         .iter()
         .enumerate()
-        .filter(|&(idx, spec)| idx % PARITY_GROUPS == group && spec.skip_all.is_none())
+        .filter(|&(idx, spec)| {
+            idx % PARITY_GROUPS == group
+                && spec.skip_all.is_none()
+                && (spec.skip_parity.is_some() || spec.server.is_some())
+        })
         .map(|(_, spec)| spec)
         .collect();
     let mut lowering_gaps: Vec<String> = Vec::new();

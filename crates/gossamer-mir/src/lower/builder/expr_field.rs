@@ -1090,13 +1090,14 @@ impl<'a> Builder<'a> {
             self.empty_string_local(string_ty, span)
         };
 
+        let response_ty = self.response_adt_ty();
         let resp = self.emit_rt_call_local(
             "gos_rt_http_response_text_new",
             vec![
                 Operand::Copy(Place::local(status_local)),
                 Operand::Copy(Place::local(body_str_local)),
             ],
-            i64_ty,
+            response_ty,
             span,
         );
         self.local_runtime_kind.insert(resp, "http::Response");
@@ -1259,7 +1260,6 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> Option<Local> {
         use gossamer_types::TyKind;
-        let ptr_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
         let mut fields: HashMap<String, &HirExpr> = HashMap::new();
         for chunk in pairs.chunks_exact(2) {
             let HirExprKind::Literal(HirLiteral::String(field)) = &chunk[0].kind else {
@@ -1304,7 +1304,8 @@ impl<'a> Builder<'a> {
                 let _ = self.lower_expr(expr);
             }
         }
-        let request = self.emit_rt_call_local("gos_rt_http_request_new", args, ptr_ty, span);
+        let request_ty = self.request_adt_ty();
+        let request = self.emit_rt_call_local("gos_rt_http_request_new", args, request_ty, span);
         self.local_runtime_kind.insert(request, "http::Request");
         Some(request)
     }

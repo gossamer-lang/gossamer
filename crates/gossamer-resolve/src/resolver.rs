@@ -146,6 +146,8 @@ struct Resolver {
     /// to the module's own items first, and so two modules may define
     /// the same name without a flat-namespace collision.
     module_scopes: std::collections::HashMap<NodeId, crate::scope::Scope>,
+    /// The item of each inline module, by its `::`-joined path.
+    module_ids: std::collections::HashMap<String, NodeId>,
     /// Chain of enclosing inline modules during item collection.
     collect_mod_stack: Vec<NodeId>,
     /// Every module path this compilation unit declares, joined with
@@ -232,6 +234,7 @@ impl Resolver {
             import_modules: std::collections::HashMap::new(),
             project_alias_modules: std::collections::HashMap::new(),
             module_scopes: std::collections::HashMap::new(),
+            module_ids: std::collections::HashMap::new(),
             collect_mod_stack: Vec::new(),
             local_module_paths: std::collections::HashSet::new(),
             local_item_paths: std::collections::HashSet::new(),
@@ -1638,6 +1641,7 @@ impl Resolver {
         }
         module_path.push(decl.name.name.clone());
         self.module_visibility.insert(module_path.join("::"), vis);
+        self.module_ids.insert(module_path.join("::"), item.id);
         match &decl.body {
             gossamer_ast::ModBody::Inline(inner) => {
                 self.module_scopes
@@ -2220,13 +2224,53 @@ impl Resolver {
 
     fn resolve_impl_item(&mut self, item: &ImplItem) {
         match item {
-            ImplItem::Fn(decl) => self.resolve_fn(decl),
+            ImplItem::Fn(decl) => match decl.attrs.tokens_of(gossamer_ast::TRAIT_DEFAULT_HOME_ATTR)
+            {
+                // A trait's default body names what the trait's own module
+                // sees, wherever the impl that inherits it is written.
+                Some(home) => {
+                    let home: Vec<String> = home
+                        .split("::")
+                        .filter(|segment| !segment.is_empty())
+                        .map(String::from)
+                        .collect();
+                    if home == self.current_module {
+                        self.resolve_fn(decl);
+                    } else {
+                        self.in_module(&home, |resolver| resolver.resolve_fn(decl));
+                    }
+                }
+                None => self.resolve_fn(decl),
+            },
             ImplItem::Type { ty, .. } => self.resolve_type(ty),
             ImplItem::Const { ty, value, .. } => {
                 self.resolve_type(ty);
                 self.resolve_expr(value);
             }
         }
+    }
+
+    /// Runs `f` as if resolving the body of the module at `path`: its own
+    /// items and imports in scope, and none of the module being resolved now.
+    fn in_module(&mut self, path: &[String], f: impl FnOnce(&mut Self)) {
+        let inner = self.scopes.take_inner();
+        let module = std::mem::take(&mut self.current_module);
+        let layers = std::mem::take(&mut self.module_layers);
+        for depth in 1..=path.len() {
+            let scope = self
+                .module_ids
+                .get(&path[..depth].join("::"))
+                .and_then(|id| self.module_scopes.get(id))
+                .cloned()
+                .unwrap_or_default();
+            self.scopes.push_scope(scope);
+            self.module_layers.push(self.scopes.depth() - 1);
+            self.current_module.push(path[depth - 1].clone());
+        }
+        f(self);
+        self.scopes.restore_inner(inner);
+        self.current_module = module;
+        self.module_layers = layers;
     }
 
     fn resolve_type_alias(&mut self, decl: &TypeAliasDecl) {
