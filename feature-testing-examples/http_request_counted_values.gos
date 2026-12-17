@@ -1,0 +1,51 @@
+use std::http
+
+struct Held {
+    request: http::Request
+    label: String
+}
+
+fn build(path: String) -> http::Request {
+    http::Request { method: "GET", path, query: "a=1", headers: #[("x-id", "7")], body: "" }
+}
+
+fn echo(r: http::Request) -> http::Request {
+    r
+}
+
+fn describe(r: http::Request) -> String {
+    f"{r.method} {r.path}?{r.query} id={r.headers.len()} body={r.body}"
+}
+
+fn main() {
+    let first = build("/one")
+    let kept = Held { request: first, label: "kept" }
+    let mut moved = echo(first)
+    moved.path = "/moved"
+    println(describe(first))
+    println(describe(moved))
+    println(f"{kept.label}: {describe(kept.request)}")
+
+    let tagged = first.set_value("user", "ann")
+    println(f"[{tagged.value("user")}] [{first.value("user")}]")
+
+    let mut handles = #[]
+    let _ = cohort {
+        for i in 0..3 {
+            let r = build(f"/worker/{i}")
+            handles.push(spawn(|| describe(r)))
+        }
+        for h in handles {
+            println(h.join().unwrap_or("failed"))
+        }
+    }
+
+    let mut all = #[]
+    for i in 0..4 {
+        all.push(build(f"/list/{i}"))
+    }
+    all[1].path = "/changed"
+    for r in all {
+        println(r.path)
+    }
+}

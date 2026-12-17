@@ -5,7 +5,8 @@
 #                                pass and pack the executables, `gos`, and the
 #                                runtime archives into native-tests.tar.{zst,gz}
 #   native-tests.sh run SUITE    unpack that build and run one shard:
-#                                general-0..2 or parity-A-B
+#                                general-0..2, parity-A-B, or
+#                                parity-dedicated
 #
 # Run from the repository root. The pack keeps workspace-relative paths, and a
 # shard unpacks it into the same checkout path on the same runner image, so the
@@ -342,13 +343,19 @@ run_suite() {
         run_executable gossamer-cli "tier_parity_strict_${group}" \
           "$exe" "llvm_strict_lower_group_${group}"
       done
+      ;;
+    parity-dedicated)
       # The dedicated tests - servers, protocol fixtures, the harness's own
-      # checks - are every test the group walks above leave out.
-      if [ "$last" = 5 ]; then
-        run_executable gossamer-cli tier_parity_dedicated "$exe" \
-          --skip _parity_group_ --skip llvm_strict_lower_group_ \
-          --skip vm_runs_every_example_without_crashing
-      fi
+      # checks - are every test the group walks leave out. They take a
+      # shard of their own, so no group shard carries them on top of its
+      # walks.
+      exe="$(executable_for_target gossamer-cli test tier_parity)" || {
+        echo "::error::missing built executable for gossamer-cli :: tier_parity"
+        return 1
+      }
+      run_executable gossamer-cli tier_parity_dedicated "$exe" \
+        --skip _parity_group_ --skip llvm_strict_lower_group_ \
+        --skip vm_runs_every_example_without_crashing
       ;;
     *)
       echo "::error::unknown native test suite: $suite"

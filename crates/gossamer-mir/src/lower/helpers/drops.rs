@@ -6608,7 +6608,7 @@ fn mints_owned_error(name: &str) -> bool {
 /// Whether `name` answers a fresh counted runtime node - a channel, a join
 /// handle, a context or its done channel, a `std::sync` handle, a byte
 /// builder or buffer, a random generator, file open options, an
-/// `io::MemoryStream`, an `http::Response`, a drop type's box, or a
+/// `io::MemoryStream`, an `http::Response` or `http::Request`, a drop type's box, or a
 /// middleware chain - whose one share the caller holds. An open-options setter answers its receiver with a share of its own.
 fn mints_owned_node(name: &str) -> bool {
     matches!(
@@ -6619,7 +6619,20 @@ fn mints_owned_node(name: &str) -> bool {
             | "gos_rt_http_response_json_new"
             | "gos_rt_http_response_stream_new"
             | "gos_rt_http_response_with_header"
+            | "gos_rt_http_response_with_added_header"
             | "gos_rt_http_response_with_field"
+            | "gos_rt_http_request_new"
+            | "gos_rt_http_request_with_field"
+            | "gos_rt_http_request_header"
+            | "gos_rt_http_request_body"
+            | "gos_rt_http_request_set_value"
+            | "gos_rt_http_client_get"
+            | "gos_rt_http_client_post"
+            | "gos_rt_http_client_put"
+            | "gos_rt_http_client_options"
+            | "gos_rt_http_client_delete"
+            | "gos_rt_http_client_head"
+            | "gos_rt_regex_compile"
             | "gos_rt_io_string_reader"
             | "gos_rt_io_buffer_writer"
             | "gos_rt_io_limit_reader"

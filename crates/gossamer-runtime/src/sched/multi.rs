@@ -164,8 +164,9 @@ pub struct MultiStats {
     pub unparks: u64,
 }
 
+/// One thread slot's share of the scheduler counters.
 #[derive(Default, Debug)]
-struct AtomicStats {
+struct StatShard {
     spawned: AtomicU64,
     finished: AtomicU64,
     steps: AtomicU64,
@@ -176,12 +177,47 @@ struct AtomicStats {
     unparks: AtomicU64,
 }
 
+/// Thread slots the scheduler counters are split across.
+const STAT_SHARDS: usize = 64;
+
+/// The scheduler counters, split by thread so the workers that bump them on
+/// every step and park each write a cache line of their own; a snapshot sums
+/// the shards.
+#[derive(Debug)]
+struct AtomicStats {
+    shards: Box<[crossbeam_utils::CachePadded<StatShard>]>,
+}
+
+impl Default for AtomicStats {
+    fn default() -> Self {
+        Self {
+            shards: (0..STAT_SHARDS)
+                .map(|_| crossbeam_utils::CachePadded::default())
+                .collect(),
+        }
+    }
+}
+
+/// This thread's shard of [`AtomicStats`], chosen the first time it counts.
+fn stat_shard_index() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    SHARD.with(|shard| {
+        if shard.get() == usize::MAX {
+            shard.set(NEXT.fetch_add(1, Ordering::Relaxed) % STAT_SHARDS);
+        }
+        shard.get()
+    })
+}
+
 #[allow(
     clippy::struct_field_names,
     reason = "unit-bearing atomics mirror the public snapshot"
 )]
 #[derive(Default, Debug)]
-struct AtomicParkWaitStats {
+struct ParkWaitShard {
     other_micros: AtomicU64,
     chan_micros: AtomicU64,
     sync_micros: AtomicU64,
@@ -189,42 +225,69 @@ struct AtomicParkWaitStats {
     timer_micros: AtomicU64,
 }
 
+/// Time goroutines spent parked, by reason, split by thread as
+/// [`AtomicStats`] is: every unpark adds to it.
+#[derive(Debug)]
+struct AtomicParkWaitStats {
+    shards: Box<[crossbeam_utils::CachePadded<ParkWaitShard>]>,
+}
+
+impl Default for AtomicParkWaitStats {
+    fn default() -> Self {
+        Self {
+            shards: (0..STAT_SHARDS)
+                .map(|_| crossbeam_utils::CachePadded::default())
+                .collect(),
+        }
+    }
+}
+
 impl AtomicParkWaitStats {
     fn add(&self, reason: ParkReason, elapsed: Duration) {
         let micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+        let shard = &self.shards[stat_shard_index()];
         let target = match reason {
-            ParkReason::Other => &self.other_micros,
-            ParkReason::Chan => &self.chan_micros,
-            ParkReason::Sync => &self.sync_micros,
-            ParkReason::Io => &self.io_micros,
-            ParkReason::Timer => &self.timer_micros,
+            ParkReason::Other => &shard.other_micros,
+            ParkReason::Chan => &shard.chan_micros,
+            ParkReason::Sync => &shard.sync_micros,
+            ParkReason::Io => &shard.io_micros,
+            ParkReason::Timer => &shard.timer_micros,
         };
         target.fetch_add(micros, Ordering::Relaxed);
     }
 
     fn snapshot(&self) -> ParkWaitStats {
-        ParkWaitStats {
-            other_micros: self.other_micros.load(Ordering::Relaxed),
-            chan_micros: self.chan_micros.load(Ordering::Relaxed),
-            sync_micros: self.sync_micros.load(Ordering::Relaxed),
-            io_micros: self.io_micros.load(Ordering::Relaxed),
-            timer_micros: self.timer_micros.load(Ordering::Relaxed),
+        let mut total = ParkWaitStats::default();
+        for shard in &*self.shards {
+            total.other_micros += shard.other_micros.load(Ordering::Relaxed);
+            total.chan_micros += shard.chan_micros.load(Ordering::Relaxed);
+            total.sync_micros += shard.sync_micros.load(Ordering::Relaxed);
+            total.io_micros += shard.io_micros.load(Ordering::Relaxed);
+            total.timer_micros += shard.timer_micros.load(Ordering::Relaxed);
         }
+        total
     }
 }
 
 impl AtomicStats {
+    /// The shard this thread counts in.
+    fn shard(&self) -> &StatShard {
+        &self.shards[stat_shard_index()]
+    }
+
     fn snapshot(&self) -> MultiStats {
-        MultiStats {
-            spawned: self.spawned.load(Ordering::Relaxed),
-            finished: self.finished.load(Ordering::Relaxed),
-            steps: self.steps.load(Ordering::Relaxed),
-            yields: self.yields.load(Ordering::Relaxed),
-            steals: self.steals.load(Ordering::Relaxed),
-            injects: self.injects.load(Ordering::Relaxed),
-            parks: self.parks.load(Ordering::Relaxed),
-            unparks: self.unparks.load(Ordering::Relaxed),
+        let mut total = MultiStats::default();
+        for shard in &*self.shards {
+            total.spawned += shard.spawned.load(Ordering::Relaxed);
+            total.finished += shard.finished.load(Ordering::Relaxed);
+            total.steps += shard.steps.load(Ordering::Relaxed);
+            total.yields += shard.yields.load(Ordering::Relaxed);
+            total.steals += shard.steals.load(Ordering::Relaxed);
+            total.injects += shard.injects.load(Ordering::Relaxed);
+            total.parks += shard.parks.load(Ordering::Relaxed);
+            total.unparks += shard.unparks.load(Ordering::Relaxed);
         }
+        total
     }
 }
 
@@ -678,7 +741,11 @@ impl MultiScheduler {
             self.inner.service_goroutines.fetch_add(1, Ordering::AcqRel);
             Arc::clone(&self.inner.service_goroutines)
         });
-        self.inner.stats.spawned.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .stats
+            .shard()
+            .spawned
+            .fetch_add(1, Ordering::Relaxed);
         // A goroutine never leaves the worker it first runs on, so where it
         // starts is the only balancing it gets: it goes to the live worker
         // with the fewest goroutines of its own. Left to the shared injector,
@@ -920,7 +987,11 @@ impl MultiScheduler {
             },
         );
         drop(shard);
-        self.inner.stats.parks.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .stats
+            .shard()
+            .parks
+            .fetch_add(1, Ordering::Relaxed);
         self.trace_event("park", gid, Some(reason));
     }
 
@@ -1013,7 +1084,11 @@ impl MultiScheduler {
             }
         }
         self.inner.bell.work_queued();
-        self.inner.stats.unparks.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .stats
+            .shard()
+            .unparks
+            .fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -1461,7 +1536,7 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
             }
         }
         let step = task.step();
-        shared.stats.steps.fetch_add(1, Ordering::Relaxed);
+        shared.stats.shard().steps.fetch_add(1, Ordering::Relaxed);
         steps_since_poll += 1;
         if steps_since_poll >= POLL_EVERY_STEPS {
             steps_since_poll = 0;
@@ -1472,7 +1547,7 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
         }
         match step {
             Step::Yield => {
-                shared.stats.yields.fetch_add(1, Ordering::Relaxed);
+                shared.stats.shard().yields.fetch_add(1, Ordering::Relaxed);
                 slot.last_yield_micros
                     .store(now_micros_since_start(), Ordering::Release);
                 // The goroutine may have requested a park via
@@ -1496,7 +1571,7 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                             parked_at: crate::platform::coarse_now(),
                         },
                     );
-                    shared.stats.parks.fetch_add(1, Ordering::Relaxed);
+                    shared.stats.shard().parks.fetch_add(1, Ordering::Relaxed);
                     shared.trace_event("park", gid, Some(reason));
                     // Race-window protection: if `unpark(gid)`
                     // already fired (poller delivery between
@@ -1527,7 +1602,7 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                             // the current-goroutine id, resolves against
                             // whichever thread resumed the stack.
                             deque.push(entry.task);
-                            shared.stats.unparks.fetch_add(1, Ordering::Relaxed);
+                            shared.stats.shard().unparks.fetch_add(1, Ordering::Relaxed);
                         }
                     } else if blocked_on_program {
                         drop(parked);
@@ -1540,7 +1615,11 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                 }
             }
             Step::Done => {
-                shared.stats.finished.fetch_add(1, Ordering::Relaxed);
+                shared
+                    .stats
+                    .shard()
+                    .finished
+                    .fetch_add(1, Ordering::Relaxed);
                 {
                     let _change = crate::sched_global::begin_scheduler_change();
                     shared.live_goroutines.fetch_sub(1, Ordering::AcqRel);
@@ -1784,7 +1863,7 @@ fn release_unstarted(slot: &WorkerSlot, shared: &Shared) {
 /// worker occupies: a worker that retired leaves its sockets and timers
 /// registered there, and their goroutines move to other workers when woken.
 fn drive_vacant_pollers(shared: &Arc<Shared>) {
-    let mut woken = Vec::new();
+    let mut woken = WOKEN.take();
     for (index, poller) in crate::netpoll::worker_poller_indices() {
         let vacant = shared
             .workers
@@ -1796,6 +1875,13 @@ fn drive_vacant_pollers(shared: &Arc<Shared>) {
         }
     }
     crate::netpoll::unpark_all(&mut woken);
+    WOKEN.set(woken);
+}
+
+thread_local! {
+    /// The goroutines a poller pass on this thread found ready, kept between
+    /// passes so a pass that parks the worker allocates nothing.
+    static WOKEN: std::cell::Cell<Vec<u32>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// How a watchdog rest ended.
@@ -1992,7 +2078,7 @@ fn next_task(
     loop {
         match shared.injector.steal_batch_and_pop(deque) {
             Steal::Success(task) => {
-                shared.stats.injects.fetch_add(1, Ordering::Relaxed);
+                shared.stats.shard().injects.fetch_add(1, Ordering::Relaxed);
                 return Some(task);
             }
             Steal::Empty => break,
@@ -2180,7 +2266,7 @@ fn park_worker_in_poller(
     // `parked` was published is found here; work queued after it comes with a
     // signal that ends the pass below.
     if slot.parked.load(Ordering::SeqCst) && !has_work_or_exit(slot, shared, retire_in.is_none()) {
-        let mut woken = Vec::new();
+        let mut woken = WOKEN.take();
         // The pass sleeps until its next timer is due, or a deferred collect
         // when one comes first. A pass another thread holds is waited out on
         // the condition variable instead.
@@ -2194,6 +2280,7 @@ fn park_worker_in_poller(
         slot.parked.store(false, Ordering::SeqCst);
         slot.polling.store(false, Ordering::SeqCst);
         crate::netpoll::unpark_all(&mut woken);
+        WOKEN.set(woken);
         return Park::Waited;
     }
     slot.parked.store(false, Ordering::SeqCst);

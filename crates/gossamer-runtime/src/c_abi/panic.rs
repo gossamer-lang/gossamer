@@ -60,7 +60,7 @@ struct FaultState {
     trace: Option<String>,
     /// The undo journals of the `MutexCell` updates running here, innermost
     /// last.
-    map_journals: Vec<super::map::journal::Journal>,
+    map_journals: super::map::journal::Journals,
 }
 
 /// Runs `f` on the running goroutine's [`FaultState`], creating it first.
@@ -175,11 +175,15 @@ pub(crate) fn has_map_journals() -> bool {
     word != 0 && unsafe { !(*(word as *const FaultState)).map_journals.is_empty() }
 }
 
+/// The running goroutine's local word, made first when it has none: unique
+/// among the goroutines alive.
+pub(crate) fn goroutine_word() -> usize {
+    with_fault_state(|state| std::ptr::from_mut(state) as usize)
+}
+
 /// Runs `f` on the undo journals of the running goroutine's `MutexCell`
 /// updates. `f` runs no Gossamer code.
-pub(crate) fn with_map_journals<R>(
-    f: impl FnOnce(&mut Vec<super::map::journal::Journal>) -> R,
-) -> R {
+pub(crate) fn with_map_journals<R>(f: impl FnOnce(&mut super::map::journal::Journals) -> R) -> R {
     with_fault_state(|state| f(&mut state.map_journals))
 }
 

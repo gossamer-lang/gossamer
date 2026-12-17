@@ -80,7 +80,15 @@ pub type Takeover = Box<dyn FnOnce(Transport) + Send>;
 
 /// The upgrade offer of one connection's request in flight.
 #[derive(Clone, Default)]
-pub struct UpgradeSlot(Arc<Mutex<Option<Takeover>>>);
+pub struct UpgradeSlot(Arc<SlotState>);
+
+#[derive(Default)]
+struct SlotState {
+    offer: Mutex<Option<Takeover>>,
+    /// Set once an offer is stored, so the server's look after every request
+    /// takes no lock when no request upgraded.
+    offered: std::sync::atomic::AtomicBool,
+}
 
 impl UpgradeSlot {
     /// A slot holding no offer.
@@ -92,19 +100,29 @@ impl UpgradeSlot {
     /// Records `takeover` as the request's upgrade, replacing an earlier
     /// offer.
     pub fn offer(&self, takeover: Takeover) {
-        *self.0.lock() = Some(takeover);
+        *self.0.offer.lock() = Some(takeover);
+        self.0
+            .offered
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Removes and answers the offer, if the request made one.
     #[must_use]
     pub fn take(&self) -> Option<Takeover> {
-        self.0.lock().take()
+        if !self.0.offered.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let mut offer = self.0.offer.lock();
+        self.0
+            .offered
+            .store(false, std::sync::atomic::Ordering::Release);
+        offer.take()
     }
 }
 
 impl std::fmt::Debug for UpgradeSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let offered = self.0.lock().is_some();
+        let offered = self.0.offer.lock().is_some();
         f.debug_struct("UpgradeSlot")
             .field("offered", &offered)
             .finish()

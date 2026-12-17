@@ -2,18 +2,17 @@
 
 [![CI](https://github.com/gossamer-lang/gossamer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gossamer-lang/gossamer/actions/workflows/ci.yml)
 
-Gossamer is a general-purpose, statically typed language designed to balance
-execution speed & efficiency, developer velocity & experience, and correctness & stability.
+**A fast, expressive, statically typed language built for correctness, performance, and developer velocity.**
 
-It combines Rust-inspired correctness and expressive types, Go-style concurrency, Swift-like automatic memory management, and Python-like iteration speed — with optimized native compilation when you're ready to ship.
+Rust-inspired correctness and expressive types. Go-style concurrency. Automatic memory management. Python-like iteration speed.
 
-**Status:** Pre-1.0 - under active development - stabilizing.
+Gossamer combines native compilation, an interactive REPL, and interpreted execution in one language — without sacrificing consistency between them.
 
-[Homepage and docs](https://gossamer-lang.org/)
-  
+[Documentation](https://gossamer-lang.org) · [Try it online](https://gossamer-lang.org/playground/) · [Take the tour](https://gossamer-lang.org/tour/)
+ 
 ## Trustworthy (Stable, Secure, Correct)
 
-* Strong static typing, exhausting pattern matching, Rust like error handling
+* Strong static typing, exhaustive pattern matching, Rust like error handling
 
 * Conservative borrow checking, checked references, automatic deterministic memory management.
 
@@ -115,6 +114,10 @@ PRs, and the LLM policy.
 - [Standard Library](https://gossamer-lang.org/docs/stdlib/)
 - [Supported Platforms](https://gossamer-lang.org/docs/supported_targets/)
 - [Editor Support](https://github.com/gossamer-lang/gossamer-editor-support)
+
+## Status
+
+Pre-1.0 - under active development but stabilizing.
 
 ## License
 

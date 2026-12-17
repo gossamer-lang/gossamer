@@ -12,6 +12,62 @@ impl<'tcx> FnBuilder<'tcx> {
         owner: Option<&Ident>,
         bound_trait: Option<&Ident>,
     ) -> RuntimeResult<Reg> {
+        // `serve` through a type parameter that no declared trait gives the
+        // method is `http::Handler`'s, which answers a `Result` whichever form
+        // the handler wrote; a bare `Response` is packed into `Ok`.
+        if name.name == "serve" && bound_trait.is_none() && self.receiver_is_param(receiver) {
+            let answer = self.compile_method_call_dispatch(receiver, name, args, owner, None)?;
+            return self.call_global_one(crate::builtins::HANDLER_RESULT_BUILTIN, answer);
+        }
+        self.compile_method_call_dispatch(receiver, name, args, owner, bound_trait)
+    }
+
+    /// Whether `receiver`'s checked type, seen through references, is a type
+    /// parameter.
+    fn receiver_is_param(&self, receiver: &HirExpr) -> bool {
+        let mut ty = self.static_ty(receiver);
+        while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(ty) {
+            ty = *inner;
+        }
+        matches!(self.tcx.kind(ty), Some(TyKind::Param { .. }))
+    }
+
+    /// Calls the global `name` with the one argument in `arg`.
+    fn call_global_one(&mut self, name: &str, arg: Reg) -> RuntimeResult<Reg> {
+        let idx = self.global_idx(name);
+        let callee = self.alloc_reg();
+        self.emit(Op::LoadGlobal { dst: callee, idx });
+        let args_start = self.next_reg;
+        self.next_reg = self
+            .next_reg
+            .checked_add(1)
+            .expect("register overflow reserving a call argument");
+        self.ensure_reg_slot(args_start);
+        self.emit(Op::Move {
+            dst: args_start,
+            src: arg,
+        });
+        let dst = self.alloc_reg();
+        let cache_idx = self.alloc_cache_idx();
+        self.emit(Op::Call {
+            dst,
+            callee,
+            args: args_start,
+            argc: 1,
+            cache_idx,
+            may_have_cells: false,
+        });
+        Ok(dst)
+    }
+
+    fn compile_method_call_dispatch(
+        &mut self,
+        receiver: &HirExpr,
+        name: &Ident,
+        args: &[HirExpr],
+        owner: Option<&Ident>,
+        bound_trait: Option<&Ident>,
+    ) -> RuntimeResult<Reg> {
         // `(*r).m(..)` names the place `r` refers to, as `r.m(..)` does: a
         // method reaches through the reference itself, so a write the method
         // makes lands where the reference points.

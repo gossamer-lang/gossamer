@@ -2002,8 +2002,10 @@ pub fn rewrite_serde_generic_calls(sf: &mut SourceFile) {
 
 
 /// The codec symbol of the type a turbofish written in `module` names:
-/// for a single name, the type the module imports or declares under it;
-/// then the path as written; then a bare name only one module declares.
+/// for a single name, the type the module imports or declares under it; for
+/// a path, one through a module the writing module imports or declares under
+/// its first segment; then the path as written; then a bare name only one
+/// module declares.
 pub(crate) fn serde_symbol_for(
     symbols: &std::collections::HashMap<String, String>,
     module: &str,
@@ -2015,9 +2017,14 @@ pub(crate) fn serde_symbol_for(
         .collect();
     let bare = written.last().copied().unwrap_or_default();
     let here = TyId::new(module, bare).path;
-    let local = (written.len() == 1)
-        .then(|| symbols.get(&format!("{IMPORTED}{here}")).or_else(|| symbols.get(&here)))
-        .flatten();
+    let local = match written.as_slice() {
+        [_] => symbols.get(&format!("{IMPORTED}{here}")).or_else(|| symbols.get(&here)),
+        [head, rest @ ..] => symbols
+            .get(&format!("{IMPORTED_MODULE}{}", TyId::new(module, head).path))
+            .and_then(|home| symbols.get(&TyId::new(home, &rest.join("::")).path))
+            .or_else(|| symbols.get(&TyId::new(module, &written.join("::")).path)),
+        [] => None,
+    };
     local
         .or_else(|| symbols.get(&written.join("::")))
         .or_else(|| symbols.get(bare))
@@ -2033,7 +2040,12 @@ fn serde_symbol_index(sf: &SourceFile) -> std::collections::HashMap<String, Stri
 
     let mut by_bare: HashMap<&str, Vec<String>> = HashMap::new();
     let mut out: HashMap<String, String> = HashMap::new();
+    let mut modules: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (module, item) in flatten_items_with_modules(&sf.items) {
+        if let Some(name) = inline_module_name(item) {
+            modules.insert(TyId::new(&module, &name).path);
+            continue;
+        }
         let name = match &item.kind {
             ItemKind::Struct(decl) => &decl.name.name,
             ItemKind::Enum(decl) => &decl.name.name,
@@ -2083,8 +2095,10 @@ fn serde_symbol_index(sf: &SourceFile) -> std::collections::HashMap<String, Stri
     }
     // A `use a::Point` (or `use a::{Point as P}`) makes the imported name
     // stand for that module's type at the turbofishes of the module that
-    // wrote it. Its path resolves from that module outward, which covers
-    // `self`, `super`, and a dependency package's `crate`.
+    // wrote it, and a `use wings::{paginate}` makes `paginate` stand for that
+    // module at the head of a path. Its path resolves from that module
+    // outward, which covers `self`, `super`, and a dependency package's
+    // `crate`.
     let mut imported = Vec::new();
     for decl in &sf.uses {
         let scope = decl.module.join("::");
@@ -2095,6 +2109,14 @@ fn serde_symbol_index(sf: &SourceFile) -> std::collections::HashMap<String, Stri
             });
             if let Some(symbol) = found {
                 imported.push((format!("{IMPORTED}{}", TyId::new(&scope, &bound).path), symbol.clone()));
+                continue;
+            }
+            let home = (0..=decl.module.len()).rev().find_map(|depth| {
+                let path = TyId::new(&decl.module[..depth].join("::"), &target).path;
+                modules.contains(&path).then_some(path)
+            });
+            if let Some(home) = home {
+                imported.push((format!("{IMPORTED_MODULE}{}", TyId::new(&scope, &bound).path), home));
             }
         }
     }
@@ -2104,6 +2126,10 @@ fn serde_symbol_index(sf: &SourceFile) -> std::collections::HashMap<String, Stri
 
 // Keys an import under the module that wrote it, apart from type paths.
 const IMPORTED: &str = "use:";
+
+// Keys an imported module under the module that wrote the import; the value
+// is the module's path, not a symbol.
+const IMPORTED_MODULE: &str = "use-mod:";
 
 /// `(bound name, `::`-joined target path)` for each name a `use` brings in.
 fn imported_type_paths(decl: &gossamer_ast::UseDecl) -> Vec<(String, String)> {

@@ -116,10 +116,15 @@ impl StatusCode {
     }
 }
 
-/// Case-insensitive header map keyed by canonical lowercase name.
+/// Case-insensitive header map keyed by canonical lowercase name. A name may
+/// carry more than one value when it is added with [`Headers::append`], as
+/// `Set-Cookie` does; [`Headers::get`] reads the first.
 #[derive(Debug, Clone, Default)]
 pub struct Headers {
     inner: BTreeMap<String, String>,
+    /// The values [`Headers::append`] added after a name's first, in the
+    /// order they were added.
+    repeated: Vec<(String, String)>,
 }
 
 impl Headers {
@@ -129,13 +134,27 @@ impl Headers {
         Self::default()
     }
 
-    /// Inserts or overwrites the header value for `name`.
+    /// Inserts or overwrites the header value for `name`, dropping any
+    /// repeated values it had.
     pub fn insert(&mut self, name: &str, value: &str) {
-        self.inner
-            .insert(name.to_ascii_lowercase(), value.to_string());
+        let name = name.to_ascii_lowercase();
+        self.repeated.retain(|(k, _)| *k != name);
+        self.inner.insert(name, value.to_string());
     }
 
-    /// Returns the value of `name`, if set.
+    /// Adds a value for `name` after any it already has.
+    pub fn append(&mut self, name: &str, value: &str) {
+        match self.inner.entry(name.to_ascii_lowercase()) {
+            std::collections::btree_map::Entry::Occupied(first) => {
+                self.repeated.push((first.key().clone(), value.to_string()));
+            }
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(value.to_string());
+            }
+        }
+    }
+
+    /// Returns the first value of `name`, if set.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&str> {
         self.inner
@@ -149,16 +168,18 @@ impl Headers {
         self.inner.contains_key(&name.to_ascii_lowercase())
     }
 
-    /// Removes `name` from the header map. Returns the previous
+    /// Removes every value of `name` from the header map. Returns the first
     /// value if any.
     pub fn remove(&mut self, name: &str) -> Option<String> {
-        self.inner.remove(&name.to_ascii_lowercase())
+        let name = name.to_ascii_lowercase();
+        self.repeated.retain(|(k, _)| *k != name);
+        self.inner.remove(&name)
     }
 
-    /// Returns the number of headers.
+    /// Returns the number of header values.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.inner.len() + self.repeated.len()
     }
 
     /// Whether the map is empty.
@@ -167,9 +188,17 @@ impl Headers {
         self.inner.is_empty()
     }
 
-    /// Iterates every `(name, value)` pair in sorted-by-name order.
+    /// Iterates every `(name, value)` pair in sorted-by-name order, a
+    /// repeated name's values together in the order they were added.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.inner.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+        self.inner.iter().flat_map(|(k, v)| {
+            std::iter::once((k.as_str(), v.as_str())).chain(
+                self.repeated
+                    .iter()
+                    .filter(move |(name, _)| name == k)
+                    .map(|(name, value)| (name.as_str(), value.as_str())),
+            )
+        })
     }
 }
 

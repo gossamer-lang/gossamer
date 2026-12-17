@@ -15409,7 +15409,7 @@ pub const FEATURE_STATUS: &[FeatureStatus] = &[
     ),
     experimental(
         "std::http::response_headers",
-        "Client `Response.headers` (lowercase, wire order) plus honored server response headers with chainable `with_header`.",
+        "Client `Response.headers` (lowercase, wire order) plus honored server response headers with chainable `with_header`, and `with_added_header` for a name sent more than once.",
     ),
     experimental(
         "std::http::redirect_policy",

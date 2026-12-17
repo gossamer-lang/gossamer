@@ -27,6 +27,7 @@ const RWLOCK_READ: CellLeaves = CellLeaves {
     unlock: "__gos_rwlock_box_read_unlock",
     store_unlock: "__gos_rwlock_box_read_unlock",
     commit_unlock: "__gos_rwlock_box_read_unlock",
+    write_last_lock: None,
 };
 
 const RWLOCK_WRITE: CellLeaves = CellLeaves {
@@ -34,6 +35,7 @@ const RWLOCK_WRITE: CellLeaves = CellLeaves {
     unlock: "__gos_rwlock_box_write_unlock",
     store_unlock: "__gos_rwlock_box_store_unlock",
     commit_unlock: "__gos_rwlock_box_commit_unlock",
+    write_last_lock: Some("__gos_rwlock_box_write_lock_write_last"),
 };
 
 impl Lowerer<'_> {

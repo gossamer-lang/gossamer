@@ -535,6 +535,27 @@ const SPECS: &[Spec] = &[
     // A `MutexCell` of any type keeps its value when an update panics.
     spec("feature-testing-examples/mutex_cell_values.gos"),
     spec("feature-testing-examples/mutex_cell_update_rollback.gos"),
+    // An update whose only write is its last step keeps no undo record, and
+    // still leaves the map as it was when it panics before that write.
+    spec("feature-testing-examples/mutex_cell_write_last.gos"),
+    // A panic releases exactly what its frame holds at that call, `Drop`
+    // values included, on every tier.
+    spec("feature-testing-examples/unwind_site_releases.gos"),
+    // A frame holding more values than one mask word names releases each
+    // of them, the last word's top bit included.
+    spec("feature-testing-examples/unwind_wide_site_releases.gos"),
+    // A vector handed on out of a dying enum node, and a lent aggregate
+    // field, leave every holder its own value.
+    spec("feature-testing-examples/lent_payload_handover.gos"),
+    // A request is a counted value: builders, field writes, stores, and
+    // goroutines each keep the request they were given.
+    spec("feature-testing-examples/http_request_counted_values.gos"),
+    // A `json::Value` a function was lent and answers back is freed once.
+    spec("feature-testing-examples/json_value_returned_param.gos"),
+    // A comptime region reads a const a `comptime fn` initialized.
+    spec("feature-testing-examples/comptime_const_reads.gos"),
+    // A trait default body names what the trait's own module sees.
+    spec("feature-testing-examples/trait_default_home_module.gos"),
     // Each byte buffer reads back its own bytes on the VM's fast path.
     spec("feature-testing-examples/u8vec_two_buffers.gos"),
     // Reflection over a struct, a tuple struct, an enum, and a generic type
@@ -2854,6 +2875,10 @@ const DEDICATED_FEATURE_TESTING_EXAMPLES: &[&str] = &[
     "http_response_stream.gos",
     "http_served_handler_state.gos",
     "http_response_stream_kinds.gos",
+    "http_added_header.gos",
+    "http_generic_guard.gos",
+    "http_security_headers_fill.gos",
+    "http_path_params_decoded.gos",
     "http_request_cohort_arena.gos",
     "http_bare_aliases.gos",
     "http_client_cookie_jar.gos",

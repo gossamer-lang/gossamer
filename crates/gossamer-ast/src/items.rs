@@ -144,6 +144,16 @@ impl Attrs {
             .any(|attr| attr.is_word(name))
     }
 
+    /// The argument tokens of the first attribute `name(..)`, when present.
+    #[must_use]
+    pub fn tokens_of(&self, name: &str) -> Option<&str> {
+        self.outer
+            .iter()
+            .chain(&self.inner)
+            .find(|attr| attr.is_named(name))
+            .and_then(|attr| attr.tokens.as_deref())
+    }
+
     /// Returns `true` when an attribute `name(..)` lists `argument` among its
     /// comma-separated arguments: `#[repr(C)]` lists `C` under `repr`.
     #[must_use]
@@ -425,6 +435,11 @@ pub struct FnDecl {
     #[serde(default)]
     pub extern_abi: Option<String>,
 }
+
+/// The attribute a trait's default method carries once copied into an impl:
+/// its tokens are the `::`-joined path of the module the trait is declared
+/// in, empty for the crate root, where the body's names resolve.
+pub const TRAIT_DEFAULT_HOME_ATTR: &str = "__gos_trait_default_home";
 
 /// The attribute the parser puts on a `type Name` declared inside an
 /// `unsafe extern` block: a C type with no Gossamer layout, reachable only

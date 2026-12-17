@@ -1,0 +1,33 @@
+// A response may carry a header more than once - two `Set-Cookie` lines -
+// through `with_added_header`, while `with_header` still replaces. Same
+// wire on every tier. Binds port 0; self-terminating.
+
+use std::{errors, http, time}
+
+fn page(_r: http::Request) -> Result<http::Response, errors::Error> {
+    Ok(http::Response::text(200, "ok")
+        .with_added_header("Set-Cookie", "session=abc; Path=/")
+        .with_added_header("Set-Cookie", "locale=pt; Expires=Wed, 21 Oct 2026 07:28:00 GMT")
+        .with_header("X-Mode", "first")
+        .with_header("X-Mode", "second"))
+}
+
+fn main() -> Result<(), errors::Error> {
+    let s = http::Server::new()
+    s.listen("127.0.0.1:0")?
+    let addr = s.addr()
+    spawn(|| run(s))
+    time::sleep(300)
+    let r = http::get(f"http://{addr}/", #[])?
+    let cookies = r.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| v).collect::<Vec<String>>()
+    let modes = r.headers.iter().filter(|(k, _)| k == "x-mode").map(|(_, v)| v).collect::<Vec<String>>()
+    println(f"status={r.status} cookies={cookies.len()}")
+    for c in cookies {
+        println(c)
+    }
+    println(f"modes={modes}")
+    let _ = s.shutdown(1000)
+    Ok(())
+}
+
+fn run(s: http::Server) { let _ = s.serve(page) }

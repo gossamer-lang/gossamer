@@ -163,6 +163,26 @@ mod autoderive_tests {
     }
 
     #[test]
+    fn a_field_through_an_imported_module_names_that_modules_generic_type() {
+        let pager = "mod pager {\n    use std::encoding::json\n    \
+                     pub mod paginate {\n        pub struct Page<T> {\n            pub items: Vec<T>\n            pub number: i64\n        }\n    }\n    \
+                     mod contrib {\n        struct Page {\n            title: String\n        }\n    }\n    \
+                     pub fn encode<T>(value: T) -> String {\n        json::encode::<T>(value).unwrap_or(\"failed\")\n    }\n}\n";
+        let at_root = format!(
+            "{pager}use pager::{{paginate}}\nstruct Summary {{\n    title: String\n}}\n\
+             struct IndexPage {{\n    posts: paginate::Page<Summary>\n}}\n\
+             fn show(page: IndexPage) -> String {{\n    pager::encode::<IndexPage>(page)\n}}\n"
+        );
+        assert!(serde_field_errors(&at_root).is_empty(), "{:?}", serde_field_errors(&at_root));
+        let in_module = format!(
+            "{pager}mod blog {{\n    use pager::{{paginate}}\n    struct Summary {{\n        title: String\n    }}\n    \
+             struct IndexPage {{\n        posts: paginate::Page<Summary>\n    }}\n    \
+             pub fn show(page: IndexPage) -> String {{\n        pager::encode::<IndexPage>(page)\n    }}\n}}\n"
+        );
+        assert!(serde_field_errors(&in_module).is_empty(), "{:?}", serde_field_errors(&in_module));
+    }
+
+    #[test]
     fn a_turbofish_names_the_type_its_own_module_declares() {
         let module = |name: &str| {
             format!(

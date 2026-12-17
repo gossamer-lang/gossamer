@@ -431,8 +431,10 @@ fn lower_to_mir_reporting_prune(
         gossamer_mir::share_exit_tails(body);
     }
     gossamer_mir::rc_verify::check_program(&bodies);
-    // Last: the pads repeat the releases every pass above has settled.
+    // Last: the pads repeat the releases every pass above has settled, and
+    // name only locals the nulls kept here can reach.
     for body in &mut bodies {
+        gossamer_mir::remove_dead_zero_stores(body);
         gossamer_mir::add_unwind_releases(body, &tcx);
     }
     phases.passes = started.elapsed();
