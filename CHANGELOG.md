@@ -1,10 +1,11 @@
 # Changelog
 
-## 0.93.2 - Use-after-release checks, counting fixes, and lighter shared reads
+## 0.93.2 - Use-after-release checks, counting fixes, and faster request handling
 
 - New `GOS_RC_CHECK=1` stops a program at the first retain or release of a counted value or vector after its last release, on every tier; `GOS_RC_CHECK=trace` also shows where that last release happened.
 - A string read out of a `Frozen` collection and only passed to a lookup (`m.get(k)`, `m.inc(k)`, `m.contains_key(k)`, `m.remove(k)`) takes no count of its own, also when an `expect` on the way can panic.
 - A vector created with a known capacity smaller than its inline buffer (`#[x, y]`, `Vec::with_capacity(2)`) takes a block sized to it, so many small vectors use less memory.
+- A copy whose source is never read again (a `Result` passed along, a payload taken out of a value that is then dropped) takes over the source's counts instead of adding its own and giving the source's back, which removes many of the count updates a request handler makes.
 - A cleanup point (after a statement that may release a `Drop` value or a `runtime::Guard`) returns at once when no cleanup is queued, which saves work on every request a server answers.
 - Code after a call that never returns (`panic`, a failed `expect`) is no longer compiled, which makes native binaries smaller.
 - Fixed: `Vec`, `Deque`, `Queue`, `Stack`, `Set`, and `MinHeap` built `from` an array of counted values (`Frozen`, enums, strings, vectors) gave each element back once too often, which could crash a program as it exited.

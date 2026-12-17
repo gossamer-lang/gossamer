@@ -556,6 +556,9 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/counted_values_through_calls.gos"),
     // A vector of `http::Response` reads and writes its elements as handles.
     spec("feature-testing-examples/vec_of_http_responses.gos"),
+    // A copy whose source is never read again moves the source's shares,
+    // and one on a branch leaves the source's own share where it was.
+    spec("feature-testing-examples/copies_of_dead_sources.gos"),
     // A vector handed on out of a dying enum node, and a lent aggregate
     // field, leave every holder its own value.
     spec("feature-testing-examples/lent_payload_handover.gos"),

@@ -2360,6 +2360,17 @@ fn read_map(m: Map<String, i64>) -> String {
             }
             let Some(release) = intrinsic_index_on(block, "gos_rt_option_slot_release", src.local)
             else {
+                // A copy whose source is never read again moves its share:
+                // neither side books one.
+                let owns_its_share = body
+                    .blocks
+                    .iter()
+                    .any(|b| intrinsic_index_on(b, "gos_rt_option_slot_release", place.local).is_some());
+                if owns_its_share
+                    && intrinsic_index_on(block, "gos_rt_option_slot_retain", place.local).is_none()
+                {
+                    checked += 1;
+                }
                 continue;
             };
             if release <= si {
