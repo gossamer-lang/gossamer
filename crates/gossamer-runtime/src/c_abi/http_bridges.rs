@@ -50,7 +50,7 @@ pub(crate) unsafe fn pin_routes(router: *const GosRouter) {
 
 struct GosRoute {
     method: String, // empty = any verb
-    segments: Vec<RouteSegment>,
+    segments: Vec<super::http_routes::RouteSegment>,
     env: usize,
     fn_addr: usize,
     /// `true` when the handler is a bare Gossamer `fn(http::Request) ->
@@ -60,80 +60,6 @@ struct GosRoute {
     /// handlers registered via `gos_rt_router_get`, which use the
     /// `fn(env, req)` closure ABI.
     bare: bool,
-}
-
-enum RouteSegment {
-    Literal(String),
-    Capture(String),    // `{name}` - captures one path segment
-    CaptureAll(String), // `{name...}` - captures the rest
-}
-
-/// The captures of `path` under the route `pattern`, `None` when it does not
-/// match; the one matcher both tiers route with.
-#[must_use]
-pub fn route_captures(pattern: &str, path: &str) -> Option<Vec<(String, String)>> {
-    route_segments_match(&parse_route_pattern(pattern), path)
-}
-
-fn parse_route_pattern(pattern: &str) -> Vec<RouteSegment> {
-    let mut out = Vec::new();
-    for seg in pattern.split('/').filter(|s| !s.is_empty()) {
-        if seg.starts_with('{') && seg.ends_with("...}") {
-            out.push(RouteSegment::CaptureAll(seg[1..seg.len() - 4].to_string()));
-        } else if seg.starts_with('{') && seg.ends_with('}') {
-            out.push(RouteSegment::Capture(seg[1..seg.len() - 1].to_string()));
-        } else {
-            out.push(RouteSegment::Literal(seg.to_string()));
-        }
-    }
-    out
-}
-
-/// Match `path` against a parsed route pattern, collecting `{name}`
-/// captures. Returns `Some(params)` on a match (params empty when the
-/// pattern is fully literal), `None` when the route does not match.
-///
-/// Segments are compared and captured decoded, as Go's `ServeMux` does:
-/// percent-encoding is how a URL carries a value, not part of the value.
-/// The path is split before decoding, so an encoded `/` stays inside its
-/// segment.
-fn route_segments_match(segments: &[RouteSegment], path: &str) -> Option<Vec<(String, String)>> {
-    let path_segs: Vec<String> = path
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(|s| crate::codec::percent::decode(s, crate::codec::percent::Component::Path))
-        .collect();
-    let mut params: Vec<(String, String)> = Vec::new();
-    let mut i = 0;
-    let mut j = 0;
-    while i < segments.len() {
-        match &segments[i] {
-            RouteSegment::CaptureAll(name) => {
-                params.push((name.clone(), path_segs[j..].join("/")));
-                return Some(params);
-            }
-            RouteSegment::Capture(name) => {
-                if j >= path_segs.len() {
-                    return None;
-                }
-                params.push((name.clone(), path_segs[j].clone()));
-                i += 1;
-                j += 1;
-            }
-            RouteSegment::Literal(lit) => {
-                if j >= path_segs.len() || path_segs[j] != *lit {
-                    return None;
-                }
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    if j == path_segs.len() {
-        Some(params)
-    } else {
-        None
-    }
 }
 
 #[unsafe(no_mangle)]
@@ -171,7 +97,7 @@ unsafe fn router_add_verb(
         // `gos_str_arg_string` accepts.
         unsafe { crate::c_abi::gos_str_arg_string(pattern) }
     };
-    let segments = parse_route_pattern(&pat);
+    let segments = super::http_routes::parse_route_pattern(&pat);
     super::fn_registry::register(fn_addr as usize, super::fn_registry::FnKind::HttpHandlerEnv);
     // A registered handler outlives the frame that built it: the router
     // answers from it for as long as the server runs, while the scope that
@@ -249,7 +175,7 @@ pub unsafe extern "C" fn gos_rt_router_add_pattern(
             // SAFETY: `pattern` is a String argument from compiled code, null or a live string body for the whole call.
             unsafe { crate::c_abi::gos_str_arg_string(pattern) }
         };
-        let segments = parse_route_pattern(&pat);
+        let segments = super::http_routes::parse_route_pattern(&pat);
         r.routes.push(GosRoute {
             method: m,
             segments,
@@ -290,7 +216,7 @@ pub unsafe extern "C" fn gos_rt_router_lookup(
         };
         for (i, route) in r.routes.iter().enumerate() {
             if (route.method.is_empty() || route.method == m)
-                && route_segments_match(&route.segments, &p).is_some()
+                && super::http_routes::route_segments_match(&route.segments, &p).is_some()
             {
                 return crate::c_abi::result::gos_rt_result_new(0, i as i64);
             }
@@ -326,7 +252,7 @@ unsafe fn router_add_bare(
         // `gos_str_arg_string` accepts.
         unsafe { crate::c_abi::gos_str_arg_string(pattern) }
     };
-    let segments = parse_route_pattern(&pat);
+    let segments = super::http_routes::parse_route_pattern(&pat);
     super::fn_registry::register(
         fn_addr as usize,
         super::fn_registry::FnKind::HttpHandlerBare,
@@ -607,7 +533,7 @@ pub unsafe extern "C-unwind" fn gos_rt_router_serve(
                     continue;
                 }
             }
-            if let Some(params) = route_segments_match(&route.segments, path) {
+            if let Some(params) = super::http_routes::route_segments_match(&route.segments, path) {
                 // SAFETY: `req` is this shim's `GosHttpRequest` argument, non-null (checked
                 // above), live for the call and not otherwise accessed during it (C-ABI
                 // contract).

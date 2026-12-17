@@ -487,7 +487,7 @@ pub(crate) fn builtin_router_lookup(args: &[Value]) -> RuntimeResult<Value> {
 /// `{name...}` captures: the compiled tier's matcher, so route selection
 /// and captures agree across tiers.
 pub(crate) fn pattern_captures(pattern: &str, path: &str) -> Option<Vec<(String, String)>> {
-    gossamer_runtime::c_abi::http_bridges::route_captures(pattern, path)
+    gossamer_runtime::c_abi::http_routes::route_captures(pattern, path)
 }
 
 pub(crate) fn pattern_matches(pattern: &str, path: &str) -> bool {
