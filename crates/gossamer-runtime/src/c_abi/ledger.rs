@@ -183,7 +183,6 @@ pub fn benchmark_boundary_copy(bytes: usize) {
 }
 
 pub static AGGR_LIVE: AtomicI64 = AtomicI64::new(0);
-pub static RC_LIVE: AtomicI64 = AtomicI64::new(0);
 pub static STR_LIVE: AtomicI64 = AtomicI64::new(0);
 pub static VEC_LIVE: AtomicI64 = AtomicI64::new(0);
 pub static MAP_LIVE: AtomicI64 = AtomicI64::new(0);
@@ -263,7 +262,7 @@ extern "C" fn report() {
         eprintln!(
             "LEAK LEDGER (live at exit): aggr={} rc={} str={} vec={} map={} set={} deque={}",
             AGGR_LIVE.load(Ordering::SeqCst),
-            RC_LIVE.load(Ordering::SeqCst),
+            crate::c_abi::rc::rc_live_count(),
             STR_LIVE.load(Ordering::SeqCst),
             VEC_LIVE.load(Ordering::SeqCst),
             MAP_LIVE.load(Ordering::SeqCst),
@@ -337,21 +336,6 @@ pub fn aggr_dec() {
         return;
     }
     AGGR_LIVE.fetch_sub(1, Ordering::Relaxed);
-}
-#[inline]
-pub fn rc_inc() {
-    if !instrumentation_armed() {
-        return;
-    }
-    arm();
-    RC_LIVE.fetch_add(1, Ordering::Relaxed);
-}
-#[inline]
-pub fn rc_dec() {
-    if !instrumentation_armed() {
-        return;
-    }
-    RC_LIVE.fetch_sub(1, Ordering::Relaxed);
 }
 #[inline]
 pub fn str_inc() {

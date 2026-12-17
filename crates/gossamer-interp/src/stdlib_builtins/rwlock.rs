@@ -162,6 +162,10 @@ pub(crate) fn install_rwlock(globals: &mut Vec<(&'static str, Value)>) {
         ),
         ("__gos_rwlock_box_write_lock", builtin_rwlock_box_write_lock),
         (
+            "__gos_rwlock_box_write_lock_write_last",
+            builtin_rwlock_box_write_lock,
+        ),
+        (
             "__gos_rwlock_box_store_unlock",
             builtin_rwlock_box_store_unlock,
         ),

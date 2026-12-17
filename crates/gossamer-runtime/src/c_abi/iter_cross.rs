@@ -450,6 +450,11 @@ unsafe fn filter_map_impl(
             // SAFETY: the callback answered the address of a payload of the
             // declared width.
             unsafe { crate::c_abi::gos_rt_vec_push(out, src) };
+            // The element now holds the payload's words, so it takes the
+            // references the callback's box held, and the box goes.
+            let mut slot = [crate::c_abi::gos_rt_result_disc(r), payload];
+            // SAFETY: `slot` is the two-word carrier the callback answered.
+            unsafe { crate::c_abi::rc::gos_rt_option_slot_take(slot.as_mut_ptr()) };
         } else {
             // SAFETY: `out` holds word-slot elements.
             unsafe { crate::c_abi::gos_rt_vec_push_i64(out, payload) };

@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.93.1 - Faster HTTP serving and shared maps, generic HTTP handlers, and library fixes
+
+- New `Response.with_added_header(name, value)` adds a header after any of the same name, so a response can set two cookies with two `Set-Cookie` lines. `with_header` still replaces.
+- `MutexCell::update` and `RwLock::with_write` on a map are faster: undo records cost no allocation, and an update whose only write is its last step (`m.inc(k)`, `m[k] = v`, `m.insert(k, v)`, `m.remove(k)`) on a map of plain values keeps none.
+- HTTP servers use less CPU per request: a pipelined request is no longer copied as each one before it is answered, a response's last release frees it without a copy, `r.path` is made once per request, and per-connection state is set up once per connection rather than per request.
+- `middleware::compress_gzip` sets `Vary: Accept-Encoding` only on a response large enough to compress, since a smaller one is sent the same to every client.
+- Compiled programs release fewer reference counts: a struct built from a field of an unchanging parameter and passed to a call takes no count on that field, and a vector taken out of an enum value that dies with the call is handed on instead of copied.
+- A native function that can panic keeps less state for its cleanup: each call unwinds to code that releases exactly what that call's frame holds.
+- `json::encode` of a parsed document writes it straight from the parse instead of reading the text a second time.
+- Reads of a map a `MutexCell` holds take no lock of the map's own, and an update that only increments, inserts, or removes in a map of plain values skips the work of marking it shared again.
+- A handler's shared data is pinned at server start even when it holds a `MutexCell` of plain values or strings, so requests on every core stop updating one count.
+- Compiled programs zero fewer locals at function entry, and take no count when binding a value read out of an unchanging vector.
+- `GOS_LEAK_LEDGER` now counts live counted values in its `rc=` figure; it always reported zero before.
+- A vector's count changes without atomic instructions until the vector is shared with another goroutine.
+- The HTTP server and the scheduler no longer update counters every core shares on each request, and a keep-alive connection reuses the path string of its previous request.
+- A finished goroutine's stack keeps the pages an ordinary handler uses, so a server stops handing them back and faulting them in for every connection.
+- Per-call cleanup code now applies to functions of any size, and nested `defer`s and `Drop` values share their cleanup code: a function holding 70 `Drop` values compiles in under a second instead of minutes.
+- Router path parameters arrive decoded, as Go's `PathValue` gives them: `/company/caf%C3%A9` gives `café`, and an encoded `/` stays inside its segment.
+- Fixed: a generic handler such as `Guard<H: http::Handler>` failed to build natively, and `self.inner.serve(r)?` inside it did not type-check. It now works on every tier, whether the wrapped handler answers a `Result` or a bare `Response`.
+- Fixed: an `http::Client` read out of a `MutexCell`, a field, or a parameter could not have its methods called natively.
+- Fixed: `middleware::security_headers` replaced headers the handler had already set, such as a computed `Content-Security-Policy`. It now only fills headers the response lacks, as documented.
+- Fixed: a trait's default method could not use the imports, sibling modules, or private helpers of the module that declares the trait when the trait was implemented elsewhere.
+- Fixed: a `json::Value` a function was given and returned, such as an array element passed through, was freed twice natively, which could hang the program at exit.
+- Fixed: reading the length of a map shared between goroutines while another goroutine inserted into it was a data race.
+- Fixed: an `http::Request` a program built and passed to a function was never freed. A request is now a counted value: builders like `header` and `set_value` answer a request of their own, and the original keeps what it held.
+- Fixed: calling `value` or `set_value` on an `http::Request` held in a local failed to build natively.
+- Fixed: a goroutine calling `get` on a `MutexCell` while another updated it could free the value twice natively.
+- Fixed: strings and other counted values stored in a `static` were counted without atomic instructions while several goroutines read them.
+- Fixed: a `defer` or `Drop` value whose cleanup itself contained a block was treated as pending again on the rest of the exit path, so a panic later on that path ran cleanup code for it a second time.
+- Fixed: `filter_map` over a vector of structs leaked one value per element it kept, and each `regex::compile` leaked its pattern.
+- Fixed: a `comptime` block or `comptime fn` could not read a const whose value came from another `comptime fn` (`GX0002`).
+- Fixed: a struct field typed through an imported module, such as `posts: paginate::Page<Summary>` after `use wings::{paginate}`, failed to encode (`GP0022`) when another module declared a type of the same name.
+
 ## 0.93.0 - sync::Pool, scalable shared vectors, faster sockets, and pooled-connection fixes
 
 - New `server.on_panic(f)` on `http::Server`. When a handler panics, `f` gets the request and an `http::Panic` with the panic message and call stack, and returns the response to send. Without a hook, or if the hook panics too, the client gets a plain 500 as before.

@@ -6,11 +6,8 @@
 //! the goroutine running the handler suspends, its worker sends what the
 //! connection holds.
 
-use std::cell::RefCell;
+use std::cell::UnsafeCell;
 use std::io::Write;
-use std::sync::Arc;
-
-use parking_lot::Mutex;
 
 use super::http_server::RawPeerSocket;
 
@@ -76,8 +73,10 @@ pub(super) unsafe fn borrow_stream(
 
 thread_local! {
     /// The held responses of the connection whose handler this thread runs.
-    static RUNNING: RefCell<Option<(Arc<Mutex<Held>>, RawPeerSocket)>> =
-        const { RefCell::new(None) };
+    /// The [`HandlerRun`] that publishes them clears this before the
+    /// connection's responses can go away, so the pointer is live while set.
+    static RUNNING: std::cell::Cell<Option<(*mut Held, RawPeerSocket)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Sends the responses held by the connection whose handler just stopped
@@ -87,14 +86,18 @@ thread_local! {
 #[inline(never)]
 pub(crate) fn send_held() {
     // A thread on its way out runs no handler.
-    let running = RUNNING.try_with(RefCell::take).ok().flatten();
+    let running = RUNNING.try_with(std::cell::Cell::take).ok().flatten();
     if let Some((held, socket)) = running {
-        held.lock().send_now(socket);
+        // SAFETY: a published pointer names the held responses of a
+        // connection whose `HandlerRun` is still alive (see `RUNNING`), and
+        // this runs while that handler's goroutine suspends, so nothing else
+        // reaches them meanwhile.
+        unsafe { &mut *held }.send_now(socket);
     }
 }
 
 #[inline(never)]
-fn set_running(running: Option<(Arc<Mutex<Held>>, RawPeerSocket)>) {
+fn set_running(running: Option<(*mut Held, RawPeerSocket)>) {
     RUNNING.set(running);
 }
 
@@ -109,30 +112,40 @@ impl Drop for HandlerRun {
 }
 
 /// One connection's finished responses.
+///
+/// Only the connection's own goroutine reaches them, and [`send_held`] while
+/// that goroutine suspends, which no method here does, so no two of them
+/// ever use the responses at once.
 #[derive(Debug, Default)]
 pub(crate) struct Responses {
-    held: Arc<Mutex<Held>>,
+    held: Box<UnsafeCell<Held>>,
+    /// How many bytes `held` holds; [`send_held`] only advances what was sent.
+    held_len: std::cell::Cell<usize>,
 }
 
 impl Responses {
     pub(crate) fn is_empty(&self) -> bool {
-        self.held.lock().bytes.is_empty()
+        self.held_len.get() == 0
     }
 
     /// Whether enough is held that it should be written now.
     pub(crate) fn is_full(&self) -> bool {
-        self.held.lock().bytes.len() >= MAX_HELD_BYTES
+        self.held_len.get() >= MAX_HELD_BYTES
     }
 
     /// Holds `response` behind the ones already here.
     pub(crate) fn push(&self, response: &[u8]) {
-        self.held.lock().bytes.extend_from_slice(response);
+        // SAFETY: nothing else uses the responses during this call (see
+        // `Responses`).
+        let held = unsafe { &mut *self.held.get() };
+        held.bytes.extend_from_slice(response);
+        self.held_len.set(held.bytes.len());
     }
 
     /// Lets the handler about to run on `socket`'s connection send these
     /// responses if it suspends.
     pub(crate) fn handler_runs(&self, socket: RawPeerSocket) -> HandlerRun {
-        set_running(Some((Arc::clone(&self.held), socket)));
+        set_running(Some((self.held.get(), socket)));
         HandlerRun(())
     }
 
@@ -142,16 +155,21 @@ impl Responses {
         &self,
         write: impl FnOnce(&[u8]) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        // Taken out of the lock: the write can suspend this goroutine.
-        let mut held = std::mem::take(&mut *self.held.lock());
-        if held.sent == held.bytes.len() {
-            return Ok(());
-        }
-        let written = write(&held.bytes[held.sent..]);
+        // Taken out of the cell: the write can suspend this goroutine.
+        // SAFETY: nothing else uses the responses during this statement (see
+        // `Responses`).
+        let mut held = std::mem::take(unsafe { &mut *self.held.get() });
+        self.held_len.set(0);
+        let written = if held.sent == held.bytes.len() {
+            Ok(())
+        } else {
+            write(&held.bytes[held.sent..])
+        };
         held.bytes.clear();
         super::http_server::release_idle_buffer(&mut held.bytes);
         held.sent = 0;
-        *self.held.lock() = held;
+        // SAFETY: as above.
+        unsafe { *self.held.get() = held };
         written
     }
 }

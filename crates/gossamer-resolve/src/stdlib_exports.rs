@@ -917,6 +917,7 @@ pub const STDLIB_QUALIFIED: &[&str] = &[
     "http::Response::json",
     "http::Response::stream",
     "http::Response::text",
+    "http::Response::with_added_header",
     "http::Response::with_header",
     "http::ResponseStream::close",
     "http::ResponseStream::is_open",

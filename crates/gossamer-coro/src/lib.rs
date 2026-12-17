@@ -154,9 +154,12 @@ pub use stacks::{
 const STACK_POOL_DEPTH: usize = 1024;
 
 /// Bytes at the top of a pooled goroutine stack left committed for the next
-/// goroutine to use; the rest is handed back to the system.
+/// goroutine to use; the rest is handed back to the system. It covers the
+/// call chain of an ordinary handler, a server connection's included, so
+/// only a stack something deeper filled pays to hand pages back and fault
+/// them in again.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
-const RECYCLED_STACK_KEEP_BYTES: usize = 16 * 1024;
+const RECYCLED_STACK_KEEP_BYTES: usize = 64 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 static STACK_POOL: parking_lot::Mutex<Vec<ProgramStack>> = parking_lot::Mutex::new(Vec::new());

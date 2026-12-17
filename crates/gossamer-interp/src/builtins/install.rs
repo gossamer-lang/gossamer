@@ -311,6 +311,17 @@ fn install_http_builtins(globals: &mut Vec<(&'static str, Value)>) {
         "http::Response::with_header",
         builtin("http::Response::with_header", builtin_http_response_with_header),
     ));
+    globals.push((
+        HANDLER_RESULT_BUILTIN,
+        builtin(HANDLER_RESULT_BUILTIN, builtin_handler_result),
+    ));
+    globals.push((
+        "http::Response::with_added_header",
+        builtin(
+            "http::Response::with_added_header",
+            builtin_http_response_with_added_header,
+        ),
+    ));
     #[cfg(not(target_arch = "wasm32"))]
     {
         globals.push((

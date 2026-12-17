@@ -1,0 +1,57 @@
+struct Ctx {
+    site: Site
+    params: Vec<(String, String)>
+}
+
+struct Site {
+    name: String
+    routes: Vec<String>
+}
+
+enum Match {
+    Found(String, Vec<(String, String)>, i64)
+    NotFound
+}
+
+struct App {
+    site: Site
+}
+
+fn resolve(site: Site, path: String) -> Match {
+    for (i, r) in site.routes.iter().enumerate() {
+        if r == path {
+            return Match::Found(r, #[("id", f"{i}")], i)
+        }
+    }
+    Match::NotFound
+}
+
+fn view(ctx: Ctx) -> String {
+    let mut params = ctx.params
+    params.push(("seen", "yes"))
+    f"{ctx.site.name}: {params.len()} {params}"
+}
+
+impl App {
+    fn answer(&self, params: Vec<(String, String)>) -> String {
+        view(Ctx { site: self.site, params })
+    }
+
+    fn respond(&self, path: String) -> String {
+        match resolve(self.site, path) {
+            Match::Found(route, params, index) => {
+                let first = self.answer(params)
+                f"{route}#{index} {first}"
+            }
+            Match::NotFound => "not found"
+        }
+    }
+}
+
+fn main() {
+    let app = App { site: Site { name: "demo", routes: #["/a", "/b"] } }
+    for path in #["/a", "/b", "/c", "/b"] {
+        println(app.respond(path))
+    }
+    println(app.site.routes)
+}

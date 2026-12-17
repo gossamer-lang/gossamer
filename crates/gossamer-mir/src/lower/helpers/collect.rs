@@ -769,7 +769,7 @@ fn maybe_push_handler_env_wrap(decl: &HirFn, tcx: &mut TyCtxt, span: Span, out: 
 /// bare-Response handler's pointer return would be misread as a Result
 /// discriminant. The thunk calls the user function and packs its return
 /// into `Ok`, keeping the handler ABI uniformly Result-shaped.
-fn handler_ok_wrap_body(
+pub(crate) fn handler_ok_wrap_body(
     tcx: &mut TyCtxt,
     wrapped_name: &str,
     param_tys: &[Ty],

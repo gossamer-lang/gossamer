@@ -582,6 +582,7 @@ impl<'a> Builder<'a> {
             // Chainable server-response builder: replace-then-push
             // a header and return the same response pointer.
             "with_header" => Some("gos_rt_http_response_with_header"),
+            "with_added_header" => Some("gos_rt_http_response_with_added_header"),
             "send" => Some("gos_rt_chan_send"),
             // string parsing - `text.parse()` for an i64 binding
             // routes to gos_rt_parse_i64 with a discarded ok flag.
@@ -1125,6 +1126,9 @@ impl<'a> Builder<'a> {
             (Some("http::Request"), "header_value") => Some("gos_rt_http_request_get_header"),
             (Some("http::Request"), "basic_auth") => Some("gos_rt_http_request_basic_auth"),
             (Some("http::Response"), "with_header") => Some("gos_rt_http_response_with_header"),
+            (Some("http::Response"), "with_added_header") => {
+                Some("gos_rt_http_response_with_added_header")
+            }
             (Some("http::Response"), "bytes") => Some("gos_rt_http_response_raw_bytes"),
             (Some("http::Response"), "status") => Some("gos_rt_http_response_status"),
             (Some("http::Response"), "body") => Some("gos_rt_http_response_body"),

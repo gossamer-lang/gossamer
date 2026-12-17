@@ -228,7 +228,7 @@ fn aggregate_walk_rc_calls_are_pinned() {
                 "shape",
                 RcCounts {
                     retain: 0,
-                    release: 2,
+                    release: 0,
                     clone: 0,
                 },
             ),
@@ -271,7 +271,7 @@ fn string_builder_rc_calls_are_pinned() {
                 "page",
                 RcCounts {
                     retain: 0,
-                    release: 3,
+                    release: 1,
                     clone: 0,
                 },
             ),
@@ -279,7 +279,7 @@ fn string_builder_rc_calls_are_pinned() {
                 "main",
                 RcCounts {
                     retain: 0,
-                    release: 6,
+                    release: 4,
                     clone: 0,
                 },
             ),

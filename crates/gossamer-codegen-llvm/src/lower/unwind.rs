@@ -71,18 +71,300 @@ pub(crate) struct UnwindPlan {
     pub(crate) entry: PadEntry,
     /// The blocks whose calls need no pad.
     pub(crate) quiet_blocks: HashSet<u32>,
+    /// The release chain a call with a known set of pending releases skips
+    /// straight into, when the body's pads have the shape that allows it.
+    pub(crate) sites: Option<SitePads>,
+}
+
+/// The release chain of a body whose pads run no deferred expressions.
+///
+/// MIR's pads test one bit per release against bitmask locals the body's code
+/// writes before each call. A call whose masks are constants where it is made
+/// unwinds instead to a pad of its own that gives back exactly the releases
+/// those bits name, so no other call's values are kept for its pad.
+#[derive(Debug, Clone)]
+pub(crate) struct SitePads {
+    /// The alloca of each mask word, then of the deferred-region local when
+    /// the body has one.
+    tracked: Vec<String>,
+    /// How many of `tracked` are mask words.
+    words: usize,
+    /// The region values whose deferred expressions the cleanup pad runs; a
+    /// call in any other region has nothing deferred pending.
+    region_arms: Vec<i128>,
+    /// Each release in chain order: its word, its bit, and the block making it.
+    releases: Vec<(usize, u64, u32)>,
+    /// The block the chain ends in.
+    tail: u32,
+    /// The constant each tracked local holds on entry to a block of the
+    /// body's own code, where every path agrees.
+    entry: HashMap<u32, Vec<Option<i128>>>,
+}
+
+impl SitePads {
+    /// The chain of `body`, when its pads go straight to it: the cleanup and
+    /// note pads both continue at the dispatch block, which copies the masks
+    /// and clears them, and every link tests one bit and makes one release.
+    fn of(body: &Body, cleanup_pad: u32, note_pad: u32) -> Option<Self> {
+        use gossamer_mir::{BinOp, ConstValue, Rvalue, StatementKind, Terminator};
+        let named = |name: &str| {
+            body.locals.iter().position(|decl| {
+                decl.debug_name
+                    .as_ref()
+                    .is_some_and(|ident| ident.name == name)
+            })
+        };
+        let words: Vec<(usize, usize)> = (0..)
+            .map_while(|w| {
+                let mask = named(&format!("{}_{w}", gossamer_mir::UNWIND_RELEASES_NAME))?;
+                let chosen = named(&format!(
+                    "{}_chosen_{w}",
+                    gossamer_mir::UNWIND_RELEASES_NAME
+                ))?;
+                Some((mask, chosen))
+            })
+            .collect();
+        if words.is_empty() {
+            return None;
+        }
+        let region = named(gossamer_mir::UNWIND_REGION_NAME);
+        // The block an empty chain of `Goto`s from `block` reaches.
+        let through = |mut block: u32| {
+            for _ in 0..body.blocks.len() {
+                let found = body.blocks.get(block as usize)?;
+                match found.terminator {
+                    Terminator::Goto { target } if found.stmts.is_empty() => {
+                        block = target.as_u32();
+                    }
+                    _ => return Some(block),
+                }
+            }
+            None
+        };
+        // Where a pad goes for a region with nothing deferred, and the
+        // regions it runs deferred expressions for.
+        let pad_default = |pad: u32| -> Option<(u32, Vec<i128>)> {
+            let at = through(pad)?;
+            match &body.blocks.get(at as usize)?.terminator {
+                Terminator::SwitchInt {
+                    discriminant: Operand::Copy(place),
+                    arms,
+                    default,
+                } if body.blocks[at as usize].stmts.is_empty()
+                    && Some(place.local.0 as usize) == region
+                    && place.projection.is_empty() =>
+                {
+                    Some((
+                        through(default.as_u32())?,
+                        arms.iter().map(|(v, _)| *v).collect(),
+                    ))
+                }
+                _ => Some((at, Vec::new())),
+            }
+        };
+        let (dispatch, region_arms) = pad_default(cleanup_pad)?;
+        let (note_dispatch, note_arms) = pad_default(note_pad)?;
+        // A site pad clears the region, so a fault in one of its releases
+        // reaches the dispatch through the note pad's default.
+        if note_dispatch != dispatch || note_arms.contains(&0) || region_arms.contains(&0) {
+            return None;
+        }
+        let dispatch_block = body.blocks.get(dispatch as usize)?;
+        let clears_region = |stmt: &gossamer_mir::Statement| {
+            matches!(&stmt.kind, StatementKind::Assign { place, rvalue: Rvalue::Use(Operand::Const(ConstValue::Int(0))) }
+                if Some(place.local.0 as usize) == region && place.projection.is_empty())
+        };
+        let expected = 2 * words.len() + usize::from(region.is_some());
+        let copies = dispatch_block.stmts.len() == expected
+            && (region.is_none() || dispatch_block.stmts.last().is_some_and(clears_region))
+            && words.iter().enumerate().all(|(w, (mask, chosen))| {
+                let copy = &dispatch_block.stmts[2 * w].kind;
+                let clear = &dispatch_block.stmts[2 * w + 1].kind;
+                matches!(copy, StatementKind::Assign { place, rvalue: Rvalue::Use(Operand::Copy(from)) }
+                    if place.local.0 as usize == *chosen && place.projection.is_empty()
+                        && from.local.0 as usize == *mask && from.projection.is_empty())
+                    && matches!(clear, StatementKind::Assign { place, rvalue: Rvalue::Use(Operand::Const(ConstValue::Int(0))) }
+                        if place.local.0 as usize == *mask && place.projection.is_empty())
+            });
+        if !copies {
+            return None;
+        }
+        let Terminator::Goto { target } = dispatch_block.terminator else {
+            return None;
+        };
+        let mut at = target.as_u32();
+        let mut releases = Vec::new();
+        for _ in 0..body.blocks.len() {
+            let test = body.blocks.get(at as usize)?;
+            let link = match (test.stmts.as_slice(), &test.terminator) {
+                (
+                    [stmt],
+                    Terminator::SwitchInt {
+                        discriminant: Operand::Copy(tested),
+                        arms,
+                        default,
+                    },
+                ) => match (&stmt.kind, arms.as_slice()) {
+                    (
+                        StatementKind::Assign {
+                            place,
+                            rvalue:
+                                Rvalue::BinaryOp {
+                                    op: BinOp::BitAnd,
+                                    lhs: Operand::Copy(chosen),
+                                    rhs: Operand::Const(ConstValue::Int(bit)),
+                                },
+                        },
+                        [(0, next)],
+                    ) if *place == *tested => words
+                        .iter()
+                        .position(|(_, c)| chosen.local.0 as usize == *c)
+                        .map(|word| (word, *bit, next.as_u32(), default.as_u32())),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some((word, bit, next, give)) = link else {
+                break;
+            };
+            let give_block = body.blocks.get(give as usize)?;
+            let gives_one = give_block.stmts.len() == 1
+                && matches!(give_block.terminator, Terminator::Goto { target } if target.as_u32() == next);
+            if !gives_one {
+                return None;
+            }
+            // A mask word is 64 bits; its top bit is written as a negative `i64`.
+            releases.push((word, i64::try_from(bit).ok()?.cast_unsigned(), give));
+            at = next;
+        }
+        if releases.is_empty() {
+            return None;
+        }
+        let mut locals: Vec<usize> = words.iter().map(|(mask, _)| *mask).collect();
+        locals.extend(region);
+        let pad_code = gossamer_mir::UnwindPads::of(body)?.pad_code;
+        Some(Self {
+            tracked: locals.iter().map(|local| format!("%l{local}")).collect(),
+            words: words.len(),
+            region_arms,
+            releases,
+            tail: at,
+            entry: entry_constants(body, &locals, &pad_code),
+        })
+    }
+
+    /// The site key for the tracked values where a call is made: the mask
+    /// words, when they are all known and no deferred region is pending.
+    fn key(&self, known: &[Option<i128>]) -> Option<Vec<u64>> {
+        if let Some(region) = known.get(self.words) {
+            let region = (*region)?;
+            if self.region_arms.contains(&region) {
+                return None;
+            }
+        }
+        known[..self.words]
+            .iter()
+            .map(|word| word.map(i128::cast_unsigned).map(|w| w as u64))
+            .collect()
+    }
+}
+
+/// The blocks `terminator` may continue in.
+fn block_successors(terminator: &gossamer_mir::Terminator) -> Vec<gossamer_mir::BlockId> {
+    use gossamer_mir::Terminator;
+    match terminator {
+        Terminator::Goto { target } | Terminator::Drop { target, .. } => vec![*target],
+        Terminator::SwitchInt { arms, default, .. } => arms
+            .iter()
+            .map(|(_, block)| *block)
+            .chain(std::iter::once(*default))
+            .collect(),
+        Terminator::Call { target, .. } => target.iter().copied().collect(),
+        Terminator::Assert { target, .. } => vec![*target],
+        Terminator::Return
+        | Terminator::Resume
+        | Terminator::Unreachable
+        | Terminator::Panic { .. } => Vec::new(),
+    }
+}
+
+/// The constant each of `locals` holds on entry to each block outside
+/// `pad_code`, where every path reaching the block agrees on it.
+fn entry_constants(
+    body: &Body,
+    locals: &[usize],
+    pad_code: &HashSet<gossamer_mir::BlockId>,
+) -> HashMap<u32, Vec<Option<i128>>> {
+    use gossamer_mir::{ConstValue, Rvalue, StatementKind, Terminator};
+    let slot = |local: gossamer_mir::Local| locals.iter().position(|l| *l == local.0 as usize);
+    let step = |state: &mut Vec<Option<i128>>, block: &gossamer_mir::BasicBlock| {
+        for stmt in &block.stmts {
+            if let StatementKind::Assign { place, rvalue } = &stmt.kind
+                && let Some(at) = slot(place.local)
+            {
+                state[at] = match rvalue {
+                    Rvalue::Use(Operand::Const(ConstValue::Int(v)))
+                        if place.projection.is_empty() =>
+                    {
+                        Some(*v)
+                    }
+                    _ => None,
+                };
+            }
+        }
+        if let Terminator::Call { destination, .. } = &block.terminator
+            && let Some(at) = slot(destination.local)
+        {
+            state[at] = None;
+        }
+    };
+    let mut entry: HashMap<u32, Vec<Option<i128>>> = HashMap::new();
+    let unknown = vec![None; locals.len()];
+    let mut pending = vec![0u32];
+    entry.insert(0, unknown.clone());
+    while let Some(at) = pending.pop() {
+        let Some(block) = body.blocks.get(at as usize) else {
+            continue;
+        };
+        let mut state = entry.get(&at).cloned().unwrap_or_else(|| unknown.clone());
+        step(&mut state, block);
+        for succ in block_successors(&block.terminator) {
+            if pad_code.contains(&succ) {
+                continue;
+            }
+            let id = succ.as_u32();
+            let merged = match entry.get(&id) {
+                None => state.clone(),
+                Some(known) => known
+                    .iter()
+                    .zip(&state)
+                    .map(|(a, b)| if a == b { *a } else { None })
+                    .collect(),
+            };
+            if entry.get(&id) != Some(&merged) {
+                entry.insert(id, merged);
+                pending.push(id);
+            }
+        }
+    }
+    entry
 }
 
 impl UnwindPlan {
     /// The pads of `body`, when it has them.
     pub(crate) fn of(body: &Body) -> Option<Self> {
         let pads = gossamer_mir::UnwindPads::of(body)?;
+        let entry = PadEntry::for_target();
+        let sites = (entry == PadEntry::Landing)
+            .then(|| SitePads::of(body, pads.cleanup_pad.as_u32(), pads.note_pad.as_u32()))
+            .flatten();
         Some(Self {
             probe: pads.probe,
             cleanup_pad: pads.cleanup_pad.as_u32(),
             note_pad: pads.note_pad.as_u32(),
             pad_code: pads.pad_code.iter().map(|block| block.as_u32()).collect(),
-            entry: PadEntry::for_target(),
+            entry,
+            sites,
             quiet_blocks: pads
                 .quiet_blocks
                 .iter()
@@ -158,9 +440,14 @@ impl Lowerer<'_> {
     /// Gives every call in the lowered body an edge to its pad, recording
     /// the catching thunks and runtime entries the rewritten body uses.
     pub(crate) fn connect_pads(&mut self, plan: &UnwindPlan) -> Result<(), BuildError> {
-        let connected = connect_calls(&self.out, plan).ok_or(BuildError::InternalLoweringBug(
-            "a call in a body with landing pads is not in a shape a catching call reads",
-        ))?;
+        // Site pads copy blocks of the release chain; a chain whose lowered
+        // code reads a value from outside its own blocks keeps the shared pad.
+        let connected = connect_calls(&self.out, plan, plan.sites.as_ref())
+            .filter(|connected| connected.sites_usable)
+            .or_else(|| connect_calls(&self.out, plan, None))
+            .ok_or(BuildError::InternalLoweringBug(
+                "a call in a body with landing pads is not in a shape a catching call reads",
+            ))?;
         self.out = connected.text;
         if connected.catching {
             for helper in ["gos_rt_unwind_try_call", "gos_rt_unwind_try_call_in_pad"] {
@@ -179,6 +466,9 @@ struct Connected {
     thunks: Vec<String>,
     /// Whether the body makes any catching call.
     catching: bool,
+    /// Whether every site pad's copied blocks read only their own values,
+    /// the frame's allocas, and its parameters.
+    sites_usable: bool,
 }
 
 /// One `call` line, split into the parts a catching call reassembles.
@@ -484,8 +774,14 @@ fn write_catching_call(
 /// reaches a pad: one in a pad's code, the note pad through a catching call;
 /// one in the body's own code, the cleanup pad through an `invoke` or a
 /// catching call, as `plan.entry` says. `text` is the whole `define`.
-fn connect_calls(text: &str, plan: &UnwindPlan) -> Option<Connected> {
+fn connect_calls(text: &str, plan: &UnwindPlan, sites: Option<&SitePads>) -> Option<Connected> {
     let mut out = String::with_capacity(text.len() + text.len() / 2);
+    // The constant each mask word holds where the scan is, within one block.
+    let mut known: Vec<Option<i128>> = sites.map_or_else(Vec::new, |s| vec![None; s.tracked.len()]);
+    // The site pads the body's calls unwind to, by the masks they release.
+    let mut site_keys: Vec<Vec<u64>> = Vec::new();
+    // Where each block's text starts in `out`, in order.
+    let mut block_starts: Vec<(u32, usize)> = Vec::new();
     // The block each original label's terminator ends up in once its calls
     // split it, for the `phi`s that name the label as a predecessor.
     let mut last_segment: HashMap<String, String> = HashMap::new();
@@ -502,6 +798,11 @@ fn connect_calls(text: &str, plan: &UnwindPlan) -> Option<Connected> {
             current_label = label.to_string();
             if let Some(id) = label.strip_prefix("bb").and_then(|n| n.parse::<u32>().ok()) {
                 current_class = Some(id);
+                block_starts.push((id, out.len()));
+                match sites.and_then(|s| s.entry.get(&id)) {
+                    Some(entry) => known.clone_from(entry),
+                    None => known.fill(None),
+                }
             }
             last_segment.insert(current_label.clone(), current_label.clone());
             out.push_str(line);
@@ -509,6 +810,12 @@ fn connect_calls(text: &str, plan: &UnwindPlan) -> Option<Connected> {
             continue;
         }
         let trimmed = line.trim_start();
+        if let Some(sites) = sites
+            && let Some((value, target)) = mask_store(trimmed)
+            && let Some(word) = sites.tracked.iter().position(|local| local == target)
+        {
+            known[word] = value;
+        }
         let is_call = (trimmed.starts_with("call ")
             || trimmed.starts_with("tail call ")
             || (trimmed.starts_with('%')
@@ -552,6 +859,27 @@ fn connect_calls(text: &str, plan: &UnwindPlan) -> Option<Connected> {
             };
             write_catching_call(&mut out, &call, &thunk_name, shim, pad, &resumed, id);
         } else {
+            let site = sites.and_then(|sites| sites.key(&known));
+            if site
+                .as_ref()
+                .is_some_and(|key| key.iter().all(|word| *word == 0))
+            {
+                // Nothing is pending here: a fault leaves the frame as a plain
+                // call's would, as in a quiet block.
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            let unwind_to = match site {
+                Some(key) => {
+                    let index = site_keys.iter().position(|k| *k == key).unwrap_or_else(|| {
+                        site_keys.push(key);
+                        site_keys.len() - 1
+                    });
+                    format!("gos.pad.{index}")
+                }
+                None => format!("bb{}", plan.cleanup_pad),
+            };
             let rewritten = trimmed
                 .replacen("tail call ", "invoke ", 1)
                 .replacen("call ", "invoke ", 1);
@@ -561,13 +889,25 @@ fn connect_calls(text: &str, plan: &UnwindPlan) -> Option<Connected> {
             };
             writeln!(
                 out,
-                "  {core} to label %{resumed} unwind label %bb{}{meta}",
-                plan.cleanup_pad
+                "  {core} to label %{resumed} unwind label %{unwind_to}{meta}"
             )
             .unwrap();
             writeln!(out, "{resumed}:").unwrap();
         }
         last_segment.insert(current_label.clone(), resumed);
+    }
+    let mut sites_usable = true;
+    if let Some(sites) = sites
+        && !site_keys.is_empty()
+    {
+        match site_pad_text(&out, &block_starts, sites, &site_keys) {
+            Some(pads) => {
+                // The pads go before the body's closing brace.
+                let close = out.trim_end().rfind('}')?;
+                out.insert_str(close, &pads);
+            }
+            None => sites_usable = false,
+        }
     }
     if buffer_words > 0 {
         // The buffer is one per frame, allocated once at entry: calls in a
@@ -611,7 +951,206 @@ fn connect_calls(text: &str, plan: &UnwindPlan) -> Option<Connected> {
         text,
         catching: !thunks.is_empty(),
         thunks,
+        sites_usable,
     })
+}
+
+/// The constant a `store i64 C, ptr %x` line writes, and `%x`; `None` as the
+/// value for a store of anything but a constant. Any other store to `%x`
+/// answers `None` as well.
+fn mask_store(line: &str) -> Option<(Option<i128>, &str)> {
+    let rest = line.strip_prefix("store ")?;
+    let (value, target) = rest.split_once(", ptr ")?;
+    let target = target.split([',', ' ']).next()?;
+    let value = value
+        .strip_prefix("i64 ")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(i128::from);
+    Some((value, target))
+}
+
+/// The text of `block`'s lowered code in `out`: from its label to the next
+/// block's.
+fn block_text<'a>(out: &'a str, starts: &[(u32, usize)], block: u32) -> Option<&'a str> {
+    let at = starts.iter().position(|(id, _)| *id == block)?;
+    let start = starts[at].1;
+    let end = starts.get(at + 1).map_or_else(
+        || out.trim_end().rfind('}').unwrap_or(out.len()),
+        |(_, next)| *next,
+    );
+    out.get(start..end)
+}
+
+/// Whether `c` continues an LLVM local name.
+fn name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "._$-".contains(c)
+}
+
+/// The `%name` tokens of `line`, as byte ranges of the name after `%`.
+fn local_names(line: &str) -> Vec<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut names = Vec::new();
+    let mut at = 0;
+    while let Some(found) = line[at..].find('%') {
+        let start = at + found + 1;
+        let len = line[start..]
+            .find(|c: char| !name_char(c))
+            .unwrap_or(line.len() - start);
+        if len > 0 && bytes[start] != b'"' {
+            names.push((start, start + len));
+        }
+        at = start + len.max(1).min(line.len() - start);
+        if at >= line.len() {
+            break;
+        }
+    }
+    names
+}
+
+/// How many copies of each release the site pads of a body may make, on
+/// average, before the body keeps the shared pad instead.
+const SITE_PAD_COPIES_PER_RELEASE: usize = 32;
+
+/// The pads each site key unwinds to, as text: the landing pad, the masks
+/// cleared so a fault in a release gives back nothing twice, then a copy of
+/// each chain block whose bit the key sets, ending at the chain's tail.
+/// `None` when the pads would copy each release more than
+/// [`SITE_PAD_COPIES_PER_RELEASE`] times on average, when a copied block reads
+/// a value it does not define and that is not an alloca, a parameter, or a
+/// value of the entry code, or when the tail has a `phi`.
+fn site_pad_text(
+    out: &str,
+    starts: &[(u32, usize)],
+    sites: &SitePads,
+    keys: &[Vec<u64>],
+) -> Option<String> {
+    if block_text(out, starts, sites.tail)?.contains(" = phi ") {
+        return None;
+    }
+    // The frame's allocas, and every value the entry code defines ahead of
+    // the first block: the entry dominates every block, a pad's included.
+    let mut in_entry = true;
+    let mut frame_names: HashSet<&str> = out
+        .lines()
+        .filter_map(|line| {
+            if line
+                .strip_prefix("bb")
+                .and_then(|rest| rest.strip_suffix(':'))
+                .is_some()
+            {
+                in_entry = false;
+            }
+            let line = line.trim_start();
+            let (name, rest) = line.split_once(" = ")?;
+            (in_entry || rest.starts_with("alloca ")).then(|| name.strip_prefix('%'))?
+        })
+        .collect();
+    // Allocated at entry once the calls are connected.
+    for slot in [CATCHING_BUFFER, EXCEPTION_SLOT] {
+        frame_names.insert(slot.trim_start_matches('%'));
+    }
+    // Each link of a chain is a node naming its release and the node after
+    // it, so pads whose chains end alike share those links: a frame of
+    // nested scopes copies each release once, not once per call site.
+    let mut nodes: Vec<(u32, Option<usize>)> = Vec::new();
+    let mut ids: HashMap<(u32, Option<usize>), usize> = HashMap::new();
+    let mut heads: Vec<Option<usize>> = Vec::with_capacity(keys.len());
+    for key in keys {
+        let mut next = None;
+        for (word, bit, give) in sites.releases.iter().rev() {
+            if key[*word] & bit == 0 {
+                continue;
+            }
+            let id = *ids.entry((*give, next)).or_insert_with(|| {
+                nodes.push((*give, next));
+                nodes.len() - 1
+            });
+            next = Some(id);
+        }
+        heads.push(next);
+    }
+    // Pads whose chains share no ending copy a release once per pad. Past a
+    // few copies of each release the shared pad's mask stores cost less
+    // than the copies, and the body's size stays linear in its releases.
+    if nodes.len() > SITE_PAD_COPIES_PER_RELEASE * sites.releases.len() {
+        return None;
+    }
+    let target = |node: Option<usize>| {
+        node.map_or_else(
+            || format!("bb{}", sites.tail),
+            |node| format!("gos.pad.n{node}"),
+        )
+    };
+    let mut text = String::new();
+    for (index, head) in heads.iter().enumerate() {
+        let _ = writeln!(text, "gos.pad.{index}:");
+        let _ = writeln!(
+            text,
+            "  %gos.pad.{index}.lp = landingpad {{ ptr, i32 }} cleanup"
+        );
+        let _ = writeln!(
+            text,
+            "  store {{ ptr, i32 }} %gos.pad.{index}.lp, ptr {EXCEPTION_SLOT}"
+        );
+        let _ = writeln!(text, "  call void @gos_rt_unwind_begin()");
+        for local in &sites.tracked {
+            let _ = writeln!(text, "  store i64 0, ptr {local}");
+        }
+        let _ = writeln!(text, "  br label %{}", target(*head));
+    }
+    for (id, (give, next)) in nodes.iter().enumerate() {
+        let suffix = format!(".n{id}");
+        let block = block_text(out, starts, *give)?;
+        let lines: Vec<&str> = block.lines().collect();
+        let (_, body) = lines.split_first()?;
+        let (last, body) = body.split_last()?;
+        if !last.trim_start().starts_with("br label %bb") {
+            return None;
+        }
+        let mut defined: HashSet<&str> = HashSet::new();
+        for line in body {
+            let trimmed = line.trim_start();
+            if let Some(label) = line.strip_suffix(':')
+                && !line.starts_with(' ')
+            {
+                defined.insert(label);
+            } else if let Some((name, _)) = trimmed.split_once(" = ")
+                && let Some(name) = name.strip_prefix('%')
+            {
+                defined.insert(name);
+            }
+        }
+        let _ = writeln!(text, "{}:", target(Some(id)));
+        if body.iter().any(|line| line.contains("%\"")) {
+            return None;
+        }
+        for line in body {
+            let label_line = line.strip_suffix(':').filter(|_| !line.starts_with(' '));
+            if let Some(label) = label_line {
+                let _ = writeln!(text, "{label}{suffix}:");
+                continue;
+            }
+            let mut copied = String::with_capacity(line.len() + 16);
+            let mut from = 0;
+            for (start, end) in local_names(line) {
+                let name = &line[start..end];
+                copied.push_str(&line[from..end]);
+                if defined.contains(name) {
+                    copied.push_str(&suffix);
+                } else if !(frame_names.contains(name)
+                    || name.starts_with("bb")
+                    || (name.starts_with('p') && name[1..].parse::<u32>().is_ok()))
+                {
+                    return None;
+                }
+                from = end;
+            }
+            copied.push_str(&line[from..]);
+            let _ = writeln!(text, "{copied}");
+        }
+        let _ = writeln!(text, "  br label %{}", target(*next));
+    }
+    Some(text)
 }
 
 #[cfg(test)]
@@ -627,9 +1166,10 @@ mod tests {
             pad_code: HashSet::from([1, 2]),
             entry: PadEntry::Landing,
             quiet_blocks: HashSet::new(),
+            sites: None,
         };
         let text = "bb0:\n  br i1 %c, label %fast, label %slow\nfast:\n  br label %join\nslow:\n  %r = call i64 @gos_rt_pop(ptr %h)\n  br label %join\njoin:\n  %a = phi i64 [0, %fast], [%r, %slow]\n  %b = phi i64 [ 0, %fast ], [ %r, %slow ]\n";
-        let connected = connect_calls(text, &plan).expect("connects");
+        let connected = connect_calls(text, &plan, None).expect("connects");
         assert!(
             connected.text.contains("[%r, %inv.0]"),
             "{}",

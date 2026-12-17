@@ -672,11 +672,11 @@ enum LentDef {
 /// Gives the caller a table of its own when a function returns one it was
 /// lent.
 ///
-/// A `Map`, `Set`, deque, or heap reaches a callee as the caller's handle and
-/// carries no count of its holders, so handing that handle back through the
-/// return slot would leave the caller freeing its own table when the answer
-/// dies. The return copies it instead, whether the table is a parameter, a
-/// field of one, or a binding copied from either.
+/// A `Map`, `Set`, deque, heap, or `json::Value` reaches a callee as the
+/// caller's handle and carries no count of its holders, so handing that
+/// handle back through the return slot would leave the caller freeing its own
+/// value when the answer dies. The return copies it instead, whether the value
+/// is a parameter, a field of one, or a binding copied from either.
 pub(crate) fn copy_returned_lent_tables(
     body: &mut Body,
     tcx: &gossamer_types::TyCtxt,
@@ -687,6 +687,9 @@ pub(crate) fn copy_returned_lent_tables(
     let arity = body.arity as usize;
     let clone_symbol = |ty: gossamer_types::Ty| match tcx.kind_of(ty) {
         TyKind::HashMap { .. } => Some("gos_rt_map_clone"),
+        // A caller frees the `json::Value` handle it is answered, as it frees
+        // a table, so a lent one is answered as a handle of its own.
+        TyKind::JsonValue => Some("gos_rt_json_clone"),
         _ => match handle_container(tcx, ty) {
             Some(HandleContainer::Set) => Some("gos_rt_set_clone"),
             Some(HandleContainer::Deque) => Some("gos_rt_deque_clone"),

@@ -568,8 +568,7 @@ impl<'a> Builder<'a> {
                     return Some(self.handler_dispatch_symbol(closure_name));
                 }
                 let inner_ty = self.locals[inner_local.0 as usize].ty;
-                let struct_name = self.struct_name_of(inner_ty)?;
-                Some(self.handler_dispatch_symbol(format!("{struct_name}::serve")))
+                self.handler_serve_symbol(inner_ty)
             }
         }
     }
@@ -1017,6 +1016,7 @@ impl<'a> Builder<'a> {
             "__gos_mutex_cell_box_set" => "gos_rt_mutex_cell_box_set",
             "__gos_mutex_cell_box_lock" => "gos_rt_mutex_cell_box_lock",
             "__gos_mutex_cell_box_lock_read" => "gos_rt_mutex_cell_box_lock_read",
+            "__gos_mutex_cell_box_lock_write_last" => "gos_rt_mutex_cell_box_lock_write_last",
             "__gos_mutex_cell_box_store_unlock" => "gos_rt_mutex_cell_box_store_unlock",
             "__gos_mutex_cell_box_unlock" => "gos_rt_mutex_cell_box_unlock",
             "__gos_mutex_cell_box_commit_unlock" => "gos_rt_mutex_cell_box_commit_unlock",
@@ -1026,6 +1026,7 @@ impl<'a> Builder<'a> {
             "__gos_rwlock_box_read_lock" => "gos_rt_rwlock_box_read_lock",
             "__gos_rwlock_box_read_unlock" => "gos_rt_rwlock_box_read_unlock",
             "__gos_rwlock_box_write_lock" => "gos_rt_rwlock_box_write_lock",
+            "__gos_rwlock_box_write_lock_write_last" => "gos_rt_rwlock_box_write_lock_write_last",
             "__gos_rwlock_box_store_unlock" => "gos_rt_rwlock_box_store_unlock",
             "__gos_rwlock_box_write_unlock" => "gos_rt_rwlock_box_write_unlock",
             "__gos_rwlock_box_commit_unlock" => "gos_rt_rwlock_box_commit_unlock",
@@ -1127,10 +1128,12 @@ impl<'a> Builder<'a> {
                     | "gos_rt_mutex_cell_box_get"
                     | "gos_rt_mutex_cell_box_lock"
                     | "gos_rt_mutex_cell_box_lock_read"
+                    | "gos_rt_mutex_cell_box_lock_write_last"
                     | "gos_rt_rwlock_box_new"
                     | "gos_rt_rwlock_box_get"
                     | "gos_rt_rwlock_box_read_lock"
                     | "gos_rt_rwlock_box_write_lock"
+                    | "gos_rt_rwlock_box_write_lock_write_last"
             ) {
                 self.fresh_results.insert(dest);
             }

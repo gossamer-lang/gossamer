@@ -92,9 +92,68 @@ pub struct GosClientBuilder {
     pub config: ClientConfig,
 }
 
+/// A request's path as a Gossamer string, made at its first read and shared
+/// by every later one, so a handler that reads `r.path` more than once
+/// allocates it once. Cleared wherever the request's target changes.
+#[derive(Default)]
+pub struct PathText {
+    kept: std::sync::atomic::AtomicPtr<c_char>,
+}
+
+impl PathText {
+    /// Gives back the string kept here, if any.
+    pub(crate) fn clear(&self) {
+        let old = self
+            .kept
+            .swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel);
+        if !old.is_null() {
+            // SAFETY: the kept string is a live body this slot holds one share of.
+            unsafe { crate::c_abi::string::gos_rt_str_free_typed(old) };
+        }
+    }
+
+    /// A share of the string holding `path`: the one kept from an earlier
+    /// read when it holds the same bytes, which a connection's next request
+    /// for the same path finds too, or, for a request other goroutines can
+    /// reach, a string of the reader's own. The kept string is counted
+    /// without atomics, so only the goroutine that owns the request reads it;
+    /// a request shared after the first read leaves the kept string to that
+    /// goroutine.
+    fn share(&self, path: &[u8], request_shared: bool) -> *mut c_char {
+        use std::sync::atomic::Ordering;
+        if request_shared {
+            return alloc_cstring(path);
+        }
+        let kept = self.kept.load(Ordering::Relaxed);
+        if !kept.is_null() {
+            // SAFETY: the kept string is live while this slot holds its share.
+            if unsafe { crate::c_abi::string::typed_str_bytes(kept) } == path {
+                // SAFETY: as above.
+                unsafe { crate::c_abi::string::gos_rt_str_retain_typed(kept) };
+                return kept;
+            }
+            self.kept.store(std::ptr::null_mut(), Ordering::Relaxed);
+            // SAFETY: the slot gives back the share it held.
+            unsafe { crate::c_abi::string::gos_rt_str_free_typed(kept) };
+        }
+        // Two references: the slot's and the caller's.
+        let made = crate::c_abi::string::alloc_counted_cstring(path, 2);
+        self.kept.store(made, Ordering::Relaxed);
+        made
+    }
+}
+
+impl Drop for PathText {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 pub struct GosHttpRequest {
     pub method: String,
     pub url: String,
+    /// `url`'s path as a Gossamer string, once read.
+    pub path_text: PathText,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     /// Offset of the body region within `body`. The h1 server path
@@ -148,12 +207,27 @@ pub struct GosHttpRequest {
 /// The deadline a served request's context expires at, and the peer-watch
 /// slot a context opened for it is published into so a client that leaves
 /// still cancels it.
-#[derive(Clone)]
 pub struct RequestContextSite {
     /// When the request's context is cancelled by time, if ever.
     pub deadline: Option<crate::platform::Instant>,
     /// The connection's peer-watch slot.
     pub watch: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Whether the request the site belongs to is being served; a context
+    /// opened outside that window has nothing to bound it. Atomic, since a
+    /// request a handler kept may be read elsewhere when the server ends it.
+    pub live: std::sync::atomic::AtomicBool,
+}
+
+impl Clone for RequestContextSite {
+    fn clone(&self) -> Self {
+        Self {
+            deadline: self.deadline,
+            watch: std::sync::Arc::clone(&self.watch),
+            live: std::sync::atomic::AtomicBool::new(
+                self.live.load(std::sync::atomic::Ordering::Acquire),
+            ),
+        }
+    }
 }
 
 /// Body slice of a request: past `body_offset` when the h1 server
@@ -179,6 +253,7 @@ impl GosHttpRequest {
         Self {
             method,
             url: path_and_query,
+            path_text: PathText::default(),
             headers,
             body,
             body_offset: 0,
@@ -223,7 +298,153 @@ impl Drop for GosHttpResponse {
     }
 }
 
-super::rc::managed_handle!(GosHttpResponse);
+// A response's drop frees its body string and Rust-owned buffers only.
+super::rc::managed_handle!(GosHttpResponse, leaf);
+
+super::rc::managed_handle!(GosHttpRequest);
+
+/// Allocates `request` as a counted handle holding the caller's one share.
+/// Compiled code shares and releases a request like any other counted value,
+/// and its last release frees it.
+pub(crate) fn request_handle(request: GosHttpRequest) -> *mut GosHttpRequest {
+    super::rc::alloc_managed(request)
+}
+
+/// A request with no method, target, headers, or body.
+pub(crate) fn empty_request() -> GosHttpRequest {
+    GosHttpRequest {
+        method: String::new(),
+        url: String::new(),
+        path_text: PathText::default(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        body_offset: 0,
+        params: Vec::new(),
+        values: Vec::new(),
+        agent: None,
+        peer: String::new(),
+        context_site: None,
+        upgrade: None,
+        context: 0,
+    }
+}
+
+/// A request of its own holding what `source` holds, for a change that must
+/// leave `source` as it was.
+pub(crate) fn request_copy(source: &GosHttpRequest) -> GosHttpRequest {
+    if source.context != 0 {
+        // The copy holds a share of the context of its own.
+        crate::c_abi::context::retain_handle(source.context);
+    }
+    GosHttpRequest {
+        method: source.method.clone(),
+        url: source.url.clone(),
+        path_text: PathText::default(),
+        headers: source.headers.clone(),
+        body: request_body_slice(source).to_vec(),
+        body_offset: 0,
+        params: source.params.clone(),
+        values: source.values.clone(),
+        agent: source.agent.clone(),
+        context: source.context,
+        peer: source.peer.clone(),
+        context_site: source.context_site.clone(),
+        upgrade: source.upgrade.clone(),
+    }
+}
+
+impl Drop for GosHttpRequest {
+    fn drop(&mut self) {
+        if self.context != 0 {
+            crate::c_abi::context::release_handle(self.context);
+        }
+    }
+}
+
+/// The runtime's own share of a counted request it hands to compiled
+/// handlers. Its fields are written only while no other holder has a share,
+/// or through fields that are safe to write while others read them.
+pub(crate) struct HeldRequest(std::ptr::NonNull<GosHttpRequest>);
+
+impl HeldRequest {
+    /// `request` as a counted handle this value holds the one share of.
+    pub(crate) fn new(request: GosHttpRequest) -> Self {
+        match std::ptr::NonNull::new(request_handle(request)) {
+            Some(node) => Self(node),
+            None => std::alloc::handle_alloc_error(std::alloc::Layout::new::<GosHttpRequest>()),
+        }
+    }
+
+    /// The handle compiled code is lent.
+    pub(crate) fn as_ptr(&self) -> *mut GosHttpRequest {
+        self.0.as_ptr()
+    }
+
+    /// Whether a holder besides this one has a share, such as a value a
+    /// handler kept after it returned.
+    pub(crate) fn shared_elsewhere(&self) -> bool {
+        // SAFETY: this value holds a share of the live node.
+        !unsafe { crate::c_abi::rc::node_held_alone(self.0.as_ptr().cast()) }
+    }
+
+    /// Gives up this share and holds `fresh` instead.
+    pub(crate) fn replace(&mut self, fresh: GosHttpRequest) {
+        *self = Self::new(fresh);
+    }
+
+    /// Ends the request's context: cancelled, and given back when no other
+    /// holder keeps the request, which otherwise gives it back with its last
+    /// share.
+    pub(crate) fn end_context(&mut self) {
+        let ctx = self.context;
+        if ctx == 0 {
+            return;
+        }
+        if self.shared_elsewhere() {
+            crate::c_abi::context::retire_request_context(ctx);
+        } else {
+            self.context = 0;
+            crate::c_abi::context::close_request_context(ctx);
+        }
+    }
+}
+
+impl std::ops::Deref for HeldRequest {
+    type Target = GosHttpRequest;
+
+    fn deref(&self) -> &GosHttpRequest {
+        // SAFETY: this value holds a share of the live node.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl std::ops::DerefMut for HeldRequest {
+    fn deref_mut(&mut self) -> &mut GosHttpRequest {
+        // SAFETY: this value holds a share of the live node, and the server
+        // writes a request's fields only between handler calls on a request
+        // no other holder keeps (see the type's contract).
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl Drop for HeldRequest {
+    fn drop(&mut self) {
+        // SAFETY: this value's share, given back once.
+        unsafe { crate::c_abi::rc::gos_rt_rc_release(self.0.as_ptr().cast()) };
+    }
+}
+
+/// A counted copy of the request at `req`, or an empty one for null.
+///
+/// # Safety
+/// `req` is null or a live request.
+unsafe fn request_copy_handle(req: *const GosHttpRequest) -> *mut GosHttpRequest {
+    if req.is_null() {
+        return request_handle(empty_request());
+    }
+    // SAFETY: `req` is non-null and live (this function's contract).
+    request_handle(request_copy(unsafe { &*req }))
+}
 
 /// Allocates `response` as a counted handle holding the caller's one share.
 pub(crate) fn response_handle(response: GosHttpResponse) -> *mut GosHttpResponse {
@@ -428,6 +649,7 @@ pub unsafe extern "C" fn gos_rt_http_request_new(
         let request = GosHttpRequest {
             method: text(method),
             url,
+            path_text: PathText::default(),
             // SAFETY: `headers` is null or a live `Vec<(String, String)>` (C-ABI contract).
             headers: unsafe { string_pairs(headers) },
             body,
@@ -440,7 +662,7 @@ pub unsafe extern "C" fn gos_rt_http_request_new(
             upgrade: None,
             context: 0,
         };
-        Box::into_raw(Box::new(request))
+        request_handle(request)
     })
 }
 
@@ -463,20 +685,11 @@ unsafe fn client_pending_request(
         // SAFETY: this function's contract covers `client`, as `client_agent` requires.
         Some(unsafe { client_agent(client) })
     };
-    Box::into_raw(Box::new(GosHttpRequest {
-        method: method.to_string(),
-        url,
-        headers: Vec::new(),
-        body: Vec::new(),
-        body_offset: 0,
-        params: Vec::new(),
-        values: Vec::new(),
-        agent,
-        peer: String::new(),
-        context_site: None,
-        upgrade: None,
-        context: 0,
-    }))
+    let mut request = empty_request();
+    request.method = method.to_string();
+    request.url = url;
+    request.agent = agent;
+    request_handle(request)
 }
 
 #[unsafe(no_mangle)]
@@ -573,9 +786,12 @@ pub unsafe extern "C" fn gos_rt_http_request_header(
             // SAFETY: `value` is a String argument from compiled code, null or a live string body for the whole call.
             unsafe { crate::c_abi::gos_str_arg_string(value) }
         };
+        // A request is a value: the chained builder answers one of its own.
         // SAFETY: `req` is a handle from compiled code, checked non-null above and live for the whole call.
-        unsafe { (*req).headers.push((n, v)) };
-        req
+        let copy = unsafe { request_copy_handle(req) };
+        // SAFETY: `copy` is the live request just allocated.
+        unsafe { (*copy).headers.push((n, v)) };
+        copy
     })
 }
 
@@ -647,18 +863,20 @@ pub unsafe extern "C" fn gos_rt_http_request_body(
             // SAFETY: `body` is a String argument from compiled code, null or a live string body for the whole call.
             unsafe { crate::c_abi::gos_str_arg_bytes(body) }.to_vec()
         };
-        // SAFETY: `req` is non-null (checked above) and a live pending request (C-ABI contract).
+        // SAFETY: `req` is non-null (checked above) and a live request (C-ABI contract).
+        let copy = unsafe { request_copy_handle(req) };
+        // SAFETY: `copy` is the live request just allocated.
         unsafe {
-            (*req).body = b;
-            (*req).body_offset = 0;
+            (*copy).body = b;
+            (*copy).body_offset = 0;
         }
-        req
+        copy
     })
 }
 
 /// `Request::send() -> Result<Response, errors::Error>` for the
 /// chained builder (`client.post(url).header(..).body(..).send()`).
-/// Consumes the request. Ok payload is a `*mut GosHttpResponse`;
+/// Reads the request, which its holders keep. Ok payload is a `*mut GosHttpResponse`;
 /// transport failures pack the interp-matching error message so the
 /// `.map_err(..)` / `?` surface behaves identically on every tier.
 #[unsafe(no_mangle)]
@@ -667,27 +885,20 @@ pub unsafe extern "C" fn gos_rt_http_request_send(req: *mut GosHttpRequest) -> i
         if req.is_null() {
             return err_result_with_msg("Request::send: request is null");
         }
-        let GosHttpRequest {
-            method,
-            url,
-            headers,
-            body,
-            body_offset: _,
-            params: _,
-            values: _,
-            agent,
-            peer: _,
-            context_site: _,
-            upgrade: _,
-            context: _,
-            // SAFETY: `req` is non-null (checked above), the pending request a verb shim boxed, which
-            // `send` consumes (C-ABI contract).
-        } = *unsafe { Box::from_raw(req) };
+        // SAFETY: `req` is non-null (checked above) and live for the call (C-ABI contract).
+        let request = unsafe { &*req };
         // Reuse the originating client's agent (cookie jar / proxy /
         // policy) when this request came from `client.<verb>(url)`;
         // a standalone request uses a default-policy agent.
-        let agent = agent.unwrap_or_else(default_agent);
-        http_request_buffered("Request::send", &method, &url, body, &headers, &agent)
+        let agent = request.agent.clone().unwrap_or_else(default_agent);
+        http_request_buffered(
+            "Request::send",
+            &request.method,
+            &request.url,
+            request_body_slice(request).to_vec(),
+            &request.headers,
+            &agent,
+        )
     })
 }
 
@@ -819,12 +1030,16 @@ pub unsafe extern "C" fn gos_rt_http_request_path(req: *const GosHttpRequest) ->
         }
         // SAFETY: `req` is a handle from compiled code, checked non-null above and live for the whole call.
         let r = unsafe { &*req };
-        // The interp tier serves `path` query-stripped (Go's `URL.Path`); the
-        // raw request-target keeps `?query`, so cut it here for tier parity.
-        // `request.query` carries it.
+        // The interp tier serves `path` query-stripped (Go's `URL.Path`);
+        // the raw request-target keeps `?query`, so cut it here for tier
+        // parity. `request.query` carries it.
         let target = request_target_path(&r.url);
-        let path = target.split(|b| *b == b'?').next().unwrap_or(target);
-        alloc_cstring(path)
+        // SAFETY: `req` is a live counted request node.
+        let shared = unsafe { crate::c_abi::rc::node_is_shared(req.cast_mut().cast()) };
+        r.path_text.share(
+            target.split(|b| *b == b'?').next().unwrap_or(target),
+            shared,
+        )
     })
 }
 
@@ -907,24 +1122,41 @@ pub unsafe extern "C" fn gos_rt_http_request_method(req: *const GosHttpRequest) 
             return alloc_cstring(b"");
         }
         // SAFETY: `req` is a handle from compiled code, checked non-null above and live for the whole call.
-        alloc_cstring(unsafe { &*req }.method.as_bytes())
+        let method = unsafe { &*req }.method.as_bytes();
+        crate::c_abi::string::http_method_string(method).unwrap_or_else(|| alloc_cstring(method))
     })
 }
 
-/// Copies a borrowed body c-string into an owned gos-allocated copy (freed in
-/// `drop_handler_result`); null passes through as null.
+/// The response's own share of the body string `body` (released when the
+/// response is); null passes through as null. A literal is used as it is and
+/// a counted string is shared, so a body costs no copy, except one in an
+/// arena region, which the response may outlive.
 ///
 /// # Safety
 ///
 /// `body` is null or a live string body.
 unsafe fn gos_response_own_body(body: *const c_char) -> *mut c_char {
     if body.is_null() {
-        std::ptr::null_mut()
-    } else {
-        // SAFETY: this `unsafe fn`'s caller passes `body` live or null, which `gos_str_arg_bytes`
-        // accepts.
-        alloc_cstring(unsafe { crate::c_abi::gos_str_arg_bytes(body) })
+        return std::ptr::null_mut();
     }
+    if crate::c_abi::rc::in_region_arena(body.cast()) {
+        // SAFETY: this `unsafe fn`'s caller passes `body` live.
+        return alloc_cstring(unsafe { crate::c_abi::gos_str_arg_bytes(body) });
+    }
+    share_body(body)
+}
+
+/// A new share of the live body string `body`. The response holding it may
+/// be released on another goroutine than the one that made the string, so
+/// the string is counted atomically from here on.
+fn share_body(body: *const c_char) -> *mut c_char {
+    // SAFETY: `body` is a live string body (callers' contract); marking and
+    // retaining a literal does nothing.
+    unsafe {
+        crate::c_abi::string::gos_rt_str_mark_shared(body);
+        crate::c_abi::string::gos_rt_str_retain_typed(body);
+    }
+    body.cast_mut()
 }
 
 /// Gives back a share of a response; the last share drops it and the body
@@ -1128,22 +1360,6 @@ pub unsafe extern "C" fn gos_rt_http_response_content_type(
     })
 }
 
-/// Reclaims a request box a program built (a literal or a field write's
-/// copy) once the frame that holds it is done with it. Null is a no-op, so a
-/// request moved out is reclaimed once, by whoever ends up holding it.
-///
-/// # Safety
-/// `req` is null or a request box no other holder reclaims.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_http_request_free(req: *mut GosHttpRequest) {
-    ffi_entry!({
-        if !req.is_null() {
-            // SAFETY: `req` is a request box this call reclaims (caller contract).
-            drop(unsafe { Box::from_raw(req) });
-        }
-    });
-}
-
 /// The path and the query of a request URL, split at its first `?`.
 fn split_request_url(url: &str) -> (&str, &str) {
     url.split_once('?').unwrap_or((url, ""))
@@ -1178,39 +1394,14 @@ pub unsafe extern "C" fn gos_rt_http_request_with_field(
 ) -> *mut GosHttpRequest {
     ffi_entry!({
         let mut copy = if req.is_null() {
-            // SAFETY: empty arguments build an empty request.
-            unsafe {
-                *Box::from_raw(gos_rt_http_request_new(
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                ))
-            }
+            empty_request()
         } else {
             // SAFETY: `req` is non-null and live (caller contract).
-            let source = unsafe { &*req };
-            GosHttpRequest {
-                method: source.method.clone(),
-                url: source.url.clone(),
-                headers: source.headers.clone(),
-                body: request_body_slice(source).to_vec(),
-                body_offset: 0,
-                params: source.params.clone(),
-                values: source.values.clone(),
-                agent: source.agent.clone(),
-                context: source.context,
-                peer: source.peer.clone(),
-                context_site: source.context_site.clone(),
-                upgrade: source.upgrade.clone(),
-            }
+            request_copy(unsafe { &*req })
         };
         // SAFETY: the value word is the field's own (caller contract).
         unsafe { set_request_field(&mut copy, field, value) };
-        Box::into_raw(Box::new(copy))
+        request_handle(copy)
     })
 }
 
@@ -1252,6 +1443,7 @@ unsafe fn set_request_field(request: &mut GosHttpRequest, field: i64, value: i64
         1 => {
             let query = split_request_url(&request.url).1.to_string();
             request.url = join_request_url(&text(), &query);
+            request.path_text.clear();
         }
         2 => {
             let path = split_request_url(&request.url).0.to_string();
@@ -1325,8 +1517,8 @@ unsafe fn response_copy(resp: *const GosHttpResponse) -> GosHttpResponse {
     let body = if body_ptr.is_null() {
         alloc_cstring(b"")
     } else {
-        // SAFETY: a non-null body is a live string the response keeps.
-        alloc_cstring(unsafe { crate::c_abi::gos_str_arg_bytes(body_ptr) })
+        // A response's body is never written in place, so the copy shares it.
+        share_body(body_ptr)
     };
     GosHttpResponse {
         status: source.status,
@@ -1586,6 +1778,35 @@ pub unsafe extern "C" fn gos_rt_http_response_with_header(
         // SAFETY: `copy` is the live response just built, and `name` and `value` are this
         // shim's arguments, live for the call or null, which `set_header` accepts.
         unsafe { gos_rt_http_response_set_header(copy, name, value) };
+        copy
+    })
+}
+
+/// `resp.with_added_header(name, value)`: a response of its own with the
+/// header added after any it already has of that name, for a header that
+/// repeats (`Set-Cookie`). `resp` is left as it was.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_http_response_with_added_header(
+    resp: *mut GosHttpResponse,
+    name: *const c_char,
+    value: *const c_char,
+) -> *mut GosHttpResponse {
+    ffi_entry!({
+        // SAFETY: `resp` is null or live (C-ABI contract).
+        let copy = response_handle(unsafe { response_copy(resp) });
+        if copy.is_null() {
+            return copy;
+        }
+        // SAFETY: `name` and `value` are String arguments from compiled code,
+        // null or live string bodies for the whole call.
+        let (n, v) = unsafe {
+            (
+                crate::c_abi::gos_str_arg_string(name),
+                crate::c_abi::gos_str_arg_string(value),
+            )
+        };
+        // SAFETY: `copy` is the live response just built.
+        unsafe { (*copy).headers.push((n, v)) };
         copy
     })
 }
@@ -2795,6 +3016,33 @@ mod tests {
     use std::ffi::CStr;
 
     #[test]
+    fn the_cached_path_is_counted_for_the_slot_and_each_reader() {
+        let slot = PathText::default();
+        let first = slot.share(b"/a/b", false);
+        let again = slot.share(b"/a/b", false);
+        assert_eq!(first, again);
+        // SAFETY: `first` is the live string the slot keeps.
+        let word = unsafe { crate::c_abi::string::str_count_word(first) };
+        assert_eq!(word, 3);
+        let other = slot.share(b"/a/b", true);
+        assert_ne!(
+            other, first,
+            "a shared request's reader gets a string of its own"
+        );
+        // SAFETY: the reader's own string, given back once.
+        unsafe { crate::c_abi::string::gos_rt_str_free_typed(other) };
+        // SAFETY: the two readers' references, each given back once.
+        unsafe {
+            crate::c_abi::string::gos_rt_str_free_typed(first);
+            crate::c_abi::string::gos_rt_str_free_typed(again);
+        }
+        // SAFETY: as above; the slot still holds its own reference.
+        let word = unsafe { crate::c_abi::string::str_count_word(first) };
+        assert_eq!(word, 1);
+        slot.clear();
+    }
+
+    #[test]
     fn a_request_target_path_drops_the_scheme_and_host() {
         assert_eq!(request_target_path("/a/b?c=1"), b"/a/b?c=1");
         assert_eq!(request_target_path("http://h:80/a?b"), b"/a?b");
@@ -2943,6 +3191,7 @@ mod tests {
         let req = GosHttpRequest {
             method: "GET".to_string(),
             url: "/".to_string(),
+            path_text: PathText::default(),
             headers: vec![
                 ("accept".to_string(), "*/*".to_string()),
                 ("x-token".to_string(), "t1".to_string()),
@@ -3018,6 +3267,7 @@ mod tests {
         let mk = |url: &str| GosHttpRequest {
             method: "GET".to_string(),
             url: url.to_string(),
+            path_text: PathText::default(),
             headers: Vec::new(),
             body: Vec::new(),
             body_offset: 0,
@@ -3036,10 +3286,10 @@ mod tests {
             ("/", "/"),
         ];
         for (url, want) in cases {
-            let req = mk(url);
-            // SAFETY: every pointer argument is a value this test built above and still holds
-            // live; a null one is accepted by the callee.
-            let p = unsafe { gos_rt_http_request_path(std::ptr::from_ref(&req)) };
+            // A request is a counted value, as compiled code builds one.
+            let req = request_handle(mk(url));
+            // SAFETY: `req` is the live counted request built above.
+            let p = unsafe { gos_rt_http_request_path(req) };
             assert_eq!(
                 // SAFETY: every pointer argument is a value this test built above and still holds
                 // live; a null one is accepted by the callee.
@@ -3050,6 +3300,8 @@ mod tests {
             // SAFETY: every pointer argument is a value this test built above and still holds
             // live; a null one is accepted by the callee.
             unsafe { crate::c_abi::string::gos_rt_str_free(p) };
+            // SAFETY: the test holds the request's one share.
+            unsafe { crate::c_abi::rc::gos_rt_rc_release(req.cast()) };
         }
     }
 

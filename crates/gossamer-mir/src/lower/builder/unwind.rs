@@ -12,7 +12,7 @@
 //! second pad, which records it as a note and continues with the next
 //! expression; the region local names where.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gossamer_hir::HirExpr;
 use gossamer_lex::Span;
@@ -42,6 +42,10 @@ pub(crate) struct UnwindState {
     cleanup_arms: Vec<(i128, BlockId)>,
     note_arms: Vec<(i128, BlockId)>,
     next_id: i128,
+    /// The block that runs each list of pending expressions lowered so far,
+    /// by their registration ids in run order. Regions nest, so a region's
+    /// list ends with an earlier region's, and its pad continues there.
+    lowered_tails: HashMap<Vec<u64>, BlockId>,
 }
 
 /// Whether `block` registers a `defer`, directly or in a nested block of
@@ -120,6 +124,7 @@ impl Builder<'_> {
             cleanup_arms: Vec::new(),
             note_arms: Vec::new(),
             next_id: 1,
+            lowered_tails: HashMap::new(),
         });
         self.set_current(body);
     }
@@ -143,12 +148,12 @@ impl Builder<'_> {
 
     /// The deferred expressions a fault here runs, in the order it runs them:
     /// innermost block first, each block's last registered first.
-    fn pending_defers(&self) -> Vec<HirExpr> {
+    fn pending_defers(&self) -> Vec<(u64, HirExpr)> {
         let mut pending = Vec::new();
         for (frame_idx, frame) in self.defer_stack.iter().enumerate().rev() {
-            for (expr_idx, expr) in frame.iter().enumerate().rev() {
+            for (expr_idx, entry) in frame.iter().enumerate().rev() {
                 if !self.running_defers.contains(&(frame_idx, expr_idx)) {
-                    pending.push(expr.clone());
+                    pending.push(entry.clone());
                 }
             }
         }
@@ -184,8 +189,10 @@ impl Builder<'_> {
     }
 
     /// Lowers region `id`'s landing-pad code: each pending expression in
-    /// turn, a fault inside one continuing with the next, then `Resume`.
-    fn lower_unwind_pad(&mut self, id: i128, pending: &[HirExpr], span: Span) {
+    /// turn, a fault inside one continuing with the next, then `Resume`. Once
+    /// the expressions left are a list an earlier pad lowered, it continues
+    /// in that pad's code, so nested regions lower each expression once.
+    fn lower_unwind_pad(&mut self, id: i128, pending: &[(u64, HirExpr)], span: Span) {
         let Some(region) = self.unwind.as_ref().map(|state| state.region) else {
             return;
         };
@@ -197,7 +204,23 @@ impl Builder<'_> {
         let pad = self.new_block(span);
         self.set_current(pad);
         self.in_unwind_pad += 1;
-        for expr in pending {
+        let mut joined = false;
+        for (at, (_, expr)) in pending.iter().enumerate() {
+            let rest: Vec<u64> = pending[at..].iter().map(|(defer, _)| *defer).collect();
+            let lowered = self
+                .unwind
+                .as_ref()
+                .and_then(|state| state.lowered_tails.get(&rest).copied());
+            if let Some(tail) = lowered {
+                if self.current.is_some() {
+                    self.terminate(Terminator::Goto { target: tail });
+                }
+                joined = true;
+                break;
+            }
+            if let (Some(state), Some(here)) = (self.unwind.as_mut(), self.current) {
+                state.lowered_tails.insert(rest, here);
+            }
             let note = self.unwind.as_mut().map_or(0, |state| {
                 let note = state.next_id;
                 state.next_id += 1;
@@ -220,7 +243,9 @@ impl Builder<'_> {
             }
             self.set_current(next);
         }
-        self.terminate(Terminator::Resume);
+        if !joined {
+            self.terminate(Terminator::Resume);
+        }
         self.in_unwind_pad -= 1;
         self.region_depth = region_depth;
         if let Some(state) = self.unwind.as_mut() {
@@ -232,7 +257,8 @@ impl Builder<'_> {
     /// Registers `expr` as deferred in the innermost block.
     pub(crate) fn push_defer(&mut self, expr: HirExpr, span: Span) {
         if let Some(frame) = self.defer_stack.last_mut() {
-            frame.push(expr);
+            frame.push((self.next_defer_id, expr));
+            self.next_defer_id += 1;
         }
         self.enter_unwind_region(span);
     }
@@ -247,16 +273,19 @@ impl Builder<'_> {
         self.enter_unwind_region(span);
     }
 
-    /// Ends an exit edge. The region it leaves set, without the defers it
-    /// ran, is the one pending where the edge lands: a `break` or `continue`
-    /// runs every frame inside its loop, and the code at its target sits
-    /// outside them. Code lowered after the edge is reached by other paths,
-    /// which keep their own region, so the defers are pending again there.
-    pub(crate) fn finish_defer_edge(&mut self) {
+    /// Ends an exit edge that began with `running` defers marked running.
+    /// The region it leaves set, without the defers it ran, is the one
+    /// pending where the edge lands: a `break` or `continue` runs every frame
+    /// inside its loop, and the code at its target sits outside them. Code
+    /// lowered after the edge is reached by other paths, which keep their own
+    /// region, so the defers it ran are pending again there. An edge inside a
+    /// deferred expression that an outer edge runs leaves the outer edge's
+    /// running defers as they were.
+    pub(crate) fn finish_defer_edge(&mut self, running: usize) {
         if self.in_unwind_pad > 0 {
             return;
         }
-        self.running_defers.clear();
+        self.running_defers.truncate(running);
     }
 
     /// Pops the innermost block's defer frame, ending the region its defers
@@ -266,7 +295,7 @@ impl Builder<'_> {
         if !frame.is_empty() {
             self.enter_unwind_region(span);
         }
-        frame
+        frame.into_iter().map(|(_, expr)| expr).collect()
     }
 }
 

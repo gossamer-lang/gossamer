@@ -223,7 +223,11 @@ pub(crate) struct Builder<'a> {
     /// `defer` (Swift/Zig semantics) emits a frame's expressions in LIFO order
     /// at every edge that leaves the block - normal fall-through, `return`
     /// (all frames), and `break`/`continue` (frames down to the loop's frame).
-    pub(crate) defer_stack: Vec<Vec<gossamer_hir::HirExpr>>,
+    /// Each expression carries the id its registration was given, unique
+    /// within the body.
+    pub(crate) defer_stack: Vec<Vec<(u64, gossamer_hir::HirExpr)>>,
+    /// The id the next registered `defer` takes.
+    pub(crate) next_defer_id: u64,
     /// The landing pads of a body that registers deferred expressions,
     /// `None` for every other body.
     pub(crate) unwind: Option<unwind::UnwindState>,

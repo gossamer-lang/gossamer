@@ -126,6 +126,7 @@ impl<'a> Builder<'a> {
             region_depth: 0,
             deferred_auto_region_collections: Vec::new(),
             defer_stack: Vec::new(),
+            next_defer_id: 0,
             unwind: None,
             running_defers: Vec::new(),
             in_unwind_pad: 0,
@@ -468,6 +469,37 @@ impl<'a> Builder<'a> {
         Some(fn_addr_local)
     }
 
+    /// The `serve` a struct handler of type `ty` is dispatched through.
+    pub(crate) fn handler_serve_symbol(&self, ty: Ty) -> Option<String> {
+        self.handler_method_symbol(ty, "serve")
+    }
+
+    /// The method `method` a struct handler of type `ty` is dispatched
+    /// through. A generic handler's is the copy made for its type arguments,
+    /// which monomorphisation emits on seeing its address taken.
+    pub(crate) fn handler_method_symbol(&self, ty: Ty, method: &str) -> Option<String> {
+        use gossamer_types::TyKind;
+        let base = format!("{}::{method}", self.struct_name_of(ty)?);
+        let mut cur = ty;
+        while let TyKind::Ref { inner, .. } = self.tcx.kind_of(cur) {
+            cur = *inner;
+        }
+        let symbol = match self.tcx.kind_of(cur) {
+            TyKind::Adt { substs, .. } if !substs.is_empty() => {
+                let wraps = matches!(self.fn_ret_names.get(&base),
+                    Some(ret) if crate::lower::helpers::is_bare_response_ty(self.tcx, *ret));
+                let copy = crate::monomorph::method_mangled_name(&base, substs);
+                if wraps {
+                    crate::lower::helpers::handler_ok_wrap_name(&copy)
+                } else {
+                    copy
+                }
+            }
+            _ => self.handler_dispatch_symbol(base),
+        };
+        Some(symbol)
+    }
+
     pub(crate) fn handler_dispatch_symbol(&self, fn_name: String) -> String {
         use crate::lower::helpers::{handler_ok_wrap_name, is_bare_response_ty};
         match self.fn_ret_names.get(&fn_name) {
@@ -535,10 +567,9 @@ impl<'a> Builder<'a> {
             };
         }
         let handler_ty = self.locals[handler_local.0 as usize].ty;
-        let handler_struct = self
-            .struct_name_of(handler_ty)
-            .unwrap_or_else(|| "Handler".to_string());
-        let serve_fn_name = self.handler_dispatch_symbol(format!("{handler_struct}::serve"));
+        let serve_fn_name = self
+            .handler_serve_symbol(handler_ty)
+            .unwrap_or_else(|| self.handler_dispatch_symbol("Handler::serve".to_string()));
         let fn_addr_local = self.fresh(i64_ty);
         self.emit_assign(
             Place::local(fn_addr_local),
@@ -1400,6 +1431,14 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// The sentinel `http::Request` type, a counted runtime handle.
+    pub(crate) fn request_adt_ty(&mut self) -> Ty {
+        self.tcx.intern(gossamer_types::TyKind::Adt {
+            def: gossamer_resolve::DefId::local(u32::MAX - 24),
+            substs: gossamer_types::Substs::new(),
+        })
+    }
+
     pub(crate) fn result_response_error_adt_ty(&mut self) -> Ty {
         let resp = self.response_adt_ty();
         let e = self.tcx.dyn_error_ty();
@@ -1863,6 +1902,10 @@ impl<'a> Builder<'a> {
             // through the router's own serve rather than a struct method
             // nothing declares.
             "Router" => Some("http::Router"),
+            // A client read back out of a field, a cell, or a parameter carries
+            // no construction tag either.
+            "Client" => Some("http::Client"),
+            "ClientBuilder" => Some("http::ClientBuilder"),
             "ResponseStream" => Some("http::ResponseStream"),
             "Server" => Some("http::Server"),
             "TcpStream" => Some("net::TcpStream"),
@@ -3132,6 +3175,9 @@ fn sentinel_runtime_kind(name: &str) -> Option<&'static str> {
         "bytes::Buffer" => "bytes::Buffer",
         "bytes::Builder" => "bytes::Builder",
         "middleware::Chain" => "http::Middleware",
+        "http::Client" => "http::Client",
+        "http::ClientBuilder" => "http::ClientBuilder",
+        "http::Request" => "http::Request",
         _ => return None,
     })
 }

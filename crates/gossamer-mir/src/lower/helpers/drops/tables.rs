@@ -24,15 +24,6 @@ pub(super) fn reads_response_only(name: &str) -> bool {
     )
 }
 
-/// Runtime entries that read or update the request they are handed and keep
-/// no pointer to it: every request entry but `send`, which takes the request
-/// over, and the constructor, and a chain serving a request in process.
-pub(super) fn reads_request_only(name: &str) -> bool {
-    (name.starts_with("gos_rt_http_request_")
-        && !matches!(name, "gos_rt_http_request_send" | "gos_rt_http_request_new"))
-        || name == "gos_rt_middleware_chain_serve"
-}
-
 /// Whether a map answered by a call of `name` is the caller's own table.
 pub(super) fn answers_owned_map(name: &str) -> bool {
     matches!(
@@ -613,10 +604,6 @@ pub(crate) fn insert_drops_at_returns(
             | "gos_rt_set_intersection_skey"
             | "gos_rt_set_difference"
             | "gos_rt_set_symmetric_difference" => Some("gos_rt_set_free"),
-            // A request a program builds is a box the frame owns the same way.
-            "gos_rt_http_request_new" | "gos_rt_http_request_with_field" => {
-                Some("gos_rt_http_request_free")
-            }
             // Iterator over a Vec - the destination local is typed as
             // the source Vec so the `.next()` dispatch can recover the
             // element type. Without this entry the type-based
@@ -884,7 +871,7 @@ pub(crate) fn insert_drops_at_returns(
         let reader = matches!(
             callee,
             Operand::Const(ConstValue::Str(name))
-                if reads_response_only(name.as_str()) || reads_request_only(name.as_str())
+                if reads_response_only(name.as_str())
         );
         if reader {
             continue;
@@ -896,10 +883,7 @@ pub(crate) fn insert_drops_at_returns(
             let idx = place.local.0 as usize;
             if place.projection.is_empty()
                 && idx < owner_ctor.len()
-                && matches!(
-                    owner_ctor[idx],
-                    Some("gos_rt_http_response_free" | "gos_rt_http_request_free")
-                )
+                && matches!(owner_ctor[idx], Some("gos_rt_http_response_free"))
             {
                 owner_ctor[idx] = None;
             }
@@ -2195,7 +2179,6 @@ pub(crate) fn insert_drops_at_returns(
                         | "gos_rt_set_free"
                         | "gos_rt_deque_free"
                         | "gos_rt_http_response_free"
-                        | "gos_rt_http_request_free"
                         | "gos_rt_lazy_iter_drop_i64"
                         | "gos_rt_lazy_iter_drop_pair_i64"
                 )

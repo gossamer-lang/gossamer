@@ -184,7 +184,9 @@ fn rc_live_enabled() -> bool {
 #[cold]
 #[inline(never)]
 fn rc_live_enabled_slow() -> bool {
-    let enabled = std::env::var_os("GOS_RC_DEBUG").is_some();
+    // The leak ledger reports the live nodes too, so it counts them.
+    let enabled =
+        std::env::var_os("GOS_RC_DEBUG").is_some() || std::env::var_os("GOS_LEAK_LEDGER").is_some();
     RC_LIVE_ENABLED.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
     enabled
 }
@@ -417,6 +419,39 @@ const COLOR_GRAY: u32 = 1;
 const COLOR_WHITE: u32 = 2;
 /// Possible root of a garbage cycle (decremented to non-zero).
 const COLOR_PURPLE: u32 = 3;
+
+/// Whether the counted node `payload` may be reached from more than one
+/// goroutine (its counts are atomic).
+///
+/// # Safety
+///
+/// `payload` is a live counted node.
+// Only the HTTP client, which wasm builds leave out, asks.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) unsafe fn node_is_shared(payload: *mut u8) -> bool {
+    let payload = payload.map_addr(|addr| addr & !7);
+    if payload.is_null() || in_region_arena(payload) {
+        return false;
+    }
+    // SAFETY: `payload` is a live counted node outside any region (contract, checked above).
+    unsafe { load_strong(header_ptr(payload)) & SHARED_BIT != 0 }
+}
+
+/// Whether the counted node `payload` (possibly carrying a tagged enum's
+/// discriminant bits) is held by one reference on this thread alone.
+///
+/// # Safety
+///
+/// `payload` is null or a live counted node.
+pub(crate) unsafe fn node_held_alone(payload: *mut u8) -> bool {
+    let payload = payload.map_addr(|addr| addr & !7);
+    if payload.is_null() || in_region_arena(payload) {
+        return false;
+    }
+    // SAFETY: `payload` is a live counted node outside any region (contract, checked above).
+    let strong = unsafe { load_strong(header_ptr(payload)) };
+    strong & (SHARED_BIT | REGION_BIT) == 0 && strong & STRONG_COUNT_MASK == 1
+}
 
 #[inline]
 unsafe fn strong_count(h: *const RcHeader) -> u32 {
@@ -742,11 +777,8 @@ unsafe fn mark_shared(payload: *mut u8) {
         // reclaim-claim flag (`SHARED_RECLAIM_BIT`), which must start clear.
         // The walk runs pre-publish on the owning thread, so no concurrent
         // writer exists yet.
-        let prev = match a.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
-            Some((s & !COLOR_MASK) | SHARED_BIT)
-        }) {
-            Ok(prev) | Err(prev) => prev,
-        };
+        let prev = a.load(Ordering::Relaxed);
+        a.store((prev & !COLOR_MASK) | SHARED_BIT, Ordering::Relaxed);
         if prev & SHARED_BIT == 0 {
             // This object just transitioned thread-local -> shared.
             rc_shared_inc();
@@ -1805,13 +1837,26 @@ pub trait ManagedHandle: Sized + Send + Sync + 'static {
     fn meta() -> *const i64;
 }
 
-/// Implements [`ManagedHandle`] for a runtime handle type.
+/// Implements [`ManagedHandle`] for a runtime handle type. With `leaf`, the
+/// type's drop gives back no share of a counted node other than strings, so it
+/// runs in place at the node's last release (see [`drop_managed_leaf`]).
 macro_rules! managed_handle {
     ($ty:ty) => {
         impl $crate::c_abi::rc::ManagedHandle for $ty {
             fn meta() -> *const i64 {
                 static META: std::sync::OnceLock<[i64; 2]> = std::sync::OnceLock::new();
                 META.get_or_init(|| $crate::c_abi::rc::finalized_meta::<$ty>())
+                    .as_ptr()
+            }
+        }
+    };
+    ($ty:ty, leaf) => {
+        impl $crate::c_abi::rc::ManagedHandle for $ty {
+            fn meta() -> *const i64 {
+                static META: std::sync::OnceLock<[i64; 2]> = std::sync::OnceLock::new();
+                // SAFETY: the declaring module states that dropping the type
+                // gives back no counted node but strings.
+                META.get_or_init(|| unsafe { $crate::c_abi::rc::leaf_finalized_meta::<$ty>() })
                     .as_ptr()
             }
         }
@@ -1837,9 +1882,70 @@ unsafe extern "C" fn drop_managed<T: 'static>(payload: *mut u8) {
     if TEARDOWN_DEPTH.with(std::cell::Cell::get) == 0 {
         drop(value);
     } else {
-        PENDING_FINALIZERS.with(|q| q.borrow_mut().push(Box::new(move || drop(value))));
+        PENDING_FINALIZERS.with(|q| q.borrow_mut().push(PendingFinalizer::new(value)));
         mark_pending();
     }
+}
+
+/// The words a deferred value is held in without an allocation of its own.
+const PENDING_INLINE_WORDS: usize = 16;
+
+/// The value of a dead managed node whose drop waits for the outermost
+/// teardown exit. One that fits is held in place, so deferring the drop of
+/// a response or a request allocates nothing. Dropping the entry drops the
+/// value, whether it ran or the queue was given up.
+enum PendingFinalizer {
+    Inline {
+        /// Drops the value `words` holds.
+        drop: unsafe fn(*mut std::mem::MaybeUninit<u64>),
+        words: [std::mem::MaybeUninit<u64>; PENDING_INLINE_WORDS],
+    },
+    /// A value too large to hold in place; dropping the box drops it.
+    Boxed(Box<dyn std::any::Any>),
+}
+
+impl PendingFinalizer {
+    fn new<T: 'static>(value: T) -> Self {
+        if std::mem::size_of::<T>() <= PENDING_INLINE_WORDS * 8 && std::mem::align_of::<T>() <= 8 {
+            let mut words = [std::mem::MaybeUninit::<u64>::uninit(); PENDING_INLINE_WORDS];
+            // SAFETY: `words` is large and aligned enough for a `T`, checked above.
+            unsafe { words.as_mut_ptr().cast::<T>().write(value) };
+            PendingFinalizer::Inline {
+                drop: drop_inline::<T>,
+                words,
+            }
+        } else {
+            PendingFinalizer::Boxed(Box::new(value))
+        }
+    }
+
+    /// Drops the value now.
+    fn run(self) {
+        drop(self);
+    }
+}
+
+impl Drop for PendingFinalizer {
+    fn drop(&mut self) {
+        match self {
+            PendingFinalizer::Inline { drop, words } => {
+                // SAFETY: `words` holds the value `drop` was made for, and an
+                // entry is dropped once.
+                unsafe { drop(words.as_mut_ptr()) };
+            }
+            PendingFinalizer::Boxed(value) => drop(std::mem::replace(value, Box::new(()))),
+        }
+    }
+}
+
+/// Drops the `T` held at `words`.
+///
+/// # Safety
+///
+/// `words` holds a live `T` that nothing drops after this.
+unsafe fn drop_inline<T>(words: *mut std::mem::MaybeUninit<u64>) {
+    // SAFETY: as this function's contract states.
+    unsafe { std::ptr::drop_in_place(words.cast::<T>()) };
 }
 
 /// The `RC_KIND_FINALIZED` layout for `T`.
@@ -1847,9 +1953,40 @@ unsafe extern "C" fn drop_managed<T: 'static>(payload: *mut u8) {
 pub fn finalized_meta<T: 'static>() -> [i64; 2] {
     let finalizer: unsafe extern "C" fn(*mut u8) = drop_managed::<T>;
     [
-        gossamer_abi::rc::RC_KIND_FINALIZED,
+        // A finalized node names no children, so no cycle can pass through
+        // it and a release it survives buffers nothing for the collector.
+        gossamer_abi::rc::RC_KIND_FINALIZED | gossamer_abi::rc::RC_KIND_ACYCLIC,
         finalizer as usize as i64,
     ]
+}
+
+/// The finalized layout of a `T` whose drop runs in place.
+///
+/// # Safety
+///
+/// Dropping a `T` gives back no share of a counted node other than strings,
+/// whose release never enters the release walk.
+pub unsafe fn leaf_finalized_meta<T: 'static>() -> [i64; 2] {
+    let finalizer: unsafe extern "C" fn(*mut u8) = drop_managed_leaf::<T>;
+    [
+        // A finalized node names no children, so no cycle can pass through
+        // it and a release it survives buffers nothing for the collector.
+        gossamer_abi::rc::RC_KIND_FINALIZED | gossamer_abi::rc::RC_KIND_ACYCLIC,
+        finalizer as usize as i64,
+    ]
+}
+
+/// Drops the `T` a finalized node holds where it lies. The type gives back
+/// nothing the release walk tracks (see [`leaf_finalized_meta`]), so the drop
+/// needs no teardown frame of its own and the value is not moved.
+///
+/// # Safety
+///
+/// `payload` is the payload of a dead node [`alloc_managed`] built for `T`.
+unsafe extern "C" fn drop_managed_leaf<T: 'static>(payload: *mut u8) {
+    // SAFETY: the payload holds the `T` `alloc_managed` wrote, dropped once,
+    // when the node's last share is released.
+    unsafe { std::ptr::drop_in_place(payload.cast::<T>()) };
 }
 
 /// Whether `payload` is a node [`alloc_managed`] built for `T`.
@@ -1897,7 +2034,8 @@ unsafe fn finalize(payload: *mut u8) {
     }
     // SAFETY: a finalized layout's second word is its finalizer's address.
     let addr = unsafe { *meta.add(1) } as usize;
-    // SAFETY: `addr` is the `drop_managed::<T>` `finalized_meta` stored for this node's type.
+    // SAFETY: `addr` is the finalizer `finalized_meta` or `leaf_finalized_meta` stored for
+    // this node's type.
     let finalizer: unsafe extern "C" fn(*mut u8) =
         unsafe { std::mem::transmute(std::ptr::with_exposed_provenance::<()>(addr)) };
     // SAFETY: the node is dead and its payload holds the `T` the finalizer drops.
@@ -3195,7 +3333,7 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     /// Values of dead managed nodes whose drop waits for the outermost
     /// teardown exit, on the same terms as [`PENDING_MAP_FREES`].
-    static PENDING_FINALIZERS: std::cell::RefCell<Vec<Box<dyn FnOnce()>>> =
+    static PENDING_FINALIZERS: std::cell::RefCell<Vec<PendingFinalizer>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// Nesting depth of teardown frames (release walks / collection
     /// slices) on this thread; pending Vec frees drain when it reaches 0.
@@ -3342,7 +3480,7 @@ unsafe fn teardown_exit() {
     loop {
         let next = PENDING_FINALIZERS.with(|q| q.borrow_mut().pop());
         let Some(finalize) = next else { break };
-        finalize();
+        finalize.run();
     }
 }
 

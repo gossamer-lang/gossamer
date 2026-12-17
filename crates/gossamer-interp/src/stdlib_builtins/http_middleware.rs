@@ -476,12 +476,14 @@ pub(crate) fn native_middleware_serve(
             .map(|(_, v)| v.clone())
     };
     let body_field = field("body").unwrap_or(Value::String(SmolStr::from("")));
+    let body = body_bytes(&body_field);
     let mut parts = mw_std::ResponseParts {
         status: field("status")
             .as_ref()
             .and_then(value_to_int)
             .unwrap_or(200),
-        body: body_bytes(&body_field),
+        body_len: body.len(),
+        body,
         headers: header_pairs(field("headers").as_ref()),
     };
     mw_std::apply_with_request(kind, &config, &mut parts, accepts_gzip);

@@ -569,6 +569,7 @@ mod comptime_gate_tests {
             "__gos_ecdh_",
             "__gos_f32_",
             "__gos_field_",
+            "__gos_handler_",
             "__gos_html_",
             "__gos_image_",
             "__gos_keep",

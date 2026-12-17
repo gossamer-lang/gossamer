@@ -148,10 +148,10 @@ impl ServerLimits {
 /// requests so steady state allocates only inside the gossamer
 /// arena, which is reset between requests.
 struct ConnScratch {
-    /// Filled in place by `parse_request_into` and handed to
-    /// the user handler as `*mut GosHttpRequest`. Lives for
-    /// the entire connection.
-    request: GosHttpRequest,
+    /// Filled in place by `parse_request_into` and lent to the user handler.
+    /// The connection keeps it from request to request unless a handler
+    /// keeps it, in which case the next request is read into one of its own.
+    request: crate::c_abi::http_client::HeldRequest,
     /// Bytes written to the wire. Truncated, never freed,
     /// across requests.
     response_buf: Vec<u8>,
@@ -164,24 +164,39 @@ struct ConnScratch {
 impl ConnScratch {
     fn new() -> Self {
         Self {
-            request: GosHttpRequest {
-                method: String::with_capacity(8),
-                url: String::with_capacity(64),
-                headers: Vec::with_capacity(16),
-                body: Vec::with_capacity(0),
-                body_offset: 0,
-                params: Vec::new(),
-                values: Vec::new(),
-                agent: None,
-                peer: String::new(),
-                context_site: None,
-                upgrade: None,
-                context: 0,
-            },
+            request: crate::c_abi::http_client::HeldRequest::new(scratch_request()),
             response_buf: Vec::with_capacity(512),
             header_pool: Vec::with_capacity(16),
         }
     }
+
+    /// Reads the next request into a request of its own when a handler kept
+    /// the last one, which keeps what it held. The connection's upgrade slot
+    /// and peer watch carry over.
+    fn renew_kept_request(&mut self) {
+        if !self.request.shared_elsewhere() {
+            return;
+        }
+        let mut fresh = scratch_request();
+        fresh.upgrade.clone_from(&self.request.upgrade);
+        fresh.context_site = self.request.context_site.as_ref().map(|site| {
+            crate::c_abi::http_client::RequestContextSite {
+                deadline: None,
+                watch: std::sync::Arc::clone(&site.watch),
+                live: std::sync::atomic::AtomicBool::new(false),
+            }
+        });
+        self.request.replace(fresh);
+    }
+}
+
+/// An empty request with room for a typical request's method and target.
+fn scratch_request() -> GosHttpRequest {
+    let mut request = crate::c_abi::http_client::empty_request();
+    request.method.reserve(8);
+    request.url.reserve(64);
+    request.headers.reserve(16);
+    request
 }
 
 /// Counts a connection on a thread of its own as an actor that can reach a
@@ -1732,18 +1747,63 @@ impl ReadClock {
     }
 }
 
+/// The bytes a connection has read and not yet answered.
+///
+/// Answered requests are dropped by moving the start forward, so the requests
+/// a client pipelined behind them are not copied once per request; what
+/// remains moves to the front only before the next read.
+#[derive(Debug, Default)]
+struct ReadBuf {
+    buf: Vec<u8>,
+    start: usize,
+}
+
+impl ReadBuf {
+    /// Drops the first `n` unread bytes.
+    fn consume(&mut self, n: usize) {
+        self.start += n;
+        if self.start >= self.buf.len() {
+            self.buf.clear();
+            self.start = 0;
+        }
+    }
+
+    /// The buffer a read appends to, holding only the unread bytes.
+    fn for_read(&mut self) -> &mut Vec<u8> {
+        if self.start > 0 {
+            self.buf.drain(..self.start);
+            self.start = 0;
+        }
+        if self.buf.is_empty() {
+            release_idle_buffer(&mut self.buf);
+        }
+        &mut self.buf
+    }
+
+    /// The unread bytes, as a vector of their own.
+    fn into_unread(mut self) -> Vec<u8> {
+        self.buf.drain(..self.start);
+        self.buf
+    }
+}
+
+impl std::ops::Deref for ReadBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.start..]
+    }
+}
+
 /// Appends one read's worth of bytes to `accum`, once every finished response
 /// is written. Returns `false` on clean EOF or a socket error - the caller
 /// closes the connection.
-fn read_more<C: HttpIo>(conn: &mut C, output: &mut Output<'_>, accum: &mut Vec<u8>) -> bool {
+fn read_more<C: HttpIo>(conn: &mut C, output: &mut Output<'_>, accum: &mut ReadBuf) -> bool {
     if output.flush(conn).is_err() {
         return false;
     }
     output.in_flight = None;
-    if accum.is_empty() {
-        release_idle_buffer(accum);
-    }
-    matches!(conn.read_into(accum), Ok(n) if n > 0)
+    matches!(conn.read_into(accum.for_read()), Ok(n) if n > 0)
 }
 
 /// # Safety
@@ -1844,7 +1904,7 @@ fn read_request<C: HttpIo>(
     limits: &ServerLimits,
     gate: Option<&ConnGate<'_>>,
     output: &mut Output<'_>,
-    accum: &mut Vec<u8>,
+    accum: &mut ReadBuf,
     answered_one: bool,
 ) -> Option<ReadyRequest> {
     // The request being read, once its head is complete.
@@ -1963,7 +2023,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
         super::panic::keep_fault_traces();
     }
     let upgrade_slot = crate::ws_upgrade::UpgradeSlot::new();
-    let mut accum: Vec<u8> = Vec::new();
+    let mut accum = ReadBuf::default();
     // The peer watch is registered once for the connection; each request
     // publishes its own context into this slot and clears it when it ends.
     let watch_ctx = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1971,6 +2031,15 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
     let _peer_watch = conn
         .peer_socket()
         .and_then(|socket| watch_for_disconnect(socket, std::sync::Arc::clone(&watch_ctx)));
+    // The request is handed the connection's upgrade slot and peer watch
+    // once; each request only renews its deadline and marks its context
+    // site live.
+    scratch.request.upgrade = Some(upgrade_slot.clone());
+    scratch.request.context_site = Some(crate::c_abi::http_client::RequestContextSite {
+        deadline: None,
+        watch: std::sync::Arc::clone(&watch_ctx),
+        live: std::sync::atomic::AtomicBool::new(false),
+    });
     let mut answered_one = false;
     loop {
         let ReadyRequest {
@@ -2001,6 +2070,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
         } else {
             // Reset the request scratch in place. Field
             // capacities persist; we only push back into them.
+            scratch.renew_kept_request();
             scratch.request.method.clear();
             scratch.request.url.clear();
             // The header strings go back into the connection's
@@ -2023,16 +2093,15 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             // instead of being paid for after it left.
             scratch.request.context = 0;
             drop(upgrade_slot.take());
-            scratch.request.upgrade = Some(upgrade_slot.clone());
             let request_deadline = (limits.request_timeout_ms != 0).then(|| {
                 crate::platform::coarse_deadline(std::time::Duration::from_millis(
                     limits.request_timeout_ms,
                 ))
             });
-            scratch.request.context_site = Some(crate::c_abi::http_client::RequestContextSite {
-                deadline: request_deadline,
-                watch: std::sync::Arc::clone(&watch_ctx),
-            });
+            if let Some(site) = scratch.request.context_site.as_mut() {
+                site.deadline = request_deadline;
+                site.live.store(true, std::sync::atomic::Ordering::Release);
+            }
 
             // Chunked requests parse from the canonical de-chunked
             // rewrite; everything else parses straight from the
@@ -2094,7 +2163,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
                 ))
             };
             let env_ptr = env_addr as *mut u8;
-            let req_ptr: *mut GosHttpRequest = &raw mut scratch.request;
+            let req_ptr: *mut GosHttpRequest = scratch.request.as_ptr();
             // Finished responses do not wait for this handler when it waits:
             // its worker sends them if it suspends. A transport with no
             // socket of its own to send on writes them before it runs.
@@ -2140,7 +2209,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
                         if output.finish(conn, response, more).is_err() || !keep_alive {
                             return None;
                         }
-                        accum.drain(..req_end);
+                        accum.consume(req_end);
                         continue;
                     }
                 }
@@ -2175,7 +2244,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
                 }
                 conn.set_nodelay(false);
                 output.in_flight = None;
-                accum.drain(..req_end);
+                accum.consume(req_end);
                 continue;
             }
             // SAFETY: the compiled handler answered `result_ptr`, a `Result<http::Response, _>` carrier.
@@ -2219,19 +2288,17 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
         {
             // The connection now speaks the upgraded protocol: whatever the
             // client sent past this request is the first of its bytes.
-            accum.drain(..req_end);
+            accum.consume(req_end);
             return Some(ConnTakeover {
                 takeover,
-                pending: accum,
+                pending: accum.into_unread(),
             });
         }
         if !keep_alive {
             return None;
         }
-        // Drop the consumed request from the accumulator while
-        // preserving any pipelined remainder. `drain` shifts the
-        // tail into place.
-        accum.drain(..req_end);
+        // Drop the answered request, keeping any pipelined remainder.
+        accum.consume(req_end);
         if accum.is_empty() {
             release_idle_buffer(&mut scratch.response_buf);
             scratch.request.body.clear();
@@ -2715,7 +2782,10 @@ impl Drop for DisconnectWatch {
 /// so a client that leaves still cancels it. `None` for a request the server
 /// is not serving, which has nothing to bound it.
 pub(crate) fn open_served_request_context(request: &GosHttpRequest) -> Option<usize> {
-    let site = request.context_site.as_ref()?;
+    let site = request
+        .context_site
+        .as_ref()
+        .filter(|site| site.live.load(std::sync::atomic::Ordering::Acquire))?;
     let ctx = crate::c_abi::context::open_request_context_at(site.deadline);
     // The watch holds a share of its own, so whichever of the watcher and
     // the request's end takes the slot gives that share back.
@@ -2731,37 +2801,39 @@ pub(crate) fn open_served_request_context(request: &GosHttpRequest) -> Option<us
     Some(ctx)
 }
 
-/// Cancels and retires the request's context.
-///
-/// Runs on every path out of a served request, so a handler that spawned
-/// work under the context does not leave it running once the request it
-/// belongs to is over.
-fn cancel_request_context(request: &mut GosHttpRequest) {
-    let ctx = std::mem::replace(&mut request.context, 0);
-    if ctx != 0 {
-        crate::c_abi::context::close_request_context(ctx);
-    }
-}
-
 /// Ends the request's context and stops the peer watch from naming it.
 ///
 /// The slot is taken first, so the watcher cannot pick up a context this
 /// call is about to close, and the share the slot held is given back here
 /// when the watcher did not take it.
-fn end_request_context(request: &mut GosHttpRequest, watch_ctx: &std::sync::atomic::AtomicUsize) {
+///
+/// Runs on every path out of a served request, so a handler that spawned
+/// work under the context does not leave it running once the request it
+/// belongs to is over.
+fn end_request_context(
+    request: &mut crate::c_abi::http_client::HeldRequest,
+    watch_ctx: &std::sync::atomic::AtomicUsize,
+) {
+    if let Some(site) = request.context_site.as_ref() {
+        site.live.store(false, std::sync::atomic::Ordering::Release);
+    }
+    // Nothing was published unless the request opened its context or the
+    // peer left; the watcher's own write is seen by the next request's end.
+    if watch_ctx.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        request.end_context();
+        return;
+    }
     let watched = watch_ctx.swap(0, std::sync::atomic::Ordering::AcqRel);
     #[cfg(any(unix, windows))]
     if watched == PEER_GONE {
         // A request already read off a connection whose peer has left is
         // cancelled when it begins.
         watch_ctx.store(PEER_GONE, std::sync::atomic::Ordering::Release);
-        request.context_site = None;
-        cancel_request_context(request);
+        request.end_context();
         return;
     }
     crate::c_abi::context::release_handle(watched);
-    request.context_site = None;
-    cancel_request_context(request);
+    request.end_context();
 }
 
 /// Reports a handler panic in the `slog` record shape every tier's server
@@ -3305,7 +3377,11 @@ fn parse_request_into_pooled(
     let Some((request_line, mut rest)) = split_head_line(text) else {
         return false;
     };
-    let mut parts = request_line.split_whitespace();
+    // The request line is `METHOD SP TARGET SP VERSION`, so its parts are
+    // found by the space byte alone.
+    let mut parts = request_line
+        .split([' ', '\t'])
+        .filter(|part| !part.is_empty());
     let Some(method) = parts.next() else {
         return false;
     };
@@ -3320,7 +3396,8 @@ fn parse_request_into_pooled(
         if line.is_empty() {
             break;
         }
-        if let Some((name, value)) = line.split_once(':') {
+        if let Some(colon) = memchr::memchr(b':', line.as_bytes()) {
+            let (name, value) = (&line[..colon], &line[colon + 1..]);
             // Reuse a retired header's Strings when one is
             // pooled; only a first-time-deeper header allocates.
             let mut header = header_pool.pop().unwrap_or((String::new(), String::new()));
@@ -4112,6 +4189,7 @@ mod tests {
         let mut request = GosHttpRequest {
             method: String::new(),
             url: String::new(),
+            path_text: crate::c_abi::http_client::PathText::default(),
             headers: Vec::new(),
             body: Vec::new(),
             body_offset: 0,
@@ -4174,6 +4252,7 @@ mod tests {
         let mut request = GosHttpRequest {
             method: String::new(),
             url: String::new(),
+            path_text: crate::c_abi::http_client::PathText::default(),
             headers: Vec::new(),
             body: Vec::new(),
             body_offset: 0,
@@ -4357,6 +4436,7 @@ mod tests {
         GosHttpRequest {
             method: String::new(),
             url: String::new(),
+            path_text: crate::c_abi::http_client::PathText::default(),
             headers: Vec::new(),
             body: Vec::new(),
             body_offset: 0,
@@ -4914,6 +4994,7 @@ mod tests {
         let mut request = GosHttpRequest {
             method: String::new(),
             url: String::new(),
+            path_text: crate::c_abi::http_client::PathText::default(),
             headers: Vec::new(),
             body: Vec::new(),
             body_offset: 0,

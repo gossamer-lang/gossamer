@@ -1,0 +1,105 @@
+// An update whose only write to a map of plain values is its last step keeps
+// no undo record: a panic before that write leaves the map as it was, and
+// one after a write the update records still rolls back. Same output on
+// every tier.
+
+use std::{errors, sync::{MutexCell, RwLock}}
+
+fn count_words(cell: MutexCell<Map<String, i64>>, words: Vec<String>) -> Result<(), errors::Error> {
+    cohort {
+        for w in words {
+            spawn(|| {
+                let mut i = 0
+                while i < 1000 {
+                    cell.update(|mut m| {
+                        m.inc(w)
+                        m
+                    })
+                    i += 1
+                }
+            })
+        }
+    }
+}
+
+fn overflow(cell: MutexCell<Map<String, i64>>) -> Result<(), errors::Error> {
+    cohort {
+        spawn(|| {
+            cell.update(|mut m| {
+                m.inc("big")
+                m
+            })
+        })
+    }
+}
+
+fn bad_key(cell: MutexCell<Map<String, i64>>, keys: Vec<String>) -> Result<(), errors::Error> {
+    cohort {
+        spawn(|| {
+            cell.update(|mut m| {
+                m["new"] = keys[5].len() as i64
+                m
+            })
+        })
+    }
+}
+
+fn late_panic(cell: MutexCell<Map<String, i64>>) -> Result<(), errors::Error> {
+    cohort {
+        spawn(|| {
+            cell.update(|mut m| {
+                m.insert("late", 1)
+                if m.len() > 0 {
+                    panic("after the write")
+                }
+                m
+            })
+        })
+    }
+}
+
+fn sorted(m: Map<String, i64>) -> Vec<(String, i64)> {
+    let mut pairs = m.iter().collect::<Vec<(String, i64)>>()
+    pairs.sort()
+    pairs
+}
+
+fn main() {
+    let cell = MutexCell::new({ "big": i64::MAX })
+    let _ = count_words(cell, #["ada", "brook", "ada", "cy"])
+    println(sorted(cell.get()))
+
+    let failed = overflow(cell)
+    println(f"overflow failed: {failed.is_err()}")
+    let failed = bad_key(cell, #["a"])
+    println(f"bad key failed: {failed.is_err()}")
+    let failed = late_panic(cell)
+    println(f"late panic failed: {failed.is_err()}")
+    println(sorted(cell.get()))
+
+    cell.update(|mut m| {
+        m.remove("cy")
+        m
+    })
+    cell.update(|mut m| {
+        m["ada"] += 5
+        m
+    })
+    cell.update(|mut m| {
+        m.insert("dee", 4)
+        m
+    })
+    println(sorted(cell.get()))
+
+    let lock = RwLock::new({ 7: 1.5 })
+    lock.with_write(|mut m| {
+        m.insert(8, 2.5)
+        m
+    })
+    lock.with_write(|mut m| {
+        m[7] = 3.0
+        m
+    })
+    let total = lock.with_read(|m| m[7] + m[8])
+    println(f"rwlock total: {total}")
+}

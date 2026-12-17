@@ -1,0 +1,38 @@
+// A `json::Value` a function was handed and answers back, here an element
+// of an array, is the caller's own value, which it frees once; the program
+// exits cleanly on every tier.
+
+use std::encoding::json
+
+fn identity(v: json::Value) -> json::Value {
+    v
+}
+
+fn first(xs: Vec<json::Value>) -> json::Value {
+    xs[0]
+}
+
+fn qty(v: json::Value) -> i64 {
+    match json::get(v, "qty") {
+        Some(q) => json::as_i64(q).unwrap_or(-1)
+        None => -2
+    }
+}
+
+fn main() {
+    let doc = json::parse("{\"result\":[{\"payload\":{\"qty\":22}},{\"payload\":{\"qty\":5}}]}")
+        .expect("parse")
+    let recs = match json::get(doc, "result") {
+        Some(v) => json::as_array(v).unwrap_or(#[])
+        None => #[]
+    }
+    let a = identity(recs[0])
+    let b = first(recs)
+    let c = identity(identity(recs[1]))
+    let total = [a, b, c].iter().map(|v| match json::get(v, "payload") {
+        Some(p) => qty(p)
+        None => 0
+    }).sum()
+    println(f"total: {total}")
+    println(f"doc still whole: {json::encode(doc).is_ok()}")
+}

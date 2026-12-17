@@ -767,9 +767,9 @@ impl<'a> Builder<'a> {
             | "gos_rt_unix_stream_close"
             | "gos_rt_udp_close" => self.tcx.unit(),
             // A response of its own, a counted handle the frame gives back.
-            "gos_rt_http_response_with_header" | "gos_rt_middleware_chain_serve" => {
-                self.response_adt_ty()
-            }
+            "gos_rt_http_response_with_header"
+            | "gos_rt_http_response_with_added_header"
+            | "gos_rt_middleware_chain_serve" => self.response_adt_ty(),
             // A symbol the ABI declares as answering `I128` hands back the
             // two-word carrier, whose low word is the discriminant a `match`
             // over it reads. Typing the destination as the handle word every
@@ -827,7 +827,9 @@ impl<'a> Builder<'a> {
             | "gos_rt_http_server_request_timeout_ms"
             | "gos_rt_http_server_reloadable"
             | "gos_rt_http_server_server_name" => Some("http::Server"),
-            "gos_rt_http_response_with_header" => Some("http::Response"),
+            "gos_rt_http_response_with_header" | "gos_rt_http_response_with_added_header" => {
+                Some("http::Response")
+            }
             "gos_rt_middleware_chain_serve" => Some("http::Response"),
             "gos_rt_flag_set_string" => Some("flag::Cell::String"),
             "gos_rt_flag_set_int" => Some("flag::Cell::Int"),
@@ -1043,6 +1045,9 @@ impl<'a> Builder<'a> {
             (Some("http::Request"), "header_value") => Some("gos_rt_http_request_get_header"),
             (Some("http::Request"), "basic_auth") => Some("gos_rt_http_request_basic_auth"),
             (Some("http::Response"), "with_header") => Some("gos_rt_http_response_with_header"),
+            (Some("http::Response"), "with_added_header") => {
+                Some("gos_rt_http_response_with_added_header")
+            }
             (Some("http::Response"), "bytes") => Some("gos_rt_http_response_raw_bytes"),
             (Some("http::Response"), "status") => Some("gos_rt_http_response_status"),
             (Some("http::Response"), "body") => Some("gos_rt_http_response_body"),

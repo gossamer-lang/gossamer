@@ -89,7 +89,7 @@ fn renumber_impl_item(item: &mut ImplItem, next: &mut u32) {
 /// so it carries no defaults rather than the wrong module's.
 fn collect_trait_defaults(items: &[Item]) -> HashMap<String, Vec<FnDecl>> {
     let mut found: HashMap<String, Option<Vec<FnDecl>>> = HashMap::new();
-    collect_into(items, &mut found);
+    collect_into(items, &mut Vec::new(), &mut found);
     found
         .into_iter()
         .filter_map(|(name, methods)| {
@@ -99,7 +99,14 @@ fn collect_trait_defaults(items: &[Item]) -> HashMap<String, Vec<FnDecl>> {
         .collect()
 }
 
-fn collect_into(items: &[Item], found: &mut HashMap<String, Option<Vec<FnDecl>>>) {
+/// Collects the default-bodied methods of the traits in `items`, declared in
+/// the module `module`. Each copy is marked with that module, where the
+/// body's names resolve wherever the impl that receives it is written.
+fn collect_into(
+    items: &[Item],
+    module: &mut Vec<String>,
+    found: &mut HashMap<String, Option<Vec<FnDecl>>>,
+) {
     for item in items {
         match &item.kind {
             ItemKind::Trait(decl) => {
@@ -107,7 +114,16 @@ fn collect_into(items: &[Item], found: &mut HashMap<String, Option<Vec<FnDecl>>>
                     .items
                     .iter()
                     .filter_map(|trait_item| match trait_item {
-                        TraitItem::Fn(f) if f.body.is_some() => Some(f.clone()),
+                        TraitItem::Fn(f) if f.body.is_some() => {
+                            let mut copy = f.clone();
+                            copy.attrs.outer.push(gossamer_ast::Attribute {
+                                path: gossamer_ast::PathExpr::single(
+                                    gossamer_ast::TRAIT_DEFAULT_HOME_ATTR,
+                                ),
+                                tokens: Some(module.join("::")),
+                            });
+                            Some(copy)
+                        }
                         _ => None,
                     })
                     .collect();
@@ -118,7 +134,9 @@ fn collect_into(items: &[Item], found: &mut HashMap<String, Option<Vec<FnDecl>>>
             }
             ItemKind::Mod(decl) => {
                 if let ModBody::Inline(inner) = &decl.body {
-                    collect_into(inner, found);
+                    module.push(decl.name.name.clone());
+                    collect_into(inner, module, found);
+                    module.pop();
                 }
             }
             _ => {}
