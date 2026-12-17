@@ -537,6 +537,14 @@ impl<'a> Builder<'a> {
                     ("http::Response", "location") => {
                         Some(("gos_rt_http_response_location", self.tcx.string_ty()))
                     }
+                    ("http::ResponseStream", "status") => Some((
+                        "gos_rt_http_response_stream_status",
+                        self.tcx.int_ty(gossamer_types::IntTy::I64),
+                    )),
+                    ("http::ResponseStream", "content_type") => Some((
+                        "gos_rt_http_response_stream_content_type",
+                        self.tcx.string_ty(),
+                    )),
                     ("http::Request", "method") => {
                         Some(("gos_rt_http_request_method", self.tcx.string_ty()))
                     }
@@ -1245,8 +1253,12 @@ impl<'a> Builder<'a> {
         match name.as_str() {
             "http::Response" => Some("http::Response"),
             "http::Request" => Some("http::Request"),
+            "http::ResponseStream" => Some("http::ResponseStream"),
             "Response" if self.is_std_http_handle("Response") => Some("http::Response"),
             "Request" if self.is_std_http_handle("Request") => Some("http::Request"),
+            "ResponseStream" if self.is_std_http_handle("ResponseStream") => {
+                Some("http::ResponseStream")
+            }
             _ => None,
         }
     }
