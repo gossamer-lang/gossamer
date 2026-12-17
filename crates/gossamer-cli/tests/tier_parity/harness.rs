@@ -559,6 +559,9 @@ const SPECS: &[Spec] = &[
     // A copy whose source is never read again moves the source's shares,
     // and one on a branch leaves the source's own share where it was.
     spec("feature-testing-examples/copies_of_dead_sources.gos"),
+    // An enum whose variants carry closures is stored by value: its closure
+    // fields keep their environments' counts like a struct's.
+    spec("feature-testing-examples/enum_closure_payloads.gos"),
     // A vector handed on out of a dying enum node, and a lent aggregate
     // field, leave every holder its own value.
     spec("feature-testing-examples/lent_payload_handover.gos"),
