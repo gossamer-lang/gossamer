@@ -16,6 +16,7 @@
 - Fixed: a `MinHeap` (or other heap-backed collection) sent over a channel was given back twice.
 - Fixed: under the JIT, an `Option` of a `Drop` type passed as `&mut` to a function the VM ran was given back once too often.
 - Fixed: under the JIT, the struct part of a tuple in `for (n, v) in xs` shared its storage with the element, so writes to `v` reached the vector.
+- Fixed: in a native build, an `http::ResponseStream` held in a struct field (a job sent to a worker over a channel) lost its handle, so `write` answered -1 and the response never closed.
 - Fixed: in a native build, reading or borrowing an element of a `Vec` of `http::Response` (`v[1]`, `&mut v[1]`) used the element's address as the value and could crash.
 - Fixed: a `flag::Set` cell (`fs.bool(..)`, `fs.int(..)`, ...) took whatever type its first use gave it, so `gos check` accepted `let x: i64 = loud` or `loud.get()` on a `bool` flag; it now has the flag's value type.
 - Fixed: `html::template` left `&`, `=`, `?`, and `#` unencoded in a value placed in a URL's query or fragment, so data could add query parameters; an unquoted URL attribute also lost its URL escaping after an `=` in its value.
