@@ -148,6 +148,15 @@ pub(super) fn passthrough_receivers(name: &str) -> Option<(&'static [usize], boo
     })
 }
 
+/// The carrier arguments of a combinator that answers an `Err` receiver as it
+/// is, while answering what a closure built for an `Ok` one.
+pub(super) fn err_passthrough_receivers(name: &str) -> Option<&'static [usize]> {
+    match name {
+        "gos_rt_result_and_then" => Some(&[0]),
+        _ => None,
+    }
+}
+
 pub(super) fn reads_boxed_carrier(name: &str) -> bool {
     matches!(
         name,

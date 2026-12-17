@@ -893,7 +893,14 @@ pub(crate) fn insert_vec_elem_metas(
         matches!(
             name,
             "gos_rt_vec_from_arr" | "gos_rt_map_values_carrier" | "gos_rt_map_values_carrier_u64"
-        ) && matches!(meta, VecMeta::Owned(_) | VecMeta::Guarded(_))
+        ) && matches!(
+            meta,
+            VecMeta::Owned(_)
+                | VecMeta::Guarded(_)
+                | VecMeta::RcElems
+                | VecMeta::VecElems
+                | VecMeta::WeakElems
+        )
     };
     // (block, stmt-gap, dest local, meta) for statement ctors; block-head
     // inserts at the call target for terminator ctors.

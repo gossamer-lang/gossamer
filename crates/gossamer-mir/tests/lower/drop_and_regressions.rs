@@ -2990,14 +2990,21 @@ fn extract(rows: Vec<(i64, (String, Vec<String>))>) -> Vec<(String, Vec<String>)
     let mut found = false;
     for block in &body.blocks {
         for (i, stmt) in block.stmts.iter().enumerate() {
-            if let StatementKind::Assign { place, rvalue: Rvalue::BinaryOp {
+            if let StatementKind::Assign { place: address, rvalue: Rvalue::BinaryOp {
                 op: BinOp::Add, rhs: Operand::Const(ConstValue::Int(8)), ..
             } } = &stmt.kind {
+                // The binding copies the part's words out through their address.
+                let copy = block.stmts[i + 1..].iter().find_map(|next| match &next.kind {
+                    StatementKind::Assign { place, rvalue: Rvalue::Use(Operand::Copy(src)) }
+                        if src.local == address.local
+                            && src.projection == vec![gossamer_mir::Projection::Deref] => Some(place.local),
+                    _ => None,
+                }).expect("the binding copies through the part's address");
                 found = true;
                 assert!(block.stmts[i + 1..].iter().any(|next| matches!(&next.kind,
                     StatementKind::Assign { rvalue: Rvalue::CallIntrinsic { name: "gos_rt_str_retain_typed", args }, .. }
                         if matches!(args.first(), Some(Operand::Copy(p))
-                            if p.local == place.local && p.projection == vec![gossamer_mir::Projection::Field(0)])
+                            if p.local == copy && p.projection == vec![gossamer_mir::Projection::Field(0)])
                 )), "{body:#?}");
             }
         }

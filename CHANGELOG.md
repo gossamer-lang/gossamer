@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.93.2 - Use-after-release checks, counting fixes, and lighter shared reads
+
+- New `GOS_RC_CHECK=1` stops a program at the first retain or release of a counted value or vector after its last release, on every tier; `GOS_RC_CHECK=trace` also shows where that last release happened.
+- A string read out of a `Frozen` collection and only passed to a lookup (`m.get(k)`, `m.inc(k)`, `m.contains_key(k)`, `m.remove(k)`) takes no count of its own, also when an `expect` on the way can panic.
+- A vector created with a known capacity smaller than its inline buffer (`#[x, y]`, `Vec::with_capacity(2)`) takes a block sized to it, so many small vectors use less memory.
+- Code after a call that never returns (`panic`, a failed `expect`) is no longer compiled, which makes native binaries smaller.
+- Fixed: `Vec`, `Deque`, `Queue`, `Stack`, `Set`, and `MinHeap` built `from` an array of counted values (`Frozen`, enums, strings, vectors) gave each element back once too often, which could crash a program as it exited.
+- Fixed: a map keyed by a struct holding an `Option` of a struct gave that field back once too often.
+- Fixed: `and_then` on an `Err` holding a struct gave the error back once too often.
+- Fixed: an enum variant built from a struct holding an `Option` of a struct gave that field away twice.
+- Fixed: a `"""` string in a source saved with CRLF line endings kept its carriage returns.
+- Fixed: a `MinHeap` (or other heap-backed collection) sent over a channel was given back twice.
+- Fixed: under the JIT, an `Option` of a `Drop` type passed as `&mut` to a function the VM ran was given back once too often.
+- Fixed: under the JIT, the struct part of a tuple in `for (n, v) in xs` shared its storage with the element, so writes to `v` reached the vector.
+- Fixed: in a native build, reading or borrowing an element of a `Vec` of `http::Response` (`v[1]`, `&mut v[1]`) used the element's address as the value and could crash.
+- Fixed: a `flag::Set` cell (`fs.bool(..)`, `fs.int(..)`, ...) took whatever type its first use gave it, so `gos check` accepted `let x: i64 = loud` or `loud.get()` on a `bool` flag; it now has the flag's value type.
+- Fixed: `html::template` left `&`, `=`, `?`, and `#` unencoded in a value placed in a URL's query or fragment, so data could add query parameters; an unquoted URL attribute also lost its URL escaping after an `=` in its value.
+
 ## 0.93.1 - Faster HTTP serving and shared maps, generic HTTP handlers, and library fixes
 
 - New `Response.with_added_header(name, value)` adds a header after any of the same name, so a response can set two cookies with two `Set-Cookie` lines. `with_header` still replaces.

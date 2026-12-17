@@ -1,0 +1,25 @@
+use std::http
+
+fn set(f: &mut http::Response, i: i64) { *f = http::Response::text(i + 200, "x") }
+
+fn status_sum(v: Vec<http::Response>) -> i64 {
+    let mut total = 0
+    for i in 0..v.len() {
+        let r = v[i]
+        total += r.status as i64
+    }
+    total
+}
+
+fn main() {
+    let mut pair = #[http::Response::text(201, "a"), http::Response::text(202, "b")]
+    set(&mut pair[1], 5)
+    println(f"{pair[0].status} {pair[1].status}")
+    let mut six = #[]
+    for i in 0..6 { six.push(http::Response::text(210 + i, "c")) }
+    set(&mut six[4], 9)
+    let picked = six[4]
+    let first = six[0]
+    println(f"{picked.status} {first.status} {six.len()}")
+    println(status_sum(six))
+}

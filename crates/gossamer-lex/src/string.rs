@@ -62,7 +62,12 @@ pub fn triple_string(raw: &str) -> TripleString {
         };
     };
     let opening_line_text = !opening.trim().is_empty();
-    let mut lines: Vec<&str> = rest.split('\n').collect();
+    // A source saved with CRLF line endings breaks its lines with "\r\n",
+    // which is one line break, as "\n" is.
+    let mut lines: Vec<&str> = rest
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
     let closer_on_own_line = lines.last().is_some_and(|last| last.trim().is_empty());
     let mut measure: Option<&str> = None;
     if closer_on_own_line {
@@ -553,6 +558,14 @@ mod tests {
         let raw = "\"\"\"\n\ta\n    b\n\"\"\"";
         assert_eq!(triple_string(raw).indent, "");
         assert_eq!(triple_string(raw).body(), "\ta\n    b");
+    }
+
+    #[test]
+    fn crlf_line_breaks_read_as_line_breaks() {
+        let raw = "\"\"\"\r\n    a = 1\r\n    b = 2\r\n    \"\"\"";
+        let parsed = triple_string(raw);
+        assert_eq!(parsed.body(), "a = 1\nb = 2");
+        assert!(parsed.closer_on_own_line);
     }
 
     #[test]

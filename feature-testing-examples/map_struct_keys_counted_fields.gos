@@ -1,0 +1,26 @@
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Leaf {
+    weight: i32
+    tag: String
+}
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Node {
+    id: u16
+    left: Option<Leaf>
+    name: String
+}
+fn mk(i: i64) -> Node { Node { id: i as u16, left: Some(Leaf { weight: 1, tag: f"t{i}" }), name: f"n{i}" } }
+fn main() {
+    let a = mk(1)
+    let mut seen = Map::new()
+    seen[a] = 1
+    seen[mk(2)] = 2
+    let c = seen.or_insert(mk(3), 9)
+    let d = seen.or_insert(a, 7)
+    println(f"{seen.len()} {seen[a]} {c} {d}")
+    let mut ordered = BTreeMap::new()
+    ordered.insert(a, "a")
+    ordered.insert(mk(4), "d")
+    for (k, v) in ordered { print(f"{v}:{k.name} ") }
+    println("")
+}

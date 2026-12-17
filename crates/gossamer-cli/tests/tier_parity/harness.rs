@@ -544,6 +544,18 @@ const SPECS: &[Spec] = &[
     // A frame holding more values than one mask word names releases each
     // of them, the last word's top bit included.
     spec("feature-testing-examples/unwind_wide_site_releases.gos"),
+    // A collection built from an array of counted values takes a share of
+    // each, so the array and the collection each give back their own.
+    spec("feature-testing-examples/collections_from_counted_arrays.gos"),
+    // A struct key's counted fields, a one-word `Option` of a struct among
+    // them, keep their shares through a map insert that consumes the key.
+    spec("feature-testing-examples/map_struct_keys_counted_fields.gos"),
+    // A struct part of a looped tuple, a `&mut Option` a call reads, an
+    // `Err` passed through `and_then`, and a heap sent over a channel each
+    // keep their own shares.
+    spec("feature-testing-examples/counted_values_through_calls.gos"),
+    // A vector of `http::Response` reads and writes its elements as handles.
+    spec("feature-testing-examples/vec_of_http_responses.gos"),
     // A vector handed on out of a dying enum node, and a lent aggregate
     // field, leave every holder its own value.
     spec("feature-testing-examples/lent_payload_handover.gos"),
@@ -3243,7 +3255,7 @@ fn run_vm(src: &Path, args: &[&str], stdin: &[u8]) -> Run {
     let mut cmd = Command::new(&gos);
     // `gos run` starts a native build unless asked for the VM, and this
     // tier is the VM with its JIT.
-    cmd.arg("run").arg(src);
+    cmd.arg("run").arg(src).env("GOS_RC_CHECK", "1");
     let mut parts: Vec<String> = vec![gos.display().to_string()];
     parts.push("run".to_string());
     parts.push(src.display().to_string());
@@ -3279,6 +3291,7 @@ fn run_bytecode(src: &Path, args: &[&str], stdin: &[u8]) -> Run {
     cmd.arg("run")
         .arg(src)
         .env("GOS_JIT", "0")
+        .env("GOS_RC_CHECK", "1")
         .env_remove("GOSSAMER_JIT_THRESHOLD");
     let mut parts: Vec<String> = vec!["GOS_JIT=0".to_string(), gos.display().to_string()];
     parts.push("run".to_string());
@@ -3322,6 +3335,7 @@ fn run_jit(src: &Path, args: &[&str], stdin: &[u8]) -> Run {
         // installed, so `parity_walk` can prove the run was not a second
         // bytecode-VM execution wearing the JIT's label.
         .env("GOS_JIT_STATS", "1")
+        .env("GOS_RC_CHECK", "1")
         .env_remove("GOS_JIT");
     let mut parts: Vec<String> = vec![
         "GOSSAMER_JIT_THRESHOLD=1".to_string(),
@@ -3431,6 +3445,8 @@ fn run_native(bin: &Path, args: &[&str], stdin: &[u8]) -> Run {
         c.args(args);
         c
     };
+    // A counted value reached after its last release stops the run.
+    cmd.env("GOS_RC_CHECK", "1");
     let mut parts: Vec<String> = vec![bin.display().to_string()];
     parts.extend(args.iter().map(std::string::ToString::to_string));
     let workdir = cmd.get_current_dir().map_or_else(

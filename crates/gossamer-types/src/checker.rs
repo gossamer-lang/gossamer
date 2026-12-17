@@ -790,6 +790,9 @@ struct TypeChecker<'a> {
     /// lockstep with `scopes`. A place rooted at an immutable binding
     /// cannot be assigned to (GT0030).
     mut_scopes: Vec<HashMap<Box<str>, bool>>,
+    /// Per scope, the names a `flag::Set` method bound to a flag's cell,
+    /// which `*name` reads.
+    flag_cell_scopes: Vec<HashSet<Box<str>>>,
     binding_types: HashMap<NodeId, Ty>,
     /// Bindings a `match` over a `&mut` value bound as copies (a number,
     /// `bool`, or `char` payload), which writes cannot reach the value through.
@@ -1496,6 +1499,7 @@ impl<'a> TypeChecker<'a> {
             resolutions,
             scopes: vec![HashMap::new()],
             mut_scopes: vec![HashMap::new()],
+            flag_cell_scopes: vec![HashSet::new()],
             binding_types: HashMap::new(),
             match_copies: HashSet::new(),
             unused_result_allowed: false,
@@ -3575,6 +3579,7 @@ impl<'a> TypeChecker<'a> {
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
         self.mut_scopes.push(HashMap::new());
+        self.flag_cell_scopes.push(HashSet::new());
         self.consumed_iterators.push(HashMap::new());
         self.mutable_borrows.push(HashMap::new());
         self.shared_borrows.push(HashMap::new());
@@ -3585,6 +3590,7 @@ impl<'a> TypeChecker<'a> {
     fn pop_scope(&mut self) {
         self.scopes.pop();
         self.mut_scopes.pop();
+        self.flag_cell_scopes.pop();
         self.consumed_iterators.pop();
         self.mutable_borrows.pop();
         self.shared_borrows.pop();
@@ -3596,6 +3602,27 @@ impl<'a> TypeChecker<'a> {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(Box::from(name), ty);
         }
+        if let Some(cells) = self.flag_cell_scopes.last_mut() {
+            cells.remove(name);
+        }
+    }
+
+    /// Marks the binding `name` just made in the current scope as a flag's
+    /// cell.
+    fn bind_flag_cell(&mut self, name: &str) {
+        if let Some(cells) = self.flag_cell_scopes.last_mut() {
+            cells.insert(Box::from(name));
+        }
+    }
+
+    /// Whether the nearest binding of `name` holds a flag's cell.
+    fn is_flag_cell_local(&self, name: &str) -> bool {
+        for (scope, cells) in self.scopes.iter().zip(&self.flag_cell_scopes).rev() {
+            if scope.contains_key(name) {
+                return cells.contains(name);
+            }
+        }
+        false
     }
 
     /// Records the declared mutability of a value binding in the current

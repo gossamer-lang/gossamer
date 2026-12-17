@@ -1,0 +1,90 @@
+use std::sync::channel
+
+struct Row {
+    a: i64
+    b: Vec<i64>
+}
+
+struct Holder: Drop {
+    n: i64
+
+    fn drop(&mut self) {}
+}
+
+struct Failure {
+    code: i64
+    tags: Vec<String>
+}
+
+fn mk(i: i64) -> Row { Row { a: i, b: #[i] } }
+
+fn last_row(xs: Vec<(i64, Row)>) -> Row {
+    let mut last = mk(0)
+    for (n, v) in xs { last = v }
+    last
+}
+
+fn read_holder(slot: &mut Option<Holder>) -> i64 {
+    match slot {
+        Some(h) => h.n
+        None => 0
+    }
+}
+
+fn fail(code: i64) -> Result<i64, Failure> {
+    Err(Failure { code, tags: #["a", "b"] })
+}
+
+fn tuple_parts() {
+    let mut rows = #[]
+    for i in 1..4 { rows.push((i, mk(i))) }
+    let r = last_row(rows)
+    println(f"last {r}")
+    let mut v = r
+    v.b.push(5)
+    println(f"{rows} {r} {v}")
+    rows[1] = rows[0]
+    println(f"{rows}")
+}
+
+fn option_writeback() {
+    for i in 1..4 {
+        let mut a = Some(Holder { n: i })
+        let k = a
+        let r = read_holder(&mut a)
+        println(f"{r} {a.is_some()} {k.unwrap().n}")
+    }
+}
+
+fn err_passthrough() {
+    for i in 0..3 {
+        let out = fail(i).and_then(|n| Ok(n + 1))
+        match out {
+            Ok(n) => println(f"ok {n}")
+            Err(f) => println(f"err {f.code} {f.tags}")
+        }
+    }
+}
+
+fn heap_over_channel() {
+    let tx, rx = channel()
+    let mut h = MinHeap::new()
+    for n in #[5, 1, 3] { h.push(n) }
+    let done = cohort {
+        spawn(|| {
+            tx.send(h)
+            tx.close()
+        })
+        while let Some(mut got) = rx.recv() {
+            while let Some(n) = got.pop() { println(f"heap {n}") }
+        }
+    }
+    println(f"kept {h.len()} {done.is_ok()}")
+}
+
+fn main() {
+    tuple_parts()
+    option_writeback()
+    err_passthrough()
+    heap_over_channel()
+}
