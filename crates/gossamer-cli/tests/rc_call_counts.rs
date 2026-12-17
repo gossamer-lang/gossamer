@@ -279,7 +279,7 @@ fn string_builder_rc_calls_are_pinned() {
                 "main",
                 RcCounts {
                     retain: 0,
-                    release: 6,
+                    release: 4,
                     clone: 0,
                 },
             ),
