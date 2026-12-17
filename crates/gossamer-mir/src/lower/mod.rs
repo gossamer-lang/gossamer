@@ -986,6 +986,9 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
             crate::opt::elide_redundant_rc_pairs(body, tcx);
             crate::opt::elide_borrowed_holder_rc(body, tcx, &callees);
             crate::opt::elide_lent_parameter_fields(body, tcx);
+            // A copy whose source is never read again keeps one share instead
+            // of two; it leaves alone any value whose release runs a cleanup.
+            crate::opt::elide_dead_source_copies(body, tcx);
             if observes_releases(body, tcx) {
                 return;
             }
