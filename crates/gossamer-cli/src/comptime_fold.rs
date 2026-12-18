@@ -90,7 +90,8 @@ pub(crate) fn fold_comptime(
     // thread, unlike `run` / `test`, which already execute inside
     // `with_vm_stack`.
     let file_label = file_label.to_string();
-    let package_root = crate::paths::project_context_for_entry(Path::new(&file_label)).manifest_dir();
+    let package_root =
+        crate::paths::project_context_for_entry(Path::new(&file_label)).manifest_dir();
     crate::cmd::with_vm_stack(move || {
         fold_comptime_on_vm(augmented, file_label, origins, package_root)
     })

@@ -342,6 +342,19 @@ pub extern "C" fn gos_rt_env_temp_dir() -> *const c_char {
     })
 }
 
+/// `env::package_root() -> String`: the package root while a comptime
+/// fold is in progress, the working directory at run time.
+#[unsafe(no_mangle)]
+pub extern "C" fn gos_rt_env_package_root() -> *const c_char {
+    ffi_entry!({
+        let root = crate::comptime_policy::Confined::root().unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_default()
+        });
+        let bytes = root.to_string_lossy();
+        alloc_cstring(bytes.as_bytes()).cast_const()
+    })
+}
+
 /// `env::vars() -> Map<String, String>`. Every variable this process
 /// has, as a fresh map; a later `set_var` does not change a map
 /// already handed out.
