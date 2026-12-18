@@ -1118,6 +1118,7 @@ impl<'a> Builder<'a> {
             (Some("http::Request"), "path") => Some("gos_rt_http_request_path"),
             (Some("http::Request"), "path_value") => Some("gos_rt_http_request_path_value"),
             (Some("http::Request"), "path_int") => Some("gos_rt_http_request_path_int"),
+            (Some("http::Request"), "query_value") => Some("gos_rt_http_request_query_value"),
             (Some("http::Request"), "path_float") => Some("gos_rt_http_request_path_float"),
             (Some("http::Request"), "method") => Some("gos_rt_http_request_method"),
             (Some("http::Request"), "value") => Some("gos_rt_http_request_value"),

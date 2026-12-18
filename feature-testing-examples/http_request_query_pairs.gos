@@ -1,5 +1,6 @@
 // A request's query string, read as the decoded `(name, value)` pairs
-// the field promises rather than as text to parse again.
+// the field promises rather than as text to parse again, and one name at a
+// time through `query_value`, which answers the first pair's value.
 //
 // The pairs are derived from the URL on each read rather than stored, so
 // every tier has to derive them the same way: a `+` is a space, a `%NN`
@@ -15,6 +16,12 @@ fn list(request: http::Request) -> http::Response {
     let mut out = format("path={} query={} n={}", request.path, request.query, pairs.len())
     for (name, value) in pairs {
         out += format(" [{}={}]", name, value)
+    }
+    for name in #["a", "b", "c", "d", "e"] {
+        match request.query_value(name) {
+            Some(value) => out += format(" {}:{}", name, value)
+            None => out += format(" {}:none", name)
+        }
     }
     http::Response::text(200, out)
 }

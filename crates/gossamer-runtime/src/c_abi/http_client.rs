@@ -1648,8 +1648,8 @@ fn pairs_to_gosvec(
     let v = crate::c_abi::vec::gos_rt_vec_with_capacity(16, count as i64);
     fill(&mut |name, value| {
         let entry = Pair {
-            name: alloc_cstring(name.as_bytes()) as i64,
-            value: alloc_cstring(value.as_bytes()) as i64,
+            name: crate::c_abi::string::alloc_text_cstring(name) as i64,
+            value: crate::c_abi::string::alloc_text_cstring(value) as i64,
         };
         // SAFETY: `v` is the fresh vec made above, or null, which `gos_rt_vec_push` accepts, and
         // `entry` is one 16-byte element.
@@ -1719,10 +1719,37 @@ pub unsafe extern "C" fn gos_rt_http_request_query_pairs(
         if query.is_empty() {
             return header_pairs_to_gosvec(&[]);
         }
-        let count = memchr::memchr_iter(b'&', query.as_bytes()).count() + 1;
+        let count = query.bytes().filter(|&byte| byte == b'&').count() + 1;
         pairs_to_gosvec(count, |push| {
             super::http_query::for_each_query_pair(query, push);
         })
+    })
+}
+
+/// `Request.query_value(name) -> Option<String>`: the first decoded value for
+/// `name` in the request's query, read without building every pair.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_http_request_query_value(
+    req: *const GosHttpRequest,
+    name: *const c_char,
+) -> i128 {
+    ffi_entry!({
+        if req.is_null() || name.is_null() {
+            return crate::c_abi::result::gos_rt_result_new(1, 0);
+        }
+        // SAFETY: `name` is a String argument from compiled code, checked non-null above and
+        // live for the whole call.
+        let wanted = unsafe { crate::c_abi::gos_str_arg_string(name) };
+        // SAFETY: `req` is a handle from compiled code, checked non-null above and live for the
+        // whole call.
+        let url = &unsafe { &*req }.url;
+        let query = memchr::memchr(b'?', url.as_bytes()).map_or("", |pos| &url[pos + 1..]);
+        match super::http_query::query_value(query, &wanted) {
+            Some(value) => {
+                crate::c_abi::result::gos_rt_result_new(0, alloc_cstring(value.as_bytes()) as i64)
+            }
+            None => crate::c_abi::result::gos_rt_result_new(1, 0),
+        }
     })
 }
 

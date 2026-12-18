@@ -1313,6 +1313,7 @@ fn dispatch(
                 fix,
                 fix_followup: false,
                 emit_frontend_blob,
+                target,
             };
             cmd::check::dispatch(file, &options)
         }

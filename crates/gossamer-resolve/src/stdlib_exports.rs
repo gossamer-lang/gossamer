@@ -910,6 +910,7 @@ pub const STDLIB_QUALIFIED: &[&str] = &[
     "http::Request::path_float",
     "http::Request::path_int",
     "http::Request::path_value",
+    "http::Request::query_value",
     "http::Request::send",
     "http::Request::set_value",
     "http::Request::value",

@@ -2047,7 +2047,8 @@ impl TypeChecker<'_> {
             ("http::Request", "send" | "basic_auth") => vec![],
             (
                 "http::Request",
-                "path_value" | "value" | "form_value" | "header_value" | "path_int" | "path_float",
+                "path_value" | "value" | "form_value" | "header_value" | "path_int" | "path_float"
+                | "query_value",
             ) => {
                 vec![s]
             }
@@ -2115,6 +2116,10 @@ impl TypeChecker<'_> {
             "send" => Some(self.result_response_error_ty()),
             "path" | "path_value" | "method" | "value" | "form_value" | "header_value" => {
                 Some(self.tcx.string_ty())
+            }
+            "query_value" => {
+                let s = self.tcx.string_ty();
+                Some(self.option_adt_ty(s))
             }
             "path_int" => {
                 let i = self.tcx.int_ty(IntTy::I64);

@@ -1348,6 +1348,27 @@ where
     alloc_growable_filled(len, len, force_heap, KnownText::Ascii, fill)
 }
 
+/// A runtime string holding `text`. Valid UTF-8 needs no second check, so
+/// ASCII text takes the ASCII path, one byte of it the shared static string,
+/// and other text builds its character index without validating it.
+pub(crate) fn alloc_text_cstring(text: &str) -> *mut c_char {
+    let bytes = text.as_bytes();
+    if bytes.is_ascii() {
+        return alloc_ascii_cstring(bytes);
+    }
+    let force_heap = crate::c_abi::rc::in_region_arena(bytes.as_ptr());
+    alloc_growable_filled(
+        bytes.len(),
+        bytes.len(),
+        force_heap,
+        KnownText::Utf8,
+        |out| unsafe {
+            // SAFETY: the allocation passes `bytes.len()` writable content bytes.
+            copy_builder_part(bytes.as_ptr(), out, bytes.len());
+        },
+    )
+}
+
 /// Copies `bytes`, which the caller has proven ASCII, into a fresh string.
 /// Knowing the content is ASCII lets the character index be written as the
 /// identity instead of rescanning the bytes just copied.
@@ -1356,10 +1377,14 @@ pub(crate) fn alloc_ascii_cstring(bytes: &[u8]) -> *mut c_char {
         bytes.is_ascii(),
         "alloc_ascii_cstring: content is not ASCII"
     );
-    if let [byte] = bytes
-        && let Some(literal) = ascii_string(*byte)
-    {
-        return literal;
+    match bytes {
+        [] => return empty_string(),
+        [byte] => {
+            if let Some(literal) = ascii_string(*byte) {
+                return literal;
+            }
+        }
+        _ => {}
     }
     let force_heap = crate::c_abi::rc::in_region_arena(bytes.as_ptr());
     alloc_growable_filled(
@@ -2109,6 +2134,9 @@ pub(crate) fn test_gos_str(text: &str) -> *const c_char {
 }
 
 pub fn alloc_cstring(s: &[u8]) -> *mut c_char {
+    if s.is_empty() {
+        return empty_string();
+    }
     alloc_cstring_from_slices(&[s])
 }
 
@@ -4919,6 +4947,38 @@ fn ascii_string(byte: u8) -> Option<*mut c_char> {
             .cast::<c_char>()
             .cast_mut(),
     )
+}
+
+/// The static empty string, laid out as the compiler lays out `""`, so text
+/// with nothing in it costs no allocation.
+pub(crate) fn empty_string() -> *mut c_char {
+    EMPTY_STRING
+        .0
+        .as_ptr()
+        .wrapping_add(STATIC_BODY_AT)
+        .cast::<c_char>()
+        .cast_mut()
+}
+
+#[repr(C, align(8))]
+struct EmptyString([u8; STATIC_CHAR_BLOB]);
+
+static EMPTY_STRING: EmptyString = EmptyString(empty_string_blob());
+
+const fn empty_string_blob() -> [u8; STATIC_CHAR_BLOB] {
+    let mut blob = [0u8; STATIC_CHAR_BLOB];
+    blob[0] = 1;
+    blob[2] = 2;
+    blob[4] = 3;
+    let tag = (STATIC_BODY_AT as i64 + gossamer_abi::string_layout::TAG_OFFSET) as usize;
+    blob[tag] = STR_STATIC_TAG;
+    let index = gossamer_abi::string_layout::INDEX_ASCII.to_le_bytes();
+    let footer = STATIC_BODY_AT + 1;
+    blob[footer] = index[0];
+    blob[footer + 1] = index[1];
+    blob[footer + 2] = index[2];
+    blob[footer + 3] = index[3];
+    blob
 }
 
 /// Bytes of one single-character literal blob.

@@ -667,6 +667,11 @@ pub const HANDLE_SIGNATURES: &[(&str, &str, &str)] = &[
     ),
     (
         "Request",
+        "query_value",
+        "fn query_value(self: http::Request, name: String) -> Option<String>",
+    ),
+    (
+        "Request",
         "send",
         "fn send(self: http::Request) -> Result<http::Response, errors::Error>",
     ),

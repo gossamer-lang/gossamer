@@ -124,7 +124,7 @@ impl Default for ServerLimits {
             max_header_bytes: MAX_REQUEST_HEAD_BYTES,
             max_body_bytes: MAX_REQUEST_BODY_BYTES,
             max_connections: None,
-            server_name: concat!("gossamer/", env!("CARGO_PKG_VERSION")).to_string(),
+            server_name: SERVER_HEADER.to_string(),
             request_timeout_ms: 0,
             reloadable: false,
             on_panic: 0,
@@ -3603,9 +3603,9 @@ fn is_valid_header_name(name: &str) -> bool {
 /// Writes `result`'s response payload (status + headers +
 /// body) into `out` as raw HTTP/1.1 bytes. Returns false if
 /// `result` doesn't carry a valid OK response.
-/// Default `Server` identity, byte-identical to the interp tier
-/// (`gossamer-std/src/http.rs` Config default).
-const SERVER_HEADER: &str = concat!("gossamer/", env!("CARGO_PKG_VERSION"));
+/// Default `Server` identity on every tier. It names the software and not its
+/// version, which every client would otherwise be told.
+pub const SERVER_HEADER: &str = "gossamer";
 
 // The rendered `Date` header and the second it names, per connection thread.
 // An HTTP-date has one-second resolution, so every response inside a second
