@@ -22,5 +22,17 @@ case "$triple" in
     *-linux-musl) flags="$flags -C relocation-model=static" ;;
 esac
 
+# Zig's baseline x86-64 CPU turns off 512-bit vectors (`evex512`), which
+# libdeflate's AVX-512 code, chosen at run time, needs in its functions'
+# target attributes. The flag allows them there; nothing else gets AVX-512.
+if [ "$subcommand" = zigbuild ]; then
+    case "$triple" in
+        x86_64-*)
+            cflags_var="CFLAGS_${triple//-/_}"
+            export "$cflags_var=${!cflags_var:+${!cflags_var} }-mevex512"
+            ;;
+    esac
+fi
+
 RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$flags" \
     cargo "$subcommand" --release --target "$triple" -p gossamer-runtime
