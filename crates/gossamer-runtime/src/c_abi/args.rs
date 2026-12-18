@@ -342,16 +342,12 @@ pub extern "C" fn gos_rt_env_temp_dir() -> *const c_char {
     })
 }
 
-/// `env::package_root() -> String`: the package root while a comptime
-/// fold is in progress, the working directory at run time.
+/// `env::project_dir() -> Option<String>`: always `None` at run time -
+/// the project directory is a compile-time input, not a property of the
+/// running binary.
 #[unsafe(no_mangle)]
-pub extern "C" fn gos_rt_env_package_root() -> *const c_char {
-    ffi_entry!({
-        let root = crate::comptime_policy::Confined::root()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let bytes = root.to_string_lossy();
-        alloc_cstring(bytes.as_bytes()).cast_const()
-    })
+pub extern "C" fn gos_rt_env_project_dir() -> i128 {
+    ffi_entry!({ gos_rt_result_new(1, 0) })
 }
 
 /// `env::vars() -> Map<String, String>`. Every variable this process

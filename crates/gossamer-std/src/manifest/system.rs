@@ -1167,9 +1167,9 @@ pub const ENV: StdModule = StdModule {
             doc: "Returns the program's command-line arguments.",
         },
         StdItem {
-            name: "package_root",
+            name: "project_dir",
             kind: StdItemKind::Function,
-            doc: "Returns the root of the package being compiled (the manifest's directory) during compilation, and the working directory at run time.",
+            doc: "Returns the project directory (holding project.toml) while compiling; None at run time.",
         },
         StdItem {
             name: "program_name",

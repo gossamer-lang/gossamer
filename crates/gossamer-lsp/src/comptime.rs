@@ -133,14 +133,14 @@ fn fold_on_vm_stack(
         .name("gos-lsp-comptime".to_string())
         .stack_size(gossamer_interp::VM_THREAD_STACK_BYTES)
         .spawn(move || {
-            gossamer_interp::fold_into_source_spliced_in_package(
+            gossamer_interp::fold_into_source_spliced_in_project(
                 &program,
                 tcx,
                 &augmented,
                 FOLD_LABEL,
                 &anchor,
                 origins,
-                package_root_of(&anchor),
+                project_root_of(&anchor),
             )
             .map(|(folded, _)| folded)
         })
@@ -152,14 +152,14 @@ fn fold_on_vm_stack(
 /// The package the anchor document belongs to, resolved the same way
 /// the command line does, so `env::package_root()` agrees in the editor.
 #[cfg(not(target_arch = "wasm32"))]
-fn package_root_of(anchor: &str) -> Option<std::path::PathBuf> {
+fn project_root_of(anchor: &str) -> Option<std::path::PathBuf> {
     gossamer_pkg::manifest::find_manifest(std::path::Path::new(anchor))
         .and_then(|manifest| manifest.parent().map(std::path::Path::to_path_buf))
 }
 
 /// The wasm build has no manifest reader, so it anchors per file.
 #[cfg(target_arch = "wasm32")]
-fn package_root_of(_anchor: &str) -> Option<std::path::PathBuf> {
+fn project_root_of(_anchor: &str) -> Option<std::path::PathBuf> {
     None
 }
 
@@ -172,14 +172,14 @@ fn fold_on_vm_stack(
     anchor: String,
     origins: Vec<(u32, u32, String)>,
 ) -> Result<String, String> {
-    gossamer_interp::fold_into_source_spliced_in_package(
+    gossamer_interp::fold_into_source_spliced_in_project(
         &program,
         tcx,
         &augmented,
         FOLD_LABEL,
         &anchor,
         origins,
-        package_root_of(&anchor),
+        project_root_of(&anchor),
     )
     .map(|(folded, _)| folded)
 }

@@ -1,0 +1,24 @@
+// `env::project_dir()` names the project a program belongs to - the
+// directory holding `project.toml` - while a comptime region is
+// folded, and is None at run time.
+//
+// The folded value only has to be an absolute directory that is not
+// this fixture's own, so the transcript stays the same on every host.
+
+use std::env
+use std::path
+
+const FOLDED: Option<String> = comptime { env::project_dir() }
+
+fn main() {
+    match FOLDED {
+        Some(dir) => {
+            assert(dir.len() > 0)
+            assert(path::is_absolute(dir))
+            assert(path::file_name(dir).unwrap_or("") != "feature-testing-examples")
+        }
+        None => assert(false, "project_dir must answer while compiling")
+    }
+    assert(env::project_dir().is_none(), "project_dir is None at run time")
+    println("project_dir is the project while compiling and None at run time")
+}

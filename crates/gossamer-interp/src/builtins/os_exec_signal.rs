@@ -342,15 +342,16 @@ fn builtin_os_mkdir_all(args: &[Value]) -> RuntimeResult<Value> {
     }
 }
 
-/// `env::package_root()`: the root of the package being compiled while a
-/// comptime fold is in progress (the confinement root), and the working
-/// directory at run time - the base a relative path resolves against in
-/// each case.
-fn builtin_env_package_root(_args: &[Value]) -> RuntimeResult<Value> {
-    let root = gossamer_runtime::comptime_policy::Confined::root().unwrap_or_else(|| {
-        std::env::current_dir().unwrap_or_default()
-    });
-    Ok(Value::String(SmolStr::from(root.to_string_lossy().into_owned())))
+/// `env::project_dir()`: the project directory (holding `project.toml`)
+/// that owns the region being folded, or `None` at run time - the
+/// directory is a property of the build, not of the running binary.
+fn builtin_env_project_dir(_args: &[Value]) -> RuntimeResult<Value> {
+    match gossamer_runtime::comptime_policy::Confined::project_root() {
+        Some(root) => Ok(some_variant(Value::String(SmolStr::from(
+            root.to_string_lossy().into_owned(),
+        )))),
+        None => Ok(none_variant()),
+    }
 }
 
 fn builtin_os_cwd(_args: &[Value]) -> RuntimeResult<Value> {

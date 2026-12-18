@@ -396,11 +396,11 @@ pub struct Vm {
     /// `(start, end, path)` byte ranges of the unit, outermost first. A
     /// comptime region's relative reads resolve against its own file.
     pub(crate) comptime_origins: RefCell<Vec<(u32, u32, String)>>,
-    /// The package root of the unit being folded, when the toolchain
-    /// knows it. A `confined` comptime read may not leave it, so a
-    /// module anywhere in the package can name an asset beside the
+    /// The project root of the unit being folded, when the toolchain
+    /// knows it. A `confined` comptime read stays in the package that
+    /// owns each region, so a module can name an asset beside its own
     /// manifest instead of guessing `../` steps.
-    pub(crate) comptime_package_root: RefCell<Option<PathBuf>>,
+    pub(crate) comptime_project_root: RefCell<Option<PathBuf>>,
 }
 
 /// One lazily materialised `Type::method` spelling owned by a [`Vm`]. A compact

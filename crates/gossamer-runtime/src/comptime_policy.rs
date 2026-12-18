@@ -108,10 +108,17 @@ impl Capability {
 static LEVEL: AtomicU8 = AtomicU8::new(ComptimeIo::Confined as u8);
 
 thread_local! {
-    /// Root that a `confined` read may not escape, set for the
-    /// duration of a fold. `None` outside a fold, which is what makes
-    /// the gate inert at run time.
-    static CONFINEMENT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    /// Confinement in force for the fold on this thread. `None` outside
+    /// a fold, which is what makes the gate inert at run time.
+    static CONFINEMENT: RefCell<Option<Confinement>> = const { RefCell::new(None) };
+}
+
+/// One fold's confinement: the directory a read may not leave, and the
+/// project root it came from when that directory was a manifest's.
+#[derive(Clone)]
+struct Confinement {
+    confine: PathBuf,
+    project: Option<PathBuf>,
 }
 
 /// Sets the process-wide level. Called once by the toolchain entry
@@ -134,7 +141,7 @@ pub fn level() -> ComptimeIo {
 ///
 /// Outside such a guard the gate is inert: a program's own run-time
 /// I/O is never subject to the compile-time policy.
-pub struct Confined(Option<PathBuf>);
+pub struct Confined(Option<Confinement>);
 
 impl Confined {
     /// Confines to the directory holding `source`, which may name a
@@ -150,7 +157,13 @@ impl Confined {
                 || std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                 Path::to_path_buf,
             );
-        Self::at_root(canonical_or_lexical(&dir))
+        let confine = canonical_or_lexical(&dir);
+        Self(CONFINEMENT.with(|cell| {
+            cell.replace(Some(Confinement {
+                confine,
+                project: None,
+            }))
+        }))
     }
 
     /// Confines to an already-resolved `root`. The scheduler uses this
@@ -159,13 +172,26 @@ impl Confined {
     /// is not a way out of the policy.
     #[must_use]
     pub fn at_root(root: PathBuf) -> Self {
-        Self(CONFINEMENT.with(|cell| cell.replace(Some(root))))
+        Self(CONFINEMENT.with(|cell| {
+            cell.replace(Some(Confinement {
+                confine: root.clone(),
+                project: Some(root),
+            }))
+        }))
     }
 
     /// The root in force on this thread, or `None` outside a fold.
     #[must_use]
     pub fn root() -> Option<PathBuf> {
-        CONFINEMENT.with(|cell| cell.borrow().clone())
+        CONFINEMENT.with(|cell| cell.borrow().as_ref().map(|c| c.confine.clone()))
+    }
+
+    /// The project directory in force, when the root came from a
+    /// manifest. `None` outside a fold and for a loose source anchored
+    /// at its own directory.
+    #[must_use]
+    pub fn project_root() -> Option<PathBuf> {
+        CONFINEMENT.with(|cell| cell.borrow().as_ref().and_then(|c| c.project.clone()))
     }
 
     /// Whether a fold is in progress on this thread.
@@ -295,7 +321,7 @@ pub fn check_path(operation: &str, capability: Capability, path: &str) -> Result
             let inside = CONFINEMENT.with(|cell| {
                 cell.borrow()
                     .as_ref()
-                    .is_some_and(|root| resolved.starts_with(root))
+                    .is_some_and(|root| resolved.starts_with(&root.confine))
             });
             if inside {
                 Ok(())
