@@ -90,7 +90,10 @@ pub(crate) fn fold_comptime(
     // thread, unlike `run` / `test`, which already execute inside
     // `with_vm_stack`.
     let file_label = file_label.to_string();
-    crate::cmd::with_vm_stack(move || fold_comptime_on_vm(augmented, file_label, origins))
+    let package_root = crate::paths::project_context_for_entry(Path::new(&file_label)).manifest_dir();
+    crate::cmd::with_vm_stack(move || {
+        fold_comptime_on_vm(augmented, file_label, origins, package_root)
+    })
 }
 
 /// Evaluates the comptime regions of `augmented` on the current thread,
@@ -102,6 +105,7 @@ fn fold_comptime_on_vm(
     augmented: String,
     file_label: String,
     origins: Vec<(u32, u32, String)>,
+    package_root: Option<std::path::PathBuf>,
 ) -> Result<(String, Vec<gossamer_interp::Splice>)> {
     let mut map = gossamer_lex::SourceMap::new();
     let file_id = map.add_file(file_label.clone(), augmented);
@@ -121,13 +125,14 @@ fn fold_comptime_on_vm(
     } = outcome.checked;
     let program = gossamer_hir::lower_source_file(&sf, &resolutions, &table, &mut tcx);
 
-    gossamer_interp::fold_into_source_spliced(
+    gossamer_interp::fold_into_source_spliced_in_package(
         &program,
         tcx,
         map.source(file_id),
         &file_label,
         &file_label,
         origins,
+        package_root,
     )
     .map_err(|message| anyhow!(message))
 }

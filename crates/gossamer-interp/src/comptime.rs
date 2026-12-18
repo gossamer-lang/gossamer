@@ -80,6 +80,34 @@ pub fn fold_into_source_spliced(
     anchor_source: &str,
     origins: Vec<(u32, u32, String)>,
 ) -> Result<(String, Vec<Splice>), String> {
+    fold_into_source_spliced_in_package(
+        program,
+        tcx,
+        augmented,
+        file_label,
+        anchor_source,
+        origins,
+        None,
+    )
+}
+
+/// As [`fold_into_source_spliced`], also told the package root of the
+/// unit being folded.
+///
+/// A `confined` read may reach anywhere under it, not just under the
+/// source file's own directory, and `env::package_root()` answers it
+/// while folding. The toolchain resolves it from the manifest; `None`
+/// keeps the per-file confinement.
+#[allow(clippy::too_many_arguments, reason = "one more piece of fold context alongside the file label, anchor and origins")]
+pub fn fold_into_source_spliced_in_package(
+    program: &HirProgram,
+    tcx: gossamer_types::TyCtxt,
+    augmented: &str,
+    file_label: &str,
+    anchor_source: &str,
+    origins: Vec<(u32, u32, String)>,
+    package_root: Option<std::path::PathBuf>,
+) -> Result<(String, Vec<Splice>), String> {
     // An embedded asset belongs to the source that embeds it, so a
     // relative path inside a `comptime` region reads the same file
     // whatever directory the build was started from.
@@ -96,6 +124,7 @@ pub fn fold_into_source_spliced(
     let mut vm = crate::vm::Vm::new();
     vm.set_collect_comptime(true);
     vm.set_comptime_origins(origins);
+    vm.set_comptime_package_root(package_root);
     vm.set_comptime_gate(true);
     vm.load(program, tcx, false)
         .map_err(|err| format!("comptime evaluation failed: {err}"))?;

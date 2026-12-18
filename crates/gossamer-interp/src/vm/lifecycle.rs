@@ -51,6 +51,7 @@ impl Vm {
             collect_comptime: Cell::new(false),
             comptime_folds: RefCell::new(Vec::new()),
             comptime_origins: RefCell::new(Vec::new()),
+            comptime_package_root: RefCell::new(None),
             comptime_gate: Cell::new(false),
         };
         // Late-registered binding natives go into the per-Vm overlay
@@ -124,6 +125,7 @@ impl Vm {
             collect_comptime: Cell::new(false),
             comptime_folds: RefCell::new(Vec::new()),
             comptime_origins: RefCell::new(Vec::new()),
+            comptime_package_root: RefCell::new(None),
             // The spawner stamps this from its own state; a pooled
             // worker `Vm` is reused across programs, so the flag is
             // re-stamped per task rather than assumed.
@@ -412,6 +414,13 @@ impl Vm {
     /// relative to its own file.
     pub fn set_comptime_origins(&self, origins: Vec<(u32, u32, String)>) {
         *self.comptime_origins.borrow_mut() = origins;
+    }
+
+    /// Records the package root of the unit about to be loaded: the
+    /// outermost directory a `confined` comptime read may reach, and the
+    /// answer `env::package_root()` gives while folding.
+    pub fn set_comptime_package_root(&self, root: Option<PathBuf>) {
+        *self.comptime_package_root.borrow_mut() = root;
     }
 
     pub fn take_comptime_folds(&self) -> Vec<crate::vm::ComptimeFold> {
@@ -1051,7 +1060,19 @@ impl Vm {
                     .find(|(lo, hi, _)| start >= *lo && start < *hi)
                     .map(|(_, _, path)| path.as_str());
                 let _anchor = origin.map(gossamer_runtime::comptime_paths::Anchored::at_source);
-                let _confined = origin.map(gossamer_runtime::comptime_policy::Confined::at_source);
+                // Confinement is the package, not the one file: a module
+                // anywhere in it may read an asset beside the manifest.
+                // A region from a bundled dependency keeps its own file's
+                // directory, since it lives outside this package.
+                let package_root = self.comptime_package_root.borrow().clone();
+                let in_package = package_root.as_ref().is_some_and(|root| {
+                    origin.is_none_or(|path| std::path::Path::new(path).starts_with(root))
+                });
+                let _confined = if in_package {
+                    package_root.map(gossamer_runtime::comptime_policy::Confined::at_root)
+                } else {
+                    origin.map(gossamer_runtime::comptime_policy::Confined::at_source)
+                };
                 let outcome = self
                     .eval_initializer(
                         region.expr,

@@ -157,7 +157,10 @@ pub fn flush_runtime_stdout() {
     gossamer_runtime::c_abi::gos_rt_flush_stdout();
 }
 pub use bytecode::{FnChunk, InstructionLocation, Op, SourceLocation};
-pub use comptime::{Splice, fold_into_source, fold_into_source_anchored, fold_into_source_spliced};
+pub use comptime::{
+    Splice, fold_into_source, fold_into_source_anchored, fold_into_source_spliced,
+    fold_into_source_spliced_in_package,
+};
 pub use external_natives::{
     clear_external_natives_for_test, external_natives_snapshot, register_external_native,
     register_external_value,
