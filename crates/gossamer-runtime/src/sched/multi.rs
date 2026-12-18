@@ -383,6 +383,46 @@ thread_local! {
 }
 
 /// The pool index of the scheduler worker running on this thread, if any.
+/// Goroutines woken on a worker's own thread, for that worker to queue.
+struct LocalWoken {
+    /// The index of the worker running on this thread, while it is live.
+    index: Option<usize>,
+    tasks: Vec<SendTask>,
+}
+
+impl LocalWoken {
+    /// Keeps `entry`'s task when this thread is the live worker it is pinned
+    /// to, answering it back otherwise.
+    fn offer(&mut self, home: usize, entry: ParkedEntry) -> Result<(), ParkedEntry> {
+        if self.index == Some(home) {
+            self.tasks.push(entry.task);
+            Ok(())
+        } else {
+            Err(entry)
+        }
+    }
+}
+
+thread_local! {
+    static LOCAL_WOKEN: std::cell::RefCell<LocalWoken> = const {
+        std::cell::RefCell::new(LocalWoken { index: None, tasks: Vec::new() })
+    };
+}
+
+/// Moves the goroutines woken on this worker's thread onto its queue.
+fn queue_local_woken(deque: &Deque<SendTask>) {
+    LOCAL_WOKEN.with_borrow_mut(|local| {
+        for task in local.tasks.drain(..) {
+            deque.push(task);
+        }
+    });
+}
+
+/// Whether goroutines woken on this thread wait to be queued.
+fn local_woken_pending() -> bool {
+    LOCAL_WOKEN.with_borrow(|local| !local.tasks.is_empty())
+}
+
 pub(crate) fn current_worker_index() -> Option<usize> {
     CURRENT_SLOT.with(|current| current.borrow().as_ref().map(|slot| slot.index))
 }
@@ -1027,10 +1067,6 @@ impl MultiScheduler {
     /// task checks this set and, if the gid is present, re-ejects
     /// the task to the injector instead of leaving it parked.
     pub fn unpark(&self, gid: Gid) -> bool {
-        // The wake is under way from before the parked entry goes until the
-        // task is queued to run, so a deadlock check that counted the entry
-        // as parked cannot also miss the wake.
-        let _change = crate::sched_global::begin_scheduler_change();
         // Hold the `parked` guard across the `pre_unpark.insert()`
         // below so the worker's symmetric "insert into parked, then
         // check pre_unpark" sequence (in `worker_loop`) cannot
@@ -1041,8 +1077,21 @@ impl MultiScheduler {
         // often because of the coarser timer-wake granularity that
         // widens the netpoller's deliver→worker park interleaving.)
         let mut shard = self.inner.park_shard(gid).lock();
-        let Some(entry) = shard.entries.remove(&gid) else {
+        let Some(reason) = shard.entries.get(&gid).map(|entry| entry.reason) else {
+            // An early wake may be the one a deadlock check is waiting to
+            // see, so it counts as a change under way while it lands.
+            let _change = crate::sched_global::begin_scheduler_change();
             shard.early.insert(gid);
+            return false;
+        };
+        // The wake of a goroutine parked on a channel or a lock is under way
+        // from before its entry goes until it is queued to run, so a deadlock
+        // check that counted the entry as parked cannot also miss the wake.
+        // One parked on anything else never let such a check pass, before
+        // the wake or after, so its wake changes nothing the check reads.
+        let _change = matches!(reason, ParkReason::Chan | ParkReason::Sync)
+            .then(crate::sched_global::begin_scheduler_change);
+        let Some(entry) = shard.entries.remove(&gid) else {
             return false;
         };
         self.inner.note_unparked(entry.reason);
@@ -1052,6 +1101,21 @@ impl MultiScheduler {
             .add(entry.reason, waited_since(entry.parked_at));
         self.trace_event("unpark", gid, None);
         let home = entry.home;
+        // Woken on the thread of the worker it is pinned to (a readiness its
+        // own poller read, a send from a goroutine beside it), the goroutine
+        // joins that worker's queue directly: the worker is running, so it
+        // needs no wake, and no other thread touches the list.
+        let entry = match LOCAL_WOKEN.with_borrow_mut(|local| local.offer(home, entry)) {
+            Ok(()) => {
+                self.inner
+                    .stats
+                    .shard()
+                    .unparks
+                    .fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            Err(entry) => entry,
+        };
         // INVARIANT (retired-inbox handoff): an inbox push for a
         // worker slot is legal only while holding the `workers`
         // lock AND having observed `slot.retired == false` under
@@ -1405,6 +1469,7 @@ struct WorkerExitGuard;
 impl Drop for WorkerExitGuard {
     fn drop(&mut self) {
         ON_WORKER.with(|on| on.set(false));
+        let _ = LOCAL_WOKEN.try_with(|local| local.borrow_mut().index = None);
     }
 }
 
@@ -1418,6 +1483,7 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
     // same peer first, which would imbalance work.
     let mut steal_cursor = index.wrapping_add(1);
     CURRENT_SLOT.with(|current| *current.borrow_mut() = Some(Arc::clone(&slot)));
+    LOCAL_WOKEN.with_borrow_mut(|local| local.index = Some(index));
     let _exit_guard = WorkerExitGuard;
     ON_WORKER.with(|on| on.set(true));
     slot.last_yield_micros
@@ -1448,6 +1514,10 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
             // divert to the injector. The local deque only ever
             // receives pushes from this thread, so draining it here
             // is race-free by construction.
+            // A retiring worker takes no more wakes of its own; those already
+            // taken leave with the rest of its queue.
+            LOCAL_WOKEN.with_borrow_mut(|local| local.index = None);
+            queue_local_woken(&deque);
             let mut handed_off = false;
             {
                 let _workers = shared.workers.lock();
@@ -1489,6 +1559,7 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
             shared.bell.ring();
             return;
         }
+        queue_local_woken(&deque);
         let task = next_task(index, &deque, &slot, &shared, &mut steal_cursor);
         let Some(mut task) = task else {
             if shared.stopping.load(Ordering::Acquire) {
@@ -2230,7 +2301,8 @@ fn retire_when_idle(
 /// whoever queues work, sets either flag, or exits from above it reads
 /// `parked` afterwards and wakes it.
 fn has_work_or_exit(slot: &WorkerSlot, shared: &Shared, unbounded: bool) -> bool {
-    !slot.inbox.is_empty()
+    local_woken_pending()
+        || !slot.inbox.is_empty()
         || !shared.injector.is_empty()
         || slot.retired.load(Ordering::SeqCst)
         || shared.stopping.load(Ordering::SeqCst)

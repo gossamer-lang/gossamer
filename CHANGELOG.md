@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.93.3 - Smaller gzip responses, a direct query lookup, cheaper wakeups, and a Windows link fix
+
+- Gzip, zlib, and raw deflate compression of a whole buffer (`compress::gzip::encode`, `compress::zlib::compress`, `compress::flate::compress`, `middleware::compress_gzip`) uses libdeflate: the same level gives smaller output for the same work.
+- The HTTP server's default `Server` header is `gossamer`, without the version.
+- New `r.query_value(name)` answers the first decoded value of a query parameter as an `Option`, without building `r.query_pairs`.
+- A goroutine woken on the worker it runs on (its socket became ready, a goroutine beside it sent to it) joins that worker's queue directly, without the scheduler's shared lock and counters: about a third fewer atomic operations per request when each connection sends one request at a time.
+- Fixed: on Windows, `gos build` and `gos test --native` could not link a program with many objects ("The filename or extension is too long"); the linker now reads its arguments from a response file.
+- `gos check` on a project root checks a nested project (a `tests/` project with its own `project.toml`) with that project's own bindings and dependency features.
+- `r.query_pairs` reads the query in one pass and allocates nothing for an empty or one-character name or value, and ASCII text skips the character scan.
+- An empty string made at run time (an empty request body, `""` from a runtime call) is a shared static string instead of an allocation.
+
 ## 0.93.2 - Use-after-release checks, counting fixes, and faster request handling
 
 - New `GOS_RC_CHECK=1` stops a program at the first retain or release of a counted value or vector after its last release, on every tier; `GOS_RC_CHECK=trace` also shows where that last release happened.
