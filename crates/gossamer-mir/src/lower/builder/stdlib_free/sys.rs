@@ -438,6 +438,7 @@ impl<'a> Builder<'a> {
                 self.tcx.int_ty(gossamer_types::IntTy::I64),
             ),
             "env::temp_dir" => ("gos_rt_env_temp_dir", self.tcx.string_ty()),
+            "env::package_root" => ("gos_rt_env_package_root", self.tcx.string_ty()),
             "env::home_dir" => ("gos_rt_env_home_dir", self.option_string_adt_ty()),
             "env::vars" => {
                 let string_ty = self.tcx.string_ty();

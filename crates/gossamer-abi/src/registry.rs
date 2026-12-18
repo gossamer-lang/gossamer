@@ -825,6 +825,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_env_home_dir", () -> I128, Both, "Return the user's home directory as a Result<String, errors::Error>."),
     rt!("gos_rt_env_set_current_dir", (Ptr) -> I128, Both, "Set the process working directory; returns Result<(), errors::Error>."),
     rt_str!("gos_rt_env_temp_dir", () -> Ptr, Both, "Return the OS temporary directory as a cstring."),
+    rt_str!("gos_rt_env_package_root", () -> Ptr, Both, "Return the package root while compiling, else the working directory, as a cstring."),
     rt!("gos_rt_env_vars", () -> Ptr, Both, "Every environment variable this process has, as a Map<String, String>."),
     rt!("gos_rt_eprint_str", (Ptr) -> Void, Both, "Write a string to stderr without a trailing newline."),
     rt!("gos_rt_eprintln", () -> Void, Both, "Write a newline to stderr."),
