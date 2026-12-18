@@ -32,6 +32,8 @@ pub(crate) struct CheckOptions {
     pub fix_followup: bool,
     /// Where to write the frontend blob of an accepted unit.
     pub emit_frontend_blob: Option<PathBuf>,
+    /// The `--target` triple `#[cfg]` resolves against, when not the host.
+    pub target: Option<String>,
 }
 
 /// `gos check` dispatcher: routes between single-file and
@@ -63,7 +65,7 @@ pub(crate) fn dispatch(path: Option<PathBuf>, options: &CheckOptions) -> Result<
         if units.len() == 1 {
             return run(&units[0], options);
         }
-        return check_units(&units, options);
+        return check_units(&units, options, &resolved);
     }
     let files = collect_lint_targets(&resolved)?;
     if files.is_empty() {
@@ -77,18 +79,26 @@ pub(crate) fn dispatch(path: Option<PathBuf>, options: &CheckOptions) -> Result<
     // entry: checking it alone would report the cross-module references its
     // siblings supply as unresolved names.
     let files = crate::paths::group_targets_by_project(&files);
-    check_units(&files, options)
+    check_units(&files, options, &resolved)
 }
 
 /// Checks each of `files` as its own unit, reporting every failure before
-/// answering.
-fn check_units(files: &[PathBuf], options: &CheckOptions) -> Result<()> {
+/// answering. This process holds the bindings and features of the project
+/// `root` belongs to, so a unit of another project (one nested below it) is
+/// checked by a `gos` of its own, which loads that project's.
+fn check_units(files: &[PathBuf], options: &CheckOptions, root: &Path) -> Result<()> {
     let mut total_errors = 0u32;
+    let home = crate::paths::project_context_for_entry(root).manifest_dir();
     for file in files {
         if files.len() > 1 {
             outln!("=== {} ===", file.display());
         }
-        match run(file, options) {
+        let checked = if crate::paths::project_context_for_entry(file).manifest_dir() == home {
+            run(file, options)
+        } else {
+            run_in_own_process(file, options)
+        };
+        match checked {
             Ok(()) => {}
             Err(err) => {
                 eprintln!("{err}");
@@ -111,6 +121,38 @@ fn check_units(files: &[PathBuf], options: &CheckOptions) -> Result<()> {
     Ok(())
 }
 
+/// `gos check FILE` in a child process, which installs the bindings and
+/// features of the project `file` belongs to.
+fn run_in_own_process(file: &Path, options: &CheckOptions) -> Result<()> {
+    let executable = std::env::current_exe().map_err(|error| anyhow!("locate gos: {error}"))?;
+    let mut command = std::process::Command::new(executable);
+    crate::paths::forward_program_flags(&mut command);
+    command.arg("check").arg(file);
+    if options.timings {
+        command.arg("--timings");
+    }
+    if matches!(options.message_format, crate::cli::MessageFormat::Json) {
+        command.args(["--message-format", "json"]);
+    }
+    if options.fix {
+        command.arg("--fix");
+    }
+    if let Some(triple) = &options.target {
+        command.args(["--target", triple]);
+    }
+    if let Some(blob) = &options.emit_frontend_blob {
+        command.arg("--emit-frontend-blob").arg(blob);
+    }
+    let status = command
+        .status()
+        .map_err(|error| anyhow!("check {}: {error}", file.display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(anyhow!("check failed for {}", file.display()))
+    }
+}
+
 /// Single-file `gos check`. Public to the crate so the dispatcher
 /// above and the `cmd::watch` re-runner can share it.
 ///
@@ -126,6 +168,7 @@ pub(crate) fn run(file: &Path, options: &CheckOptions) -> Result<()> {
         fix,
         fix_followup: _,
         ref emit_frontend_blob,
+        target: _,
     } = *options;
     let unit = crate::paths::read_entry_unit(file)?;
     let colour = stderr_supports_colour();
@@ -154,6 +197,7 @@ pub(crate) fn run(file: &Path, options: &CheckOptions) -> Result<()> {
                 fix: again,
                 fix_followup: again,
                 emit_frontend_blob: emit_frontend_blob.clone(),
+                target: options.target.clone(),
                 ..*options
             },
         ),
@@ -271,6 +315,7 @@ fn check_unit(
         fix,
         fix_followup,
         ref emit_frontend_blob,
+        target: _,
     } = *options;
     let user_source = unit.source;
     // Augment with the serde stubs (`__gos_serde_*`) and derives so

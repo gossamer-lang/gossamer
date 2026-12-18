@@ -2904,54 +2904,78 @@ fn link_windows_msvc(
     order: Option<&Path>,
     opts: LinkOptions,
 ) -> std::result::Result<(), NativeBuildError> {
+    use std::ffi::OsString;
+
     let linker = locate_rust_lld()?;
-    let mut cmd = std::process::Command::new(&linker);
-    cmd.arg("-flavor").arg("link").arg("/NOLOGO");
+    let mut args: Vec<OsString> = vec!["/NOLOGO".into()];
     // Do not depend on lld-link's changing defaults. These are the COFF
     // equivalents of the release dead-strip path used on POSIX targets.
-    cmd.args(windows_link_optimisation_flags(opts));
-    cmd.args(windows_reproducible_link_flags(
-        gossamer_codegen_llvm::reproducible_enabled(),
-    ));
-    cmd.arg(windows_stack_reserve_flag());
-    cmd.args(windows_subsystem_flags(opts.windows_subsystem));
+    args.extend(
+        windows_link_optimisation_flags(opts)
+            .iter()
+            .map(OsString::from),
+    );
+    args.extend(
+        windows_reproducible_link_flags(gossamer_codegen_llvm::reproducible_enabled())
+            .into_iter()
+            .map(OsString::from),
+    );
+    args.push(windows_stack_reserve_flag().into());
+    args.extend(
+        windows_subsystem_flags(opts.windows_subsystem)
+            .into_iter()
+            .map(OsString::from),
+    );
     if let Some(order) = order {
         // The functions the order file names come first and together, as
         // on Linux and macOS; LNK4037 is a name the code no longer has.
-        let mut order_arg = std::ffi::OsString::from("/ORDER:@");
+        let mut order_arg = OsString::from("/ORDER:@");
         order_arg.push(order);
-        cmd.arg(order_arg);
-        cmd.arg("/IGNORE:4037");
+        args.push(order_arg);
+        args.push("/IGNORE:4037".into());
     }
-    let mut out_arg = std::ffi::OsString::from("/OUT:");
+    let mut out_arg = OsString::from("/OUT:");
     out_arg.push(out_path);
-    cmd.arg(out_arg);
-    for p in object_paths {
-        cmd.arg(p);
-    }
-    cmd.arg(runtime_lib);
-    for archive in extra_archives {
-        cmd.arg(archive);
-    }
+    args.push(out_arg);
+    args.extend(object_paths.iter().map(OsString::from));
+    args.push(runtime_lib.into());
+    args.extend(extra_archives.iter().map(OsString::from));
     if !extra_archives.is_empty() {
         // A `[rust-bindings]` archive linked beside the runtime's carries a
         // Rust standard library of its own, and the two define the same
         // unmangled std symbols. `/FORCE:MULTIPLE` is the MSVC linker's
         // equivalent of GNU ld's `--allow-multiple-definition`.
-        cmd.arg("/FORCE:MULTIPLE");
+        args.push("/FORCE:MULTIPLE".into());
     }
     for dir in &libraries.search {
-        cmd.arg(format!("/LIBPATH:{}", dir.display()));
+        args.push(format!("/LIBPATH:{}", dir.display()).into());
     }
     for library in &libraries.libraries {
-        cmd.arg(format!("{library}.lib"));
+        args.push(format!("{library}.lib").into());
     }
-    cmd.args(&libraries.staticlib_args);
-    for lib in MSVC_SYSTEM_LIBRARIES {
-        cmd.arg(lib);
+    args.extend(libraries.staticlib_args.iter().map(OsString::from));
+    args.extend(MSVC_SYSTEM_LIBRARIES.iter().map(OsString::from));
+    // Windows caps a command line at 32,767 characters, which a program's
+    // object paths can pass, so the arguments go in a response file.
+    let response = out_path.with_extension("link.rsp");
+    let text = windows_response_file(&args).map_err(NativeBuildError::LinkerFailed)?;
+    std::fs::write(&response, text).map_err(|e| {
+        NativeBuildError::LinkerFailed(format!("writing {}: {e}", response.display()))
+    })?;
+    let mut response_arg = OsString::from("@");
+    response_arg.push(&response);
+    let mut cmd = std::process::Command::new(&linker);
+    cmd.arg("-flavor").arg("link").arg(response_arg);
+    if std::env::var_os("GOS_LINK_VERBOSE").is_some() {
+        eprintln!(
+            "gos build: link: {} -flavor link {}",
+            linker.display(),
+            render_args(&args)
+        );
     }
-    trace_link_command(&cmd);
-    match cmd.status() {
+    let status = cmd.status();
+    let _ = std::fs::remove_file(&response);
+    match status {
         Ok(s) if s.success() => Ok(()),
         Ok(s) => Err(NativeBuildError::LinkerFailed(format!(
             "{} exited with {s}",
@@ -2962,6 +2986,50 @@ fn link_windows_msvc(
             linker.display()
         ))),
     }
+}
+
+/// The text of a response file holding `args`, one per line, each quoted
+/// as the Windows command line quotes it (the tokenizer lld-link reads
+/// response files with): backslashes are literal except before a quote,
+/// where they are doubled, and a quote is escaped with a backslash.
+#[cfg(any(windows, test))]
+fn windows_response_file(args: &[std::ffi::OsString]) -> Result<String, String> {
+    let mut out = String::new();
+    for arg in args {
+        let text = arg
+            .to_str()
+            .ok_or_else(|| format!("link argument {} is not valid Unicode", arg.display()))?;
+        out.push('"');
+        let mut backslashes = 0;
+        for c in text.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    out.extend(std::iter::repeat_n('\\', backslashes));
+                    out.push(c);
+                    backslashes = 0;
+                }
+            }
+        }
+        // Backslashes before the closing quote would escape it.
+        out.extend(std::iter::repeat_n('\\', backslashes * 2));
+        out.push_str("\"\n");
+    }
+    Ok(out)
+}
+
+/// `args` as one line, for `GOS_LINK_VERBOSE`.
+#[cfg(windows)]
+fn render_args(args: &[std::ffi::OsString]) -> String {
+    args.iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The Windows import libraries the runtime's objects call into.
@@ -3080,6 +3148,33 @@ fn set_executable(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_windows_response_file_quotes_each_argument_once() {
+        use std::ffi::OsString;
+        let args: Vec<OsString> = [
+            r"/OUT:C:\Users\runner admin\Temp\app.exe",
+            r"C:\objs\a.o",
+            r#"/DEFAULTLIB:say "hi""#,
+            r"C:\trailing\",
+            r#"back\"quote"#,
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let text = super::windows_response_file(&args).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                r#""/OUT:C:\Users\runner admin\Temp\app.exe""#,
+                r#""C:\objs\a.o""#,
+                r#""/DEFAULTLIB:say \"hi\"""#,
+                r#""C:\trailing\\""#,
+                r#""back\\\"quote""#,
+            ]
+        );
+    }
+
     #[test]
     fn a_framework_links_with_its_flag_on_macos_only() {
         let target = |os| super::LinkTarget {
