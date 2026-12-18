@@ -276,13 +276,17 @@ fn a_refused_comptime_region_fails_the_test_run_rather_than_passing_it() {
         "project.toml",
         "[project]\nid = \"example.com/vacuous\"\nversion = \"0.1.0\"\nentry = \"src/main.gos\"\n",
     );
-    // The read escapes the source tree, so `confined` refuses the fold.
-    std::fs::write(dir.join("outside.txt"), "content\n").expect("write asset");
+    // The read escapes the package, so `confined` refuses the fold.
+    let outside = dir
+        .parent()
+        .expect("workspace has a parent")
+        .join("gos-comptime-vacuous-outside.txt");
+    std::fs::write(&outside, "content\n").expect("write asset");
     write(
         &dir,
         "src/main.gos",
         "use std::fs\n\
-         comptime fn embedded() -> String { fs::read_to_string(\"../outside.txt\").unwrap_or(\"x\") }\n\
+         comptime fn embedded() -> String { fs::read_to_string(\"../../gos-comptime-vacuous-outside.txt\").unwrap_or(\"x\") }\n\
          const EMBEDDED: String = embedded()\n\
          fn main() { println(\"{}\", EMBEDDED) }\n\
          #[cfg(test)]\n\
@@ -314,4 +318,5 @@ fn a_refused_comptime_region_fails_the_test_run_rather_than_passing_it() {
             "the run must name the refused region ({extra:?}):\n{text}"
         );
     }
+    let _ = std::fs::remove_file(&outside);
 }

@@ -1458,6 +1458,11 @@ pub const STD_FUNCTION_SIGNATURES: &[StdFunctionSignature] = &[
     },
     StdFunctionSignature {
         module_path: "std::env",
+        name: "project_dir",
+        signature: "fn project_dir() -> Option<String>",
+    },
+    StdFunctionSignature {
+        module_path: "std::env",
         name: "set_current_dir",
         signature: "fn set_current_dir(path: String) -> Result<(), io::Error>",
     },

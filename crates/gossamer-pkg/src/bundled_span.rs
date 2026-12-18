@@ -18,20 +18,45 @@ pub struct BundledSpan {
     pub origin_start: u32,
 }
 
-/// The `(start, end, file)` ranges of an assembled unit a compile-time fold
-/// anchors each region's relative reads at, outermost first.
+/// The `(start, end, file, project)` ranges of an assembled unit a
+/// compile-time fold anchors each region's relative reads at, outermost
+/// first. `project` is the directory holding the origin file's
+/// `project.toml`, when it has one: the fold confines a region to the
+/// project that owns it, so the packaging layer answers it once here
+/// rather than letting the evaluator guess from the path.
 #[must_use]
-pub fn comptime_origins(spans: &[BundledSpan]) -> Vec<(u32, u32, String)> {
+pub fn comptime_origins(spans: &[BundledSpan]) -> Vec<(u32, u32, String, Option<String>)> {
+    let mut projects: std::collections::BTreeMap<PathBuf, Option<PathBuf>> =
+        std::collections::BTreeMap::new();
     spans
         .iter()
         .map(|span| {
+            let project = projects
+                .entry(span.origin.clone())
+                .or_insert_with(|| project_of(&span.origin));
             (
                 span.start,
                 span.end,
                 span.origin.to_string_lossy().into_owned(),
+                project
+                    .as_ref()
+                    .map(|dir| dir.to_string_lossy().into_owned()),
             )
         })
         .collect()
+}
+
+/// The directory holding `origin`'s project manifest, when it has one.
+/// The wasm build has no manifest reader, so it anchors per file there.
+#[cfg(not(target_arch = "wasm32"))]
+fn project_of(origin: &Path) -> Option<PathBuf> {
+    crate::manifest::find_manifest(origin)
+        .and_then(|manifest| manifest.parent().map(Path::to_path_buf))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn project_of(_origin: &Path) -> Option<PathBuf> {
+    None
 }
 
 /// `spans` as they lie in a unit a compile-time fold rewrote. `splices` are
