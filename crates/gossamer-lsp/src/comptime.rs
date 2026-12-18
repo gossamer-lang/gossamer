@@ -127,40 +127,19 @@ fn fold_on_vm_stack(
     tcx: TyCtxt,
     augmented: String,
     anchor: String,
-    origins: Vec<(u32, u32, String)>,
+    origins: Vec<(u32, u32, String, Option<String>)>,
 ) -> Result<String, String> {
     std::thread::Builder::new()
         .name("gos-lsp-comptime".to_string())
         .stack_size(gossamer_interp::VM_THREAD_STACK_BYTES)
         .spawn(move || {
-            gossamer_interp::fold_into_source_spliced_in_project(
-                &program,
-                tcx,
-                &augmented,
-                FOLD_LABEL,
-                &anchor,
-                origins,
-                project_root_of(&anchor),
+            gossamer_interp::fold_into_source_anchored(
+                &program, tcx, &augmented, FOLD_LABEL, &anchor, origins,
             )
-            .map(|(folded, _)| folded)
         })
         .map_err(|err| format!("comptime evaluation could not start: {err}"))?
         .join()
         .unwrap_or_else(|_| Err("comptime evaluation panicked".to_string()))
-}
-
-/// The package the anchor document belongs to, resolved the same way
-/// the command line does, so `env::package_root()` agrees in the editor.
-#[cfg(not(target_arch = "wasm32"))]
-fn project_root_of(anchor: &str) -> Option<std::path::PathBuf> {
-    gossamer_pkg::manifest::find_manifest(std::path::Path::new(anchor))
-        .and_then(|manifest| manifest.parent().map(std::path::Path::to_path_buf))
-}
-
-/// The wasm build has no manifest reader, so it anchors per file.
-#[cfg(target_arch = "wasm32")]
-fn project_root_of(_anchor: &str) -> Option<std::path::PathBuf> {
-    None
 }
 
 /// The wasm build has no threads, so the fold runs inline there.
@@ -170,18 +149,11 @@ fn fold_on_vm_stack(
     tcx: TyCtxt,
     augmented: String,
     anchor: String,
-    origins: Vec<(u32, u32, String)>,
+    origins: Vec<(u32, u32, String, Option<String>)>,
 ) -> Result<String, String> {
-    gossamer_interp::fold_into_source_spliced_in_project(
-        &program,
-        tcx,
-        &augmented,
-        FOLD_LABEL,
-        &anchor,
-        origins,
-        project_root_of(&anchor),
+    gossamer_interp::fold_into_source_anchored(
+        &program, tcx, &augmented, FOLD_LABEL, &anchor, origins,
     )
-    .map(|(folded, _)| folded)
 }
 
 /// Turns the fold's `comptime:LINE:COL: message` string into a located

@@ -172,10 +172,15 @@ impl Confined {
     /// is not a way out of the policy.
     #[must_use]
     pub fn at_root(root: PathBuf) -> Self {
+        // The guard compares against a canonicalized path, so the root is
+        // one too; the project answer is the plain spelling of it, since
+        // Windows' verbatim prefix breaks `/`-joined children.
+        let confine = canonical_or_lexical(&root);
+        let project = plain_path(confine.clone());
         Self(CONFINEMENT.with(|cell| {
             cell.replace(Some(Confinement {
-                confine: root.clone(),
-                project: Some(root),
+                confine,
+                project: Some(project),
             }))
         }))
     }
@@ -333,6 +338,27 @@ pub fn check_path(operation: &str, capability: Capability, path: &str) -> Result
     }
 }
 
+/// `path` without Windows' verbatim prefix.
+///
+/// `canonicalize` answers `\\?\C:\...` on Windows, and a verbatim path
+/// rejects the `/`-joined children callers build from it
+/// (`\\?\C:\dir/public/x` is an invalid filename, os error 123). The
+/// prefix is a namespace marker, not part of the directory, so dropping
+/// it keeps both the comparison and the answer in the ordinary form.
+fn plain_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest.into_owned());
+        }
+    }
+    path
+}
+
 /// The canonical form of `path`, or its lexically-normalized form when
 /// it does not exist yet.
 ///
@@ -341,7 +367,7 @@ pub fn check_path(operation: &str, capability: Capability, path: &str) -> Result
 /// lexical form carries the comparison in that case.
 fn canonical_or_lexical(path: &Path) -> PathBuf {
     if let Ok(resolved) = path.canonicalize() {
-        return resolved;
+        return plain_path(resolved);
     }
     let absolute = if path.is_absolute() {
         path.to_path_buf()

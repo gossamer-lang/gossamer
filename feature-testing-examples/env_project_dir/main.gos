@@ -1,0 +1,15 @@
+// `env::project_dir()` is the directory holding `project.toml` -
+// this fixture's own directory - while a comptime region is folded,
+// and is None at run time.
+
+use std::env
+use std::path
+
+const FOLDED: String = comptime { env::project_dir().unwrap() }
+
+fn main() {
+    assert(path::is_absolute(FOLDED))
+    assert(path::file_name(FOLDED).unwrap_or("") == "env_project_dir")
+    assert(env::project_dir().is_none(), "project_dir is None at run time")
+    println("project_dir is the manifest directory while compiling and None at run time")
+}

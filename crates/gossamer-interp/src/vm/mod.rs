@@ -75,7 +75,6 @@
 //! and "slower than the VM was before typed opcodes landed".
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -393,14 +392,10 @@ pub struct Vm {
     /// by the CLI to splice results back into the source.
     pub(crate) comptime_folds: RefCell<Vec<ComptimeFold>>,
     /// The file each region of an assembled unit was written in, as
-    /// `(start, end, path)` byte ranges of the unit, outermost first. A
-    /// comptime region's relative reads resolve against its own file.
-    pub(crate) comptime_origins: RefCell<Vec<(u32, u32, String)>>,
-    /// The project root of the unit being folded, when the toolchain
-    /// knows it. A `confined` comptime read stays in the package that
-    /// owns each region, so a module can name an asset beside its own
-    /// manifest instead of guessing `../` steps.
-    pub(crate) comptime_project_root: RefCell<Option<PathBuf>>,
+    /// `(start, end, path, project)` byte ranges of the unit, outermost
+    /// first. A comptime region's relative reads resolve against its own
+    /// file, and its confinement is the project that owns it.
+    pub(crate) comptime_origins: RefCell<Vec<crate::comptime::ComptimeOrigin>>,
 }
 
 /// One lazily materialised `Type::method` spelling owned by a [`Vm`]. A compact

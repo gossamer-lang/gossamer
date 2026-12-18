@@ -158,8 +158,7 @@ pub fn flush_runtime_stdout() {
 }
 pub use bytecode::{FnChunk, InstructionLocation, Op, SourceLocation};
 pub use comptime::{
-    Splice, fold_into_source, fold_into_source_anchored, fold_into_source_spliced,
-    fold_into_source_spliced_in_project,
+    ComptimeOrigin, Splice, fold_into_source, fold_into_source_anchored, fold_into_source_spliced,
 };
 pub use external_natives::{
     clear_external_natives_for_test, external_natives_snapshot, register_external_native,

@@ -51,11 +51,16 @@ pub fn fold_into_source_anchored(
     augmented: &str,
     file_label: &str,
     anchor_source: &str,
-    origins: Vec<(u32, u32, String)>,
+    origins: Vec<ComptimeOrigin>,
 ) -> Result<String, String> {
     fold_into_source_spliced(program, tcx, augmented, file_label, anchor_source, origins)
         .map(|(folded, _)| folded)
 }
+
+/// One region of an assembled unit: its byte range, the file it was
+/// written in, and the project directory that owns that file when it has
+/// one (the confinement a comptime region runs under).
+pub type ComptimeOrigin = (u32, u32, String, Option<String>);
 
 /// One stretch of a source a fold replaced: bytes `start..end` of the text
 /// before the fold became `len` bytes of its result.
@@ -78,34 +83,7 @@ pub fn fold_into_source_spliced(
     augmented: &str,
     file_label: &str,
     anchor_source: &str,
-    origins: Vec<(u32, u32, String)>,
-) -> Result<(String, Vec<Splice>), String> {
-    fold_into_source_spliced_in_project(
-        program,
-        tcx,
-        augmented,
-        file_label,
-        anchor_source,
-        origins,
-        None,
-    )
-}
-
-/// As [`fold_into_source_spliced`], also told the package root of the
-/// unit being folded.
-///
-/// A `confined` read may reach anywhere under it, not just under the
-/// source file's own directory, and `env::package_root()` answers it
-/// while folding. The toolchain resolves it from the manifest; `None`
-/// keeps the per-file confinement.
-pub fn fold_into_source_spliced_in_project(
-    program: &HirProgram,
-    tcx: gossamer_types::TyCtxt,
-    augmented: &str,
-    file_label: &str,
-    anchor_source: &str,
-    origins: Vec<(u32, u32, String)>,
-    project_root: Option<std::path::PathBuf>,
+    origins: Vec<ComptimeOrigin>,
 ) -> Result<(String, Vec<Splice>), String> {
     // An embedded asset belongs to the source that embeds it, so a
     // relative path inside a `comptime` region reads the same file
@@ -123,7 +101,6 @@ pub fn fold_into_source_spliced_in_project(
     let mut vm = crate::vm::Vm::new();
     vm.set_collect_comptime(true);
     vm.set_comptime_origins(origins);
-    vm.set_comptime_project_root(project_root);
     vm.set_comptime_gate(true);
     vm.load(program, tcx, false)
         .map_err(|err| format!("comptime evaluation failed: {err}"))?;
