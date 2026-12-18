@@ -353,7 +353,7 @@ fn plain_path(path: PathBuf) -> PathBuf {
             return PathBuf::from(format!(r"\\{rest}"));
         }
         if let Some(rest) = text.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest.into_owned());
+            return PathBuf::from(rest);
         }
     }
     path
