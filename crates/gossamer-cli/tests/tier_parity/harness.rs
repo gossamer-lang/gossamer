@@ -239,6 +239,10 @@ const SPECS: &[Spec] = &[
     // fixture reads back only names it set itself, so the transcript is
     // host-independent whatever else the environment carries.
     spec("feature-testing-examples/env_vars.gos"),
+    // `env::project_dir()` is the manifest's directory during a fold and
+    // None at run time; the fixture only asserts the shape of the folded
+    // path, so the transcript is host-independent.
+    spec("feature-testing-examples/env_project_dir/main.gos"),
     // `break` / `continue` inside a loop over a map's pairs. The
     // map-pairs loop is lowered to its own counter walk, so it registers
     // the same break and continue targets the generic sequence loop does.

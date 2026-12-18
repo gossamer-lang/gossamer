@@ -342,6 +342,18 @@ fn builtin_os_mkdir_all(args: &[Value]) -> RuntimeResult<Value> {
     }
 }
 
+/// `env::project_dir()`: the project directory (holding `project.toml`)
+/// that owns the region being folded, or `None` at run time - the
+/// directory is a property of the build, not of the running binary.
+fn builtin_env_project_dir(_args: &[Value]) -> RuntimeResult<Value> {
+    match gossamer_runtime::comptime_policy::Confined::project_root() {
+        Some(root) => Ok(some_variant(Value::String(SmolStr::from(
+            root.to_string_lossy().into_owned(),
+        )))),
+        None => Ok(none_variant()),
+    }
+}
+
 fn builtin_os_cwd(_args: &[Value]) -> RuntimeResult<Value> {
     match std::env::current_dir() {
         Ok(p) => Ok(ok_variant(Value::String(SmolStr::from(

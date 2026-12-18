@@ -75,7 +75,7 @@ fn install_level(file_label: &str) -> ComptimeIo {
 pub(crate) fn fold_comptime(
     augmented: String,
     file_label: &str,
-    origins: Vec<(u32, u32, String)>,
+    origins: Vec<(u32, u32, String, Option<String>)>,
 ) -> Result<(String, Vec<gossamer_interp::Splice>)> {
     if !gossamer_lex::mentions_comptime(&augmented) {
         return Ok((augmented, Vec::new()));
@@ -101,7 +101,7 @@ pub(crate) fn fold_comptime(
 fn fold_comptime_on_vm(
     augmented: String,
     file_label: String,
-    origins: Vec<(u32, u32, String)>,
+    origins: Vec<(u32, u32, String, Option<String>)>,
 ) -> Result<(String, Vec<gossamer_interp::Splice>)> {
     let mut map = gossamer_lex::SourceMap::new();
     let file_id = map.add_file(file_label.clone(), augmented);

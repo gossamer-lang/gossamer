@@ -33,6 +33,9 @@ type Defaults = Vec<(String, DefId)>;
 struct DefaultTable {
     structs: HashMap<DefId, Defaults>,
     variants: HashMap<(DefId, String), Defaults>,
+    /// Each transparent type alias and the definition its type names, which a
+    /// literal through the alias builds.
+    aliases: HashMap<DefId, DefId>,
     /// The defaults themselves, for the check that they read no sibling.
     declared: Vec<StructField>,
 }
@@ -91,6 +94,14 @@ impl DefaultTable {
                         }
                     }
                 }
+                ItemKind::TypeAlias(decl) if !decl.nominal => {
+                    if let (Some(alias), Some(target)) = (
+                        resolutions.definition_of(item.id),
+                        target_def(decl.ty.id, resolutions),
+                    ) {
+                        self.aliases.insert(alias, target);
+                    }
+                }
                 ItemKind::Mod(decl) => {
                     if let ModBody::Inline(inner) = &decl.body {
                         self.collect(inner, resolutions);
@@ -105,6 +116,15 @@ impl DefaultTable {
     /// definition the literal's path resolves to: the struct itself, or the
     /// enum of a variant, which the path's last segment then names.
     fn defaults_of(&self, owner: DefId, last: &str) -> Option<&Defaults> {
+        // An alias of an alias names the type the last one does; a cycle is
+        // reported where the aliases are declared, so the walk stops there.
+        let mut owner = owner;
+        for _ in 0..=self.aliases.len() {
+            match self.aliases.get(&owner) {
+                Some(&target) => owner = target,
+                None => break,
+            }
+        }
         self.structs
             .get(&owner)
             .or_else(|| self.variants.get(&(owner, last.to_string())))

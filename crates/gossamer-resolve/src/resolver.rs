@@ -3033,9 +3033,10 @@ impl Resolver {
         // A name the module itself imported shadows a unit-root module of the
         // same name, as does a module nested nearer to it: a bundled
         // dependency's `use crate::editing::search` must not read as the
-        // root package's own `search`.
-        if let Some(found) = self.scoped_import_target(prefix[0]).and_then(through) {
-            return Some(found);
+        // root package's own `search`. An import that names no local module
+        // (`use std::collections`) still decides what the name means here.
+        if let Some(target) = self.scoped_import_target(prefix[0]) {
+            return through(target);
         }
         for depth in (1..=self.current_module.len()).rev() {
             let mut anchored = self.current_module[..depth].join("::");
@@ -3045,10 +3046,12 @@ impl Resolver {
                 return Some(anchored);
             }
         }
-        if self.local_module_paths.contains(&written) {
-            return Some(written);
-        }
-        self.imported_targets.get(prefix[0]).and_then(through)
+        // An import binds in the module that wrote it and the modules inside
+        // it, which `scoped_import_target` covers; another module's import of
+        // the name says nothing here.
+        self.local_module_paths
+            .contains(&written)
+            .then_some(written)
     }
 
     /// True when the path's head names a local module and its next segment

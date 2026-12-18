@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.93.4 - CPU usage reduction
+
+- A worker with nothing to run waits briefly for work only when one of its goroutines waits on something another thread can finish, such as a channel or a lock; one whose goroutines all wait on its own sockets and timers sleeps in its poller at once. A server under light load no longer spends CPU spinning between requests.
+- A response built from bytes (`http::Response { body: r.raw_body, .. }`, a client response, a static file, a compressed body) no longer copies its bytes into a text body the server never sends; `resp.body` makes the text the first time it is read.
+- Reading an element of a vector held in a field of a local struct (`table.high[i]` in a loop) takes no count of its own when nothing writes the struct meanwhile, as it already did for a local vector.
+- A function's landing pads give back only the values it may hold where a call can panic, releasing the values pending at the fewest calls first so the pads of nearby calls share their code: a long function with many branches compiles to a fraction of the code and no longer makes `llc` time out.
+- `json::encode` writes each member's key and value in one runtime call, and a float's text is checked for an exponent only where the formatter writes one.
+- New `env::project_dir()` answers the directory holding the project's `project.toml` inside a `comptime` region, and `None` at run time. A `comptime` read may reach anywhere in the project that owns the code doing the read (an asset beside the manifest), and a dependency's code reads only its own project.
+- Fixed: a static file whose bytes are not UTF-8 read back from `resp.body` as raw bytes instead of text with U+FFFD in place of each invalid sequence.
+- Fixed: a `Result` or `Option` sent on a channel whose arms differ in what they count (`Result<i64, Bad>`) was not made safe to share between goroutines, so a receiver and the sender giving back its own copy could lose a count and free the value twice.
+- Fixed: a standard module imported under another name (`use std::fs as files`, `use std::encoding::json as wire`) did not give its handles their methods (`files::File`), and its calls lost their default arguments and typed encoding (`wire::encode(v)`).
+- Fixed: a module imported inside one module (`use crate::widgets::collections` in `widgets`) changed what that name meant at the top of the program, so a program with such a module failed to check once it used `sync::Map` (`cannot find collections::Map::new`).
+- Fixed: a struct literal written through a type alias (`type Opts = Options`, then `Opts { verbose: true }`) did not fill the fields that declare a default.
+- Fixed: a program in a subfolder of a project's `tests/` (`gos check tests/reports/run/script.gos`) reported the project's fetched dependencies as not fetched.
+
 ## 0.93.3 - Smaller gzip responses, a direct query lookup, cheaper wakeups, and a Windows link fix
 
 - Gzip, zlib, and raw deflate compression of a whole buffer (`compress::gzip::encode`, `compress::zlib::compress`, `compress::flate::compress`, `middleware::compress_gzip`) uses libdeflate: the same level gives smaller output for the same work.

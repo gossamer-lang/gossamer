@@ -402,7 +402,7 @@ impl Gen<'_> {
             TyKind::Char => {
                 let string_ty = self.tcx.string_ty();
                 let text = self.method(value.clone(), "to_string", Vec::new(), string_ty, span);
-                self.write_step(out, "wr_str", text, span);
+                out.value("wr_str", text);
                 true
             }
             TyKind::Array { elem, .. } => {
@@ -415,7 +415,7 @@ impl Gen<'_> {
                 let string_ty = self.tcx.string_ty();
                 let text =
                     self.call_path(&["json", "encode"], vec![value.clone()], string_ty, span);
-                self.write_step(out, "wr_text", text, span);
+                out.value("wr_text", text);
                 true
             }
             TyKind::Adt { def, substs } if def.local == u32::MAX => {

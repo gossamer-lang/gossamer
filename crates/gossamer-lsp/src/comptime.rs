@@ -127,7 +127,7 @@ fn fold_on_vm_stack(
     tcx: TyCtxt,
     augmented: String,
     anchor: String,
-    origins: Vec<(u32, u32, String)>,
+    origins: Vec<(u32, u32, String, Option<String>)>,
 ) -> Result<String, String> {
     std::thread::Builder::new()
         .name("gos-lsp-comptime".to_string())
@@ -149,7 +149,7 @@ fn fold_on_vm_stack(
     tcx: TyCtxt,
     augmented: String,
     anchor: String,
-    origins: Vec<(u32, u32, String)>,
+    origins: Vec<(u32, u32, String, Option<String>)>,
 ) -> Result<String, String> {
     gossamer_interp::fold_into_source_anchored(
         &program, tcx, &augmented, FOLD_LABEL, &anchor, origins,

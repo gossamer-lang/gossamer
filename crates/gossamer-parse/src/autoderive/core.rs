@@ -243,7 +243,7 @@ impl FieldKind {
                 let segs = &path.segments;
                 if segs.len() >= 2
                     && segs[segs.len() - 1].name.name == "Value"
-                    && segs[segs.len() - 2].name.name == "json"
+                    && std_module_head(&segs[segs.len() - 2].name.name) == "json"
                 {
                     return Some(Self::Json);
                 }
@@ -363,6 +363,12 @@ impl FieldKind {
     }
 }
 
+/// The standard module a path head names: the reserved name the generated
+/// helpers reach it by (`__gos_std_json`) is that module (`json`).
+pub(crate) fn std_module_head(head: &str) -> &str {
+    head.strip_prefix("__gos_std_").unwrap_or(head)
+}
+
 /// Mangled name of the synthesized serializer free function for a
 /// given operation and type. The public surface is the generic call
 /// form `to_json::<T>(v)` / `from_json::<T>(s)`, which the parse-time
@@ -375,8 +381,8 @@ pub(crate) fn serde_fn(op: &str, ty: &str) -> String {
 /// or `None` when the pair is not one. `json::decode::<T>` and
 /// `from_json::<T>` name the same typed decode, so both reach the same
 /// declared function rather than one of them answering a dynamic value.
-pub(crate) const fn qualified_serde_op(head: &str, tail: &str) -> Option<&'static str> {
-    match (head.as_bytes(), tail.as_bytes()) {
+pub(crate) fn qualified_serde_op(head: &str, tail: &str) -> Option<&'static str> {
+    match (std_module_head(head).as_bytes(), tail.as_bytes()) {
         (b"json", b"decode" | b"from_json") => Some("from_json"),
         (b"json", b"from_value") => Some("from_value"),
         (b"json", b"encode" | b"to_json") => Some("to_json"),

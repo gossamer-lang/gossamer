@@ -268,11 +268,72 @@ impl GosHttpRequest {
     }
 }
 
+/// The text of a response body. A response built from bytes keeps them in
+/// `body_bytes`, which the server sends, and derives this text from them on
+/// its first read; until then it holds no string.
+pub struct ResponseText(std::sync::atomic::AtomicPtr<c_char>);
+
+impl ResponseText {
+    /// Text that is the string `body`, which this takes over; null for none.
+    pub const fn new(body: *mut c_char) -> Self {
+        Self(std::sync::atomic::AtomicPtr::new(body))
+    }
+
+    /// Text not yet derived from the response's `body_bytes`.
+    pub const fn pending() -> Self {
+        Self::new(std::ptr::null_mut())
+    }
+
+    /// The string held, or null while none is.
+    pub fn as_ptr(&self) -> *mut c_char {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Whether no string is held.
+    pub fn is_null(&self) -> bool {
+        self.as_ptr().is_null()
+    }
+
+    /// The string held, derived from `bytes` when there is none yet. The
+    /// response may be shared, so a string derived on two threads at once is
+    /// installed once and the other is freed.
+    fn get_or_derive(&self, bytes: Option<&[u8]>) -> *mut c_char {
+        let held = self.as_ptr();
+        let Some(bytes) = bytes.filter(|_| held.is_null()) else {
+            return held;
+        };
+        let derived = body_text(bytes);
+        // SAFETY: `derived` is the fresh string made above; other threads may
+        // read it once installed, so its count is updated atomically.
+        unsafe { crate::c_abi::string::gos_rt_str_mark_shared(derived) };
+        match self.0.compare_exchange(
+            std::ptr::null_mut(),
+            derived,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => derived,
+            Err(installed) => {
+                // SAFETY: `derived` lost the install and is still this call's own.
+                unsafe { crate::c_abi::string::gos_rt_str_free(derived) };
+                installed
+            }
+        }
+    }
+}
+
+impl Drop for ResponseText {
+    fn drop(&mut self) {
+        // SAFETY: the pointer is null or the string this text owns.
+        unsafe { crate::c_abi::string::gos_rt_str_free(*self.0.get_mut()) };
+    }
+}
+
 /// An `http::Response`, a counted node compiled code shares like any other
 /// runtime handle; the last release drops it.
 pub struct GosHttpResponse {
     pub status: i64,
-    pub body: SyncRawPtr<c_char>,
+    pub body: ResponseText,
     pub headers: Vec<(String, String)>,
     /// Raw response bytes. Held so callers can access the binary
     /// payload (image downloads, gzipped content, etc.) via
@@ -289,13 +350,6 @@ pub struct GosHttpResponse {
     pub content_type: std::borrow::Cow<'static, str>,
     /// Stream-registry handle for streamed bodies; -1 = buffered.
     pub stream_handle: i64,
-}
-
-impl Drop for GosHttpResponse {
-    fn drop(&mut self) {
-        // SAFETY: `body` is null or the string this response owns.
-        unsafe { crate::c_abi::string::gos_rt_str_free(self.body.as_ptr()) };
-    }
 }
 
 // A response's drop frees its body string and Rust-owned buffers only.
@@ -1195,7 +1249,7 @@ pub unsafe extern "C" fn gos_rt_http_response_text_new(
             status,
             // SAFETY: `body` is this shim's argument, as `gos_response_own_body` requires (C-ABI
             // contract).
-            body: SyncRawPtr::new(unsafe { gos_response_own_body(body) }),
+            body: ResponseText::new(unsafe { gos_response_own_body(body) }),
             headers: Vec::new(),
             body_bytes: None,
             content_type: std::borrow::Cow::Borrowed("text/plain; charset=utf-8"),
@@ -1216,7 +1270,7 @@ pub unsafe extern "C" fn gos_rt_http_response_json_new(
             status,
             // SAFETY: `body` is this shim's argument, as `gos_response_own_body` requires (C-ABI
             // contract).
-            body: SyncRawPtr::new(unsafe { gos_response_own_body(body) }),
+            body: ResponseText::new(unsafe { gos_response_own_body(body) }),
             headers: Vec::new(),
             body_bytes: None,
             content_type: std::borrow::Cow::Borrowed("application/json"),
@@ -1252,7 +1306,7 @@ pub unsafe extern "C" fn gos_rt_http_response_stream_new(
         };
         crate::c_abi::http_client::response_handle(GosHttpResponse {
             status,
-            body: SyncRawPtr::new(std::ptr::null_mut()),
+            body: ResponseText::pending(),
             headers: Vec::new(),
             body_bytes: None,
             content_type: std::borrow::Cow::Owned(ct),
@@ -1281,7 +1335,8 @@ pub unsafe extern "C" fn gos_rt_http_response_body(resp: *const GosHttpResponse)
             return alloc_cstring(b"");
         }
         // SAFETY: `resp` is a handle from compiled code, checked non-null above and live for the whole call.
-        let body = unsafe { (*resp).body.as_ptr() };
+        let response = unsafe { &*resp };
+        let body = response.body.get_or_derive(response.body_bytes.as_deref());
         if body.is_null() {
             return alloc_cstring(b"");
         }
@@ -1504,7 +1559,7 @@ unsafe fn response_copy(resp: *const GosHttpResponse) -> GosHttpResponse {
     if resp.is_null() {
         return GosHttpResponse {
             status: 200,
-            body: SyncRawPtr::new(alloc_cstring(b"")),
+            body: ResponseText::new(alloc_cstring(b"")),
             headers: Vec::new(),
             body_bytes: None,
             content_type: std::borrow::Cow::Borrowed(""),
@@ -1514,7 +1569,9 @@ unsafe fn response_copy(resp: *const GosHttpResponse) -> GosHttpResponse {
     // SAFETY: `resp` is non-null and live (this function's contract).
     let source = unsafe { &*resp };
     let body_ptr = source.body.as_ptr();
-    let body = if body_ptr.is_null() {
+    let body = if body_ptr.is_null() && source.body_bytes.is_some() {
+        std::ptr::null_mut()
+    } else if body_ptr.is_null() {
         alloc_cstring(b"")
     } else {
         // A response's body is never written in place, so the copy shares it.
@@ -1522,7 +1579,7 @@ unsafe fn response_copy(resp: *const GosHttpResponse) -> GosHttpResponse {
     };
     GosHttpResponse {
         status: source.status,
-        body: SyncRawPtr::new(body),
+        body: ResponseText::new(body),
         headers: source.headers.clone(),
         body_bytes: source.body_bytes.clone(),
         content_type: source.content_type.clone(),
@@ -1559,22 +1616,16 @@ unsafe fn set_response_field(response: &mut GosHttpResponse, field: i64, value: 
         // SAFETY: a text field's value word is a string (caller contract).
         unsafe { crate::c_abi::gos_str_arg_string(value as usize as *const c_char) }
     };
-    // The response owns its body string, which a new body replaces.
-    let replace_body = |response: &mut GosHttpResponse, body: &[u8]| {
-        // SAFETY: `body` is null or the string the response owns.
-        unsafe { crate::c_abi::string::gos_rt_str_free(response.body.as_ptr()) };
-        response.body = SyncRawPtr::new(alloc_cstring(body));
-    };
     match field {
         0 => response.status = value,
         1 => {
-            replace_body(response, text().as_bytes());
+            response.body = ResponseText::new(alloc_cstring(text().as_bytes()));
             response.body_bytes = None;
         }
         2 => {
             // SAFETY: `raw_bytes`'s value word is a `Vec<u8>` (caller contract).
             let bytes = unsafe { crate::c_abi::vec::vec_bytes(value as usize as *const GosVec) };
-            replace_body(response, String::from_utf8_lossy(&bytes).as_bytes());
+            response.body = ResponseText::pending();
             response.body_bytes = Some(bytes);
         }
         3 => response.content_type = std::borrow::Cow::Owned(text()),
@@ -1888,12 +1939,7 @@ pub unsafe extern "C" fn gos_rt_http_response_set_body_bytes(
         let collected: Vec<u8> = unsafe { crate::c_abi::vec::vec_bytes(bytes) };
         // SAFETY: `resp` is a handle from compiled code, checked non-null above and live for the whole call.
         let r = unsafe { &mut *resp };
-        let old = r.body.as_ptr();
-        if !old.is_null() {
-            // SAFETY: `old` is the non-null body string the response owned, replaced below.
-            unsafe { crate::c_abi::string::gos_rt_str_free(old) };
-        }
-        r.body = SyncRawPtr::new(body_text(&collected));
+        r.body = ResponseText::pending();
         r.body_bytes = Some(collected);
     });
 }
@@ -2155,7 +2201,7 @@ fn http_response_with_agent(
     Ok(crate::c_abi::http_client::response_handle(
         GosHttpResponse {
             status: response.status,
-            body: SyncRawPtr::new(body_text(&response.body)),
+            body: ResponseText::pending(),
             headers: response.headers,
             body_bytes: Some(response.body),
             content_type: response.content_type.into(),
@@ -3103,7 +3149,7 @@ mod tests {
     fn response_headers_materialises_tuple_vec_of_cstring_pairs() {
         let resp = response_handle(GosHttpResponse {
             status: 200,
-            body: SyncRawPtr::new(alloc_cstring(b"ok")),
+            body: ResponseText::new(alloc_cstring(b"ok")),
             headers: vec![
                 ("content-type".to_string(), "text/plain".to_string()),
                 ("x-request-id".to_string(), "abc123".to_string()),
@@ -3766,9 +3812,14 @@ mod tests {
         assert_eq!(resp_ref.status, 201);
         // SAFETY: every pointer argument is a value this test built above and still holds live; a
         // null one is accepted by the callee.
-        let got_body = unsafe { CStr::from_ptr(resp_ref.body.as_ptr()) }
+        let text = unsafe { gos_rt_http_response_body(resp) };
+        // SAFETY: `text` is the share of the body string the accessor answered.
+        let got_body = unsafe { CStr::from_ptr(text) }
             .to_str()
-            .unwrap();
+            .unwrap()
+            .to_string();
+        // SAFETY: `text` is the share answered above, given back here.
+        unsafe { crate::c_abi::string::gos_rt_str_free(text) };
         assert_eq!(got_body, "{\"ok\":true}");
         assert_eq!(
             resp_ref.body_bytes.as_deref(),
@@ -3889,9 +3940,14 @@ mod tests {
         assert_eq!(resp_ref.status, 202);
         // SAFETY: every pointer argument is a value this test built above and still holds live; a
         // null one is accepted by the callee.
-        let got_body = unsafe { CStr::from_ptr(resp_ref.body.as_ptr()) }
+        let text = unsafe { gos_rt_http_response_body(resp) };
+        // SAFETY: `text` is the share of the body string the accessor answered.
+        let got_body = unsafe { CStr::from_ptr(text) }
             .to_str()
-            .unwrap();
+            .unwrap()
+            .to_string();
+        // SAFETY: `text` is the share answered above, given back here.
+        unsafe { crate::c_abi::string::gos_rt_str_free(text) };
         assert_eq!(got_body, "accepted");
         assert_eq!(resp_ref.content_type, "text/plain");
         assert!(
