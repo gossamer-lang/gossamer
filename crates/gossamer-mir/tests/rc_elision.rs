@@ -377,3 +377,31 @@ fn a_vector_field_lent_as_mut_on_every_iteration_takes_no_share() {
     let run = body(&bodies, "Sim::run");
     assert_eq!(count_calls(run, "gos_rt_vec_retain"), 0);
 }
+
+#[test]
+fn an_element_read_through_a_field_of_an_unwritten_local_takes_no_share() {
+    // `table.high[i]` copies the field into a holder to index it; the holder
+    // only borrows, since nothing writes `table` while the loop runs, even
+    // across a call that writes another local through `&mut`.
+    let (bodies, _) = lower(
+        "struct Table {\n total: i64\n low: Vec<i64>\n high: Vec<i64>\n}\n\
+         struct Out {\n bits: Vec<i64>\n}\n\
+         impl Out {\n fn put(&mut self, b: i64) { self.bits.push(b) }\n}\n\
+         fn f(data: Vec<i64>) -> i64 {\n\
+          let table = Table { total: 3, low: #[0, 1, 2], high: #[1, 2, 3] }\n\
+          let mut out = Out { bits: #[] }\n\
+          let mut acc = 0\n\
+          for d in data {\n\
+           acc += table.high[d] * table.low[d] / table.total\n\
+           out.put(acc)\n\
+          }\n\
+          acc + out.bits.len()\n\
+         }\n",
+    );
+    let f = body(&bodies, "f");
+    assert_eq!(
+        count_calls(f, "gos_rt_vec_retain"),
+        0,
+        "no holder retains a field"
+    );
+}

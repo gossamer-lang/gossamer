@@ -586,7 +586,7 @@ impl Registration {
             deadline_slot.store(nanos_at(at), Ordering::Release);
             self.poller.arm_deadline();
         }
-        crate::sched_global::park(ParkReason::Io, |parker| {
+        park_waiter(self.poller, ParkReason::Io, |parker| {
             let me = u64::from(parker.gid.as_u32()) + WAITER;
             if slot
                 .compare_exchange(EMPTY, me, Ordering::AcqRel, Ordering::Acquire)
@@ -686,7 +686,7 @@ impl Registration {
         // Set until a deadline timer is pushed, so a wait that pushed none has
         // nothing to withdraw.
         let claimed = Arc::new(AtomicBool::new(true));
-        crate::sched_global::park(ParkReason::Io, |parker| {
+        park_waiter(self.poller, ParkReason::Io, |parker| {
             let me = u64::from(parker.gid.as_u32()) + WAITER;
             if slot
                 .compare_exchange(EMPTY, me, Ordering::AcqRel, Ordering::Acquire)
@@ -739,6 +739,21 @@ impl Registration {
     }
 }
 
+/// Parks the calling goroutine on a wait `poller` ends. A goroutine runs on
+/// the worker it was placed on, so when that worker's poller is the one, no
+/// other thread can end the wait.
+fn park_waiter(
+    poller: &Poller,
+    reason: ParkReason,
+    arm: impl FnOnce(&crate::sched_global::Parker),
+) {
+    if poller.index.is_some() && poller.index == crate::sched::multi::current_worker_index() {
+        crate::sched_global::park_on_own_poller(reason, arm);
+    } else {
+        crate::sched_global::park(reason, arm);
+    }
+}
+
 /// Parks the calling goroutine until `deadline`, or until something else
 /// unparks it first (a cancellation).
 ///
@@ -750,7 +765,7 @@ pub fn sleep_until(deadline: Instant) -> bool {
     };
     let at = nanos_at(deadline);
     let claimed = Arc::new(AtomicBool::new(false));
-    crate::sched_global::park(ParkReason::Timer, |parker| {
+    park_waiter(poller, ParkReason::Timer, |parker| {
         poller.push_timer(Timer {
             at,
             gid: parker.gid.as_u32(),

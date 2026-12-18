@@ -189,6 +189,7 @@ pub fn resolve_named_arguments(
         receiver: None,
         deferred: Vec::new(),
         std_params: Some(std_params),
+        module: Vec::new(),
     };
     pass.visit_source_file(sf);
     let diagnostics = std::mem::take(&mut pass.diagnostics);
@@ -225,6 +226,7 @@ pub fn resolve_deferred_method_arguments(
         receiver: Some(receiver),
         deferred: Vec::new(),
         std_params: None,
+        module: Vec::new(),
     };
     pass.visit_source_file(sf);
     let diagnostics = std::mem::take(&mut pass.diagnostics);
@@ -395,14 +397,27 @@ struct Rewrite<'a> {
     deferred: Vec<DeferredMethodCall>,
     /// A standard-library callee's parameters, by its path.
     std_params: Option<StdParams<'a>>,
+    /// The module whose items are being visited, from the unit root.
+    module: Vec<String>,
 }
 
 impl VisitorMut for Rewrite<'_> {
     // The resolver leaves an inactive item unresolved, so its calls have no
     // callee to match a label against.
     fn visit_item(&mut self, item: &mut Item) {
-        if gossamer_ast::cfg::item_is_active(&item.attrs) {
-            walk_item_mut(self, item);
+        if !gossamer_ast::cfg::item_is_active(&item.attrs) {
+            return;
+        }
+        let module = match &item.kind {
+            gossamer_ast::ItemKind::Mod(decl) => Some(decl.name.name.clone()),
+            _ => None,
+        };
+        if let Some(name) = &module {
+            self.module.push(name.clone());
+        }
+        walk_item_mut(self, item);
+        if module.is_some() {
+            self.module.pop();
         }
     }
 
@@ -436,6 +451,20 @@ impl VisitorMut for Rewrite<'_> {
 
 impl Rewrite<'_> {
     /// Finds the callee's parameters, or reports why it could not.
+    /// The segments of `path` with a head the module imported under another
+    /// name (`use std::encoding::json as wire`) spelled as the module the
+    /// standard items are keyed by.
+    fn std_spelling(&self, path: &PathExpr) -> Vec<String> {
+        let mut segments: Vec<String> = path.segments.iter().map(|s| s.name.name.clone()).collect();
+        if segments.len() > 1
+            && let Some(module) = self.resolutions.module_alias_in(&self.module, &segments[0])
+        {
+            let module: Vec<String> = module.split("::").map(str::to_string).collect();
+            segments.splice(0..1, module);
+        }
+        segments
+    }
+
     fn signature_for(
         &mut self,
         expr: &Expr,
@@ -465,8 +494,7 @@ impl Rewrite<'_> {
                     return Some(sig);
                 }
                 if let Some(std_params) = self.std_params {
-                    let segments: Vec<String> =
-                        path.segments.iter().map(|s| s.name.name.clone()).collect();
+                    let segments = self.std_spelling(path);
                     if let Some(params) = std_params(&segments)
                         && let Some(sig) = std_signature(&params, span)
                     {

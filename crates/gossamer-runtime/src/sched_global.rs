@@ -528,13 +528,39 @@ pub struct Parker {
 /// contexts must check [`gossamer_coro::in_goroutine`] and fall
 /// back to OS-thread blocking when off.
 pub fn park(reason: ParkReason, arm: impl FnOnce(&Parker)) {
+    park_woken_from(reason, true, arm);
+}
+
+/// Like [`park`], for a wait that only the poller of the calling goroutine's
+/// own worker ends, so no other thread can make it runnable.
+pub(crate) fn park_on_own_poller(reason: ParkReason, arm: impl FnOnce(&Parker)) {
+    park_woken_from(reason, false, arm);
+}
+
+fn park_woken_from(reason: ParkReason, woken_elsewhere: bool, arm: impl FnOnce(&Parker)) {
     let gid = current_gid().expect("park called outside a goroutine");
     let parker = Parker { gid, reason };
     arm(&parker);
     // Publish the park request to the worker M, which reads it
     // after the coroutine suspends.
-    PENDING_PARK.with(|cell| cell.set(Some((gid, reason))));
+    PENDING_PARK.with(|cell| {
+        cell.set(Some(PendingPark {
+            gid,
+            reason,
+            woken_elsewhere,
+        }));
+    });
     gossamer_coro::suspend();
+}
+
+/// A park a goroutine requested before suspending.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingPark {
+    pub(crate) gid: Gid,
+    pub(crate) reason: ParkReason,
+    /// Whether a thread other than the goroutine's own worker can end the
+    /// wait, as a channel send or a lock release on another worker does.
+    pub(crate) woken_elsewhere: bool,
 }
 
 thread_local! {
@@ -542,13 +568,12 @@ thread_local! {
     /// the worker M's `Step::Yield` handler. When `Some`, the
     /// scheduler moves the task into the parked map keyed by gid
     /// instead of re-enqueueing onto the local deque.
-    static PENDING_PARK: std::cell::Cell<Option<(Gid, ParkReason)>> =
+    static PENDING_PARK: std::cell::Cell<Option<PendingPark>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// Returns the most recent `(gid, reason)` published by [`park`],
-/// reads-and-clears.
-pub(crate) fn take_pending_park() -> Option<(Gid, ParkReason)> {
+/// Returns the most recent park published by [`park`], reads-and-clears.
+pub(crate) fn take_pending_park() -> Option<PendingPark> {
     PENDING_PARK.with(std::cell::Cell::take)
 }
 

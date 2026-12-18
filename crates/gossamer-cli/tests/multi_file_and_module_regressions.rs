@@ -297,6 +297,103 @@ fn cross_file_project_bundles_sibling_modules() {
 }
 
 #[test]
+fn a_nested_module_named_like_a_std_module_leaves_the_generated_wrappers_theirs() {
+    // `widgets/mod.gos` imports its child `collections`; the `sync::Map`
+    // wrapper the entry's `use std::sync` brings in calls through
+    // `collections::Map` at the unit root, where the root's own import of
+    // `std::collections` is the one that applies.
+    let main = r#"use {std::sync, crate::widgets}
+
+fn main() {
+    let m: sync::Map<String, i64> = sync::Map::new()
+    m.insert("a", 1)
+    println(f"{m.get("a").unwrap_or(0) + widgets::make().n}")
+}
+"#;
+    let widgets = r"use crate::widgets::collections
+
+pub fn make() -> collections::Collection {
+    collections::Collection { n: 2 }
+}
+";
+    let collections = "pub struct Collection {\n    pub n: i64 = 0\n}\n";
+    let dir = write_project(
+        "nested-collections-module",
+        "example.com/nestedcollections",
+        &[
+            ("src/main.gos", main),
+            ("src/widgets/mod.gos", widgets),
+            ("src/widgets/collections.gos", collections),
+        ],
+    );
+    let vm = project_run_vm(&dir);
+    assert_eq!(vm.2, Some(0), "vm stderr: {}", vm.1);
+    assert_eq!(vm.0, "3\n", "vm stdout");
+    let native = project_build_run(&dir, "nestedcollections");
+    assert_eq!(native.2, Some(0), "native stderr: {}", native.1);
+    assert_eq!(native.0, "3\n", "native stdout");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn modules_named_like_std_modules_never_reach_the_generated_wrappers() {
+    // A nested module and a dependency each bind `collections`, `path`, and
+    // `sync` to modules of their own. The `sync::Map` and `fs::TempDir`
+    // wrappers the program brings in call through those std modules, which
+    // they reach by names no program can bind.
+    let main = r#"use {std::{fs, sync}, crate::widgets, shadow}
+
+fn main() {
+    let m: sync::Map<String, i64> = sync::Map::new()
+    m.insert("a", 1)
+    let dir = fs::TempDir::new("gos-std-heads").unwrap()
+    let file = dir.join("x.txt")
+    println(f"{m.get("a").unwrap_or(0) + widgets::total()} {file.ends_with("x.txt")} {shadow::name()}")
+}
+"#;
+    let dir = write_project(
+        "std-heads-beside-same-named-modules",
+        "example.com/stdheads",
+        &[
+            (
+                "project.toml",
+                "[project]\nid = \"example.com/stdheads\"\nversion = \"0.1.0\"\n\n\
+                 [dependencies]\n\"example.com/shadow\" = { path = \"dep\" }\n",
+            ),
+            ("src/main.gos", main),
+            (
+                "src/widgets/mod.gos",
+                "use crate::widgets::{collections, path, sync}\n\
+                 pub fn total() -> i64 { collections::ONE + path::TWO + sync::THREE }\n",
+            ),
+            ("src/widgets/collections.gos", "pub const ONE: i64 = 1\n"),
+            ("src/widgets/path.gos", "pub const TWO: i64 = 2\n"),
+            ("src/widgets/sync.gos", "pub const THREE: i64 = 3\n"),
+            (
+                "dep/project.toml",
+                "[project]\nid = \"example.com/shadow\"\nversion = \"0.1.0\"\n\n[lib]\nname = \"shadow\"\n",
+            ),
+            (
+                "dep/src/lib.gos",
+                "use crate::{collections, path, sync}\n\
+                 pub fn name() -> String { collections::A + path::B + sync::C }\n",
+            ),
+            ("dep/src/collections.gos", "pub const A: String = \"c\"\n"),
+            ("dep/src/path.gos", "pub const B: String = \"p\"\n"),
+            ("dep/src/sync.gos", "pub const C: String = \"s\"\n"),
+        ],
+    );
+    let expected = "7 true cps\n";
+    let vm = project_run_vm(&dir);
+    assert_eq!(vm.2, Some(0), "vm stderr: {}", vm.1);
+    assert_eq!(vm.0, expected, "vm stdout");
+    let native = project_build_run(&dir, "stdheads");
+    assert_eq!(native.2, Some(0), "native stderr: {}", native.1);
+    assert_eq!(native.0, expected, "native stdout");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn directory_modules_nest_and_carry_types() {
     // `src/<dir>/<dir>/mod.gos` is two module levels below the entry, so
     // every module the layout declares has to be nameable from the entry

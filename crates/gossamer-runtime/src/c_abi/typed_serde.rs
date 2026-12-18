@@ -123,6 +123,119 @@ unsafe fn with_writer_state(w: i64, f: impl FnOnce(&mut SerdeWriter)) {
     f(writer);
 }
 
+/// The bytes a writer step's literal argument names: `len` bytes at `text`.
+///
+/// # Safety
+///
+/// `text` is null or the compiler's literal, whose body holds `len` bytes.
+#[inline]
+unsafe fn literal<'a>(text: *const c_char, len: i64) -> &'a [u8] {
+    match usize::try_from(len) {
+        Ok(len) if !text.is_null() && len > 0 => {
+            // SAFETY: `text` is the compiler's literal holding at least `len`
+            // bytes (this function's contract).
+            unsafe { std::slice::from_raw_parts(text.cast::<u8>(), len) }
+        }
+        _ => &[],
+    }
+}
+
+/// The bytes of a `String` argument, empty for null.
+///
+/// # Safety
+///
+/// `text` is null or a live `String` body.
+#[inline]
+unsafe fn string_bytes<'a>(text: *const c_char) -> &'a [u8] {
+    if text.is_null() {
+        b""
+    } else {
+        // SAFETY: `text` is a live `String` body (this function's contract).
+        unsafe { gos_str_arg_bytes(text) }
+    }
+}
+
+/// How each writer step spells its value, shared by the step alone and by
+/// the step that writes a literal first.
+mod put {
+    use super::SerdeWriter;
+
+    #[inline]
+    pub(super) fn i64(writer: &mut SerdeWriter, value: i64) {
+        writer
+            .bytes
+            .extend_from_slice(itoa::Buffer::new().format(value).as_bytes());
+    }
+
+    #[inline]
+    pub(super) fn u64(writer: &mut SerdeWriter, value: u64) {
+        writer
+            .bytes
+            .extend_from_slice(itoa::Buffer::new().format(value).as_bytes());
+    }
+
+    #[inline]
+    pub(super) fn f64(writer: &mut SerdeWriter, value: f64) {
+        if value.is_finite() {
+            let mut text = crate::builtins::FloatText::new();
+            writer
+                .bytes
+                .extend_from_slice(crate::builtins::f64_display(value, &mut text));
+        } else {
+            writer.bytes.extend_from_slice(b"null");
+        }
+    }
+
+    #[inline]
+    pub(super) fn f32(writer: &mut SerdeWriter, value: f64) {
+        if value.is_finite() {
+            writer
+                .bytes
+                .extend_from_slice(crate::builtins::format_f32(value).as_bytes());
+        } else {
+            writer.bytes.extend_from_slice(b"null");
+        }
+    }
+
+    #[inline]
+    pub(super) fn f64_tree(writer: &mut SerdeWriter, value: f64) {
+        writer.note_float(value);
+        crate::builtins::write_json_tree_float(&mut writer.bytes, value);
+    }
+
+    #[inline]
+    pub(super) fn f32_tree(writer: &mut SerdeWriter, value: f64) {
+        f64_tree(writer, crate::builtins::f32_as_decimal_double(value));
+    }
+
+    #[inline]
+    pub(super) fn bool(writer: &mut SerdeWriter, value: i32) {
+        writer
+            .bytes
+            .extend_from_slice(if value != 0 { b"true" } else { b"false" });
+    }
+
+    #[inline]
+    pub(super) fn char(writer: &mut SerdeWriter, value: i32) {
+        let c = u32::try_from(value)
+            .ok()
+            .and_then(char::from_u32)
+            .unwrap_or('\u{FFFD}');
+        let mut buf = [0u8; 4];
+        let text = c.encode_utf8(&mut buf);
+        writer.bytes.push(b'"');
+        super::super::json_escape::json_escape_into(text.as_bytes(), &mut writer.bytes);
+        writer.bytes.push(b'"');
+    }
+
+    #[inline]
+    pub(super) fn str(writer: &mut SerdeWriter, bytes: &[u8]) {
+        writer.bytes.push(b'"');
+        super::super::json_escape::json_escape_into(bytes, &mut writer.bytes);
+        writer.bytes.push(b'"');
+    }
+}
+
 /// A typed writer: the text written so far, the first float written that
 /// JSON has no number for, and the keys of the maps the walk is inside.
 #[derive(Debug, Default)]
@@ -821,18 +934,180 @@ unsafe fn finish_json(w: i64, pretty: bool) -> i128 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_serde_wr_raw(w: i64, text: *const c_char, len: i64) {
     ffi_entry!({
-        let Ok(len) = usize::try_from(len) else {
-            return;
-        };
-        if text.is_null() || len == 0 {
-            return;
-        }
         // SAFETY: `text` is the compiler's literal, whose body holds at least
         // `len` bytes.
-        let text = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), len) };
+        let text = unsafe { literal(text, len) };
         // SAFETY: `w` is this shim's writer handle.
         unsafe { with_writer(w, |out| out.extend_from_slice(text)) };
     });
+}
+
+/// Appends the literal `len` bytes at `text` name, then whatever `put` writes:
+/// a member's key and its value in one call.
+///
+/// # Safety
+///
+/// `w` is a writer handle and `text` the compiler's literal holding `len`
+/// bytes.
+#[inline]
+unsafe fn raw_then(w: i64, text: *const c_char, len: i64, put: impl FnOnce(&mut SerdeWriter)) {
+    ffi_entry!({
+        // SAFETY: `text` and `len` name the literal (this function's contract).
+        let key = unsafe { literal(text, len) };
+        // SAFETY: `w` is a writer handle (this function's contract).
+        unsafe {
+            with_writer_state(w, |writer| {
+                writer.bytes.extend_from_slice(key);
+                put(writer);
+            });
+        }
+    });
+}
+
+/// [`gos_rt_serde_wr_raw`] then [`gos_rt_serde_wr_i64`] in one call.
+///
+/// # Safety
+///
+/// As for both steps.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_serde_wr_raw_i64(
+    w: i64,
+    text: *const c_char,
+    len: i64,
+    value: i64,
+) {
+    // SAFETY: the caller holds both steps' contracts.
+    unsafe { raw_then(w, text, len, |writer| put::i64(writer, value)) };
+}
+
+/// [`gos_rt_serde_wr_raw`] then [`gos_rt_serde_wr_u64`] in one call.
+///
+/// # Safety
+///
+/// As for both steps.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_serde_wr_raw_u64(
+    w: i64,
+    text: *const c_char,
+    len: i64,
+    value: u64,
+) {
+    // SAFETY: the caller holds both steps' contracts.
+    unsafe { raw_then(w, text, len, |writer| put::u64(writer, value)) };
+}
+
+/// [`gos_rt_serde_wr_raw`] then [`gos_rt_serde_wr_f64`] in one call.
+///
+/// # Safety
+///
+/// As for both steps.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_serde_wr_raw_f64(
+    w: i64,
+    text: *const c_char,
+    len: i64,
+    value: f64,
+) {
+    // SAFETY: the caller holds both steps' contracts.
+    unsafe { raw_then(w, text, len, |writer| put::f64(writer, value)) };
+}
+
+/// [`gos_rt_serde_wr_raw`] then [`gos_rt_serde_wr_f64_tree`] in one call.
+///
+/// # Safety
+///
+/// As for both steps.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_serde_wr_raw_f64_tree(
+    w: i64,
+    text: *const c_char,
+    len: i64,
+    value: f64,
+) {
+    // SAFETY: the caller holds both steps' contracts.
+    unsafe { raw_then(w, text, len, |writer| put::f64_tree(writer, value)) };
+}
+
+/// [`gos_rt_serde_wr_raw`] then [`gos_rt_serde_wr_f32`] in one call.
+///
+/// # Safety
+///
+/// As for both steps.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_serde_wr_raw_f32(
+    w: i64,
+    text: *const c_char,
+    len: i64,
+    value: f64,
+) {
+    // SAFETY: the caller holds both steps' contracts.
+    unsafe { raw_then(w, text, len, |writer| put::f32(writer, value)) };
+}
+
+/// [`gos_rt_serde_wr_raw`] then [`gos_rt_serde_wr_f32_tree`] in one call.
+///
+/// # Safety
+///
+/// As for both steps.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_serde_wr_raw_f32_tree(
+    w: i64,
+    text: *const c_char,
+    len: i64,
+    value: f64,
+) {
+    // SAFETY: the caller holds both steps' contracts.
+    unsafe { raw_then(w, text, len, |writer| put::f32_tree(writer, value)) };
+}
+
+/// [`gos_rt_serde_wr_raw`] then [`gos_rt_serde_wr_bool`] in one call.
+///
+/// # Safety
+///
+/// As for both steps.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_serde_wr_raw_bool(
+    w: i64,
+    text: *const c_char,
+    len: i64,
+    value: i32,
+) {
+    // SAFETY: the caller holds both steps' contracts.
+    unsafe { raw_then(w, text, len, |writer| put::bool(writer, value)) };
+}
+
+/// [`gos_rt_serde_wr_raw`] then [`gos_rt_serde_wr_char`] in one call.
+///
+/// # Safety
+///
+/// As for both steps.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_serde_wr_raw_char(
+    w: i64,
+    text: *const c_char,
+    len: i64,
+    value: i32,
+) {
+    // SAFETY: the caller holds both steps' contracts.
+    unsafe { raw_then(w, text, len, |writer| put::char(writer, value)) };
+}
+
+/// [`gos_rt_serde_wr_raw`] then [`gos_rt_serde_wr_str`] in one call.
+///
+/// # Safety
+///
+/// As for both steps.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_serde_wr_raw_str(
+    w: i64,
+    text: *const c_char,
+    len: i64,
+    value: *const c_char,
+) {
+    // SAFETY: `value` is this shim's String argument, null or live.
+    let bytes = unsafe { string_bytes(value) };
+    // SAFETY: the caller holds both steps' contracts.
+    unsafe { raw_then(w, text, len, |writer| put::str(writer, bytes)) };
 }
 
 /// Appends a `String` the walk computed, as it is.
@@ -1001,11 +1276,7 @@ pub unsafe extern "C" fn gos_rt_serde_wr_sep(w: i64, index: i64) {
 pub unsafe extern "C" fn gos_rt_serde_wr_i64(w: i64, value: i64) {
     ffi_entry!({
         // SAFETY: `w` is this shim's writer handle.
-        unsafe {
-            with_writer(w, |out| {
-                out.extend_from_slice(itoa::Buffer::new().format(value).as_bytes());
-            });
-        }
+        unsafe { with_writer_state(w, |writer| put::i64(writer, value)) };
     });
 }
 
@@ -1038,11 +1309,7 @@ pub unsafe extern "C" fn gos_rt_serde_wr_u128(w: i64, low: i64, high: i64) {
 pub unsafe extern "C" fn gos_rt_serde_wr_u64(w: i64, value: u64) {
     ffi_entry!({
         // SAFETY: `w` is this shim's writer handle.
-        unsafe {
-            with_writer(w, |out| {
-                out.extend_from_slice(itoa::Buffer::new().format(value).as_bytes());
-            });
-        }
+        unsafe { with_writer_state(w, |writer| put::u64(writer, value)) };
     });
 }
 
@@ -1051,16 +1318,7 @@ pub unsafe extern "C" fn gos_rt_serde_wr_u64(w: i64, value: u64) {
 pub unsafe extern "C" fn gos_rt_serde_wr_f64(w: i64, value: f64) {
     ffi_entry!({
         // SAFETY: `w` is this shim's writer handle.
-        unsafe {
-            with_writer(w, |out| {
-                if value.is_finite() {
-                    let mut text = crate::builtins::FloatText::new();
-                    out.extend_from_slice(crate::builtins::f64_display(value, &mut text));
-                } else {
-                    out.extend_from_slice(b"null");
-                }
-            });
-        }
+        unsafe { with_writer_state(w, |writer| put::f64(writer, value)) };
     });
 }
 
@@ -1070,15 +1328,7 @@ pub unsafe extern "C" fn gos_rt_serde_wr_f64(w: i64, value: f64) {
 pub unsafe extern "C" fn gos_rt_serde_wr_f32(w: i64, value: f64) {
     ffi_entry!({
         // SAFETY: `w` is this shim's writer handle.
-        unsafe {
-            with_writer(w, |out| {
-                if value.is_finite() {
-                    out.extend_from_slice(crate::builtins::format_f32(value).as_bytes());
-                } else {
-                    out.extend_from_slice(b"null");
-                }
-            });
-        }
+        unsafe { with_writer_state(w, |writer| put::f32(writer, value)) };
     });
 }
 
@@ -1088,12 +1338,7 @@ pub unsafe extern "C" fn gos_rt_serde_wr_f32(w: i64, value: f64) {
 pub unsafe extern "C" fn gos_rt_serde_wr_f64_tree(w: i64, value: f64) {
     ffi_entry!({
         // SAFETY: `w` is this shim's writer handle.
-        unsafe {
-            with_writer_state(w, |writer| {
-                writer.note_float(value);
-                crate::builtins::write_json_tree_float(&mut writer.bytes, value);
-            });
-        }
+        unsafe { with_writer_state(w, |writer| put::f64_tree(writer, value)) };
     });
 }
 
@@ -1101,14 +1346,8 @@ pub unsafe extern "C" fn gos_rt_serde_wr_f64_tree(w: i64, value: f64) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_serde_wr_f32_tree(w: i64, value: f64) {
     ffi_entry!({
-        let value = crate::builtins::f32_as_decimal_double(value);
         // SAFETY: `w` is this shim's writer handle.
-        unsafe {
-            with_writer_state(w, |writer| {
-                writer.note_float(value);
-                crate::builtins::write_json_tree_float(&mut writer.bytes, value);
-            });
-        }
+        unsafe { with_writer_state(w, |writer| put::f32_tree(writer, value)) };
     });
 }
 
@@ -1116,9 +1355,8 @@ pub unsafe extern "C" fn gos_rt_serde_wr_f32_tree(w: i64, value: f64) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_serde_wr_bool(w: i64, value: i32) {
     ffi_entry!({
-        let text: &[u8] = if value != 0 { b"true" } else { b"false" };
         // SAFETY: `w` is this shim's writer handle.
-        unsafe { with_writer(w, |out| out.extend_from_slice(text)) };
+        unsafe { with_writer_state(w, |writer| put::bool(writer, value)) };
     });
 }
 
@@ -1126,20 +1364,8 @@ pub unsafe extern "C" fn gos_rt_serde_wr_bool(w: i64, value: i32) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_serde_wr_char(w: i64, value: i32) {
     ffi_entry!({
-        let c = u32::try_from(value)
-            .ok()
-            .and_then(char::from_u32)
-            .unwrap_or('\u{FFFD}');
-        let mut buf = [0u8; 4];
-        let text = c.encode_utf8(&mut buf);
         // SAFETY: `w` is this shim's writer handle.
-        unsafe {
-            with_writer(w, |out| {
-                out.push(b'"');
-                super::json_escape::json_escape_into(text.as_bytes(), out);
-                out.push(b'"');
-            });
-        };
+        unsafe { with_writer_state(w, |writer| put::char(writer, value)) };
     });
 }
 
@@ -1148,20 +1374,10 @@ pub unsafe extern "C" fn gos_rt_serde_wr_char(w: i64, value: i32) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_serde_wr_str(w: i64, text: *const c_char) {
     ffi_entry!({
-        let bytes: &[u8] = if text.is_null() {
-            b""
-        } else {
-            // SAFETY: `text` is this shim's String argument.
-            unsafe { gos_str_arg_bytes(text) }
-        };
+        // SAFETY: `text` is this shim's String argument, null or live.
+        let bytes = unsafe { string_bytes(text) };
         // SAFETY: `w` is this shim's writer handle.
-        unsafe {
-            with_writer(w, |out| {
-                out.push(b'"');
-                super::json_escape::json_escape_into(bytes, out);
-                out.push(b'"');
-            });
-        }
+        unsafe { with_writer_state(w, |writer| put::str(writer, bytes)) };
     });
 }
 

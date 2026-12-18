@@ -1167,6 +1167,11 @@ pub const ENV: StdModule = StdModule {
             doc: "Returns the program's command-line arguments.",
         },
         StdItem {
+            name: "project_dir",
+            kind: StdItemKind::Function,
+            doc: "Returns the project directory (holding project.toml) while compiling; None at run time.",
+        },
+        StdItem {
             name: "program_name",
             kind: StdItemKind::Function,
             doc: "Returns the path used to invoke the program (argv[0]).",
