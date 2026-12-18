@@ -808,6 +808,25 @@ impl TypeChecker<'_> {
         Some(ty)
     }
 
+    /// Whether `init` is a `flag::Set` method call answering a flag's cell.
+    pub(super) fn is_flag_cell_call(&mut self, init: &Expr) -> bool {
+        let ExprKind::MethodCall { receiver, name, .. } = &init.kind else {
+            return false;
+        };
+        if !matches!(
+            name.name.as_str(),
+            "string" | "int" | "uint" | "float" | "bool" | "duration" | "string_list"
+        ) {
+            return false;
+        }
+        let Some(receiver_ty) = self.table.get(receiver.id) else {
+            return false;
+        };
+        let resolved = self.infer.resolve(self.tcx, receiver_ty);
+        let set = self.peel_refs(resolved);
+        self.is_flag_set(set)
+    }
+
     /// Whether `resolved` is a `flag::Set`.
     pub(super) fn is_flag_set(&self, resolved: Ty) -> bool {
         match self.tcx.kind(resolved) {
@@ -877,9 +896,21 @@ impl TypeChecker<'_> {
             return self.tcx.error_ty();
         }
         self.check_flag_set_args(method, args, arg_tys, span);
+        // A flag's cell reads as the value `parse` stores in it, so it takes
+        // the type of that value: `*cell` on a binding of one reads it too.
         match method {
             "usage" => self.tcx.string_ty(),
             "short" => self.tcx.unit(),
+            "string" => self.tcx.string_ty(),
+            "int" => self.tcx.int_ty(IntTy::I64),
+            "uint" => self.tcx.int_ty(IntTy::U64),
+            "float" => self.tcx.float_ty(FloatTy::F64),
+            "bool" => self.tcx.bool_ty(),
+            "duration" => self.tcx.duration_ty(),
+            "string_list" => {
+                let s = self.tcx.string_ty();
+                self.tcx.intern(TyKind::Vec(s))
+            }
             _ => self.fresh(),
         }
     }

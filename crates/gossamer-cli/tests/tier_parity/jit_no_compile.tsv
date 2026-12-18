@@ -105,3 +105,4 @@ feature-testing-examples/http_request_field_push.gos	bytecode-only local: main h
 feature-testing-examples/semaphore_weights.gos	unsupported-boundary: every body runs on a goroutine or takes a `Frozen` record, which has no boundary kind
 feature-testing-examples/mutex_cell_inline_updates.gos	cross-goroutine-state: main shares the cell with a spawned goroutine, and every update runs in place in main, so no body is left to compile
 feature-testing-examples/http_request_counted_values.gos	unsupported-boundary: every body takes or answers an `http::Request`, which has no boundary kind
+feature-testing-examples/vec_of_http_responses.gos	unsupported-boundary: every body takes or holds an `http::Response`, which has no boundary kind

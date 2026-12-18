@@ -1187,6 +1187,14 @@ impl TypeChecker<'_> {
                 match self.tcx.kind(resolved) {
                     Some(TyKind::Ref { inner, .. }) => *inner,
                     Some(TyKind::Var(_) | TyKind::Error) | None => operand_ty,
+                    // A flag's cell reads as the value `parse` stored in it.
+                    Some(_)
+                        if matches!(operand.kind, gossamer_ast::ExprKind::Path(_))
+                            && Self::place_root_name(operand)
+                                .is_some_and(|name| self.is_flag_cell_local(&name)) =>
+                    {
+                        operand_ty
+                    }
                     // A method's `self` is its receiver, written `*self` as
                     // a `&self` or `&mut self` receiver is read.
                     Some(_)

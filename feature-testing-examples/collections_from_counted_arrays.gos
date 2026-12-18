@@ -1,0 +1,46 @@
+#[derive(PartialOrd, Ord)]
+struct Row { n: i64, v: Vec<i64> }
+
+#[derive(PartialOrd, Ord)]
+enum Shape { Dot(i64), Box(Vec<i64>) }
+
+fn fz(i: i64) -> Frozen<Row> { Frozen::new(Row { n: i, v: #[i, i + 1] }) }
+
+fn word(i: i64) -> String { f"word-{i}" }
+
+fn main() {
+    let f = fz(1)
+    let g = fz(1)
+    println(#[f].contains(g))
+    let d = Deque::from([f, g])
+    println(f"{d.len()} {f.n} {g.n}")
+
+    let shapes = Deque::from([Shape::Box(#[1, 2]), Shape::Dot(3)])
+    let one = Shape::Box(#[4])
+    let again = Deque::from([one])
+    println(f"{shapes.len()} {again.len()} {one}")
+
+    let a = word(1)
+    let b = word(2)
+    let words = Queue::from([a, b])
+    println(f"{words.len()} {a} {b}")
+
+    let inner = #[7, 8]
+    let nested = Stack::from([inner, #[9]])
+    println(f"{nested.len()} {inner.len()}")
+
+    let rows = Vec::from([fz(4), fz(5)])
+    println(rows.map(|r| r.n))
+
+    let heap = MinHeap::from([word(3), word(1), word(2)])
+    println(heap.len())
+
+    let set = Set::from([word(7), word(7), word(8)])
+    println(set.len())
+
+    for _ in 0..3 {
+        let h = fz(9)
+        let k = Deque::from([h])
+        println(f"{k.len()} {h.n}")
+    }
+}

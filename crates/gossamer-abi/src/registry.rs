@@ -234,6 +234,48 @@ macro_rules! rt_vec {
     };
 }
 
+/// A shim answering a fresh counted runtime node (a channel, a join handle,
+/// a `std::sync` handle, an `http::Response`, a drop type's box) whose one
+/// share the caller holds ([`Ownership::MintsNode`]). A setter that answers
+/// its receiver answers it with a share of its own.
+macro_rules! rt_node {
+    ($name:literal, ($($p:expr),*) -> $ret:expr, $tier:expr, $docs:literal) => {
+        RuntimeEntry {
+            name: $name,
+            sig: AbiSig {
+                params: &[$($p),*],
+                ret: $ret,
+            },
+            tier: $tier,
+            docs: $docs,
+            noreturn: false,
+            unwinds: false,
+            combinator: None,
+            ownership: Ownership::MintsNode,
+        }
+    };
+}
+
+/// [`rt_node!`] for a node-minting shim that raises a goroutine-scoped fault,
+/// which unwinds out of the shim.
+macro_rules! rt_node_unwind {
+    ($name:literal, ($($p:expr),*) -> $ret:expr, $tier:expr, $docs:literal) => {
+        RuntimeEntry {
+            name: $name,
+            sig: AbiSig {
+                params: &[$($p),*],
+                ret: $ret,
+            },
+            tier: $tier,
+            docs: $docs,
+            noreturn: false,
+            unwinds: true,
+            combinator: None,
+            ownership: Ownership::MintsNode,
+        }
+    };
+}
+
 /// A shim answering a `Result` carrier whose payload it built for the call,
 /// so the caller owns it ([`Ownership::MintsResult`]).
 macro_rules! rt_result {
@@ -339,7 +381,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_at_exit", (Ptr) -> Void, Both, "runtime::at_exit(f): keep a share of a Fn() closure environment and run it, last registered first, when the program ends."),
     rt!("gos_rt_atomic_bool_cas", (Ptr, I8, I8) -> I8, Cranelift, "Compare-and-swap an AtomicBool with sequentially-consistent ordering; returns 1 when the swap happened."),
     rt!("gos_rt_atomic_bool_load", (Ptr) -> I8, Cranelift, "Load an AtomicBool value with sequentially-consistent ordering; returns 1 if set."),
-    rt!("gos_rt_atomic_bool_new", (I8) -> Ptr, Both, "Allocate and initialise a new AtomicBool."),
+    rt_node!("gos_rt_atomic_bool_new", (I8) -> Ptr, Both, "Allocate and initialise a new AtomicBool."),
     rt!("gos_rt_atomic_bool_store", (Ptr, I8) -> Void, Cranelift, "Store a value into an AtomicBool with sequentially-consistent ordering."),
     rt!("gos_rt_atomic_i32_fetch_add", (Ptr, I64) -> I64, Cranelift, "Atomically add to an AtomicI32, wrapping at 32 bits, and return the previous value."),
     rt!("gos_rt_atomic_i32_fetch_sub", (Ptr, I64) -> I64, Cranelift, "Atomically subtract from an AtomicI32, wrapping at 32 bits, and return the previous value."),
@@ -351,12 +393,12 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_atomic_i64_load", (Ptr) -> I64, Cranelift, "Load an AtomicI64 value with sequentially-consistent ordering."),
     rt!("gos_rt_atomic_i64_load_acquire", (Ptr) -> I64, Cranelift, "Load an AtomicI64 value with acquire ordering."),
     rt!("gos_rt_atomic_i64_load_relaxed", (Ptr) -> I64, Cranelift, "Load an AtomicI64 value with relaxed ordering."),
-    rt!("gos_rt_atomic_i64_new", (I64) -> Ptr, Both, "Allocate and initialise a new AtomicI64."),
+    rt_node!("gos_rt_atomic_i64_new", (I64) -> Ptr, Both, "Allocate and initialise a new AtomicI64."),
     rt!("gos_rt_atomic_i64_store", (Ptr, I64) -> Void, Cranelift, "Store a value into an AtomicI64 with sequentially-consistent ordering."),
     rt!("gos_rt_atomic_i64_store_relaxed", (Ptr, I64) -> Void, Cranelift, "Store a value into an AtomicI64 with relaxed ordering."),
     rt!("gos_rt_atomic_i64_store_release", (Ptr, I64) -> Void, Cranelift, "Store a value into an AtomicI64 with release ordering."),
     rt!("gos_rt_atomic_i64_swap", (Ptr, I64) -> I64, Cranelift, "Atomically swap an AtomicI64 and return the old value."),
-    rt!("gos_rt_barrier_new", (I64) -> Ptr, Both, "Allocate a sync::Barrier for `n` participants."),
+    rt_node!("gos_rt_barrier_new", (I64) -> Ptr, Both, "Allocate a sync::Barrier for `n` participants."),
     rt_unwind!("gos_rt_barrier_wait", (Ptr) -> Void, Cranelift, "Block at a sync::Barrier until all participants arrive; generation-counted for reuse."),
     rt!("gos_rt_bheap_clear", (Ptr) -> Void, Both, "Remove every value from a BinaryHeap<i64>."),
     rt!("gos_rt_bheap_field_clone", (Ptr) -> Void, Both, "Replace the heap an aggregate field holds with its own element store; the address of the field is passed. A heap's push writes its store in place, so a copied field takes a store of its own."),
@@ -479,16 +521,16 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_bytes_buffer_clear", (Ptr) -> Void, Cranelift, "Reset a bytes::Buffer to empty without releasing capacity."),
     rt!("gos_rt_bytes_buffer_is_empty", (Ptr) -> I64, Cranelift, "Return 1 if a bytes::Buffer is empty."),
     rt!("gos_rt_bytes_buffer_len", (Ptr) -> I64, Cranelift, "Current byte length of a bytes::Buffer."),
-    rt!("gos_rt_bytes_buffer_new", () -> Ptr, Cranelift, "Allocate an empty bytes::Buffer."),
+    rt_node!("gos_rt_bytes_buffer_new", () -> Ptr, Cranelift, "Allocate an empty bytes::Buffer."),
     rt!("gos_rt_bytes_buffer_push", (Ptr, I64) -> Void, Cranelift, "Append one byte (low 8 bits) to a bytes::Buffer."),
     rt_str!("gos_rt_bytes_buffer_to_string", (Ptr) -> Ptr, Cranelift, "Lossy-UTF-8 view of a bytes::Buffer as a fresh string."),
-    rt!("gos_rt_bytes_buffer_with_capacity", (I64) -> Ptr, Cranelift, "Allocate a bytes::Buffer with `n` bytes reserved."),
+    rt_node!("gos_rt_bytes_buffer_with_capacity", (I64) -> Ptr, Cranelift, "Allocate a bytes::Buffer with `n` bytes reserved."),
     rt!("gos_rt_bytes_buffer_write_str", (Ptr, Ptr) -> Void, Cranelift, "Append a string's UTF-8 bytes to a bytes::Buffer."),
     rt_str!("gos_rt_bytes_builder_as_str", (Ptr) -> Ptr, Cranelift, "Borrowed view of a bytes::Builder's contents as a fresh string."),
     rt_str!("gos_rt_bytes_builder_build", (Ptr) -> Ptr, Cranelift, "Return a bytes::Builder's accumulated string (non-destructive)."),
     rt!("gos_rt_bytes_builder_len", (Ptr) -> I64, Cranelift, "Byte length of a bytes::Builder's accumulated string."),
-    rt!("gos_rt_bytes_builder_new", () -> Ptr, Cranelift, "Allocate an empty bytes::Builder."),
-    rt!("gos_rt_bytes_builder_with_capacity", (I64) -> Ptr, Cranelift, "Allocate a bytes::Builder with `n` bytes reserved."),
+    rt_node!("gos_rt_bytes_builder_new", () -> Ptr, Cranelift, "Allocate an empty bytes::Builder."),
+    rt_node!("gos_rt_bytes_builder_with_capacity", (I64) -> Ptr, Cranelift, "Allocate a bytes::Builder with `n` bytes reserved."),
     rt!("gos_rt_bytes_builder_write", (Ptr, Ptr) -> Void, Cranelift, "Append a string to a bytes::Builder."),
     rt!("gos_rt_bytes_builder_write_char", (Ptr, I32) -> Void, Cranelift, "Append a Unicode scalar to a bytes::Builder."),
     rt!("gos_rt_bytes_index_of", (Ptr, Ptr) -> I128, Cranelift, "bytes::index_of(haystack: Vec<u8>, needle: Vec<u8>) -> Option<i64> byte index of the first match."),
@@ -502,7 +544,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_carrier_payload_own", (Ptr, I64) -> Void, Both, "Make the container in a carrier's payload word one the carrier holds alone before a write through a `&mut` reaches it; the kind is a payload kind as `gos_rt_result_payload_retain` takes it."),
     rt_unwind!("gos_rt_chan_close", (Ptr) -> I32, Cranelift, "Mark a channel as closed; returns 1 on success, 0 for null. Closing an already-closed channel raises a goroutine-scoped panic, which unwinds out of the shim."),
     rt!("gos_rt_chan_drop", (Ptr) -> Void, Cranelift, "Drop a channel reference and release its memory."),
-    rt!("gos_rt_chan_new", (I32, I64) -> Ptr, Cranelift, "Allocate a new typed channel with an optional buffer capacity."),
+    rt_node!("gos_rt_chan_new", (I32, I64) -> Ptr, Cranelift, "Allocate a new typed channel with an optional buffer capacity."),
     rt!("gos_rt_chan_receiver", (Ptr) -> Ptr, Cranelift, "The receiving end of a new channel, whose last release ends every send on it."),
     rt!("gos_rt_chan_recv", (Ptr, Ptr) -> I32, Cranelift, "Receive one value from a channel; blocks until one is available."),
     rt_unwind!("gos_rt_chan_recv_ctx", (Ptr, Ptr, Ptr) -> I32, Both, "Cancellation-aware recv reporting status plus an out-pointer; 0 when the channel closed or the context fired."),
@@ -672,13 +714,13 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_csv_table_record_len", (I64, I64) -> I64, Both, "Number of fields in a CSV table record."),
     rt!("gos_rt_csv_table_unwrap_or_empty", (I128) -> I64, Both, "csv::read(..).unwrap_or(#[]) over a CSV table result."),
     rt_str!("gos_rt_csv_write", (Ptr) -> Ptr, Cranelift, "encoding::csv::write(records) -> String."),
-    rt!("gos_rt_ctx_background", () -> Ptr, Cranelift, "context::Context::background() -> root Context handle."),
+    rt_node!("gos_rt_ctx_background", () -> Ptr, Cranelift, "context::Context::background() -> root Context handle."),
     rt!("gos_rt_ctx_cancel", (Ptr) -> Void, Cranelift, "context::Context::cancel(ctx): cancel a cancellable context and its descendants."),
-    rt!("gos_rt_ctx_cancelled", (Ptr) -> Ptr, Cranelift, "context::Context::done_chan(ctx) -> the done channel the cancel walk closes (selectable cancellation)."),
+    rt_node!("gos_rt_ctx_cancelled", (Ptr) -> Ptr, Cranelift, "context::Context::done_chan(ctx) -> the done channel the cancel walk closes (selectable cancellation)."),
     rt!("gos_rt_ctx_done", (Ptr) -> I64, Cranelift, "context::Context::done(ctx) -> 1 if the context is cancelled or its deadline has elapsed."),
     rt!("gos_rt_ctx_is_cancelled", (Ptr) -> I64, Cranelift, "context::Context::is_cancelled(ctx) -> 1 if the context has been cancelled."),
-    rt!("gos_rt_ctx_with_cancel", (Ptr) -> Ptr, Cranelift, "context::Context::with_cancel(parent) -> a cancellable child Context."),
-    rt!("gos_rt_ctx_with_timeout", (Ptr, I64) -> Ptr, Cranelift, "context::Context::with_timeout(parent, millis) -> a Context that cancels after a deadline."),
+    rt_node!("gos_rt_ctx_with_cancel", (Ptr) -> Ptr, Cranelift, "context::Context::with_cancel(parent) -> a cancellable child Context."),
+    rt_node!("gos_rt_ctx_with_timeout", (Ptr, I64) -> Ptr, Cranelift, "context::Context::with_timeout(parent, millis) -> a Context that cancels after a deadline."),
     rt!("gos_rt_cycles_enable", () -> Void, Both, "Register the cycle collector; the compiler calls it before `main` in a program with a type a cycle can pass through."),
     rt_str!("gos_rt_debug_option", (I128, I64) -> Ptr, Both, "Render {:?} of an Option<T> (by-value i128 enum) as 'Some(<payload>)' / 'None'; payload_kind selects the scalar/String payload formatter."),
     rt_str_unwind!("gos_rt_debug_option_fmt", (I128, I64, Ptr) -> Ptr, Llvm, "Render {:?} of an Option<T> whose payload may be an aggregate; payload_kind DEBUG_PAYLOAD_ADT selects the derived fmt passed alongside."),
@@ -716,7 +758,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_deque_vec", (Ptr) -> Ptr, Both, "The Deque's element store, with its live range starting at index zero."),
     rt_unwind!("gos_rt_desc_cmp", (Ptr, Ptr, Ptr) -> I64, Both, "Compare two values of one type through their ordering descriptor: -1, 0, or 1."),
     rt_unwind!("gos_rt_desc_eq", (Ptr, Ptr, Ptr) -> I64, Both, "Whether two values of one type are equal through their ordering descriptor: 1 or 0, a float deciding by IEEE ==."),
-    rt!("gos_rt_drop_box_new", (I64, Ptr, Ptr, I64) -> Ptr, Both, "The box a `Frozen` value or an `impl Drop` type's record is shared through: a counted node holding a copy of the record with a share of each counted field, whose one share the caller holds. A nonzero last argument is the type's drop glue, run over the box when its last share goes."),
+    rt_node!("gos_rt_drop_box_new", (I64, Ptr, Ptr, I64) -> Ptr, Both, "The box a `Frozen` value or an `impl Drop` type's record is shared through: a counted node holding a copy of the record with a share of each counted field, whose one share the caller holds. A nonzero last argument is the type's drop glue, run over the box when its last share goes."),
     rt!("gos_rt_duration_as_micros", (I64) -> I64, Both, "Return a Duration's whole-microsecond count."),
     rt!("gos_rt_duration_as_millis", (I64) -> I64, Both, "Return a Duration's whole-millisecond count."),
     rt!("gos_rt_duration_as_nanos", (I64) -> I64, Both, "Return a Duration's nanosecond count."),
@@ -928,14 +970,14 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_fs_metadata", (Ptr) -> I128, Cranelift, "fs::metadata(path) -> Result<i64, errors::Error>; Ok payload is file size in bytes."),
     rt!("gos_rt_fs_metadata_raw", (Ptr) -> I128, Cranelift, "fs::metadata(path) leaf -> Result<(size, is_file, is_dir, is_symlink, readonly, modified_unix_ms), Error>; the injected wrapper folds it into a Metadata struct."),
     rt!("gos_rt_fs_move", (Ptr, Ptr) -> I128, Both, "fs::move(src, dst) -> Result<(), io::Error>: a rename, or a copy and remove across filesystems."),
-    rt!("gos_rt_fs_open_options_append", (I64, I32) -> I64, Cranelift, "fs::OpenOptions::append(enabled) -> OpenOptions."),
-    rt!("gos_rt_fs_open_options_create", (I64, I32) -> I64, Cranelift, "fs::OpenOptions::create(enabled) -> OpenOptions."),
-    rt!("gos_rt_fs_open_options_create_new", (I64, I32) -> I64, Cranelift, "fs::OpenOptions::create_new(enabled) -> OpenOptions."),
-    rt!("gos_rt_fs_open_options_new", () -> I64, Cranelift, "fs::OpenOptions::new() -> OpenOptions."),
+    rt_node!("gos_rt_fs_open_options_append", (I64, I32) -> I64, Cranelift, "fs::OpenOptions::append(enabled) -> OpenOptions."),
+    rt_node!("gos_rt_fs_open_options_create", (I64, I32) -> I64, Cranelift, "fs::OpenOptions::create(enabled) -> OpenOptions."),
+    rt_node!("gos_rt_fs_open_options_create_new", (I64, I32) -> I64, Cranelift, "fs::OpenOptions::create_new(enabled) -> OpenOptions."),
+    rt_node!("gos_rt_fs_open_options_new", () -> I64, Cranelift, "fs::OpenOptions::new() -> OpenOptions."),
     rt!("gos_rt_fs_open_options_open", (I64, Ptr) -> I128, Cranelift, "fs::OpenOptions::open(path) -> Result<File, Error>."),
-    rt!("gos_rt_fs_open_options_read", (I64, I32) -> I64, Cranelift, "fs::OpenOptions::read(enabled) -> OpenOptions."),
-    rt!("gos_rt_fs_open_options_truncate", (I64, I32) -> I64, Cranelift, "fs::OpenOptions::truncate(enabled) -> OpenOptions."),
-    rt!("gos_rt_fs_open_options_write", (I64, I32) -> I64, Cranelift, "fs::OpenOptions::write(enabled) -> OpenOptions."),
+    rt_node!("gos_rt_fs_open_options_read", (I64, I32) -> I64, Cranelift, "fs::OpenOptions::read(enabled) -> OpenOptions."),
+    rt_node!("gos_rt_fs_open_options_truncate", (I64, I32) -> I64, Cranelift, "fs::OpenOptions::truncate(enabled) -> OpenOptions."),
+    rt_node!("gos_rt_fs_open_options_write", (I64, I32) -> I64, Cranelift, "fs::OpenOptions::write(enabled) -> OpenOptions."),
     rt!("gos_rt_fs_permissions", (Ptr) -> I128, Cranelift, "fs::permissions(path) -> Result<i64, Error>; the chmod(2) bits, or the read-only attribute widened into them on Windows."),
     rt_result!("gos_rt_fs_read_bytes_result", (Ptr) -> I128, Cranelift, "Read a file's raw bytes, returning Result<Vec<u8>, errors::Error>."),
     rt!("gos_rt_fs_read_dir_names_raw", (Ptr) -> I128, Both, "fs::read_dir leaf for a program that reads no entry's size or modified_ms: the same tuples, both of those 0, with no stat of an entry whose kind its directory record states."),
@@ -1004,13 +1046,13 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_http_client_builder_new", () -> Ptr, Cranelift, "Allocate a ClientBuilder with the default client policy (10 redirects, 30 s timeout)."),
     rt!("gos_rt_http_client_builder_proxy", (Ptr, Ptr) -> Ptr, Cranelift, "Route a ClientBuilder's requests through the given proxy URL and return it for chaining."),
     rt!("gos_rt_http_client_builder_timeout_ms", (Ptr, I64) -> Ptr, Cranelift, "Set the per-request timeout in milliseconds on a ClientBuilder and return it for chaining."),
-    rt!("gos_rt_http_client_delete", (Ptr, Ptr) -> Ptr, Cranelift, "Build a pending DELETE request for the chained client builder."),
-    rt!("gos_rt_http_client_get", (Ptr, Ptr) -> Ptr, Cranelift, "Perform an HTTP GET using a reusable client."),
-    rt!("gos_rt_http_client_head", (Ptr, Ptr) -> Ptr, Cranelift, "Build a pending HEAD request for the chained client builder."),
+    rt_node!("gos_rt_http_client_delete", (Ptr, Ptr) -> Ptr, Cranelift, "Build a pending DELETE request for the chained client builder."),
+    rt_node!("gos_rt_http_client_get", (Ptr, Ptr) -> Ptr, Cranelift, "Perform an HTTP GET using a reusable client."),
+    rt_node!("gos_rt_http_client_head", (Ptr, Ptr) -> Ptr, Cranelift, "Build a pending HEAD request for the chained client builder."),
     rt!("gos_rt_http_client_new", () -> Ptr, Cranelift, "Allocate a new HTTP client."),
-    rt!("gos_rt_http_client_options", (Ptr, Ptr) -> Ptr, Cranelift, "Build a pending OPTIONS request for the chained client builder."),
-    rt!("gos_rt_http_client_post", (Ptr, Ptr) -> Ptr, Cranelift, "Perform an HTTP POST using a reusable client."),
-    rt!("gos_rt_http_client_put", (Ptr, Ptr) -> Ptr, Cranelift, "Build a pending PUT request for the chained client builder."),
+    rt_node!("gos_rt_http_client_options", (Ptr, Ptr) -> Ptr, Cranelift, "Build a pending OPTIONS request for the chained client builder."),
+    rt_node!("gos_rt_http_client_post", (Ptr, Ptr) -> Ptr, Cranelift, "Perform an HTTP POST using a reusable client."),
+    rt_node!("gos_rt_http_client_put", (Ptr, Ptr) -> Ptr, Cranelift, "Build a pending PUT request for the chained client builder."),
     rt!("gos_rt_http_client_request", (Ptr, Ptr, Ptr, Ptr, Ptr) -> I128, Cranelift, "Perform a buffered HTTP request honoring the client's configured redirect/timeout policy."),
     rt!("gos_rt_http_client_request_bytes", (Ptr, Ptr, Ptr, Ptr, Ptr) -> I128, Cranelift, "Perform a buffered binary-body HTTP request honoring the client's configured redirect/timeout policy."),
     rt_vec!("gos_rt_http_cookie_parse_header", (Ptr) -> Ptr, Cranelift, "http::cookie::parse_cookie_header(header) -> [(String, String)] (ordered name/value pairs)."),
@@ -1024,16 +1066,16 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_http_put", (Ptr, Ptr, Ptr) -> I128, Cranelift, "Perform a one-shot HTTP PUT (URL, body string, content type) and return the response."),
     rt!("gos_rt_http_request", (Ptr, Ptr, Ptr, Ptr) -> I128, Cranelift, "Perform a buffered HTTP request (method, URL, body string, headers) and return the response."),
     rt!("gos_rt_http_request_basic_auth", (Ptr) -> I128, Cranelift, "Decode the Authorization: Basic header into Option<(String, String)> (user, password)."),
-    rt!("gos_rt_http_request_body", (Ptr, Ptr) -> Ptr, Cranelift, "Construct an HTTP request with the given method, URL, and body."),
+    rt_node!("gos_rt_http_request_body", (Ptr, Ptr) -> Ptr, Cranelift, "Construct an HTTP request with the given method, URL, and body."),
     rt_str!("gos_rt_http_request_body_str", (Ptr) -> Ptr, Cranelift, "Return the body of an HTTP request as a String."),
     rt!("gos_rt_http_request_bytes", (Ptr, Ptr, Ptr, Ptr) -> I128, Cranelift, "Perform a buffered HTTP request with a binary byte-vector body and return the response."),
     rt!("gos_rt_http_request_context", (Ptr) -> Ptr, Both, "request.context - the request-scoped context, cancelled when the request ends."),
     rt_str!("gos_rt_http_request_form_value", (Ptr, Ptr) -> Ptr, Cranelift, "Return the first x-www-form-urlencoded body value for a key, or empty string when absent."),
     rt_str!("gos_rt_http_request_get_header", (Ptr, Ptr) -> Ptr, Cranelift, "Get the value of a named header from an HTTP request."),
-    rt!("gos_rt_http_request_header", (Ptr, Ptr, Ptr) -> Ptr, Cranelift, "Construct an HTTP request and set an initial header."),
+    rt_node!("gos_rt_http_request_header", (Ptr, Ptr, Ptr) -> Ptr, Cranelift, "Construct an HTTP request and set an initial header."),
     rt!("gos_rt_http_request_headers", (Ptr) -> Ptr, Cranelift, "Return the full header list of an inbound HTTP request as a Vec<(String, String)>."),
     rt_str!("gos_rt_http_request_method", (Ptr) -> Ptr, Cranelift, "Return the HTTP method string of a request."),
-    rt!("gos_rt_http_request_new", (Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr) -> Ptr, Cranelift, "`http::Request { .. }` built in a program: method, path, query, header pairs, body or raw body, and peer address."),
+    rt_node!("gos_rt_http_request_new", (Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr) -> Ptr, Cranelift, "`http::Request { .. }` built in a program: method, path, query, header pairs, body or raw body, and peer address."),
     rt_str!("gos_rt_http_request_path", (Ptr) -> Ptr, Cranelift, "Return the URL path component of an HTTP request."),
     rt!("gos_rt_http_request_path_float", (Ptr, Ptr) -> I128, Cranelift, "Return a router-captured path parameter parsed as Option<f64>."),
     rt!("gos_rt_http_request_path_int", (Ptr, Ptr) -> I128, Cranelift, "Return a router-captured path parameter parsed as Option<i64>."),
@@ -1045,15 +1087,15 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_http_request_send", (Ptr) -> I128, Cranelift, "Execute an HTTP request and return Result<Response, errors::Error>."),
     rt!("gos_rt_http_request_set_field", (Ptr, I64, I64) -> Void, Both, "Set the field the code names on the request a reference names, in place."),
     rt!("gos_rt_http_request_set_header", (Ptr, Ptr, Ptr) -> Void, Cranelift, "Set a header on an HTTP request."),
-    rt!("gos_rt_http_request_set_value", (Ptr, Ptr, Ptr) -> Ptr, Cranelift, "Attach a request-scoped value (replace-then-push) and return the request for chaining."),
+    rt_node!("gos_rt_http_request_set_value", (Ptr, Ptr, Ptr) -> Ptr, Cranelift, "Attach a request-scoped value (replace-then-push) and return the request for chaining."),
     rt_str!("gos_rt_http_request_value", (Ptr, Ptr) -> Ptr, Cranelift, "Return a request-scoped value by key, or empty string when absent."),
-    rt!("gos_rt_http_request_with_field", (Ptr, I64, I64) -> Ptr, Both, "A copy of a request with the field the code names set to the value word; a field assignment stores it in place of the request."),
+    rt_node!("gos_rt_http_request_with_field", (Ptr, I64, I64) -> Ptr, Both, "A copy of a request with the field the code names set to the value word; a field assignment stores it in place of the request."),
     rt_str!("gos_rt_http_response_body", (Ptr) -> Ptr, Cranelift, "Return the body bytes of an HTTP response as a String."),
     rt_str!("gos_rt_http_response_content_type", (Ptr) -> Ptr, Cranelift, "Return the content type of an HTTP response as a String."),
     rt_release!("gos_rt_http_response_free", (Ptr) -> Void, Both, "Reclaim an HTTP response box and the body copy it owns; null is a no-op."),
     rt_str!("gos_rt_http_response_get_header", (Ptr, Ptr) -> Ptr, Cranelift, "Get the value of a named header from an HTTP response."),
     rt!("gos_rt_http_response_headers", (Ptr) -> Ptr, Cranelift, "Return the full header list of an HTTP response as a Vec<(String, String)>."),
-    rt!("gos_rt_http_response_json_new", (I64, Ptr) -> Ptr, Cranelift, "Construct an HTTP response with a JSON body and status code."),
+    rt_node!("gos_rt_http_response_json_new", (I64, Ptr) -> Ptr, Cranelift, "Construct an HTTP response with a JSON body and status code."),
     rt_str!("gos_rt_http_response_location", (Ptr) -> Ptr, Cranelift, "Return the Location header of an HTTP response (empty when absent)."),
     rt!("gos_rt_http_response_raw_bytes", (Ptr) -> Ptr, Cranelift, "Return the raw body bytes of an HTTP response as a Vec<u8>."),
     rt!("gos_rt_http_response_set_body_bytes", (Ptr, Ptr) -> Void, Cranelift, "Replace an HTTP response's body with the bytes of a Vec<u8> (struct-literal byte bodies)."),
@@ -1062,15 +1104,17 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_http_response_set_header", (Ptr, Ptr, Ptr) -> Void, Cranelift, "Set a header on an HTTP response."),
     rt!("gos_rt_http_response_status", (Ptr) -> I64, Cranelift, "Return the integer HTTP status code of a response."),
     rt!("gos_rt_http_response_stream_close", (Ptr) -> Void, Both, "stream.close() - end the body. Idempotent."),
+    rt_str!("gos_rt_http_response_stream_content_type", (Ptr) -> Ptr, Both, "stream.content_type - a share of the stream blob's content type as a String."),
     rt!("gos_rt_http_response_stream_is_open", (Ptr) -> I64, Both, "stream.is_open() - whether the body is still open."),
-    rt!("gos_rt_http_response_stream_new", (I64, Ptr, Ptr) -> Ptr, Cranelift, "Construct a streamed HTTP response that drains a ResponseStream to the client as chunked frames."),
+    rt_node!("gos_rt_http_response_stream_new", (I64, Ptr, Ptr) -> Ptr, Cranelift, "Construct a streamed HTTP response that drains a ResponseStream to the client as chunked frames."),
     rt!("gos_rt_http_response_stream_open", () -> Ptr, Both, "http::ResponseStream::new() - a response body a handler writes as it goes."),
+    rt!("gos_rt_http_response_stream_status", (Ptr) -> I64, Both, "stream.status - the status code the stream blob carries."),
     rt!("gos_rt_http_response_stream_write", (Ptr, Ptr) -> I64, Both, "stream.write(text) - queue text; answers the byte count, or -1 once the stream is closed."),
     rt!("gos_rt_http_response_stream_write_bytes", (Ptr, Ptr) -> I64, Both, "stream.write_bytes(bytes) - the binary counterpart of write."),
-    rt!("gos_rt_http_response_text_new", (I64, Ptr) -> Ptr, Cranelift, "Construct an HTTP response with a text body and status code."),
-    rt!("gos_rt_http_response_with_added_header", (Ptr, Ptr, Ptr) -> Ptr, Cranelift, "Attach a header to an HTTP response after any of the same name, for a header that repeats (Set-Cookie); answers a copy, leaving the receiver as it was."),
-    rt!("gos_rt_http_response_with_field", (Ptr, I64, I64) -> Ptr, Both, "A copy of a response with the field the code names set to the value word; a field assignment stores it in place of the response."),
-    rt!("gos_rt_http_response_with_header", (Ptr, Ptr, Ptr) -> Ptr, Cranelift, "Attach a header to an HTTP response, replacing any same-named one, and return the same response for chaining."),
+    rt_node!("gos_rt_http_response_text_new", (I64, Ptr) -> Ptr, Cranelift, "Construct an HTTP response with a text body and status code."),
+    rt_node!("gos_rt_http_response_with_added_header", (Ptr, Ptr, Ptr) -> Ptr, Cranelift, "Attach a header to an HTTP response after any of the same name, for a header that repeats (Set-Cookie); answers a copy, leaving the receiver as it was."),
+    rt_node!("gos_rt_http_response_with_field", (Ptr, I64, I64) -> Ptr, Both, "A copy of a response with the field the code names set to the value word; a field assignment stores it in place of the response."),
+    rt_node!("gos_rt_http_response_with_header", (Ptr, Ptr, Ptr) -> Ptr, Cranelift, "Attach a header to an HTTP response, replacing any same-named one, and return the same response for chaining."),
     rt!("gos_rt_http_serve", (Ptr, Ptr, I64) -> I128, Cranelift, "Start an HTTP server on the given address with the given handler; returns Result<(), Error> (Err on bind failure)."),
     rt!("gos_rt_http_serve_tls", (Ptr, Ptr, Ptr, Ptr, I64) -> I128, Cranelift, "Start a TLS-terminating HTTP server: (addr, cert_pem, key_pem, handler_env, handler_fn) -> Result<(), Error> (Err on bind or TLS-config failure)."),
     rt!("gos_rt_http_serve_tls_live", (Ptr, I64, Ptr, I64) -> I128, Cranelift, "http::serve_tls_config: serve TLS with a live configuration read per connection: (addr, config_id, handler_env, handler_fn) -> Result<(), Error>."),
@@ -1115,21 +1159,21 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_int_wrapping_add", (I64, I64, I64, I64) -> I64, Both, "Add two integers with Rust-compatible wrapping at the declared width."),
     rt!("gos_rt_int_wrapping_mul", (I64, I64, I64, I64) -> I64, Both, "Multiply two integers with Rust-compatible wrapping at the declared width."),
     rt!("gos_rt_intarr_slice_result", (Ptr, I64, I64, I64) -> I128, Cranelift, "Result-returning slice on a [i64; N] / &[i64] receiver. Args: (ptr, len, start, end); MIR splices the static `len` from `TyKind::Array`. Returns Ok(Vec<i64>) on success."),
-    rt!("gos_rt_io_buffer_writer", () -> I64, Both, "io::buffer_writer() -> Writer handle collecting everything written to it."),
+    rt_node!("gos_rt_io_buffer_writer", () -> I64, Both, "io::buffer_writer() -> Writer handle collecting everything written to it."),
     rt!("gos_rt_io_close_writer", (I64) -> Void, Both, "io::close_writer(w) - signals end of stream on a pipe writer."),
     rt_str!("gos_rt_io_contents", (I64) -> Ptr, Both, "io::contents(w) -> String of everything written to a buffer or pipe writer."),
     rt!("gos_rt_io_copy", (Ptr, Ptr) -> I64, Cranelift, "io::Copy(dst, src): drain src to EOF into dst, returning the byte count."),
     rt!("gos_rt_io_copy_n", (I64, I64, I64) -> I128, Both, "io::copy_n(dst, src, n) -> Result<i64, errors::Error>; bytes actually transferred."),
     rt_str!("gos_rt_io_drain", (I64) -> Ptr, Both, "io::drain(src) -> String; reads a reader handle to end of stream."),
-    rt!("gos_rt_io_limit_reader", (I64, I64) -> I64, Both, "io::limit_reader(src, limit) -> Reader handle yielding at most `limit` bytes."),
-    rt!("gos_rt_io_multi_reader", (Ptr) -> I64, Both, "io::multi_reader(sources) -> Reader handle draining each source in turn."),
+    rt_node!("gos_rt_io_limit_reader", (I64, I64) -> I64, Both, "io::limit_reader(src, limit) -> Reader handle yielding at most `limit` bytes."),
+    rt_node!("gos_rt_io_multi_reader", (Ptr) -> I64, Both, "io::multi_reader(sources) -> Reader handle draining each source in turn."),
     rt!("gos_rt_io_pipe", () -> Ptr, Both, "io::pipe() -> (Reader, Writer) sharing one in-memory buffer."),
     rt!("gos_rt_io_read_all", (Ptr) -> I128, Cranelift, "io::ReadAll(reader): drain reader to EOF, returning Result<String, Error>."),
     rt!("gos_rt_io_stderr", () -> Ptr, Both, "Return a pointer to the process stderr stream."),
     rt!("gos_rt_io_stdin", () -> Ptr, Both, "Return a pointer to the process stdin stream."),
     rt!("gos_rt_io_stdout", () -> Ptr, Both, "Return a pointer to the process stdout stream."),
-    rt!("gos_rt_io_string_reader", (Ptr) -> I64, Both, "io::string_reader(text) -> Reader handle over an in-memory buffer."),
-    rt!("gos_rt_io_tee_reader", (I64, I64) -> I64, Both, "io::tee_reader(src, sink) -> Reader handle mirroring every byte read into `sink`."),
+    rt_node!("gos_rt_io_string_reader", (Ptr) -> I64, Both, "io::string_reader(text) -> Reader handle over an in-memory buffer."),
+    rt_node!("gos_rt_io_tee_reader", (I64, I64) -> I64, Both, "io::tee_reader(src, sink) -> Reader handle mirroring every byte read into `sink`."),
     rt!("gos_rt_io_write_str", (I64, Ptr) -> I64, Both, "io::write(w, text) -> i64; bytes accepted by a writer handle."),
     rt_iter_unwind!("gos_rt_iter_all_f64", (Ptr, Ptr) -> I64, Both, "all", Float, None, "iter::all over Vec<f64>: the predicate receives each element in the float ABI."),
     rt_iter_unwind!("gos_rt_iter_all_i64", (Ptr, Ptr) -> I64, Both, "all", Word, None, "iter::all over Vec<i64>: returns 1 if every element satisfies the closure predicate."),
@@ -1584,7 +1628,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_math_log_base", (F64, F64) -> F64, Both, "math::log(x, base): the logarithm of x in the given base."),
     rt!("gos_rt_math_nan", () -> F64, Both, "Return the IEEE 754 not-a-number value."),
     rt!("gos_rt_math_pow", (F64, F64) -> F64, Both, "Raise an f64 base to an f64 exponent."),
-    rt!("gos_rt_math_rng_new", (I64) -> Ptr, Cranelift, "Allocate a deterministic SplitMix64 math::rand::Rng seeded with `seed`."),
+    rt_node!("gos_rt_math_rng_new", (I64) -> Ptr, Cranelift, "Allocate a deterministic SplitMix64 math::rand::Rng seeded with `seed`."),
     rt!("gos_rt_math_rng_next_f64", (Ptr) -> F64, Cranelift, "Next uniform f64 in [0.0, 1.0) from a math::rand::Rng."),
     rt!("gos_rt_math_rng_next_u32", (Ptr) -> I64, Cranelift, "Next u32 output of a math::rand::Rng, zero-extended into i64."),
     rt!("gos_rt_math_rng_next_u64", (Ptr) -> I64, Cranelift, "Next u64 output of a math::rand::Rng as an i64 bit pattern."),
@@ -1615,9 +1659,9 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_metrics_registry_register", (Ptr, Ptr) -> Void, Cranelift, "metrics::Registry::register(r, m): add a metric to a Registry."),
     rt_str!("gos_rt_metrics_registry_render", (Ptr) -> Ptr, Cranelift, "metrics::Registry::render(r) -> Prometheus text-exposition String."),
     rt!("gos_rt_metrics_serve", (Ptr, Ptr) -> I128, Cranelift, "metrics::serve_metrics(addr, registry) -> serve the registry on /metrics over HTTP; returns Result<(), Error> (Err on bind failure)."),
-    rt_unwind!("gos_rt_middleware_chain_serve", (Ptr, Ptr) -> Ptr, Both, "`chain.serve(request)`: the response a middleware chain answers, the server's bare 500 when its handler fails."),
-    rt!("gos_rt_middleware_new", (I64, I64, I64) -> Ptr, Cranelift, "Construct a composed-middleware handle from an inner handler env pointer and its serve fn-address."),
-    rt!("gos_rt_middleware_new_kind", (I64, I64, I64, Ptr, I64) -> Ptr, Both, "middleware::<name>(inner, config) -> Handler: wrap a handler with the transform selected by `kind`, configured by one string."),
+    rt_node_unwind!("gos_rt_middleware_chain_serve", (Ptr, Ptr) -> Ptr, Both, "`chain.serve(request)`: the response a middleware chain answers, the server's bare 500 when its handler fails."),
+    rt_node!("gos_rt_middleware_new", (I64, I64, I64) -> Ptr, Cranelift, "Construct a composed-middleware handle from an inner handler env pointer and its serve fn-address."),
+    rt_node!("gos_rt_middleware_new_kind", (I64, I64, I64, Ptr, I64) -> Ptr, Both, "middleware::<name>(inner, config) -> Handler: wrap a handler with the transform selected by `kind`, configured by one string."),
     rt_unwind!("gos_rt_middleware_serve", (Ptr, Ptr) -> I128, Cranelift, "HandlerFn for a composed middleware: runs the inner handler then applies the response transform."),
     rt_str!("gos_rt_mime_boundary", (Ptr) -> Ptr, Cranelift, "Return the `boundary` parameter from a media type, or empty."),
     rt_str!("gos_rt_mime_charset", (Ptr) -> Ptr, Cranelift, "Return the `charset` parameter from a media type, or empty."),
@@ -1642,17 +1686,17 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt_unwind!("gos_rt_mutex_cell_box_lock", (Ptr) -> Ptr, Both, "sync::MutexCell of a value wider than a word: take the lock and answer a share of the boxed value; a store_unlock or unlock gives the lock back."),
     rt_unwind!("gos_rt_mutex_cell_box_lock_read", (Ptr) -> Ptr, Both, "sync::MutexCell of a value wider than a word: take the lock for a `with`, which keeps no journal; an unlock gives it back."),
     rt_unwind!("gos_rt_mutex_cell_box_lock_write_last", (Ptr) -> Ptr, Both, "sync::MutexCell of a value wider than a word: take the lock for an update whose only write is the last thing it does that can panic, keeping no journal."),
-    rt!("gos_rt_mutex_cell_box_new", (Ptr) -> Ptr, Both, "sync::MutexCell::new for a value wider than a word, boxed in a one-element Vec the handle takes a share of."),
+    rt_node!("gos_rt_mutex_cell_box_new", (Ptr) -> Ptr, Both, "sync::MutexCell::new for a value wider than a word, boxed in a one-element Vec the handle takes a share of."),
     rt_unwind!("gos_rt_mutex_cell_box_set", (Ptr, Ptr) -> Void, Both, "sync::MutexCell of a value wider than a word: replace the boxed value under the lock."),
     rt!("gos_rt_mutex_cell_box_store_unlock", (Ptr, Ptr) -> Void, Both, "sync::MutexCell of a value wider than a word: store the boxed value and give back the lock box_lock took."),
     rt!("gos_rt_mutex_cell_box_unlock", (Ptr) -> Void, Both, "sync::MutexCell of a value wider than a word: give back the lock box_lock took, storing nothing."),
     rt!("gos_rt_mutex_cell_get", (Ptr) -> I64, Cranelift, "sync::MutexCell::get(shared) -> the guarded value, read under the lock."),
-    rt!("gos_rt_mutex_cell_new", (I64) -> Ptr, Cranelift, "sync::MutexCell::new(value) -> a value several goroutines reach under one lock."),
+    rt_node!("gos_rt_mutex_cell_new", (I64) -> Ptr, Cranelift, "sync::MutexCell::new(value) -> a value several goroutines reach under one lock."),
     rt_unwind!("gos_rt_mutex_cell_set", (Ptr, I64) -> Void, Cranelift, "sync::MutexCell::set(shared, value): replace the guarded value under the lock."),
     rt_unwind!("gos_rt_mutex_cell_update", (Ptr, Ptr) -> I64, Cranelift, "sync::MutexCell::update(shared, f): run f under the lock; its result becomes the guarded value."),
     rt_unwind!("gos_rt_mutex_cell_with", (Ptr, Ptr) -> I64, Cranelift, "sync::MutexCell::with(shared, f): run f under the lock with the current value; the value is unchanged."),
     rt_unwind!("gos_rt_mutex_lock", (Ptr) -> Void, Cranelift, "Acquire a Mutex; blocks until the lock is available."),
-    rt!("gos_rt_mutex_new", () -> Ptr, Both, "Allocate and initialise a new Mutex."),
+    rt_node!("gos_rt_mutex_new", () -> Ptr, Both, "Allocate and initialise a new Mutex."),
     rt_unwind!("gos_rt_mutex_release", (Ptr, I64) -> Void, Cranelift, "Release a guard's Mutex hold when the calling goroutine still holds that generation."),
     rt_unwind!("gos_rt_mutex_unlock", (Ptr) -> Void, Cranelift, "Release a previously acquired Mutex."),
     rt!("gos_rt_mw_accepts_gzip", (Ptr) -> I32, Cranelift, "Return 1 if the Accept-Encoding header advertises gzip support."),
@@ -1698,7 +1742,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_niche_option_store", (Ptr, I128) -> Void, Both, "Store a two-word `Option` carrier into a field held in one word: the `Some` payload, or zero for `None`."),
     rt!("gos_rt_now_ns", () -> I64, Both, "Return the current monotonic time in nanoseconds."),
     rt_unwind!("gos_rt_once_call", (Ptr, Ptr) -> I64, Cranelift, "sync::Once::call(o, env): run env's closure exactly once; 1 on the call that executed the body, 0 otherwise."),
-    rt!("gos_rt_once_new", () -> Ptr, Both, "Allocate a sync::Once run-once guard."),
+    rt_node!("gos_rt_once_new", () -> Ptr, Both, "Allocate a sync::Once run-once guard."),
     rt_unwind!("gos_rt_option_and_then", (I128, Ptr) -> I128, Both, "option::and_then(opt, f): apply f to the Some payload, None passthrough; f returns a packed Option."),
     rt!("gos_rt_option_default_f64", (F64, I128) -> F64, Both, "option::default(v, opt) over Option<f64>: payload word reinterpreted as IEEE-754 bits."),
     rt!("gos_rt_option_default_i64", (I64, I128) -> I64, Both, "option::default(v, opt) over Option<i64>: returns inner if Some, fallback if None."),
@@ -1837,7 +1881,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_rc_weak_upgrade_opt", (Ptr) -> I128, Both, "Upgrade a weak reference to Option<T>: packs Some(payload) (disc 0) when the referent is alive, None (disc 1) otherwise. The Some payload carries a fresh strong reference taken atomically (CAS from a non-zero count for shared referents); the MIR lowering pins it in a frame-owned shadow local released at scope exit. Null-safe."),
     rt!("gos_rt_regex_captures", (Ptr, Ptr) -> I128, Cranelift, "Return all capture groups for the first match of a regex."),
     rt_vec!("gos_rt_regex_captures_all", (Ptr, Ptr) -> Ptr, Cranelift, "Return all capture groups for every match of a regex."),
-    rt!("gos_rt_regex_compile", (Ptr) -> Ptr, Cranelift, "regex::compile(literal) -> Pattern; the literal was validated while parsing."),
+    rt_node!("gos_rt_regex_compile", (Ptr) -> Ptr, Cranelift, "regex::compile(literal) -> Pattern; the literal was validated while parsing."),
     rt!("gos_rt_regex_compile_result", (Ptr) -> I128, Cranelift, "regex::new(pattern) -> Result<Pattern, String>; Ok payload is the compiled handle, Err payload the diagnostic string."),
     rt!("gos_rt_regex_count", (Ptr, Ptr) -> I64, Cranelift, "Count the non-overlapping matches of a regex in a string."),
     rt_str!("gos_rt_regex_find", (Ptr, Ptr) -> Ptr, Cranelift, "Return the first match of a regex as a string."),
@@ -1910,8 +1954,8 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt_str!("gos_rt_runtime_backtrace", () -> Ptr, Both, "runtime::backtrace(): the calling goroutine's call stack, outermost first, one `at function (file:line:column)` line each."),
     rt_str!("gos_rt_runtime_backtrace_at", (Ptr, Ptr, I32, I32) -> Ptr, Llvm, "runtime::backtrace() from native code: the call stack, with the calling function (and the call's position) added where the machine stack did not name it."),
     rt!("gos_rt_runtime_cycle_collection_supported", () -> I8, Cranelift, "Report whether this tier collects unreachable reference cycles."),
-    rt!("gos_rt_runtime_guard_new", (Ptr) -> Ptr, Both, "runtime::Guard::new(f) -> a guard that calls f once, when the last reference to it goes."),
-    rt!("gos_rt_runtime_guard_new_owned", (Ptr) -> Ptr, Both, "runtime::Guard::new(|| ..) over a closure written as the argument: the closure's environment becomes the guard, so it costs no allocation of its own."),
+    rt_node!("gos_rt_runtime_guard_new", (Ptr) -> Ptr, Both, "runtime::Guard::new(f) -> a guard that calls f once, when the last reference to it goes."),
+    rt_node!("gos_rt_runtime_guard_new_owned", (Ptr) -> Ptr, Both, "runtime::Guard::new(|| ..) over a closure written as the argument: the closure's environment becomes the guard, so it costs no allocation of its own."),
     rt!("gos_rt_runtime_is_main_thread", () -> I64, Both, "Whether the caller runs on the thread the program's `main` runs on, the process main thread."),
     rt!("gos_rt_runtime_max_procs", () -> I64, Both, "runtime::max_procs(): the most workers that run goroutines at once."),
     rt!("gos_rt_runtime_run_cleanups", () -> Void, Both, "Run the cleanups of the runtime::Guard values released on the calling goroutine since the last cleanup point."),
@@ -1921,7 +1965,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_runtime_worker_index", () -> I64, Both, "runtime::worker_index(): the index of the worker thread running the caller."),
     rt!("gos_rt_rwlock_box_commit_unlock", (Ptr, Ptr) -> Void, Both, "sync::RwLock of a map: keep what a write made in place and release the exclusive lock write_lock took."),
     rt_unwind!("gos_rt_rwlock_box_get", (Ptr) -> Ptr, Both, "sync::RwLock of a non-integer value: a new reference to the one-element Vec the value is boxed in, read under the shared lock."),
-    rt!("gos_rt_rwlock_box_new", (Ptr) -> Ptr, Both, "sync::RwLock::new for a non-integer value boxed in a one-element Vec, which the lock keeps."),
+    rt_node!("gos_rt_rwlock_box_new", (Ptr) -> Ptr, Both, "sync::RwLock::new for a non-integer value boxed in a one-element Vec, which the lock keeps."),
     rt_unwind!("gos_rt_rwlock_box_read_lock", (Ptr) -> Ptr, Both, "sync::RwLock of a non-integer value: take the shared lock and return the boxed value, alive until read_unlock."),
     rt!("gos_rt_rwlock_box_read_unlock", (Ptr) -> Void, Both, "sync::RwLock of a non-integer value: release the shared lock read_lock took."),
     rt_unwind!("gos_rt_rwlock_box_set", (Ptr, Ptr) -> Void, Both, "sync::RwLock of a non-integer value: store the boxed value, which the lock keeps, under the exclusive lock."),
@@ -1930,7 +1974,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt_unwind!("gos_rt_rwlock_box_write_lock_write_last", (Ptr) -> Ptr, Both, "sync::RwLock of a non-integer value: take the exclusive lock for a with_write whose only write is the last thing it does that can panic, keeping no journal."),
     rt!("gos_rt_rwlock_box_write_unlock", (Ptr) -> Void, Both, "sync::RwLock of a non-integer value: release the exclusive lock write_lock took, storing nothing and undoing writes to a map value."),
     rt!("gos_rt_rwlock_get", (Ptr) -> I64, Cranelift, "sync::RwLock::read(lock) -> the guarded i64 value."),
-    rt!("gos_rt_rwlock_new", (I64) -> Ptr, Cranelift, "sync::RwLock::new(value) -> a reader-writer lock guarding an i64."),
+    rt_node!("gos_rt_rwlock_new", (I64) -> Ptr, Cranelift, "sync::RwLock::new(value) -> a reader-writer lock guarding an i64."),
     rt!("gos_rt_rwlock_set", (Ptr, I64) -> Void, Cranelift, "sync::RwLock::write(lock, value): replace the guarded i64 under a write lock."),
     rt_unwind!("gos_rt_rwlock_with_read", (Ptr, Ptr) -> I64, Cranelift, "sync::RwLock::with_read(lock, f): run f on the value read under a read lock, released before f runs."),
     rt_unwind!("gos_rt_rwlock_with_write", (Ptr, Ptr) -> I64, Cranelift, "sync::RwLock::with_write(lock, f): run f under a write lock; its result becomes the new value."),
@@ -2081,8 +2125,8 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt_vec!("gos_rt_sort_stable_f64", (Ptr) -> Ptr, Both, "sort::sort_stable(Vec<f64>) -> a fresh ascending Vec preserving the input order of equal elements."),
     rt_vec!("gos_rt_sort_stable_i64", (Ptr) -> Ptr, Both, "sort::sort_stable(Vec<i64>) -> a fresh ascending Vec preserving the input order of equal elements."),
     rt_vec!("gos_rt_sort_stable_str", (Ptr) -> Ptr, Both, "sort::sort_stable(Vec<String>) -> a fresh ascending Vec preserving the input order of equal elements."),
-    rt!("gos_rt_spawn", (I64, I64) -> Ptr, Cranelift, "spawn(f) -> handle: run a callable (code, env) on a goroutine and return a one-shot channel handle whose gos_rt_join yields the outcome."),
-    rt!("gos_rt_spawn_ex", (I64, I64, I64, I64, Ptr) -> Ptr, Both, "spawn(f) -> handle, told the callable's return width, Err payload shape, and `reason:` label: a two-word Result or Option is copied into a cell so the handle carries it whole, and a labelled child is named by its reason in the cohort reports."),
+    rt_node!("gos_rt_spawn", (I64, I64) -> Ptr, Cranelift, "spawn(f) -> handle: run a callable (code, env) on a goroutine and return a one-shot channel handle whose gos_rt_join yields the outcome."),
+    rt_node!("gos_rt_spawn_ex", (I64, I64, I64, I64, Ptr) -> Ptr, Both, "spawn(f) -> handle, told the callable's return width, Err payload shape, and `reason:` label: a two-word Result or Option is copied into a cell so the handle carries it whole, and a labelled child is named by its reason in the cohort reports."),
     rt!("gos_rt_sql_conn_begin", (I64) -> I64, Both, "Begin a transaction on the SQL connection handle; returns Tx handle or -1 on error."),
     rt!("gos_rt_sql_conn_begin_with", (I64, I64) -> I64, Both, "Begin a transaction at the given isolation level (0=Default/1=ReadUncommitted/2=ReadCommitted/3=RepeatableRead/4=Serializable)."),
     rt!("gos_rt_sql_conn_close", (I64) -> I64, Both, "Close the SQL connection and release its handle; 0 on success, -1 on error."),
@@ -2628,7 +2672,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_wg_done", (Ptr) -> I64, Cranelift, "Decrement the WaitGroup counter by 1."),
     rt!("gos_rt_wg_error", (Ptr) -> I64, Cranelift, "Return 1 if any goroutine panicked while this WaitGroup was active."),
     rt!("gos_rt_wg_error_clear", (Ptr) -> I64, Cranelift, "Clear the error state of a WaitGroup."),
-    rt!("gos_rt_wg_new", () -> Ptr, Both, "Allocate and initialise a new WaitGroup."),
+    rt_node!("gos_rt_wg_new", () -> Ptr, Both, "Allocate and initialise a new WaitGroup."),
     rt!("gos_rt_wg_wait", (Ptr) -> Void, Cranelift, "Block until the WaitGroup counter reaches zero."),
     rt!("gos_rt_wg_wait_ctx", (Ptr, Ptr) -> I64, Both, "Waits on a WaitGroup unless the supplied context fires first; 0 when it cancelled the wait."),
     rt!("gos_rt_wide_divrem", (I64, I64, I64, I64, I64) -> I128, Both, "Quotient or remainder (signed/unsigned div 0/1, rem 2/3) of two 128-bit integers passed as low and high words; the divisor is non-zero and a signed MIN / -1 is ruled out."),
@@ -2686,6 +2730,14 @@ pub fn lookup(name: &str) -> Option<&'static RuntimeEntry> {
 #[must_use]
 pub fn mints_owned_string(name: &str) -> bool {
     lookup(name).is_some_and(RuntimeEntry::mints_string)
+}
+
+/// Whether `name` answers a fresh counted runtime node whose one share the
+/// caller holds. An unknown symbol answers `false`, which leaks rather than
+/// double-frees.
+#[must_use]
+pub fn mints_owned_node(name: &str) -> bool {
+    lookup(name).is_some_and(RuntimeEntry::mints_node)
 }
 
 /// Whether `name` answers a freshly allocated `Vec` the caller owns.
@@ -2962,5 +3014,26 @@ mod combinator_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use crate::types::AbiType;
+
+    #[test]
+    fn every_node_minting_entry_answers_one_word() {
+        let minted: Vec<_> = REGISTRY.iter().filter(|e| e.mints_node()).collect();
+        assert!(!minted.is_empty());
+        for entry in minted {
+            assert!(
+                matches!(entry.sig.ret, AbiType::Ptr | AbiType::I64),
+                "{} mints a node but answers no word",
+                entry.name
+            );
+            assert!(mints_owned_node(entry.name));
+        }
+        assert!(!mints_owned_node("gos_rt_vec_push"));
     }
 }

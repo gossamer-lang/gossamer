@@ -147,6 +147,10 @@ pub enum Ownership {
     /// value built for this call that no argument, global, or container
     /// still reaches, so taking the payload out is a move rather than a copy.
     MintsResult,
+    /// The `Ptr` it answers is a fresh counted runtime node (a channel, a
+    /// join handle, a `std::sync` handle, an `http::Response`, a drop type's
+    /// box) whose one share the caller holds and must release.
+    MintsNode,
     /// It gives up the share its first argument holds: a release, free, or
     /// drop. The ownership checks read this rather than a list of their own,
     /// so a new release entry is seen everywhere at once.
@@ -174,6 +178,13 @@ impl RuntimeEntry {
     #[must_use]
     pub const fn mints_result(&self) -> bool {
         matches!(self.ownership, Ownership::MintsResult)
+    }
+
+    /// Whether the `Ptr` this symbol answers is a fresh counted node the
+    /// caller owns.
+    #[must_use]
+    pub const fn mints_node(&self) -> bool {
+        matches!(self.ownership, Ownership::MintsNode)
     }
 
     /// Whether the call gives up the share its first argument holds.

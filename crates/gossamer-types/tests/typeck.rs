@@ -6709,6 +6709,20 @@ fn std_handle_methods_check_their_arguments() {
 }
 
 #[test]
+fn a_flag_cell_reads_as_its_value_type() {
+    let misuse = "use std::flag\nfn main() {\n let mut fs = flag::Set::new(\"t\")\n let loud = fs.bool(\"loud\", false, \"shout\")\n let x: i64 = loud\n let y = loud.get()\n}\n";
+    let codes = codes_of(misuse);
+    assert_eq!(
+        codes,
+        vec!["GT0001".to_string(), "GT0002".to_string()],
+        "{codes:?}"
+    );
+    let reads = "use std::flag\nfn main() {\n let mut fs = flag::Set::new(\"t\")\n let loud = fs.bool(\"loud\", false, \"shout\")\n let n = fs.int(\"n\", 1, \"count\")\n let a: bool = *loud\n let b = loud\n let c = n * 2 + *n\n let d = || *n\n let loud = true\n let e = *loud\n}\n";
+    let codes = codes_of(reads);
+    assert_eq!(codes, vec!["GT0154".to_string()], "{codes:?}");
+}
+
+#[test]
 fn std_handles_without_a_method_reject_unknown_names() {
     let source = "use std::os::signal\nfn main() {\n let n = signal::on(signal::SIGINT)\n let a = n.try_wait()\n n.stop()\n let z = n.no_such_method()\n}\n";
     let diagnostics = diagnostics_for(source);

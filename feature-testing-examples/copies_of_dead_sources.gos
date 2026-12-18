@@ -1,0 +1,74 @@
+struct Failure {
+    code: i64
+    tags: Vec<String>
+}
+
+struct Reply {
+    status: i64
+    body: String
+}
+
+fn answer(n: i64) -> Result<Reply, Failure> {
+    if n % 3 == 0 {
+        return Err(Failure { code: n, tags: #["slow", f"n{n}"] })
+    }
+    Ok(Reply { status: 200 + n, body: f"body {n}" })
+}
+
+fn forward(n: i64) -> Result<Reply, Failure> {
+    let first = answer(n)
+    let second = first
+    second
+}
+
+fn kept_source(n: i64) -> String {
+    let first = answer(n)
+    let second = first
+    let a = match second {
+        Ok(r) => r.body
+        Err(f) => f.tags.join("+")
+    }
+    let b = match first {
+        Ok(r) => r.body
+        Err(f) => f"{f.code}"
+    }
+    f"{a} | {b}"
+}
+
+fn looped(n: i64) -> i64 {
+    let mut total = 0
+    let mut current = answer(n)
+    for i in 0..4 {
+        let copy = current
+        total += match copy {
+            Ok(r) => r.status
+            Err(f) => f.code + f.tags.len()
+        }
+        current = answer(n + i)
+    }
+    total
+}
+
+fn conditional(n: i64, show: bool) -> i64 {
+    let first = answer(n)
+    if show {
+        let second = first
+        return match second {
+            Ok(r) => r.status
+            Err(f) => f.code
+        }
+    }
+    0
+}
+
+fn main() {
+    for n in 1..7 {
+        match forward(n) {
+            Ok(r) => println(f"ok {r.status} {r.body}")
+            Err(f) => println(f"err {f.code} {f.tags}")
+        }
+        println(kept_source(n))
+        println(looped(n))
+        println(conditional(n, n % 2 == 0))
+    }
+}

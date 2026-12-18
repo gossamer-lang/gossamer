@@ -713,6 +713,16 @@ impl TypeChecker<'_> {
             self.infer.default_numeric_vars_in_ty(self.tcx, binding_ty);
         }
         self.bind_pattern(pattern, binding_ty);
+        if let Some(init) = init
+            && self.is_flag_cell_call(init)
+            && let PatternKind::Ident {
+                name,
+                subpattern: None,
+                ..
+            } = &pattern.kind
+        {
+            self.bind_flag_cell(&name.name);
+        }
         if let Some(init) = init {
             self.register_named_mutable_borrow(pattern, init);
             self.record_closure_captures(pattern, init);

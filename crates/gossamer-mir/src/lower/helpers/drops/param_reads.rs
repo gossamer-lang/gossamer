@@ -391,6 +391,16 @@ pub(super) fn stores_owned_vec_value(name: &str) -> bool {
 /// correctly either way, and the extra count leaks. Membership is therefore
 /// evidence-driven: a container belongs here only where dropping the share
 /// leaves a stored entry reading freed memory.
+/// `true` for an aggregate-keyed insert, which keys its entry by the bytes it
+/// folds out of the key and gives back the share each counted slot of the key
+/// holds.
+pub(super) fn consumes_aggregate_key(name: &str) -> bool {
+    matches!(
+        name,
+        "gos_rt_map_insert_skey" | "gos_rt_map_insert_skey_opt" | "gos_rt_map_or_insert_skey"
+    )
+}
+
 pub(super) fn stores_aggregate_by_pointer(name: &str) -> bool {
     name.starts_with("gos_rt_map_insert")
         || name.starts_with("gos_rt_map_or_insert")

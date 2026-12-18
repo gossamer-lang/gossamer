@@ -160,6 +160,9 @@ fn has_value_layout(tcx: &TyCtxt, ty: Ty, depth: u32) -> bool {
         | TyKind::Receiver(_)
         | TyKind::JoinHandle(_)
         | TyKind::FnPtr(_)
+        // A closure value is one word naming its counted environment, which
+        // a struct field holds the same way.
+        | TyKind::FnTrait(_)
         | TyKind::JsonValue
         | TyKind::DynError => true,
         TyKind::Tuple(elems) => {
