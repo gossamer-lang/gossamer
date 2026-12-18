@@ -1167,6 +1167,11 @@ pub const ENV: StdModule = StdModule {
             doc: "Returns the program's command-line arguments.",
         },
         StdItem {
+            name: "package_root",
+            kind: StdItemKind::Function,
+            doc: "Returns the root of the package being compiled (the manifest's directory) during compilation, and the working directory at run time.",
+        },
+        StdItem {
             name: "program_name",
             kind: StdItemKind::Function,
             doc: "Returns the path used to invoke the program (argv[0]).",
