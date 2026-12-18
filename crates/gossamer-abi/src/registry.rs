@@ -823,6 +823,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_enum_unit", (I64) -> Ptr, Both, "Shared pinned singleton for a payload-less enum variant (tag-only); avoids per-construction allocation."),
     rt!("gos_rt_env_current_exe", () -> I128, Both, "Return the running program's executable path as a Result<String, errors::Error>."),
     rt!("gos_rt_env_home_dir", () -> I128, Both, "Return the user's home directory as a Result<String, errors::Error>."),
+    rt!("gos_rt_env_project_dir", () -> I128, Both, "Return None at run time; the project directory is a compile-time input."),
     rt!("gos_rt_env_set_current_dir", (Ptr) -> I128, Both, "Set the process working directory; returns Result<(), errors::Error>."),
     rt_str!("gos_rt_env_temp_dir", () -> Ptr, Both, "Return the OS temporary directory as a cstring."),
     rt!("gos_rt_env_vars", () -> Ptr, Both, "Every environment variable this process has, as a Map<String, String>."),

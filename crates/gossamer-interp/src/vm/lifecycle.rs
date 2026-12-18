@@ -1,6 +1,7 @@
 #![allow(clippy::too_many_lines, clippy::wildcard_imports)]
 use super::*;
 use gossamer_types::Ty;
+use std::path::PathBuf;
 
 // The JIT backend: real Cranelift on native, a no-op stub on wasm32
 // (Cranelift has no wasm target). The stub's `has_worthy_jit_body`
@@ -410,7 +411,7 @@ impl Vm {
     /// Records which file each `(start, end)` range of the unit about to be
     /// loaded was written in, outermost first, so a comptime region reads
     /// relative to its own file.
-    pub fn set_comptime_origins(&self, origins: Vec<(u32, u32, String)>) {
+    pub fn set_comptime_origins(&self, origins: Vec<crate::comptime::ComptimeOrigin>) {
         *self.comptime_origins.borrow_mut() = origins;
     }
 
@@ -1048,10 +1049,23 @@ impl Vm {
                 let origin = origins
                     .iter()
                     .rev()
-                    .find(|(lo, hi, _)| start >= *lo && start < *hi)
-                    .map(|(_, _, path)| path.as_str());
-                let _anchor = origin.map(gossamer_runtime::comptime_paths::Anchored::at_source);
-                let _confined = origin.map(gossamer_runtime::comptime_policy::Confined::at_source);
+                    .find(|(lo, hi, _, _)| start >= *lo && start < *hi);
+                let (file, project) = match origin {
+                    Some((_, _, path, project)) => (Some(path.as_str()), project.clone()),
+                    None => (None, None),
+                };
+                let _anchor = file.map(gossamer_runtime::comptime_paths::Anchored::at_source);
+                // Confinement is the project that owns the region, not the
+                // one the build started in: a region in a vendored dependency
+                // may read its own project and never the consumer that
+                // vendored it. A region with no manifest above its origin
+                // keeps its file's directory.
+                let _confined = match project {
+                    Some(root) => Some(gossamer_runtime::comptime_policy::Confined::at_root(
+                        PathBuf::from(root),
+                    )),
+                    None => file.map(gossamer_runtime::comptime_policy::Confined::at_source),
+                };
                 let outcome = self
                     .eval_initializer(
                         region.expr,

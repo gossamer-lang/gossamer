@@ -342,6 +342,14 @@ pub extern "C" fn gos_rt_env_temp_dir() -> *const c_char {
     })
 }
 
+/// `env::project_dir() -> Option<String>`: always `None` at run time -
+/// the project directory is a compile-time input, not a property of the
+/// running binary.
+#[unsafe(no_mangle)]
+pub extern "C" fn gos_rt_env_project_dir() -> i128 {
+    ffi_entry!({ gos_rt_result_new(1, 0) })
+}
+
 /// `env::vars() -> Map<String, String>`. Every variable this process
 /// has, as a fresh map; a later `set_var` does not change a map
 /// already handed out.

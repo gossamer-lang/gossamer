@@ -108,10 +108,17 @@ impl Capability {
 static LEVEL: AtomicU8 = AtomicU8::new(ComptimeIo::Confined as u8);
 
 thread_local! {
-    /// Root that a `confined` read may not escape, set for the
-    /// duration of a fold. `None` outside a fold, which is what makes
-    /// the gate inert at run time.
-    static CONFINEMENT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    /// Confinement in force for the fold on this thread. `None` outside
+    /// a fold, which is what makes the gate inert at run time.
+    static CONFINEMENT: RefCell<Option<Confinement>> = const { RefCell::new(None) };
+}
+
+/// One fold's confinement: the directory a read may not leave, and the
+/// project root it came from when that directory was a manifest's.
+#[derive(Clone)]
+struct Confinement {
+    confine: PathBuf,
+    project: Option<PathBuf>,
 }
 
 /// Sets the process-wide level. Called once by the toolchain entry
@@ -134,7 +141,7 @@ pub fn level() -> ComptimeIo {
 ///
 /// Outside such a guard the gate is inert: a program's own run-time
 /// I/O is never subject to the compile-time policy.
-pub struct Confined(Option<PathBuf>);
+pub struct Confined(Option<Confinement>);
 
 impl Confined {
     /// Confines to the directory holding `source`, which may name a
@@ -150,7 +157,13 @@ impl Confined {
                 || std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                 Path::to_path_buf,
             );
-        Self::at_root(canonical_or_lexical(&dir))
+        let confine = canonical_or_lexical(&dir);
+        Self(CONFINEMENT.with(|cell| {
+            cell.replace(Some(Confinement {
+                confine,
+                project: None,
+            }))
+        }))
     }
 
     /// Confines to an already-resolved `root`. The scheduler uses this
@@ -159,13 +172,31 @@ impl Confined {
     /// is not a way out of the policy.
     #[must_use]
     pub fn at_root(root: PathBuf) -> Self {
-        Self(CONFINEMENT.with(|cell| cell.replace(Some(root))))
+        // The guard compares against a canonicalized path, so the root is
+        // one too; the project answer is the plain spelling of it, since
+        // Windows' verbatim prefix breaks `/`-joined children.
+        let confine = canonical_or_lexical(&root);
+        let project = plain_path(confine.clone());
+        Self(CONFINEMENT.with(|cell| {
+            cell.replace(Some(Confinement {
+                confine,
+                project: Some(project),
+            }))
+        }))
     }
 
     /// The root in force on this thread, or `None` outside a fold.
     #[must_use]
     pub fn root() -> Option<PathBuf> {
-        CONFINEMENT.with(|cell| cell.borrow().clone())
+        CONFINEMENT.with(|cell| cell.borrow().as_ref().map(|c| c.confine.clone()))
+    }
+
+    /// The project directory in force, when the root came from a
+    /// manifest. `None` outside a fold and for a loose source anchored
+    /// at its own directory.
+    #[must_use]
+    pub fn project_root() -> Option<PathBuf> {
+        CONFINEMENT.with(|cell| cell.borrow().as_ref().and_then(|c| c.project.clone()))
     }
 
     /// Whether a fold is in progress on this thread.
@@ -295,7 +326,7 @@ pub fn check_path(operation: &str, capability: Capability, path: &str) -> Result
             let inside = CONFINEMENT.with(|cell| {
                 cell.borrow()
                     .as_ref()
-                    .is_some_and(|root| resolved.starts_with(root))
+                    .is_some_and(|root| resolved.starts_with(&root.confine))
             });
             if inside {
                 Ok(())
@@ -307,6 +338,27 @@ pub fn check_path(operation: &str, capability: Capability, path: &str) -> Result
     }
 }
 
+/// `path` without Windows' verbatim prefix.
+///
+/// `canonicalize` answers `\\?\C:\...` on Windows, and a verbatim path
+/// rejects the `/`-joined children callers build from it
+/// (`\\?\C:\dir/public/x` is an invalid filename, os error 123). The
+/// prefix is a namespace marker, not part of the directory, so dropping
+/// it keeps both the comparison and the answer in the ordinary form.
+fn plain_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 /// The canonical form of `path`, or its lexically-normalized form when
 /// it does not exist yet.
 ///
@@ -315,7 +367,7 @@ pub fn check_path(operation: &str, capability: Capability, path: &str) -> Result
 /// lexical form carries the comparison in that case.
 fn canonical_or_lexical(path: &Path) -> PathBuf {
     if let Ok(resolved) = path.canonicalize() {
-        return resolved;
+        return plain_path(resolved);
     }
     let absolute = if path.is_absolute() {
         path.to_path_buf()
