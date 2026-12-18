@@ -51,7 +51,7 @@ impl Vm {
             collect_comptime: Cell::new(false),
             comptime_folds: RefCell::new(Vec::new()),
             comptime_origins: RefCell::new(Vec::new()),
-            comptime_package_root: RefCell::new(None),
+            comptime_project_root: RefCell::new(None),
             comptime_gate: Cell::new(false),
         };
         // Late-registered binding natives go into the per-Vm overlay
@@ -125,7 +125,7 @@ impl Vm {
             collect_comptime: Cell::new(false),
             comptime_folds: RefCell::new(Vec::new()),
             comptime_origins: RefCell::new(Vec::new()),
-            comptime_package_root: RefCell::new(None),
+            comptime_project_root: RefCell::new(None),
             // The spawner stamps this from its own state; a pooled
             // worker `Vm` is reused across programs, so the flag is
             // re-stamped per task rather than assumed.
@@ -416,11 +416,24 @@ impl Vm {
         *self.comptime_origins.borrow_mut() = origins;
     }
 
-    /// Records the package root of the unit about to be loaded: the
-    /// outermost directory a `confined` comptime read may reach, and the
-    /// answer `env::package_root()` gives while folding.
-    pub fn set_comptime_package_root(&self, root: Option<PathBuf>) {
-        *self.comptime_package_root.borrow_mut() = root;
+    /// Records the project root of the unit about to be loaded: the
+    /// answer `env::project_dir()` gives while folding, and the fallback
+    /// for a region whose origin names no manifest.
+    pub fn set_comptime_project_root(&self, root: Option<PathBuf>) {
+        *self.comptime_project_root.borrow_mut() = root;
+    }
+
+    /// The nearest ancestor of `source` holding a `project.toml`,
+    /// canonicalized: the package that owns the file a region was written
+    /// in. `None` when no manifest is above it (a loose script).
+    fn nearest_project_root(source: &str) -> Option<PathBuf> {
+        let source = std::fs::canonicalize(source).unwrap_or_else(|_| PathBuf::from(source));
+        for dir in source.ancestors().skip(1) {
+            if dir.join("project.toml").is_file() {
+                return Some(dir.to_path_buf());
+            }
+        }
+        None
     }
 
     pub fn take_comptime_folds(&self) -> Vec<crate::vm::ComptimeFold> {
@@ -1060,18 +1073,18 @@ impl Vm {
                     .find(|(lo, hi, _)| start >= *lo && start < *hi)
                     .map(|(_, _, path)| path.as_str());
                 let _anchor = origin.map(gossamer_runtime::comptime_paths::Anchored::at_source);
-                // Confinement is the package, not the one file: a module
-                // anywhere in it may read an asset beside the manifest.
-                // A region from a bundled dependency keeps its own file's
-                // directory, since it lives outside this package.
-                let package_root = self.comptime_package_root.borrow().clone();
-                let in_package = package_root.as_ref().is_some_and(|root| {
-                    origin.is_none_or(|path| std::path::Path::new(path).starts_with(root))
-                });
-                let _confined = if in_package {
-                    package_root.map(gossamer_runtime::comptime_policy::Confined::at_root)
-                } else {
-                    origin.map(gossamer_runtime::comptime_policy::Confined::at_source)
+                // Confinement is the package that owns the region, not the
+                // one the build started in: a region in a vendored dependency
+                // may read its own package (found by its nearest manifest)
+                // and never the consumer that vendored it. A region with no
+                // manifest above its origin keeps its file's directory.
+                let owning_root = match origin {
+                    Some(path) => Self::nearest_project_root(path),
+                    None => self.comptime_project_root.borrow().clone(),
+                };
+                let _confined = match owning_root {
+                    Some(root) => Some(gossamer_runtime::comptime_policy::Confined::at_root(root)),
+                    None => origin.map(gossamer_runtime::comptime_policy::Confined::at_source),
                 };
                 let outcome = self
                     .eval_initializer(

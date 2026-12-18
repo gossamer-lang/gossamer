@@ -80,7 +80,7 @@ pub fn fold_into_source_spliced(
     anchor_source: &str,
     origins: Vec<(u32, u32, String)>,
 ) -> Result<(String, Vec<Splice>), String> {
-    fold_into_source_spliced_in_package(
+    fold_into_source_spliced_in_project(
         program,
         tcx,
         augmented,
@@ -98,14 +98,14 @@ pub fn fold_into_source_spliced(
 /// source file's own directory, and `env::package_root()` answers it
 /// while folding. The toolchain resolves it from the manifest; `None`
 /// keeps the per-file confinement.
-pub fn fold_into_source_spliced_in_package(
+pub fn fold_into_source_spliced_in_project(
     program: &HirProgram,
     tcx: gossamer_types::TyCtxt,
     augmented: &str,
     file_label: &str,
     anchor_source: &str,
     origins: Vec<(u32, u32, String)>,
-    package_root: Option<std::path::PathBuf>,
+    project_root: Option<std::path::PathBuf>,
 ) -> Result<(String, Vec<Splice>), String> {
     // An embedded asset belongs to the source that embeds it, so a
     // relative path inside a `comptime` region reads the same file
@@ -123,7 +123,7 @@ pub fn fold_into_source_spliced_in_package(
     let mut vm = crate::vm::Vm::new();
     vm.set_collect_comptime(true);
     vm.set_comptime_origins(origins);
-    vm.set_comptime_package_root(package_root);
+    vm.set_comptime_project_root(project_root);
     vm.set_comptime_gate(true);
     vm.load(program, tcx, false)
         .map_err(|err| format!("comptime evaluation failed: {err}"))?;

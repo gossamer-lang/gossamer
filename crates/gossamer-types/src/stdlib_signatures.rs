@@ -1453,13 +1453,13 @@ pub const STD_FUNCTION_SIGNATURES: &[StdFunctionSignature] = &[
     },
     StdFunctionSignature {
         module_path: "std::env",
-        name: "package_root",
-        signature: "fn package_root() -> String",
+        name: "program_name",
+        signature: "fn program_name() -> String",
     },
     StdFunctionSignature {
         module_path: "std::env",
-        name: "program_name",
-        signature: "fn program_name() -> String",
+        name: "project_dir",
+        signature: "fn project_dir() -> Option<String>",
     },
     StdFunctionSignature {
         module_path: "std::env",
