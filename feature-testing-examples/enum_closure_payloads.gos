@@ -31,8 +31,8 @@ fn serve(views: Vec<View>, n: i64) -> String {
 fn main() {
     let prefix = "page"
     let views: Vec<View> = #[
-        |i, id| Ok(f"{prefix} {i} {id}"),
-        |i, id| if i % 2 == 0 { Err(f"even {id}") } else { Ok(f"odd {id}") },
+        |i, id| Ok(f"{prefix} {i} {id}")
+        |i, id| if i % 2 == 0 { Err(f"even {id}") } else { Ok(f"odd {id}") }
     ]
     let kept = route(views, 5)
     for n in 0..9 {
