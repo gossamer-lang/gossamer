@@ -1083,6 +1083,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt_str!("gos_rt_http_request_peer_addr", (Ptr) -> Ptr, Cranelift, "Return the peer `host:port` of an HTTP request."),
     rt_str!("gos_rt_http_request_query", (Ptr) -> Ptr, Cranelift, "Return the query string of an HTTP request."),
     rt!("gos_rt_http_request_query_pairs", (Ptr) -> Ptr, Cranelift, "Return an inbound HTTP request's query string parsed into decoded (name, value) pairs."),
+    rt!("gos_rt_http_request_query_value", (Ptr, Ptr) -> I128, Cranelift, "Return the first decoded value of a name in an inbound HTTP request's query, as Option<String>."),
     rt!("gos_rt_http_request_raw_body", (Ptr) -> Ptr, Cranelift, "Return the raw body bytes of an HTTP request as a Vec<u8>."),
     rt!("gos_rt_http_request_send", (Ptr) -> I128, Cranelift, "Execute an HTTP request and return Result<Response, errors::Error>."),
     rt!("gos_rt_http_request_set_field", (Ptr, I64, I64) -> Void, Both, "Set the field the code names on the request a reference names, in place."),

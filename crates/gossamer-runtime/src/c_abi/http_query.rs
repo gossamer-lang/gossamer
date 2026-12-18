@@ -22,21 +22,57 @@ pub fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
 
 /// Calls `visit` with each decoded pair of `query`, in order.
 pub(crate) fn for_each_query_pair(query: &str, mut visit: impl FnMut(&str, &str)) {
-    let mut rest = query.as_bytes();
+    let _ = find_query_pair(query, |name, value| {
+        visit(name, value);
+        None::<()>
+    });
+}
+
+/// The first decoded value whose decoded name is `name` in `query`, or `None`
+/// when no pair has it. A bare name answers the empty string.
+#[must_use]
+pub fn query_value(query: &str, name: &str) -> Option<String> {
+    find_query_pair(query, |key, value| (key == name).then(|| value.to_string()))
+}
+
+/// Calls `visit` with each decoded pair of `query`, in order, until it answers
+/// `Some`, and answers that.
+fn find_query_pair<T>(query: &str, mut visit: impl FnMut(&str, &str) -> Option<T>) -> Option<T> {
+    // One pass finds each pair's bounds, its first `=`, and whether it holds
+    // an escape, so a plain pair is handed out without a second scan.
     let mut start = 0;
-    while start <= query.len() {
-        let len = memchr::memchr(b'&', rest).unwrap_or(rest.len());
-        let pair = &query[start..start + len];
-        if !pair.is_empty() {
-            let (name, value) = match memchr::memchr(b'=', pair.as_bytes()) {
-                Some(at) => (&pair[..at], &pair[at + 1..]),
-                None => (pair, ""),
-            };
-            visit(&decoded_component(name), &decoded_component(value));
+    let mut equals = None;
+    let mut escaped = false;
+    let mut emit = |start: usize, end: usize, equals: Option<usize>, escaped: bool| {
+        if end == start {
+            return None;
         }
-        start += len + 1;
-        rest = query.as_bytes().get(start..).unwrap_or_default();
+        let (name, value) = match equals {
+            Some(at) => (&query[start..at], &query[at + 1..end]),
+            None => (&query[start..end], ""),
+        };
+        if escaped {
+            visit(&decoded_component(name), &decoded_component(value))
+        } else {
+            visit(name, value)
+        }
+    };
+    for (at, byte) in query.bytes().enumerate() {
+        match byte {
+            b'&' => {
+                if let Some(found) = emit(start, at, equals, escaped) {
+                    return Some(found);
+                }
+                start = at + 1;
+                equals = None;
+                escaped = false;
+            }
+            b'=' if equals.is_none() => equals = Some(at),
+            b'+' | b'%' => escaped = true,
+            _ => {}
+        }
     }
+    emit(start, query.len(), equals, escaped)
 }
 
 /// The query string `pairs` spell, each name and value percent-encoded with
@@ -131,6 +167,7 @@ mod tests {
         assert_eq!(pairs("&&"), []);
         assert_eq!(pairs("a=1&&b=2&"), [pair("a", "1"), pair("b", "2")]);
         assert_eq!(pairs("flag&x=a=b"), [pair("flag", ""), pair("x", "a=b")]);
+        assert_eq!(pairs("=v&k="), [pair("", "v"), pair("k", "")]);
     }
 
     #[test]

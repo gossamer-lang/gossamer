@@ -54,12 +54,14 @@ pub const fn level_range(format: Format) -> (i64, i64) {
 /// The default level.
 pub const DEFLATE_DEFAULT_LEVEL: i64 = 6;
 
+#[cfg(target_arch = "wasm32")]
 /// A deflate compressor kept for reuse.
 struct Deflater {
     level: u32,
     state: flate2::Compress,
 }
 
+#[cfg(target_arch = "wasm32")]
 thread_local! {
     /// This thread's compressors, for raw deflate and zlib. Reusing them avoids
     /// allocating a few hundred KiB per stream.
@@ -67,6 +69,7 @@ thread_local! {
         const { std::cell::RefCell::new([None, None]) };
 }
 
+#[cfg(target_arch = "wasm32")]
 /// Compresses `data` at `level` and appends it to `out`, as zlib if `zlib` is
 /// set and raw deflate otherwise.
 ///
@@ -95,6 +98,7 @@ fn deflate(
         .unwrap_or_else(|_| deflate_with(&mut fresh().state, data, out))
 }
 
+#[cfg(target_arch = "wasm32")]
 /// Compresses `data` as one stream and appends it to `out`.
 fn deflate_with(
     state: &mut flate2::Compress,
@@ -116,6 +120,7 @@ fn deflate_with(
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 /// Compresses `data` as one gzip member (RFC 1952).
 fn gzip(data: &[u8], level: u32) -> Result<Vec<u8>, flate2::CompressError> {
     // The extra-flags byte marks the fastest and best levels.
@@ -133,6 +138,61 @@ fn gzip(data: &[u8], level: u32) -> Result<Vec<u8>, flate2::CompressError> {
     // The trailer holds the length modulo 2^32.
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     Ok(out)
+}
+
+/// A one-shot compressor kept for reuse, with the level it was made for.
+#[cfg(not(target_arch = "wasm32"))]
+struct OneShot {
+    level: u32,
+    state: libdeflater::Compressor,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// This thread's one-shot compressor. Reusing it avoids allocating and
+    /// clearing its match tables for every buffer.
+    static ONE_SHOT: std::cell::RefCell<Option<OneShot>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `data` compressed whole as one gzip member, zlib stream, or raw deflate
+/// stream at `level` (0-9).
+#[cfg(not(target_arch = "wasm32"))]
+fn one_shot(format: Format, data: &[u8], level: u32) -> Result<Vec<u8>, String> {
+    let fresh = || -> Result<OneShot, String> {
+        let lvl = libdeflater::CompressionLvl::new(i32::try_from(level).unwrap_or(6))
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(OneShot {
+            level,
+            state: libdeflater::Compressor::new(lvl),
+        })
+    };
+    let run = |state: &mut libdeflater::Compressor| -> Result<Vec<u8>, String> {
+        let bound = match format {
+            Format::Gzip => state.gzip_compress_bound(data.len()),
+            Format::Zlib => state.zlib_compress_bound(data.len()),
+            _ => state.deflate_compress_bound(data.len()),
+        };
+        let mut out = vec![0u8; bound];
+        let written = match format {
+            Format::Gzip => state.gzip_compress(data, &mut out),
+            Format::Zlib => state.zlib_compress(data, &mut out),
+            _ => state.deflate_compress(data, &mut out),
+        }
+        .map_err(|e| format!("{e:?}"))?;
+        out.truncate(written);
+        Ok(out)
+    };
+    ONE_SHOT
+        .try_with(|kept| {
+            let mut kept = kept.borrow_mut();
+            let held = match kept.take() {
+                Some(held) if held.level == level => held,
+                _ => fresh()?,
+            };
+            run(&mut kept.insert(held).state)
+        })
+        // The thread is exiting and its compressor is gone.
+        .unwrap_or_else(|_| run(&mut fresh()?.state))
 }
 
 /// Codec error message.
@@ -159,12 +219,18 @@ pub fn compress(format: Format, data: &[u8], level: i64) -> Result<Vec<u8>, Stri
     // In range for every format, checked above.
     let small = u32::try_from(level).unwrap_or(0);
     match format {
+        #[cfg(target_arch = "wasm32")]
         Format::Gzip => gzip(data, small).map_err(|e| failed(format, e)),
+        #[cfg(target_arch = "wasm32")]
         Format::Zlib | Format::Deflate => {
             let mut out = Vec::new();
             deflate(data, small, format == Format::Zlib, &mut out)
                 .map_err(|e| failed(format, e))?;
             Ok(out)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Format::Gzip | Format::Zlib | Format::Deflate => {
+            one_shot(format, data, small).map_err(|e| failed(format, e))
         }
         #[cfg(not(target_arch = "wasm32"))]
         Format::Bzip2 => {

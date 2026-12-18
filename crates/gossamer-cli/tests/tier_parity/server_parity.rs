@@ -535,7 +535,7 @@ fn http_request_query_pairs_parity_across_tiers() {
         "feature-testing-examples/http_request_query_pairs.gos",
         &[
             "status=200 body=path=/list query=a=1&b=hello+world&c&d=x%2Fy&a=2 n=5 \
-             [a=1] [b=hello world] [c=] [d=x/y] [a=2]",
+             [a=1] [b=hello world] [c=] [d=x/y] [a=2] a:1 b:hello world c: d:x/y e:none",
         ],
     );
 }

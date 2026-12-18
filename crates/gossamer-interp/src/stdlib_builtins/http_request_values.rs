@@ -64,6 +64,13 @@ pub(crate) fn install_http_request_values(globals: &mut Vec<(&'static str, Value
         ),
     ));
     globals.push((
+        "http::Request::query_value",
+        crate::builtins::builtin_pub(
+            "http::Request::query_value",
+            builtin_request_query_value as BuiltinFnPub,
+        ),
+    ));
+    globals.push((
         "http::Request::header_value",
         crate::builtins::builtin_pub(
             "http::Request::header_value",
@@ -149,6 +156,31 @@ pub(crate) fn builtin_request_form_value(args: &[Value]) -> RuntimeResult<Value>
         &body,
         key.as_str(),
     ))))
+}
+
+/// `Request::query_value(req, name) -> Option<String>`: the first decoded
+/// value of `name` in the request's query. Matches the compiled
+/// `gos_rt_http_request_query_value` shim, through the same parser.
+pub(crate) fn builtin_request_query_value(args: &[Value]) -> RuntimeResult<Value> {
+    let name = arg_str(args.get(1));
+    let query = match args.first() {
+        Some(Value::Struct(inner)) => inner
+            .fields
+            .iter()
+            .find(|(field, _)| **field == "query")
+            .and_then(|(_, value)| match value {
+                Value::String(s) => Some(s.as_str().to_string()),
+                _ => None,
+            })
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    Ok(
+        match gossamer_runtime::c_abi::http_query::query_value(&query, name.as_str()) {
+            Some(value) => some_variant(Value::String(SmolStr::from(value))),
+            None => none_variant(),
+        },
+    )
 }
 
 /// `Request::header_value(req, name) -> String`: the value of a header,

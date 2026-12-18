@@ -624,7 +624,8 @@ Discover signatures with `hover` / `gos doc std::<module>`. Areas:
   `http::Panic`'s `message` and `backtrace` (no hook, or one that panics
   too, leaves the plain 500);
   `r.header_value(name)` reads a request header whatever its case, `""` when
-  absent), `http::websocket` (`websocket::upgrade(r, handler)` inside an
+  absent, and `r.query_value(name)` the first decoded value of a query
+  parameter, an `Option`), `http::websocket` (`websocket::upgrade(r, handler)` inside an
   `http::serve` handler turns that connection into a WebSocket), `mime`, and
   `text::template` / `html::template` (`Template::parse(src)?` then
   `t.render(value)?`, Go template syntax; a missing field is an `Err`;

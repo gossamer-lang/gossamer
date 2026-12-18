@@ -597,7 +597,7 @@ pub mod server {
                 max_connections: None,
                 live_connections: Arc::default(),
                 max_pending_requests: 64,
-                server_name: Some(concat!("gossamer/", env!("CARGO_PKG_VERSION")).to_string()),
+                server_name: Some(gossamer_runtime::c_abi::http_server::SERVER_HEADER.to_string()),
                 in_flight: Arc::new(AtomicUsize::new(0)),
                 conns: Arc::default(),
             }
