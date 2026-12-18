@@ -1,0 +1,17 @@
+// `env::package_root()` names the package a program belongs to: the
+// manifest's directory while a comptime region is folded, and the
+// working directory at run time.
+//
+// Both paths only assert the answer is a non-empty path - the exact
+// value is host-specific, so the transcript stays the same everywhere.
+
+use std::env
+
+const FOLDED: String = comptime { env::package_root() }
+
+fn main() {
+    assert(FOLDED.len() > 0)
+    let at_run = env::package_root()
+    assert(at_run.len() > 0)
+    println("package_root answered at comptime and at run time")
+}
