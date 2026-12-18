@@ -135,7 +135,7 @@ pub unsafe extern "C" fn gos_rt_ws_accept(req: *const GosHttpRequest) -> i128 {
         ];
         let resp = crate::c_abi::http_client::response_handle(GosHttpResponse {
             status: 101,
-            body: SyncRawPtr::new(alloc_cstring(b"")),
+            body: crate::c_abi::http_client::ResponseText::new(alloc_cstring(b"")),
             headers,
             body_bytes: Some(Vec::new()),
             content_type: std::borrow::Cow::Borrowed(""),

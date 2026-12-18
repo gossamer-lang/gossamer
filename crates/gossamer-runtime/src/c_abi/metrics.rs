@@ -344,7 +344,7 @@ unsafe extern "C" fn metrics_handler(env: *mut u8, req: *mut GosHttpRequest) -> 
         };
         let resp = crate::c_abi::http_client::response_handle(GosHttpResponse {
             status: 200,
-            body: SyncRawPtr::new(alloc_cstring(body.as_bytes())),
+            body: crate::c_abi::http_client::ResponseText::new(alloc_cstring(body.as_bytes())),
             headers: Vec::new(),
             body_bytes: None,
             content_type: "text/plain; version=0.0.4; charset=utf-8".into(),
@@ -359,7 +359,7 @@ unsafe extern "C" fn metrics_handler(env: *mut u8, req: *mut GosHttpRequest) -> 
 fn metrics_not_found() -> i128 {
     let resp = crate::c_abi::http_client::response_handle(GosHttpResponse {
         status: 404,
-        body: SyncRawPtr::new(alloc_cstring(b"not found")),
+        body: crate::c_abi::http_client::ResponseText::new(alloc_cstring(b"not found")),
         headers: Vec::new(),
         body_bytes: None,
         content_type: "text/plain; charset=utf-8".into(),

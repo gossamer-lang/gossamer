@@ -96,10 +96,8 @@ pub struct Resolutions {
     definitions: HashMap<DefId, DefKind>,
     #[serde(serialize_with = "gossamer_ast::ordered::map")]
     project_aliases: HashMap<String, String>,
-    #[serde(serialize_with = "gossamer_ast::ordered::map")]
-    module_aliases: HashMap<String, String>,
-    /// The same bindings keyed by the `::`-joined path of the module whose
-    /// `use` introduced each, so two modules may bind one name to different
+    /// Module imports keyed by the `::`-joined path of the module whose `use`
+    /// introduced each, so two modules may bind one name to different
     /// modules.
     #[serde(serialize_with = "gossamer_ast::ordered::map_of_maps")]
     scoped_module_aliases: HashMap<String, HashMap<String, String>>,
@@ -183,23 +181,15 @@ impl Resolutions {
         self.scoped_module_aliases
             .entry(scope.join("::"))
             .or_default()
-            .insert(alias.clone(), module.clone());
-        if alias != module {
-            self.module_aliases.insert(alias, module);
-        }
-    }
-
-    /// The module a `use`-imported name was bound to, if any. Its items
-    /// register under the module's own path, so name-keyed dispatch has
-    /// to spell that rather than the name the import introduced.
-    #[must_use]
-    pub fn module_alias(&self, alias: &str) -> Option<&str> {
-        self.module_aliases.get(alias).map(String::as_str)
+            .insert(alias, module);
     }
 
     /// The module `alias` leads to for a path written in module `scope`: the
-    /// innermost enclosing module that imported the name decides, and a name
-    /// no enclosing module imported falls back to [`Self::module_alias`].
+    /// innermost enclosing module that imported the name decides. An import
+    /// binds only in the module that wrote it and the modules inside it, so a
+    /// name no enclosing module imported is no alias. The module's items
+    /// register under its own path, so name-keyed dispatch spells that rather
+    /// than the name the import introduced.
     #[must_use]
     pub fn module_alias_in(&self, scope: &[String], alias: &str) -> Option<&str> {
         (0..=scope.len())
@@ -210,7 +200,6 @@ impl Resolutions {
                     .and_then(|aliases| aliases.get(alias))
             })
             .map(String::as_str)
-            .or_else(|| self.module_alias(alias))
     }
 
     /// Records that the `use`-imported name at `node` ultimately refers

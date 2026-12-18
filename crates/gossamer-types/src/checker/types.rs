@@ -335,11 +335,8 @@ impl TypeChecker<'_> {
         // A standard handle written under its module (`sync::Map`) is that
         // handle, ahead of a built-in that shares its last segment.
         if path.segments.len() > 1 {
-            let written: Vec<&str> = path
-                .segments
-                .iter()
-                .map(|seg| seg.name.name.as_str())
-                .collect();
+            let respelled = self.std_alias_respelled(path);
+            let written: Vec<&str> = respelled.iter().map(String::as_str).collect();
             if let Some((offset, name)) = stdlib_handle_by_path(&written)
                 && name.split("::").next() == written.iter().rev().nth(1).copied()
             {
@@ -724,14 +721,16 @@ impl TypeChecker<'_> {
         }
         // Every other opaque runtime handle, named where no constructor
         // types the slot: a parameter, a field, a return type.
+        let respelled = self.std_alias_respelled(path);
+        let handle_path: Vec<&str> = respelled.iter().map(String::as_str).collect();
+        if let Some((offset, name)) = stdlib_handle_by_path(&handle_path) {
+            return self.handle_annotation_ty(offset, name, path);
+        }
         let written: Vec<&str> = path
             .segments
             .iter()
             .map(|seg| seg.name.name.as_str())
             .collect();
-        if let Some((offset, name)) = stdlib_handle_by_path(&written) {
-            return self.handle_annotation_ty(offset, name, path);
-        }
         if let Some(full) = std_item_path(&written) {
             if let Some(ty) = self.std_type_by_value(&full, path) {
                 return ty;
@@ -780,6 +779,28 @@ impl TypeChecker<'_> {
             }
             _ => return None,
         })
+    }
+
+    /// The segments of `path` with a head that names a standard module under
+    /// another name (`files` after `use std::fs as files`) spelled as that
+    /// module, the spelling the standard types are keyed by: `files::File`
+    /// is `fs::File`.
+    fn std_alias_respelled(&self, path: &TypePath) -> Vec<String> {
+        let mut segments: Vec<String> = path
+            .segments
+            .iter()
+            .map(|seg| seg.name.name.clone())
+            .collect();
+        if segments.len() > 1
+            && let Some(module) = self
+                .resolutions
+                .module_alias_in(&self.current_module, &segments[0])
+            && gossamer_resolve::STDLIB_MODULE_PATHS.contains(&module)
+        {
+            let module: Vec<String> = module.split("::").map(str::to_string).collect();
+            segments.splice(0..1, module);
+        }
+        segments
     }
 
     /// The full path of a single-segment type a `use` bound to a standard

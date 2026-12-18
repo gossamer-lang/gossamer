@@ -1030,37 +1030,37 @@ impl Gen<'_> {
         let i64_ty = self.tcx.int_ty(IntTy::I64);
         let unit = self.tcx.unit();
         match kind {
-            Kind::I64 => self.write_step(out, "wr_i64", value, span),
+            Kind::I64 => out.value("wr_i64", value),
             Kind::Narrow(..) => {
                 let wide = self.cast(value, i64_ty, span);
-                self.write_step(out, "wr_i64", wide, span);
+                out.value("wr_i64", wide);
             }
             Kind::Unsigned(..) => {
                 let u64_ty = self.tcx.int_ty(IntTy::U64);
                 let wide = self.cast(value, u64_ty, span);
-                self.write_step(out, "wr_u64", wide, span);
+                out.value("wr_u64", wide);
             }
             Kind::Wide { unsigned } => {
                 let step = if unsigned { "wr_u128" } else { "wr_i128" };
-                self.write_step(out, step, value, span);
+                out.value(step, value);
             }
             // A float keeps its fraction (`1.0`), as `serde_json` writes one
             // and a `json::Value` holds one; the binding wire writes the
             // shortest text its reader takes.
             Kind::F64 => {
                 let step = if self.wire { "wr_f64" } else { "wr_f64_tree" };
-                self.write_step(out, step, value, span);
+                out.value(step, value);
             }
             Kind::F32 => {
                 let f64_ty = self.tcx.float_ty(FloatTy::F64);
                 let wide = self.cast(value, f64_ty, span);
                 let step = if self.wire { "wr_f32" } else { "wr_f32_tree" };
-                self.write_step(out, step, wide, span);
+                out.value(step, wide);
             }
-            Kind::Bool => self.write_step(out, "wr_bool", value, span),
-            Kind::Char => self.write_step(out, "wr_char", value, span),
-            Kind::Str => self.write_step(out, "wr_str", value, span),
-            Kind::Json => self.write_step(out, "wr_json", value, span),
+            Kind::Bool => out.value("wr_bool", value),
+            Kind::Char => out.value("wr_char", value),
+            Kind::Str => out.value("wr_str", value),
+            Kind::Json => out.value("wr_json", value),
             Kind::Adt(def, adt_ty) => {
                 let encoder = if self.rendering {
                     self.renderer(def, adt_ty)
@@ -2298,14 +2298,6 @@ impl Gen<'_> {
         self.call_named(&format!("__gos_serde_{name}"), args, ty, span)
     }
 
-    fn write_step(&mut self, out: &mut Emit, name: &str, value: HirExpr, span: Span) {
-        let i64_ty = self.tcx.int_ty(IntTy::I64);
-        let unit = self.tcx.unit();
-        let w = self.local(WRITER, i64_ty, span);
-        let call = self.step(name, vec![w, value], unit, span);
-        out.stmt(self.expr_stmt(call, span));
-    }
-
     fn leave_stmt(&mut self, span: Span) -> HirStmt {
         let leave = self.leave(span);
         self.expr_stmt(leave, span)
@@ -2690,20 +2682,40 @@ impl Gen<'_> {
     }
 
     /// The statements an [`Emit`] gathered, each run of raw text written by
-    /// one `wr_raw` step that is handed the text's byte length.
+    /// one `wr_raw` step that is handed the text's byte length. Text followed
+    /// by a value that has a joined step (`,"x":` then a number) is written
+    /// by that one step, so a member costs one call.
     fn finish(&mut self, emit: Emit, span: Span) -> Vec<HirStmt> {
         let i64_ty = self.tcx.int_ty(IntTy::I64);
         let unit = self.tcx.unit();
         let mut stmts = Vec::with_capacity(emit.pieces.len());
-        for piece in emit.pieces {
+        let mut pieces = emit.pieces.into_iter().peekable();
+        while let Some(piece) = pieces.next() {
             match piece {
                 Piece::Stmt(stmt) => stmts.push(*stmt),
+                Piece::Value(name, value) => {
+                    let w = self.local(WRITER, i64_ty, span);
+                    let call = self.step(name, vec![w, *value], unit, span);
+                    stmts.push(self.expr_stmt(call, span));
+                }
                 Piece::Raw(text) => {
                     let w = self.local(WRITER, i64_ty, span);
                     let len = i64::try_from(text.len()).unwrap_or(i64::MAX);
                     let len = self.int_lit(len, i64_ty, span);
                     let text = self.string_lit(&text, span);
-                    let call = self.step("wr_raw", vec![w, text, len], unit, span);
+                    let joined = match pieces.peek() {
+                        Some(Piece::Value(name, _)) => joined_step(name),
+                        _ => None,
+                    };
+                    let call = match (joined, pieces.peek().is_some()) {
+                        (Some(step), true) => {
+                            let Some(Piece::Value(_, value)) = pieces.next() else {
+                                unreachable!("peeked a value piece");
+                            };
+                            self.step(step, vec![w, text, len, *value], unit, span)
+                        }
+                        _ => self.step("wr_raw", vec![w, text, len], unit, span),
+                    };
                     stmts.push(self.expr_stmt(call, span));
                 }
             }
@@ -2722,6 +2734,25 @@ struct Emit {
 enum Piece {
     Raw(String),
     Stmt(Box<HirStmt>),
+    /// A value written by the writer step named.
+    Value(&'static str, Box<HirExpr>),
+}
+
+/// The step that writes raw text and then a value the step `name` writes, for
+/// the value kinds that have one.
+fn joined_step(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "wr_i64" => "wr_raw_i64",
+        "wr_u64" => "wr_raw_u64",
+        "wr_f64" => "wr_raw_f64",
+        "wr_f64_tree" => "wr_raw_f64_tree",
+        "wr_f32" => "wr_raw_f32",
+        "wr_f32_tree" => "wr_raw_f32_tree",
+        "wr_bool" => "wr_raw_bool",
+        "wr_char" => "wr_raw_char",
+        "wr_str" => "wr_raw_str",
+        _ => return None,
+    })
 }
 
 impl Emit {
@@ -2735,6 +2766,10 @@ impl Emit {
 
     fn stmt(&mut self, stmt: HirStmt) {
         self.pieces.push(Piece::Stmt(Box::new(stmt)));
+    }
+
+    fn value(&mut self, name: &'static str, value: HirExpr) {
+        self.pieces.push(Piece::Value(name, Box::new(value)));
     }
 }
 

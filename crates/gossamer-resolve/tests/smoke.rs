@@ -549,7 +549,7 @@ fn an_aliased_relative_use_binds_the_module_it_names() {
     let (resolutions, diags) = resolve_source_file(&sf);
     assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
     assert_eq!(
-        resolutions.module_alias("f"),
+        resolutions.module_alias_in(&["engine".to_string()], "f"),
         Some("engine::filter"),
         "the alias leads to the module's path from the unit root"
     );
@@ -601,7 +601,31 @@ fn a_use_list_entry_naming_a_module_binds_that_module() {
     let sf = parse(&bundled("use crate::engine::{filter}", "", ""));
     let (resolutions, diags) = resolve_source_file(&sf);
     assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
-    assert_eq!(resolutions.module_alias("filter"), Some("engine::filter"));
+    assert_eq!(
+        resolutions.module_alias_in(&[], "filter"),
+        Some("engine::filter")
+    );
+}
+
+#[test]
+fn a_module_import_binds_only_inside_the_module_that_wrote_it() {
+    // `engine` imports its `filter` module; a path headed `filter` at the
+    // root or in a sibling names whatever those scopes bind, such as a
+    // standard module of the same name.
+    let sf = parse(&bundled("", "use self::filter", ""));
+    let (resolutions, diags) = resolve_source_file(&sf);
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    let engine = ["engine".to_string()];
+    let plan = ["engine".to_string(), "plan".to_string()];
+    assert_eq!(
+        resolutions.module_alias_in(&engine, "filter"),
+        Some("engine::filter")
+    );
+    assert_eq!(
+        resolutions.module_alias_in(&plan, "filter"),
+        Some("engine::filter")
+    );
+    assert_eq!(resolutions.module_alias_in(&[], "filter"), None);
 }
 
 /// A member a standard-library module does not export is unresolved, also
@@ -729,4 +753,24 @@ fn a_json_value_constructor_is_not_a_program_enum_variant() {
         "json::Value::Int bound to a program item: {:?}",
         found[0]
     );
+}
+
+#[test]
+fn a_root_import_after_a_modules_same_named_import_still_binds_at_the_root() {
+    // The generated section's `use std::collections` joins the tree after
+    // every written `use`, so a module's own `use crate::widgets::collections`
+    // reaches the shared scope first. A root path through the name still
+    // follows the root's import.
+    let source = "use std::collections\n\
+                  mod widgets {\n\
+                      use crate::widgets::collections\n\
+                      pub fn count(c: collections::Collection) -> i64 { c.n }\n\
+                      pub mod collections { pub struct Collection { pub n: i64 } }\n\
+                  }\n\
+                  fn main() { let m: Map<String, i64> = collections::Map::new() }\n";
+    let mut sf = parse(source);
+    let root_use = sf.uses.remove(0);
+    sf.uses.push(root_use);
+    let (_, diags) = resolve_source_file(&sf);
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
 }
