@@ -347,9 +347,8 @@ pub extern "C" fn gos_rt_env_temp_dir() -> *const c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_env_package_root() -> *const c_char {
     ffi_entry!({
-        let root = crate::comptime_policy::Confined::root().unwrap_or_else(|| {
-            std::env::current_dir().unwrap_or_default()
-        });
+        let root = crate::comptime_policy::Confined::root()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let bytes = root.to_string_lossy();
         alloc_cstring(bytes.as_bytes()).cast_const()
     })

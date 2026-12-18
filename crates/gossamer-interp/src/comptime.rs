@@ -98,10 +98,6 @@ pub fn fold_into_source_spliced(
 /// source file's own directory, and `env::package_root()` answers it
 /// while folding. The toolchain resolves it from the manifest; `None`
 /// keeps the per-file confinement.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one more piece of fold context alongside the file label, anchor and origins"
-)]
 pub fn fold_into_source_spliced_in_package(
     program: &HirProgram,
     tcx: gossamer_types::TyCtxt,

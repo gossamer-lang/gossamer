@@ -151,9 +151,16 @@ fn fold_on_vm_stack(
 
 /// The package the anchor document belongs to, resolved the same way
 /// the command line does, so `env::package_root()` agrees in the editor.
+#[cfg(not(target_arch = "wasm32"))]
 fn package_root_of(anchor: &str) -> Option<std::path::PathBuf> {
     gossamer_pkg::manifest::find_manifest(std::path::Path::new(anchor))
         .and_then(|manifest| manifest.parent().map(std::path::Path::to_path_buf))
+}
+
+/// The wasm build has no manifest reader, so it anchors per file.
+#[cfg(target_arch = "wasm32")]
+fn package_root_of(_anchor: &str) -> Option<std::path::PathBuf> {
+    None
 }
 
 /// The wasm build has no threads, so the fold runs inline there.
