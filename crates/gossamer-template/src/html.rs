@@ -74,6 +74,7 @@ enum Context {
     Attr,
     AttrUnquoted,
     Url,
+    UrlQuery,
     Js,
 }
 
@@ -89,11 +90,16 @@ fn detect_context(prefix: &str) -> Context {
     // True when the cursor sits in an unquoted attribute value (after
     // `=` with no opening quote, until whitespace / `>` ends it).
     let mut after_equals = false;
+    // The quoted attribute value read so far, to tell the query or fragment
+    // of a URL from the part before it.
+    let mut attr_value = String::new();
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
             if b == q {
                 quote = None;
+            } else {
+                attr_value.push(b as char);
             }
             i += 1;
             continue;
@@ -122,13 +128,16 @@ fn detect_context(prefix: &str) -> Context {
             if b == b'"' || b == b'\'' {
                 quote = Some(b);
                 after_equals = false;
+                attr_value.clear();
                 if !cursor_attr.is_empty() {
                     last_attr_name = std::mem::take(&mut cursor_attr);
                 }
                 i += 1;
                 continue;
             }
-            if b == b'=' {
+            // An `=` inside an unquoted value (`href=/s?q=1`) is part of the
+            // value, not the start of another attribute's value.
+            if b == b'=' && !after_equals {
                 if !cursor_attr.is_empty() {
                     last_attr_name = std::mem::take(&mut cursor_attr);
                 }
@@ -157,6 +166,16 @@ fn detect_context(prefix: &str) -> Context {
             lower.as_str(),
             "href" | "src" | "action" | "formaction" | "cite" | "background"
         ) {
+            // A value after the URL's `?` or `#` is one query or fragment
+            // component, so the separators it holds are encoded too.
+            let value_so_far = if quote.is_some() {
+                &attr_value
+            } else {
+                &cursor_attr
+            };
+            if value_so_far.contains(['?', '#']) {
+                return Context::UrlQuery;
+            }
             // URL escaping percent-encodes spaces and filters dangerous
             // schemes, so it is safe in both quoted and unquoted slots.
             return Context::Url;
@@ -302,6 +321,23 @@ fn escape_url(s: &str) -> String {
     out
 }
 
+/// Percent-encodes everything but RFC 3986 unreserved characters, so a value
+/// inside a query or fragment stays one component: its `&`, `=`, `?`, and `#`
+/// cannot start another parameter.
+fn escape_url_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(hex_nibble(byte >> 4));
+            out.push(hex_nibble(byte & 0xf));
+        }
+    }
+    out
+}
+
 fn hex_nibble(n: u8) -> char {
     match n {
         0..=9 => (b'0' + n) as char,
@@ -360,6 +396,7 @@ fn render_parsed(
                 Context::Body | Context::Attr => escape_html_text(value),
                 Context::AttrUnquoted => escape_attr_unquoted(value),
                 Context::Url => escape_url(value),
+                Context::UrlQuery => escape_url_component(value),
                 Context::Js => escape_js(value),
             }
         }),
@@ -454,6 +491,37 @@ mod tests {
         let data = map(&[("link", Value::String("/a b?c=d".into()))]);
         let out = render("<a href=\"{{ .link }}\">x</a>", &data).unwrap();
         assert!(out.contains("/a%20b?c=d"));
+    }
+
+    #[test]
+    fn a_query_value_cannot_add_a_parameter() {
+        let data = map(&[("q", Value::String("a&admin=1#x?y".into()))]);
+        let out = render("<a href=\"/search?q={{ .q }}&page=2\">x</a>", &data).unwrap();
+        assert!(
+            out.contains("/search?q=a%26admin%3D1%23x%3Fy&page=2"),
+            "got {out}"
+        );
+    }
+
+    #[test]
+    fn a_fragment_value_is_one_component() {
+        let data = map(&[("f", Value::String("a b&c".into()))]);
+        let out = render("<a href='/doc#{{ .f }}'>x</a>", &data).unwrap();
+        assert!(out.contains("/doc#a%20b%26c"), "got {out}");
+    }
+
+    #[test]
+    fn an_unquoted_query_value_is_one_component() {
+        let data = map(&[("q", Value::String("a&b".into()))]);
+        let out = render("<a href=/s?q={{ .q }}>x</a>", &data).unwrap();
+        assert!(out.contains("/s?q=a%26b"), "got {out}");
+    }
+
+    #[test]
+    fn a_path_value_keeps_its_separators() {
+        let data = map(&[("p", Value::String("docs/a b".into()))]);
+        let out = render("<a href=\"/{{ .p }}\">x</a>", &data).unwrap();
+        assert!(out.contains("/docs/a%20b"), "got {out}");
     }
 
     #[test]

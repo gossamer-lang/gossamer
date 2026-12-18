@@ -3279,11 +3279,7 @@ pub(crate) fn insert_rc_releases(
                 // key instead: the key's counted slots are folded into the
                 // entry's bytes and their shares given back, so a `Vec` key
                 // takes this frame's share the way any consumed argument does.
-                let consumes_key = arg_idx == 1
-                    && matches!(
-                        name.as_str(),
-                        "gos_rt_map_insert_skey" | "gos_rt_map_insert_skey_opt"
-                    );
+                let consumes_key = arg_idx == 1 && param_reads::consumes_aggregate_key(name);
                 if name.starts_with("gos_rt_map_insert")
                     && !consumes_key
                     && vec_operand(arg).is_some()
@@ -3303,6 +3299,19 @@ pub(crate) fn insert_rc_releases(
                 }
                 if let Some(l) = rc_operand(arg).or_else(|| vec_operand(arg)) {
                     terminator_retains.push((block_idx, l));
+                    continue;
+                }
+                // A heap is a counted vector the channel keeps, as it keeps a
+                // `Vec`, while the sender's binding frees its own share.
+                if param_reads::is_channel_send(name)
+                    && let Operand::Copy(p) = arg
+                    && p.projection.is_empty()
+                    && (p.local.0 as usize) < n_locals
+                    && !body.locals[p.local.0 as usize].region
+                    && slots::handle_container(tcx, body.locals[p.local.0 as usize].ty)
+                        == Some(slots::HandleContainer::Heap)
+                {
+                    terminator_retains.push((block_idx, p.local));
                     continue;
                 }
                 // A struct or tuple argument, for a container that keeps the
@@ -3790,7 +3799,7 @@ pub(crate) fn insert_rc_releases(
                                 "gos_rt_option_unwrap" | "gos_rt_result_unwrap"
                             ) && enum_arg_is_borrowed(args)))
                         || mints_owned_error(name)
-                        || mints_owned_node(name)
+                        || gossamer_abi::mints_owned_node(name)
                 }
                 _ => true,
             };
@@ -6602,75 +6611,6 @@ fn mints_owned_error(name: &str) -> bool {
             | "gos_rt_error_wrap"
             | "gos_rt_error_with_field"
             | "gos_rt_serde_rd_error"
-    )
-}
-
-/// Whether `name` answers a fresh counted runtime node - a channel, a join
-/// handle, a context or its done channel, a `std::sync` handle, a byte
-/// builder or buffer, a random generator, file open options, an
-/// `io::MemoryStream`, an `http::Response` or `http::Request`, a drop type's box, or a
-/// middleware chain - whose one share the caller holds. An open-options setter answers its receiver with a share of its own.
-fn mints_owned_node(name: &str) -> bool {
-    matches!(
-        name,
-        "gos_rt_chan_new"
-            | "gos_rt_http_response_text_new"
-            | "gos_rt_middleware_chain_serve"
-            | "gos_rt_http_response_json_new"
-            | "gos_rt_http_response_stream_new"
-            | "gos_rt_http_response_with_header"
-            | "gos_rt_http_response_with_added_header"
-            | "gos_rt_http_response_with_field"
-            | "gos_rt_http_request_new"
-            | "gos_rt_http_request_with_field"
-            | "gos_rt_http_request_header"
-            | "gos_rt_http_request_body"
-            | "gos_rt_http_request_set_value"
-            | "gos_rt_http_client_get"
-            | "gos_rt_http_client_post"
-            | "gos_rt_http_client_put"
-            | "gos_rt_http_client_options"
-            | "gos_rt_http_client_delete"
-            | "gos_rt_http_client_head"
-            | "gos_rt_regex_compile"
-            | "gos_rt_io_string_reader"
-            | "gos_rt_io_buffer_writer"
-            | "gos_rt_io_limit_reader"
-            | "gos_rt_io_tee_reader"
-            | "gos_rt_io_multi_reader"
-            | "gos_rt_fs_open_options_new"
-            | "gos_rt_fs_open_options_read"
-            | "gos_rt_fs_open_options_write"
-            | "gos_rt_fs_open_options_append"
-            | "gos_rt_fs_open_options_truncate"
-            | "gos_rt_fs_open_options_create"
-            | "gos_rt_fs_open_options_create_new"
-            | "gos_rt_spawn"
-            | "gos_rt_spawn_ex"
-            | "gos_rt_ctx_cancelled"
-            | "gos_rt_ctx_background"
-            | "gos_rt_bytes_builder_new"
-            | "gos_rt_bytes_builder_with_capacity"
-            | "gos_rt_bytes_buffer_new"
-            | "gos_rt_bytes_buffer_with_capacity"
-            | "gos_rt_math_rng_new"
-            | "gos_rt_ctx_with_cancel"
-            | "gos_rt_ctx_with_timeout"
-            | "gos_rt_rwlock_new"
-            | "gos_rt_mutex_cell_new"
-            | "gos_rt_mutex_cell_box_new"
-            | "gos_rt_rwlock_box_new"
-            | "gos_rt_runtime_guard_new"
-            | "gos_rt_runtime_guard_new_owned"
-            | "gos_rt_drop_box_new"
-            | "gos_rt_middleware_new"
-            | "gos_rt_middleware_new_kind"
-            | "gos_rt_mutex_new"
-            | "gos_rt_once_new"
-            | "gos_rt_wg_new"
-            | "gos_rt_barrier_new"
-            | "gos_rt_atomic_i64_new"
-            | "gos_rt_atomic_bool_new"
     )
 }
 

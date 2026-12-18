@@ -703,6 +703,7 @@ fn same_on_every_tier(name: &str, text: &str) -> String {
     let jit = gos()
         .arg("run")
         .arg(&source)
+        .env("GOS_RC_CHECK", "1")
         .output()
         .expect("run on the JIT");
     assert_eq!(
@@ -713,6 +714,7 @@ fn same_on_every_tier(name: &str, text: &str) -> String {
     let binary = release_build(&dir, &source);
     let native = Command::new(&binary)
         .env("GOS_LEAK_LEDGER", "1")
+        .env("GOS_RC_CHECK", "1")
         .output()
         .expect("run the release build");
     assert_eq!(

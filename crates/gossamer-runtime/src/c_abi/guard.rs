@@ -126,7 +126,9 @@ impl Drop for CleanupsAtExit {
 /// scope-bound binding's release.
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_runtime_run_cleanups() {
-    run_cleanups();
+    if super::panic::cleanups_queued() {
+        run_cleanups();
+    }
 }
 
 /// `runtime::Guard::new(f)`: a guard that calls `f` once, when the last

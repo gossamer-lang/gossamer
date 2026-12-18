@@ -714,17 +714,30 @@ impl<'a> Builder<'a> {
                             self.immutable_let_locals.insert(bind_local);
                         }
                         // An inline aggregate part holds its words in the element's
-                        // own slots, so the binding names their address and later
-                        // field reads take their offsets from there. A single-word
-                        // part is the word itself.
+                        // own slots: the binding copies them out through their
+                        // address, so writes to the binding stay its own. A
+                        // single-word part is the word itself.
                         if self.is_inline_aggregate_ty(field_ty) {
+                            let part_ref_ty = self.tcx.intern(gossamer_types::TyKind::Ref {
+                                mutability: gossamer_types::Mutbl::Not,
+                                inner: field_ty,
+                            });
+                            let part_ref = self.fresh(part_ref_ty);
                             self.emit_assign(
-                                Place::local(bind_local),
+                                Place::local(part_ref),
                                 Rvalue::BinaryOp {
                                     op: BinOp::Add,
                                     lhs: Operand::Copy(Place::local(slot_ptr)),
                                     rhs: Operand::Const(ConstValue::Int(part_off)),
                                 },
+                                span,
+                            );
+                            self.emit_assign(
+                                Place::local(bind_local),
+                                Rvalue::Use(Operand::Copy(Place {
+                                    local: part_ref,
+                                    projection: vec![crate::ir::Projection::Deref],
+                                })),
                                 span,
                             );
                             continue;

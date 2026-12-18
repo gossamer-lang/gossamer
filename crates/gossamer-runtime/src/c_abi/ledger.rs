@@ -53,6 +53,7 @@ pub fn init_instrumentation_from_env() {
         "GOS_LEAK_LEDGER",
         "GOS_RC_TRACE",
         "GOS_RC_DEBUG",
+        "GOS_RC_CHECK",
     ]
     .iter()
     .any(|k| std::env::var_os(k).is_some());

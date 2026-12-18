@@ -578,6 +578,58 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
         walk_meta(peel_ref(slot_ty))
     };
 
+    // Copy-backs of a `&mut` argument's slot into the local it was taken
+    // from, `L = *R` or `T = *R; L = T`, where `R` is `&mut L`.
+    let copies_back: std::collections::HashSet<(usize, usize)> = {
+        let mut referents: std::collections::HashMap<Local, Local> =
+            std::collections::HashMap::new();
+        let mut loaded_from: std::collections::HashMap<Local, Local> =
+            std::collections::HashMap::new();
+        for stmt in body.blocks.iter().flat_map(|b| &b.stmts) {
+            if let StatementKind::Assign { place, rvalue } = &stmt.kind
+                && place.projection.is_empty()
+            {
+                match rvalue {
+                    Rvalue::Ref {
+                        place: referent,
+                        mutable: true,
+                    } if referent.projection.is_empty() => {
+                        referents.insert(place.local, referent.local);
+                    }
+                    Rvalue::Use(Operand::Copy(src))
+                        if matches!(src.projection.as_slice(), [crate::ir::Projection::Deref]) =>
+                    {
+                        loaded_from.insert(place.local, src.local);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = std::collections::HashSet::new();
+        for (bi, block) in body.blocks.iter().enumerate() {
+            for (si, stmt) in block.stmts.iter().enumerate() {
+                let StatementKind::Assign {
+                    place,
+                    rvalue: Rvalue::Use(Operand::Copy(src)),
+                } = &stmt.kind
+                else {
+                    continue;
+                };
+                if !place.projection.is_empty() {
+                    continue;
+                }
+                let reference = match src.projection.as_slice() {
+                    [crate::ir::Projection::Deref] => Some(src.local),
+                    [] => loaded_from.get(&src.local).copied(),
+                    _ => None,
+                };
+                if reference.and_then(|r| referents.get(&r)) == Some(&place.local) {
+                    out.insert((bi, si));
+                }
+            }
+        }
+        out
+    };
     let mut gaps: Vec<Vec<Vec<Statement>>> = body
         .blocks
         .iter()
@@ -694,7 +746,13 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
                     ));
                 }
                 // Whole-local (re)initialisation of an option holder.
-                if option_holder(place.local) || place.local == Local::RETURN {
+                if option_holder(place.local) && copies_back.contains(&(bi, si)) {
+                    // A copy-back after a call through `&mut` hands the value
+                    // the callee left in the slot back to its local. The
+                    // callee already gave back what the local held, and the
+                    // slot's share becomes the local's, so neither the old
+                    // value nor the new one changes count.
+                } else if option_holder(place.local) || place.local == Local::RETURN {
                     let holder_ty_ok = if place.local == Local::RETURN {
                         is_guarded_option(body.locals[0].ty)
                     } else {
@@ -884,6 +942,27 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
                 ));
             }
         }
+        // An aggregate-keyed insert consumes its key: the runtime gives back
+        // the share each counted slot of the key holds, so the key takes a
+        // share of each just before, and keeps its own for its death.
+        if let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            args,
+            ..
+        } = &block.terminator
+            && super::param_reads::consumes_aggregate_key(name)
+            && let Some(Operand::Copy(key)) = args.get(1)
+            && key.projection.is_empty()
+            && let Some((_, sym)) = guarded_locals.iter().find(|(l, _)| *l == key.local)
+        {
+            gaps[bi][len].push(call_stmt(
+                "gos_rt_aggr_retain_children",
+                walk_args(key.local, sym),
+                span,
+                &mut next_unit,
+                &mut extra_locals,
+            ));
+        }
         // A call destination is minted by the callee: release the old
         // value, never retain the new one.
         if let Terminator::Call { destination, .. } = &block.terminator
@@ -1037,6 +1116,40 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
                     &mut next_unit,
                     &mut extra_locals,
                 ));
+            }
+        }
+        // A combinator that answers an `Err` receiver unchanged leaves its
+        // error blob named by the receiver and the answer, each of which
+        // gives a share back. The answer for an `Ok` receiver is what the
+        // closure built, so the share is taken on the receiver before the
+        // call, where it reaches only an `Err` one.
+        if let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            args,
+            destination,
+            ..
+        } = &block.terminator
+            && destination.projection.is_empty()
+            && option_holder(destination.local)
+            && let Some(receivers) = super::copies::err_passthrough_receivers(name)
+        {
+            for &at in receivers {
+                if let Some(Operand::Copy(carrier)) = args.get(at)
+                    && carrier.projection.is_empty()
+                    && (carrier.local.0 as usize) < n_locals
+                    && (option_holder(carrier.local)
+                        || lent[carrier.local.0 as usize]
+                        || ((1..=arity).contains(&(carrier.local.0 as usize))
+                            && is_guarded_option(body.locals[carrier.local.0 as usize].ty)))
+                {
+                    gaps[bi][len].push(call_stmt(
+                        "gos_rt_option_slot_retain_err",
+                        vec![Operand::Copy(Place::local(carrier.local))],
+                        span,
+                        &mut next_unit,
+                        &mut extra_locals,
+                    ));
+                }
             }
         }
         if matches!(block.terminator, Terminator::Return) {

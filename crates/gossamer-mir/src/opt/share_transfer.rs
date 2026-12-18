@@ -946,6 +946,19 @@ fn boxed_child_releases(kind: crate::lower::FieldRcKind) -> Option<&'static [&'s
     }
 }
 
+/// Whether `local`'s children are given back through its child layout
+/// somewhere in `body`.
+fn releases_through_layout(body: &Body, local: Local) -> bool {
+    body.blocks.iter().flat_map(|block| &block.stmts).any(|stmt| {
+        matches!(&stmt.kind, StatementKind::Assign {
+            rvalue: Rvalue::CallIntrinsic { name, args },
+            ..
+        } if *name == "gos_rt_aggr_release_children"
+            && matches!(args.first(), Some(Operand::Copy(p))
+                if p.local == local && p.projection.is_empty()))
+    })
+}
+
 /// The aggregate a payload store copies, with the layout a box gives it: a
 /// payload stored in its node names its fields by the source's own type, so
 /// it has no layout to check against them.
@@ -1046,6 +1059,13 @@ pub(crate) fn move_boxed_payload_sources(
                 }
                 let fields = crate::lower::aggregate_rc_field_paths(tcx, body.locals[si].ty);
                 if fields.is_empty() {
+                    continue;
+                }
+                // A source whose children are also given back through its
+                // layout holds counted slots beyond `fields` (a one-word
+                // `Option` of a struct among them). The take would move those
+                // too, while the layout's release still gives them back.
+                if releases_through_layout(body, src.local) {
                     continue;
                 }
                 if let Some(meta) = meta {

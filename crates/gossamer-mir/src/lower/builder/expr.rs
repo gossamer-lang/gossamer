@@ -4452,12 +4452,14 @@ impl<'a> Builder<'a> {
     /// Whether `struct_name` names the standard `http::Response` or
     /// `http::Request` handle rather than a struct the program declares.
     pub(crate) fn is_std_http_handle(&self, struct_name: &str) -> bool {
-        matches!(struct_name, "http::Response" | "http::Request")
-            || matches!(struct_name, "Response" | "Request")
-                && !self
-                    .struct_defs
-                    .iter()
-                    .any(|(def, name)| name == struct_name && def.local < u32::MAX - 16)
+        matches!(
+            struct_name,
+            "http::Response" | "http::Request" | "http::ResponseStream"
+        ) || matches!(struct_name, "Response" | "Request" | "ResponseStream")
+            && !self
+                .struct_defs
+                .iter()
+                .any(|(def, name)| name == struct_name && def.local < u32::MAX - 16)
     }
 
     pub(crate) fn lower_place_expr(&mut self, expr: &HirExpr) -> Option<Place> {
@@ -5346,10 +5348,14 @@ impl<'a> Builder<'a> {
                     .values()
                     .any(|struct_name| struct_name == &name)
             });
+            // A runtime handle declares its fields too, but it is one word
+            // that names its value, read like any other handle.
             let elem_is_struct_adt = matches!(
                 self.tcx.kind_of(elem_unwrapped),
                 TyKind::Adt { def, .. }
-                    if elem_is_user_struct && self.tcx.struct_field_tys(*def).is_some()
+                    if elem_is_user_struct
+                        && self.tcx.struct_field_tys(*def).is_some()
+                        && !self.tcx.is_managed_handle(elem_unwrapped)
             );
             // A tuple element is address-is-value at any width, exactly like a
             // user struct - a single-element tuple `(T,)` occupies one 8-byte

@@ -2928,40 +2928,116 @@ impl Framing {
     fn read(header_section: &[u8]) -> Self {
         let mut framing = Self::default();
         let (mut seen_expect, mut seen_encoding) = (false, false);
-        let mut rest = header_section;
-        while !rest.is_empty() {
-            let (line, after) = match memchr::memchr(b'\n', rest) {
-                Some(end) => (&rest[..end], &rest[end + 1..]),
-                None => (rest, &rest[rest.len()..]),
-            };
-            rest = after;
-            let Some(colon) = memchr::memchr(b':', line) else {
-                continue;
-            };
-            let value = || line[colon + 1..].trim_ascii();
-            match &line[..colon] {
-                name if !framing.has_content_length
+        let bytes = header_section;
+        let mut handle = |name: &[u8], value: &[u8]| {
+            let value = value.trim_ascii();
+            // Only three names matter here, so a line is looked at only when
+            // its name is as long as one of them.
+            match name.len() {
+                14 if !framing.has_content_length
                     && name.eq_ignore_ascii_case(b"content-length") =>
                 {
                     framing.has_content_length = true;
-                    framing.content_length = std::str::from_utf8(value())
+                    framing.content_length = std::str::from_utf8(value)
                         .ok()
                         .and_then(|text| text.parse().ok())
                         .unwrap_or(0);
                 }
-                name if !seen_encoding && name.eq_ignore_ascii_case(b"transfer-encoding") => {
+                17 if !seen_encoding && name.eq_ignore_ascii_case(b"transfer-encoding") => {
                     seen_encoding = true;
-                    framing.chunked = value().eq_ignore_ascii_case(b"chunked");
+                    framing.chunked = value.eq_ignore_ascii_case(b"chunked");
                 }
-                name if !seen_expect && name.eq_ignore_ascii_case(b"expect") => {
+                6 if !seen_expect && name.eq_ignore_ascii_case(b"expect") => {
                     seen_expect = true;
-                    framing.expects_continue = value().eq_ignore_ascii_case(b"100-continue");
+                    framing.expects_continue = value.eq_ignore_ascii_case(b"100-continue");
                 }
                 _ => {}
             }
+        };
+        let tail = scan_head_lines(bytes, |start, colon, at| {
+            if let Some(c) = colon {
+                handle(&bytes[start..c], &bytes[c + 1..at]);
+            }
+            true
+        });
+        if let Some(c) = bytes[tail..].iter().position(|&b| b == b':') {
+            handle(&bytes[tail..tail + c], &bytes[tail + c + 1..]);
         }
         framing
     }
+}
+
+/// Walks a request head once, calling `line` at each `\n` with the line's
+/// start, its first colon, and the newline's index, until `line` answers
+/// false. Answers where the unfinished last line starts.
+fn scan_head_lines(
+    bytes: &[u8],
+    mut line: impl FnMut(usize, Option<usize>, usize) -> bool,
+) -> usize {
+    let (mut start, mut colon) = (0, None);
+    let mut on_delimiter = |at: usize, b: u8| -> bool {
+        if b == b':' {
+            if colon.is_none() {
+                colon = Some(at);
+            }
+            return true;
+        }
+        if !line(start, colon, at) {
+            start = at + 1;
+            return false;
+        }
+        (start, colon) = (at + 1, None);
+        true
+    };
+    let mut at = 0;
+    // Sixteen bytes at a time, the colons and newlines of a chunk come out
+    // of two compares, and only those positions are visited.
+    while at + 16 <= bytes.len() {
+        let mut mask = delimiter_mask(&bytes[at..at + 16]);
+        while mask != 0 {
+            let i = at + mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if !on_delimiter(i, bytes[i]) {
+                return i + 1;
+            }
+        }
+        at += 16;
+    }
+    for (i, &b) in bytes.iter().enumerate().skip(at) {
+        if (b == b':' || b == b'\n') && !on_delimiter(i, b) {
+            return i + 1;
+        }
+    }
+    start
+}
+
+/// The positions of `:` and `\n` in a sixteen-byte chunk, one bit each.
+#[cfg(target_arch = "x86_64")]
+fn delimiter_mask(chunk: &[u8]) -> u32 {
+    use std::arch::x86_64::{
+        _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+    };
+    debug_assert_eq!(chunk.len(), 16);
+    // SAFETY: SSE2 is part of the x86_64 baseline, and `chunk` holds the
+    // sixteen bytes the unaligned load reads.
+    unsafe {
+        let v = _mm_loadu_si128(chunk.as_ptr().cast());
+        let hits = _mm_or_si128(
+            _mm_cmpeq_epi8(v, _mm_set1_epi8(b':' as i8)),
+            _mm_cmpeq_epi8(v, _mm_set1_epi8(b'\n' as i8)),
+        );
+        _mm_movemask_epi8(hits) as u32
+    }
+}
+
+/// The positions of `:` and `\n` in a sixteen-byte chunk, one bit each.
+#[cfg(not(target_arch = "x86_64"))]
+fn delimiter_mask(chunk: &[u8]) -> u32 {
+    chunk
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| matches!(b, b':' | b'\n'))
+        .fold(0, |mask, (i, _)| mask | 1 << i)
 }
 
 /// A request whose head has arrived and whose body may still be arriving.
@@ -3112,7 +3188,10 @@ impl std::io::Write for HttpConn {
 /// first complete header section in `buf`, or `None` when the
 /// buffer doesn't yet contain a full request header.
 fn find_header_end(buf: &[u8]) -> Option<usize> {
-    memchr::memmem::find(buf, b"\r\n\r\n").map(|at| at + 4)
+    // The searcher is built once; every request on every connection reuses it.
+    static HEADER_END: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"\r\n\r\n"));
+    HEADER_END.find(buf).map(|at| at + 4)
 }
 
 /// Gives back the share of the `http::Response` a handler's `Result`
@@ -3337,19 +3416,6 @@ fn parse_request_into(raw: &[u8], header_end: usize, request: &mut GosHttpReques
     parse_request_into_pooled(raw, header_end, request, &mut Vec::new())
 }
 
-/// `text` up to its first CRLF, and what follows the CRLF.
-fn split_head_line(text: &str) -> Option<(&str, &str)> {
-    let bytes = text.as_bytes();
-    let mut from = 0;
-    loop {
-        let at = from + memchr::memchr(b'\n', &bytes[from..])?;
-        if at > 0 && bytes[at - 1] == b'\r' {
-            return Some((&text[..at - 1], &text[at + 1..]));
-        }
-        from = at + 1;
-    }
-}
-
 /// Parses `raw` (header section + body; `header_end` is one past
 /// the `\r\n\r\n`) into `request` in place, reusing the header
 /// `String`s retired into `header_pool` by earlier requests on the
@@ -3374,52 +3440,130 @@ fn parse_request_into_pooled(
     let Ok(text) = std::str::from_utf8(&raw[..header_end]) else {
         return false;
     };
-    let Some((request_line, mut rest)) = split_head_line(text) else {
-        return false;
-    };
-    // The request line is `METHOD SP TARGET SP VERSION`, so its parts are
-    // found by the space byte alone.
-    let mut parts = request_line
-        .split([' ', '\t'])
-        .filter(|part| !part.is_empty());
-    let Some(method) = parts.next() else {
-        return false;
-    };
-    let Some(url) = parts.next() else {
-        return false;
-    };
-    request.method.push_str(method);
-    request.url.push_str(url);
-    while !rest.is_empty() {
-        let (line, after) = split_head_line(rest).unwrap_or((rest, ""));
-        rest = after;
-        if line.is_empty() {
-            break;
+    let bytes = text.as_bytes();
+    // A line ends at `\r\n`; a bare `\n` stays inside its line, so a line
+    // start and its colon carry over past one.
+    let mut line_start = 0;
+    let mut colon: Option<usize> = None;
+    let mut request_line = true;
+    let mut ended = false;
+    let mut failed = false;
+    scan_head_lines(bytes, |_, seen_colon, at| {
+        if colon.is_none() {
+            colon = seen_colon;
         }
-        if let Some(colon) = memchr::memchr(b':', line.as_bytes()) {
-            let (name, value) = (&line[..colon], &line[colon + 1..]);
-            // Reuse a retired header's Strings when one is
-            // pooled; only a first-time-deeper header allocates.
-            let mut header = header_pool.pop().unwrap_or((String::new(), String::new()));
-            header.0.clear();
-            header.0.push_str(name.trim());
-            header.0.make_ascii_lowercase();
-            header.1.clear();
-            header.1.push_str(value.trim());
-            request.headers.push(header);
+        if at == line_start || bytes[at - 1] != b'\r' {
+            return true;
         }
+        let stop = at - 1;
+        if request_line {
+            request_line = false;
+            if !parse_request_line(text, line_start, stop, request) {
+                failed = true;
+                return false;
+            }
+        } else if stop == line_start {
+            ended = true;
+            return false;
+        } else if let Some(c) = colon {
+            push_header(text, (line_start, c, stop), request, header_pool);
+        }
+        (line_start, colon) = (at + 1, None);
+        true
+    });
+    if failed {
+        return false;
     }
-    normalize_header_bag(&mut request.headers);
-    // Zero-copy header section: only the body bytes are copied. The
-    // h1 server reads headers from `request.headers`, so storing the
-    // raw head would only duplicate it per request; `body_offset`
-    // stays 0 and `request_body_slice` answers the body alone,
-    // byte-identical to the old full-raw shape.
-    request
-        .body
-        .extend_from_slice(&raw[header_end.min(raw.len())..]);
+    if !ended && colon.is_none() {
+        colon = bytes[line_start..]
+            .iter()
+            .position(|&b| b == b':')
+            .map(|c| line_start + c);
+    }
+    if request_line {
+        return false;
+    }
+    // A last header line the head does not close with `\r\n` still counts.
+    if !ended
+        && line_start < bytes.len()
+        && let Some(c) = colon
+    {
+        push_header(text, (line_start, c, bytes.len()), request, header_pool);
+    }
+    if request.headers.len() > 1 {
+        normalize_header_bag(&mut request.headers);
+    }
+    // Zero-copy header section: only the body bytes are copied. The h1
+    // server reads headers from `request.headers`, so storing the raw head
+    // would only duplicate it per request; `body_offset` stays 0 and
+    // `request_body_slice` answers the body alone.
+    request.body.extend_from_slice(&raw[header_end..]);
     request.body_offset = 0;
     true
+}
+
+/// Fills the method and target from the request line `text[start..stop]`,
+/// `METHOD SP TARGET SP VERSION`, whose parts are the runs between spaces or
+/// tabs. Answers false when the line has fewer than two parts.
+fn parse_request_line(text: &str, start: usize, stop: usize, request: &mut GosHttpRequest) -> bool {
+    let bytes = &text.as_bytes()[..stop];
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    let Some(method_start) = bytes[start..]
+        .iter()
+        .position(|b| !blank(b))
+        .map(|i| start + i)
+    else {
+        return false;
+    };
+    let Some(method_end) =
+        memchr::memchr2(b' ', b'\t', &bytes[method_start..]).map(|i| method_start + i)
+    else {
+        return false;
+    };
+    let Some(target_start) = bytes[method_end..]
+        .iter()
+        .position(|b| !blank(b))
+        .map(|i| method_end + i)
+    else {
+        return false;
+    };
+    let target_end =
+        memchr::memchr2(b' ', b'\t', &bytes[target_start..]).map_or(stop, |i| target_start + i);
+    request.method.push_str(&text[method_start..method_end]);
+    request.url.push_str(&text[target_start..target_end]);
+    true
+}
+
+/// Appends the header `text[start..colon]: text[colon + 1..stop]`, its name
+/// lowercased and both parts trimmed, reusing a retired header's Strings when
+/// one is pooled.
+fn push_header(
+    text: &str,
+    (start, colon, stop): (usize, usize, usize),
+    request: &mut GosHttpRequest,
+    header_pool: &mut Vec<(String, String)>,
+) {
+    let mut header = header_pool.pop().unwrap_or((String::new(), String::new()));
+    header.0.clear();
+    header.0.push_str(trim_ows(&text[start..colon]));
+    header.0.make_ascii_lowercase();
+    header.1.clear();
+    header.1.push_str(trim_ows(&text[colon + 1..stop]));
+    request.headers.push(header);
+}
+
+/// `text` without the optional whitespace HTTP allows around a header field:
+/// spaces and horizontal tabs (RFC 9110 section 5.6.3).
+fn trim_ows(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    let start = bytes.iter().position(|b| !blank(b)).unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !blank(b))
+        .map_or(start, |i| i + 1);
+    // Both ends sit next to an ASCII byte, so they are character boundaries.
+    &text[start..end.max(start)]
 }
 
 /// Collapses a parsed header list to the interp `Headers` map view:
@@ -4237,11 +4381,39 @@ mod tests {
 
     #[test]
     fn a_head_line_ends_at_its_crlf_and_not_at_a_bare_newline() {
-        assert_eq!(split_head_line("a: 1\r\nb: 2"), Some(("a: 1", "b: 2")));
-        assert_eq!(split_head_line("a\nb\r\n"), Some(("a\nb", "")));
-        assert_eq!(split_head_line("\r\n\r\n"), Some(("", "\r\n")));
-        assert_eq!(split_head_line("\na"), None);
-        assert_eq!(split_head_line(""), None);
+        let mut request = crate::c_abi::http_client::empty_request();
+        let raw = b"GET /p HTTP/1.1\r\nA: 1\nB: 2\r\nC:  3 \r\n\r\nbody";
+        let end = find_header_end(raw).unwrap_or(raw.len());
+        assert!(parse_request_into_pooled(
+            raw,
+            end,
+            &mut request,
+            &mut Vec::new()
+        ));
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.url, "/p");
+        assert_eq!(
+            request.headers,
+            vec![
+                ("a".to_string(), "1\nB: 2".to_string()),
+                ("c".to_string(), "3".to_string())
+            ]
+        );
+        assert_eq!(request.body, b"body");
+        let mut open = crate::c_abi::http_client::empty_request();
+        assert!(parse_request_into_pooled(
+            b"GET / HTTP/1.1\r\nX: y",
+            22,
+            &mut open,
+            &mut Vec::new()
+        ));
+        assert_eq!(open.headers, vec![("x".to_string(), "y".to_string())]);
+        assert!(!parse_request_into_pooled(
+            b"GET /",
+            5,
+            &mut open,
+            &mut Vec::new()
+        ));
     }
 
     #[test]

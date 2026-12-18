@@ -2476,3 +2476,105 @@ fn main() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A struct carrying an `http::ResponseStream` sent over a channel to a
+/// long-lived worker must stream on every tier: the receiver's handle and
+/// the fields beside it must survive the send, and the body must close.
+#[test]
+fn aggregate_with_response_stream_over_channel_streams_on_all_tiers() {
+    let src = r#"
+use std::{errors, http, sync, time}
+
+struct Job {
+    body: http::ResponseStream
+    label: String
+    delay_ms: i64
+}
+
+fn worker(rx: sync::Receiver<Job>) {
+    while let Some(job) = rx.recv() {
+        let _ = job.body.write("data: shell\n\n")
+        time::sleep(job.delay_ms)
+        let _ = job.body.write("data: " + job.label + "\n\n")
+        job.body.close()
+    }
+}
+
+struct App {
+    tx: sync::Sender<Job>
+}
+
+impl http::Handler for App {
+    fn serve(&self, _r: http::Request) -> Result<http::Response, errors::Error> {
+        let body = http::ResponseStream::new()
+        self.tx.send(Job { body, label: "fragment", delay_ms: 50 })
+        Ok(http::Response::stream(200, "text/event-stream", body))
+    }
+}
+
+fn run(s: http::Server, app: App) { let _ = s.serve(app) }
+
+fn main() -> Result<(), errors::Error> {
+    let tx, rx = sync::channel_unbounded::<Job>()
+    spawn(|| worker(rx))
+    let s = http::Server::new()
+    s.listen("127.0.0.1:0")?
+    let addr = s.addr()
+    let app = App { tx: tx }
+    spawn(|| run(s, app))
+    time::sleep(300)
+    match http::stream("GET", format("http://{}/events", addr), "", Vec::from([])) {
+        Ok(stream) => {
+            let mut all = ""
+            while let Some(chunk) = stream.next_chunk(8192) {
+                all += String::from_utf8(chunk).unwrap_or("?")
+            }
+            println("body={:?}", all)
+        }
+        Err(e) => println("error: {}", e)
+    }
+    println("main done")
+    let _ = s.shutdown(1000)
+    Ok(())
+}
+"#;
+    let dir = fresh_dir("stream_aggregate_channel");
+    let path = write_source(&dir, "stream_aggregate_channel", src);
+
+    let vm = run_vm(&path);
+    assert_eq!(vm.2, Some(0), "vm stderr: {}", vm.1);
+    assert!(
+        vm.0.contains("data: shell") && vm.0.contains("data: fragment"),
+        "vm: expected shell+fragment, got: {:?}",
+        vm.0
+    );
+
+    let jit = Command::new(gos_bin())
+        .arg("run")
+        .env("GOSSAMER_JIT_THRESHOLD", "1")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn forced JIT");
+    let jit = run_with_timeout(jit);
+    assert_eq!(jit.2, Some(0), "jit stderr: {}", jit.1);
+    assert!(
+        jit.0.contains("data: shell") && jit.0.contains("data: fragment"),
+        "jit: expected shell+fragment, got: {:?}",
+        jit.0
+    );
+
+    let scratch = dir.join("release");
+    fs::create_dir_all(&scratch).unwrap();
+    let bin = build_native_release(&path, &scratch).expect("llvm release build");
+    let native = run_native(&bin);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(native.2, Some(0), "native stderr: {}", native.1);
+    assert!(
+        native.0.contains("data: shell") && native.0.contains("data: fragment"),
+        "native: expected shell+fragment, got: {:?}",
+        native.0
+    );
+}

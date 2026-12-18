@@ -94,22 +94,40 @@ pub(crate) enum Cleanup {
     Collect(unsafe extern "C" fn()),
 }
 
+/// How many cleanups are queued on any goroutine and not yet run. A cleanup
+/// point with none queued anywhere returns without reaching its goroutine's
+/// state; a goroutine always sees the cleanups it queued itself.
+static QUEUED_CLEANUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether any goroutine may have a cleanup queued.
+#[inline]
+pub(crate) fn cleanups_queued() -> bool {
+    QUEUED_CLEANUPS.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+fn note_queued() {
+    QUEUED_CLEANUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Queues the cleanup closure environment `env` of a released guard on the
 /// running goroutine, to run at its next cleanup point.
 pub(crate) fn queue_cleanup(env: usize) {
     with_fault_state(|state| state.cleanups.push_back(Cleanup::Closure(env)));
+    note_queued();
 }
 
 /// Queues the `drop` of the box `payload` on the running goroutine, to run
 /// `glue` at its next cleanup point.
 pub(crate) fn queue_drop(glue: usize, payload: usize) {
     with_fault_state(|state| state.cleanups.push_back(Cleanup::Drop { glue, payload }));
+    note_queued();
 }
 
 /// Queues a cycle collection on the running goroutine, after the cleanups
 /// queued so far.
 pub(crate) fn queue_collection(collect: unsafe extern "C" fn()) {
     with_fault_state(|state| state.cleanups.push_back(Cleanup::Collect(collect)));
+    note_queued();
 }
 
 /// Puts `queue` in place as the running goroutine's cleanups, answering the
@@ -127,17 +145,23 @@ pub(crate) fn push_front_cleanup(cleanup: Cleanup) {
 
 /// The oldest cleanup queued on the running goroutine.
 pub(crate) fn next_cleanup() -> Option<Cleanup> {
-    if gossamer_coro::local_word() == 0 {
+    if !cleanups_queued() || gossamer_coro::local_word() == 0 {
         return None;
     }
-    with_fault_state(|state| state.cleanups.pop_front())
+    let next = with_fault_state(|state| state.cleanups.pop_front());
+    if next.is_some() {
+        QUEUED_CLEANUPS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    next
 }
 
 /// Frees a finished goroutine's [`FaultState`].
 fn drop_fault_state(word: usize) {
     // SAFETY: `word` is the `Box<FaultState>` `with_fault_state` leaked into
     // the goroutine's local word, and its goroutine is being dropped.
-    drop(unsafe { Box::from_raw(word as *mut FaultState) });
+    let state = unsafe { Box::from_raw(word as *mut FaultState) };
+    // Cleanups a finished goroutine never reached will not run.
+    QUEUED_CLEANUPS.fetch_sub(state.cleanups.len(), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Records the current goroutine's panic message for `gos_rt_spawn`'s

@@ -476,17 +476,30 @@ fn null_place_step(stmt: &Statement, null_places: &mut Vec<Place>, borrowed: &[L
     match &stmt.kind {
         StatementKind::Assign { place, rvalue } => {
             if let Rvalue::CallIntrinsic { name, args } = rvalue
-                && rc_release_only(name)
-                && let [Operand::Copy(target)] = args.as_slice()
+                && null_safe_accounting(name)
+                && let Some((Operand::Copy(target), rest)) = args.split_first()
+                && rest.iter().all(|a| matches!(a, Operand::Const(_)))
                 && null_places.iter().any(|known| known == target)
             {
                 return true;
             }
+            // What a copy or an aggregate carries over from known-null words,
+            // read before the write below forgets anything.
+            let carried = if borrowed.contains(&place.local) {
+                Vec::new()
+            } else {
+                null_parts_written(place, rvalue, null_places)
+            };
             null_places.retain(|known| !places_overlap(known, place));
             if matches!(rvalue, Rvalue::Use(Operand::Const(ConstValue::Int(0))))
                 && !borrowed.contains(&place.local)
             {
                 null_places.push(place.clone());
+            }
+            for known in carried {
+                if !null_places.contains(&known) {
+                    null_places.push(known);
+                }
             }
         }
         StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
@@ -574,6 +587,68 @@ fn null_entry_facts(body: &Body, borrowed: &[Local]) -> Vec<Option<Vec<Place>>> 
         }
     }
     entry
+}
+
+/// The places below `place` that hold null once `place = rvalue` runs: the
+/// zero operands of an aggregate, and the known-null parts of a copied or
+/// aggregated value, at the same paths below the destination.
+fn null_parts_written(place: &Place, rvalue: &Rvalue, null_places: &[Place]) -> Vec<Place> {
+    let below = |src: &Place, prefix: Vec<Projection>| -> Vec<Place> {
+        null_places
+            .iter()
+            .filter(|known| {
+                known.local == src.local
+                    && known.projection.len() > src.projection.len()
+                    && known.projection.starts_with(&src.projection)
+            })
+            .map(|known| {
+                let mut projection = prefix.clone();
+                projection.extend(known.projection[src.projection.len()..].iter().cloned());
+                Place {
+                    local: place.local,
+                    projection,
+                }
+            })
+            .collect()
+    };
+    match rvalue {
+        Rvalue::Use(Operand::Copy(src)) => below(src, place.projection.clone()),
+        Rvalue::Aggregate { operands, .. } => {
+            let mut out = Vec::new();
+            for (i, operand) in operands.iter().enumerate() {
+                let mut field = place.projection.clone();
+                field.push(Projection::Field(u32::try_from(i).unwrap_or(u32::MAX)));
+                match operand {
+                    Operand::Const(ConstValue::Int(0)) => out.push(Place {
+                        local: place.local,
+                        projection: field,
+                    }),
+                    Operand::Copy(src) => out.extend(below(src, field)),
+                    _ => {}
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `name` is an accounting call that does nothing for a null value or
+/// an all-zero carrier in its first argument, its other arguments constants.
+fn null_safe_accounting(name: &str) -> bool {
+    rc_release_only(name)
+        || matches!(
+            name,
+            "gos_rt_rc_retain"
+                | "gos_rt_vec_retain"
+                | "gos_rt_str_retain"
+                | "gos_rt_str_retain_typed"
+                | "gos_rt_result_payload_release"
+                | "gos_rt_result_payload_retain"
+                | "gos_rt_result_ok_payload_release"
+                | "gos_rt_option_slot_release_err"
+                | "gos_rt_option_slot_retain_err"
+        )
 }
 
 /// Whether `name` is an RC release whose argument the runtime null-checks.
@@ -799,9 +874,28 @@ fn helper_reads_only(name: &str, index: usize) -> bool {
                 | "gos_rt_option_unwrap_carrier"
                 | "gos_rt_result_unwrap_carrier"
         ),
+        // A string key is looked up, counted, or removed by its bytes; a
+        // new entry copies them.
         1 => matches!(
             name,
-            "gos_rt_hash_crc32_update"
+            "gos_rt_map_get_or_str_i64"
+                | "gos_rt_map_get_or_typed_str_i64"
+                | "gos_rt_map_get_or_str_str"
+                | "gos_rt_map_get_str_i64"
+                | "gos_rt_map_get_typed_str_i64"
+                | "gos_rt_map_get_str_opt"
+                | "gos_rt_map_get_typed_str_opt"
+                | "gos_rt_map_get_typed_str_view"
+                | "gos_rt_map_get_str_str"
+                | "gos_rt_map_contains_key_str"
+                | "gos_rt_map_contains_key_typed_str"
+                | "gos_rt_map_remove_str"
+                | "gos_rt_map_remove_typed_str"
+                | "gos_rt_map_pop_str"
+                | "gos_rt_map_pop_typed_str"
+                | "gos_rt_map_inc_str_i64"
+                | "gos_rt_map_inc_typed_str_i64"
+                | "gos_rt_hash_crc32_update"
                 | "gos_rt_hash_crc32_update_window"
                 | "gos_rt_hash_crc32c_update"
                 | "gos_rt_hash_crc32c_update_window"
