@@ -1,6 +1,7 @@
 #![allow(clippy::too_many_lines, clippy::wildcard_imports)]
 use super::*;
 use gossamer_types::Ty;
+use std::path::PathBuf;
 
 // The JIT backend: real Cranelift on native, a no-op stub on wasm32
 // (Cranelift has no wasm target). The stub's `has_worthy_jit_body`
@@ -51,7 +52,6 @@ impl Vm {
             collect_comptime: Cell::new(false),
             comptime_folds: RefCell::new(Vec::new()),
             comptime_origins: RefCell::new(Vec::new()),
-            comptime_project_root: RefCell::new(None),
             comptime_gate: Cell::new(false),
         };
         // Late-registered binding natives go into the per-Vm overlay
@@ -125,7 +125,6 @@ impl Vm {
             collect_comptime: Cell::new(false),
             comptime_folds: RefCell::new(Vec::new()),
             comptime_origins: RefCell::new(Vec::new()),
-            comptime_project_root: RefCell::new(None),
             // The spawner stamps this from its own state; a pooled
             // worker `Vm` is reused across programs, so the flag is
             // re-stamped per task rather than assumed.
@@ -412,28 +411,8 @@ impl Vm {
     /// Records which file each `(start, end)` range of the unit about to be
     /// loaded was written in, outermost first, so a comptime region reads
     /// relative to its own file.
-    pub fn set_comptime_origins(&self, origins: Vec<(u32, u32, String)>) {
+    pub fn set_comptime_origins(&self, origins: Vec<crate::comptime::ComptimeOrigin>) {
         *self.comptime_origins.borrow_mut() = origins;
-    }
-
-    /// Records the project root of the unit about to be loaded: the
-    /// answer `env::project_dir()` gives while folding, and the fallback
-    /// for a region whose origin names no manifest.
-    pub fn set_comptime_project_root(&self, root: Option<PathBuf>) {
-        *self.comptime_project_root.borrow_mut() = root;
-    }
-
-    /// The nearest ancestor of `source` holding a `project.toml`,
-    /// canonicalized: the package that owns the file a region was written
-    /// in. `None` when no manifest is above it (a loose script).
-    fn nearest_project_root(source: &str) -> Option<PathBuf> {
-        let source = std::fs::canonicalize(source).unwrap_or_else(|_| PathBuf::from(source));
-        for dir in source.ancestors().skip(1) {
-            if dir.join("project.toml").is_file() {
-                return Some(dir.to_path_buf());
-            }
-        }
-        None
     }
 
     pub fn take_comptime_folds(&self) -> Vec<crate::vm::ComptimeFold> {
@@ -1070,21 +1049,22 @@ impl Vm {
                 let origin = origins
                     .iter()
                     .rev()
-                    .find(|(lo, hi, _)| start >= *lo && start < *hi)
-                    .map(|(_, _, path)| path.as_str());
-                let _anchor = origin.map(gossamer_runtime::comptime_paths::Anchored::at_source);
-                // Confinement is the package that owns the region, not the
-                // one the build started in: a region in a vendored dependency
-                // may read its own package (found by its nearest manifest)
-                // and never the consumer that vendored it. A region with no
-                // manifest above its origin keeps its file's directory.
-                let owning_root = match origin {
-                    Some(path) => Self::nearest_project_root(path),
-                    None => self.comptime_project_root.borrow().clone(),
+                    .find(|(lo, hi, _, _)| start >= *lo && start < *hi);
+                let (file, project) = match origin {
+                    Some((_, _, path, project)) => (Some(path.as_str()), project.clone()),
+                    None => (None, None),
                 };
-                let _confined = match owning_root {
-                    Some(root) => Some(gossamer_runtime::comptime_policy::Confined::at_root(root)),
-                    None => origin.map(gossamer_runtime::comptime_policy::Confined::at_source),
+                let _anchor = file.map(gossamer_runtime::comptime_paths::Anchored::at_source);
+                // Confinement is the project that owns the region, not the
+                // one the build started in: a region in a vendored dependency
+                // may read its own project and never the consumer that
+                // vendored it. A region with no manifest above its origin
+                // keeps its file's directory.
+                let _confined = match project {
+                    Some(root) => Some(gossamer_runtime::comptime_policy::Confined::at_root(
+                        PathBuf::from(root),
+                    )),
+                    None => file.map(gossamer_runtime::comptime_policy::Confined::at_source),
                 };
                 let outcome = self
                     .eval_initializer(
