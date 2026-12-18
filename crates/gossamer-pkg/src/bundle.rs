@@ -334,13 +334,20 @@ pub fn refused_dependencies(entry: &Path) -> Vec<RefusedDependency> {
     refused
 }
 
-/// The directory of the project `entry` belongs to: the one holding the
+/// The directory of the project `entry` belongs to: a `[[bin]]`'s package,
+/// the project whose `tests/` folder holds `entry`, the one holding the
 /// `project.toml` beside `entry` or one level up, else `entry`'s own
 /// directory.
 #[must_use]
 pub fn project_root_of(entry: &Path) -> PathBuf {
     if let Some(bin) = crate::entry::bin_entry_for(entry) {
         return bin.root;
+    }
+    // A program under the project's `tests/` folder declares the project's
+    // dependencies (see `collect_path_deps_with_modules`), so the project's
+    // lockfile and `vendor/` are where they are prepared.
+    if let Some(root) = crate::entry::integration_test_root(entry) {
+        return root;
     }
     entry
         .parent()
@@ -1354,6 +1361,35 @@ mod bundle_tests {
             1,
             "the local checkout stands in once:\n{bundled}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_script_deep_under_tests_finds_the_projects_prepared_dependencies() {
+        let entry = project_with_dependency(
+            "deep-test-script",
+            "gui = { git = \"https://github.com/example/gui\", tag = \"v0.1.0\" }",
+            "elsewhere",
+        );
+        let root = entry.parent().unwrap().parent().unwrap().to_path_buf();
+        let gui = root.join("vendor").join("github.com__example__gui");
+        fs::create_dir_all(gui.join("src")).unwrap();
+        fs::write(
+            gui.join("project.toml"),
+            "[project]\nid = \"github.com/example/gui\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(gui.join("src").join("lib.gos"), "pub fn window() { }\n").unwrap();
+        let reports = root
+            .join("tests")
+            .join("memory")
+            .join("reports")
+            .join("run");
+        fs::create_dir_all(&reports).unwrap();
+        let script = reports.join("copies.gos");
+        fs::write(&script, "fn main() { }\n").unwrap();
+        assert_eq!(project_root_of(&script), root);
+        assert_eq!(unprepared_dependencies(&script), Vec::new());
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -835,13 +835,17 @@ fn helper_reads_only(name: &str, index: usize) -> bool {
     {
         return true;
     }
-    // The JSON writer only copies the text in argument 1.
+    // The JSON writer only copies the text in argument 1, and a joined step
+    // the String it writes after its literal in argument 3.
     if index == 1
-        && matches!(
+        && (matches!(
             name,
             "gos_rt_serde_wr_str" | "gos_rt_serde_wr_text" | "gos_rt_serde_wr_raw"
-        )
+        ) || name.starts_with("gos_rt_serde_wr_raw_"))
     {
+        return true;
+    }
+    if index == 3 && name == "gos_rt_serde_wr_raw_str" {
         return true;
     }
     match index {
@@ -3465,26 +3469,40 @@ impl Mentions {
     }
 }
 
-/// Whether the class's root holds a share of its own for the class to borrow:
-/// a parameter's belongs to the caller, and any other counted local's is the
-/// one its releases give back. A temporary whose value was handed to a member
-/// with no retain has moved its share into the class, and nothing outside the
-/// class would keep the value alive. A root whose type carries no count, such
-/// as the address of a vector element, holds no share for a member to take:
-/// the members borrow from the structure it addresses.
+/// Whether a share outside the class keeps the value the class borrows: a
+/// parameter's belongs to the caller, and any other counted local's is the one
+/// its releases give back. The root may have handed its value on without a
+/// retain to a local outside the class (`let t = T { .. }` builds a temporary
+/// and moves it into `t`), and then that local's share is the one. A temporary
+/// whose value was handed to a member has moved its share into the class, and
+/// nothing outside it would keep the value alive. A root whose type carries no
+/// count, such as the address of a vector element, holds no share for a member
+/// to take: the members borrow from the structure it addresses.
+///
+/// The window walk refuses a release of any local of the root's origin while
+/// a member holds the value, so whichever local keeps the share keeps it for
+/// the whole window.
 fn root_keeps_its_share(body: &Body, mentions: &Mentions, class: &Class) -> bool {
     let root = class.root;
     if (root.0 as usize) <= body.arity as usize || class.rcs[root.0 as usize].is_none() {
         return true;
     }
-    mentions.of_local(root).iter().any(|&(bi, at)| {
-        at.and_then(|si| body.blocks[bi].stmts.get(si)).is_some_and(|stmt| {
-            matches!(&stmt.kind, StatementKind::Assign {
-                rvalue: Rvalue::CallIntrinsic { name, args }, ..
-            } if is_rc_release_name(name)
-                && matches!(args.first(), Some(Operand::Copy(p)) if p.local == root))
+    let releases = |local: Local| {
+        mentions.of_local(local).iter().any(|&(bi, at)| {
+            at.and_then(|si| body.blocks[bi].stmts.get(si)).is_some_and(|stmt| {
+                matches!(&stmt.kind, StatementKind::Assign {
+                    rvalue: Rvalue::CallIntrinsic { name, args }, ..
+                } if is_rc_release_name(name)
+                    && matches!(args.first(), Some(Operand::Copy(p)) if p.local == local))
+            })
         })
-    })
+    };
+    releases(root)
+        || class
+            .same_origin
+            .iter()
+            .enumerate()
+            .any(|(i, &origin)| origin && !class.is_member[i] && releases(Local(i as u32)))
 }
 
 /// The one-member class a local forms with the origin of its chain of copies.

@@ -551,6 +551,10 @@ struct Shared {
     parked_on_program: AtomicUsize,
     /// Workers waiting for work in [`work_arrives_soon`].
     spinners: AtomicUsize,
+    /// Per worker index, its parked goroutines whose wait a thread other
+    /// than that worker can end: the only goroutines another thread can
+    /// queue on it while it is idle.
+    woken_elsewhere: Box<[crossbeam_utils::CachePadded<AtomicUsize>]>,
     /// Live goroutines the runtime runs on the program's behalf, such as one
     /// serving an accepted connection. Counted in `live_goroutines` as well;
     /// process exit does not wait for them.
@@ -662,6 +666,8 @@ struct ParkedEntry {
     /// Hint indicating which worker this task previously ran on, used
     /// to maintain locality on resume.
     home: usize,
+    /// Whether a thread other than `home`'s worker can end the wait.
+    woken_elsewhere: bool,
     parked_at: Instant,
 }
 
@@ -712,6 +718,9 @@ impl MultiScheduler {
             live_goroutines: AtomicUsize::new(0),
             parked_on_program: AtomicUsize::new(0),
             spinners: AtomicUsize::new(0),
+            woken_elsewhere: (0..Self::worker_count_cap())
+                .map(|_| crossbeam_utils::CachePadded::new(AtomicUsize::new(0)))
+                .collect(),
             service_goroutines: Arc::new(AtomicUsize::new(0)),
             max_live: AtomicUsize::new(default_max_live()),
             stats: AtomicStats::default(),
@@ -1002,6 +1011,9 @@ impl MultiScheduler {
             let mut shard = shard.lock();
             shard.entries.clear();
             self.inner.parked_on_program.store(0, Ordering::Release);
+            for count in &self.inner.woken_elsewhere {
+                count.store(0, Ordering::Release);
+            }
             shard.entries.shrink_to_fit();
             shard.early.clear();
             shard.early.shrink_to_fit();
@@ -1016,13 +1028,15 @@ impl MultiScheduler {
     /// outside the worker count fall through to the injector.
     pub fn park(&self, gid: Gid, reason: ParkReason, home: usize, task: SendTask) {
         let mut shard = self.inner.park_shard(gid).lock();
-        self.inner.note_parked(reason);
+        // The caller names no wake source, so any thread may end the wait.
+        self.inner.note_parked(reason, home, true);
         shard.entries.insert(
             gid,
             ParkedEntry {
                 task,
                 reason,
                 home,
+                woken_elsewhere: true,
                 parked_at: crate::platform::coarse_now(),
             },
         );
@@ -1094,19 +1108,21 @@ impl MultiScheduler {
         let Some(entry) = shard.entries.remove(&gid) else {
             return false;
         };
-        self.inner.note_unparked(entry.reason);
+        self.inner.note_unparked(&entry);
         drop(shard);
         self.inner
             .park_wait
             .add(entry.reason, waited_since(entry.parked_at));
         self.trace_event("unpark", gid, None);
         let home = entry.home;
+        let woken_elsewhere = entry.woken_elsewhere;
         // Woken on the thread of the worker it is pinned to (a readiness its
         // own poller read, a send from a goroutine beside it), the goroutine
         // joins that worker's queue directly: the worker is running, so it
         // needs no wake, and no other thread touches the list.
         let entry = match LOCAL_WOKEN.with_borrow_mut(|local| local.offer(home, entry)) {
             Ok(()) => {
+                self.inner.note_queued(home, woken_elsewhere);
                 self.inner
                     .stats
                     .shard()
@@ -1134,6 +1150,7 @@ impl MultiScheduler {
                 // private inbox; the worker drains it before its main
                 // deque on the next iteration.
                 slot.inbox.push(entry.task);
+                self.inner.note_queued(home, woken_elsewhere);
                 let slot = Arc::clone(slot);
                 drop(workers);
                 slot.wake();
@@ -1144,6 +1161,7 @@ impl MultiScheduler {
                 // global injector so any live worker picks it up.
                 drop(workers);
                 self.inner.injector.push(entry.task);
+                self.inner.note_queued(home, woken_elsewhere);
                 self.wake_any();
             }
         }
@@ -1628,17 +1646,23 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                 // goroutine sits in the parked map until its
                 // wakeup source unparks it, instead of busy-
                 // looping back through the run queue.
-                if let Some((gid, reason)) = crate::sched_global::take_pending_park() {
+                if let Some(pending) = crate::sched_global::take_pending_park() {
+                    let crate::sched_global::PendingPark {
+                        gid,
+                        reason,
+                        woken_elsewhere,
+                    } = pending;
                     let blocked_on_program = matches!(reason, ParkReason::Chan | ParkReason::Sync);
                     let waiting_under = task.waiting_under();
                     let mut parked = shared.park_shard(gid).lock();
-                    shared.note_parked(reason);
+                    shared.note_parked(reason, index, woken_elsewhere);
                     parked.entries.insert(
                         gid,
                         ParkedEntry {
                             task,
                             reason,
                             home: index,
+                            woken_elsewhere,
                             parked_at: crate::platform::coarse_now(),
                         },
                     );
@@ -1657,7 +1681,7 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                         || crate::c_abi::cohort::waits_under_cancelled(waiting_under)
                     {
                         if let Some(entry) = parked.entries.remove(&gid) {
-                            shared.note_unparked(entry.reason);
+                            shared.note_unparked(&entry);
                             drop(parked);
                             shared
                                 .park_wait
@@ -1672,7 +1696,9 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                             // before the suspend and used after it, such as
                             // the current-goroutine id, resolves against
                             // whichever thread resumed the stack.
+                            let (home, woken_elsewhere) = (entry.home, entry.woken_elsewhere);
                             deque.push(entry.task);
+                            shared.note_queued(home, woken_elsewhere);
                             shared.stats.shard().unparks.fetch_add(1, Ordering::Relaxed);
                         }
                     } else if blocked_on_program {
@@ -1705,17 +1731,41 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
 
 impl Shared {
     /// Counts a goroutine entering the parked set for `reason`.
-    fn note_parked(&self, reason: ParkReason) {
+    fn note_parked(&self, reason: ParkReason, home: usize, woken_elsewhere: bool) {
         if matches!(reason, ParkReason::Chan | ParkReason::Sync) {
             self.parked_on_program.fetch_add(1, Ordering::AcqRel);
         }
+        if woken_elsewhere && let Some(count) = self.woken_elsewhere.get(home) {
+            count.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
-    /// Counts a goroutine leaving the parked set it entered for `reason`.
-    fn note_unparked(&self, reason: ParkReason) {
-        if matches!(reason, ParkReason::Chan | ParkReason::Sync) {
+    /// Counts a goroutine leaving the parked set `entry` put it in. Call
+    /// [`Self::note_queued`] once its task is queued to run.
+    fn note_unparked(&self, entry: &ParkedEntry) {
+        if matches!(entry.reason, ParkReason::Chan | ParkReason::Sync) {
             self.parked_on_program.fetch_sub(1, Ordering::AcqRel);
         }
+    }
+
+    /// Counts a woken goroutine whose task now sits in a queue of `home`'s
+    /// worker. Until then it is still work another thread is about to hand
+    /// that worker, which a worker deciding whether to wait for it must see.
+    fn note_queued(&self, home: usize, woken_elsewhere: bool) {
+        if woken_elsewhere && let Some(count) = self.woken_elsewhere.get(home) {
+            count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Whether another thread can queue work on worker `index` while it is
+    /// idle. A goroutine stays on the worker it was placed on, so that work is
+    /// the resumption of one of its goroutines parked on such a wait; one in
+    /// a wait its own poller ends cannot resume until the worker polls. A
+    /// worker past the counted range is assumed to have one.
+    fn awaits_wake_from_elsewhere(&self, index: usize) -> bool {
+        self.woken_elsewhere
+            .get(index)
+            .is_none_or(|count| count.load(Ordering::Acquire) > 0)
     }
 
     fn park_shard(&self, gid: Gid) -> &Mutex<ParkShard> {
@@ -2180,7 +2230,15 @@ fn next_task(
 /// then yielding its core: a goroutine woken a moment later, such as a
 /// receiver whose sender is about to send again, then runs with no thread
 /// put to sleep and woken on either side. Answers whether work arrived.
+///
+/// A worker none of whose goroutines another thread can wake parks at once:
+/// the readiness and timers its own poller holds reach it only through that
+/// poller, which it reads when it parks, and work queued anywhere else
+/// already wakes a parked worker.
 fn work_arrives_soon(slot: &WorkerSlot, deque: &Deque<SendTask>, shared: &Shared) -> bool {
+    if !shared.awaits_wake_from_elsewhere(slot.index) {
+        return false;
+    }
     // At most half the workers wait this way at once, so idle workers never
     // take the cores of the ones running goroutines; one always may.
     let allowed = (shared.live_workers.load(Ordering::Relaxed) / 2).max(1);

@@ -430,6 +430,31 @@ fn builtin_serde_wr_raw(args: &[Value]) -> RuntimeResult<Value> {
     Ok(Value::Unit)
 }
 
+/// Writer steps that append a literal and then a value: the literal's
+/// arguments are the first three, the value the fourth.
+macro_rules! raw_then {
+    ($($joined:ident => $step:ident;)*) => {$(
+        fn $joined(args: &[Value]) -> RuntimeResult<Value> {
+            builtin_serde_wr_raw(args.get(..3).unwrap_or(args))?;
+            let writer = args.first().cloned().unwrap_or(Value::Unit);
+            let value = args.get(3).cloned().unwrap_or(Value::Unit);
+            $step(&[writer, value])
+        }
+    )*};
+}
+
+raw_then! {
+    builtin_serde_wr_raw_i64 => builtin_serde_wr_i64;
+    builtin_serde_wr_raw_u64 => builtin_serde_wr_u64;
+    builtin_serde_wr_raw_f64 => builtin_serde_wr_f64;
+    builtin_serde_wr_raw_f64_tree => builtin_serde_wr_f64_tree;
+    builtin_serde_wr_raw_f32 => builtin_serde_wr_f32;
+    builtin_serde_wr_raw_f32_tree => builtin_serde_wr_f32_tree;
+    builtin_serde_wr_raw_bool => builtin_serde_wr_bool;
+    builtin_serde_wr_raw_char => builtin_serde_wr_char;
+    builtin_serde_wr_raw_str => builtin_serde_wr_str;
+}
+
 fn builtin_serde_wr_text(args: &[Value]) -> RuntimeResult<Value> {
     let text = serde_text(args, 1);
     with_writer(args, |out| out.extend_from_slice(text.as_bytes()));
@@ -687,6 +712,15 @@ const SERDE_BUILTINS: &[(&str, SerdeBuiltin)] = &[
     ("__gos_serde_wr_raw", builtin_serde_wr_raw),
     ("__gos_serde_wr_sep", builtin_serde_wr_sep),
     ("__gos_serde_wr_str", builtin_serde_wr_str),
+    ("__gos_serde_wr_raw_i64", builtin_serde_wr_raw_i64),
+    ("__gos_serde_wr_raw_u64", builtin_serde_wr_raw_u64),
+    ("__gos_serde_wr_raw_f64", builtin_serde_wr_raw_f64),
+    ("__gos_serde_wr_raw_f64_tree", builtin_serde_wr_raw_f64_tree),
+    ("__gos_serde_wr_raw_f32", builtin_serde_wr_raw_f32),
+    ("__gos_serde_wr_raw_f32_tree", builtin_serde_wr_raw_f32_tree),
+    ("__gos_serde_wr_raw_bool", builtin_serde_wr_raw_bool),
+    ("__gos_serde_wr_raw_char", builtin_serde_wr_raw_char),
+    ("__gos_serde_wr_raw_str", builtin_serde_wr_raw_str),
     ("__gos_serde_wr_text", builtin_serde_wr_text),
     ("__gos_serde_wr_u128", builtin_serde_wr_u128),
     ("__gos_serde_wr_u64", builtin_serde_wr_u64),

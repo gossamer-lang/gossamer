@@ -10,8 +10,9 @@
 //! of releases and not with the number of calls.
 //!
 //! Releases tolerate a null value, and every local a release names is nulled
-//! at entry or assigned before its first release, so a set never names a
-//! value the frame does not hold.
+//! at entry or assigned before its first release. A set names only the
+//! releases whose place may hold a value at that point, so a value another
+//! branch makes is not part of the set until a path to the point makes it.
 
 use std::collections::HashSet;
 
@@ -31,6 +32,7 @@ pub const UNWIND_RELEASES_NAME: &str = "__gos_unwind_releases";
 
 /// One release the body's normal code makes: the place it gives back and the
 /// call that does it.
+#[derive(Clone)]
 struct Release {
     place: Place,
     rvalue: Rvalue,
@@ -58,6 +60,11 @@ impl Set {
             *word = merged;
         }
         changed
+    }
+    fn intersect_with(&mut self, other: &Self) {
+        for (word, kept) in self.0.iter_mut().zip(&other.0) {
+            *word &= kept;
+        }
     }
     fn members(&self) -> impl Iterator<Item = usize> + '_ {
         self.0.iter().enumerate().flat_map(|(w, word)| {
@@ -203,6 +210,100 @@ impl Analysis<'_> {
             self.kill(set, destination);
         }
     }
+
+    /// The releases whose place may hold a value after `stmt`, given those
+    /// before it. A write of the whole place replaces what it held, and holds
+    /// a value unless it writes the constant zero; a write of a part of it
+    /// gives it one.
+    fn hold_stmt(&self, held: &mut Set, stmt: &Statement) {
+        let zero = matches!(
+            &stmt.kind,
+            StatementKind::Assign {
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::Int(0))),
+                ..
+            }
+        );
+        for written in written_places(stmt) {
+            for (i, release) in self.releases.iter().enumerate() {
+                if replaces(written, &release.place) {
+                    held.remove(i);
+                    if !zero {
+                        held.insert(i);
+                    }
+                } else if written.local == release.place.local
+                    && written.projection.starts_with(&release.place.projection)
+                {
+                    held.insert(i);
+                }
+            }
+        }
+    }
+
+    /// The releases whose place may hold a value after `terminator`.
+    fn hold_terminator(&self, held: &mut Set, terminator: &Terminator) {
+        if let Terminator::Call { destination, .. } = terminator {
+            for (i, release) in self.releases.iter().enumerate() {
+                if release.place.local == destination.local {
+                    held.insert(i);
+                }
+            }
+        }
+    }
+
+    /// The releases whose place may hold a value on entry to each block, to a
+    /// fixed point. A parameter holds its value from entry, and so does a
+    /// local whose address the body takes, which a callee may write.
+    fn held_sets(&self, body: &Body) -> Vec<Set> {
+        let mut at_entry = Set::empty(self.releases.len());
+        let borrowed = borrowed_locals(body, self.pad_code);
+        for (i, release) in self.releases.iter().enumerate() {
+            let local = release.place.local;
+            if (1..=body.arity).contains(&local.0) || borrowed.contains(&local) {
+                at_entry.insert(i);
+            }
+        }
+        let mut held = vec![Set::empty(self.releases.len()); body.blocks.len()];
+        let Some(first) = held.first_mut() else {
+            return held;
+        };
+        *first = at_entry;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (bi, block) in body.blocks.iter().enumerate() {
+                if self.pad_code.contains(&block.id) {
+                    continue;
+                }
+                let mut set = held[bi].clone();
+                for stmt in &block.stmts {
+                    self.hold_stmt(&mut set, stmt);
+                }
+                self.hold_terminator(&mut set, &block.terminator);
+                for succ in successors(&block.terminator) {
+                    if !self.pad_code.contains(&succ) {
+                        changed |= held[succ.as_u32() as usize].union_with(&set);
+                    }
+                }
+            }
+        }
+        held
+    }
+}
+
+/// The locals whose address the body's own code takes.
+fn borrowed_locals(body: &Body, pad_code: &HashSet<BlockId>) -> HashSet<Local> {
+    body.blocks
+        .iter()
+        .filter(|block| !pad_code.contains(&block.id))
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| match &stmt.kind {
+            StatementKind::Assign {
+                rvalue: Rvalue::Ref { place, .. },
+                ..
+            } => Some(place.local),
+            _ => None,
+        })
+        .collect()
 }
 
 /// `local = value`, a statement the pass adds.
@@ -250,6 +351,8 @@ struct Plan {
     marks: Vec<(usize, usize, usize, u64)>,
     /// Whether any point leaves anything to release.
     any: bool,
+    /// Per release, at how many faulting points it is pending.
+    pending_at: Vec<usize>,
 }
 
 impl Analysis<'_> {
@@ -307,10 +410,11 @@ impl Analysis<'_> {
 
     /// The bitmask writes before each faulting point: every word at the first
     /// such point of a block, then each word that changes.
-    fn plan(&self, body: &Body, entry: &[Set]) -> Plan {
+    fn plan(&self, body: &Body, entry: &[Set], held: &[Set]) -> Plan {
         let mut plan = Plan {
             marks: Vec::new(),
             any: false,
+            pending_at: vec![0; self.releases.len()],
         };
         let words = self.releases.len().div_ceil(64);
         for (bi, block) in body.blocks.iter().enumerate() {
@@ -326,8 +430,15 @@ impl Analysis<'_> {
                 before[si].clone_from(&set);
             }
             let mut current: Option<Vec<u64>> = None;
-            let mut mark = |si: usize, set: &Set, plan: &mut Plan| {
-                let now = self.canonical(set.clone()).0;
+            let mut holding = held[bi].clone();
+            let mut mark = |si: usize, set: &Set, holding: &Set, plan: &mut Plan| {
+                let mut pending = set.clone();
+                pending.intersect_with(holding);
+                let canonical = self.canonical(pending);
+                for i in canonical.members() {
+                    plan.pending_at[i] += 1;
+                }
+                let now = canonical.0;
                 plan.any |= now.iter().any(|w| *w != 0);
                 for w in 0..words {
                     if current.as_ref().is_none_or(|known| known[w] != now[w]) {
@@ -338,14 +449,15 @@ impl Analysis<'_> {
             };
             for (si, stmt) in block.stmts.iter().enumerate() {
                 if may_fault(stmt) {
-                    mark(si, &before[si], &mut plan);
+                    mark(si, &before[si], &holding, &mut plan);
                 }
+                self.hold_stmt(&mut holding, stmt);
             }
             if matches!(
                 block.terminator,
                 Terminator::Call { .. } | Terminator::Assert { .. } | Terminator::Panic { .. }
             ) {
-                mark(block.stmts.len(), &before_term, &mut plan);
+                mark(block.stmts.len(), &before_term, &holding, &mut plan);
             }
         }
         plan
@@ -452,16 +564,41 @@ pub fn add_unwind_releases(body: &mut Body, tcx: &TyCtxt) {
     if releases.is_empty() {
         return;
     }
+    let first = Analysis {
+        releases: &releases,
+        made,
+        pad_code: &pad_code,
+    };
+    let plan = first.plan(body, &first.entry_sets(body), &first.held_sets(body));
+    if !plan.any {
+        return;
+    }
+    // The chain gives back the values pending at the fewest points first.
+    // Scopes nest, so a value pending at more points is held over the shorter
+    // lives of the ones before it, and the chains the backends copy for each
+    // call end alike: they share those ends instead of copying them per call.
+    let mut order: Vec<usize> = (0..releases.len()).collect();
+    order.sort_by_key(|&i| plan.pending_at[i]);
+    let mut renumbered = vec![0; releases.len()];
+    for (new, &old) in order.iter().enumerate() {
+        renumbered[old] = new;
+    }
+    let Analysis { made, .. } = first;
+    let made: Vec<Vec<Option<usize>>> = made
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|r| r.map(|old| renumbered[old]))
+                .collect()
+        })
+        .collect();
+    let releases: Vec<Release> = order.iter().map(|&old| releases[old].clone()).collect();
     let analysis = Analysis {
         releases: &releases,
         made,
         pad_code: &pad_code,
     };
-    let entry = analysis.entry_sets(body);
-    let plan = analysis.plan(body, &entry);
-    if !plan.any {
-        return;
-    }
+    let plan = analysis.plan(body, &analysis.entry_sets(body), &analysis.held_sets(body));
     let masks: Vec<Local> = (0..releases.len().div_ceil(64))
         .map(|w| push_local(body, i64_ty, &format!("{UNWIND_RELEASES_NAME}_{w}")))
         .collect();

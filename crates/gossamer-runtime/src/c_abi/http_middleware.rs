@@ -786,7 +786,7 @@ fn shed_response(parts: &ResponseParts) -> i128 {
 fn shed_response_handle(parts: &ResponseParts) -> *mut GosHttpResponse {
     crate::c_abi::http_client::response_handle(GosHttpResponse {
         status: parts.status,
-        body: SyncRawPtr::new(crate::c_abi::http_client::body_text(&parts.body)),
+        body: crate::c_abi::http_client::ResponseText::pending(),
         headers: parts.headers.clone(),
         body_bytes: Some(parts.body.clone()),
         content_type: "text/plain; charset=utf-8".into(),
@@ -968,12 +968,7 @@ pub unsafe extern "C-unwind" fn gos_rt_middleware_serve(
         // A transform that changes the body gives it a new vector; one that
         // leaves it alone leaves the response's body as it was.
         if (parts.body.as_ptr(), parts.body.len()) != given {
-            let replaced = std::mem::replace(
-                &mut response.body,
-                SyncRawPtr::new(crate::c_abi::http_client::body_text(&parts.body)),
-            );
-            // SAFETY: `replaced` is null or the body string the response owned.
-            unsafe { crate::c_abi::string::gos_rt_str_free(replaced.as_ptr()) };
+            response.body = crate::c_abi::http_client::ResponseText::pending();
             response.body_bytes = Some(parts.body);
         } else if had_bytes {
             response.body_bytes = Some(parts.body);

@@ -26,6 +26,8 @@ mod bench {
         pub label: String = "sieve"
         pub seen: Vec<i64> = #[]
     }
+
+    pub type Small = Sieve
 }
 
 struct Options {
@@ -43,6 +45,11 @@ struct Wrapper<T> {
     items: Vec<T> = #[]
     count: i64 = 0
 }
+
+// A literal through a type alias takes the defaults of the type it names.
+type Opts = Options
+type Wide = Opts
+type Words = Wrapper<String>
 
 struct Point {
     x: f64
@@ -93,6 +100,12 @@ fn main() {
     let q = json::decode::<Point>("{\"x\": 1.0, \"y\": 9.0, \"note\": \"set\"}").unwrap()
     println(f"{p.x} {p.y} {p.note} {q.x} {q.y} {q.note}")
     println(f"{a}")
+
+    let via_alias = Opts { verbose: true }
+    let via_chain = Wide {}
+    let words = Words { count: 2 }
+    let small = bench::Small { limit: 3 }
+    println(f"{via_alias.width} {via_alias.verbose} {via_chain.tags} {words.items} {words.count} {small.label} {small.result}")
 
     let fixed = Window { cells: [0; 3] }
     let built = window_of([1, 2, 3, 4, 5])

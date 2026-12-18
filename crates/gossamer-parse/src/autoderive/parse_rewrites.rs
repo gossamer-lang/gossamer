@@ -1511,7 +1511,11 @@ pub fn rewrite_duplicate_keys_args(sf: &mut SourceFile) {
             let ExprKind::Path(path) = &mut callee.kind else {
                 return;
             };
-            let names: Vec<&str> = path.segments.iter().map(|s| s.name.name.as_str()).collect();
+            let names: Vec<&str> = path
+                .segments
+                .iter()
+                .map(|s| crate::autoderive::std_module_head(&s.name.name))
+                .collect();
             let (module, op) = match names.as_slice() {
                 [.., module @ ("json" | "yaml"), op] => (Some(*module), *op),
                 [op @ ("from_json" | "from_yaml")] => (None, *op),

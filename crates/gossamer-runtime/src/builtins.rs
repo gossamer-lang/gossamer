@@ -474,7 +474,9 @@ fn may_sit_on_a_tie(value: f64, digits: &[u8], point: i32) -> bool {
 fn plain_shortest_len(value: f64, text: &[u8]) -> Option<(usize, bool)> {
     let dot = text.iter().position(|&b| b == b'.')?;
     let fraction = &text[dot + 1..];
-    if fraction.contains(&b'e') {
+    // The shortest formatter ends an exponent layout with it, and the longest
+    // exponent it writes is `e-308`, so only those last bytes can hold one.
+    if fraction[fraction.len().saturating_sub(5)..].contains(&b'e') {
         return None;
     }
     if fraction == b"0" {

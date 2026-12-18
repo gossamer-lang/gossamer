@@ -30,8 +30,14 @@ pub(crate) fn send_mark_shared_call(
     if let TyKind::Adt { def, substs } = tcx.kind_of(cur).clone()
         && is_carrier_def(def)
     {
-        let kind = carrier_payload_kind(tcx, &substs.types(), 0)?;
-        let entries = [(kind << gossamer_abi::rc::RC_CHILD_KIND_SHIFT) | 1];
+        let kinds = carrier_payload_kinds(tcx, &substs.types(), 0);
+        if kinds.is_empty() {
+            return None;
+        }
+        let entries: Vec<i64> = kinds
+            .iter()
+            .map(|kind| (kind << gossamer_abi::rc::RC_CHILD_KIND_SHIFT) | 1)
+            .collect();
         let symbol = format!("gos_rc_meta_sendmark_{}", cur.as_u32());
         if tcx.rc_meta(&symbol).is_none() {
             let mut blob = vec![gossamer_abi::rc::RC_KIND_STRUCT, 1, 0, entries.len() as i64];
@@ -90,15 +96,19 @@ fn lends_table_values(name: &str) -> bool {
     )
 }
 
-/// The child kind of the payload word of a carrier whose payload types are
-/// `payloads`, or `None` when that word never holds a counted value. Every
-/// payload that is not `()` must hold the same kind, since one word carries
-/// either side. A payload wider than a word travels as a counted copy.
-fn carrier_payload_kind(
+/// The child kinds of the payload word of a carrier whose payload types are
+/// `payloads`, one per arm `i` (discriminant `i`); empty when that word never
+/// holds a counted value. When every arm that is not `()` holds the same kind,
+/// the word is that kind on each of them and one ungated kind says so.
+/// Otherwise an arm with no count holds a scalar the walk must not read as a
+/// pointer (`Ok(3)` beside `Err(Bad { .. })`), so each counted arm is named by
+/// a kind gated on its discriminant. A payload wider than a word travels as a
+/// counted copy.
+fn carrier_payload_kinds(
     tcx: &gossamer_types::TyCtxt,
     payloads: &[gossamer_types::Ty],
     depth: u32,
-) -> Option<i64> {
+) -> Vec<i64> {
     use gossamer_abi::rc::{RC_CHILD_MAP, RC_CHILD_RC, RC_CHILD_SET, RC_CHILD_VEC, RC_CHILD_WEAK};
     use gossamer_types::TyKind;
     let kind_of = |t: gossamer_types::Ty| -> Option<i64> {
@@ -127,12 +137,22 @@ fn carrier_payload_kind(
             _ => None,
         }
     };
-    let mut kinds = payloads
+    let arms: Vec<(i64, Option<i64>)> = payloads
         .iter()
-        .filter(|t| !matches!(tcx.kind_of(**t), TyKind::Unit))
-        .map(|t| kind_of(*t));
-    let first = kinds.next()??;
-    kinds.all(|kind| kind == Some(first)).then_some(first)
+        .enumerate()
+        .filter(|(_, t)| !matches!(tcx.kind_of(**t), TyKind::Unit))
+        .map(|(arm, t)| (arm as i64, kind_of(*t)))
+        .collect();
+    match arms.first() {
+        None => Vec::new(),
+        Some((_, Some(first))) if arms.iter().all(|(_, kind)| *kind == Some(*first)) => {
+            vec![*first]
+        }
+        Some(_) => arms
+            .iter()
+            .filter_map(|(arm, kind)| gossamer_abi::rc::rc_child_gated_heap_kind(*arm, (*kind)?))
+            .collect(),
+    }
 }
 
 /// Child-word entries naming every counted word of the by-value aggregate `ty`
@@ -195,7 +215,7 @@ pub(super) fn send_layout_entries(
             // discriminant; a `None` payload word is zero, which the walk
             // skips, and a scalar payload is never a counted kind.
             TyKind::Adt { def, substs } if is_carrier_def(def) => {
-                if let Some(kind) = carrier_payload_kind(tcx, &substs.types(), depth) {
+                for kind in carrier_payload_kinds(tcx, &substs.types(), depth) {
                     out.push(entry(kind, word + 1));
                 }
             }

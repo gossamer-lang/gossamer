@@ -862,7 +862,11 @@ fn is_foreign_pointer_path(path: &gossamer_ast::TypePath) -> bool {
 /// Whether `path` spells `json::Value`, which compares by the document it
 /// holds on every tier.
 fn is_json_value_path(path: &gossamer_ast::TypePath) -> bool {
-    let names: Vec<&str> = path.segments.iter().map(|segment| segment.name.name.as_str()).collect();
+    let names: Vec<&str> = path
+        .segments
+        .iter()
+        .map(|segment| crate::autoderive::std_module_head(&segment.name.name))
+        .collect();
     names.ends_with(&["json", "Value"])
 }
 
