@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.93.6 - Native builds of long functions
+
+- Fixed: an `if let` chain with an `else` (an `else if` ladder of them included) copied its `else` once for every condition that could fail, so a long ladder compiled to many times its size and `gos build` could exceed the `llc` time limit; the `else` is now written once.
+- Fixed: a native build crashed (or hung at exit) when an `Option` or `Result` was built from a `json::Value` read out of a `Vec` (`Some(xs[0])`); the carrier now holds a handle of its own.
+- Fixed: a function with thousands of calls that can fail (`?`) built a cleanup path so large that `llc` exceeded its time limit; past a size limit the cleanup reads the function's values from memory instead.
+
 ## 0.93.5 - Same-named types across modules, standard module aliases, and trait defaults
 
 - A type from a standard module imported under another name (`use std::time as t`, then `d: t::Duration`; also `errs::Error`, `j::Value`, `bg::Int`, `h::Response`) is the standard type, so its methods run on every tier instead of failing with `name is not bound`.

@@ -387,14 +387,22 @@ thread_local! {
 struct LocalWoken {
     /// The index of the worker running on this thread, while it is live.
     index: Option<usize>,
+    /// The scheduler that worker belongs to: indices repeat across the
+    /// schedulers one process may run.
+    scheduler: *const Shared,
     tasks: Vec<SendTask>,
 }
 
 impl LocalWoken {
-    /// Keeps `entry`'s task when this thread is the live worker it is pinned
-    /// to, answering it back otherwise.
-    fn offer(&mut self, home: usize, entry: ParkedEntry) -> Result<(), ParkedEntry> {
-        if self.index == Some(home) {
+    /// Keeps `entry`'s task when this thread is the live worker of `scheduler`
+    /// it is pinned to, answering it back otherwise.
+    fn offer(
+        &mut self,
+        scheduler: *const Shared,
+        home: usize,
+        entry: ParkedEntry,
+    ) -> Result<(), ParkedEntry> {
+        if self.index == Some(home) && std::ptr::eq(self.scheduler, scheduler) {
             self.tasks.push(entry.task);
             Ok(())
         } else {
@@ -405,7 +413,11 @@ impl LocalWoken {
 
 thread_local! {
     static LOCAL_WOKEN: std::cell::RefCell<LocalWoken> = const {
-        std::cell::RefCell::new(LocalWoken { index: None, tasks: Vec::new() })
+        std::cell::RefCell::new(LocalWoken {
+            index: None,
+            scheduler: std::ptr::null(),
+            tasks: Vec::new(),
+        })
     };
 }
 
@@ -1120,7 +1132,8 @@ impl MultiScheduler {
         // own poller read, a send from a goroutine beside it), the goroutine
         // joins that worker's queue directly: the worker is running, so it
         // needs no wake, and no other thread touches the list.
-        let entry = match LOCAL_WOKEN.with_borrow_mut(|local| local.offer(home, entry)) {
+        let scheduler = Arc::as_ptr(&self.inner);
+        let entry = match LOCAL_WOKEN.with_borrow_mut(|local| local.offer(scheduler, home, entry)) {
             Ok(()) => {
                 self.inner.note_queued(home, woken_elsewhere);
                 self.inner
@@ -1501,7 +1514,10 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
     // same peer first, which would imbalance work.
     let mut steal_cursor = index.wrapping_add(1);
     CURRENT_SLOT.with(|current| *current.borrow_mut() = Some(Arc::clone(&slot)));
-    LOCAL_WOKEN.with_borrow_mut(|local| local.index = Some(index));
+    LOCAL_WOKEN.with_borrow_mut(|local| {
+        local.index = Some(index);
+        local.scheduler = Arc::as_ptr(&shared);
+    });
     let _exit_guard = WorkerExitGuard;
     ON_WORKER.with(|on| on.set(true));
     slot.last_yield_micros

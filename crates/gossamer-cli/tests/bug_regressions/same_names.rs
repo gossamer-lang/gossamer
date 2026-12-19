@@ -264,3 +264,24 @@ fn main() {
 }
 "#, "a file\n");
 }
+
+#[test]
+fn a_json_value_read_from_a_vec_into_an_option_has_a_handle_of_its_own() {
+    assert_every_tier_prints("json_elem_in_option", r#"use std::encoding::json
+
+fn first() -> Option<json::Value> {
+    let xs: Vec<json::Value> = #[json::parse("{\"a\":1}").expect("j")]
+    return Some(xs[0])
+}
+
+fn main() {
+    let v = first().expect("v")
+    println("{}", json::as_i64(json::get(v, "a").expect("a")).expect("n"))
+    println(f"{first().is_some()}")
+    let xs: Vec<json::Value> = #[json::parse("[2]").expect("j")]
+    let o = Some(xs[0])
+    let r: Result<json::Value, String> = Ok(xs[0])
+    println(f"{o.is_some()} {r.is_ok()} {xs.len()}")
+}
+"#, "1\ntrue\ntrue true 1\n");
+}

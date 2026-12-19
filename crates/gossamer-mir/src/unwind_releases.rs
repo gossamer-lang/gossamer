@@ -408,8 +408,10 @@ impl Analysis<'_> {
         set
     }
 
-    /// The bitmask writes before each faulting point: every word at the first
-    /// such point of a block, then each word that changes.
+    /// The bitmask writes before each faulting point: each word whose value
+    /// differs from the one it already holds there. A block starts from the
+    /// values every path into it leaves, so a straight run of blocks holding
+    /// the same values writes them once.
     fn plan(&self, body: &Body, entry: &[Set], held: &[Set]) -> Plan {
         let mut plan = Plan {
             marks: Vec::new(),
@@ -417,6 +419,8 @@ impl Analysis<'_> {
             pending_at: vec![0; self.releases.len()],
         };
         let words = self.releases.len().div_ceil(64);
+        // The mask values each block's faulting points need, in order.
+        let mut points: Vec<Vec<(usize, Vec<u64>)>> = vec![Vec::new(); body.blocks.len()];
         for (bi, block) in body.blocks.iter().enumerate() {
             if self.pad_code.contains(&block.id) {
                 continue;
@@ -429,7 +433,6 @@ impl Analysis<'_> {
                 self.step_stmt(&mut set, bi, si, stmt);
                 before[si].clone_from(&set);
             }
-            let mut current: Option<Vec<u64>> = None;
             let mut holding = held[bi].clone();
             let mut mark = |si: usize, set: &Set, holding: &Set, plan: &mut Plan| {
                 let mut pending = set.clone();
@@ -438,14 +441,8 @@ impl Analysis<'_> {
                 for i in canonical.members() {
                     plan.pending_at[i] += 1;
                 }
-                let now = canonical.0;
-                plan.any |= now.iter().any(|w| *w != 0);
-                for w in 0..words {
-                    if current.as_ref().is_none_or(|known| known[w] != now[w]) {
-                        plan.marks.push((bi, si, w, now[w]));
-                    }
-                }
-                current = Some(now);
+                plan.any |= canonical.0.iter().any(|w| *w != 0);
+                points[bi].push((si, canonical.0));
             };
             for (si, stmt) in block.stmts.iter().enumerate() {
                 if may_fault(stmt) {
@@ -460,7 +457,70 @@ impl Analysis<'_> {
                 mark(block.stmts.len(), &before_term, &holding, &mut plan);
             }
         }
+        let held_on_entry = self.mask_values_on_entry(body, &points, words);
+        for (bi, block_points) in points.iter().enumerate() {
+            let mut current = held_on_entry[bi].clone();
+            for (si, now) in block_points {
+                for w in 0..words {
+                    if current[w] != Some(now[w]) {
+                        plan.marks.push((bi, *si, w, now[w]));
+                        current[w] = Some(now[w]);
+                    }
+                }
+            }
+        }
         plan
+    }
+
+    /// The value each mask word holds on entry to each block outside the pads,
+    /// where every path into the block leaves the same one. A block leaves the
+    /// values of its last faulting point, or those it was entered with when it
+    /// has none; the body's entry starts with none known.
+    fn mask_values_on_entry(
+        &self,
+        body: &Body,
+        points: &[Vec<(usize, Vec<u64>)>],
+        words: usize,
+    ) -> Vec<Vec<Option<u64>>> {
+        let unknown = vec![None; words];
+        let mut on_entry: Vec<Option<Vec<Option<u64>>>> = vec![None; body.blocks.len()];
+        if body.blocks.is_empty() {
+            return Vec::new();
+        }
+        on_entry[0] = Some(unknown.clone());
+        let mut pending = vec![0usize];
+        while let Some(bi) = pending.pop() {
+            let block = &body.blocks[bi];
+            if self.pad_code.contains(&block.id) {
+                continue;
+            }
+            let leaves = match points[bi].last() {
+                Some((_, now)) => now.iter().map(|w| Some(*w)).collect(),
+                None => on_entry[bi].clone().unwrap_or_else(|| unknown.clone()),
+            };
+            for succ in successors(&block.terminator) {
+                if self.pad_code.contains(&succ) {
+                    continue;
+                }
+                let si = succ.as_u32() as usize;
+                let merged: Vec<Option<u64>> = match &on_entry[si] {
+                    None => leaves.clone(),
+                    Some(known) => known
+                        .iter()
+                        .zip(&leaves)
+                        .map(|(a, b)| if a == b { *a } else { None })
+                        .collect(),
+                };
+                if on_entry[si].as_ref() != Some(&merged) {
+                    on_entry[si] = Some(merged);
+                    pending.push(si);
+                }
+            }
+        }
+        on_entry
+            .into_iter()
+            .map(|state| state.unwrap_or_else(|| unknown.clone()))
+            .collect()
     }
 }
 

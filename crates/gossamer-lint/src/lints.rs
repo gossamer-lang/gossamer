@@ -1716,16 +1716,36 @@ fn as_block_ref(expr: &Expr) -> Option<&Block> {
     }
 }
 
+/// Whether `arms` are those of a let-chain's shared-`else` dispatch:
+/// `Some(value) => value` and then `None => <the written else>`.
+fn is_chain_dispatch(arms: &[gossamer_ast::MatchArm]) -> bool {
+    let [some, _none] = arms else {
+        return false;
+    };
+    let PatternKind::TupleStruct { elems, .. } = &some.pattern.kind else {
+        return false;
+    };
+    matches!(
+        elems.as_slice(),
+        [gossamer_ast::Pattern { kind: PatternKind::Ident { name, .. }, .. }]
+            if name.name == gossamer_parse::CHAIN_VALUE
+    )
+}
+
 fn lint_empty_else(sf: &SourceFile) -> Vec<Finding> {
     let mut out = Vec::new();
     each_fn_body(sf, |body| {
         walk_expr(body, &mut |expr| {
-            let ExprKind::If {
-                else_branch: Some(else_branch),
-                ..
-            } = &expr.kind
-            else {
-                return;
+            let else_branch = match &expr.kind {
+                ExprKind::If {
+                    else_branch: Some(else_branch),
+                    ..
+                } => else_branch,
+                // A let-chain that can fail at more than one clause runs its
+                // written `else` once, from the `None` arm of the match its
+                // clauses answer into.
+                ExprKind::Match { arms, .. } if is_chain_dispatch(arms) => &arms[1].body,
+                _ => return,
             };
             // A let-chain's failure edges carry a synthesized `else` when
             // none was written, so only a spelled one is the user's.

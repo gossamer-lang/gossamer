@@ -878,6 +878,7 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
         own_array_element_stores(body, tcx);
         retain_borrowed_fallback_payloads(body, tcx);
         insert_aggr_copy_drops(body, tcx);
+        clone_lent_json_payloads(body, tcx);
         insert_json_frees(body, tcx, &json_borrowing_fns);
     });
     for body in rest.iter_mut() {
