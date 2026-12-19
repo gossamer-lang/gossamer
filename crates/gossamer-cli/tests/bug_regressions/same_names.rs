@@ -256,7 +256,10 @@ impl Named for files::File {
 fn show<T: Named>(x: T) -> String { x.label() }
 
 fn main() {
-    let f = files::File::open("/etc/hostname").unwrap()
+    let dir = files::TempDir::new("impl-alias").unwrap()
+    let path = dir.join("note.txt")
+    files::write(path, "x".bytes()).unwrap()
+    let f = files::File::open(path).unwrap()
     println(f"{show(f)}")
 }
 "#, "a file\n");
