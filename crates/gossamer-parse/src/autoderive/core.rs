@@ -366,7 +366,9 @@ impl FieldKind {
 /// The standard module a path head names: the reserved name the generated
 /// helpers reach it by (`__gos_std_json`) is that module (`json`).
 pub(crate) fn std_module_head(head: &str) -> &str {
-    head.strip_prefix("__gos_std_").unwrap_or(head)
+    head
+        .strip_prefix(RESERVED_STD_PREFIX)
+        .unwrap_or(head)
 }
 
 /// Mangled name of the synthesized serializer free function for a

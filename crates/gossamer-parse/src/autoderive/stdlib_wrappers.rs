@@ -293,54 +293,26 @@ fn synthesize_stdlib_wrappers(source: &str, parsed: Option<&SourceFile>) -> Stri
     if wants_time {
         stdlib_wrappers.push_str(TIME_TIME_WRAPPERS);
     }
-    let taken: Vec<&str> = WRAPPER_MODULES
-        .iter()
-        .filter(|(binding, module)| {
-            parsed.is_some_and(|sf| program_binds_otherwise(sf, binding, module))
-        })
-        .map(|(binding, _)| *binding)
-        .collect();
-    reserve_std_module_heads(&stdlib_wrappers, &taken)
-}
-
-/// Whether `parsed` binds `name` at its root to something other than the
-/// standard module `module`: an import of another path (`use
-/// wings::urls::path`) or an item of its own.
-fn program_binds_otherwise(parsed: &SourceFile, name: &str, module: &str) -> bool {
-    use gossamer_ast::UseTarget;
-    let imports_std = parsed
-        .uses
-        .iter()
-        .filter(|decl| decl.module.is_empty())
-        .any(|decl| {
-            let UseTarget::Module(path) = &decl.target else {
-                return false;
-            };
-            let base: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
-            if let Some(entries) = &decl.list {
-                entries.iter().any(|entry| {
-                    let bound = entry.alias.as_ref().unwrap_or(&entry.name).name.as_str();
-                    let mut full = base.clone();
-                    full.extend(entry.prefix.iter().map(|s| s.name.as_str()));
-                    full.push(entry.name.name.as_str());
-                    bound == name && full.join("::") == module
-                })
-            } else {
-                let bound = decl
-                    .alias
-                    .as_ref()
-                    .map(|a| a.name.as_str())
-                    .or(base.last().copied());
-                bound == Some(name) && base.join("::") == module
-            }
-        });
-    program_binds(parsed, name) && !imports_std
+    // The wrapper sources reach every standard module through its reserved
+    // name, which no program, module, or package can declare or import, so no
+    // binding of the short name anywhere in the unit can capture them.
+    let every: Vec<&str> = WRAPPER_MODULES.iter().map(|(binding, _)| *binding).collect();
+    reserve_std_module_heads(&stdlib_wrappers, &every)
 }
 
 /// The name the wrapper sources reach the standard module `binding` stands
 /// for through, one no program can declare or import.
 fn reserved_std_head(binding: &str) -> String {
-    format!("__gos_std_{binding}")
+    format!("{RESERVED_STD_PREFIX}{binding}")
+}
+
+/// What a reserved name is the module's usual name prefixed with.
+pub(crate) const RESERVED_STD_PREFIX: &str = "__gos_std_";
+
+/// `text` from a wrapper source with each standard module spelled by the
+/// name a program writes it with (`errors::Error`), as a reader is shown it.
+pub(crate) fn public_std_spelling(text: &str) -> String {
+    text.replace(RESERVED_STD_PREFIX, "")
 }
 
 /// `text`, a wrapper source, with each standard module in `taken` that it

@@ -66,6 +66,13 @@ impl Lowerer<'_> {
         {
             name = std_name.to_string();
         }
+        // The literal's fields follow the declaration of the struct it builds,
+        // found by identity; a bare name reaches one only no other module shares.
+        let layout_key = if self.struct_fields.contains_key(&name) {
+            name.clone()
+        } else {
+            declared_name
+        };
         let error_ty = self.error_ty();
         let string_ty = self.error_ty();
         let mut args = Vec::with_capacity(1 + fields.len() * 2 + 2);
@@ -75,8 +82,8 @@ impl Lowerer<'_> {
             ty: string_ty,
             kind: HirExprKind::Literal(HirLiteral::String(name)),
         });
-        let field_names = self.resolve_struct_literal_field_names(&declared_name, fields);
-        let field_order = self.struct_literal_field_order(&declared_name, fields, &field_names);
+        let field_names = self.resolve_struct_literal_field_names(&layout_key, fields);
+        let field_order = self.struct_literal_field_order(&layout_key, fields, &field_names);
         for idx in field_order {
             let field = &fields[idx];
             args.push(HirExpr {

@@ -172,11 +172,29 @@ impl TypeChecker<'_> {
         Some(self.subst_params_in_ty(body, &vars))
     }
 
+    pub(super) fn type_from_ast_path(&mut self, node: NodeId, span: Span, path: &TypePath) -> Ty {
+        // A standard module imported under another name (`use std::time as
+        // t`) names its types by the module's own path, the spelling every
+        // standard type is keyed by: `t::Duration` is `time::Duration`.
+        if path.segments.len() > 1
+            && let Some(module) = self.std_module_alias(&path.segments[0].name.name)
+        {
+            let mut segments: Vec<gossamer_ast::TypePathSegment> = module
+                .split("::")
+                .map(gossamer_ast::TypePathSegment::new)
+                .collect();
+            segments.extend(path.segments[1..].iter().cloned());
+            return self.type_from_std_spelling(node, span, &TypePath { segments });
+        }
+        self.type_from_std_spelling(node, span, path)
+    }
+
+    /// The type `path` names, with any standard module written by its own path.
     #[allow(
         clippy::too_many_lines,
         reason = "one arm per built-in type constructor; splitting hides the dispatch table"
     )]
-    pub(super) fn type_from_ast_path(&mut self, node: NodeId, span: Span, path: &TypePath) -> Ty {
+    fn type_from_std_spelling(&mut self, node: NodeId, span: Span, path: &TypePath) -> Ty {
         let head_name = path
             .segments
             .first()
@@ -197,7 +215,7 @@ impl TypeChecker<'_> {
         // `use std::time::Duration` then `d: Duration` is `time::Duration`,
         // and `use std::sync::Map` then `m: Map` is the concurrent map.
         if let Some(expanded) = self.imported_std_type_path(node, path) {
-            return self.type_from_ast_path(node, span, &expanded);
+            return self.type_from_std_spelling(node, span, &expanded);
         }
         if path.segments.len() >= 2
             && let Some(projected) = self.resolve_assoc_type_projection(path, span)
@@ -335,8 +353,7 @@ impl TypeChecker<'_> {
         // A standard handle written under its module (`sync::Map`) is that
         // handle, ahead of a built-in that shares its last segment.
         if path.segments.len() > 1 {
-            let respelled = self.std_alias_respelled(path);
-            let written: Vec<&str> = respelled.iter().map(String::as_str).collect();
+            let written: Vec<&str> = path.segments.iter().map(|s| s.name.name.as_str()).collect();
             if let Some((offset, name)) = stdlib_handle_by_path(&written)
                 && name.split("::").next() == written.iter().rev().nth(1).copied()
             {
@@ -721,8 +738,7 @@ impl TypeChecker<'_> {
         }
         // Every other opaque runtime handle, named where no constructor
         // types the slot: a parameter, a field, a return type.
-        let respelled = self.std_alias_respelled(path);
-        let handle_path: Vec<&str> = respelled.iter().map(String::as_str).collect();
+        let handle_path: Vec<&str> = path.segments.iter().map(|s| s.name.name.as_str()).collect();
         if let Some((offset, name)) = stdlib_handle_by_path(&handle_path) {
             return self.handle_annotation_ty(offset, name, path);
         }
@@ -781,26 +797,16 @@ impl TypeChecker<'_> {
         })
     }
 
-    /// The segments of `path` with a head that names a standard module under
-    /// another name (`files` after `use std::fs as files`) spelled as that
-    /// module, the spelling the standard types are keyed by: `files::File`
-    /// is `fs::File`.
-    fn std_alias_respelled(&self, path: &TypePath) -> Vec<String> {
-        let mut segments: Vec<String> = path
-            .segments
+    /// The standard module `head` names when a `use` in the current module
+    /// imported it under another name (`files` after `use std::fs as files`).
+    fn std_module_alias(&self, head: &str) -> Option<&'static str> {
+        let module = self
+            .resolutions
+            .module_alias_in(&self.current_module, head)?;
+        let std_path = gossamer_resolve::STDLIB_MODULE_PATHS
             .iter()
-            .map(|seg| seg.name.name.clone())
-            .collect();
-        if segments.len() > 1
-            && let Some(module) = self
-                .resolutions
-                .module_alias_in(&self.current_module, &segments[0])
-            && gossamer_resolve::STDLIB_MODULE_PATHS.contains(&module)
-        {
-            let module: Vec<String> = module.split("::").map(str::to_string).collect();
-            segments.splice(0..1, module);
-        }
-        segments
+            .find(|known| **known == module)?;
+        (*std_path != head).then_some(*std_path)
     }
 
     /// The full path of a single-segment type a `use` bound to a standard

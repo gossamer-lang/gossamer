@@ -18,6 +18,7 @@ impl Parser<'_> {
         if !self.at_punct(Punct::LBrace) {
             let decl = self.parse_use_body(start_span);
             self.reject_trailing_semicolon();
+            self.note_std_errors_names(std::slice::from_ref(&decl));
             return vec![decl];
         }
         let group = self.use_groups;
@@ -25,7 +26,17 @@ impl Parser<'_> {
         let mut decls = Vec::new();
         self.parse_use_group(group, &mut decls);
         self.reject_trailing_semicolon();
+        self.note_std_errors_names(&decls);
         decls
+    }
+
+    /// Records each name `decls` bind to `std::errors`.
+    fn note_std_errors_names(&mut self, decls: &[UseDecl]) {
+        for decl in decls {
+            for name in std_errors_names_bound(decl) {
+                self.std_errors_names.push((decl.module.clone(), name));
+            }
+        }
     }
 
     /// Parses a brace group of `use` entries at its `{`, each nested group
@@ -300,5 +311,34 @@ impl Parser<'_> {
             name,
             alias,
         });
+    }
+}
+
+/// The names `decl` binds to the module `std::errors`.
+pub(crate) fn std_errors_names_bound(decl: &UseDecl) -> Vec<String> {
+    let UseTarget::Module(path) = &decl.target else {
+        return Vec::new();
+    };
+    let base: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
+    match &decl.list {
+        None if base == ["std", "errors"] => {
+            vec![
+                decl.alias
+                    .as_ref()
+                    .map_or("errors", |a| a.name.as_str())
+                    .to_string(),
+            ]
+        }
+        None => Vec::new(),
+        Some(entries) => entries
+            .iter()
+            .filter(|entry| {
+                let mut full = base.clone();
+                full.extend(entry.prefix.iter().map(|s| s.name.as_str()));
+                full.push(entry.name.name.as_str());
+                full == ["std", "errors"]
+            })
+            .map(|entry| entry.alias.as_ref().unwrap_or(&entry.name).name.clone())
+            .collect(),
     }
 }

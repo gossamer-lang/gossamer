@@ -870,8 +870,8 @@ impl Parser<'_> {
         // `__concat`-based String - keeps all three tiers identical
         // (the VM gets the same lowered call shape compiled-mode
         // sees, no separate variadic runtime helper required).
-        if is_errors_newf_path(&callee) {
-            return self.rewrite_errors_newf(span, args);
+        if let Some(head) = self.errors_newf_head(&callee) {
+            return self.rewrite_errors_newf(span, head, args);
         }
         let id = self.alloc_id();
         self.record_named_args(id, labels);
@@ -885,15 +885,44 @@ impl Parser<'_> {
         )
     }
 
-    fn rewrite_errors_newf(&mut self, span: gossamer_lex::Span, args: Vec<Expr>) -> Expr {
+    /// The module head an `errors::newf(..)` callee is written under
+    /// (`errors`, or a name a `use` binds to `std::errors`), when `callee`
+    /// names that function. A bare imported `newf` answers `errors`.
+    fn errors_newf_head(&mut self, callee: &Expr) -> Option<String> {
+        let ExprKind::Path(path) = &callee.kind else {
+            return None;
+        };
+        let segs: Vec<&str> = path.segments.iter().map(|s| s.name.name.as_str()).collect();
+        match segs.as_slice() {
+            ["newf"] => Some("errors".to_string()),
+            [head, "newf"] => {
+                let names_errors = crate::autoderive::std_module_head(head) == "errors"
+                    || self
+                        .std_errors_names
+                        .iter()
+                        .any(|(module, name)| name == head && self.mod_stack.starts_with(module));
+                if names_errors {
+                    return Some((*head).to_string());
+                }
+                self.unexpanded_newf
+                    .push((self.mod_stack.clone(), (*head).to_string()));
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn rewrite_errors_newf(
+        &mut self,
+        span: gossamer_lex::Span,
+        head: String,
+        args: Vec<Expr>,
+    ) -> Expr {
         let concat = self.expand_format_macro("format", args);
         let concat_id = self.alloc_id();
         let concat_expr = Expr::new(concat_id, span, concat);
-        // Build a real two-segment `errors::new` path so the
-        // resolver picks up the module-qualified import instead
-        // of trying to look up a single-segment "errors::new"
-        // identifier (which doesn't exist).
-        let new_path = PathExpr::from_names(["errors", "new"]);
+        // The module head the call was written under also reaches `new`.
+        let new_path = PathExpr::from_names([head.as_str(), "new"]);
         let callee_id = self.alloc_id();
         let callee = Expr::new(callee_id, span, ExprKind::Path(new_path));
         let call_id = self.alloc_id();
@@ -4513,20 +4542,6 @@ fn literal_string(expr: &Expr) -> Option<String> {
     } else {
         None
     }
-}
-
-/// True when `expr` is a Path expression that resolves to
-/// `errors::newf` (either as a fully qualified two-segment path
-/// or a single-segment `newf` import alias). Used by
-/// [`Parser::parse_call_suffix`] to redirect a `errors::newf(...)`
-/// call into the format-template expansion path so the same
-/// `__concat`-shaped string assembly works on every tier.
-fn is_errors_newf_path(expr: &Expr) -> bool {
-    let ExprKind::Path(path) = &expr.kind else {
-        return false;
-    };
-    let segs: Vec<&str> = path.segments.iter().map(|s| s.name.name.as_str()).collect();
-    matches!(segs.as_slice(), ["errors", "newf"] | ["newf"])
 }
 
 /// The single segment a path names, or `None` when it is qualified.
