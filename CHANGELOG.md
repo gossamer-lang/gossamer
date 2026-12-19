@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.93.5 - Same-named types across modules, standard module aliases, and trait defaults
+
+- A type from a standard module imported under another name (`use std::time as t`, then `d: t::Duration`; also `errs::Error`, `j::Value`, `bg::Int`, `h::Response`) is the standard type, so its methods run on every tier instead of failing with `name is not bound`.
+- The code the compiler writes for `sync::Map`, `fs::TempDir`, and the other standard wrappers reaches each standard module through a name no program can declare, so a module, a dependency, or an import of the same short name anywhere in the program cannot take its place.
+- Fixed: `errors::newf` called through an alias (`use std::errors as errs`, then `errs::newf("bad {}", n)`) was rejected for passing too many arguments instead of formatting them.
+- Fixed: an `impl` for a standard handle written through an alias (`impl Named for files::File`) was not found for a value of that type.
+- Fixed: `{}` on a `json::Value` holding a string or a float printed its JSON text on the VM (`"plain"`, `-1500.0`) and the plain value in a native build (`plain`, `-1500`); every tier now prints the plain value, as it does for a value read from inside a document.
+- Fixed: two modules that each declare a struct of the same name (`first::Game`, `second::Game`) built their values in each other's field order on the VM, so a field read answered another field's value.
+- Fixed: a tuple-variant pattern with `..` (`second::Shape::Pair(.., c)`) whose variant name another enum also declares with a different number of fields did not match on the VM.
+- Fixed: a trait's default method took the place of a free function with the same name: `gos build` failed with an undefined symbol, and on the VM a call to the function could run the trait's method.
+
 ## 0.93.4 - CPU usage reduction
 
 - A worker with nothing to run waits briefly for work only when one of its goroutines waits on something another thread can finish, such as a channel or a lock; one whose goroutines all wait on its own sockets and timers sleeps in its poller at once. A server under light load no longer spends CPU spinning between requests.

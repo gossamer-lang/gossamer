@@ -65,7 +65,7 @@ pub fn lower_source_file(
         import_targets: collect_import_targets(&source.uses),
         ctor_arity: collect_ctor_arities(&source.items),
         struct_fields: collect_struct_fields(&source.items),
-        unit_structs: collect_unit_structs(&source.items),
+        unit_structs: collect_unit_structs(resolutions, &source.items),
         const_literals: collect_const_literals(resolutions, &source.items),
         dependency_modules: collect_dependency_modules(&source.items),
         module_fn_paths,
@@ -540,15 +540,43 @@ fn collect_alias_targets(
     targets
 }
 
-fn collect_ctor_arities(items: &[AstItem]) -> std::collections::HashMap<String, usize> {
-    let mut map = std::collections::HashMap::new();
-    collect_ctor_arities_into(items, &mut map);
-    map
+fn collect_ctor_arities(items: &[AstItem]) -> CtorArities {
+    let mut arities = CtorArities::default();
+    collect_ctor_arities_into(items, &mut Vec::new(), &mut arities);
+    arities
+}
+
+/// Field counts of the enum tuple variants a program declares.
+#[derive(Default)]
+struct CtorArities {
+    /// By the variant's path from the unit root (`shapes::Shape::Circle`).
+    by_path: std::collections::HashMap<String, usize>,
+    /// By the variant's bare name, `None` where enums sharing the name
+    /// declare different counts.
+    by_name: std::collections::HashMap<String, Option<usize>>,
+}
+
+impl CtorArities {
+    /// The field count of the variant at `path`, or of the one variant all
+    /// enums declaring `name` agree on.
+    fn of(&self, path: Option<&[String]>, name: &str) -> Option<usize> {
+        if let Some(path) = path
+            && let Some(arity) = self.by_path.get(&path.join("::"))
+        {
+            return Some(*arity);
+        }
+        self.by_name.get(name).copied().flatten()
+    }
+
+    fn names(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
 }
 
 fn collect_ctor_arities_into(
     items: &[AstItem],
-    map: &mut std::collections::HashMap<String, usize>,
+    module_path: &mut Vec<String>,
+    out: &mut CtorArities,
 ) {
     for item in items {
         match &item.kind {
@@ -559,13 +587,25 @@ fn collect_ctor_arities_into(
             AstItemKind::Enum(decl) => {
                 for v in &decl.variants {
                     if let gossamer_ast::StructBody::Tuple(fields) = &v.body {
-                        map.insert(v.name.name.clone(), fields.len());
+                        let mut path = module_path.clone();
+                        path.extend([decl.name.name.clone(), v.name.name.clone()]);
+                        out.by_path.insert(path.join("::"), fields.len());
+                        out.by_name
+                            .entry(v.name.name.clone())
+                            .and_modify(|seen| {
+                                if *seen != Some(fields.len()) {
+                                    *seen = None;
+                                }
+                            })
+                            .or_insert(Some(fields.len()));
                     }
                 }
             }
             AstItemKind::Mod(decl) => {
                 if let gossamer_ast::ModBody::Inline(inner) = &decl.body {
-                    collect_ctor_arities_into(inner, map);
+                    module_path.push(decl.name.name.clone());
+                    collect_ctor_arities_into(inner, module_path, out);
+                    module_path.pop();
                 }
             }
             _ => {}
@@ -576,8 +616,19 @@ fn collect_ctor_arities_into(
 /// Collects source-order field names for every struct by bare name. Tuple
 /// structs use their synthetic positional field names, `"0".."N-1"`.
 fn collect_struct_fields(items: &[AstItem]) -> std::collections::HashMap<String, Vec<String>> {
+    let mut declared: Vec<(Vec<String>, String, Vec<String>)> = Vec::new();
+    collect_struct_fields_into(items, &mut Vec::new(), &mut declared);
+    let mut bare_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (_, name, _) in &declared {
+        *bare_counts.entry(name.as_str()).or_default() += 1;
+    }
     let mut map = std::collections::HashMap::new();
-    collect_struct_fields_into(items, &mut map);
+    for (module_path, name, fields) in &declared {
+        if module_path.is_empty() || bare_counts[name.as_str()] == 1 {
+            map.insert(name.clone(), fields.clone());
+        }
+        map.insert(qualified_item_name(module_path, name), fields.clone());
+    }
     map
 }
 
@@ -656,8 +707,15 @@ fn collect_const_literals(
     out
 }
 
-fn collect_unit_structs(items: &[AstItem]) -> std::collections::HashSet<String> {
-    fn visit(items: &[AstItem], out: &mut std::collections::HashSet<String>) {
+fn collect_unit_structs(
+    resolutions: &Resolutions,
+    items: &[AstItem],
+) -> std::collections::HashSet<gossamer_resolve::DefId> {
+    fn visit(
+        resolutions: &Resolutions,
+        items: &[AstItem],
+        out: &mut std::collections::HashSet<gossamer_resolve::DefId>,
+    ) {
         for item in items {
             match &item.kind {
                 AstItemKind::Struct(decl)
@@ -667,11 +725,13 @@ fn collect_unit_structs(items: &[AstItem]) -> std::collections::HashSet<String> 
                             gossamer_ast::StructBody::Named(fields) if fields.is_empty()
                         ) =>
                 {
-                    out.insert(decl.name.name.clone());
+                    if let Some(def) = resolutions.definition_of(item.id) {
+                        out.insert(def);
+                    }
                 }
                 AstItemKind::Mod(decl) => {
                     if let gossamer_ast::ModBody::Inline(inner) = &decl.body {
-                        visit(inner, out);
+                        visit(resolutions, inner, out);
                     }
                 }
                 _ => {}
@@ -679,13 +739,14 @@ fn collect_unit_structs(items: &[AstItem]) -> std::collections::HashSet<String> 
         }
     }
     let mut structs = std::collections::HashSet::new();
-    visit(items, &mut structs);
+    visit(resolutions, items, &mut structs);
     structs
 }
 
 fn collect_struct_fields_into(
     items: &[AstItem],
-    map: &mut std::collections::HashMap<String, Vec<String>>,
+    module_path: &mut Vec<String>,
+    out: &mut Vec<(Vec<String>, String, Vec<String>)>,
 ) {
     for item in items {
         match &item.kind {
@@ -699,11 +760,13 @@ fn collect_struct_fields_into(
                     }
                     gossamer_ast::StructBody::Unit => Vec::new(),
                 };
-                map.insert(decl.name.name.clone(), fields);
+                out.push((module_path.clone(), decl.name.name.clone(), fields));
             }
             AstItemKind::Mod(decl) => {
                 if let gossamer_ast::ModBody::Inline(inner) = &decl.body {
-                    collect_struct_fields_into(inner, map);
+                    module_path.push(decl.name.name.clone());
+                    collect_struct_fields_into(inner, module_path, out);
+                    module_path.pop();
                 }
             }
             _ => {}
@@ -854,12 +917,15 @@ struct Lowerer<'a> {
     /// keyed by its bare name. Lets a `..` rest in a tuple-variant pattern
     /// (`E::C(..)`) expand to the right number of wildcards, so it matches a
     /// multi-field variant rather than only a single-field one.
-    ctor_arity: std::collections::HashMap<String, usize>,
-    /// Source-order field names for struct literals. Named structs can be
+    ctor_arity: CtorArities,
+    /// Source-order field names for struct literals, keyed by the identity
+    /// a literal builds under (`first::Game`), and by the bare name of a
+    /// struct no other module's struct shares. Named structs can be
     /// initialized positionally inside braces, and those temporary positions
     /// are rewritten to real field names before MIR lowering.
     struct_fields: std::collections::HashMap<String, Vec<String>>,
-    unit_structs: std::collections::HashSet<String>,
+    /// Structs whose one value is spelled by naming the struct.
+    unit_structs: std::collections::HashSet<gossamer_resolve::DefId>,
     /// Canonical `mod::name` segments of every inline-module function,
     /// keyed by `DefId`. Path references rewrite to this spelling so a
     /// bare in-module call names the module's own item, not whichever
@@ -1569,6 +1635,25 @@ impl Lowerer<'_> {
         })
     }
 
+    /// Whether the path at `node`, ending in `last`, names a unit struct
+    /// itself rather than an item reached through one (`Step::spin`).
+    fn names_unit_struct(&self, node: NodeId, last: Option<&Ident>) -> bool {
+        let Some(Resolution::Def {
+            def,
+            kind: gossamer_resolve::DefKind::Struct,
+        }) = self.resolutions.get(node)
+        else {
+            return false;
+        };
+        self.unit_structs.contains(&def)
+            && last.is_some_and(|last| {
+                self.resolutions
+                    .path_of(def)
+                    .and_then(<[String]>::last)
+                    .is_some_and(|name| *name == last.name)
+            })
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "single dispatch match over every AST expression kind; splitting it would scatter the one-to-one HIR mapping"
@@ -1577,17 +1662,7 @@ impl Lowerer<'_> {
         match &expr.kind {
             AstExprKind::Literal(lit) => HirExprKind::Literal(lower_literal(lit)),
             AstExprKind::Path(path)
-                if path
-                    .segments
-                    .last()
-                    .is_some_and(|segment| self.unit_structs.contains(&segment.name.name))
-                    && matches!(
-                        self.resolutions.get(expr.id),
-                        Some(Resolution::Def {
-                            kind: gossamer_resolve::DefKind::Struct,
-                            ..
-                        })
-                    ) =>
+                if self.names_unit_struct(expr.id, path.segments.last().map(|s| &s.name)) =>
             {
                 self.lower_struct_literal(expr.id, path, &[], None, expr.span)
             }

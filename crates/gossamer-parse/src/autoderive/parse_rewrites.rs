@@ -941,11 +941,9 @@ pub fn stdlib_wrapper_type_outline(module_path: &str, name: &str) -> Option<Stri
     let parsed = clean_parse(&source)?;
     let text = |span: Span| {
         let end = (span.end as usize).min(source.len());
-        source
-            .get(span.start as usize..end)
-            .unwrap_or_default()
-            .trim()
-            .to_string()
+        public_std_spelling(
+            source.get(span.start as usize..end).unwrap_or_default().trim(),
+        )
     };
     let shape = |body: &StructBody| match body {
         StructBody::Named(fields) => {
