@@ -4,6 +4,7 @@
 
 - A type from a standard module imported under another name (`use std::time as t`, then `d: t::Duration`; also `errs::Error`, `j::Value`, `bg::Int`, `h::Response`) is the standard type, so its methods run on every tier instead of failing with `name is not bound`.
 - The code the compiler writes for `sync::Map`, `fs::TempDir`, and the other standard wrappers reaches each standard module through a name no program can declare, so a module, a dependency, or an import of the same short name anywhere in the program cannot take its place.
+- Fixed: on the VM, a response whose body is bytes that are no text (`http::Response { body: r.raw_body, .. }`) lost every byte at or above 0x80 when it passed through a middleware such as `compress_gzip`; it now reaches the client byte for byte, as in a native build.
 - Fixed: `errors::newf` called through an alias (`use std::errors as errs`, then `errs::newf("bad {}", n)`) was rejected for passing too many arguments instead of formatting them.
 - Fixed: an `impl` for a standard handle written through an alias (`impl Named for files::File`) was not found for a value of that type.
 - Fixed: `{}` on a `json::Value` holding a string or a float printed its JSON text on the VM (`"plain"`, `-1500.0`) and the plain value in a native build (`plain`, `-1500`); every tier now prints the plain value, as it does for a value read from inside a document.
