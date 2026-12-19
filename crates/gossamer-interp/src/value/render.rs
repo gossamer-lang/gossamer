@@ -33,7 +33,16 @@ impl fmt::Display for Value {
             Self::Float(f) => out.write_str(&gossamer_runtime::builtins::format_float(*f)),
             Self::Char(c) => write!(out, "{c}"),
             Self::String(s) => out.write_str(s),
-            Self::Json(value) => out.write_str(&gossamer_std::json::encode(&value.as_value())),
+            // A top-level string or float displays as the plain value does,
+            // as the compiled tiers' `gos_rt_json_display` writes it; every
+            // other value is its JSON text.
+            Self::Json(value) => match value.as_value().as_ref() {
+                gossamer_std::json::Value::String(text) => out.write_str(text),
+                gossamer_std::json::Value::Number(x) => {
+                    out.write_str(&gossamer_runtime::builtins::format_float(*x))
+                }
+                other => out.write_str(&gossamer_std::json::encode(other)),
+            },
             Self::Tuple(parts) => write_tuple(out, parts),
             Self::Array(parts) => write_array(out, parts),
             Self::FloatArray(_) => write_array(out, &self.float_array_elems()),
@@ -835,6 +844,7 @@ fn write_element(out: &mut fmt::Formatter<'_>, value: &Value) -> fmt::Result {
         // A nested string or char renders in the spelling that builds it.
         Value::String(text) => write!(out, "{:?}", text.as_str()),
         Value::Char(ch) => write!(out, "{ch:?}"),
+        Value::Json(json) => out.write_str(&gossamer_std::json::encode(&json.as_value())),
         other => write!(out, "{other}"),
     }
 }

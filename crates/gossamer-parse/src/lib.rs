@@ -95,6 +95,20 @@ fn parse_with(mut parser: Parser<'_>, file: FileId) -> (SourceFile, Vec<ParseDia
     // question about the unit's module table, so the resolver decides
     // what such an import binds.
     uses.extend(parser.take_hoisted_uses());
+    // A module body may write its `use` after the code that calls through
+    // it; once every `use` is known, such an `alias::newf(..)` call is parsed
+    // again with the alias known from the start.
+    let parsed_before_its_use = parser.unexpanded_newf.iter().any(|(module, head)| {
+        parser
+            .std_errors_names
+            .iter()
+            .any(|(scope, name)| name == head && module.starts_with(scope))
+    });
+    if parsed_before_its_use {
+        let mut again = Parser::new(parser.source, file);
+        again.std_errors_names = std::mem::take(&mut parser.std_errors_names);
+        return parse_with(again, file);
+    }
     let next_node_id = parser.ids.issued();
     let named_args = parser.take_named_args();
     let mut source_file = SourceFile::new(file, uses, items);

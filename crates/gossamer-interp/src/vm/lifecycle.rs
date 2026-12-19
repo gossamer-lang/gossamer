@@ -459,6 +459,9 @@ impl Vm {
         // decimal rather than the negative the same bits spell.
         let mut uint_fields: HashMap<String, Vec<String>> = HashMap::new();
         let mut def_layouts: HashMap<gossamer_resolve::DefId, Vec<String>> = HashMap::new();
+        // A struct's values carry its module-qualified identity; a bare name
+        // also reaches its layout when no other module declares that name.
+        let mut bare_struct_names: HashMap<String, Option<String>> = HashMap::new();
         // Trivial-wrapper table. `fn fsqrt(x: f64) -> f64 { math::sqrt(x) }`
         // and similar single-expression passthroughs get recorded
         // so the compiler can emit the intrinsic directly at
@@ -537,7 +540,12 @@ impl Vm {
                 HirItemKind::Adt(adt) => {
                     if let gossamer_hir::HirAdtKind::Struct(fields) = &adt.kind {
                         let names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
-                        name_layouts.insert(adt.name.name.clone(), names.clone());
+                        let identity = struct_identity(&item.module_path, &adt.name.name);
+                        bare_struct_names
+                            .entry(adt.name.name.clone())
+                            .and_modify(|unique| *unique = None)
+                            .or_insert_with(|| Some(identity.clone()));
+                        name_layouts.insert(identity.clone(), names.clone());
                         if let Some(def) = item.def {
                             let unsigned: Vec<String> = tcx
                                 .struct_field_tys(def)
@@ -557,7 +565,7 @@ impl Vm {
                                 .map(|(_, name)| name.clone())
                                 .collect();
                             if !unsigned.is_empty() {
-                                uint_fields.insert(adt.name.name.clone(), unsigned);
+                                uint_fields.insert(identity.clone(), unsigned);
                             }
                             def_layouts.insert(def, names);
                         }
@@ -633,6 +641,15 @@ impl Vm {
                     }
                 }
                 _ => {}
+            }
+        }
+        for (bare, identity) in &bare_struct_names {
+            let Some(identity) = identity else { continue };
+            if let Some(layout) = name_layouts.get(identity).cloned() {
+                name_layouts.entry(bare.clone()).or_insert(layout);
+            }
+            if let Some(fields) = uint_fields.get(identity).cloned() {
+                uint_fields.entry(bare.clone()).or_insert(fields);
             }
         }
         for (name, layout) in variant_layouts {
@@ -2500,38 +2517,10 @@ impl Vm {
                     }
                 }
             }
-            HirItemKind::Trait(decl) => {
-                for method in &decl.methods {
-                    if method.body.is_some() {
-                        let chunk = compile_fn(
-                            method,
-                            tcx,
-                            layouts,
-                            wrappers,
-                            inline_fns,
-                            fn_param_shareable,
-                            fn_param_tys,
-                            module_consts,
-                            method_muts,
-                            impl_methods,
-                            mut_statics,
-                            source_map.as_deref(),
-                            cov_map.as_deref(),
-                            Some((&dispatch, "")),
-                            self.cell_variants,
-                        )?;
-                        validate_chunk_for_execution(&chunk)?;
-                        let shared = chunk.into_shared();
-                        if let Some(prefix) = &module_prefix {
-                            globals.insert(
-                                intern(&format!("{prefix}::{}", method.name.name)),
-                                Global::Fn(shared.clone()),
-                            );
-                        }
-                        globals.insert(intern(&method.name.name), Global::Fn(shared));
-                    }
-                }
-            }
+            // Every impl carries its own copy of the default bodies it inherits,
+            // so a trait's own copy, written against an unknown `Self`, is never
+            // called, and its bare name stays free for a function of that name.
+            HirItemKind::Trait(_) => {}
             // `const` / `static` items are evaluated and registered by
             // `load`'s dedicated pass (see [`Self::eval_initializer`] /
             // [`Self::register_item_value`]) before any function compiles,
@@ -4106,4 +4095,12 @@ fn nested_const_items(program: &gossamer_hir::HirProgram) -> Vec<&HirItem> {
         in_item(item, &mut out, false);
     }
     out
+}
+
+/// The name a struct declared in `module_path` builds its values under.
+fn struct_identity(module_path: &[String], name: &str) -> String {
+    if module_path.is_empty() {
+        return name.to_string();
+    }
+    format!("{}::{name}", module_path.join("::"))
 }

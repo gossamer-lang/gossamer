@@ -17,6 +17,18 @@ use crate::tree::{
 use super::{Lowerer, qualified_item_name};
 
 impl Lowerer<'_> {
+    /// The name a standard handle type at `node` (`fs::File`) is registered
+    /// under, when the type written there is one.
+    fn std_handle_owner(&self, node: gossamer_ast::NodeId) -> Option<Ident> {
+        let gossamer_types::TyKind::Adt { def, .. } = self.tcx.kind(self.table.get(node)?)? else {
+            return None;
+        };
+        if def.local < u32::MAX - gossamer_types::HANDLE_SENTINEL_SPAN {
+            return None;
+        }
+        self.tcx.def_name(*def).map(Ident::new)
+    }
+
     pub(super) fn lower_item(&mut self, item: &AstItem, module_path: &[String]) -> Option<HirItem> {
         self.current_module = module_path.to_vec();
         let def = self.resolutions.definition_of(item.id);
@@ -509,6 +521,9 @@ impl Lowerer<'_> {
                         .or_else(|| self.module_type_names.get(&def).cloned())
                 })
                 .map(Ident::new)
+                // A standard handle registers under its own name, whatever
+                // spelling of its module the header wrote (`files::File`).
+                .or_else(|| self.std_handle_owner(decl.self_ty.id))
                 .or_else(|| {
                     // The written path is already the qualified spelling for
                     // an `impl a::Point`; keep every segment so the methods

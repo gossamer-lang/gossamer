@@ -1,6 +1,7 @@
 // `middleware::compress_gzip` answers the same compressed bytes on every
 // tier, carried whole in the response's `raw_bytes`, and leaves a request
-// that does not accept gzip alone.
+// that does not accept gzip alone. A response whose body is bytes that are
+// no text (an echo of `r.raw_body`) passes through it byte for byte.
 
 use std::{http, http::middleware, compress, hash::crc32}
 
@@ -9,6 +10,14 @@ struct App {}
 impl http::Handler for App {
     fn serve(&self, _r: http::Request) -> http::Response {
         http::Response::text(200, "hello ".repeat(400))
+    }
+}
+
+struct Echo {}
+
+impl http::Handler for Echo {
+    fn serve(&self, r: http::Request) -> http::Response {
+        http::Response { status: 200, body: r.raw_body, content_type: "application/octet-stream" }
     }
 }
 
@@ -21,4 +30,12 @@ fn main() {
     println(f"decoded {back.len()}")
     let plain = chain.serve(http::Request { method: "GET", path: "/" })
     println(f"plain {plain.raw_bytes.len()} {plain.body.len()}")
+    let mut sent: Vec<u8> = #[]
+    for i in 0..1042 { sent.push((i * 37 + 11) as% u8) }
+    let echo = middleware::compress_gzip(Echo {})
+    let same = echo.serve(http::Request { method: "POST", path: "/echo", raw_body: sent })
+    println(f"echo {same.raw_bytes.len()} {same.raw_bytes == sent} {crc32::checksum(same.raw_bytes)}")
+    let packed = echo.serve(http::Request { method: "POST", path: "/echo", headers: #[("Accept-Encoding", "gzip")], raw_body: sent })
+    let unpacked = compress::gzip::decode(packed.raw_bytes).unwrap_or(#[])
+    println(f"echo gzip {unpacked.len()} {unpacked == sent}")
 }
