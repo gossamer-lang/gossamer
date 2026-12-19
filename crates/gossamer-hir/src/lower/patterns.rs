@@ -131,7 +131,26 @@ impl Lowerer<'_> {
                     .segments
                     .last()
                     .map_or_else(|| Ident::new("<error>"), |seg| seg.name.clone());
-                let arity = self.ctor_arity.get(name.name.as_str()).copied();
+                // A qualified pattern resolves to the enum it names, a bare
+                // imported variant to the variant itself.
+                let variant_path: Option<Vec<String>> = match self.resolutions.get(pattern.id) {
+                    Some(Resolution::Def {
+                        def,
+                        kind: gossamer_resolve::DefKind::Variant,
+                    }) => self.resolutions.path_of(def).map(<[String]>::to_vec),
+                    Some(Resolution::Def {
+                        def,
+                        kind: gossamer_resolve::DefKind::Enum,
+                    }) => self.resolutions.path_of(def).map(|enum_path| {
+                        let mut path = enum_path.to_vec();
+                        path.push(name.name.clone());
+                        path
+                    }),
+                    _ => None,
+                };
+                let arity = self
+                    .ctor_arity
+                    .of(variant_path.as_deref(), name.name.as_str());
                 let fields = self.lower_variant_pat_fields(elems, arity, pattern.span, ty);
                 HirPatKind::Variant { name, fields }
             }
@@ -179,7 +198,7 @@ impl Lowerer<'_> {
         // A `const` named in a pattern stands for its value, the way
         // a literal written there does. A unit variant or unit struct
         // of the same name is the nominal pattern and keeps it.
-        if self.unit_structs.contains(name.name.as_str()) {
+        if self.names_unit_struct(node, Some(&name)) {
             // A unit struct has one value, so naming it is the
             // fieldless struct pattern its braced form spells.
             return HirPatKind::Struct {
@@ -217,7 +236,7 @@ impl Lowerer<'_> {
                 if self.tcx.enum_variant_names(*def).is_some_and(|names| names.contains(&name.name)));
         let const_def = self.pattern_const_def(node, path);
         match const_def.and_then(|def| self.const_literals.get(&def)) {
-            Some(lit) if !nominal && !self.ctor_arity.contains_key(name.name.as_str()) => {
+            Some(lit) if !nominal && !self.ctor_arity.names(name.name.as_str()) => {
                 HirPatKind::Literal(lit.clone())
             }
             _ => HirPatKind::Variant {

@@ -64,6 +64,13 @@ pub struct Parser<'src> {
     /// Inline modules the parser is inside, outermost first. A hoisted `use`
     /// carries this so a relative path keeps the anchor it was written at.
     pub(crate) mod_stack: Vec<String>,
+    /// Names a `use` binds to `std::errors` (`use std::errors as errs`), each
+    /// with the inline module it was written in, which it and the modules
+    /// inside it see.
+    pub(crate) std_errors_names: Vec<(Vec<String>, String)>,
+    /// `head::newf(..)` calls left unexpanded because no `use` read so far
+    /// bound `head` to `std::errors`, each with its module.
+    pub(crate) unexpanded_newf: Vec<(Vec<String>, String)>,
     /// Argument labels written at call sites (`f(width: 10)`), moved into
     /// [`gossamer_ast::SourceFile::named_args`] by
     /// [`crate::parse_source_file`]. Held beside the tree rather than in
@@ -152,6 +159,8 @@ impl<'src> Parser<'src> {
             use_groups: 0,
             module_inner_attrs: Vec::new(),
             mod_stack: Vec::new(),
+            std_errors_names: Vec::new(),
+            unexpanded_newf: Vec::new(),
             named_args: std::collections::HashMap::new(),
             desugared_paths: Vec::new(),
             display_placeholders: std::collections::BTreeMap::new(),

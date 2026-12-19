@@ -1431,35 +1431,10 @@ pub(crate) fn collect_item(
                 }
             }
         }
-        HirItemKind::Trait(decl) => {
-            for method in &decl.methods {
-                if method.body.is_some() {
-                    if let Some(body) = lower_fn(
-                        method,
-                        None,
-                        method.span,
-                        tcx,
-                        structs,
-                        struct_defs,
-                        enums,
-                        impl_methods,
-                        impl_method_receivers,
-                        impl_method_inputs,
-                        fn_ret_names,
-                        fn_returns,
-                        fn_inputs,
-                        fn_param_shareable,
-                        consts,
-                        mut_statics,
-                        const_inits,
-                        region_effects,
-                        effect_free_pair_keys,
-                    ) {
-                        out.push(body);
-                    }
-                }
-            }
-        }
+        // Every impl carries its own copy of the default bodies it inherits,
+        // so a trait's own copy, written against an unknown `Self`, is never
+        // called.
+        HirItemKind::Trait(_) => {}
         HirItemKind::Adt(_) | HirItemKind::Const(_) | HirItemKind::Static(_) => {}
     }
 }
