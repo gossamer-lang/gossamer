@@ -1,0 +1,98 @@
+// An `if` let-chain with an `else` that several clauses can reach runs that
+// `else` from one place. The `then` branch keeps its bindings, its value, and
+// its `return`, `break`, `continue`, and `?`; an `else if` ladder of such
+// chains gives each branch once; and a program's own `None` variant leaves the
+// chain's `Option` alone.
+
+use std::errors
+
+enum Outcome {
+    Values(Vec<i64>)
+    Paths(Vec<String>)
+    Text(String)
+}
+
+enum Mine {
+    None
+    Other
+}
+
+fn ladder(id: String, outcome: Outcome) -> String {
+    if id == "a" && let Outcome::Values(v) = outcome {
+        f"a {v.len()}"
+    } else if id == "b" && let Outcome::Paths(files) = outcome && !files.is_empty() {
+        f"b {files[0]}"
+    } else if id == "c" && let Outcome::Paths(files) = outcome && !files.is_empty() {
+        f"c {files[0]}"
+    } else if let Outcome::Text(t) = outcome && t.len() > 2 {
+        f"text {t}"
+    } else {
+        "none"
+    }
+}
+
+fn first_even(xs: Vec<Option<i64>>) -> i64 {
+    let mut seen = 0
+    for x in xs {
+        if let Some(n) = x && n % 2 == 0 {
+            return n
+        } else if let Some(n) = x && n > 100 {
+            break
+        } else {
+            seen += 1
+            continue
+        }
+    }
+    -seen
+}
+
+fn parse_pos(s: String) -> Result<i64, errors::Error> {
+    let r = if let Some(n) = s.to_i64() && n > 0 {
+        n * 10
+    } else if s == "zero" && let Some(z) = "0".to_i64() {
+        z
+    } else {
+        return Err(errors::new(f"bad: {s}"))
+    }
+    Ok(r)
+}
+
+fn no_final_else(x: Option<i64>, y: i64) -> i64 {
+    let mut out = 0
+    if let Some(n) = x && n > y {
+        out = 1
+    } else if y > 5 && let Some(n) = x {
+        out = n
+    }
+    out
+}
+
+fn diverge(x: Option<i64>) -> i64 {
+    if let Some(n) = x && n > 0 {
+        return n
+    } else {
+        return -1
+    }
+}
+
+fn mine(m: Mine, x: Option<i64>) -> String {
+    let tag = match m {
+        Mine::None => "mine-none"
+        Mine::Other => "other"
+    }
+    if let Some(n) = x && n > 1 { f"{tag} {n}" } else { tag }
+}
+
+fn main() {
+    println(ladder("a", Outcome::Values(#[1, 2])))
+    println(ladder("b", Outcome::Paths(#["p"])))
+    println(ladder("b", Outcome::Paths(#[])))
+    println(ladder("c", Outcome::Paths(#["q"])))
+    println(ladder("z", Outcome::Text("hello")))
+    println(ladder("z", Outcome::Text("hi")))
+    println(f"{first_even(#[Some(1), None, Some(4)])} {first_even(#[Some(1), Some(101), Some(2)])} {first_even(#[None, Some(3)])}")
+    println(f"{parse_pos("4").unwrap_or(-9)} {parse_pos("zero").unwrap_or(-9)} {parse_pos("x").is_err()}")
+    println(f"{no_final_else(Some(9), 3)} {no_final_else(Some(2), 7)} {no_final_else(None, 7)}")
+    println(f"{diverge(Some(3))} {diverge(None)}")
+    println(f"{mine(Mine::None, Some(5))} {mine(Mine::Other, None)}")
+}

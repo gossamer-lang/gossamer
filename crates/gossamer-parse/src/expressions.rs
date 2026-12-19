@@ -39,6 +39,11 @@ const RANGE_PREC: u8 = 14;
 const COND_CLAUSE_PREC: u8 = BinaryOp::And.precedence();
 
 /// A single clause in an `if`/`while` condition chain.
+/// The binding a let-chain with a shared `else` names its `then` value by,
+/// under the toolchain's reserved prefix.
+/// The binding a let-chain with a shared `else` answers its `then` value through.
+pub const CHAIN_VALUE: &str = "__gos_chain_value";
+
 enum CondClause {
     /// `let PAT = SCRUTINEE`; the binding is in scope for later
     /// clauses and the branch body.
@@ -1798,6 +1803,18 @@ impl Parser<'_> {
         then_expr: Expr,
         else_branch: Option<Box<Expr>>,
     ) -> ExprKind {
+        let failure_sites = clauses
+            .iter()
+            .filter(|clause| match clause {
+                CondClause::Bool(_) => true,
+                CondClause::Let { pattern, .. } => !is_irrefutable_binding(pattern),
+            })
+            .count();
+        if failure_sites > 1
+            && let Some(else_expr) = else_branch
+        {
+            return self.desugar_if_chain_shared_else(clauses, then_expr, *else_expr);
+        }
         let else_template = else_branch.map(|boxed| *boxed);
         let mut acc = then_expr;
         for clause in clauses.into_iter().rev() {
@@ -1816,6 +1833,114 @@ impl Parser<'_> {
             };
         }
         acc.kind
+    }
+
+    /// Lowers an `if` let-chain whose `else` several clauses can reach, so the
+    /// `else` is written once: the clauses answer `Some(then)` when every one
+    /// holds and `None` at each failure, and a `match` on that runs the `else`
+    /// for `None`. The `then` branch still runs inside the clauses, where their
+    /// bindings are in scope, so its `return`, `break`, `continue`, and `?`
+    /// keep their meaning; only its value passes through the `Option`.
+    fn desugar_if_chain_shared_else(
+        &mut self,
+        clauses: Vec<CondClause>,
+        then_expr: Expr,
+        else_expr: Expr,
+    ) -> ExprKind {
+        let span = self.join(then_expr.span, else_expr.span);
+        let mut acc = self.make_option_some(then_expr);
+        for clause in clauses.into_iter().rev() {
+            acc = match clause {
+                CondClause::Bool(cond) => {
+                    let fail = self.make_option_none(span);
+                    self.make_if_clause(cond, acc, fail)
+                }
+                CondClause::Let { pattern, scrutinee } if is_irrefutable_binding(&pattern) => {
+                    self.make_block_let(pattern, scrutinee, acc)
+                }
+                CondClause::Let { pattern, scrutinee } => {
+                    let fail = self.make_option_none(span);
+                    self.make_match_clause(pattern, scrutinee, acc, fail)
+                }
+            };
+        }
+        let else_arm = if ends_without_else(&else_expr) {
+            let mut block = Block::empty();
+            block.tail = Some(Box::new(else_expr));
+            block.kind = gossamer_ast::BlockKind::ElseLess;
+            Expr::new(self.alloc_id(), span, ExprKind::Block(block))
+        } else {
+            else_expr
+        };
+        let value = Ident::new(CHAIN_VALUE);
+        let some_pattern = Pattern::new(
+            self.alloc_id(),
+            span,
+            PatternKind::TupleStruct {
+                path: option_variant_path("Some"),
+                elems: vec![Pattern::new(
+                    self.alloc_id(),
+                    span,
+                    PatternKind::Ident {
+                        mutability: Mutability::Immutable,
+                        name: value.clone(),
+                        subpattern: None,
+                    },
+                )],
+            },
+        );
+        let none_pattern = Pattern::new(
+            self.alloc_id(),
+            span,
+            PatternKind::Path(option_variant_path("None")),
+        );
+        let value_expr = Expr::new(
+            self.alloc_id(),
+            span,
+            ExprKind::Path(PathExpr::single(CHAIN_VALUE)),
+        );
+        ExprKind::Match {
+            scrutinee: Box::new(acc),
+            arms: vec![
+                MatchArm {
+                    pattern: some_pattern,
+                    guard: None,
+                    body: value_expr,
+                },
+                MatchArm {
+                    pattern: none_pattern,
+                    guard: None,
+                    body: else_arm,
+                },
+            ],
+        }
+    }
+
+    /// `Option::Some(value)`.
+    fn make_option_some(&mut self, value: Expr) -> Expr {
+        let span = value.span;
+        let callee = Expr::new(
+            self.alloc_id(),
+            span,
+            ExprKind::Path(PathExpr::from_names(["Option", "Some"])),
+        );
+        Expr::new(
+            self.alloc_id(),
+            span,
+            ExprKind::Call {
+                callee: Box::new(callee),
+                args: vec![value],
+            },
+        )
+    }
+
+    /// `Option::None`.
+    fn make_option_none(&mut self, span: Span) -> Expr {
+        Expr::new(
+            self.alloc_id(),
+            span,
+            ExprKind::Path(PathExpr::from_names(["Option", "None"])),
+        )
     }
 
     /// `if cond { acc } else { fail }`.
@@ -3727,6 +3852,17 @@ fn ends_without_else(expr: &Expr) -> bool {
     }
 }
 
+/// The pattern path `Option::<variant>`, spelled whole so no variant a
+/// program names `Some` or `None` stands in for it.
+fn option_variant_path(variant: &str) -> gossamer_ast::TypePath {
+    gossamer_ast::TypePath {
+        segments: vec![
+            gossamer_ast::TypePathSegment::new("Option"),
+            gossamer_ast::TypePathSegment::new(variant),
+        ],
+    }
+}
+
 /// Returns `true` for patterns that always match, so a `let` clause
 /// using them binds unconditionally and lowers to a plain binding with
 /// no failure edge.
@@ -4627,6 +4763,26 @@ mod tests {
         let expr = parser.parse_expr();
         let diagnostics = std::mem::take(&mut parser.diagnostics);
         (expr, diagnostics)
+    }
+
+    #[test]
+    fn let_chain_else_ladder_writes_each_else_once() {
+        let source = "if a && let Some(x) = p { x } \
+             else if b && let Some(y) = q && y > 1 { y } \
+             else if c && let Some(z) = r && z > 2 { z } \
+             else { sentinel() }";
+        let (expression, diagnostics) = parse_expr_with_diagnostics(source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let printed = format!("{expression:?}");
+        assert_eq!(printed.matches("\"sentinel\"").count(), 1, "{printed}");
+    }
+
+    #[test]
+    fn let_chain_with_one_failure_site_keeps_its_if_shape() {
+        let expression = parse_expr_for_test("if let Some(x) = p { x } else { 0 }");
+        assert!(matches!(expression.kind, ExprKind::Match { .. }));
+        let expression = parse_expr_for_test("if a && let x = p { x } else { 0 }");
+        assert!(matches!(expression.kind, ExprKind::If { .. }));
     }
 
     #[test]

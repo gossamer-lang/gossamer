@@ -935,6 +935,7 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/std_wrapper_name_shadowed.gos"),
     spec("feature-testing-examples/typeinfo_generic_methods.gos"),
     spec("feature-testing-examples/http_gzip_bytes.gos"),
+    spec("feature-testing-examples/let_chain_shared_else.gos"),
     spec("feature-testing-examples/http_server_listen_tls.gos"),
     spec("feature-testing-examples/match_field_cleanup.gos"),
     spec("feature-testing-examples/fn_item_branch_join.gos"),

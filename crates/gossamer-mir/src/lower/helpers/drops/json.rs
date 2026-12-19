@@ -31,6 +31,142 @@ pub(crate) fn clone_json_field_reads(body: &mut Body, tcx: &gossamer_types::TyCt
     }
 }
 
+/// `true` when `name` answers a handle a container still holds (an element
+/// of a `Vec`, a deque, a map, or an aggregate), which the frame borrows.
+fn reads_container_handle(name: &str) -> bool {
+    name == "gos_load"
+        || name.starts_with("gos_rt_vec_get")
+        || name.starts_with("gos_rt_iter")
+        || name.starts_with("gos_rt_deque_get")
+        || name.starts_with("gos_rt_map_get")
+}
+
+/// Gives a `Some(v)` / `Ok(v)` / `Err(v)` built from a `json::Value` a
+/// container still holds a handle of its own.
+///
+/// A carrier frees the handle it holds, as the container frees its elements,
+/// so a carrier built straight from a borrowed element would free that handle
+/// a second time.
+pub(crate) fn clone_lent_json_payloads(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
+    use gossamer_types::TyKind;
+    let n_locals = body.locals.len();
+    let is_json = |ty| matches!(tcx.kind_of(ty), TyKind::JsonValue);
+    // A local is lent when every write to it reads a container's handle or
+    // copies another lent local.
+    let mut writes: Vec<Vec<Option<u32>>> = vec![Vec::new(); n_locals];
+    let mut lent = vec![false; n_locals];
+    let mut seen_other = vec![false; n_locals];
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                continue;
+            };
+            let d = place.local.0 as usize;
+            if !place.projection.is_empty() || d >= n_locals {
+                continue;
+            }
+            match rvalue {
+                Rvalue::CallIntrinsic { name, .. } if reads_container_handle(name) => {
+                    writes[d].push(None);
+                }
+                Rvalue::Use(Operand::Copy(src)) if src.projection.is_empty() => {
+                    writes[d].push(Some(src.local.0));
+                }
+                _ => seen_other[d] = true,
+            }
+        }
+        if let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            destination,
+            ..
+        } = &block.terminator
+        {
+            let d = destination.local.0 as usize;
+            if destination.projection.is_empty() && d < n_locals {
+                if reads_container_handle(name) {
+                    writes[d].push(None);
+                } else {
+                    seen_other[d] = true;
+                }
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for d in 0..n_locals {
+            if lent[d] || seen_other[d] || writes[d].is_empty() || !is_json(body.locals[d].ty) {
+                continue;
+            }
+            let all_lent = writes[d].iter().all(|w| match w {
+                None => true,
+                Some(src) => lent.get(*src as usize).copied().unwrap_or(false),
+            });
+            if all_lent {
+                lent[d] = true;
+                changed = true;
+            }
+        }
+    }
+    if !lent.iter().any(|l| *l) {
+        return;
+    }
+    for block in &mut body.blocks {
+        let mut index = 0;
+        while index < block.stmts.len() {
+            let payload = match &block.stmts[index].kind {
+                StatementKind::Assign {
+                    rvalue: Rvalue::CallIntrinsic { name, args },
+                    ..
+                } if *name == "gos_rt_result_new" => match args.get(1) {
+                    Some(Operand::Copy(p))
+                        if p.projection.is_empty()
+                            && lent.get(p.local.0 as usize).copied().unwrap_or(false) =>
+                    {
+                        Some(p.local)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(payload) = payload else {
+                index += 1;
+                continue;
+            };
+            let own = Local(u32::try_from(body.locals.len()).expect("local index fits in u32"));
+            body.locals.push(LocalDecl {
+                ty: body.locals[payload.0 as usize].ty,
+                debug_name: None,
+                mutable: false,
+                region: false,
+            });
+            let span = block.stmts[index].span;
+            if let StatementKind::Assign {
+                rvalue: Rvalue::CallIntrinsic { args, .. },
+                ..
+            } = &mut block.stmts[index].kind
+            {
+                args[1] = Operand::Copy(Place::local(own));
+            }
+            block.stmts.insert(
+                index,
+                Statement {
+                    kind: StatementKind::Assign {
+                        place: Place::local(own),
+                        rvalue: Rvalue::CallIntrinsic {
+                            name: "gos_rt_json_clone",
+                            args: vec![Operand::Copy(Place::local(payload))],
+                        },
+                    },
+                    span,
+                    inlined: None,
+                },
+            );
+            index += 2;
+        }
+    }
+}
+
 /// `true` when `name` is a runtime entry that takes a `json::Value` handle.
 /// `xml::encode` reads the tree `xml::parse` answers, which is a `json::Value`.
 pub(super) fn json_runtime_entry(name: &str) -> bool {
@@ -246,13 +382,7 @@ pub(crate) fn insert_json_frees(
     // death, so freeing it here would give the same handle back twice. A
     // `gos_load` reads a word out of an aggregate (a tuple or struct element
     // a loop destructures), whose owner reclaims it the same way.
-    let borrows_from_container = |name: &str| {
-        name == "gos_load"
-            || name.starts_with("gos_rt_vec_get")
-            || name.starts_with("gos_rt_iter")
-            || name.starts_with("gos_rt_deque_get")
-            || name.starts_with("gos_rt_map_get")
-    };
+    let borrows_from_container = reads_container_handle;
     // A handle read through a borrowed carrier is borrowed too: unwrapping or
     // extracting the payload of a `map.get(k)` answers the container's own
     // handle, so the frame holds no share of it to give back. A payload read
