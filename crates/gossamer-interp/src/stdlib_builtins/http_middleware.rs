@@ -310,10 +310,12 @@ fn body_bytes(body: &Value) -> Vec<u8> {
 /// chained middleware composes byte-identically with the compiled tier.
 fn body_value(original: &Value, bytes: Vec<u8>) -> Value {
     match original {
-        Value::Array(_) | Value::IntArray(_) => Value::Array(Arc::new(
+        Value::String(_) => {
+            Value::String(SmolStr::from(String::from_utf8_lossy(&bytes).into_owned()))
+        }
+        _ => Value::Array(Arc::new(
             bytes.iter().map(|b| Value::Int(i64::from(*b))).collect(),
         )),
-        _ => Value::String(SmolStr::from(String::from_utf8_lossy(&bytes).into_owned())),
     }
 }
 
@@ -476,7 +478,12 @@ pub(crate) fn native_middleware_serve(
             .map(|(_, v)| v.clone())
     };
     let body_field = field("body").unwrap_or(Value::String(SmolStr::from("")));
-    let body = body_bytes(&body_field);
+    // `raw_bytes`, when the response carries it, is the body whole; `body`
+    // is its text, which loses the bytes that are no UTF-8.
+    let body = match field("raw_bytes") {
+        Some(raw @ (Value::Array(_) | Value::IntArray(_))) => body_bytes(&raw),
+        _ => body_bytes(&body_field),
+    };
     let mut parts = mw_std::ResponseParts {
         status: field("status")
             .as_ref()
@@ -506,6 +513,9 @@ pub(crate) fn native_middleware_serve(
         .collect();
     if !new_fields.iter().any(|(f, _)| *f == "headers") {
         new_fields.push(("headers", header_value(&parts.headers)));
+    }
+    if !new_fields.iter().any(|(f, _)| *f == "raw_bytes") {
+        new_fields.push(("raw_bytes", raw));
     }
     Ok(Value::struct_("http::Response", new_fields))
 }
