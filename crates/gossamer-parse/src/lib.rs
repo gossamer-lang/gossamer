@@ -31,6 +31,7 @@ mod use_decls;
 
 pub use diagnostic::{ParseDiagnostic, ParseError, SerdeTargetRefusal};
 pub use entry_main::synthesize_entry_main;
+pub use expressions::CHAIN_VALUE;
 pub use field_defaults::synthesize_field_default_fns;
 
 /// Whether `sf` writes a field default or a type body, the two spellings the

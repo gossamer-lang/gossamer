@@ -947,12 +947,91 @@ fn connect_calls(text: &str, plan: &UnwindPlan, sites: Option<&SitePads>) -> Opt
         }
         fixed
     };
+    let text = keep_shared_pad_reads_in_memory(text, plan, SHARED_PAD_MERGE_LIMIT);
     Some(Connected {
         text,
         catching: !thunks.is_empty(),
         thunks,
         sites_usable,
     })
+}
+
+/// The alloca a non-volatile `%x = load T, ptr %a` line reads, when `%a` is
+/// one of `allocas`.
+fn alloca_load<'a>(line: &'a str, allocas: &HashSet<&str>) -> Option<&'a str> {
+    let (_, rest) = line.trim_start().split_once(" = load ")?;
+    if rest.starts_with("volatile ") {
+        return None;
+    }
+    let from = rest.split_once(", ptr ")?.1.split([',', ' ']).next()?;
+    allocas.contains(from).then_some(from)
+}
+
+/// The most `phi` operands the merge into a body's shared cleanup pad may take
+/// before the values the pad reads stay in memory. Register coalescing over a
+/// merge grows faster than the merge: about four million operands cost `llc`
+/// seconds, twenty million cost it ten minutes. The hot paths measured
+/// (request handlers, query engines) stay below three hundred thousand, so
+/// their values keep their registers.
+const SHARED_PAD_MERGE_LIMIT: usize = 4_000_000;
+
+/// `text` with the pads' loads of the frame's allocas made `volatile` when the
+/// merge into the shared cleanup pad passes `limit` operands.
+///
+/// The shared pad gives back whichever values the masks name, so it reads
+/// every one it may release. Promoted to registers, each of those values needs
+/// a `phi` merging it from every edge into the pad: edges times values. Kept
+/// in memory, as an unwinding frame's values are in any language whose cleanup
+/// takes them by address, the pad reads them where they are and the merge goes
+/// away, at the cost of loads and stores in that body's own code.
+fn keep_shared_pad_reads_in_memory(text: String, plan: &UnwindPlan, limit: usize) -> String {
+    let cleanup = format!("label %bb{}", plan.cleanup_pad);
+    let edges = text.lines().filter(|line| line.contains(&cleanup)).count();
+    let allocas: HashSet<&str> = text
+        .lines()
+        .filter_map(|line| {
+            let (name, rest) = line.trim_start().split_once(" = ")?;
+            rest.starts_with("alloca ").then_some(name)
+        })
+        .collect();
+    let in_pad = |label: &str| {
+        label
+            .strip_prefix("bb")
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|id| plan.pad_code.contains(&id))
+    };
+    let mut current_in_pad = false;
+    let mut read: HashSet<&str> = HashSet::new();
+    for line in text.lines() {
+        if let Some(label) = line.strip_suffix(':').filter(|l| !l.starts_with(' ')) {
+            if label.starts_with("bb") {
+                current_in_pad = in_pad(label);
+            }
+            continue;
+        }
+        if current_in_pad && let Some(from) = alloca_load(line, &allocas) {
+            read.insert(from);
+        }
+    }
+    if edges.saturating_mul(read.len()) <= limit {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len() + read.len() * 16);
+    current_in_pad = false;
+    for line in text.lines() {
+        if let Some(label) = line.strip_suffix(':').filter(|l| !l.starts_with(' '))
+            && label.starts_with("bb")
+        {
+            current_in_pad = in_pad(label);
+        }
+        if current_in_pad && alloca_load(line, &allocas).is_some() {
+            out.push_str(&line.replacen(" = load ", " = load volatile ", 1));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// The constant a `store i64 C, ptr %x` line writes, and `%x`; `None` as the
@@ -1181,6 +1260,45 @@ mod tests {
             connected.text
         );
         assert!(!connected.text.contains("%slow]") && !connected.text.contains("%slow ]"));
+    }
+
+    /// A body whose two calls unwind to the shared pad (block 1), which reads
+    /// the allocas `%l1` and `%l2` before giving them back.
+    fn shared_pad_body() -> (String, UnwindPlan) {
+        let plan = UnwindPlan {
+            probe: gossamer_mir::Local(0),
+            cleanup_pad: 1,
+            note_pad: 2,
+            pad_code: HashSet::from([1, 2]),
+            entry: PadEntry::Landing,
+            quiet_blocks: HashSet::new(),
+            sites: None,
+        };
+        let text = "entry:\n  %l1 = alloca ptr\n  %l2 = alloca ptr\n  br label %bb0\n\
+            bb0:\n  %a = load ptr, ptr %l1\n  invoke void @f(ptr %a) to label %inv.0 unwind label %bb1\n\
+            inv.0:\n  invoke void @g() to label %inv.1 unwind label %bb1\ninv.1:\n  ret void\n\
+            bb1:\n  %x = load ptr, ptr %l1\n  %y = load ptr, ptr %l2\n  call void @release(ptr %x)\n  resume { ptr, i32 } undef\n"
+            .to_string();
+        (text, plan)
+    }
+
+    #[test]
+    fn a_shared_pad_merge_past_the_limit_keeps_the_values_it_reads_in_memory() {
+        let (text, plan) = shared_pad_body();
+        let kept = keep_shared_pad_reads_in_memory(text, &plan, 3);
+        assert!(kept.contains("%x = load volatile ptr, ptr %l1"), "{kept}");
+        assert!(kept.contains("%y = load volatile ptr, ptr %l2"), "{kept}");
+        assert!(
+            kept.contains("  %a = load ptr, ptr %l1"),
+            "the body's own loads stay: {kept}"
+        );
+    }
+
+    #[test]
+    fn a_shared_pad_merge_within_the_limit_leaves_the_body_alone() {
+        let (text, plan) = shared_pad_body();
+        let kept = keep_shared_pad_reads_in_memory(text.clone(), &plan, 4);
+        assert_eq!(kept, text);
     }
 
     #[test]
