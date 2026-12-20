@@ -55,6 +55,7 @@ pub(super) fn infer_repl_tail_type(source: &str) -> std::result::Result<ReplValu
     if !user_type_diags.is_empty() {
         return Err(format_type_diags(&user_type_diags, &map));
     }
+    refuse_removed_std_items(&sf, &tbl, &tcx, &map)?;
     let tail_ty_id = repl_generated_tail_expr(&sf).and_then(|expr| tbl.get(expr.id));
     Ok(tail_ty_id.map_or_else(ReplValueType::unknown, |ty| {
         ReplValueType::from_ty(&tcx, ty)
@@ -105,6 +106,7 @@ pub(super) fn build_and_call_with_type_inner(
     if !user_type_diags.is_empty() {
         return Err(format_type_diags(&user_type_diags, &map));
     }
+    refuse_removed_std_items(&sf, &tbl, &tcx, &map)?;
     let tail_ty_id = repl_generated_tail_expr(&sf).and_then(|expr| tbl.get(expr.id));
     let tail_ty = tail_ty_id.map_or_else(ReplValueType::unknown, |ty| {
         ReplValueType::from_ty(&tcx, ty)
@@ -239,6 +241,21 @@ where
         .map(|diag| diag.borrow().to_diagnostic())
         .collect::<Vec<_>>();
     format_diagnostics(&structured, map)
+}
+
+/// Refuses input naming a std item removed as a second spelling, with the
+/// replacement `gos check` gives.
+pub(super) fn refuse_removed_std_items(
+    sf: &gossamer_ast::SourceFile,
+    table: &gossamer_types::TypeTable,
+    tcx: &gossamer_types::TyCtxt,
+    map: &gossamer_lex::SourceMap,
+) -> std::result::Result<(), String> {
+    let removed = gossamer_types::removed_std_item_errors(sf, table, tcx);
+    if removed.is_empty() {
+        return Ok(());
+    }
+    Err(format_diagnostics(&removed, map))
 }
 
 pub(super) fn format_resolve_diags(

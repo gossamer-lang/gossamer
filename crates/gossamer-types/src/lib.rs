@@ -112,7 +112,8 @@ pub use float_equality::{
 pub use foreign_layout::{CLeaf, CStep, c_class_signed, c_class_width};
 pub use foreign_policy::ForeignPolicy;
 pub use frontend_checks::{
-    CheckPhase, PhaseObserver, UnitChecks, check_resolved_unit, top_level_names, typed_lints,
+    CheckPhase, PhaseObserver, UnitChecks, check_resolved_unit, removed_std_item_errors,
+    top_level_names, typed_lints,
 };
 pub use guard_uses::check_guard_uses;
 pub use infer::{InferCtxt, UnifyError};

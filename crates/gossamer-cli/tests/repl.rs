@@ -763,14 +763,13 @@ fn repl_sequence_help_respects_type_and_receiver_capability() {
 
 #[test]
 fn repl_info_lists_matches_unless_details_are_requested() {
-    let out = run_repl("%i strings::trim\n%i strings::trim -d\n");
+    let out = run_repl("%i strings::shell_quote\n%i strings::shell_quote -d\n");
     assert!(out.success, "repl should exit zero; stderr: {}", out.stderr);
     assert!(
         out.stdout
-            .contains("std::strings::trim(text: String) -> String [fn]")
-            && out
-                .stdout
-                .contains("Removes leading and trailing whitespace.\n    Defined in: std::strings"),
+            .contains("std::strings::shell_quote(word: String) -> String [fn]")
+            && out.stdout.contains("so a POSIX shell reads it back")
+            && out.stdout.contains("\n    Defined in: std::strings"),
         "%i should show signatures by default and documentation with -d: {}",
         out.stdout
     );
@@ -2550,7 +2549,7 @@ fn repl_meta_command_shortcuts_match_their_long_forms() {
          %b\n\
          %d\n\
          %i strings\n\
-         %info strings::trim\n\
+         %info strings::shell_quote\n\
          %r\n\
          %b\n\
          %d\n\
@@ -2570,7 +2569,7 @@ fn repl_meta_command_shortcuts_match_their_long_forms() {
         out.stdout
     );
     assert!(
-        out.stdout.contains("std::strings::trim"),
+        out.stdout.contains("std::strings::shell_quote"),
         "%i or %help did not reach stdlib discovery: {}",
         out.stdout
     );
@@ -2657,11 +2656,11 @@ fn repl_iter_take_rejects_negative_counts() {
 #[test]
 fn repl_rejects_negative_size_arguments_across_stdlib() {
     let out = run_repl(
-        "use std::{iter, strings, time}\n\
-         strings::repeat(\"x\", -1)\n\
-         strings::splitn(\"a,b\", -1, \",\")\n\
-         strings::pad_left(\"x\", -1, ' ')\n\
-         strings::replacen(\"aaa\", \"a\", \"b\", -1)\n\
+        "use std::{iter, time}\n\
+         \"x\".repeat(-1)\n\
+         \"a,b\".splitn(-1, \",\")\n\
+         \"x\".pad_left(-1, ' ')\n\
+         \"aaa\".replacen(\"a\", \"b\", -1)\n\
          let xs: Vec<i64> = Vec::from([1, 2, 3])\n\
          xs.take(-1)\n\
          xs.step_by(-1)\n\
@@ -2739,17 +2738,17 @@ fn repl_vec_slice_rejects_bad_arity_and_argument_types() {
 
 #[test]
 fn repl_meta_info_finds_stdlib_symbol() {
-    let out = run_repl("%info strings::trim -d\n");
+    let out = run_repl("%info strings::shell_join -d\n");
     assert!(out.success, "repl should exit zero; stderr: {}", out.stderr);
     assert!(
         out.stdout
-            .contains("std::strings::trim(text: String) -> String [fn]"),
+            .contains("std::strings::shell_join(words: [String]) -> String [fn]"),
         "expected qualified stdlib item help; stdout: {}",
         out.stdout
     );
     assert!(
         out.stdout
-            .contains("Removes leading and trailing whitespace."),
+            .contains("the words quoted and joined with spaces"),
         "expected manifest doc text; stdout: {}",
         out.stdout
     );
@@ -2771,12 +2770,9 @@ fn repl_meta_info_shows_complete_signatures_for_string_methods() {
         out.stdout
     );
     assert!(
-        out.stdout.contains(
-            "std::strings::starts_with(text: String, needle: String | char) -> bool [fn]"
-        ) && out
-            .stdout
+        out.stdout
             .contains("std::path::starts_with(path: String, prefix: String) -> bool [fn]"),
-        "stdlib overloads should retain their complete signatures: {}",
+        "a std function of the same name should keep its complete signature: {}",
         out.stdout
     );
 }
@@ -2786,9 +2782,9 @@ fn repl_meta_info_plain_text_searches_public_symbol_paths() {
     let out = run_repl("%i *start*\n");
     assert!(out.success, "repl should exit zero; stderr: {}", out.stderr);
     for expected in [
-        "std::strings::starts_with(",
+        "std::path::starts_with(",
         "String::starts_with(",
-        "std::strings::trim_start(",
+        "String::trim_start(",
     ] {
         assert!(
             out.stdout.contains(expected),
@@ -3058,16 +3054,16 @@ fn repl_meta_help_covers_every_builtin_macro_and_prelude_assertion() {
 
 #[test]
 fn repl_meta_info_shows_a_function_signature_and_docs() {
-    let out = run_repl("%info strings::slice -d\n");
+    let out = run_repl("%info strings::char_index -d\n");
     assert!(out.success, "repl should exit zero; stderr: {}", out.stderr);
     assert!(
         out.stdout
-            .contains("std::strings::slice(text: String, start: i64, end: i64)"),
+            .contains("std::strings::char_index(text: String, byte_offset: i64) -> Option<i64>"),
         "function help must include the complete public signature: {}",
         out.stdout
     );
     assert!(
-        out.stdout.contains("Safe byte-range slice"),
+        out.stdout.contains("the scalar index starting at"),
         "function help must retain documentation: {}",
         out.stdout
     );
@@ -3091,8 +3087,8 @@ fn repl_meta_info_distinguishes_same_leaf_function_names_by_type() {
     assert!(out.success, "repl should exit zero; stderr: {}", out.stderr);
     assert!(
         out.stdout
-            .contains("std::strings::count(text: String, needle: String | char) -> i64 [fn]"),
-        "strings count signature missing: {}",
+            .contains("std::regex::count(pattern: regex::Pattern, text: String) -> i64 [fn]"),
+        "regex count signature missing: {}",
         out.stdout
     );
     assert!(
@@ -3144,7 +3140,7 @@ fn repl_meta_info_combines_regex_help_and_listing() {
 
 #[test]
 fn repl_meta_info_for_qualified_function_is_focused() {
-    let out = run_repl("%i strings::trim_start_matches -d\n");
+    let out = run_repl("%i strings::byte_offset -d\n");
     assert!(out.success, "repl should exit zero; stderr: {}", out.stderr);
     assert!(
         out.stderr.is_empty(),
@@ -3153,12 +3149,12 @@ fn repl_meta_info_for_qualified_function_is_focused() {
     );
     assert!(
         out.stdout
-            .contains("std::strings::trim_start_matches(text: String, cutset: String | char)"),
+            .contains("std::strings::byte_offset(text: String, char_index: i64)"),
         "%i should render help for the qualified function: {}",
         out.stdout
     );
     assert!(
-        !out.stdout.contains("std::strings::bytes("),
+        !out.stdout.contains("std::strings::shell_split("),
         "%i should not dump the function's module listing: {}",
         out.stdout
     );
@@ -4202,4 +4198,59 @@ fn repl_accepts_a_generic_impl_block_as_a_declaration() {
         "{}",
         out.stdout
     );
+}
+
+/// A std function removed as a second spelling of a method stays out of every
+/// listing, and a query naming one answers the method that replaced it.
+#[test]
+fn repl_info_leaves_out_removed_std_items_and_names_their_replacement() {
+    let listed = run_repl("%i std::strings\n%i *trim\n%i /strings::trim/\n%i std\n%i\n");
+    assert!(listed.success, "stderr: {}", listed.stderr);
+    assert!(
+        listed.stdout.contains("std::strings::shell_split(")
+            && listed
+                .stdout
+                .contains("String::trim(self: String) -> String [method]"),
+        "{}",
+        listed.stdout
+    );
+    for removed in ["std::strings::trim", "std::sort [module]"] {
+        assert!(
+            !listed.stdout.contains(removed),
+            "%i listed the removed `{removed}`: {}",
+            listed.stdout
+        );
+    }
+
+    let named = run_repl("%i strings::trim\n%i std::strings::trim_matches -d\n");
+    assert!(named.success, "stderr: {}", named.stderr);
+    for answer in [
+        "`std::strings::trim` was removed: write `text.trim()`",
+        "`std::strings::trim_matches` was removed: write `text.trim_matches(cutset)`",
+    ] {
+        assert!(named.stdout.contains(answer), "{}", named.stdout);
+    }
+}
+
+/// The prompt refuses a removed std item as `gos check` and `gos run` do, in
+/// an expression, a binding, and a declaration.
+#[test]
+fn repl_refuses_a_removed_std_item_and_names_its_replacement() {
+    let out = run_repl(
+        "use std::strings\n\
+         strings::trim(\"  a \")\n\
+         let b = strings::trim(\"  b \")\n\
+         fn tidy(s: String) -> String { strings::trim(s) }\n\
+         \"  kept \".trim()\n",
+    );
+    assert_eq!(
+        out.stderr.matches("error[GL0079]").count(),
+        3,
+        "stderr: {}",
+        out.stderr
+    );
+    for help in ["write `\"  a \".trim()`", "write `s.trim()`"] {
+        assert!(out.stderr.contains(help), "stderr: {}", out.stderr);
+    }
+    assert!(out.stdout.contains("\"kept\""), "stdout: {}", out.stdout);
 }

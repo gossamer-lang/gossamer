@@ -1,7 +1,8 @@
 //! Whether a statement mutates a session binding.
 
 use super::{
-    HashSet, format_parse_diags, format_resolve_diags, format_type_diags, render_repl_declarations,
+    HashSet, format_parse_diags, format_resolve_diags, format_type_diags, refuse_removed_std_items,
+    render_repl_declarations,
 };
 
 pub(super) fn repl_stmt_mutates_binding(
@@ -376,6 +377,7 @@ pub(super) fn rebuild_session(declarations: &[String]) -> std::result::Result<()
     if !type_diags.is_empty() {
         return Err(format_type_diags(&type_diags, &map));
     }
+    refuse_removed_std_items(&sf, &tbl, &tcx, &map)?;
     let program = gossamer_hir::lower_source_file(&sf, &res, &tbl, &mut tcx);
     let mut vm = gossamer_interp::Vm::new();
     // A session's next call is whatever the user types next, so every body

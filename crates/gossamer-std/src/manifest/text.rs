@@ -260,7 +260,7 @@ pub const FMT: StdModule = StdModule {
 
 pub const STRINGS: StdModule = StdModule {
     path: "std::strings",
-    summary: "String operations.",
+    summary: "Shell words and byte offsets. Every other text operation is a `String` method, such as `s.trim()` or `s.strip_prefix(p)`.",
     items: &[
         StdItem {
             name: "shell_split",

@@ -146,6 +146,11 @@ pub fn is_internal(module_path: &str, name: &str) -> bool {
     })
 }
 
+/// The modules a program names: every module but the retired ones.
+pub fn public_modules() -> impl Iterator<Item = &'static StdModule> {
+    modules().iter().filter(|module| !module.is_retired())
+}
+
 impl StdModule {
     /// Whether every item of the module is retired, so the module itself
     /// leaves every listing: `std::sort`, whose searches are `Vec` methods.

@@ -403,6 +403,20 @@ fn panics_under_lock(
     out
 }
 
+/// The uses of removed std items in a checked program, as the errors
+/// `gos check` reports. The REPL drives the front end phase by phase and
+/// refuses the same names through this.
+#[must_use]
+pub fn removed_std_item_errors(
+    sf: &SourceFile,
+    table: &TypeTable,
+    tcx: &TyCtxt,
+) -> Vec<Diagnostic> {
+    let mut registry = gossamer_lint::Registry::with_defaults();
+    gossamer_lint::apply_attributes(&sf.attrs, &mut registry);
+    removed_std_items(sf, table, tcx, &registry)
+}
+
 /// Uses of std items removed as a second spelling: paths, and calls of
 /// methods that read a field, each with the fix that reads the field.
 fn removed_std_items(

@@ -906,7 +906,8 @@ mod tests {
     fn concurrent_recorders_and_a_drainer_hand_over_whole_samples() {
         static RING: SampleRing = SampleRing::new();
         const THREADS: usize = 4;
-        const EACH: usize = 20_000;
+        // Enough to wrap the ring twice, and no more under Miri, which is slow.
+        const EACH: usize = if cfg!(miri) { 2_500 } else { 20_000 };
         let done = std::sync::Arc::new(AtomicUsize::new(0));
         let mut recorders = Vec::new();
         for t in 0..THREADS {

@@ -54,14 +54,17 @@ pub const fn level_range(format: Format) -> (i64, i64) {
 /// The default level.
 pub const DEFLATE_DEFAULT_LEVEL: i64 = 6;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", miri))]
 /// A deflate compressor kept for reuse.
+///
+/// wasm32 links no C libraries and Miri cannot run them, so both compress with
+/// flate2, which is Rust throughout.
 struct Deflater {
     level: u32,
     state: flate2::Compress,
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", miri))]
 thread_local! {
     /// This thread's compressors, for raw deflate and zlib. Reusing them avoids
     /// allocating a few hundred KiB per stream.
@@ -69,7 +72,7 @@ thread_local! {
         const { std::cell::RefCell::new([None, None]) };
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", miri))]
 /// Compresses `data` at `level` and appends it to `out`, as zlib if `zlib` is
 /// set and raw deflate otherwise.
 ///
@@ -98,7 +101,7 @@ fn deflate(
         .unwrap_or_else(|_| deflate_with(&mut fresh().state, data, out))
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", miri))]
 /// Compresses `data` as one stream and appends it to `out`.
 fn deflate_with(
     state: &mut flate2::Compress,
@@ -120,7 +123,7 @@ fn deflate_with(
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", miri))]
 /// Compresses `data` as one gzip member (RFC 1952).
 fn gzip(data: &[u8], level: u32) -> Result<Vec<u8>, flate2::CompressError> {
     // The extra-flags byte marks the fastest and best levels.
@@ -141,13 +144,13 @@ fn gzip(data: &[u8], level: u32) -> Result<Vec<u8>, flate2::CompressError> {
 }
 
 /// A one-shot compressor kept for reuse, with the level it was made for.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", miri)))]
 struct OneShot {
     level: u32,
     state: libdeflater::Compressor,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", miri)))]
 thread_local! {
     /// This thread's one-shot compressor. Reusing it avoids allocating and
     /// clearing its match tables for every buffer.
@@ -156,7 +159,7 @@ thread_local! {
 
 /// `data` compressed whole as one gzip member, zlib stream, or raw deflate
 /// stream at `level` (0-9).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", miri)))]
 fn one_shot(format: Format, data: &[u8], level: u32) -> Result<Vec<u8>, String> {
     let fresh = || -> Result<OneShot, String> {
         let lvl = libdeflater::CompressionLvl::new(i32::try_from(level).unwrap_or(6))
@@ -219,16 +222,16 @@ pub fn compress(format: Format, data: &[u8], level: i64) -> Result<Vec<u8>, Stri
     // In range for every format, checked above.
     let small = u32::try_from(level).unwrap_or(0);
     match format {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", miri))]
         Format::Gzip => gzip(data, small).map_err(|e| failed(format, e)),
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", miri))]
         Format::Zlib | Format::Deflate => {
             let mut out = Vec::new();
             deflate(data, small, format == Format::Zlib, &mut out)
                 .map_err(|e| failed(format, e))?;
             Ok(out)
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", miri)))]
         Format::Gzip | Format::Zlib | Format::Deflate => {
             one_shot(format, data, small).map_err(|e| failed(format, e))
         }
@@ -374,8 +377,10 @@ mod tests {
 
     #[test]
     fn data_that_does_not_shrink_still_round_trips() {
+        // Miri interprets the compressor, so it gets a shorter input.
+        const SIZE: usize = if cfg!(miri) { 5_000 } else { 70_000 };
         let mut state = 0x9E37_79B9_u32;
-        let noise: Vec<u8> = (0..70_000)
+        let noise: Vec<u8> = (0..SIZE)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 17;
@@ -404,16 +409,20 @@ mod tests {
 
     #[test]
     fn the_limit_is_exact() {
-        let data = vec![b'a'; 100_000];
+        // Miri tracks borrows per byte, which makes zlib-rs's window slide past
+        // 64 KiB cost minutes.
+        const SIZE: usize = if cfg!(miri) { 10_000 } else { 100_000 };
+        let data = vec![b'a'; SIZE];
+        let limit = SIZE as u64;
         for format in formats() {
             let packed = compress(format, &data, 6).expect("compresses");
             assert_eq!(
-                decompress(format, &packed, Some(100_000)).map(|d| d.len()),
-                Ok(100_000)
+                decompress(format, &packed, Some(limit)).map(|d| d.len()),
+                Ok(SIZE)
             );
-            let refused = decompress(format, &packed, Some(99_999)).expect_err("over the limit");
+            let refused = decompress(format, &packed, Some(limit - 1)).expect_err("over the limit");
             assert!(
-                refused.contains("exceeds the limit of 99999 bytes"),
+                refused.contains(&format!("exceeds the limit of {} bytes", limit - 1)),
                 "{refused}"
             );
         }
