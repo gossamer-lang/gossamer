@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.93.7 - Removed standard functions in the REPL and editors
+
+- Fixed: `%i std::strings` in the REPL, and completion in an editor, listed functions that were removed in favor of a method (`strings::trim`, now `text.trim()`); both list only what a program can call, as `gos doc` does.
+- Fixed: the REPL ran a call of a removed standard function that `gos check` and `gos run` refuse; it now refuses it with the same error, which names the replacement.
+- `%i strings::trim` names the method that replaced the function, and the `std::strings` summary says that other text operations are `String` methods.
+- Miri fix.
+
 ## 0.93.6 - Native builds of long functions
 
 - Fixed: an `if let` chain with an `else` (an `else if` ladder of them included) copied its `else` once for every condition that could fail, so a long ladder compiled to many times its size and `gos build` could exceed the `llc` time limit; the `else` is now written once.

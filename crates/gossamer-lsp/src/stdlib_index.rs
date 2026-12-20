@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use gossamer_std::registry::{StdItemKind, modules};
+use gossamer_std::registry::{StdItemKind, public_modules};
 
 /// Single member exported from a stdlib module (function, type,
 /// constant, …).
@@ -54,12 +54,11 @@ impl StdlibIndex {
     /// Builds the index from the compile-time registry.
     pub(crate) fn build() -> Self {
         let mut idx = Self::default();
-        for module in modules() {
+        for module in public_modules() {
             idx.all_paths.push(module.path.to_string());
             // Collect items as members of this module.
             let mut entries: Vec<MemberSpec> = module
-                .items
-                .iter()
+                .public_items()
                 .map(|item| MemberSpec {
                     name: item.name.to_string(),
                     kind: completion_kind_for(item.kind),
@@ -74,7 +73,7 @@ impl StdlibIndex {
                 .collect();
             // Promote sub-module relationships: any module path of the
             // form "<this>::<child>" becomes a Module entry on `this`.
-            for other in modules() {
+            for other in public_modules() {
                 if let Some(rest) = other.path.strip_prefix(&format!("{}::", module.path)) {
                     if !rest.contains("::") {
                         entries.push(MemberSpec {
@@ -102,7 +101,7 @@ impl StdlibIndex {
                     .or_default()
                     .push(module.path.to_string());
             }
-            for item in module.items {
+            for item in module.public_items() {
                 idx.by_member_name
                     .entry(item.name.to_string())
                     .or_default()
@@ -338,6 +337,29 @@ mod tests {
         assert!(
             paths.iter().any(|p| p == "std::fmt::format"),
             "expected std::fmt::format in {paths:?}"
+        );
+    }
+
+    #[test]
+    fn removed_items_are_never_offered() {
+        let idx = idx();
+        let members = idx.members_of(&["strings"]).expect("strings module");
+        assert!(members.iter().any(|m| m.name == "shell_split"));
+        assert!(members.iter().all(|m| m.name != "trim"));
+        for removed in gossamer_std::registry::RETIRED_ITEMS {
+            let name = removed.path.rsplit("::").next().expect("a path has a name");
+            let paths = idx.fuzzy_paths_for(name);
+            assert!(
+                paths.iter().all(|path| path != removed.path),
+                "`{}` is offered",
+                removed.path
+            );
+        }
+        assert!(
+            idx.members_of(&["std"])
+                .expect("std")
+                .iter()
+                .all(|m| m.name != "sort")
         );
     }
 

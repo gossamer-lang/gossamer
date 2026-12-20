@@ -6,6 +6,7 @@ use super::{
     Regex, StdItem, StdItemKind, StdModule, render_repl_declarations, repl_expr_mutates_binding,
     signature_takes_receiver,
 };
+use gossamer_std::registry::public_modules;
 
 pub(super) fn repl_info_matches(arg: &str, details: bool) -> std::result::Result<String, String> {
     let normalized = normalize_query(arg);
@@ -13,10 +14,8 @@ pub(super) fn repl_info_matches(arg: &str, details: bool) -> std::result::Result
         return Ok(render_stdlib_dir());
     }
     if arg.is_empty() {
-        return Ok(render_module_matches(
-            gossamer_std::registry::modules(),
-            details,
-        ));
+        let modules: Vec<StdModule> = public_modules().copied().collect();
+        return Ok(render_module_matches(&modules, details));
     }
     let namespace_query = info_search_query(arg);
     if matching_modules(&namespace_query).is_empty()
@@ -48,16 +47,59 @@ pub(super) fn repl_info_matches(arg: &str, details: bool) -> std::result::Result
             return Ok(matches);
         }
     }
+    let removed = render_removed_std_items(&query);
+    if !removed.is_empty() {
+        return Ok(removed);
+    }
     Ok(format!("nothing found for `{arg}`"))
+}
+
+/// What replaced each removed std item `query` names, one line apiece.
+pub(super) fn render_removed_std_items(query: &str) -> String {
+    let mut lines = Vec::new();
+    for module in gossamer_std::registry::modules() {
+        for item in module.items {
+            let path = format!("{}::{}", module.path, item.name);
+            let Some(retired) = gossamer_std::registry::retired_item(&path) else {
+                continue;
+            };
+            if item_query_matches(module, item, query) {
+                let replacement = removed_std_item_replacement(module.path, item.name, retired);
+                lines.push(format!("`{path}` was removed: write `{replacement}`"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+/// The spelling that replaces a call of `retired`, with the removed
+/// function's own parameter names as its arguments.
+fn removed_std_item_replacement(
+    module_path: &str,
+    name: &str,
+    retired: &gossamer_std::registry::RetiredItem,
+) -> String {
+    let params: Vec<&str> = gossamer_types::stdlib_function_shape(module_path, name)
+        .map(|shape| shape.params.iter().map(|param| param.name).collect())
+        .unwrap_or_default();
+    let (first, rest) = params
+        .split_first()
+        .map_or(("x", String::new()), |(first, rest)| {
+            (*first, rest.join(", "))
+        });
+    retired
+        .rewrite
+        .replace("$0", first)
+        .replace("$rest", &rest)
+        .replace("$all", &params.join(", "))
 }
 
 /// The canonical path of a stdlib trait named bare, or `None` when `name`
 /// does not name one.
 pub(super) fn stdlib_trait_path(name: &str) -> Option<String> {
-    gossamer_std::registry::modules().iter().find_map(|module| {
+    public_modules().find_map(|module| {
         module
-            .items
-            .iter()
+            .public_items()
             .find(|item| {
                 item.name == name && matches!(item.kind, gossamer_std::registry::StdItemKind::Trait)
             })
@@ -67,8 +109,7 @@ pub(super) fn stdlib_trait_path(name: &str) -> Option<String> {
 
 pub(super) fn stdlib_namespace_children(namespace: &str) -> Vec<StdModule> {
     let prefix = format!("{namespace}::");
-    gossamer_std::registry::modules()
-        .iter()
+    public_modules()
         .copied()
         .filter(|module| {
             module
@@ -223,13 +264,13 @@ pub(super) fn render_catalog_matches(pattern: &Regex, details: bool) -> String {
             entries.push(entry);
         }
     }
-    for module in gossamer_std::registry::modules() {
+    for module in public_modules() {
         if module_matches_regex(pattern, module) {
             let mut entry = String::new();
             push_module_match(&mut entry, module, details);
             entries.push(entry);
         }
-        for item in module.items {
+        for item in module.public_items() {
             if item_matches_regex(pattern, module, item) {
                 let mut entry = String::new();
                 push_item_match(&mut entry, module, item, details);
@@ -333,7 +374,7 @@ pub(super) fn render_catalog_query_matches(query: &str, details: bool) -> String
         // contents and the modules nested under it. A qualified item query
         // does not enter this branch and remains focused on the requested
         // symbol.
-        for item in module.items {
+        for item in module.public_items() {
             let mut entry = String::new();
             push_item_match(&mut entry, &module, item, details);
             entries.push(entry);
@@ -856,7 +897,7 @@ pub(super) fn render_stdlib_dir() -> String {
         );
         entries.push(entry);
     }
-    for module in gossamer_std::registry::modules() {
+    for module in public_modules() {
         let mut entry = String::new();
         push_catalog_entry(&mut entry, module.path, "module", module.summary);
         entries.push(entry);
@@ -866,7 +907,7 @@ pub(super) fn render_stdlib_dir() -> String {
 }
 
 pub(super) fn stdlib_namespaces() -> Vec<String> {
-    let modules = gossamer_std::registry::modules();
+    let modules: Vec<&StdModule> = public_modules().collect();
     let mut namespaces = modules
         .iter()
         .filter_map(|module| module.path.rsplit_once("::").map(|(parent, _)| parent))
@@ -1644,8 +1685,7 @@ pub(super) fn matching_core_namespaces(query: &str) -> Vec<String> {
 }
 
 pub(super) fn matching_modules(query: &str) -> Vec<StdModule> {
-    gossamer_std::registry::modules()
-        .iter()
+    public_modules()
         .copied()
         .filter(|module| module_query_matches(module, query))
         .collect()
@@ -1653,8 +1693,8 @@ pub(super) fn matching_modules(query: &str) -> Vec<StdModule> {
 
 pub(super) fn matching_items(query: &str) -> Vec<(StdModule, StdItem)> {
     let mut out = Vec::new();
-    for module in gossamer_std::registry::modules() {
-        for item in module.items {
+    for module in public_modules() {
+        for item in module.public_items() {
             if item_query_matches(module, item, query) {
                 out.push((*module, *item));
             }

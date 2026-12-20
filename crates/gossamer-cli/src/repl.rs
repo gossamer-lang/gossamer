@@ -2900,7 +2900,7 @@ use catalog::{
 use evaluate::{
     build_and_call, build_and_call_with_type, build_and_call_with_type_for_inspection,
     collect_source_file_names, format_parse_diags, format_resolve_diags, format_type_diags,
-    infer_repl_tail_type,
+    infer_repl_tail_type, refuse_removed_std_items,
 };
 use mutation::{rebuild_session, repl_expr_mutates_binding};
 pub(crate) use session::*;
@@ -3219,8 +3219,8 @@ mod tests {
     #[test]
     fn every_std_defined_type_is_available_to_info() {
         let mut missing = Vec::new();
-        for module in gossamer_std::registry::modules() {
-            for item in module.items {
+        for module in gossamer_std::registry::public_modules() {
+            for item in module.public_items() {
                 if item.kind == StdItemKind::Type
                     && matching_items(&format!("{}::{}", module.path, item.name)).is_empty()
                 {
@@ -3247,7 +3247,7 @@ mod tests {
             );
         }
 
-        for module in gossamer_std::registry::modules() {
+        for module in gossamer_std::registry::public_modules() {
             let mut rendered = String::new();
             push_module_match(&mut rendered, module, true);
             assert!(
@@ -3258,7 +3258,7 @@ mod tests {
                 "missing module example for {}:\n{rendered}",
                 module.path
             );
-            for item in module.items {
+            for item in module.public_items() {
                 let mut rendered = String::new();
                 push_item_match(&mut rendered, module, item, true);
                 assert!(
