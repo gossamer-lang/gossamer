@@ -580,6 +580,8 @@ pub mod templates;
 // host. Inline assembly is not something Miri interprets.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod dns;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod drain;
 #[cfg(all(target_arch = "x86_64", not(miri), any(target_env = "musl", test)))]
 mod mem_x86_64;
 pub mod ordered;

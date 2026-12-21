@@ -152,15 +152,20 @@ pub unsafe extern "C-unwind" fn gos_rt_ws_serve(
         let fn_addr = handler_fn as usize;
         // SAFETY: the caller passes the live environment its handler takes (C-ABI contract).
         let _serving = unsafe { super::http_server::begin_serving(env_addr, fn_addr, false) };
-        super::http_server::accept_serve(
+        super::http_accept::accept_until_shutdown(
             listener,
-            super::http_server::ConnHome::Thread,
-            move |stream| {
-                // Frames are small and go out as they are sent.
-                let _ = stream.set_nodelay(true);
-                // SAFETY: the caller keeps the handler environment live while
-                // the server runs, and `handler_fn` is its compiled method.
-                unsafe { serve_ws_conn(stream, env_addr, fn_addr) };
+            super::http_accept::Admission {
+                home: super::http_server::ConnHome::Thread,
+                shutdown: None,
+                max_connections: None,
+                serve: std::sync::Arc::new(move |accepted| {
+                    // Frames are small and go out as they are sent.
+                    let _ = accepted.stream.set_nodelay(true);
+                    // SAFETY: the caller keeps the handler environment live while
+                    // the server runs, and `handler_fn` is its compiled method.
+                    unsafe { serve_ws_conn(accepted.stream, env_addr, fn_addr) };
+                    super::http_accept::Served::Ended
+                }),
             },
         );
     }

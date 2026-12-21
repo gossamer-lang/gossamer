@@ -557,6 +557,23 @@ impl Registration {
         }
     }
 
+    /// Stops readiness of `source` being read, until [`Self::resume`]. The
+    /// goroutine can still park here for a deadline or an [`Interrupter`].
+    #[cfg(target_os = "linux")]
+    pub(crate) fn suspend(&self, source: &mut impl mio::event::Source) -> io::Result<()> {
+        self.poller.registry.deregister(source)
+    }
+
+    /// Reads readiness of `source` again. One that is ready is reported.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn resume(&self, source: &mut impl mio::event::Source) -> io::Result<()> {
+        self.poller.registry.register(
+            source,
+            mio::Token(self.token),
+            mio::Interest::READABLE | mio::Interest::WRITABLE,
+        )
+    }
+
     /// Removes `source`, which must be the one this was made for.
     pub fn deregister(self, source: &mut impl mio::event::Source) {
         let _ = self.poller.registry.deregister(source);

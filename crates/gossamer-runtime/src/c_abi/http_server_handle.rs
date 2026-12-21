@@ -325,10 +325,15 @@ pub unsafe extern "C" fn gos_rt_http_server_serve(
         // SAFETY: the caller passes the live environment its handler takes (C-ABI contract).
         let _serving =
             unsafe { super::http_server::begin_serving(env_addr, fn_addr, limits.reloadable) };
-        let gate = std::sync::Arc::new(super::http_server::RequestGate {
-            shutdown: Arc::clone(&server.shutdown),
-            conns: Arc::clone(&server.conns),
-        });
+        let site = Arc::new(super::http_server::Site::configured(
+            env_addr,
+            fn_addr,
+            limits.clone(),
+            super::http_server::RequestGate {
+                shutdown: Arc::clone(&server.shutdown),
+                conns: Arc::clone(&server.conns),
+            },
+        ));
         // Each TLS listener accepts on a thread of its own and feeds the same
         // handler, under the same limits and request gate.
         let mut tls_loops = Vec::new();
@@ -340,52 +345,17 @@ pub unsafe extern "C" fn gos_rt_http_server_serve(
             let Some(live) = crate::tls_server::live(config_id) else {
                 return err_result("http::Server::serve: a TLS configuration was released");
             };
-            let limits = limits.clone();
-            let shutdown = Arc::clone(&server.shutdown);
-            let gate = Arc::clone(&gate);
+            let site = Arc::clone(&site);
             tls_loops.push(std::thread::spawn(move || {
-                super::http_server::accept_serve_with(
+                super::http_server::serve_listener(
                     tls_listener,
-                    &limits,
-                    &shutdown,
-                    move |stream, peer, limits| {
-                        // SAFETY: the caller keeps the handler environment live
-                        // while the server runs, and `handler_fn` is its
-                        // compiled method.
-                        unsafe {
-                            super::http_server::serve_tls_one_connection(
-                                stream,
-                                peer,
-                                limits,
-                                &gate,
-                                env_addr,
-                                fn_addr,
-                                live.current(),
-                            );
-                        }
-                    },
+                    site,
+                    Some(Box::new(move || live.current())),
                 )
             }));
         }
         let served = match listener {
-            Some(listener) => {
-                let gate = Arc::clone(&gate);
-                super::http_server::accept_serve_with(
-                    listener,
-                    &limits,
-                    &server.shutdown,
-                    move |stream, peer, limits| {
-                        // SAFETY: the caller keeps the handler environment live
-                        // while the server runs, and `handler_fn` is its
-                        // compiled method.
-                        unsafe {
-                            super::http_server::serve_one_connection(
-                                stream, peer, limits, &gate, env_addr, fn_addr,
-                            );
-                        }
-                    },
-                )
-            }
+            Some(listener) => super::http_server::serve_listener(listener, Arc::clone(&site), None),
             None => true,
         };
         let mut served = served;

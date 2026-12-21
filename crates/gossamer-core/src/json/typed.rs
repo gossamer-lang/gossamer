@@ -55,6 +55,8 @@ pub struct TypedReader<T = String> {
 struct Table {
     text: String,
     names: Vec<Box<[u8]>>,
+    /// Each name as a member written without spaces begins: `"name":`.
+    openings: Vec<Box<[u8]>>,
 }
 
 /// The first failure and the path to the value it names.
@@ -382,11 +384,16 @@ impl<T: AsRef<str>> TypedReader<T> {
         let table = if let Some(table) = self.tables.iter().rposition(|table| table.text == keys) {
             table
         } else {
+            let names: Vec<Box<[u8]>> = table_ranges(keys)
+                .map(|(a, b)| keys.as_bytes()[a..b].into())
+                .collect();
             self.tables.push(Table {
                 text: keys.to_owned(),
-                names: table_ranges(keys)
-                    .map(|(a, b)| keys.as_bytes()[a..b].into())
+                openings: names
+                    .iter()
+                    .map(|name| [b"\"", &name[..], b"\":"].concat().into())
                     .collect(),
+                names,
             });
             self.tables.len() - 1
         };
@@ -408,6 +415,14 @@ impl<T: AsRef<str>> TypedReader<T> {
     /// field. A key the object repeats reads by the duplicate-key policy: a
     /// failure, or its first or its last value.
     pub fn next_field(&mut self) -> bool {
+        if let Some((key_at, value, index)) = self.expected_field() {
+            let top = self.top_mut();
+            top.count += 1;
+            top.seen[index] = true;
+            top.field = index;
+            self.push(Some(value), Segment::Key(key_at));
+            return true;
+        }
         loop {
             if self.failed() {
                 return false;
@@ -422,7 +437,9 @@ impl<T: AsRef<str>> TypedReader<T> {
             let expected = self.tables[self.top().table].names.get(ordinal);
             let (index, key_end) = match expected {
                 Some(name)
-                    if bytes.get(key_at + 1..key_at + 1 + name.len()) == Some(&name[..])
+                    if bytes
+                        .get(key_at + 1..key_at + 1 + name.len())
+                        .is_some_and(|key| same_name(key, name))
                         && bytes.get(key_at + 1 + name.len()) == Some(&b'"') =>
                 {
                     (Some(ordinal), Some(key_at + name.len() + 2))
@@ -459,6 +476,32 @@ impl<T: AsRef<str>> TypedReader<T> {
             self.push(Some(value), Segment::Key(key_at));
             return true;
         }
+    }
+
+    /// The next member's key and value offsets and its field, when the member
+    /// is the field declared after the last one read, met for the first time
+    /// and written with no space before its value: the form a program writes
+    /// a struct in. `None` leaves every other member to the general step.
+    #[inline]
+    fn expected_field(&self) -> Option<(usize, usize, usize)> {
+        if self.failed() {
+            return None;
+        }
+        let top = self.top();
+        let index = top.field.wrapping_add(1);
+        let opening = self.tables.get(top.table)?.openings.get(index)?;
+        let bytes = self.text().as_bytes();
+        let mut key_at = top.cursor;
+        if top.count > 0 {
+            if bytes.get(key_at) != Some(&b',') {
+                return None;
+            }
+            key_at += 1;
+        }
+        let value = key_at + opening.len();
+        let found = bytes.get(key_at..value)?;
+        let spaced = matches!(bytes.get(value), Some(b' ' | b'\t' | b'\n' | b'\r'));
+        (!spaced && same_name(found, opening) && !top.seen[index]).then_some((key_at, value, index))
     }
 
     /// The field [`Self::next_field`] stepped into, by its place in the
@@ -505,9 +548,58 @@ impl<T: AsRef<str>> TypedReader<T> {
         names.iter().position(|name| **name == *key)
     }
 
+    /// The current value when it is an integer of at most eighteen digits
+    /// written with no fraction or exponent, which any integer field takes as
+    /// it stands. `None` says nothing about the value: the `read_` functions
+    /// settle every other one.
+    #[inline]
+    pub fn plain_int(&mut self) -> Option<i64> {
+        let start = self.live_node()?;
+        let (value, end) = super::walk::plain_integer(self.text().as_bytes(), start)?;
+        self.top_mut().end = Some(end);
+        Some(value)
+    }
+
+    /// The current value's text when it is a string with no escape, by the
+    /// rule of [`Self::plain_int`].
+    #[inline]
+    pub fn plain_str(&mut self) -> Option<&str> {
+        let start = self.live_node()?;
+        let end = super::walk::plain_string_end(self.text().as_bytes(), start)?;
+        self.top_mut().end = Some(end);
+        Some(&self.text()[start + 1..end - 1])
+    }
+
+    /// The current value when it is `true` or `false`, by the rule of
+    /// [`Self::plain_int`].
+    #[inline]
+    pub fn plain_bool(&mut self) -> Option<bool> {
+        let start = self.live_node()?;
+        let rest = &self.text().as_bytes()[start..];
+        let (value, len) = if rest.starts_with(b"true") {
+            (true, 4)
+        } else if rest.starts_with(b"false") {
+            (false, 5)
+        } else {
+            return None;
+        };
+        self.top_mut().end = Some(start + len);
+        Some(value)
+    }
+
+    /// Where the current value starts, unless the read has failed or the
+    /// document has no such value.
+    #[inline]
+    fn live_node(&self) -> Option<usize> {
+        if self.failed() { None } else { self.node() }
+    }
+
     /// The current value as an `i64`, by `json::as_i64`'s rule, or `0` with
     /// a failure naming `expected` recorded when it is not one.
     pub fn read_i64(&mut self, expected: &str) -> i64 {
+        if let Some(n) = self.plain_int() {
+            return n;
+        }
         let Some(n) = self.scalar().as_ref().and_then(as_i64) else {
             self.fail_expected(expected);
             return 0;
@@ -518,6 +610,11 @@ impl<T: AsRef<str>> TypedReader<T> {
     /// The current value as an integer within `min..=max`, by
     /// `json::as_i64`'s rule, for a field narrower than `i64`.
     pub fn read_int(&mut self, expected: &str, min: i64, max: i64) -> i64 {
+        if let Some(n) = self.plain_int()
+            && (min..=max).contains(&n)
+        {
+            return n;
+        }
         match self.scalar().as_ref().and_then(as_i64) {
             Some(n) if (min..=max).contains(&n) => n,
             _ => {
@@ -607,6 +704,9 @@ impl<T: AsRef<str>> TypedReader<T> {
 
     /// The current value as a `bool`.
     pub fn read_bool(&mut self, expected: &str) -> bool {
+        if let Some(b) = self.plain_bool() {
+            return b;
+        }
         let Some(Value::Bool(b)) = self.scalar() else {
             self.fail_expected(expected);
             return false;
@@ -1327,6 +1427,35 @@ fn write_quoted(out: &mut String, text: &str) {
     out.push('"');
 }
 
+/// Whether two names of one length are the same. Field names are short, so a
+/// name of up to sixteen bytes is compared as two words that may overlap,
+/// without a call.
+#[inline]
+fn same_name(a: &[u8], b: &[u8]) -> bool {
+    let n = b.len();
+    if a.len() != n {
+        return false;
+    }
+    if let (true, Some((a_head, b_head)), Some((a_tail, b_tail))) = (
+        n <= 16,
+        a.first_chunk::<8>().zip(b.first_chunk::<8>()),
+        a.last_chunk::<8>().zip(b.last_chunk::<8>()),
+    ) {
+        return a_head == b_head && a_tail == b_tail;
+    }
+    if let (true, Some((a_head, b_head)), Some((a_tail, b_tail))) = (
+        n <= 8,
+        a.first_chunk::<4>().zip(b.first_chunk::<4>()),
+        a.last_chunk::<4>().zip(b.last_chunk::<4>()),
+    ) {
+        return a_head == b_head && a_tail == b_tail;
+    }
+    if n < 4 {
+        return a.iter().zip(b).all(|(x, y)| x == y);
+    }
+    a == b
+}
+
 fn kind_at(bytes: &[u8], start: usize) -> Kind {
     match bytes.get(start) {
         Some(b'{') => Kind::Object,
@@ -1553,7 +1682,9 @@ pub fn wide_json_text(bits: u128, unsigned: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::DuplicateKeys;
-    use super::{TypedReader, encode_names, encode_variants, scan_value_end};
+    use super::{
+        Parser, TypedReader, Value, as_i64, encode_names, encode_variants, scan_value_end,
+    };
 
     /// `scan_value_end` read byte by byte, for comparison with the scan that
     /// skips ahead.
@@ -1692,6 +1823,44 @@ mod tests {
     }
 
     #[test]
+    fn a_struct_reads_the_same_however_its_members_are_spaced_or_ordered() {
+        let keys = encode_names(["a", "a_longer_field_name", "c"]);
+        for text in [
+            r#"{"a":1,"a_longer_field_name":2,"c":3}"#,
+            r#"{ "a" : 1 , "a_longer_field_name" : 2 , "c" : 3 }"#,
+            r#"{"a": 1, "a_longer_field_name": 2, "c": 3}"#,
+            r#"{"c":3,"a_longer_field_name":2,"a":1}"#,
+            r#"{"x":{"a":9},"a":1,"y":[],"a_longer_field_name":2,"c":3,"z":0}"#,
+        ] {
+            let mut r = TypedReader::new(text);
+            r.begin_struct(&keys);
+            let mut read = [0; 3];
+            while r.next_field() {
+                let index = r.field_index();
+                read[index] = r.read_i64("i64");
+                r.leave();
+            }
+            assert!(!r.finish(), "{text}: {:?}", r.error());
+            assert_eq!(read, [1, 2, 3], "{text}");
+        }
+        for text in [
+            r#"{,"a":1}"#,
+            r#"{"a":1"c":3}"#,
+            r#"{"a":1,,"c":3}"#,
+            r#"{"a":}"#,
+            r#"{"a":"#,
+        ] {
+            let mut r = TypedReader::new(text);
+            r.begin_struct(&keys);
+            while r.next_field() {
+                r.read_i64("i64");
+                r.leave();
+            }
+            assert!(r.finish(), "{text}");
+        }
+    }
+
+    #[test]
     fn a_struct_refuses_a_repeated_field_key_by_default() {
         let mut r = TypedReader::new(r#"{"b": "x", "a": 1, "a": 2}"#);
         r.begin_struct(&encode_names(["a", "b"]));
@@ -1791,6 +1960,73 @@ mod tests {
         r.begin_array("array");
         assert!(!r.next_elem());
         assert!(!r.finish());
+    }
+
+    #[test]
+    fn a_plain_read_agrees_with_the_general_one_or_declines() {
+        let values = [
+            "0",
+            "-0",
+            "7",
+            "-7",
+            "00",
+            "01",
+            "-",
+            "123456789012345678",
+            "999999999999999999",
+            "1234567890123456789",
+            "-999999999999999999",
+            "1.0",
+            "1e3",
+            "1E3",
+            "12.5",
+            "true",
+            "false",
+            "tru",
+            "null",
+            r#""""#,
+            r#""plain""#,
+            r#""\u00e9\n""#,
+            "\"caf\u{e9} \u{1f600}\"",
+            "\"a\u{1}b\"",
+            r#""open"#,
+            "[]",
+            "{}",
+        ];
+        for value in values {
+            for text in [value.to_owned(), format!(" {value} ")] {
+                let general = Parser::new(&text).parse_value().ok();
+                let plain = TypedReader::new(&text).plain_int();
+                assert!(
+                    plain.is_none() || plain == general.as_ref().and_then(as_i64),
+                    "{text}"
+                );
+                let mut reader = TypedReader::new(&text);
+                if let Some(plain) = reader.plain_str() {
+                    assert_eq!(general, Some(Value::String(plain.to_owned())), "{text}");
+                }
+                if let Some(plain) = TypedReader::new(&text).plain_bool() {
+                    assert_eq!(general, Some(Value::Bool(plain)), "{text}");
+                }
+            }
+        }
+        assert_eq!(TypedReader::new("42").plain_int(), Some(42));
+        assert_eq!(TypedReader::new("-42").plain_int(), Some(-42));
+        assert_eq!(TypedReader::new(r#""a b""#).plain_str(), Some("a b"));
+    }
+
+    #[test]
+    fn names_compare_equal_only_when_every_byte_does() {
+        for len in 0..40 {
+            let name: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+            assert!(super::same_name(&name, &name));
+            assert!(!super::same_name(&name, &[&name[..], b"x"].concat()));
+            for at in 0..len {
+                let mut other = name.clone();
+                other[at] = b'_';
+                assert!(!super::same_name(&other, &name), "{len} {at}");
+            }
+        }
     }
 
     #[test]

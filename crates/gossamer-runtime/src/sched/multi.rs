@@ -291,6 +291,10 @@ impl AtomicStats {
     }
 }
 
+/// The goroutines placed on one worker index, on a cache line of its own:
+/// every worker writes its own count and reads its peers'.
+type HomedCount = crossbeam_utils::CachePadded<AtomicUsize>;
+
 /// Per-worker shared handles published into [`Shared`] so peers can
 /// steal from this worker and so the scheduler can wake it.
 struct WorkerSlot {
@@ -318,7 +322,7 @@ struct WorkerSlot {
     /// Goroutines placed on this worker that have not finished. A goroutine
     /// runs on the worker it was placed on for its whole life, so this is the
     /// load a new placement weighs.
-    homed: Arc<AtomicUsize>,
+    homed: Arc<HomedCount>,
     /// Mutex/condvar pair - workers park here when their deque is
     /// empty; spawn / unpark calls notify this condvar.
     cv: Condvar,
@@ -419,6 +423,123 @@ thread_local! {
             tasks: Vec::new(),
         })
     };
+}
+
+/// One of the first `n` worker indices, a different one for most ids.
+#[cfg(target_os = "linux")]
+fn spread(id: u32, n: usize) -> usize {
+    // Fibonacci hashing: consecutive ids land far apart.
+    let mixed = u64::from(id.wrapping_mul(0x9E37_79B1));
+    usize::try_from((mixed * n as u64) >> 32).unwrap_or(0)
+}
+
+/// Queues a new goroutine on the worker running this thread, when it is a
+/// live worker of `scheduler`, answering it back otherwise.
+// Must not be inlined: a goroutine calls it, and the thread-local it reads is
+// that of the thread running it now.
+#[cfg(target_os = "linux")]
+#[inline(never)]
+fn queue_on_this_worker<T: SchedTask + 'static>(
+    scheduler: *const Shared,
+    admitted: GidStamped<T>,
+) -> Result<(), GidStamped<T>> {
+    LOCAL_WOKEN.with_borrow_mut(|local| {
+        if local.index.is_some() && std::ptr::eq(local.scheduler, scheduler) {
+            local.tasks.push(Box::new(admitted));
+            Ok(())
+        } else {
+            Err(admitted)
+        }
+    })
+}
+
+/// Fewest goroutines one non-blocking poll must find ready for it to count
+/// as a sign that a worker has more connections than it can serve.
+const CROWDED_READY: usize = 8;
+
+/// Crowded polls in a row before a worker looks for idle peers.
+const CROWDED_POLLS: u32 = 4;
+
+/// The longest a crowded worker goes between looks, in polls, while every
+/// look finds its peers busy too.
+const CROWDED_POLLS_MAX: u32 = 1024;
+
+/// Whether this worker is crowded while others sleep, and which of those can
+/// take connections from it. A goroutine stays on its worker, so a server's
+/// load stays where its connections were placed unless the connections that
+/// turn out busy move.
+struct Crowding {
+    /// Crowded polls in a row.
+    polls: u32,
+    /// How many of them the next look waits for.
+    wanted: u32,
+    /// The idle workers that should take one connection each.
+    takers: Vec<usize>,
+}
+
+thread_local! {
+    static CROWDING: std::cell::RefCell<Crowding> = const {
+        std::cell::RefCell::new(Crowding {
+            polls: 0,
+            wanted: CROWDED_POLLS,
+            takers: Vec::new(),
+        })
+    };
+}
+
+impl Crowding {
+    /// Records a poll a busy worker took that found `ready` goroutines.
+    fn note_poll(&mut self, ready: usize, shared: &Shared) {
+        self.takers.clear();
+        if ready < CROWDED_READY {
+            self.polls = 0;
+            return;
+        }
+        self.polls += 1;
+        if self.polls < self.wanted {
+            return;
+        }
+        self.polls = 0;
+        // Workers sleep for moments between requests even under an even load, so
+        // only one asleep for longer than that counts as idle. Each takes one
+        // connection a look, which spreads a crowd within a few looks and
+        // never turns an idle worker into the crowded one.
+        let idle_since =
+            now_micros_since_start().saturating_sub(WATCHDOG_INTERVAL.as_micros() as u64);
+        self.takers.extend(
+            shared
+                .workers
+                .lock()
+                .iter()
+                .filter(|slot| {
+                    slot.parked.load(Ordering::Acquire)
+                        && !slot.retired.load(Ordering::Acquire)
+                        && slot.last_yield_micros.load(Ordering::Acquire) < idle_since
+                })
+                .map(|slot| slot.index)
+                .take(ready / 2),
+        );
+        self.wanted = if self.takers.is_empty() {
+            (self.wanted * 2).min(CROWDED_POLLS_MAX)
+        } else {
+            CROWDED_POLLS
+        };
+    }
+
+    /// The worker found nothing to run, so it is not crowded.
+    fn note_idle(&mut self) {
+        self.polls = 0;
+        self.takers.clear();
+    }
+}
+
+/// A sleeping worker a connection served here should move to, when this
+/// worker has more than it can serve. Each answer is for one connection.
+// Must not be inlined: a goroutine calls it, and the thread-local it reads is
+// that of the thread running it now.
+#[inline(never)]
+pub(crate) fn take_idle_peer() -> Option<usize> {
+    CROWDING.with_borrow_mut(|crowding| crowding.takers.pop())
 }
 
 /// Moves the goroutines woken on this worker's thread onto its queue.
@@ -533,9 +654,9 @@ impl WorkerSlot {
     }
 }
 
-/// Shards of the parked table: every park and unpark touches one, so a busy
-/// server's workers do not all contend for a single lock.
-const PARK_SHARDS: usize = 64;
+/// Shards of the parked table, chosen by gid as the registry's tables are, so
+/// each worker parks and wakes its own goroutines in a shard of its own.
+const PARK_SHARDS: usize = crate::sigquit::ID_TABLES;
 
 /// The parked goroutines whose gid falls in one shard, and the gids of that
 /// shard whose `unpark(gid)` arrived *before* the suspending worker inserted
@@ -553,7 +674,10 @@ struct Shared {
     injector: Arc<Injector<SendTask>>,
     workers: Mutex<Vec<Arc<WorkerSlot>>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
-    parked: Box<[Mutex<ParkShard>]>,
+    /// The threads of retired workers, which the watchdog joins once they have
+    /// finished: a thread's stack is given back only when it is joined.
+    leaving: Mutex<Vec<JoinHandle<()>>>,
+    parked: Box<[crossbeam_utils::CachePadded<Mutex<ParkShard>>]>,
     /// Live (spawned but not yet finished) goroutine count. The
     /// scheduler refuses new spawns above `max_live`.
     live_goroutines: AtomicUsize,
@@ -567,6 +691,10 @@ struct Shared {
     /// than that worker can end: the only goroutines another thread can
     /// queue on it while it is idle.
     woken_elsewhere: Box<[crossbeam_utils::CachePadded<AtomicUsize>]>,
+    /// Per worker index, the goroutines placed on it. A slot shares its
+    /// index's count, so a placement can compare workers without taking the
+    /// `workers` lock.
+    homed: Box<[Arc<HomedCount>]>,
     /// Live goroutines the runtime runs on the program's behalf, such as one
     /// serving an accepted connection. Counted in `live_goroutines` as well;
     /// process exit does not wait for them.
@@ -723,8 +851,9 @@ impl MultiScheduler {
             injector: Arc::new(Injector::new()),
             workers: Mutex::new(Vec::new()),
             threads: Mutex::new(Vec::new()),
+            leaving: Mutex::new(Vec::new()),
             parked: (0..PARK_SHARDS)
-                .map(|_| Mutex::new(ParkShard::default()))
+                .map(|_| crossbeam_utils::CachePadded::new(Mutex::new(ParkShard::default())))
                 .collect(),
 
             live_goroutines: AtomicUsize::new(0),
@@ -732,6 +861,9 @@ impl MultiScheduler {
             spinners: AtomicUsize::new(0),
             woken_elsewhere: (0..Self::worker_count_cap())
                 .map(|_| crossbeam_utils::CachePadded::new(AtomicUsize::new(0)))
+                .collect(),
+            homed: (0..Self::worker_count_cap())
+                .map(|_| Arc::new(HomedCount::default()))
                 .collect(),
             service_goroutines: Arc::new(AtomicUsize::new(0)),
             max_live: AtomicUsize::new(default_max_live()),
@@ -775,7 +907,116 @@ impl MultiScheduler {
         self.try_spawn_as(task, true)
     }
 
+    /// [`Self::try_spawn_service`] on worker `index`, or where a goroutine is
+    /// usually placed when no such worker runs.
+    pub(crate) fn try_spawn_service_on<T: SchedTask + 'static>(
+        &self,
+        index: usize,
+        task: T,
+    ) -> Option<Gid> {
+        let admitted = self.admit(task, true, index)?;
+        let gid = admitted.gid;
+        if let Err(admitted) = self.place_on(index, admitted) {
+            self.place(admitted);
+        }
+        Some(gid)
+    }
+
+    /// [`Self::try_spawn_service`] from a goroutine that starts many others,
+    /// such as one accepting connections: the new goroutine stays on the
+    /// calling worker, with no lock taken and no thread woken, unless another
+    /// worker has clearly fewer. One other worker is compared each time, a
+    /// different one from call to call, which keeps the counts close without
+    /// reading every worker's.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_spawn_service_near<T: SchedTask + 'static>(&self, task: T) -> Option<Gid> {
+        let live = self.inner.live_workers.load(Ordering::Relaxed);
+        let here = current_worker_index().filter(|index| *index < live);
+        // While the pool can still grow, the usual placement grows it.
+        let settled = self.inner.demand.load(Ordering::Relaxed)
+            >= self.inner.target_workers.load(Ordering::Relaxed);
+        let Some((here, homed)) = here
+            .filter(|_| settled)
+            .and_then(|index| Some((index, self.inner.homed.get(index)?)))
+        else {
+            return self.try_spawn_as(task, true);
+        };
+        let mut admitted = self.admit(task, true, here)?;
+        let gid = admitted.gid;
+        let peer = spread(gid.as_u32(), live);
+        let own_load = homed.load(Ordering::Relaxed);
+        let peer_load = self
+            .inner
+            .homed
+            .get(peer)
+            .map_or(own_load, |count| count.load(Ordering::Relaxed));
+        if own_load > peer_load + peer_load / 8 + 1 {
+            match self.place_on(peer, admitted) {
+                Ok(()) => return Some(gid),
+                Err(refused) => admitted = refused,
+            }
+        }
+        homed.fetch_add(1, Ordering::Relaxed);
+        admitted.homed = Some(Arc::clone(homed));
+        if let Err(admitted) = queue_on_this_worker(Arc::as_ptr(&self.inner), admitted) {
+            self.place(admitted);
+        }
+        Some(gid)
+    }
+
+    /// The number of workers running.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn live_worker_count(&self) -> usize {
+        self.inner.live_workers.load(Ordering::Relaxed)
+    }
+
     fn try_spawn_as<T: SchedTask + 'static>(&self, task: T, service: bool) -> Option<Gid> {
+        // Without a running worker the goroutine waits in the global queue.
+        let index = self.least_loaded().unwrap_or(0);
+        let admitted = self.admit(task, service, index)?;
+        let gid = admitted.gid;
+        if let Err(admitted) = self.place_on(index, admitted) {
+            self.place(admitted);
+        }
+        Some(gid)
+    }
+
+    /// The live worker with the fewest goroutines, after starting another when
+    /// every one has some.
+    ///
+    /// A goroutine never leaves the worker it first runs on, so where it
+    /// starts is the only balancing it gets: it goes to the live worker with
+    /// the fewest goroutines of its own. Left to the shared injector, a busy
+    /// worker that polls it between steps would take every new goroutine
+    /// before an idle one woke to.
+    fn least_loaded(&self) -> Option<usize> {
+        let fewest = || {
+            self.inner
+                .workers
+                .lock()
+                .iter()
+                .filter(|slot| !slot.retired.load(Ordering::Acquire))
+                .map(|slot| (slot.homed.load(Ordering::Relaxed), slot.index))
+                .min()
+        };
+        // A pool not started yet has no worker to be occupied; it starts its
+        // first one at `start`.
+        let (load, index) = fewest()?;
+        if load == 0 {
+            return Some(index);
+        }
+        self.grow_pool();
+        fewest().map(|(_, index)| index)
+    }
+
+    /// Counts and registers a new goroutine that will start on worker `index`,
+    /// answering it ready to be placed, or `None` past the live-goroutine cap.
+    fn admit<T: SchedTask + 'static>(
+        &self,
+        task: T,
+        service: bool,
+        index: usize,
+    ) -> Option<GidStamped<T>> {
         let max = self.inner.max_live.load(Ordering::Relaxed);
         let prev = {
             let _change = crate::sched_global::begin_scheduler_change();
@@ -786,18 +1027,14 @@ impl MultiScheduler {
             self.inner.live_goroutines.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
-        // Ids come from the diagnostic registry's own counter so every entry
-        // in that process-wide table has exactly one allocator. A second
-        // sequence handing out ids into the same table would let one
-        // goroutine's completion unregister another's live entry.
-        let gid = Gid(crate::sigquit::next_id());
-        crate::sigquit::register(gid.as_u32(), std::any::type_name::<T>());
+        // The registry of live goroutines hands out the id, so no two that
+        // run at once share one. An id in the worker's own table also keeps
+        // its parks and wakes off the lines other workers write.
+        let gid = Gid(crate::sigquit::register_near(
+            index,
+            std::any::type_name::<T>(),
+        ));
         self.trace_event("spawn", gid, None);
-        // Wrap the task with a `GidStamped` adapter so the worker
-        // publishes the goroutine's `gid` into the race-detector
-        // thread-local before each `step` and clears it after. This
-        // is a no-op when the race detector is disabled (the only
-        // cost is one TLS write per step).
         let service = service.then(|| {
             self.inner.service_goroutines.fetch_add(1, Ordering::AcqRel);
             Arc::clone(&self.inner.service_goroutines)
@@ -807,24 +1044,49 @@ impl MultiScheduler {
             .shard()
             .spawned
             .fetch_add(1, Ordering::Relaxed);
-        // A goroutine never leaves the worker it first runs on, so where it
-        // starts is the only balancing it gets: it goes to the live worker
-        // with the fewest goroutines of its own. Left to the shared injector,
-        // a busy worker that polls it between steps would take every new
-        // goroutine before an idle one woke to.
-        // A pool not started yet has no worker to be occupied; it starts its
-        // first one at `start`.
-        let all_occupied = {
-            let workers = self.inner.workers.lock();
-            let mut live = workers
-                .iter()
-                .filter(|slot| !slot.retired.load(Ordering::Acquire))
-                .peekable();
-            live.peek().is_some() && live.all(|slot| slot.homed.load(Ordering::Relaxed) > 0)
+        // Wrap the task with a `GidStamped` adapter so the worker
+        // publishes the goroutine's `gid` into the race-detector
+        // thread-local before each `step` and clears it after. This
+        // is a no-op when the race detector is disabled (the only
+        // cost is one TLS write per step).
+        Some(GidStamped {
+            gid,
+            inner: task,
+            homed: None,
+            service,
+        })
+    }
+
+    /// Queues `admitted` on worker `index`, or answers it back when that
+    /// worker is not running.
+    fn place_on<T: SchedTask + 'static>(
+        &self,
+        index: usize,
+        mut admitted: GidStamped<T>,
+    ) -> Result<(), GidStamped<T>> {
+        let workers = self.inner.workers.lock();
+        let Some(slot) = workers
+            .get(index)
+            .filter(|slot| !slot.retired.load(Ordering::Acquire))
+            .cloned()
+        else {
+            return Err(admitted);
         };
-        if all_occupied {
-            self.grow_pool();
-        }
+        slot.homed.fetch_add(1, Ordering::Relaxed);
+        admitted.homed = Some(Arc::clone(&slot.homed));
+        // Pushed under the `workers` lock after observing the slot live, as
+        // the retired-inbox handoff in `unpark` requires.
+        slot.inbox.push(Box::new(admitted));
+        drop(workers);
+        slot.wake();
+        self.inner.bell.work_queued();
+        Ok(())
+    }
+
+    /// Queues `admitted` on the live worker with the fewest goroutines, or in
+    /// the global queue when none runs.
+    fn place<T: SchedTask + 'static>(&self, mut admitted: GidStamped<T>) {
+        admitted.release_placement();
         let workers = self.inner.workers.lock();
         let target = workers
             .iter()
@@ -833,30 +1095,18 @@ impl MultiScheduler {
             .cloned();
         if let Some(slot) = target {
             slot.homed.fetch_add(1, Ordering::Relaxed);
-            let stamped = GidStamped {
-                gid,
-                inner: task,
-                homed: Some(Arc::clone(&slot.homed)),
-                service,
-            };
+            admitted.homed = Some(Arc::clone(&slot.homed));
             // Pushed under the `workers` lock after observing the slot live,
             // as the retired-inbox handoff in `unpark` requires.
-            slot.inbox.push(Box::new(stamped));
+            slot.inbox.push(Box::new(admitted));
             drop(workers);
             slot.wake();
         } else {
             drop(workers);
-            let stamped = GidStamped {
-                gid,
-                inner: task,
-                homed: None,
-                service,
-            };
-            self.inner.injector.push(Box::new(stamped));
+            self.inner.injector.push(Box::new(admitted));
             self.wake_any();
         }
         self.inner.bell.work_queued();
-        Some(gid)
     }
 
     /// Backwards-compatible wrapper: refusal panics. Callers that
@@ -1010,7 +1260,10 @@ impl MultiScheduler {
         }
         self.shutdown();
         loop {
-            let threads = std::mem::take(&mut *self.inner.threads.lock());
+            // A retiring worker moves its thread from the first list to the
+            // second, so reading them in this order misses none.
+            let mut threads = std::mem::take(&mut *self.inner.threads.lock());
+            threads.append(&mut self.inner.leaving.lock());
             if threads.is_empty() {
                 break;
             }
@@ -1348,7 +1601,7 @@ impl MultiScheduler {
             parked: AtomicBool::new(false),
             spinning: AtomicBool::new(false),
             polling: AtomicBool::new(false),
-            homed: Arc::new(AtomicUsize::new(0)),
+            homed: self.inner.homed.get(index).cloned().unwrap_or_default(),
             cv: Condvar::new(),
             cv_mu: Mutex::new(()),
             retired: AtomicBool::new(false),
@@ -1376,7 +1629,7 @@ impl MultiScheduler {
                         parked: AtomicBool::new(false),
                         spinning: AtomicBool::new(false),
                         polling: AtomicBool::new(false),
-                        homed: Arc::new(AtomicUsize::new(0)),
+                        homed: Arc::new(HomedCount::default()),
                         cv: Condvar::new(),
                         cv_mu: Mutex::new(()),
                         retired: AtomicBool::new(true),
@@ -1402,14 +1655,7 @@ impl MultiScheduler {
             })
             .expect("scheduler worker thread spawn failed");
         let mut threads = self.inner.threads.lock();
-        let mut completed = 0;
-        while completed < threads.len() {
-            if threads[completed].is_finished() {
-                let _ = threads.swap_remove(completed).join();
-            } else {
-                completed += 1;
-            }
-        }
+        join_finished(&mut threads);
         threads.push(thread);
     }
 
@@ -1588,8 +1834,9 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
             std::sync::atomic::fence(Ordering::SeqCst);
             shared.wake_top_worker();
             shared.notify_idle();
+            shared.leave_to_watchdog();
             // A poller this worker leaves behind may hold waiters only the
-            // watchdog drives now.
+            // watchdog drives now, and the watchdog joins this thread.
             shared.bell.ring();
             return;
         }
@@ -1614,6 +1861,7 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
             if just_ran && work_arrives_soon(&slot, &deque, &shared) {
                 continue;
             }
+            CROWDING.with_borrow_mut(Crowding::note_idle);
             // About to park: tell wait_until_idle to re-snapshot.
             // The Condvar is signalled inside park_worker after the
             // parked flag is set so the snapshot sees a consistent
@@ -1647,14 +1895,16 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
             steps_since_poll = 0;
             if let Some(poller) = crate::netpoll::worker_poller(index) {
                 poller.turn(Some(Duration::ZERO), &mut polled);
+                CROWDING.with_borrow_mut(|crowding| crowding.note_poll(polled.len(), &shared));
                 crate::netpoll::unpark_all(&mut polled);
             }
         }
         match step {
             Step::Yield => {
                 shared.stats.shard().yields.fetch_add(1, Ordering::Relaxed);
+                let now = crate::platform::coarse_now();
                 slot.last_yield_micros
-                    .store(now_micros_since_start(), Ordering::Release);
+                    .store(micros_since_start(now), Ordering::Release);
                 // The goroutine may have requested a park via
                 // `sched_global::park`. The park helper writes
                 // `(gid, reason)` into a thread-local slot before
@@ -1679,7 +1929,7 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                             reason,
                             home: index,
                             woken_elsewhere,
-                            parked_at: crate::platform::coarse_now(),
+                            parked_at: now,
                         },
                     );
                     shared.stats.shard().parks.fetch_add(1, Ordering::Relaxed);
@@ -1809,6 +2059,16 @@ impl Shared {
         }
     }
 
+    /// Hands the calling worker's thread to the watchdog, which joins it.
+    fn leave_to_watchdog(&self) {
+        let me = thread::current().id();
+        let mut threads = self.threads.lock();
+        if let Some(at) = threads.iter().position(|t| t.thread().id() == me) {
+            let handle = threads.swap_remove(at);
+            self.leaving.lock().push(handle);
+        }
+    }
+
     /// Wakes the threads waiting for the pool to go idle, if there are any.
     /// A waiter registers before it reads the state it waits on, and a
     /// worker changes that state before it reads the count, so with both
@@ -1863,7 +2123,10 @@ impl Shared {
     /// still holds a timer or a descriptor for it to drive.
     #[cfg(not(miri))]
     fn nothing_to_watch(&self) -> bool {
-        if self.stopping.load(Ordering::SeqCst) || self.request_safepoint.load(Ordering::SeqCst) {
+        if self.stopping.load(Ordering::SeqCst)
+            || self.request_safepoint.load(Ordering::SeqCst)
+            || !self.leaving.lock().is_empty()
+        {
             return false;
         }
         let workers = self.workers.lock();
@@ -2106,6 +2369,14 @@ fn pause_between_passes(shared: &Shared) -> bool {
     true
 }
 
+/// Joins the threads in `threads` that have finished. One still running its
+/// last cleanups is left for later rather than waited for.
+fn join_finished(threads: &mut Vec<JoinHandle<()>>) {
+    for thread in threads.extract_if(.., |thread| thread.is_finished()) {
+        let _ = thread.join();
+    }
+}
+
 /// Watchdog loop: every ~5 ms while a worker runs, checks per-worker
 /// `last_yield` timestamps and bumps the global preempt phase for any worker
 /// that has been running without yielding for more than 10 ms. Compiled and
@@ -2152,6 +2423,7 @@ fn watchdog_loop(shared: Arc<Shared>) {
             return;
         }
         last_pass = Instant::now();
+        join_finished(&mut shared.leaving.lock());
         let now_micros = now_micros_since_start();
         let preempt_micros = u64::try_from(preempt_threshold.as_micros()).unwrap_or(u64::MAX);
         // Lock-free read of every worker's last-yield timestamp.
@@ -2197,32 +2469,24 @@ fn next_task(
     shared: &Arc<Shared>,
     steal_cursor: &mut usize,
 ) -> Option<SendTask> {
-    // 1) own inbox - goroutines placed on this worker and unparked ones
-    // pinned to it; `unpark` counts the latter where it resurrects them.
+    // Goroutines run in the order they became runnable. Everything that
+    // arrived since the last step - placed on this worker, pinned to it and
+    // woken elsewhere, or waiting in the global queue - joins the back of the
+    // worker's own first-in, first-out queue. Taking arrivals ahead of that
+    // queue would let a steady stream of new goroutines hold back the ones
+    // already woken, and taking the queue ahead of arrivals would let a
+    // goroutine that keeps yielding hold back new work.
+    while self_slot.inbox.steal_batch(deque).is_retry() {}
     loop {
-        match self_slot.inbox.steal_batch_and_pop(deque) {
-            Steal::Success(task) => {
-                return Some(task);
-            }
-            Steal::Empty => break,
-            Steal::Retry => {}
-        }
-    }
-    // 2) Global injector. Check it before the local deque so a task
-    // that was cooperatively preempted cannot immediately select
-    // itself forever while newly spawned work waits in the injector.
-    // This is essential for fairness when the pool has one worker.
-    loop {
-        match shared.injector.steal_batch_and_pop(deque) {
-            Steal::Success(task) => {
+        match shared.injector.steal_batch(deque) {
+            Steal::Success(()) => {
                 shared.stats.shard().injects.fetch_add(1, Ordering::Relaxed);
-                return Some(task);
+                break;
             }
             Steal::Empty => break,
             Steal::Retry => {}
         }
     }
-    // 3) Tasks that previously yielded on this worker.
     if let Some(task) = deque.pop() {
         return Some(task);
     }
@@ -2448,7 +2712,7 @@ struct GidStamped<T> {
     inner: T,
     /// The placement count of the worker this goroutine was placed on,
     /// released when the goroutine is.
-    homed: Option<Arc<AtomicUsize>>,
+    homed: Option<Arc<HomedCount>>,
     /// The scheduler's service count, when this is a service goroutine.
     service: Option<Arc<AtomicUsize>>,
 }
@@ -2543,6 +2807,16 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spread_answers_an_index_in_range_and_reaches_each() {
+        for n in 1..=64 {
+            let reached: std::collections::BTreeSet<usize> =
+                (0..2_000).map(|id| spread(id, n)).collect();
+            assert_eq!(reached, (0..n).collect());
+        }
+    }
+
     #[test]
     #[cfg_attr(miri, ignore)]
     fn watchdog_preempts_tight_loop_on_one_worker() {
@@ -2596,24 +2870,7 @@ mod tests {
     fn a_worker_with_queued_work_does_not_sleep() {
         let sched = MultiScheduler::new(1);
         let deque: Deque<SendTask> = Deque::new_fifo();
-        let slot = Arc::new(WorkerSlot {
-            index: 0,
-            stealer: deque.stealer(),
-            inbox: Injector::new(),
-            parked: AtomicBool::new(false),
-            spinning: AtomicBool::new(false),
-            polling: AtomicBool::new(false),
-            homed: Arc::new(AtomicUsize::new(0)),
-            cv: Condvar::new(),
-            cv_mu: Mutex::new(()),
-            retired: AtomicBool::new(false),
-            last_yield_micros: AtomicU64::new(0),
-            syscall_pass: AtomicU64::new(0),
-            watchdog_pass: Arc::new(AtomicU64::new(1)),
-            bell: Arc::clone(&sched.inner.bell),
-            injector: Arc::clone(&sched.inner.injector),
-            handed_off: AtomicBool::new(false),
-        });
+        let slot = idle_slot(&sched, &deque);
         slot.inbox.push(Box::new(CountTask {
             counter: Arc::new(AtomicUsize::new(0)),
             budget: 1,
@@ -2624,6 +2881,66 @@ mod tests {
             "a worker with a task in its inbox waited before taking it"
         );
         assert!(!slot.parked.load(Ordering::Acquire));
+    }
+
+    /// The slot of a worker that runs no goroutine, whose queue is `deque`.
+    fn idle_slot(sched: &MultiScheduler, deque: &Deque<SendTask>) -> Arc<WorkerSlot> {
+        Arc::new(WorkerSlot {
+            index: 0,
+            stealer: deque.stealer(),
+            inbox: Injector::new(),
+            parked: AtomicBool::new(false),
+            spinning: AtomicBool::new(false),
+            polling: AtomicBool::new(false),
+            homed: Arc::new(HomedCount::default()),
+            cv: Condvar::new(),
+            cv_mu: Mutex::new(()),
+            retired: AtomicBool::new(false),
+            last_yield_micros: AtomicU64::new(0),
+            syscall_pass: AtomicU64::new(0),
+            watchdog_pass: Arc::new(AtomicU64::new(1)),
+            bell: Arc::clone(&sched.inner.bell),
+            injector: Arc::clone(&sched.inner.injector),
+            handed_off: AtomicBool::new(false),
+        })
+    }
+
+    /// Adds its number to a shared list, then finishes.
+    struct Noted {
+        number: usize,
+        ran: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl Task for Noted {
+        fn step(&mut self) -> Step {
+            self.ran.lock().push(self.number);
+            Step::Done
+        }
+    }
+
+    #[test]
+    fn a_woken_goroutine_runs_before_the_ones_that_arrive_after_it() {
+        let sched = MultiScheduler::new(1);
+        let deque: Deque<SendTask> = Deque::new_fifo();
+        let slot = idle_slot(&sched, &deque);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let noted = |number| {
+            Box::new(Noted {
+                number,
+                ran: Arc::clone(&ran),
+            })
+        };
+        // Three goroutines are woken, and another arrives before each step.
+        for number in 0..3 {
+            deque.push(noted(number));
+        }
+        for number in 3..6 {
+            slot.inbox.push(noted(number));
+            let mut task =
+                next_task(0, &deque, &slot, &sched.inner, &mut 0).expect("a task is queued");
+            let _ = task.step();
+        }
+        assert_eq!(*ran.lock(), vec![0, 1, 2]);
     }
 
     /// Yields until `release` is set, so it stays placed while the test looks.
@@ -2924,6 +3241,11 @@ mod tests {
         sched.wait_until_idle();
         wait_for_live_workers(&sched, 1);
         assert_eq!(sched.inner.demand.load(Ordering::Acquire), 1);
+        // The watchdog joins the retired workers' threads, with no later growth
+        // to do it, until only its own and the last worker's are left.
+        while sched.inner.threads.lock().len() + sched.inner.leaving.lock().len() > 2 {
+            thread::yield_now();
+        }
         // The pool grows again for new work.
         let again = Arc::new(AtomicBool::new(false));
         sched.spawn(spinner(&again));
