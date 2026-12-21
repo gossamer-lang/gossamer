@@ -7,6 +7,7 @@
 - Fixed: while many clients connected and left, a server kept closed connections open and its memory grew with them. A goroutine that was ready to run waited behind every newly started one; goroutines now run in the order they became ready.
 - Fixed: after a program had started more than four billion goroutines, a new one could get the id of one still running, and a wake could reach the wrong one.
 - A connection costs less to open and close: the server watches for a client that leaves only once a handler opens the request's context.
+- Fixed: a program that went quiet after a burst kept the stacks of the threads it no longer ran until its next burst.
 - `json::decode::<T>` is faster, most of all for documents whose members come in the order the struct declares them.
 
 ## 0.93.7 - Removed standard functions in the REPL and editors

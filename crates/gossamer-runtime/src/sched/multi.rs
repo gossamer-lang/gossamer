@@ -674,6 +674,9 @@ struct Shared {
     injector: Arc<Injector<SendTask>>,
     workers: Mutex<Vec<Arc<WorkerSlot>>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    /// The threads of retired workers, which the watchdog joins once they have
+    /// finished: a thread's stack is given back only when it is joined.
+    leaving: Mutex<Vec<JoinHandle<()>>>,
     parked: Box<[crossbeam_utils::CachePadded<Mutex<ParkShard>>]>,
     /// Live (spawned but not yet finished) goroutine count. The
     /// scheduler refuses new spawns above `max_live`.
@@ -848,6 +851,7 @@ impl MultiScheduler {
             injector: Arc::new(Injector::new()),
             workers: Mutex::new(Vec::new()),
             threads: Mutex::new(Vec::new()),
+            leaving: Mutex::new(Vec::new()),
             parked: (0..PARK_SHARDS)
                 .map(|_| crossbeam_utils::CachePadded::new(Mutex::new(ParkShard::default())))
                 .collect(),
@@ -1256,7 +1260,10 @@ impl MultiScheduler {
         }
         self.shutdown();
         loop {
-            let threads = std::mem::take(&mut *self.inner.threads.lock());
+            // A retiring worker moves its thread from the first list to the
+            // second, so reading them in this order misses none.
+            let mut threads = std::mem::take(&mut *self.inner.threads.lock());
+            threads.append(&mut self.inner.leaving.lock());
             if threads.is_empty() {
                 break;
             }
@@ -1648,14 +1655,7 @@ impl MultiScheduler {
             })
             .expect("scheduler worker thread spawn failed");
         let mut threads = self.inner.threads.lock();
-        let mut completed = 0;
-        while completed < threads.len() {
-            if threads[completed].is_finished() {
-                let _ = threads.swap_remove(completed).join();
-            } else {
-                completed += 1;
-            }
-        }
+        join_finished(&mut threads);
         threads.push(thread);
     }
 
@@ -1834,8 +1834,9 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
             std::sync::atomic::fence(Ordering::SeqCst);
             shared.wake_top_worker();
             shared.notify_idle();
+            shared.leave_to_watchdog();
             // A poller this worker leaves behind may hold waiters only the
-            // watchdog drives now.
+            // watchdog drives now, and the watchdog joins this thread.
             shared.bell.ring();
             return;
         }
@@ -2058,6 +2059,16 @@ impl Shared {
         }
     }
 
+    /// Hands the calling worker's thread to the watchdog, which joins it.
+    fn leave_to_watchdog(&self) {
+        let me = thread::current().id();
+        let mut threads = self.threads.lock();
+        if let Some(at) = threads.iter().position(|t| t.thread().id() == me) {
+            let handle = threads.swap_remove(at);
+            self.leaving.lock().push(handle);
+        }
+    }
+
     /// Wakes the threads waiting for the pool to go idle, if there are any.
     /// A waiter registers before it reads the state it waits on, and a
     /// worker changes that state before it reads the count, so with both
@@ -2112,7 +2123,10 @@ impl Shared {
     /// still holds a timer or a descriptor for it to drive.
     #[cfg(not(miri))]
     fn nothing_to_watch(&self) -> bool {
-        if self.stopping.load(Ordering::SeqCst) || self.request_safepoint.load(Ordering::SeqCst) {
+        if self.stopping.load(Ordering::SeqCst)
+            || self.request_safepoint.load(Ordering::SeqCst)
+            || !self.leaving.lock().is_empty()
+        {
             return false;
         }
         let workers = self.workers.lock();
@@ -2355,6 +2369,14 @@ fn pause_between_passes(shared: &Shared) -> bool {
     true
 }
 
+/// Joins the threads in `threads` that have finished. One still running its
+/// last cleanups is left for later rather than waited for.
+fn join_finished(threads: &mut Vec<JoinHandle<()>>) {
+    for thread in threads.extract_if(.., |thread| thread.is_finished()) {
+        let _ = thread.join();
+    }
+}
+
 /// Watchdog loop: every ~5 ms while a worker runs, checks per-worker
 /// `last_yield` timestamps and bumps the global preempt phase for any worker
 /// that has been running without yielding for more than 10 ms. Compiled and
@@ -2401,6 +2423,7 @@ fn watchdog_loop(shared: Arc<Shared>) {
             return;
         }
         last_pass = Instant::now();
+        join_finished(&mut shared.leaving.lock());
         let now_micros = now_micros_since_start();
         let preempt_micros = u64::try_from(preempt_threshold.as_micros()).unwrap_or(u64::MAX);
         // Lock-free read of every worker's last-yield timestamp.
@@ -3218,6 +3241,11 @@ mod tests {
         sched.wait_until_idle();
         wait_for_live_workers(&sched, 1);
         assert_eq!(sched.inner.demand.load(Ordering::Acquire), 1);
+        // The watchdog joins the retired workers' threads, with no later growth
+        // to do it, until only its own and the last worker's are left.
+        while sched.inner.threads.lock().len() + sched.inner.leaving.lock().len() > 2 {
+            thread::yield_now();
+        }
         // The pool grows again for new work.
         let again = Arc::new(AtomicBool::new(false));
         sched.spawn(spinner(&again));
