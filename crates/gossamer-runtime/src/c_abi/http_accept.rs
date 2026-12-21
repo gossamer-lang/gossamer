@@ -915,8 +915,10 @@ mod tests {
                 std::thread::spawn(move || {
                     for _ in 0..10 {
                         // Connected together, they queue faster than one loop
-                        // takes them.
-                        let held: Vec<_> = (0..20)
+                        // takes them. All clients together hold fewer than the
+                        // 128 a listener may queue on macOS and FreeBSD, which
+                        // refuse the rest.
+                        let held: Vec<_> = (0..12)
                             .map(|_| TcpStream::connect(addr).expect("connect"))
                             .collect();
                         for client in held {
