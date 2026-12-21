@@ -340,11 +340,7 @@ pub fn compress_gzip<H: Handler + 'static>(min_bytes: usize, inner: H) -> impl H
         {
             return resp;
         }
-        if let Ok(compressed) = compress::compress(
-            compress::Format::Gzip,
-            &resp.body,
-            compress::HTTP_GZIP_LEVEL,
-        ) {
+        if let Ok(compressed) = compress::gzip_response(&resp.body) {
             resp.body = compressed;
             resp.headers.insert("content-encoding", "gzip");
             resp.headers.remove("content-length");

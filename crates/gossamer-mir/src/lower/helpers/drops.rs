@@ -5377,7 +5377,13 @@ pub(crate) fn insert_rc_releases(
             (!fields.is_empty()).then_some((i, fields))
         })
         .filter(|(i, fields)| {
-            !param_fields_only_read(body, Local(u32::try_from(*i).unwrap_or(0)), fields, callees)
+            !param_fields_only_read(
+                body,
+                Local(u32::try_from(*i).unwrap_or(0)),
+                fields,
+                callees,
+                tcx,
+            )
         })
         .collect();
 

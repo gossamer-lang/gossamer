@@ -29,6 +29,7 @@ pub(super) fn param_fields_only_read(
     p: Local,
     rc_fields: &AggFieldPaths,
     callees: &crate::opt::CalleeParams,
+    tcx: &gossamer_types::TyCtxt,
 ) -> bool {
     use crate::ir::{Operand, Projection, Rvalue, StatementKind, Terminator};
 
@@ -94,6 +95,21 @@ pub(super) fn param_fields_only_read(
     // one, so the frame must own what it hands over.
     let copies_whole =
         |op: &Operand| matches!(op, Operand::Copy(pl) if pl.local == p && pl.projection.is_empty());
+    // The signature of a call through a function value: a closure or a named
+    // function held in a local, called as an `Fn` or a function pointer. Its
+    // body is Gossamer code, which books its own share of what it keeps, as a
+    // named callee's does.
+    let value_signature = |callee: &Operand| match callee {
+        Operand::Copy(pl) if pl.projection.is_empty() => {
+            match tcx.kind(body.locals[pl.local.0 as usize].ty) {
+                Some(gossamer_types::TyKind::FnTrait(sig) | gossamer_types::TyKind::FnPtr(sig)) => {
+                    Some(sig.clone())
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
     // A call that keeps what it is handed, or one whose callee this walk
     // cannot name.
     let keeps_args = |callee: &Operand| match callee {
@@ -101,7 +117,7 @@ pub(super) fn param_fields_only_read(
             is_consuming_call(name) || stores_aggregate_by_pointer(name)
         }
         Operand::FnRef { .. } => false,
-        _ => true,
+        _ => value_signature(callee).is_none(),
     };
     // A Gossamer callee, as opposed to a runtime symbol. Its own drop pass
     // books whatever share its by-value aggregate parameter needs, into
@@ -115,7 +131,22 @@ pub(super) fn param_fields_only_read(
         Operand::Const(ConstValue::Str(name)) => {
             !name.starts_with("gos_rt_") && name != "gos_load" && name != "gos_store"
         }
-        _ => false,
+        _ => value_signature(callee).is_some(),
+    };
+    // Whether argument `n` of a call reaches a `&mut` parameter, which writes
+    // what it is handed. A function value's own type says; a `Vec` or `Map`
+    // passed `&mut` arrives as the handle itself, with no reference to see.
+    let takes_mut = |callee: &Operand, n: usize| match value_signature(callee) {
+        Some(sig) => sig.inputs.get(n).is_some_and(|ty| {
+            matches!(
+                tcx.kind(*ty),
+                Some(gossamer_types::TyKind::Ref {
+                    mutability: gossamer_types::Mutbl::Mut,
+                    ..
+                })
+            )
+        }),
+        None => callees.takes_mut(callee, n),
     };
 
     // `prepare(eng, src)` copies `eng` whole into a temporary and passes
@@ -323,7 +354,7 @@ pub(super) fn param_fields_only_read(
                 // the field values it replaces.
                 let writes = |n: usize, op: &Operand| {
                     matches!(op, Operand::Copy(pl) if pl.local == p || carries.contains(&pl.local.0))
-                        && callees.takes_mut(callee, n)
+                        && takes_mut(callee, n)
                 };
                 if args.iter().enumerate().any(|(n, op)| {
                     (hands_over && copies_whole(op)) || (keeps && reads(op)) || writes(n, op)

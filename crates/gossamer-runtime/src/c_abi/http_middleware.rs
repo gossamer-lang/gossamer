@@ -696,11 +696,7 @@ pub fn apply_with_request(
         middleware_kind::COMPRESS_GZIP if parts.body_len >= GZIP_MIN_BYTES => {
             set_header(&mut parts.headers, "Vary", "Accept-Encoding");
             if accepts_gzip && !has_header(&parts.headers, "Content-Encoding") {
-                if let Ok(encoded) = compress::compress(
-                    compress::Format::Gzip,
-                    &parts.body,
-                    compress::HTTP_GZIP_LEVEL,
-                ) {
+                if let Ok(encoded) = compress::gzip_response(&parts.body) {
                     parts.body = encoded;
                     set_header(&mut parts.headers, "Content-Encoding", "gzip");
                     parts

@@ -60,17 +60,16 @@ pub const DEFLATE_DEFAULT_LEVEL: i64 = 6;
 /// `gzip_comp_level` default, and the level ntex and actix compress with).
 pub const HTTP_GZIP_LEVEL: i64 = 1;
 
-#[cfg(any(target_arch = "wasm32", miri))]
 /// A deflate compressor kept for reuse.
 ///
 /// wasm32 links no C libraries and Miri cannot run them, so both compress with
-/// flate2, which is Rust throughout.
+/// flate2, which is Rust throughout. HTTP responses use it on every target
+/// (see [`gzip_response`]).
 struct Deflater {
     level: u32,
     state: flate2::Compress,
 }
 
-#[cfg(any(target_arch = "wasm32", miri))]
 thread_local! {
     /// This thread's compressors, for raw deflate and zlib. Reusing them avoids
     /// allocating a few hundred KiB per stream.
@@ -78,7 +77,6 @@ thread_local! {
         const { std::cell::RefCell::new([None, None]) };
 }
 
-#[cfg(any(target_arch = "wasm32", miri))]
 /// Compresses `data` at `level` and appends it to `out`, as zlib if `zlib` is
 /// set and raw deflate otherwise.
 ///
@@ -107,7 +105,6 @@ fn deflate(
         .unwrap_or_else(|_| deflate_with(&mut fresh().state, data, out))
 }
 
-#[cfg(any(target_arch = "wasm32", miri))]
 /// Compresses `data` as one stream and appends it to `out`.
 fn deflate_with(
     state: &mut flate2::Compress,
@@ -129,7 +126,6 @@ fn deflate_with(
     }
 }
 
-#[cfg(any(target_arch = "wasm32", miri))]
 /// Compresses `data` as one gzip member (RFC 1952).
 fn gzip(data: &[u8], level: u32) -> Result<Vec<u8>, flate2::CompressError> {
     // The extra-flags byte marks the fastest and best levels.
@@ -147,6 +143,19 @@ fn gzip(data: &[u8], level: u32) -> Result<Vec<u8>, flate2::CompressError> {
     // The trailer holds the length modulo 2^32.
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     Ok(out)
+}
+
+/// `data` as one gzip member for an HTTP response, at [`HTTP_GZIP_LEVEL`].
+/// A response is compressed as it is sent, so this uses flate2's fastest
+/// strategy, as ntex and actix do, rather than the smaller output libdeflate
+/// gives `compress::gzip::encode` for more CPU per byte.
+///
+/// # Errors
+///
+/// Answers the compressor's error, which a well-formed input never meets.
+pub fn gzip_response(data: &[u8]) -> Result<Vec<u8>, String> {
+    // `HTTP_GZIP_LEVEL` is a constant in 0..=9.
+    gzip(data, HTTP_GZIP_LEVEL as u32).map_err(|e| failed(Format::Gzip, e))
 }
 
 /// A one-shot compressor kept for reuse, with the level it was made for.
@@ -308,7 +317,29 @@ pub fn limit_of(max_bytes: i64) -> Result<u64, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Format, compress, decompress};
+    use super::{Format, compress, decompress, gzip_response};
+
+    #[test]
+    fn a_response_body_gzips_to_a_member_any_gzip_reader_restores() {
+        let body = br#"{"items":[{"id":1,"name":"alpha","tags":["a","b"]},{"id":2,"name":"beta","tags":[]}],"count":2}"#
+            .repeat(40);
+        for data in [&body[..], b"", b"x"] {
+            let packed = gzip_response(data).expect("gzip");
+            assert_eq!(&packed[..3], &[0x1f, 0x8b, 8], "a gzip member header");
+            assert_eq!(
+                decompress(Format::Gzip, &packed, None).expect("decode"),
+                data
+            );
+            let mut reader = flate2::read::GzDecoder::new(packed.as_slice());
+            let mut restored = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut restored).expect("flate2 reads it");
+            assert_eq!(restored, data);
+        }
+        assert!(
+            gzip_response(&body).expect("gzip").len() < body.len() / 4,
+            "repeated text shrinks"
+        );
+    }
 
     fn formats() -> Vec<Format> {
         [Format::Gzip, Format::Zlib, Format::Deflate]

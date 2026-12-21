@@ -3,7 +3,8 @@
 ## 0.94.1 - Lighter request handling
 
 - A server whose handler holds a `sync::MutexCell` of plain data (numbers, text, collections, and structs and enums of those), such as a cache that starts empty, keeps that handler for the life of the server as it keeps one without a cell, so requests on different cores no longer update reference counts they share.
-- `compress_gzip` compresses at level 1, the usual level for responses compressed as they are sent, so each response costs far less CPU for a slightly larger body.
+- `compress_gzip` compresses with the fastest strategy at level 1, as ntex and actix do for responses compressed as they are sent, so each response costs far less CPU for a somewhat larger body. `compress::gzip::encode` still compresses as tightly as before.
+- A function that hands a struct parameter on to a closure or function value (`view(r, ctx)`) no longer takes and gives back a reference to each of the struct's fields around the call, as it already did not for a named function.
 - `r.query_value(name)`, `r.path_value(name)`, and reading a response header allocate the value once, instead of also copying the name and the value.
 
 ## 0.94.0 - HTTP servers under load
