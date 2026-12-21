@@ -1351,8 +1351,6 @@ where
 /// A runtime string holding `text`. Valid UTF-8 needs no second check, so
 /// ASCII text takes the ASCII path, one byte of it the shared static string,
 /// and other text builds its character index without validating it.
-// Only the HTTP client, which wasm builds leave out, reads text this way.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn alloc_text_cstring(text: &str) -> *mut c_char {
     let bytes = text.as_bytes();
     if bytes.is_ascii() {

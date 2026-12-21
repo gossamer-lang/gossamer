@@ -123,6 +123,53 @@ pub(super) fn string_end(source: &str, start: usize) -> Option<usize> {
     Some(walk.at)
 }
 
+/// The integer at `start` and the offset just past it, when it is written as
+/// up to eighteen digits with an optional sign and nothing else. Eighteen
+/// digits stay inside an `i64` either side of zero. Negative zero is declined:
+/// it reads as a float.
+#[inline]
+pub(super) fn plain_integer(bytes: &[u8], start: usize) -> Option<(i64, usize)> {
+    let negative = bytes.get(start) == Some(&b'-');
+    let first = start + usize::from(negative);
+    let mut at = first;
+    let mut value = 0_i64;
+    while let Some(digit) = bytes.get(at).map(|byte| byte.wrapping_sub(b'0'))
+        && digit < 10
+    {
+        if at - first == 18 {
+            return None;
+        }
+        value = value * 10 + i64::from(digit);
+        at += 1;
+    }
+    let count = at - first;
+    let leading_zero = count > 1 && bytes[first] == b'0';
+    if count == 0
+        || leading_zero
+        || (negative && value == 0)
+        || matches!(bytes.get(at), Some(b'.' | b'e' | b'E'))
+    {
+        return None;
+    }
+    Some((if negative { -value } else { value }, at))
+}
+
+/// The offset just past the string whose opening quote is at `start`, when it
+/// has no escape; `None` for any other value, a malformed string included.
+#[inline]
+pub(super) fn plain_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let end = scan::find(
+        bytes,
+        start + 1,
+        |w| scan::equal(w, b'"') | scan::equal(w, b'\\') | scan::below(w, 0x20),
+        |b| matches!(b, b'"' | b'\\') || b < 0x20,
+    );
+    (bytes.get(end) == Some(&b'"')).then_some(end + 1)
+}
+
 /// The walk, recording a tape when `RECORD` and only checking otherwise.
 struct Walk<'a, const RECORD: bool> {
     text: &'a str,

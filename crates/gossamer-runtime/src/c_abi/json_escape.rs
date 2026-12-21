@@ -95,7 +95,77 @@ fn first_json_special(bytes: &[u8]) -> usize {
 /// enclosing HTML `<script>` block or read as a JavaScript line break. Every
 /// other byte, UTF-8 included, is copied as it is.
 pub fn json_escape_into(text: &[u8], out: &mut Vec<u8>) {
-    json_escape_with(text, |bytes| out.extend_from_slice(bytes));
+    json_escape_with(text, |bytes| append(out, bytes));
+}
+
+/// Appends `bytes` to `out`. JSON is written in short pieces, a key or a value
+/// at a time, so a piece of up to 32 bytes is copied in place, as two blocks
+/// that overlap where they meet, instead of through a call.
+#[inline]
+pub(crate) fn append(out: &mut Vec<u8>, bytes: &[u8]) {
+    /// Copies the first and the last `N` bytes of `from..from + n` to `to`.
+    ///
+    /// # Safety
+    ///
+    /// `n` is `N..=2 * N`, `from` is readable and `to` writable for `n` bytes,
+    /// and the two ranges are apart.
+    #[inline]
+    unsafe fn ends<const N: usize>(from: *const u8, to: *mut u8, n: usize) {
+        // SAFETY: this function's contract; both blocks lie inside `n` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(from, to, N);
+            std::ptr::copy_nonoverlapping(from.add(n - N), to.add(n - N), N);
+        }
+    }
+    let n = bytes.len();
+    if n > 32 {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    out.reserve(n);
+    // SAFETY: `reserve` made room for `n` more bytes past the length, which
+    // the copies fill before the length covers them; each call's `N` satisfies
+    // `N <= n <= 2 * N`, and a borrowed slice is apart from spare capacity.
+    unsafe {
+        let from = bytes.as_ptr();
+        let to = out.as_mut_ptr().add(out.len());
+        match n {
+            0 => {}
+            1 => ends::<1>(from, to, n),
+            2..=3 => ends::<2>(from, to, n),
+            4..=7 => ends::<4>(from, to, n),
+            8..=15 => ends::<8>(from, to, n),
+            _ => ends::<16>(from, to, n),
+        }
+        out.set_len(out.len() + n);
+    }
+}
+
+/// How many bytes `text` begins with that JSON text takes as they are, a
+/// multiple of eight short of the first that may need an escape. A lead byte
+/// U+2028 and U+2029 share counts as one that may.
+#[inline]
+fn plain_prefix(text: &[u8]) -> usize {
+    const ONES: u64 = u64::MAX / 0xff;
+    const HIGH: u64 = ONES << 7;
+    // A lane's high bit is set when the lane is zero. A lane above a zero one
+    // may be flagged as well, which only sends its word to the byte loop.
+    let zero = |lanes: u64| lanes.wrapping_sub(ONES) & !lanes & HIGH;
+    let mut at = 0;
+    while let Some(word) = text.get(at..).and_then(<[u8]>::first_chunk::<8>) {
+        let word = u64::from_le_bytes(*word);
+        // `"` and `&` differ in one bit, and so do `<` and `>`.
+        let flagged = (word.wrapping_sub(ONES * 0x20) & !word & HIGH)
+            | zero((word & !(ONES * 0x04)) ^ (ONES * 0x22))
+            | zero((word & !(ONES * 0x02)) ^ (ONES * 0x3c))
+            | zero(word ^ (ONES * 0x5c))
+            | zero(word ^ (ONES * 0xe2));
+        if flagged != 0 {
+            break;
+        }
+        at += 8;
+    }
+    at
 }
 
 /// Hands `text`, escaped as [`json_escape_into`] escapes it, to `emit` as a
@@ -103,7 +173,7 @@ pub fn json_escape_into(text: &[u8], out: &mut Vec<u8>) {
 pub fn json_escape_with(text: &[u8], mut emit: impl FnMut(&[u8])) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut run = 0;
-    let mut i = 0;
+    let mut i = plain_prefix(text);
     while i < text.len() {
         let b = text[i];
         let line_break = b == 0xe2
@@ -145,6 +215,7 @@ pub fn json_escape_with(text: &[u8], mut emit: impl FnMut(&[u8])) {
         };
         i += consumed;
         run = i;
+        i += plain_prefix(&text[i..]);
     }
     if run < text.len() {
         emit(&text[run..]);
@@ -413,6 +484,79 @@ mod json_quote_tests {
                     .position(|&b| b >= 0x80 || json_escaped_byte(b))
                     .unwrap_or(len);
                 assert_eq!(first_json_special(&bytes), want, "{bytes:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every byte of `text` escaped on its own, for comparison with the scan
+    /// that skips ahead.
+    fn escaped_bytewise(text: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < text.len() {
+            let rest = &text[i..];
+            let (piece, len): (Vec<u8>, usize) = match rest {
+                [0xe2, 0x80, 0xa8, ..] => (b"\\u2028".to_vec(), 3),
+                [0xe2, 0x80, 0xa9, ..] => (b"\\u2029".to_vec(), 3),
+                [b'"', ..] => (b"\\\"".to_vec(), 1),
+                [b'\\', ..] => (b"\\\\".to_vec(), 1),
+                [0x08, ..] => (b"\\b".to_vec(), 1),
+                [0x0c, ..] => (b"\\f".to_vec(), 1),
+                [b'\n', ..] => (b"\\n".to_vec(), 1),
+                [b'\r', ..] => (b"\\r".to_vec(), 1),
+                [b'\t', ..] => (b"\\t".to_vec(), 1),
+                [b, ..] if *b < 0x20 || b"<>&".contains(b) => {
+                    (format!("\\u{b:04x}").into_bytes(), 1)
+                }
+                [b, ..] => (vec![*b], 1),
+                [] => break,
+            };
+            out.extend(piece);
+            i += len;
+        }
+        out
+    }
+
+    #[test]
+    fn a_byte_is_escaped_alike_wherever_it_stands_in_a_word() {
+        for byte in 0..=u8::MAX {
+            for len in [1, 7, 8, 9, 16, 23, 40] {
+                for at in 0..len {
+                    let mut text = vec![b'a'; len];
+                    text[at] = byte;
+                    let mut out = b"start".to_vec();
+                    super::json_escape_into(&text, &mut out);
+                    let expected = [b"start".to_vec(), escaped_bytewise(&text)].concat();
+                    assert_eq!(out, expected, "{byte:#x} at {at} of {len}");
+                }
+            }
+        }
+        for text in [
+            "a\u{2028}b\u{2029}c\u{20ac}d",
+            "\"\"\"<<<>>>&&&",
+            "caf\u{e9} \u{1f600} ok",
+        ] {
+            for pad in 0..9 {
+                let text = ["x".repeat(pad), text.to_owned()].concat();
+                let mut out = Vec::new();
+                super::json_escape_into(text.as_bytes(), &mut out);
+                assert_eq!(out, escaped_bytewise(text.as_bytes()), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn append_copies_a_piece_of_any_length_after_what_is_there() {
+        for len in 0..100_u8 {
+            let piece: Vec<u8> = (0..len).collect();
+            for held in [0, 1, 30] {
+                let mut out = vec![0xff; held];
+                super::append(&mut out, &piece);
+                assert_eq!(out[..held], vec![0xff; held]);
+                assert_eq!(out[held..], piece);
             }
         }
     }

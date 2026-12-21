@@ -33,7 +33,7 @@
 
 use std::io::Write;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
@@ -129,10 +129,44 @@ pub struct GoroutineInfo {
     pub frames: Vec<Frame>,
 }
 
-#[derive(Default)]
+/// The live goroutines, in tables chosen by the low bits of a goroutine's id.
+/// The scheduler names a goroutine for the worker it starts on
+/// ([`register_near`]), so the workers of a busy server each lock a table of
+/// their own.
 struct Registry {
-    infos: Mutex<std::collections::BTreeMap<u32, GoroutineInfo>>,
-    next_id: AtomicU64,
+    tables: [Table; ID_TABLES],
+    /// The table the next goroutine started off the scheduler goes in.
+    next_table: AtomicUsize,
+}
+
+/// One table, on cache lines of its own.
+#[derive(Default)]
+#[repr(align(128))]
+struct Table(Mutex<LiveGoroutines>);
+
+#[derive(Default)]
+struct LiveGoroutines {
+    infos: std::collections::BTreeMap<u32, GoroutineInfo>,
+    /// The high bits of the next id to try here.
+    next: u32,
+}
+
+/// Tables goroutine ids are spread over; an id's table is the id modulo this.
+pub(crate) const ID_TABLES: usize = 64;
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            tables: std::array::from_fn(|_| Table::default()),
+            next_table: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Registry {
+    fn table(&self, gid: u32) -> &Mutex<LiveGoroutines> {
+        &self.tables[gid as usize % ID_TABLES].0
+    }
 }
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -145,30 +179,41 @@ fn registry() -> &'static Registry {
     REGISTRY.get_or_init(Registry::default)
 }
 
-/// Allocates a fresh goroutine id for tracking purposes. Distinct
-/// from the scheduler's `Gid` because that one wraps `u32` and we
-/// want a wider counter for diagnostics in long-running processes.
-#[must_use]
-pub fn next_id() -> u32 {
-    let raw = registry().next_id.fetch_add(1, Ordering::Relaxed);
-    u32::try_from(raw & 0xFFFF_FFFF).unwrap_or(u32::MAX)
+/// Publishes an entry for a goroutine about to start and answers its id, one
+/// no live goroutine has.
+pub fn register(function: impl Into<String>) -> u32 {
+    let table = registry().next_table.fetch_add(1, Ordering::Relaxed);
+    register_near(table, function)
 }
 
-/// Publishes a fresh entry for `gid` (called when the scheduler
-/// spawns a goroutine).
-pub fn register(gid: u32, function: impl Into<String>) {
-    let mut g = registry().infos.lock();
-    g.insert(
-        gid,
-        GoroutineInfo {
+/// [`register`] with an id in the table of worker `worker`.
+pub(crate) fn register_near(worker: usize, function: impl Into<String>) -> u32 {
+    let table = worker % ID_TABLES;
+    let ids_per_table = (u32::MAX / ID_TABLES as u32) + 1;
+    let function = function.into();
+    let mut live = registry().tables[table].0.lock();
+    loop {
+        let gid = live.next * ID_TABLES as u32 + table as u32;
+        live.next = (live.next + 1) % ids_per_table;
+        // Ids come around again in a process that starts billions of
+        // goroutines, while one started long ago may still run.
+        // `u32::MAX` stands for no goroutine.
+        if gid == u32::MAX || live.infos.contains_key(&gid) {
+            continue;
+        }
+        live.infos.insert(
             gid,
-            state: "running",
-            function: function.into(),
-            file: String::new(),
-            line: 0,
-            frames: Vec::new(),
-        },
-    );
+            GoroutineInfo {
+                gid,
+                state: "running",
+                function,
+                file: String::new(),
+                line: 0,
+                frames: Vec::new(),
+            },
+        );
+        return gid;
+    }
 }
 
 thread_local! {
@@ -211,8 +256,8 @@ pub fn set_active_gid(gid: u32) {
     }
     if old != u32::MAX {
         let frames = LOCAL_FRAMES.with(|f| std::mem::take(&mut *f.borrow_mut()));
-        let mut g = registry().infos.lock();
-        if let Some(info) = g.get_mut(&old) {
+        let mut g = registry().table(old).lock();
+        if let Some(info) = g.infos.get_mut(&old) {
             if let Some(top) = frames.last() {
                 info.function.clear();
                 info.function.push_str(top.function.as_str());
@@ -228,8 +273,10 @@ pub fn set_active_gid(gid: u32) {
         LOCAL_FRAMES.with(|f| f.borrow_mut().clear());
     } else {
         let frames = {
-            let mut g = registry().infos.lock();
-            g.get_mut(&gid).map(|info| std::mem::take(&mut info.frames))
+            let mut g = registry().table(gid).lock();
+            g.infos
+                .get_mut(&gid)
+                .map(|info| std::mem::take(&mut info.frames))
         };
         LOCAL_FRAMES.with(|f| *f.borrow_mut() = frames.unwrap_or_default());
     }
@@ -282,8 +329,8 @@ pub fn active_frames() -> Vec<Frame> {
 
 /// Updates the wait state of an already-registered goroutine.
 pub fn set_state(gid: u32, state: &'static str) {
-    let mut g = registry().infos.lock();
-    if let Some(info) = g.get_mut(&gid) {
+    let mut g = registry().table(gid).lock();
+    if let Some(info) = g.infos.get_mut(&gid) {
         info.state = state;
     }
 }
@@ -307,8 +354,8 @@ pub fn set_active_line(line: u32, column: u32) {
 /// topmost call-stack frame's line so panic dumps show the line
 /// of the most recent statement, not the function entry.
 pub fn set_position(gid: u32, file: impl Into<String>, line: u32) {
-    let mut g = registry().infos.lock();
-    if let Some(info) = g.get_mut(&gid) {
+    let mut g = registry().table(gid).lock();
+    if let Some(info) = g.infos.get_mut(&gid) {
         if let Some(top) = info.frames.last_mut() {
             top.line = line;
         }
@@ -319,14 +366,20 @@ pub fn set_position(gid: u32, file: impl Into<String>, line: u32) {
 
 /// Removes the entry when the goroutine finishes.
 pub fn unregister(gid: u32) {
-    registry().infos.lock().remove(&gid);
+    registry().table(gid).lock().infos.remove(&gid);
 }
 
 /// Snapshots every live goroutine. Used by the SIGQUIT handler
 /// and by `runtime::all_goroutines()`.
 #[must_use]
 pub fn snapshot() -> Vec<GoroutineInfo> {
-    registry().infos.lock().values().cloned().collect()
+    let mut infos: Vec<GoroutineInfo> = registry()
+        .tables
+        .iter()
+        .flat_map(|table| table.0.lock().infos.values().cloned().collect::<Vec<_>>())
+        .collect();
+    infos.sort_by_key(|info| info.gid);
+    infos
 }
 
 /// Renders a Go-style stack dump into a writer. Returns the number
@@ -592,8 +645,7 @@ mod tests {
 
     #[test]
     fn registry_round_trips_a_goroutine() {
-        let gid = next_id();
-        register(gid, "test::handle");
+        let gid = register("test::handle");
         set_state(gid, "chan receive");
         set_position(gid, "main.gos", 42);
         let snap = snapshot();
@@ -610,8 +662,7 @@ mod tests {
 
     #[test]
     fn render_to_writes_some_output() {
-        let gid = next_id();
-        register(gid, "test::handle");
+        let gid = register("test::handle");
         let mut buf = Vec::new();
         let n = render_to(&mut buf).unwrap();
         assert!(n > 0);
@@ -640,5 +691,27 @@ mod backtrace_text_tests {
                 ("gos_main".to_string(), None),
             ]
         );
+    }
+
+    #[test]
+    fn an_id_that_comes_around_again_skips_the_goroutines_still_running() {
+        use super::{ID_TABLES, register_near, registry, unregister};
+        // No test's scheduler has this many workers, so the table is this
+        // test's.
+        let worker = ID_TABLES - 1;
+        let held = register_near(worker, "test::held");
+        assert_eq!(held as usize % ID_TABLES, worker);
+        let step = u32::try_from(ID_TABLES).expect("a small number");
+        registry().tables[worker].0.lock().next = held / step;
+        let next = register_near(worker, "test::next");
+        assert_eq!(next, held + step);
+        // The last id of this table is the one that means "no goroutine".
+        registry().tables[worker].0.lock().next = u32::MAX / step;
+        let wrapped = register_near(worker, "test::wrapped");
+        assert_eq!(wrapped as usize % ID_TABLES, worker);
+        assert!(![u32::MAX, held, next].contains(&wrapped));
+        for gid in [held, next, wrapped] {
+            unregister(gid);
+        }
     }
 }

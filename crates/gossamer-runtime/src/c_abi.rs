@@ -294,6 +294,8 @@ pub mod hash;
 pub mod heap_i64;
 pub mod heap_u8;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod http_accept;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod http_bridges;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http_client;

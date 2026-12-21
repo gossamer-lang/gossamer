@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.94.0 - HTTP servers under load
+
+- An `http::Server` takes new connections on every worker when clients connect quickly, instead of on one thread, so many short connections no longer leave the other cores idle (Linux).
+- When a few connections carry most of the requests, a busy worker hands connections waiting for their next request to idle workers, so the work spreads over every core.
+- Fixed: while many clients connected and left, a server kept closed connections open and its memory grew with them. A goroutine that was ready to run waited behind every newly started one; goroutines now run in the order they became ready.
+- Fixed: after a program had started more than four billion goroutines, a new one could get the id of one still running, and a wake could reach the wrong one.
+- A connection costs less to open and close: the server watches for a client that leaves only once a handler opens the request's context.
+- `json::decode::<T>` is faster, most of all for documents whose members come in the order the struct declares them.
+
 ## 0.93.7 - Removed standard functions in the REPL and editors
 
 - Fixed: `%i std::strings` in the REPL, and completion in an editor, listed functions that were removed in favor of a method (`strings::trim`, now `text.trim()`); both list only what a program can call, as `gos doc` does.

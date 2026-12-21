@@ -1269,8 +1269,42 @@ pub fn try_spawn(task: Box<dyn FnOnce() + Send + 'static>) -> Option<Gid> {
 /// wait for.
 #[must_use]
 pub fn try_spawn_service(task: Box<dyn FnOnce() + Send + 'static>) -> Option<Gid> {
+    scheduler().try_spawn_service(service_task(task)?)
+}
+
+/// [`try_spawn_service`] from a goroutine that starts many others, keeping
+/// the new one on the calling worker unless another clearly has fewer.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub(crate) fn try_spawn_service_near(task: Box<dyn FnOnce() + Send + 'static>) -> Option<Gid> {
+    scheduler().try_spawn_service_near(service_task(task)?)
+}
+
+/// [`try_spawn_service`] on worker `index`, when it is running.
+#[must_use]
+pub(crate) fn try_spawn_service_on(
+    index: usize,
+    task: Box<dyn FnOnce() + Send + 'static>,
+) -> Option<Gid> {
+    scheduler().try_spawn_service_on(index, service_task(task)?)
+}
+
+/// The number of scheduler workers running.
+#[cfg(target_os = "linux")]
+pub(crate) fn live_worker_count() -> usize {
+    scheduler().live_worker_count()
+}
+
+/// Gives the calling goroutine's worker to the others ready to run on it,
+/// and continues after them.
+#[cfg(target_os = "linux")]
+pub(crate) fn yield_goroutine() {
+    gossamer_coro::suspend();
+}
+
+fn service_task(task: Box<dyn FnOnce() + Send + 'static>) -> Option<GoroutineTask> {
     let coro = gossamer_coro::Goroutine::try_new(task).ok()?;
-    scheduler().try_spawn_service(GoroutineTask {
+    Some(GoroutineTask {
         coro,
         arena: crate::c_abi::rc::ArenaState::empty(),
         isolated_faults: false,

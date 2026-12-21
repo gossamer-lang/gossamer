@@ -659,8 +659,7 @@ impl Vm {
         // describe a VM goroutine exactly as they describe one the compiled
         // scheduler runs. Ids come from that registry's own counter, which
         // is its single allocator.
-        let gid = gossamer_runtime::sigquit::next_id();
-        gossamer_runtime::sigquit::register(gid, origin.name);
+        let gid = gossamer_runtime::sigquit::register(origin.name);
         if !origin.file.is_empty() {
             gossamer_runtime::sigquit::set_position(gid, origin.file, origin.line);
         }

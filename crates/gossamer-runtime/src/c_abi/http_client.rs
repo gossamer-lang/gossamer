@@ -210,8 +210,8 @@ pub struct GosHttpRequest {
 pub struct RequestContextSite {
     /// When the request's context is cancelled by time, if ever.
     pub deadline: Option<crate::platform::Instant>,
-    /// The connection's peer-watch slot.
-    pub watch: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The connection's watch for its client leaving.
+    pub(crate) watch: std::sync::Arc<super::http_server::PeerWatch>,
     /// Whether the request the site belongs to is being served; a context
     /// opened outside that window has nothing to bound it. Atomic, since a
     /// request a handler kept may be read elsewhere when the server ends it.
