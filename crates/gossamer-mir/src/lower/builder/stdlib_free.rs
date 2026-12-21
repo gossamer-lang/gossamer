@@ -1122,6 +1122,25 @@ impl<'a> Builder<'a> {
                 target: Some(next),
             });
             self.set_current(next);
+            // The guarded value arrives boxed in a one-element `Vec`. When its
+            // type can only free memory, a server keeping the cell for the life
+            // of the program may pin what holds it.
+            if symbol == "gos_rt_mutex_cell_box_new"
+                && let [boxed] = args
+                && let Some(gossamer_types::TyKind::Vec(guarded)) = self.tcx.kind(boxed.ty)
+                && self.tcx.frees_only_memory(*guarded)
+            {
+                let unit = self.tcx.unit();
+                let marked = self.fresh(unit);
+                self.emit_assign(
+                    Place::local(marked),
+                    Rvalue::CallIntrinsic {
+                        name: "gos_rt_mutex_cell_frees_only_memory",
+                        args: vec![Operand::Copy(Place::local(dest))],
+                    },
+                    span,
+                );
+            }
             if matches!(
                 symbol,
                 "gos_rt_mutex_cell_box_new"

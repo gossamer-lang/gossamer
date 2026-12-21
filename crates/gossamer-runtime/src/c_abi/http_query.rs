@@ -32,7 +32,21 @@ pub(crate) fn for_each_query_pair(query: &str, mut visit: impl FnMut(&str, &str)
 /// when no pair has it. A bare name answers the empty string.
 #[must_use]
 pub fn query_value(query: &str, name: &str) -> Option<String> {
-    find_query_pair(query, |key, value| (key == name).then(|| value.to_string()))
+    with_query_value(query, name, str::to_string)
+}
+
+/// `read` of the first decoded value whose decoded name is `name` in `query`,
+/// or `None` when no pair has it. The value is borrowed from `query` unless it
+/// holds an escape.
+pub fn with_query_value<T>(query: &str, name: &str, read: impl FnOnce(&str) -> T) -> Option<T> {
+    let mut read = Some(read);
+    find_query_pair(query, |key, value| {
+        if key == name {
+            read.take().map(|read| read(value))
+        } else {
+            None
+        }
+    })
 }
 
 /// Calls `visit` with each decoded pair of `query`, in order, until it answers
@@ -151,7 +165,7 @@ fn decoded_component(text: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_query_pairs;
+    use super::{parse_query_pairs, query_value, with_query_value};
 
     fn pairs(query: &str) -> Vec<(String, String)> {
         parse_query_pairs(query)
@@ -180,5 +194,28 @@ mod tests {
                 pair("bad", "%zz")
             ]
         );
+    }
+
+    #[test]
+    fn a_query_value_is_read_from_the_first_pair_with_the_name() {
+        assert_eq!(query_value("a=1&b=2&a=3", "a").as_deref(), Some("1"));
+        assert_eq!(query_value("a=1&b=2", "c"), None);
+        assert_eq!(query_value("flag&b=2", "flag").as_deref(), Some(""));
+        assert_eq!(
+            query_value("name=hello+world%21", "name").as_deref(),
+            Some("hello world!")
+        );
+        assert_eq!(query_value("na%6De=x", "name").as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn with_query_value_reads_the_value_once_and_only_on_a_match() {
+        let mut reads = 0;
+        let len = with_query_value("a=1&b=22&b=3", "b", |value| {
+            reads += 1;
+            value.len()
+        });
+        assert_eq!((len, reads), (Some(2), 1));
+        assert_eq!(with_query_value("a=1", "b", |_| unreachable!()), None::<()>);
     }
 }

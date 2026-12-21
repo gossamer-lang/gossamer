@@ -699,7 +699,7 @@ pub fn apply_with_request(
                 if let Ok(encoded) = compress::compress(
                     compress::Format::Gzip,
                     &parts.body,
-                    compress::DEFLATE_DEFAULT_LEVEL,
+                    compress::HTTP_GZIP_LEVEL,
                 ) {
                     parts.body = encoded;
                     set_header(&mut parts.headers, "Content-Encoding", "gzip");

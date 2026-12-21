@@ -1692,6 +1692,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt_unwind!("gos_rt_mutex_cell_box_set", (Ptr, Ptr) -> Void, Both, "sync::MutexCell of a value wider than a word: replace the boxed value under the lock."),
     rt!("gos_rt_mutex_cell_box_store_unlock", (Ptr, Ptr) -> Void, Both, "sync::MutexCell of a value wider than a word: store the boxed value and give back the lock box_lock took."),
     rt!("gos_rt_mutex_cell_box_unlock", (Ptr) -> Void, Both, "sync::MutexCell of a value wider than a word: give back the lock box_lock took, storing nothing."),
+    rt!("gos_rt_mutex_cell_frees_only_memory", (Ptr) -> Void, Both, "Mark a new boxed MutexCell whose guarded type holds nothing that needs cleanup, so a pinned holder may keep it. Null-safe."),
     rt!("gos_rt_mutex_cell_get", (Ptr) -> I64, Cranelift, "sync::MutexCell::get(shared) -> the guarded value, read under the lock."),
     rt_node!("gos_rt_mutex_cell_new", (I64) -> Ptr, Cranelift, "sync::MutexCell::new(value) -> a value several goroutines reach under one lock."),
     rt_unwind!("gos_rt_mutex_cell_set", (Ptr, I64) -> Void, Cranelift, "sync::MutexCell::set(shared, value): replace the guarded value under the lock."),

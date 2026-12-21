@@ -200,6 +200,51 @@ fn main() {{
     }
 }
 
+/// A `MutexCell` whose value type can only free memory is marked so, which
+/// lets a server pin what holds it; one whose value may hold a cleanup is not.
+#[test]
+fn a_cell_is_marked_only_when_its_value_frees_only_memory() {
+    for (cell, marked) in [
+        ("MutexCell::new(#[\"a\"])", true),
+        ("MutexCell::new(Plain { name: \"a\", tags: #[\"b\"] })", true),
+        ("MutexCell::new(Keyed { by_name: {} })", true),
+        ("MutexCell::new(Noted { name: \"a\" })", false),
+        ("MutexCell::new(Holder { inner: Some(Noted { name: \"a\" }) })", false),
+        ("MutexCell::new(ends())", false),
+    ] {
+        let source = format!(
+            r"
+use std::sync::{{channel, MutexCell, Sender}}
+
+struct Plain {{ name: String, tags: Vec<String> }}
+struct Keyed {{ by_name: Map<String, Plain> }}
+struct Noted {{ name: String }}
+impl Drop for Noted {{ fn drop(&mut self) {{ println(self.name) }} }}
+struct Holder {{ inner: Option<Noted> }}
+struct Ends {{ tx: Sender<i64> }}
+
+fn ends() -> Ends {{
+    let tx, _rx = channel::<i64>()
+    Ends {{ tx }}
+}}
+
+fn main() {{
+    let cell = {cell}
+    let _ = cell
+}}
+"
+        );
+        let (bodies, _) = build(&source);
+        let body = bodies.iter().find(|body| body.name == "main").expect("body");
+        let names = call_symbol_names(body);
+        let marks = names
+            .iter()
+            .filter(|name| *name == "gos_rt_mutex_cell_frees_only_memory")
+            .count();
+        assert_eq!(marks, usize::from(marked), "{cell}: {names:?}");
+    }
+}
+
 /// A handler wrapped in middleware, or served over h2c, is marked shared
 /// before it is wrapped: the server runs it through the wrapper on a
 /// goroutine per connection, as it runs a handler it is handed directly.

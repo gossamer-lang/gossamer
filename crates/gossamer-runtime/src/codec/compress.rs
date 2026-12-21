@@ -54,6 +54,12 @@ pub const fn level_range(format: Format) -> (i64, i64) {
 /// The default level.
 pub const DEFLATE_DEFAULT_LEVEL: i64 = 6;
 
+/// The level the HTTP `compress_gzip` middleware uses. A response is
+/// compressed as it is sent, so the CPU each one costs counts for more than the
+/// last few percent of size; level 1 is the usual choice for this (nginx's
+/// `gzip_comp_level` default, and the level ntex and actix compress with).
+pub const HTTP_GZIP_LEVEL: i64 = 1;
+
 #[cfg(any(target_arch = "wasm32", miri))]
 /// A deflate compressor kept for reuse.
 ///
