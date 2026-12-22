@@ -1289,6 +1289,12 @@ pub(crate) fn try_spawn_service_on(
     scheduler().try_spawn_service_on(index, service_task(task)?)
 }
 
+/// Counts a connection with no goroutine of its own as placed on worker
+/// `index`, or no longer placed there, so new goroutines spread around it.
+pub(crate) fn count_placed(index: usize, placed: bool) {
+    scheduler().count_placed(index, placed);
+}
+
 /// The number of scheduler workers running.
 #[cfg(target_os = "linux")]
 pub(crate) fn live_worker_count() -> usize {
@@ -1297,7 +1303,6 @@ pub(crate) fn live_worker_count() -> usize {
 
 /// Gives the calling goroutine's worker to the others ready to run on it,
 /// and continues after them.
-#[cfg(target_os = "linux")]
 pub(crate) fn yield_goroutine() {
     gossamer_coro::suspend();
 }

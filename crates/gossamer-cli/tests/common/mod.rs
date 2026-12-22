@@ -119,8 +119,8 @@ fn ntstatus_name(code: u32) -> Option<&'static str> {
 
 /// A raw-TCP server that answers every read with one fixed HTTP response.
 ///
-/// It shares the runtime, the scheduler, the goroutine-per-connection shape,
-/// and the socket ABI with `http::serve`, and does none of the parsing,
+/// It shares the runtime, the scheduler, and the socket ABI with
+/// `http::serve`, keeps a goroutine for each connection, and does none of the parsing,
 /// routing, dispatch, or response building. Per request it costs one read and
 /// one write, so the CPU it spends is the floor an HTTP server on the same
 /// machine is measured against. That ratio is what a gate can hold to: the

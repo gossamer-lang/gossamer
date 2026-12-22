@@ -3,8 +3,11 @@
 ## 0.94.1 - Lighter request handling
 
 - A server whose handler holds a `sync::MutexCell` of plain data (numbers, text, collections, and structs and enums of those), such as a cache that starts empty, keeps that handler for the life of the server as it keeps one without a cell, so requests on different cores no longer update reference counts they share.
-- `compress_gzip` compresses with the fastest strategy at level 1, as ntex and actix do for responses compressed as they are sent, so each response costs far less CPU for a somewhat larger body. `compress::gzip::encode` still compresses as tightly as before.
-- A function that hands a struct parameter on to a closure or function value (`view(r, ctx)`) no longer takes and gives back a reference to each of the struct's fields around the call, as it already did not for a named function.
+- An HTTP connection waiting for its next request holds no goroutine, stack, or read buffer, only its socket and a small record. The connections of one core share a few goroutines, so a request runs on memory the core still has at hand: requests cost much less CPU, and open but quiet connections much less memory.
+- `middleware::compress_gzip(inner, level: 1)` sets how hard responses are compressed, from 0 (stored) to 9 (smallest). The default stays 6. A level outside that range panics when the handler is built.
+- Fixed: a request a handler kept after answering it could take over a later request's connection through `websocket::upgrade`. It now reaches only the connection it arrived on.
+- Fixed: a connection that could not be registered with the worker its goroutine moved to waited without a time limit. It is closed.
+- Fixed: building the same program twice with `mold` could give binaries that differed in one section flag. They are now identical.
 - `r.query_value(name)`, `r.path_value(name)`, and reading a response header allocate the value once, instead of also copying the name and the value.
 
 ## 0.94.0 - HTTP servers under load

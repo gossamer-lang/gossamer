@@ -388,7 +388,7 @@ impl<'a> Builder<'a> {
     /// it through `gos_rt_middleware_serve`.
     fn lower_middleware_wrap(&mut self, inner_expr: &HirExpr, span: Span) -> Option<Local> {
         let inner_local = self.lower_expr(inner_expr)?;
-        // The server runs the wrapped handler on a goroutine per connection.
+        // The server runs the wrapped handler on goroutines of every worker.
         self.mark_handler_shared(inner_local, span);
         let inner_serve = self.middleware_inner_serve(inner_local)?;
         let (inner_env, share) = self.middleware_inner_env(inner_local, span);
@@ -432,7 +432,7 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> Option<Local> {
         let inner_local = self.lower_expr(inner_expr)?;
-        // The server runs the wrapped handler on a goroutine per connection.
+        // The server runs the wrapped handler on goroutines of every worker.
         self.mark_handler_shared(inner_local, span);
         let inner_serve = self.middleware_inner_serve(inner_local)?;
         let (inner_env, share) = self.middleware_inner_env(inner_local, span);
@@ -3280,7 +3280,7 @@ fn middleware_kind_of(name: &str) -> Option<(i64, usize, bool)> {
         "hsts" => (6, 2, false),
         "cache_control" => (7, 2, false),
         "body_limit" => (8, 2, true),
-        "compress_gzip" => (9, 1, false),
+        "compress_gzip" => (9, 2, true),
         "logger" => (10, 1, false),
         "recoverer" => (11, 1, false),
         "timeout" => (12, 2, true),

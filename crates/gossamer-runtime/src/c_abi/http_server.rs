@@ -18,7 +18,8 @@ use std::os::raw::c_char;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use super::http_accept::{Accepted, Served};
+use super::http_accept::Accepted;
+use super::http_conns::{Connection, Served, ServerKit};
 use super::*;
 
 // ---------------------------------------------------------------
@@ -26,8 +27,8 @@ use super::*;
 // ---------------------------------------------------------------
 //
 // HTTP/1 TCP listener with scheduler-owned, non-blocking connections.
-// Per connection we keep a `ConnScratch` reused
-// across keep-alive requests so the steady state allocates
+// Each serving goroutine keeps a `ConnScratch` it reuses for every
+// request on every connection, so the steady state allocates
 // nothing on the parse / response paths beyond what the user's
 // handler does inside the gossamer arena (which is reset
 // between requests). Phase 2 of the http_optimizations plan
@@ -148,11 +149,17 @@ impl ServerLimits {
 /// Per-connection mutable scratch. Reused across keep-alive
 /// requests so steady state allocates only inside the gossamer
 /// arena, which is reset between requests.
-struct ConnScratch {
+pub(crate) struct ConnScratch {
     /// Filled in place by `parse_request_into` and lent to the user handler.
-    /// The connection keeps it from request to request unless a handler
-    /// keeps it, in which case the next request is read into one of its own.
+    /// It is used from request to request unless a handler keeps it, in which
+    /// case the next request is read into one of its own.
     request: crate::c_abi::http_client::HeldRequest,
+    /// Where `request`'s handler offers to take its connection over.
+    upgrade: crate::ws_upgrade::UpgradeSlot,
+    /// Bytes read and not answered yet, none while a connection rests.
+    accum: ReadBuf,
+    /// Finished responses, `None` while a connection holds them.
+    responses: Option<super::http_responses::Responses>,
     /// Bytes written to the wire. Truncated, never freed,
     /// across requests.
     response_buf: Vec<u8>,
@@ -163,37 +170,48 @@ struct ConnScratch {
 }
 
 impl ConnScratch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
+        let upgrade = crate::ws_upgrade::UpgradeSlot::new();
         Self {
-            request: crate::c_abi::http_client::HeldRequest::new(scratch_request()),
+            request: crate::c_abi::http_client::HeldRequest::new(scratch_request(&upgrade)),
+            upgrade,
+            accum: ReadBuf::default(),
+            responses: None,
             response_buf: Vec::with_capacity(512),
             header_pool: Vec::with_capacity(16),
         }
     }
 
-    /// Reads the next request into a request of its own when a handler kept
-    /// the last one, which keeps what it held. The connection's upgrade slot
-    /// and peer watch carry over.
-    fn renew_kept_request(&mut self) {
-        if !self.request.shared_elsewhere() {
-            return;
+    /// Makes `request` ready for the next one on the connection `watch`
+    /// watches: the last one's own when no handler kept it, a new one
+    /// otherwise. A kept request keeps its upgrade slot, which then reaches
+    /// no later request's connection.
+    fn renew_request(&mut self, watch: &Arc<PeerWatch>) {
+        if self.request.shared_elsewhere() {
+            self.upgrade = crate::ws_upgrade::UpgradeSlot::new();
+            self.request.replace(scratch_request(&self.upgrade));
         }
-        let mut fresh = scratch_request();
-        fresh.upgrade.clone_from(&self.request.upgrade);
-        fresh.context_site = self.request.context_site.as_ref().map(|site| {
-            crate::c_abi::http_client::RequestContextSite {
-                deadline: None,
-                watch: std::sync::Arc::clone(&site.watch),
-                live: std::sync::atomic::AtomicBool::new(false),
+        match self.request.context_site.as_mut() {
+            Some(site) if Arc::ptr_eq(&site.watch, watch) => {}
+            site => {
+                let fresh = crate::c_abi::http_client::RequestContextSite {
+                    deadline: None,
+                    watch: Arc::clone(watch),
+                    live: std::sync::atomic::AtomicBool::new(false),
+                };
+                match site {
+                    Some(site) => *site = fresh,
+                    None => self.request.context_site = Some(fresh),
+                }
             }
-        });
-        self.request.replace(fresh);
+        }
     }
 }
 
 /// An empty request with room for a typical request's method and target.
-fn scratch_request() -> GosHttpRequest {
+fn scratch_request(upgrade: &crate::ws_upgrade::UpgradeSlot) -> GosHttpRequest {
     let mut request = crate::c_abi::http_client::empty_request();
+    request.upgrade = Some(upgrade.clone());
     request.method.reserve(8);
     request.url.reserve(64);
     request.headers.reserve(16);
@@ -303,9 +321,9 @@ pub unsafe extern "C-unwind" fn gos_rt_http_serve(
 /// Where an accepted connection runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConnHome {
-    /// A goroutine of its own. The connection's transfers must park the
-    /// goroutine rather than block ([`GoroutineTcpConn`]), and a connection
-    /// waiting on its peer holds no thread and no allocator heap of its own.
+    /// A goroutine while it is served, and none between requests. The
+    /// connection's transfers must park the goroutine rather than block
+    /// ([`GoroutineTcpConn`]), so one waiting on its peer holds no thread.
     Goroutine,
     /// An OS thread of its own, with the socket's deadlines applied, for a
     /// transport whose I/O blocks.
@@ -657,11 +675,13 @@ pub(crate) fn serve_listener(
 ) -> bool {
     let shutdown = site.gate.as_ref().map(|gate| Arc::clone(&gate.shutdown));
     let max_connections = site.limits.max_connections;
-    let serve: Arc<dyn Fn(Accepted) -> Served + Send + Sync> = match tls {
-        Some(config) => {
-            Arc::new(move |accepted| serve_tls_connection(accepted, Arc::clone(&site), config()))
+    let serve: Arc<super::http_accept::Serve> = match tls {
+        Some(config) => Arc::new(move |accepted, kit| {
+            serve_tls_connection(accepted, Arc::clone(&site), config(), kit)
+        }),
+        None => {
+            Arc::new(move |accepted, kit| serve_plain_connection(accepted, Arc::clone(&site), kit))
         }
-        None => Arc::new(move |accepted| serve_plain_connection(accepted, Arc::clone(&site))),
     };
     super::http_accept::accept_until_shutdown(
         listener,
@@ -684,11 +704,11 @@ fn transport_for(stream: TcpStream, site: &Site) -> Option<GoroutineTcpConn> {
     Some(conn)
 }
 
-fn serve_plain_connection(accepted: Accepted, site: Arc<Site>) -> Served {
+fn serve_plain_connection(accepted: Accepted, site: Arc<Site>, kit: &mut ServerKit) -> Served {
     let Some(conn) = transport_for(accepted.stream, &site) else {
         return Served::Ended;
     };
-    serve_requests(conn, accepted.peer.to_string(), site, false)
+    HttpConnection::start(conn, accepted.peer, site, kit)
 }
 
 /// The handshake runs on the accepted stream, then the connection is served
@@ -697,6 +717,7 @@ fn serve_tls_connection(
     accepted: Accepted,
     site: Arc<Site>,
     config: Arc<rustls::ServerConfig>,
+    kit: &mut ServerKit,
 ) -> Served {
     let Ok(session) = rustls::ServerConnection::new(config) else {
         return Served::Ended;
@@ -709,48 +730,94 @@ fn serve_tls_connection(
     let Some(tls) = TlsServerConn::accept(session, transport) else {
         return Served::Ended;
     };
-    serve_requests(tls, accepted.peer.to_string(), site, false)
+    HttpConnection::start(tls, accepted.peer, site, kit)
 }
 
-/// Answers the requests on `conn` until it ends, is taken over by an upgrade,
-/// or should go on on another worker. `served_before` is true once it has
-/// answered a request, which makes its next wait idle time.
-fn serve_requests<C>(mut conn: C, peer: String, site: Arc<Site>, served_before: bool) -> Served
+/// A connection answering one server's requests, from its first to its last.
+struct HttpConnection<C> {
+    // Dropped before `conn`, whose socket it watches.
+    watch: PeerWatchGuard,
+    conn: C,
+    /// The client's address, as the handler reads it.
+    peer: String,
+    site: Arc<Site>,
+    /// The time limit of the request being read.
+    clock: ReadClock,
+    /// Whether it has answered a request, which makes its next wait idle time.
+    answered_one: bool,
+}
+
+impl<C> HttpConnection<C>
 where
     C: HttpIo + crate::ws_upgrade::Stream + 'static,
 {
-    let next = {
-        let gate = site
-            .gate
-            .as_ref()
-            .map(|gate| ConnGate::new(gate, conn.tracked()));
-        // SAFETY: `site` holds a live handler environment and its compiled
-        // method, by its own contract.
-        unsafe {
-            handle_http_conn_limited(
-                &mut conn,
-                &ConnServing {
-                    env_addr: site.env_addr,
-                    fn_addr: site.fn_addr,
-                    peer: &peer,
-                    limits: &site.limits,
-                    gate: gate.as_ref(),
-                    served_before,
-                },
-            )
+    /// Answers the first requests on `conn`.
+    fn start(conn: C, peer: SocketAddr, site: Arc<Site>, kit: &mut ServerKit) -> Served {
+        Box::new(Self {
+            watch: PeerWatch::begin(conn.peer_socket()),
+            conn,
+            peer: peer.to_string(),
+            site,
+            clock: ReadClock::default(),
+            answered_one: false,
+        })
+        .serve(kit)
+    }
+}
+
+impl<C> Connection for HttpConnection<C>
+where
+    C: HttpIo + crate::ws_upgrade::Stream + 'static,
+{
+    fn serve(mut self: Box<Self>, kit: &mut ServerKit) -> Served {
+        let next = {
+            let this = &mut *self;
+            let site = &*this.site;
+            let gate = site
+                .gate
+                .as_ref()
+                .map(|gate| ConnGate::new(gate, this.conn.tracked()));
+            // SAFETY: `site` holds a live handler environment and its compiled
+            // method, by its own contract.
+            unsafe {
+                handle_http_conn_limited(
+                    &mut this.conn,
+                    &ConnServing {
+                        env_addr: site.env_addr,
+                        fn_addr: site.fn_addr,
+                        peer: &this.peer,
+                        limits: &site.limits,
+                        gate: gate.as_ref(),
+                        watch: &this.watch.0,
+                    },
+                    &mut this.clock,
+                    &mut this.answered_one,
+                    kit.scratch(),
+                )
+            }
+        };
+        match next {
+            None => Served::Ended,
+            Some(ConnNext::Rest) => Served::Rest(self),
+            Some(ConnNext::Move(to)) => Served::Move { to, conn: self },
+            Some(ConnNext::Takeover(takeover)) => Served::Upgraded(Box::new(move || {
+                let Self {
+                    watch, mut conn, ..
+                } = *self;
+                drop(watch);
+                conn.set_read_deadline(None);
+                takeover.run(conn);
+            })),
         }
-    };
-    match next {
-        None => Served::Ended,
-        Some(ConnNext::Takeover(takeover)) => {
-            conn.set_read_deadline(None);
-            takeover.run(conn);
-            Served::Ended
-        }
-        Some(ConnNext::Move(to)) => Served::Move {
-            to,
-            rest: Box::new(move || serve_requests(conn, peer, site, true)),
-        },
+    }
+
+    fn resting_place(
+        &mut self,
+    ) -> Option<(
+        crate::netpoll::RestingPlace,
+        Option<crate::platform::Instant>,
+    )> {
+        self.conn.resting_place()
     }
 }
 
@@ -1016,6 +1083,20 @@ impl HttpIo for TlsServerConn {
         std::io::BufRead::consume(&mut self.inner, n);
         Ok(n)
     }
+    fn read_if_ready(&mut self, into: &mut Vec<u8>) -> std::io::Result<Option<usize>> {
+        self.inner.sock.waits_to_read = false;
+        let read = self.read_into(into);
+        self.inner.sock.waits_to_read = true;
+        some_if_ready(read)
+    }
+    fn resting_place(
+        &mut self,
+    ) -> Option<(
+        crate::netpoll::RestingPlace,
+        Option<crate::platform::Instant>,
+    )> {
+        self.inner.sock.resting_place()
+    }
     fn set_read_deadline(&mut self, at: Option<crate::platform::Instant>) {
         self.inner.sock.read_deadline = at;
     }
@@ -1120,6 +1201,21 @@ trait HttpIo {
     /// Reads once and appends to `into`, waiting if nothing has arrived. `Ok(0)`
     /// means the peer closed the stream. No buffer is held while waiting.
     fn read_into(&mut self, into: &mut Vec<u8>) -> std::io::Result<usize>;
+    /// Like [`HttpIo::read_into`], but answers `None` rather than wait where
+    /// the connection can wait in its [`HttpIo::resting_place`].
+    fn read_if_ready(&mut self, into: &mut Vec<u8>) -> std::io::Result<Option<usize>> {
+        self.read_into(into).map(Some)
+    }
+    /// Where the connection waits for its next request with no goroutine, and
+    /// until when.
+    fn resting_place(
+        &mut self,
+    ) -> Option<(
+        crate::netpoll::RestingPlace,
+        Option<crate::platform::Instant>,
+    )> {
+        None
+    }
     /// Sets the deadline for later waits in [`HttpIo::read_into`], or removes it.
     fn set_read_deadline(&mut self, _at: Option<crate::platform::Instant>) {}
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()>;
@@ -1136,6 +1232,15 @@ trait HttpIo {
     /// The connection's entry among its server's open ones.
     fn tracked(&self) -> Option<&TrackedConn> {
         None
+    }
+}
+
+/// `None` for a read that found nothing and did not wait.
+fn some_if_ready(read: std::io::Result<usize>) -> std::io::Result<Option<usize>> {
+    match read {
+        Ok(n) => Ok(Some(n)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -1169,6 +1274,9 @@ pub(crate) struct GoroutineTcpConn {
     /// `WouldBlock`, so the read happens there.
     #[cfg(not(windows))]
     drained: bool,
+    /// Whether a read that finds nothing waits, rather than answer
+    /// `WouldBlock`.
+    waits_to_read: bool,
     read_deadline: Option<crate::platform::Instant>,
     write_timeout: Option<std::time::Duration>,
     /// This connection's entry in its server's list of open connections.
@@ -1186,6 +1294,7 @@ impl GoroutineTcpConn {
             registration: Some(registration),
             #[cfg(not(windows))]
             drained: false,
+            waits_to_read: true,
             read_deadline: None,
             write_timeout: (write_ms != 0).then(|| std::time::Duration::from_millis(write_ms)),
             tracked: None,
@@ -1213,7 +1322,7 @@ impl GoroutineTcpConn {
         let Some(registration) = self.registration.as_mut() else {
             return Err(std::io::Error::from(std::io::ErrorKind::NotConnected));
         };
-        registration.follow(&mut self.stream);
+        registration.follow(&mut self.stream)?;
         if registration.wait(direction, deadline) {
             Ok(())
         } else {
@@ -1284,6 +1393,9 @@ impl GoroutineTcpConn {
         let mut wait_first = false;
         loop {
             if wait_first {
+                if !self.waits_to_read {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
                 self.wait(crate::netpoll::Direction::Read, self.read_deadline)?;
             }
             match read(&mut self.stream) {
@@ -1344,6 +1456,22 @@ impl std::io::Write for GoroutineTcpConn {
 impl HttpIo for GoroutineTcpConn {
     fn read_into(&mut self, into: &mut Vec<u8>) -> std::io::Result<usize> {
         self.read_when_ready(|stream| read_through_scratch(stream, into))
+    }
+    fn read_if_ready(&mut self, into: &mut Vec<u8>) -> std::io::Result<Option<usize>> {
+        self.waits_to_read = false;
+        let read = self.read_into(into);
+        self.waits_to_read = true;
+        some_if_ready(read)
+    }
+    fn resting_place(
+        &mut self,
+    ) -> Option<(
+        crate::netpoll::RestingPlace,
+        Option<crate::platform::Instant>,
+    )> {
+        let registration = self.registration.as_mut()?;
+        registration.follow(&mut self.stream).ok()?;
+        Some((registration.resting_place(), self.read_deadline))
     }
     fn set_read_deadline(&mut self, at: Option<crate::platform::Instant>) {
         self.read_deadline = at;
@@ -1425,11 +1553,11 @@ impl<'a> Output<'a> {
     }
 }
 
-/// The largest buffer an idle connection keeps. Anything bigger is freed, so
-/// one large request does not raise the connection's memory for good.
-const IDLE_BUFFER_BYTES: usize = 4 * 1024;
+/// The largest buffer a serving goroutine keeps for its next request. Anything
+/// bigger is freed, so one large request does not raise its memory for good.
+const IDLE_BUFFER_BYTES: usize = 64 * 1024;
 
-/// Frees `buf` if it is larger than an idle connection may keep. Its contents
+/// Frees `buf` if it is larger than a serving goroutine may keep. Its contents
 /// are no longer needed.
 pub(super) fn release_idle_buffer(buf: &mut Vec<u8>) {
     if buf.capacity() > IDLE_BUFFER_BYTES {
@@ -1503,16 +1631,20 @@ impl ReadBuf {
             self.buf.drain(..self.start);
             self.start = 0;
         }
-        if self.buf.is_empty() {
-            release_idle_buffer(&mut self.buf);
-        }
         &mut self.buf
     }
 
+    /// Drops every byte, and a buffer too large to keep.
+    fn reset(&mut self) {
+        self.start = 0;
+        self.buf.clear();
+        release_idle_buffer(&mut self.buf);
+    }
+
     /// The unread bytes, as a vector of their own.
-    fn into_unread(mut self) -> Vec<u8> {
-        self.buf.drain(..self.start);
-        self.buf
+    fn take_unread(&mut self) -> Vec<u8> {
+        self.buf.drain(..std::mem::take(&mut self.start));
+        std::mem::take(&mut self.buf)
     }
 }
 
@@ -1524,15 +1656,33 @@ impl std::ops::Deref for ReadBuf {
     }
 }
 
+/// How one read for a request went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadMore {
+    Read,
+    /// Nothing has arrived and nothing is held, so the connection can rest.
+    Rest,
+    /// The peer closed the connection, or the socket failed.
+    Ended,
+}
+
 /// Appends one read's worth of bytes to `accum`, once every finished response
-/// is written. Returns `false` on clean EOF or a socket error - the caller
-/// closes the connection.
-fn read_more<C: HttpIo>(conn: &mut C, output: &mut Output<'_>, accum: &mut ReadBuf) -> bool {
+/// is written.
+fn read_more<C: HttpIo>(conn: &mut C, output: &mut Output<'_>, accum: &mut ReadBuf) -> ReadMore {
     if output.flush(conn).is_err() {
-        return false;
+        return ReadMore::Ended;
     }
     output.in_flight = None;
-    matches!(conn.read_into(accum.for_read()), Ok(n) if n > 0)
+    let read = if accum.is_empty() {
+        conn.read_if_ready(accum.for_read())
+    } else {
+        conn.read_into(accum.for_read()).map(Some)
+    };
+    match read {
+        Ok(None) => ReadMore::Rest,
+        Ok(Some(n)) if n > 0 => ReadMore::Read,
+        Ok(Some(_)) | Err(_) => ReadMore::Ended,
+    }
 }
 
 /// # Safety
@@ -1541,6 +1691,7 @@ fn read_more<C: HttpIo>(conn: &mut C, output: &mut Output<'_>, accum: &mut ReadB
 /// of its compiled handler method.
 #[cfg(test)]
 unsafe fn handle_http_conn<C: HttpIo>(conn: &mut C, env_addr: usize, fn_addr: usize) {
+    let watch = PeerWatch::begin(conn.peer_socket());
     // SAFETY: this function's contract is the one the callee states.
     drop(unsafe {
         handle_http_conn_limited(
@@ -1551,8 +1702,11 @@ unsafe fn handle_http_conn<C: HttpIo>(conn: &mut C, env_addr: usize, fn_addr: us
                 peer: "",
                 limits: &ServerLimits::default(),
                 gate: None,
-                served_before: false,
+                watch: &watch.0,
             },
+            &mut ReadClock::default(),
+            &mut false,
+            &mut ConnScratch::new(),
         )
     });
 }
@@ -1583,9 +1737,8 @@ struct ConnServing<'a> {
     peer: &'a str,
     limits: &'a ServerLimits,
     gate: Option<&'a ConnGate<'a>>,
-    /// Whether the connection has answered a request already, which makes its
-    /// next wait idle time.
-    served_before: bool,
+    /// The connection's watch for its client leaving.
+    watch: &'a Arc<PeerWatch>,
 }
 
 /// How a connection goes on once this goroutine stops answering its requests.
@@ -1593,14 +1746,18 @@ enum ConnNext {
     /// A request upgraded it, and the `101` that switches protocols is
     /// written: the caller hands the connection over.
     Takeover(ConnTakeover),
+    /// It waits for its next request with nothing read or unwritten.
+    Rest,
     /// It waits for its next request with nothing read or unwritten, and
     /// should wait on this worker, which is asleep while this one has more
     /// connections than it can serve.
     Move(usize),
 }
 
-/// Answers a connection's requests under one server's limits. Answers `None`
-/// when the connection is over.
+/// Answers the requests that arrive on a connection under one server's
+/// limits. Answers `None` when the connection is over. `clock` and
+/// `answered_one` are the connection's, kept while it rests, and `scratch` is
+/// the serving goroutine's.
 ///
 /// # Safety
 ///
@@ -1608,12 +1765,30 @@ enum ConnNext {
 unsafe fn handle_http_conn_limited<C: HttpIo>(
     conn: &mut C,
     serving: &ConnServing<'_>,
+    clock: &mut ReadClock,
+    answered_one: &mut bool,
+    scratch: &mut ConnScratch,
 ) -> Option<ConnNext> {
-    let mut output = Output::default();
-    // SAFETY: this function's contract is the one the callee states.
-    let next = unsafe { answer_http_requests(conn, serving, &mut output) };
-    // However the connection ends, its finished responses go out first.
-    output.flush(conn).ok()?;
+    let mut output = Output {
+        responses: scratch.responses.take().unwrap_or_default(),
+        in_flight: None,
+    };
+    let next =
+        // SAFETY: this function's contract is the one the callee states.
+        unsafe { answer_http_requests(conn, serving, &mut output, clock, answered_one, scratch) };
+    // However the connection goes on, its finished responses go out first, and
+    // the next connection finds none of its bytes.
+    let written = output.flush(conn);
+    scratch.accum.reset();
+    scratch.response_buf.clear();
+    release_idle_buffer(&mut scratch.response_buf);
+    // A request a handler kept is that handler's now.
+    if !scratch.request.shared_elsewhere() {
+        scratch.request.body.clear();
+        release_idle_buffer(&mut scratch.request.body);
+    }
+    scratch.responses = Some(output.responses);
+    written.ok()?;
     if matches!(next, Some(ConnNext::Takeover(_))) {
         conn.set_nodelay(true);
     }
@@ -1629,24 +1804,32 @@ struct ReadyRequest {
     chunked: Option<ChunkedRequest>,
 }
 
-/// Reads until `accum` holds a complete request. Returns `None` if the peer
-/// closed the connection, it timed out, or the request was refused, in which
-/// case the error response is in `output`. `answered_one` is true once the
-/// connection has served a request, which makes the next wait idle time.
+/// What a connection has to answer next.
+enum NextRequest {
+    Ready(ReadyRequest),
+    /// None has begun to arrive.
+    Rest,
+    /// The peer closed the connection, it timed out, or the request was
+    /// refused, in which case the error response is held for writing.
+    Ended,
+}
+
+/// Reads until `accum` holds a complete request. `answered_one` is true once
+/// the connection has served a request, which makes the next wait idle time.
 fn read_request<C: HttpIo>(
     conn: &mut C,
     limits: &ServerLimits,
     gate: Option<&ConnGate<'_>>,
     output: &mut Output<'_>,
     accum: &mut ReadBuf,
+    clock: &mut ReadClock,
     answered_one: bool,
-) -> Option<ReadyRequest> {
+) -> NextRequest {
     // The request being read, once its head is complete.
     let mut pending: Option<PendingRequest> = None;
-    let mut clock = ReadClock::default();
     loop {
         if accum.is_empty() && gate.is_some_and(ConnGate::closing) {
-            return None;
+            return NextRequest::Ended;
         }
         let request = if let Some(request) = &mut pending {
             request
@@ -1657,7 +1840,7 @@ fn read_request<C: HttpIo>(
                 // Mirrors the interp server's 8 KiB header cap.
                 if accum.len() > limits.max_header_bytes {
                     output.responses.push(RESPONSE_431_BYTES);
-                    return None;
+                    return NextRequest::Ended;
                 }
                 let phase = if accum.is_empty() && answered_one {
                     ReadPhase::Idle
@@ -1665,10 +1848,11 @@ fn read_request<C: HttpIo>(
                     ReadPhase::Header
                 };
                 clock.enter(conn, phase, limits);
-                if read_more(conn, output, accum) {
-                    continue;
+                match read_more(conn, output, accum) {
+                    ReadMore::Read => continue,
+                    ReadMore::Rest => return NextRequest::Rest,
+                    ReadMore::Ended => return NextRequest::Ended,
                 }
-                return None;
             };
             pending.insert(PendingRequest::new(&accum[..header_end]))
         };
@@ -1679,7 +1863,7 @@ fn read_request<C: HttpIo>(
         if std::mem::take(&mut request.framing.expects_continue) {
             output.responses.push(b"HTTP/1.1 100 Continue\r\n\r\n");
             if output.flush(conn).is_err() {
-                return None;
+                return NextRequest::Ended;
             }
         }
         // Consume the body too: `req_end` covers the header section
@@ -1695,19 +1879,19 @@ fn read_request<C: HttpIo>(
             // request-smuggling-shaped - reject it.
             if request.framing.has_content_length {
                 output.responses.push(RESPONSE_400_BYTES);
-                return None;
+                return NextRequest::Ended;
             }
             match body.advance(accum, header_end, limits) {
                 ChunkedAssembly::Incomplete => {
                     clock.enter(conn, ReadPhase::Body, limits);
-                    if read_more(conn, output, accum) {
+                    if read_more(conn, output, accum) == ReadMore::Read {
                         continue;
                     }
-                    return None;
+                    return NextRequest::Ended;
                 }
                 ChunkedAssembly::Reject(response) => {
                     output.responses.push(response);
-                    return None;
+                    return NextRequest::Ended;
                 }
                 ChunkedAssembly::Ready(decoded) => {
                     req_end = decoded.raw_end;
@@ -1718,18 +1902,19 @@ fn read_request<C: HttpIo>(
             let body_len = request.framing.content_length;
             if body_len > limits.max_body_bytes {
                 output.responses.push(RESPONSE_413_BYTES);
-                return None;
+                return NextRequest::Ended;
             }
             req_end = header_end + body_len;
             if accum.len() < req_end {
                 clock.enter(conn, ReadPhase::Body, limits);
-                if read_more(conn, output, accum) {
+                if read_more(conn, output, accum) == ReadMore::Read {
                     continue;
                 }
-                return None;
+                return NextRequest::Ended;
             }
         }
-        return Some(ReadyRequest {
+        *clock = ReadClock::default();
+        return NextRequest::Ready(ReadyRequest {
             header_end,
             req_end,
             chunked: chunked_req,
@@ -1747,6 +1932,9 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
     conn: &mut C,
     serving: &ConnServing<'a>,
     output: &mut Output<'a>,
+    clock: &mut ReadClock,
+    answered_one: &mut bool,
+    scratch: &mut ConnScratch,
 ) -> Option<ConnNext> {
     let ConnServing {
         env_addr,
@@ -1754,34 +1942,31 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
         peer,
         limits,
         gate,
-        served_before,
+        watch,
     } = *serving;
-    let mut scratch = ConnScratch::new();
     if limits.on_panic != 0 {
         super::panic::keep_fault_traces();
     }
-    let upgrade_slot = crate::ws_upgrade::UpgradeSlot::new();
-    let mut accum = ReadBuf::default();
-    // Each request publishes the context its handler opens into this watch and
-    // clears it when it ends.
-    let peer_watch = PeerWatch::begin(conn.peer_socket());
-    // The request is handed the connection's upgrade slot and peer watch
-    // once; each request only renews its deadline and marks its context
-    // site live.
-    scratch.request.upgrade = Some(upgrade_slot.clone());
-    scratch.request.context_site = Some(crate::c_abi::http_client::RequestContextSite {
-        deadline: None,
-        watch: std::sync::Arc::clone(&peer_watch.0),
-        live: std::sync::atomic::AtomicBool::new(false),
-    });
-    let mut answered_one = served_before;
     loop {
+        let request = read_request(
+            conn,
+            limits,
+            gate,
+            output,
+            &mut scratch.accum,
+            clock,
+            *answered_one,
+        );
         let ReadyRequest {
             header_end,
             req_end,
             chunked: chunked_req,
-        } = read_request(conn, limits, gate, output, &mut accum, answered_one)?;
-        answered_one = true;
+        } = match request {
+            NextRequest::Ready(ready) => ready,
+            NextRequest::Rest => return Some(ConnNext::Rest),
+            NextRequest::Ended => return None,
+        };
+        *answered_one = true;
 
         scratch.response_buf.clear();
         // A handler can park on I/O, a channel, or a timer. Its arena state
@@ -1792,7 +1977,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
         if !output.begin_request(gate) {
             return None;
         }
-        let more = accum.len() > req_end;
+        let more = scratch.accum.len() > req_end;
 
         // A request the connection outlives keeps it; one that names its
         // own end closes it once the answer is written.
@@ -1804,7 +1989,9 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
         } else {
             // Reset the request scratch in place. Field
             // capacities persist; we only push back into them.
-            scratch.renew_kept_request();
+            // Each request publishes the context its handler opens into the
+            // connection's watch and clears it when it ends.
+            scratch.renew_request(watch);
             scratch.request.method.clear();
             scratch.request.url.clear();
             // The header strings go back into the connection's
@@ -1826,7 +2013,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             // cancels whatever the request opened, so work it asked for stops
             // instead of being paid for after it left.
             scratch.request.context = 0;
-            drop(upgrade_slot.take());
+            drop(scratch.upgrade.take());
             let request_deadline = (limits.request_timeout_ms != 0).then(|| {
                 crate::platform::coarse_deadline(std::time::Duration::from_millis(
                     limits.request_timeout_ms,
@@ -1848,7 +2035,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
                     &mut scratch.header_pool,
                 ),
                 None => parse_request_into_pooled(
-                    &accum[..req_end],
+                    &scratch.accum[..req_end],
                     header_end,
                     &mut scratch.request,
                     &mut scratch.header_pool,
@@ -1868,7 +2055,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             let (persists, http_1_0) = {
                 let head: &[u8] = match &chunked_req {
                     Some(c) => &c.canonical[..c.header_end],
-                    None => &accum[..header_end],
+                    None => &scratch.accum[..header_end],
                 };
                 let request_line =
                     memchr::memchr(b'\n', head).map_or(head, |line_end| &head[..line_end]);
@@ -1933,7 +2120,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
                     if let Some(result) = recovered {
                         result
                     } else {
-                        end_request_context(&mut scratch.request, &peer_watch.0);
+                        end_request_context(&mut scratch.request, watch);
                         gos_rt_gc_reset();
                         let response = if keep_alive {
                             RESPONSE_500_BYTES
@@ -1943,14 +2130,14 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
                         if output.finish(conn, response, more).is_err() || !keep_alive {
                             return None;
                         }
-                        accum.consume(req_end);
+                        scratch.accum.consume(req_end);
                         continue;
                     }
                 }
             };
             // SAFETY: the compiled handler answered `result_ptr`, a `Result<http::Response, _>` carrier.
             if let Some(handle) = unsafe { streamed_ok_handle(result_ptr) } {
-                end_request_context(&mut scratch.request, &peer_watch.0);
+                end_request_context(&mut scratch.request, watch);
                 // Streamed response (`Response::stream`): write the
                 // head, then drain the upstream reader straight to
                 // the connection in chunked frames - no buffering.
@@ -1978,7 +2165,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
                 }
                 conn.set_nodelay(false);
                 output.in_flight = None;
-                accum.consume(req_end);
+                scratch.accum.consume(req_end);
                 continue;
             }
             // SAFETY: the compiled handler answered `result_ptr`, a `Result<http::Response, _>` carrier.
@@ -2002,7 +2189,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             // SAFETY: the compiled handler answered `result_ptr`, whose `Ok` payload is null or a
             // live response nothing reads after this.
             unsafe { drop_handler_result(result_ptr) };
-            end_request_context(&mut scratch.request, &peer_watch.0);
+            end_request_context(&mut scratch.request, watch);
 
             // Legacy collector hook. RequestArenaGuard owns real arena
             // cleanup and deliberately remains live until the response has
@@ -2010,7 +2197,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             // region reset by a later request on this connection.
             gos_rt_gc_reset();
         }
-        let takeover = upgrade_slot.take();
+        let takeover = scratch.upgrade.take();
         if output
             .finish(conn, &scratch.response_buf, more && keep_alive)
             .is_err()
@@ -2022,24 +2209,21 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
         {
             // The connection now speaks the upgraded protocol: whatever the
             // client sent past this request is the first of its bytes.
-            accum.consume(req_end);
+            scratch.accum.consume(req_end);
             return Some(ConnNext::Takeover(ConnTakeover {
                 takeover,
-                pending: accum.into_unread(),
+                pending: scratch.accum.take_unread(),
             }));
         }
         if !keep_alive {
             return None;
         }
         // Drop the answered request, keeping any pipelined remainder.
-        accum.consume(req_end);
-        if accum.is_empty() {
-            release_idle_buffer(&mut scratch.response_buf);
-            scratch.request.body.clear();
-            release_idle_buffer(&mut scratch.request.body);
-            if let Some(worker) = crate::sched::multi::take_idle_peer() {
-                return Some(ConnNext::Move(worker));
-            }
+        scratch.accum.consume(req_end);
+        if scratch.accum.is_empty()
+            && let Some(worker) = crate::sched::multi::take_idle_peer()
+        {
+            return Some(ConnNext::Move(worker));
         }
     }
 }
@@ -5122,7 +5306,7 @@ mod tests {
                         home: ConnHome::Goroutine,
                         shutdown: Some(shutdown),
                         max_connections: None,
-                        serve: Arc::new(|_| Served::Ended),
+                        serve: Arc::new(|_, _| Served::Ended),
                     },
                 );
                 let _ = tx.send(());
@@ -5140,5 +5324,233 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(5))
             .expect("the woken loop leaves instead of holding the port");
         acceptor.join().expect("acceptor thread ends");
+    }
+
+    /// Serves `handler` on a loopback port, as a configured server does, until
+    /// `stop`.
+    struct TestServer {
+        addr: SocketAddr,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+        conns: Arc<OpenConns>,
+        accepting: std::thread::JoinHandle<bool>,
+        /// Keeps the port until the wake is sent, which would otherwise reach
+        /// whatever listens there next.
+        _port: std::net::TcpListener,
+    }
+
+    impl TestServer {
+        fn start(handler: HandlerFn, env: usize, limits: ServerLimits) -> Self {
+            let listener = crate::listen::bind_tcp("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let port = listener.try_clone().expect("a second descriptor");
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let conns = Arc::new(OpenConns::default());
+            let gate = RequestGate {
+                shutdown: Arc::clone(&shutdown),
+                conns: Arc::clone(&conns),
+            };
+            let site = Arc::new(Site::configured(env, handler as usize, limits, gate));
+            let accepting = std::thread::spawn(move || serve_listener(listener, site, None));
+            Self {
+                addr,
+                shutdown,
+                conns,
+                accepting,
+                _port: port,
+            }
+        }
+
+        fn client(&self) -> TcpStream {
+            let client = TcpStream::connect(self.addr).expect("connect");
+            client
+                .set_read_timeout(Some(scheduler_wait_timeout()))
+                .expect("read timeout");
+            client
+        }
+
+        /// Shuts down as `http::Server::shutdown` does, returning once every
+        /// connection has ended.
+        fn stop(self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(self.addr).expect("the port is held");
+            assert!(self.accepting.join().expect("the accept loop ends"));
+            self.conns.close_idle();
+            self.conns.wait_drained();
+        }
+    }
+
+    fn send(mut client: &TcpStream, target: &str) {
+        use std::io::Write;
+        client
+            .write_all(format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .expect("send");
+    }
+
+    /// Reads one response and answers whether it was a 200.
+    fn answered(mut client: &TcpStream) -> bool {
+        use std::io::Read;
+        let mut got = Vec::new();
+        let mut byte = [0u8; 1];
+        while !got.ends_with(b"\r\n\r\nok") {
+            match client.read(&mut byte) {
+                Ok(1) => got.push(byte[0]),
+                _ => return false,
+            }
+        }
+        got.starts_with(b"HTTP/1.1 200")
+    }
+
+    /// Whether the server ended the connection without sending anything. One
+    /// it never accepted is reset.
+    fn closed(mut client: &TcpStream) -> bool {
+        use std::io::{ErrorKind, Read};
+        match client.read(&mut [0u8; 1]) {
+            Ok(n) => n == 0,
+            Err(e) => matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            ),
+        }
+    }
+
+    fn ok_result() -> i128 {
+        let response =
+            // SAFETY: the argument is a live string made for the call.
+            unsafe { gos_rt_http_response_text_new(200, crate::c_abi::string::test_gos_str("ok")) };
+        super::super::result::pack_result(0, response as i64)
+    }
+
+    unsafe extern "C-unwind" fn plain_ok_handler(_env: *mut u8, _req: *mut GosHttpRequest) -> i128 {
+        ok_result()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
+    fn a_connection_between_requests_holds_no_goroutine() {
+        let server = TestServer::start(plain_ok_handler, 0, ServerLimits::default());
+        let clients: Vec<_> = (0..200).map(|_| server.client()).collect();
+        for _ in 0..2 {
+            for client in &clients {
+                send(client, "/");
+                assert!(answered(client));
+            }
+            // A connection rests just after its response is sent.
+            let until = std::time::Instant::now() + scheduler_wait_timeout();
+            while crate::netpoll::resting_connections() < clients.len() {
+                assert!(std::time::Instant::now() < until, "the connections rest");
+                std::thread::yield_now();
+            }
+        }
+        drop(clients);
+        server.stop();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
+    fn a_waiting_handler_holds_up_no_other_connection() {
+        use std::sync::atomic::AtomicBool;
+        unsafe extern "C-unwind" fn wait_for_release(
+            env: *mut u8,
+            req: *mut GosHttpRequest,
+        ) -> i128 {
+            // SAFETY: the test passes a live flag as the environment, and the
+            // server a live request.
+            let (released, req) = unsafe { (&*env.cast::<AtomicBool>(), &*req) };
+            if req.url_path_only() == "/release" {
+                released.store(true, Ordering::Release);
+            }
+            while !released.load(Ordering::Acquire) {
+                let soon = crate::platform::Instant::now() + std::time::Duration::from_millis(1);
+                assert!(crate::netpoll::sleep_until(soon));
+            }
+            ok_result()
+        }
+        let released = AtomicBool::new(true);
+        let server = TestServer::start(
+            wait_for_release,
+            (&raw const released).expose_provenance(),
+            ServerLimits::default(),
+        );
+        // More than one connection waits on every worker.
+        let clients: Vec<_> = (0..300).map(|_| server.client()).collect();
+        for client in &clients {
+            send(client, "/");
+            assert!(answered(client));
+        }
+        released.store(false, Ordering::Release);
+        let (last, waiting) = clients.split_last().expect("clients");
+        for client in waiting {
+            send(client, "/wait");
+        }
+        send(last, "/release");
+        assert!(clients.iter().all(answered));
+        drop(clients);
+        server.stop();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
+    fn a_connection_between_requests_is_closed_at_its_idle_limit() {
+        let limits = ServerLimits {
+            idle_timeout_ms: 50,
+            ..ServerLimits::default()
+        };
+        let server = TestServer::start(plain_ok_handler, 0, limits);
+        let client = server.client();
+        send(&client, "/");
+        assert!(answered(&client));
+        assert!(closed(&client));
+        server.stop();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
+    fn a_shutdown_closes_connections_between_requests() {
+        let server = TestServer::start(plain_ok_handler, 0, ServerLimits::default());
+        let clients: Vec<_> = (0..20).map(|_| server.client()).collect();
+        for client in &clients[..10] {
+            send(client, "/");
+            assert!(answered(client));
+        }
+        // The other ten never sent a request.
+        server.stop();
+        assert!(clients.iter().all(closed));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
+    fn a_request_arriving_in_pieces_after_a_rest_is_answered() {
+        use std::io::Write;
+        let server = TestServer::start(plain_ok_handler, 0, ServerLimits::default());
+        let mut client = server.client();
+        client.set_nodelay(true).expect("nodelay");
+        for _ in 0..3 {
+            for piece in ["GET / HT", "TP/1.1\r\nHost: x\r", "\n\r\n"] {
+                client.write_all(piece.as_bytes()).expect("send");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(answered(&client));
+        }
+        drop(client);
+        server.stop();
+    }
+
+    #[test]
+    fn a_kept_request_offers_no_later_connection() {
+        let mut scratch = ConnScratch::new();
+        let first = PeerWatch::begin(None);
+        scratch.renew_request(&first.0);
+        let kept = scratch.request.as_ptr();
+        // SAFETY: `kept` is the live request the scratch holds a share of.
+        unsafe { crate::c_abi::rc::gos_rt_rc_retain(kept.cast()) };
+        let second = PeerWatch::begin(None);
+        scratch.renew_request(&second.0);
+        assert_ne!(scratch.request.as_ptr(), kept);
+        // SAFETY: the share taken above keeps the request live.
+        let slot = unsafe { (*kept).upgrade.clone() }.expect("a served request has a slot");
+        slot.offer(Box::new(|_| {}));
+        assert!(scratch.upgrade.take().is_none());
+        // SAFETY: gives back the share taken above.
+        unsafe { crate::c_abi::rc::gos_rt_rc_release(kept.cast()) };
     }
 }

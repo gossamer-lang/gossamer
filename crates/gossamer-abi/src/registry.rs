@@ -1663,7 +1663,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_metrics_serve", (Ptr, Ptr) -> I128, Cranelift, "metrics::serve_metrics(addr, registry) -> serve the registry on /metrics over HTTP; returns Result<(), Error> (Err on bind failure)."),
     rt_node_unwind!("gos_rt_middleware_chain_serve", (Ptr, Ptr) -> Ptr, Both, "`chain.serve(request)`: the response a middleware chain answers, the server's bare 500 when its handler fails."),
     rt_node!("gos_rt_middleware_new", (I64, I64, I64) -> Ptr, Cranelift, "Construct a composed-middleware handle from an inner handler env pointer and its serve fn-address."),
-    rt_node!("gos_rt_middleware_new_kind", (I64, I64, I64, Ptr, I64) -> Ptr, Both, "middleware::<name>(inner, config) -> Handler: wrap a handler with the transform selected by `kind`, configured by one string."),
+    rt_node_unwind!("gos_rt_middleware_new_kind", (I64, I64, I64, Ptr, I64) -> Ptr, Both, "middleware::<name>(inner, config) -> Handler: wrap a handler with the transform selected by `kind`, configured by one string."),
     rt_unwind!("gos_rt_middleware_serve", (Ptr, Ptr) -> I128, Cranelift, "HandlerFn for a composed middleware: runs the inner handler then applies the response transform."),
     rt_str!("gos_rt_mime_boundary", (Ptr) -> Ptr, Cranelift, "Return the `boundary` parameter from a media type, or empty."),
     rt_str!("gos_rt_mime_charset", (Ptr) -> Ptr, Cranelift, "Return the `charset` parameter from a media type, or empty."),

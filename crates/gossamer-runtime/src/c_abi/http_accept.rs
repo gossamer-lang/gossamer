@@ -1,4 +1,4 @@
-//! Accepting a server's connections and running each on a goroutine.
+//! Accepting a server's connections.
 //!
 //! The thread that called `serve` accepts while connections come slowly. When
 //! they come faster than it takes them, scheduler workers accept instead
@@ -6,14 +6,13 @@
 //! The calling thread then only sees to it that connections are taken while
 //! every one of those workers is busy, and accepts again once they stop.
 //!
-//! A goroutine stays on its worker, so a connection that should run somewhere
-//! else moves between requests: its goroutine ends and hands the socket to a
-//! new one there ([`Served::Move`]).
+//! What serves an accepted connection from then on is in [`super::http_conns`].
 
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use super::http_conns::{Seat, Served, ServerKit, serve_new};
 use super::http_server::{
     ConnHome, RESPONSE_503_BYTES, configure_socket_timeouts, install_http_shutdown_signal_handler,
     register_http_shutdown_wake_addr,
@@ -26,18 +25,6 @@ pub(crate) struct Accepted {
     pub(crate) peer: SocketAddr,
 }
 
-/// What is left of serving a connection, run on a goroutine of its own.
-pub(crate) type Rest = Box<dyn FnOnce() -> Served + Send>;
-
-/// How a goroutine's part in serving a connection ended.
-pub(crate) enum Served {
-    /// The connection is over.
-    Ended,
-    /// The connection waits for its next request, to be served by `rest` on
-    /// worker `to`.
-    Move { to: usize, rest: Rest },
-}
-
 /// How one server treats the connections its listener answers.
 pub(crate) struct Admission {
     pub(crate) home: ConnHome,
@@ -47,12 +34,15 @@ pub(crate) struct Admission {
     pub(crate) max_connections: Option<usize>,
     /// Serves one connection.
     // Each server entry point brings its own transport and limits.
-    pub(crate) serve: Arc<dyn Fn(Accepted) -> Served + Send + Sync>,
+    pub(crate) serve: Arc<Serve>,
 }
+
+/// Serves an accepted connection.
+pub(crate) type Serve = dyn Fn(Accepted, &mut ServerKit) -> Served + Send + Sync;
 
 /// Holds one place in a server's live-connection count, released on every
 /// exit path including an unwind.
-struct LiveConn(Arc<AtomicUsize>);
+pub(crate) struct LiveConn(Arc<AtomicUsize>);
 
 impl Drop for LiveConn {
     fn drop(&mut self) {
@@ -89,6 +79,8 @@ pub(crate) fn accept_until_shutdown(listener: TcpListener, admission: Admission)
     let served = listening.accept(mio::net::TcpListener::from_std(listener));
     #[cfg(target_os = "linux")]
     listening.help.stop();
+    // Dropped here with its listeners, so the port is given back on return.
+    debug_assert_eq!(Arc::strong_count(&listening), 1);
     served
 }
 
@@ -238,9 +230,6 @@ impl Listening {
                     std::thread::Builder::new()
                         .name("gos-http-conn".to_string())
                         .spawn(move || {
-                            // The thread can reach a channel for as long as it
-                            // serves, including while its handler unwinds.
-                            let _actor = crate::sched_global::ExternalActor::enter();
                             task();
                         })
                         .is_ok()
@@ -271,7 +260,7 @@ fn refuse(mut stream: TcpStream) {
 
 /// Hands `value` to a task `spawn` starts, or answers it back when `spawn`
 /// started nothing.
-fn hand_over<T: Send + 'static>(
+pub(crate) fn hand_over<T: Send + 'static>(
     value: T,
     run: impl FnOnce(T) + Send + 'static,
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> bool,
@@ -293,39 +282,15 @@ fn hand_over<T: Send + 'static>(
 
 fn start_with(
     connection: (LiveConn, Accepted),
-    serve: &Arc<dyn Fn(Accepted) -> Served + Send + Sync>,
+    serve: &Arc<Serve>,
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> bool,
 ) -> Result<(), (LiveConn, Accepted)> {
     let serve = Arc::clone(serve);
     hand_over(
         connection,
-        move |(live, accepted)| run_connection(live, Box::new(move || serve(accepted))),
+        move |(live, accepted)| serve_new(Seat::new(live), |kit| serve(accepted, kit)),
         spawn,
     )
-}
-
-/// Serves a connection on this goroutine until it ends or moves on.
-fn run_connection(live: LiveConn, first: Rest) {
-    // One connection is one fault domain: a handler panic ends that request,
-    // not the server.
-    let _faults = crate::c_abi::panic::IsolatedFaults::enter();
-    let mut connection = (live, first);
-    loop {
-        let (live, rest) = connection;
-        let Served::Move { to, rest } = rest() else {
-            return;
-        };
-        let moved = hand_over(
-            (live, rest),
-            |(live, rest)| run_connection(live, rest),
-            |task| crate::sched_global::try_spawn_service_on(to, task).is_some(),
-        );
-        match moved {
-            Ok(()) => return,
-            // No goroutine could be started, so this one goes on serving.
-            Err(kept) => connection = kept,
-        }
-    }
 }
 
 /// Ends the wait of the loop that called `serve`, so it looks at the queue and
@@ -485,7 +450,7 @@ impl Arrivals {
     fn wait(&mut self, listener: &mut mio::net::TcpListener) -> std::io::Result<()> {
         match &mut self.waiter {
             Waiter::Goroutine(registration) => {
-                registration.follow(&mut source(listener));
+                registration.follow(&mut source(listener))?;
                 #[cfg(target_os = "linux")]
                 let _ =
                     registration.park_until_ready(crate::netpoll::Direction::Read, None, self.seen);
@@ -735,7 +700,9 @@ mod help {
                     }
                     Pause::Empty => {
                         burst = burst.saturating_sub(1);
-                        registration.follow(&mut source);
+                        if registration.follow(&mut source).is_err() {
+                            break;
+                        }
                         let until = crate::platform::Instant::now() + HELP_IDLE;
                         if registration.park_until_ready(Direction::Read, Some(until), seen)
                             == Wake::TimedOut
@@ -848,8 +815,8 @@ mod help {
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
-    use std::time::Duration;
 
+    use super::super::http_conns::Connection;
     use super::*;
 
     /// A listener served with `serve`, stopped as `http::Server::shutdown`
@@ -858,15 +825,19 @@ mod tests {
         addr: SocketAddr,
         shutdown: Arc<AtomicBool>,
         acceptor: std::thread::JoinHandle<bool>,
+        /// Keeps the port until the wake is sent, which would otherwise reach
+        /// whatever listens there next.
+        _port: std::net::TcpListener,
     }
 
     impl Running {
         fn start(
             max_connections: Option<usize>,
-            serve: impl Fn(Accepted) -> Served + Send + Sync + 'static,
+            serve: impl Fn(Accepted, &mut ServerKit) -> Served + Send + Sync + 'static,
         ) -> Self {
             let listener = crate::listen::bind_tcp("127.0.0.1:0").expect("bind");
             let addr = listener.local_addr().expect("addr");
+            let port = listener.try_clone().expect("a second descriptor");
             let shutdown = Arc::new(AtomicBool::new(false));
             let admission = Admission {
                 home: ConnHome::Goroutine,
@@ -879,21 +850,19 @@ mod tests {
                 addr,
                 shutdown,
                 acceptor,
+                _port: port,
             }
         }
 
         fn stop(self) {
             self.shutdown.store(true, Ordering::SeqCst);
-            // The wake may find the loop already gone.
-            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+            let _ = TcpStream::connect(self.addr).expect("the port is held");
             assert!(self.acceptor.join().expect("the accept loop ends"));
-            // The port is free again: every descriptor of the listener closed.
-            drop(TcpListener::bind(self.addr).expect("the port was given back"));
         }
     }
 
     /// Answers one byte, then ends the connection.
-    fn answer(accepted: Accepted) -> Served {
+    fn answer(accepted: Accepted, _kit: &mut ServerKit) -> Served {
         let mut stream = accepted.stream;
         let _ = stream.write_all(b"k");
         Served::Ended
@@ -907,7 +876,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
-    fn every_connection_of_a_storm_is_answered_and_the_port_given_back() {
+    fn every_connection_of_a_storm_is_answered() {
         let running = Running::start(None, answer);
         let addr = running.addr;
         let clients: Vec<_> = (0..8)
@@ -938,18 +907,36 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
     fn a_connection_that_moves_goes_on_where_it_was() {
-        fn serve(mut stream: TcpStream, moves: usize) -> Served {
-            let _ = stream.write_all(&[b'0' + u8::try_from(moves).unwrap_or(0)]);
-            if moves == 5 {
-                return Served::Ended;
-            }
-            Served::Move {
+        struct Moving {
+            stream: TcpStream,
+            moves: usize,
+        }
+        impl Connection for Moving {
+            fn serve(mut self: Box<Self>, _kit: &mut ServerKit) -> Served {
+                let digit = b'0' + u8::try_from(self.moves).unwrap_or(0);
+                let _ = self.stream.write_all(&[digit]);
+                if self.moves == 5 {
+                    return Served::Ended;
+                }
                 // One index past the running workers is placed elsewhere.
-                to: moves * 1_000,
-                rest: Box::new(move || serve(stream, moves + 1)),
+                let to = self.moves * 1_000;
+                self.moves += 1;
+                Served::Move { to, conn: self }
+            }
+
+            fn resting_place(
+                &mut self,
+            ) -> Option<(
+                crate::netpoll::RestingPlace,
+                Option<crate::platform::Instant>,
+            )> {
+                None
             }
         }
-        let running = Running::start(None, |accepted| serve(accepted.stream, 0));
+        let running = Running::start(None, |accepted, kit| {
+            let stream = accepted.stream;
+            Box::new(Moving { stream, moves: 0 }).serve(kit)
+        });
         let client = TcpStream::connect(running.addr).expect("connect");
         assert_eq!(read_all(client), b"012345");
         running.stop();
@@ -958,32 +945,31 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
     fn connections_past_the_limit_are_refused_until_one_ends() {
-        let running = Running::start(Some(1), |accepted| {
-            let Ok(mut stream) = accepted
-                .stream
-                .set_nonblocking(false)
-                .map(|()| accepted.stream)
-            else {
-                return Served::Ended;
-            };
+        let running = Running::start(Some(1), |accepted, _kit| {
+            let mut stream = mio::net::TcpStream::from_std(accepted.stream);
             let _ = stream.write_all(b"k");
-            // Held until the client ends its side.
-            let _ = stream.read(&mut [0; 1]);
+            // Held until the client ends its side, on the poller so that the
+            // worker goes on serving what else is placed on it.
+            let ended = crate::netpoll::Registration::new(&mut stream)
+                .map(|client| client.wait(crate::netpoll::Direction::Read, None));
+            assert!(ended.is_ok(), "the connection is registered");
             Served::Ended
         });
-        let mut first = TcpStream::connect(running.addr).expect("connect");
-        let mut byte = [0; 1];
-        first.read_exact(&mut byte).expect("the first is served");
+        // Another test's connection to a port the system has since given this
+        // server can take the only place for a moment.
+        let served = || loop {
+            let mut client = TcpStream::connect(running.addr).expect("connect");
+            let mut byte = [0; 1];
+            client.read_exact(&mut byte).expect("an answer");
+            if byte == *b"k" {
+                break client;
+            }
+        };
+        let first = served();
         let second = TcpStream::connect(running.addr).expect("connect");
         assert!(read_all(second).starts_with(b"HTTP/1.1 503"));
         drop(first);
-        loop {
-            let mut next = TcpStream::connect(running.addr).expect("connect");
-            next.read_exact(&mut byte).expect("an answer");
-            if byte == *b"k" {
-                break;
-            }
-        }
+        drop(served());
         running.stop();
     }
 }

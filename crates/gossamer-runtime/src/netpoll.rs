@@ -13,7 +13,9 @@
 //! A socket is registered once, edge-triggered, for both directions, and owns
 //! a [`PollDesc`] holding one waiter word per direction. A goroutine whose read
 //! or write would block parks with its gid in that word; the pass that sees the
-//! readiness swaps the word to `READY` and unparks whoever was there.
+//! readiness swaps the word to `READY` and unparks whoever was there. An HTTP
+//! connection between requests rests in its `PollDesc` itself, with no
+//! goroutine waiting ([`RestingPlace`]).
 //!
 //! I/O deadlines are swept on a short fixed cadence: a deadline bounds a
 //! stalled peer, where seconds matter and a few milliseconds of slack do not.
@@ -27,6 +29,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
+use crate::c_abi::http_conns::{Desk, Open};
 use crate::platform::Instant;
 use crate::sched::{Gid, ParkReason};
 
@@ -34,8 +37,10 @@ use crate::sched::{Gid, ParkReason};
 const EMPTY: u64 = 0;
 /// Readiness arrived with nobody waiting; the next wait returns at once.
 const READY: u64 = 1;
+/// The connection in [`PollDesc::resting`] waits, with no goroutine.
+const RESTING: u64 = 2;
 /// A waiting goroutine is stored as its gid plus this offset.
-const WAITER: u64 = 2;
+const WAITER: u64 = 3;
 
 /// How often I/O deadlines are checked.
 const SWEEP: Duration = Duration::from_millis(10);
@@ -65,9 +70,35 @@ pub struct PollDesc {
     /// read the count before checking its condition sees one that landed
     /// before it parked.
     interrupts: AtomicU64,
+    /// The connection that waits here for its next request, held while `read`
+    /// is `RESTING`.
+    resting: Mutex<Option<Open>>,
 }
 
 impl PollDesc {
+    /// Records that the socket can be read from.
+    fn notify_reader(&self, desk: &Desk, woken: &mut Vec<u32>) {
+        let previous = self.read.swap(READY, Ordering::AcqRel);
+        if previous == RESTING {
+            self.wake_resting(desk);
+        } else {
+            push_waiter(previous, woken);
+        }
+    }
+
+    /// Puts the connection resting here on `desk`. The caller took `read` out
+    /// of `RESTING`.
+    fn wake_resting(&self, desk: &Desk) {
+        let resting = self.resting.lock().take();
+        self.read_deadline.store(0, Ordering::Release);
+        // The connection reads before it waits again, so it needs no word of
+        // the readiness that woke it.
+        self.read.store(EMPTY, Ordering::Release);
+        if let Some(open) = resting {
+            desk.arrive(open);
+        }
+    }
+
     fn slots(&self, direction: Direction) -> (&AtomicU64, &AtomicU64) {
         match direction {
             Direction::Read => (&self.read, &self.read_deadline),
@@ -103,6 +134,8 @@ pub(crate) struct Poller {
     /// The worker index this poller belongs to, or `None` for the one the
     /// threads outside the scheduler share.
     index: Option<usize>,
+    /// The connections this poller found ready, and who serves them.
+    desk: Desk,
 }
 
 /// One sleeping goroutine. `claimed` is taken by whichever of the poller (the
@@ -226,7 +259,22 @@ impl Poller {
             deadlines_armed: AtomicBool::new(false),
             next_sweep: AtomicU64::new(0),
             index,
+            desk: Desk::new(index),
         })
+    }
+
+    /// The connections this poller found ready.
+    pub(crate) fn desk(&self) -> &Desk {
+        &self.desk
+    }
+
+    /// Makes what a pass found ready runnable: the goroutines in `woken`,
+    /// which is left empty, and one to serve the connections on the desk.
+    pub(crate) fn deliver(&'static self, woken: &mut Vec<u32>) {
+        for gid in woken.drain(..) {
+            crate::sched_global::unpark(Gid(gid));
+        }
+        self.desk.call_server();
     }
 
     /// Ends a blocked pass early, or makes the next one return at once.
@@ -244,7 +292,8 @@ impl Poller {
 
     /// Takes one pass: fires due timers and deadlines, then waits for socket
     /// readiness up to `max_wait` (`None` for as long as nothing is due),
-    /// pushing the gids that became runnable onto `woken`.
+    /// pushing the gids that became runnable onto `woken`. The caller passes
+    /// them to [`Poller::deliver`].
     ///
     /// Answers `false`, having done nothing, while another thread holds the
     /// pass.
@@ -254,7 +303,8 @@ impl Poller {
         };
         let now = now_nanos();
         self.fire_due(now, woken);
-        let timeout = if woken.is_empty() && max_wait != Some(Duration::ZERO) {
+        let nothing_due = woken.is_empty() && self.desk.waiting() == 0;
+        let timeout = if nothing_due && max_wait != Some(Duration::ZERO) {
             let wake_at = self.next_due();
             self.sleeping_until.store(wake_at, Ordering::Release);
             // A timer added between reading the heap and publishing the store
@@ -286,10 +336,10 @@ impl Poller {
                 };
                 let failed = event.is_error();
                 if failed || event.is_readable() || event.is_read_closed() {
-                    notify(&desc.read, woken);
+                    desc.notify_reader(&self.desk, woken);
                 }
                 if failed || event.is_writable() || event.is_write_closed() {
-                    notify(&desc.write, woken);
+                    push_waiter(desc.write.swap(READY, Ordering::AcqRel), woken);
                 }
             }
         }
@@ -352,12 +402,16 @@ impl Poller {
                 }
                 let waiter = slot.load(Ordering::Acquire);
                 if at <= now
-                    && waiter >= WAITER
+                    && waiter >= RESTING
                     && slot
                         .compare_exchange(waiter, EMPTY, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                 {
-                    woken.push(u32::try_from(waiter - WAITER).unwrap_or(u32::MAX));
+                    if waiter == RESTING {
+                        desc.wake_resting(&self.desk);
+                    } else {
+                        push_waiter(waiter, woken);
+                    }
                 } else {
                     pending = true;
                 }
@@ -412,23 +466,16 @@ impl Poller {
     }
 }
 
-fn notify(slot: &AtomicU64, woken: &mut Vec<u32>) {
-    let previous = slot.swap(READY, Ordering::AcqRel);
+/// Adds the goroutine a waiter word named, if it named one, to `woken`.
+fn push_waiter(previous: u64, woken: &mut Vec<u32>) {
     if previous >= WAITER {
         woken.push(u32::try_from(previous - WAITER).unwrap_or(u32::MAX));
     }
 }
 
-/// Unparks every gid in `woken`, leaving it empty.
-pub(crate) fn unpark_all(woken: &mut Vec<u32>) {
-    for gid in woken.drain(..) {
-        crate::sched_global::unpark(Gid(gid));
-    }
-}
-
 /// A worker index's poller, created the first time it is needed, or why it
 /// could not be.
-type PollerSlot = OnceLock<Result<Arc<Poller>, String>>;
+type PollerSlot = OnceLock<Result<Poller, String>>;
 
 /// One slot per worker index the scheduler can reach, each filled the first
 /// time a goroutine on that worker registers a socket or sleeps.
@@ -442,14 +489,14 @@ fn worker_pollers() -> &'static [PollerSlot] {
 }
 
 /// The poller of worker `index`, if one of its goroutines has needed it.
-pub(crate) fn worker_poller(index: usize) -> Option<&'static Arc<Poller>> {
+pub(crate) fn worker_poller(index: usize) -> Option<&'static Poller> {
     worker_pollers().get(index)?.get()?.as_ref().ok()
 }
 
 #[cfg(not(miri))]
 /// Every worker index that has a poller, for the watchdog's pass over the
 /// ones no worker occupies.
-pub(crate) fn worker_poller_indices() -> impl Iterator<Item = (usize, &'static Arc<Poller>)> {
+pub(crate) fn worker_poller_indices() -> impl Iterator<Item = (usize, &'static Poller)> {
     worker_pollers()
         .iter()
         .enumerate()
@@ -458,48 +505,47 @@ pub(crate) fn worker_poller_indices() -> impl Iterator<Item = (usize, &'static A
 
 /// The poller shared by threads outside the scheduler, driven by a thread of
 /// its own that it starts the first time it is needed.
-fn thread_poller() -> io::Result<&'static Arc<Poller>> {
-    static POLLER: OnceLock<Result<Arc<Poller>, String>> = OnceLock::new();
+fn thread_poller() -> io::Result<&'static Poller> {
+    static POLLER: OnceLock<Result<&'static Poller, String>> = OnceLock::new();
     let state = POLLER.get_or_init(|| {
-        let poller = Arc::new(Poller::new(None).map_err(|e| e.to_string())?);
-        let driven = Arc::clone(&poller);
+        let poller: &'static Poller =
+            Box::leak(Box::new(Poller::new(None).map_err(|e| e.to_string())?));
         std::thread::Builder::new()
             .name("gos-netpoll".to_string())
             .spawn(move || {
                 let mut woken = Vec::with_capacity(64);
                 loop {
-                    driven.turn(None, &mut woken);
-                    unpark_all(&mut woken);
+                    poller.turn(None, &mut woken);
+                    poller.deliver(&mut woken);
                 }
             })
             .map_err(|e| e.to_string())?;
         Ok(poller)
     });
-    state.as_ref().map_err(|e| io::Error::other(e.clone()))
+    state
+        .as_ref()
+        .copied()
+        .map_err(|e| io::Error::other(e.clone()))
 }
 
 /// The poller for the calling thread: its worker's, or the shared one.
-fn current_poller() -> io::Result<&'static Arc<Poller>> {
+fn current_poller() -> io::Result<&'static Poller> {
     let Some(index) = crate::sched::multi::current_worker_index() else {
         return thread_poller();
     };
     let Some(cell) = worker_pollers().get(index) else {
         return thread_poller();
     };
-    cell.get_or_init(|| {
-        Poller::new(Some(index))
-            .map(Arc::new)
-            .map_err(|e| e.to_string())
-    })
-    .as_ref()
-    .map_err(|e| io::Error::other(e.clone()))
+    cell.get_or_init(|| Poller::new(Some(index)).map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|e| io::Error::other(e.clone()))
 }
 
 /// A socket registered for readiness for as long as this lives.
 pub struct Registration {
     desc: Arc<PollDesc>,
     token: usize,
-    poller: &'static Arc<Poller>,
+    poller: &'static Poller,
 }
 
 impl Registration {
@@ -535,25 +581,32 @@ impl Registration {
 
     /// Moves `source` to the calling worker's poller when its goroutine now
     /// runs on another worker than the one that registered it, so its
-    /// readiness is read where the goroutine waits for it.
-    pub fn follow(&mut self, source: &mut impl mio::event::Source) {
+    /// readiness is read where the goroutine waits for it. After an error no
+    /// poller reports readiness of `source`, so it must not be waited for.
+    pub fn follow(&mut self, source: &mut impl mio::event::Source) -> io::Result<()> {
         let Some(index) = crate::sched::multi::current_worker_index() else {
-            return;
+            return Ok(());
         };
         if self.poller.index == Some(index) {
-            return;
+            return Ok(());
         }
-        let Ok(poller) = current_poller() else {
-            return;
-        };
+        let poller = current_poller()?;
         let _ = self.poller.registry.deregister(source);
         self.poller.descs.lock().remove(self.token);
         // The descriptor moves whole, so a readiness recorded before the move
         // is still there for the next wait; registering reports a socket that
         // is already ready again.
-        if let Ok(token) = Self::register(poller, source, &self.desc) {
-            self.token = token;
-            self.poller = poller;
+        self.token = Self::register(poller, source, &self.desc)?;
+        self.poller = poller;
+        Ok(())
+    }
+
+    /// Where an HTTP connection on the registered socket can wait with no
+    /// goroutine.
+    pub(crate) fn resting_place(&self) -> RestingPlace {
+        RestingPlace {
+            desc: Arc::clone(&self.desc),
+            poller: self.poller,
         }
     }
 
@@ -619,6 +672,62 @@ impl Registration {
             deadline_slot.store(0, Ordering::Release);
         }
         deadline.is_none_or(|at| !crate::platform::is_past(at))
+    }
+}
+
+/// Where a connection waits for its next request with no goroutine: its
+/// socket's entry with the poller that reads the socket's readiness.
+pub(crate) struct RestingPlace {
+    desc: Arc<PollDesc>,
+    poller: &'static Poller,
+}
+
+/// Why a connection did not stay in its [`RestingPlace`].
+pub(crate) enum Awake {
+    /// Something arrived since it last read.
+    Ready(Open),
+    /// The time it may wait had already passed.
+    TimedOut(Open),
+}
+
+impl RestingPlace {
+    /// The desk the connection is put on once it can be read from.
+    pub(crate) fn desk(&self) -> &'static Desk {
+        &self.poller.desk
+    }
+
+    /// Leaves `open` here until its socket can be read from or `deadline`
+    /// passes, which both put it on the desk.
+    pub(crate) fn rest(self, open: Open, deadline: Option<Instant>) -> Result<(), Awake> {
+        let desc = &self.desc;
+        if desc
+            .read
+            .compare_exchange(READY, EMPTY, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Err(Awake::Ready(open));
+        }
+        if deadline.is_some_and(crate::platform::is_past) {
+            return Err(Awake::TimedOut(open));
+        }
+        // In place before the word says so: the pass that reads the word
+        // takes the connection.
+        *desc.resting.lock() = Some(open);
+        if let Some(at) = deadline {
+            desc.read_deadline.store(nanos_at(at), Ordering::Release);
+            self.poller.arm_deadline();
+        }
+        if desc
+            .read
+            .compare_exchange(EMPTY, RESTING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        desc.read_deadline.store(0, Ordering::Release);
+        desc.read.store(EMPTY, Ordering::Release);
+        let kept = desc.resting.lock().take();
+        kept.map_or(Ok(()), |open| Err(Awake::Ready(open)))
     }
 }
 
@@ -745,6 +854,18 @@ impl Registration {
             Wake::Interrupted
         }
     }
+}
+
+/// How many connections wait for a request with no goroutine.
+#[cfg(test)]
+pub(crate) fn resting_connections() -> usize {
+    worker_poller_indices()
+        .map(|(_, poller)| {
+            let descs = poller.descs.lock();
+            let resting = |desc: &&Arc<PollDesc>| desc.read.load(Ordering::Acquire) == RESTING;
+            descs.entries.iter().flatten().filter(resting).count()
+        })
+        .sum()
 }
 
 // The descriptor-wait tests that read it run on Unix only.

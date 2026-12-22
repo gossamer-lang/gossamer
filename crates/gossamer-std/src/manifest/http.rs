@@ -390,7 +390,7 @@ pub const HTTP_MIDDLEWARE: StdModule = StdModule {
         StdItem {
             name: "compress_gzip",
             kind: StdItemKind::Function,
-            doc: "`compress_gzip(inner) -> Chain` - gzips a response body of 1 KiB or more for a client whose `Accept-Encoding` takes gzip, setting `Content-Encoding: gzip`; a response whose body is large enough to compress gets `Vary: Accept-Encoding`.",
+            doc: "`compress_gzip(inner, level: i64 = 6) -> Chain` - gzips, at `level` (`0`, stored, to `9`, smallest), a response body of 1 KiB or more for a client whose `Accept-Encoding` takes gzip, setting `Content-Encoding: gzip`; a response whose body is large enough to compress gets `Vary: Accept-Encoding`.",
         },
         StdItem {
             name: "logger",

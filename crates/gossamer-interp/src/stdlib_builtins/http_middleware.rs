@@ -100,7 +100,7 @@ use gossamer_std::utf16 as utf16_std;
 use crate::builtins::{
     BuiltinFnPub, as_str, install_module_pub, none_variant, some_variant, value_to_int,
 };
-use crate::value::{MapKey, NativeCall, NativeDispatch, RuntimeResult, Value};
+use crate::value::{MapKey, NativeCall, NativeDispatch, RuntimeError, RuntimeResult, Value};
 
 /// Entry point invoked from `builtins::install`.
 use gossamer_std::http_middleware as mw_std;
@@ -194,6 +194,7 @@ pub(crate) fn install_http_middleware(globals: &mut Vec<(&'static str, Value)>) 
 fn wrap_with(args: &[Value], kind: i64) -> RuntimeResult<Value> {
     let inner = args.first().cloned().unwrap_or(Value::Unit);
     let config = args.get(1).map(Value::to_string).unwrap_or_default();
+    mw_std::check_config(kind, &config).map_err(RuntimeError::Panic)?;
     Ok(Value::struct_(
         "http::middleware::Handler",
         vec![

@@ -2550,56 +2550,6 @@ impl K {
     );
 }
 
-/// A by-value aggregate parameter handed whole to a function value takes no
-/// share of its own: the closure is Gossamer code that books its own share of
-/// what it keeps, as a named callee does, and the caller holds every field
-/// across the call.
-#[test]
-fn by_value_aggregate_param_handed_to_a_function_value_takes_no_share() {
-    let source = r"
-struct Ctx {
-    name: String
-    tags: Vec<String>
-}
-
-fn pass(c: Ctx, f: Fn(Ctx) -> i64) -> i64 {
-    f(c) + c.tags.len()
-}
-";
-    let (bodies, _) = build(source);
-    let body = bodies.iter().find(|b| b.name == "pass").expect("body");
-    let param = Local(1);
-    assert_eq!(
-        field_rc_calls_on(body, "gos_rt_vec_retain", param, 1),
-        0,
-        "a parameter only read and handed on needs no share of its own"
-    );
-}
-
-/// A function value that takes a field `&mut` writes the parameter, so the
-/// parameter keeps a share of its own: a `Vec` passed `&mut` arrives as the
-/// handle itself, with no reference to see, so only the value's type says.
-#[test]
-fn by_value_aggregate_param_lent_mut_to_a_function_value_keeps_its_share() {
-    let source = r"
-struct Ctx {
-    name: String
-    tags: Vec<String>
-}
-
-fn pass(mut c: Ctx, f: Fn(&mut Vec<String>) -> i64) -> i64 {
-    f(&mut c.tags)
-}
-";
-    let (bodies, _) = build(source);
-    let body = bodies.iter().find(|b| b.name == "pass").expect("body");
-    let param = Local(1);
-    assert!(
-        field_rc_calls_on(body, "gos_rt_vec_retain", param, 1) > 0,
-        "a parameter a function value may write keeps a share of its own"
-    );
-}
-
 /// A by-value aggregate parameter the body WRITES keeps its own share: the
 /// store lands on the callee's value, and the caller's map is untouched.
 #[test]

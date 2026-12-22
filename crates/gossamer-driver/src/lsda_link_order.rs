@@ -71,7 +71,7 @@ pub fn link_exception_tables_in_object(object: &mut [u8]) -> usize {
     }
     let mut text_index = std::collections::HashMap::new();
     for (index, name) in names.iter().enumerate() {
-        if let Some(function) = name.as_deref().and_then(|n| n.strip_prefix(".text.")) {
+        if let Some(function) = name.as_deref().and_then(function_of_code_section) {
             text_index.insert(function.to_string(), index);
         }
     }
@@ -98,6 +98,19 @@ pub fn link_exception_tables_in_object(object: &mut [u8]) -> usize {
         marked += 1;
     }
     marked
+}
+
+/// The function whose code the section `name` holds: `.text.<fn>`, or
+/// `.text.unlikely.<fn>` and `.text.hot.<fn>` for one the compiler marked cold
+/// or hot. Every table has to be found, as mold gives the output section the
+/// flags of whichever input it meets first.
+fn function_of_code_section(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix(".text.")?;
+    Some(
+        rest.strip_prefix("unlikely.")
+            .or_else(|| rest.strip_prefix("hot."))
+            .unwrap_or(rest),
+    )
 }
 
 /// Where an ELF64 little-endian object keeps its section headers.
@@ -209,9 +222,15 @@ mod tests {
     /// A minimal ELF64 object: null, `.shstrtab`, `.text.f`,
     /// `.gcc_except_table.f`, and `.gcc_except_table.g` with no code.
     fn object() -> Vec<u8> {
-        let names = b"\0.shstrtab\0.text.f\0.gcc_except_table.f\0.gcc_except_table.g\0";
+        object_with_code(".text.f")
+    }
+
+    /// [`object`] with `f`'s code in the section named `code`.
+    fn object_with_code(code: &str) -> Vec<u8> {
+        let names =
+            format!("\0.shstrtab\0{code}\0.gcc_except_table.f\0.gcc_except_table.g\0").into_bytes();
         let name_at = |needle: &str| {
-            let text = std::str::from_utf8(names).unwrap();
+            let text = std::str::from_utf8(&names).unwrap();
             u32::try_from(text.find(needle).unwrap()).unwrap()
         };
         let strings_offset = ELF_HEADER_LEN;
@@ -225,7 +244,7 @@ mod tests {
         out[0x3a..0x3c].copy_from_slice(&(SECTION_HEADER_LEN as u16).to_le_bytes());
         out[0x3c..0x3e].copy_from_slice(&(count as u16).to_le_bytes());
         out[0x3e..0x40].copy_from_slice(&1u16.to_le_bytes());
-        out[strings_offset..strings_offset + names.len()].copy_from_slice(names);
+        out[strings_offset..strings_offset + names.len()].copy_from_slice(&names);
         let mut header = |index: usize, name: u32, ty: u32, offset: usize, size: usize| {
             let at = table + index * SECTION_HEADER_LEN;
             out[at..at + 4].copy_from_slice(&name.to_le_bytes());
@@ -235,10 +254,26 @@ mod tests {
             out[at + 32..at + 40].copy_from_slice(&(size as u64).to_le_bytes());
         };
         header(1, name_at(".shstrtab"), 3, strings_offset, names.len());
-        header(2, name_at(".text.f"), 1, 0, 0);
+        header(2, name_at(code), 1, 0, 0);
         header(3, name_at(".gcc_except_table.f"), 1, 0, 0);
         header(4, name_at(".gcc_except_table.g"), 1, 0, 0);
         out
+    }
+
+    #[test]
+    fn a_cold_or_hot_function_is_found_by_its_code_section() {
+        for name in [".text.f", ".text.unlikely.f", ".text.hot.f"] {
+            assert_eq!(function_of_code_section(name), Some("f"));
+        }
+        assert_eq!(function_of_code_section(".data.f"), None);
+    }
+
+    #[test]
+    fn a_cold_function_table_links_to_its_code() {
+        let mut bytes = object_with_code(".text.unlikely.f");
+        assert_eq!(link_exception_tables_in_object(&mut bytes), 1);
+        let layout = SectionLayout::read(&bytes).unwrap();
+        assert_eq!(layout.field_u32(&bytes, 3, 40), Some(2));
     }
 
     #[test]

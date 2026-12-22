@@ -3199,7 +3199,7 @@ pub const STD_FUNCTION_SIGNATURES: &[StdFunctionSignature] = &[
     StdFunctionSignature {
         module_path: "std::http::middleware",
         name: "compress_gzip",
-        signature: "fn compress_gzip(inner: T) -> middleware::Chain",
+        signature: "fn compress_gzip(inner: T, level: i64 = 6) -> middleware::Chain",
     },
     StdFunctionSignature {
         module_path: "std::http::middleware",

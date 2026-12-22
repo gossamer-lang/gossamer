@@ -124,8 +124,8 @@ fn render(id: i64, n: u32, score: f64, ok: bool, c: char) -> String {
 }
 
 /// A handler handed to a server has its counted fields marked shared first:
-/// the server runs it for each connection on a goroutine of its own, so what
-/// it holds is counted from several workers at once.
+/// the server runs it on goroutines of every worker, so what it holds
+/// is counted from several workers at once.
 #[test]
 fn a_served_handler_is_marked_shared_before_the_server_takes_it() {
     let (bodies, _) = build(
@@ -246,8 +246,8 @@ fn main() {{
 }
 
 /// A handler wrapped in middleware, or served over h2c, is marked shared
-/// before it is wrapped: the server runs it through the wrapper on a
-/// goroutine per connection, as it runs a handler it is handed directly.
+/// before it is wrapped: the server runs it through the wrapper on
+/// goroutines of every worker, as it runs a handler it is handed directly.
 #[test]
 fn a_wrapped_handler_is_marked_shared_before_the_middleware_takes_it() {
     for (call, taker) in [

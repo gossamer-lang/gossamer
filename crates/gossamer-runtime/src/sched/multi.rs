@@ -964,6 +964,18 @@ impl MultiScheduler {
         Some(gid)
     }
 
+    /// Counts a connection with no goroutine of its own as placed on worker
+    /// `index`, or no longer placed there.
+    pub(crate) fn count_placed(&self, index: usize, placed: bool) {
+        if let Some(homed) = self.inner.homed.get(index) {
+            if placed {
+                homed.fetch_add(1, Ordering::Relaxed);
+            } else {
+                homed.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// The number of workers running.
     #[cfg(target_os = "linux")]
     pub(crate) fn live_worker_count(&self) -> usize {
@@ -1890,13 +1902,14 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
         }
         let step = task.step();
         shared.stats.shard().steps.fetch_add(1, Ordering::Relaxed);
-        steps_since_poll += 1;
+        steps_since_poll += 1 + SERVED.take();
         if steps_since_poll >= POLL_EVERY_STEPS {
             steps_since_poll = 0;
             if let Some(poller) = crate::netpoll::worker_poller(index) {
                 poller.turn(Some(Duration::ZERO), &mut polled);
-                CROWDING.with_borrow_mut(|crowding| crowding.note_poll(polled.len(), &shared));
-                crate::netpoll::unpark_all(&mut polled);
+                let ready = polled.len() + poller.desk().waiting();
+                CROWDING.with_borrow_mut(|crowding| crowding.note_poll(ready, &shared));
+                poller.deliver(&mut polled);
             }
         }
         match step {
@@ -2272,9 +2285,9 @@ fn drive_vacant_pollers(shared: &Arc<Shared>) {
             .is_none_or(|slot| slot.retired.load(Ordering::Acquire));
         if vacant {
             poller.turn(Some(Duration::ZERO), &mut woken);
+            poller.deliver(&mut woken);
         }
     }
-    crate::netpoll::unpark_all(&mut woken);
     WOKEN.set(woken);
 }
 
@@ -2662,7 +2675,7 @@ enum Park {
 fn park_worker_in_poller(
     slot: &Arc<WorkerSlot>,
     shared: &Arc<Shared>,
-    poller: &crate::netpoll::Poller,
+    poller: &'static crate::netpoll::Poller,
     deferred: Option<Duration>,
     retire_in: Option<Duration>,
 ) -> Park {
@@ -2689,13 +2702,27 @@ fn park_worker_in_poller(
         }
         slot.parked.store(false, Ordering::SeqCst);
         slot.polling.store(false, Ordering::SeqCst);
-        crate::netpoll::unpark_all(&mut woken);
+        poller.deliver(&mut woken);
         WOKEN.set(woken);
         return Park::Waited;
     }
     slot.parked.store(false, Ordering::SeqCst);
     slot.polling.store(false, Ordering::SeqCst);
     Park::Skipped
+}
+
+thread_local! {
+    /// Connections served by the goroutine step running on this thread.
+    static SERVED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `connections` the calling goroutine served without giving way, so
+/// its worker reads its poller as often as if each had been a step.
+// Must not be inlined: a goroutine calls it, and the thread-local it writes is
+// that of the thread running it now.
+#[inline(never)]
+pub(crate) fn count_served(connections: u32) {
+    SERVED.set(SERVED.get() + connections);
 }
 
 /// Steps a busy worker runs between the non-blocking passes over its poller.
@@ -2903,6 +2930,16 @@ mod tests {
             injector: Arc::clone(&sched.inner.injector),
             handed_off: AtomicBool::new(false),
         })
+    }
+
+    /// A parked worker of `sched` with no thread behind it, so that only the
+    /// test changes its state.
+    #[cfg(not(miri))] // the watchdog it is for is not built under Miri
+    fn parked_slot(sched: &MultiScheduler) -> Arc<WorkerSlot> {
+        let slot = idle_slot(sched, &Deque::new_fifo());
+        slot.parked.store(true, Ordering::SeqCst);
+        sched.inner.workers.lock().push(Arc::clone(&slot));
+        slot
     }
 
     /// Adds its number to a shared list, then finishes.
@@ -3297,18 +3334,11 @@ mod tests {
     #[cfg(not(miri))] // `nothing_to_watch` is not built under Miri
     fn a_parked_pool_leaves_the_watchdog_nothing_to_watch() {
         let sched = MultiScheduler::new(2);
-        sched.start();
-        let counter = Arc::new(AtomicUsize::new(0));
-        sched.spawn(CountTask {
-            counter: Arc::clone(&counter),
-            budget: 4,
-        });
-        sched.wait_until_idle();
-        assert_eq!(counter.load(Ordering::Relaxed), 4);
+        let slot = parked_slot(&sched);
+        let _other = parked_slot(&sched);
         assert!(sched.inner.nothing_to_watch());
         // A worker that runs again is something to watch only where no slice
         // timer times it.
-        let slot = Arc::clone(&sched.inner.workers.lock()[0]);
         slot.parked.store(false, Ordering::SeqCst);
         assert_eq!(
             sched.inner.nothing_to_watch(),
@@ -3317,31 +3347,20 @@ mod tests {
         // A worker inside a blocking call is always something to watch.
         slot.syscall_pass.store(1, Ordering::SeqCst);
         assert!(!sched.inner.nothing_to_watch());
-        slot.syscall_pass.store(0, Ordering::SeqCst);
-        slot.parked.store(true, Ordering::SeqCst);
-        assert!(sched.shutdown_and_join_idle());
     }
 
     #[test]
     #[cfg(not(miri))] // `rest_bound` is not built under Miri
     fn a_running_worker_keeps_the_allocator_purge_on_a_window() {
         let sched = MultiScheduler::new(1);
-        sched.start();
-        sched.spawn(CountTask {
-            counter: Arc::new(AtomicUsize::new(0)),
-            budget: 1,
-        });
-        sched.wait_until_idle();
+        let slot = parked_slot(&sched);
         let window = Duration::from_secs(1);
-        let slot = Arc::clone(&sched.inner.workers.lock()[0]);
         assert_eq!(rest_bound(&sched.inner, None, window), None);
         slot.parked.store(false, Ordering::SeqCst);
         assert_eq!(rest_bound(&sched.inner, None, window), Some(window));
         assert_eq!(rest_bound(&sched.inner, None, Duration::ZERO), None);
         let due = Duration::from_millis(5);
         assert_eq!(rest_bound(&sched.inner, Some(due), window), Some(due));
-        slot.parked.store(true, Ordering::SeqCst);
-        assert!(sched.shutdown_and_join_idle());
     }
 
     #[test]

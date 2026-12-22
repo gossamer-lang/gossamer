@@ -158,13 +158,13 @@ pub unsafe extern "C-unwind" fn gos_rt_ws_serve(
                 home: super::http_server::ConnHome::Thread,
                 shutdown: None,
                 max_connections: None,
-                serve: std::sync::Arc::new(move |accepted| {
+                serve: std::sync::Arc::new(move |accepted, _kit| {
                     // Frames are small and go out as they are sent.
                     let _ = accepted.stream.set_nodelay(true);
                     // SAFETY: the caller keeps the handler environment live while
                     // the server runs, and `handler_fn` is its compiled method.
                     unsafe { serve_ws_conn(accepted.stream, env_addr, fn_addr) };
-                    super::http_accept::Served::Ended
+                    super::http_conns::Served::Ended
                 }),
             },
         );
