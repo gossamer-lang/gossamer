@@ -259,6 +259,9 @@ pub(super) fn invoke_llc_pipeline(
     if want_dwarf() {
         llc_cmd.arg("-dwarf-version=4");
     }
+    if emits_elf(triple) {
+        llc_cmd.arg(format!("-binutils-version={ELF_BINUTILS}"));
+    }
     llc_cmd.args(codegen_layout_options(triple, profile));
     let output = run_with_timeout(llc_cmd, opt_timeout(), "llc")
         .with_context(|| format!("spawn {}", llc.display()))?;
@@ -296,6 +299,19 @@ pub(super) fn codegen_layout_options(triple: &str, profile: OptProfile) -> Vec<&
     } else {
         Vec::new()
     }
+}
+
+/// The binutils release whose ELF features objects may use. From 2.36 LLVM ties
+/// each function's exception table to its code with `SHF_LINK_ORDER`, as the
+/// runtime archive's tables are. The tables of one link must agree, because
+/// mold gives the output section the flags of whichever input it meets first.
+const ELF_BINUTILS: &str = "2.36";
+
+/// Whether `triple` names a target whose objects are ELF.
+fn emits_elf(triple: &str) -> bool {
+    !["windows", "darwin", "macos", "ios", "wasm"]
+        .iter()
+        .any(|other| triple.contains(other))
 }
 
 /// Optimiser options both pipelines hand LLVM, `opt` directly and `clang`
@@ -339,6 +355,9 @@ fn invoke_clang_pipeline(
         cmd.arg("-fPIC");
     }
     cmd.arg("-ffunction-sections").arg("-fdata-sections");
+    if emits_elf(triple) {
+        cmd.arg(format!("-fbinutils-version={ELF_BINUTILS}"));
+    }
     for option in llvm_pass_options(triple, profile)
         .into_iter()
         .chain(codegen_layout_options(triple, profile))

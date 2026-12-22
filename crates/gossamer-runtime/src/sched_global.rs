@@ -35,7 +35,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use crate::platform::Instant;
-use crate::sched::{Gid, MultiScheduler, OsPoller, ParkReason, Poller, Readiness, Step};
+use crate::sched::{Gid, MultiScheduler, OsPoller, ParkReason, Poller, Readiness, Service, Step};
 
 /// Wakers registered with the global poller. Keyed by [`Gid`], the
 /// closure invoked when the poller delivers a readiness for that gid.
@@ -290,11 +290,37 @@ pub fn drain_goroutines_for_exit() {
 }
 
 /// Whether native main can release process-owned values without racing live
-/// goroutines, including services excluded from the bounded exit drain.
+/// goroutines, including services excluded from the bounded exit drain, or a
+/// request on a connection that is still open.
 pub(crate) fn program_storage_is_idle() -> bool {
-    BOOTED
-        .get()
-        .is_none_or(|booted| (booted.live_goroutines)() == 0)
+    !connections_open()
+        && BOOTED
+            .get()
+            .is_none_or(|booted| (booted.live_goroutines)() == 0)
+}
+
+/// How many accepted connections the program's servers have open.
+static OPEN_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one accepted connection as open while it lives.
+pub(crate) struct OpenConnection(());
+
+impl OpenConnection {
+    pub(crate) fn enter() -> Self {
+        OPEN_CONNECTIONS.fetch_add(1, Ordering::AcqRel);
+        Self(())
+    }
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        OPEN_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Whether a server of this program has a connection open.
+pub(crate) fn connections_open() -> bool {
+    OPEN_CONNECTIONS.load(Ordering::Acquire) != 0
 }
 
 /// Stops native program runtime threads after all user goroutines finish.
@@ -1264,29 +1290,40 @@ pub fn try_spawn(task: Box<dyn FnOnce() + Send + 'static>) -> Option<Gid> {
     })
 }
 
-/// [`try_spawn`] for a goroutine the runtime runs on the program's behalf,
-/// such as one serving an accepted connection, which process exit does not
-/// wait for.
+/// [`try_spawn`] for a goroutine the runtime runs on the program's behalf.
 #[must_use]
-pub fn try_spawn_service(task: Box<dyn FnOnce() + Send + 'static>) -> Option<Gid> {
-    scheduler().try_spawn_service(service_task(task)?)
+pub(crate) fn try_spawn_service(
+    service: Service,
+    task: Box<dyn FnOnce() + Send + 'static>,
+) -> Option<Gid> {
+    scheduler().try_spawn_service(service, service_task(task)?)
 }
 
 /// [`try_spawn_service`] from a goroutine that starts many others, keeping
 /// the new one on the calling worker unless another clearly has fewer.
 #[cfg(target_os = "linux")]
 #[must_use]
-pub(crate) fn try_spawn_service_near(task: Box<dyn FnOnce() + Send + 'static>) -> Option<Gid> {
-    scheduler().try_spawn_service_near(service_task(task)?)
+pub(crate) fn try_spawn_service_near(
+    service: Service,
+    task: Box<dyn FnOnce() + Send + 'static>,
+) -> Option<Gid> {
+    scheduler().try_spawn_service_near(service, service_task(task)?)
 }
 
 /// [`try_spawn_service`] on worker `index`, when it is running.
 #[must_use]
 pub(crate) fn try_spawn_service_on(
+    service: Service,
     index: usize,
     task: Box<dyn FnOnce() + Send + 'static>,
 ) -> Option<Gid> {
-    scheduler().try_spawn_service_on(index, service_task(task)?)
+    scheduler().try_spawn_service_on(service, index, service_task(task)?)
+}
+
+/// Counts a connection with no goroutine of its own as placed on worker
+/// `index`, or no longer placed there, so new goroutines spread around it.
+pub(crate) fn count_placed(index: usize, placed: bool) {
+    scheduler().count_placed(index, placed);
 }
 
 /// The number of scheduler workers running.
@@ -1297,7 +1334,6 @@ pub(crate) fn live_worker_count() -> usize {
 
 /// Gives the calling goroutine's worker to the others ready to run on it,
 /// and continues after them.
-#[cfg(target_os = "linux")]
 pub(crate) fn yield_goroutine() {
     gossamer_coro::suspend();
 }

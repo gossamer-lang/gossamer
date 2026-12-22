@@ -32,6 +32,9 @@ pub mod select;
 pub mod task;
 
 pub use channel::{Channel, RecvResult, SendResult};
+// The single-threaded scheduler runs no goroutine on the program's behalf.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use multi::Service;
 pub use multi::{MultiScheduler, MultiStats, ParkReason, ParkedReasonCounts, SchedTask, SendTask};
 pub use poller::{Interest, MockPoller, OsPoller, PollSource, Poller, Readiness};
 pub use queue::RunQueue;

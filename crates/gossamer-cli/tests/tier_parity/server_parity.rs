@@ -435,6 +435,20 @@ fn http_path_params_decoded_parity_across_tiers() {
     );
 }
 
+/// A request reads the path parameters a router matched for it and none of
+/// another request's, identically on every tier.
+#[test]
+fn http_path_params_per_request_parity_across_tiers() {
+    self_terminating_server_parity(
+        "feature-testing-examples/http_path_params_per_request.gos",
+        &[
+            "user=<secret-0> plain=<> plain=<>",
+            "user=<secret-2> plain=<> plain=<>",
+            "sent together: true",
+        ],
+    );
+}
+
 /// A handler may write its response body as it goes, and the server
 /// frames each write to the client, identically on every tier.
 #[test]

@@ -19,7 +19,7 @@
 //! `iter::*` and `RwLock` combinators use: `env` is a heap blob whose
 //! first word is the callable address, invoked as `f(env, value)`.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 /// `fn(env, value) -> result` - the one-argument value-thunk shape
 /// shared with the `MapFn` callbacks in `combinator.rs`.
@@ -64,6 +64,9 @@ pub struct GosMutexCell {
     /// Whether the guarded word is a boxed value (a `Vec` holding it) the
     /// cell holds a share of, rather than a scalar.
     boxed: bool,
+    /// Whether the compiler found that no value of the guarded type can need
+    /// cleanup when released, so freeing the cell only frees memory.
+    frees_only_memory: AtomicBool,
 }
 
 impl Drop for GosMutexCell {
@@ -151,6 +154,7 @@ pub extern "C" fn gos_rt_mutex_cell_new(value: i64) -> *mut GosMutexCell {
             gate: super::mutex::LockGate::default(),
             last_release_gid: AtomicI64::new(-1),
             boxed: false,
+            frees_only_memory: AtomicBool::new(false),
         })
     })
 }
@@ -288,8 +292,27 @@ pub unsafe extern "C" fn gos_rt_mutex_cell_box_new(
             gate: super::mutex::LockGate::default(),
             last_release_gid: AtomicI64::new(-1),
             boxed: true,
+            frees_only_memory: AtomicBool::new(false),
         })
     })
+}
+
+/// Marks a new boxed `MutexCell` whose guarded type, the compiler found, holds
+/// nothing that needs cleanup when released: a type built only from numbers,
+/// text, collections, and structs and enums of those. An empty map of such
+/// values then keeps a pinned holder pinnable, as a map of strings does.
+///
+/// # Safety
+///
+/// `shared` is null or a handle `gos_rt_mutex_cell_box_new` answered.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_mutex_cell_frees_only_memory(shared: *mut GosMutexCell) {
+    ffi_entry!({
+        // SAFETY: `shared` is null or a live cell (this function's contract).
+        if let Some(cell) = unsafe { shared.as_ref() } {
+            cell.frees_only_memory.store(true, Ordering::Relaxed);
+        }
+    });
 }
 
 /// The boxed value a `MutexCell` guards, as a share of its own.
@@ -406,7 +429,7 @@ pub(crate) unsafe fn guards_no_cleanup(payload: *mut u8) -> bool {
     }
     // SAFETY: a node `alloc_managed` built for a `GosMutexCell` holds one.
     let cell = unsafe { &*payload.cast::<GosMutexCell>() };
-    if !cell.boxed {
+    if !cell.boxed || cell.frees_only_memory.load(Ordering::Relaxed) {
         return true;
     }
     let boxed = *cell.inner.lock() as *mut super::vec::GosVec;

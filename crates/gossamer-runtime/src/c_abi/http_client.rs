@@ -1103,13 +1103,13 @@ unsafe fn path_param_lookup(req: *const GosHttpRequest, name: *const c_char) -> 
         return None;
     }
     // SAFETY: this `unsafe fn`'s caller passes `name` live; non-null, checked above.
-    let wanted = unsafe { crate::c_abi::gos_str_arg_string(name) };
+    let wanted = unsafe { crate::c_abi::gos_str_arg_lossy(name) };
     // SAFETY: `req` is non-null (checked above), and this `unsafe fn`'s caller passes a live
     // `GosHttpRequest`.
     let r = unsafe { &*req };
     r.params
         .iter()
-        .find(|(k, _)| *k == wanted)
+        .find(|(k, _)| *k == *wanted)
         .map(|(_, v)| v.clone())
 }
 
@@ -1790,15 +1790,15 @@ pub unsafe extern "C" fn gos_rt_http_request_query_value(
         }
         // SAFETY: `name` is a String argument from compiled code, checked non-null above and
         // live for the whole call.
-        let wanted = unsafe { crate::c_abi::gos_str_arg_string(name) };
+        let wanted = unsafe { crate::c_abi::gos_str_arg_lossy(name) };
         // SAFETY: `req` is a handle from compiled code, checked non-null above and live for the
         // whole call.
         let url = &unsafe { &*req }.url;
         let query = memchr::memchr(b'?', url.as_bytes()).map_or("", |pos| &url[pos + 1..]);
-        match super::http_query::query_value(query, &wanted) {
-            Some(value) => {
-                crate::c_abi::result::gos_rt_result_new(0, alloc_cstring(value.as_bytes()) as i64)
-            }
+        match super::http_query::with_query_value(query, &wanted, |value| {
+            alloc_cstring(value.as_bytes())
+        }) {
+            Some(value) => crate::c_abi::result::gos_rt_result_new(0, value as i64),
             None => crate::c_abi::result::gos_rt_result_new(1, 0),
         }
     })
@@ -1955,14 +1955,14 @@ pub unsafe extern "C" fn gos_rt_http_response_get_header(
             return alloc_cstring(b"");
         }
         // SAFETY: `name` is a String argument from compiled code, null or a live string body for the whole call.
-        let n = unsafe { crate::c_abi::gos_str_arg_string(name) };
+        let n = unsafe { crate::c_abi::gos_str_arg_lossy(name) };
         // SAFETY: `resp` is a handle from compiled code, checked non-null above and live for the whole call.
         let resp = unsafe { &*resp };
         let found = resp
             .headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(&n))
-            .map_or(String::new(), |(_, v)| v.clone());
+            .map_or("", |(_, v)| v.as_str());
         alloc_cstring(found.as_bytes())
     })
 }

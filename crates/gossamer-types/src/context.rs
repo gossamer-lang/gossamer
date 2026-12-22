@@ -2491,6 +2491,103 @@ impl TyCtxt {
         }
     }
 
+    /// Whether releasing a value of `ty` can only free memory: it is built from
+    /// numbers, text, collections, `Option`, `Result`, tuples, `MutexCell`s,
+    /// and user structs and enums of those, none with an `impl Drop`. Any other
+    /// standard handle (a channel, a file, a socket, a guard) may act when
+    /// released, so it answers false.
+    #[must_use]
+    pub fn frees_only_memory(&self, ty: Ty) -> bool {
+        self.frees_only_memory_in(ty, &mut Vec::new())
+    }
+
+    fn frees_only_memory_in(&self, ty: Ty, seen: &mut Vec<Ty>) -> bool {
+        const RESULT: u32 = u32::MAX;
+        const OPTION: u32 = u32::MAX - 1;
+        const MUTEX_CELL: u32 = u32::MAX - 46;
+        if seen.contains(&ty) {
+            return true;
+        }
+        let Some(kind) = self.kind(ty) else {
+            return false;
+        };
+        match kind {
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::String
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Unit
+            | TyKind::Never
+            | TyKind::Duration
+            | TyKind::Instant => true,
+            TyKind::Tuple(elems) => {
+                let elems = elems.clone();
+                seen.push(ty);
+                let all = elems
+                    .into_iter()
+                    .all(|elem| self.frees_only_memory_in(elem, seen));
+                seen.pop();
+                all
+            }
+            TyKind::Array { elem, .. } | TyKind::Slice(elem) | TyKind::Vec(elem) => {
+                let elem = *elem;
+                seen.push(ty);
+                let all = self.frees_only_memory_in(elem, seen);
+                seen.pop();
+                all
+            }
+            TyKind::HashMap { key, value, .. } => {
+                let (key, value) = (*key, *value);
+                seen.push(ty);
+                let all =
+                    self.frees_only_memory_in(key, seen) && self.frees_only_memory_in(value, seen);
+                seen.pop();
+                all
+            }
+            TyKind::Nominal { repr, .. } => {
+                let repr = *repr;
+                seen.push(ty);
+                let all = self.frees_only_memory_in(repr, seen);
+                seen.pop();
+                all
+            }
+            TyKind::Adt { def, substs } => {
+                let builtin = matches!(def.local, RESULT | OPTION | MUTEX_CELL)
+                    || def.local == u32::MAX - FROZEN_OFFSET;
+                let user =
+                    self.struct_fields.contains_key(def) || self.enum_variant_tys.contains_key(def);
+                if self.drop_types.contains(def) || !(builtin || user) {
+                    return false;
+                }
+                let (def, args) = (*def, substs.types());
+                seen.push(ty);
+                let all = args
+                    .into_iter()
+                    .all(|arg| self.frees_only_memory_in(arg, seen))
+                    && self
+                        .struct_fields
+                        .get(&def)
+                        .into_iter()
+                        .flatten()
+                        .chain(
+                            self.enum_variant_tys
+                                .get(&def)
+                                .into_iter()
+                                .flatten()
+                                .flatten(),
+                        )
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .all(|field| self.frees_only_memory_in(field, seen));
+                seen.pop();
+                all
+            }
+            _ => false,
+        }
+    }
+
     /// Returns true when `ty` is a `Weak<T>` reference (the sentinel
     /// `DefId` `u32::MAX - 6`). Used by the drop pass to route the
     /// retain/release of a weak binding through

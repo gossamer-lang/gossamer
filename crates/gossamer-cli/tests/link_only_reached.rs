@@ -101,3 +101,69 @@ fn a_program_links_only_the_subsystems_it_reaches() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The tables of one link agree on `SHF_LINK_ORDER`: a linker takes the output
+/// section's flags from whichever input it meets first, so tables that differ
+/// make the same build come out in two ways.
+#[test]
+fn exception_tables_of_a_program_are_tied_to_their_code() {
+    use object::{ObjectSection, SectionFlags};
+
+    let dir = std::env::temp_dir().join(format!("gos-link-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    // Large enough to be built through the object cache, whose objects are read.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../feature-testing-examples/map_slice_key_lookups.gos");
+    std::fs::copy(fixture, dir.join("tables.gos")).expect("copy the fixture");
+    // Clang alone, and `opt` with `llc`.
+    for split_tools in [false, true] {
+        let objects = dir.join(format!("objects-{split_tools}"));
+        let mut build = Command::new(gos_bin());
+        if split_tools {
+            build.env("GOS_LLVM_SPLIT_TOOLS", "1");
+        }
+        let build = build
+            .current_dir(&dir)
+            .env("GOSSAMER_CACHE_DIR", dir.join("cache"))
+            .env("GOS_BUILD_CACHE", &objects)
+            .env_remove("GOS_NO_CACHE")
+            .args(["build", "tables.gos", "--out-dir", "out"])
+            .output()
+            .expect("spawn gos build");
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let mut tables = 0;
+        for entry in std::fs::read_dir(&objects).expect("the object cache") {
+            let path = entry.expect("a cache entry").path();
+            if path.extension().is_none_or(|ext| ext != "o") {
+                continue;
+            }
+            let data = std::fs::read(&path).expect("read the object");
+            let file = object::File::parse(&*data).expect("parse the object");
+            for section in file.sections() {
+                let name = section.name().expect("a section name");
+                if !name.starts_with(".gcc_except_table") {
+                    continue;
+                }
+                let SectionFlags::Elf { sh_flags } = section.flags() else {
+                    panic!("{name} is not in an ELF object");
+                };
+                assert_ne!(
+                    sh_flags & u64::from(object::elf::SHF_LINK_ORDER),
+                    0,
+                    "{name} is not tied to its code"
+                );
+                tables += 1;
+            }
+        }
+        assert!(
+            tables > 0,
+            "no exception table was built (split tools: {split_tools})"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

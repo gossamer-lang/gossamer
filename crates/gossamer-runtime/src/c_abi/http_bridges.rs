@@ -108,7 +108,7 @@ unsafe fn router_add_verb(
     // SAFETY: this `unsafe fn`'s caller passes `env` live or null, which `gos_rt_rc_retain`
     // accepts.
     unsafe { crate::c_abi::rc::gos_rt_rc_retain(env) };
-    // The server dispatches this handler on a goroutine per connection, so
+    // The server dispatches this handler on goroutines of every worker, so
     // everything the environment holds is reached from several threads at
     // once and has to count its shares atomically. Registration is where
     // that can be said: it runs on the thread that built the closure, before

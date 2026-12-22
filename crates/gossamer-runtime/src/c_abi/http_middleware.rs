@@ -632,6 +632,25 @@ pub fn apply(kind_id: i64, config: &str, parts: &mut ResponseParts) {
     apply_with_request(kind_id, config, parts, false);
 }
 
+/// Refuses a `compress_gzip` level gzip does not have. Any other middleware
+/// takes the configuration it is given.
+///
+/// # Errors
+///
+/// Answers the message the program stops with.
+pub fn check_config(kind_id: i64, config: &str) -> Result<(), String> {
+    if kind_id != middleware_kind::COMPRESS_GZIP {
+        return Ok(());
+    }
+    let (lowest, highest) = compress::level_range(compress::Format::Gzip);
+    match config.parse::<i64>() {
+        Ok(level) if (lowest..=highest).contains(&level) => Ok(()),
+        _ => Err(format!(
+            "middleware::compress_gzip: level {config} is outside {lowest} to {highest}"
+        )),
+    }
+}
+
 /// Smallest response body worth gzipping. Below it the framing overhead
 /// costs more than the compression saves.
 const GZIP_MIN_BYTES: usize = 1024;
@@ -696,11 +715,10 @@ pub fn apply_with_request(
         middleware_kind::COMPRESS_GZIP if parts.body_len >= GZIP_MIN_BYTES => {
             set_header(&mut parts.headers, "Vary", "Accept-Encoding");
             if accepts_gzip && !has_header(&parts.headers, "Content-Encoding") {
-                if let Ok(encoded) = compress::compress(
-                    compress::Format::Gzip,
-                    &parts.body,
-                    compress::DEFLATE_DEFAULT_LEVEL,
-                ) {
+                // `check_config` refused a level that does not parse.
+                let level = config.parse().unwrap_or(compress::DEFLATE_DEFAULT_LEVEL);
+                if let Ok(encoded) = compress::compress(compress::Format::Gzip, &parts.body, level)
+                {
                     parts.body = encoded;
                     set_header(&mut parts.headers, "Content-Encoding", "gzip");
                     parts
@@ -758,20 +776,23 @@ pub extern "C" fn gos_rt_middleware_new(
 /// carries its knobs as one deterministic string, and `share` says how the
 /// chain holds the inner handler (see `inner_share`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_middleware_new_kind(
+pub unsafe extern "C-unwind" fn gos_rt_middleware_new_kind(
     inner_env: i64,
     inner_serve_addr: i64,
     kind: i64,
     config: *const std::os::raw::c_char,
     share: i64,
 ) -> *mut GosMiddleware {
-    ffi_entry!({
+    ffi_entry_passthrough!({
         let config: &[u8] = if config.is_null() {
             b""
         } else {
             // SAFETY: `config` is a String argument from compiled code, null or a live string body for the whole call.
             unsafe { crate::c_abi::gos_str_arg_bytes(config) }
         };
+        if let Err(message) = check_config(kind, std::str::from_utf8(config).unwrap_or("")) {
+            crate::c_abi::panic::panic_text(&message);
+        }
         new_chain(inner_env, inner_serve_addr, kind, config, share)
     })
 }

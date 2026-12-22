@@ -1,7 +1,9 @@
 // `middleware::compress_gzip` answers the same compressed bytes on every
 // tier, carried whole in the response's `raw_bytes`, and leaves a request
 // that does not accept gzip alone. A response whose body is bytes that are
-// no text (an echo of `r.raw_body`) passes through it byte for byte.
+// no text (an echo of `r.raw_body`) passes through it byte for byte. The
+// level changes the size alone, and one gzip does not have is refused where the
+// chain is built.
 
 use std::{http, http::middleware, compress, hash::crc32}
 
@@ -26,6 +28,13 @@ fn main() {
     let zipped = chain.serve(http::Request { method: "GET", path: "/", headers: #[("Accept-Encoding", "gzip, br")] })
     let bytes = zipped.raw_bytes
     println(f"gzip {bytes.len()} {crc32::checksum(bytes)} {bytes[0]} {bytes[1]}")
+    let fast = middleware::compress_gzip(App {}, level: 1).serve(http::Request { method: "GET", path: "/", headers: #[("Accept-Encoding", "gzip")] })
+    println(f"level 1 {fast.raw_bytes.len()} {compress::gzip::decode(fast.raw_bytes).unwrap_or(#[]) == compress::gzip::decode(bytes).unwrap_or(#[])}")
+    let refused = spawn(|| {
+        let _chain = middleware::compress_gzip(App {}, level: 10)
+        0
+    })
+    println(f"level 10 {refused.join():?}")
     let back = compress::gzip::decode(bytes).unwrap_or(#[])
     println(f"decoded {back.len()}")
     let plain = chain.serve(http::Request { method: "GET", path: "/" })

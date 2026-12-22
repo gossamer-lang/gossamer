@@ -492,6 +492,42 @@ mod tests {
     }
 
     #[test]
+    fn a_cell_of_values_that_only_free_memory_leaves_its_holder_pinnable() {
+        // A boxed cell over an empty map of counted values, as
+        // `MutexCell::new({})` of a `Map<String, Struct>` builds it.
+        // SAFETY: every value is built here and used while live.
+        let holder_of_cell = |marked: bool| unsafe {
+            let map = crate::c_abi::map::gos_rt_map_new(8, 8);
+            crate::c_abi::map::gos_rt_map_set_blob_values(map);
+            let boxed = gos_rt_vec_new_typed(8, vec_elem_kind::MAP);
+            gos_rt_vec_push_i64(boxed, map as i64);
+            let cell = crate::c_abi::mutex_cell::gos_rt_mutex_cell_box_new(boxed);
+            if marked {
+                crate::c_abi::mutex_cell::gos_rt_mutex_cell_frees_only_memory(cell);
+            }
+            holder(std::ptr::null_mut(), cell.cast())
+        };
+        let mask = gossamer_abi::rc::header::STRONG_COUNT_MASK;
+        let pinned_min = gossamer_abi::rc::header::STRONG_PINNED_MIN;
+        // SAFETY: each holder is live until released here, or pinned for good.
+        unsafe {
+            let unknown = holder_of_cell(false);
+            gos_rt_rc_pin(unknown);
+            assert!(
+                rc_count_word(unknown) & mask < pinned_min,
+                "a cell whose values may need cleanup keeps its holder counted"
+            );
+            gos_rt_rc_release(unknown);
+            let plain = holder_of_cell(true);
+            gos_rt_rc_pin(plain);
+            assert!(
+                rc_count_word(plain) & mask >= pinned_min,
+                "a cell the compiler found frees only memory leaves its holder pinnable"
+            );
+        }
+    }
+
+    #[test]
     fn a_copy_of_a_pinned_vector_is_written_apart_from_it() {
         // SAFETY: every value is built here and used while live.
         unsafe {

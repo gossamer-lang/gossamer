@@ -1415,10 +1415,10 @@ mod tests {
 
 pub use gossamer_runtime::c_abi::http_middleware::{
     Before, RequestParts, ResponseParts, apply, apply_request, apply_with_request,
-    cache_control_immutable_for, cache_control_no_store, cors_config, cors_permissive,
-    handler_failure_response, hsts_safe_default, hsts_strict, middleware_kind as kind,
-    rate_limit_allow, rate_limit_allow_at, rate_limit_config, rate_limit_reset,
-    security_headers_off, security_headers_strict, sequential_request_id,
+    cache_control_immutable_for, cache_control_no_store, check_config, cors_config,
+    cors_permissive, handler_failure_response, hsts_safe_default, hsts_strict,
+    middleware_kind as kind, rate_limit_allow, rate_limit_allow_at, rate_limit_config,
+    rate_limit_reset, security_headers_off, security_headers_strict, sequential_request_id,
 };
 
 #[cfg(test)]

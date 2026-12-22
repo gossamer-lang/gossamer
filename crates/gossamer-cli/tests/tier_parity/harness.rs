@@ -2902,6 +2902,7 @@ const DEDICATED_FEATURE_TESTING_EXAMPLES: &[&str] = &[
     "http_generic_guard.gos",
     "http_security_headers_fill.gos",
     "http_path_params_decoded.gos",
+    "http_path_params_per_request.gos",
     "http_request_cohort_arena.gos",
     "http_bare_aliases.gos",
     "http_client_cookie_jar.gos",

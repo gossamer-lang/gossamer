@@ -300,6 +300,8 @@ pub mod http_bridges;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http_client;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod http_conns;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod http_middleware;
 pub mod http_query;
 #[cfg(not(target_arch = "wasm32"))]
