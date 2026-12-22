@@ -695,10 +695,12 @@ struct Shared {
     /// index's count, so a placement can compare workers without taking the
     /// `workers` lock.
     homed: Box<[Arc<HomedCount>]>,
-    /// Live goroutines the runtime runs on the program's behalf, such as one
-    /// serving an accepted connection. Counted in `live_goroutines` as well;
-    /// process exit does not wait for them.
-    service_goroutines: Arc<AtomicUsize>,
+    /// Live goroutines of [`Service::Background`], counted in
+    /// `live_goroutines` as well.
+    background_goroutines: Arc<AtomicUsize>,
+    /// Live goroutines of [`Service::Connections`], counted in
+    /// `live_goroutines` as well.
+    connection_goroutines: Arc<AtomicUsize>,
     /// Maximum live goroutines this scheduler will admit:
     /// `1_000_000` unless [`MultiScheduler::set_max_goroutines`] lowers it.
     max_live: AtomicUsize,
@@ -826,6 +828,20 @@ impl fmt::Debug for Shared {
     }
 }
 
+/// What a goroutine the runtime runs on the program's behalf is for, which
+/// says when process exit may leave it running.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Service {
+    /// Work with no end of its own. Exit never waits for it. Only the Linux
+    /// server's accept helpers are of this kind.
+    #[cfg(target_os = "linux")]
+    Background,
+    /// Serving accepted connections. Exit leaves it running while one is open;
+    /// with none left it runs no code of the program's and ends by itself, so
+    /// exit waits for that.
+    Connections,
+}
+
 /// Multi-threaded work-stealing scheduler.
 #[derive(Clone)]
 pub struct MultiScheduler {
@@ -865,7 +881,8 @@ impl MultiScheduler {
             homed: (0..Self::worker_count_cap())
                 .map(|_| Arc::new(HomedCount::default()))
                 .collect(),
-            service_goroutines: Arc::new(AtomicUsize::new(0)),
+            background_goroutines: Arc::new(AtomicUsize::new(0)),
+            connection_goroutines: Arc::new(AtomicUsize::new(0)),
             max_live: AtomicUsize::new(default_max_live()),
             stats: AtomicStats::default(),
             park_wait: AtomicParkWaitStats::default(),
@@ -898,23 +915,28 @@ impl MultiScheduler {
     /// exceeded - surface the refusal to user code instead of
     /// silently overcommitting kernel resources.
     pub fn try_spawn<T: SchedTask + 'static>(&self, task: T) -> Option<Gid> {
-        self.try_spawn_as(task, false)
+        self.try_spawn_as(task, None)
     }
 
     /// [`Self::try_spawn`] for a goroutine the runtime runs on the program's
-    /// behalf, which process exit does not wait for.
-    pub fn try_spawn_service<T: SchedTask + 'static>(&self, task: T) -> Option<Gid> {
-        self.try_spawn_as(task, true)
+    /// behalf.
+    pub(crate) fn try_spawn_service<T: SchedTask + 'static>(
+        &self,
+        service: Service,
+        task: T,
+    ) -> Option<Gid> {
+        self.try_spawn_as(task, Some(service))
     }
 
     /// [`Self::try_spawn_service`] on worker `index`, or where a goroutine is
     /// usually placed when no such worker runs.
     pub(crate) fn try_spawn_service_on<T: SchedTask + 'static>(
         &self,
+        service: Service,
         index: usize,
         task: T,
     ) -> Option<Gid> {
-        let admitted = self.admit(task, true, index)?;
+        let admitted = self.admit(task, Some(service), index)?;
         let gid = admitted.gid;
         if let Err(admitted) = self.place_on(index, admitted) {
             self.place(admitted);
@@ -929,7 +951,11 @@ impl MultiScheduler {
     /// different one from call to call, which keeps the counts close without
     /// reading every worker's.
     #[cfg(target_os = "linux")]
-    pub(crate) fn try_spawn_service_near<T: SchedTask + 'static>(&self, task: T) -> Option<Gid> {
+    pub(crate) fn try_spawn_service_near<T: SchedTask + 'static>(
+        &self,
+        service: Service,
+        task: T,
+    ) -> Option<Gid> {
         let live = self.inner.live_workers.load(Ordering::Relaxed);
         let here = current_worker_index().filter(|index| *index < live);
         // While the pool can still grow, the usual placement grows it.
@@ -939,9 +965,9 @@ impl MultiScheduler {
             .filter(|_| settled)
             .and_then(|index| Some((index, self.inner.homed.get(index)?)))
         else {
-            return self.try_spawn_as(task, true);
+            return self.try_spawn_as(task, Some(service));
         };
-        let mut admitted = self.admit(task, true, here)?;
+        let mut admitted = self.admit(task, Some(service), here)?;
         let gid = admitted.gid;
         let peer = spread(gid.as_u32(), live);
         let own_load = homed.load(Ordering::Relaxed);
@@ -982,7 +1008,11 @@ impl MultiScheduler {
         self.inner.live_workers.load(Ordering::Relaxed)
     }
 
-    fn try_spawn_as<T: SchedTask + 'static>(&self, task: T, service: bool) -> Option<Gid> {
+    fn try_spawn_as<T: SchedTask + 'static>(
+        &self,
+        task: T,
+        service: Option<Service>,
+    ) -> Option<Gid> {
         // Without a running worker the goroutine waits in the global queue.
         let index = self.least_loaded().unwrap_or(0);
         let admitted = self.admit(task, service, index)?;
@@ -1026,7 +1056,7 @@ impl MultiScheduler {
     fn admit<T: SchedTask + 'static>(
         &self,
         task: T,
-        service: bool,
+        service: Option<Service>,
         index: usize,
     ) -> Option<GidStamped<T>> {
         let max = self.inner.max_live.load(Ordering::Relaxed);
@@ -1047,9 +1077,14 @@ impl MultiScheduler {
             std::any::type_name::<T>(),
         ));
         self.trace_event("spawn", gid, None);
-        let service = service.then(|| {
-            self.inner.service_goroutines.fetch_add(1, Ordering::AcqRel);
-            Arc::clone(&self.inner.service_goroutines)
+        let service = service.map(|service| {
+            let count = match service {
+                #[cfg(target_os = "linux")]
+                Service::Background => &self.inner.background_goroutines,
+                Service::Connections => &self.inner.connection_goroutines,
+            };
+            count.fetch_add(1, Ordering::AcqRel);
+            Arc::clone(count)
         });
         self.inner
             .stats
@@ -1684,8 +1719,8 @@ impl MultiScheduler {
         }
     }
 
-    /// Blocks until every spawned task other than a service goroutine has
-    /// finished, or `timeout` passes. Returns whether the
+    /// Blocks until every spawned task has finished other than the service
+    /// goroutines that exit leaves running, or `timeout` passes. Returns whether the
     /// pool quiesced. The bound is a liveness guarantee for process
     /// exit: a goroutine blocked forever (say, on a channel nobody
     /// sends to) must not wedge the process. Waits on `idle_cv` - the
@@ -1694,13 +1729,21 @@ impl MultiScheduler {
     /// races `wait_until_idle` documents.
     #[must_use]
     pub fn wait_quiescent(&self, timeout: Duration) -> bool {
+        self.wait_quiescent_with(timeout, crate::sched_global::connections_open)
+    }
+
+    /// [`Self::wait_quiescent`], told whether a connection is open.
+    fn wait_quiescent_with(&self, timeout: Duration, connections_open: impl Fn() -> bool) -> bool {
         let deadline = Instant::now() + timeout;
         let mut g = self.inner.idle_mu.lock();
         let _waiting = IdleWaiter::enter(&self.inner);
         loop {
             // Service first: it is released before the goroutine leaves
             // `live`, so a stale read can only undercount what may be ignored.
-            let service = self.inner.service_goroutines.load(Ordering::Acquire);
+            let mut service = self.inner.background_goroutines.load(Ordering::Acquire);
+            if connections_open() {
+                service += self.inner.connection_goroutines.load(Ordering::Acquire);
+            }
             let stats = self.inner.stats.snapshot();
             if self.live_goroutines() == service && stats.spawned == stats.finished + service as u64
             {
@@ -2740,7 +2783,7 @@ struct GidStamped<T> {
     /// The placement count of the worker this goroutine was placed on,
     /// released when the goroutine is.
     homed: Option<Arc<HomedCount>>,
-    /// The scheduler's service count, when this is a service goroutine.
+    /// The scheduler's count of its kind, when this is a service goroutine.
     service: Option<Arc<AtomicUsize>>,
 }
 
@@ -3025,6 +3068,26 @@ mod tests {
             .map(|slot| slot.homed.load(Ordering::Relaxed))
             .sum();
         assert_eq!(homed, 0, "a finished goroutine releases its placement");
+        sched.shutdown();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // starts worker threads that sigaltstack; Miri has no signals
+    fn exit_waits_for_a_serving_goroutine_only_once_no_connection_is_open() {
+        let sched = MultiScheduler::new(1);
+        sched.start();
+        let release = Arc::new(AtomicBool::new(false));
+        let held = HeldTask {
+            release: Arc::clone(&release),
+        };
+        sched
+            .try_spawn_service(Service::Connections, held)
+            .expect("spawn");
+        assert!(sched.wait_quiescent_with(Duration::ZERO, || true));
+        assert!(!sched.wait_quiescent_with(Duration::ZERO, || false));
+        release.store(true, Ordering::Release);
+        assert!(sched.wait_quiescent_with(Duration::from_secs(10), || false));
+        assert_eq!(sched.live_goroutines(), 0);
         sched.shutdown();
     }
 

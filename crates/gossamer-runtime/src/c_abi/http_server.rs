@@ -182,6 +182,24 @@ impl ConnScratch {
         }
     }
 
+    /// Lets go of what the last request held, keeping buffers of an ordinary
+    /// size. A connection counts as over once it closes, so nothing one of its
+    /// requests held may wait here for the goroutine's next connection.
+    fn release_request(&mut self) {
+        if self.request.shared_elsewhere() {
+            self.upgrade = crate::ws_upgrade::UpgradeSlot::new();
+            self.request.replace(scratch_request(&self.upgrade));
+            return;
+        }
+        let request = &mut *self.request;
+        request.path_text.clear();
+        request.params.clear();
+        request.values.clear();
+        request.context_site = None;
+        request.body.clear();
+        release_idle_buffer(&mut request.body);
+    }
+
     /// Makes `request` ready for the next one on the connection `watch`
     /// watches: the last one's own when no handler kept it, a new one
     /// otherwise. A kept request keeps its upgrade slot, which then reaches
@@ -1782,12 +1800,8 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
     scratch.accum.reset();
     scratch.response_buf.clear();
     release_idle_buffer(&mut scratch.response_buf);
-    // A request a handler kept is that handler's now.
-    if !scratch.request.shared_elsewhere() {
-        scratch.request.body.clear();
-        release_idle_buffer(&mut scratch.request.body);
-    }
     scratch.responses = Some(output.responses);
+    scratch.release_request();
     written.ok()?;
     if matches!(next, Some(ConnNext::Takeover(_))) {
         conn.set_nodelay(true);
@@ -2002,6 +2016,8 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             }
             scratch.request.body.clear();
             scratch.request.body_offset = 0;
+            scratch.request.params.clear();
+            scratch.request.values.clear();
             scratch.request.peer.clear();
             scratch.request.peer.push_str(peer);
             // The request's own context. It is cancelled below when the
@@ -5533,6 +5549,37 @@ mod tests {
         }
         drop(client);
         server.stop();
+    }
+
+    #[test]
+    fn a_finished_connection_leaves_nothing_of_its_request() {
+        let mut scratch = ConnScratch::new();
+        let watch = PeerWatch::begin(None);
+        scratch.renew_request(&watch.0);
+        let pair = || vec![("id".to_string(), "42".to_string())];
+        scratch.request.params = pair();
+        scratch.request.values = pair();
+        scratch.request.body = b"body".to_vec();
+        let kept = scratch.request.as_ptr();
+        // SAFETY: `kept` is the live request the scratch holds a share of.
+        unsafe { crate::c_abi::rc::gos_rt_rc_retain(kept.cast()) };
+        scratch.release_request();
+        // The handler that kept the request still has all of it.
+        assert_ne!(scratch.request.as_ptr(), kept);
+        // SAFETY: the share taken above keeps the request live.
+        let (params, values) = unsafe { (&(*kept).params, &(*kept).values) };
+        assert_eq!((params, values), (&pair(), &pair()));
+        // SAFETY: gives back the share taken above.
+        unsafe { crate::c_abi::rc::gos_rt_rc_release(kept.cast()) };
+
+        scratch.renew_request(&watch.0);
+        scratch.request.params = pair();
+        scratch.request.values = pair();
+        scratch.request.body = b"body".to_vec();
+        scratch.release_request();
+        let request = &scratch.request;
+        assert!(request.params.is_empty() && request.values.is_empty());
+        assert!(request.body.is_empty() && request.context_site.is_none());
     }
 
     #[test]

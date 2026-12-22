@@ -5,6 +5,7 @@
 - A server whose handler holds a `sync::MutexCell` of plain data (numbers, text, collections, and structs and enums of those), such as a cache that starts empty, keeps that handler for the life of the server as it keeps one without a cell, so requests on different cores no longer update reference counts they share.
 - An HTTP connection waiting for its next request holds no goroutine, stack, or read buffer, only its socket and a small record. The connections of one core share a few goroutines, so a request runs on memory the core still has at hand: requests cost much less CPU, and open but quiet connections much less memory.
 - `middleware::compress_gzip(inner, level: 1)` sets how hard responses are compressed, from 0 (stored) to 9 (smallest). The default stays 6. A level outside that range panics when the handler is built.
+- Fixed: in a native build, `r.path_value(name)` in a handler outside the router could answer the parameter of an earlier request on the same connection; a request now reads only its own.
 - Fixed: a request a handler kept after answering it could take over a later request's connection through `websocket::upgrade`. It now reaches only the connection it arrived on.
 - Fixed: a connection that could not be registered with the worker its goroutine moved to waited without a time limit. It is closed.
 - Fixed: building the same program twice with `mold` could give binaries that differed in one section flag. They are now identical.

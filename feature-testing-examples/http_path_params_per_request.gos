@@ -1,0 +1,52 @@
+// The path parameters a router matched belong to that request alone. A later
+// request reads none of them, whether it arrives on the same connection, was
+// sent along with it, or comes from another client on another server. Binds port 0; self-terminating.
+
+use std::{errors, http, http::router, net, runtime}
+
+fn user(r: http::Request) -> Result<http::Response, errors::Error> {
+    Ok(http::Response::text(200, f"user=<{r.path_value("id")}>"))
+}
+
+fn plain(r: http::Request) -> Result<http::Response, errors::Error> {
+    Ok(http::Response::text(200, f"plain=<{r.path_value("id")}>"))
+}
+
+/// Whether the second of two requests sent in one write reads no parameter.
+fn second_reads_none(addr: String) -> Result<bool, errors::Error> {
+    let conn = net::TcpStream::connect(addr)?
+    conn.set_read_timeout_ms(10_000)
+    conn.write_all("GET /users/secret HTTP/1.1\r\nHost: x\r\n\r\nGET /plain HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".as_bytes())?
+    let mut text = ""
+    loop {
+        let bytes = conn.read(4096)?
+        if bytes.len() == 0 { break }
+        text += String::from_utf8(bytes).unwrap_or("")
+    }
+    Ok(text.contains("user=<secret>") && text.contains("plain=<>"))
+}
+
+fn main() -> Result<(), errors::Error> {
+    // One worker answers every connection.
+    runtime::set_max_procs(1)
+    let routed = http::Server::new()
+    routed.listen("127.0.0.1:0")?
+    let direct = http::Server::new()
+    direct.listen("127.0.0.1:0")?
+    cohort {
+        let routes = router::Router::new().get("/users/{id}", user)
+        spawn(|| routed.serve(|r| {
+            if r.path == "/plain" { plain(r) } else { routes.serve(r) }
+        }))
+        spawn(|| direct.serve(plain))
+        for round in 0..3 {
+            let private = http::get(f"http://{routed.addr()}/users/secret-{round}", #[])?
+            let same_server = http::get(f"http://{routed.addr()}/plain", #[])?
+            let other_server = http::get(f"http://{direct.addr()}/", #[])?
+            println(f"{private.body} {same_server.body} {other_server.body}")
+        }
+        println(f"sent together: {second_reads_none(routed.addr())?}")
+        routed.shutdown(1000)
+        direct.shutdown(1000)
+    }
+}

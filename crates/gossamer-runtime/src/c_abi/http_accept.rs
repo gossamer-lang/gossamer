@@ -18,6 +18,7 @@ use super::http_server::{
     register_http_shutdown_wake_addr,
 };
 use crate::accept::{AcceptBackoff, accept_error_is_transient};
+use crate::sched::Service;
 
 /// A connection as the listener answered it, in non-blocking mode.
 pub(crate) struct Accepted {
@@ -217,9 +218,13 @@ impl Listening {
         let started = match self.admission.home {
             ConnHome::Goroutine => start_with((live, accepted), &self.admission.serve, |task| {
                 match placement {
-                    Placement::FewestGoroutines => crate::sched_global::try_spawn_service(task),
+                    Placement::FewestGoroutines => {
+                        crate::sched_global::try_spawn_service(Service::Connections, task)
+                    }
                     #[cfg(target_os = "linux")]
-                    Placement::Here => crate::sched_global::try_spawn_service_near(task),
+                    Placement::Here => {
+                        crate::sched_global::try_spawn_service_near(Service::Connections, task)
+                    }
                 }
                 .is_some()
             }),
@@ -634,7 +639,11 @@ mod help {
             _open: OpenHelper(Arc::clone(&help.open)),
         };
         // A helper that is never started gives its place back as it drops.
-        let _ = crate::sched_global::try_spawn_service_on(index, Box::new(move || helper.run()));
+        let _ = crate::sched_global::try_spawn_service_on(
+            crate::sched::Service::Background,
+            index,
+            Box::new(move || helper.run()),
+        );
     }
 
     /// One worker's accept loop.

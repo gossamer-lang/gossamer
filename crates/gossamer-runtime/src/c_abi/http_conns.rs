@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use super::http_accept::LiveConn;
 use super::http_server::ConnScratch;
 use crate::platform::Instant;
-use crate::sched::{Gid, ParkReason};
+use crate::sched::{Gid, ParkReason, Service};
 
 /// How a goroutine's part in serving a connection ended.
 pub(crate) enum Served {
@@ -61,6 +61,9 @@ impl ServerKit {
 /// An open connection's place among its server's and its worker's.
 pub(crate) struct Seat {
     desk: Option<&'static Desk>,
+    // Dropped before `_live`: once a server counts no connection, neither does
+    // the program's exit.
+    _open: crate::sched_global::OpenConnection,
     _live: LiveConn,
     /// A handler can reach a channel for as long as the connection is open,
     /// whether or not a goroutine serves it now.
@@ -71,6 +74,7 @@ impl Seat {
     pub(crate) fn new(live: LiveConn) -> Self {
         Self {
             desk: None,
+            _open: crate::sched_global::OpenConnection::enter(),
             _live: live,
             _actor: crate::sched_global::ExternalActor::enter(),
         }
@@ -183,8 +187,10 @@ impl Desk {
             self.serve(ServerKit::default());
         });
         let started = match self.index {
-            Some(index) => crate::sched_global::try_spawn_service_on(index, serve),
-            None => crate::sched_global::try_spawn_service(serve),
+            Some(index) => {
+                crate::sched_global::try_spawn_service_on(Service::Connections, index, serve)
+            }
+            None => crate::sched_global::try_spawn_service(Service::Connections, serve),
         };
         if started.is_some() {
             return;
@@ -341,7 +347,10 @@ fn carry_on(mut seat: Seat, mut served: Served, kit: &mut ServerKit) {
                 let moved = super::http_accept::hand_over(
                     Open { conn, seat },
                     |Open { conn, seat }| serve_new(seat, |kit| conn.serve(kit)),
-                    |task| crate::sched_global::try_spawn_service_on(to, task).is_some(),
+                    |task| {
+                        crate::sched_global::try_spawn_service_on(Service::Connections, to, task)
+                            .is_some()
+                    },
                 );
                 match moved {
                     Ok(()) => return,
