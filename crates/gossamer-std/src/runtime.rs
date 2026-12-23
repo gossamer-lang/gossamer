@@ -268,10 +268,12 @@ mod tests {
     #[test]
     fn set_max_procs_round_trips() {
         let _guard = MAX_PROCS_LOCK.lock();
-        let prev = set_max_procs(42);
-        assert_eq!(max_procs(), 42);
+        // Within the four workers a CPU the scheduler allows, on any machine.
+        let asked = num_cpus() + 1;
+        let prev = set_max_procs(asked);
+        assert_eq!(max_procs(), asked);
         let restored = set_max_procs(prev);
-        assert_eq!(restored, 42);
+        assert_eq!(restored, asked);
     }
 
     #[test]

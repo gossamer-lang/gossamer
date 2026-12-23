@@ -12,7 +12,9 @@ build = "build.rs"
 
 # The C sources under `src/c` are mimalloc v3.4.5, MIT-licensed
 # (`src/c/LICENSE`), with one upstream change from v3.6.1 applied: 66383f06,
-# which counts Linux NUMA nodes from the nodes present.
+# which counts Linux NUMA nodes from the nodes present, and one change of our
+# own: `_mi_process_is_ending`, which skips the cleanup at the end of a Windows
+# process that could wait for a thread the system has already ended.
 # The runtime names this crate `libmimalloc_sys`.
 [lib]
 name = "libmimalloc_sys"

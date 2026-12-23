@@ -849,6 +849,8 @@ static void NTAPI mi_win_main(PVOID module, DWORD reason, LPVOID reserved) {
       mi_win_main(module, reason, reserved);
     }
     else if (reason == DLL_PROCESS_DETACH) {
+      // `reserved` is NULL when a DLL is unloaded, and set when the process ends.
+      _mi_process_is_ending = (reserved != NULL);
       // mi_debug_out(mi_module_is_dll(module) ? "tls dll process detach\n" : "tls exe process detach\n");
       if (!mi_module_is_dll(module)) {
         // in an exe, tls process detach is called after atexit (mi_crt_done)
