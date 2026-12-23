@@ -17,8 +17,9 @@
 //! connection between requests rests in its `PollDesc` itself, with no
 //! goroutine waiting ([`RestingPlace`]).
 //!
-//! I/O deadlines are swept on a short fixed cadence: a deadline bounds a
-//! stalled peer, where seconds matter and a few milliseconds of slack do not.
+//! I/O deadlines are swept together, once the earliest has passed: a deadline
+//! bounds a stalled peer, where seconds matter and a few milliseconds of slack
+//! do not.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -42,7 +43,7 @@ const RESTING: u64 = 2;
 /// A waiting goroutine is stored as its gid plus this offset.
 const WAITER: u64 = 3;
 
-/// How often I/O deadlines are checked.
+/// The shortest time between two checks of the I/O deadlines.
 const SWEEP: Duration = Duration::from_millis(10);
 
 /// Token reserved for a poller's own waker.
@@ -129,7 +130,8 @@ pub(crate) struct Poller {
     /// clear. A wait sets it and the sweep clears it, never counting, so the
     /// waits of every core never write one line between them.
     deadlines_armed: AtomicBool,
-    /// When the next deadline sweep is due, in nanoseconds past [`epoch`].
+    /// When the next deadline sweep is due, in nanoseconds past [`epoch`]: no
+    /// later than the earliest deadline, or `u64::MAX` when none is known.
     next_sweep: AtomicU64,
     /// The worker index this poller belongs to, or `None` for the one the
     /// threads outside the scheduler share.
@@ -236,10 +238,6 @@ fn nanos_at(at: Instant) -> u64 {
         .max(1)
 }
 
-fn now_nanos() -> u64 {
-    nanos_at(Instant::now())
-}
-
 impl Poller {
     fn new(index: Option<usize>) -> io::Result<Self> {
         let poll = mio::Poll::new()?;
@@ -257,7 +255,7 @@ impl Poller {
             timers: Mutex::new(Timers::default()),
             sleeping_until: AtomicU64::new(0),
             deadlines_armed: AtomicBool::new(false),
-            next_sweep: AtomicU64::new(0),
+            next_sweep: AtomicU64::new(u64::MAX),
             index,
             desk: Desk::new(index),
         })
@@ -290,29 +288,34 @@ impl Poller {
             || self.descs.lock().entries.iter().any(Option::is_some)
     }
 
-    /// Takes one pass: fires due timers and deadlines, then waits for socket
-    /// readiness up to `max_wait` (`None` for as long as nothing is due),
-    /// pushing the gids that became runnable onto `woken`. The caller passes
-    /// them to [`Poller::deliver`].
+    /// Takes one pass: fires the timers and deadlines due at `now`, the
+    /// current time, then waits for socket readiness up to `max_wait` (`None`
+    /// for as long as nothing is due), pushing the gids that became runnable
+    /// onto `woken`. The caller passes them to [`Poller::deliver`].
     ///
-    /// Answers `false`, having done nothing, while another thread holds the
-    /// pass.
-    pub(crate) fn turn(&self, max_wait: Option<Duration>, woken: &mut Vec<u32>) -> bool {
-        let Some(mut driver) = self.driver.try_lock() else {
-            return false;
-        };
-        let now = now_nanos();
+    /// Answers when the pass ended, or `None`, having done nothing, while
+    /// another thread holds the pass.
+    pub(crate) fn turn(
+        &self,
+        now: Instant,
+        max_wait: Option<Duration>,
+        woken: &mut Vec<u32>,
+    ) -> Option<Instant> {
+        let mut driver = self.driver.try_lock()?;
+        let now = nanos_at(now);
         self.fire_due(now, woken);
         let nothing_due = woken.is_empty() && self.desk.waiting() == 0;
         let timeout = if nothing_due && max_wait != Some(Duration::ZERO) {
             let wake_at = self.next_due();
             self.sleeping_until.store(wake_at, Ordering::Release);
-            // A timer added between reading the heap and publishing the store
-            // above saw no sleeping pass and did not wake this one; look once
-            // more now that it is published.
+            // A timer or a deadline added between reading them and publishing
+            // the store above saw no sleeping pass and did not wake this one;
+            // look once more now that it is published. The fence pairs with
+            // the one in `sweep_by`.
+            std::sync::atomic::fence(Ordering::SeqCst);
             let wake_at = wake_at.min(self.next_due());
-            let until_due = (wake_at != u64::MAX)
-                .then(|| Duration::from_nanos(wake_at.saturating_sub(now_nanos())));
+            let until_due =
+                (wake_at != u64::MAX).then(|| Duration::from_nanos(wake_at.saturating_sub(now)));
             match (max_wait, until_due) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -344,8 +347,9 @@ impl Poller {
             }
         }
         drop(driver);
-        self.fire_due(now_nanos(), woken);
-        true
+        let ended = Instant::now();
+        self.fire_due(nanos_at(ended), woken);
+        Some(ended)
     }
 
     /// The earliest moment a timer or a deadline sweep is due.
@@ -382,14 +386,13 @@ impl Poller {
         {
             return;
         }
-        self.next_sweep
-            .store(now + SWEEP.as_nanos() as u64, Ordering::Release);
+        self.next_sweep.store(u64::MAX, Ordering::Release);
         // Cleared before the scan, with a fence that pairs with the one in
         // `arm_deadline`: a deadline set after this scan reads it finds the
         // flag clear and sets it again.
         self.deadlines_armed.store(false, Ordering::Relaxed);
         std::sync::atomic::fence(Ordering::SeqCst);
-        let mut pending = false;
+        let mut earliest = u64::MAX;
         let descs = self.descs.lock();
         for desc in descs.entries.iter().flatten() {
             for (slot, deadline) in [
@@ -413,11 +416,13 @@ impl Poller {
                         push_waiter(waiter, woken);
                     }
                 } else {
-                    pending = true;
+                    earliest = earliest.min(at);
                 }
             }
         }
-        if pending {
+        if earliest != u64::MAX {
+            let next = earliest.max(now + SWEEP.as_nanos() as u64);
+            self.next_sweep.fetch_min(next, Ordering::AcqRel);
             self.deadlines_armed.store(true, Ordering::Release);
         }
     }
@@ -453,15 +458,33 @@ impl Poller {
         }
     }
 
-    /// Makes sure a sweep runs for the deadline the caller just stored.
-    fn arm_deadline(&self) {
+    /// Makes sure a sweep runs once the deadline `at`, which the caller just
+    /// stored, has passed.
+    fn arm_deadline(&self, at: u64) {
         // Pairs with the fence in `fire_due`: either the sweep clearing the
         // flag reads the deadline just stored, or this reads the flag clear.
         std::sync::atomic::fence(Ordering::SeqCst);
-        if !self.deadlines_armed.load(Ordering::Relaxed) {
-            self.next_sweep
-                .store(now_nanos() + SWEEP.as_nanos() as u64, Ordering::Release);
-            self.deadlines_armed.store(true, Ordering::Release);
+        // Most deadlines are a fixed time away, so they come after the
+        // earliest and nothing is written.
+        if !self.deadlines_armed.load(Ordering::Relaxed)
+            || at < self.next_sweep.load(Ordering::Relaxed)
+        {
+            self.sweep_by(at);
+        }
+    }
+
+    /// Moves the next sweep up to `at`, ending a blocked pass that would sleep
+    /// past it.
+    #[cold]
+    fn sweep_by(&self, at: u64) {
+        self.next_sweep.fetch_min(at, Ordering::AcqRel);
+        self.deadlines_armed.store(true, Ordering::Release);
+        // Pairs with the fence in `turn`: either the pass about to block reads
+        // the sweep just set, or this reads that it blocks.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let sleeping_until = self.sleeping_until.load(Ordering::Acquire);
+        if sleeping_until != 0 && at < sleeping_until {
+            self.wake();
         }
     }
 }
@@ -515,7 +538,7 @@ fn thread_poller() -> io::Result<&'static Poller> {
             .spawn(move || {
                 let mut woken = Vec::with_capacity(64);
                 loop {
-                    poller.turn(None, &mut woken);
+                    poller.turn(Instant::now(), None, &mut woken);
                     poller.deliver(&mut woken);
                 }
             })
@@ -662,8 +685,9 @@ impl Registration {
             if crate::platform::is_past(at) {
                 return false;
             }
-            deadline_slot.store(nanos_at(at), Ordering::Release);
-            self.poller.arm_deadline();
+            let at = nanos_at(at);
+            deadline_slot.store(at, Ordering::Release);
+            self.poller.arm_deadline(at);
         }
         park_waiter(self.poller, ParkReason::Io, |parker| {
             let me = u64::from(parker.gid.as_u32()) + WAITER;
@@ -723,8 +747,9 @@ impl RestingPlace {
         // takes the connection.
         *desc.resting.lock() = Some(open);
         if let Some(at) = deadline {
-            desc.read_deadline.store(nanos_at(at), Ordering::Release);
-            self.poller.arm_deadline();
+            let at = nanos_at(at);
+            desc.read_deadline.store(at, Ordering::Release);
+            self.poller.arm_deadline(at);
         }
         if desc
             .read

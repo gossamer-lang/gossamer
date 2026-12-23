@@ -847,6 +847,7 @@ pub(crate) fn close_regions_above(depth: usize) {
 /// Public: is an arena region active on this thread? Used by the Vec/String
 /// allocators to route their backing storage through the region so it is
 /// freed wholesale at pop (and so their `free` becomes a no-op).
+#[inline]
 #[must_use]
 pub fn region_is_active() -> bool {
     region_active()
@@ -855,6 +856,7 @@ pub fn region_is_active() -> bool {
 /// Public: bump `n` zeroed, `RC_ALIGN`-aligned bytes from the active region,
 /// or null if no region is active. The bytes are freed wholesale at
 /// `arena_pop` - callers must NOT individually free them.
+#[inline]
 #[must_use]
 pub fn region_alloc_bytes(n: usize) -> *mut u8 {
     if n == 0 || !region_active() {

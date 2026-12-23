@@ -4546,22 +4546,14 @@ pub unsafe extern "C" fn gos_rt_vec_free(v: *mut GosVec) {
             return;
         };
         if crate::c_abi::vec::rc_trace_enabled() {
-            eprintln!("VFREE   v={v:p} old_rc={old_rc}");
+            crate::c_abi::vec::trace_count("VFREE  ", v, Some(old_rc));
         }
         // A count that was already zero means this reference was handed back
         // twice. Reclaiming again would return the block to the allocator a
-        // second time, so the release stops here; `GOS_RC_DEBUG` names the
-        // site so the ownership lowering that produced it can be found.
+        // second time, so the release stops here.
         if old_rc == 0 {
-            // A header `GOS_RC_CHECK` kept after its last release reads zero.
             // SAFETY: as above.
-            crate::c_abi::vec::check_vec_live(unsafe { &*v }, "released");
-            if std::env::var_os("GOS_RC_DEBUG").is_some() {
-                eprintln!(
-                    "gos_rt_vec_free: released a Vec whose count was already zero ({v:p})\n{}",
-                    std::backtrace::Backtrace::force_capture()
-                );
-            }
+            report_released_twice(unsafe { &*v });
             return;
         }
         if old_rc > 1 {
@@ -4571,6 +4563,24 @@ pub unsafe extern "C" fn gos_rt_vec_free(v: *mut GosVec) {
         // SAFETY: this release took the header's last share.
         unsafe { reclaim_vec(v) };
     });
+}
+
+/// Reports a release of `v` its count no longer covers, where `GOS_RC_CHECK`
+/// or `GOS_RC_DEBUG` asks for it. The latter names the site, so the ownership
+/// lowering that produced the release can be found.
+// Out of line so that a release, which almost never comes here, keeps no
+// stack space for it.
+#[cold]
+#[inline(never)]
+fn report_released_twice(v: &GosVec) {
+    // A header `GOS_RC_CHECK` kept after its last release reads zero.
+    crate::c_abi::vec::check_vec_live(v, "released");
+    if std::env::var_os("GOS_RC_DEBUG").is_some() {
+        eprintln!(
+            "gos_rt_vec_free: released a Vec whose count was already zero ({v:p})\n{}",
+            std::backtrace::Backtrace::force_capture()
+        );
+    }
 }
 
 /// Frees `v`, a vector whose last share was just released: its elements,

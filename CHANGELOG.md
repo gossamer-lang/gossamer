@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.94.3 - Less work and memory for each request
+
+- A request whose handler waits, in a sleep or on another goroutine, holds about half the stack memory it did, so a server with many waiting requests uses much less memory.
+- Fixed: a server that stayed behind on its connections kept starting goroutines to serve them. They took memory, and requests waited in line behind them. A worker now calls another goroutine only when none is due to look at its connections.
+- Fixed: when a client sent several requests at once and one of their handlers waited, its response could arrive up to 40 ms late. HTTP connections now send small writes without waiting for the client to acknowledge the one before.
+- An idle worker's serving goroutine waits for connections itself instead of being put to sleep and woken for each one, and a request's head is read in one pass into one buffer, so each request costs less CPU.
+- `json::encode` and typed JSON responses write numbers and text faster.
+- Fixed: `self` in a `use` list, as in `use std::sync::{self, channel}`, was accepted but did not bring the module into scope.
+
 ## 0.94.2 - HTTP servers on many cores
 
 - An `http::Server` with many workers no longer has them all wait for each other to accept connections: every worker accepts, a few at a time. Many short connections cost much less CPU on a machine with many cores, and a busy server keeps taking new connections instead of letting its queue overflow, which left clients waiting for the system to retry (Linux).

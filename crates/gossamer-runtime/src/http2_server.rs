@@ -269,7 +269,7 @@ async fn serve_one_stream(
     let gos_req = crate::c_abi::http_client::HeldRequest::new(GosHttpRequest::for_h2(
         method,
         path_and_query,
-        headers,
+        &headers,
         body,
     ));
 

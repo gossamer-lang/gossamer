@@ -319,6 +319,10 @@ struct WorkerSlot {
     /// `true` while the parked worker waits in its poller rather than on
     /// `cv`, so a wake reaches it through the poller's waker.
     polling: AtomicBool,
+    /// `true` while a goroutine of this worker waits in the poller in the
+    /// worker's place ([`wait_for_worker`]), so the pool is not idle though
+    /// every worker is parked.
+    hosting: AtomicBool,
     /// Goroutines placed on this worker that have not finished. A goroutine
     /// runs on the worker it was placed on for its whole life, so this is the
     /// load a new placement weighs.
@@ -519,6 +523,78 @@ impl Crowding {
 #[inline(never)]
 pub(crate) fn take_idle_peer() -> Option<usize> {
     CROWDING.with_borrow_mut(|crowding| crowding.takers.pop())
+}
+
+/// The worker running on a thread, for a goroutine that waits in its place.
+struct Host {
+    slot: Arc<WorkerSlot>,
+    shared: Arc<Shared>,
+    deque: std::rc::Rc<Deque<SendTask>>,
+}
+
+thread_local! {
+    static HOST: std::cell::RefCell<Option<Host>> = const { std::cell::RefCell::new(None) };
+}
+
+/// How a [`wait_for_worker`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostedWait {
+    /// The worker has something else to do, so the goroutine must park.
+    Busy,
+    /// The pass ended, and found no goroutine ready.
+    Passed,
+    /// The pass ended and goroutines it found ready are queued. The caller
+    /// yields, which puts it behind them.
+    GiveWay,
+}
+
+/// Waits in `poller`, the calling goroutine's worker's own, for as long as the
+/// worker would park there. With nothing else for the worker to run, the
+/// goroutine then goes on without being suspended and woken in between.
+// Must not be inlined: a goroutine calls it, and the thread-locals it reads
+// are those of the thread running it now.
+#[inline(never)]
+pub(crate) fn wait_for_worker(poller: &'static crate::netpoll::Poller) -> HostedWait {
+    HOST.with_borrow(|host| {
+        let Some(Host {
+            slot,
+            shared,
+            deque,
+        }) = host
+        else {
+            return HostedWait::Busy;
+        };
+        // A wake from another thread is waited for briefly before the worker
+        // sleeps, which only the worker does.
+        if !deque.is_empty() || shared.awaits_wake_from_elsewhere(slot.index) {
+            return HostedWait::Busy;
+        }
+        let mut woken = WOKEN.take();
+        CROWDING.with_borrow_mut(Crowding::note_idle);
+        let now = Instant::now();
+        let deferred = crate::mark_thread_idle_at(now);
+        slot.hosting.store(true, Ordering::SeqCst);
+        let park = pass_while_parked(slot, shared, poller, (now, deferred), true, &mut woken);
+        slot.hosting.store(false, Ordering::SeqCst);
+        let Park::Waited(ended) = park else {
+            // Nothing polled, so nothing woke.
+            WOKEN.set(woken);
+            return HostedWait::Busy;
+        };
+        slot.last_yield_micros
+            .store(micros_since_start(ended), Ordering::Release);
+        shared.note_running_again();
+        for gid in woken.drain(..) {
+            crate::sched_global::unpark(Gid(gid));
+        }
+        WOKEN.set(woken);
+        if local_woken_pending() {
+            queue_local_woken(deque);
+            HostedWait::GiveWay
+        } else {
+            HostedWait::Passed
+        }
+    })
 }
 
 /// Moves the goroutines woken on this worker's thread onto its queue.
@@ -1623,6 +1699,7 @@ impl MultiScheduler {
             parked: AtomicBool::new(false),
             spinning: AtomicBool::new(false),
             polling: AtomicBool::new(false),
+            hosting: AtomicBool::new(false),
             homed: self.inner.homed.get(index).cloned().unwrap_or_default(),
             cv: Condvar::new(),
             cv_mu: Mutex::new(()),
@@ -1651,6 +1728,7 @@ impl MultiScheduler {
                         parked: AtomicBool::new(false),
                         spinning: AtomicBool::new(false),
                         polling: AtomicBool::new(false),
+                        hosting: AtomicBool::new(false),
                         homed: Arc::new(HomedCount::default()),
                         cv: Condvar::new(),
                         cv_mu: Mutex::new(()),
@@ -1761,9 +1839,9 @@ impl MultiScheduler {
                 .all(|s| s.parked.load(Ordering::Acquire) || s.retired.load(Ordering::Acquire));
         // A worker publishes `parked` before it looks in its inbox, so a task
         // pushed there just before the park is still queued work.
-        let no_local_work = workers
-            .iter()
-            .all(|s| s.stealer.is_empty() && s.inbox.is_empty());
+        let no_local_work = workers.iter().all(|s| {
+            s.stealer.is_empty() && s.inbox.is_empty() && !s.hosting.load(Ordering::SeqCst)
+        });
         drop(workers);
         injector_empty && parked_empty && all_parked && no_local_work
     }
@@ -1776,6 +1854,7 @@ struct WorkerExitGuard;
 impl Drop for WorkerExitGuard {
     fn drop(&mut self) {
         ON_WORKER.with(|on| on.set(false));
+        let _ = HOST.try_with(|host| host.borrow_mut().take());
         let _ = LOCAL_WOKEN.try_with(|local| local.borrow_mut().index = None);
     }
 }
@@ -1793,6 +1872,14 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
     LOCAL_WOKEN.with_borrow_mut(|local| {
         local.index = Some(index);
         local.scheduler = Arc::as_ptr(&shared);
+    });
+    let deque = std::rc::Rc::new(deque);
+    HOST.with_borrow_mut(|host| {
+        *host = Some(Host {
+            slot: Arc::clone(&slot),
+            shared: Arc::clone(&shared),
+            deque: std::rc::Rc::clone(&deque),
+        });
     });
     let _exit_guard = WorkerExitGuard;
     ON_WORKER.with(|on| on.set(true));
@@ -1896,27 +1983,21 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
             // The Condvar is signalled inside park_worker after the
             // parked flag is set so the snapshot sees a consistent
             // view.
-            let _ = park_worker(&slot, &shared, retire_wait(&slot, &shared, since));
+            let park = park_worker(&slot, &shared, retire_wait(&slot, &shared, since));
             // The watchdog measures a goroutine's run from here, not from
             // the step this worker took before it went idle.
-            slot.last_yield_micros
-                .store(now_micros_since_start(), Ordering::Release);
+            let resumed = match park {
+                Park::Waited(ended) => micros_since_start(ended),
+                Park::Skipped => now_micros_since_start(),
+            };
+            slot.last_yield_micros.store(resumed, Ordering::Release);
             continue;
         };
         if idle_since.take().is_some() {
             // A park that timed out for a collect or a retirement check finds
             // nothing to run, so only a worker that has a goroutine again
             // gives the watchdog a run to time.
-            if crate::preempt::cpu_time_slices() {
-                // Pairs with the fence the watchdog takes after publishing an
-                // unbounded rest and before it reads the workers.
-                std::sync::atomic::fence(Ordering::SeqCst);
-                if shared.bell.unbounded.load(Ordering::SeqCst) {
-                    shared.resume_watchdog();
-                }
-            } else {
-                shared.resume_watchdog();
-            }
+            shared.note_running_again();
         }
         let step = task.step();
         shared.stats.shard().steps.fetch_add(1, Ordering::Relaxed);
@@ -1924,7 +2005,7 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
         if steps_since_poll >= POLL_EVERY_STEPS {
             steps_since_poll = 0;
             if let Some(poller) = crate::netpoll::worker_poller(index) {
-                poller.turn(Some(Duration::ZERO), &mut polled);
+                poller.turn(Instant::now(), Some(Duration::ZERO), &mut polled);
                 let ready = polled.len() + poller.desk().waiting();
                 CROWDING.with_borrow_mut(|crowding| crowding.note_poll(ready, &shared));
                 poller.deliver(&mut polled);
@@ -2131,6 +2212,20 @@ impl Shared {
         self.bell.ring();
     }
 
+    /// Tells the watchdog that a worker runs a goroutine again after a park.
+    fn note_running_again(&self) {
+        if crate::preempt::cpu_time_slices() {
+            // Pairs with the fence the watchdog takes after publishing an
+            // unbounded rest and before it reads the workers.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if self.bell.unbounded.load(Ordering::SeqCst) {
+                self.resume_watchdog();
+            }
+        } else {
+            self.resume_watchdog();
+        }
+    }
+
     /// Ends the watchdog's pause between passes once `stopping` is set, so
     /// shutdown joins it without waiting out the interval. Signalled under
     /// the bell's lock, which the pause holds while it reads `stopping`.
@@ -2302,7 +2397,7 @@ fn drive_vacant_pollers(shared: &Arc<Shared>) {
             .get(index)
             .is_none_or(|slot| slot.retired.load(Ordering::Acquire));
         if vacant {
-            poller.turn(Some(Duration::ZERO), &mut woken);
+            poller.turn(Instant::now(), Some(Duration::ZERO), &mut woken);
             poller.deliver(&mut woken);
         }
     }
@@ -2581,12 +2676,18 @@ fn park_worker(slot: &Arc<WorkerSlot>, shared: &Arc<Shared>, retire_in: Option<D
     // A collect the allocator's window deferred bounds the park, so it runs
     // when the window closes, and so does the moment this worker may retire;
     // with neither the park waits for a wake.
-    let deferred = match (crate::mark_thread_idle(), retire_in) {
+    let now = Instant::now();
+    let deferred = match (crate::mark_thread_idle_at(now), retire_in) {
         (Some(collect), Some(retire)) => Some(collect.min(retire)),
         (collect, retire) => collect.or(retire),
     };
     if let Some(poller) = crate::netpoll::worker_poller(slot.index) {
-        return park_worker_in_poller(slot, shared, poller, deferred, retire_in);
+        let mut woken = WOKEN.take();
+        let unbounded = retire_in.is_none();
+        let park = pass_while_parked(slot, shared, poller, (now, deferred), unbounded, &mut woken);
+        poller.deliver(&mut woken);
+        WOKEN.set(woken);
+        return park;
     }
     slot.parked.store(true, Ordering::SeqCst);
     std::sync::atomic::fence(Ordering::SeqCst);
@@ -2611,7 +2712,7 @@ fn park_worker(slot: &Arc<WorkerSlot>, shared: &Arc<Shared>, retire_in: Option<D
         None => slot.cv.wait(&mut g),
     }
     slot.parked.store(false, Ordering::SeqCst);
-    Park::Waited
+    Park::Waited(Instant::now())
 }
 
 /// Whether `slot` may retire once idle: it is the top live worker, not the
@@ -2683,50 +2784,49 @@ fn has_work_or_exit(slot: &WorkerSlot, shared: &Shared, unbounded: bool) -> bool
 enum Park {
     /// Work was already queued, so the worker did not wait.
     Skipped,
-    /// The worker waited for a wake or its timeout.
-    Waited,
+    /// The worker waited for a wake or its timeout, until the moment given.
+    Waited(Instant),
 }
 
 /// Parks a worker whose goroutines wait on sockets or timers in its own
 /// poller, so the readiness that ends the wait makes them runnable on this
-/// thread with no other thread in between.
-fn park_worker_in_poller(
-    slot: &Arc<WorkerSlot>,
-    shared: &Arc<Shared>,
-    poller: &'static crate::netpoll::Poller,
-    deferred: Option<Duration>,
-    retire_in: Option<Duration>,
+/// thread with no other thread in between. The caller delivers `woken`.
+///
+/// The wait starts at `now` and lasts `limit` at most; `unbounded` is whether
+/// no retirement check bounds it.
+fn pass_while_parked(
+    slot: &WorkerSlot,
+    shared: &Shared,
+    poller: &crate::netpoll::Poller,
+    (now, limit): (Instant, Option<Duration>),
+    unbounded: bool,
+    woken: &mut Vec<u32>,
 ) -> Park {
     slot.polling.store(true, Ordering::SeqCst);
     slot.parked.store(true, Ordering::SeqCst);
     std::sync::atomic::fence(Ordering::SeqCst);
-    {
-        shared.notify_idle();
-    }
+    shared.notify_idle();
     // A waker clears `parked` and then signals the poller. Work queued before
     // `parked` was published is found here; work queued after it comes with a
     // signal that ends the pass below.
-    if slot.parked.load(Ordering::SeqCst) && !has_work_or_exit(slot, shared, retire_in.is_none()) {
-        let mut woken = WOKEN.take();
+    let mut park = Park::Skipped;
+    if slot.parked.load(Ordering::SeqCst) && !has_work_or_exit(slot, shared, unbounded) {
         // The pass sleeps until its next timer is due, or a deferred collect
         // when one comes first. A pass another thread holds is waited out on
         // the condition variable instead.
-        if !poller.turn(deferred, &mut woken) {
+        let ended = poller.turn(now, limit, woken).unwrap_or_else(|| {
             let mut g = slot.cv_mu.lock();
             slot.polling.store(false, Ordering::SeqCst);
             if slot.parked.load(Ordering::SeqCst) {
                 let _ = slot.cv.wait_for(&mut g, Duration::from_millis(1));
             }
-        }
-        slot.parked.store(false, Ordering::SeqCst);
-        slot.polling.store(false, Ordering::SeqCst);
-        poller.deliver(&mut woken);
-        WOKEN.set(woken);
-        return Park::Waited;
+            Instant::now()
+        });
+        park = Park::Waited(ended);
     }
     slot.parked.store(false, Ordering::SeqCst);
     slot.polling.store(false, Ordering::SeqCst);
-    Park::Skipped
+    park
 }
 
 thread_local! {
@@ -2943,6 +3043,7 @@ mod tests {
             parked: AtomicBool::new(false),
             spinning: AtomicBool::new(false),
             polling: AtomicBool::new(false),
+            hosting: AtomicBool::new(false),
             homed: Arc::new(HomedCount::default()),
             cv: Condvar::new(),
             cv_mu: Mutex::new(()),

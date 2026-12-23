@@ -154,7 +154,7 @@ pub struct GosHttpRequest {
     pub url: String,
     /// `url`'s path as a Gossamer string, once read.
     pub path_text: PathText,
-    pub headers: Vec<(String, String)>,
+    pub headers: super::http_headers::HeaderBag,
     pub body: Vec<u8>,
     /// Offset of the body region within `body`. The h1 server path
     /// (`parse_request_into_pooled`) stores the body bytes alone at
@@ -244,17 +244,15 @@ impl GosHttpRequest {
     pub fn for_h2(
         method: String,
         path_and_query: String,
-        mut headers: Vec<(String, String)>,
+        headers: &[(String, String)],
         body: Vec<u8>,
     ) -> Self {
-        // h2 names are already lowercase; sort + dedupe so the
-        // header bag matches the interp `Headers` map view.
-        super::http_server::normalize_header_bag(&mut headers);
         Self {
             method,
             url: path_and_query,
             path_text: PathText::default(),
-            headers,
+            // h2 names are already lowercase.
+            headers: super::http_headers::HeaderBag::from_arrived(headers),
             body,
             body_offset: 0,
             params: Vec::new(),
@@ -370,7 +368,7 @@ pub(crate) fn empty_request() -> GosHttpRequest {
         method: String::new(),
         url: String::new(),
         path_text: PathText::default(),
-        headers: Vec::new(),
+        headers: super::http_headers::HeaderBag::default(),
         body: Vec::new(),
         body_offset: 0,
         params: Vec::new(),
@@ -705,7 +703,7 @@ pub unsafe extern "C" fn gos_rt_http_request_new(
             url,
             path_text: PathText::default(),
             // SAFETY: `headers` is null or a live `Vec<(String, String)>` (C-ABI contract).
-            headers: unsafe { string_pairs(headers) },
+            headers: unsafe { string_pairs(headers) }.as_slice().into(),
             body,
             body_offset: 0,
             params: Vec::new(),
@@ -844,7 +842,7 @@ pub unsafe extern "C" fn gos_rt_http_request_header(
         // SAFETY: `req` is a handle from compiled code, checked non-null above and live for the whole call.
         let copy = unsafe { request_copy_handle(req) };
         // SAFETY: `copy` is the live request just allocated.
-        unsafe { (*copy).headers.push((n, v)) };
+        unsafe { (*copy).headers.push(&n, &v) };
         copy
     })
 }
@@ -875,8 +873,7 @@ pub unsafe extern "C" fn gos_rt_http_request_set_header(
         };
         // SAFETY: `req` is a handle from compiled code, checked non-null above and live for the whole call.
         let req = unsafe { &mut *req };
-        req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&n));
-        req.headers.push((n, v));
+        req.headers.set(&n, &v);
     });
 }
 
@@ -893,12 +890,7 @@ pub unsafe extern "C" fn gos_rt_http_request_get_header(
         let wanted = unsafe { crate::c_abi::gos_str_arg_bytes(name) };
         // SAFETY: `req` is a handle from compiled code, checked non-null above and live for the whole call.
         let req = unsafe { &*req };
-        let found = req
-            .headers
-            .iter()
-            .find(|(k, _)| k.as_bytes().eq_ignore_ascii_case(wanted))
-            .map_or(b"".as_slice(), |(_, v)| v.as_bytes());
-        alloc_cstring(found)
+        alloc_cstring(req.headers.get(wanted).unwrap_or_default().as_bytes())
     })
 }
 
@@ -950,7 +942,7 @@ pub unsafe extern "C" fn gos_rt_http_request_send(req: *mut GosHttpRequest) -> i
             &request.method,
             &request.url,
             request_body_slice(request).to_vec(),
-            &request.headers,
+            &request.headers.to_pairs(),
             &agent,
         )
     })
@@ -1509,7 +1501,7 @@ unsafe fn set_request_field(request: &mut GosHttpRequest, field: i64, value: i64
             let query = super::http_query::encode_query_pairs(&pairs());
             request.url = join_request_url(&path, &query);
         }
-        4 => request.headers = pairs(),
+        4 => request.headers = pairs().as_slice().into(),
         5 => {
             request.body = text().into_bytes();
             request.body_offset = 0;
@@ -1738,13 +1730,11 @@ pub unsafe extern "C" fn gos_rt_http_request_headers(
     req: *const GosHttpRequest,
 ) -> *mut crate::c_abi::vec::GosVec {
     ffi_entry!({
-        let pairs: &[(String, String)] = if req.is_null() {
-            &[]
-        } else {
-            // SAFETY: `req` is non-null (checked above) and live for the call (C-ABI contract).
-            unsafe { &(*req).headers }
-        };
-        header_pairs_to_gosvec(pairs)
+        if req.is_null() {
+            return header_pairs_to_gosvec(&[]);
+        }
+        // SAFETY: `req` is non-null (checked above) and live for the call (C-ABI contract).
+        header_pairs_to_gosvec(&unsafe { &*req }.headers.to_pairs())
     })
 }
 
@@ -3224,7 +3214,7 @@ mod tests {
         let req = GosHttpRequest::for_h2(
             "POST".to_string(),
             "/upload".to_string(),
-            Vec::new(),
+            &[],
             payload.to_vec(),
         );
         // SAFETY: every pointer argument is a value this test built above and still holds live; a
@@ -3265,10 +3255,11 @@ mod tests {
             method: "GET".to_string(),
             url: "/".to_string(),
             path_text: PathText::default(),
-            headers: vec![
+            headers: [
                 ("accept".to_string(), "*/*".to_string()),
                 ("x-token".to_string(), "t1".to_string()),
-            ],
+            ][..]
+                .into(),
             body: Vec::new(),
             body_offset: 0,
             params: Vec::new(),
@@ -3341,7 +3332,7 @@ mod tests {
             method: "GET".to_string(),
             url: url.to_string(),
             path_text: PathText::default(),
-            headers: Vec::new(),
+            headers: super::super::http_headers::HeaderBag::default(),
             body: Vec::new(),
             body_offset: 0,
             params: Vec::new(),

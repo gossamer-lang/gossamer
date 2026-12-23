@@ -2729,6 +2729,9 @@ use std::io
 use std::sync::atomic::{AtomicU64, Ordering}
 use std::fmt
 
+// `self` in a list names the path itself: this binds `sync` and `channel`.
+use std::sync::{self, channel}
+
 // A group imports several paths in one declaration, as Rust's root
 // `use { .. }` does; each entry means what it would on a line of its own.
 use {bench::Bench, config::Config, std::{fs, strings}}

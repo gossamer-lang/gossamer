@@ -1,10 +1,12 @@
 // A grouped `use` imports several paths in one declaration: plain paths,
 // an alias, a path's own list, a nested group, and entries on their own
-// lines. Each entry means what it would as a `use` of its own.
+// lines. Each entry means what it would as a `use` of its own, and `self` in
+// a path's list names the path itself.
 use {std::math, std::strings as text, std::{path}}
 use {
     std::collections::{BTreeMap}
     {std::sort}
+    std::time::{self, Duration}
 }
 
 fn main() {
@@ -18,5 +20,7 @@ fn main() {
         println(f"{k}={v}")
     }
     println(({ let mut sorted = #[3, 1, 2]; sorted.sort(); sorted }))
+    let wait: time::Duration = Duration::from_millis(4)
+    println(wait.as_millis())
     println("{:?}", #[1, 3, 5].binary_search(3).ok())
 }

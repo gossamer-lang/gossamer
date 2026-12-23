@@ -2410,6 +2410,17 @@ pub(crate) fn rc_trace_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("GOS_RC_TRACE").is_some())
 }
 
+/// Prints one line of [`rc_trace_enabled`]'s trace.
+// Out of line so that a retain or a release keeps no stack space for it.
+#[cold]
+#[inline(never)]
+pub(crate) fn trace_count(what: &str, v: *const GosVec, old_rc: Option<u16>) {
+    match old_rc {
+        Some(old_rc) => eprintln!("{what} v={v:p} old_rc={old_rc}"),
+        None => eprintln!("{what} v={v:p}"),
+    }
+}
+
 /// Bump a non-region `GosVec`'s strong count by one (the header-RC
 /// counterpart of `gos_rt_str_retain` for nested-vec children).
 pub(crate) unsafe fn vec_retain_header(v: *mut GosVec) {
@@ -2417,7 +2428,7 @@ pub(crate) unsafe fn vec_retain_header(v: *mut GosVec) {
         return;
     }
     if rc_trace_enabled() {
-        eprintln!("VRETAIN v={v:p}");
+        trace_count("VRETAIN", v, None);
     }
     // SAFETY: `v` is non-null (checked above), and this `unsafe fn`'s caller passes a live `Vec`.
     let vec = unsafe { &*v };

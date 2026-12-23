@@ -376,7 +376,7 @@ pub unsafe extern "C" fn gos_rt_httptest_record(
                 method: text(method),
                 url: text(path),
                 path_text: crate::c_abi::http_client::PathText::default(),
-                headers: Vec::new(),
+                headers: crate::c_abi::http_headers::HeaderBag::default(),
                 body: body_bytes,
                 body_offset: 0,
                 params: Vec::new(),

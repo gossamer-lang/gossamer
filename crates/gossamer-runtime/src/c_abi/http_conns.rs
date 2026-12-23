@@ -19,6 +19,7 @@ use parking_lot::Mutex;
 use super::http_accept::LiveConn;
 use super::http_server::ConnScratch;
 use crate::platform::Instant;
+use crate::sched::multi::HostedWait;
 use crate::sched::{Gid, ParkReason, Service};
 
 /// How a goroutine's part in serving a connection ended.
@@ -156,6 +157,12 @@ struct DeskState {
     /// at it yet. True whenever `ready` holds a connection no running
     /// goroutine is about to take.
     called: bool,
+    /// Goroutines that gave way after a burst and look at `ready` again when
+    /// their turn comes.
+    returning: usize,
+    /// Whether a goroutine waits for `ready` in its worker's place, inside the
+    /// worker's poller.
+    hosted: bool,
 }
 
 impl Desk {
@@ -177,15 +184,20 @@ impl Desk {
         self.state.lock().ready.len()
     }
 
-    /// Has a goroutine look at the waiting connections, unless one was called
+    /// Has a goroutine look at the waiting connections, unless one is about to
     /// already.
     pub(crate) fn call_server(&'static self) {
         {
             let mut state = self.state.lock();
-            if state.ready.is_empty() || state.called {
+            if state.ready.is_empty() || state.called || state.returning > 0 {
                 return;
             }
             state.called = true;
+            if state.hosted {
+                drop(state);
+                self.end_hosted_wait();
+                return;
+            }
             if let Some(gid) = state.idle.pop() {
                 drop(state);
                 crate::sched_global::unpark(gid);
@@ -245,28 +257,67 @@ impl Desk {
             burst += 1;
             if burst == BURST {
                 crate::sched::multi::count_served(std::mem::take(&mut burst));
+                self.state.lock().returning += 1;
                 crate::sched_global::yield_goroutine();
+                self.state.lock().returning -= 1;
             }
         }
     }
 
-    /// Parks until a connection may be ready. Answers `false` when this
+    /// Has the goroutine that waits in its worker's place look again.
+    fn end_hosted_wait(&self) {
+        if let Some(poller) = self.index.and_then(crate::netpoll::worker_poller) {
+            poller.wake();
+        }
+    }
+
+    /// Waits until a connection may be ready. Answers `false` when this
     /// goroutine should end instead.
     fn wait_for_work(&self) -> bool {
         // Connections arrive on the worker the desk belongs to; a goroutine
         // that serves here from another is only covering for it.
-        if self.index.is_none() || crate::sched::multi::current_worker_index() != self.index {
+        let Some(poller) = self
+            .index
+            .filter(|&index| crate::sched::multi::current_worker_index() == Some(index))
+            .and_then(crate::netpoll::worker_poller)
+        else {
             return self.waiting() > 0;
-        }
-        {
-            let state = self.state.lock();
-            if !state.ready.is_empty() {
-                return true;
+        };
+        loop {
+            {
+                let mut state = self.state.lock();
+                if !state.ready.is_empty() {
+                    return true;
+                }
+                if state.conns == 0 || state.idle.len() >= IDLE_SERVERS {
+                    return false;
+                }
+                state.hosted = true;
             }
-            if state.conns == 0 || state.idle.len() >= IDLE_SERVERS {
-                return false;
+            let wait = crate::sched::multi::wait_for_worker(poller);
+            let mut state = self.state.lock();
+            state.hosted = false;
+            // This goroutine looks at the desk next, so none need be called.
+            state.called = wait == HostedWait::GiveWay;
+            match wait {
+                HostedWait::Passed => {}
+                HostedWait::GiveWay => {
+                    drop(state);
+                    crate::sched_global::yield_goroutine();
+                    self.state.lock().called = false;
+                    return true;
+                }
+                HostedWait::Busy => {
+                    drop(state);
+                    self.park_for_work();
+                    return true;
+                }
             }
         }
+    }
+
+    /// Parks until a connection may be ready, leaving the worker to others.
+    fn park_for_work(&self) {
         let mut parked = None;
         crate::sched_global::park_on_own_poller(ParkReason::Io, |parker| {
             parked = Some(parker.gid);
@@ -283,7 +334,6 @@ impl Desk {
         // was meant for an earlier wait.
         state.idle.retain(|gid| Some(*gid) != parked);
         state.called = false;
-        true
     }
 
     fn enter(&self) {
@@ -295,15 +345,18 @@ impl Desk {
 
     /// The last connection to leave takes the idle goroutines with it.
     fn leave(&self) {
-        let idle = {
+        let (idle, hosted) = {
             let mut state = self.state.lock();
             state.conns -= 1;
             if state.conns == 0 {
-                std::mem::take(&mut state.idle)
+                (std::mem::take(&mut state.idle), state.hosted)
             } else {
-                Vec::new()
+                (Vec::new(), false)
             }
         };
+        if hosted {
+            self.end_hosted_wait();
+        }
         if let Some(index) = self.index {
             crate::sched_global::count_placed(index, false);
         }

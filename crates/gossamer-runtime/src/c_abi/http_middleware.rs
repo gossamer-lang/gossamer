@@ -86,12 +86,7 @@ pub unsafe extern "C-unwind" fn gos_rt_http_bearer_ok(
         }
         // SAFETY: `req` is a handle from compiled code, checked non-null above and live for the whole call.
         let r = unsafe { &*req };
-        let Some(auth) = r
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-            .map(|(_, v)| v.as_str())
-        else {
+        let Some(auth) = r.headers.get("authorization") else {
             return 0;
         };
         let Some(token) = bearer_token(auth) else {
@@ -275,26 +270,39 @@ pub struct ResponseParts {
 /// What a middleware sees of a request before its inner handler runs.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RequestParts<'a> {
-    /// Request method, uppercase.
-    pub method: &'a str,
-    /// URL path with no query string.
-    pub path: &'a str,
-    /// Request headers in arrival order, names lowercased.
-    pub headers: &'a [(String, String)],
+    pub headers: RequestHeaders<'a>,
     /// Length of the request body in bytes.
     pub body_len: usize,
     /// `host:port` of the peer, or `""` when there is no socket.
     pub peer_addr: &'a str,
 }
 
+/// The headers a middleware reads, as the server running it holds them.
+#[derive(Debug, Clone, Copy)]
+pub enum RequestHeaders<'a> {
+    /// A compiled server's.
+    Bag(&'a super::http_headers::HeaderBag),
+    /// The interpreter's, names lowercased.
+    Pairs(&'a [(String, String)]),
+}
+
+impl Default for RequestHeaders<'_> {
+    fn default() -> Self {
+        Self::Pairs(&[])
+    }
+}
+
 impl RequestParts<'_> {
     /// First value for `name`, compared case-insensitively.
     #[must_use]
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        match self.headers {
+            RequestHeaders::Bag(bag) => bag.get(name),
+            RequestHeaders::Pairs(pairs) => pairs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str()),
+        }
     }
 
     /// The key a per-client control buckets this request under: the peer
@@ -910,14 +918,12 @@ pub unsafe extern "C-unwind" fn gos_rt_middleware_serve(
             // SAFETY: `req` is this shim's live request for the call (C-ABI contract).
             let r = unsafe { &*req };
             let request = RequestParts {
-                method: &r.method,
-                path: r.url_path_only(),
-                headers: &r.headers,
+                headers: RequestHeaders::Bag(&r.headers),
                 body_len: crate::c_abi::http_client::request_body_slice(r).len(),
                 peer_addr: &r.peer,
             };
             (
-                request.accepts_gzip(),
+                m.kind == middleware_kind::COMPRESS_GZIP && request.accepts_gzip(),
                 apply_request(m.kind, m.config(), &request),
             )
         };

@@ -16,10 +16,16 @@ impl Parser<'_> {
         let start_span = self.peek_span();
         self.bump();
         if !self.at_punct(Punct::LBrace) {
-            let decl = self.parse_use_body(start_span);
+            let mut decls = self.parse_use_entry(start_span);
+            if decls.len() > 1 {
+                for decl in &mut decls {
+                    decl.group = Some(self.use_groups);
+                }
+                self.use_groups += 1;
+            }
             self.reject_trailing_semicolon();
-            self.note_std_errors_names(std::slice::from_ref(&decl));
-            return vec![decl];
+            self.note_std_errors_names(&decls);
+            return decls;
         }
         let group = self.use_groups;
         self.use_groups += 1;
@@ -47,9 +53,10 @@ impl Parser<'_> {
             if self.at_punct(Punct::LBrace) {
                 self.parse_use_group(group, decls);
             } else {
-                let mut decl = self.parse_use_body(self.peek_span());
-                decl.group = Some(group);
-                decls.push(decl);
+                for mut decl in self.parse_use_entry(self.peek_span()) {
+                    decl.group = Some(group);
+                    decls.push(decl);
+                }
             }
             if !self.eat_list_separator() {
                 break;
@@ -58,8 +65,33 @@ impl Parser<'_> {
         self.expect_punct(Punct::RBrace, "to close `use` group");
     }
 
-    /// Parses what follows `use` in a single declaration, or one entry of
-    /// a group, starting at `start_span`.
+    /// Parses what follows `use` in a single declaration, or one entry of a
+    /// group, starting at `start_span`. A list that names its own module,
+    /// `a::b::{self, c}`, answers `a::b` as a declaration beside the list.
+    fn parse_use_entry(&mut self, start_span: gossamer_lex::Span) -> Vec<UseDecl> {
+        let mut decl = self.parse_use_body(start_span);
+        let Some(list) = decl.list.take() else {
+            return vec![decl];
+        };
+        let (own, rest): (Vec<_>, Vec<_>) = list
+            .into_iter()
+            .partition(|entry| entry.prefix.is_empty() && entry.name.name == "self");
+        let mut decls: Vec<UseDecl> = own
+            .into_iter()
+            .map(|entry| UseDecl {
+                id: self.alloc_id(),
+                alias: entry.alias,
+                ..decl.clone()
+            })
+            .collect();
+        if decls.is_empty() || !rest.is_empty() {
+            decl.list = Some(rest);
+            decls.push(decl);
+        }
+        decls
+    }
+
+    /// Parses the target, alias, and list of one `use` entry.
     fn parse_use_body(&mut self, start_span: gossamer_lex::Span) -> UseDecl {
         let target = if matches!(self.peek().kind, TokenKind::StringLit) {
             self.parse_project_use_target()
@@ -300,6 +332,12 @@ impl Parser<'_> {
             }
             prefix.push(name);
             name = self.parse_use_ident();
+        }
+        // `a::{self, b}` names `a` itself.
+        if name.name == "self"
+            && let Some(module) = prefix.pop()
+        {
+            name = module;
         }
         let alias = if self.eat_keyword(Keyword::As) {
             Some(self.parse_use_ident())
