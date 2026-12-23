@@ -1195,6 +1195,10 @@ void mi_process_init(void) mi_attr_noexcept {
 }
 
 
+// Set when the system has ended every other thread, whatever lock or page it held. Nothing may
+// wait for one then, and the system takes back all memory.
+mi_decl_hidden bool _mi_process_is_ending = false;
+
 // Called when the process is done
 static void mi_process_done_once(void) {
   // only shutdown if we were initialized
@@ -1212,7 +1216,9 @@ static void mi_process_done_once(void) {
     // free all memory if possible on process exit. This is not needed for a stand-alone process
     // but should be done if mimalloc is statically linked into another shared library which
     // is repeatedly loaded/unloaded, see issue #281.
-    mi_theap_collect(_mi_theap_default(), true /* force */);
+    if (!_mi_process_is_ending) {
+      mi_theap_collect(_mi_theap_default(), true /* force */);
+    }
     #endif
   #endif
 
@@ -1222,12 +1228,12 @@ static void mi_process_done_once(void) {
   // Forcefully release all retained memory; this can be dangerous in general if overriding regular malloc/free
   // since after process_done there might still be other code running that calls `free` (like at_exit routines,
   // or C-runtime termination code.
-  if (mi_option_is_enabled(mi_option_destroy_on_exit)) {
+  if (!_mi_process_is_ending && mi_option_is_enabled(mi_option_destroy_on_exit)) {
     mi_subprocs_unsafe_destroy_all(); // destroys all subprocs, arenas, thread locals, and the page_map!
   }
   else {
     // free dynamic thread locals (if used at all)
-    _mi_thread_locals_done();
+    if (!_mi_process_is_ending) { _mi_thread_locals_done(); }
     if (subproc_main.heap_main != NULL) {
       mi_heap_stats_merge_to_subproc(subproc_main.heap_main);
     }

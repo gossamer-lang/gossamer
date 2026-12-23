@@ -29,6 +29,17 @@ pub(crate) const EXCEPTION_SLOT: &str = "%gos.unwind.exc";
 /// The alloca a catching call passes its callee, arguments, and results in.
 const CATCHING_BUFFER: &str = "%gos.unwind.ctx";
 
+/// The runtime calls that keep the frame record a panic report reads. They are
+/// `extern "C"`, which no panic unwinds out of, so none needs an edge to a pad.
+const FRAME_LINE_CALLS: &[&str] = &[
+    "gos_rt_stack_push",
+    "gos_rt_stack_pop",
+    "gos_rt_stack_set_line",
+];
+
+/// The label of the pad a fault in a site pad's release lands in.
+const SITE_NOTE_PAD: &str = "gos.pad.note";
+
 /// The bytes each value takes in a catching call's buffer, enough for any
 /// scalar, carrier, or vector a call passes.
 const SLOT_BYTES: usize = 16;
@@ -835,7 +846,9 @@ fn connect_calls(text: &str, plan: &UnwindPlan, sites: Option<&SitePads>) -> Opt
         let skip = plain
             || call.as_ref().is_some_and(|call| {
                 call.direct_name().is_some_and(|name| {
-                    name.starts_with("llvm.") || name.starts_with("gos_rt_unwind_")
+                    name.starts_with("llvm.")
+                        || name.starts_with("gos_rt_unwind_")
+                        || FRAME_LINE_CALLS.contains(&name)
                 })
             });
         if skip {
@@ -900,7 +913,7 @@ fn connect_calls(text: &str, plan: &UnwindPlan, sites: Option<&SitePads>) -> Opt
     if let Some(sites) = sites
         && !site_keys.is_empty()
     {
-        match site_pad_text(&out, &block_starts, sites, &site_keys) {
+        match site_pad_text(&out, &block_starts, sites, &site_keys, plan.note_pad) {
             Some(pads) => {
                 // The pads go before the body's closing brace.
                 let close = out.trim_end().rfind('}')?;
@@ -1093,6 +1106,13 @@ const SITE_PAD_COPIES_PER_RELEASE: usize = 32;
 /// The pads each site key unwinds to, as text: the landing pad, the masks
 /// cleared so a fault in a release gives back nothing twice, then a copy of
 /// each chain block whose bit the key sets, ending at the chain's tail.
+///
+/// A site pad has cleared the masks, so a fault in one of its releases has
+/// nothing left to give back: it lands in a note pad of the site pads' own,
+/// which goes straight to the tail. The shared note pad continues into the
+/// shared chain, which reads every value the frame may own, and each edge
+/// into it would have to carry all of them.
+///
 /// `None` when the pads would copy each release more than
 /// [`SITE_PAD_COPIES_PER_RELEASE`] times on average, when a copied block reads
 /// a value it does not define and that is not an alloca, a parameter, or a
@@ -1102,6 +1122,7 @@ fn site_pad_text(
     starts: &[(u32, usize)],
     sites: &SitePads,
     keys: &[Vec<u64>],
+    note_pad: u32,
 ) -> Option<String> {
     if block_text(out, starts, sites.tail)?.contains(" = phi ") {
         return None;
@@ -1177,6 +1198,12 @@ fn site_pad_text(
         }
         let _ = writeln!(text, "  br label %{}", target(*head));
     }
+    if !nodes.is_empty() {
+        let _ = writeln!(text, "{SITE_NOTE_PAD}:");
+        let _ = writeln!(text, "  call void @gos_rt_unwind_note()");
+        let _ = writeln!(text, "  br label %{}", target(None));
+    }
+    let shared_note = format!("bb{note_pad}");
     for (id, (give, next)) in nodes.iter().enumerate() {
         let suffix = format!(".n{id}");
         let block = block_text(out, starts, *give)?;
@@ -1213,6 +1240,12 @@ fn site_pad_text(
             let mut from = 0;
             for (start, end) in local_names(line) {
                 let name = &line[start..end];
+                if name == shared_note {
+                    copied.push_str(&line[from..start]);
+                    copied.push_str(SITE_NOTE_PAD);
+                    from = end;
+                    continue;
+                }
                 copied.push_str(&line[from..end]);
                 if defined.contains(name) {
                     copied.push_str(&suffix);
@@ -1299,6 +1332,78 @@ mod tests {
         let (text, plan) = shared_pad_body();
         let kept = keep_shared_pad_reads_in_memory(text.clone(), &plan, 4);
         assert_eq!(kept, text);
+    }
+
+    /// A body whose one call (block 0) has the release in block 4 pending, a
+    /// chain of that one release ending in block 5, and the pads in blocks 1
+    /// and 2, which both continue at the dispatch in block 3.
+    fn site_pad_body() -> (String, UnwindPlan) {
+        let sites = SitePads {
+            tracked: vec!["%l2".to_string()],
+            words: 1,
+            region_arms: Vec::new(),
+            releases: vec![(0, 1, 4)],
+            tail: 5,
+            entry: HashMap::new(),
+        };
+        let plan = UnwindPlan {
+            probe: gossamer_mir::Local(0),
+            cleanup_pad: 1,
+            note_pad: 2,
+            pad_code: HashSet::from([1, 2, 3, 4, 5]),
+            entry: PadEntry::Landing,
+            quiet_blocks: HashSet::new(),
+            sites: Some(sites),
+        };
+        let text = "define void @body() {\nentry:\n  %l1 = alloca ptr\n  %l2 = alloca i64\n  br label %bb0\n\
+            bb0:\n  store i64 1, ptr %l2\n  call void @f()\n  ret void\n\
+            bb1:\n  call void @gos_rt_unwind_begin()\n  br label %bb3\n\
+            bb2:\n  call void @gos_rt_unwind_note()\n  br label %bb3\n\
+            bb3:\n  br label %bb4\n\
+            bb4:\n  call void @gos_rt_stack_set_line(i32 7, i32 1)\n  %x = load ptr, ptr %l1\n  call void @release(ptr %x)\n  br label %bb5\n\
+            bb5:\n  call void @gos_rt_unwind_end()\n  unreachable\n}\n"
+            .to_string();
+        (text, plan)
+    }
+
+    /// The lines of the block labelled `label` in `text`.
+    fn lines_of<'a>(text: &'a str, label: &str) -> Vec<&'a str> {
+        text.lines()
+            .skip_while(|line| line.strip_suffix(':') != Some(label))
+            .skip(1)
+            .take_while(|line| !line.ends_with(':'))
+            .collect()
+    }
+
+    #[test]
+    fn a_fault_in_a_site_pads_release_goes_on_at_the_end_of_the_chain() {
+        let (text, plan) = site_pad_body();
+        let connected = connect_calls(&text, &plan, plan.sites.as_ref()).expect("connects");
+        assert!(connected.sites_usable);
+        let copy = lines_of(&connected.text, "gos.pad.n0");
+        assert!(
+            copy.iter()
+                .any(|line| line.contains("label %gos.pad.note,")),
+            "{}",
+            connected.text
+        );
+        assert!(!copy.iter().any(|line| line.contains("label %bb2,")));
+        assert_eq!(
+            lines_of(&connected.text, "gos.pad.note"),
+            ["  call void @gos_rt_unwind_note()", "  br label %bb5"]
+        );
+    }
+
+    #[test]
+    fn a_call_that_cannot_unwind_has_no_edge_to_a_pad() {
+        let (text, plan) = site_pad_body();
+        let connected = connect_calls(&text, &plan, None).expect("connects");
+        assert!(
+            lines_of(&connected.text, "bb4")
+                .contains(&"  call void @gos_rt_stack_set_line(i32 7, i32 1)"),
+            "{}",
+            connected.text
+        );
     }
 
     #[test]

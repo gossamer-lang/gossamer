@@ -3192,7 +3192,37 @@ fn dump_stuck_child_forensics(pid: u32) {
     eprintln!("--- end forensics ---");
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// The Windows counterpart: `PowerShell` reports the child's CPU time, memory,
+/// and the state of each thread, which tells a child still working from one
+/// waiting for something that never comes.
+#[cfg(windows)]
+fn dump_stuck_child_forensics(pid: u32) {
+    eprintln!("--- stuck-child forensics for pid {pid} ---");
+    let script = format!(
+        "$p = Get-Process -Id {pid}; \
+         $p | Format-List CPU, WorkingSet64, PagedMemorySize64, HandleCount | Out-String; \
+         $p.Threads | Format-Table Id, ThreadState, WaitReason, TotalProcessorTime | Out-String"
+    );
+    match Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(out) => {
+            for text in [&out.stdout, &out.stderr] {
+                for line in String::from_utf8_lossy(text).lines() {
+                    if !line.trim().is_empty() {
+                        eprintln!("  {}", line.trim_end());
+                    }
+                }
+            }
+        }
+        Err(e) => eprintln!("  (powershell unavailable: {e})"),
+    }
+    eprintln!("--- end forensics ---");
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn dump_stuck_child_forensics(_pid: u32) {}
 
 /// Formats the full per-tier execution report for a CI failure dump.

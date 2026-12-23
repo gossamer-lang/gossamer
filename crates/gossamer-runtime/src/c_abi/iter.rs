@@ -604,7 +604,6 @@ pub(crate) unsafe fn lazy_iter_pair_retain(iter: *mut GosLazyIterPairI64) {
 
 struct BorrowedGosVecI64 {
     source: *mut GosVec,
-    _watch: crate::c_abi::vec::MutationWatch,
     generation: u64,
     mutation_generation: u64,
     len: i64,
@@ -1370,11 +1369,9 @@ unsafe fn lazy_from_vec_classed(source: *mut GosVec, class: u8) -> *mut GosLazyI
     // SAFETY: retaining the header gives the iterator state its own share
     // until `BorrowedGosVecI64::drop`.
     unsafe { gos_rt_vec_retain(source) };
-    let watch = crate::c_abi::vec::MutationWatch::start();
     let (generation, mutation_generation) = crate::c_abi::vec::vec_mutation_stamp(header);
     let borrowed = BorrowedGosVecI64 {
         source,
-        _watch: watch,
         generation,
         mutation_generation,
         len: header.len,
@@ -1426,7 +1423,6 @@ struct BorrowedGosVecAggr {
     lent: *mut GosVec,
     /// The flag of [`DirectElements::Source`].
     asked: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    _watch: crate::c_abi::vec::MutationWatch,
     counted: bool,
     generation: u64,
     mutation_generation: u64,
@@ -1515,7 +1511,6 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_from_vec_aggr(
         crate::c_abi::vec::track_vec_mutations(unsafe { &mut *source });
         // SAFETY: as above.
         let header = unsafe { &*source };
-        let watch = crate::c_abi::vec::MutationWatch::start();
         let stamp = crate::c_abi::vec::vec_mutation_stamp(header);
         let counted = crate::c_abi::vec::vec_elem_is_inline_aggregate(header)
             && !crate::c_abi::vec::vec_elem_is_handle(header);
@@ -1543,7 +1538,6 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_from_vec_aggr(
                 source,
                 lent: std::ptr::null_mut(),
                 asked,
-                _watch: watch,
                 counted,
                 generation: stamp.0,
                 mutation_generation: stamp.1,

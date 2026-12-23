@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.94.2 - HTTP servers on many cores
+
+- An `http::Server` with many workers no longer has them all wait for each other to accept connections: every worker accepts, a few at a time. Many short connections cost much less CPU on a machine with many cores, and a busy server keeps taking new connections instead of letting its queue overflow, which left clients waiting for the system to retry (Linux).
+- A new connection goes to a goroutine that is already serving instead of starting one of its own, so opening and closing connections costs less CPU and much less memory.
+- New connections go to the worker with the fewest connections, whether or not their handlers are waiting, so one worker no longer ends up with many more than the others.
+- Fixed: with `GOSSAMER_MAX_PROCS` or `runtime::set_max_procs` far above the number of CPUs, a server under load could hang at shutdown. The worker count now stops at four for each CPU.
+- Fixed: on Windows, a program ending while its other threads were using memory ran a cleanup that could wait forever for one of them. The cleanup is skipped, since Windows takes the memory back.
+- Fixed: `gos build` could spend minutes in `llc`, or exceed its time limit, on a long function that owns many values at once, such as an `update` with a `match` over every message (Linux, macOS, and FreeBSD).
+- Iterating over a `Vec` with `.iter()` no longer updates a counter that every goroutine in the program shares.
+- `json::encode` writes integers of up to four digits faster.
+
 ## 0.94.1 - Lighter request handling
 
 - A server whose handler holds a `sync::MutexCell` of plain data (numbers, text, collections, and structs and enums of those), such as a cache that starts empty, keeps that handler for the life of the server as it keeps one without a cell, so requests on different cores no longer update reference counts they share.

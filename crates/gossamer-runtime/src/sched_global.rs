@@ -170,13 +170,15 @@ pub fn worker_index() -> usize {
 }
 
 /// The most workers that run goroutines at once: what [`set_max_procs`]
-/// set, else `GOSSAMER_MAX_PROCS`, else the core count.
+/// set, else `GOSSAMER_MAX_PROCS`, else the core count, up to
+/// [`MultiScheduler::worker_count_cap`].
 #[must_use]
 pub fn max_procs() -> usize {
-    match MAX_PROCS.load(Ordering::Relaxed) {
+    let asked = match MAX_PROCS.load(Ordering::Relaxed) {
         0 => default_workers(),
         n => n,
-    }
+    };
+    asked.min(MultiScheduler::worker_count_cap())
 }
 
 /// Caps the workers that run goroutines at once at `n`, as Go's
@@ -1299,15 +1301,10 @@ pub(crate) fn try_spawn_service(
     scheduler().try_spawn_service(service, service_task(task)?)
 }
 
-/// [`try_spawn_service`] from a goroutine that starts many others, keeping
-/// the new one on the calling worker unless another clearly has fewer.
-#[cfg(target_os = "linux")]
-#[must_use]
-pub(crate) fn try_spawn_service_near(
-    service: Service,
-    task: Box<dyn FnOnce() + Send + 'static>,
-) -> Option<Gid> {
-    scheduler().try_spawn_service_near(service, service_task(task)?)
+/// The worker to serve a new connection, or `None` to place it as a new
+/// goroutine is. Calls count `turn` up.
+pub(crate) fn worker_for_connection(turn: u32) -> Option<usize> {
+    scheduler().worker_for_connection(turn)
 }
 
 /// [`try_spawn_service`] on worker `index`, when it is running.

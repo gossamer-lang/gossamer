@@ -5376,6 +5376,19 @@ mod tests {
             }
         }
 
+        /// Connects `count` clients, each once the one before has been
+        /// answered: the system bounds how many wait to be accepted.
+        fn answered_clients(&self, count: usize) -> Vec<TcpStream> {
+            (0..count)
+                .map(|_| {
+                    let client = self.client();
+                    send(&client, "/");
+                    assert!(answered(&client));
+                    client
+                })
+                .collect()
+        }
+
         fn client(&self) -> TcpStream {
             let client = TcpStream::connect(self.addr).expect("connect");
             client
@@ -5444,7 +5457,7 @@ mod tests {
     #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
     fn a_connection_between_requests_holds_no_goroutine() {
         let server = TestServer::start(plain_ok_handler, 0, ServerLimits::default());
-        let clients: Vec<_> = (0..200).map(|_| server.client()).collect();
+        let clients = server.answered_clients(200);
         for _ in 0..2 {
             for client in &clients {
                 send(client, "/");
@@ -5488,11 +5501,7 @@ mod tests {
             ServerLimits::default(),
         );
         // More than one connection waits on every worker.
-        let clients: Vec<_> = (0..300).map(|_| server.client()).collect();
-        for client in &clients {
-            send(client, "/");
-            assert!(answered(client));
-        }
+        let clients = server.answered_clients(300);
         released.store(false, Ordering::Release);
         let (last, waiting) = clients.split_last().expect("clients");
         for client in waiting {

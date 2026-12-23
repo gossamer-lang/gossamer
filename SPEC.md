@@ -3144,7 +3144,8 @@ The scheduler is an M:N work-stealing scheduler:
 - **M** = OS thread. Threads start as goroutines call for them: one at
   start, and another when a goroutine is placed while every started thread
   already runs one, up to one per core by default (configurable via
-  `GOSSAMER_MAX_PROCS` or `runtime::set_max_procs(n)`). An idle program's
+  `GOSSAMER_MAX_PROCS` or `runtime::set_max_procs(n)`, up to four per core).
+  An idle program's
   threads sleep until a wake or their next timer.
 - **P** = processor (logical context, fixed count = max-procs).
 - **G** = goroutine.

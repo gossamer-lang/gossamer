@@ -2306,14 +2306,6 @@
           }
         },
         {
-          "module_aliases": {
-            "MAP": {
-              "KEY": "STR",
-              "VALUE": "STR"
-            }
-          }
-        },
-        {
           "scoped_module_aliases": {
             "MAP": {
               "KEY": "STR",
