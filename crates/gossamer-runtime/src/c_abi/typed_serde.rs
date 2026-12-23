@@ -158,23 +158,17 @@ unsafe fn string_bytes<'a>(text: *const c_char) -> &'a [u8] {
 /// How each writer step spells its value, shared by the step alone and by
 /// the step that writes a literal first.
 mod put {
-    use super::super::json_escape::append;
+    use super::super::json_escape::{append, append_i64, append_u64};
     use super::SerdeWriter;
 
     #[inline]
     pub(super) fn i64(writer: &mut SerdeWriter, value: i64) {
-        append(
-            &mut writer.bytes,
-            itoa::Buffer::new().format(value).as_bytes(),
-        );
+        append_i64(&mut writer.bytes, value);
     }
 
     #[inline]
     pub(super) fn u64(writer: &mut SerdeWriter, value: u64) {
-        append(
-            &mut writer.bytes,
-            itoa::Buffer::new().format(value).as_bytes(),
-        );
+        append_u64(&mut writer.bytes, value);
     }
 
     #[inline]

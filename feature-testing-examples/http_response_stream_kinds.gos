@@ -63,7 +63,9 @@ fn main() -> Result<(), errors::Error> {
     let routes = |r: http::Request| -> Result<http::Response, errors::Error> {
         match r.path {
             "/events" => events()
-            _ => proxied(addr)
+            "/proxy" => proxied(addr)
+            // Another program on the machine may ask a new local port for `/`.
+            _ => Ok(http::Response::text(404, "not found"))
         }
     }
     spawn(|| run(s, routes))

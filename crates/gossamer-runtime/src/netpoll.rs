@@ -544,7 +544,9 @@ fn current_poller() -> io::Result<&'static Poller> {
 /// A socket registered for readiness for as long as this lives.
 pub struct Registration {
     desc: Arc<PollDesc>,
-    token: usize,
+    /// The slot this holds in its poller's table, `None` when no poller reads
+    /// the socket. A slot given back can be another socket's at once.
+    token: Option<usize>,
     poller: &'static Poller,
 }
 
@@ -557,7 +559,7 @@ impl Registration {
         let token = Self::register(poller, source, &desc)?;
         Ok(Self {
             desc,
-            token,
+            token: Some(token),
             poller,
         })
     }
@@ -587,16 +589,15 @@ impl Registration {
         let Some(index) = crate::sched::multi::current_worker_index() else {
             return Ok(());
         };
-        if self.poller.index == Some(index) {
+        if self.token.is_some() && self.poller.index == Some(index) {
             return Ok(());
         }
         let poller = current_poller()?;
-        let _ = self.poller.registry.deregister(source);
-        self.poller.descs.lock().remove(self.token);
+        self.leave(source);
         // The descriptor moves whole, so a readiness recorded before the move
         // is still there for the next wait; registering reports a socket that
         // is already ready again.
-        self.token = Self::register(poller, source, &self.desc)?;
+        self.token = Some(Self::register(poller, source, &self.desc)?);
         self.poller = poller;
         Ok(())
     }
@@ -620,17 +621,25 @@ impl Registration {
     /// Reads readiness of `source` again. One that is ready is reported.
     #[cfg(target_os = "linux")]
     pub(crate) fn resume(&self, source: &mut impl mio::event::Source) -> io::Result<()> {
+        let token = self.token.ok_or(io::ErrorKind::NotConnected)?;
         self.poller.registry.register(
             source,
-            mio::Token(self.token),
+            mio::Token(token),
             mio::Interest::READABLE | mio::Interest::WRITABLE,
         )
     }
 
     /// Removes `source`, which must be the one this was made for.
-    pub fn deregister(self, source: &mut impl mio::event::Source) {
-        let _ = self.poller.registry.deregister(source);
-        self.poller.descs.lock().remove(self.token);
+    pub fn deregister(mut self, source: &mut impl mio::event::Source) {
+        self.leave(source);
+    }
+
+    /// Ends the poller's reading of `source` and gives the slot back.
+    fn leave(&mut self, source: &mut impl mio::event::Source) {
+        if let Some(token) = self.token.take() {
+            let _ = self.poller.registry.deregister(source);
+            self.poller.descs.lock().remove(token);
+        }
     }
 
     /// Parks the calling goroutine until the socket is ready in `direction`
@@ -915,4 +924,75 @@ pub fn sleep_until(deadline: Instant) -> bool {
     // later; woken by the deadline, this finds it already taken.
     poller.cancel_timer(&claimed);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A source whose registrations succeed only while `accepted`.
+    struct Source {
+        accepted: bool,
+    }
+
+    impl mio::event::Source for Source {
+        fn register(
+            &mut self,
+            _registry: &mio::Registry,
+            _token: mio::Token,
+            _interests: mio::Interest,
+        ) -> io::Result<()> {
+            if self.accepted {
+                Ok(())
+            } else {
+                Err(io::Error::from(io::ErrorKind::AlreadyExists))
+            }
+        }
+
+        fn reregister(
+            &mut self,
+            registry: &mio::Registry,
+            token: mio::Token,
+            interests: mio::Interest,
+        ) -> io::Result<()> {
+            self.register(registry, token, interests)
+        }
+
+        fn deregister(&mut self, _registry: &mio::Registry) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // runs a goroutine, which Miri cannot
+    fn a_registration_that_could_not_move_leaves_other_sockets_registered() {
+        let poller = Box::leak(Box::new(Poller::new(None).expect("a poller")));
+        let place = |source: &mut Source| {
+            let desc = Arc::new(PollDesc::default());
+            let token = Registration::register(poller, source, &desc).expect("registered");
+            (desc, token)
+        };
+        let mut moving_source = Source { accepted: true };
+        let (desc, token) = place(&mut moving_source);
+        let mut moving = Registration {
+            desc,
+            token: Some(token),
+            poller,
+        };
+        moving_source.accepted = false;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = crate::sched_global::spawn(Box::new(move || {
+            let moved = moving.follow(&mut moving_source).is_ok();
+            let _ = tx.send((moved, moving, moving_source));
+        }));
+        let (moved, moving, mut moving_source) = rx.recv().expect("the goroutine answers");
+        assert!(!moved);
+
+        let (other, other_token) = place(&mut Source { accepted: true });
+        assert_eq!(other_token, token, "the freed slot is used again");
+        moving.deregister(&mut moving_source);
+        let descs = poller.descs.lock();
+        let listed = descs.entries[other_token].as_ref();
+        assert!(listed.is_some_and(|desc| Arc::ptr_eq(desc, &other)));
+    }
 }

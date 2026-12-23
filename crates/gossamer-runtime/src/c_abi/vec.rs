@@ -526,53 +526,17 @@ pub(crate) fn track_vec_mutations(v: &GosVec) {
     }
 }
 
-/// Borrowed iterators alive in the process. Each stamps the mutation
-/// generation of its source when it starts, so a mutation made while none is
-/// alive is one no iterator can tell from the stamp it will take, and needs no
-/// count.
-static LIVE_MUTATION_WATCHES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// A borrowed iterator's claim that mutations of its source are counted while
-/// it lives. A vector is mutated only by the thread that holds it, which also
-/// built any iterator borrowing it, so that thread sees its own claim. Lazy
-/// iterators, its only holders, are not built for wasm.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug)]
-pub(crate) struct MutationWatch(());
-
-#[cfg(not(target_arch = "wasm32"))]
-impl MutationWatch {
-    /// Starts counting mutations; taken before the iterator stamps its source.
-    pub(crate) fn start() -> Self {
-        LIVE_MUTATION_WATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self(())
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for MutationWatch {
-    fn drop(&mut self) {
-        LIVE_MUTATION_WATCHES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// Mark a structural mutation of a live Vec header.
+/// Mark a structural mutation of a live Vec header. A push needs none: it
+/// changes the length, which a borrowed iterator checks as well.
 #[inline]
 pub(crate) fn bump_vec_mutation_generation(v: &mut GosVec) {
-    advance_vec_mutation_generation(v, 1);
-}
-
-/// Mark `count` structural mutations of a live Vec header at once.
-#[inline]
-pub(crate) fn advance_vec_mutation_generation(v: &mut GosVec, count: u64) {
-    if LIVE_MUTATION_WATCHES.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-        return;
-    }
+    use std::sync::atomic::Ordering::Relaxed;
     if let Some(owner) = v.side.owner() {
+        // Only the thread holding the vector changes it, so no update is lost.
+        let generation = owner.mutation_generation.load(Relaxed);
         owner
             .mutation_generation
-            .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+            .store(generation.wrapping_add(1), Relaxed);
     }
 }
 
@@ -5266,8 +5230,8 @@ unsafe fn vec_reserve_as_pushed(vec: &mut GosVec, need: i64) {
 
 /// Appends every byte of the string `s` to the byte vector `v`, leaving the
 /// vector exactly as one [`gos_rt_vec_push`] per byte would: the same bytes in
-/// order, the capacity that growth one element at a time reaches, and the
-/// mutation count advanced once per byte.
+/// order, and the capacity that growth one element at a time reaches. Like a
+/// push it counts no mutation, since a borrowed iterator checks the length.
 ///
 /// # Safety
 ///
@@ -5290,7 +5254,6 @@ pub unsafe extern "C" fn gos_rt_vec_extend_str_bytes(
         // SAFETY: `v` is a handle from compiled code, checked non-null above and live for the whole call.
         let vec = unsafe { &mut *v };
         let added = bytes.len() as i64;
-        advance_vec_mutation_generation(vec, bytes.len() as u64);
         let need = vec.len.saturating_add(added);
         // SAFETY: `vec` is this shim's live `Vec`, not otherwise accessed during the call.
         unsafe { vec_reserve_as_pushed(vec, need) };
@@ -6069,7 +6032,6 @@ pub unsafe extern "C" fn gos_rt_vec_extend(dst: *mut GosVec, src: *const GosVec)
             }
             // SAFETY: `dst` is a handle from compiled code, checked non-null above and live for the whole call.
             let dst_mut = unsafe { &mut *dst };
-            advance_vec_mutation_generation(dst_mut, len as u64);
             let need = dst_mut.len.saturating_add(len);
             // SAFETY: `dst_mut` is this shim's live destination, not otherwise accessed during
             // the call.

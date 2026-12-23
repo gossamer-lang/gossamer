@@ -426,31 +426,10 @@ thread_local! {
 }
 
 /// One of the first `n` worker indices, a different one for most ids.
-#[cfg(target_os = "linux")]
 fn spread(id: u32, n: usize) -> usize {
     // Fibonacci hashing: consecutive ids land far apart.
     let mixed = u64::from(id.wrapping_mul(0x9E37_79B1));
     usize::try_from((mixed * n as u64) >> 32).unwrap_or(0)
-}
-
-/// Queues a new goroutine on the worker running this thread, when it is a
-/// live worker of `scheduler`, answering it back otherwise.
-// Must not be inlined: a goroutine calls it, and the thread-local it reads is
-// that of the thread running it now.
-#[cfg(target_os = "linux")]
-#[inline(never)]
-fn queue_on_this_worker<T: SchedTask + 'static>(
-    scheduler: *const Shared,
-    admitted: GidStamped<T>,
-) -> Result<(), GidStamped<T>> {
-    LOCAL_WOKEN.with_borrow_mut(|local| {
-        if local.index.is_some() && std::ptr::eq(local.scheduler, scheduler) {
-            local.tasks.push(Box::new(admitted));
-            Ok(())
-        } else {
-            Err(admitted)
-        }
-    })
 }
 
 /// Fewest goroutines one non-blocking poll must find ready for it to count
@@ -695,6 +674,9 @@ struct Shared {
     /// index's count, so a placement can compare workers without taking the
     /// `workers` lock.
     homed: Box<[Arc<HomedCount>]>,
+    /// Per worker index, the open connections placed on it, which `homed`
+    /// counts as well.
+    connections: Box<[HomedCount]>,
     /// Live goroutines of [`Service::Background`], counted in
     /// `live_goroutines` as well.
     background_goroutines: Arc<AtomicUsize>,
@@ -857,12 +839,12 @@ impl fmt::Debug for MultiScheduler {
 }
 
 impl MultiScheduler {
-    /// Returns a scheduler sized for `worker_count` workers (clamped
-    /// to at least 1). The workers are not spawned until [`Self::run`]
+    /// Returns a scheduler sized for `worker_count` workers, at least 1 and
+    /// at most [`Self::worker_count_cap`]. The workers are not spawned until [`Self::run`]
     /// or [`Self::start`] is called.
     #[must_use]
     pub fn new(worker_count: usize) -> Self {
-        let n = worker_count.max(1);
+        let n = worker_count.clamp(1, Self::worker_count_cap());
         let shared = Arc::new(Shared {
             injector: Arc::new(Injector::new()),
             workers: Mutex::new(Vec::new()),
@@ -880,6 +862,9 @@ impl MultiScheduler {
                 .collect(),
             homed: (0..Self::worker_count_cap())
                 .map(|_| Arc::new(HomedCount::default()))
+                .collect(),
+            connections: (0..Self::worker_count_cap())
+                .map(|_| HomedCount::default())
                 .collect(),
             background_goroutines: Arc::new(AtomicUsize::new(0)),
             connection_goroutines: Arc::new(AtomicUsize::new(0)),
@@ -944,60 +929,50 @@ impl MultiScheduler {
         Some(gid)
     }
 
-    /// [`Self::try_spawn_service`] from a goroutine that starts many others,
-    /// such as one accepting connections: the new goroutine stays on the
-    /// calling worker, with no lock taken and no thread woken, unless another
-    /// worker has clearly fewer. One other worker is compared each time, a
-    /// different one from call to call, which keeps the counts close without
-    /// reading every worker's.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn try_spawn_service_near<T: SchedTask + 'static>(
-        &self,
-        service: Service,
-        task: T,
-    ) -> Option<Gid> {
+    /// The worker to serve a new connection: the calling worker, unless
+    /// another has clearly fewer connections. A thread that is no worker goes
+    /// through the workers in turn instead.
+    ///
+    /// Only connections are compared. A request whose handler waits holds a
+    /// goroutine beside its connection, so counting those too would make the
+    /// worker that has yet to start on its requests look the least loaded.
+    ///
+    /// One other worker is compared, chosen by `turn`, so calls that count it
+    /// up keep the counts close without a lock or a read of every worker's.
+    /// `None` while the pool can still grow, which the usual placement of a
+    /// goroutine sees to.
+    pub(crate) fn worker_for_connection(&self, turn: u32) -> Option<usize> {
         let live = self.inner.live_workers.load(Ordering::Relaxed);
-        let here = current_worker_index().filter(|index| *index < live);
-        // While the pool can still grow, the usual placement grows it.
         let settled = self.inner.demand.load(Ordering::Relaxed)
             >= self.inner.target_workers.load(Ordering::Relaxed);
-        let Some((here, homed)) = here
-            .filter(|_| settled)
-            .and_then(|index| Some((index, self.inner.homed.get(index)?)))
-        else {
-            return self.try_spawn_as(task, Some(service));
+        if live == 0 || !settled {
+            return None;
+        }
+        let load = |index: usize| {
+            let connections = self.inner.connections.get(index)?;
+            Some(connections.load(Ordering::Relaxed))
         };
-        let mut admitted = self.admit(task, Some(service), here)?;
-        let gid = admitted.gid;
-        let peer = spread(gid.as_u32(), live);
-        let own_load = homed.load(Ordering::Relaxed);
-        let peer_load = self
-            .inner
-            .homed
-            .get(peer)
-            .map_or(own_load, |count| count.load(Ordering::Relaxed));
-        if own_load > peer_load + peer_load / 8 + 1 {
-            match self.place_on(peer, admitted) {
-                Ok(()) => return Some(gid),
-                Err(refused) => admitted = refused,
-            }
-        }
-        homed.fetch_add(1, Ordering::Relaxed);
-        admitted.homed = Some(Arc::clone(homed));
-        if let Err(admitted) = queue_on_this_worker(Arc::as_ptr(&self.inner), admitted) {
-            self.place(admitted);
-        }
-        Some(gid)
+        let own = current_worker_index().filter(|index| *index < live);
+        let first = own.unwrap_or(turn as usize % live);
+        let first_load = load(first)?;
+        let peer = spread(turn, live);
+        let fewer = load(peer).is_some_and(|peer_load| {
+            // Leaving the calling worker costs a wake of another one.
+            let slack = own.map_or(0, |_| peer_load / 32 + 1);
+            first_load > peer_load + slack
+        });
+        Some(if fewer { peer } else { first })
     }
 
     /// Counts a connection with no goroutine of its own as placed on worker
     /// `index`, or no longer placed there.
     pub(crate) fn count_placed(&self, index: usize, placed: bool) {
-        if let Some(homed) = self.inner.homed.get(index) {
+        let homed = self.inner.homed.get(index).map(|count| &**count);
+        for count in homed.into_iter().chain(self.inner.connections.get(index)) {
             if placed {
-                homed.fetch_add(1, Ordering::Relaxed);
+                count.fetch_add(1, Ordering::Relaxed);
             } else {
-                homed.fetch_sub(1, Ordering::Relaxed);
+                count.fetch_sub(1, Ordering::Relaxed);
             }
         }
     }
@@ -2879,6 +2854,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_new_pool_stays_within_the_worker_cap() {
+        let cap = MultiScheduler::worker_count_cap();
+        assert_eq!(MultiScheduler::new(cap + 1).worker_count(), cap);
+    }
+
+    #[test]
     fn spread_answers_an_index_in_range_and_reaches_each() {
         for n in 1..=64 {
             let reached: std::collections::BTreeSet<usize> =
@@ -3069,6 +3050,48 @@ mod tests {
             .sum();
         assert_eq!(homed, 0, "a finished goroutine releases its placement");
         sched.shutdown();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // starts worker threads that sigaltstack; Miri has no signals
+    fn a_connection_goes_to_the_worker_with_fewer_connections_whatever_it_runs() {
+        let sched = MultiScheduler::new(2);
+        sched.start();
+        let release = Arc::new(AtomicBool::new(false));
+        // Goroutines that wait: enough for both workers to run, then more on
+        // worker 1 than worker 0 has connections.
+        let held = || HeldTask {
+            release: Arc::clone(&release),
+        };
+        for _ in 0..8 {
+            sched.spawn(held());
+        }
+        while sched.inner.live_workers.load(Ordering::Relaxed) < 2 {
+            std::thread::yield_now();
+        }
+        for _ in 0..40 {
+            assert!(
+                sched
+                    .try_spawn_service_on(Service::Connections, 1, held())
+                    .is_some()
+            );
+        }
+        for _ in 0..20 {
+            sched.count_placed(0, true);
+        }
+        let picked: Vec<_> = (0..64)
+            .filter_map(|turn| sched.worker_for_connection(turn))
+            .collect();
+        for _ in 0..20 {
+            sched.count_placed(0, false);
+        }
+        release.store(true, Ordering::Release);
+        assert!(sched.wait_quiescent(Duration::from_secs(10)));
+        sched.shutdown();
+        assert_eq!(picked.len(), 64);
+        // An even turn begins at worker 0 and is compared with either one.
+        let on_the_busy_one = picked.iter().filter(|worker| **worker == 0).count();
+        assert!(on_the_busy_one < 32, "{on_the_busy_one} of 64");
     }
 
     #[test]

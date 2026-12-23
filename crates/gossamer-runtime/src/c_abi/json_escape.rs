@@ -141,6 +141,34 @@ pub(crate) fn append(out: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
+/// Appends the decimal text of `value` to `out`.
+///
+/// Up to four digits are written straight into `out`. Longer numbers are
+/// formatted apart and copied, which costs a short one more than writing it:
+/// the copy reads several digits at once that were only just stored apart.
+#[inline]
+pub(crate) fn append_u64(out: &mut Vec<u8>, value: u64) {
+    let digit = |place: u64| b'0' + (value / place % 10) as u8;
+    match value {
+        0..=9 => out.push(digit(1)),
+        10..=99 => out.extend_from_slice(&[digit(10), digit(1)]),
+        100..=999 => out.extend_from_slice(&[digit(100), digit(10), digit(1)]),
+        1000..=9999 => {
+            out.extend_from_slice(&[digit(1000), digit(100), digit(10), digit(1)]);
+        }
+        _ => append(out, itoa::Buffer::new().format(value).as_bytes()),
+    }
+}
+
+/// [`append_u64`] for a signed `value`.
+#[inline]
+pub(crate) fn append_i64(out: &mut Vec<u8>, value: i64) {
+    if value < 0 {
+        out.push(b'-');
+    }
+    append_u64(out, value.unsigned_abs());
+}
+
 /// How many bytes `text` begins with that JSON text takes as they are, a
 /// multiple of eight short of the first that may need an escape. A lead byte
 /// U+2028 and U+2029 share counts as one that may.
@@ -491,6 +519,24 @@ mod json_quote_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_number_is_appended_as_its_decimal_text() {
+        let edges = [
+            0, 9, 10, 99, 100, 101, 999, 1000, 1001, 9999, 10_000, 100_000,
+        ];
+        let all = (0..=10_100).chain(edges).chain([u64::MAX - 1, u64::MAX]);
+        for value in all {
+            let mut out = b"n:".to_vec();
+            super::append_u64(&mut out, value);
+            assert_eq!(out, format!("n:{value}").into_bytes());
+        }
+        for value in (-10_100..=10_100).chain([i64::MIN, i64::MIN + 1, i64::MAX]) {
+            let mut out = Vec::new();
+            super::append_i64(&mut out, value);
+            assert_eq!(out, value.to_string().into_bytes());
+        }
+    }
+
     /// Every byte of `text` escaped on its own, for comparison with the scan
     /// that skips ahead.
     fn escaped_bytewise(text: &[u8]) -> Vec<u8> {

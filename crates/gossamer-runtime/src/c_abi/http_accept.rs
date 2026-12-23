@@ -12,7 +12,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use super::http_conns::{Seat, Served, ServerKit, serve_new};
+use super::http_conns::{Connection, Seat, Served, ServerKit, serve_new};
 use super::http_server::{
     ConnHome, RESPONSE_503_BYTES, configure_socket_timeouts, install_http_shutdown_signal_handler,
     register_http_shutdown_wake_addr,
@@ -149,6 +149,8 @@ impl Listening {
             Err(_) => return false,
         }
         let mut backoff = AcceptBackoff::new();
+        // Counts the connections taken.
+        let mut turn = 0_u32;
         #[cfg(target_os = "linux")]
         let mut burst = 0_u32;
         loop {
@@ -171,7 +173,8 @@ impl Listening {
                         let _ = accepted.stream.shutdown(Shutdown::Both);
                         return true;
                     }
-                    self.start(accepted, Placement::FewestGoroutines);
+                    turn = turn.wrapping_add(1);
+                    self.start(accepted, turn);
                     #[cfg(target_os = "linux")]
                     {
                         burst += 1;
@@ -203,35 +206,51 @@ impl Listening {
         }
     }
 
-    /// Starts `accepted` on a goroutine or thread of its own.
-    fn start(&self, accepted: Accepted, placement: Placement) {
+    /// Counts `accepted` among the server's connections, or refuses it when
+    /// the server has as many as it may.
+    fn admit(&self, accepted: Accepted) -> Option<(LiveConn, Accepted)> {
         if self
             .admission
             .max_connections
             .is_some_and(|max| self.live.load(Ordering::Acquire) >= max)
         {
             refuse(accepted.stream);
-            return;
+            return None;
         }
         self.live.fetch_add(1, Ordering::AcqRel);
-        let live = LiveConn(Arc::clone(&self.live));
+        Some((LiveConn(Arc::clone(&self.live)), accepted))
+    }
+
+    /// Serves `accepted` on a worker's serving goroutines, or on a goroutine or
+    /// thread of its own. Calls count `turn` up.
+    fn start(&self, accepted: Accepted, turn: u32) {
+        let Some((live, accepted)) = self.admit(accepted) else {
+            return;
+        };
+        let desk = match self.admission.home {
+            ConnHome::Goroutine => crate::sched_global::worker_for_connection(turn)
+                .and_then(crate::netpoll::worker_poller)
+                .map(crate::netpoll::Poller::desk),
+            ConnHome::Thread => None,
+        };
+        let Some(desk) = desk else {
+            self.start_anew((live, accepted));
+            return;
+        };
+        let serve = Arc::clone(&self.admission.serve);
+        Seat::new(live).serve_at(desk, Box::new(Unserved { accepted, serve }));
+    }
+
+    fn start_anew(&self, connection: (LiveConn, Accepted)) {
         let started = match self.admission.home {
-            ConnHome::Goroutine => start_with((live, accepted), &self.admission.serve, |task| {
-                match placement {
-                    Placement::FewestGoroutines => {
-                        crate::sched_global::try_spawn_service(Service::Connections, task)
-                    }
-                    #[cfg(target_os = "linux")]
-                    Placement::Here => {
-                        crate::sched_global::try_spawn_service_near(Service::Connections, task)
-                    }
-                }
-                .is_some()
+            ConnHome::Goroutine => start_with(connection, &self.admission.serve, |task| {
+                crate::sched_global::try_spawn_service(Service::Connections, task).is_some()
             }),
             ConnHome::Thread => {
-                let _ = accepted.stream.set_nonblocking(false);
-                configure_socket_timeouts(&accepted.stream);
-                start_with((live, accepted), &self.admission.serve, |task| {
+                let stream = &connection.1.stream;
+                let _ = stream.set_nonblocking(false);
+                configure_socket_timeouts(stream);
+                start_with(connection, &self.admission.serve, |task| {
                     std::thread::Builder::new()
                         .name("gos-http-conn".to_string())
                         .spawn(move || {
@@ -247,13 +266,30 @@ impl Listening {
     }
 }
 
-/// Which worker a new connection's goroutine starts on.
-#[derive(Clone, Copy)]
-enum Placement {
-    FewestGoroutines,
-    /// The worker that accepted it, unless another clearly has fewer.
-    #[cfg(target_os = "linux")]
-    Here,
+/// An accepted connection nothing has read from yet.
+struct Unserved {
+    accepted: Accepted,
+    serve: Arc<Serve>,
+}
+
+impl Connection for Unserved {
+    fn serve(self: Box<Self>, kit: &mut ServerKit) -> Served {
+        let Self { accepted, serve } = *self;
+        serve(accepted, kit)
+    }
+
+    fn resting_place(
+        &mut self,
+    ) -> Option<(
+        crate::netpoll::RestingPlace,
+        Option<crate::platform::Instant>,
+    )> {
+        None
+    }
+
+    fn refuse(self: Box<Self>) {
+        refuse(self.accepted.stream);
+    }
 }
 
 /// Answers 503 on a connection nothing can serve.
@@ -528,7 +564,7 @@ mod help {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use super::{Listening, Placement, Taken, take};
+    use super::{Listening, Taken, take};
     use crate::drain::Drain;
     use crate::netpoll::{Direction, Interrupter, Registration, Wake};
 
@@ -537,9 +573,69 @@ mod help {
     /// time never do.
     pub(super) const BURST: u32 = 32;
 
-    /// Connections a worker takes before the goroutines waiting on it run, the
-    /// ones serving the connections just taken among them.
+    /// Connections taken for each worker before the goroutines waiting on the
+    /// accepting one run, the ones serving the connections just taken among
+    /// them.
     pub(super) const BATCH: u32 = 16;
+
+    /// The most workers taking connections at once. Each connection is taken
+    /// under the listener's one lock in the kernel, so past a few threads
+    /// another one adds waiting for that lock and takes no more connections.
+    pub(super) const MOST_TAKING: usize = 4;
+
+    /// Lets a few workers at a time take connections. One that finds them all
+    /// at it goes on with its other goroutines instead of waiting.
+    #[derive(Default)]
+    pub(super) struct Gate(AtomicUsize);
+
+    impl Gate {
+        /// Set in the count of workers inside when one was turned away.
+        const TURNED_AWAY: usize = 1 << (usize::BITS - 1);
+
+        /// A turn to take connections, or `None` when enough workers have one.
+        /// The next of those to finish is told, and looks at the queue again:
+        /// the caller may be the only one woken for a connection in it.
+        pub(super) fn enter(&self) -> Option<Turn<'_>> {
+            let before = self
+                .0
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    Some(if state & !Self::TURNED_AWAY < MOST_TAKING {
+                        state + 1
+                    } else {
+                        state | Self::TURNED_AWAY
+                    })
+                });
+            let (Ok(before) | Err(before)) = before;
+            (before & !Self::TURNED_AWAY < MOST_TAKING).then(|| Turn(self))
+        }
+
+        fn leave(&self) -> bool {
+            let before = self
+                .0
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    Some((state & !Self::TURNED_AWAY) - 1)
+                });
+            let (Ok(before) | Err(before)) = before;
+            before & Self::TURNED_AWAY != 0
+        }
+    }
+
+    /// A worker's turn to take connections.
+    pub(super) struct Turn<'a>(&'a Gate);
+
+    impl Turn<'_> {
+        /// Ends the turn. Answers whether a worker was turned away since the
+        /// last turn ended, which leaves the queue to the caller.
+        pub(super) fn end(self) -> bool {
+            std::mem::ManuallyDrop::new(self).0.leave()
+        }
+    }
+
+    impl Drop for Turn<'_> {
+        fn drop(&mut self) {
+            self.0.leave();
+        }
+    }
 
     /// How long the workers accepting may go without taking a connection before
     /// the calling thread looks at the queue: the longest one can wait there while
@@ -563,6 +659,7 @@ mod help {
         /// Batches of connections taken, counted so the calling thread sees
         /// that they are.
         taken: AtomicUsize,
+        gate: Gate,
         /// The waits a stop has to end, by worker index.
         waits: parking_lot::Mutex<Vec<(usize, Interrupter)>>,
         stopping: AtomicBool,
@@ -577,6 +674,7 @@ mod help {
                 count: AtomicUsize::new(0),
                 registered: AtomicUsize::new(0),
                 taken: AtomicUsize::new(0),
+                gate: Gate::default(),
                 waits: parking_lot::Mutex::default(),
                 stopping: AtomicBool::new(false),
                 open: Arc::default(),
@@ -636,6 +734,7 @@ mod help {
         let helper = Helper {
             listening: Arc::clone(listening),
             index,
+            count: std::cell::Cell::new(0),
             _open: OpenHelper(Arc::clone(&help.open)),
         };
         // A helper that is never started gives its place back as it drops.
@@ -650,6 +749,9 @@ mod help {
     struct Helper {
         listening: Arc<Listening>,
         index: usize,
+        /// Counts the connections taken, which picks the worker each is
+        /// compared with.
+        count: std::cell::Cell<u32>,
         /// Dropped after `listening`, as fields drop in order: once a stop has
         /// seen every helper leave, none of them holds the listener open.
         _open: OpenHelper,
@@ -735,15 +837,30 @@ mod help {
             }
         }
 
-        /// Takes up to a batch of connections, answering how many and why it
-        /// stopped.
+        /// Takes up to a batch of connections when it gets a turn to, answering
+        /// how many and why it stopped.
         fn take_batch(&self) -> (u32, Pause) {
+            let Some(turn) = self.listening.help.gate.enter() else {
+                return (0, Pause::Empty);
+            };
+            let (took, pause) = self.take_in_turn();
+            match pause {
+                Pause::Empty if turn.end() => (took, Pause::Batch),
+                pause => (took, pause),
+            }
+        }
+
+        fn take_in_turn(&self) -> (u32, Pause) {
             for took in 0..BATCH {
                 if self.listening.closing() || self.listening.help.stopping.load(Ordering::SeqCst) {
                     return (took, Pause::Ended);
                 }
                 match take(&self.listening.help.listener) {
-                    Taken::One(accepted) => self.listening.start(accepted, Placement::Here),
+                    Taken::One(accepted) => {
+                        let count = self.count.get().wrapping_add(1);
+                        self.count.set(count);
+                        self.listening.start(accepted, count);
+                    }
                     Taken::Empty => return (took, Pause::Empty),
                     Taken::Refused | Taken::Broken => return (took, Pause::Ended),
                 }
@@ -825,7 +942,6 @@ mod help {
 mod tests {
     use std::io::{Read, Write};
 
-    use super::super::http_conns::Connection;
     use super::*;
 
     /// A listener served with `serve`, stopped as `http::Server::shutdown`
@@ -911,6 +1027,104 @@ mod tests {
         }
         // The workers that joined in may still wait for connections.
         running.stop();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_few_workers_at_a_time_take_connections() {
+        let gate = help::Gate::default();
+        let mut turns: Vec<_> = std::iter::from_fn(|| gate.enter()).collect();
+        assert_eq!(turns.len(), help::MOST_TAKING);
+        // The worker turned away leaves the queue to the next one that is done.
+        assert!(turns.pop().expect("a turn").end());
+        assert!(!turns.pop().expect("a turn").end());
+        // A turn that ended without an answer makes room as well.
+        drop(turns);
+        let turns: Vec<_> = std::iter::from_fn(|| gate.enter()).collect();
+        assert_eq!(turns.len(), help::MOST_TAKING);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_worker_turned_away_leaves_the_queue_to_one_still_taking() {
+        // Each thread adds work, then does all there is on its turn or leaves
+        // it to a thread that has one, as workers do with the queue.
+        let gate = help::Gate::default();
+        let queue = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..500 {
+                        queue.fetch_add(1, Ordering::SeqCst);
+                        while let Some(turn) = gate.enter() {
+                            queue.swap(0, Ordering::SeqCst);
+                            if !turn.end() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(queue.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
+    fn connections_a_worker_accepted_share_a_serving_goroutine() {
+        const CONNECTIONS: usize = 10;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let serve: Arc<Serve> = Arc::new(move |accepted, _kit: &mut ServerKit| {
+            let _ = tx.send(crate::sched_global::current_gid());
+            drop(accepted.stream);
+            Served::Ended
+        });
+        let live = Arc::new(AtomicUsize::new(0));
+        let open = Arc::clone(&live);
+        let _ = crate::sched_global::spawn(Box::new(move || {
+            let listener = mio::net::TcpListener::from_std(
+                crate::listen::bind_tcp("127.0.0.1:0").expect("bind"),
+            );
+            // A worker's poller exists once one of its goroutines needs it, as
+            // accepting does.
+            let mut source = source(&listener);
+            let registration = crate::netpoll::Registration::new(&mut source).expect("register");
+            let addr = listener.local_addr().expect("addr");
+            let index = crate::sched::multi::current_worker_index().expect("on a worker");
+            let desk = crate::netpoll::worker_poller(index)
+                .expect("a poller")
+                .desk();
+            for _ in 0..CONNECTIONS {
+                let (stream, peer) = (TcpStream::connect(addr).expect("connect"), addr);
+                let accepted = Accepted { stream, peer };
+                let serve = Arc::clone(&serve);
+                open.fetch_add(1, Ordering::AcqRel);
+                Seat::new(LiveConn(Arc::clone(&open)))
+                    .serve_at(desk, Box::new(Unserved { accepted, serve }));
+            }
+            registration.deregister(&mut source);
+        }));
+        let servers: std::collections::BTreeSet<_> = (0..CONNECTIONS)
+            .map(|_| rx.recv().expect("every connection is served"))
+            .map(|gid| gid.expect("on a goroutine").as_u32())
+            .collect();
+        assert_eq!(servers.len(), 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
+    fn an_accepted_connection_nothing_can_serve_is_answered() {
+        let listener = crate::listen::bind_tcp("127.0.0.1:0").expect("bind");
+        let client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (stream, peer) = listener.accept().expect("accept");
+        let conn = Box::new(Unserved {
+            accepted: Accepted { stream, peer },
+            serve: Arc::new(answer),
+        });
+        conn.refuse();
+        assert!(read_all(client).starts_with(b"HTTP/1.1 503"));
     }
 
     #[test]

@@ -45,6 +45,9 @@ pub(crate) trait Connection: Send {
     /// Where the connection waits for its next request and until when, or
     /// `None` when it cannot wait.
     fn resting_place(&mut self) -> Option<(crate::netpoll::RestingPlace, Option<Instant>)>;
+
+    /// Ends the connection when nothing can serve it.
+    fn refuse(self: Box<Self>) {}
 }
 
 /// What a serving goroutine keeps from one request to the next, whichever
@@ -78,6 +81,14 @@ impl Seat {
             _live: live,
             _actor: crate::sched_global::ExternalActor::enter(),
         }
+    }
+
+    /// Has `conn` served at `desk`, on a goroutine that serves there already
+    /// when one is free.
+    pub(crate) fn serve_at(mut self, desk: &'static Desk, conn: Box<dyn Connection>) {
+        self.move_to(desk);
+        desk.arrive(Open { conn, seat: self });
+        desk.call_server();
     }
 
     /// Counts the connection at `desk` rather than where it was.
@@ -204,7 +215,9 @@ impl Desk {
             }
             std::mem::take(&mut state.ready)
         };
-        drop(refused);
+        for open in refused {
+            open.conn.refuse();
+        }
     }
 
     /// Serves connections on this goroutine for as long as it is of use.
