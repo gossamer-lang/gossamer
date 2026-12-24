@@ -2050,6 +2050,7 @@ unsafe fn finalize(payload: *mut u8) {
 
 /// A zeroed counted block of `size` payload bytes, outside any region, with
 /// one strong share and the layout `meta_id`.
+#[inline]
 fn rc_alloc_heap(size: usize, meta_id: u16) -> *mut u8 {
     let total = size.saturating_add(RC_HEADER_SIZE);
     let base = rc_block_alloc_zeroed(total);
@@ -2134,7 +2135,7 @@ pub(crate) unsafe fn rc_alloc_payload(size: u64, meta: *const i64, src: *const u
         unsafe { copy_blob::copy_payload(src, payload, size as usize) };
     }
     rc_live_inc();
-    if crate::c_abi::vec::rc_trace_enabled() || crate::c_abi::ledger::instrumentation_armed() {
+    if crate::c_abi::ledger::instrumentation_armed() {
         rc_alloc_observed(size, base, in_region);
     }
     payload
@@ -2175,7 +2176,7 @@ pub(crate) unsafe fn region_blob_copy(size: u64, src: *const u8) -> *mut u8 {
     // SAFETY: `payload` is a fresh region block of at least `size` bytes.
     unsafe { fill_region_blob(payload, size, src) };
     rc_live_inc();
-    if crate::c_abi::vec::rc_trace_enabled() || crate::c_abi::ledger::instrumentation_armed() {
+    if crate::c_abi::ledger::instrumentation_armed() {
         if crate::c_abi::vec::rc_trace_enabled() {
             eprintln!("ALLOCZ {size} {payload:p}");
         }
@@ -2545,7 +2546,7 @@ pub unsafe extern "C" fn gos_rt_rc_weak_retain(payload: *mut u8) {
     // SAFETY: `h` is the header of this shim's live argument.
     unsafe { inc_weak(h) };
     if crate::c_abi::vec::rc_trace_enabled() {
-        eprintln!("WK_RET {payload:p}");
+        trace_node("WK_RET", payload);
     }
 }
 
@@ -2569,7 +2570,7 @@ pub unsafe extern "C" fn gos_rt_rc_weak_release(payload: *mut u8) {
     // prev == 1 the count just reached 0, so the allocation can be reclaimed
     // if nothing else pins it.
     if crate::c_abi::vec::rc_trace_enabled() {
-        eprintln!("WK_REL {payload:p}");
+        trace_node("WK_REL", payload);
     }
     // SAFETY: `h` is the header of this shim's live weak referent (C-ABI contract).
     if unsafe { dec_weak(h) } == 1 {
@@ -2929,6 +2930,14 @@ pub unsafe extern "C" fn gos_rt_rc_alloc_reuse(
     payload
 }
 
+/// Prints one line of the `GOS_RC_TRACE` trace for the node at `payload`.
+// Out of line so that a retain or a release keeps no stack space for it.
+#[cold]
+#[inline(never)]
+fn trace_node(what: &str, payload: *const u8) {
+    eprintln!("{what} {payload:p}");
+}
+
 /// Iterative release: maintain an explicit worklist of payloads whose
 /// strong count must be decremented. When a count reaches zero, release its
 /// RC-pointer children and reclaim the block. A non-zero result may be a
@@ -2944,15 +2953,10 @@ unsafe fn rc_release_impl(root: *mut u8) {
         return;
     }
     if crate::c_abi::vec::rc_trace_enabled() {
-        eprintln!("SREL {root:p}");
+        trace_node("SREL", root);
     }
-    // SAFETY: this `unsafe fn`'s caller passes `root` live; non-null, checked above.
-    if unsafe { crate::c_abi::string::is_gos_string(root.cast()) } {
-        // SAFETY: `root` is a live string body (the probe above), whose share this release gives
-        // back.
-        unsafe { crate::c_abi::string::gos_rt_str_free(root.cast()) };
-        return;
-    }
+    // No string check here, for the reason `gos_rt_rc_retain` gives.
+    debug_assert!(!is_odd_string_repr(root), "a string reached the node path");
     // SAFETY: this `unsafe fn`'s caller passes `root` live; non-null, checked above.
     let h = unsafe { header_ptr(root) };
     // Region objects are freed wholesale at region pop - never individually.
@@ -3015,8 +3019,8 @@ unsafe fn release_last_reference(root: *mut u8, h: *mut RcHeader, d: DecOutcome)
     // leaf node) is reclaimed directly. This avoids touching the worklist
     // at all, so the dominant release shape never allocates or recurses.
     if meta.is_null() {
-        // SAFETY: `root` is the node whose count just reached zero.
-        unsafe { try_reclaim_zero(root) };
+        // SAFETY: `h` is `root`'s header, and `root` is dead.
+        unsafe { reclaim_dead(root, h, d.shared) };
         return;
     }
     // Internal node: walk children iteratively (bounds stack depth on deep
@@ -3131,6 +3135,7 @@ unsafe fn block_base(h: *mut RcHeader) -> *mut u8 {
 /// # Safety
 ///
 /// `h` is the header of a node whose last share is gone.
+#[inline]
 unsafe fn free_node_block(h: *mut RcHeader) {
     if rc_check_enabled() {
         // SAFETY: the node is dead and its header still mapped.
@@ -3518,6 +3523,7 @@ pub(crate) mod lazy_children {
 }
 
 /// Enter a teardown frame (release walk or collection slice).
+#[inline]
 fn teardown_enter() {
     TEARDOWN_DEPTH.with(|d| d.set(d.get() + 1));
 }
@@ -3525,6 +3531,7 @@ fn teardown_enter() {
 /// Exit a teardown frame; at depth 0 drain the queued Vec frees. Each
 /// free is popped before running so a cascade that re-enters the release
 /// path (and queues or drains more) observes a consistent queue.
+#[inline]
 unsafe fn teardown_exit() {
     let depth = TEARDOWN_DEPTH.with(|d| {
         let next = d.get().saturating_sub(1);
@@ -3879,7 +3886,7 @@ unsafe fn free_block(payload: *mut u8) {
     }
     rc_live_dec();
     if crate::c_abi::vec::rc_trace_enabled() {
-        eprintln!("FREE {payload:p}");
+        trace_node("FREE", payload);
     }
     // Straight back to mimalloc - see `gos_rt_rc_alloc` for why a custom
     // slab/pool is not used (measured net-neutral), and

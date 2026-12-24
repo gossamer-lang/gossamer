@@ -1456,8 +1456,8 @@ fn sbk_inline_param(key_fn: &SbkExpr) -> Option<SbkKeyParam> {
     Some(match &param.pattern.kind {
         gossamer_ast::pattern::PatternKind::Ident {
             name,
+            mutability: gossamer_ast::Mutability::Immutable,
             subpattern: None,
-            ..
         } => SbkKeyParam::Name(name.name.as_str().to_owned()),
         _ => SbkKeyParam::Pattern(param.pattern.clone()),
     })

@@ -309,7 +309,12 @@ fn emit_rvalue(out: &mut String, rvalue: &Rvalue) {
             out.push(')');
         }
         Rvalue::StaticLoad(sref) => {
-            let _ = write!(out, "static_load @{}", sref.symbol);
+            let op = if sref.lent {
+                "static_addr"
+            } else {
+                "static_load"
+            };
+            let _ = write!(out, "{op} @{}", sref.symbol);
         }
     }
 }

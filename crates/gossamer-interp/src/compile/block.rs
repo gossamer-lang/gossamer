@@ -326,7 +326,7 @@ mod elide_unit_load_tests {
             &super::ConstValues::new(),
             &method_muts,
             &HashSet::new(),
-            &HashSet::new(),
+            &super::MutStatics::default(),
             None,
             None,
             None,

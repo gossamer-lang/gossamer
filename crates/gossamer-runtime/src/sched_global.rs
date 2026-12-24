@@ -1408,6 +1408,10 @@ struct GoroutineTask {
 }
 
 impl crate::sched::Task for GoroutineTask {
+    fn live_frames(&self) -> std::ops::Range<usize> {
+        self.coro.live_frames()
+    }
+
     fn started(&self) -> bool {
         self.started
     }

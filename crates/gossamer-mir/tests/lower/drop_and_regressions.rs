@@ -2877,10 +2877,10 @@ fn build(config: Config) -> App {
 }
 
 #[test]
-fn a_parameter_stored_into_a_field_keeps_the_callers_share() {
-    // The caller holds a by-value argument for the whole call, so the field
-    // takes a share of its own and the callee gives back only the field's
-    // previous value.
+fn a_parameter_stored_into_a_field_gives_the_field_a_list_of_its_own() {
+    // The caller holds a by-value argument for the whole call and may write it
+    // after, so the field takes a copy, and the callee gives back the field's
+    // previous value besides the shares it took for the store.
     let source = r#"
 struct Hit { id: String, options: Vec<String> }
 
@@ -2897,10 +2897,12 @@ fn main() {
     let (bodies, _) = build(source);
     let set = bodies.iter().find(|b| b.name == "set").expect("set body");
     let calls = intrinsic_calls(set);
-    let minted = calls.iter().filter(|name| *name == "gos_rt_vec_retain").count();
-    let released = calls.iter().filter(|name| *name == "gos_rt_vec_free").count();
-    assert_eq!(minted, 1, "the field takes its share: {calls:?}");
-    assert_eq!(released, 1, "only the field's old value goes back: {calls:?}");
+    let count = |symbol: &str| calls.iter().filter(|name| *name == symbol).count();
+    let copied = count("gos_rt_vec_clone");
+    assert_eq!(copied, 1, "the field takes a copy: {calls:?}");
+    let minted = copied + count("gos_rt_vec_retain");
+    let released = count("gos_rt_vec_free");
+    assert_eq!(minted, released, "one share stays, the old value goes back: {calls:?}");
 }
 
 #[test]

@@ -2542,6 +2542,15 @@ pub(crate) fn register_effects(
                 effect.v_reads.extend([*root, *value]);
                 effect.v_reads.extend(place_index_regs(path));
             }
+            WideOp::WalkPlace { iter, root, path } => {
+                effect.v_reads.extend([*iter, *root]);
+                effect.v_reads.extend(place_index_regs(path));
+            }
+            WideOp::Detach { dst, src } => {
+                effect.v_reads.push(*src);
+                effect.v_writes.push(*dst);
+            }
+            WideOp::SourceRewritten { old, new, .. } => effect.v_reads.extend([*old, *new]),
             WideOp::PlaceVecSwap { root, path, a, b } => {
                 effect.v_reads.extend([*root, *a, *b]);
                 effect.v_reads.extend(place_index_regs(path));
@@ -2608,6 +2617,9 @@ fn validate_wide_op(
         | WideOp::PlaceVecPush { .. }
         | WideOp::PlaceVecPop { .. }
         | WideOp::PlaceVecSwap { .. }
+        | WideOp::WalkPlace { .. }
+        | WideOp::SourceRewritten { .. }
+        | WideOp::Detach { .. }
         | WideOp::CapturePlace { .. } => {}
         WideOp::StrConcatPadI64 {
             dst,
@@ -2718,6 +2730,9 @@ fn validate_place_wide_op(
         WideOp::PlaceVecPop { dst, root, path } => (vec![*dst, *root], path),
         WideOp::PlaceVecSwap { root, path, a, b } => (vec![*root, *a, *b], path),
         WideOp::CapturePlace { dst, cell, .. } => (vec![*dst, *cell], &[]),
+        WideOp::WalkPlace { iter, root, path } => (vec![*iter, *root], path),
+        WideOp::SourceRewritten { old, new, .. } => (vec![*old, *new], &[]),
+        WideOp::Detach { dst, src } => (vec![*dst, *src], &[]),
         _ => return Ok(false),
     };
     for reg in regs.into_iter().chain(place_index_regs(path)) {

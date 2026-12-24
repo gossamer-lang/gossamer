@@ -450,9 +450,7 @@ pub(crate) fn native_middleware_serve(
     // which is the only point at which shedding load saves any work.
     let request_headers = request_header_pairs(&request);
     let request_parts = mw_std::RequestParts {
-        method: request_field_str(&request, "method"),
-        path: request_field_str(&request, "path"),
-        headers: &request_headers,
+        headers: mw_std::RequestHeaders::Pairs(&request_headers),
         body_len: request_body_len(&request),
         peer_addr: request_field_str(&request, "peer_addr"),
     };

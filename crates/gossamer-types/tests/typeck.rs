@@ -6297,6 +6297,63 @@ fn ordering_a_user_type_needs_a_declared_order() {
 }
 
 #[test]
+fn an_iterator_over_unordered_items_is_refused_only_where_it_is_ordered() {
+    let program = |call: &str| {
+        augmented_unit_checks(&format!(
+            "struct P {{ x: i64 }}\nstruct Walk {{ n: i64 }}\n\
+             impl Iterator for Walk {{\n    type Item = P\n    fn next(&mut self) -> Option<P> {{\n        self.n += 1\n        if self.n > 3 {{ None }} else {{ Some(P {{ x: self.n }}) }}\n    }}\n}}\n\
+             fn main() {{ println(f\"{{Walk {{ n: 0 }}.{call}:?}}\") }}\n",
+        ))
+    };
+    for call in [
+        "count()",
+        "last()",
+        "map(|p| p.x).max()",
+        "min_by_key(|p| p.x)",
+    ] {
+        let checks = program(call);
+        assert!(checks.fatal.is_empty(), "{call}: {:?}", checks.fatal);
+    }
+    for call in ["min()", "max()"] {
+        let checks = program(call);
+        let codes: Vec<_> = checks.fatal.iter().map(|diag| diag.code.as_str()).collect();
+        assert_eq!(codes, ["GT0143"], "{call}: {:?}", checks.fatal);
+    }
+}
+
+#[test]
+fn a_method_with_type_parameters_of_its_own_types_its_closure_and_arguments() {
+    let program = |call: &str| {
+        augmented_unit_checks(&format!(
+            "struct Rows {{ items: Vec<i64> }}\n\
+             impl Rows {{\n    fn each<U>(&self, scale: i64, f: Fn(i64) -> U) -> Vec<U> {{ self.items.map(|x| f(x * scale)) }}\n}}\n\
+             fn main() {{\n    let rows = Rows {{ items: #[1, 2] }}\n    println(rows.{call})\n}}\n",
+        ))
+    };
+    let checks = program("each(2, |x| x.to_string().len())");
+    assert!(checks.fatal.is_empty(), "{:?}", checks.fatal);
+    let checks = program("each(\"two\", |x| x)");
+    assert!(!checks.fatal.is_empty(), "a String is no i64");
+}
+
+#[test]
+fn a_function_over_iterator_of_t_takes_any_iterator() {
+    let checks = augmented_unit_checks(
+        "fn count<T>(it: Iterator<T>) -> i64 { it.count() }\n\
+         fn main() {\n    println(count(#[1, 2].iter()))\n    println(count([\"a\"].iter()))\n    println(count((0..3).map(|x| x * 2)))\n    println(count(0..4))\n}\n",
+    );
+    assert!(checks.fatal.is_empty(), "{:?}", checks.fatal);
+}
+
+#[test]
+fn a_sort_key_closure_may_declare_its_parameter_mut() {
+    let checks = augmented_unit_checks(
+        "fn main() {\n    let mut rows = #[#[2, 1], #[1]]\n    rows.sort_by_key(|mut r| { r.push(0); r.len() })\n    println(f\"{rows}\")\n}\n",
+    );
+    assert!(checks.fatal.is_empty(), "{:?}", checks.fatal);
+}
+
+#[test]
 fn a_mutex_guard_is_used_only_for_its_unlock() {
     let checks = augmented_unit_checks(
         "use std::sync::Mutex\nfn main() {\n    let m = Mutex::new()\n    let guard = m.lock()\n    let copy = guard\n    guard.unlock()\n}\n",

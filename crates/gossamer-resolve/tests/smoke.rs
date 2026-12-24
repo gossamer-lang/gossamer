@@ -137,6 +137,21 @@ fn use_list_imports_each_name_into_scope() {
 }
 
 #[test]
+fn self_in_a_use_list_names_the_module_itself() {
+    for source in [
+        "use std::sync::{self, WaitGroup}\n\nfn main() {\n    sync::AtomicU64::new(0)\n    WaitGroup::new()\n}\n",
+        "use std::sync::{WaitGroup, self as shared}\n\nfn main() {\n    shared::AtomicU64::new(0)\n    WaitGroup::new()\n}\n",
+        "use std::sync::{self}\n\nfn main() {\n    sync::AtomicU64::new(0)\n}\n",
+        "use std::{fs, sync::{self, WaitGroup}}\n\nfn main() {\n    sync::AtomicU64::new(0)\n    WaitGroup::new()\n    fs::exists(\"x\")\n}\n",
+        "use {std::sync::{self, WaitGroup}, std::fs}\n\nfn main() {\n    sync::AtomicU64::new(0)\n    WaitGroup::new()\n    fs::exists(\"x\")\n}\n",
+    ] {
+        let sf = parse(source);
+        let (_resolutions, diags) = resolve_source_file(&sf);
+        assert!(diags.is_empty(), "for {source:?}: {diags:?}");
+    }
+}
+
+#[test]
 fn use_of_an_item_no_module_exports_reports_it() {
     for source in [
         "use std::sync::Frobnicator\n",

@@ -1113,6 +1113,58 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // opens a socket, which Miri does not model
+    fn a_worker_behind_on_its_connections_starts_no_goroutine_for_each_burst() {
+        const CONNECTIONS: usize = 100_000;
+        struct Reports(std::sync::mpsc::Sender<Option<crate::sched::Gid>>);
+        impl Connection for Reports {
+            fn serve(self: Box<Self>, _kit: &mut ServerKit) -> Served {
+                let _ = self.0.send(crate::sched_global::current_gid());
+                Served::Ended
+            }
+
+            fn resting_place(
+                &mut self,
+            ) -> Option<(
+                crate::netpoll::RestingPlace,
+                Option<crate::platform::Instant>,
+            )> {
+                None
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let live = Arc::new(AtomicUsize::new(CONNECTIONS));
+        let _ = crate::sched_global::spawn(Box::new(move || {
+            // A worker's poller exists once one of its goroutines needs it.
+            let mut source = mio::net::TcpListener::from_std(
+                crate::listen::bind_tcp("127.0.0.1:0").expect("bind"),
+            );
+            let registration = crate::netpoll::Registration::new(&mut source).expect("register");
+            let index = crate::sched::multi::current_worker_index().expect("on a worker");
+            let desk = crate::netpoll::worker_poller(index)
+                .expect("a poller")
+                .desk();
+            for _ in 0..CONNECTIONS {
+                Seat::new(LiveConn(Arc::clone(&live)))
+                    .serve_at(desk, Box::new(Reports(tx.clone())));
+            }
+            registration.deregister(&mut source);
+        }));
+        let servers: std::collections::BTreeSet<_> = (0..CONNECTIONS)
+            .map(|_| rx.recv().expect("every connection is served"))
+            .map(|gid| gid.expect("on a goroutine").as_u32())
+            .collect();
+        // One serves and one is ready to go on if a handler waits. Another
+        // starts only when one is interrupted, which the tests that run beside
+        // this one can cause, so the bound is on growth with the work.
+        assert!(
+            servers.len() < CONNECTIONS / 1_000,
+            "{} goroutines served",
+            servers.len()
+        );
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
     fn an_accepted_connection_nothing_can_serve_is_answered() {

@@ -255,6 +255,9 @@ impl<'a> Lowerer<'a> {
             Rvalue::StaticLoad(sref) => {
                 let llvm_ty = render_ty(self.tcx, sref.ty);
                 self.register_static_global(sref, &llvm_ty);
+                if sref.lent {
+                    return Ok(format!("@{}", quoted_static(sref)));
+                }
                 let tmp = self.fresh();
                 writeln!(
                     self.out,

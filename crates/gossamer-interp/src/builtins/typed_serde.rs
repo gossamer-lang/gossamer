@@ -455,6 +455,52 @@ raw_then! {
     builtin_serde_wr_raw_str => builtin_serde_wr_str;
 }
 
+/// Writes the members a row plan names (see [`gossamer_abi::row`]): the plan
+/// and its byte length are the second and third arguments, the values follow.
+fn builtin_serde_wr_row(args: &[Value]) -> RuntimeResult<Value> {
+    use gossamer_abi::row;
+
+    let writer = args.first().cloned().unwrap_or(Value::Unit);
+    let plan = serde_text(args, 1).as_bytes();
+    let mut pieces = plan.get(..serde_index(args, 2)).unwrap_or(plan);
+    let mut values = args.get(3..).unwrap_or(&[]).iter();
+    while let [kind, length, rest @ ..] = pieces {
+        let (text, after) = rest.split_at(usize::from(*length) - 1);
+        with_writer(args, |out| out.extend_from_slice(text));
+        pieces = after;
+        if *kind == row::TEXT {
+            continue;
+        }
+        let step = [writer.clone(), values.next().cloned().unwrap_or(Value::Unit)];
+        match *kind {
+            row::I64 => builtin_serde_wr_i64(&step)?,
+            row::U64 => builtin_serde_wr_u64(&step)?,
+            row::BOOL => builtin_serde_wr_bool(&step)?,
+            row::STR => builtin_serde_wr_str(&step)?,
+            row::F64_TREE => builtin_serde_wr_f64_tree(&step)?,
+            row::F32_TREE => builtin_serde_wr_f32_tree(&step)?,
+            row::STRS => write_strings(&step)?,
+            other => unreachable!("row plan kind {other}"),
+        };
+    }
+    Ok(Value::Unit)
+}
+
+/// Writes a `Vec<String>` as an array of quoted strings.
+fn write_strings(args: &[Value]) -> RuntimeResult<Value> {
+    with_writer(args, |out| out.push(b'['));
+    if let Some(Value::Array(items)) = args.get(1) {
+        for (at, item) in items.iter().enumerate() {
+            if at > 0 {
+                with_writer(args, |out| out.push(b','));
+            }
+            builtin_serde_wr_str(&[args[0].clone(), item.clone()])?;
+        }
+    }
+    with_writer(args, |out| out.push(b']'));
+    Ok(Value::Unit)
+}
+
 fn builtin_serde_wr_text(args: &[Value]) -> RuntimeResult<Value> {
     let text = serde_text(args, 1);
     with_writer(args, |out| out.extend_from_slice(text.as_bytes()));
@@ -710,6 +756,9 @@ const SERDE_BUILTINS: &[(&str, SerdeBuiltin)] = &[
     ("__gos_serde_wr_map_end", builtin_serde_wr_map_end),
     ("__gos_serde_wr_map_entry", builtin_serde_wr_map_entry),
     ("__gos_serde_wr_raw", builtin_serde_wr_raw),
+    ("__gos_serde_wr_row12", builtin_serde_wr_row),
+    ("__gos_serde_wr_row4", builtin_serde_wr_row),
+    ("__gos_serde_wr_row8", builtin_serde_wr_row),
     ("__gos_serde_wr_sep", builtin_serde_wr_sep),
     ("__gos_serde_wr_str", builtin_serde_wr_str),
     ("__gos_serde_wr_raw_i64", builtin_serde_wr_raw_i64),

@@ -96,6 +96,63 @@ impl TypeChecker<'_> {
         }
     }
 
+    /// Records the `min` and `max` a synthesized `impl` gives an iterator.
+    pub(super) fn note_iterator_order_methods(
+        &mut self,
+        decl: &gossamer_ast::ImplDecl,
+        module_path: &[String],
+    ) {
+        let owners = self
+            .impl_owner_keys(&decl.self_ty, module_path)
+            .unwrap_or_default();
+        for item in &decl.items {
+            let gossamer_ast::ImplItem::Fn(method) = item else {
+                continue;
+            };
+            let name = &method.name.name;
+            if matches!(name.as_str(), "min" | "max") {
+                self.iterator_order_methods
+                    .extend(owners.iter().map(|owner| (owner.clone(), name.clone())));
+            }
+        }
+    }
+
+    /// Notes the order a `min` or `max` of a program's own iterator needs of
+    /// the items it picks among, `answer` being the `Option` it returns.
+    pub(super) fn note_iterator_order(
+        &mut self,
+        method: &str,
+        receiver: &gossamer_ast::Expr,
+        answer: Ty,
+        span: Span,
+    ) {
+        if !matches!(method, "min" | "max") {
+            return;
+        }
+        let Some(receiver) = self.table.get(receiver.id) else {
+            return;
+        };
+        let receiver = self.infer.resolve(self.tcx, receiver);
+        let Some(TyKind::Adt { def, .. }) = self.tcx.kind(receiver) else {
+            return;
+        };
+        let Some(owner) = self.tcx.def_name(*def) else {
+            return;
+        };
+        if !self
+            .iterator_order_methods
+            .contains(&(owner.to_string(), method.to_string()))
+        {
+            return;
+        }
+        let answer = self.infer.resolve(self.tcx, answer);
+        if let Some(TyKind::Adt { substs, .. }) = self.tcx.kind(answer)
+            && let Some(&item) = substs.types().first()
+        {
+            self.require_order(item, method, span);
+        }
+    }
+
     /// Whether the user type `def` declares an order: a derived or written
     /// `cmp`.
     pub(super) fn user_type_has_order(&self, def: DefId) -> bool {

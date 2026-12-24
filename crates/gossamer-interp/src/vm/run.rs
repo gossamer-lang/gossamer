@@ -782,7 +782,9 @@ impl Vm {
                             }
                             Op::CloneMapLike { dst, src } => {
                                 registers[dst as usize] =
-                                    map_like_deep_clone(&registers[src as usize]);
+                                    crate::stdlib_builtins::live_sources::detached(
+                                        map_like_deep_clone(&registers[src as usize]),
+                                    );
                             }
                             Op::MoveConsume { dst, src } => {
                                 // Hand the value over instead of cloning: the source
@@ -1960,49 +1962,98 @@ impl Vm {
                                     crate::bytecode::WideOp::PlaceSet { root, path, value } => {
                                         let new_value = registers[*value as usize].clone();
                                         let indices = place_indices(path, registers)?;
-                                        place_set(
+                                        write_through(
                                             &mut registers[*root as usize],
                                             path,
                                             &indices,
                                             &chunk.consts,
-                                            new_value,
+                                            |root| {
+                                                place_set(
+                                                    root,
+                                                    path,
+                                                    &indices,
+                                                    &chunk.consts,
+                                                    new_value,
+                                                )
+                                            },
                                         )?;
+                                    }
+                                    crate::bytecode::WideOp::WalkPlace { iter, root, path } => {
+                                        let iter = registers[*iter as usize].clone();
+                                        let indices = place_indices(path, registers)?;
+                                        let place = place_mut(
+                                            &mut registers[*root as usize],
+                                            path,
+                                            &indices,
+                                            &chunk.consts,
+                                        )?;
+                                        crate::stdlib_builtins::iter::walk_place(&iter, place);
+                                    }
+                                    crate::bytecode::WideOp::Detach { dst, src } => {
+                                        registers[*dst as usize] =
+                                            crate::stdlib_builtins::live_sources::detached(
+                                                registers[*src as usize].clone(),
+                                            );
+                                    }
+                                    crate::bytecode::WideOp::SourceRewritten {
+                                        old,
+                                        new,
+                                        resized,
+                                    } => {
+                                        crate::stdlib_builtins::live_sources::note_rewrite(
+                                            &registers[*old as usize],
+                                            &registers[*new as usize],
+                                            *resized,
+                                        );
                                     }
                                     crate::bytecode::WideOp::PlaceVecPush { root, path, value } => {
                                         let new_value = registers[*value as usize].clone();
                                         let indices = place_indices(path, registers)?;
-                                        let target = place_mut(
+                                        write_through(
                                             &mut registers[*root as usize],
                                             path,
                                             &indices,
                                             &chunk.consts,
-                                        )?;
-                                        crate::stdlib_builtins::iter::note_vec_structural_mutation(
+                                            |root| {
+                                                let target =
+                                                    place_mut(root, path, &indices, &chunk.consts)?;
+                                                crate::stdlib_builtins::live_sources::note_length_change(
                                             target,
                                         );
-                                        vec_push_value(target, new_value);
+                                                vec_push_value(target, new_value);
+                                                Ok(())
+                                            },
+                                        )?;
                                     }
                                     crate::bytecode::WideOp::PlaceVecSwap { root, path, a, b } => {
                                         let a = super::index_value(&registers[*a as usize])?;
                                         let b = super::index_value(&registers[*b as usize])?;
                                         let indices = place_indices(path, registers)?;
-                                        let target = place_mut(
+                                        write_through(
                                             &mut registers[*root as usize],
                                             path,
                                             &indices,
                                             &chunk.consts,
+                                            |root| {
+                                                let target =
+                                                    place_mut(root, path, &indices, &chunk.consts)?;
+                                                vec_swap_value(target, a, b)
+                                            },
                                         )?;
-                                        vec_swap_value(target, a, b)?;
                                     }
                                     crate::bytecode::WideOp::PlaceVecPop { dst, root, path } => {
                                         let indices = place_indices(path, registers)?;
-                                        let target = place_mut(
+                                        let popped = write_through(
                                             &mut registers[*root as usize],
                                             path,
                                             &indices,
                                             &chunk.consts,
+                                            |root| {
+                                                let target =
+                                                    place_mut(root, path, &indices, &chunk.consts)?;
+                                                Ok(vec_pop_value(target))
+                                            },
                                         )?;
-                                        let popped = vec_pop_value(target);
                                         registers[*dst as usize] = popped;
                                     }
                                     crate::bytecode::WideOp::PlaceVecResize {
@@ -2025,16 +2076,24 @@ impl Vm {
                                         }
                                         let fill_value = registers[*fill as usize].clone();
                                         let indices = place_indices(path, registers)?;
-                                        let target = place_mut(
+                                        write_through(
                                             &mut registers[*root as usize],
                                             path,
                                             &indices,
                                             &chunk.consts,
-                                        )?;
-                                        crate::stdlib_builtins::iter::note_vec_structural_mutation(
+                                            |root| {
+                                                let target =
+                                                    place_mut(root, path, &indices, &chunk.consts)?;
+                                                crate::stdlib_builtins::live_sources::note_length_change(
                                             target,
                                         );
-                                        vec_resize_value(target, new_len as usize, fill_value)?;
+                                                vec_resize_value(
+                                                    target,
+                                                    new_len as usize,
+                                                    fill_value,
+                                                )
+                                            },
+                                        )?;
                                     }
                                     crate::bytecode::WideOp::PlaceVecTruncate {
                                         root,
@@ -2057,16 +2116,20 @@ impl Vm {
                                             }
                                         };
                                         let indices = place_indices(path, registers)?;
-                                        let target = place_mut(
+                                        write_through(
                                             &mut registers[*root as usize],
                                             path,
                                             &indices,
                                             &chunk.consts,
-                                        )?;
-                                        crate::stdlib_builtins::iter::note_vec_structural_mutation(
+                                            |root| {
+                                                let target =
+                                                    place_mut(root, path, &indices, &chunk.consts)?;
+                                                crate::stdlib_builtins::live_sources::note_length_change(
                                             target,
                                         );
-                                        vec_truncate_value(target, keep)?;
+                                                vec_truncate_value(target, keep)
+                                            },
+                                        )?;
                                     }
                                     crate::bytecode::WideOp::PlaceVecExtend {
                                         root,
@@ -2075,16 +2138,20 @@ impl Vm {
                                     } => {
                                         let items = registers[*items as usize].clone();
                                         let indices = place_indices(path, registers)?;
-                                        let target = place_mut(
+                                        write_through(
                                             &mut registers[*root as usize],
                                             path,
                                             &indices,
                                             &chunk.consts,
-                                        )?;
-                                        crate::stdlib_builtins::iter::note_vec_structural_mutation(
+                                            |root| {
+                                                let target =
+                                                    place_mut(root, path, &indices, &chunk.consts)?;
+                                                crate::stdlib_builtins::live_sources::note_length_change(
                                             target,
                                         );
-                                        vec_extend_value(target, items)?;
+                                                vec_extend_value(target, items)
+                                            },
+                                        )?;
                                     }
                                     crate::bytecode::WideOp::StrConcatPadI64 {
                                         dst,
@@ -2417,11 +2484,6 @@ impl Vm {
                                 } else {
                                     let new_value = registers[value as usize].clone();
                                     let raw = super::index_value(&registers[index as usize])?;
-                                    crate::stdlib_builtins::iter::note_vec_element_replacement(
-                                        &registers[base as usize],
-                                        raw,
-                                        &new_value,
-                                    );
                                     index_set_value(&mut registers[base as usize], raw, new_value)?;
                                 }
                             }
@@ -2523,7 +2585,7 @@ impl Vm {
                             }
                             Op::VecPush { receiver, value } => {
                                 let new_value = registers[value as usize].clone();
-                                crate::stdlib_builtins::iter::note_vec_structural_mutation(
+                                crate::stdlib_builtins::live_sources::note_length_change(
                                     &registers[receiver as usize],
                                 );
                                 let recv = &mut registers[receiver as usize];
@@ -2547,7 +2609,7 @@ impl Vm {
                                     ));
                                 }
                                 let fill_value = registers[fill as usize].clone();
-                                crate::stdlib_builtins::iter::note_vec_structural_mutation(
+                                crate::stdlib_builtins::live_sources::note_length_change(
                                     &registers[receiver as usize],
                                 );
                                 vec_resize_value(
@@ -2570,14 +2632,14 @@ impl Vm {
                                         ));
                                     }
                                 };
-                                crate::stdlib_builtins::iter::note_vec_structural_mutation(
+                                crate::stdlib_builtins::live_sources::note_length_change(
                                     &registers[receiver as usize],
                                 );
                                 vec_truncate_value(&mut registers[receiver as usize], keep)?;
                             }
                             Op::VecExtend { receiver, items } => {
                                 let items = registers[items as usize].clone();
-                                crate::stdlib_builtins::iter::note_vec_structural_mutation(
+                                crate::stdlib_builtins::live_sources::note_length_change(
                                     &registers[receiver as usize],
                                 );
                                 vec_extend_value(&mut registers[receiver as usize], items)?;
@@ -2662,7 +2724,7 @@ impl Vm {
                                     ));
                                     continue;
                                 }
-                                crate::stdlib_builtins::iter::note_vec_structural_mutation(
+                                crate::stdlib_builtins::live_sources::note_length_change(
                                     &registers[receiver as usize],
                                 );
                                 let new_value = registers[value as usize].clone();
@@ -2754,49 +2816,7 @@ impl Vm {
                             Op::VecSwapDiscard { receiver, a, b } => {
                                 let a = super::index_value(&registers[a as usize])?;
                                 let b = super::index_value(&registers[b as usize])?;
-                                let len = match &registers[receiver as usize] {
-                                    Value::Array(values) => values.len(),
-                                    Value::IntArray(values) => values.len(),
-                                    Value::ByteArray(values) => values.len(),
-                                    Value::InlineByteArray(values) => values.len(),
-                                    Value::ByteVec(values) => values.len(),
-                                    Value::FloatVec(values) => values.len(),
-                                    Value::CharVec(values) => values.len(),
-                                    Value::BoolVec(values) => values.len(),
-                                    _ => {
-                                        return Err(RuntimeError::Type(
-                                            "VecSwapDiscard: unsupported receiver".to_string(),
-                                        ));
-                                    }
-                                };
-                                if a < 0 || b < 0 || a as usize >= len || b as usize >= len {
-                                    return Err(RuntimeError::Panic(format!(
-                                        "vec swap index out of bounds: the len is {len} but the index is {}",
-                                        if a < 0 || a as usize >= len { a } else { b }
-                                    )));
-                                }
-                                let (a, b) = (a as usize, b as usize);
-                                match &mut registers[receiver as usize] {
-                                    Value::Array(values) => Arc::make_mut(values).swap(a, b),
-                                    Value::IntArray(values) => Arc::make_mut(values).swap(a, b),
-                                    Value::ByteArray(values) => {
-                                        let mut owned = values.to_vec();
-                                        owned.swap(a, b);
-                                        registers[receiver as usize] =
-                                            Value::ByteVec(Arc::new(owned));
-                                    }
-                                    Value::InlineByteArray(values) => {
-                                        let mut owned = values.to_vec();
-                                        owned.swap(a, b);
-                                        registers[receiver as usize] =
-                                            Value::ByteVec(Arc::new(owned));
-                                    }
-                                    Value::ByteVec(values) => Arc::make_mut(values).swap(a, b),
-                                    Value::FloatVec(values) => Arc::make_mut(values).swap(a, b),
-                                    Value::CharVec(values) => Arc::make_mut(values).swap(a, b),
-                                    Value::BoolVec(values) => Arc::make_mut(values).swap(a, b),
-                                    _ => unreachable!("validated Vec swap receiver"),
-                                }
+                                vec_swap_value(&mut registers[receiver as usize], a, b)?;
                             }
                             Op::VecRemove { receiver, index } => {
                                 let idx = super::index_value(&registers[index as usize])?;
@@ -2816,7 +2836,7 @@ impl Vm {
                                         "remove: index {idx} out of bounds for length {len}"
                                     )));
                                 }
-                                crate::stdlib_builtins::iter::note_vec_structural_mutation(
+                                crate::stdlib_builtins::live_sources::note_length_change(
                                     &registers[receiver as usize],
                                 );
                                 let idx = idx as usize;
@@ -2882,7 +2902,7 @@ impl Vm {
                                     ));
                                     continue;
                                 }
-                                crate::stdlib_builtins::iter::note_vec_structural_mutation(
+                                crate::stdlib_builtins::live_sources::note_length_change(
                                     &registers[receiver as usize],
                                 );
                                 let removed = match &mut registers[receiver as usize] {
@@ -3047,6 +3067,7 @@ impl Vm {
                                 let field_name: &str = &field_name_arc;
                                 let new_value = registers[value as usize].clone();
                                 let b = &mut registers[base as usize];
+                                let live = crate::stdlib_builtins::live_sources::live_source(b);
                                 let (Value::Array(items) | Value::Tuple(items)) = b else {
                                     return Err(RuntimeError::Type(format!(
                                         "value of kind `{b}` is not indexable"
@@ -3080,6 +3101,9 @@ impl Vm {
                                         new_value,
                                     ));
                                     *field_slots = crate::value::StructFields::new(grown);
+                                }
+                                if let Some(live) = live {
+                                    live.element(b, idx as i64);
                                 }
                             }
                             Op::MakeClosure { dst, proto } => {
@@ -3933,6 +3957,7 @@ impl Vm {
                                 let field_name = field_name_arc.as_str();
                                 let new_value = Value::Float(floats[value_f as usize]);
                                 let b = &mut registers[base as usize];
+                                let live = crate::stdlib_builtins::live_sources::live_source(b);
                                 let (Value::Array(items) | Value::Tuple(items)) = b else {
                                     return Err(RuntimeError::Type(format!(
                                         "value of kind `{b}` is not indexable"
@@ -3966,6 +3991,9 @@ impl Vm {
                                         new_value,
                                     ));
                                     *field_slots = crate::value::StructFields::new(grown);
+                                }
+                                if let Some(live) = live {
+                                    live.element(b, idx as i64);
                                 }
                             }
 
@@ -4044,6 +4072,7 @@ impl Vm {
                                 // compile-allocated register slots.
                                 let new_f = unsafe { *floats.get_unchecked(value_f as usize) };
                                 let b = unsafe { registers.get_unchecked_mut(base as usize) };
+                                let live = crate::stdlib_builtins::live_sources::live_source(b);
                                 // Flat-f64 fast path: one `Arc::make_mut`
                                 // plus a direct memory store. The common
                                 // case is a refcount-1 Arc, so `make_mut`
@@ -4091,6 +4120,9 @@ impl Vm {
                                     if let Some(entry) = field_slots.get_mut(offset as usize) {
                                         *entry.1 = new_value;
                                     }
+                                }
+                                if let Some(live) = live {
+                                    live.element(b, idx as i64);
                                 }
                             }
                             Op::BranchIfLtI64 {
@@ -4278,6 +4310,7 @@ impl Vm {
                                     super::sequence_index(registers.get_unchecked(index as usize))?;
                                 let new_f = *floats.get_unchecked(value_f as usize);
                                 let b = registers.get_unchecked_mut(base as usize);
+                                let live = crate::stdlib_builtins::live_sources::live_source(b);
                                 let Value::FloatArray(fa_arc) = b else {
                                     return Err(RuntimeError::Type(
                                         "FlatSetF64: receiver lost flat invariant".to_string(),
@@ -4292,6 +4325,9 @@ impl Vm {
                                     // `v[i].field = x` out of range panics on the compiled
                                     // tier (place-form bounds assert); match it here.
                                     return Err(crate::vm::index_oob_panic(pos as i64, buf.len()));
+                                }
+                                if let Some(live) = live {
+                                    live.element(b, idx as i64);
                                 }
                             },
                             Op::FlatGetF64I {
@@ -4340,6 +4376,7 @@ impl Vm {
                                 let idx = raw as usize;
                                 let new_f = *floats.get_unchecked(value_f as usize);
                                 let b = registers.get_unchecked_mut(base as usize);
+                                let live = crate::stdlib_builtins::live_sources::live_source(b);
                                 let Value::FloatArray(fa_arc) = b else {
                                     return Err(RuntimeError::Type(
                                         "FlatSetF64I: receiver lost flat invariant".to_string(),
@@ -4354,6 +4391,9 @@ impl Vm {
                                     // `v[i].field = x` out of range panics on the compiled
                                     // tier (place-form bounds assert); match it here.
                                     return Err(crate::vm::index_oob_panic(pos as i64, buf.len()));
+                                }
+                                if let Some(live) = live {
+                                    live.element(b, idx as i64);
                                 }
                             },
 
@@ -4536,9 +4576,6 @@ impl Vm {
                                     super::index_range_set(held, &index, &new_value)?;
                                 } else {
                                     let raw = super::index_value(&index)?;
-                                    crate::stdlib_builtins::iter::note_vec_element_replacement(
-                                        held, raw, &new_value,
-                                    );
                                     index_set_value(held, raw, new_value)?;
                                 }
                             }
@@ -4968,10 +5005,8 @@ impl Vm {
                             } => unsafe {
                                 let idx = *ints.get_unchecked(index_i as usize);
                                 let new_val = *ints.get_unchecked(value_i as usize);
-                                crate::stdlib_builtins::iter::note_vec_element_replacement(
+                                let live = crate::stdlib_builtins::live_sources::live_source(
                                     registers.get_unchecked(base as usize),
-                                    idx,
-                                    &Value::Int(new_val),
                                 );
                                 let b = registers.get_unchecked_mut(base as usize);
                                 let i = usize::try_from(idx).map_err(|_| {
@@ -5031,6 +5066,9 @@ impl Vm {
                                         ));
                                     }
                                 }
+                                if let Some(live) = live {
+                                    live.element(b, idx);
+                                }
                             },
                             Op::IntArraySwap { base, i_i, j_i } => unsafe {
                                 let i_idx = *ints.get_unchecked(i_i as usize);
@@ -5042,6 +5080,9 @@ impl Vm {
                                 }
                                 let i = i_idx as usize;
                                 let j = j_idx as usize;
+                                let live = crate::stdlib_builtins::live_sources::live_source(
+                                    registers.get_unchecked(base as usize),
+                                );
                                 let b = registers.get_unchecked_mut(base as usize);
                                 match b {
                                     Value::IntArray(data) => {
@@ -5106,6 +5147,10 @@ impl Vm {
                                         ));
                                     }
                                 }
+                                if let Some(live) = live {
+                                    live.element(b, i_idx);
+                                    live.element(b, j_idx);
+                                }
                             },
                             Op::FloatVecSwap { base, i_i, j_i } => unsafe {
                                 let i_idx = *ints.get_unchecked(i_i as usize);
@@ -5117,6 +5162,9 @@ impl Vm {
                                 }
                                 let i = i_idx as usize;
                                 let j = j_idx as usize;
+                                let live = crate::stdlib_builtins::live_sources::live_source(
+                                    registers.get_unchecked(base as usize),
+                                );
                                 let b = registers.get_unchecked_mut(base as usize);
                                 let Value::FloatVec(data) = b else {
                                     return Err(RuntimeError::Type(
@@ -5128,6 +5176,10 @@ impl Vm {
                                     return Err(swap_out_of_bounds(i_idx, j_idx, v.len()));
                                 }
                                 v.swap(i, j);
+                                if let Some(live) = live {
+                                    live.element(b, i_idx);
+                                    live.element(b, j_idx);
+                                }
                             },
                             Op::BuildFloatVec {
                                 dst_v,
@@ -5198,10 +5250,8 @@ impl Vm {
                             } => unsafe {
                                 let idx = *ints.get_unchecked(index_i as usize);
                                 let new_f = *floats.get_unchecked(value_f as usize);
-                                crate::stdlib_builtins::iter::note_vec_element_replacement(
+                                let live = crate::stdlib_builtins::live_sources::live_source(
                                     registers.get_unchecked(base as usize),
-                                    idx,
-                                    &Value::Float(new_f),
                                 );
                                 let b = registers.get_unchecked_mut(base as usize);
                                 let i = usize::try_from(idx).map_err(|_| {
@@ -5234,6 +5284,9 @@ impl Vm {
                                                 .to_string(),
                                         ));
                                     }
+                                }
+                                if let Some(live) = live {
+                                    live.element(b, idx);
                                 }
                             },
                             Op::BuildIntMap { dst_v } => {
@@ -5529,6 +5582,73 @@ fn place_mut<'a>(
     Ok(cur)
 }
 
+/// Runs `write` on `root`, whose steps `path` lead to what it changes, and
+/// tells the iterators over a sequence along the way that the element the
+/// path goes through is a new one.
+fn write_through<R>(
+    root: &mut Value,
+    path: &[crate::bytecode::PlaceStep],
+    indices: &[i64],
+    consts: &[Value],
+    write: impl FnOnce(&mut Value) -> RuntimeResult<R>,
+) -> RuntimeResult<R> {
+    use crate::stdlib_builtins::live_sources;
+    if !live_sources::any_live_source() {
+        return write(root);
+    }
+    let walked: Vec<Option<live_sources::LiveWrite>> = sequences_along(root, path, indices, consts)
+        .iter()
+        .map(|(sequence, _)| live_sources::live_source(sequence))
+        .collect();
+    let answer = write(root)?;
+    let now = sequences_along(root, path, indices, consts);
+    for (live, (sequence, index)) in walked.into_iter().zip(now) {
+        if let Some(live) = live {
+            live.element(&sequence, index);
+        }
+    }
+    Ok(answer)
+}
+
+/// The sequences `path` indexes on its way from `root`, each with the index.
+fn sequences_along(
+    root: &Value,
+    path: &[crate::bytecode::PlaceStep],
+    indices: &[i64],
+    consts: &[Value],
+) -> Vec<(Value, i64)> {
+    use crate::bytecode::PlaceStep;
+    let mut found = Vec::new();
+    let mut indices = indices.iter();
+    let mut cur = root.clone();
+    for step in path {
+        let next = match step {
+            PlaceStep::Field(name) => {
+                place_field_name(consts, *name).and_then(|name| super::field_get(&cur, name))
+            }
+            PlaceStep::Index(_) => {
+                let Some(&index) = indices.next() else { break };
+                let element = super::index_get(&cur, &Value::Int(index));
+                found.push((cur, index));
+                element
+            }
+            PlaceStep::Tuple(n) => match &cur {
+                Value::Tuple(items) | Value::Array(items) => {
+                    Ok(items.get(*n as usize).cloned().unwrap_or(Value::Unit))
+                }
+                Value::Struct(inner) => Ok(inner
+                    .fields
+                    .get(*n as usize)
+                    .map_or(Value::Unit, |(_, field)| field.clone())),
+                _ => break,
+            },
+        };
+        let Ok(next) = next else { break };
+        cur = next;
+    }
+    found
+}
+
 /// `cur.path = value`. Levels that hold their elements boxed are made unique
 /// and descended in place; a level in packed storage (a flat numeric array, a
 /// struct array stored by field) is read out, written, and stored back, the
@@ -5571,7 +5691,6 @@ fn place_set(
         (PlaceStep::Index(_), _) => {
             let raw = index.unwrap_or(0);
             if rest.is_empty() {
-                crate::stdlib_builtins::iter::note_vec_element_replacement(cur, raw, &value);
                 return index_set_value(cur, raw, value);
             }
             let mut child = super::index_get(cur, &Value::Int(raw))?;
@@ -5587,7 +5706,16 @@ fn place_set(
 
 /// `base[raw] = new_value` on an indexable value held in place: the element
 /// store every indexed write reaches, whatever storage the sequence uses.
-pub(super) fn index_set_value(b: &mut Value, raw: i64, new_value: Value) -> RuntimeResult<()> {
+pub(crate) fn index_set_value(b: &mut Value, raw: i64, new_value: Value) -> RuntimeResult<()> {
+    let live = crate::stdlib_builtins::live_sources::live_source(b);
+    store_at(b, raw, new_value)?;
+    if let Some(live) = live {
+        live.element(b, raw);
+    }
+    Ok(())
+}
+
+fn store_at(b: &mut Value, raw: i64, new_value: Value) -> RuntimeResult<()> {
     // An `[f64]` vec whose elements so far were all
     // integer-valued sits in `IntArray` storage (an `[i64]`
     // can never receive a float store); widen it to flat
@@ -5902,6 +6030,8 @@ fn vec_swap_value(v: &mut Value, a: i64, b: i64) -> RuntimeResult<()> {
     if !in_bounds(a) || !in_bounds(b) {
         return Err(swap_out_of_bounds(a, b, len));
     }
+    let live = crate::stdlib_builtins::live_sources::live_source(v);
+    let (first, second) = (a, b);
     let (a, b) = (a as usize, b as usize);
     match v {
         Value::Array(values) => Arc::make_mut(values).swap(a, b),
@@ -5922,6 +6052,10 @@ fn vec_swap_value(v: &mut Value, a: i64, b: i64) -> RuntimeResult<()> {
         Value::BoolVec(values) => Arc::make_mut(values).swap(a, b),
         _ => {}
     }
+    if let Some(live) = live {
+        live.element(v, first);
+        live.element(v, second);
+    }
     Ok(())
 }
 
@@ -5940,7 +6074,7 @@ fn vec_pop_value(v: &mut Value) -> Value {
         _ => false,
     };
     if has_item {
-        crate::stdlib_builtins::iter::note_vec_structural_mutation(v);
+        crate::stdlib_builtins::live_sources::note_length_change(v);
     }
     let popped = match v {
         Value::Array(items) => Arc::make_mut(items).pop(),

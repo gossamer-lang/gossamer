@@ -229,8 +229,10 @@ pub fn parse_with_autoderive_from(
         _ => crate::parse_source_file(source, file),
     };
     import_wrapper_modules(source, &mut sf);
-    // A field default is a function of its own, and a type body is the
-    // `impl` blocks it stands for; every pass below reads those.
+    // An item of a function body is an item of the function's module, a field
+    // default is a function of its own, and a type body is the `impl` blocks
+    // it stands for; every pass below reads those.
+    crate::hoist_nested_items(&mut sf);
     crate::synthesize_field_default_fns(&mut sf);
     diags.extend(crate::desugar_type_bodies(&mut sf));
     // `augment_source` synthesizes nothing from a tree that did not parse, so

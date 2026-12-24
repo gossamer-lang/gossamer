@@ -1,4 +1,6 @@
-//! How a native build names the program's own functions.
+//! How the compiler names the program's own items.
+
+use std::borrow::Cow;
 
 /// The prefix of a program function's symbol whose source name a C symbol
 /// could share (`remove`, `getenv`); no C library or runtime symbol starts
@@ -17,6 +19,36 @@ pub fn source_name(symbol: &str) -> &str {
         return "main";
     }
     symbol.strip_prefix(PREFIX).unwrap_or(symbol)
+}
+
+/// What the compiler puts between an item's name and the number that tells it
+/// from others, when it moves an item out of a function body.
+const NESTED: &str = "__nested_";
+
+/// The name the item `name`, declared at offset `at` inside a function body,
+/// goes by in the module that holds the function.
+#[must_use]
+pub fn nested_item_name(name: &str, at: u32) -> String {
+    format!("{name}{NESTED}{at}")
+}
+
+/// `text` with each item declared inside a function body named as the program
+/// wrote it, whichever names and punctuation stand around it.
+#[must_use]
+pub fn source_spelling(text: &str) -> Cow<'_, str> {
+    if !text.contains(NESTED) {
+        return Cow::Borrowed(text);
+    }
+    let mut parts = text.split(NESTED);
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let rest = part.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.len() == part.len() {
+            out.push_str(NESTED);
+        }
+        out.push_str(rest);
+    }
+    Cow::Owned(out)
 }
 
 /// The name a call stack shows for the program frame `name`: the function the
@@ -44,7 +76,7 @@ pub fn user_frame_name(name: &str) -> Option<&str> {
 /// whose wrapped function is the next frame, which carries the position of
 /// the code the user wrote.
 #[must_use]
-pub fn shown_frames<'a>(names: &[&'a str]) -> Vec<Option<&'a str>> {
+pub fn shown_frames<'a>(names: &[&'a str]) -> Vec<Option<Cow<'a, str>>> {
     let users: Vec<Option<&'a str>> = names.iter().map(|name| user_frame_name(name)).collect();
     users
         .iter()
@@ -54,7 +86,7 @@ pub fn shown_frames<'a>(names: &[&'a str]) -> Vec<Option<&'a str>> {
             if wraps && users.get(index + 1).copied().flatten() == *user {
                 None
             } else {
-                *user
+                user.map(source_spelling)
             }
         })
         .collect()
@@ -62,7 +94,7 @@ pub fn shown_frames<'a>(names: &[&'a str]) -> Vec<Option<&'a str>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{shown_frames, source_name, user_frame_name};
+    use super::*;
 
     #[test]
     fn a_compiler_made_frame_shows_as_the_function_it_wraps_or_not_at_all() {
@@ -82,15 +114,15 @@ mod tests {
         assert_eq!(user_frame_name("{closure}"), Some("{closure}"));
         assert_eq!(
             shown_frames(&["main", "App::serve::__ok_wrap", "App::serve"]),
-            vec![Some("main"), None, Some("App::serve")]
+            vec![Some("main".into()), None, Some("App::serve".into())]
         );
         assert_eq!(
             shown_frames(&["main", "App::serve::__ok_wrap"]),
-            vec![Some("main"), Some("App::serve")]
+            vec![Some("main".into()), Some("App::serve".into())]
         );
         assert_eq!(
             shown_frames(&["__gos_test_harness::__gos_test_case_0", "the_test"]),
-            vec![None, Some("the_test")]
+            vec![None, Some("the_test".into())]
         );
     }
 
@@ -101,5 +133,20 @@ mod tests {
         assert_eq!(source_name("gos_main"), "main");
         assert_eq!(source_name("gos_main_shim"), "main");
         assert_eq!(source_name("Model::update"), "Model::update");
+    }
+
+    #[test]
+    fn source_spelling_names_nested_items_as_the_program_wrote_them() {
+        let name = nested_item_name("Pair", 120);
+        assert_eq!(source_spelling(&name), "Pair");
+        assert_eq!(
+            source_spelling(&format!("Vec<m::{name}>, {name}::sum")),
+            "Vec<m::Pair>, Pair::sum"
+        );
+        assert_eq!(source_spelling("plain__nested_name"), "plain__nested_name");
+        assert_eq!(
+            shown_frames(&["main", &format!("{name}::sum::__ok_wrap")]),
+            vec![Some("main".into()), Some("Pair::sum".into())]
+        );
     }
 }

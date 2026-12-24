@@ -264,7 +264,7 @@ pub fn shared_static_class(
     ty: gossamer_types::Ty,
 ) -> Option<StaticClass> {
     match tcx.kind_of(ty) {
-        gossamer_types::TyKind::Int(_) => Some(StaticClass::Int),
+        gossamer_types::TyKind::Int(int) if !int.is_wide() => Some(StaticClass::Int),
         gossamer_types::TyKind::Float(_) => Some(StaticClass::Float),
         gossamer_types::TyKind::Bool => Some(StaticClass::Bool),
         gossamer_types::TyKind::Char => Some(StaticClass::Char),

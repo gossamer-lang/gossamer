@@ -352,7 +352,14 @@ fn window_base(arg: &HirExpr) -> Option<&HirExpr> {
 /// call only over places with one key.
 fn place_key(expr: &HirExpr) -> Option<String> {
     match &expr.kind {
-        HirExprKind::Path { segments, .. } if segments.len() == 1 => Some(segments[0].name.clone()),
+        // A binding, or a `static mut` spelled through its module.
+        HirExprKind::Path { segments, .. } => Some(
+            segments
+                .iter()
+                .map(|segment| segment.name.as_str())
+                .collect::<Vec<_>>()
+                .join("::"),
+        ),
         HirExprKind::Field { receiver, name } => {
             Some(format!("{}.{}", place_key(receiver)?, name.name))
         }

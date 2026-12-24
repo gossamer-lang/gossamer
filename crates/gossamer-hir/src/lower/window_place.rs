@@ -8,6 +8,7 @@
 //! window would, and the write lands at the window's start plus the index.
 //! Every tier then writes the same element.
 
+use gossamer_ast::Expr as AstExpr;
 use gossamer_lex::Span;
 use gossamer_types::{IntTy, Ty, TyKind};
 
@@ -76,6 +77,103 @@ impl Lowerer<'_> {
             other => other,
         };
         HirExpr { id, span, ty, kind }
+    }
+
+    /// `seq[range] = value` as writes of the elements the range covers, in
+    /// order and from the start of `value`, or the place back when it names
+    /// no range of a sequence.
+    pub(super) fn assign_window(
+        &mut self,
+        place: HirExpr,
+        value: &AstExpr,
+        span: Span,
+    ) -> Result<HirExprKind, HirExpr> {
+        let Some((sequence, range)) = self.take_window(place.clone()) else {
+            return Err(place);
+        };
+        let int = self.tcx.int_ty(IntTy::I64);
+        let mut stmts = Vec::new();
+        let tag = self.fresh().0;
+        let values_name = format!("__window_values_{tag}");
+        let at_name = format!("__window_step_{tag}");
+        let value = self.lower_expr(value);
+        let values_ty = value.ty;
+        stmts.push(self.conv_let(&values_name, value, span));
+        let (sequence, offset, count) = self.window_view(sequence, range, &mut stmts, span);
+        let elem = self.element_ty(sequence.ty);
+        let zero = self.conv_int_literal(false, 0, int, span);
+        stmts.push(self.conv_let_mut(&at_name, zero, span));
+
+        let indexed = |lowerer: &mut Self, base: HirExpr, index: HirExpr| HirExpr {
+            id: lowerer.fresh(),
+            span,
+            ty: elem,
+            kind: HirExprKind::Index {
+                base: Box::new(base),
+                index: Box::new(index),
+            },
+        };
+        let offset = self.conv_path(&offset, int, span);
+        let at = self.conv_path(&at_name, int, span);
+        let position = self.binary(HirBinaryOp::Add, offset, at.clone(), int, span);
+        let target = indexed(self, sequence, position);
+        let values = self.conv_path(&values_name, values_ty, span);
+        let source = indexed(self, values, at.clone());
+        let one = self.conv_int_literal(false, 1, int, span);
+        let next = self.binary(HirBinaryOp::Add, at.clone(), one, int, span);
+        let store = self.assign_stmt(target, source, span);
+        let step = self.assign_stmt(at.clone(), next, span);
+        let count = self.conv_path(&count, int, span);
+        let condition = self.conv_compare(HirBinaryOp::Lt, at, count, span);
+        let unit = self.tcx.unit();
+        let body = HirExpr {
+            id: self.fresh(),
+            span,
+            ty: unit,
+            kind: HirExprKind::Block(HirBlock {
+                id: self.fresh(),
+                span,
+                stmts: vec![store, step],
+                tail: None,
+                ty: unit,
+                is_comptime: false,
+            }),
+        };
+        let walk = HirExprKind::While {
+            condition: Box::new(condition),
+            body: Box::new(body),
+            label: None,
+        };
+        Ok(self.with_window_bindings(stmts, walk, span))
+    }
+
+    fn assign_stmt(&mut self, place: HirExpr, value: HirExpr, span: Span) -> HirStmt {
+        let unit = self.tcx.unit();
+        HirStmt {
+            id: self.fresh(),
+            span,
+            kind: HirStmtKind::Expr {
+                expr: HirExpr {
+                    id: self.fresh(),
+                    span,
+                    ty: unit,
+                    kind: HirExprKind::Assign {
+                        place: Box::new(place),
+                        value: Box::new(value),
+                    },
+                },
+                has_semi: true,
+            },
+        }
+    }
+
+    /// The element type of a sequence type, through references.
+    fn element_ty(&self, ty: Ty) -> Ty {
+        match self.tcx.kind(ty) {
+            Some(TyKind::Ref { inner, .. }) => self.element_ty(*inner),
+            Some(TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. }) => *elem,
+            _ => ty,
+        }
     }
 
     /// The sequence and range of `base` when it is `seq[range]` or

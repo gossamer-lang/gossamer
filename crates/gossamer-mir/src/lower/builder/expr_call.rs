@@ -1687,7 +1687,8 @@ impl<'a> Builder<'a> {
                     });
                 let callee_shares_storage = callee_param_shareable
                     .as_ref()
-                    .is_some_and(|flags| flags.get(idx).copied().unwrap_or(false));
+                    .is_some_and(|flags| flags.get(idx).copied().unwrap_or(false))
+                    || self.fn_param_shareable.shares_with_value(call, idx);
                 // A struct or tuple read out of a place (`*self`, `self.eng`,
                 // `rows[i]`) for a parameter the callee only reads and does not
                 // keep is lent to the call where it lies: the place holds its
@@ -1722,7 +1723,7 @@ impl<'a> Builder<'a> {
                 let owned_clone_parameter = !callee_shares_storage
                     && !callee_copies_its_aggregate
                     && expected_ty.is_some_and(|expected| {
-                        !self.is_enum_ty(expected)
+                        (!self.is_enum_ty(expected) || self.tcx.is_flat_enum_ty(expected))
                             && matches!(
                                 self.tcx.kind_of(expected),
                                 TyKind::Vec(_)

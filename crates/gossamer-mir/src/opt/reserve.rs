@@ -1538,6 +1538,7 @@ pub(crate) fn move_vec_clone_of_dead_local(
         return;
     }
     let share = crate::ownership::ShareFacts::compute(body);
+    let walked = crate::ownership::WalkedVecs::of(body);
     let mut rewrites: Vec<(usize, Local, Local, BlockId)> = Vec::new();
     for bi in 0..n_blocks {
         let Terminator::Call {
@@ -1566,6 +1567,7 @@ pub(crate) fn move_vec_clone_of_dead_local(
             || body.locals[si].region
             || !matches!(tcx.kind_of(body.locals[si].ty), TyKind::Vec(_))
             || share.is_goroutine_shared(src)
+            || walked.contains(src)
             || !vec_local_owns_its_storage(body, src, bi, user_fns)
         {
             continue;
@@ -1877,7 +1879,9 @@ fn local_dead_after_except(
     stmt: usize,
     skip: &[(usize, usize)],
 ) -> bool {
-    if block_reads_vec_local(&body.blocks[block], block, local, stmt + 1, skip) {
+    if crate::ownership::WalkedVecs::of(body).contains(local)
+        || block_reads_vec_local(&body.blocks[block], block, local, stmt + 1, skip)
+    {
         return false;
     }
     let reachable = blocks_reachable_from(body, block);
@@ -1901,6 +1905,9 @@ fn only_counted_after_except(
     site: (usize, usize),
     skip: &[(usize, usize)],
 ) -> bool {
+    if crate::ownership::WalkedVecs::of(body).contains(local) {
+        return false;
+    }
     let counts_only = |stmt: &Statement| -> bool {
         let StatementKind::Assign { place, rvalue } = &stmt.kind else {
             return !statement_mentions(stmt, local);

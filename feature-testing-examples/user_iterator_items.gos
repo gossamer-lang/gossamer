@@ -1,0 +1,27 @@
+// A program's iterator may answer items without an order, and two iterator
+// types of one name in different modules keep the items each declares.
+
+mod unordered {
+    struct P { a: i64 }
+    struct It { n: i64 }
+    impl Iterator for It { type Item = P; fn next(&mut self) -> Option<P> { self.n += 1; if self.n > 3 { None } else { Some(P { a: self.n }) } } }
+    struct Own { n: i64
+        fn max(self) -> Option<P> { None } }
+    impl Iterator for Own { type Item = P; fn next(&mut self) -> Option<P> { None } }
+    struct MapIt { n: i64 }
+    impl Iterator for MapIt { type Item = Map<String, i64>; fn next(&mut self) -> Option<Map<String, i64>> { self.n += 1; if self.n > 2 { None } else { Some({ "a": self.n }) } } }
+    mod inner {
+        pub struct P { pub b: String }
+        pub struct It { n: i64 }
+        impl Iterator for It { type Item = P; fn next(&mut self) -> Option<P> { self.n += 1; if self.n > 3 { None } else { Some(P { b: f"{self.n}" }) } } }
+        pub fn make() -> It { It { n: 1 } }
+    }
+    pub fn run() {
+        println(f"{It { n: 0 }.count()} {It { n: 0 }.map(|p| p.a).max():?} {It { n: 0 }.last():?} {It { n: 0 }.min_by_key(|p| -p.a):?}")
+        println(f"{Own { n: 0 }.max():?} {MapIt { n: 0 }.collect()} {inner::make().collect()} {inner::make().map(|p| p.b).min():?}")
+    }
+}
+
+fn main() {
+    unordered::run()
+}

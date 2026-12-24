@@ -505,7 +505,7 @@ fn collect_captured(block: &HirBlock, roots: &mut HashSet<String>) {
 
 /// Whether a value of `ty` can hold a closure: is one, or holds one in a
 /// field, element, payload, or entry.
-fn may_hold_closure(tcx: &TyCtxt, ty: Ty, seen: &mut Vec<Ty>) -> bool {
+pub(crate) fn may_hold_closure(tcx: &TyCtxt, ty: Ty, seen: &mut Vec<Ty>) -> bool {
     if seen.contains(&ty) {
         return false;
     }

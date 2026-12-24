@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod accessors;
+mod callback_params;
 mod capture_cells;
 mod carrier;
 mod cleanup_points;
@@ -19,11 +20,13 @@ mod disjoint_windows;
 mod drop_types;
 mod exclusive_access;
 mod f32_round;
+mod fold_loops;
 mod foreign;
 mod foreign_boundary;
 mod frozen;
 mod fuse;
 mod ids;
+mod lent_places;
 mod lift;
 mod lower;
 mod par;

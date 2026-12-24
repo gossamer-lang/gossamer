@@ -159,12 +159,6 @@ impl Lowerer<'_> {
             .last()
             .map(|seg| seg.name.clone())
             .unwrap_or_default();
-        if let Some(Resolution::Def { def, .. }) = self.resolutions.get(node)
-            && let Some(promoted) = self.module_fn_paths.get(&def)
-            && let Some(promoted_name) = promoted.last()
-        {
-            name.clone_from(&promoted_name.name);
-        }
         // A type declared in a module is identified by its qualified name,
         // matching what the type checker registers, so two modules may
         // declare the same name without their constructors, `{:?}` dispatch,

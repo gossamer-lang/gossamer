@@ -513,7 +513,7 @@ pub(crate) fn vec_mutation_stamp(v: &GosVec) -> (u64, u64) {
 /// iterator over it can tell when it changes. A region, frame, or window
 /// header, and a string view, keeps none: the first is freed wholesale, the
 /// next two own no record of their own, and a view is never resized; an
-/// iterator over one checks its length and capacity alone.
+/// iterator over one checks its length alone.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn track_vec_mutations(v: &GosVec) {
     if vec_is_region(v) || vec_is_frame(v) || vec_is_window(v) || vec_is_str_view(v) {
@@ -613,6 +613,15 @@ const VEC_STR_VIEW_FLAG: u8 = 32;
 /// write that finds it set and the buffer held alone clears it.
 pub(crate) const VEC_SHARED_FLAG: u8 = 128;
 
+/// The flags of a header [`vec_share`] makes: a compact header over a buffer
+/// other headers hold too.
+const VEC_SHARED_COPY_FLAGS: u8 = VEC_SPLIT_FLAG | VEC_COMPACT_HEADER_FLAG | VEC_SHARED_FLAG;
+
+/// The flags that decide whether copies may share a header's buffer: they may
+/// when it is split and none of the others but [`VEC_SHARED_FLAG`] is set.
+const VEC_SHAREABLE_FLAGS: u8 =
+    VEC_SHARED_FLAG | VEC_SPLIT_FLAG | VEC_REGION_FLAG | VEC_FRAME_FLAG | VEC_STR_VIEW_FLAG;
+
 /// `region_flag` bit marking a header allocated in one block with its
 /// element buffer: `[GosVec][buffer]` (with a size word between them where the
 /// allocator needs one, see [`TAIL_SIZE_WORD`]). While the vec is not split,
@@ -699,6 +708,7 @@ pub(crate) fn elem_kind_nests(kind: u8) -> bool {
 /// Moves `vec`'s elements out of the storage riding with its header into a
 /// buffer of their own (see [`elem_kind_nests`]). Called while the vector is
 /// still its builder's alone.
+#[inline]
 pub(crate) fn vec_move_to_buffer(vec: &mut GosVec) {
     if vec_is_split(vec)
         || vec_is_region(vec)
@@ -782,6 +792,61 @@ pub unsafe extern "C" fn gos_rt_vec_unshare_at(v: *mut GosVec, index: i64) {
     });
 }
 
+/// [`gos_rt_vec_unshare`] for `v` and every vector its elements hold, which
+/// compiled code calls on a copy made while an iterator walks a vector nested
+/// in the original: the original then keeps the elements the iterator reads.
+///
+/// # Safety
+///
+/// `v` is null or a live `Vec` the caller holds as its own copy.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_vec_unshare_deep(v: *mut GosVec) {
+    ffi_entry!({
+        // SAFETY: forwarded from the caller.
+        unsafe { vec_unshare_deep(v) };
+    });
+}
+
+/// # Safety
+///
+/// As [`gos_rt_vec_unshare_deep`].
+unsafe fn vec_unshare_deep(v: *mut GosVec) {
+    // SAFETY: `v` is null or live (caller).
+    unsafe { vec_unshare(v) };
+    // SAFETY: `v` is null or live (caller).
+    let Some(vec) = (unsafe { v.as_ref() }) else {
+        return;
+    };
+    if vec.ptr.is_null() {
+        return;
+    }
+    let len = vec.len.max(0) as usize;
+    if vec.elem_kind == vec_elem_kind::VEC && vec.elem_bytes == 8 {
+        for i in 0..len {
+            // SAFETY: `i` is below the length of a vector of one-word vector
+            // elements, each null or a live `Vec` that `v` now holds.
+            unsafe { vec_unshare_deep(slot_read_word(vec.ptr.add(i * 8)).cast()) };
+        }
+        return;
+    }
+    let Some(children) = vec_slot_children(vec) else {
+        return;
+    };
+    for i in 0..len {
+        // SAFETY: `i` is below `v`'s length.
+        let slot = unsafe { vec.ptr.add(i * vec.elem_bytes as usize) };
+        // SAFETY: `children` describes `v`'s slots, and each live `VEC` child
+        // is a live `Vec` that `v` now holds.
+        unsafe {
+            visit_slot_children(slot, children, |child, kind| {
+                if kind == vec_elem_kind::VEC {
+                    vec_unshare_deep(child.cast());
+                }
+            });
+        }
+    }
+}
+
 /// Whether no copy shares `v`'s buffer (see [`vec_share`]).
 pub(crate) fn vec_holds_buffer_alone(v: &GosVec) -> bool {
     vec_flags(v) & VEC_SHARED_FLAG == 0
@@ -836,9 +901,12 @@ fn vec_copies_cheaply(v: &GosVec) -> bool {
 pub(crate) unsafe fn vec_share(src: *const GosVec) -> Option<*mut GosVec> {
     // SAFETY: `src` is live (caller).
     let s = unsafe { &*src };
+    // A header marked shared passed the tests of its shape on an earlier copy,
+    // so one read of its flags settles them.
+    let marked = vec_flags(s) & VEC_SHAREABLE_FLAGS == VEC_SHARED_FLAG | VEC_SPLIT_FLAG
+        && s.elem_kind != vec_elem_kind::AGGR_GUARDED;
     if s.len <= 0
-        || !vec_buffer_shareable(s)
-        || vec_copies_cheaply(s)
+        || !(marked || (vec_buffer_shareable(s) && !vec_copies_cheaply(s)))
         || crate::c_abi::rc::region_is_active()
         || crate::c_abi::rc::in_region_arena(src.cast())
     {
@@ -849,28 +917,63 @@ pub(crate) unsafe fn vec_share(src: *const GosVec) -> Option<*mut GosVec> {
     // read the source while it is copied, so the flag joins atomically, and
     // only when it is not set yet: a vector every worker copies would
     // otherwise take a write to its header line on each copy.
-    if s.region_flag.load(std::sync::atomic::Ordering::Relaxed) & VEC_SHARED_FLAG == 0 {
+    if !marked && vec_flags(s) & VEC_SHARED_FLAG == 0 {
         s.region_flag
             .fetch_or(VEC_SHARED_FLAG, std::sync::atomic::Ordering::Relaxed);
     }
-    crate::c_abi::ledger::vec_inc();
     let out = Box::into_raw(Box::new(GosVec {
         len: s.len,
         cap: s.cap,
         elem_bytes: s.elem_bytes,
         elem_kind: s.elem_kind,
-        region_flag: std::sync::atomic::AtomicU8::new(
-            VEC_SPLIT_FLAG | VEC_COMPACT_HEADER_FLAG | VEC_SHARED_FLAG,
-        ),
+        region_flag: std::sync::atomic::AtomicU8::new(VEC_SHARED_COPY_FLAGS),
         rc: std::sync::atomic::AtomicU16::new(1),
         ptr: s.ptr,
         side: SideWord::with_layout(s.side.layout()),
     }));
+    if crate::c_abi::ledger::instrumentation_armed() {
+        record_shared_copy(out);
+    }
+    Some(out)
+}
+
+/// Counts the header `out`, which [`vec_share`] just made, in the ledger.
+#[cold]
+#[inline(never)]
+fn record_shared_copy(out: *mut GosVec) {
+    crate::c_abi::ledger::vec_inc();
     crate::c_abi::ledger::vec_inline_alloc(std::mem::size_of::<GosVec>(), || {
-        // SAFETY: `out` is the block `Box::into_raw` just returned.
+        // SAFETY: `out` is the block `vec_share` just allocated.
         unsafe { allocator_usable_bytes(out.cast(), std::mem::size_of::<GosVec>()) }
     });
-    Some(out)
+}
+
+/// Frees `v` when it is a copy [`vec_share`] made and another header holds its
+/// buffer, and answers whether it did. A copy that turns out to hold the
+/// buffer alone is unmarked, so the caller frees the buffer with it.
+///
+/// # Safety
+///
+/// `v` is a live vector header this caller released the last share of.
+#[inline]
+pub(crate) unsafe fn free_shared_copy(v: *mut GosVec) -> bool {
+    // SAFETY: `v` is live (contract).
+    let header = unsafe { &*v };
+    if vec_flags(header) != VEC_SHARED_COPY_FLAGS || crate::c_abi::rc::rc_check_enabled() {
+        return false;
+    }
+    if release_buffer_share(header.ptr.as_const_ptr()) {
+        header.region_flag.store(
+            VEC_SHARED_COPY_FLAGS & !VEC_SHARED_FLAG,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        return false;
+    }
+    crate::c_abi::ledger::vec_dec();
+    // SAFETY: a header of these flags is a `Box<GosVec>` with no side record,
+    // held by no one else (contract).
+    drop(unsafe { Box::from_raw(v) });
+    true
 }
 
 /// Gives `v` a buffer of its own before a write when its buffer is shared
@@ -1427,8 +1530,6 @@ pub unsafe extern "C" fn gos_rt_vec_copy_range_unchecked(
                 }
             }
         }
-        // SAFETY: `dst` is a live vec (contract).
-        bump_vec_mutation_generation(unsafe { &mut *dst });
     });
 }
 
@@ -1467,8 +1568,6 @@ pub unsafe extern "C" fn gos_rt_vec_fill_range_unchecked(
                 unsafe { vec_elem_store_i64(dst_ref, start + i, value) };
             }
         }
-        // SAFETY: `dst` is a live vec (contract).
-        bump_vec_mutation_generation(unsafe { &mut *dst });
     });
 }
 
@@ -2404,10 +2503,29 @@ pub(crate) unsafe fn vec_pin(v: *mut GosVec) {
 
 /// Whether `GOS_RC_TRACE` was set at first use: prints one line per vec
 /// retain and release so a leak's per-pointer balance can be read off a run.
-/// Read once, so the hot paths pay a relaxed load and nothing else.
+/// The switch arms the shared instrumentation flag, so a program without any
+/// tests that one byte and nothing else.
+#[inline]
 pub(crate) fn rc_trace_enabled() -> bool {
+    crate::c_abi::ledger::instrumentation_armed() && rc_trace_requested()
+}
+
+#[cold]
+#[inline(never)]
+fn rc_trace_requested() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("GOS_RC_TRACE").is_some())
+}
+
+/// Prints one line of [`rc_trace_enabled`]'s trace.
+// Out of line so that a retain or a release keeps no stack space for it.
+#[cold]
+#[inline(never)]
+pub(crate) fn trace_count(what: &str, v: *const GosVec, old_rc: Option<u16>) {
+    match old_rc {
+        Some(old_rc) => eprintln!("{what} v={v:p} old_rc={old_rc}"),
+        None => eprintln!("{what} v={v:p}"),
+    }
 }
 
 /// Bump a non-region `GosVec`'s strong count by one (the header-RC
@@ -2417,7 +2535,7 @@ pub(crate) unsafe fn vec_retain_header(v: *mut GosVec) {
         return;
     }
     if rc_trace_enabled() {
-        eprintln!("VRETAIN v={v:p}");
+        trace_count("VRETAIN", v, None);
     }
     // SAFETY: `v` is non-null (checked above), and this `unsafe fn`'s caller passes a live `Vec`.
     let vec = unsafe { &*v };
@@ -2634,6 +2752,7 @@ pub(crate) unsafe fn vec_share_owned_elements(src: *const GosVec, out: *mut GosV
 ///
 /// `src` and `out` are live `Vec`s, and `out`'s first `len` slots are raw
 /// copies of `src`'s elements.
+#[inline]
 unsafe fn adopt_slot_children(src: *const GosVec, out: *mut GosVec, children: &[VecSlotChild]) {
     // SAFETY: `src` is live (caller).
     let s = unsafe { &*src };
@@ -3614,6 +3733,15 @@ impl<'a> StrVecView<'a> {
         // SAFETY: the constructor's contract makes each element null or a string body live for
         // `'a`, and `gos_str_arg_bytes` answers empty for null.
         unsafe { crate::c_abi::gos_str_arg_bytes(body) }
+    }
+
+    /// The bytes of every element, empty for an empty slot.
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a [u8]> + 'a {
+        self.elems.words().map(|word| {
+            let body = std::ptr::with_exposed_provenance::<std::ffi::c_char>(word as usize);
+            // SAFETY: as for [`StrVecView::bytes`].
+            unsafe { crate::c_abi::gos_str_arg_bytes(body) }
+        })
     }
 
     /// Element `i` as owned text, replacing any ill-formed UTF-8.
@@ -6165,9 +6293,6 @@ pub unsafe extern "C-unwind" fn gos_rt_vec_copy_within(
         if stride == 0 || base.is_null() {
             return;
         }
-        // SAFETY: `v` is non-null (checked above) and this shim's live `Vec` argument, not
-        // otherwise accessed during the call (C-ABI contract).
-        unsafe { bump_vec_mutation_generation(&mut *v) };
         let span = (len as usize) * stride;
         let mut staged = vec![0u8; span];
         // SAFETY: the source range `src..src + len` lies inside the buffer (checked above), and
@@ -6241,9 +6366,6 @@ pub unsafe extern "C-unwind" fn gos_rt_vec_copy_from_slice(dst: *mut GosVec, src
         if stride == 0 || dst_base.is_null() || src_base.is_null() || dst_len == 0 {
             return;
         }
-        // SAFETY: `dst` is this shim's live destination, not otherwise accessed during the call
-        // (C-ABI contract).
-        unsafe { bump_vec_mutation_generation(&mut *dst) };
         // SAFETY: `dst` is non-null and live (C-ABI contract).
         if !vec_elems_release_nothing(unsafe { &*dst }) {
             for idx in 0..dst_len {
@@ -6958,6 +7080,74 @@ mod miri_core_tests {
         unsafe {
             crate::c_abi::map::gos_rt_vec_free(slice);
             crate::c_abi::map::gos_rt_vec_free(copy);
+        }
+    }
+}
+
+#[cfg(test)]
+mod shared_copy_tests {
+    use super::*;
+    use crate::c_abi::map::gos_rt_vec_free;
+
+    /// The elements of a vector of `i64`.
+    ///
+    /// # Safety
+    ///
+    /// `v` is a live vector of `i64`.
+    unsafe fn numbers(v: *const GosVec) -> Vec<i64> {
+        // SAFETY: the caller's contract.
+        unsafe { (0..(*v).len).map(|i| gos_rt_vec_get_i64(v, i)).collect() }
+    }
+
+    #[test]
+    fn copies_of_copies_keep_their_elements_whichever_is_freed_first() {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            // SAFETY: each vector is live until the one free this test gives
+            // it, and only live ones are read or written.
+            unsafe {
+                let first = gos_rt_vec_repeat_primitive(8, 256, 5);
+                let second = gos_rt_vec_clone(first);
+                let third = gos_rt_vec_clone(second);
+                let holders = [first, second, third];
+                for (freed, &at) in order.iter().enumerate() {
+                    gos_rt_vec_free(holders[at]);
+                    for &left in &order[freed + 1..] {
+                        assert_eq!(numbers(holders[left]), [5; 256]);
+                    }
+                    if freed == 1 {
+                        let last = holders[order[2]];
+                        gos_rt_vec_unshare(last);
+                        gos_rt_vec_set_i64(last, 0, 9);
+                        assert_eq!(gos_rt_vec_get_i64(last, 0), 9);
+                        gos_rt_vec_set_i64(last, 0, 5);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_of_a_copy_does_not_see_a_write_to_either_source() {
+        // SAFETY: every vector is live until its free at the end.
+        unsafe {
+            let first = gos_rt_vec_repeat_primitive(8, 256, 5);
+            let second = gos_rt_vec_clone(first);
+            let third = gos_rt_vec_clone(second);
+            for source in [first, second] {
+                gos_rt_vec_unshare(source);
+                gos_rt_vec_set_i64(source, 3, 1);
+            }
+            assert_eq!(numbers(third), [5; 256]);
+            for v in [first, second, third] {
+                gos_rt_vec_free(v);
+            }
         }
     }
 }

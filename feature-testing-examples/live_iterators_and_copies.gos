@@ -1,0 +1,217 @@
+// An iterator over a list sees every later write to that list, below its
+// elements and through a nested list included, and none to a copy of it.
+
+mod nested_rows {
+    struct R { rows: Vec<Vec<i64>>, n: i64 }
+    static mut S: R = R { rows: #[#[1], #[2, 3]], n: 0 }
+    static mut G: Vec<Vec<i64>> = #[#[1], #[2, 3]]
+    pub fn run() {
+        let mut s = R { rows: #[#[1], #[2, 3]], n: 0 }
+        let i = s.rows[1].iter(); let q = s; s.rows[1].swap(0, 1); println(f"1 {i.collect()} {q} {s}")
+        let i = s.rows[1].iter(); let q = s; s.rows[1][0] = 9; println(f"2 {i.collect()} {q} {s}")
+        let i = s.rows[1].iter(); let q = s; s.rows[1].reverse(); println(f"3 {i.collect()} {q} {s}")
+        let i = s.rows[1].iter(); let q = s; s.rows[1].fill(4); println(f"4 {i.collect()} {q} {s}")
+        let mut g = #[#[1], #[2, 3]]
+        let i = g[1].iter(); let q = g; g[1].swap(0, 1); println(f"5 {i.collect()} {q} {g}")
+        let i = g[1].iter(); let q = g; g[1][0] = 9; println(f"6 {i.collect()} {q} {g}")
+        let i = g[1].iter(); let q = g; g[1].fill(4); println(f"7 {i.collect()} {q} {g}")
+        unsafe {
+            let i = S.rows[1].iter(); let q = S; S.rows[1][0] = 9; println(f"a {i.collect()} {q} {S}")
+            let i = S.rows[1].iter(); let q = S; S.rows[1].swap(0, 1); println(f"b {i.collect()} {q} {S}")
+            let i = G[1].iter(); let q = G; G[1][0] = 9; println(f"c {i.collect()} {q} {G}")
+            let i = G[1].iter(); let q = G; G[1].swap(0, 1); println(f"d {i.collect()} {q} {G}")
+            let i = S.rows[1].iter(); let q = S; q.n; S.rows[1].reverse(); println(f"e {i.collect()} {q} {S}")
+        }
+    }
+}
+
+mod copies_of_holders {
+    struct R { v: Vec<i64>, d: Vec<Vec<i64>> }
+    fn grow(mut g: Vec<Vec<i64>>) -> i64 { g[1][0] = 77; g.len() }
+    pub fn run() {
+        let mut g = #[#[1], #[2, 3]]
+        let q = g; let i = g[1].iter(); g[1][0] = 9; println(f"1 {i.collect()} {q} {g}")
+        let i = g[1].iter(); let n = grow(g); g[1][1] = 8; println(f"2 {i.collect()} {n} {g}")
+        let i = g[1].iter(); g.push(#[4]); let q = g; g[1][1] = 5; println(f"3 {i.collect()} {q} {g}")
+        let i = g[1].iter(); let hold = #[g, g]; g[1][1] = 6; println(f"4 {i.collect()} {hold} {g}")
+        let mut t = #[#[#[1, 2]]]
+        let i = t[0][0].iter(); let q = t; t[0][0][0] = 9; println(f"5 {i.collect()} {q} {t}")
+        let mut w = #[R { v: #[1, 2], d: #[#[3, 4]] }]
+        let i = w[0].v.iter(); let q = w; w[0].v[0] = 9; println(f"6 {i.collect()} {q} {w}")
+        let i = w[0].d[0].iter(); let q = w; w[0].d[0][0] = 9; println(f"7 {i.collect()} {q} {w}")
+        let mut a = [#[1, 2], #[3]]
+        let i = a[0].iter(); let q = a; a[0][0] = 9; println(f"8 {i.collect()} {q} {a}")
+        let mut m = { "k": #[#[1, 2]] }
+        let i = m["k"][0].iter(); let q = m; m["k"][0][0] = 9; println(f"9 {i.collect()} {q} {m}")
+    }
+}
+
+mod copies_in_turn {
+    struct R { rows: Vec<Vec<i64>>, v: Vec<i64>, n: i64 }
+    pub fn run() {
+        let mut s = R { rows: #[#[1], #[2, 3]], v: #[1, 2, 3, 4, 5, 6, 7, 8, 9], n: 0 }
+        let q = s; s.rows[1].swap(0, 1); println(f"{q} {s}")
+        let q = s; s.rows[1].reverse(); println(f"{q} {s}")
+        let q = s; s.rows[1][0] = 5; println(f"{q} {s}")
+        let q = s; s.v[0] = 5; println(f"{q} {s}")
+        let q = s; s.v[0] = 6; println(f"{q} {s}")
+        let mut held: Vec<R> = #[]
+        for i in 0..3 { s.v[0] = i; s.rows[1][0] = i; held.push(s) }
+        println(f"{held}")
+        let mut held: Vec<R> = #[]
+        for i in 0..3 { let c = s; s.v[0] = 10 + i; s.rows[1][0] = 10 + i; held.push(c) }
+        println(f"{held} {s}")
+        let mut hv: Vec<Vec<i64>> = #[]
+        for i in 0..3 { let c = s; s.v[0] = 20 + i; hv.push(c.v) }
+        println(f"{hv} {s}")
+        let mut t = (#[1, 2, 3, 4, 5, 6, 7, 8, 9], 1)
+        let u = t; t.0[0] = 5; let w = t; t.0[0] = 6; println(f"{u} {w} {t}")
+        let mut a = [#[1, 2, 3, 4, 5, 6, 7, 8, 9], #[2]]
+        let u = a; a[0][0] = 5; let w = a; a[0][0] = 6; println(f"{u} {w} {a}")
+        let mut o = Some(#[1, 2, 3, 4, 5, 6, 7, 8, 9])
+        let u = o; if let Some(v) = &mut o { v[0] = 5 }; let w = o; if let Some(v) = &mut o { v[0] = 6 }; println(f"{u:?} {w:?} {o:?}")
+    }
+}
+
+mod below_elements {
+    struct Q { v: i64 }
+    struct P { a: i64, q: Q, xs: Vec<i64>
+        fn bump(&mut self) { self.a += 100 } }
+    static mut G: Vec<i64> = #[1, 2, 3]
+    fn chg(p: &mut P) { p.a = -1; p.xs.push(8) }
+    pub fn run() {
+        let mut p = #[P { a: 1, q: Q { v: 1 }, xs: #[1] }, P { a: 2, q: Q { v: 2 }, xs: #[2] }, P { a: 3, q: Q { v: 3 }, xs: #[3] }]
+        let mut it = p.iter()
+        println(f"{it.next():?}")
+        p[1].a = 9; p[1].q.v = 7; p[2].bump(); p[2].xs.push(5); chg(&mut p[1])
+        println(f"{it.collect()}")
+        let mut t = #[(1, "a"), (2, "b")]
+        let ti = t.iter(); t[1].0 = 9; t[0].1 = "z"
+        println(f"{ti.collect()}")
+        let mut a = #[[1, 2], [3, 4]]
+        let ai = a.iter(); a[1][0] = 9; a[0].swap(0, 1)
+        println(f"{ai.collect()}")
+        let mut r = #[#[1], #[2]]
+        let ri = r.iter(); r[1][0] = 9; r[0].push(4)
+        println(f"{ri.collect()}")
+        let mut m = #[{ "a": 1 }, { "b": 2 }]
+        let mi = m.iter(); m[1]["b"] = 5; m[0].insert("z", 3)
+        println(f"{mi.collect()}")
+        let mut o = #[Some(P { a: 1, q: Q { v: 1 }, xs: #[1] }), None]
+        let oi = o.iter(); if let Some(x) = &mut o[0] { x.a = 44 }; o[1] = Some(P { a: 5, q: Q { v: 1 }, xs: #[] })
+        println(f"{oi.collect()}")
+        unsafe { let gi = G.iter(); G[1] = 50; println(f"{gi.collect()}") }
+    }
+}
+
+mod statics {
+    struct F { x: f64, y: f64 }
+    struct R { rows: Vec<Vec<i64>>, n: i64 }
+    mod m { pub static mut H: Vec<i64> = #[1, 2, 3] }
+    static mut G: Vec<i64> = #[1, 2, 3]
+    static mut S: R = R { rows: #[#[1], #[2, 3]], n: 0 }
+    fn touch() { unsafe { let mut b = G; b[0] = 77; G[2] = 99; println(b) } }
+    pub fn run() {
+        let mut f = #[F { x: 1.0, y: 2.0 }, F { x: 3.0, y: 4.0 }]
+        let i = f.iter(); f[0].x = 9.5; f[1].y = 8.5
+        println(f"{i.collect()}")
+        let mut a = [F { x: 1.0, y: 2.0 }, F { x: 3.0, y: 4.0 }]
+        let mut i = a.iter(); let k = 1; a[k].x += 9.5; let c = a; a[0].y = 0.25
+        println(f"{i.next():?} {i.next():?} {c}")
+        unsafe {
+            let gi = G.iter(); G[1] = 50; touch(); println(f"{gi.collect()} {G}")
+            let hi = m::H.iter(); m::H[1] = 51; println(f"{hi.collect()}")
+            let si = S.rows[1].iter(); S.rows[1][0] = 8; S.n = 4; let q = S; S.rows[1].swap(0, 1); println(f"{si.collect()} {q}")
+        }
+    }
+}
+
+mod element_types {
+    struct P { a: i64, b: String }
+    enum E { A(i64), B }
+    fn show(name: String) { println(name) }
+    pub fn run() {
+        let mut b = #[true, false, true]
+        let mut it = b.iter()
+        println(f"{it.next():?}")
+        b[1] = true
+        println(f"{it.next():?} {it.collect()}")
+        let mut u: Vec<u8> = #[1, 2, 3]
+        let mut iu = u.iter()
+        println(f"{iu.next():?}")
+        u[1] = 9
+        println(f"{iu.next():?} {iu.collect()}")
+        let mut f: Vec<f32> = #[1.0, 2.0, 3.0]
+        let mut jf = f.iter()
+        f[1] = 9.0
+        println(f"{jf.next():?} {jf.collect()}")
+        let mut w: Vec<i128> = #[1, 2, 3]
+        let mut iw = w.iter()
+        w[1] = 9
+        println(f"{iw.next():?} {iw.collect()}")
+        let mut v = #[#[1], #[2], #[3]]
+        let mut iv = v.iter()
+        v[1] = #[9]
+        println(f"{iv.next():?} {iv.collect()}")
+        let mut p = #[P { a: 1, b: "x" }, P { a: 2, b: "y" }]
+        let mut ip = p.iter()
+        p[1].a = 9
+        println(f"{ip.next():?} {ip.collect()}")
+        let mut e = #[E::A(1), E::B, E::A(2)]
+        let mut ie = e.iter()
+        e[1] = E::A(9)
+        println(f"{ie.next():?} {ie.collect()}")
+        let mut o = #[Some(1), None]
+        let mut io = o.iter()
+        o[1] = Some(9)
+        println(f"{io.next():?} {io.collect()}")
+        let mut t = #[(1, "a"), (2, "b")]
+        let mut jt = t.iter()
+        t[1] = (9, "z")
+        println(f"{jt.next():?} {jt.collect()}")
+        let mut m: Vec<Map<String, i64>> = #[{ "a": 1 }, { "b": 2 }]
+        let mut im = m.iter()
+        m[1]["b"] = 9
+        println(f"{im.next():?} {im.collect()}")
+        let mut c = #['a', 'b']
+        let mut ic = c.iter()
+        c[1] = 'z'
+        println(f"{ic.next():?} {ic.collect()}")
+        let mut q = #[(1, 2), (3, 4)]
+        let mut iq = q.iter()
+        q[1] = (9, 9)
+        println(f"{iq.next():?} {iq.collect()}")
+    }
+}
+
+mod shared_first {
+    struct Bag { items: Vec<i64> }
+    fn lazy(h: Vec<i64>) -> i64 { h.iter().map(|x| x * 2).sum() }
+    pub fn run() {
+        let mut d = #[1, 2, 3]
+        let h = d
+        let it = h.iter()
+        d[2] = 9
+        println(f"set {it.sum()} {h} {d}")
+        let b = Bag { items: d }
+        let it = b.items.iter()
+        d[0] = 7
+        println(f"field {it.sum()} {b.items} {d}")
+        let mut rows = #[d, d]
+        let r = rows[1]
+        let it = r.iter()
+        rows[1][0] = 100
+        println(f"row {it.sum()} {r} {rows}")
+        println(f"{lazy(d)}")
+    }
+}
+
+fn main() {
+    nested_rows::run()
+    copies_of_holders::run()
+    copies_in_turn::run()
+    below_elements::run()
+    statics::run()
+    element_types::run()
+    shared_first::run()
+}

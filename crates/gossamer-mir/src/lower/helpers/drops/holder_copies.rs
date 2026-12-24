@@ -450,7 +450,10 @@ pub(super) fn source_outlives_store(
     params_lent: bool,
 ) -> bool {
     let (origin, chain, place) = stored_origin(body, tcx, value);
-    let chain_read = || chain.iter().any(|l| read_after(body, *l, block, stmt));
+    // An iterator goes on reading the vector it walks under no name at all.
+    let walked = crate::ownership::WalkedVecs::of(body);
+    let observed = |l: Local| walked.contains(l) || read_after(body, l, block, stmt);
+    let chain_read = || chain.iter().any(|l| observed(*l));
     let read_from = place.as_ref().map(|p| p.local).or(chain.last().copied());
     if params_lent && read_from.is_some_and(|l| (1..=body.arity).contains(&l.0)) {
         return true;
@@ -471,7 +474,7 @@ pub(super) fn source_outlives_store(
             if through_reference || reads_vector_element(body, &place) {
                 return true;
             }
-            !ret && (chain_read() || read_after(body, place.local, block, stmt))
+            !ret && (chain_read() || observed(place.local))
         }
     }
 }
@@ -527,7 +530,8 @@ fn dying_element_container(
     let owned = (container.0 as usize) > arity
         && !body.locals[container.0 as usize].region
         && fresh_vector(body, container);
-    (owned && !read_after(body, container, block, stmt)).then_some(container)
+    let walked = crate::ownership::WalkedVecs::of(body).contains(container);
+    (owned && !walked && !read_after(body, container, block, stmt)).then_some(container)
 }
 
 /// Hands a vector read out of a dying enum node to the copy a call site makes

@@ -111,7 +111,12 @@ impl<'a> Builder<'a> {
 
     pub(crate) fn lower_expr(&mut self, expr: &HirExpr) -> Option<Local> {
         let outer = std::mem::replace(&mut self.expr_span, expr.span);
+        let lent = self.lent_statics.len();
         let local = self.lower_expr_kind(expr);
+        // The reference itself is lowered ahead of the call it is lent to.
+        if self.lent_statics.len() > lent && !matches!(expr.kind, HirExprKind::Unary { .. }) {
+            self.publish_lent_statics(lent, expr.span);
+        }
         self.expr_span = outer;
         local
     }
@@ -922,6 +927,11 @@ impl<'a> Builder<'a> {
             && let Some(window) = self.lower_mutable_window(base, index, span)
         {
             return Some(window);
+        }
+        if matches!(op, HirUnaryOp::RefMut)
+            && let Some(lent) = self.lend_static_place(operand, span)
+        {
+            return Some(lent);
         }
         if matches!(op, HirUnaryOp::RefMut)
             && let Some(place) = self.lower_place_expr(operand)
@@ -2392,7 +2402,7 @@ impl<'a> Builder<'a> {
             let name = format!("__static_place_{}", place.id.0);
             self.push_scope();
             self.bind_local(&name, held);
-            let rewritten = replace_place_root(place, &name);
+            let rewritten = replace_place_root(place, &name, None);
             self.lower_assign(&rewritten, value, span);
             self.pop_scope();
             self.emit_mark_shared_if_rc(held, span);
@@ -2552,16 +2562,13 @@ impl<'a> Builder<'a> {
         // A container read out of a binding the program still reaches is
         // assigned as a copy of its own, as a `let` of it is, so a later write
         // through either name leaves the other's value alone.
-        // A parameter is the frame's own value: a caller hands over a copy of
-        // any argument the callee keeps, so storing it shares nothing.
         if matches!(
             value.kind,
             HirExprKind::Path { .. }
                 | HirExprKind::Field { .. }
                 | HirExprKind::TupleIndex { .. }
                 | HirExprKind::Index { .. }
-        ) && !self.param_locals.contains(&value_local)
-        {
+        ) {
             let value_ty = self.locals[value_local.0 as usize].ty;
             // A set, deque, or heap read out of a tuple or struct field keeps
             // no runtime tag of its own; the checker's type for the read says
@@ -2578,9 +2585,12 @@ impl<'a> Builder<'a> {
             // A table's handle carries no count, so its copy is made in the
             // binding that owns it, as a `let` makes it; a counted vector's
             // copy may pass through a temporary.
+            // A set, deque, or heap binding may be typed as its bare handle.
+            let same_storage = self.locals[mir_place.local.0 as usize].ty == value_ty
+                || table && self.set_clone_symbol_for_local(mir_place.local).is_some();
             if (table || self.is_vec_like_ty(value_ty))
                 && mir_place.projection.is_empty()
-                && self.locals[mir_place.local.0 as usize].ty == value_ty
+                && same_storage
             {
                 self.emit_owned_clone_binding(value_local, mir_place.local, span);
                 return;
@@ -4428,19 +4438,115 @@ impl<'a> Builder<'a> {
                     receiver
                 }
                 HirExprKind::Index { base, .. } => base,
-                HirExprKind::Path { def: Some(def), .. } => {
-                    let sref = self.mut_statics.get(def)?;
-                    let by_value = matches!(
-                        self.tcx.kind_of(sref.ty),
-                        gossamer_types::TyKind::Adt { .. }
-                            | gossamer_types::TyKind::Tuple(_)
-                            | gossamer_types::TyKind::Array { .. }
-                    ) && !self.tcx.is_rc_managed(sref.ty)
-                        && self.map_or_set_clone_symbol(sref.ty).is_none();
-                    return by_value.then(|| (root, sref.clone()));
+                HirExprKind::Path { .. } => {
+                    return self.by_value_static(root).map(|sref| (root, sref));
                 }
                 _ => return None,
             };
+        }
+    }
+
+    /// The `static mut` that `path` names, when it holds its struct, tuple, or
+    /// array by value, so a write goes through a copy stored back.
+    pub(super) fn by_value_static(&self, path: &HirExpr) -> Option<crate::ir::StaticRef> {
+        let HirExprKind::Path { def: Some(def), .. } = &path.kind else {
+            return None;
+        };
+        let sref = self.mut_statics.get(def)?;
+        let by_value = matches!(
+            self.tcx.kind_of(sref.ty),
+            gossamer_types::TyKind::Adt { .. }
+                | gossamer_types::TyKind::Tuple(_)
+                | gossamer_types::TyKind::Array { .. }
+        ) && !self.tcx.is_rc_managed(sref.ty)
+            && self.map_or_set_clone_symbol(sref.ty).is_none();
+        by_value.then(|| sref.clone())
+    }
+
+    /// The `&mut` reference to `place`, a `static mut` or a place below one,
+    /// that names the static's own storage, so a callee writes the static as
+    /// it writes any other place it is lent. `None` for any other place, and
+    /// for a value whose reference is its handle, which a load answers.
+    pub(super) fn lend_static_place(&mut self, place: &HirExpr, span: Span) -> Option<Local> {
+        let ref_to = |tcx: &mut TyCtxt, inner: Ty| {
+            tcx.intern(gossamer_types::TyKind::Ref {
+                mutability: gossamer_types::Mutbl::Mut,
+                inner,
+            })
+        };
+        let (sref, below) = if let HirExprKind::Path { def: Some(def), .. } = &place.kind {
+            let sref = self.mut_statics.get(def)?.clone();
+            if !self.mut_ref_takes_slot_address(sref.ty, sref.ty)
+                && !self.inline_aggregate_ty(sref.ty)
+            {
+                return None;
+            }
+            (sref, false)
+        } else {
+            let Some((_, sref)) = self.aggregate_static_root(place) else {
+                return self.lend_static_element(place, span);
+            };
+            (sref, true)
+        };
+        let root_ty = ref_to(self.tcx, sref.ty);
+        let address = self.fresh(root_ty);
+        self.emit_assign(
+            Place::local(address),
+            Rvalue::StaticLoad(crate::ir::StaticRef {
+                lent: true,
+                ..sref.clone()
+            }),
+            span,
+        );
+        self.lent_statics.push(sref);
+        if !below {
+            return Some(address);
+        }
+        let name = format!("__lent_static_{}", place.id.0);
+        self.push_scope();
+        self.bind_local(&name, address);
+        let operand = replace_place_root(place, &name, Some(root_ty));
+        let ty = ref_to(self.tcx, place.ty);
+        let lent = self.lower_unary(HirUnaryOp::RefMut, &operand, ty, span);
+        self.pop_scope();
+        lent
+    }
+
+    /// [`Self::lend_static_place`] for a place below a `static mut` that holds
+    /// a handle (`LIST[1]`), which is reached through the handle as it is
+    /// through a local holding one.
+    fn lend_static_element(&mut self, place: &HirExpr, span: Span) -> Option<Local> {
+        let root = place_root_expr(place);
+        if std::ptr::eq(root, place) || !self.names_mut_static(root) {
+            return None;
+        }
+        let held = self.lower_expr(root)?;
+        let name = format!("__lent_static_{}", place.id.0);
+        self.push_scope();
+        self.bind_local(&name, held);
+        let operand = replace_place_root(place, &name, None);
+        let ty = self.tcx.intern(gossamer_types::TyKind::Ref {
+            mutability: gossamer_types::Mutbl::Mut,
+            inner: place.ty,
+        });
+        let lent = self.lower_unary(HirUnaryOp::RefMut, &operand, ty, span);
+        self.pop_scope();
+        lent
+    }
+
+    /// Publishes what a call wrote into the statics lent to it since `first`:
+    /// every goroutine reads a static, so the counted values it holds count
+    /// atomically.
+    fn publish_lent_statics(&mut self, first: usize, span: Span) {
+        let mut lent = self.lent_statics.split_off(first);
+        lent.dedup();
+        for sref in lent {
+            if self.current.is_none() {
+                return;
+            }
+            let held = self.fresh(sref.ty);
+            self.emit_assign(Place::local(held), Rvalue::StaticLoad(sref), span);
+            self.emit_mark_shared_if_rc(held, span);
         }
     }
 
@@ -5601,8 +5707,20 @@ struct Enclosing {
     by_value: bool,
 }
 
+/// The expression the field reads and element indexes of `place` start from.
+fn place_root_expr(place: &HirExpr) -> &HirExpr {
+    let mut root = place;
+    while let HirExprKind::Field { receiver: base, .. }
+    | HirExprKind::TupleIndex { receiver: base, .. }
+    | HirExprKind::Index { base, .. } = &root.kind
+    {
+        root = base;
+    }
+    root
+}
+
 /// `place` with the path at its root replaced by the local `name`.
-pub(super) fn replace_place_root(place: &HirExpr, name: &str) -> HirExpr {
+pub(super) fn replace_place_root(place: &HirExpr, name: &str, root_ty: Option<Ty>) -> HirExpr {
     let mut out = place.clone();
     let mut cursor = &mut out;
     loop {
@@ -5614,6 +5732,9 @@ pub(super) fn replace_place_root(place: &HirExpr, name: &str) -> HirExpr {
             HirExprKind::Path { segments, def } => {
                 *segments = vec![gossamer_ast::Ident::new(name)];
                 *def = None;
+                if let Some(root_ty) = root_ty {
+                    cursor.ty = root_ty;
+                }
                 return out;
             }
             _ => return out,

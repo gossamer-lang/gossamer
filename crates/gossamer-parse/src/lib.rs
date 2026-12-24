@@ -20,6 +20,7 @@ mod field_defaults;
 mod format;
 mod generics;
 mod items;
+mod nested_items;
 mod parser;
 mod patterns;
 mod recovery;
@@ -38,9 +39,12 @@ pub use field_defaults::synthesize_field_default_fns;
 /// front end rewrites before anything resolves.
 #[must_use]
 pub fn has_front_end_sugar(sf: &SourceFile) -> bool {
-    field_defaults::has_field_default(&sf.items) || type_bodies::has_type_body(&sf.items)
+    field_defaults::has_field_default(&sf.items)
+        || type_bodies::has_type_body(&sf.items)
+        || nested_items::has_nested_item(sf)
 }
 pub use format::{FormatError, format_source};
+pub use nested_items::hoist_nested_items;
 pub use parser::Parser;
 pub use stream::{DocKind, StoredComment, TokenStream};
 pub use type_bodies::desugar_type_bodies;

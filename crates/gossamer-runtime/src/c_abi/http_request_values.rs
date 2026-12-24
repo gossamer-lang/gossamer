@@ -142,11 +142,7 @@ pub unsafe extern "C" fn gos_rt_http_request_basic_auth(req: *const GosHttpReque
         }
         // SAFETY: `req` is a handle from compiled code, checked non-null above and live for the whole call.
         let r = unsafe { &*req };
-        let header = r
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-            .map_or("", |(_, v)| v.as_str());
+        let header = r.headers.get("authorization").unwrap_or_default();
         let Some((user, pass)) = decode_basic_credentials(header) else {
             return crate::c_abi::result::gos_rt_result_new(1, 0);
         };

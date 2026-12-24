@@ -106,16 +106,46 @@ use crate::value::{
     dense_map_with_capacity,
 };
 
+use super::live_sources;
 /// Entry point invoked from `builtins::install`.
 use super::*;
 
 thread_local! {
     static NEXT_LAZY_ITER_ID: RefCell<i64> = const { RefCell::new(1) };
     static LAZY_ITER_STATES: RefCell<StdHashMap<i64, LazyIterState>> = RefCell::new(StdHashMap::new());
-    static LAZY_VEC_BORROW_COUNT: Cell<usize> = const { Cell::new(0) };
-    static LAZY_VEC_BORROWERS: RefCell<StdHashMap<usize, usize>> = RefCell::new(StdHashMap::new());
-    static LAZY_VEC_GENERATIONS: RefCell<StdHashMap<usize, u64>> = RefCell::new(StdHashMap::new());
-    static LAZY_VEC_REPLACEMENTS: RefCell<StdHashMap<usize, StdHashMap<usize, Value>>> = RefCell::new(StdHashMap::new());
+}
+
+/// The place an iterator walks, when the program can still write it: the
+/// iterator yields what the place holds as it gets there, and stops the
+/// program once the place has another length than when the walk began.
+#[derive(Debug, Clone, Copy)]
+struct Walked {
+    source: live_sources::SourceId,
+    generation: u64,
+}
+
+impl Walked {
+    /// The same walk for one more iterator.
+    fn share(walked: Option<Self>) -> Option<Self> {
+        if let Some(walked) = walked {
+            live_sources::retain(walked.source);
+        }
+        walked
+    }
+
+    /// The element a write put at `index` since the walk began, or the stop
+    /// a change of length calls for.
+    fn element(walked: Option<Self>, index: usize) -> RuntimeResult<Option<Value>> {
+        let Some(walked) = walked else {
+            return Ok(None);
+        };
+        if live_sources::resized_since(walked.source, walked.generation) {
+            return Err(RuntimeError::Panic(
+                "borrowed Vec source was structurally mutated during iteration".to_string(),
+            ));
+        }
+        Ok(live_sources::replaced(walked.source, index))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -130,20 +160,17 @@ enum LazyIterState {
     },
     Array {
         items: Arc<Vec<Value>>,
-        source_id: usize,
-        generation: u64,
+        walked: Option<Walked>,
         index: usize,
     },
     IntArray {
         items: Arc<Vec<i64>>,
-        source_id: usize,
-        generation: u64,
+        walked: Option<Walked>,
         index: usize,
     },
     FloatVec {
         items: Arc<Vec<f64>>,
-        source_id: usize,
-        generation: u64,
+        walked: Option<Walked>,
         index: usize,
     },
     Range {
@@ -239,10 +266,7 @@ pub fn reset_lazy_iterator_state() {
     for state in stale {
         discard_lazy_state(state);
     }
-    LAZY_VEC_BORROW_COUNT.with(|count| count.set(0));
-    LAZY_VEC_BORROWERS.with(|borrowers| borrowers.borrow_mut().clear());
-    LAZY_VEC_GENERATIONS.with(|generations| generations.borrow_mut().clear());
-    LAZY_VEC_REPLACEMENTS.with(|replacements| replacements.borrow_mut().clear());
+    live_sources::reset();
 }
 
 /// Owns one slot in the lazy-iterator registry.
@@ -328,46 +352,31 @@ fn fork_lazy_state(state: &LazyIterState) -> Value {
         }),
         LazyIterState::Array {
             items,
-            source_id,
-            generation,
+            walked,
             index,
-        } => {
-            retain_lazy_vec_source(*source_id);
-            new_lazy_iter(LazyIterState::Array {
-                items: Arc::clone(items),
-                source_id: *source_id,
-                generation: *generation,
-                index: *index,
-            })
-        }
+        } => new_lazy_iter(LazyIterState::Array {
+            items: Arc::clone(items),
+            walked: Walked::share(*walked),
+            index: *index,
+        }),
         LazyIterState::IntArray {
             items,
-            source_id,
-            generation,
+            walked,
             index,
-        } => {
-            retain_lazy_vec_source(*source_id);
-            new_lazy_iter(LazyIterState::IntArray {
-                items: Arc::clone(items),
-                source_id: *source_id,
-                generation: *generation,
-                index: *index,
-            })
-        }
+        } => new_lazy_iter(LazyIterState::IntArray {
+            items: Arc::clone(items),
+            walked: Walked::share(*walked),
+            index: *index,
+        }),
         LazyIterState::FloatVec {
             items,
-            source_id,
-            generation,
+            walked,
             index,
-        } => {
-            retain_lazy_vec_source(*source_id);
-            new_lazy_iter(LazyIterState::FloatVec {
-                items: Arc::clone(items),
-                source_id: *source_id,
-                generation: *generation,
-                index: *index,
-            })
-        }
+        } => new_lazy_iter(LazyIterState::FloatVec {
+            items: Arc::clone(items),
+            walked: Walked::share(*walked),
+            index: *index,
+        }),
         LazyIterState::Range {
             current,
             end,
@@ -586,9 +595,13 @@ fn discard_lazy_state(state: LazyIterState) {
                 discard_lazy_value(&current);
             }
         }
-        LazyIterState::Array { source_id, .. }
-        | LazyIterState::IntArray { source_id, .. }
-        | LazyIterState::FloatVec { source_id, .. } => release_lazy_vec_source(source_id),
+        LazyIterState::Array { walked, .. }
+        | LazyIterState::IntArray { walked, .. }
+        | LazyIterState::FloatVec { walked, .. } => {
+            if let Some(walked) = walked {
+                live_sources::release(walked.source);
+            }
+        }
         // A cursor over text owns only its position and a share of the text.
         LazyIterState::Chars { .. }
         | LazyIterState::Range { .. }
@@ -610,156 +623,47 @@ impl Drop for LazyStateGuard {
 pub(crate) fn lazy_source(value: &Value) -> Value {
     match value {
         Value::LazyIter(_) => value.clone(),
-        Value::Array(items) => {
-            let source_id = Arc::as_ptr(items) as usize;
-            retain_lazy_vec_source(source_id);
-            new_lazy_iter(LazyIterState::Array {
-                items: Arc::clone(items),
-                source_id,
-                generation: lazy_vec_generation(source_id),
-                index: 0,
-            })
-        }
-        Value::IntArray(items) => {
-            let source_id = Arc::as_ptr(items) as usize;
-            retain_lazy_vec_source(source_id);
-            new_lazy_iter(LazyIterState::IntArray {
-                items: Arc::clone(items),
-                source_id,
-                generation: lazy_vec_generation(source_id),
-                index: 0,
-            })
-        }
-        Value::FloatVec(items) => {
-            let source_id = Arc::as_ptr(items) as usize;
-            retain_lazy_vec_source(source_id);
-            new_lazy_iter(LazyIterState::FloatVec {
-                items: Arc::clone(items),
-                source_id,
-                generation: lazy_vec_generation(source_id),
-                index: 0,
-            })
-        }
+        Value::Array(items) => new_lazy_iter(LazyIterState::Array {
+            items: Arc::clone(items),
+            walked: None,
+            index: 0,
+        }),
+        Value::IntArray(items) => new_lazy_iter(LazyIterState::IntArray {
+            items: Arc::clone(items),
+            walked: None,
+            index: 0,
+        }),
+        Value::FloatVec(items) => new_lazy_iter(LazyIterState::FloatVec {
+            items: Arc::clone(items),
+            walked: None,
+            index: 0,
+        }),
         other => new_lazy_iter(LazyIterState::Array {
             items: Arc::new(collect_array(other)),
-            source_id: 0,
-            generation: 0,
+            walked: None,
             index: 0,
         }),
     }
 }
 
-fn retain_lazy_vec_source(source_id: usize) {
-    if source_id == 0 {
+/// Ties `iter`, just made over the elements of `place`, to the place itself,
+/// so it sees what the program writes there before it gets to it.
+pub(crate) fn walk_place(iter: &Value, place: &mut Value) {
+    let Value::LazyIter(id) = iter else {
         return;
-    }
-    LAZY_VEC_BORROW_COUNT.with(|count| count.set(count.get().saturating_add(1)));
-    LAZY_VEC_BORROWERS.with(|borrowers| {
-        let mut borrowers = borrowers.borrow_mut();
-        let count = borrowers.entry(source_id).or_insert(0);
-        *count = count.saturating_add(1);
-    });
-}
-
-fn release_lazy_vec_source(source_id: usize) {
-    if source_id == 0 {
-        return;
-    }
-    let released_last = LAZY_VEC_BORROWERS.with(|borrowers| {
-        let mut borrowers = borrowers.borrow_mut();
-        let Some(count) = borrowers.get_mut(&source_id) else {
-            return false;
-        };
-        *count -= 1;
-        if *count == 0 {
-            borrowers.remove(&source_id);
-            true
-        } else {
-            false
+    };
+    LAZY_ITER_STATES.with(|states| {
+        if let Some(
+            LazyIterState::Array { walked, .. }
+            | LazyIterState::IntArray { walked, .. }
+            | LazyIterState::FloatVec { walked, .. },
+        ) = states.borrow_mut().get_mut(&id.id())
+            && walked.is_none()
+        {
+            *walked =
+                live_sources::walk(place).map(|(source, generation)| Walked { source, generation });
         }
     });
-    LAZY_VEC_BORROW_COUNT.with(|count| count.set(count.get().saturating_sub(1)));
-    if released_last {
-        LAZY_VEC_GENERATIONS.with(|generations| {
-            generations.borrow_mut().remove(&source_id);
-        });
-        LAZY_VEC_REPLACEMENTS.with(|replacements| {
-            replacements.borrow_mut().remove(&source_id);
-        });
-    }
-}
-
-fn has_lazy_vec_borrowers() -> bool {
-    LAZY_VEC_BORROW_COUNT.with(|count| count.get() != 0)
-}
-
-fn lazy_vec_source_is_borrowed(source_id: usize) -> bool {
-    LAZY_VEC_BORROWERS.with(|borrowers| borrowers.borrow().contains_key(&source_id))
-}
-
-fn lazy_vec_generation(source_id: usize) -> u64 {
-    LAZY_VEC_GENERATIONS
-        .with(|generations| generations.borrow().get(&source_id).copied().unwrap_or(0))
-}
-
-/// Record a structural mutation before the VM applies copy-on-write to a Vec.
-/// Lazy sources retain the original Arc identity, so recording first lets the
-/// next pull reject the mutation even when the binding receives a new Arc.
-pub(crate) fn note_vec_structural_mutation(value: &Value) {
-    if !has_lazy_vec_borrowers() {
-        return;
-    }
-    let source_id = match value {
-        Value::Array(items) => Arc::as_ptr(items) as usize,
-        Value::IntArray(items) => Arc::as_ptr(items) as usize,
-        Value::FloatVec(items) => Arc::as_ptr(items) as usize,
-        Value::CharVec(items) => Arc::as_ptr(items) as usize,
-        Value::BoolVec(items) => Arc::as_ptr(items) as usize,
-        _ => return,
-    };
-    if !lazy_vec_source_is_borrowed(source_id) {
-        return;
-    }
-    LAZY_VEC_GENERATIONS.with(|generations| {
-        let mut generations = generations.borrow_mut();
-        let generation = generations.entry(source_id).or_insert(0);
-        *generation = generation.wrapping_add(1);
-    });
-}
-
-/// Publish a non-structural element replacement to outstanding borrowed
-/// sources before the VM's copy-on-write store changes the binding's Arc.
-pub(crate) fn note_vec_element_replacement(value: &Value, index: i64, replacement: &Value) {
-    if index < 0 || !has_lazy_vec_borrowers() {
-        return;
-    }
-    let index = index as usize;
-    let source_id = match value {
-        Value::Array(items) if index < items.len() => Arc::as_ptr(items) as usize,
-        Value::IntArray(items) if index < items.len() => Arc::as_ptr(items) as usize,
-        Value::FloatVec(items) if index < items.len() => Arc::as_ptr(items) as usize,
-        _ => return,
-    };
-    if !lazy_vec_source_is_borrowed(source_id) {
-        return;
-    }
-    LAZY_VEC_REPLACEMENTS.with(|replacements| {
-        replacements
-            .borrow_mut()
-            .entry(source_id)
-            .or_default()
-            .insert(index, replacement.clone());
-    });
-}
-
-fn lazy_vec_replacement(source_id: usize, index: usize) -> Option<Value> {
-    LAZY_VEC_REPLACEMENTS.with(|replacements| {
-        replacements
-            .borrow()
-            .get(&source_id)
-            .and_then(|source| source.get(&index))
-            .cloned()
-    })
 }
 
 fn lazy_next(
@@ -796,48 +700,29 @@ fn lazy_next(
         }
         LazyIterState::Array {
             items,
-            source_id,
-            generation,
+            walked,
             index,
         } => {
-            if *source_id != 0 && lazy_vec_generation(*source_id) != *generation {
-                return Err(crate::value::RuntimeError::Panic(
-                    "borrowed Vec source was structurally mutated during iteration".to_string(),
-                ));
-            }
-            let out =
-                lazy_vec_replacement(*source_id, *index).or_else(|| items.get(*index).cloned());
+            let out = Walked::element(*walked, *index)?.or_else(|| items.get(*index).cloned());
             *index = index.saturating_add(usize::from(out.is_some()));
             Ok(out)
         }
         LazyIterState::IntArray {
             items,
-            source_id,
-            generation,
+            walked,
             index,
         } => {
-            if lazy_vec_generation(*source_id) != *generation {
-                return Err(crate::value::RuntimeError::Panic(
-                    "borrowed Vec source was structurally mutated during iteration".to_string(),
-                ));
-            }
-            let out = lazy_vec_replacement(*source_id, *index)
+            let out = Walked::element(*walked, *index)?
                 .or_else(|| items.get(*index).copied().map(Value::Int));
             *index = index.saturating_add(usize::from(out.is_some()));
             Ok(out)
         }
         LazyIterState::FloatVec {
             items,
-            source_id,
-            generation,
+            walked,
             index,
         } => {
-            if lazy_vec_generation(*source_id) != *generation {
-                return Err(crate::value::RuntimeError::Panic(
-                    "borrowed Vec source was structurally mutated during iteration".to_string(),
-                ));
-            }
-            let out = lazy_vec_replacement(*source_id, *index)
+            let out = Walked::element(*walked, *index)?
                 .or_else(|| items.get(*index).copied().map(Value::Float));
             *index = index.saturating_add(usize::from(out.is_some()));
             Ok(out)
@@ -1226,8 +1111,7 @@ fn native_iter_reversed(dispatch: &mut dyn NativeDispatch, args: &[Value]) -> Ru
     xs.reverse();
     Ok(new_lazy_iter(LazyIterState::Array {
         items: Arc::new(xs),
-        source_id: 0,
-        generation: 0,
+        walked: None,
         index: 0,
     }))
 }
@@ -1883,8 +1767,7 @@ pub(crate) fn builtin_iter_reversed(args: &[Value]) -> RuntimeResult<Value> {
     if source_is_lazy {
         return Ok(new_lazy_iter(LazyIterState::Array {
             items: Arc::new(xs),
-            source_id: 0,
-            generation: 0,
+            walked: None,
             index: 0,
         }));
     }
@@ -2156,12 +2039,18 @@ pub(crate) fn native_iter_filter_map(
     Ok(Value::Array(Arc::new(out)))
 }
 
+/// The value a fold starts from, in storage of its own: the callback writes
+/// its accumulator in place, and the seed belongs to the caller.
+fn own_accumulator(seed: &Value) -> Value {
+    super::live_sources::detached(crate::vm::run::map_like_deep_clone(seed))
+}
+
 pub(crate) fn native_iter_fold(
     dispatch: &mut dyn NativeDispatch,
     args: &[Value],
 ) -> RuntimeResult<Value> {
     // Signature: fold(init, f, xs) - data still last.
-    let mut acc = args.first().cloned().unwrap_or(Value::Unit);
+    let mut acc = own_accumulator(args.first().unwrap_or(&Value::Unit));
     let f = args.get(1).cloned().unwrap_or(Value::Unit);
     let mut pull = ElementPull::new(args.get(2).unwrap_or(&Value::Unit));
     while let Some(value) = pull.next(dispatch)? {
@@ -2203,9 +2092,10 @@ pub(crate) fn native_iter_reduce(
 ) -> RuntimeResult<Value> {
     let f = args.first().cloned().unwrap_or(Value::Unit);
     let mut pull = ElementPull::new(args.get(1).unwrap_or(&Value::Unit));
-    let Some(mut acc) = pull.next(dispatch)? else {
+    let Some(first) = pull.next(dispatch)? else {
         return Ok(none_variant());
     };
+    let mut acc = own_accumulator(&first);
     while let Some(x) = pull.next(dispatch)? {
         acc = dispatch.call_value(&f, vec![acc, x])?;
     }
@@ -2849,45 +2739,54 @@ mod lazy_cleanup_tests {
         assert!(weak.upgrade().is_none());
     }
 
-    #[test]
-    fn ordinary_vec_mutation_does_not_allocate_lazy_tracking_state() {
-        let source = Value::IntArray(Arc::new(vec![1i64, 2, 3]));
-
-        note_vec_element_replacement(&source, 1, &Value::Int(9));
-        note_vec_structural_mutation(&source);
-
-        assert!(!has_lazy_vec_borrowers());
-        assert!(LAZY_VEC_BORROWERS.with(|borrowers| borrowers.borrow().is_empty()));
-        assert!(LAZY_VEC_GENERATIONS.with(|generations| generations.borrow().is_empty()));
-        assert!(LAZY_VEC_REPLACEMENTS.with(|replacements| replacements.borrow().is_empty()));
+    /// What is left of `iter`, as text.
+    fn rest(iter: &Value) -> String {
+        format!(
+            "{}",
+            Value::Array(Arc::new(drain_lazy_iter(iter).unwrap_or_default()))
+        )
     }
 
     #[test]
-    fn last_vec_iterator_reclaims_mutation_tracking_state() {
-        let source = Value::IntArray(Arc::new(vec![1i64, 2, 3]));
-        let iter = lazy_source(&source);
-
-        note_vec_element_replacement(&source, 1, &Value::Int(9));
-        assert!(matches!(
-            lazy_vec_replacement(source_id(&source), 1),
-            Some(Value::Int(9))
-        ));
-
-        discard_lazy_value(&iter);
-        assert!(!has_lazy_vec_borrowers());
-        assert!(LAZY_VEC_REPLACEMENTS.with(|replacements| replacements.borrow().is_empty()));
+    fn a_write_with_no_iterator_tracks_nothing() {
+        let place = Value::IntArray(Arc::new(vec![1i64, 2, 3]));
+        assert!(live_sources::live_source(&place).is_none());
+        assert!(!live_sources::any_live_source());
     }
 
-    fn source_id(value: &Value) -> usize {
-        match value {
-            Value::IntArray(items) => Arc::as_ptr(items) as usize,
-            _ => unreachable!(),
+    #[test]
+    fn an_iterator_over_a_place_follows_it_through_several_writes() {
+        let mut place = Value::IntArray(Arc::new(vec![1i64, 2, 3]));
+        let iter = lazy_source(&place);
+        walk_place(&iter, &mut place);
+        for (index, value) in [(2, 9), (1, 8)] {
+            crate::vm::run::index_set_value(&mut place, index, Value::Int(value))
+                .expect("in bounds");
         }
+        assert_eq!(rest(&iter), rest(&lazy_source(&place)));
+        assert!(!live_sources::any_live_source());
+    }
+
+    #[test]
+    fn a_write_to_a_copy_is_not_seen_by_the_iterator() {
+        let mut place = Value::IntArray(Arc::new(vec![1i64, 2, 3]));
+        let mut before = place.clone();
+        let iter = lazy_source(&place);
+        walk_place(&iter, &mut place);
+        let mut after = live_sources::detached(place.clone());
+        for copy in [&mut before, &mut after] {
+            crate::vm::run::index_set_value(copy, 0, Value::Int(9)).expect("in bounds");
+        }
+        assert_eq!(rest(&iter), rest(&lazy_source(&place)));
+    }
+
+    #[test]
+    fn dropping_the_last_iterator_ends_the_tracking() {
+        let mut place = Value::IntArray(Arc::new(vec![1i64, 2, 3]));
+        let iter = lazy_source(&place);
+        walk_place(&iter, &mut place);
+        assert!(live_sources::live_source(&place).is_some());
+        discard_lazy_value(&iter);
+        assert!(!live_sources::any_live_source());
     }
 }
-
-// ----------------------------------------------------------------------
-// option - F#-style chaining surface for `Option<T>` (SPEC §10.4a).
-// Data-last argument order. Methods are kept on `Option<T>` itself
-// (Rust-style); these are the free-function siblings for use with
-// `|>`.

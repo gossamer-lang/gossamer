@@ -1183,7 +1183,7 @@ pub mod server {
                     if let Some(t) = config.effective_write_timeout() {
                         let _ = conn.reader.get_mut().set_write_timeout(Some(t));
                     }
-                    if let Err(err) = write_response(
+                    if let Err(err) = write_response_generic(
                         conn.reader.get_mut(),
                         &mut response,
                         config.server_name.as_deref(),
@@ -1598,7 +1598,7 @@ pub mod server {
                                 let _ = reader.get_mut().set_write_timeout(Some(t));
                             }
                             let offer = upgrade_slot.take();
-                            if let Err(err) = write_response(
+                            if let Err(err) = write_response_generic(
                                 reader.get_mut(),
                                 &mut response,
                                 config.server_name.as_deref(),
@@ -1649,7 +1649,6 @@ pub mod server {
             let pending = reader.buffer().to_vec();
             let stream = reader.into_inner();
             let _ = stream.set_read_timeout(None);
-            let _ = stream.set_nodelay(true);
             takeover(gossamer_runtime::ws_upgrade::Transport::new(
                 pending,
                 Box::new(stream),
@@ -1888,9 +1887,12 @@ pub mod server {
             }
             let value = value.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                let parsed = value.parse::<usize>().map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length")
-                })?;
+                let parsed = Some(value)
+                    .filter(|text| text.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|text| text.parse::<usize>().ok())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length")
+                    })?;
                 if content_length_seen && parsed != content_length {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -2056,23 +2058,6 @@ pub mod server {
             client_close,
             cancel,
         )))
-    }
-
-    fn write_response(
-        stream: &mut TcpStream,
-        response: &mut Response,
-        server_name: Option<&str>,
-    ) -> io::Result<()> {
-        // Each piece of a streamed body goes out as the stream produces it.
-        let streamed = response.body_stream.is_some();
-        if streamed {
-            let _ = stream.set_nodelay(true);
-        }
-        write_response_generic(stream, response, server_name)?;
-        if streamed {
-            let _ = stream.set_nodelay(false);
-        }
-        Ok(())
     }
 
     /// Convenience wrapper for the common single-threaded path: bind
@@ -2355,23 +2340,6 @@ pub mod server {
         }
     }
 
-    /// [`write_response`] over a TLS connection.
-    fn write_tls_response(
-        tls: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
-        response: &mut Response,
-        server_name: Option<&str>,
-    ) -> io::Result<()> {
-        let streamed = response.body_stream.is_some();
-        if streamed {
-            let _ = tls.sock.set_nodelay(true);
-        }
-        write_response_generic(tls, response, server_name)?;
-        if streamed {
-            let _ = tls.sock.set_nodelay(false);
-        }
-        Ok(())
-    }
-
     fn tls_worker(
         stream: TcpStream,
         config: Config,
@@ -2432,7 +2400,7 @@ pub mod server {
                             announce_connection(&mut response, http10, keep_alive);
                             let offer = upgrade_slot.take();
                             let server_name = config.server_name.as_deref();
-                            if write_tls_response(reader.get_mut(), &mut response, server_name)
+                            if write_response_generic(reader.get_mut(), &mut response, server_name)
                                 .is_err()
                             {
                                 break;
@@ -2473,7 +2441,6 @@ pub mod server {
         let pending = reader.buffer().to_vec();
         drop(reader);
         let _ = tls.sock.set_read_timeout(None);
-        let _ = tls.sock.set_nodelay(true);
         takeover(gossamer_runtime::ws_upgrade::Transport::new(
             pending,
             Box::new(UpgradedTls(tls)),

@@ -1267,6 +1267,7 @@ fn native_static_finalizer_is_shared_across_stores_and_functions() {
         link_name: "gos_static_cleanup_test".to_string(),
         ty: text_ty,
         init: ConstValue::Int(0),
+        lent: false,
     };
     let store = |text: &str| Statement {
         span: dummy_span(),

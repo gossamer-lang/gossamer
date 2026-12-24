@@ -86,12 +86,7 @@ pub unsafe extern "C-unwind" fn gos_rt_http_bearer_ok(
         }
         // SAFETY: `req` is a handle from compiled code, checked non-null above and live for the whole call.
         let r = unsafe { &*req };
-        let Some(auth) = r
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-            .map(|(_, v)| v.as_str())
-        else {
+        let Some(auth) = r.headers.get("authorization") else {
             return 0;
         };
         let Some(token) = bearer_token(auth) else {
@@ -146,7 +141,10 @@ impl GosMiddleware {
     /// The transform's configuration.
     fn config(&self) -> &str {
         // SAFETY: `config` is the live string this node owns.
-        std::str::from_utf8(unsafe { crate::c_abi::gos_str_arg_bytes(self.config) }).unwrap_or("")
+        match unsafe { crate::c_abi::gos_str_arg_lossy(self.config) } {
+            std::borrow::Cow::Borrowed(text) => text,
+            std::borrow::Cow::Owned(_) => "",
+        }
     }
 }
 
@@ -275,26 +273,39 @@ pub struct ResponseParts {
 /// What a middleware sees of a request before its inner handler runs.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RequestParts<'a> {
-    /// Request method, uppercase.
-    pub method: &'a str,
-    /// URL path with no query string.
-    pub path: &'a str,
-    /// Request headers in arrival order, names lowercased.
-    pub headers: &'a [(String, String)],
+    pub headers: RequestHeaders<'a>,
     /// Length of the request body in bytes.
     pub body_len: usize,
     /// `host:port` of the peer, or `""` when there is no socket.
     pub peer_addr: &'a str,
 }
 
+/// The headers a middleware reads, as the server running it holds them.
+#[derive(Debug, Clone, Copy)]
+pub enum RequestHeaders<'a> {
+    /// A compiled server's.
+    Bag(&'a super::http_headers::HeaderBag),
+    /// The interpreter's, names lowercased.
+    Pairs(&'a [(String, String)]),
+}
+
+impl Default for RequestHeaders<'_> {
+    fn default() -> Self {
+        Self::Pairs(&[])
+    }
+}
+
 impl RequestParts<'_> {
     /// First value for `name`, compared case-insensitively.
     #[must_use]
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        match self.headers {
+            RequestHeaders::Bag(bag) => bag.get(name),
+            RequestHeaders::Pairs(pairs) => pairs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str()),
+        }
     }
 
     /// The key a per-client control buckets this request under: the peer
@@ -318,9 +329,27 @@ impl RequestParts<'_> {
     /// Whether the client said it accepts a gzip-encoded response.
     #[must_use]
     pub fn accepts_gzip(&self) -> bool {
-        self.header("accept-encoding")
-            .is_some_and(|v| v.split(',').any(|e| e.trim().starts_with("gzip")))
+        self.header("accept-encoding").is_some_and(names_gzip)
     }
+}
+
+/// Whether an `Accept-Encoding` value lists gzip with a weight above zero; a
+/// weight of zero refuses it (RFC 9110 section 12.4.2).
+fn names_gzip(accept_encoding: &str) -> bool {
+    accept_encoding.split(',').any(|entry| {
+        let mut parts = entry.split(';').map(str::trim);
+        let coding = parts.next().unwrap_or_default();
+        coding.eq_ignore_ascii_case("gzip")
+            && !parts
+                .filter_map(|param| param.split_once('='))
+                .any(|(name, weight)| {
+                    name.trim().eq_ignore_ascii_case("q")
+                        && weight
+                            .trim()
+                            .parse::<f32>()
+                            .is_ok_and(|weight| weight <= 0.0)
+                })
+    })
 }
 
 /// A middleware's decision before its inner handler runs.
@@ -881,6 +910,17 @@ fn reads_body(kind: i64, accepts_gzip: bool) -> bool {
     }
 }
 
+/// The length of the body `response` sends: its bytes when it has them, and
+/// its text otherwise.
+fn response_body_len(response: &GosHttpResponse) -> usize {
+    match &response.body_bytes {
+        Some(bytes) => bytes.len(),
+        None if response.body.as_ptr().is_null() => 0,
+        // SAFETY: a live response's non-null `body` is the string it owns.
+        None => unsafe { crate::c_abi::string::gos_str_arg_len(response.body.as_ptr()) },
+    }
+}
+
 /// `HandlerFn` for a composed middleware: runs the inner handler then
 /// applies the response transform. Passed to `gos_rt_http_serve` as the
 /// serve fn when the handler is a `GosMiddleware`.
@@ -906,20 +946,15 @@ pub unsafe extern "C-unwind" fn gos_rt_middleware_serve(
         // body, or demands a credential answers here, before the inner
         // handler runs - which is the only point at which shedding load
         // saves any work.
-        let (accepts_gzip, before) = {
+        let before = {
             // SAFETY: `req` is this shim's live request for the call (C-ABI contract).
             let r = unsafe { &*req };
             let request = RequestParts {
-                method: &r.method,
-                path: r.url_path_only(),
-                headers: &r.headers,
+                headers: RequestHeaders::Bag(&r.headers),
                 body_len: crate::c_abi::http_client::request_body_slice(r).len(),
                 peer_addr: &r.peer,
             };
-            (
-                request.accepts_gzip(),
-                apply_request(m.kind, m.config(), &request),
-            )
+            apply_request(m.kind, m.config(), &request)
         };
         if let Before::Answer(parts) = before {
             return shed_response(&parts);
@@ -957,9 +992,17 @@ pub unsafe extern "C-unwind" fn gos_rt_middleware_serve(
         // SAFETY: `resp_ptr` is the inner handler's non-null `Ok` payload (checked above), a live
         // response this call owns.
         let response = unsafe { &mut *resp_ptr };
+        if m.kind == middleware_kind::COMPRESS_GZIP && response_body_len(response) < GZIP_MIN_BYTES
+        {
+            return inner_result;
+        }
+        let accepts_gzip = m.kind == middleware_kind::COMPRESS_GZIP
+            // SAFETY: `req` is this shim's live request for the call (C-ABI contract).
+            && unsafe { &*req }.headers.get("accept-encoding").is_some_and(names_gzip);
         // The body's bytes move through the transform rather than being
         // copied, and a body kept as a string is copied out only for a
         // transform that reads it.
+        let body_len = response_body_len(response);
         let kept_bytes = response.body_bytes.take();
         let had_bytes = kept_bytes.is_some();
         let existing = match kept_bytes {
@@ -971,12 +1014,6 @@ pub unsafe extern "C-unwind" fn gos_rt_middleware_serve(
             None => unsafe { crate::c_abi::gos_str_arg_bytes(response.body.as_ptr()) }.to_vec(),
         };
         let given = (existing.as_ptr(), existing.len());
-        let body_len = if had_bytes || !existing.is_empty() || response.body.as_ptr().is_null() {
-            existing.len()
-        } else {
-            // SAFETY: a live response's non-null `body` is the string it owns.
-            unsafe { crate::c_abi::string::gos_str_arg_len(response.body.as_ptr()) }
-        };
         let mut parts = ResponseParts {
             status: response.status,
             body: existing,
@@ -1115,4 +1152,24 @@ unsafe fn mw_cstr(p: *const std::os::raw::c_char) -> String {
     // SAFETY: this `unsafe fn`'s caller passes `p` live or null, which `gos_str_arg_string`
     // accepts.
     unsafe { crate::c_abi::gos_str_arg_string(p) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_gzip;
+
+    #[test]
+    fn a_zero_weight_refuses_gzip() {
+        for (value, accepted) in [
+            ("gzip", true),
+            ("br, GZIP ; q=0.5", true),
+            ("deflate, gzip;q=1.0", true),
+            ("gzip;q=0", false),
+            ("br;q=1, gzip; q=0.000", false),
+            ("gzipped", false),
+            ("", false),
+        ] {
+            assert_eq!(names_gzip(value), accepted, "{value:?}");
+        }
+    }
 }

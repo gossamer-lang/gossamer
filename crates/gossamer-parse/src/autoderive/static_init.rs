@@ -160,7 +160,7 @@ fn collect_heap_mut_statics(
             // never runs.
             ItemKind::Static(_) if item.attrs.has_word(gossamer_ast::FOREIGN_STATIC_ATTR) => {}
             ItemKind::Static(decl)
-                if !scalar_static_ty(&decl.ty) =>
+                if !starts_from_constant(decl) =>
             {
                 let mut path = module.clone();
                 path.push(decl.name.name.clone());
@@ -178,14 +178,34 @@ fn collect_heap_mut_statics(
     }
 }
 
-/// Whether a static's declared type is one the global's own initializer
-/// can carry and every read can answer from that constant: an integer, a
-/// float, a `bool`, a `char`, or a string. A string static's value is a
-/// compile-time reference into the constant pool, so it needs no cell and
-/// must not be assigned (a reference cannot be rebound).
-fn scalar_static_ty(ty: &gossamer_ast::Type) -> bool {
-    // `&str` is written as a reference around the string path; a shared
-    // reference to a string is still a constant-pool value.
+/// Whether `decl` holds its declared value before the program runs. A
+/// string the program never writes is read as the constant it was declared
+/// with; one it does write lives in a cell that names heap storage, which
+/// the entry builds. A scalar's cell starts from a literal, and the entry
+/// computes any other initializer of one the program writes.
+fn starts_from_constant(decl: &gossamer_ast::items::StaticDecl) -> bool {
+    if matches!(decl.mutability, gossamer_ast::Mutability::Mutable) {
+        scalar_static_ty(&decl.ty) && is_literal_value(&decl.value)
+    } else {
+        scalar_static_ty(&decl.ty) || string_static_ty(&decl.ty)
+    }
+}
+
+/// Whether `value` is a literal or a negated one.
+fn is_literal_value(value: &Expr) -> bool {
+    match &value.kind {
+        ExprKind::Literal(_) => true,
+        ExprKind::Unary {
+            op: gossamer_ast::common::UnaryOp::Neg,
+            operand,
+        } => matches!(operand.kind, ExprKind::Literal(_)),
+        _ => false,
+    }
+}
+
+/// Whether a static of the type written `ty` holds a string.
+fn string_static_ty(ty: &gossamer_ast::Type) -> bool {
+    // `&str` is written as a reference around the string path.
     let ty = match &ty.kind {
         TypeKind::Ref {
             mutability: gossamer_ast::Mutability::Immutable,
@@ -193,18 +213,17 @@ fn scalar_static_ty(ty: &gossamer_ast::Type) -> bool {
         } => inner.as_ref(),
         _ => ty,
     };
+    matches!(&ty.kind, TypeKind::Path(path)
+        if matches!(
+            path.segments.as_slice(),
+            [seg] if matches!(seg.name.name.as_str(), "str" | "String")
+        ))
+}
+
+/// Whether a static of the type written `ty` is one the global's own
+/// initializer can carry: an integer, a float, a `bool`, or a `char`.
+fn scalar_static_ty(ty: &gossamer_ast::Type) -> bool {
     match &ty.kind {
-        // A string static's value is a compile-time reference into the
-        // constant pool: it needs no run-time prologue, and assigning it
-        // would report a reference rebinding (GT0052).
-        TypeKind::Path(path)
-            if matches!(
-                path.segments.as_slice(),
-                [seg] if matches!(seg.name.name.as_str(), "str" | "String")
-            ) =>
-        {
-            true
-        }
         TypeKind::Path(path) => {
             let [seg] = path.segments.as_slice() else {
                 return false;

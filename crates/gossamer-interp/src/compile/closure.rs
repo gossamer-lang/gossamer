@@ -139,6 +139,18 @@ impl<'tcx> FnBuilder<'tcx> {
             );
         b.capture_cell_names =
             crate::compile::capture_cell_names(self.tcx, &captured_locals, &mutated_locals);
+        // What the closure captured may also be written outside it.
+        let written = capture_names
+            .iter()
+            .map(ToString::to_string)
+            .chain(mutated_locals)
+            .collect();
+        b.walked = crate::compile::walked::WalkedPlaces::in_expr(
+            self.tcx,
+            body,
+            &written,
+            self.mut_statics,
+        );
         // Declared parameters follow, mirroring `compile_fn`'s param
         // binding: the `&mut Vec<T>` write-back protocol and the
         // typed-storage fast-path tracking both carry over.

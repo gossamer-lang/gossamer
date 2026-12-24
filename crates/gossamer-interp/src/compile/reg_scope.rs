@@ -546,7 +546,7 @@ mod tests {
         let (muts, impls, statics) = (
             super::MutSelfMethods::default(),
             HashSet::new(),
-            HashSet::new(),
+            super::MutStatics::default(),
         );
         let mut builder = FnBuilder::new(
             "region", &tcx, &layouts, &wrappers, &inline, &shareable, &tys, &consts, &muts, &impls,

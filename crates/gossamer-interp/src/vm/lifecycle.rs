@@ -864,6 +864,11 @@ impl Vm {
                         } else {
                             Global::Value(value.clone())
                         };
+                    self.register_item_value(
+                        None,
+                        &crate::compile::static_global_name(&item.module_path, &decl.name.name),
+                        global.clone(),
+                    );
                     self.register_item_value(module_prefix.as_deref(), &decl.name.name, global);
                     if !decl.mutable && crate::compile::static_ty_is_scalar(&tcx, decl.ty) {
                         if let Some(def) = item.def {
@@ -1024,6 +1029,9 @@ impl Vm {
                         match item.def.and_then(|def| module_consts.deferred_global(def)) {
                             Some(scoped) => self.register_item_value(None, scoped, global),
                             None => {
+                                let own =
+                                    crate::compile::static_global_name(&item.module_path, name);
+                                self.register_item_value(None, &own, global.clone());
                                 self.register_item_value(module_prefix.as_deref(), name, global);
                             }
                         }

@@ -924,50 +924,172 @@ impl<'a> Builder<'a> {
             // handle drains into the sequence it stands for first; handing the
             // handle over unchanged has it read as a vec of its own fields.
             TyKind::Iterator(elem)
-                if self.lazy_iter_carries_elem(elem) || self.local_aggr_iter.contains(&raw) =>
+                if self.lazy_iter_carries_elem(elem) || self.holds_aggr_state(raw) =>
             {
-                let vec_ty = self.tcx.intern(TyKind::Vec(elem));
-                let collect_symbol = self.lazy_collect_symbol_for(raw, elem);
-                let drained = self.emit_combinator_call(
-                    collect_symbol,
-                    vec![Operand::Copy(Place::local(raw))],
-                    vec_ty,
-                    arg.span,
-                );
-                if collect_symbol == "gos_rt_lazy_iter_collect_aggr" {
-                    self.tag_owned_elements(drained, elem, arg.span);
-                }
-                Some(drained)
+                Some(self.drain_lazy_state(raw, elem, arg.span))
             }
             _ => Some(raw),
         }
     }
 
-    /// Runtime symbol that drains iterator state into a `Vec` of `elem`.
-    /// A two-`i64` tuple element rides its own shim because the snapshot
-    /// stores pairs rather than scalar slots.
-    /// Collect helper for the state `local` holds. An element wider than one
-    /// slot reaches a terminal either as a pair of words or as an address, and
-    /// only the producing site knows which, so the marker decides before the
-    /// element type does.
-    pub(crate) fn lazy_collect_symbol_for(&mut self, local: Local, elem: Ty) -> &'static str {
-        if self.local_aggr_iter.contains(&local) {
-            return "gos_rt_lazy_iter_collect_aggr";
-        }
-        self.lazy_collect_symbol(elem)
+    /// Whether `local` holds an address-carrying stream. An element that is
+    /// addressed streams that way in every iterator but one: `(i64, i64)` also
+    /// has the pair state `zip` and `enumerate` build, so the producing site
+    /// marks the streams of it that carry addresses.
+    pub(crate) fn holds_aggr_state(&self, local: Local) -> bool {
+        self.local_aggr_iter.contains(&local)
+            || matches!(
+                self.tcx.kind_of(self.locals[local.0 as usize].ty),
+                gossamer_types::TyKind::Iterator(elem)
+                    if self.lazy_elem_is_addressed(*elem)
+                        && !crate::lower::helpers::lazy_iter_is_pair_state(self.tcx, *elem)
+            )
     }
 
-    pub(crate) fn lazy_collect_symbol(&mut self, elem: Ty) -> &'static str {
-        use gossamer_types::TyKind;
-        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
-        match self.tcx.kind_of(elem) {
-            TyKind::Tuple(fields)
-                if fields.len() == 2 && fields.iter().all(|field| *field == i64_ty) =>
-            {
-                "gos_rt_lazy_iter_collect_pair_i64"
-            }
-            _ => "gos_rt_lazy_iter_collect_i64",
+    /// Drains the lazy state in `state` into a `Vec` of its `elem` elements,
+    /// which the vector owns.
+    pub(crate) fn drain_lazy_state(&mut self, state: Local, elem: Ty, span: Span) -> Local {
+        let pair = crate::lower::helpers::lazy_iter_is_pair_state(self.tcx, elem);
+        let aggr = self.holds_aggr_state(state);
+        let symbol = match (aggr, pair) {
+            (true, _) => "gos_rt_lazy_iter_collect_aggr",
+            (false, true) => "gos_rt_lazy_iter_collect_pair_i64",
+            (false, false) => "gos_rt_lazy_iter_collect_i64",
+        };
+        let vec_ty = self.tcx.intern(gossamer_types::TyKind::Vec(elem));
+        let drained = self.emit_combinator_call(
+            symbol,
+            vec![Operand::Copy(Place::local(state))],
+            vec_ty,
+            span,
+        );
+        if aggr
+            || matches!(
+                self.lazy_iter_elem_family(elem),
+                Some(LazyElemFamily::Held(_))
+            )
+        {
+            self.tag_owned_elements(drained, elem, span);
         }
+        drained
+    }
+
+    /// The [`gossamer_abi::lazy_class`] a stream of `elem` hands its elements
+    /// out under and the element's width in bytes, as the operands the
+    /// class-generic adapters take. `None` for an element no stream carries.
+    pub(crate) fn stream_class_args(&self, elem: Ty) -> Option<[Operand; 2]> {
+        use gossamer_abi::lazy_class;
+        let class = match self.lazy_iter_elem_family(elem) {
+            Some(LazyElemFamily::Word) => lazy_class::WORD,
+            Some(LazyElemFamily::Float) => lazy_class::FLOAT,
+            Some(LazyElemFamily::Ptr) => lazy_class::STRING,
+            Some(LazyElemFamily::Held(class)) => class,
+            Some(LazyElemFamily::PairWord | LazyElemFamily::Aggr) => lazy_class::AGGR_COUNTED,
+            None if self.lazy_addressed_elem(elem) => lazy_class::AGGR_COUNTED,
+            None => return None,
+        };
+        let int = |n: u32| Operand::Const(ConstValue::Int(i128::from(n)));
+        Some([int(u32::from(class)), int(self.elem_bytes_of(elem))])
+    }
+
+    /// The byte offset of the second element of the two-element tuple `pair`,
+    /// and the bytes the pair takes as an element of a vector.
+    pub(crate) fn pair_layout(&self, pair: Ty) -> (u32, u32) {
+        if let Some(layout) = self.tcx.packed_layout(pair) {
+            return (
+                layout.field_offsets.get(1).copied().unwrap_or(8),
+                self.elem_bytes_of(pair),
+            );
+        }
+        let first = match self.tcx.kind_of(pair) {
+            gossamer_types::TyKind::Tuple(elems) => elems.first().copied(),
+            _ => None,
+        };
+        let second_at = first.map_or(8, |ty| self.type_slot_bytes(ty).max(8));
+        (second_at, self.elem_bytes_of(pair))
+    }
+
+    /// Tells the stream in `state` the layout of the counted copies it makes of
+    /// its addressed `elem` elements: the element's owning fields when it has
+    /// any, else the leaf layout.
+    pub(crate) fn set_stream_layout(&mut self, state: Local, elem: Ty, span: Span) {
+        // An `Option` holding an element releases it by the element's own layout.
+        let _ = self.ensure_aggr_copy_meta(elem);
+        // A bare carrier is laid out as the one-field tuple holding it.
+        let held = if self.is_result_or_option_adt(elem) || self.tcx.is_wide_int(elem) {
+            self.tcx.intern(gossamer_types::TyKind::Tuple(vec![elem]))
+        } else {
+            elem
+        };
+        let Some(meta) = self
+            .ensure_aggr_struct_meta(held)
+            .or_else(|| self.ensure_aggr_copy_meta(held))
+        else {
+            return;
+        };
+        let unit = self.tcx.unit();
+        let sink = self.fresh(unit);
+        self.emit_assign(
+            Place::local(sink),
+            Rvalue::CallIntrinsic {
+                name: "gos_rt_lazy_iter_set_elem_meta",
+                args: vec![
+                    Operand::Copy(Place::local(state)),
+                    Operand::Const(ConstValue::Str(meta)),
+                ],
+            },
+            span,
+        );
+    }
+
+    /// Calls a class-generic adapter whose result streams elements by address
+    /// when `elem` is one, whatever the pair state would carry.
+    pub(crate) fn emit_stream_call(
+        &mut self,
+        helper: &str,
+        args: Vec<Operand>,
+        elem: Ty,
+        ty: Ty,
+        span: Span,
+    ) -> Local {
+        let dest = self.emit_combinator_call(helper, args, ty, span);
+        if self.lazy_addressed_elem(elem) {
+            self.local_aggr_iter.insert(dest);
+            self.set_stream_layout(dest, elem, span);
+        }
+        dest
+    }
+
+    /// The stream in `state` as the call's type `ty` has it: itself for an
+    /// iterator, its elements for a sequence.
+    pub(crate) fn stream_as(&mut self, state: Local, elem: Ty, ty: Ty, span: Span) -> Local {
+        use gossamer_types::TyKind;
+        if matches!(self.tcx.kind_of(ty), TyKind::Vec(_) | TyKind::Slice(_)) {
+            return self.drain_lazy_state(state, elem, span);
+        }
+        state
+    }
+
+    /// Whether `source` is lazy state, or a sequence a call answering `ty`
+    /// reads lazily because `ty` is an iterator.
+    pub(crate) fn streams_lazily(&self, source: Ty, ty: Ty) -> bool {
+        use gossamer_types::TyKind;
+        (matches!(self.tcx.kind_of(source), TyKind::Iterator(_))
+            || matches!(self.tcx.kind_of(ty), TyKind::Iterator(_)))
+            && self.lazy_iter_source_family(source).is_some()
+    }
+
+    /// Borrows the vector in `source` as lazy state of `family`, typed `ty`.
+    pub(crate) fn emit_vec_source(
+        &mut self,
+        family: LazyElemFamily,
+        source: Local,
+        ty: Ty,
+        span: Span,
+    ) -> Local {
+        let mut args = vec![Operand::Copy(Place::local(source))];
+        args.extend(family.class_arg());
+        self.emit_combinator_call(family.vec_source_symbol(), args, ty, span)
     }
 
     /// Element family a lazy-combinator input can supply, whether it is
@@ -1018,6 +1140,7 @@ impl<'a> Builder<'a> {
             self.tcx.kind_of(elem),
             TyKind::Tuple(_) | TyKind::Adt { .. }
         ) && self.elem_bytes_of(elem) > 8
+            || self.tcx.is_wide_int(elem)
     }
 
     /// Whether a lazy stream of `elem` carries each element as the address of
@@ -1026,6 +1149,7 @@ impl<'a> Builder<'a> {
     pub(crate) fn lazy_addressed_elem(&self, elem: Ty) -> bool {
         use gossamer_types::TyKind;
         self.aggr_lazy_elem(elem)
+            || matches!(self.tcx.kind_of(elem), TyKind::Array { .. })
             || matches!(self.tcx.kind_of(elem), TyKind::Tuple(elems) if !elems.is_empty())
             || matches!(
                 self.tcx.kind_of(elem),
@@ -1054,7 +1178,7 @@ impl<'a> Builder<'a> {
     /// whether a value is an iterator handle or a `GosVec`, so every consumer
     /// asks this rather than re-deriving the producer's choice from types.
     pub(crate) fn lowered_lazy_family(&self, local: Local) -> Option<LazyElemFamily> {
-        if self.local_aggr_iter.contains(&local) {
+        if self.holds_aggr_state(local) {
             return Some(LazyElemFamily::Aggr);
         }
         self.lazy_iter_ty_family(self.locals[local.0 as usize].ty)
@@ -1075,14 +1199,23 @@ impl<'a> Builder<'a> {
     /// wider element keeps only its first field. Walking the source and
     /// building each `(index, element)` pair here gives every pair the
     /// element's own width.
+    /// The type `vec` stores its elements as. A callback takes an `f32` as an
+    /// `f64`, so the type [`Self::iter_elem_abi`] answers does not say how wide
+    /// the stored element is.
+    pub(super) fn stored_elem_ty(&self, vec: Local, abi_elem: Ty) -> Ty {
+        self.sequence_elem_ty_of(self.locals[vec.0 as usize].ty)
+            .unwrap_or(abi_elem)
+    }
+
     /// Whether an element's 8-byte slot is the element's own value, which is
     /// what lets the word-slot combinator shims copy it verbatim.
     pub(super) fn zip_slot_is_the_element(&mut self, elem: Ty) -> bool {
         use gossamer_types::TyKind;
-        matches!(
-            self.tcx.kind_of(elem),
-            TyKind::Int(_) | TyKind::Bool | TyKind::Char
-        )
+        !self.tcx.is_wide_int(elem)
+            && matches!(
+                self.tcx.kind_of(elem),
+                TyKind::Int(_) | TyKind::Bool | TyKind::Char
+            )
     }
 
     /// `iter::zip(a, b)` for any pair of element types: reads element `i` from
@@ -1659,27 +1792,9 @@ impl<'a> Builder<'a> {
     /// the state it produced, for an adapter that hands its slots through
     /// unchanged.
     pub(super) fn propagate_aggr_state(&mut self, upstream: Local, dest: Local) {
-        if self.local_aggr_iter.contains(&upstream) {
+        if self.holds_aggr_state(upstream) {
             self.local_aggr_iter.insert(dest);
         }
-    }
-
-    /// Drains address-carrying state into a `Vec` of its elements, so a
-    /// consumer that reads elements at their real width has storage to read.
-    pub(super) fn drain_aggr_state(&mut self, state: Local, span: Span) -> Local {
-        use gossamer_types::TyKind;
-        let elem = self
-            .sequence_elem_ty_of(self.locals[state.0 as usize].ty)
-            .unwrap_or_else(|| self.tcx.int_ty(gossamer_types::IntTy::I64));
-        let vec_ty = self.tcx.intern(TyKind::Vec(elem));
-        let drained = self.emit_combinator_call(
-            "gos_rt_lazy_iter_collect_aggr",
-            vec![Operand::Copy(Place::local(state))],
-            vec_ty,
-            span,
-        );
-        self.tag_owned_elements(drained, elem, span);
-        drained
     }
 
     /// Declares that the vec in `vec`, filled by a runtime shim with elements
@@ -1702,6 +1817,7 @@ impl<'a> Builder<'a> {
                     ownership @ (ElemOwnership::Owned(_)
                     | ElemOwnership::Guarded(_)
                     | ElemOwnership::VecElems
+                    | ElemOwnership::WeakElems
                     | ElemOwnership::RcElems),
                 ) => (ownership.symbol(), ownership.meta().map(str::to_string)),
                 _ => return,
@@ -1735,7 +1851,10 @@ impl<'a> Builder<'a> {
         // callback; everywhere else it is drained first, so a consumer never
         // reads an address as an element.
         if family == Some(LazyElemFamily::Aggr) {
-            let drained = self.drain_aggr_state(local, arg.span);
+            let elem = self
+                .sequence_elem_ty_of(self.locals[local.0 as usize].ty)
+                .unwrap_or_else(|| self.tcx.int_ty(gossamer_types::IntTy::I64));
+            let drained = self.drain_lazy_state(local, elem, arg.span);
             return Some((drained, None));
         }
         Some((local, family))
@@ -1788,25 +1907,11 @@ impl<'a> Builder<'a> {
         if family == LazyElemFamily::Aggr && !allow_aggr {
             return None;
         }
-        let source_elem = self.sequence_elem_ty_of(self.locals[source.0 as usize].ty);
-        let elem_ty = match family {
-            LazyElemFamily::Float => self.tcx.float_ty(gossamer_types::FloatTy::F64),
-            // The address rides the slot, but what the consumer reads through
-            // it is the element, so the state names the element type.
-            LazyElemFamily::Aggr => source_elem?,
-            // A counted element keeps its type, so every consumer downstream
-            // picks the helpers that account for the share each pull carries.
-            LazyElemFamily::Ptr => self.tcx.string_ty(),
-            _ => self.tcx.int_ty(gossamer_types::IntTy::I64),
-        };
+        // The state names the element it streams, so every consumer downstream
+        // picks the helpers that account for what each pull carries.
+        let elem_ty = self.sequence_elem_ty_of(self.locals[source.0 as usize].ty)?;
         let iter_ty = self.tcx.intern(TyKind::Iterator(elem_ty));
-        let helper = family.vec_source_symbol();
-        let handle = self.emit_combinator_call(
-            helper,
-            vec![Operand::Copy(Place::local(source))],
-            iter_ty,
-            span,
-        );
+        let handle = self.emit_vec_source(family, source, iter_ty, span);
         if family == LazyElemFamily::Aggr {
             self.local_aggr_iter.insert(handle);
         }

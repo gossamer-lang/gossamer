@@ -19,6 +19,86 @@ const MARK_SHARED: &str = "gos_rt_rc_mark_shared";
 /// The in-place counterpart of [`MARK_SHARED`] for a by-value aggregate.
 const MARK_SHARED_AGGREGATE: &str = "gos_rt_aggr_mark_shared_children";
 
+/// The locals of a body whose vector a live iterator may walk.
+///
+/// An iterator reads the vector itself for as long as it is walked, so a
+/// later owner's writes would show through it. Such a vector is never handed
+/// over in place of a copy, however late the last mention of its name is.
+#[derive(Debug, Default)]
+pub(crate) struct WalkedVecs(std::collections::HashSet<Local>);
+
+impl WalkedVecs {
+    /// Finds every vector an iterator is made over, under each name it was
+    /// copied to or read out of.
+    pub(crate) fn of(body: &Body) -> Self {
+        let mut walked: std::collections::HashSet<Local> = body
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.terminator {
+                Terminator::Call {
+                    callee: Operand::Const(ConstValue::Str(name)),
+                    args,
+                    ..
+                } if name.starts_with("gos_rt_lazy_iter_from_vec") => match args.first() {
+                    Some(Operand::Copy(place)) => Some(place.local),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let mut known = 0;
+        while known < walked.len() {
+            known = walked.len();
+            for block in &body.blocks {
+                for stmt in &block.stmts {
+                    match &stmt.kind {
+                        StatementKind::Assign {
+                            place,
+                            rvalue:
+                                Rvalue::Use(Operand::Copy(source)) | Rvalue::Ref { place: source, .. },
+                        } if place.projection.is_empty() => {
+                            // A read out of a walked value names a part of it,
+                            // while a walked part means its holder is walked.
+                            if walked.contains(&place.local) {
+                                walked.insert(source.local);
+                            } else if source.projection.is_empty() && walked.contains(&source.local)
+                            {
+                                walked.insert(place.local);
+                            }
+                        }
+                        StatementKind::Assign {
+                            place,
+                            rvalue: Rvalue::CallIntrinsic { args, .. },
+                        } if walked.contains(&place.local) => walked.extend(copied_locals(args)),
+                        _ => {}
+                    }
+                }
+                if let Terminator::Call {
+                    args, destination, ..
+                } = &block.terminator
+                    && walked.contains(&destination.local)
+                {
+                    walked.extend(copied_locals(args));
+                }
+            }
+        }
+        Self(walked)
+    }
+
+    /// Whether an iterator may walk the vector `local` holds.
+    pub(crate) fn contains(&self, local: Local) -> bool {
+        self.0.contains(&local)
+    }
+}
+
+/// The locals `args` pass.
+fn copied_locals(args: &[Operand]) -> impl Iterator<Item = Local> + '_ {
+    args.iter().filter_map(|arg| match arg {
+        Operand::Copy(place) => Some(place.local),
+        _ => None,
+    })
+}
+
 /// Per-body facts about which locals may reference a goroutine-shared
 /// object.
 pub(crate) struct ShareFacts {

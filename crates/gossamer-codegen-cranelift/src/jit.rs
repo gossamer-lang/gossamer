@@ -350,7 +350,7 @@ fn report_jit_stats(compiled: usize) {
 #[must_use]
 pub fn shared_static_class(tcx: &TyCtxt, ty: Ty) -> Option<StaticClass> {
     match tcx.kind_of(ty) {
-        TyKind::Int(_) => Some(StaticClass::Int),
+        TyKind::Int(int) if !int.is_wide() => Some(StaticClass::Int),
         TyKind::Float(_) => Some(StaticClass::Float),
         TyKind::Bool => Some(StaticClass::Bool),
         TyKind::Char => Some(StaticClass::Char),
@@ -369,19 +369,25 @@ pub type StaticResolver<'r> =
 /// words that the program's static initializer fills.
 fn default_static_storage(tcx: &TyCtxt, sref: &gossamer_mir::StaticRef) -> StaticStorage {
     use gossamer_mir::ConstValue;
-    match shared_static_class(tcx, sref.ty) {
-        Some(class) => {
-            let bits = match &sref.init {
-                ConstValue::Int(n) => *n as u64,
-                ConstValue::Bool(b) => u64::from(*b),
-                ConstValue::Char(c) => u64::from(u32::from(*c)),
-                ConstValue::Float(bits) => *bits,
-                ConstValue::Unit | ConstValue::Str(_) => 0,
-            };
-            StaticStorage::scalar(class, bits)
-        }
-        None => StaticStorage::new(crate::native::static_slot_count(tcx, sref.ty) as usize, &[]),
+    if let Some(class) = shared_static_class(tcx, sref.ty) {
+        let bits = match &sref.init {
+            ConstValue::Int(n) => *n as u64,
+            ConstValue::Bool(b) => u64::from(*b),
+            ConstValue::Char(c) => u64::from(u32::from(*c)),
+            ConstValue::Float(bits) => *bits,
+            ConstValue::Unit | ConstValue::Str(_) => 0,
+        };
+        return StaticStorage::scalar(class, bits);
     }
+    // An `i128` starts from its two words.
+    let init = match &sref.init {
+        ConstValue::Int(n) => n.to_le_bytes(),
+        _ => [0; 16],
+    };
+    StaticStorage::new(
+        crate::native::static_slot_count(tcx, sref.ty) as usize,
+        &init,
+    )
 }
 
 /// Owns finalized native allocations and a name → [`JitFn`] map.

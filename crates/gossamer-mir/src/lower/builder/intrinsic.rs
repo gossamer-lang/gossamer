@@ -183,17 +183,20 @@ impl<'a> Builder<'a> {
     }
 
     /// The place an in-place collection operation works through: the
-    /// receiver's own place, projections included, or - for a growable
-    /// receiver that names no place, such as a `static mut` - a local holding
-    /// its handle, which reaches the same buffer.
+    /// receiver's own place, or - for a growable receiver read out of a field,
+    /// an element, or a `static mut` - a local holding its handle, which
+    /// reaches the same buffer.
     pub(crate) fn in_place_receiver(&mut self, receiver: &HirExpr) -> Option<Place> {
-        if let Some(place) = self.lower_place_expr(receiver) {
+        let growable = matches!(
+            self.tcx.kind_of(receiver.ty),
+            gossamer_types::TyKind::Vec(_) | gossamer_types::TyKind::Slice(_)
+        );
+        if (!growable || matches!(receiver.kind, HirExprKind::Path { .. }))
+            && let Some(place) = self.lower_place_expr(receiver)
+        {
             return Some(place);
         }
-        match self.tcx.kind_of(receiver.ty) {
-            gossamer_types::TyKind::Vec(_) => Some(Place::local(self.lower_expr(receiver)?)),
-            _ => None,
-        }
+        growable.then(|| self.lower_expr(receiver).map(Place::local))?
     }
 
     pub(crate) fn try_lower_sequence_fill(
@@ -281,8 +284,9 @@ impl<'a> Builder<'a> {
         });
 
         self.set_current(body);
-        if uses_vec_storage && !self.tcx.is_plain_data(elem) {
-            // The element store releases each old value.
+        if uses_vec_storage && !(self.tcx.is_plain_data(elem) && self.is_inline_slot_block(elem)) {
+            // The element store writes a scalar at the width the vector keeps it
+            // at, and releases an old value that owns something.
             self.emit_vec_element_store(recv_place.local, index, value_local, elem, span);
         } else {
             let element = if uses_vec_storage {
@@ -1120,39 +1124,34 @@ impl<'a> Builder<'a> {
         ty: Ty,
         span: Span,
     ) -> Option<Local> {
-        // Build a Place that names the receiver as a place
-        // expression. Bail out if the receiver isn't an
-        // assignable l-value (a path, field, or index chain).
-        let recv_place = self.lower_place_expr(receiver)?;
-        let i_local = self.lower_expr(i_expr)?;
-        let j_local = self.lower_expr(j_expr)?;
-        let recv_kind = self.tcx.kind_of(self.place_ty(&recv_place));
-        let inner_kind = match recv_kind {
-            gossamer_types::TyKind::Ref { inner, .. } => self.tcx.kind_of(*inner).clone(),
-            other => other.clone(),
-        };
-        let is_vec_or_slice = matches!(
-            inner_kind,
+        // A Vec or slice swaps through a checked helper, so an index outside it
+        // answers an error. Its receiver is read as any in-place method's is,
+        // which names the header the place holds.
+        let mut recv_ty = receiver.ty;
+        while let gossamer_types::TyKind::Ref { inner, .. } = self.tcx.kind_of(recv_ty) {
+            recv_ty = *inner;
+        }
+        if let HirExprKind::Path { segments, .. } = &receiver.kind
+            && let Some(local) = self.path_local(segments)
+        {
+            recv_ty = self.locals[local.0 as usize].ty;
+            while let gossamer_types::TyKind::Ref { inner, .. } = self.tcx.kind_of(recv_ty) {
+                recv_ty = *inner;
+            }
+        }
+        if matches!(
+            self.tcx.kind_of(recv_ty),
             gossamer_types::TyKind::Vec(_) | gossamer_types::TyKind::Slice(_)
-        );
-        let elem_ty = match &inner_kind {
-            gossamer_types::TyKind::Array { elem, .. } => *elem,
-            gossamer_types::TyKind::Slice(elem) => *elem,
-            gossamer_types::TyKind::Vec(elem) => *elem,
-            _ => return None,
-        };
-        if is_vec_or_slice {
-            // Vec/Slice swap goes through a checked helper so the GosVec
-            // header is not mis-treated as a flat element buffer and invalid
-            // indices are returned as an error. The receiver is passed as the
-            // place it is written as, so a vec reached through a field or an
-            // element is the one that gets swapped.
+        ) {
+            let recv = self.lower_expr(receiver)?;
+            let i_local = self.lower_expr(i_expr)?;
+            let j_local = self.lower_expr(j_expr)?;
             let swap = self.fresh(ty);
             let next = self.new_block(span);
             self.terminate(Terminator::Call {
                 callee: Operand::Const(ConstValue::Str("gos_rt_vec_swap_safe".to_string())),
                 args: vec![
-                    Operand::Copy(recv_place.clone()),
+                    Operand::Copy(Place::local(recv)),
                     Operand::Copy(Place::local(i_local)),
                     Operand::Copy(Place::local(j_local)),
                 ],
@@ -1162,6 +1161,19 @@ impl<'a> Builder<'a> {
             self.set_current(next);
             return Some(swap);
         }
+        // A fixed array swaps where it lies, so its receiver has to name a
+        // place: a path, field, or index chain.
+        let recv_place = self.lower_place_expr(receiver)?;
+        let place_ty = match self.tcx.kind_of(self.place_ty(&recv_place)) {
+            gossamer_types::TyKind::Ref { inner, .. } => *inner,
+            _ => self.place_ty(&recv_place),
+        };
+        let gossamer_types::TyKind::Array { elem, .. } = self.tcx.kind_of(place_ty) else {
+            return None;
+        };
+        let elem_ty = *elem;
+        let i_local = self.lower_expr(i_expr)?;
+        let j_local = self.lower_expr(j_expr)?;
         let mut at_i = recv_place.clone();
         at_i.projection.push(crate::ir::Projection::Index(i_local));
         let mut at_j = recv_place.clone();

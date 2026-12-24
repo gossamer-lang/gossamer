@@ -1,0 +1,220 @@
+// A value handed to a call, a method, a loop, or a match is its own, whatever
+// a closure that runs meanwhile writes, and a function value's parameters are
+// its own whatever function it is.
+
+use std::sync
+
+struct Rec {
+    tags: Vec<i64>
+    name: String
+
+    fn count_after(&self, f: Fn()) -> i64 {
+        f()
+        self.tags.len()
+    }
+}
+
+struct Hooks {
+    hook: Fn()
+}
+
+struct Handle {
+    items: Vec<i64>
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        println(f"closed {self.items}")
+    }
+}
+
+enum Tree {
+    Leaf(Vec<i64>)
+    Nothing
+}
+
+struct Step {
+    name: String
+    run: Fn(Rec, i64) -> i64
+}
+
+fn after(ys: Vec<i64>, f: Fn()) -> i64 {
+    f()
+    ys.len()
+}
+
+fn after_rec(r: Rec, f: Fn()) -> i64 {
+    f()
+    r.tags.len()
+}
+
+fn after_map(m: Map<String, i64>, f: Fn()) -> i64 {
+    f()
+    m.len()
+}
+
+fn after_set(s: Set<i64>, f: Fn()) -> i64 {
+    f()
+    s.len()
+}
+
+fn after_pair(p: (Vec<i64>, i64), f: Fn()) -> i64 {
+    f()
+    p.0.len()
+}
+
+fn after_text(s: String, f: Fn()) -> String {
+    f()
+    s
+}
+
+fn after_hook(ys: Vec<i64>, h: Hooks) -> i64 {
+    (h.hook)()
+    ys.len()
+}
+
+fn after_any<T>(ys: Vec<T>, f: Fn()) -> i64 {
+    f()
+    ys.len()
+}
+
+fn sized(ys: Vec<i64>, _n: i64) -> i64 { ys.len() }
+
+fn handed_on(ys: Vec<i64>, f: Fn(Vec<i64>) -> i64) -> i64 { f(ys) }
+
+fn reads(r: Rec, n: i64) -> i64 { r.tags.len() + n }
+
+fn writes(mut r: Rec, n: i64) -> i64 {
+    r.tags.push(n)
+    r.tags.len()
+}
+
+fn keeps(r: Rec, kept: sync::MutexCell<Vec<Rec>>) -> i64 {
+    kept.update(|mut all| {
+        all.push(r)
+        all
+    })
+    r.tags.len()
+}
+
+fn run_all(steps: Vec<Step>, r: Rec) {
+    for step in steps {
+        println(f"{step.name} {(step.run)(r, 5)} {r.tags}")
+    }
+}
+
+fn arguments() {
+    let mut xs = #[1]
+    println(f"vec {after(xs, || xs.push(2))} {xs}")
+    let mut grid = #[#[1], #[2]]
+    println(f"row {after(grid[0], || grid[0].push(2))} {grid}")
+    let mut rec = Rec { tags: #[1], name: "r" }
+    println(f"struct {after_rec(rec, || rec.tags.push(2))} {rec}")
+    println(f"field {after(rec.tags, || rec.tags.push(3))} {rec}")
+    println(f"receiver {rec.count_after(|| rec.tags.push(4))} {rec}")
+    let mut m = { "a": 1 }
+    println(f"map {after_map(m, || { let _ = m.insert("b", 2) })} {m.len()}")
+    let mut s = #{ 1 }
+    println(f"set {after_set(s, || { let _ = s.insert(2) })} {s.len()}")
+    let mut p = (#[1], 2)
+    println(f"tuple {after_pair(p, || p.0.push(2))} {p}")
+    let mut t = "a"
+    println(f"text {after_text(t, || t += "b")} {t}")
+    let mut h = #[1]
+    println(f"held closure {after_hook(h, Hooks { hook: || h.push(2) })} {h}")
+    let mut g = #["a"]
+    println(f"generic {after_any(g, || g.push("b"))} {g}")
+    let mut late = #[1]
+    let grow = || {
+        late.push(2)
+        late.len()
+    }
+    println(f"later argument {sized(late, grow())} {late}")
+    let mut op = #[1]
+    let grow_op = || {
+        op.push(2)
+        #[1]
+    }
+    println(f"operand {op == grow_op()} {op}")
+}
+
+fn function_values() {
+    let mut own = #[1]
+    let push = |q: Vec<i64>| {
+        own.push(2)
+        q.len()
+    }
+    println(f"own capture {push(own)} {own}")
+    let mut on = #[1]
+    println(f"handed on {handed_on(on, |q| { on.push(2); q.len() })} {on}")
+    let kept = sync::MutexCell::new(#[])
+    let r = Rec { tags: #[1], name: "r" }
+    let steps = #[
+        Step { name: "reads", run: reads }
+        Step { name: "writes", run: writes }
+        Step { name: "keeps", run: |r, _n| keeps(r, kept) }
+        Step { name: "reads again", run: |r, n| r.tags.len() + n }
+    ]
+    run_all(steps, r)
+    println(f"kept {kept.get()}")
+}
+
+fn walks() {
+    let mut a = #[#[1], #[2]]
+    a.for_each(|row| {
+        a[1].push(5)
+        println(f"for_each {row}")
+    })
+    let mut b = #[#[1], #[2]]
+    let poke = || b[1].push(5)
+    for row in b {
+        poke()
+        println(f"for {row}")
+    }
+    let mut c = #[1, 2, 3]
+    println(f"map {c.map(|x| { c[2] = 9; x })} {c}")
+    let mut d = #[1, 2, 3]
+    println(f"iter {d.iter().map(|x| { d[2] = 9; x }).collect()} {d}")
+    let mut e = { "a": 1 }
+    let add = || { let _ = e.insert("b", 2) }
+    let mut seen = 0
+    for (_k, _v) in e {
+        add()
+        seen += 1
+    }
+    println(f"entries {seen} {e.len()}")
+}
+
+fn scrutinees() {
+    let mut t = Tree::Leaf(#[1, 2])
+    let clear = || { t = Tree::Nothing }
+    match t {
+        Tree::Leaf(v) => {
+            clear()
+            println(f"leaf {v}")
+        }
+        Tree::Nothing => println("nothing")
+    }
+    println(f"then {t}")
+    let mut o = Some(#[1])
+    let drop_it = || { o = None }
+    if let Some(v) = o {
+        drop_it()
+        println(f"some {v}")
+    }
+    println(f"then {o:?}")
+}
+
+fn handles() {
+    let h = Handle { items: #[1] }
+    let mut same = h
+    println(f"shared {after(h.items, || same.items.push(2))} {h.items}")
+}
+
+fn main() {
+    arguments()
+    function_values()
+    walks()
+    scrutinees()
+    handles()
+}

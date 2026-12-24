@@ -1,0 +1,87 @@
+// Every way a payload or a returned list can still be held when it is handed on.
+struct Keep { rows: Vec<Vec<String>>, last: Vec<String> }
+
+enum Got {
+    One(Vec<String>, i64)
+    Two(Vec<String>)
+    Nope
+}
+
+fn grow(mut v: Vec<String>, s: String) -> Vec<String> { v.push(s); v }
+fn count(v: Vec<String>) -> i64 { v.len() }
+
+impl Keep {
+    fn pick(&self, n: i64) -> Got {
+        if n == 0 { return Got::Nope }
+        if n == 1 { return Got::Two(self.last) }
+        if n == 2 { return Got::One(self.rows[0], 7) }
+        Got::One(#[f"fresh{n}", "b"], n)
+    }
+}
+
+fn use_it(k: Keep, n: i64, early: bool) -> String {
+    match k.pick(n) {
+        Got::One(rows, m) => {
+            if early { return f"{grow(rows, "early")} {m}" }
+            let a = grow(rows, "x")
+            f"{a} {count(a)} {m}"
+        }
+        Got::Two(rows) => f"{grow(rows, "y")}"
+        Got::Nope => "nope"
+    }
+}
+
+fn made(n: i64) -> Vec<String> { let mut v = #[f"m{n}"]; v.push("t"); v }
+
+fn twice(n: i64) -> String {
+    let v = made(n)
+    let a = grow(v, "1")
+    let b = grow(v, "2")
+    f"{a} {b}"
+}
+
+fn kept(k: &mut Keep, n: i64) -> String {
+    let v = made(n)
+    k.last = v
+    let a = grow(v, "z")
+    f"{a} {k.last}"
+}
+
+fn looped(k: Keep) -> i64 {
+    let mut total = 0
+    for i in 0..5 {
+        let v = made(i)
+        let w = v
+        let a = grow(v, "q")
+        total += a.len() + w.len()
+        if i == 3 { continue }
+        total += count(w)
+    }
+    total + k.last.len()
+}
+
+fn boom(k: Keep, n: i64) -> i64 {
+    match k.pick(n) {
+        Got::One(rows, m) => {
+            let a = grow(rows, "p")
+            if m == 9 { panic("nine") }
+            a.len()
+        }
+        Got::Two(rows) => count(rows)
+        Got::Nope => 0
+    }
+}
+
+fn main() {
+    let mut k = Keep { rows: #[#["r0", "r1"]], last: #["l0"] }
+    for n in 0..5 { println(use_it(k, n, false)); println(use_it(k, n, true)) }
+    println(f"{k.rows} {k.last}")
+    println(twice(4))
+    println(kept(&mut k, 6))
+    println(f"{looped(k)}")
+    for n in 0..12 {
+        let t = spawn(|| boom(k, n))
+        match t.join() { Ok(v) => println(f"ok {v}"), Err(e) => println("failed") }
+    }
+    println(f"{k.rows} {k.last}")
+}

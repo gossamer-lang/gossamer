@@ -2310,6 +2310,7 @@ impl<'a> Lowerer<'a> {
             // CallIntrinsic ABIs vary; coercion is handled
             // per-intrinsic inside lower_raw_intrinsic.
             Rvalue::CallIntrinsic { .. } => String::new(),
+            Rvalue::StaticLoad(sref) if sref.lent => "ptr".to_string(),
             // A static load produces the static's declared scalar type.
             Rvalue::StaticLoad(sref) => render_ty(self.tcx, sref.ty),
         }

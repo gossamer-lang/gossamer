@@ -467,7 +467,7 @@ pub fn render_active_panic_trace() -> String {
             continue;
         };
         out.push_str("    at ");
-        out.push_str(name);
+        out.push_str(&name);
         if !frame.file.is_empty() {
             out.push_str(" (");
             out.push_str(frame.file.as_str());
@@ -559,7 +559,7 @@ pub fn render_native_panic_trace() -> String {
             continue;
         };
         out.push_str("    at ");
-        out.push_str(name);
+        out.push_str(&name);
         if let Some(location) = location {
             out.push_str(" (");
             out.push_str(location);

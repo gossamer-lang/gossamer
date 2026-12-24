@@ -333,7 +333,7 @@ pub(crate) unsafe fn c_str_len(s: *const c_char) -> usize {
 /// such a pointer is recognised and scanned, and elsewhere it must not reach
 /// this reader.
 #[inline]
-unsafe fn typed_str_len(s: *const c_char) -> usize {
+pub(crate) unsafe fn typed_str_len(s: *const c_char) -> usize {
     if s.is_null() {
         return 0;
     }
@@ -691,21 +691,45 @@ const fn str_index_bytes(cap: usize) -> usize {
     str_index_slots(cap) * std::mem::size_of::<u32>()
 }
 
+#[inline]
 unsafe fn rebuild_str_index(s: *mut c_char, len: usize, cap: usize) {
     // SAFETY: this `unsafe fn`'s caller passes `s` a string body of `len` content bytes and
     // capacity `cap`.
     let bytes = unsafe { std::slice::from_raw_parts(s.cast::<u8>(), len) };
-    // `is_ascii` is a vectorised scan, where validation walks sequences.
-    if !bytes.is_ascii() && std::str::from_utf8(bytes).is_err() {
-        // SAFETY: the index footer follows the `cap + 1` content bytes inside the allocation.
-        let footer = unsafe { s.cast::<u8>().add(cap + 1).cast::<u32>() };
+    // SAFETY: the index footer follows the `cap + 1` content bytes inside the allocation.
+    let footer = unsafe { s.cast::<u8>().add(cap + 1).cast::<u32>() };
+    // The ASCII test is a vectorised scan, where validation walks sequences.
+    if is_ascii_text(bytes) {
+        // SAFETY: `footer` addresses the footer's first word.
+        unsafe { footer.write_unaligned(STR_INDEX_ASCII) };
+    } else if std::str::from_utf8(bytes).is_err() {
         // SAFETY: `footer` addresses the footer's first word.
         unsafe { footer.write_unaligned(u32::MAX) };
-        return;
+    } else {
+        // SAFETY: `bytes` is UTF-8 (checked above), and `footer` is its body's index.
+        unsafe { index_wide_content(bytes, footer) };
     }
-    // SAFETY: this `unsafe fn`'s caller passes `s` a string body of `len` content bytes and
-    // capacity `cap`.
-    unsafe { index_utf8_content(s, len, cap) };
+}
+
+/// `bytes.is_ascii()`, answered for up to 16 bytes from two loads that
+/// overlap in the middle: most strings a program builds are that short, and
+/// the general scan reads them a byte at a time.
+#[inline]
+fn is_ascii_text(bytes: &[u8]) -> bool {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    if bytes.len() > 16 {
+        return bytes.is_ascii();
+    }
+    let merged = if let (Some(head), Some(tail)) = (bytes.first_chunk::<8>(), bytes.last_chunk()) {
+        u64::from_ne_bytes(*head) | u64::from_ne_bytes(*tail)
+    } else if let (Some(head), Some(tail)) = (bytes.first_chunk::<4>(), bytes.last_chunk()) {
+        u64::from(u32::from_ne_bytes(*head) | u32::from_ne_bytes(*tail))
+    } else if let (Some(first), Some(last)) = (bytes.first(), bytes.last()) {
+        u64::from(first | bytes[bytes.len() / 2] | last)
+    } else {
+        0
+    };
+    merged & HIGH_BITS == 0
 }
 
 /// Writes the character index of content known to be UTF-8.
@@ -713,22 +737,36 @@ unsafe fn rebuild_str_index(s: *mut c_char, len: usize, cap: usize) {
 /// Every character starts at a byte that is not a continuation byte, so the
 /// index reads leading bytes rather than decoding each scalar.
 ///
-///
 /// # Safety
 ///
 /// `s` is a string body with `cap` bytes of content capacity whose
 /// first `len` bytes are UTF-8.
+#[inline]
 unsafe fn index_utf8_content(s: *mut c_char, len: usize, cap: usize) {
     // SAFETY: this `unsafe fn`'s caller passes `s` a string body of `len` content bytes and
     // capacity `cap`.
     let bytes = unsafe { std::slice::from_raw_parts(s.cast::<u8>(), len) };
     // SAFETY: the index footer follows the `cap + 1` content bytes inside the allocation.
     let footer = unsafe { s.cast::<u8>().add(cap + 1).cast::<u32>() };
-    if bytes.is_ascii() {
+    if is_ascii_text(bytes) {
         // SAFETY: `footer` addresses the footer's first word.
         unsafe { footer.write_unaligned(STR_INDEX_ASCII) };
-        return;
+    } else {
+        // SAFETY: `bytes` is UTF-8 (this `unsafe fn`'s caller), and `footer` is its body's index.
+        unsafe { index_wide_content(bytes, footer) };
     }
+}
+
+/// Writes the character index of UTF-8 `bytes` that are not all ASCII.
+///
+/// # Safety
+///
+/// `footer` addresses the character index of a string body whose capacity is
+/// at least `bytes.len()`.
+// Out of line so that ASCII text keeps no registers for the walk.
+#[inline(never)]
+unsafe fn index_wide_content(bytes: &[u8], footer: *mut u32) {
+    let len = bytes.len();
     let mut chars = 0usize;
     let mut offset = 0usize;
     let words = bytes.chunks_exact(8);
@@ -1301,17 +1339,38 @@ pub(crate) const fn prefixed_block_len(content_len: usize) -> usize {
 /// A string's block is the allocator's own, and inside an arena region a
 /// fresh string belongs to the region, so those cases copy.
 pub(crate) fn string_from_prefixed(buf: Vec<u8>) -> *mut c_char {
+    known_from_prefixed(buf, KnownText::Unchecked)
+}
+
+/// [`string_from_prefixed`] for content that must be UTF-8, or the buffer back
+/// when it is not. The content is read once for both the check and what its
+/// character index needs to know.
+pub(crate) fn text_from_prefixed(buf: Vec<u8>) -> Result<*mut c_char, Vec<u8>> {
+    let content = &buf[BODY_PREFIX_BYTES..];
+    let known = if is_ascii_text(content) {
+        KnownText::Ascii
+    } else if std::str::from_utf8(content).is_ok() {
+        KnownText::Utf8
+    } else {
+        return Err(buf);
+    };
+    Ok(known_from_prefixed(buf, known))
+}
+
+/// [`string_from_prefixed`] for content `known` describes.
+fn known_from_prefixed(buf: Vec<u8>, known: KnownText) -> *mut c_char {
     debug_assert!(buf.len() >= BODY_PREFIX_BYTES);
     #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
     if !crate::c_abi::rc::region_is_active() && u32::try_from(buf.len()).is_ok() {
-        return adopt_prefixed(buf);
+        return adopt_prefixed(buf, known);
     }
+    let _ = known;
     alloc_cstring(&buf[BODY_PREFIX_BYTES..])
 }
 
 /// [`string_from_prefixed`] for a buffer whose block the string takes over.
 #[cfg(not(any(tsan, miri, fuzzing, target_arch = "wasm32")))]
-fn adopt_prefixed(mut buf: Vec<u8>) -> *mut c_char {
+fn adopt_prefixed(mut buf: Vec<u8>, known: KnownText) -> *mut c_char {
     let content_len = buf.len() - BODY_PREFIX_BYTES;
     let cap = content_len;
     let total = STRING_BODY_OFFSET + cap + 1 + str_index_bytes(cap);
@@ -1333,7 +1392,7 @@ fn adopt_prefixed(mut buf: Vec<u8>) -> *mut c_char {
             STR_BUILDER_TAG,
             false,
             true,
-            KnownText::Unchecked,
+            known,
         )
     }
 }
@@ -1670,6 +1729,7 @@ where
 /// `base` addresses `STRING_BODY_OFFSET + cap + 1 + str_index_bytes(cap)`
 /// writable bytes allocated as `tag` and `promoted` say, holding `content_len
 /// <= cap` content bytes from `STRING_BODY_OFFSET` on.
+#[inline]
 unsafe fn init_string_body(
     base: *mut u8,
     content_len: usize,
@@ -2137,7 +2197,63 @@ pub fn alloc_cstring(s: &[u8]) -> *mut c_char {
     if s.is_empty() {
         return empty_string();
     }
+    if s.len() <= SHORT_TEXT_BYTES
+        && !crate::c_abi::ledger::instrumentation_armed()
+        && !crate::c_abi::rc::region_is_active()
+    {
+        return alloc_short_text(s);
+    }
     alloc_cstring_from_slices(&[s])
+}
+
+/// The longest text [`alloc_short_text`] takes.
+const SHORT_TEXT_BYTES: usize = 64;
+
+/// A string of its own holding `text`, which is not empty and at most
+/// [`SHORT_TEXT_BYTES`] long, while no region is open: what the general
+/// allocation leaves of such a string, with nothing else to decide.
+fn alloc_short_text(text: &[u8]) -> *mut c_char {
+    let len = text.len();
+    debug_assert!((1..=SHORT_TEXT_BYTES).contains(&len));
+    let total = prefixed_block_len(len);
+    // SAFETY: 8 is a power of two, and `total` is a small non-zero size.
+    let base = string_body_alloc(unsafe { Layout::from_size_align_unchecked(total, 8) });
+    if base.is_null() {
+        crate::c_abi::panic::out_of_memory(total);
+    }
+    // SAFETY: `base` addresses `total` fresh bytes: the header, `len` bytes of
+    // content, the terminator, and the index footer.
+    unsafe {
+        let content = base.add(STRING_BODY_OFFSET);
+        base.cast::<StringOwner>().write(StringOwner {
+            abi_version: STRING_OWNER_VERSION,
+            kind: STRING_OWNER_KIND,
+            destructor: STRING_DTOR_HEAP,
+            check: owner_check(content.cast::<c_char>()),
+        });
+        let header = base.add(STRING_OWNER_BYTES);
+        header.cast::<u32>().write_unaligned(1u32.to_le());
+        header
+            .add(4)
+            .cast::<u32>()
+            .write_unaligned((len as u32).to_le());
+        header
+            .add(8)
+            .cast::<u32>()
+            .write_unaligned((len as u32).to_le());
+        *header.add(12) = STR_BUILDER_TAG;
+        copy_small_bytes(text.as_ptr(), content, len);
+        *content.add(len) = 0;
+        let body = content.cast::<c_char>();
+        if is_ascii_text(text) {
+            let footer = content.add(len + 1).cast::<u32>();
+            footer.write_unaligned(STR_INDEX_ASCII);
+        } else {
+            rebuild_str_index(body, len, len);
+        }
+        register_heap_string_body(body);
+        body
+    }
 }
 
 /// Allocates one c-string holding the byte-wise concatenation of
@@ -2659,29 +2775,40 @@ pub unsafe extern "C" fn gos_rt_vec_clone(src: *const GosVec) -> *mut GosVec {
         if let Some(shared) = unsafe { crate::c_abi::vec::vec_share(src) } {
             return shared;
         }
-        // SAFETY: `src` is a handle from compiled code, checked non-null above and live for the whole call.
-        let s = unsafe { &*src };
-        let bytes = (s.len as usize) * (s.elem_bytes as usize);
-        // The copy is made where every other constructor makes a vec: in the
-        // open region, if any, so a region object that stores it holds memory
-        // that lives exactly as long as it does.
-        let out = crate::c_abi::vec::alloc_vec_with_capacity(s.elem_bytes, s.elem_kind, s.len);
-        if out.is_null() {
-            return out;
-        }
-        // SAFETY: `out` is the vec just made, with room for `len` elements.
-        unsafe { (*out).len = s.len.max(0) };
-        // SAFETY: `out` is the vec just made.
-        let data = unsafe { (*out).ptr.as_ptr() };
-        if bytes > 0 && !s.ptr.is_null() && !data.is_null() {
-            // SAFETY: `out`'s buffer holds `len` elements of the source's width, and the two do
-            // not overlap.
-            unsafe { std::ptr::copy_nonoverlapping(s.ptr.as_ptr(), data, bytes) };
-        }
-        // SAFETY: `src` is live and `out` holds raw copies of its elements.
-        unsafe { crate::c_abi::vec::vec_adopt_element_shares(src, out) };
-        out
+        // SAFETY: `src` is a live handle, checked non-null above.
+        unsafe { copy_elements(src) }
     })
+}
+
+/// A vector holding its own copy of `src`'s elements.
+///
+/// # Safety
+///
+/// `src` is a live vector header.
+#[inline(never)]
+unsafe fn copy_elements(src: *const GosVec) -> *mut GosVec {
+    // SAFETY: `src` is a handle from compiled code, live (contract).
+    let s = unsafe { &*src };
+    let bytes = (s.len as usize) * (s.elem_bytes as usize);
+    // The copy is made where every other constructor makes a vec: in the
+    // open region, if any, so a region object that stores it holds memory
+    // that lives exactly as long as it does.
+    let out = crate::c_abi::vec::alloc_vec_with_capacity(s.elem_bytes, s.elem_kind, s.len);
+    if out.is_null() {
+        return out;
+    }
+    // SAFETY: `out` is the vec just made, with room for `len` elements.
+    unsafe { (*out).len = s.len.max(0) };
+    // SAFETY: `out` is the vec just made.
+    let data = unsafe { (*out).ptr.as_ptr() };
+    if bytes > 0 && !s.ptr.is_null() && !data.is_null() {
+        // SAFETY: `out`'s buffer holds `len` elements of the source's width, and the two do
+        // not overlap.
+        unsafe { std::ptr::copy_nonoverlapping(s.ptr.as_ptr(), data, bytes) };
+    }
+    // SAFETY: `src` is live and `out` holds raw copies of its elements.
+    unsafe { crate::c_abi::vec::vec_adopt_element_shares(src, out) };
+    out
 }
 
 /// Materialises `s.as_bytes()` as a real `GosVec<u8>` so callees
@@ -5581,5 +5708,23 @@ mod shared_count_tests {
         assert_eq!(count(s), before);
         // SAFETY: the test's own share, released last.
         unsafe { gos_rt_str_free_typed(s.cast_mut()) };
+    }
+}
+
+#[cfg(test)]
+mod ascii_text_tests {
+    use super::*;
+
+    #[test]
+    fn short_ascii_test_agrees_with_the_byte_scan_at_every_length_and_position() {
+        for len in 0..40 {
+            let mut bytes = vec![b'a'; len];
+            assert!(is_ascii_text(&bytes), "{len}");
+            for at in 0..len {
+                bytes[at] = 0x80;
+                assert!(!is_ascii_text(&bytes), "byte {at} of {len}");
+                bytes[at] = b'a';
+            }
+        }
     }
 }

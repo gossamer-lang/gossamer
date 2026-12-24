@@ -136,8 +136,17 @@ impl<'tcx> FnBuilder<'tcx> {
             return reg;
         }
         let dst = self.alloc_reg();
-        self.emit(crate::bytecode::Op::CloneMapLike { dst, src: reg });
+        self.emit_own_copy(expr, dst, reg);
         dst
+    }
+
+    /// Copies `expr`'s value from `src` to `dst` as a value of its own.
+    pub(crate) fn emit_own_copy(&mut self, expr: &gossamer_hir::HirExpr, dst: Reg, src: Reg) {
+        if self.expr_holds_tables(expr) {
+            self.emit(crate::bytecode::Op::CloneMapLike { dst, src });
+        } else {
+            self.emit_detach(dst, src);
+        }
     }
 
     /// Whether a value of `expr`'s type reaches a table through a handle
@@ -215,7 +224,8 @@ impl<'tcx> FnBuilder<'tcx> {
     /// Whether storing `expr`'s value somewhere new has to copy its tables
     /// so a later write through either side leaves the other alone.
     pub(crate) fn value_needs_table_copy(&self, expr: &gossamer_hir::HirExpr) -> bool {
-        self.expr_holds_tables(expr) && self.expr_may_share_tables(expr)
+        self.copies_walked_place(expr)
+            || (self.expr_holds_tables(expr) && self.expr_may_share_tables(expr))
     }
 
     /// Whether returning `expr` would share a map or set with storage that outlives

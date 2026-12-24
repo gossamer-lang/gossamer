@@ -499,13 +499,17 @@ pub fn purge_expired_allocator_memory() {
 /// freed.
 #[must_use]
 pub fn mark_thread_idle() -> Option<std::time::Duration> {
+    mark_thread_idle_at(std::time::Instant::now())
+}
+
+/// [`mark_thread_idle`] for a caller that has just read the time, `now`.
+pub(crate) fn mark_thread_idle_at(now: std::time::Instant) -> Option<std::time::Duration> {
     let window = allocator_purge_delay();
     thread_local! {
         static LAST_IDLE_COLLECT: std::cell::Cell<Option<std::time::Instant>> =
             const { std::cell::Cell::new(None) };
     }
     LAST_IDLE_COLLECT.with(|last| {
-        let now = std::time::Instant::now();
         let left = idle_collect_deferral(last.get(), now, window);
         if left.is_none() {
             collect_process_allocator(true);

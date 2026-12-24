@@ -1357,7 +1357,6 @@ pub unsafe extern "C" fn gos_rt_vec_swap_i64(v: *mut GosVec, i: i64, j: i64) {
         if elem_bytes == 0 {
             return;
         }
-        crate::c_abi::vec::bump_vec_mutation_generation(vec);
         // SAFETY: `i` is in `[0, len)` (checked above), so the offset stays inside the buffer.
         let i_addr = unsafe { vec.ptr.add((i as usize) * elem_bytes) };
         // SAFETY: `j` is in `[0, len)` (checked above), so the offset stays inside the buffer.

@@ -394,14 +394,23 @@ pub struct Goroutine {
     /// Taken out only by `drop`, which hands a finished coroutine's stack
     /// to [`recycle_stack`].
     coro: std::mem::ManuallyDrop<Coroutine<(), (), (), ProgramStack>>,
-    yielder_slot: Arc<AtomicPtr<()>>,
+    published: Arc<Published>,
     /// This goroutine's [`local_word`], held here while it is suspended.
     local: usize,
-    /// Stack origin captured at body entry, published so
-    /// [`Self::resume`] can re-arm the byte-budget guard when this
-    /// goroutine migrates to a different worker thread. `0` until the
-    /// first resume runs the body.
-    stack_origin_slot: Arc<AtomicUsize>,
+    /// The stack pointer at its last [`suspend`], or `0` before the first.
+    suspended_at: usize,
+}
+
+/// What a goroutine's body tells the workers that resume it, written once as
+/// the body starts.
+#[cfg(not(target_arch = "wasm32"))]
+struct Published {
+    /// The goroutine's yielder, null until the body starts.
+    yielder: AtomicPtr<()>,
+    /// The address its stack starts from, so [`Goroutine::resume`] can re-arm
+    /// the byte-budget guard on another worker thread. `0` until the body
+    /// starts.
+    stack_origin: AtomicUsize,
 }
 
 // SAFETY: the coroutine's stack and saved register state are
@@ -440,17 +449,18 @@ impl Goroutine {
     /// (`vm.max_map_count`), which a stack's guard page makes a program hit at
     /// roughly half that many live goroutines.
     pub fn try_new(main: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<Self> {
-        let yielder_slot: Arc<AtomicPtr<()>> = Arc::new(AtomicPtr::new(std::ptr::null_mut()));
-        let yielder_slot_clone = Arc::clone(&yielder_slot);
-        let stack_origin_slot: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
-        let stack_origin_slot_clone = Arc::clone(&stack_origin_slot);
+        let published = Arc::new(Published {
+            yielder: AtomicPtr::new(std::ptr::null_mut()),
+            stack_origin: AtomicUsize::new(0),
+        });
+        let publish = Arc::clone(&published);
         let stack = take_stack()?;
         let coro = Coroutine::with_stack(stack, move |yielder: &Yielder<(), ()>, ()| {
             // The yielder is a stack value with an address that is
             // stable for the lifetime of the coroutine. Two writes
             // happen on first entry:
             //
-            // 1. `yielder_slot` - published so subsequent resumes
+            // 1. `Published::yielder` - published so subsequent resumes
             //    (which the scheduler initiates from a worker M
             //    that may differ from this one) can read the
             //    pointer and re-arm the worker's TLS_YIELDER.
@@ -460,14 +470,14 @@ impl Goroutine {
             let ptr = std::ptr::from_ref::<Yielder<(), ()>>(yielder)
                 .cast::<()>()
                 .cast_mut();
-            yielder_slot_clone.store(ptr, Ordering::Release);
+            publish.yielder.store(ptr, Ordering::Release);
             set_current_yielder(ptr);
             // Arm the byte-budget recursion guard at the shallowest
             // point of this goroutine's stack, and publish the origin
             // so a post-migration `resume` can re-arm the new worker.
             let origin = current_stack_ptr();
             let budget = stack_size().saturating_sub(STACK_GUARD_MARGIN);
-            stack_origin_slot_clone.store(origin, Ordering::Release);
+            publish.stack_origin.store(origin, Ordering::Release);
             let _ = set_stack_guard(origin, budget);
             // contain panics inside the
             // goroutine body so they don't propagate to the
@@ -490,9 +500,9 @@ impl Goroutine {
         });
         Ok(Self {
             coro: std::mem::ManuallyDrop::new(coro),
-            yielder_slot,
+            published,
             local: 0,
-            stack_origin_slot,
+            suspended_at: 0,
         })
     }
 
@@ -502,7 +512,7 @@ impl Goroutine {
     /// thread-local state before calling [`Self::resume`].
     #[must_use]
     pub fn yielder_ptr(&self) -> *mut () {
-        self.yielder_slot.load(Ordering::Acquire)
+        self.published.yielder.load(Ordering::Acquire)
     }
 
     /// Resumes execution of the goroutine. Returns `true` when the
@@ -522,12 +532,15 @@ impl Goroutine {
         // than the one that first ran (and armed) it. The body arms
         // the guard itself on the very first resume (origin still 0
         // here). Restore the worker's prior state afterward.
-        let origin = self.stack_origin_slot.load(Ordering::Acquire);
+        let origin = self.published.stack_origin.load(Ordering::Acquire);
         let restore = (origin != 0)
             .then(|| set_stack_guard(origin, stack_size().saturating_sub(STACK_GUARD_MARGIN)));
         let outer = LOCAL_WORD.with(|word| word.replace(self.local));
         let done = match self.coro.resume(()) {
-            CoroutineResult::Yield(()) => false,
+            CoroutineResult::Yield(()) => {
+                self.suspended_at = SUSPENDED_AT.with(Cell::get);
+                false
+            }
             CoroutineResult::Return(()) => true,
         };
         self.local = LOCAL_WORD.with(|word| word.replace(outer));
@@ -535,6 +548,16 @@ impl Goroutine {
             let _ = set_stack_guard(o, b);
         }
         done
+    }
+
+    /// The addresses of the frames a suspended goroutine returns through once
+    /// it resumes, innermost first. Empty before its first [`suspend`].
+    #[must_use]
+    pub fn live_frames(&self) -> std::ops::Range<usize> {
+        if self.suspended_at == 0 {
+            return 0..0;
+        }
+        self.suspended_at..self.published.stack_origin.load(Ordering::Acquire)
     }
 
     /// Returns whether the goroutine has finished.
@@ -605,6 +628,12 @@ impl Goroutine {
     pub fn done(&self) -> bool {
         self.done
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// Where the goroutine that last suspended on this thread left its stack.
+    static SUSPENDED_AT: Cell<usize> = const { Cell::new(0) };
 }
 
 thread_local! {
@@ -710,6 +739,7 @@ pub fn suspend() {
     // calls, while the pointed-to yielder's coroutine is alive on
     // the worker's stack.
     let yielder: &Yielder<(), ()> = unsafe { &*ptr.cast::<Yielder<(), ()>>() };
+    SUSPENDED_AT.with(|at| at.set(current_stack_ptr()));
     yielder.suspend(());
 }
 
@@ -802,6 +832,40 @@ mod tests {
         assert!(deep >= 512 * 1024, "{deep}");
         assert!(after <= 128 * 1024, "{after}");
         assert_eq!(kept, 7, "a live frame keeps its bytes");
+    }
+
+    /// Suspends `depth` calls down, each call keeping a frame of its own.
+    #[inline(never)]
+    fn suspend_at_depth(depth: usize) -> usize {
+        if depth == 0 {
+            suspend();
+            return 0;
+        }
+        std::hint::black_box(suspend_at_depth(depth - 1)) + 1
+    }
+
+    /// The frames a goroutine holds once it has suspended `depth` calls down.
+    fn frames_held_at_depth(depth: usize) -> std::ops::Range<usize> {
+        let mut g = Goroutine::new(Box::new(move || {
+            std::hint::black_box(suspend_at_depth(depth));
+        }));
+        assert!(g.live_frames().is_empty());
+        set_current_yielder(g.yielder_ptr());
+        assert!(!g.resume());
+        clear_current_yielder();
+        let held = g.live_frames();
+        set_current_yielder(g.yielder_ptr());
+        assert!(g.resume());
+        clear_current_yielder();
+        held
+    }
+
+    #[test]
+    fn live_frames_cover_every_call_a_suspended_goroutine_is_inside() {
+        let shallow = frames_held_at_depth(0);
+        let deep = frames_held_at_depth(32);
+        assert!(!shallow.is_empty());
+        assert!(deep.len() > shallow.len());
     }
 
     #[test]

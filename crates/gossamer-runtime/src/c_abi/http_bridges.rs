@@ -896,11 +896,7 @@ pub unsafe extern "C" fn gos_rt_file_server_serve(
             Ok(bytes) => {
                 let mime = mime_for_path_str(&full.to_string_lossy());
                 let total = bytes.len() as u64;
-                let range_header = request
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("range"))
-                    .map(|(_, v)| v.as_str());
+                let range_header = request.headers.get("range");
                 let (status, body, content_type, mut headers) =
                     match evaluate_range(range_header, total) {
                         RangeOutcome::Whole => (

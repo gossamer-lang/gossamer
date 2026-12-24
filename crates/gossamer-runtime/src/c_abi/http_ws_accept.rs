@@ -30,10 +30,7 @@ use super::*;
 /// Case-insensitive header lookup over the server-populated
 /// `request.headers` (lowercased, merged by the h1 parser).
 fn header_lookup(req: &GosHttpRequest, name: &str) -> Option<String> {
-    req.headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.clone())
+    req.headers.get(name).map(str::to_string)
 }
 
 /// Packs an `Err(errors::Error)` Result with the given message,
@@ -55,19 +52,16 @@ pub unsafe extern "C" fn gos_rt_ws_is_upgrade(req: *const GosHttpRequest) -> i64
         }
         // SAFETY: `req` is a handle from compiled code, checked non-null above and live for the whole call.
         let request = unsafe { &*req };
-        let mut has_upgrade_ws = false;
-        let mut has_connection_upgrade = false;
-        for (name, value) in &request.headers {
-            let n = name.to_ascii_lowercase();
-            let v = value.to_ascii_lowercase();
-            if n == "upgrade" && v == "websocket" {
-                has_upgrade_ws = true;
-            }
-            if n == "connection" && v.contains("upgrade") {
-                has_connection_upgrade = true;
-            }
-        }
-        i64::from(has_upgrade_ws && has_connection_upgrade)
+        let has = |name: &str, matches: fn(&str) -> bool| {
+            request
+                .headers
+                .get(name)
+                .is_some_and(|value| matches(&value.to_ascii_lowercase()))
+        };
+        i64::from(
+            has("upgrade", |value| value == "websocket")
+                && has("connection", |value| value.contains("upgrade")),
+        )
     })
 }
 

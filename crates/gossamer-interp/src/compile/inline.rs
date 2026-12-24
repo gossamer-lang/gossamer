@@ -224,6 +224,7 @@ impl<'tcx> FnBuilder<'tcx> {
         // active meanwhile: an argument register may be a caller
         // binding's home.
         let saved_cell_names = std::mem::take(&mut self.capture_cell_names);
+        let saved_walked = std::mem::take(&mut self.walked);
         let capture_cell_mark = self.capture_cells.len();
         for (idx, (pattern, arg)) in info.params.iter().zip(arg_regs.iter()).enumerate() {
             if let HirPatKind::Binding {
@@ -249,7 +250,7 @@ impl<'tcx> FnBuilder<'tcx> {
                 // variable.
                 let bound = if takes_own_value {
                     let dst = self.alloc_reg();
-                    self.emit(Op::CloneMapLike { dst, src: arg.reg });
+                    self.emit_own_copy(&args[idx], dst, arg.reg);
                     TypedReg {
                         reg: dst,
                         kind: RegKind::Value,
@@ -275,6 +276,7 @@ impl<'tcx> FnBuilder<'tcx> {
         self.scopes = saved_scopes;
         self.consumable = saved_consumable;
         self.capture_cell_names = saved_cell_names;
+        self.walked = saved_walked;
         self.capture_cells.truncate(capture_cell_mark);
         self.current_inline_site = caller_site;
         self.inlining.pop();

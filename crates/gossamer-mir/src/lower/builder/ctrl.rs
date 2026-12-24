@@ -4548,7 +4548,7 @@ impl<'a> Builder<'a> {
             // word one, so bound state is always pulled one element per turn.
             let aggr_state = self
                 .receiver_local_from_path(handle_expr)
-                .is_some_and(|local| self.local_aggr_iter.contains(&local));
+                .is_some_and(|local| self.holds_aggr_state(local));
             let drivable = aggr_state || self.lazy_iter_next_symbol(elem_ty).is_some();
             if bound_state && drivable {
                 return None;
@@ -4556,20 +4556,7 @@ impl<'a> Builder<'a> {
             // State with no advance reaches the loop through the buffer its
             // collect shim fills.
             let iter_local = self.lower_expr(handle_expr)?;
-            let vec_ty = self.tcx.intern(TyKind::Vec(elem_ty));
-            // An address-carrying stream is collected through the helper that
-            // copies each element out whole; the word form would keep the
-            // addresses themselves as the elements.
-            let helper = self.lazy_collect_symbol_for(iter_local, elem_ty);
-            let vec_local = self.emit_combinator_call(
-                helper,
-                vec![Operand::Copy(Place::local(iter_local))],
-                vec_ty,
-                span,
-            );
-            if helper == "gos_rt_lazy_iter_collect_aggr" {
-                self.tag_owned_elements(vec_local, elem_ty, span);
-            }
+            let vec_local = self.drain_lazy_state(iter_local, elem_ty, span);
             return self.lower_for_vec_over_local(
                 vec_local,
                 elem_ty,

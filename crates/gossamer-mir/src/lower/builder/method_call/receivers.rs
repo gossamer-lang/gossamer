@@ -11,6 +11,7 @@ impl<'a> Builder<'a> {
             Some(
                 LazyElemFamily::Word
                 | LazyElemFamily::Ptr
+                | LazyElemFamily::Held(_)
                 | LazyElemFamily::Float
                 | LazyElemFamily::Aggr,
             ) => Some("gos_rt_lazy_iter_next_i64"),

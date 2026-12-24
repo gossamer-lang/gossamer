@@ -259,11 +259,18 @@ pub(super) fn answers_owned_table_carrier(
             user_fn_names.contains(name.as_str())
                 || takes_element_out(name)
                 || answers_replaced_map_value(name)
+                || hands_over_element(name)
                 || name.starts_with("gos_rt_chan_recv")
                 || name.starts_with("gos_rt_chan_try_recv")
         }
         Operand::Const(_) => false,
     }
+}
+
+/// Whether `name` answers a carrier holding a value made for the caller: the
+/// element an iterator's advance yields, or what a `find_map` callback answers.
+fn hands_over_element(name: &str) -> bool {
+    name.starts_with("gos_rt_lazy_iter_next_") || name.starts_with("gos_rt_iter_find_map_")
 }
 
 /// A map insert answering the value it replaced, which the caller owns.

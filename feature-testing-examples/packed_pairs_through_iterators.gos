@@ -1,0 +1,27 @@
+struct P { a: u8, b: u8 }
+fn all<T>(it: Iterator<T>) -> Vec<T> { it.collect() }
+fn main() {
+    let bytes: Vec<u8> = #[1, 2, 3]
+    let a = all(bytes.iter().map(|x| (x, x + 1)))
+    println(f"{a} {a[1].1} {a[2].1}")
+    let b = all(bytes.iter().map(|x| P { a: x, b: x + 1 }))
+    println(f"{b} {b[1].b} {b[2].b}")
+    let c = all(a.iter())
+    println(f"{c} {c[1].1} {c[2].1}")
+    let d = all(b.iter().filter(|p| p.a > 1))
+    println(f"{d} {d[1].b}")
+    let e = all(bytes.iter().zip(bytes.iter()).zip(bytes.iter()))
+    println(f"{e} {e[1].1} {e[2].0.1}")
+    let f = all(bytes.iter().zip(#[true, false, true].iter()).skip(1))
+    println(f"{f} {f[1].1} {f[1].0}")
+    let g = all(bytes.iter().enumerate())
+    println(f"{g} {g[1].1} {g[2].0}")
+    let h = all(#[1u16, 2, 3].iter().zip(#[4u32, 5, 6].iter()))
+    println(f"{h} {h[1].1} {h[2].0}")
+    let i = all(#[(1u8, 2u8), (3, 4)].iter().enumerate())
+    println(f"{i} {i[1].1.1} {i[1].0}")
+    let j = all(#[(1u8, 2u8), (3, 4)].iter().zip(#[1.5f32, 2.5].iter()))
+    println(f"{j} {j[1].1} {j[1].0.1}")
+    let k = all(bytes.iter().map(|x| [x, x + 1, 7u8]))
+    println(f"{k} {k[1][1]} {k[2][2]}")
+}

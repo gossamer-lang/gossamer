@@ -1,0 +1,301 @@
+// Assigning, cloning, or passing a value gives a value of its own, and an
+// in-place method on a list inside another writes that list and no copy.
+
+mod assigned_parameters {
+    struct Bag { items: Vec<i64>, name: String }
+
+    fn whole(a: Vec<i64>) {
+        let mut z: Vec<i64> = #[]
+        z = a
+        z[1] = 9
+        z.push(9)
+        println(f"whole {a} {z}")
+    }
+    fn whole_mut(mut a: Vec<i64>) {
+        let mut z: Vec<i64> = #[]
+        z = a
+        a[0] = 7
+        z.push(9)
+        println(f"whole_mut {a} {z}")
+    }
+    fn bag(a: Bag) {
+        let mut z = Bag { items: #[], name: "" }
+        z = a
+        z.items[1] = 9
+        z.items.push(9)
+        println(f"bag {a} {z}")
+    }
+    fn field(a: Vec<i64>) {
+        let mut z = Bag { items: #[], name: "" }
+        z.items = a
+        z.items[1] = 9
+        println(f"field {a} {z}")
+    }
+    fn table(a: Map<String, i64>) {
+        let mut z: Map<String, i64> = {}
+        z = a
+        z["k"] = 9
+        println(f"table {a} {z}")
+    }
+    fn set(a: Set<i64>) {
+        let mut z: Set<i64> = #{}
+        z = a
+        z.insert(9)
+        println(f"set {a.len()} {z.len()}")
+    }
+    fn twice(a: Vec<i64>) {
+        let mut z: Vec<Vec<i64>> = #[#[], #[]]
+        z[0] = a
+        z[1] = a
+        z[0].push(5)
+        println(f"twice {a} {z}")
+    }
+    fn tuple(a: Vec<i64>) {
+        let mut z: (Vec<i64>, i64) = (#[], 1)
+        z.0 = a
+        z.0.push(5)
+        println(f"tuple {a} {z}")
+    }
+    pub fn run() {
+        whole(#[3, 1, 2])
+        let xs = #[3, 1, 2]
+        whole(xs)
+        whole_mut(xs)
+        bag(Bag { items: xs, name: "n" })
+        field(xs)
+        table({ "k": 1 })
+        set(#{ 1, 2 })
+        twice(xs)
+        tuple(xs)
+        println(f"{xs}")
+    }
+}
+
+mod clones {
+    struct N { v: Vec<i64>, m: Map<String, i64> }
+    enum E { A(Vec<i64>), B(i64) }
+    pub fn run() {
+        let ct = (#[1], { "a": 1 })
+        let mut c1 = ct
+        c1.0.push(3); c1.1.insert("z", 1)
+        println(f"let {ct} {c1}")
+        let mut c2 = ct.clone()
+        c2.0.push(4)
+        println(f"tup {ct} {c2}")
+        let ar = [#[1], #[2]]
+        let mut a2 = ar.clone()
+        a2[0].push(5)
+        println(f"arr {ar} {a2}")
+        let vv = #[#[1], #[2]]
+        let mut v2 = vv.clone()
+        v2[0].push(5)
+        println(f"vec {vv} {v2}")
+        let n = N { v: #[1], m: { "a": 1 } }
+        let mut n2 = n.clone()
+        n2.v.push(6); n2.m.insert("q", 1)
+        println(f"struct {n} {n2}")
+        let e = E::A(#[1])
+        let mut e2 = e.clone()
+        if let E::A(v) = &mut e2 { v.push(7) }
+        println(f"enum {e} {e2}")
+        let o = Some(#[1])
+        let mut o2 = o.clone()
+        if let Some(v) = &mut o2 { v.push(8) }
+        println(f"opt {o:?} {o2:?}")
+        let on = Some(N { v: #[1], m: { "a": 1 } })
+        let mut on2 = on.clone()
+        if let Some(v) = &mut on2 { v.v.push(8); v.m.insert("k", 3) }
+        println(f"optn {on:?} {on2:?}")
+        let ma = { "k": #[1] }
+        let mut mb = ma.clone()
+        mb["k"].push(9)
+        println(f"map {ma} {mb}")
+        let nt = ((#[1], 2), [#[3]])
+        let mut nu = nt.clone()
+        nu.0.0.push(1); nu.1[0].push(4)
+        println(f"nest {nt} {nu}")
+        let vt = #[(#[1], 1)]
+        let mut vu = vt[0].clone()
+        vu.0.push(2)
+        println(f"elem {vt} {vu}")
+    }
+}
+
+mod enum_arguments {
+    enum E { A(Vec<i64>), B(i64) }
+    enum L { Cons(i64, L), Nil }
+    struct N { v: Vec<i64>, e: E }
+    fn w(mut a: E) -> E { if let E::A(v) = &mut a { v.push(2) }; a }
+    fn wl(mut a: L) -> L { if let L::Cons(v, next) = &mut a { *next = L::Nil }; a }
+    fn wn(mut a: N) -> N { a.v.push(3); if let E::A(v) = &mut a.e { v.push(2) }; a }
+    fn wa(mut a: [Vec<i64>; 2]) -> [Vec<i64>; 2] { a[0].push(3); a }
+    pub fn run() {
+        let e = E::A(#[0])
+        println(f"{w(e)} {e}")
+        let l = L::Cons(1, L::Cons(2, L::Nil))
+        println(f"{wl(l)} {l}")
+        let n = N { v: #[1], e: E::A(#[0]) }
+        println(f"{wn(n)} {n}")
+        let a = [#[1], #[2]]
+        println(f"{wa(a)} {a}")
+        let mut e2 = e
+        if let E::A(v) = &mut e2 { v.push(5) }
+        println(f"{e2} {e}")
+        let mut n2 = n
+        if let E::A(v) = &mut n2.e { v.push(5) }
+        println(f"{n2} {n}")
+    }
+}
+
+mod enum_payloads {
+    enum F { A(Vec<i64>), B(i64) }
+    enum I { A(Vec<i64>), N }
+    enum H { A(Vec<i64>, String, String, i64, i64), M(Map<String, i64>), R(H), N }
+    enum M { M(Map<String, i64>), S(String) }
+    struct SF { f: F, i: I, h: H, o: Option<Vec<i64>> }
+    struct T { n: i64
+        fn f(&self, mut a: F) -> F { if let F::A(v) = &mut a { v.push(2) }; a }
+        fn i(&self, mut a: I) -> I { if let I::A(v) = &mut a { v.push(2) }; a }
+        fn h(&self, mut a: H) -> H { if let H::A(v, s, t, p, q) = &mut a { v.push(2) }; a }
+    }
+    fn f(mut a: F) -> F { if let F::A(v) = &mut a { v.push(2) }; a }
+    fn i(mut a: I) -> I { if let I::A(v) = &mut a { v.push(2) }; a }
+    fn h(mut a: H) -> H { if let H::A(v, s, t, p, q) = &mut a { v.push(2) }; a }
+    fn hm(mut a: H) -> H { if let H::M(m) = &mut a { m.insert("w", 2) }; a }
+    fn m(mut a: M) -> M { if let M::M(m) = &mut a { m.insert("w", 2) }; a }
+    fn o(mut a: Option<Vec<i64>>) -> Option<Vec<i64>> { if let Some(v) = &mut a { v.push(2) }; a }
+    fn om(mut a: Option<Map<String, i64>>) -> Option<Map<String, i64>> { if let Some(v) = &mut a { v.insert("w", 2) }; a }
+    fn r(mut a: Result<Vec<i64>, String>) -> Result<Vec<i64>, String> { if let Ok(v) = &mut a { v.push(2) }; a }
+    fn sf(mut s: SF) -> SF {
+        if let F::A(v) = &mut s.f { v.push(2) }
+        if let I::A(v) = &mut s.i { v.push(2) }
+        if let H::A(v, x, t, p, q) = &mut s.h { v.push(2) }
+        if let Some(v) = &mut s.o { v.push(2) }
+        s
+    }
+    pub fn run() {
+        let a = F::A(#[0]); println(f"F {f(a)} {a}")
+        let b = I::A(#[0]); println(f"I {i(b)} {b}")
+        let c = H::A(#[0], "x", "y", 1, 2); println(f"H {h(c)} {c}")
+        let d = H::M({ "a": 1 }); println(f"HM {hm(d)} {d}")
+        let e = M::M({ "a": 1 }); println(f"M {m(e)} {e}")
+        let g = Some(#[0]); println(f"O {o(g):?} {g:?}")
+        let k = Some({ "a": 1 }); println(f"OM {om(k):?} {k:?}")
+        let l: Result<Vec<i64>, String> = Ok(#[0]); println(f"R {r(l):?} {l:?}")
+        let s = SF { f: F::A(#[0]), i: I::A(#[0]), h: H::A(#[0], "x", "y", 1, 2), o: Some(#[0]) }
+        println(f"SF {sf(s)} {s}")
+        let t = T { n: 1 }
+        let a = F::A(#[0]); println(f"TF {t.f(a)} {a}")
+        let b = I::A(#[0]); println(f"TI {t.i(b)} {b}")
+        let c = H::A(#[0], "x", "y", 1, 2); println(f"TH {t.h(c)} {c}")
+        let xs = #[F::A(#[0])]; println(f"XF {f(xs[0])} {xs}")
+        println(f"MF {xs.map(f)} {xs}")
+        let is = #[I::A(#[0])]; println(f"XI {i(is[0])} {is}")
+        println(f"MI {is.map(i)} {is}")
+        let hs = #[H::A(#[0], "x", "y", 1, 2)]; println(f"XH {h(hs[0])} {hs}")
+        println(f"MH {hs.map(h)} {hs}")
+        let os = #[Some(#[0])]; println(f"XO {o(os[0]):?} {os}")
+        println(f"MO {os.map(o)} {os}")
+        println(f"SFF {f(s.f)} {i(s.i)} {h(s.h)} {o(s.o):?} {s}")
+        let ss = #[s]; println(f"SFM {ss.map(sf)} {ss}")
+        let mut c1 = b.clone(); if let I::A(v) = &mut c1 { v.push(9) }; println(f"CI {c1} {b}")
+        let mut c2 = c.clone(); if let H::A(v, x, y, z, w) = &mut c2 { v.push(9) }; println(f"CH {c2} {c}")
+        let mut c3 = d.clone(); if let H::M(v) = &mut c3 { v.insert("9", 9) }; println(f"CHM {c3} {d}")
+        let mut c4 = s.clone(); if let F::A(v) = &mut c4.f { v.push(9) }; if let I::A(v) = &mut c4.i { v.push(9) }; if let Some(v) = &mut c4.o { v.push(9) }; println(f"CS {c4} {s}")
+    }
+}
+
+mod nested_lists {
+    struct R { rows: Vec<Vec<i64>>, v: Vec<i64>, n: i64 }
+    static mut S: R = R { rows: #[#[1], #[2, 3]], v: #[1, 2], n: 0 }
+    static mut G: Vec<Vec<i64>> = #[#[1], #[2, 3]]
+    static mut H: Vec<i64> = #[4, 5]
+    pub fn run() {
+        let mut s = R { rows: #[#[1], #[2, 3]], v: #[1, 2], n: 0 }
+        let q = s; s.rows[1].swap(0, 1); println(f"local swap {q} {s}")
+        let q = s; s.rows[1].reverse(); println(f"local reverse {q} {s}")
+        let q = s; s.v.swap(0, 1); println(f"local v {q} {s}")
+        let mut g = #[#[1], #[2, 3]]
+        let q = g; g[1].swap(0, 1); println(f"local vv {q} {g}")
+        unsafe {
+            let q = S; S.rows[1].swap(0, 1); println(f"static swap {q} {S}")
+            let q = S; S.rows[1].reverse(); println(f"static reverse {q} {S}")
+            let q = S; S.rows[1].sort(); println(f"static sort {q} {S}")
+            let q = S; S.rows[1].push(7); println(f"static push {q} {S}")
+            let q = S; S.rows[1][0] = 70; println(f"static set {q} {S}")
+            let q = S; S.rows[1].fill(0); println(f"static fill {q} {S}")
+            let q = S; let _ = S.rows[1].insert(0, 5); println(f"static insert {q} {S}")
+            let q = S; S.rows[1].truncate(1); println(f"static truncate {q} {S}")
+            let q = S; S.rows[1].clear(); println(f"static clear {q} {S}")
+            let q = S; S.rows.swap(0, 1); println(f"static rows {q} {S}")
+            let q = S; S.v.swap(0, 1); println(f"static v {q} {S}")
+            let q = S; S.v.sort(); println(f"static vsort {q} {S}")
+            let q = S; S.v.push(3); println(f"static vpush {q} {S}")
+            let q = G; G[1].swap(0, 1); println(f"static G {q} {G}")
+            let q = G; G[1].reverse(); println(f"static G {q} {G}")
+            let q = G; G[1].sort_by(|a, b| b.cmp(a)); println(f"static G {q} {G}")
+            let q = G; G[1].retain(|x| x > 2); println(f"static G {q} {G}")
+            let q = H; H.swap(0, 1); println(f"static H {q} {H}")
+            let q = H; H.reverse(); println(f"static H {q} {H}")
+        }
+    }
+}
+
+mod range_writes {
+    struct Bag { items: Vec<i64> }
+    pub fn run() {
+        let mut a = #[3, 1, 2]
+        a[0..2] = #[9, 8]
+        let mut b = Bag { items: #[1, 2, 3] }
+        b.items[1..3] = #[7, 6]
+        let mut s = #["a", "b", "c"]
+        s[1..] = #["x", "y"]
+        let mut f = [1, 2, 3]
+        f[..=1] = #[5, 6]
+        let mut g = #[#[1, 2], #[3, 4]]
+        let kept = g
+        g[1][0..1] = #[9]
+        println(f"{a} {b} {s} {f} {g} {kept}")
+    }
+}
+
+mod narrow_elements {
+    enum Color { Red, Green }
+    struct P { a: i32, b: u8 }
+    fn bump(x: &mut u8) { *x += 1 }
+    fn bumpf(x: &mut f32) { *x += 1.5 }
+    fn fillw(xs: &mut [i16], v: i16) { xs.fill(v) }
+    pub fn run() {
+        let mut u: Vec<u8> = #[1, 2, 3]
+        let mut f: Vec<f32> = #[1.0, 2.0, 3.0]
+        let mut w: Vec<i16> = #[1, 2, 3]
+        let mut b = #[true, false, true]
+        let mut k = #[Color::Red, Color::Green, Color::Red]
+        let mut p = #[P { a: 1, b: 2 }, P { a: 3, b: 4 }]
+        u.resize(5, 7); f.resize(5, 7.5); w.resize(5, -7); b.resize(5, true); k.resize(5, Color::Green); p.resize(3, P { a: 9, b: 9 })
+        println(f"{u} {f} {w} {b} {k} {p}")
+        u.swap(0, 1); f.swap(0, 1); w.swap(0, 1); b.swap(0, 1); k.swap(0, 1); p.swap(0, 1)
+        println(f"{u} {f} {w} {b} {k} {p}")
+        bump(&mut u[1]); bumpf(&mut f[1])
+        u[2] += 3; f[2] *= 2.0; w[2] -= 9; p[0].a = 77; p[0].b += 1
+        println(f"{u} {f} {w} {p}")
+        fillw(&mut w[1..3], 11); u[1..4].fill(5); f[1..4].fill(0.5); b[1..4].fill(false)
+        println(f"{u} {f} {w} {b}")
+        p.fill(P { a: 5, b: 6 })
+        let _ = u.insert(1, 99); let _ = f.insert(1, 99.5); let _ = w.insert(1, 99); let _ = b.insert(1, true)
+        println(f"{u} {f} {w} {b} {p}")
+        u.reverse(); f.reverse(); w.sort(); b.reverse(); u.extend(#[1, 2]); f.extend(#[1.0])
+        println(f"{u} {f} {w} {b} {u.contains(99)} {f.contains(99.5)} {w.contains(99)}")
+        println(f"{u.pop():?} {f.pop():?} {w.pop():?} {b.pop():?} {f.first():?} {w.last():?} {f.get(1):?}")
+    }
+}
+
+fn main() {
+    assigned_parameters::run()
+    clones::run()
+    enum_arguments::run()
+    enum_payloads::run()
+    nested_lists::run()
+    range_writes::run()
+    narrow_elements::run()
+}

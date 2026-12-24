@@ -18,12 +18,13 @@ use gossamer_hir::{
     HirStmtKind,
 };
 use gossamer_resolve::DefId;
-use gossamer_types::{ParamIdx, Ty, TyCtxt, TyKind};
+use gossamer_types::{FnSig, ParamIdx, Ty, TyCtxt, TyKind};
 
 use super::effects::{
     ProgramEffects, STATELESS_STD_MODULES, StdCall, is_automatic_method, is_builtin_data, std_call,
     strands_heap_child,
 };
+use super::fn_values::{FnKey, FnValues, called_signature};
 use super::for_loop::detect_for_loop;
 use gossamer_types::is_mutating_method_name;
 
@@ -835,8 +836,8 @@ fn is_spawn(callee: &HirExpr) -> bool {
 /// so it is answered per parameter: a helper that writes through one `&mut`
 /// parameter still only reads the collection handed to another.
 pub fn collect_shareable_params(program: &HirProgram, tcx: &TyCtxt) -> ShareSummaries {
-    let mut out: HashMap<DefId, Vec<ParamShare>> = HashMap::new();
-    let mut pending: Vec<(DefId, usize, Vec<Forward<'_>>)> = Vec::new();
+    let mut out: Summaries<'_> = HashMap::new();
+    let mut pending: Vec<(FnKey<'_>, usize, Vec<Forward<'_>>)> = Vec::new();
     let mut fns: Vec<(Option<DefId>, &HirFn)> = Vec::new();
     let lifted: HashMap<&str, &HirFn> = program
         .items
@@ -851,9 +852,12 @@ pub fn collect_shareable_params(program: &HirProgram, tcx: &TyCtxt) -> ShareSumm
             continue;
         };
         fns.push((item.def, f));
-        let (Some(def), Some(body)) = (item.def, &f.body) else {
+        let Some(body) = &f.body else {
             continue;
         };
+        let key = item
+            .def
+            .map_or(FnKey::Closure(f.name.name.as_str()), FnKey::Def);
         // Whether the answer's type can carry the parameter's storage out of
         // the call: a scalar or a `String` cannot, anything else can. It
         // decides what a mention in a returned expression means. A function
@@ -893,7 +897,7 @@ pub fn collect_shareable_params(program: &HirProgram, tcx: &TyCtxt) -> ShareSumm
                 if scan.escaped {
                     break 'param ParamShare::Never;
                 }
-                pending.push((def, idx, std::mem::take(&mut scan.forwards)));
+                pending.push((key, idx, std::mem::take(&mut scan.forwards)));
                 match (scan.carried, scan.copy_params.is_empty()) {
                     (false, _) => ParamShare::WhenCopy(scan.copy_params),
                     (true, true) => ParamShare::Carried,
@@ -902,8 +906,9 @@ pub fn collect_shareable_params(program: &HirProgram, tcx: &TyCtxt) -> ShareSumm
             };
             flags.push(shareable);
         }
-        out.insert(def, flags);
+        out.insert(key, flags);
     }
+    let values = FnValues::collect(program, tcx, &lifted);
     // A parameter that is only forwarded is shareable exactly when every
     // position it reaches is, and carried when one of them carries it into
     // an answer that reaches this function's own. The pass starts from each
@@ -911,11 +916,11 @@ pub fn collect_shareable_params(program: &HirProgram, tcx: &TyCtxt) -> ShareSumm
     // nothing changes - so a chain of read-only helpers stays shareable the
     // whole way down, and mutual recursion that only forwards settles rather
     // than falsifying itself.
-    let mut answers = AnswerScans::new(tcx, &lifted);
+    let mut answers = AnswerScans::new(tcx, &lifted, &values);
     loop {
         let mut changed = false;
-        for (def, idx, forwards) in &pending {
-            let current = &out[def][*idx];
+        for (key, idx, forwards) in &pending {
+            let current = &out[key][*idx];
             if *current == ParamShare::Never {
                 continue;
             }
@@ -929,7 +934,7 @@ pub fn collect_shareable_params(program: &HirProgram, tcx: &TyCtxt) -> ShareSumm
                 }
                 _ => ParamShare::Never,
             };
-            out.get_mut(def).expect("summary present")[*idx] = next;
+            out.get_mut(key).expect("summary present")[*idx] = next;
             changed = true;
         }
         if !changed {
@@ -937,10 +942,18 @@ pub fn collect_shareable_params(program: &HirProgram, tcx: &TyCtxt) -> ShareSumm
         }
     }
     let (carried_args, shared_fields) = carried_call_args(&fns, &out, &mut answers, tcx);
+    let value_calls = value_call_shares(&fns, &out, &mut answers);
     ShareSummaries {
-        params: out,
+        params: out
+            .into_iter()
+            .filter_map(|(key, flags)| match key {
+                FnKey::Def(def) => Some((def, flags)),
+                FnKey::Closure(_) => None,
+            })
+            .collect(),
         carried_args,
         shared_fields,
+        value_calls,
     }
 }
 
@@ -958,6 +971,9 @@ pub struct ShareSummaries {
     /// the literal is only read. `field` counts the
     /// literal's `name: value` pairs as written.
     pub shared_fields: HashSet<(HirId, usize)>,
+    /// `(call, argument index)` for each argument of a call through a
+    /// function value that every function the value can be only reads.
+    pub value_calls: HashSet<(HirId, usize)>,
 }
 
 impl ShareSummaries {
@@ -972,6 +988,13 @@ impl ShareSummaries {
     #[must_use]
     pub fn shares_carried_arg(&self, call: HirId, idx: usize) -> bool {
         self.carried_args.contains(&(call, idx))
+    }
+
+    /// Whether argument `idx` of `call`, a call through a function value,
+    /// crosses as the caller's own storage.
+    #[must_use]
+    pub fn shares_with_value(&self, call: HirId, idx: usize) -> bool {
+        self.value_calls.contains(&(call, idx))
     }
 
     /// Whether the value written as pair `field` of the struct literal
@@ -1004,11 +1027,22 @@ impl Reach {
     }
 }
 
+/// What the analysis has answered so far, per function and parameter.
+type Summaries<'a> = HashMap<FnKey<'a>, Vec<ParamShare>>;
+
+/// Who a call hands its arguments to.
+#[derive(Clone, Copy, Debug)]
+enum Callee<'a> {
+    Named(DefId),
+    /// Whatever function a value of this signature is.
+    Value(&'a FnSig),
+}
+
 /// The argument at `position` of the call `call`, written in `owner`, that
 /// is the walked storage or a projection of it.
 #[derive(Clone, Copy, Debug)]
 struct Forward<'a> {
-    callee: DefId,
+    callee: Callee<'a>,
     position: usize,
     call: HirId,
     owner: &'a HirFn,
@@ -1030,14 +1064,20 @@ type ExprPositions = HashSet<(HirId, usize)>;
 struct AnswerScans<'a> {
     tcx: &'a TyCtxt,
     lifted: &'a HashMap<&'a str, &'a HirFn>,
+    values: &'a FnValues<'a>,
     cache: HashMap<(usize, HirId), AnswerUse<'a>>,
 }
 
 impl<'a> AnswerScans<'a> {
-    fn new(tcx: &'a TyCtxt, lifted: &'a HashMap<&'a str, &'a HirFn>) -> Self {
+    fn new(
+        tcx: &'a TyCtxt,
+        lifted: &'a HashMap<&'a str, &'a HirFn>,
+        values: &'a FnValues<'a>,
+    ) -> Self {
         Self {
             tcx,
             lifted,
+            values,
             cache: HashMap::new(),
         }
     }
@@ -1059,8 +1099,15 @@ impl<'a> AnswerScans<'a> {
     }
 
     /// Where storage handed to `f`'s callee position ends up.
-    fn forward_reach(&mut self, f: &Forward<'a>, out: &HashMap<DefId, Vec<ParamShare>>) -> Reach {
-        match out.get(&f.callee).and_then(|flags| flags.get(f.position)) {
+    fn forward_reach(&mut self, f: &Forward<'a>, out: &Summaries<'a>) -> Reach {
+        let callee = match f.callee {
+            Callee::Named(def) => FnKey::Def(def),
+            Callee::Value(sig) if self.value_only_reads(sig, f.position, out) => {
+                return Reach::Read;
+            }
+            Callee::Value(_) => return Reach::Escape,
+        };
+        match out.get(&callee).and_then(|flags| flags.get(f.position)) {
             Some(ParamShare::WhenCopy(conditions)) if conditions.is_empty() => Reach::Read,
             Some(ParamShare::Carried) => match self.answer_reach(f.owner, f.call, out) {
                 Reach::Answer if f.in_closure => Reach::Escape,
@@ -1070,13 +1117,24 @@ impl<'a> AnswerScans<'a> {
         }
     }
 
+    /// Whether every function a value of signature `sig` can be only reads the
+    /// parameter it is handed at `position`.
+    fn value_only_reads(&self, sig: &FnSig, position: usize, out: &Summaries<'a>) -> bool {
+        self.values
+            .reached(self.tcx, &sig.inputs)
+            .is_some_and(|keys| {
+                keys.into_iter().all(|key| {
+                    let share = self
+                        .values
+                        .declared_position(key, position, self.lifted)
+                        .and_then(|at| out.get(&key)?.get(at));
+                    matches!(share, Some(ParamShare::WhenCopy(c)) if c.is_empty())
+                })
+            })
+    }
+
     /// Where the answer of `call`, made in `owner`, ends up.
-    fn answer_reach(
-        &mut self,
-        owner: &'a HirFn,
-        call: HirId,
-        out: &HashMap<DefId, Vec<ParamShare>>,
-    ) -> Reach {
+    fn answer_reach(&mut self, owner: &'a HirFn, call: HirId, out: &Summaries<'a>) -> Reach {
         let Some((carried, forwards)) = self.scan(owner, call) else {
             return Reach::Escape;
         };
@@ -1085,6 +1143,54 @@ impl<'a> AnswerScans<'a> {
             .iter()
             .fold(own, |reach, f| reach.join(self.forward_reach(f, out)))
     }
+}
+
+/// The signature `call` is made through when its callee is a function value:
+/// a binding of `owner`, or an expression answering one. Any other name is
+/// the function itself.
+fn value_signature<'a>(tcx: &'a TyCtxt, owner: &HirFn, callee: &HirExpr) -> Option<&'a FnSig> {
+    if let HirExprKind::Path { segments, def } = &callee.kind {
+        let [only] = segments.as_slice() else {
+            return None;
+        };
+        if def.is_some() || binding_sites(owner, &only.name).is_empty() {
+            return None;
+        }
+    }
+    called_signature(tcx, callee)
+}
+
+/// Every argument a call through a function value may hand over as its own
+/// storage, because whichever function the value is only reads it.
+fn value_call_shares<'a>(
+    fns: &[(Option<DefId>, &'a HirFn)],
+    out: &Summaries<'a>,
+    answers: &mut AnswerScans<'a>,
+) -> ExprPositions {
+    let mut shared: ExprPositions = HashSet::new();
+    let mut kept: ExprPositions = HashSet::new();
+    for (_, f) in fns {
+        let Some(body) = &f.body else { continue };
+        for_each_expr_in_block(&body.block, &mut |e| {
+            let HirExprKind::Call { callee, args } = &e.kind else {
+                return;
+            };
+            let Some(sig) = value_signature(answers.tcx, f, callee) else {
+                return;
+            };
+            for idx in 0..args.len() {
+                // An id met twice names two copies of one call, which share
+                // only where both do.
+                if answers.value_only_reads(sig, idx, out) {
+                    shared.insert((e.id, idx));
+                } else {
+                    kept.insert((e.id, idx));
+                }
+            }
+        });
+    }
+    shared.retain(|position| !kept.contains(position));
+    shared
 }
 
 /// Every argument a caller may hand a carried parameter as its own storage:
@@ -1096,7 +1202,7 @@ impl<'a> AnswerScans<'a> {
 /// their answers are used differently.
 fn carried_call_args<'a>(
     fns: &[(Option<DefId>, &'a HirFn)],
-    out: &HashMap<DefId, Vec<ParamShare>>,
+    out: &Summaries<'a>,
     answers: &mut AnswerScans<'a>,
     tcx: &TyCtxt,
 ) -> (ExprPositions, ExprPositions) {
@@ -1161,7 +1267,7 @@ fn carried_call_args<'a>(
         else {
             continue;
         };
-        let Some(flags) = out.get(target) else {
+        let Some(flags) = out.get(&FnKey::Def(*target)) else {
             continue;
         };
         for (idx, arg) in args.iter().enumerate() {
@@ -1301,7 +1407,7 @@ fn argument_root_unwritten<'a>(
     f: &'a HirFn,
     def: Option<DefId>,
     arg: &HirExpr,
-    out: &HashMap<DefId, Vec<ParamShare>>,
+    out: &Summaries<'a>,
     answers: &mut AnswerScans<'a>,
 ) -> bool {
     let mut current = arg;
@@ -1318,7 +1424,7 @@ fn argument_root_unwritten<'a>(
         match *site {
             BindingSite::Param(idx) => {
                 return def
-                    .and_then(|def| out.get(&def))
+                    .and_then(|def| out.get(&FnKey::Def(def)))
                     .and_then(|flags| flags.get(idx))
                     .is_some_and(|share| {
                         matches!(share, ParamShare::Carried)
@@ -2486,7 +2592,7 @@ impl<'a> ShareScan<'a> {
                         )
                     {
                         self.forwards.push(Forward {
-                            callee: *def,
+                            callee: Callee::Named(*def),
                             position: 0,
                             call: e.id,
                             owner: self.owner,
@@ -2549,8 +2655,8 @@ impl<'a> ShareScan<'a> {
                 }
                 self.expr(callee, false, false);
                 let target = match &callee.kind {
-                    HirExprKind::Path { def: Some(d), .. } => Some(*d),
-                    _ => None,
+                    HirExprKind::Path { def: Some(d), .. } => Some(Callee::Named(*d)),
+                    _ => value_signature(self.tcx, self.owner, callee).map(Callee::Value),
                 };
                 // A standard-library function that keeps no state and answers
                 // a value unable to hold its argument can only read it.
@@ -2569,13 +2675,13 @@ impl<'a> ShareScan<'a> {
                     // names storage inside this one, and whether it stays
                     // inside the call is the callee's own answer for that
                     // position.
-                    if let Some(def) = target
+                    if let Some(target) = target
                         && self.projection_of_tracked(a)
                         && !self.shares_nothing(a.ty)
                     {
                         self.walk_projection_indices(a);
                         self.forwards.push(Forward {
-                            callee: def,
+                            callee: target,
                             position: idx,
                             call: e.id,
                             owner: self.owner,
@@ -2586,14 +2692,14 @@ impl<'a> ShareScan<'a> {
                     // Any other argument that may reach the storage - a
                     // lookup in it, an entry of it - is read where it sits
                     // and handed on the same way.
-                    if let Some(def) = target
+                    if let Some(target) = target
                         && !self.shares_nothing(a.ty)
                         && !cannot_carry(self.tcx, a.ty)
                         && self.may_alias(a)
                     {
                         self.expr(a, true, false);
                         self.forwards.push(Forward {
-                            callee: def,
+                            callee: target,
                             position: idx,
                             call: e.id,
                             owner: self.owner,

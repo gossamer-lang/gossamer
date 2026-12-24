@@ -669,16 +669,8 @@ impl Gen<'_> {
         match &info.adt.kind {
             HirAdtKind::Struct(fields) => {
                 let field_tys = self.struct_fields_of(def, ty)?;
-                self.encode_struct(
-                    &mut out,
-                    &info,
-                    fields,
-                    &field_tys,
-                    "__serde_value",
-                    ty,
-                    false,
-                    span,
-                );
+                let value = self.local("__serde_value", ty, span);
+                self.encode_struct(&mut out, &info, fields, &field_tys, &value, false, span);
             }
             HirAdtKind::Enum(variants) => {
                 let variant_tys = self.variant_fields_of(def, ty)?;
@@ -717,7 +709,7 @@ impl Gen<'_> {
     }
 
     /// A struct as an object of its written fields, in declaration order (by
-    /// key when the walk renders sorted). `value` names the local holding it.
+    /// key when the walk renders sorted). `value` is the place holding it.
     /// With `members_only` the members follow one already written and no
     /// braces are written, as a tagged variant spells a struct payload.
     #[allow(clippy::too_many_arguments, reason = "one struct's parts, spelled out")]
@@ -727,8 +719,7 @@ impl Gen<'_> {
         info: &AdtInfo,
         fields: &[Ident],
         field_tys: &[Ty],
-        value: &str,
-        ty: Ty,
+        value: &HirExpr,
         members_only: bool,
         span: Span,
     ) {
@@ -751,8 +742,8 @@ impl Gen<'_> {
         let members = written
             .into_iter()
             .map(|(index, key)| {
-                let holder = self.local(value, ty, span);
-                let read = self.field(holder, &fields[index].name, field_tys[index], span);
+                let name = &fields[index].name;
+                let read = self.field(value.clone(), name, field_tys[index], span);
                 (key, read, field_tys[index])
             })
             .collect();
@@ -947,9 +938,8 @@ impl Gen<'_> {
                     && let Some(info) = self.adts.get(&def).cloned()
                     && let Some(field_tys) = self.struct_fields_of(def, adt_ty)
                 {
-                    self.encode_struct(
-                        arm, &info, &fields, &field_tys, &binds[0], adt_ty, true, span,
-                    );
+                    let value = self.local(&binds[0], adt_ty, span);
+                    self.encode_struct(arm, &info, &fields, &field_tys, &value, true, span);
                 }
                 arm.raw("}");
             }
@@ -1062,6 +1052,10 @@ impl Gen<'_> {
             Kind::Str => out.value("wr_str", value),
             Kind::Json => out.value("wr_json", value),
             Kind::Adt(def, adt_ty) => {
+                if is_plain_place(&value) && self.is_flat_struct(def, adt_ty) {
+                    self.encode_flat_struct(out, def, adt_ty, &value, span);
+                    return;
+                }
                 let encoder = if self.rendering {
                     self.renderer(def, adt_ty)
                 } else {
@@ -1103,6 +1097,57 @@ impl Gen<'_> {
                 );
                 out.stmt(self.expr_stmt(matched, span));
             }
+        }
+    }
+
+    /// Whether `def` is a small struct of numbers, bools, and strings, which
+    /// is written as part of the row it lies in rather than by a walk of its
+    /// own.
+    fn is_flat_struct(&mut self, def: DefId, ty: Ty) -> bool {
+        const MOST_FIELDS: usize = 8;
+        let is_struct = self
+            .adts
+            .get(&def)
+            .is_some_and(|info| matches!(info.adt.kind, HirAdtKind::Struct(_)));
+        is_struct
+            && self.struct_fields_of(def, ty).is_some_and(|tys| {
+                tys.len() <= MOST_FIELDS && tys.into_iter().all(|ty| self.is_row_scalar(ty))
+            })
+    }
+
+    /// Whether a value of type `ty` is one word a row writes.
+    fn is_row_scalar(&mut self, ty: Ty) -> bool {
+        matches!(
+            self.kind(ty),
+            Some(
+                Kind::I64
+                    | Kind::Narrow(..)
+                    | Kind::Unsigned(..)
+                    | Kind::F64
+                    | Kind::F32
+                    | Kind::Bool
+                    | Kind::Str
+            )
+        )
+    }
+
+    /// Writes the struct at the place `value` as its encoder would.
+    fn encode_flat_struct(
+        &mut self,
+        out: &mut Emit,
+        def: DefId,
+        ty: Ty,
+        value: &HirExpr,
+        span: Span,
+    ) {
+        let Some(info) = self.adts.get(&def).cloned() else {
+            return;
+        };
+        let Some(field_tys) = self.struct_fields_of(def, ty) else {
+            return;
+        };
+        if let HirAdtKind::Struct(fields) = &info.adt.kind {
+            self.encode_struct(out, &info, fields, &field_tys, value, false, span);
         }
     }
 
@@ -1151,6 +1196,13 @@ impl Gen<'_> {
     fn encode_seq(&mut self, out: &mut Emit, value: HirExpr, ty: Ty, elem: Ty, span: Span) {
         let i64_ty = self.tcx.int_ty(IntTy::I64);
         let unit = self.tcx.unit();
+        if is_plain_place(&value)
+            && matches!(self.tcx.kind_of(ty), TyKind::Vec(_))
+            && matches!(self.tcx.kind_of(elem), TyKind::String)
+        {
+            out.value(LIST_OF_STRINGS, value);
+            return;
+        }
         let seq = self.hold(out, "seq", ty, value, span);
         let count = self.fresh("n");
         let receiver = seq.clone();
@@ -2681,46 +2733,187 @@ impl Gen<'_> {
         }
     }
 
-    /// The statements an [`Emit`] gathered, each run of raw text written by
-    /// one `wr_raw` step that is handed the text's byte length. Text followed
-    /// by a value that has a joined step (`,"x":` then a number) is written
-    /// by that one step, so a member costs one call.
+    /// The statements an [`Emit`] gathered. Text and values that follow each
+    /// other are written by one row step, handed a plan of them and the
+    /// values; text or a value on its own keeps its own step.
     fn finish(&mut self, emit: Emit, span: Span) -> Vec<HirStmt> {
-        let i64_ty = self.tcx.int_ty(IntTy::I64);
-        let unit = self.tcx.unit();
         let mut stmts = Vec::with_capacity(emit.pieces.len());
-        let mut pieces = emit.pieces.into_iter().peekable();
-        while let Some(piece) = pieces.next() {
+        let mut row = Row::default();
+        for piece in emit.pieces {
             match piece {
-                Piece::Stmt(stmt) => stmts.push(*stmt),
-                Piece::Value(name, value) => {
-                    let w = self.local(WRITER, i64_ty, span);
-                    let call = self.step(name, vec![w, *value], unit, span);
-                    stmts.push(self.expr_stmt(call, span));
+                Piece::Stmt(stmt) => {
+                    self.finish_row(&mut stmts, &mut row, span);
+                    stmts.push(*stmt);
                 }
-                Piece::Raw(text) => {
-                    let w = self.local(WRITER, i64_ty, span);
-                    let len = i64::try_from(text.len()).unwrap_or(i64::MAX);
-                    let len = self.int_lit(len, i64_ty, span);
-                    let text = self.string_lit(&text, span);
-                    let joined = match pieces.peek() {
-                        Some(Piece::Value(name, _)) => joined_step(name),
-                        _ => None,
-                    };
-                    let call = match (joined, pieces.peek().is_some()) {
-                        (Some(step), true) => {
-                            let Some(Piece::Value(_, value)) = pieces.next() else {
-                                unreachable!("peeked a value piece");
-                            };
-                            self.step(step, vec![w, text, len, *value], unit, span)
+                Piece::Value(name, value) => match row_kind(name) {
+                    Some(kind) => {
+                        if row.values.len() == ROW_ARITIES[ROW_ARITIES.len() - 1] {
+                            self.finish_row(&mut stmts, &mut row, span);
                         }
-                        _ => self.step("wr_raw", vec![w, text, len], unit, span),
-                    };
-                    stmts.push(self.expr_stmt(call, span));
-                }
+                        row.value(kind, name, *value);
+                    }
+                    None => {
+                        self.finish_joined(&mut stmts, &mut row, name, *value, span);
+                    }
+                },
+                Piece::Raw(text) => row.text(&text),
             }
         }
+        self.finish_row(&mut stmts, &mut row, span);
         stmts
+    }
+
+    /// Writes `row`, then `value` by the step `name`, which a row does not
+    /// write. Text right before the value goes in the same step where the
+    /// value has a joined one.
+    fn finish_joined(
+        &mut self,
+        stmts: &mut Vec<HirStmt>,
+        row: &mut Row,
+        name: &'static str,
+        value: HirExpr,
+        span: Span,
+    ) {
+        let unit = self.tcx.unit();
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let text = joined_step(name).and_then(|step| {
+            let text = std::mem::take(&mut row.pending);
+            (!text.is_empty()).then_some((step, text))
+        });
+        self.finish_row(stmts, row, span);
+        let w = self.local(WRITER, i64_ty, span);
+        let call = match text {
+            Some((step, text)) => {
+                let (text, len) = self.sized_text(&text, span);
+                self.step(step, vec![w, text, len, value], unit, span)
+            }
+            None => self.step(name, vec![w, value], unit, span),
+        };
+        stmts.push(self.expr_stmt(call, span));
+    }
+
+    /// A string literal and its byte length.
+    fn sized_text(&mut self, text: &str, span: Span) -> (HirExpr, HirExpr) {
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let len = i64::try_from(text.len()).unwrap_or(i64::MAX);
+        (self.string_lit(text, span), self.int_lit(len, i64_ty, span))
+    }
+
+    /// Writes what `row` gathered and empties it.
+    fn finish_row(&mut self, stmts: &mut Vec<HirStmt>, row: &mut Row, span: Span) {
+        let mut row = std::mem::take(row);
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let unit = self.tcx.unit();
+        let w = self.local(WRITER, i64_ty, span);
+        let call = if row.values.is_empty() {
+            if row.pending.is_empty() {
+                return;
+            }
+            let (text, len) = self.sized_text(&row.pending, span);
+            self.step("wr_raw", vec![w, text, len], unit, span)
+        } else if let ([(step, _)], true, true) = (
+            row.values.as_slice(),
+            row.plan.as_bytes().get(1) == Some(&1),
+            row.pending.is_empty(),
+        ) && *step != LIST_OF_STRINGS
+        {
+            // One value with no text around it.
+            let step = *step;
+            let value = row.values.remove(0).1;
+            self.step(step, vec![w, value], unit, span)
+        } else {
+            row.close();
+            let len = i64::try_from(row.plan.len()).unwrap_or(i64::MAX);
+            row.plan
+                .extend(std::iter::repeat_n(' ', gossamer_abi::row::PADDING));
+            let plan = self.string_lit(&row.plan, span);
+            let len = self.int_lit(len, i64_ty, span);
+            let arity = ROW_ARITIES
+                .into_iter()
+                .find(|arity| *arity >= row.values.len())
+                .unwrap_or(row.values.len());
+            let mut args = vec![w, plan, len];
+            args.extend(row.values.into_iter().map(|(_, value)| value));
+            while args.len() < arity + 3 {
+                args.push(self.int_lit(0, i64_ty, span));
+            }
+            self.step(&format!("wr_row{arity}"), args, unit, span)
+        };
+        stmts.push(self.expr_stmt(call, span));
+    }
+}
+
+/// How many values each row step takes.
+const ROW_ARITIES: [usize; 3] = [4, 8, 12];
+
+/// The name a `Vec<String>` value goes under in an [`Emit`]. Only a row
+/// writes one.
+const LIST_OF_STRINGS: &str = "wr_strs";
+
+/// The kind a row plan gives a value the step `name` writes, for the values a
+/// row takes.
+fn row_kind(name: &str) -> Option<u8> {
+    use gossamer_abi::row;
+    Some(match name {
+        "wr_i64" => row::I64,
+        "wr_u64" => row::U64,
+        "wr_bool" => row::BOOL,
+        "wr_str" => row::STR,
+        "wr_f64_tree" => row::F64_TREE,
+        "wr_f32_tree" => row::F32_TREE,
+        LIST_OF_STRINGS => row::STRS,
+        _ => return None,
+    })
+}
+
+/// Text and values that follow each other, as one row step writes them (see
+/// [`gossamer_abi::row`]).
+#[derive(Default)]
+struct Row {
+    /// The pieces the values so far close.
+    plan: String,
+    /// Text no value follows yet.
+    pending: String,
+    /// Each value with the step that writes it alone.
+    values: Vec<(&'static str, HirExpr)>,
+}
+
+impl Row {
+    fn text(&mut self, text: &str) {
+        self.pending.push_str(text);
+    }
+
+    /// Adds a value, and the text before it, to the plan.
+    fn value(&mut self, kind: u8, step: &'static str, value: HirExpr) {
+        self.piece(kind);
+        self.values.push((step, value));
+    }
+
+    /// Adds the text no value follows to the plan.
+    fn close(&mut self) {
+        if !self.pending.is_empty() {
+            self.piece(gossamer_abi::row::TEXT);
+        }
+    }
+
+    /// Adds a piece of `kind` holding the pending text, after pieces of text
+    /// alone for what one piece does not hold.
+    fn piece(&mut self, kind: u8) {
+        let pending = std::mem::take(&mut self.pending);
+        let mut rest = pending.as_str();
+        while rest.len() > gossamer_abi::row::MAX_TEXT {
+            let (head, tail) = rest.split_at(rest.floor_char_boundary(gossamer_abi::row::MAX_TEXT));
+            self.push(gossamer_abi::row::TEXT, head);
+            rest = tail;
+        }
+        self.push(kind, rest);
+    }
+
+    fn push(&mut self, kind: u8, text: &str) {
+        self.plan.push(char::from(kind));
+        self.plan
+            .push(char::from(u8::try_from(text.len() + 1).unwrap_or(1)));
+        self.plan.push_str(text);
     }
 }
 
@@ -2739,18 +2932,12 @@ enum Piece {
 }
 
 /// The step that writes raw text and then a value the step `name` writes, for
-/// the value kinds that have one.
+/// the value kinds that have one and no place in a row.
 fn joined_step(name: &str) -> Option<&'static str> {
     Some(match name {
-        "wr_i64" => "wr_raw_i64",
-        "wr_u64" => "wr_raw_u64",
         "wr_f64" => "wr_raw_f64",
-        "wr_f64_tree" => "wr_raw_f64_tree",
         "wr_f32" => "wr_raw_f32",
-        "wr_f32_tree" => "wr_raw_f32_tree",
-        "wr_bool" => "wr_raw_bool",
         "wr_char" => "wr_raw_char",
-        "wr_str" => "wr_raw_str",
         _ => return None,
     })
 }

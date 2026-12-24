@@ -151,10 +151,14 @@ impl Responses {
 
     /// Writes everything held through `write`, and holds nothing after,
     /// whether or not the write succeeds.
+    #[inline]
     pub(crate) fn write_with(
         &self,
         write: impl FnOnce(&[u8]) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
         // Taken out of the cell: the write can suspend this goroutine.
         // SAFETY: nothing else uses the responses during this statement (see
         // `Responses`).

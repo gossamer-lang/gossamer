@@ -569,6 +569,7 @@ pub(crate) fn counted_words(words: &[i64], meta: &'static [i64]) -> *mut u8 {
 ///
 /// # Safety
 /// As [`gos_rt_rc_alloc_copy`].
+#[inline]
 unsafe fn heap_blob_from(
     size: u64,
     meta: *const i64,
@@ -627,6 +628,7 @@ unsafe fn heap_blob_from(
 
 /// Takes a share of every child a copy blob's `meta` names, for words that
 /// were copied from storage keeping its own.
+#[inline]
 unsafe fn retain_blob_children(payload: *mut u8, meta: *const i64) {
     // SAFETY: this `unsafe fn`'s caller passes `payload` laid out as `meta` describes.
     unsafe {

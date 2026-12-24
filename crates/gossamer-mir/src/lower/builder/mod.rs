@@ -122,6 +122,9 @@ pub(crate) struct Builder<'a> {
     /// a materialised slot; reloading the place from that slot after the call
     /// is what carries the callee's write back.
     pub(crate) mut_receiver_reloads: HashMap<Local, Local>,
+    /// The statics lent by `&mut` to the call being lowered, whose values are
+    /// published once it returns.
+    pub(crate) lent_statics: Vec<crate::ir::StaticRef>,
     /// Arrays a call borrows mutably through a packed copy, keyed by the
     /// local the call is handed (the copy, or a window of it) and valued by
     /// the copy and the array's storage. An array keeps one word per element

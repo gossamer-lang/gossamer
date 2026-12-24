@@ -841,11 +841,16 @@ fn helper_reads_only(name: &str, index: usize) -> bool {
         && (matches!(
             name,
             "gos_rt_serde_wr_str" | "gos_rt_serde_wr_text" | "gos_rt_serde_wr_raw"
-        ) || name.starts_with("gos_rt_serde_wr_raw_"))
+        ) || name.starts_with("gos_rt_serde_wr_raw_")
+            || name.starts_with("gos_rt_serde_wr_row"))
     {
         return true;
     }
     if index == 3 && name == "gos_rt_serde_wr_raw_str" {
+        return true;
+    }
+    // A row step copies the text of the strings and lists its plan names.
+    if index >= 3 && name.starts_with("gos_rt_serde_wr_row") {
         return true;
     }
     match index {

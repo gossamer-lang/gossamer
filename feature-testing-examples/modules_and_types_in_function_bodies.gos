@@ -1,0 +1,24 @@
+// Modules and rendered types declared inside a function body.
+
+use std::strings
+
+fn f() -> i64 {
+    mod q {
+        use std::math
+        pub struct Z { pub v: i64 }
+        pub fn z() -> i64 { fn u() -> i64 { 3 } mod r { use std::math; pub fn t() -> i64 { math::sqrt(49.0) as% i64 } }(math::sqrt(9.0) as% i64) * 10 + u() + r::t() }
+        pub fn mk() -> Z { Z { v: super::outer() } }
+    }
+    let m = q::mk()
+    println(f"{m} {m:?}")
+    struct Un
+    struct Tu(i64, String)
+    #[derive(Debug)]
+    struct Ge<T> { t: T }
+    #[derive(Debug)]
+    enum En<T> { Va(T), No { w: i64 } }
+    println(f"{Un} {Tu(1, "a")} {Ge { t: 4 }} {#[En::Va(3), En::No { w: 1 }]} {Some(Tu(1, "a")):?} {({"a": Tu(2, "b")})}")
+    q::z() + m.v
+}
+fn outer() -> i64 { 1000 }
+fn main() { println(f()) }

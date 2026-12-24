@@ -2135,6 +2135,7 @@ unsafe fn map_get_str_opt_bytes(map: &GosMap, key_bytes: &[u8]) -> i128 {
 ///
 /// # Safety
 /// `map` is a live map.
+#[inline]
 pub(crate) unsafe fn map_get_str_value(map: &GosMap, key_bytes: &[u8]) -> Option<i64> {
     let storage = map.storage.read();
     let payload: Option<i64> = match &*storage {
@@ -4546,22 +4547,14 @@ pub unsafe extern "C" fn gos_rt_vec_free(v: *mut GosVec) {
             return;
         };
         if crate::c_abi::vec::rc_trace_enabled() {
-            eprintln!("VFREE   v={v:p} old_rc={old_rc}");
+            crate::c_abi::vec::trace_count("VFREE  ", v, Some(old_rc));
         }
         // A count that was already zero means this reference was handed back
         // twice. Reclaiming again would return the block to the allocator a
-        // second time, so the release stops here; `GOS_RC_DEBUG` names the
-        // site so the ownership lowering that produced it can be found.
+        // second time, so the release stops here.
         if old_rc == 0 {
-            // A header `GOS_RC_CHECK` kept after its last release reads zero.
             // SAFETY: as above.
-            crate::c_abi::vec::check_vec_live(unsafe { &*v }, "released");
-            if std::env::var_os("GOS_RC_DEBUG").is_some() {
-                eprintln!(
-                    "gos_rt_vec_free: released a Vec whose count was already zero ({v:p})\n{}",
-                    std::backtrace::Backtrace::force_capture()
-                );
-            }
+            report_released_twice(unsafe { &*v });
             return;
         }
         if old_rc > 1 {
@@ -4573,6 +4566,24 @@ pub unsafe extern "C" fn gos_rt_vec_free(v: *mut GosVec) {
     });
 }
 
+/// Reports a release of `v` its count no longer covers, where `GOS_RC_CHECK`
+/// or `GOS_RC_DEBUG` asks for it. The latter names the site, so the ownership
+/// lowering that produced the release can be found.
+// Out of line so that a release, which almost never comes here, keeps no
+// stack space for it.
+#[cold]
+#[inline(never)]
+fn report_released_twice(v: &GosVec) {
+    // A header `GOS_RC_CHECK` kept after its last release reads zero.
+    crate::c_abi::vec::check_vec_live(v, "released");
+    if std::env::var_os("GOS_RC_DEBUG").is_some() {
+        eprintln!(
+            "gos_rt_vec_free: released a Vec whose count was already zero ({v:p})\n{}",
+            std::backtrace::Backtrace::force_capture()
+        );
+    }
+}
+
 /// Frees `v`, a vector whose last share was just released: its elements,
 /// buffer, side record, and header. Kept out of [`gos_rt_vec_free`] so a
 /// release that leaves holders pays only for the count.
@@ -4582,6 +4593,22 @@ pub unsafe extern "C" fn gos_rt_vec_free(v: *mut GosVec) {
 /// `v` is a live, non-region vector header that no one else holds.
 #[inline(never)]
 unsafe fn reclaim_vec(v: *mut GosVec) {
+    // SAFETY: `v` is live and this was its last share (contract).
+    if unsafe { crate::c_abi::vec::free_shared_copy(v) } {
+        return;
+    }
+    // SAFETY: as above.
+    unsafe { reclaim_vec_and_buffer(v) };
+}
+
+/// Frees `v` with its elements and buffer, each only when no other header
+/// holds it.
+///
+/// # Safety
+///
+/// As [`reclaim_vec`].
+#[inline(never)]
+unsafe fn reclaim_vec_and_buffer(v: *mut GosVec) {
     crate::c_abi::ledger::vec_dec();
     // SAFETY: `v` is live (this `unsafe fn`'s contract).
     if crate::c_abi::vec::vec_is_str_view(unsafe { &*v }) {
@@ -4657,6 +4684,7 @@ unsafe fn reclaim_vec(v: *mut GosVec) {
 ///
 /// `boxed` describes a live buffer its caller holds and gives up here; the
 /// header itself is the caller's to free.
+#[inline]
 pub(crate) unsafe fn vec_release_buffer(boxed: &GosVec) {
     // Only a share raises a buffer's holder count, and it marks every header
     // holding the buffer, so an unmarked header is its buffer's one holder.

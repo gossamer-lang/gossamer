@@ -584,7 +584,7 @@ fn methods_impl(
     defined: &HashSet<String>,
     root: &str,
 ) -> String {
-    let mut out = format!("impl{generics} {self_ty} {where_clause} {{\n");
+    let mut out = format!("#[gos_synthesized]\nimpl{generics} {self_ty} {where_clause} {{\n");
     for (name, template) in METHODS {
         if defined.contains(*name) {
             continue;

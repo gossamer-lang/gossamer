@@ -15,8 +15,8 @@ use gossamer_types::{Ty, TyCtxt, TypeTable};
 
 use crate::ids::{HirId, HirIdGenerator};
 use crate::tree::{
-    HirBinaryOp, HirBlock, HirExpr, HirExprKind, HirItem, HirItemKind, HirLiteral, HirMatchArm,
-    HirParam, HirPat, HirPatKind, HirProgram, HirStmt, HirStmtKind, HirUnaryOp,
+    HirBinaryOp, HirBlock, HirExpr, HirExprKind, HirItem, HirLiteral, HirMatchArm, HirParam,
+    HirPat, HirPatKind, HirProgram, HirStmt, HirStmtKind, HirUnaryOp,
 };
 
 const HASH_SET_DEF_LOCAL: u32 = u32::MAX - 7;
@@ -39,7 +39,6 @@ pub fn lower_source_file(
         &mut Vec::new(),
         &mut module_fn_paths,
     );
-    collect_nested_item_paths(resolutions, source, &mut module_fn_paths);
     let mut module_impl_fns = std::collections::HashSet::new();
     collect_module_impl_fns(&source.items, &mut Vec::new(), &mut module_impl_fns);
     let mut module_type_names = std::collections::HashMap::new();
@@ -74,12 +73,11 @@ pub fn lower_source_file(
         alias_targets,
         current_module: Vec::new(),
         user_comparators: collect_user_comparators(&source.items),
-        promoted_items: Vec::new(),
+        closure_written: for_loop::closure_written_bindings(source, resolutions, table),
     };
     let mut items = Vec::new();
     let mut module_path: Vec<String> = Vec::new();
     lower_items(&mut lowerer, &source.items, &mut items, &mut module_path);
-    items.append(&mut lowerer.promoted_items);
     let mut program = HirProgram { items };
     // Fuse `iter::` range pipelines into loops before returning, so every
     // consumer (the bytecode VM, and the native path that lifts closures
@@ -95,6 +93,11 @@ pub fn lower_source_file(
     // The serde stubs' bodies are ordinary code the passes below treat like
     // any other.
     crate::serde::generate_serde_bodies(&mut program, &mut *lowerer.tcx, &mut lowerer.ids);
+    // Before the steps left as callbacks take copies of what they write.
+    crate::fold_loops::unroll_aggregate_folds(&mut program, &mut *lowerer.tcx, &mut lowerer.ids);
+    // Before the combinators below are spliced into the code around them,
+    // while a callback is still the argument of the call that lends to it.
+    crate::callback_params::own_written_params(&mut program, &mut *lowerer.tcx, &mut lowerer.ids);
     crate::carrier::desugar_carrier_combinators(&mut program, &mut *lowerer.tcx, &mut lowerer.ids);
     // Before the drop types, whose fields a path below a `Frozen` value
     // does not reach into.
@@ -110,6 +113,8 @@ pub fn lower_source_file(
     // After the serde bodies, so the fields their walks read count as read.
     crate::dir_listing::drop_unread_dir_metadata(&mut program, lowerer.tcx);
     crate::par::desugar_parallel_adapters(&mut program, &mut *lowerer.tcx, &mut lowerer.ids);
+    // Before fusing, which walks a pipeline's source where it lies.
+    crate::lent_places::settle_lent_places(&mut program, lowerer.tcx, &mut lowerer.ids);
     crate::fuse::fuse_iter_pipelines(&mut program, &mut *lowerer.tcx, &mut lowerer.ids);
     // Before cleanup points and capture cells, so the bindings it reads a
     // marked call's arguments into are released like any other, and a binding
@@ -172,47 +177,6 @@ fn collect_user_comparators(items: &[AstItem]) -> std::collections::HashSet<Stri
         }
     }
     out
-}
-
-/// Gives every block-local function or struct a globally unique backend symbol.
-///
-/// Nested functions are ordinary non-capturing items, not closures. HIR keeps
-/// the item statement for lexical structure while also promoting a renamed
-/// copy into the program item list so the VM and native backends compile it
-/// like any other function. References are rewritten by `DefId`, preserving
-/// block scope even when separate blocks reuse the same source name.
-fn collect_nested_item_paths(
-    resolutions: &Resolutions,
-    source: &SourceFile,
-    out: &mut std::collections::HashMap<gossamer_resolve::DefId, Vec<Ident>>,
-) {
-    struct Collector<'a> {
-        resolutions: &'a Resolutions,
-        out: &'a mut std::collections::HashMap<gossamer_resolve::DefId, Vec<Ident>>,
-    }
-
-    impl gossamer_ast::Visitor for Collector<'_> {
-        fn visit_stmt(&mut self, stmt: &AstStmt) {
-            if let AstStmtKind::Item(item) = &stmt.kind
-                && let Some(def) = self.resolutions.definition_of(item.id)
-            {
-                let name = match &item.kind {
-                    AstItemKind::Fn(decl) => Some(&decl.name.name),
-                    AstItemKind::Struct(decl) => Some(&decl.name.name),
-                    _ => None,
-                };
-                if let Some(name) = name {
-                    self.out.insert(
-                        def,
-                        vec![Ident::new(format!("__gos_nested_{}_{}", def.local, name))],
-                    );
-                }
-            }
-            gossamer_ast::visitor::walk_stmt(self, stmt);
-        }
-    }
-
-    gossamer_ast::Visitor::visit_source_file(&mut Collector { resolutions, out }, source);
 }
 
 /// Flattens items in source order, descending into inline modules so
@@ -878,6 +842,8 @@ struct Lowerer<'a> {
     table: &'a TypeTable,
     tcx: &'a mut TyCtxt,
     ids: HirIdGenerator,
+    /// Bindings some closure captures and writes.
+    closure_written: std::collections::HashSet<NodeId>,
     /// Running depth of recursive entries into `lower_expr` /
     /// `lower_pat`. Reaching the cap returns a placeholder node so
     /// the rest of lowering can continue with a self-consistent tree.
@@ -947,7 +913,6 @@ struct Lowerer<'a> {
     /// whose source supplies its own `cmp`. An ordering call on such an
     /// element names one of these rather than the structural order.
     user_comparators: std::collections::HashSet<String>,
-    promoted_items: Vec<HirItem>,
 }
 
 impl Lowerer<'_> {
@@ -2604,7 +2569,13 @@ impl Lowerer<'_> {
             return kind;
         }
         let chosen = self.table.operator_method(place.id).map(str::to_string);
-        let lowered_place = self.lower_expr(place);
+        let mut lowered_place = self.lower_expr(place);
+        if matches!(op, AssignOp::Assign) {
+            match self.assign_window(lowered_place, value, outer.span) {
+                Ok(assigned) => return assigned,
+                Err(place) => lowered_place = place,
+            }
+        }
         if self.writes_through_window(&lowered_place) {
             let mut stmts = Vec::new();
             let place = self.flatten_window_place(lowered_place, &mut stmts);
@@ -3524,20 +3495,6 @@ impl Lowerer<'_> {
             }
             AstStmtKind::Item(item) => {
                 if let Some(lowered) = self.lower_item(item, &[]) {
-                    if matches!(lowered.kind, HirItemKind::Fn(_) | HirItemKind::Adt(_))
-                        && let Some(def) = lowered.def
-                        && let Some(path) = self.module_fn_paths.get(&def)
-                    {
-                        let mut promoted = lowered.clone();
-                        let promoted_name =
-                            path.last().cloned().expect("nested item path is non-empty");
-                        match &mut promoted.kind {
-                            HirItemKind::Fn(decl) => decl.name = promoted_name,
-                            HirItemKind::Adt(decl) => decl.name = promoted_name,
-                            _ => unreachable!("only functions and ADTs are promoted"),
-                        }
-                        self.promoted_items.push(promoted);
-                    }
                     HirStmtKind::Item(Box::new(lowered))
                 } else {
                     HirStmtKind::Expr {

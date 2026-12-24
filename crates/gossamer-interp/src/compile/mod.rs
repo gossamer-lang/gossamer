@@ -374,26 +374,77 @@ pub(crate) fn static_ty_is_scalar(tcx: &gossamer_types::TyCtxt, ty: gossamer_typ
     )
 }
 
-/// Bare names of every `static` item that backs onto a shared
+/// Every `static` item that backs onto a shared
 /// [`crate::vm::Global::MutStatic`] cell: every `static mut`, and every immutable
 /// static whose type is not a scalar. The bytecode compiler consults
 /// this set to lower an assignment whose place is rooted at such a
 /// static into an [`Op::StoreStatic`] against the shared cell, rather
 /// than treating the path as a local - the generated
 /// `__gos_static_init` body is the one writer an immutable static has.
-/// Reads need no entry here for a mutable static: it is excluded from
-/// the const-inlining snapshot, so its path already lowers to a
-/// `LoadGlobal` that resolves the cell at runtime.
-pub(crate) type MutStatics = std::collections::HashSet<String>;
+#[derive(Default)]
+pub(crate) struct MutStatics {
+    by_def: std::collections::HashMap<gossamer_resolve::DefId, SharedStatic>,
+    /// The bare names, `true` for a `static mut`, for a path that carries no
+    /// definition.
+    by_name: std::collections::HashMap<String, bool>,
+}
 
-/// Collects the [`MutStatics`] set: the name of every static that backs
-/// onto a shared cell.
-pub fn collect_mut_statics(
+struct SharedStatic {
+    global: String,
+    mutable: bool,
+}
+
+impl MutStatics {
+    /// The global a path reads and writes its static through, and whether the
+    /// static is declared `static mut`. `None` for a path to anything else; a
+    /// caller rules out a local of the same name first.
+    pub(crate) fn resolve(
+        &self,
+        segments: &[Ident],
+        def: Option<gossamer_resolve::DefId>,
+    ) -> Option<(String, bool)> {
+        if let Some(def) = def {
+            let cell = self.by_def.get(&def)?;
+            return Some((cell.global.clone(), cell.mutable));
+        }
+        let segments = strip_module_relative(segments);
+        let mutable = *self.by_name.get(segments.last()?.name.as_str())?;
+        let joined = segments
+            .iter()
+            .map(|segment| segment.name.as_str())
+            .collect::<Vec<_>>()
+            .join("::");
+        Some((joined, mutable))
+    }
+
+    /// Whether the static `def` names is backed by a shared cell, and the
+    /// global that holds it.
+    pub(crate) fn global_of(&self, def: gossamer_resolve::DefId) -> Option<&str> {
+        self.by_def.get(&def).map(|cell| cell.global.as_str())
+    }
+}
+
+/// The global one static item owns. Statics of the same name in different
+/// modules each have a cell, and `crate::` is stripped from every path a
+/// program writes, so no other registration can take this name.
+pub(crate) fn static_global_name(module_path: &[String], name: &str) -> String {
+    let mut path = String::from("crate::");
+    for module in module_path {
+        path.push_str(module);
+        path.push_str("::");
+    }
+    path.push_str(name);
+    path
+}
+
+/// Collects the [`MutStatics`] set: every static that backs onto a shared
+/// cell.
+pub(crate) fn collect_mut_statics(
     program: &gossamer_hir::HirProgram,
     tcx: &gossamer_types::TyCtxt,
 ) -> MutStatics {
     use gossamer_types::TyKind;
-    let mut out = MutStatics::new();
+    let mut out = MutStatics::default();
     for item in &program.items {
         if let gossamer_hir::HirItemKind::Static(decl) = &item.kind
             && (decl.mutable
@@ -402,7 +453,16 @@ pub fn collect_mut_statics(
                     TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
                 ))
         {
-            out.insert(decl.name.name.clone());
+            out.by_name.insert(decl.name.name.clone(), decl.mutable);
+            if let Some(def) = item.def {
+                out.by_def.insert(
+                    def,
+                    SharedStatic {
+                        global: static_global_name(&item.module_path, &decl.name.name),
+                        mutable: decl.mutable,
+                    },
+                );
+            }
         }
     }
     out
@@ -720,6 +780,7 @@ fn compile_fn_body(
     let (captured_locals, mutated_locals) =
         consume::closure_captured_locals(&decl.params, &body.block, method_muts);
     builder.capture_cell_names = capture_cell_names(tcx, &captured_locals, &mutated_locals);
+    builder.walked = walked::WalkedPlaces::in_block(tcx, &body.block, &mutated_locals, mut_statics);
     let mut pending_cells: Vec<(String, Reg, gossamer_types::Ty)> = Vec::new();
     let mut cell_param_regs: Vec<(&HirPat, Reg)> = Vec::new();
     for (idx, param) in decl.params.iter().enumerate() {
@@ -964,6 +1025,8 @@ pub(crate) struct FnBuilder<'tcx> {
     /// the body reads them from an enclosing binding and their type is
     /// one the compiled tiers share by pointer.
     pub(crate) capture_cell_names: std::collections::HashSet<String>,
+    /// The iterators of this body that see the writes to what they walk.
+    pub(crate) walked: walked::WalkedPlaces,
     /// Names a closure body reads from its enclosing scope: each one is the
     /// enclosing binding itself, so a body answering one whole hands that
     /// binding's storage out.
@@ -1224,6 +1287,7 @@ mod reg_scope;
 mod stmt;
 mod type_helpers;
 mod unwind;
+pub(crate) mod walked;
 
 pub(crate) use inline::detect_inlinable_fn;
 

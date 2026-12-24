@@ -158,17 +158,17 @@ unsafe fn string_bytes<'a>(text: *const c_char) -> &'a [u8] {
 /// How each writer step spells its value, shared by the step alone and by
 /// the step that writes a literal first.
 mod put {
-    use super::super::json_escape::{append, append_i64, append_u64};
+    use super::super::json_escape::{append, append_i64, append_quoted, append_u64};
     use super::SerdeWriter;
 
     #[inline]
-    pub(super) fn i64(writer: &mut SerdeWriter, value: i64) {
-        append_i64(&mut writer.bytes, value);
+    pub(super) fn i64(writer: &mut SerdeWriter, key: &[u8], value: i64) {
+        append_i64(&mut writer.bytes, key, value);
     }
 
     #[inline]
-    pub(super) fn u64(writer: &mut SerdeWriter, value: u64) {
-        append_u64(&mut writer.bytes, value);
+    pub(super) fn u64(writer: &mut SerdeWriter, key: &[u8], value: u64) {
+        append_u64(&mut writer.bytes, key, value);
     }
 
     #[inline]
@@ -223,16 +223,12 @@ mod put {
             .unwrap_or('\u{FFFD}');
         let mut buf = [0u8; 4];
         let text = c.encode_utf8(&mut buf);
-        writer.bytes.push(b'"');
-        super::super::json_escape::json_escape_into(text.as_bytes(), &mut writer.bytes);
-        writer.bytes.push(b'"');
+        append_quoted(&mut writer.bytes, b"", text.as_bytes());
     }
 
     #[inline]
-    pub(super) fn str(writer: &mut SerdeWriter, bytes: &[u8]) {
-        writer.bytes.push(b'"');
-        super::super::json_escape::json_escape_into(bytes, &mut writer.bytes);
-        writer.bytes.push(b'"');
+    pub(super) fn str(writer: &mut SerdeWriter, key: &[u8], bytes: &[u8]) {
+        append_quoted(&mut writer.bytes, key, bytes);
     }
 }
 
@@ -948,14 +944,16 @@ unsafe fn finish_json(w: i64, pretty: bool) -> i128 {
         let compact = String::from_utf8_lossy(written(&writer.bytes));
         return converted_result(Ok(gossamer_core::json::typed::indent_text(&compact)));
     }
-    // The walk writes UTF-8, so the buffer it wrote is the answer's own
-    // storage; text that is not UTF-8 is mended a copy at a time, as before.
-    if std::str::from_utf8(written(&writer.bytes)).is_err() {
-        let mended = String::from_utf8_lossy(written(&writer.bytes)).into_owned();
-        return converted_result(Ok(mended));
+    // The buffer the walk wrote is the answer's own storage. A `String` built
+    // from raw bytes may hold text that is not UTF-8, which is mended in a
+    // copy.
+    match super::string::text_from_prefixed(writer.bytes) {
+        Ok(text) => super::result::gos_rt_result_new(0, text as i64),
+        Err(bytes) => {
+            let mended = String::from_utf8_lossy(written(&bytes)).into_owned();
+            converted_result(Ok(mended))
+        }
     }
-    let text = super::string::string_from_prefixed(writer.bytes);
-    super::result::gos_rt_result_new(0, text as i64)
 }
 
 /// Appends the first `len` bytes of `text` as they are: punctuation and the
@@ -980,16 +978,33 @@ pub unsafe extern "C" fn gos_rt_serde_wr_raw(w: i64, text: *const c_char, len: i
 /// bytes.
 #[inline]
 unsafe fn raw_then(w: i64, text: *const c_char, len: i64, put: impl FnOnce(&mut SerdeWriter)) {
+    // SAFETY: this function's contract is the one the callee states.
+    unsafe {
+        raw_with(w, text, len, |writer, key| {
+            super::json_escape::append(&mut writer.bytes, key);
+            put(writer);
+        });
+    }
+}
+
+/// [`raw_then`] for a value whose own step writes the literal it is handed
+/// before it, reserving once for both.
+///
+/// # Safety
+///
+/// As for [`raw_then`].
+#[inline]
+unsafe fn raw_with(
+    w: i64,
+    text: *const c_char,
+    len: i64,
+    put: impl FnOnce(&mut SerdeWriter, &[u8]),
+) {
     ffi_entry!({
         // SAFETY: `text` and `len` name the literal (this function's contract).
         let key = unsafe { literal(text, len) };
         // SAFETY: `w` is a writer handle (this function's contract).
-        unsafe {
-            with_writer_state(w, |writer| {
-                super::json_escape::append(&mut writer.bytes, key);
-                put(writer);
-            });
-        }
+        unsafe { with_writer_state(w, |writer| put(writer, key)) };
     });
 }
 
@@ -1006,7 +1021,7 @@ pub unsafe extern "C" fn gos_rt_serde_wr_raw_i64(
     value: i64,
 ) {
     // SAFETY: the caller holds both steps' contracts.
-    unsafe { raw_then(w, text, len, |writer| put::i64(writer, value)) };
+    unsafe { raw_with(w, text, len, |writer, key| put::i64(writer, key, value)) };
 }
 
 /// [`gos_rt_serde_wr_raw`] then [`gos_rt_serde_wr_u64`] in one call.
@@ -1022,7 +1037,7 @@ pub unsafe extern "C" fn gos_rt_serde_wr_raw_u64(
     value: u64,
 ) {
     // SAFETY: the caller holds both steps' contracts.
-    unsafe { raw_then(w, text, len, |writer| put::u64(writer, value)) };
+    unsafe { raw_with(w, text, len, |writer, key| put::u64(writer, key, value)) };
 }
 
 /// [`gos_rt_serde_wr_raw`] then [`gos_rt_serde_wr_f64`] in one call.
@@ -1136,7 +1151,192 @@ pub unsafe extern "C" fn gos_rt_serde_wr_raw_str(
     // SAFETY: `value` is this shim's String argument, null or live.
     let bytes = unsafe { string_bytes(value) };
     // SAFETY: the caller holds both steps' contracts.
-    unsafe { raw_then(w, text, len, |writer| put::str(writer, bytes)) };
+    unsafe { raw_with(w, text, len, |writer, key| put::str(writer, key, bytes)) };
+}
+
+/// The most bytes a row's value writes without making room for itself: a
+/// number with its sign, or a list's brackets.
+const ROW_VALUE_BYTES: usize = 24;
+
+/// Writes the members a row plan names, their values in `values`.
+///
+/// A plan is a sequence of pieces, each a kind byte, a byte one more than the
+/// length of the text that follows, and that text: the literal written before
+/// the value. The kinds are the `gossamer_abi::row` constants. The value of a
+/// piece is the next word of `values`, which `row::TEXT` does not take.
+///
+/// # Safety
+///
+/// `plan` is the compiler's: whole pieces, followed in the same literal by
+/// [`Cursor::BLOCK`](super::json_escape::Cursor::BLOCK) bytes more. Each word of `values` holds what its piece's
+/// kind says, a pointer being null or live for the call.
+#[inline]
+unsafe fn write_row(writer: &mut SerdeWriter, plan: &[u8], values: &[i64]) {
+    use super::json_escape::Cursor;
+    use gossamer_abi::row;
+
+    let mut non_finite = None;
+    let mut cursor = Cursor::new(
+        &mut writer.bytes,
+        plan.len() + values.len() * ROW_VALUE_BYTES,
+    );
+    let mut value = values.as_ptr();
+    let mut piece = plan.as_ptr();
+    let end = plan.as_ptr_range().end;
+    while piece < end {
+        // SAFETY: the plan is whole pieces, a block past each piece's text is
+        // in the same literal, and a value piece has its word (this
+        // function's contract).
+        let (kind, word) = unsafe {
+            let kind = piece.read();
+            let length = usize::from(piece.add(1).read()) - 1;
+            cursor.key(piece.add(2), length);
+            piece = piece.add(2 + length);
+            if kind == row::TEXT {
+                continue;
+            }
+            let word = value.read();
+            value = value.add(1);
+            (kind, word)
+        };
+        match kind {
+            row::I64 => cursor.i64(word),
+            row::STR => {
+                let body = std::ptr::with_exposed_provenance(word as usize);
+                // SAFETY: the word is a `String` body, null or live (this
+                // function's contract).
+                cursor.quoted(unsafe { string_bytes(body) });
+            }
+            row::BOOL => cursor.bool(word & 0xff != 0),
+            row::U64 => cursor.u64(word.cast_unsigned()),
+            row::STRS => {
+                cursor.byte(b'[');
+                // SAFETY: the word is a `Vec<String>`, null or live (this
+                // function's contract).
+                let list = unsafe {
+                    super::vec::StrVecView::of(std::ptr::with_exposed_provenance(word as usize))
+                };
+                for (i, text) in list.iter().flat_map(|list| list.iter()).enumerate() {
+                    if i > 0 {
+                        cursor.separator();
+                    }
+                    cursor.quoted(text);
+                }
+                cursor.byte(b']');
+            }
+            row::F64_TREE | row::F32_TREE => {
+                let mut value = f64::from_bits(word.cast_unsigned());
+                if kind == row::F32_TREE {
+                    value = crate::builtins::f32_as_decimal_double(value);
+                }
+                if !value.is_finite() {
+                    non_finite = non_finite.or(Some(value));
+                }
+                cursor.with_buffer(|out| crate::builtins::write_json_tree_float(out, value));
+            }
+            other => unreachable!("row plan kind {other}"),
+        }
+    }
+    drop(cursor);
+    if let Some(value) = non_finite {
+        writer.note_float(value);
+    }
+}
+
+/// Runs [`write_row`] on the writer `w` names, for the plan of `len` bytes at
+/// `plan`.
+///
+/// # Safety
+///
+/// `w` is a writer handle; `plan`, `len`, and `values` are as [`write_row`]
+/// takes them.
+#[inline]
+unsafe fn row_of(w: i64, plan: *const c_char, len: i64, values: &[i64]) {
+    ffi_entry!({
+        // SAFETY: `plan` and `len` name the plan (this function's contract).
+        let plan = unsafe { literal(plan, len) };
+        // SAFETY: `w` is a writer handle, and the plan and the values belong
+        // together (this function's contract).
+        unsafe { with_writer_state(w, |writer| write_row(writer, plan, values)) };
+    });
+}
+
+/// Appends the members a plan names, four values at most.
+///
+/// # Safety
+///
+/// `w` is a writer handle, and the plan and values are as `write_row` takes
+/// them; the words past the plan's own are not read.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_serde_wr_row4(
+    w: i64,
+    plan: *const c_char,
+    len: i64,
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+) {
+    // SAFETY: the caller's contract.
+    unsafe { row_of(w, plan, len, &[a, b, c, d]) };
+}
+
+/// [`gos_rt_serde_wr_row4`] for eight values at most.
+///
+/// # Safety
+///
+/// As for [`gos_rt_serde_wr_row4`].
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a row's values cross the C ABI one word each"
+)]
+pub unsafe extern "C" fn gos_rt_serde_wr_row8(
+    w: i64,
+    plan: *const c_char,
+    len: i64,
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    e: i64,
+    f: i64,
+    g: i64,
+    h: i64,
+) {
+    // SAFETY: the caller's contract.
+    unsafe { row_of(w, plan, len, &[a, b, c, d, e, f, g, h]) };
+}
+
+/// [`gos_rt_serde_wr_row4`] for twelve values at most.
+///
+/// # Safety
+///
+/// As for [`gos_rt_serde_wr_row4`].
+#[unsafe(no_mangle)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a row's values cross the C ABI one word each"
+)]
+pub unsafe extern "C" fn gos_rt_serde_wr_row12(
+    w: i64,
+    plan: *const c_char,
+    len: i64,
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    e: i64,
+    f: i64,
+    g: i64,
+    h: i64,
+    i: i64,
+    j: i64,
+    k: i64,
+    l: i64,
+) {
+    // SAFETY: the caller's contract.
+    unsafe { row_of(w, plan, len, &[a, b, c, d, e, f, g, h, i, j, k, l]) };
 }
 
 /// Appends a `String` the walk computed, as it is.
@@ -1305,7 +1505,7 @@ pub unsafe extern "C" fn gos_rt_serde_wr_sep(w: i64, index: i64) {
 pub unsafe extern "C" fn gos_rt_serde_wr_i64(w: i64, value: i64) {
     ffi_entry!({
         // SAFETY: `w` is this shim's writer handle.
-        unsafe { with_writer_state(w, |writer| put::i64(writer, value)) };
+        unsafe { with_writer_state(w, |writer| put::i64(writer, b"", value)) };
     });
 }
 
@@ -1338,7 +1538,7 @@ pub unsafe extern "C" fn gos_rt_serde_wr_u128(w: i64, low: i64, high: i64) {
 pub unsafe extern "C" fn gos_rt_serde_wr_u64(w: i64, value: u64) {
     ffi_entry!({
         // SAFETY: `w` is this shim's writer handle.
-        unsafe { with_writer_state(w, |writer| put::u64(writer, value)) };
+        unsafe { with_writer_state(w, |writer| put::u64(writer, b"", value)) };
     });
 }
 
@@ -1406,7 +1606,7 @@ pub unsafe extern "C" fn gos_rt_serde_wr_str(w: i64, text: *const c_char) {
         // SAFETY: `text` is this shim's String argument, null or live.
         let bytes = unsafe { string_bytes(text) };
         // SAFETY: `w` is this shim's writer handle.
-        unsafe { with_writer_state(w, |writer| put::str(writer, bytes)) };
+        unsafe { with_writer_state(w, |writer| put::str(writer, b"", bytes)) };
     });
 }
 
@@ -1452,5 +1652,70 @@ mod tests {
         let value = unsafe { with_reader_or_else(0, fallback, |_| panic!("missing reader")) };
         assert_eq!(value, "fallback");
         assert_eq!(calls.get(), 1);
+    }
+
+    /// A plan of `pieces`, followed by the padding its literal carries.
+    fn plan_of(pieces: &[(u8, &str)]) -> (Vec<u8>, usize) {
+        let mut plan = Vec::new();
+        for (kind, text) in pieces {
+            plan.push(*kind);
+            plan.push(u8::try_from(text.len() + 1).expect("a short text"));
+            plan.extend_from_slice(text.as_bytes());
+        }
+        let len = plan.len();
+        plan.resize(len + gossamer_abi::row::PADDING, b' ');
+        (plan, len)
+    }
+
+    #[test]
+    fn a_row_writes_each_kind_of_member_after_its_text() {
+        use gossamer_abi::row;
+        let (plan, len) = plan_of(&[
+            (row::I64, "{\"a\":"),
+            (row::U64, ",\"b\":"),
+            (row::BOOL, ",\"c\":"),
+            (row::STR, ",\"d\":"),
+            (row::STRS, ",\"e\":"),
+            (row::TEXT, "}"),
+        ]);
+        let text = crate::c_abi::alloc_cstring(b"q\"\n");
+        let mut writer = SerdeWriter::with_bytes(b"[".to_vec());
+        let values = [i64::MIN, -1, 1, text.expose_provenance() as i64, 0];
+        // SAFETY: the plan is whole pieces with its padding, and each word is
+        // of its piece's kind: a live string, and a null list.
+        unsafe { write_row(&mut writer, &plan[..len], &values) };
+        assert_eq!(
+            String::from_utf8(writer.bytes).expect("text"),
+            r#"[{"a":-9223372036854775808,"b":18446744073709551615,"c":true,"d":"q\"\n","e":[]}"#
+        );
+        // SAFETY: this test holds the string's one share.
+        unsafe { crate::c_abi::gos_rt_str_free(text) };
+    }
+
+    #[test]
+    fn a_long_text_in_a_row_leaves_room_for_the_pieces_after_it() {
+        use gossamer_abi::row;
+        let long_key = "k".repeat(row::MAX_TEXT);
+        let (plan, len) = plan_of(&[
+            (row::STR, ""),
+            (row::I64, &long_key),
+            (row::TEXT, &long_key),
+        ]);
+        for size in [0, 1, 31, 32, 33, 4096, 100_000] {
+            let body = "x".repeat(size);
+            let text = crate::c_abi::alloc_cstring(body.as_bytes());
+            let mut writer = SerdeWriter::with_bytes(Vec::new());
+            // SAFETY: as above: a live string and an integer.
+            unsafe {
+                write_row(
+                    &mut writer,
+                    &plan[..len],
+                    &[text.expose_provenance() as i64, 7],
+                );
+                crate::c_abi::gos_rt_str_free(text);
+            }
+            let want = format!("\"{body}\"{long_key}7{long_key}");
+            assert!(writer.bytes == want.as_bytes(), "{size}");
+        }
     }
 }

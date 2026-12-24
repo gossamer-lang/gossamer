@@ -49,6 +49,10 @@ pub fn with_query_value<T>(query: &str, name: &str, read: impl FnOnce(&str) -> T
     })
 }
 
+/// A bit for each byte with a meaning of its own in a query, all of which sort
+/// below 64.
+const SEPARATORS: u64 = (1 << b'&') | (1 << b'=') | (1 << b'+') | (1 << b'%');
+
 /// Calls `visit` with each decoded pair of `query`, in order, until it answers
 /// `Some`, and answers that.
 fn find_query_pair<T>(query: &str, mut visit: impl FnMut(&str, &str) -> Option<T>) -> Option<T> {
@@ -72,18 +76,21 @@ fn find_query_pair<T>(query: &str, mut visit: impl FnMut(&str, &str) -> Option<T
         }
     };
     for (at, byte) in query.bytes().enumerate() {
-        match byte {
-            b'&' => {
-                if let Some(found) = emit(start, at, equals, escaped) {
-                    return Some(found);
-                }
-                start = at + 1;
-                equals = None;
-                escaped = false;
+        // Most bytes are letters and digits, which one test passes over.
+        if byte > b'=' || (SEPARATORS >> byte) & 1 == 0 {
+            continue;
+        }
+        if byte == b'=' {
+            equals = equals.or(Some(at));
+        } else if byte == b'&' {
+            if let Some(found) = emit(start, at, equals, escaped) {
+                return Some(found);
             }
-            b'=' if equals.is_none() => equals = Some(at),
-            b'+' | b'%' => escaped = true,
-            _ => {}
+            start = at + 1;
+            equals = None;
+            escaped = false;
+        } else {
+            escaped = true;
         }
     }
     emit(start, query.len(), equals, escaped)

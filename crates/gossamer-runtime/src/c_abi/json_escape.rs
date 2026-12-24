@@ -95,78 +95,470 @@ fn first_json_special(bytes: &[u8]) -> usize {
 /// enclosing HTML `<script>` block or read as a JavaScript line break. Every
 /// other byte, UTF-8 included, is copied as it is.
 pub fn json_escape_into(text: &[u8], out: &mut Vec<u8>) {
-    json_escape_with(text, |bytes| append(out, bytes));
+    append_escaped(out, b"", b"", text);
+}
+
+/// Appends `key`, then `text` as a quoted JSON string, escaped as
+/// [`json_escape_into`] escapes it.
+#[inline]
+pub(crate) fn append_quoted(out: &mut Vec<u8>, key: &[u8], text: &[u8]) {
+    append_escaped(out, key, b"\"", text);
+    out.push(b'"');
+}
+
+/// Appends `key`, `open`, and `text` escaped.
+#[inline]
+fn append_escaped(out: &mut Vec<u8>, key: &[u8], open: &[u8], text: &[u8]) {
+    let mut plain = 0;
+    // One byte past the text, for the quote a caller closes it with.
+    append_then(out, key, open.len() + text.len() + 1, |to| {
+        // SAFETY: `to` has room for `open` and `text`, and borrowed text is
+        // apart from spare capacity.
+        unsafe {
+            copy_short(open.as_ptr(), to, open.len());
+            plain = copy_plain(text, to.add(open.len()));
+        }
+        open.len() + plain
+    });
+    if plain < text.len() {
+        json_escape_with(&text[plain..], |bytes| append(out, bytes));
+    }
+}
+
+/// Appends `key` and what `put` writes after it, reserving once for both.
+/// `put` is given the address `room` writable bytes start at, and answers how
+/// many of them, from the first, it wrote.
+#[inline]
+fn append_then(out: &mut Vec<u8>, key: &[u8], room: usize, put: impl FnOnce(*mut u8) -> usize) {
+    let n = key.len();
+    out.reserve(n + room);
+    // SAFETY: `reserve` made room for the key and `room` more bytes past the
+    // length, which are written before the length covers them; a borrowed key
+    // is apart from spare capacity.
+    unsafe {
+        let to = out.as_mut_ptr().add(out.len());
+        if n > 32 {
+            std::ptr::copy_nonoverlapping(key.as_ptr(), to, n);
+        } else {
+            copy_short(key.as_ptr(), to, n);
+        }
+        let written = put(to.add(n));
+        debug_assert!(written <= room);
+        out.set_len(out.len() + n + written);
+    }
+}
+
+/// Copies the first and the last `N` bytes of `from..from + n` to `to`, which
+/// covers all of them where the two blocks meet or overlap.
+///
+/// # Safety
+///
+/// `n` is at least `N`, `from` is readable and `to` writable for `n` bytes,
+/// and the two ranges are apart.
+#[inline]
+unsafe fn copy_ends<const N: usize>(from: *const u8, to: *mut u8, n: usize) {
+    // SAFETY: this function's contract; both blocks lie inside `n` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(from, to, N);
+        std::ptr::copy_nonoverlapping(from.add(n - N), to.add(n - N), N);
+    }
+}
+
+/// Copies `n` bytes, 32 at most, without a call.
+///
+/// # Safety
+///
+/// `from` is readable and `to` writable for `n` bytes, and the two are apart.
+#[inline]
+unsafe fn copy_short(from: *const u8, to: *mut u8, n: usize) {
+    // SAFETY: this function's contract; each `N` is at most `n`.
+    unsafe {
+        match n {
+            0 => {}
+            1 => copy_ends::<1>(from, to, n),
+            2..=3 => copy_ends::<2>(from, to, n),
+            4..=7 => copy_ends::<4>(from, to, n),
+            8..=15 => copy_ends::<8>(from, to, n),
+            _ => copy_ends::<16>(from, to, n),
+        }
+    }
+}
+
+/// Copies `text` to `to` up to a block of it that may hold a byte JSON
+/// escapes, answering how many bytes that is: all of them for most text. Each
+/// block is stored before it is tested, so `to` may be written past the answer.
+///
+/// # Safety
+///
+/// `to` is writable for `text.len()` bytes, apart from `text`.
+#[inline]
+unsafe fn copy_plain(text: &[u8], to: *mut u8) -> usize {
+    let n = text.len();
+    let from = text.as_ptr();
+    // SAFETY: every block read and written below lies inside the first `n`
+    // bytes at `from` and `to` (this function's contract).
+    unsafe {
+        if n >= 16 {
+            let mut at = 0;
+            while at < n {
+                // The last block ends with the text and may overlap the one
+                // before it, already found plain.
+                let start = at.min(n - 16);
+                let block = from.add(start);
+                std::ptr::copy_nonoverlapping(block, to.add(start), 16);
+                let first = block.cast::<u64>().read_unaligned();
+                let last = block.add(8).cast::<u64>().read_unaligned();
+                if words_may_escape(first, last) {
+                    return at;
+                }
+                at = start + 16;
+            }
+            return n;
+        }
+        copy_short(from, to, n);
+        // Two reads that meet or overlap cover every byte, and together fill
+        // the block one test reads.
+        let (first, last) = match n {
+            0 => return 0,
+            1..=3 => {
+                // The first byte fills every lane the other two leave.
+                let lanes = |byte: u8| u64::from(byte) * 0x0101_0101_0101_0101;
+                let ends = u64::from(*from.add(n / 2)) | u64::from(*from.add(n - 1)) << 8;
+                (lanes(*from), lanes(*from) & !0xffff | ends)
+            }
+            4..=7 => {
+                let first = from.cast::<u32>().read_unaligned();
+                let last = from.add(n - 4).cast::<u32>().read_unaligned();
+                let word = u64::from(first) | u64::from(last) << 32;
+                (word, word)
+            }
+            _ => (
+                from.cast::<u64>().read_unaligned(),
+                from.add(n - 8).cast::<u64>().read_unaligned(),
+            ),
+        };
+        if words_may_escape(first, last) { 0 } else { n }
+    }
 }
 
 /// Appends `bytes` to `out`. JSON is written in short pieces, a key or a value
-/// at a time, so a piece of up to 32 bytes is copied in place, as two blocks
-/// that overlap where they meet, instead of through a call.
+/// at a time, so a short one is copied in place instead of through a call.
 #[inline]
 pub(crate) fn append(out: &mut Vec<u8>, bytes: &[u8]) {
-    /// Copies the first and the last `N` bytes of `from..from + n` to `to`.
-    ///
-    /// # Safety
-    ///
-    /// `n` is `N..=2 * N`, `from` is readable and `to` writable for `n` bytes,
-    /// and the two ranges are apart.
-    #[inline]
-    unsafe fn ends<const N: usize>(from: *const u8, to: *mut u8, n: usize) {
-        // SAFETY: this function's contract; both blocks lie inside `n` bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(from, to, N);
-            std::ptr::copy_nonoverlapping(from.add(n - N), to.add(n - N), N);
-        }
+    append_then(out, bytes, 0, |_| 0);
+}
+
+/// The most digits a `u64` has, and a sign.
+const NUMBER_BYTES: usize = 21;
+
+/// The two digits of every number below 100.
+const DIGIT_PAIRS: [[u8; 2]; 100] = {
+    let mut pairs = [[b'0'; 2]; 100];
+    let mut n = 0;
+    while n < 100 {
+        pairs[n] = [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8];
+        n += 1;
     }
-    let n = bytes.len();
-    if n > 32 {
-        out.extend_from_slice(bytes);
-        return;
-    }
-    out.reserve(n);
-    // SAFETY: `reserve` made room for `n` more bytes past the length, which
-    // the copies fill before the length covers them; each call's `N` satisfies
-    // `N <= n <= 2 * N`, and a borrowed slice is apart from spare capacity.
+    pairs
+};
+
+/// Writes the decimal text of `value` at `to`, answering its length.
+///
+/// Up to four digits are written straight there. Longer numbers are formatted
+/// apart and copied, which costs a short one more than writing it: the copy
+/// reads several digits at once that were only just stored apart.
+///
+/// # Safety
+///
+/// `to` is writable for 20 bytes.
+#[inline]
+unsafe fn write_u64(to: *mut u8, value: u64) -> usize {
+    let pair = |n: u64| DIGIT_PAIRS[(n % 100) as usize];
+    // SAFETY: a `u64` has at most 20 digits (this function's contract).
     unsafe {
-        let from = bytes.as_ptr();
-        let to = out.as_mut_ptr().add(out.len());
-        match n {
-            0 => {}
-            1 => ends::<1>(from, to, n),
-            2..=3 => ends::<2>(from, to, n),
-            4..=7 => ends::<4>(from, to, n),
-            8..=15 => ends::<8>(from, to, n),
-            _ => ends::<16>(from, to, n),
+        match value {
+            0..=9 => {
+                to.write(b'0' + value as u8);
+                1
+            }
+            10..=99 => {
+                to.cast::<[u8; 2]>().write(pair(value));
+                2
+            }
+            100..=999 => {
+                to.write(b'0' + (value / 100) as u8);
+                to.add(1).cast::<[u8; 2]>().write(pair(value));
+                3
+            }
+            1000..=9999 => {
+                to.cast::<[u8; 2]>().write(pair(value / 100));
+                to.add(2).cast::<[u8; 2]>().write(pair(value));
+                4
+            }
+            _ => {
+                let mut text = itoa::Buffer::new();
+                let text = text.format(value).as_bytes();
+                copy_short(text.as_ptr(), to, text.len());
+                text.len()
+            }
         }
-        out.set_len(out.len() + n);
     }
 }
 
-/// Appends the decimal text of `value` to `out`.
+/// Writes the decimal text of `value` at `to`, answering its length.
 ///
-/// Up to four digits are written straight into `out`. Longer numbers are
-/// formatted apart and copied, which costs a short one more than writing it:
-/// the copy reads several digits at once that were only just stored apart.
+/// # Safety
+///
+/// `to` is writable for 21 bytes.
 #[inline]
-pub(crate) fn append_u64(out: &mut Vec<u8>, value: u64) {
-    let digit = |place: u64| b'0' + (value / place % 10) as u8;
-    match value {
-        0..=9 => out.push(digit(1)),
-        10..=99 => out.extend_from_slice(&[digit(10), digit(1)]),
-        100..=999 => out.extend_from_slice(&[digit(100), digit(10), digit(1)]),
-        1000..=9999 => {
-            out.extend_from_slice(&[digit(1000), digit(100), digit(10), digit(1)]);
-        }
-        _ => append(out, itoa::Buffer::new().format(value).as_bytes()),
+unsafe fn write_i64(to: *mut u8, value: i64) -> usize {
+    let sign = usize::from(value < 0);
+    // SAFETY: a sign and any `u64` fit (this function's contract); the sign's
+    // byte is written over when there is none.
+    unsafe {
+        to.write(b'-');
+        sign + write_u64(to.add(sign), value.unsigned_abs())
     }
+}
+
+/// Appends `key`, then the decimal text of `value`.
+#[inline]
+pub(crate) fn append_u64(out: &mut Vec<u8>, key: &[u8], value: u64) {
+    // SAFETY: the room asked for holds any `u64`.
+    append_then(out, key, NUMBER_BYTES, |to| unsafe { write_u64(to, value) });
 }
 
 /// [`append_u64`] for a signed `value`.
 #[inline]
-pub(crate) fn append_i64(out: &mut Vec<u8>, value: i64) {
-    if value < 0 {
-        out.push(b'-');
+pub(crate) fn append_i64(out: &mut Vec<u8>, key: &[u8], value: i64) {
+    // SAFETY: the room asked for holds a sign and any `u64`.
+    append_then(out, key, NUMBER_BYTES, |to| unsafe { write_i64(to, value) });
+}
+
+/// Appends text whose size is only known as it is written, keeping room for
+/// the fixed-size pieces still to come so each of those needs no check.
+pub(crate) struct Cursor<'a> {
+    out: &'a mut Vec<u8>,
+    /// Where the next byte goes: inside `out`'s block, at or past its length.
+    to: *mut u8,
+    /// The most bytes the pieces without a check of their own write.
+    fixed: usize,
+    /// The address `fixed` bytes before the end of the block: `to` may not
+    /// pass it when a piece with a check of its own is written.
+    limit: usize,
+}
+
+impl<'a> Cursor<'a> {
+    /// Bytes a key is copied in at once; [`Cursor::key`] reads and writes
+    /// this many whatever the key's length.
+    pub(crate) const BLOCK: usize = gossamer_abi::row::PADDING;
+
+    /// A cursor at the end of `out`, for unchecked pieces of at most `fixed`
+    /// bytes together.
+    #[inline]
+    pub(crate) fn new(out: &'a mut Vec<u8>, fixed: usize) -> Self {
+        let fixed = fixed + Self::BLOCK;
+        out.reserve(fixed);
+        // SAFETY: the length is inside the block.
+        let to = unsafe { out.as_mut_ptr().add(out.len()) };
+        let limit = out.as_ptr().addr() + out.capacity() - fixed;
+        Self {
+            out,
+            to,
+            fixed,
+            limit,
+        }
     }
-    append_u64(out, value.unsigned_abs());
+
+    /// Makes what is written so far part of the buffer, answering it. The
+    /// cursor continues from [`Cursor::resume`].
+    #[inline]
+    fn settle(&mut self) -> &mut Vec<u8> {
+        // SAFETY: `to` is inside the block and every byte before it is
+        // written.
+        unsafe {
+            let len = self.to.addr() - self.out.as_ptr().addr();
+            self.out.set_len(len);
+        }
+        self.out
+    }
+
+    /// Continues at the end of the buffer, with room for the fixed pieces and
+    /// `more` bytes.
+    #[inline(never)]
+    fn resume(&mut self, more: usize) {
+        self.out.reserve(more + self.fixed);
+        // SAFETY: the length is inside the block.
+        self.to = unsafe { self.out.as_mut_ptr().add(self.out.len()) };
+        self.limit = self.out.as_ptr().addr() + self.out.capacity() - self.fixed;
+    }
+
+    /// Makes room for `more` bytes on top of the fixed pieces.
+    #[inline]
+    fn ensure(&mut self, more: usize) {
+        if self.to.addr() + more > self.limit {
+            self.grow(more);
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, more: usize) {
+        self.settle();
+        self.resume(more);
+    }
+
+    /// Hands the buffer to `write`, for a value written by its own step.
+    #[inline]
+    pub(crate) fn with_buffer(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
+        write(self.settle());
+        self.resume(0);
+    }
+
+    /// Writes one byte of the fixed size.
+    #[inline]
+    pub(crate) fn byte(&mut self, byte: u8) {
+        // SAFETY: a fixed piece has room (`new`, `ensure`).
+        unsafe {
+            self.to.write(byte);
+            self.to = self.to.add(1);
+        }
+    }
+
+    /// Writes a `,` before a list's next element, making room for it.
+    #[inline]
+    pub(crate) fn separator(&mut self) {
+        self.ensure(1);
+        self.byte(b',');
+    }
+
+    /// Writes the first `len` bytes at `from`, part of the fixed size.
+    ///
+    /// # Safety
+    ///
+    /// `from` is readable for `len` bytes and for [`Cursor::BLOCK`], and
+    /// apart from the buffer.
+    #[inline]
+    pub(crate) unsafe fn key(&mut self, from: *const u8, len: usize) {
+        // SAFETY: the caller's contract; the fixed size ends in a block's
+        // room, which a short key's copy may write past its end.
+        unsafe {
+            if len <= Self::BLOCK {
+                std::ptr::copy_nonoverlapping(from, self.to, Self::BLOCK);
+            } else {
+                std::ptr::copy_nonoverlapping(from, self.to, len);
+            }
+            self.to = self.to.add(len);
+        }
+    }
+
+    /// Writes a number, part of the fixed size.
+    #[inline]
+    pub(crate) fn i64(&mut self, value: i64) {
+        // SAFETY: a fixed piece has room (`new`, `ensure`).
+        unsafe { self.to = self.to.add(write_i64(self.to, value)) };
+    }
+
+    /// [`Cursor::i64`] for an unsigned `value`.
+    #[inline]
+    pub(crate) fn u64(&mut self, value: u64) {
+        // SAFETY: a fixed piece has room (`new`, `ensure`).
+        unsafe { self.to = self.to.add(write_u64(self.to, value)) };
+    }
+
+    /// Writes `true` or `false`, part of the fixed size.
+    #[inline]
+    pub(crate) fn bool(&mut self, value: bool) {
+        let (text, len) = if value {
+            (*b"true ", 4)
+        } else {
+            (*b"false", 5)
+        };
+        // SAFETY: a fixed piece has room (`new`, `ensure`).
+        unsafe {
+            self.to.cast::<[u8; 5]>().write(text);
+            self.to = self.to.add(len);
+        }
+    }
+
+    /// Writes `text` as a quoted JSON string, escaped as [`json_escape_into`]
+    /// escapes it, making room for it.
+    #[inline]
+    pub(crate) fn quoted(&mut self, text: &[u8]) {
+        self.ensure(text.len() + 2);
+        self.byte(b'"');
+        // SAFETY: `ensure` made room for the text, and borrowed text is apart
+        // from spare capacity.
+        let plain = unsafe {
+            let plain = copy_plain(text, self.to);
+            self.to = self.to.add(plain);
+            plain
+        };
+        if plain < text.len() {
+            self.escape_rest(&text[plain..]);
+        }
+        self.byte(b'"');
+    }
+
+    /// Writes `rest` escaped, leaving room for the closing quote.
+    #[cold]
+    fn escape_rest(&mut self, rest: &[u8]) {
+        let out = self.settle();
+        json_escape_with(rest, |bytes| append(out, bytes));
+        self.resume(1);
+    }
+}
+
+impl Drop for Cursor<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.settle();
+    }
+}
+
+/// Nonzero when a byte of `word` may need an escape: one JSON escapes, or the
+/// lead byte U+2028 and U+2029 share.
+#[inline]
+const fn word_may_escape(word: u64) -> u64 {
+    const ONES: u64 = u64::MAX / 0xff;
+    const HIGH: u64 = ONES << 7;
+    // A lane's high bit is set when the lane is zero. A lane above a zero one
+    // may be flagged as well, which only sends its word to the byte loop.
+    const fn zero(lanes: u64) -> u64 {
+        lanes.wrapping_sub(ONES) & !lanes & HIGH
+    }
+    // `"` and `&` differ in one bit, and so do `<` and `>`.
+    (word.wrapping_sub(ONES * 0x20) & !word & HIGH)
+        | zero((word & !(ONES * 0x04)) ^ (ONES * 0x22))
+        | zero((word & !(ONES * 0x02)) ^ (ONES * 0x3c))
+        | zero(word ^ (ONES * 0x5c))
+        | zero(word ^ (ONES * 0xe2))
+}
+
+/// Whether [`word_may_escape`] holds for either word.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn words_may_escape(first: u64, last: u64) -> bool {
+    use std::arch::x86_64::{
+        _mm_andnot_si128, _mm_cmpeq_epi8, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128,
+        _mm_set_epi64x, _mm_set1_epi8,
+    };
+    // SAFETY: SSE2 is part of the x86_64 baseline.
+    unsafe {
+        let v = _mm_set_epi64x(last.cast_signed(), first.cast_signed());
+        let is = |v, byte: u8| _mm_cmpeq_epi8(v, _mm_set1_epi8(byte.cast_signed()));
+        let without = |bit: i8| _mm_andnot_si128(_mm_set1_epi8(bit), v);
+        let control = _mm_cmpeq_epi8(_mm_min_epu8(v, _mm_set1_epi8(0x1f)), v);
+        let quotes = _mm_or_si128(is(without(0x04), 0x22), is(without(0x02), 0x3c));
+        let rest = _mm_or_si128(is(v, 0x5c), is(v, 0xe2));
+        _mm_movemask_epi8(_mm_or_si128(control, _mm_or_si128(quotes, rest))) != 0
+    }
+}
+
+/// Whether [`word_may_escape`] holds for either word.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn words_may_escape(first: u64, last: u64) -> bool {
+    word_may_escape(first) | word_may_escape(last) != 0
 }
 
 /// How many bytes `text` begins with that JSON text takes as they are, a
@@ -174,21 +566,9 @@ pub(crate) fn append_i64(out: &mut Vec<u8>, value: i64) {
 /// U+2028 and U+2029 share counts as one that may.
 #[inline]
 fn plain_prefix(text: &[u8]) -> usize {
-    const ONES: u64 = u64::MAX / 0xff;
-    const HIGH: u64 = ONES << 7;
-    // A lane's high bit is set when the lane is zero. A lane above a zero one
-    // may be flagged as well, which only sends its word to the byte loop.
-    let zero = |lanes: u64| lanes.wrapping_sub(ONES) & !lanes & HIGH;
     let mut at = 0;
     while let Some(word) = text.get(at..).and_then(<[u8]>::first_chunk::<8>) {
-        let word = u64::from_le_bytes(*word);
-        // `"` and `&` differ in one bit, and so do `<` and `>`.
-        let flagged = (word.wrapping_sub(ONES * 0x20) & !word & HIGH)
-            | zero((word & !(ONES * 0x04)) ^ (ONES * 0x22))
-            | zero((word & !(ONES * 0x02)) ^ (ONES * 0x3c))
-            | zero(word ^ (ONES * 0x5c))
-            | zero(word ^ (ONES * 0xe2));
-        if flagged != 0 {
+        if word_may_escape(u64::from_le_bytes(*word)) != 0 {
             break;
         }
         at += 8;
@@ -527,13 +907,13 @@ mod tests {
         let all = (0..=10_100).chain(edges).chain([u64::MAX - 1, u64::MAX]);
         for value in all {
             let mut out = b"n:".to_vec();
-            super::append_u64(&mut out, value);
+            super::append_u64(&mut out, b"", value);
             assert_eq!(out, format!("n:{value}").into_bytes());
         }
         for value in (-10_100..=10_100).chain([i64::MIN, i64::MIN + 1, i64::MAX]) {
             let mut out = Vec::new();
-            super::append_i64(&mut out, value);
-            assert_eq!(out, value.to_string().into_bytes());
+            super::append_i64(&mut out, b"\"key\":", value);
+            assert_eq!(out, format!("\"key\":{value}").into_bytes());
         }
     }
 
@@ -569,7 +949,7 @@ mod tests {
     #[test]
     fn a_byte_is_escaped_alike_wherever_it_stands_in_a_word() {
         for byte in 0..=u8::MAX {
-            for len in [1, 7, 8, 9, 16, 23, 40] {
+            for len in 1..=49 {
                 for at in 0..len {
                     let mut text = vec![b'a'; len];
                     text[at] = byte;
@@ -577,6 +957,11 @@ mod tests {
                     super::json_escape_into(&text, &mut out);
                     let expected = [b"start".to_vec(), escaped_bytewise(&text)].concat();
                     assert_eq!(out, expected, "{byte:#x} at {at} of {len}");
+                    let mut out = Vec::new();
+                    super::append_quoted(&mut out, b"k:", &text);
+                    let expected =
+                        [b"k:\"".to_vec(), escaped_bytewise(&text), b"\"".to_vec()].concat();
+                    assert_eq!(out, expected, "{byte:#x} at {at} of {len}, quoted");
                 }
             }
         }

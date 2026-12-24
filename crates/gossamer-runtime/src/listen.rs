@@ -53,6 +53,10 @@ fn bind_one(addr: SocketAddr) -> io::Result<TcpListener> {
     // second process bind the same port.
     #[cfg(unix)]
     socket.set_reuse_address(true)?;
+    // A small write goes out at once instead of waiting for the peer to
+    // acknowledge the one before it, which a client with nothing to send may
+    // put off for 40 ms. Accepted sockets take the setting from the listener.
+    let _ = socket.set_tcp_nodelay(true);
     socket.bind(&addr.into())?;
     socket.listen(LISTEN_BACKLOG)?;
     Ok(socket.into())
@@ -78,6 +82,16 @@ mod tests {
         let first = bind_tcp("127.0.0.1:0").expect("bind");
         let addr = first.local_addr().expect("addr");
         assert!(bind_tcp(addr).is_err());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
+    fn an_accepted_connection_does_not_hold_back_small_writes() {
+        let listener = bind_tcp("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let _client = std::net::TcpStream::connect(addr).expect("connect");
+        let (stream, _) = listener.accept().expect("accept");
+        assert!(stream.nodelay().expect("nodelay"));
     }
 
     #[cfg(target_os = "linux")]

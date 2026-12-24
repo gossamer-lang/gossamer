@@ -697,7 +697,11 @@ form, which is what an `impl Ord` writes field by field. `to_vec()` copies a
 form is the mutable window of §3.3b, which never escapes its lexical scope.
 Sequence iteration yields
 managed element values rather than element references; the iterator retains
-its source state and detects structural mutation.
+its source state and detects structural mutation. An iterator over a `Vec`
+follows that `Vec`: it answers each element as it is when the iterator reaches
+it, whatever copies of the `Vec` were made meanwhile, and advancing it after
+the length changed panics. An iterator over a fixed array is a value of its
+own and answers the elements the array held when the iterator was made.
 
 #### Element indexing
 
@@ -1795,6 +1799,23 @@ fn record() { HITS.fetch_add(1) }
 fn setup() { unsafe { SETUP_RUNS += 1 } }
 ```
 
+An item may be declared inside a function body. Its name is seen only in the
+block that declares it: by the block's other items wherever they are written,
+and by its statements from the declaration on, as a `let` binding's is. Until
+then a statement reads the name as it is meant outside the block. Otherwise it
+is an ordinary item. It reads no local or parameter of the function around it, and a
+`static` declared there is still one cell for the whole program.
+
+```gossamer
+fn next_id() -> i64 {
+    static mut LAST: i64 = 0
+    unsafe {
+        LAST += 1
+        LAST
+    }
+}
+```
+
 ### 4.2 Expressions
 
 Every construct except `let`, `use`, item declarations, and control
@@ -2728,6 +2749,9 @@ use net::http::Server
 use std::io
 use std::sync::atomic::{AtomicU64, Ordering}
 use std::fmt
+
+// `self` in a list names the path itself: this binds `sync` and `channel`.
+use std::sync::{self, channel}
 
 // A group imports several paths in one declaration, as Rust's root
 // `use { .. }` does; each entry means what it would on a line of its own.

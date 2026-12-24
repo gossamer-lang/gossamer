@@ -53,6 +53,7 @@ mod collect;
 mod drops;
 pub mod effects;
 pub mod escape;
+pub(crate) mod fn_values;
 mod for_loop;
 mod index;
 mod misc;

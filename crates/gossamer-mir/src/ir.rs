@@ -1254,6 +1254,9 @@ pub struct StaticRef {
     pub ty: Ty,
     /// Const-folded initializer value.
     pub init: ConstValue,
+    /// Whether a load answers the address of the static's storage, for a call
+    /// that takes the static by `&mut`, rather than its value.
+    pub lent: bool,
 }
 
 /// Aggregate constructors surfaced by the lowerer.
