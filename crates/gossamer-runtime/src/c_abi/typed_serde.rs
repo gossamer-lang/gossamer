@@ -1168,7 +1168,7 @@ const ROW_VALUE_BYTES: usize = 24;
 /// # Safety
 ///
 /// `plan` is the compiler's: whole pieces, followed in the same literal by
-/// [`Cursor::BLOCK`] bytes more. Each word of `values` holds what its piece's
+/// [`Cursor::BLOCK`](super::json_escape::Cursor::BLOCK) bytes more. Each word of `values` holds what its piece's
 /// kind says, a pointer being null or live for the call.
 #[inline]
 unsafe fn write_row(writer: &mut SerdeWriter, plan: &[u8], values: &[i64]) {
@@ -1265,7 +1265,7 @@ unsafe fn row_of(w: i64, plan: *const c_char, len: i64, values: &[i64]) {
 ///
 /// # Safety
 ///
-/// `w` is a writer handle, and the plan and values are as [`write_row`] takes
+/// `w` is a writer handle, and the plan and values are as `write_row` takes
 /// them; the words past the plan's own are not read.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_serde_wr_row4(

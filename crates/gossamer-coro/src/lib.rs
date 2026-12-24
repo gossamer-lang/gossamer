@@ -834,24 +834,38 @@ mod tests {
         assert_eq!(kept, 7, "a live frame keeps its bytes");
     }
 
-    #[test]
-    fn live_frames_hold_the_locals_of_a_suspended_goroutine() {
-        let local = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = Arc::clone(&local);
-        let mut g = Goroutine::new(Box::new(move || {
-            let kept = std::hint::black_box([7u8; 64]);
-            seen.store(kept.as_ptr().addr(), Ordering::Release);
+    /// Suspends `depth` calls down, each call keeping a frame of its own.
+    #[inline(never)]
+    fn suspend_at_depth(depth: usize) -> usize {
+        if depth == 0 {
             suspend();
-            std::hint::black_box(&kept);
+            return 0;
+        }
+        std::hint::black_box(suspend_at_depth(depth - 1)) + 1
+    }
+
+    /// The frames a goroutine holds once it has suspended `depth` calls down.
+    fn frames_held_at_depth(depth: usize) -> std::ops::Range<usize> {
+        let mut g = Goroutine::new(Box::new(move || {
+            std::hint::black_box(suspend_at_depth(depth));
         }));
         assert!(g.live_frames().is_empty());
         set_current_yielder(g.yielder_ptr());
         assert!(!g.resume());
         clear_current_yielder();
-        assert!(g.live_frames().contains(&local.load(Ordering::Acquire)));
+        let held = g.live_frames();
         set_current_yielder(g.yielder_ptr());
         assert!(g.resume());
         clear_current_yielder();
+        held
+    }
+
+    #[test]
+    fn live_frames_cover_every_call_a_suspended_goroutine_is_inside() {
+        let shallow = frames_held_at_depth(0);
+        let deep = frames_held_at_depth(32);
+        assert!(!shallow.is_empty());
+        assert!(deep.len() > shallow.len());
     }
 
     #[test]

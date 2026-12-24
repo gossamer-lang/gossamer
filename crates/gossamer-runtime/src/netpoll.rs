@@ -15,7 +15,7 @@
 //! or write would block parks with its gid in that word; the pass that sees the
 //! readiness swaps the word to `READY` and unparks whoever was there. An HTTP
 //! connection between requests rests in its `PollDesc` itself, with no
-//! goroutine waiting ([`RestingPlace`]).
+//! goroutine waiting (`RestingPlace`).
 //!
 //! I/O deadlines are swept together, once the earliest has passed: a deadline
 //! bounds a stalled peer, where seconds matter and a few milliseconds of slack
