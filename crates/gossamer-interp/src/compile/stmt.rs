@@ -203,7 +203,9 @@ impl<'tcx> FnBuilder<'tcx> {
                                 reg: dst,
                                 kind: RegKind::Value,
                             }
-                        } else if aliases_live_binding && holds_tables {
+                        } else if aliases_live_binding
+                            && (holds_tables || self.copies_walked_place(init))
+                        {
                             // `Map` / `Set` entries live behind `Arc<Mutex<_>>`,
                             // so the plain register copy `bind_to_fresh` uses for
                             // every other aliased binding would share the same
@@ -212,7 +214,7 @@ impl<'tcx> FnBuilder<'tcx> {
                             // interior mutability and gets independent storage
                             // for free from the next mutating op's `Arc::make_mut`.
                             let dst = self.alloc_reg();
-                            self.emit(Op::CloneMapLike { dst, src: tr.reg });
+                            self.emit_own_copy(init, dst, tr.reg);
                             TypedReg {
                                 reg: dst,
                                 kind: RegKind::Value,
@@ -377,7 +379,7 @@ impl<'tcx> FnBuilder<'tcx> {
         }
         let src = self.as_value(stored);
         let dst = self.alloc_reg();
-        self.emit(Op::CloneMapLike { dst, src });
+        self.emit_own_copy(value, dst, src);
         Ok(TypedReg {
             reg: dst,
             kind: RegKind::Value,
@@ -443,6 +445,14 @@ impl<'tcx> FnBuilder<'tcx> {
         }
         if self.try_compile_inplace_str_append(place, value)? {
             return Ok(());
+        }
+        if let Some(reference) = self.sequence_reference_of(place) {
+            // The caller's sequence is replaced under whatever walks it.
+            let stored = self.compile_assigned_value(value)?;
+            let new = self.as_value(stored);
+            let old = self.compile_expr(reference)?;
+            self.note_rewritten("=", old, new);
+            return self.compile_place_store(place, new);
         }
         if let HirExprKind::Path { segments, .. } = &place.kind {
             if let Some(target) = self.path_local(segments) {
@@ -839,7 +849,9 @@ impl<'tcx> FnBuilder<'tcx> {
     /// deref chain bottoming out at a known mutable static matches.
     pub(crate) fn place_root_is_mut_static(&self, place: &HirExpr) -> bool {
         match &place.kind {
-            HirExprKind::Path { segments, .. } => self.mut_static_global_name(segments).is_some(),
+            HirExprKind::Path { segments, def } => {
+                self.mut_static_global_name(segments, *def).is_some()
+            }
             HirExprKind::Field { receiver, .. } | HirExprKind::TupleIndex { receiver, .. } => {
                 self.place_root_is_mut_static(receiver)
             }
@@ -852,32 +864,19 @@ impl<'tcx> FnBuilder<'tcx> {
         }
     }
 
-    /// Resolves `segments` to the global name of a `static mut`, or
-    /// `None` when the path isn't one. A single-segment same-module
-    /// reference (`COUNTER`) and a qualified reference (`mod::COUNTER`)
-    /// both match when the final segment names a known mutable static and
-    /// the first segment isn't a local shadowing it. The returned name is
-    /// the `::`-joined path, under which the cell is registered in the
-    /// global table.
-    fn mut_static_global_name(&self, segments: &[Ident]) -> Option<String> {
-        // `super::COUNTER` / `crate::COUNTER` inside an inline module
-        // addresses the flat cell registered under the unqualified or
-        // module-joined name, so strip the relative prefix first.
-        let segments = strip_module_relative(segments);
-        if self.path_local(segments).is_some() {
+    /// The global holding the static a path names, or `None` when the path
+    /// names a local or anything else without a shared cell.
+    pub(crate) fn mut_static_global_name(
+        &self,
+        segments: &[Ident],
+        def: Option<gossamer_resolve::DefId>,
+    ) -> Option<String> {
+        if self.path_local(strip_module_relative(segments)).is_some() {
             return None;
         }
-        let last = segments.last()?;
-        if !self.mut_statics.contains(last.name.as_str()) {
-            return None;
-        }
-        Some(
-            segments
-                .iter()
-                .map(|s| s.name.as_str())
-                .collect::<Vec<_>>()
-                .join("::"),
-        )
+        self.mut_statics
+            .resolve(segments, def)
+            .map(|(global, _)| global)
     }
 
     /// Stores `value_reg` into the lvalue `place`, recursing up a
@@ -899,38 +898,57 @@ impl<'tcx> FnBuilder<'tcx> {
         place: &HirExpr,
         min_steps: usize,
     ) -> RuntimeResult<Option<(Reg, Box<[crate::bytecode::PlaceStep]>)>> {
-        let mut chain: Vec<&HirExpr> = Vec::new();
-        let mut cur = place;
-        let root_name = loop {
-            match &cur.kind {
-                HirExprKind::Field { receiver, .. } | HirExprKind::TupleIndex { receiver, .. } => {
-                    chain.push(cur);
-                    cur = receiver;
-                }
-                HirExprKind::Index { base, .. } => {
-                    chain.push(cur);
-                    cur = base;
-                }
-                HirExprKind::Path { segments, .. } if segments.len() == 1 => {
-                    break segments[0].name.clone();
-                }
-                _ => return Ok(None),
-            }
+        let Some((chain, root_name, _)) = place_chain(place) else {
+            return Ok(None);
         };
-        if chain.len() < min_steps || self.capture_cell_names.contains(&root_name) {
+        let [root_name] = root_name else {
+            return Ok(None);
+        };
+        let root_name = root_name.name.as_str();
+        if chain.len() < min_steps || self.capture_cell_names.contains(root_name) {
             return Ok(None);
         }
-        let Some(root) = self.lookup_local(&root_name) else {
+        let Some(root) = self.lookup_local(root_name) else {
             return Ok(None);
         };
-        if root.kind != RegKind::Value
-            || self.reference_alias_regs.contains(&root.reg)
+        if self.reference_alias_regs.contains(&root.reg)
             || self.flat_locals.contains_key(&root.reg)
             || self.flat_int_locals.contains(&root.reg)
             || self.flat_float_locals.contains(&root.reg)
         {
             return Ok(None);
         }
+        Ok(self
+            .place_steps(place)?
+            .map(|(root, path)| (root.reg, path)))
+    }
+
+    /// The local `place` starts from, held boxed, and the steps from it.
+    pub(crate) fn place_steps(
+        &mut self,
+        place: &HirExpr,
+    ) -> RuntimeResult<Option<(TypedReg, Box<[crate::bytecode::PlaceStep]>)>> {
+        let Some((chain, root_name, _)) = place_chain(place) else {
+            return Ok(None);
+        };
+        let [root_name] = root_name else {
+            return Ok(None);
+        };
+        let Some(root) = self.lookup_local(&root_name.name) else {
+            return Ok(None);
+        };
+        if root.kind != RegKind::Value {
+            return Ok(None);
+        }
+        Ok(self.compile_place_steps(&chain)?.map(|path| (root, path)))
+    }
+
+    /// The steps `chain` lists outermost first, from the root down. `None`
+    /// for a step that names no position.
+    fn compile_place_steps(
+        &mut self,
+        chain: &[&HirExpr],
+    ) -> RuntimeResult<Option<Box<[crate::bytecode::PlaceStep]>>> {
         let mut path = Vec::with_capacity(chain.len());
         for step in chain.iter().rev() {
             match &step.kind {
@@ -965,7 +983,35 @@ impl<'tcx> FnBuilder<'tcx> {
                 _ => return Ok(None),
             }
         }
-        Ok(Some((root.reg, path.into_boxed_slice())))
+        Ok(Some(path.into_boxed_slice()))
+    }
+
+    /// The `static mut` `place` starts from, its value in a register, and the
+    /// steps from it.
+    pub(crate) fn static_place_steps(
+        &mut self,
+        place: &HirExpr,
+    ) -> RuntimeResult<Option<StaticPlace>> {
+        let Some((chain, segments, def)) = place_chain(place) else {
+            return Ok(None);
+        };
+        let Some(name) = self.mut_static_global_name(segments, def) else {
+            return Ok(None);
+        };
+        let Some(path) = self.compile_place_steps(&chain)? else {
+            return Ok(None);
+        };
+        let name_idx = self.global_idx(&name);
+        let value = self.alloc_reg();
+        self.emit(Op::LoadGlobal {
+            dst: value,
+            idx: name_idx,
+        });
+        Ok(Some(StaticPlace {
+            name_idx,
+            value,
+            path,
+        }))
     }
 
     /// `let w = &mut base[lo..hi]`: binds `w` to a copy of the window and
@@ -1039,7 +1085,7 @@ impl<'tcx> FnBuilder<'tcx> {
 
     pub(crate) fn is_hoistable_place(place: &HirExpr) -> bool {
         match &place.kind {
-            HirExprKind::Path { segments, .. } => segments.len() == 1,
+            HirExprKind::Path { .. } => true,
             HirExprKind::Field { receiver, .. } | HirExprKind::TupleIndex { receiver, .. } => {
                 Self::is_hoistable_place(receiver)
             }
@@ -1140,7 +1186,7 @@ impl<'tcx> FnBuilder<'tcx> {
             return Ok(());
         }
         match &place.kind {
-            HirExprKind::Path { segments, .. } => {
+            HirExprKind::Path { segments, def } => {
                 let Some(first) = segments.first() else {
                     return Err(RuntimeError::Unsupported("assignment to empty path"));
                 };
@@ -1155,7 +1201,7 @@ impl<'tcx> FnBuilder<'tcx> {
                     return Ok(());
                 }
                 // `static mut` root: publish into the shared global cell.
-                let Some(name) = self.mut_static_global_name(segments) else {
+                let Some(name) = self.mut_static_global_name(segments, *def) else {
                     return Err(RuntimeError::UnresolvedName(first.name.clone()));
                 };
                 let idx = self.global_idx(&name);
@@ -1207,6 +1253,39 @@ impl<'tcx> FnBuilder<'tcx> {
             // no place (GT0078), so what arrives here is the write-back of a
             // mutating method or an element store on a temporary receiver.
             _ => Ok(()),
+        }
+    }
+}
+
+/// A place inside a `static mut`.
+pub(crate) struct StaticPlace {
+    /// The global the static is registered as.
+    pub(crate) name_idx: GlobalIdx,
+    /// Register holding the static's value.
+    pub(crate) value: Reg,
+    /// The steps from the static to the place.
+    pub(crate) path: Box<[crate::bytecode::PlaceStep]>,
+}
+
+/// The field, tuple, and index steps of `place`, outermost first, and the
+/// path they start from.
+fn place_chain(
+    place: &HirExpr,
+) -> Option<(Vec<&HirExpr>, &[Ident], Option<gossamer_resolve::DefId>)> {
+    let mut chain: Vec<&HirExpr> = Vec::new();
+    let mut cur = place;
+    loop {
+        match &cur.kind {
+            HirExprKind::Field { receiver, .. } | HirExprKind::TupleIndex { receiver, .. } => {
+                chain.push(cur);
+                cur = receiver;
+            }
+            HirExprKind::Index { base, .. } => {
+                chain.push(cur);
+                cur = base;
+            }
+            HirExprKind::Path { segments, def } => return Some((chain, segments, *def)),
+            _ => return None,
         }
     }
 }

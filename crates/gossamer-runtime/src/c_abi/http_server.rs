@@ -13,6 +13,7 @@
 #![allow(static_mut_refs)]
 #![allow(clippy::wildcard_imports)]
 
+use std::hint::cold_path;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -180,6 +181,7 @@ impl ConnScratch {
     /// Lets go of what the last request held, keeping buffers of an ordinary
     /// size. A connection counts as over once it closes, so nothing one of its
     /// requests held may wait here for the goroutine's next connection.
+    #[inline]
     fn release_request(&mut self) {
         if self.request.shared_elsewhere() {
             self.upgrade = crate::ws_upgrade::UpgradeSlot::new();
@@ -193,6 +195,7 @@ impl ConnScratch {
     }
 
     /// Empties what the last request brought and its handler left on it.
+    #[inline]
     fn forget_last(&mut self) {
         let request = &mut *self.request;
         request.headers.clear();
@@ -204,13 +207,16 @@ impl ConnScratch {
         if !request.values.is_empty() {
             request.values.clear();
         }
-        request.path_text.clear();
+        // The path's string stays for the next request, which takes it only
+        // when its own path has the same bytes.
+        request.path_text.release_if_long();
     }
 
     /// Makes `request` ready for the next one on the connection `watch`
     /// watches: the last one's own when no handler kept it, a new one
     /// otherwise. A kept request keeps its upgrade slot, which then reaches
     /// no later request's connection.
+    #[inline]
     fn renew_request(&mut self, watch: &Arc<PeerWatch>, peer: &str) {
         if self.request.shared_elsewhere() {
             self.upgrade = crate::ws_upgrade::UpgradeSlot::new();
@@ -835,6 +841,7 @@ where
             Some(ConnNext::Rest) => Served::Rest(self),
             Some(ConnNext::Move(to)) => Served::Move { to, conn: self },
             Some(ConnNext::Takeover(takeover)) => Served::Upgraded(Box::new(move || {
+                cold_path();
                 let Self {
                     watch, mut conn, ..
                 } = *self;
@@ -1567,6 +1574,7 @@ impl<'a> Output<'a> {
         if !more && self.responses.is_empty() {
             conn.write_all(response)?;
         } else {
+            cold_path();
             self.responses.push(response);
             if more && !self.responses.is_full() {
                 return Ok(());
@@ -1586,6 +1594,7 @@ const IDLE_BUFFER_BYTES: usize = 64 * 1024;
 /// are no longer needed.
 pub(super) fn release_idle_buffer(buf: &mut Vec<u8>) {
     if buf.capacity() > IDLE_BUFFER_BYTES {
+        cold_path();
         *buf = Vec::new();
     }
 }
@@ -1693,6 +1702,7 @@ enum ReadMore {
 
 /// Appends one read's worth of bytes to `accum`, once every finished response
 /// is written.
+#[inline]
 fn read_more<C: HttpIo>(conn: &mut C, output: &mut Output<'_>, accum: &mut ReadBuf) -> ReadMore {
     if output.flush(conn).is_err() {
         return ReadMore::Ended;
@@ -1857,37 +1867,48 @@ fn read_request<C: HttpIo>(
     let mut pending: Option<PendingRequest> = None;
     loop {
         if scratch.accum.is_empty() && gate.is_some_and(ConnGate::closing) {
+            cold_path();
             return NextRequest::Ended;
         }
         let request = if let Some(request) = &mut pending {
             request
         } else {
-            let Some(header_end) = find_header_end(&scratch.accum) else {
-                // Bound the request head: a slow client that never sends the
-                // terminating CRLFCRLF cannot grow `accum` without limit.
-                // Mirrors the interp server's 8 KiB header cap.
-                if scratch.accum.len() > limits.max_header_bytes {
-                    output.responses.push(RESPONSE_431_BYTES);
+            let parsed = if scratch.accum.is_empty() {
+                HeadParse::Incomplete
+            } else {
+                scratch.renew_request(watch, peer);
+                parse_head(&scratch.accum, &mut scratch.request)
+            };
+            let (head, header_end) = match parsed {
+                HeadParse::Ready(head, end) => (head, end),
+                HeadParse::Refused => {
+                    cold_path();
+                    // How many bytes the bogus request claims is unknown, so
+                    // nothing after it can be read as a request.
+                    output.responses.push(RESPONSE_400_BYTES);
                     return NextRequest::Ended;
                 }
-                let phase = if scratch.accum.is_empty() && answered_one {
-                    ReadPhase::Idle
-                } else {
-                    ReadPhase::Header
-                };
-                clock.enter(conn, phase, limits);
-                match read_more(conn, output, &mut scratch.accum) {
-                    ReadMore::Read => continue,
-                    ReadMore::Rest => return NextRequest::Rest,
-                    ReadMore::Ended => return NextRequest::Ended,
+                HeadParse::Incomplete => {
+                    // Bound the request head: a slow client that never sends the
+                    // terminating CRLFCRLF cannot grow `accum` without limit.
+                    // Mirrors the interp server's 8 KiB header cap.
+                    if scratch.accum.len() > limits.max_header_bytes {
+                        cold_path();
+                        output.responses.push(RESPONSE_431_BYTES);
+                        return NextRequest::Ended;
+                    }
+                    let phase = if scratch.accum.is_empty() && answered_one {
+                        ReadPhase::Idle
+                    } else {
+                        ReadPhase::Header
+                    };
+                    clock.enter(conn, phase, limits);
+                    match read_more(conn, output, &mut scratch.accum) {
+                        ReadMore::Read => continue,
+                        ReadMore::Rest => return NextRequest::Rest,
+                        ReadMore::Ended => return NextRequest::Ended,
+                    }
                 }
-            };
-            scratch.renew_request(watch, peer);
-            let Some(head) = parse_head(&scratch.accum[..header_end], &mut scratch.request) else {
-                // How many bytes the bogus request claims is unknown, so
-                // nothing after it can be read as a request.
-                output.responses.push(RESPONSE_400_BYTES);
-                return NextRequest::Ended;
             };
             pending.insert(PendingRequest::new(head, header_end))
         };
@@ -1896,6 +1917,7 @@ fn read_request<C: HttpIo>(
         // `Expect: 100-continue` before its body is read, matching the
         // interp tier. Granted once, however many reads the body takes.
         if request.head.framing.expects.replace(false) == Some(true) {
+            cold_path();
             output.responses.push(b"HTTP/1.1 100 Continue\r\n\r\n");
             if output.flush(conn).is_err() {
                 return NextRequest::Ended;
@@ -1908,14 +1930,6 @@ fn read_request<C: HttpIo>(
         let mut chunked_req: Option<ChunkedRequest> = None;
         let req_end;
         if let Some(body) = &mut request.chunked {
-            // RFC 9112 §6.3.3 + interp-server parity (gossamer-std
-            // http.rs `read_request_body`): a request carrying both
-            // `Transfer-Encoding: chunked` and `Content-Length` is
-            // request-smuggling-shaped - reject it.
-            if request.head.framing.has_content_length {
-                output.responses.push(RESPONSE_400_BYTES);
-                return NextRequest::Ended;
-            }
             match body.advance(&scratch.accum, header_end, limits) {
                 ChunkedAssembly::Incomplete => {
                     clock.enter(conn, ReadPhase::Body, limits);
@@ -1925,6 +1939,7 @@ fn read_request<C: HttpIo>(
                     return NextRequest::Ended;
                 }
                 ChunkedAssembly::Reject(response) => {
+                    cold_path();
                     output.responses.push(response);
                     return NextRequest::Ended;
                 }
@@ -1935,8 +1950,9 @@ fn read_request<C: HttpIo>(
                 }
             }
         } else {
-            let body_len = request.head.framing.content_length;
+            let body_len = request.head.framing.content_length.unwrap_or(0);
             if body_len > limits.max_body_bytes {
+                cold_path();
                 output.responses.push(RESPONSE_413_BYTES);
                 return NextRequest::Ended;
             }
@@ -1982,6 +1998,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
         ..
     } = *serving;
     if limits.on_panic != 0 {
+        cold_path();
         super::panic::keep_fault_traces();
     }
     loop {
@@ -2005,6 +2022,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
         // including write timeout, peer shutdown, and unwinding.
         let _request_arena = crate::c_abi::rc::RequestArenaGuard::new();
         if !output.begin_request(gate) {
+            cold_path();
             return None;
         }
         let more = scratch.accum.len() > req_end;
@@ -2013,6 +2031,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
         // own end closes it once the answer is written.
         let mut keep_alive = true;
         if fn_addr == 0 {
+            cold_path();
             // Legacy stub path: ignore the request, send static
             // 200/ok. No arena allocation happens here.
             scratch.response_buf.extend_from_slice(STATIC_OK_RESPONSE);
@@ -2023,6 +2042,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             // cancels whatever the request opened, so work it asked for stops
             // instead of being paid for after it left.
             let request_deadline = (limits.request_timeout_ms != 0).then(|| {
+                cold_path();
                 crate::platform::coarse_deadline(std::time::Duration::from_millis(
                     limits.request_timeout_ms,
                 ))
@@ -2078,6 +2098,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             let result_ptr = match handled {
                 Ok(result) => result,
                 Err(payload) => {
+                    cold_path();
                     let message = panic_message(&payload);
                     report_request_panic(&message, &scratch.request);
                     // SAFETY: `on_panic` is 0 or the live hook environment the server holds a
@@ -2104,6 +2125,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             };
             // SAFETY: the compiled handler answered `result_ptr`, a `Result<http::Response, _>` carrier.
             if let Some(handle) = unsafe { streamed_ok_handle(result_ptr) } {
+                cold_path();
                 end_request_context(&mut scratch.request, watch);
                 // Streamed response (`Response::stream`): write the
                 // head, then drain the upstream reader straight to
@@ -2141,6 +2163,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
                     head.connection.http_1_0,
                 )
             } {
+                cold_path();
                 // SAFETY: the compiled handler answered `result_ptr`, a `Result<http::Response, _>`
                 // carrier whose `Err` payload is a live error.
                 unsafe { report_request_error(result_ptr, &scratch.request) };
@@ -2166,11 +2189,13 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             .finish(conn, &scratch.response_buf, more && keep_alive)
             .is_err()
         {
+            cold_path();
             return None;
         }
         if let Some(takeover) = takeover
             && crate::ws_upgrade::head_switches_protocols(&scratch.response_buf)
         {
+            cold_path();
             // The connection now speaks the upgraded protocol: whatever the
             // client sent past this request is the first of its bytes.
             scratch.accum.consume(req_end);
@@ -2180,6 +2205,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             }));
         }
         if !keep_alive {
+            cold_path();
             return None;
         }
         // Drop the answered request, keeping any pipelined remainder.
@@ -2753,6 +2779,7 @@ pub(crate) fn open_served_request_context(request: &GosHttpRequest) -> Option<us
 /// Runs on every path out of a served request, so a handler that spawned
 /// work under the context does not leave it running once the request it
 /// belongs to is over.
+#[inline]
 fn end_request_context(
     request: &mut crate::c_abi::http_client::HeldRequest,
     peer_watch: &PeerWatch,
@@ -2855,15 +2882,15 @@ struct Framing {
     /// Whether `Expect` asks for `100-continue` (RFC 9110 §10.1.1): the client
     /// holds its body back until it is granted. `None` without the header.
     expects: Option<bool>,
-    /// Whether `Transfer-Encoding` is `chunked`, `None` without the header. The
-    /// whole value must equal `chunked` case-insensitively, as on the interp
-    /// server, so a multi-coding value like `gzip, chunked` is not treated as
-    /// chunked on either tier.
-    encoding: Option<bool>,
-    has_content_length: bool,
-    /// The `Content-Length` value, 0 when the header is absent or does not
-    /// parse.
-    content_length: usize,
+    /// Whether `Transfer-Encoding` says the body is chunked, the one coding
+    /// either tier's server reads.
+    chunked: bool,
+    /// The `Content-Length`, `None` without the header.
+    content_length: Option<usize>,
+    /// Whether these headers leave open where the body ends: a length that is
+    /// no number, two that differ, another coding, or a length beside one. A
+    /// proxy in front may read such a request differently, so it is refused.
+    refused: bool,
 }
 
 impl Framing {
@@ -2875,26 +2902,29 @@ impl Framing {
         // Only three names matter here, so a line is looked at only when its
         // name is as long as one of them.
         match name.len() {
-            14 if !self.has_content_length && name.eq_ignore_ascii_case(b"content-length") => {
-                self.has_content_length = true;
-                self.content_length = std::str::from_utf8(value.trim_ascii())
+            14 if name.eq_ignore_ascii_case(b"content-length") => {
+                let length = std::str::from_utf8(value.trim_ascii())
                     .ok()
-                    .and_then(|text| text.parse().ok())
-                    .unwrap_or(0);
+                    .filter(|text| text.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|text| text.parse().ok());
+                self.refused |= length.is_none()
+                    || self.chunked
+                    || self
+                        .content_length
+                        .is_some_and(|other| Some(other) != length);
+                self.content_length = length;
             }
-            17 if self.encoding.is_none() && name.eq_ignore_ascii_case(b"transfer-encoding") => {
-                self.encoding = Some(value.trim_ascii().eq_ignore_ascii_case(b"chunked"));
+            17 if name.eq_ignore_ascii_case(b"transfer-encoding") => {
+                self.refused |= self.chunked
+                    || self.content_length.is_some()
+                    || !value.trim_ascii().eq_ignore_ascii_case(b"chunked");
+                self.chunked = true;
             }
             6 if self.expects.is_none() && name.eq_ignore_ascii_case(b"expect") => {
                 self.expects = Some(value.trim_ascii().eq_ignore_ascii_case(b"100-continue"));
             }
             _ => {}
         }
-    }
-
-    /// Whether the body is chunked.
-    fn chunked(&self) -> bool {
-        self.encoding == Some(true)
     }
 }
 
@@ -2914,18 +2944,18 @@ impl Persistence {
     /// Takes in a header. The last `Connection` header decides, and it holds a
     /// comma-separated list, so a token is matched rather than the whole value.
     #[inline]
-    fn header(&mut self, name: &str, value: &str) {
-        if name.len() != 10 || !name.eq_ignore_ascii_case("connection") {
+    fn header(&mut self, name: &[u8], value: &[u8]) {
+        if name.len() != 10 || !name.eq_ignore_ascii_case(b"connection") {
             return;
         }
-        (self.close, self.keep) = (false, value.eq_ignore_ascii_case("keep-alive"));
+        (self.close, self.keep) = (false, value.eq_ignore_ascii_case(b"keep-alive"));
         if self.keep {
             return;
         }
-        for token in value.split(',') {
-            let token = token.trim();
-            self.close |= token.eq_ignore_ascii_case("close");
-            self.keep |= token.eq_ignore_ascii_case("keep-alive");
+        for token in value.split(|b| *b == b',') {
+            let token = token.trim_ascii();
+            self.close |= token.eq_ignore_ascii_case(b"close");
+            self.keep |= token.eq_ignore_ascii_case(b"keep-alive");
         }
     }
 
@@ -2951,6 +2981,8 @@ struct Delimiters<'a> {
     next: usize,
     /// The delimiters of the last chunk not answered yet, one bit each.
     mask: u32,
+    /// Whether a chunk so far holds a byte that is not ASCII.
+    wide: bool,
 }
 
 impl<'a> Delimiters<'a> {
@@ -2959,6 +2991,7 @@ impl<'a> Delimiters<'a> {
             bytes,
             next: 0,
             mask: 0,
+            wide: false,
         }
     }
 }
@@ -2973,13 +3006,15 @@ impl Iterator for Delimiters<'_> {
                 .bytes
                 .get(self.next..)
                 .filter(|rest| !rest.is_empty())?;
-            self.mask = if let Some(chunk) = rest.first_chunk::<16>() {
+            let (mask, wide) = if let Some(chunk) = rest.first_chunk::<16>() {
                 delimiter_mask(chunk)
             } else {
                 let mut chunk = [0; 16];
                 chunk[..rest.len()].copy_from_slice(rest);
                 delimiter_mask(&chunk)
             };
+            self.mask = mask;
+            self.wide |= wide;
             self.next += 16;
         }
         let at = self.next - 16 + self.mask.trailing_zeros() as usize;
@@ -2988,9 +3023,10 @@ impl Iterator for Delimiters<'_> {
     }
 }
 
-/// The positions of `:` and `\n` in a sixteen-byte chunk, one bit each.
+/// The positions of `:` and `\n` in a sixteen-byte chunk, one bit each, and
+/// whether the chunk holds a byte that is not ASCII.
 #[cfg(target_arch = "x86_64")]
-fn delimiter_mask(chunk: &[u8; 16]) -> u32 {
+fn delimiter_mask(chunk: &[u8; 16]) -> (u32, bool) {
     use std::arch::x86_64::{
         _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
     };
@@ -3002,18 +3038,20 @@ fn delimiter_mask(chunk: &[u8; 16]) -> u32 {
             _mm_cmpeq_epi8(v, _mm_set1_epi8(b':' as i8)),
             _mm_cmpeq_epi8(v, _mm_set1_epi8(b'\n' as i8)),
         );
-        _mm_movemask_epi8(hits) as u32
+        (_mm_movemask_epi8(hits) as u32, _mm_movemask_epi8(v) != 0)
     }
 }
 
-/// The positions of `:` and `\n` in a sixteen-byte chunk, one bit each.
+/// The positions of `:` and `\n` in a sixteen-byte chunk, one bit each, and
+/// whether the chunk holds a byte that is not ASCII.
 #[cfg(not(target_arch = "x86_64"))]
-fn delimiter_mask(chunk: &[u8; 16]) -> u32 {
-    chunk
+fn delimiter_mask(chunk: &[u8; 16]) -> (u32, bool) {
+    let mask = chunk
         .iter()
         .enumerate()
         .filter(|(_, b)| matches!(b, b':' | b'\n'))
-        .fold(0, |mask, (i, _)| mask | 1 << i)
+        .fold(0, |mask, (i, _)| mask | 1 << i);
+    (mask, !chunk.is_ascii())
 }
 
 /// A request whose head has arrived and whose body may still be arriving.
@@ -3029,7 +3067,7 @@ impl PendingRequest {
     fn new(head: Head, header_end: usize) -> Self {
         Self {
             header_end,
-            chunked: head.framing.chunked().then(|| ChunkedBody::new(header_end)),
+            chunked: head.framing.chunked.then(|| ChunkedBody::new(header_end)),
             head,
         }
     }
@@ -3158,16 +3196,6 @@ impl std::io::Write for HttpConn {
     }
 }
 
-/// Returns the index *one past* the trailing `\r\n\r\n` of the
-/// first complete header section in `buf`, or `None` when the
-/// buffer doesn't yet contain a full request header.
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    // The searcher is built once; every request on every connection reuses it.
-    static HEADER_END: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
-        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"\r\n\r\n"));
-    HEADER_END.find(buf).map(|at| at + 4)
-}
-
 /// Gives back the share of the `http::Response` a handler's `Result`
 /// carries, once the server has written it. A null pointer or an `Err`
 /// result is a no-op.
@@ -3209,7 +3237,7 @@ impl ChunkedRequest {
     /// Adds the trailers to the headers of `request`, whose head is `head`.
     fn join_trailers(&self, head: &mut Head, request: &mut GosHttpRequest) {
         for (name, value) in &self.trailers {
-            head.connection.header(name, value);
+            head.connection.header(name.as_bytes(), value.as_bytes());
             request.headers.arrive(name, value);
         }
     }
@@ -3361,98 +3389,147 @@ impl ChunkedBody {
     }
 }
 
-/// Parses the header section `head` into `request`, whose method, target and
-/// headers are empty. Answers what the server reads from it, or `None` when it
-/// is malformed.
+/// What the bytes a connection has read hold of its next request's head.
+enum HeadParse {
+    /// A whole head and where it ends.
+    Ready(Head, usize),
+    /// Its last line has not arrived.
+    Incomplete,
+    /// A whole head no request can be read from.
+    Refused,
+}
+
+/// Parses the head `buf` starts with into `request`, whose method, target and
+/// headers are empty.
 ///
 /// `request.headers` reads like the interp server's `Headers` map (lowercase
 /// names, trimmed values, the last of equal names, sorted by name). The header
 /// section must be UTF-8; the body may be arbitrary binary.
-fn parse_head(head: &[u8], request: &mut GosHttpRequest) -> Option<Head> {
-    let text = std::str::from_utf8(head).ok()?;
+#[inline]
+fn parse_head(buf: &[u8], request: &mut GosHttpRequest) -> HeadParse {
     let mut read = Head::default();
-    request.headers.begin(text);
+    let mut refused = false;
+    let mut request_line = None;
     // A line ends at `\r\n`; a bare `\n` stays inside its line, so a line
     // start and its colon carry over past one. The framing headers are looked
     // for after a bare `\n` too, so no line can hide a body length from this
     // server that another one on the way would see.
     let (mut line_start, mut line_colon) = (0, None);
     let (mut piece_start, mut piece_colon) = (0, None);
-    let mut request_line = true;
-    for at in Delimiters::new(head) {
-        if head[at] == b':' {
+    let mut delimiters = Delimiters::new(buf);
+    while let Some(at) = delimiters.next() {
+        if buf[at] == b':' {
             piece_colon = piece_colon.or(Some(at));
             continue;
         }
-        if piece_start == 0 {
-            read.connection.http_1_0 = request_is_http_1_0(&head[..at]);
-        }
         if let Some(c) = piece_colon {
-            read.framing.line(&head[piece_start..c], &head[c + 1..at]);
+            let name = &buf[piece_start..c];
+            let name = if piece_start == line_start {
+                name
+            } else {
+                name.trim_ascii()
+            };
+            read.framing.line(name, &buf[c + 1..at]);
         }
         line_colon = line_colon.or(piece_colon);
         (piece_start, piece_colon) = (at + 1, None);
-        if at == line_start || head[at - 1] != b'\r' {
+        if at == line_start || buf[at - 1] != b'\r' {
             continue;
         }
         let stop = at - 1;
-        if request_line {
-            request_line = false;
-            if !parse_request_line(text, line_start, stop, request) {
-                return None;
+        if stop == line_start && at > 1 {
+            let end = at + 1;
+            let head = &buf[..end];
+            let text = if delimiters.wide {
+                cold_path();
+                std::str::from_utf8(head).ok()
+            } else {
+                // SAFETY: every chunk up to the end of the head is ASCII.
+                Some(unsafe { std::str::from_utf8_unchecked(head) })
+            };
+            let (Some(line), Some(text)) = (request_line, text) else {
+                return HeadParse::Refused;
+            };
+            if refused || read.framing.refused {
+                return HeadParse::Refused;
             }
-        } else if stop == line_start {
-            return Some(read);
-        } else if let Some(c) = line_colon {
-            let (name, value) = request.headers.arrive_line(line_start, c, stop);
+            let RequestLine { method, target } = line;
+            request.method.push_str(&text[method.0..method.1]);
+            request.url.push_str(&text[target.0..target.1]);
+            request.headers.arrived(text);
+            return HeadParse::Ready(read, end);
+        }
+        if line_start == 0 {
+            request_line = RequestLine::read(&buf[..stop]);
+            read.connection.http_1_0 = is_http_1_0(&buf[..stop]);
+        } else if let Some(c) = line_colon
+            && c > line_start
+            && !is_blank(buf[line_start])
+            && !is_blank(buf[c - 1])
+        {
+            let (name, value) = request.headers.arrive_line(buf, line_start, c, stop);
             read.connection.header(name, value);
+        } else {
+            // A folded line, one without a name, and a blank before the colon
+            // can each hide a header from this server that a proxy reads.
+            refused = true;
         }
         (line_start, line_colon) = (at + 1, None);
     }
-    if request_line {
-        return None;
-    }
-    // A last header line the head does not close with `\r\n` still counts.
-    if let Some(c) = piece_colon {
-        read.framing.line(&head[piece_start..c], &head[c + 1..]);
-    }
-    if let Some(c) = line_colon.or(piece_colon) {
-        let (name, value) = request.headers.arrive_line(line_start, c, head.len());
-        read.connection.header(name, value);
-    }
-    Some(read)
+    request.headers.clear();
+    HeadParse::Incomplete
 }
 
-/// Fills the method and target from the request line `text[start..stop]`,
-/// `METHOD SP TARGET SP VERSION`, whose parts are the runs between spaces or
-/// tabs. Answers false when the line has fewer than two parts.
-fn parse_request_line(text: &str, start: usize, stop: usize, request: &mut GosHttpRequest) -> bool {
-    let bytes = &text.as_bytes()[..stop];
-    let blank = |b: &u8| matches!(b, b' ' | b'\t');
-    let Some(method_start) = bytes[start..]
+/// Whether `b` is whitespace that HTTP allows inside a line.
+fn is_blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\t')
+}
+
+/// The length of `bytes` up to its first blank, or all of it without one.
+fn run_before_blank(bytes: &[u8]) -> usize {
+    // Eight bytes at a time: subtracting 0x21 sets the high bit of every ASCII
+    // byte below it, which the blanks are. The lowest marked byte is always
+    // such a byte; ones above it may be marked by its borrow.
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    let mut at = 0;
+    while let Some(chunk) = bytes[at..].first_chunk::<8>() {
+        let word = u64::from_le_bytes(*chunk);
+        let hits = word.wrapping_sub(LOW * 0x21) & !word & (LOW * 0x80);
+        if hits != 0 {
+            let hit = at + (hits.trailing_zeros() / 8) as usize;
+            if is_blank(bytes[hit]) {
+                return hit;
+            }
+            at = hit + 1;
+        } else {
+            at += 8;
+        }
+    }
+    bytes[at..]
         .iter()
-        .position(|b| !blank(b))
-        .map(|i| start + i)
-    else {
-        return false;
-    };
-    let Some(method_end) =
-        memchr::memchr2(b' ', b'\t', &bytes[method_start..]).map(|i| method_start + i)
-    else {
-        return false;
-    };
-    let Some(target_start) = bytes[method_end..]
-        .iter()
-        .position(|b| !blank(b))
-        .map(|i| method_end + i)
-    else {
-        return false;
-    };
-    let target_end =
-        memchr::memchr2(b' ', b'\t', &bytes[target_start..]).map_or(stop, |i| target_start + i);
-    request.method.push_str(&text[method_start..method_end]);
-    request.url.push_str(&text[target_start..target_end]);
-    true
+        .position(|b| is_blank(*b))
+        .map_or(bytes.len(), |len| at + len)
+}
+
+/// Where a request line holds its method and its target.
+#[derive(Clone, Copy)]
+struct RequestLine {
+    method: (usize, usize),
+    target: (usize, usize),
+}
+
+impl RequestLine {
+    /// Reads `METHOD SP TARGET SP VERSION`, whose parts are the runs between
+    /// blanks. Answers `None` when the line has fewer than two parts.
+    fn read(line: &[u8]) -> Option<Self> {
+        let part = |from: usize| {
+            let start = from + line[from..].iter().position(|b| !is_blank(*b))?;
+            Some((start, start + run_before_blank(&line[start..])))
+        };
+        let method = part(0)?;
+        let target = part(method.1)?;
+        Some(Self { method, target })
+    }
 }
 
 /// A header value is safe to write only if it carries no CR, LF, or
@@ -3471,32 +3548,41 @@ fn is_valid_header_name(name: &str) -> bool {
             .any(|b| b == b'\r' || b == b'\n' || b == 0 || b == b':' || b == b' ')
 }
 
-/// Writes `result`'s response payload (status + headers +
-/// body) into `out` as raw HTTP/1.1 bytes. Returns false if
-/// `result` doesn't carry a valid OK response.
 /// Default `Server` identity on every tier. It names the software and not its
 /// version, which every client would otherwise be told.
 pub const SERVER_HEADER: &str = "gossamer";
 
-// The rendered `Date` header and the second it names, per connection thread.
-// An HTTP-date has one-second resolution, so every response inside a second
-// carries the same one and the civil-time conversion runs once for all of
-// them rather than once each.
+// The rendered `date` and `server` header lines and the second they name, per
+// thread. An HTTP-date has one-second resolution, so every response inside a
+// second carries the same one and the civil-time conversion runs once for all
+// of them rather than once each.
 thread_local! {
-    static HTTP_DATE_CACHE: std::cell::RefCell<(i64, String)> =
+    static IDENTITY_HEADERS: std::cell::RefCell<(i64, String)> =
         const { std::cell::RefCell::new((i64::MIN, String::new())) };
 }
 
-/// Appends the current HTTP-date to `out` without rendering or copying it
-/// into a String of its own.
-fn append_http_date_now(out: &mut Vec<u8>) {
+/// The length of an HTTP-date's header line, which starts the identity headers.
+const DATE_LINE_BYTES: usize = "date: Sun, 06 Nov 1994 08:49:37 GMT\r\n".len();
+
+/// Appends the `date` and `server` header lines to `out`, or the one of them
+/// that is asked for.
+#[inline]
+fn append_identity_headers(out: &mut Vec<u8>, date: bool, server: bool) {
     let secs = crate::platform::coarse_unix_secs();
-    HTTP_DATE_CACHE.with_borrow_mut(|(cached_secs, cached)| {
+    IDENTITY_HEADERS.with_borrow_mut(|(cached_secs, lines)| {
         if *cached_secs != secs {
-            *cached = render_http_date(secs);
+            cold_path();
+            *lines = format!(
+                "date: {}\r\nserver: {SERVER_HEADER}\r\n",
+                render_http_date(secs)
+            );
             *cached_secs = secs;
         }
-        out.extend_from_slice(cached.as_bytes());
+        let start = if date { 0 } else { DATE_LINE_BYTES };
+        let end = if server { lines.len() } else { DATE_LINE_BYTES };
+        if start < end {
+            out.extend_from_slice(&lines.as_bytes()[start..end]);
+        }
     });
 }
 
@@ -3545,15 +3631,112 @@ fn render_http_date(secs: i64) -> String {
 
 /// Whether a request line names HTTP/1.0, whose connection persists only
 /// when a response says so.
-fn request_is_http_1_0(request_line: &[u8]) -> bool {
+#[inline]
+fn is_http_1_0(request_line: &[u8]) -> bool {
     const VERSION: &[u8] = b"HTTP/1.0";
+    if request_line.ends_with(b"HTTP/1.1") {
+        return false;
+    }
     let line = request_line.trim_ascii_end();
     line.len() >= VERSION.len() && line[line.len() - VERSION.len()..].eq_ignore_ascii_case(VERSION)
 }
 
+/// Appends the status line of a response with `status`.
+#[inline]
+fn append_status_line(out: &mut Vec<u8>, status: i64) {
+    if status == 200 {
+        out.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+        return;
+    }
+    out.extend_from_slice(b"HTTP/1.1 ");
+    out.extend_from_slice(itoa::Buffer::new().format(status).as_bytes());
+    out.extend_from_slice(b" ");
+    out.extend_from_slice(status_reason(status).as_bytes());
+    out.extend_from_slice(b"\r\n");
+}
+
+/// The headers a handler set itself, which the server then leaves to it.
+#[derive(Default)]
+struct GivenHeaders(u8);
+
+impl GivenHeaders {
+    const CONTENT_LENGTH: u8 = 1;
+    const CONTENT_TYPE: u8 = 1 << 1;
+    const DATE: u8 = 1 << 2;
+    const SERVER: u8 = 1 << 3;
+    const CONNECTION: u8 = 1 << 4;
+
+    fn add(&mut self, header: u8) {
+        self.0 |= header;
+    }
+
+    fn has(&self, header: u8) -> bool {
+        self.0 & header != 0
+    }
+}
+
+/// Appends the headers a handler set on its response, `bodiless` when the
+/// response's status allows it no content, and says which of the server's own
+/// they replace.
+fn append_handler_headers(
+    headers: &[(String, String)],
+    bodiless: bool,
+    out: &mut Vec<u8>,
+    keep_alive: &mut bool,
+) -> GivenHeaders {
+    let mut given = GivenHeaders::default();
+    for (k, v) in headers {
+        // Never emit a header whose name or value carries a CR, LF, or
+        // NUL - those bytes would split the response and let an attacker
+        // inject headers or a body (HTTP response splitting). Drop the
+        // malformed header rather than write it, matching the interp
+        // server so untrusted input reflected into a header or cookie
+        // cannot smuggle a new line onto the wire.
+        if !is_valid_header_name(k) || !is_valid_header_value(v) {
+            continue;
+        }
+        if bodiless
+            && (k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("content-type"))
+        {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("content-length") {
+            given.add(GivenHeaders::CONTENT_LENGTH);
+        }
+        if k.eq_ignore_ascii_case("content-type") {
+            given.add(GivenHeaders::CONTENT_TYPE);
+        }
+        if k.eq_ignore_ascii_case("date") {
+            given.add(GivenHeaders::DATE);
+        }
+        if k.eq_ignore_ascii_case("server") {
+            given.add(GivenHeaders::SERVER);
+        }
+        // A handler naming the connection decides it: the response carries
+        // its header alone, and the connection ends with it when it says so.
+        if k.eq_ignore_ascii_case("connection") {
+            given.add(GivenHeaders::CONNECTION);
+            *keep_alive &= !v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"));
+        }
+        // Canonical wire casing is lowercase on every tier: the
+        // interp server writes through the lowercase-keyed
+        // `Headers` map, so handler-given names normalize here.
+        out.extend(k.as_bytes().iter().map(u8::to_ascii_lowercase));
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(v.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    given
+}
+
+/// Writes `result`'s response payload (status + headers +
+/// body) into `out` as raw HTTP/1.1 bytes. Returns false if
+/// `result` doesn't carry a valid OK response.
+///
 /// # Safety
 ///
 /// The `Ok` payload of `result` is null or a live `http::Response` handle.
+#[inline]
 pub(crate) unsafe fn extract_response_into(
     result: i128,
     out: &mut Vec<u8>,
@@ -3594,71 +3777,20 @@ pub(crate) unsafe fn extract_response_into(
     // it carries no Content-Length (§8.6) and no content to type.
     let bodiless = response.status < 200 || response.status == 204;
     let body_bytes = if bodiless { b"".as_slice() } else { body_bytes };
-    out.extend_from_slice(b"HTTP/1.1 ");
-    let mut buf = itoa::Buffer::new();
-    out.extend_from_slice(buf.format(response.status).as_bytes());
-    out.extend_from_slice(b" ");
-    out.extend_from_slice(status_reason(response.status).as_bytes());
-    out.extend_from_slice(b"\r\n");
-    let mut has_content_length = false;
-    let mut has_content_type = false;
-    let mut has_date = false;
-    let mut has_server = false;
-    let mut has_connection = false;
-    for (k, v) in &response.headers {
-        // Never emit a header whose name or value carries a CR, LF, or
-        // NUL - those bytes would split the response and let an attacker
-        // inject headers or a body (HTTP response splitting). Drop the
-        // malformed header rather than write it, matching the interp
-        // server so untrusted input reflected into a header or cookie
-        // cannot smuggle a new line onto the wire.
-        if !is_valid_header_name(k) || !is_valid_header_value(v) {
-            continue;
-        }
-        if bodiless
-            && (k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("content-type"))
-        {
-            continue;
-        }
-        if k.eq_ignore_ascii_case("content-length") {
-            has_content_length = true;
-        }
-        if k.eq_ignore_ascii_case("content-type") {
-            has_content_type = true;
-        }
-        if k.eq_ignore_ascii_case("date") {
-            has_date = true;
-        }
-        if k.eq_ignore_ascii_case("server") {
-            has_server = true;
-        }
-        // A handler naming the connection decides it: the response carries
-        // its header alone, and the connection ends with it when it says so.
-        if k.eq_ignore_ascii_case("connection") {
-            has_connection = true;
-            *keep_alive &= !v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"));
-        }
-        // Canonical wire casing is lowercase on every tier: the
-        // interp server writes through the lowercase-keyed
-        // `Headers` map, so handler-given names normalize here.
-        out.extend(k.as_bytes().iter().map(u8::to_ascii_lowercase));
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(v.as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
+    append_status_line(out, response.status);
+    let given = if response.headers.is_empty() {
+        GivenHeaders::default()
+    } else {
+        append_handler_headers(&response.headers, bodiless, out, keep_alive)
+    };
     // RFC 9110 origin-server headers, matching the interp tier: a Date
     // (unless the handler set one) and a Server identity.
-    if !has_date {
-        out.extend_from_slice(b"date: ");
-        append_http_date_now(out);
-        out.extend_from_slice(b"\r\n");
-    }
-    if !has_server {
-        out.extend_from_slice(b"server: ");
-        out.extend_from_slice(SERVER_HEADER.as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
-    if !has_content_type && !bodiless {
+    append_identity_headers(
+        out,
+        !given.has(GivenHeaders::DATE),
+        !given.has(GivenHeaders::SERVER),
+    );
+    if !given.has(GivenHeaders::CONTENT_TYPE) && !bodiless {
         // Precedence: explicit header (above) > constructor-recorded
         // content type > the interp tier's default of text/plain.
         out.extend_from_slice(b"content-type: ");
@@ -3669,14 +3801,14 @@ pub(crate) unsafe fn extract_response_into(
         }
         out.extend_from_slice(b"\r\n");
     }
-    if !has_content_length && !bodiless {
+    if !given.has(GivenHeaders::CONTENT_LENGTH) && !bodiless {
         out.extend_from_slice(b"content-length: ");
-        out.extend_from_slice(buf.format(body_bytes.len()).as_bytes());
+        out.extend_from_slice(itoa::Buffer::new().format(body_bytes.len()).as_bytes());
         out.extend_from_slice(b"\r\n");
     }
     // An HTTP/1.1 connection persists by default, so only a close is
     // announced there; an HTTP/1.0 one persists only when the response says so.
-    if !has_connection {
+    if !given.has(GivenHeaders::CONNECTION) {
         if !*keep_alive {
             out.extend_from_slice(b"connection: close\r\n");
         } else if http_1_0 {
@@ -3725,12 +3857,7 @@ unsafe fn extract_stream_head_into(result: i128, out: &mut Vec<u8>) {
     let Some(response) = (unsafe { response_ptr.as_ref() }) else {
         return;
     };
-    out.extend_from_slice(b"HTTP/1.1 ");
-    let mut buf = itoa::Buffer::new();
-    out.extend_from_slice(buf.format(response.status).as_bytes());
-    out.extend_from_slice(b" ");
-    out.extend_from_slice(status_reason(response.status).as_bytes());
-    out.extend_from_slice(b"\r\n");
+    append_status_line(out, response.status);
     let mut has_content_type = false;
     let mut has_date = false;
     let mut has_server = false;
@@ -3757,16 +3884,7 @@ unsafe fn extract_stream_head_into(result: i128, out: &mut Vec<u8>) {
         out.extend_from_slice(v.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    if !has_date {
-        out.extend_from_slice(b"date: ");
-        append_http_date_now(out);
-        out.extend_from_slice(b"\r\n");
-    }
-    if !has_server {
-        out.extend_from_slice(b"server: ");
-        out.extend_from_slice(SERVER_HEADER.as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
+    append_identity_headers(out, !has_date, !has_server);
     if !has_content_type {
         out.extend_from_slice(b"content-type: ");
         if response.content_type.is_empty() {
@@ -4155,10 +4273,6 @@ mod tests {
             42
         );
         assert_eq!(content_length(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"), 0);
-        assert_eq!(
-            content_length(b"POST / HTTP/1.1\r\nContent-Length: nope\r\n\r\n"),
-            0
-        );
     }
 
     #[test]
@@ -4231,8 +4345,7 @@ mod tests {
     fn a_head_line_ends_at_its_crlf_and_not_at_a_bare_newline() {
         let mut request = crate::c_abi::http_client::empty_request();
         let raw = b"GET /p HTTP/1.1\r\nA: 1\nB: 2\r\nC:  3 \r\n\r\nbody";
-        let end = find_header_end(raw).unwrap_or(raw.len());
-        assert!(parse_request_into(raw, end, &mut request));
+        assert!(parse_request_into(raw, raw.len() - 4, &mut request));
         assert_eq!(request.method, "GET");
         assert_eq!(request.url, "/p");
         assert_eq!(
@@ -4244,12 +4357,12 @@ mod tests {
         );
         assert_eq!(request.body, b"body");
         let mut open = crate::c_abi::http_client::empty_request();
-        assert!(parse_request_into(b"GET / HTTP/1.1\r\nX: y", 20, &mut open));
-        assert_eq!(
-            open.headers.to_pairs(),
-            vec![("x".to_string(), "y".to_string())]
-        );
-        assert!(!parse_request_into(b"GET /", 5, &mut open));
+        let unfinished = b"GET / HTTP/1.1\r\nX: y";
+        assert!(matches!(
+            parse_head(unfinished, &mut open),
+            HeadParse::Incomplete
+        ));
+        assert!(open.headers.is_empty());
     }
 
     #[test]
@@ -4469,11 +4582,6 @@ mod tests {
         assert!(is_chunked(
             b"POST / HTTP/1.1\r\ntransfer-encoding:chunked\r\n\r\n"
         ));
-        // Multi-coding values are not "chunked" on the interp tier
-        // (whole-value match) - same here.
-        assert!(!is_chunked(
-            b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"
-        ));
         assert!(!is_chunked(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
     }
 
@@ -4507,9 +4615,12 @@ mod tests {
 
     /// Reads `raw`, whose head ends at `header_end`, as the server does.
     fn parse_request_into(raw: &[u8], header_end: usize, request: &mut GosHttpRequest) -> bool {
-        let parsed = parse_head(&raw[..header_end], request).is_some();
+        let HeadParse::Ready(_, end) = parse_head(raw, request) else {
+            return false;
+        };
+        assert_eq!(end, header_end);
         request.body.extend_from_slice(&raw[header_end..]);
-        parsed
+        true
     }
 
     /// Reads the head `raw[..header_end]` and the body and trailers of
@@ -4520,22 +4631,33 @@ mod tests {
         chunked: &ChunkedRequest,
         request: &mut GosHttpRequest,
     ) -> Head {
-        let mut head = parse_head(&raw[..header_end], request).expect("a well-formed head");
+        let HeadParse::Ready(mut head, end) = parse_head(raw, request) else {
+            panic!("a well-formed head");
+        };
+        assert_eq!(end, header_end);
         chunked.join_trailers(&mut head, request);
         request.body.extend_from_slice(&chunked.body);
         head
     }
 
     fn head_of(head: &[u8]) -> Head {
-        parse_head(head, &mut crate::c_abi::http_client::empty_request()).unwrap_or_default()
+        match parse_head(head, &mut crate::c_abi::http_client::empty_request()) {
+            HeadParse::Ready(read, _) => read,
+            HeadParse::Incomplete | HeadParse::Refused => panic!("a well-formed head"),
+        }
+    }
+
+    fn is_refused(head: &[u8]) -> bool {
+        let request = &mut crate::c_abi::http_client::empty_request();
+        matches!(parse_head(head, request), HeadParse::Refused)
     }
 
     fn content_length(head: &[u8]) -> usize {
-        head_of(head).framing.content_length
+        head_of(head).framing.content_length.unwrap_or(0)
     }
 
     fn is_chunked(head: &[u8]) -> bool {
-        head_of(head).framing.chunked()
+        head_of(head).framing.chunked
     }
 
     /// The outcome of decoding a chunked frame all of whose bytes are in `raw`.
@@ -4579,16 +4701,16 @@ mod tests {
     }
 
     #[test]
-    fn framing_reads_the_first_header_of_each_name() {
+    fn framing_reads_the_headers_that_describe_the_body() {
         let head = b"POST /a:b HTTP/1.1\r\nExpect: 100-Continue\r\nContent-Length: 12\r\n\
-            content-length: 99\r\nTransfer-Encoding: gzip, chunked\r\n\r\n";
+            content-length: 12\r\n\r\n";
         assert_eq!(
             head_of(head).framing,
             Framing {
                 expects: Some(true),
-                encoding: Some(false),
-                has_content_length: true,
-                content_length: 12,
+                chunked: false,
+                content_length: Some(12),
+                refused: false,
             }
         );
         assert_eq!(
@@ -4989,6 +5111,84 @@ mod tests {
             !text.contains("400"),
             "no request in this exchange is malformed: {text}"
         );
+    }
+
+    #[test]
+    fn a_head_that_hides_where_its_body_ends_is_refused() {
+        for lines in [
+            "Content-Length: nope",
+            "Content-Length: +5",
+            "Content-Length:",
+            "Content-Length: 5, 5",
+            "Content-Length: 5\r\nContent-Length: 6",
+            "Content-Length : 5",
+            "Content-Length: 5\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: chunked\r\nContent-Length: 5",
+            "Transfer-Encoding: gzip, chunked",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+            "X: a\nContent-Length : 5\r\nContent-Length: 6",
+            "X: a\r\n Content-Length: 5",
+            "no colon",
+            ": no name",
+        ] {
+            let head = format!("POST / HTTP/1.1\r\nHost: x\r\n{lines}\r\n\r\nhello");
+            assert!(is_refused(head.as_bytes()), "{lines:?}");
+        }
+        assert!(is_refused(b"\r\n\r\n"));
+        assert!(is_refused(b"\r\nGET / HTTP/1.1\r\n\r\n"));
+        assert!(is_refused(b"GET / HTTP/1.1\r\nX: \xFF\r\n\r\n"));
+    }
+
+    #[test]
+    fn a_run_ends_at_its_first_blank_wherever_it_is() {
+        for len in 0..40 {
+            let plain = vec![b'\x01'; len];
+            assert_eq!(run_before_blank(&plain), len);
+            for at in 0..len {
+                for (fill, blank) in [(b'/', b' '), (0xE9, b'\t'), (0x1F, b' '), (b'!', b'\t')] {
+                    let mut bytes = vec![fill; len];
+                    bytes[at] = blank;
+                    bytes[len - 1] = blank;
+                    assert_eq!(run_before_blank(&bytes), at, "{fill:#x} {len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_head_is_complete_at_its_blank_line_and_no_sooner() {
+        let head = "GET /caf\u{e9}?a=1:2 HTTP/1.1\r\nHost: h:80\r\nX: \u{2713}\r\n\r\n";
+        let wire = [head.as_bytes(), b"\xFF\xFEnext: x\r\n\r\n"].concat();
+        for cut in 0..head.len() {
+            let mut request = crate::c_abi::http_client::empty_request();
+            assert!(
+                matches!(
+                    parse_head(&wire[..cut], &mut request),
+                    HeadParse::Incomplete
+                ),
+                "{cut} bytes"
+            );
+        }
+        for stop in head.len()..=wire.len() {
+            let mut request = crate::c_abi::http_client::empty_request();
+            let HeadParse::Ready(_, end) = parse_head(&wire[..stop], &mut request) else {
+                panic!("a whole head in {stop} bytes");
+            };
+            assert_eq!(end, head.len());
+            assert_eq!(request.url, "/caf\u{e9}?a=1:2");
+            assert_eq!(request.headers.get("host"), Some("h:80"));
+            assert_eq!(request.headers.get("x"), Some("\u{2713}"));
+        }
+    }
+
+    #[test]
+    fn a_body_with_an_unreadable_length_is_not_the_next_request() {
+        let wire = b"POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 5x\r\n\r\n\
+            GET /hidden HTTP/1.1\r\nHost: x\r\n\r\n";
+        let raw = roundtrip_raw_bytes(wire, echo_fn_addr());
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        assert!(text.starts_with("HTTP/1.1 400 "), "{text}");
+        assert_eq!(text.matches("HTTP/1.1 ").count(), 1, "{text}");
     }
 
     #[test]

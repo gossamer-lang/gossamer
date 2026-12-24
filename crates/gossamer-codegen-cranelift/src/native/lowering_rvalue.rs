@@ -1317,7 +1317,9 @@ pub(super) fn lower_rvalue_into(
             let ptr_ty = module.target_config().pointer_type();
             let gv = module.declare_data_in_func(data_id, builder.func);
             let addr = builder.ins().symbol_value(ptr_ty, gv);
-            if super::lowering_place::is_inline_aggregate(tcx, sref.ty) {
+            if sref.lent {
+                addr
+            } else if super::lowering_place::is_inline_aggregate(tcx, sref.ty) {
                 let slots = type_slot_count(tcx, sref.ty).max(1);
                 let slot = builder.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,

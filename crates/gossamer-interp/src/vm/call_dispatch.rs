@@ -1275,7 +1275,7 @@ fn vm_trace_text(vm: &Vm) -> Option<String> {
         let names: Vec<&str> = frames.iter().map(|frame| frame.function.as_str()).collect();
         gossamer_abi::program_symbol::shown_frames(&names)
             .into_iter()
-            .map(|name| name.map(str::to_string))
+            .map(|name| name.map(std::borrow::Cow::into_owned))
             .collect()
     };
     let frames: Vec<CallStackFrame> = frames

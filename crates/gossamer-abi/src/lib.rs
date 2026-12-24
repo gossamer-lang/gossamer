@@ -48,6 +48,66 @@ pub mod narrow_elem {
     pub const F32: i64 = 2;
 }
 
+/// The kinds of a JSON row plan's pieces: what follows the piece's literal
+/// text. The compiler writes a plan as a string literal, so each kind is an
+/// ASCII byte, and the runtime and the VM read it.
+pub mod row {
+    /// Nothing: the piece is its text alone.
+    pub const TEXT: u8 = b't';
+    /// A signed integer of up to 64 bits.
+    pub const I64: u8 = b'i';
+    /// An unsigned integer of up to 64 bits.
+    pub const U64: u8 = b'u';
+    /// A `bool`.
+    pub const BOOL: u8 = b'b';
+    /// A `String`, quoted and escaped.
+    pub const STR: u8 = b's';
+    /// A `Vec<String>`, as an array.
+    pub const STRS: u8 = b'S';
+    /// An `f64`, written as a `json::Value` tree writes one.
+    pub const F64_TREE: u8 = b'd';
+    /// An `f32` widened to `f64`, written as a `json::Value` tree writes one.
+    pub const F32_TREE: u8 = b'f';
+
+    /// The most text one piece carries: its length and one more is written as
+    /// an ASCII byte that is never zero.
+    pub const MAX_TEXT: usize = 126;
+    /// Bytes that follow the plan in its literal, so a short text can be
+    /// copied as one whole block.
+    pub const PADDING: usize = 32;
+}
+
+/// The classes a lazy iterator hands its elements out under. The compiler names
+/// one from the element type; the runtime copies and releases elements by it.
+pub mod lazy_class {
+    /// An integer of up to 64 bits, a `bool`, a `char`, or a fieldless enum.
+    pub const WORD: u8 = 0;
+    /// A float, as the bits of its `f64` value.
+    pub const FLOAT: u8 = 1;
+    /// A `String`.
+    pub const STRING: u8 = 3;
+    /// A counted copy of a struct, tuple, array, `Option`, or other element
+    /// wider than a word, reached through its address.
+    pub const AGGR_COUNTED: u8 = 4;
+    /// A `Vec`: each pull is a vector of its own over shared storage.
+    pub const VEC: u8 = 5;
+    /// A `Map` or `BTreeMap`.
+    pub const MAP: u8 = 6;
+    /// A `Set` or `BTreeSet`.
+    pub const SET: u8 = 7;
+    /// A `Deque`, `Queue`, or `Stack`.
+    pub const DEQUE: u8 = 8;
+    /// A `MinHeap` or `MaxHeap`.
+    pub const HEAP: u8 = 9;
+    /// A counted node: an enum with payloads, a closure, an error, or a
+    /// standard handle.
+    pub const NODE: u8 = 10;
+    /// A `Weak`.
+    pub const WEAK: u8 = 11;
+    /// A `json::Value`.
+    pub const JSON: u8 = 12;
+}
+
 /// Tag byte introducing a nested tuple in a `gos_rt_tuple_format` /
 /// `gos_rt_tuple_cmp` tag stream. The next byte is the nested tuple's
 /// element count, followed by that many tags, recursively. A nested
@@ -234,6 +294,7 @@ pub mod packed_leaf {
 pub const I128_CALLBACK_SHIMS: &[&str] = &[
     "gos_rt_fs_walk_dir_raw",
     "gos_rt_lazy_iter_filter_map_i64",
+    "gos_rt_lazy_iter_filter_map",
     "gos_rt_lazy_iter_filter_map_str",
     "gos_rt_lazy_iter_map_carrier",
     "gos_rt_option_and_then",
@@ -357,7 +418,6 @@ pub mod check_fail {
 /// names the blob by its symbol in a string constant, and a back end passes
 /// the blob's address there rather than the text.
 pub const META_SYMBOL_ARGS: &[(&str, usize)] = &[
-    ("gos_rt_lazy_iter_map_carrier", 2),
     ("gos_rt_drop_box_new", 1),
     ("gos_rt_vec_set_slots_owned", 3),
 ];
@@ -470,7 +530,7 @@ mod tests {
                 "{name} takes its meta blob at argument {index}"
             );
         }
-        assert_eq!(meta_symbol_arg("gos_rt_lazy_iter_map_carrier"), Some(2));
+        assert_eq!(meta_symbol_arg("gos_rt_vec_set_slots_owned"), Some(3));
         assert_eq!(meta_symbol_arg("gos_rt_lazy_iter_map_aggr"), None);
     }
 

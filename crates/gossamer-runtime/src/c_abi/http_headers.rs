@@ -96,26 +96,29 @@ impl HeaderBag {
         self.append(name, value);
     }
 
-    /// Starts over with the request head `head`, whose header lines
-    /// [`HeaderBag::arrive_line`] then names.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn begin(&mut self, head: &str) {
-        self.clear();
-        self.text.push_str(head);
-        self.arrived = true;
-    }
-
-    /// Adds the header line `start..stop` of the head, whose name ends at
-    /// `colon`. Answers its name and its value.
+    /// Adds the header line `start..stop` of the request head `head` starts
+    /// with, whose name ends at `colon`. Answers its name and its value. The
+    /// bag reads its lines once [`HeaderBag::arrived`] gives it the head.
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
-    pub(crate) fn arrive_line(&mut self, start: usize, colon: usize, stop: usize) -> (&str, &str) {
-        let field = Field {
-            name: trim_ows(self.text.as_bytes(), start, colon),
-            value: trim_ows(self.text.as_bytes(), colon + 1, stop),
-        };
-        self.fields.push(field);
-        (self.name(&field), self.value(&field))
+    pub(crate) fn arrive_line<'a>(
+        &mut self,
+        head: &'a [u8],
+        start: usize,
+        colon: usize,
+        stop: usize,
+    ) -> (&'a [u8], &'a [u8]) {
+        let name = trim_ows(head, start, colon);
+        let value = trim_ows(head, colon + 1, stop);
+        self.fields.push(Field { name, value });
+        (&head[name.0..name.1], &head[value.0..value.1])
+    }
+
+    /// Takes the text of the head whose lines [`HeaderBag::arrive_line`] added.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn arrived(&mut self, head: &str) {
+        self.text.push_str(head);
+        self.arrived = true;
     }
 
     /// Adds a header that arrived after the head.

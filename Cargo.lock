@@ -1623,6 +1623,7 @@ dependencies = [
 name = "gossamer-diagnostics"
 version = "0.94.3"
 dependencies = [
+ "gossamer-abi",
  "gossamer-ast",
  "gossamer-lex",
  "gossamer-parse",
@@ -1719,6 +1720,7 @@ dependencies = [
 name = "gossamer-lint"
 version = "0.94.3"
 dependencies = [
+ "gossamer-abi",
  "gossamer-ast",
  "gossamer-core",
  "gossamer-diagnostics",
@@ -1781,6 +1783,7 @@ dependencies = [
 name = "gossamer-parse"
 version = "0.94.3"
 dependencies = [
+ "gossamer-abi",
  "gossamer-ast",
  "gossamer-diagnostics",
  "gossamer-lex",

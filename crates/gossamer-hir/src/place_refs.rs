@@ -8,7 +8,8 @@
 //! An element place (`&mut grid[i][j]`, `&mut items[k].count`) evaluates each
 //! index once, into a binding of its own where the reference was taken, so
 //! every use names the element the reference was taken of. A range index is a
-//! window, which keeps its reference.
+//! window, which keeps its reference. A reference to a whole `static mut` is
+//! expanded too, so each use writes the static itself.
 //!
 //! A reference used in place (`*(&mut p)`, `(&mut p)[i]`, `(&mut p).f`,
 //! `(&mut p).m()`) is folded back to the place it was taken of, so both the
@@ -16,9 +17,10 @@
 //! plain place expressions. The `next` receiver of a `for` loop keeps its
 //! reference, which is what binds each element by reference.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use gossamer_ast::Ident;
+use gossamer_resolve::DefId;
 
 use crate::ids::HirIdGenerator;
 use crate::lift::collect_pattern_names;
@@ -29,116 +31,132 @@ use crate::tree::{
 
 /// Rewrites every function in `program`.
 pub(crate) fn inline_place_references(program: &mut HirProgram, ids: &mut HirIdGenerator) {
+    let statics: HashSet<DefId> = program
+        .items
+        .iter()
+        .filter(|item| matches!(&item.kind, HirItemKind::Static(decl) if decl.mutable))
+        .filter_map(|item| item.def)
+        .collect();
     for item in &mut program.items {
-        visit_item(item, ids);
+        visit_item(item, &statics, ids);
     }
 }
 
-fn visit_item(item: &mut HirItem, ids: &mut HirIdGenerator) {
+fn visit_item(item: &mut HirItem, statics: &HashSet<DefId>, ids: &mut HirIdGenerator) {
+    let mut rewrite = |f: &mut HirFn| rewrite_fn(f, statics, ids);
     match &mut item.kind {
-        HirItemKind::Fn(f) => rewrite_fn(f, ids),
-        HirItemKind::Impl(imp) => imp.methods.iter_mut().for_each(|f| rewrite_fn(f, ids)),
-        HirItemKind::Trait(t) => t.methods.iter_mut().for_each(|f| rewrite_fn(f, ids)),
+        HirItemKind::Fn(f) => rewrite(f),
+        HirItemKind::Impl(imp) => imp.methods.iter_mut().for_each(rewrite),
+        HirItemKind::Trait(t) => t.methods.iter_mut().for_each(rewrite),
         HirItemKind::Const(_) | HirItemKind::Static(_) | HirItemKind::Adt(_) => {}
     }
 }
 
-fn rewrite_fn(f: &mut HirFn, ids: &mut HirIdGenerator) {
+fn rewrite_fn(f: &mut HirFn, statics: &HashSet<DefId>, ids: &mut HirIdGenerator) {
     let Some(body) = &mut f.body else {
         return;
     };
-    let mut binds: HashMap<String, usize> = HashMap::new();
-    for param in &f.params {
-        count_pattern(&param.pattern, &mut binds);
-    }
-    count_block_bindings(&body.block, &mut binds);
-    expand_in_block(&mut body.block, &binds, ids);
+    expand_in_block(&mut body.block, statics, ids);
     fold_block(&mut body.block);
 }
 
-fn count_pattern(pat: &HirPat, binds: &mut HashMap<String, usize>) {
+/// The names bound in the scope of the reference at statement `at` of `block`.
+fn bound_after(block: &HirBlock, at: usize) -> HashSet<String> {
     let mut names = HashSet::new();
-    collect_pattern_names(pat, &mut names);
-    for name in names {
-        *binds.entry(name).or_default() += 1;
-    }
-}
-
-fn count_block_bindings(block: &HirBlock, binds: &mut HashMap<String, usize>) {
-    for stmt in &block.stmts {
-        match &stmt.kind {
-            HirStmtKind::Let { pattern, init, .. } => {
-                count_pattern(pattern, binds);
-                if let Some(init) = init {
-                    count_expr_bindings(init, binds);
-                }
-            }
-            HirStmtKind::Expr { expr, .. } | HirStmtKind::Defer(expr) => {
-                count_expr_bindings(expr, binds);
-            }
-            HirStmtKind::Item(_) => {}
-        }
+    for stmt in &block.stmts[at + 1..] {
+        note_statement_bindings(stmt, &mut names);
     }
     if let Some(tail) = &block.tail {
-        count_expr_bindings(tail, binds);
+        note_expr_bindings(tail, &mut names);
+    }
+    names
+}
+
+/// Whether `place` names the same storage throughout a scope that binds
+/// `rebound`: a `static mut`, or a place below one or below a local.
+fn keeps_its_storage(place: &HirExpr, statics: &HashSet<DefId>, rebound: &HashSet<String>) -> bool {
+    let Some((HirExprKind::Path { segments, def }, steps)) = place_root(place) else {
+        return false;
+    };
+    if segments
+        .iter()
+        .any(|segment| rebound.contains(&segment.name))
+    {
+        return false;
+    }
+    match def {
+        Some(def) if statics.contains(def) => true,
+        _ => steps > 0 && segments.len() == 1,
     }
 }
 
-fn count_expr_bindings(expr: &HirExpr, binds: &mut HashMap<String, usize>) {
+fn note_statement_bindings(stmt: &HirStmt, names: &mut HashSet<String>) {
+    match &stmt.kind {
+        HirStmtKind::Let { pattern, init, .. } => {
+            collect_pattern_names(pattern, names);
+            if let Some(init) = init {
+                note_expr_bindings(init, names);
+            }
+        }
+        HirStmtKind::Expr { expr, .. } | HirStmtKind::Defer(expr) => {
+            note_expr_bindings(expr, names);
+        }
+        HirStmtKind::Item(_) => {}
+    }
+}
+
+fn note_expr_bindings(expr: &HirExpr, names: &mut HashSet<String>) {
     match &expr.kind {
         HirExprKind::Match { arms, .. } => {
             for arm in arms {
-                count_pattern(&arm.pattern, binds);
+                collect_pattern_names(&arm.pattern, names);
             }
         }
         HirExprKind::Closure { params, .. } => {
             for param in params {
-                count_pattern(&param.pattern, binds);
+                collect_pattern_names(&param.pattern, names);
             }
         }
         HirExprKind::Select { arms } => {
             for arm in arms {
                 if let HirSelectOp::Recv { pattern, .. } = &arm.op {
-                    count_pattern(pattern, binds);
+                    collect_pattern_names(pattern, names);
                 }
             }
         }
         HirExprKind::Block(block) => {
-            count_block_bindings(block, binds);
+            for stmt in &block.stmts {
+                note_statement_bindings(stmt, names);
+            }
+            if let Some(tail) = &block.tail {
+                note_expr_bindings(tail, names);
+            }
             return;
         }
         _ => {}
     }
-    crate::tree::for_each_child_expr(expr, &mut |child| count_expr_bindings(child, binds));
+    crate::tree::for_each_child_expr(expr, &mut |child| note_expr_bindings(child, names));
 }
 
-/// The root a place names when `expr` is a chain of field reads and element
-/// indexes over a bare name, with at least one step. A range index is a
-/// window, not an element, and ends the chain's eligibility.
-fn element_place_root(expr: &HirExpr) -> Option<&str> {
+/// The path a chain of field reads and element indexes starts from, and how
+/// many steps lie above it. A range index is a window, not an element, and
+/// ends the chain's eligibility.
+fn place_root(expr: &HirExpr) -> Option<(&HirExprKind, usize)> {
     let mut cursor = expr;
     let mut steps = 0;
     loop {
-        match &cursor.kind {
+        cursor = match &cursor.kind {
             HirExprKind::Field { receiver, .. } | HirExprKind::TupleIndex { receiver, .. } => {
-                steps += 1;
-                cursor = receiver;
+                receiver
             }
-            HirExprKind::Index { base, index } => {
-                if matches!(index.kind, HirExprKind::Range { .. }) {
-                    return None;
-                }
-                steps += 1;
-                cursor = base;
+            HirExprKind::Index { index, .. } if matches!(index.kind, HirExprKind::Range { .. }) => {
+                return None;
             }
-            HirExprKind::Path { segments, .. } => {
-                return match segments.as_slice() {
-                    [root] if steps > 0 => Some(root.name.as_str()),
-                    _ => None,
-                };
-            }
+            HirExprKind::Index { base, .. } => base,
+            root @ HirExprKind::Path { .. } => return Some((root, steps)),
             _ => return None,
-        }
+        };
+        steps += 1;
     }
 }
 
@@ -199,7 +217,7 @@ fn hoist_place_indices(
     out
 }
 
-fn expand_in_block(block: &mut HirBlock, binds: &HashMap<String, usize>, ids: &mut HirIdGenerator) {
+fn expand_in_block(block: &mut HirBlock, statics: &HashSet<DefId>, ids: &mut HirIdGenerator) {
     let mut i = 0;
     while i < block.stmts.len() {
         let candidate = match &block.stmts[i].kind {
@@ -218,12 +236,10 @@ fn expand_in_block(block: &mut HirBlock, binds: &HashMap<String, usize>, ids: &m
                     ),
                 ..
             } => match &pattern.kind {
-                crate::tree::HirPatKind::Binding { name, .. }
-                    if binds.get(&name.name) == Some(&1)
-                        && element_place_root(operand)
-                            .is_some_and(|root| binds.get(root).is_some_and(|n| *n == 1)) =>
-                {
-                    Some((name.name.clone(), init.clone()))
+                HirPatKind::Binding { name, .. } => {
+                    let rebound = bound_after(block, i);
+                    (!rebound.contains(&name.name) && keeps_its_storage(operand, statics, &rebound))
+                        .then(|| (name.name.clone(), init.clone()))
                 }
                 _ => None,
             },
@@ -255,21 +271,21 @@ fn expand_in_block(block: &mut HirBlock, binds: &HashMap<String, usize>, ids: &m
         match &mut stmt.kind {
             HirStmtKind::Let { init: Some(e), .. }
             | HirStmtKind::Expr { expr: e, .. }
-            | HirStmtKind::Defer(e) => expand_in_expr(e, binds, ids),
+            | HirStmtKind::Defer(e) => expand_in_expr(e, statics, ids),
             HirStmtKind::Let { init: None, .. } | HirStmtKind::Item(_) => {}
         }
     }
     if let Some(tail) = &mut block.tail {
-        expand_in_expr(tail, binds, ids);
+        expand_in_expr(tail, statics, ids);
     }
 }
 
-fn expand_in_expr(expr: &mut HirExpr, binds: &HashMap<String, usize>, ids: &mut HirIdGenerator) {
+fn expand_in_expr(expr: &mut HirExpr, statics: &HashSet<DefId>, ids: &mut HirIdGenerator) {
     if let HirExprKind::Block(block) = &mut expr.kind {
-        expand_in_block(block, binds, ids);
+        expand_in_block(block, statics, ids);
         return;
     }
-    for_each_child_expr_mut(expr, &mut |child| expand_in_expr(child, binds, ids));
+    for_each_child_expr_mut(expr, &mut |child| expand_in_expr(child, statics, ids));
 }
 
 /// Whether `name` is read inside a closure anywhere from statement `from` on.
@@ -356,7 +372,7 @@ fn referenced_place(expr: &mut HirExpr) -> Option<HirExpr> {
 /// while the bare index is a copy.
 fn is_place(expr: &HirExpr) -> bool {
     match &expr.kind {
-        HirExprKind::Path { segments, .. } => segments.len() == 1,
+        HirExprKind::Path { .. } => true,
         HirExprKind::Field { receiver, .. } | HirExprKind::TupleIndex { receiver, .. } => {
             is_place(receiver)
         }

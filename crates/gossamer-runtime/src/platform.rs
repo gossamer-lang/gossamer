@@ -76,6 +76,35 @@ pub fn coarse_now() -> Instant {
     Instant::now()
 }
 
+/// Asks the processor to bring the cache lines of `addresses` closer, where
+/// the target has an instruction for it. A hint alone: it never faults and
+/// changes nothing a program can read.
+#[inline]
+pub fn prefetch(addresses: std::ops::Range<usize>) {
+    const LINE: usize = 64;
+    let mut line = addresses.start & !(LINE - 1);
+    while line < addresses.end {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        // SAFETY: a prefetch of any address is allowed, and SSE is part of
+        // the target's baseline.
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            _mm_prefetch::<_MM_HINT_T0>(std::ptr::without_provenance(line));
+        }
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        // SAFETY: a prefetch of any address is allowed; it writes no register
+        // and no memory.
+        unsafe {
+            std::arch::asm!(
+                "prfm pldl1keep, [{}]",
+                in(reg) line,
+                options(nostack, readonly, preserves_flags)
+            );
+        }
+        line += LINE;
+    }
+}
+
 /// The time `after` from now, up to two timer ticks late and never early.
 #[must_use]
 pub fn coarse_deadline(after: std::time::Duration) -> Instant {

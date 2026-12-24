@@ -1590,8 +1590,9 @@ impl TyCtxt {
             | TyKind::Sender(inner)
             | TyKind::Receiver(inner)
             | TyKind::JoinHandle(inner)
+            | TyKind::Range(inner)
             | TyKind::Iterator(inner) => self.ty_contains_param(*inner),
-            TyKind::Array { elem, .. } => self.ty_contains_param(*elem),
+            TyKind::Array { elem, .. } | TyKind::Simd { elem, .. } => self.ty_contains_param(*elem),
             TyKind::Tuple(elems) => elems.iter().any(|t| self.ty_contains_param(*t)),
             TyKind::HashMap { key, value, .. } => {
                 self.ty_contains_param(*key) || self.ty_contains_param(*value)

@@ -1,13 +1,16 @@
 //! Lowering `for` loops over sequences, ranges, lazy chains, and user iterators.
 
-use gossamer_ast::visitor::{Visitor, walk_expr};
+use std::collections::HashSet;
+
+use gossamer_ast::visitor::{Visitor, walk_expr, walk_pattern};
 use gossamer_ast::{
-    Expr as AstExpr, ExprKind as AstExprKind, Ident, NodeId, Pattern as AstPat, UnaryOp,
+    Expr as AstExpr, ExprKind as AstExprKind, Ident, NodeId, Pattern as AstPat, SourceFile, UnaryOp,
 };
 use gossamer_lex::Span;
 use gossamer_resolve::{Resolution, Resolutions};
-use gossamer_types::TypeTable;
+use gossamer_types::{TyCtxt, TypeTable};
 
+use crate::exclusive_access::may_hold_closure;
 use crate::tree::{
     HirBlock, HirExpr, HirExprKind, HirLiteral, HirMatchArm, HirPat, HirPatKind, HirStmt,
     HirStmtKind,
@@ -52,6 +55,22 @@ fn iterated_place(expr: &mut HirExpr) -> Option<&mut HirExpr> {
     }
 }
 
+/// The place `expr` itself writes: the target of an assignment, a place lent
+/// `&mut`, or the receiver of a method that writes it.
+fn written_place<'a>(table: &TypeTable, expr: &'a AstExpr) -> Option<&'a AstExpr> {
+    match &expr.kind {
+        AstExprKind::Assign { place, .. } => Some(place),
+        AstExprKind::Unary {
+            op: UnaryOp::RefMut,
+            operand,
+        } => Some(operand),
+        AstExprKind::MethodCall { receiver, .. } if table.writes_receiver(receiver.id) => {
+            Some(receiver)
+        }
+        _ => None,
+    }
+}
+
 /// Finds a write to one binding: an assignment or `&mut` of a place rooted
 /// at it, or a method call that writes a receiver rooted at it.
 struct WriteFinder<'a> {
@@ -72,18 +91,81 @@ impl Visitor for WriteFinder<'_> {
         if self.found {
             return;
         }
-        self.found = match &expr.kind {
-            AstExprKind::Assign { place, .. } => self.rooted(place),
-            AstExprKind::Unary {
-                op: UnaryOp::RefMut,
-                operand,
-            } => self.rooted(operand),
-            AstExprKind::MethodCall { receiver, .. } => {
-                self.table.writes_receiver(receiver.id) && self.rooted(receiver)
-            }
-            _ => false,
-        };
+        self.found = written_place(self.table, expr).is_some_and(|place| self.rooted(place));
         walk_expr(self, expr);
+    }
+}
+
+/// Finds the bindings the closures of a file capture and write.
+struct ClosureWrites<'a> {
+    resolutions: &'a Resolutions,
+    table: &'a TypeTable,
+    /// Bindings declared and written inside the outermost closure being
+    /// visited, while one is.
+    inside: Option<(HashSet<NodeId>, HashSet<NodeId>)>,
+    captured: HashSet<NodeId>,
+}
+
+impl Visitor for ClosureWrites<'_> {
+    fn visit_pattern(&mut self, pattern: &AstPat) {
+        if let Some((declared, _)) = &mut self.inside {
+            declared.insert(pattern.id);
+        }
+        walk_pattern(self, pattern);
+    }
+
+    fn visit_expr(&mut self, expr: &AstExpr) {
+        if matches!(expr.kind, AstExprKind::Closure { .. }) && self.inside.is_none() {
+            self.inside = Some((HashSet::new(), HashSet::new()));
+            walk_expr(self, expr);
+            if let Some((declared, written)) = self.inside.take() {
+                self.captured.extend(written.difference(&declared));
+            }
+            return;
+        }
+        if let Some((_, written)) = &mut self.inside
+            && let Some(place) = written_place(self.table, expr)
+            && let Some(binding) = local_root(self.resolutions, place)
+        {
+            written.insert(binding);
+        }
+        walk_expr(self, expr);
+    }
+}
+
+/// The bindings the closures of `source` capture and write.
+pub(super) fn closure_written_bindings(
+    source: &SourceFile,
+    resolutions: &Resolutions,
+    table: &TypeTable,
+) -> HashSet<NodeId> {
+    let mut finder = ClosureWrites {
+        resolutions,
+        table,
+        inside: None,
+        captured: HashSet::new(),
+    };
+    finder.visit_source_file(source);
+    finder.captured
+}
+
+/// Finds an expression whose value can hold a closure.
+struct ClosureUse<'a> {
+    table: &'a TypeTable,
+    tcx: &'a TyCtxt,
+    found: bool,
+}
+
+impl Visitor for ClosureUse<'_> {
+    fn visit_expr(&mut self, expr: &AstExpr) {
+        self.found = self.found
+            || self
+                .table
+                .get(expr.id)
+                .is_some_and(|ty| may_hold_closure(self.tcx, ty, &mut Vec::new()));
+        if !self.found {
+            walk_expr(self, expr);
+        }
     }
 }
 
@@ -198,7 +280,17 @@ impl Lowerer<'_> {
             found: false,
         };
         finder.visit_expr(body);
+        // A closure writes what it captures from wherever the body calls it.
         finder.found
+            || (self.closure_written.contains(&binding) && {
+                let mut uses = ClosureUse {
+                    table: self.table,
+                    tcx: self.tcx,
+                    found: false,
+                };
+                uses.visit_expr(body);
+                uses.found
+            })
     }
 
     /// Replaces the place `iter_expr` walks with a fresh binding of its

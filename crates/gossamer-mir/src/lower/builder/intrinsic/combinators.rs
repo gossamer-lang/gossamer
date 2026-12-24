@@ -455,38 +455,42 @@ impl<'a> Builder<'a> {
             }
             ("iter::filter_map" | "iter::find_map", 2) => {
                 // Over a lazy stream the callback runs one element per pull, so
-                // a consumer that stops early stops the calls with it.
-                if joined == "iter::filter_map"
-                    && matches!(self.tcx.kind_of(ty), TyKind::Iterator(_))
-                    && let Some(source) = self.lazy_iter_source_family_word(args[1].ty)
-                    && source != LazyElemFamily::Float
-                    && let Some(payload_ty) = self
-                        .callable_output_of(&args[0])
-                        .and_then(|out| self.option_payload_of(out))
-                    && let Some(helper) = match self.lazy_iter_elem_family(payload_ty) {
-                        Some(LazyElemFamily::Word) => Some("gos_rt_lazy_iter_filter_map_i64"),
-                        Some(LazyElemFamily::Ptr) => Some("gos_rt_lazy_iter_filter_map_str"),
-                        _ => None,
-                    }
+                // a consumer that stops early stops the calls with it, and
+                // `find_map` is the first element of the mapped stream.
+                let kept_ty = self
+                    .callable_output_of(&args[0])
+                    .and_then(|out| self.option_payload_of(out));
+                if let Some(payload_ty) = kept_ty
+                    && self.streams_lazily(args[1].ty, ty)
+                    && let Some(class_args) = self.stream_class_args(payload_ty)
                 {
                     let (in_ty, _) = self.iter_elem_abi(args[1].ty);
                     let opt_payload = self.option_payload_adt_ty(payload_ty);
                     let closure_local =
                         self.lower_iter_closure(&args[0], &[in_ty], opt_payload, span)?;
-                    let iter_local = self.lower_lazy_iter_source(&args[1])?;
-                    let dest = self.fresh(ty);
-                    let next = self.new_block(span);
-                    self.terminate(Terminator::Call {
-                        callee: Operand::Const(ConstValue::Str(helper.to_string())),
-                        args: vec![
-                            Operand::Copy(Place::local(closure_local)),
-                            Operand::Copy(Place::local(iter_local)),
-                        ],
-                        destination: Place::local(dest),
-                        target: Some(next),
-                    });
-                    self.set_current(next);
-                    return Some(dest);
+                    let iter_local = self.lower_lazy_iter_source_aggr(&args[1])?;
+                    let mut call_args = vec![
+                        Operand::Copy(Place::local(closure_local)),
+                        Operand::Copy(Place::local(iter_local)),
+                    ];
+                    call_args.extend(class_args);
+                    let stream_ty = self.tcx.intern(TyKind::Iterator(payload_ty));
+                    let kept = self.emit_stream_call(
+                        "gos_rt_lazy_iter_filter_map",
+                        call_args,
+                        payload_ty,
+                        stream_ty,
+                        span,
+                    );
+                    if joined == "iter::filter_map" {
+                        return Some(self.stream_as(kept, payload_ty, ty, span));
+                    }
+                    return Some(self.emit_combinator_call(
+                        "gos_rt_lazy_iter_next_i64",
+                        vec![Operand::Copy(Place::local(kept))],
+                        opt_payload,
+                        span,
+                    ));
                 }
                 let vec_local = self.lower_iter_vec_arg(&args[1])?;
                 let (in_ty, elem_abi) = self.iter_callback_shape(vec_local);
@@ -541,6 +545,45 @@ impl<'a> Builder<'a> {
                     opt_payload,
                     span,
                 ))
+            }
+            // A fixed array holds elements wider than a word in place, which only
+            // the stream reads at their width.
+            ("iter::flat_map", 2)
+                if self.callable_output_of(&args[0]).is_some_and(|out| {
+                    self.sequence_elem_ty_of(out).is_some_and(|elem| {
+                        self.stream_class_args(elem).is_some()
+                            && (self.streams_lazily(args[1].ty, ty)
+                                || (matches!(self.tcx.kind_of(out), TyKind::Array { .. })
+                                    && self.lazy_addressed_elem(elem)
+                                    && self.lazy_iter_source_family(args[1].ty).is_some()))
+                    })
+                }) =>
+            {
+                let answer_ty = self.callable_output_of(&args[0])?;
+                let elem = self.sequence_elem_ty_of(answer_ty)?;
+                let class_args = self.stream_class_args(elem)?;
+                let len = match self.tcx.kind_of(answer_ty) {
+                    TyKind::Array { len, .. } => i128::try_from(len.to_usize()).unwrap_or(0),
+                    _ => -1,
+                };
+                let (in_ty, _) = self.iter_elem_abi(args[1].ty);
+                let closure = self.lower_iter_closure(&args[0], &[in_ty], answer_ty, span)?;
+                let iter_local = self.lower_lazy_iter_source_aggr(&args[1])?;
+                let mut call_args = vec![
+                    Operand::Copy(Place::local(closure)),
+                    Operand::Copy(Place::local(iter_local)),
+                ];
+                call_args.extend(class_args);
+                call_args.push(Operand::Const(ConstValue::Int(len)));
+                let stream_ty = self.tcx.intern(TyKind::Iterator(elem));
+                let dest = self.emit_stream_call(
+                    "gos_rt_lazy_iter_flat_map",
+                    call_args,
+                    elem,
+                    stream_ty,
+                    span,
+                );
+                Some(self.stream_as(dest, elem, ty, span))
             }
             ("iter::flat_map", 2) => {
                 let vec_i64 = self.tcx.intern(TyKind::Vec(i64_ty));
@@ -623,7 +666,7 @@ impl<'a> Builder<'a> {
                 // Each accumulator the callback answers is kept in the result,
                 // so the loop pushes it there and replaces its own copy.
                 let init = self.lower_expr(&args[0])?;
-                let acc_ty = self.locals[init.0 as usize].ty;
+                let acc_ty = self.accumulator_ty(&args[0], init);
                 let (elem_ty, _) = self.iter_elem_abi(args[2].ty);
                 let closure =
                     self.lower_iter_closure(&args[1], &[acc_ty, elem_ty], acc_ty, span)?;
@@ -645,6 +688,21 @@ impl<'a> Builder<'a> {
                     span,
                 ))
             }
+            ("iter::position", 2) if self.streams_lazily(args[1].ty, ty) => {
+                let (in_ty, _) = self.iter_elem_abi(args[1].ty);
+                let closure = self.lower_iter_closure(&args[0], &[in_ty], bool_ty, span)?;
+                let iter_local = self.lower_lazy_iter_source_aggr(&args[1])?;
+                let dest_ty = self.option_payload_adt_ty(i64_ty);
+                Some(self.emit_combinator_call(
+                    "gos_rt_lazy_iter_position",
+                    vec![
+                        Operand::Copy(Place::local(closure)),
+                        Operand::Copy(Place::local(iter_local)),
+                    ],
+                    dest_ty,
+                    span,
+                ))
+            }
             ("iter::position", 2) => {
                 let vec_local = self.lower_iter_vec_arg(&args[1])?;
                 let (in_ty, elem_abi) = self.iter_callback_shape(vec_local);
@@ -662,6 +720,29 @@ impl<'a> Builder<'a> {
                     dest_ty,
                     span,
                 ))
+            }
+            ("iter::take_while" | "iter::skip_while", 2) if self.streams_lazily(args[1].ty, ty) => {
+                let (in_ty, _) = self.iter_elem_abi(args[1].ty);
+                let closure = self.lower_iter_closure(&args[0], &[in_ty], bool_ty, span)?;
+                let iter_local = self.lower_lazy_iter_source_aggr(&args[1])?;
+                let stream_ty = self.locals[iter_local.0 as usize].ty;
+                let helper = if joined == "iter::take_while" {
+                    "gos_rt_lazy_iter_take_while"
+                } else {
+                    "gos_rt_lazy_iter_skip_while"
+                };
+                let dest = self.emit_combinator_call(
+                    helper,
+                    vec![
+                        Operand::Copy(Place::local(closure)),
+                        Operand::Copy(Place::local(iter_local)),
+                    ],
+                    stream_ty,
+                    span,
+                );
+                self.propagate_aggr_state(iter_local, dest);
+                let elem = self.sequence_elem_ty_of(stream_ty)?;
+                Some(self.stream_as(dest, elem, ty, span))
             }
             ("iter::take_while" | "iter::skip_while", 2) => {
                 let vec_local = self.lower_iter_vec_arg(&args[1])?;
@@ -1238,12 +1319,9 @@ impl<'a> Builder<'a> {
                 let result = self.fresh(result_ty);
                 let empty = self.new_block(span);
                 // A pulled element is a share of its own, so it becomes the
-                // accumulator where it lands; a container keeps the copy
-                // `seed_accumulator` gives it.
-                let into = self
-                    .accumulator_clone_symbol(acc_ty)
-                    .is_none()
-                    .then_some(acc);
+                // accumulator where it lands; one that reaches growable storage
+                // keeps the copy `seed_accumulator` gives it.
+                let into = (!self.accumulator_shares_storage(acc_ty)).then_some(acc);
                 let first = self.emit_fold_pull(&pull, elem_ty, empty, into, span);
                 if first != acc {
                     self.seed_accumulator(acc, first, span);
@@ -1324,7 +1402,7 @@ impl<'a> Builder<'a> {
             && matches!(self.tcx.kind_of(source.ty), TyKind::Iterator(_))
         {
             let state = self.lower_lazy_iter_source_aggr(source)?;
-            let next_symbol = if self.local_aggr_iter.contains(&state) {
+            let next_symbol = if self.holds_aggr_state(state) {
                 "gos_rt_lazy_iter_next_i64"
             } else {
                 self.lazy_iter_next_symbol(elem_ty)?
@@ -1611,28 +1689,42 @@ impl<'a> Builder<'a> {
         Some(map)
     }
 
-    /// Gives a fold's accumulator `acc` its starting value `seed`. A container
-    /// is copied into storage of its own, so replacing the accumulator frees
-    /// only what the fold itself holds.
+    /// The type of an accumulator seeded from `seed`, lowered to `init`. A set
+    /// is held in a local of a plain word type, so its own type is read from
+    /// the expression: the accumulator is freed by it.
+    pub(super) fn accumulator_ty(&self, seed: &HirExpr, init: Local) -> Ty {
+        if self.handle_runtime_kind(seed.ty).is_some() {
+            return seed.ty;
+        }
+        self.locals[init.0 as usize].ty
+    }
+
+    /// Gives a fold's accumulator `acc` its starting value `seed`, in storage
+    /// of its own: the callback writes the accumulator in place, and replacing
+    /// it frees only what the fold itself holds.
     pub(super) fn seed_accumulator(&mut self, acc: Local, seed: Local, span: Span) {
         let ty = self.locals[acc.0 as usize].ty;
-        match self.accumulator_clone_symbol(ty) {
-            Some(symbol) => {
-                let next = self.new_block(span);
-                self.terminate(Terminator::Call {
-                    callee: Operand::Const(ConstValue::Str(symbol.to_string())),
-                    args: vec![Operand::Copy(Place::local(seed))],
-                    destination: Place::local(acc),
-                    target: Some(next),
-                });
-                self.set_current(next);
-            }
-            None => self.emit_assign(
-                Place::local(acc),
-                Rvalue::Use(Operand::Copy(Place::local(seed))),
-                span,
-            ),
-        }
+        let Some(symbol) = self.accumulator_clone_symbol(ty) else {
+            self.emit_owned_clone_binding(seed, acc, span);
+            return;
+        };
+        let next = self.new_block(span);
+        self.terminate(Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(symbol.to_string())),
+            args: vec![Operand::Copy(Place::local(seed))],
+            destination: Place::local(acc),
+            target: Some(next),
+        });
+        self.set_current(next);
+    }
+
+    /// Whether a copy of a value of `ty` shares growable storage with it, so
+    /// an accumulator read out of a sequence needs a copy of its own.
+    fn accumulator_shares_storage(&self, ty: Ty) -> bool {
+        self.accumulator_clone_symbol(ty).is_some()
+            || crate::lower::aggregate_rc_field_paths(self.tcx, ty)
+                .iter()
+                .any(|(_, kind)| *kind == crate::lower::FieldRcKind::Vec)
     }
 
     /// The runtime copy a container accumulator of type `ty` starts from.

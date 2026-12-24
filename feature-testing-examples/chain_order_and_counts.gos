@@ -1,0 +1,125 @@
+// The parts of an iterator chain run in the order they are written, and a
+// `take` or `skip` count may be any `i64`.
+
+struct Row {
+    id: i64
+    name: String
+    tags: Vec<String>
+}
+
+struct Line {
+    id: i64
+    name: String
+    tags: Vec<String>
+    total: i64
+}
+
+struct Counter {
+    n: i64
+
+    fn next_id(&mut self) -> i64 {
+        self.n += 1
+        self.n
+    }
+}
+
+fn say(name: String, n: i64) -> i64 {
+    print(f"{name} ")
+    n
+}
+
+fn list(name: String) -> Vec<i64> {
+    print(f"{name} ")
+    #[1, 2, 3, 4]
+}
+
+fn lines(rows: Vec<Row>, count: i64, by: i64) -> Vec<Line> {
+    rows.iter().take(count).map(|r| Line {
+        id: r.id
+        name: r.name
+        tags: r.tags
+        total: r.id * by
+    }).collect()
+}
+
+fn order() {
+    println(list("xs").fold(say("init", 0), |a, b| a + b))
+    println(list("xs").iter().take(say("n", 2)).fold(say("init", 0), |a, b| a + b))
+    println(list("xs").iter().skip(say("n", 2)).map(|x| x * 2).collect())
+    println(list("xs").iter().step_by(say("k", 3)).fold(say("init", 0), |a, b| a + b))
+    println(list("xs").iter().zip(list("ys").iter()).take(say("n", 3)).fold(say("init", 0), |a, (b, c)| a + b * c))
+    println(list("xs").chunks(say("n", 3)))
+    println(list("xs").iter().windows(say("n", 3)))
+    println(list("xs").scan(say("init", 1), |a, b| a + b))
+    println((say("lo", 1)..say("hi", 6)).take(say("n", 3)).fold(say("init", 0), |a, b| a + b))
+    for x in list("xs").iter().take(say("n", 2)) {
+        print(f"<{x}> ")
+    }
+    println("")
+}
+
+fn writes() {
+    let mut xs = #[1, 2, 3]
+    println(xs.iter().take({
+        xs.push(9)
+        9
+    }).sum())
+    println(xs.iter().fold({
+        xs.push(8)
+        0
+    }, |a, b| a + b))
+    println(xs)
+    let mut n = 1
+    println(xs.map(|x| {
+        n += 1
+        x + n
+    }).take(n))
+    let mut c = Counter { n: 1 }
+    println(xs.iter().skip(c.next_id()).take(c.next_id()).collect())
+    println(c.n)
+}
+
+fn counts() {
+    let xs = #[3, 1, 4, 1, 5, 9]
+    let pairs = { "a": 1, "b": 2 }
+    for n in [0, 1, 4, 6, 50, i64::MAX] {
+        let taken = xs.iter().take(n).map(|x| x * 2).collect()
+        let rest = xs.iter().skip(n).map(|x| x * 2).collect()
+        println(f"{n}: {taken} {rest}")
+        println(f"  {xs.take(n).sum()} {xs.skip(n).sum()} {(0..9).skip(n).take(n).sum()}")
+        println(f"  {xs.iter().filter(|x| x % 2 != 0).take(n).count()} {xs.iter().rev().skip(n).max():?}")
+        println(f"  {xs.iter().take(n).skip(1).enumerate().map(|(i, x)| i * x).sum()} {pairs.iter().take(n).count()}")
+        println(f"  {"grid".bytes().skip(n).map(|b| b as i64).sum()}")
+        let mut seen = 0
+        for x in xs.iter().skip(1).take(n) {
+            if x == 1 { continue }
+            seen += x
+        }
+        println(f"  {seen}")
+    }
+}
+
+fn below_zero(f: Fn() -> i64) {
+    let ended = cohort {
+        spawn(f)
+    }
+    println(ended.is_err())
+}
+
+fn main() {
+    order()
+    writes()
+    counts()
+    let rows = #[
+        Row { id: 1, name: "one", tags: #["a"] }
+        Row { id: 2, name: "two", tags: #["b", "c"] }
+        Row { id: 3, name: "three", tags: #[] }
+    ]
+    println(lines(rows, 2, 10))
+    println(lines(rows, 9, 3).map(|l| l.total).sum())
+    println(rows)
+    let less = say("less", -1)
+    below_zero(|| #[1, 2].iter().take(less).sum())
+    below_zero(|| #[1, 2].iter().map(|x| x + 1).skip(less).sum())
+    below_zero(|| #[1, 2].take(less).len())
+}

@@ -1,0 +1,27 @@
+// A statement reads a name declared in its block as the outer item until the
+// declaration and as the inner one after it. The block's items read the inner
+// one wherever they are written.
+const K: i64 = 1
+struct P { x: i64 }
+fn f() -> i64 { 5 }
+fn step(n: i64) -> i64 { 100 }
+
+fn main() {
+    let p = P { x: K }
+    const J: i64 = K
+    println(f"{f()} {K} {J} {p.x}")
+    fn down(n: i64) -> i64 { if n == 0 { 0 } else { step(n - 1) } }
+    fn f() -> i64 { 40 }
+    const K: i64 = 2
+    struct P { y: i64 }
+    {
+        const K: String = "inner"
+        println(f"{K} {f()}")
+    }
+    fn step(n: i64) -> i64 { if n == 0 { 1 } else { step(n - 1) } }
+    println(f"{f()} {K} {J} {P { y: K }.y} {down(3)} {step(3)}")
+    let total = 7
+    fn total() -> i64 { 9 }
+    fn twice() -> i64 { total() * 2 }
+    println(f"{total} {twice()}")
+}

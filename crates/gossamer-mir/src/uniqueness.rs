@@ -377,6 +377,7 @@ pub struct UniquenessFacts<'b> {
     entry: Vec<State>,
     liveness: Liveness,
     goroutine_shared: Vec<bool>,
+    walked: crate::ownership::WalkedVecs,
 }
 
 impl UniquenessFacts<'_> {
@@ -402,7 +403,7 @@ impl UniquenessFacts<'_> {
             refs.iter()
                 .any(|r| self.liveness.live_before(bi, point.stmt, Local(*r)))
         });
-        if borrowed {
+        if borrowed || self.walked.contains(local) {
             Uniqueness::Borrowed
         } else {
             Uniqueness::Unique
@@ -538,6 +539,7 @@ pub fn analyze<'b>(
             .collect(),
         liveness,
         goroutine_shared,
+        walked: crate::ownership::WalkedVecs::of(body),
     }
 }
 
@@ -1396,7 +1398,7 @@ impl LocalSet {
 }
 
 /// Which locals are read later, counting a local's own releases as no read.
-struct Liveness {
+pub(crate) struct Liveness {
     live_in: Vec<LocalSet>,
     live_out: Vec<LocalSet>,
     /// Per block, each local the block mentions with the positions that
@@ -1444,7 +1446,13 @@ impl LiveSink for LiveEffect {
 }
 
 impl Liveness {
-    fn compute(body: &Body, tcx: &TyCtxt) -> Self {
+    /// Whether `local` is read on some path from the start of `block`. A
+    /// release is no read.
+    pub(crate) fn read_on_entry(&self, block: BlockId, local: Local) -> bool {
+        self.live_in[block.0 as usize].contains(local)
+    }
+
+    pub(crate) fn compute(body: &Body, tcx: &TyCtxt) -> Self {
         let n_locals = body.locals.len();
         let mut inline = LocalSet::new(n_locals);
         for (i, decl) in body.locals.iter().enumerate() {

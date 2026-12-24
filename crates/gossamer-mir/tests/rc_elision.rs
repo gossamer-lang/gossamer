@@ -405,3 +405,50 @@ fn an_element_read_through_a_field_of_an_unwritten_local_takes_no_share() {
         "no holder retains a field"
     );
 }
+
+/// A router's shape: a view and its captures matched out of a temporary, and
+/// handed to a function that calls the view.
+const ROUTER: &str = "enum Match {\n\
+    Found(Fn(String, Vec<(String, String)>) -> String, Vec<(String, String)>, i64)\n\
+    Wrong(Vec<String>)\n\
+    Missing\n}\n\
+    fn show(path: String, params: Vec<(String, String)>) -> String { f\"{path} {params.len()}\" }\n\
+    fn resolve(path: String) -> Match {\n\
+    if path == \"\" { return Match::Missing }\n\
+    if path == \"x\" { return Match::Wrong(#[path]) }\n\
+    Match::Found(show, #[(\"id\", path)], 3)\n}\n\
+    fn answer(view: Fn(String, Vec<(String, String)>) -> String, path: String, params: Vec<(String, String)>) -> String {\n\
+    view(path, params)\n}\n\
+    fn respond(path: String, observed: bool) -> (String, String) {\n\
+    match resolve(path) {\n\
+    Match::Found(view, params, index) => {\n\
+    if !observed && index == 3 { return (answer(view, path, params), \"\") }\n\
+    (answer(view, path, params), f\"{index}\")\n}\n\
+    Match::Wrong(allowed) => (allowed.join(\",\"), \"\")\n\
+    Match::Missing => (\"none\", \"\")\n}\n}\n";
+
+#[test]
+fn a_payload_matched_out_of_a_temporary_moves_when_its_arms_share_an_exit() {
+    let (bodies, _) = lower(ROUTER);
+    let respond = body(&bodies, "respond");
+    assert_eq!(count_calls(respond, "gos_rt_vec_retain"), 0);
+}
+
+#[test]
+fn a_matched_payload_handed_on_at_its_last_read_is_copied_only_when_shared() {
+    let (bodies, _) = lower(ROUTER);
+    let respond = body(&bodies, "respond");
+    assert_eq!(count_calls(respond, "gos_rt_vec_clone"), 0);
+    assert_eq!(count_calls(respond, "gos_rt_vec_own_field"), 2);
+}
+
+#[test]
+fn a_vec_read_after_it_is_handed_on_is_still_copied() {
+    let (bodies, _) = lower(
+        "fn made(n: i64) -> Vec<i64> {\n let mut v = #[n]\n v.push(n)\n v\n}\n\
+         fn grow(mut v: Vec<i64>) -> i64 { v.push(1); v.len() }\n\
+         fn f(n: i64) -> i64 {\n let v = made(n)\n let a = grow(v)\n a + v.len()\n}\n",
+    );
+    let f = body(&bodies, "f");
+    assert_eq!(count_calls(f, "gos_rt_vec_own_field"), 0);
+}

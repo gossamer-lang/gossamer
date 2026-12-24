@@ -4,8 +4,8 @@ use super::*;
 
 impl<'a> Builder<'a> {
     /// The one runtime form a value of an `Iterator` type over elements wider
-    /// than a slot takes, built from the sequence `local` holds when an eager
-    /// lowering answered one: the pair state for `(i64, i64)`, the
+    /// than a slot takes, built from the sequence or stream `local` holds: the
+    /// pair state for `(i64, i64)`, the
     /// address-carrying stream for any other element. A use site sees only
     /// the type, so every value of that type has to be the same object.
     pub(crate) fn canonical_wide_iterator(&mut self, local: Local, ty: Ty, span: Span) -> Local {
@@ -13,6 +13,15 @@ impl<'a> Builder<'a> {
         let TyKind::Iterator(elem) = self.tcx.kind_of(ty).clone() else {
             return local;
         };
+        let pairs = crate::lower::helpers::lazy_iter_is_pair_state(self.tcx, elem);
+        if pairs && self.local_aggr_iter.contains(&local) {
+            return self.emit_combinator_call(
+                "gos_rt_lazy_iter_aggr_pairs",
+                vec![Operand::Copy(Place::local(local))],
+                ty,
+                span,
+            );
+        }
         if !self.lazy_elem_is_addressed(elem)
             || !matches!(
                 self.tcx.kind_of(self.locals[local.0 as usize].ty),
@@ -27,7 +36,7 @@ impl<'a> Builder<'a> {
             ty,
             span,
         );
-        if crate::lower::helpers::lazy_iter_is_pair_state(self.tcx, elem) {
+        if pairs {
             return self.emit_combinator_call(
                 "gos_rt_lazy_iter_aggr_pairs",
                 vec![Operand::Copy(Place::local(state))],
@@ -53,27 +62,12 @@ impl<'a> Builder<'a> {
             // Non-closure constructors / accessors.
             ("iter::collect", 1) => {
                 let (v, lazy) = self.lower_iter_seq_arg_raw(&args[0])?;
-                if let Some(family) = lazy {
+                if lazy.is_some() {
                     let elem = match self.tcx.kind_of(self.locals[v.0 as usize].ty) {
                         TyKind::Iterator(elem) => *elem,
                         _ => i64_ty,
                     };
-                    let dest_ty = self.tcx.intern(TyKind::Vec(elem));
-                    let helper = match family {
-                        LazyElemFamily::PairWord => "gos_rt_lazy_iter_collect_pair_i64",
-                        LazyElemFamily::Aggr => "gos_rt_lazy_iter_collect_aggr",
-                        _ => "gos_rt_lazy_iter_collect_i64",
-                    };
-                    let collected = self.emit_combinator_call(
-                        helper,
-                        vec![Operand::Copy(Place::local(v))],
-                        dest_ty,
-                        span,
-                    );
-                    if family == LazyElemFamily::Aggr {
-                        self.tag_owned_elements(collected, elem, span);
-                    }
-                    return Some(collected);
+                    return Some(self.drain_lazy_state(v, elem, span));
                 }
                 let dest_ty = if matches!(self.tcx.kind_of(ty), TyKind::Vec(_) | TyKind::Slice(_)) {
                     ty
@@ -149,16 +143,9 @@ impl<'a> Builder<'a> {
                 let v = self.lower_expr(&args[0])?;
                 if let Some(family) = self.lazy_iter_ty_family(ty) {
                     let helper = format!("gos_rt_lazy_iter_once_{}", family.value_suffix());
-                    let dest = self.fresh(ty);
-                    let next = self.new_block(span);
-                    self.terminate(Terminator::Call {
-                        callee: Operand::Const(ConstValue::Str(helper)),
-                        args: vec![Operand::Copy(Place::local(v))],
-                        destination: Place::local(dest),
-                        target: Some(next),
-                    });
-                    self.set_current(next);
-                    return Some(dest);
+                    let mut call_args = vec![Operand::Copy(Place::local(v))];
+                    call_args.extend(family.class_arg());
+                    return Some(self.emit_combinator_call(&helper, call_args, ty, span));
                 }
                 let dest_ty = if matches!(self.tcx.kind_of(ty), TyKind::Vec(_) | TyKind::Slice(_)) {
                     ty
@@ -276,7 +263,9 @@ impl<'a> Builder<'a> {
                 if let Some(local) = self.lower_minmax_string_elem(&args[0], false, span) {
                     return Some(local);
                 }
-                if let Some(family) = self.lazy_iter_source_family_word(args[0].ty) {
+                if self.key_orders_as_word(wide_elem)
+                    && let Some(family) = self.lazy_iter_source_family_word(args[0].ty)
+                {
                     let (iter, lazy) = self.lower_iter_seq_arg(&args[0])?;
                     if lazy.is_some() {
                         let helper =
@@ -306,7 +295,9 @@ impl<'a> Builder<'a> {
                 if let Some(local) = self.lower_minmax_string_elem(&args[0], true, span) {
                     return Some(local);
                 }
-                if let Some(family) = self.lazy_iter_source_family_word(args[0].ty) {
+                if self.key_orders_as_word(wide_elem)
+                    && let Some(family) = self.lazy_iter_source_family_word(args[0].ty)
+                {
                     let (iter, lazy) = self.lower_iter_seq_arg(&args[0])?;
                     if lazy.is_some() {
                         let helper =
@@ -400,19 +391,12 @@ impl<'a> Builder<'a> {
                 let n = self.lower_expr(&args[1])?;
                 if let Some(family) = self.lazy_iter_ty_family(ty) {
                     let helper = format!("gos_rt_lazy_iter_repeat_{}", family.value_suffix());
-                    let dest = self.fresh(ty);
-                    let next = self.new_block(span);
-                    self.terminate(Terminator::Call {
-                        callee: Operand::Const(ConstValue::Str(helper)),
-                        args: vec![
-                            Operand::Copy(Place::local(v)),
-                            Operand::Copy(Place::local(n)),
-                        ],
-                        destination: Place::local(dest),
-                        target: Some(next),
-                    });
-                    self.set_current(next);
-                    return Some(dest);
+                    let mut call_args = vec![
+                        Operand::Copy(Place::local(v)),
+                        Operand::Copy(Place::local(n)),
+                    ];
+                    call_args.extend(family.class_arg());
+                    return Some(self.emit_combinator_call(&helper, call_args, ty, span));
                 }
                 let vec_i64 = self.tcx.intern(TyKind::Vec(i64_ty));
                 let dest = self.fresh(vec_i64);
@@ -552,32 +536,17 @@ impl<'a> Builder<'a> {
                         _ => i64_ty,
                     };
                     let vec_ty = self.tcx.intern(TyKind::Vec(elem));
-                    let collect_symbol = self.lazy_collect_symbol(elem);
-                    let collected = self.emit_combinator_call(
-                        collect_symbol,
-                        vec![Operand::Copy(Place::local(iter))],
-                        vec_ty,
-                        span,
-                    );
-                    let (_, snapshot_abi) = self.iter_elem_abi(vec_ty);
-                    let reversed = self.emit_iter_combinator_call(
-                        "rev",
-                        snapshot_abi,
-                        None,
+                    let collected = self.drain_lazy_state(iter, elem, span);
+                    let reversed = self.emit_combinator_call(
+                        "gos_rt_vec_reversed",
                         vec![Operand::Copy(Place::local(collected))],
                         vec_ty,
                         span,
                     );
-                    let from_vec = self.lazy_iter_elem_family(elem).map_or(
-                        "gos_rt_lazy_iter_from_vec_i64",
-                        LazyElemFamily::vec_source_symbol,
-                    );
-                    return Some(self.emit_combinator_call(
-                        from_vec,
-                        vec![Operand::Copy(Place::local(reversed))],
-                        ty,
-                        span,
-                    ));
+                    let family = self
+                        .lazy_iter_elem_family(elem)
+                        .unwrap_or(LazyElemFamily::Word);
+                    return Some(self.emit_vec_source(family, reversed, ty, span));
                 }
                 // The word-slot reversal moves one slot per element, which
                 // for a wider element reorders its fields rather than the
@@ -597,24 +566,22 @@ impl<'a> Builder<'a> {
                 self.lower_iter_simple_vec_in_vec_out("rev", args, ty, span)
             }
             ("iter::chain", 2) => {
-                if self.lazy_iter_ty_family(ty).is_some()
-                    && let Some(a) = self.lower_lazy_iter_source(&args[0])
-                    && let Some(b) = self.lower_lazy_iter_source(&args[1])
+                if matches!(self.tcx.kind_of(ty), TyKind::Iterator(_))
+                    && self.lazy_iter_source_family(args[0].ty).is_some()
+                    && self.lazy_iter_source_family(args[1].ty).is_some()
                 {
-                    let dest = self.fresh(ty);
-                    let next = self.new_block(span);
-                    self.terminate(Terminator::Call {
-                        callee: Operand::Const(ConstValue::Str(
-                            "gos_rt_lazy_iter_chain_i64".to_string(),
-                        )),
-                        args: vec![
+                    let a = self.lower_lazy_iter_source_aggr(&args[0])?;
+                    let b = self.lower_lazy_iter_source_aggr(&args[1])?;
+                    let dest = self.emit_combinator_call(
+                        "gos_rt_lazy_iter_chain_i64",
+                        vec![
                             Operand::Copy(Place::local(a)),
                             Operand::Copy(Place::local(b)),
                         ],
-                        destination: Place::local(dest),
-                        target: Some(next),
-                    });
-                    self.set_current(next);
+                        ty,
+                        span,
+                    );
+                    self.propagate_aggr_state(a, dest);
                     return Some(dest);
                 }
                 let a = self.lower_iter_vec_arg(&args[0])?;
@@ -720,13 +687,26 @@ impl<'a> Builder<'a> {
                     self.set_current(next);
                     return Some(dest);
                 }
+                if let TyKind::Iterator(pair) = self.tcx.kind_of(ty).clone()
+                    && self.lazy_iter_source_family(args[0].ty).is_some()
+                {
+                    let iter_local = self.lower_lazy_iter_source_aggr(&args[0])?;
+                    return Some(self.emit_stream_call(
+                        "gos_rt_lazy_iter_enumerate_aggr",
+                        vec![Operand::Copy(Place::local(iter_local))],
+                        pair,
+                        ty,
+                        span,
+                    ));
+                }
                 let vec_local = self.lower_iter_vec_arg(&args[0])?;
                 // The word-slot pair helper copies the slot verbatim, which is
                 // the element itself only for an integer-shaped scalar; a wide
                 // element does not fit the slot, and a vector, table, or other
                 // counted element needs the pair to own a share of it, so those
                 // are built element by element through the ordinary element path.
-                let (wide_elem, wide_abi) = self.iter_elem_abi(args[0].ty);
+                let (abi_elem, wide_abi) = self.iter_elem_abi(args[0].ty);
+                let wide_elem = self.stored_elem_ty(vec_local, abi_elem);
                 if wide_abi == ElemAbi::Ptr || !self.zip_slot_is_the_element(wide_elem) {
                     return Some(self.lower_enumerate_wide_elem(vec_local, wide_elem, span));
                 }
@@ -764,10 +744,32 @@ impl<'a> Builder<'a> {
                     self.set_current(next);
                     return Some(dest);
                 }
+                if let TyKind::Iterator(pair) = self.tcx.kind_of(ty).clone()
+                    && self.lazy_iter_source_family(args[0].ty).is_some()
+                    && self.lazy_iter_source_family(args[1].ty).is_some()
+                {
+                    let a = self.lower_lazy_iter_source_aggr(&args[0])?;
+                    let b = self.lower_lazy_iter_source_aggr(&args[1])?;
+                    let (second_at, bytes) = self.pair_layout(pair);
+                    return Some(self.emit_stream_call(
+                        "gos_rt_lazy_iter_zip_aggr",
+                        vec![
+                            Operand::Copy(Place::local(a)),
+                            Operand::Copy(Place::local(b)),
+                            Operand::Const(ConstValue::Int(i128::from(second_at))),
+                            Operand::Const(ConstValue::Int(i128::from(bytes))),
+                        ],
+                        pair,
+                        ty,
+                        span,
+                    ));
+                }
                 let a = self.lower_iter_vec_arg(&args[0])?;
                 let b = self.lower_iter_vec_arg(&args[1])?;
-                let (a_elem, _) = self.iter_elem_abi(args[0].ty);
-                let (b_elem, _) = self.iter_elem_abi(args[1].ty);
+                let (a_abi_elem, _) = self.iter_elem_abi(args[0].ty);
+                let (b_abi_elem, _) = self.iter_elem_abi(args[1].ty);
+                let a_elem = self.stored_elem_ty(a, a_abi_elem);
+                let b_elem = self.stored_elem_ty(b, b_abi_elem);
                 // The word-slot shim copies each side's slot verbatim, which
                 // is the element itself only for an integer-shaped scalar; a
                 // float, a String, or an aggregate carries a bit pattern or a
@@ -791,9 +793,9 @@ impl<'a> Builder<'a> {
                 } else {
                     self.lower_zip_general(a, b, a_elem, b_elem, span)
                 };
-                // An iterator-typed zip answers a cursor over its pairs, the
-                // shape `next` and the adapters advance, as a map's `iter()`
-                // does over the pairs it reads out.
+                // A side no stream carries was read out in full; an
+                // iterator-typed zip still answers a cursor over its pairs, the
+                // shape `next` and the adapters advance.
                 if matches!(self.tcx.kind_of(ty), TyKind::Iterator(_)) {
                     return Some(self.entries_cursor(pairs, span).unwrap_or(pairs));
                 }
@@ -889,6 +891,21 @@ impl<'a> Builder<'a> {
             // the closure to its callback FnTrait shape so the
             // unified callable infra ships an env pointer with the
             // body address at env[0].
+            ("iter::for_each", 2) if self.streams_lazily(args[1].ty, unit_ty) => {
+                let (in_ty, _) = self.iter_elem_abi(args[1].ty);
+                let closure_local = self.lower_iter_closure(&args[0], &[in_ty], unit_ty, span)?;
+                let iter_local = self.lower_lazy_iter_source_aggr(&args[1])?;
+                let _ = self.emit_combinator_call(
+                    "gos_rt_lazy_iter_for_each",
+                    vec![
+                        Operand::Copy(Place::local(closure_local)),
+                        Operand::Copy(Place::local(iter_local)),
+                    ],
+                    unit_ty,
+                    span,
+                );
+                Some(self.lower_unit(span))
+            }
             ("iter::for_each", 2) => {
                 let vec_local = self.lower_iter_vec_arg(&args[1])?;
                 let (mut in_ty, elem_abi) = self.iter_callback_shape(vec_local);
@@ -939,41 +956,25 @@ impl<'a> Builder<'a> {
                 // An `Option` / `Result` result is a two-word carrier the
                 // callback answers by value; each one becomes a counted blob the
                 // stream hands out by address, laid out as a one-field tuple.
-                if self.is_result_or_option_adt(out_ty)
+                if (self.is_result_or_option_adt(out_ty) || self.tcx.is_wide_int(out_ty))
                     && matches!(self.tcx.kind_of(ty), TyKind::Iterator(_))
                     && self
                         .lazy_iter_source_family(args[1].ty)
                         .is_some_and(|family| family != LazyElemFamily::Float)
                 {
-                    let holder = self.tcx.intern(TyKind::Tuple(vec![out_ty]));
-                    // Each element a pull answers is a counted box of its own,
-                    // so a carrier holding one is an owner of that box.
-                    let _ = self.ensure_aggr_copy_meta(out_ty);
-                    if let Some(meta) = self
-                        .ensure_aggr_struct_meta(holder)
-                        .or_else(|| self.ensure_aggr_copy_meta(holder))
-                    {
-                        let closure_local =
-                            self.lower_iter_closure(&args[0], &[in_ty], out_ty, span)?;
-                        let iter_local = self.lower_lazy_iter_source_aggr(&args[1])?;
-                        let dest = self.fresh(ty);
-                        let next = self.new_block(span);
-                        self.terminate(Terminator::Call {
-                            callee: Operand::Const(ConstValue::Str(
-                                "gos_rt_lazy_iter_map_carrier".to_string(),
-                            )),
-                            args: vec![
-                                Operand::Copy(Place::local(closure_local)),
-                                Operand::Copy(Place::local(iter_local)),
-                                Operand::Const(ConstValue::Str(meta)),
-                            ],
-                            destination: Place::local(dest),
-                            target: Some(next),
-                        });
-                        self.set_current(next);
-                        self.local_aggr_iter.insert(dest);
-                        return Some(dest);
-                    }
+                    let closure_local =
+                        self.lower_iter_closure(&args[0], &[in_ty], out_ty, span)?;
+                    let iter_local = self.lower_lazy_iter_source_aggr(&args[1])?;
+                    return Some(self.emit_stream_call(
+                        "gos_rt_lazy_iter_map_carrier",
+                        vec![
+                            Operand::Copy(Place::local(closure_local)),
+                            Operand::Copy(Place::local(iter_local)),
+                        ],
+                        out_ty,
+                        ty,
+                        span,
+                    ));
                 }
                 if self.elem_is_slot_addressed(out_ty)
                     && self.lazy_addressed_elem(out_ty)
@@ -986,78 +987,53 @@ impl<'a> Builder<'a> {
                         self.lower_iter_closure(&args[0], &[in_ty], out_ty, span)?;
                     let iter_local = self.lower_lazy_iter_source_aggr(&args[1])?;
                     let width = i128::from(self.elem_bytes_of(out_ty));
-                    let dest = self.fresh(ty);
-                    let next = self.new_block(span);
-                    self.terminate(Terminator::Call {
-                        callee: Operand::Const(ConstValue::Str(
-                            "gos_rt_lazy_iter_map_aggr".to_string(),
-                        )),
-                        args: vec![
+                    return Some(self.emit_stream_call(
+                        "gos_rt_lazy_iter_map_aggr",
+                        vec![
                             Operand::Copy(Place::local(closure_local)),
                             Operand::Copy(Place::local(iter_local)),
                             Operand::Const(ConstValue::Int(width)),
                         ],
-                        destination: Place::local(dest),
-                        target: Some(next),
-                    });
-                    self.set_current(next);
-                    // Each result is a block only the stream holds, so the
-                    // stream hands it out as a counted blob this meta describes:
-                    // the element's owning fields when it has any, the leaf
-                    // copy meta when it does not.
-                    if let Some(meta) = self
-                        .ensure_aggr_struct_meta(out_ty)
-                        .or_else(|| self.ensure_aggr_copy_meta(out_ty))
-                    {
-                        let unit = self.tcx.unit();
-                        let sink = self.fresh(unit);
-                        self.emit_assign(
-                            Place::local(sink),
-                            Rvalue::CallIntrinsic {
-                                name: "gos_rt_lazy_iter_set_elem_meta",
-                                args: vec![
-                                    Operand::Copy(Place::local(dest)),
-                                    Operand::Const(ConstValue::Str(meta)),
-                                ],
-                            },
-                            span,
-                        );
-                    }
-                    self.local_aggr_iter.insert(dest);
-                    return Some(dest);
+                        out_ty,
+                        ty,
+                        span,
+                    ));
                 }
                 if let Some(source) = self.lazy_iter_source_family(args[1].ty)
                     && self.lazy_iter_ty_family(ty).is_some()
                     && !self.elem_is_slot_addressed(out_ty)
                     && self.elem_bytes_of(out_ty) <= 8
                 {
-                    // A `String` result is a fresh share the stream's consumers
+                    // A counted result is a fresh share the stream's consumers
                     // own, so it is produced by the helper that counts it.
-                    let counted = self.lazy_iter_elem_family(out_ty) == Some(LazyElemFamily::Ptr);
-                    let helper = match (source, out_abi) {
-                        (LazyElemFamily::Float, ElemAbi::Float) => "gos_rt_lazy_iter_map_f64",
-                        (LazyElemFamily::Float, _) if counted => "gos_rt_lazy_iter_map_f64_str",
+                    let out_family = self
+                        .lazy_iter_elem_family(out_ty)
+                        .unwrap_or(LazyElemFamily::Word);
+                    let helper = match (source, out_family) {
+                        (LazyElemFamily::Float, LazyElemFamily::Float) => {
+                            "gos_rt_lazy_iter_map_f64"
+                        }
+                        (LazyElemFamily::Float, LazyElemFamily::Ptr) => {
+                            "gos_rt_lazy_iter_map_f64_str"
+                        }
+                        (LazyElemFamily::Float, LazyElemFamily::Held(_)) => {
+                            "gos_rt_lazy_iter_map_f64_held"
+                        }
                         (LazyElemFamily::Float, _) => "gos_rt_lazy_iter_map_f64_word",
-                        (_, ElemAbi::Float) => "gos_rt_lazy_iter_map_word_f64",
-                        _ if counted => "gos_rt_lazy_iter_map_str",
+                        (_, LazyElemFamily::Float) => "gos_rt_lazy_iter_map_word_f64",
+                        (_, LazyElemFamily::Ptr) => "gos_rt_lazy_iter_map_str",
+                        (_, LazyElemFamily::Held(_)) => "gos_rt_lazy_iter_map_held",
                         _ => "gos_rt_lazy_iter_map_i64",
                     };
                     let closure_local =
                         self.lower_iter_closure(&args[0], &[in_ty], out_ty, span)?;
                     let iter_local = self.lower_lazy_iter_source_aggr(&args[1])?;
-                    let dest = self.fresh(ty);
-                    let next = self.new_block(span);
-                    self.terminate(Terminator::Call {
-                        callee: Operand::Const(ConstValue::Str(helper.to_string())),
-                        args: vec![
-                            Operand::Copy(Place::local(closure_local)),
-                            Operand::Copy(Place::local(iter_local)),
-                        ],
-                        destination: Place::local(dest),
-                        target: Some(next),
-                    });
-                    self.set_current(next);
-                    return Some(dest);
+                    let mut call_args = vec![
+                        Operand::Copy(Place::local(closure_local)),
+                        Operand::Copy(Place::local(iter_local)),
+                    ];
+                    call_args.extend(out_family.class_arg());
+                    return Some(self.emit_combinator_call(helper, call_args, ty, span));
                 }
                 // A callback answering an `Option` or `Result` hands back the
                 // two-word carrier by value, which the carrier shim reads and
@@ -1183,7 +1159,7 @@ impl<'a> Builder<'a> {
                 // The accumulator's type is the fold's result and the
                 // callback's first parameter; the element fills its second.
                 let init_local = self.lower_expr(&args[0])?;
-                let acc_ty = self.locals[init_local.0 as usize].ty;
+                let acc_ty = self.accumulator_ty(&args[0], init_local);
                 let (elem_ty, _) = self.iter_elem_abi(args[2].ty);
                 let closure_local =
                     self.lower_iter_closure(&args[1], &[acc_ty, elem_ty], acc_ty, span)?;
@@ -1223,7 +1199,9 @@ impl<'a> Builder<'a> {
             }
             ("iter::any", 2) => {
                 let bool_ty = self.tcx.bool_ty();
-                if let Some(source) = self.lazy_iter_ty_family(args[1].ty) {
+                if matches!(self.tcx.kind_of(args[1].ty), TyKind::Iterator(_))
+                    && let Some(source) = self.lazy_iter_source_family(args[1].ty)
+                {
                     let (elem_ty, _) = self.iter_elem_abi(args[1].ty);
                     let helper = format!("gos_rt_lazy_iter_any_{}", source.word_or_float_suffix());
                     let closure_local =
@@ -1266,7 +1244,9 @@ impl<'a> Builder<'a> {
             }
             ("iter::all", 2) => {
                 let bool_ty = self.tcx.bool_ty();
-                if let Some(source) = self.lazy_iter_ty_family(args[1].ty) {
+                if matches!(self.tcx.kind_of(args[1].ty), TyKind::Iterator(_))
+                    && let Some(source) = self.lazy_iter_source_family(args[1].ty)
+                {
                     let (elem_ty, _) = self.iter_elem_abi(args[1].ty);
                     let helper = format!("gos_rt_lazy_iter_all_{}", source.word_or_float_suffix());
                     let closure_local =
@@ -1313,15 +1293,11 @@ impl<'a> Builder<'a> {
                 // so it keeps the eager word-slot path only when its slots fit
                 // a word; the combinator surface rejects the rest upstream.
                 let closure_local = self.lower_iter_closure(&args[0], &[elem_ty], bool_ty, span)?;
-                // A wide element is searched over its own storage: the matches
-                // are kept as elements of that shape, and the first of them
-                // becomes the payload the way `Some(kept[0])` builds one.
-                if elem_abi == ElemAbi::Ptr {
-                    return self.lower_find_wide_elem(closure_local, &args[1], elem_ty, ty, span);
-                }
-                if let Some(source) = self.lazy_iter_ty_family(args[1].ty) {
+                if matches!(self.tcx.kind_of(args[1].ty), TyKind::Iterator(_))
+                    && let Some(source) = self.lazy_iter_source_family(args[1].ty)
+                {
                     let helper = format!("gos_rt_lazy_iter_find_{}", source.word_or_float_suffix());
-                    let iter_local = self.lower_lazy_iter_source(&args[1])?;
+                    let iter_local = self.lower_lazy_iter_source_aggr(&args[1])?;
                     return Some(self.emit_combinator_call(
                         &helper,
                         vec![
@@ -1331,6 +1307,12 @@ impl<'a> Builder<'a> {
                         ty,
                         span,
                     ));
+                }
+                // A wide element is searched over its own storage: the matches
+                // are kept as elements of that shape, and the first of them
+                // becomes the payload the way `Some(kept[0])` builds one.
+                if elem_abi == ElemAbi::Ptr {
+                    return self.lower_find_wide_elem(closure_local, &args[1], elem_ty, ty, span);
                 }
                 let vec_local = self.lower_iter_vec_arg(&args[1])?;
                 let value = self.emit_iter_combinator_call(

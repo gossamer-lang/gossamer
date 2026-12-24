@@ -102,6 +102,7 @@ impl<'a> Builder<'a> {
             effect_free_pair_keys,
             local_struct: HashMap::new(),
             mut_receiver_reloads: HashMap::new(),
+            lent_statics: Vec::new(),
             array_write_backs: HashMap::new(),
             slot_ref_locals: std::collections::HashSet::new(),
             local_elem_struct: HashMap::new(),
@@ -2436,6 +2437,29 @@ impl<'a> Builder<'a> {
                     self.collect_guarded_pairs(fty, word, depth + 1, out);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Registers the copy layout of every struct, tuple, or other wide payload
+    /// an `Option` or `Result` local of this body holds. The frame releases
+    /// such a payload by its layout, so one that names it only as the answer of
+    /// a runtime call needs it as much as one that builds the carrier.
+    pub(crate) fn ensure_carrier_payload_metas(&mut self) {
+        let mut payloads: Vec<Ty> = Vec::new();
+        for local in &self.locals {
+            if !self.is_result_or_option_adt(local.ty) {
+                continue;
+            }
+            if let gossamer_types::TyKind::Adt { substs, .. } = self.tcx.kind_of(local.ty) {
+                payloads.extend(substs.types().iter().take(2));
+            }
+        }
+        payloads.sort_unstable();
+        payloads.dedup();
+        for payload in payloads {
+            if self.tcx.elem_is_addressed_aggregate(payload) && !self.ty_mentions_param(payload) {
+                let _ = self.ensure_aggr_copy_meta(payload);
             }
         }
     }

@@ -1044,11 +1044,14 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
     for body in &mut bodies[start..] {
         niche_fields::encode_niche_fields(body, tcx);
     }
-    // After every pass that places a release, so the free a rewritten copy
-    // relies on is the final one.
-    for body in &mut bodies[start..] {
+    // After every pass that places a release or recognises a copy by its
+    // call, so the free a rewritten copy relies on is the final one.
+    for_each_body(&mut bodies[start..], tcx, |body, tcx| {
         crate::opt::own_self_replaced_vec_fields(body);
-    }
+        if !observes_releases(body, tcx) {
+            crate::opt::own_copies_of_dying_vecs(body, tcx);
+        }
+    });
     // Last, so a closure it copies is copied whole and finished.
     address_params::mark_carrier_address_params(bodies, start, tcx);
     #[cfg(debug_assertions)]

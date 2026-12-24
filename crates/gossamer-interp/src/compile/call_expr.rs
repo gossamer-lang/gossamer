@@ -14,22 +14,23 @@ impl<'tcx> FnBuilder<'tcx> {
             if let Some(tr) = self.lookup_local(&first.name) {
                 return Ok(self.as_value(tr));
             }
-            // Const items inline through the constant
-            // pool (single-index fetch) instead of `LoadGlobal`
-            // (string-keyed HashMap lookup). This is keyed by
-            // `DefId`, so block-scoped consts do not collapse into
-            // same-named constants from an outer scope.
-            if let Some(def) = def
-                && let Some(value) = self.module_consts.get(def)
-            {
+        }
+        if let Some(def) = def {
+            // Const items inline through the constant pool (single-index
+            // fetch) instead of `LoadGlobal` (string-keyed HashMap lookup).
+            // Each of these is keyed by `DefId`, so an item keeps its own
+            // value beside one of the same name in another scope or module.
+            if let Some(value) = self.module_consts.get(def) {
                 let key = const_key_for_value(value);
                 let idx = self.const_idx(key, value.clone());
                 let dst = self.alloc_reg();
                 self.emit(Op::LoadConst { dst, idx });
                 return Ok(dst);
             }
-            if let Some(def) = def
-                && let Some(global) = self.module_consts.deferred_global(def)
+            if let Some(global) = self
+                .module_consts
+                .deferred_global(def)
+                .or_else(|| self.mut_statics.global_of(def))
             {
                 let idx = self.global_idx(global);
                 let dst = self.alloc_reg();

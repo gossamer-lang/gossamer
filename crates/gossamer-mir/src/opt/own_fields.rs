@@ -93,3 +93,138 @@ fn replaces_field_with(stmts: &[Statement], field: &Place, copy: Local) -> bool 
     }
     false
 }
+
+/// Lets a copy of a vector that is only released afterwards keep the vector
+/// when the source is its only holder.
+///
+/// ```text
+/// b = gos_rt_vec_clone(a)            b = gos_rt_vec_own_field(a)
+/// f(b)                           ->  f(b)
+/// gos_rt_vec_free(a)                 gos_rt_vec_free(a)
+/// ```
+///
+/// [`move_unique_clones`] hands over a vector known to be unique while
+/// compiling. This covers one whose count only the run can tell, such as a
+/// payload matched out of a call's result. Every other holder must own a share
+/// for the count to show it, so `a` and the place it was moved out of may not
+/// be read into anything that borrows. Returns how many copies it rewrote.
+pub(crate) fn own_copies_of_dying_vecs(body: &mut Body, tcx: &TyCtxt) -> usize {
+    let mut candidates: Vec<(usize, Local, BlockId)> = Vec::new();
+    for (bi, block) in body.blocks.iter().enumerate() {
+        let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            args,
+            destination,
+            target: Some(target),
+        } = &block.terminator
+        else {
+            continue;
+        };
+        let ("gos_rt_vec_clone", [Operand::Copy(source)]) = (name.as_str(), args.as_slice()) else {
+            continue;
+        };
+        let (src, dst) = (source.local, destination.local);
+        let (src_decl, dst_decl) = (&body.locals[src.0 as usize], &body.locals[dst.0 as usize]);
+        if source.projection.is_empty()
+            && destination.projection.is_empty()
+            && src != dst
+            && src.0 as usize > body.arity as usize
+            && !src_decl.region
+            && !dst_decl.region
+            && src_decl.ty == dst_decl.ty
+            && !tcx.is_scope_bound(src_decl.ty)
+            && every_holder_is_counted(body, src)
+            && released_on_every_path(
+                body,
+                target.0 as usize,
+                0,
+                &Place::local(src),
+                &["gos_rt_vec_free"],
+            )
+        {
+            candidates.push((bi, src, *target));
+        }
+    }
+    if candidates.is_empty() {
+        return 0;
+    }
+    let liveness = crate::uniqueness::Liveness::compute(body, tcx);
+    candidates.retain(|&(_, src, target)| !liveness.read_on_entry(target, src));
+    for &(bi, ..) in &candidates {
+        if let Terminator::Call { callee, .. } = &mut body.blocks[bi].terminator {
+            *callee = Operand::Const(ConstValue::Str("gos_rt_vec_own_field".to_string()));
+        }
+    }
+    candidates.len()
+}
+
+/// Whether every local that can reach `src`'s vector holds a share of it:
+/// `src` is only counted, copied, and released, and so is the place it was
+/// moved out of, if any.
+fn every_holder_is_counted(body: &Body, src: Local) -> bool {
+    let counts = |rvalue: &Rvalue| {
+        matches!(rvalue, Rvalue::CallIntrinsic { name, .. }
+            if matches!(*name, "gos_rt_vec_free" | "gos_rt_vec_retain"))
+    };
+    let mut origin: Option<Place> = None;
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if !stmt_mentions_local(stmt, src) {
+                continue;
+            }
+            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                return false;
+            };
+            if counts(rvalue) {
+                continue;
+            }
+            match rvalue {
+                _ if place.local != src || !place.projection.is_empty() => return false,
+                Rvalue::Use(Operand::Const(ConstValue::Int(0))) => {}
+                Rvalue::Use(Operand::Copy(from))
+                    if origin.is_none() && from.local != src && fields_only(from) =>
+                {
+                    origin = Some(from.clone());
+                }
+                _ => return false,
+            }
+        }
+        if let Terminator::Call { callee, args, .. } = &block.terminator {
+            let copies = matches!(callee, Operand::Const(ConstValue::Str(name))
+                if matches!(name.as_str(), "gos_rt_vec_clone" | "gos_rt_vec_own_field"));
+            if !copies
+                && args
+                    .iter()
+                    .any(|arg| matches!(arg, Operand::Copy(p) if p.local == src))
+            {
+                return false;
+            }
+        }
+    }
+    let Some(origin) = origin else {
+        return true;
+    };
+    if origin.local.0 as usize <= body.arity as usize {
+        return false;
+    }
+    let mut moves = 0;
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if !reads_overlapping(stmt, origin.local, &origin.projection) {
+                continue;
+            }
+            let is_the_move = matches!(&stmt.kind, StatementKind::Assign { place, .. }
+                if place.local == src && place.projection.is_empty());
+            if !is_the_move {
+                return false;
+            }
+            moves += 1;
+        }
+        if matches!(&block.terminator, Terminator::Call { args, .. }
+            if args.iter().any(|arg| matches!(arg, Operand::Copy(p) if p.local == origin.local)))
+        {
+            return false;
+        }
+    }
+    moves == 1
+}

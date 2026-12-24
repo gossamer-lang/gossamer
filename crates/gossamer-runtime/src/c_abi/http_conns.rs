@@ -399,6 +399,7 @@ pub(crate) fn serve_new(seat: Seat, first: impl FnOnce(&mut ServerKit) -> Served
 }
 
 /// Sees a connection to where `served` says it goes on.
+#[inline]
 fn carry_on(mut seat: Seat, mut served: Served, kit: &mut ServerKit) {
     loop {
         let open = match served {

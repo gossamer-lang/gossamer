@@ -732,7 +732,7 @@ impl Lowerer<'_> {
     }
 
     /// `let mut name = value`.
-    fn conv_let_mut(&mut self, name: &str, value: HirExpr, span: Span) -> HirStmt {
+    pub(super) fn conv_let_mut(&mut self, name: &str, value: HirExpr, span: Span) -> HirStmt {
         let ty = value.ty;
         HirStmt {
             id: self.fresh(),

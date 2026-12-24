@@ -29,7 +29,7 @@ use crate::tree::{
 const CELL_PREFIX: &str = "__cell_";
 /// The runtime collections a copy shares by handle: sets, deques, queues,
 /// stacks, and heaps.
-const HANDLE_COLLECTION_DEFS: [u32; 7] = [
+pub(crate) const HANDLE_COLLECTION_DEFS: [u32; 7] = [
     u32::MAX - 7,
     u32::MAX - 18,
     u32::MAX - 19,

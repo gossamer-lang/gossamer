@@ -148,11 +148,20 @@ fn cow_operand_local(op: &Operand) -> Option<Local> {
     }
 }
 
+/// The local an operand reads from, whole or through a field or element.
+fn cow_operand_base(op: &Operand) -> Option<Local> {
+    match op {
+        Operand::Copy(place) => Some(place.local),
+        Operand::Const(_) | Operand::FnRef { .. } => None,
+    }
+}
+
 /// Gives every vector a write reaches through an element a buffer of its
 /// own first (see the module comment).
 fn unshare_written_vectors(body: &mut Body, tcx: &TyCtxt, effects: &ProgramEffects) {
     const OWNED_PUSH: &str = "gos_rt_vec_push_owned";
-    let scan = cow_scan(body, tcx, effects);
+    let mut scan = cow_scan(body, tcx, effects);
+    keep_walked_rows_in_place(body, tcx, &mut scan);
     let (mut sites, mut hoists) = cow_unshare_sites(body, tcx, effects, scan);
     let unshared = never_shared_vectors(body);
     if !unshared.is_empty() {
@@ -354,6 +363,7 @@ fn cow_scan(body: &Body, tcx: &TyCtxt, effects: &ProgramEffects) -> CowScan {
                 }
                 Rvalue::CallIntrinsic { name, args } => {
                     let mut notes = CowNotes {
+                        body,
                         origins: &mut origins,
                         sinks: &mut sinks,
                         inline_writes: &mut inline_writes,
@@ -372,6 +382,7 @@ fn cow_scan(body: &Body, tcx: &TyCtxt, effects: &ProgramEffects) -> CowScan {
             if let Some(name) = cow_call_name(callee) {
                 let dest = destination.projection.is_empty().then_some(destination.local);
                 let mut notes = CowNotes {
+                    body,
                     origins: &mut origins,
                     sinks: &mut sinks,
                     inline_writes: &mut inline_writes,
@@ -414,6 +425,203 @@ fn cow_scan(body: &Body, tcx: &TyCtxt, effects: &ProgramEffects) -> CowScan {
         origins,
         sinks,
         inline_writes,
+    }
+}
+
+/// The runtime call that makes a live iterator over the vector in argument 0.
+const COW_ITERATOR_CTOR: &str = "gos_rt_lazy_iter_from_vec";
+
+/// What a value read through copies, fields, and elements started from.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum CowRoot {
+    Local(Local),
+    Static(String),
+}
+
+/// Keeps a live iterator over a nested vector, `rows[1].iter()`, on the place
+/// it was made from while the body also writes below `rows`.
+///
+/// The iterator walks the nested vector's header. When copies share the outer
+/// buffer, the one that writes takes new headers for its elements, so the
+/// outer vectors hold their buffers alone when the iterator is made, and a copy
+/// made in this body takes its own elements at once rather than at a write.
+fn keep_walked_rows_in_place(body: &mut Body, tcx: &TyCtxt, scan: &mut CowScan) {
+    let mut walked: Vec<(Local, CowSite)> = Vec::new();
+    for (b, block) in body.blocks.iter().enumerate() {
+        let site = CowSite { block: b, stmt: None };
+        if let Terminator::Call { callee, args, .. } = &block.terminator
+            && cow_call_name(callee).is_some_and(|name| name.starts_with(COW_ITERATOR_CTOR))
+            && let Some(vec) = args.first().and_then(cow_operand_local)
+        {
+            walked.push((vec, site));
+        }
+        for (s, stmt) in block.stmts.iter().enumerate() {
+            if let StatementKind::Assign {
+                rvalue: Rvalue::CallIntrinsic { name, args },
+                ..
+            } = &stmt.kind
+                && name.starts_with(COW_ITERATOR_CTOR)
+                && let Some(vec) = args.first().and_then(cow_operand_local)
+            {
+                walked.push((vec, CowSite { block: b, stmt: Some(s) }));
+            }
+        }
+    }
+    walked.retain(|(vec, _)| cow_reads_an_element(&scan.origins, *vec));
+    if walked.is_empty() {
+        return;
+    }
+    let written: HashSet<CowRoot> = scan
+        .sinks
+        .iter()
+        .chain(&scan.inline_writes)
+        .flat_map(|(local, _)| cow_roots(body, &scan.origins, *local))
+        .collect();
+    walked.retain(|(vec, _)| {
+        cow_roots(body, &scan.origins, *vec)
+            .iter()
+            .any(|root| written.contains(root))
+    });
+    if walked.is_empty() {
+        return;
+    }
+    scan.sinks.extend(walked);
+    detach_nested_copies(body, tcx);
+}
+
+/// Whether the value in `local` was read out of an element of a vector.
+fn cow_reads_an_element(origins: &HashMap<Local, Vec<CowOrigin>>, local: Local) -> bool {
+    let mut seen = HashSet::from([local]);
+    let mut work = vec![local];
+    while let Some(at) = work.pop() {
+        for origin in origins.get(&at).into_iter().flatten() {
+            match *origin {
+                CowOrigin::Element { .. } => return true,
+                CowOrigin::Copy(source) | CowOrigin::Through(source) => {
+                    if seen.insert(source) {
+                        work.push(source);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The locals and statics the value in `local` was read out of.
+fn cow_roots(
+    body: &Body,
+    origins: &HashMap<Local, Vec<CowOrigin>>,
+    local: Local,
+) -> HashSet<CowRoot> {
+    cow_source_locals(origins, local)
+        .into_iter()
+        .map(|source| cow_root_of(body, source))
+        .collect()
+}
+
+/// The locals the value in `local` was first read out of, which are read from
+/// nothing themselves.
+fn cow_source_locals(origins: &HashMap<Local, Vec<CowOrigin>>, local: Local) -> HashSet<Local> {
+    let mut roots = HashSet::new();
+    let mut seen = HashSet::from([local]);
+    let mut work = vec![local];
+    while let Some(at) = work.pop() {
+        let from = origins.get(&at).map_or(&[][..], Vec::as_slice);
+        if from.is_empty() {
+            roots.insert(at);
+        }
+        for origin in from {
+            let (CowOrigin::Element { container: source, .. }
+            | CowOrigin::Copy(source)
+            | CowOrigin::Through(source)) = *origin;
+            if seen.insert(source) {
+                work.push(source);
+            }
+        }
+    }
+    roots
+}
+
+/// `local` itself, or the static it was loaded from.
+fn cow_root_of(body: &Body, local: Local) -> CowRoot {
+    body.blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .find_map(|stmt| match &stmt.kind {
+            StatementKind::Assign {
+                place,
+                rvalue: Rvalue::StaticLoad(cell),
+            } if place.local == local && place.projection.is_empty() => {
+                Some(CowRoot::Static(cell.symbol.clone()))
+            }
+            _ => None,
+        })
+        .unwrap_or(CowRoot::Local(local))
+}
+
+/// Gives each copy this body takes of a vector holding vectors its own
+/// elements where it is made.
+fn detach_nested_copies(body: &mut Body, tcx: &TyCtxt) {
+    let unit_ty = tcx.unit_interned().unwrap_or(body.locals[0].ty);
+    for b in 0..body.blocks.len() {
+        let Terminator::Call {
+            callee,
+            destination,
+            target: Some(target),
+            ..
+        } = &body.blocks[b].terminator
+        else {
+            continue;
+        };
+        let copy = destination.local;
+        if !cow_call_name(callee).is_some_and(|name| {
+            matches!(
+                name,
+                "gos_rt_vec_clone" | "gos_rt_vec_clone_field" | "gos_rt_vec_own_field"
+            )
+        }) || !destination.projection.is_empty()
+            || !cow_elements_hold_vectors(tcx, body.locals[copy.0 as usize].ty)
+        {
+            continue;
+        }
+        let target = *target;
+        let dest = Local(u32::try_from(body.locals.len()).expect("local overflow"));
+        body.locals.push(LocalDecl {
+            ty: unit_ty,
+            debug_name: None,
+            mutable: false,
+            region: false,
+        });
+        let detach = BlockId(u32::try_from(body.blocks.len()).expect("block overflow"));
+        let span = body.blocks[b].span;
+        if let Terminator::Call { target, .. } = &mut body.blocks[b].terminator {
+            *target = Some(detach);
+        }
+        body.blocks.push(BasicBlock {
+            id: detach,
+            stmts: Vec::new(),
+            terminator: Terminator::Call {
+                callee: Operand::Const(ConstValue::Str("gos_rt_vec_unshare_deep".to_string())),
+                args: vec![Operand::Copy(Place::local(copy))],
+                destination: Place::local(dest),
+                target: Some(target),
+            },
+            span,
+            terminator_span: None,
+            terminator_inlined: crate::ir::InlineChain::default(),
+        });
+    }
+}
+
+/// Whether `ty` is a vector whose elements reach vectors of their own.
+fn cow_elements_hold_vectors(tcx: &TyCtxt, ty: Ty) -> bool {
+    match tcx.kind_of(ty) {
+        TyKind::Vec(elem) | TyKind::Slice(elem) => {
+            matches!(tcx.kind_of(*elem), TyKind::Vec(_) | TyKind::Slice(_))
+                || !crate::lower::aggregate_rc_field_paths(tcx, *elem).is_empty()
+        }
+        _ => false,
     }
 }
 
@@ -879,6 +1087,9 @@ impl<'a> CowFlow<'a> {
         };
         if !program {
             self.step_runtime_call(state, cow_call_name(callee).unwrap_or(""), args);
+            // A copy of the struct holding a vector names the vector too, so a
+            // call sharing it through that copy shares this place's buffer.
+            state.retain(|k| !cow_call_may_share(self.effects, callee, args, &self.derived_for(k)));
             return;
         }
         state.retain(|k| !cow_call_may_share(self.effects, callee, args, &self.derived_for(k)));
@@ -1317,6 +1528,7 @@ fn cow_apply_hoists(body: &mut Body, tcx: &TyCtxt, hoists: Vec<CowHoist>) {
 
 /// What a scan of a body's calls records.
 struct CowNotes<'a> {
+    body: &'a Body,
     origins: &'a mut HashMap<Local, Vec<CowOrigin>>,
     sinks: &'a mut Vec<(Local, CowSite)>,
     inline_writes: &'a mut Vec<(Local, CowSite)>,
@@ -1338,7 +1550,7 @@ const COW_OWN_COPY_WALKS: &[&str] = &[
 fn cow_call_only_reads(name: &str) -> bool {
     const READ_SUFFIXES: &[&str] = &[
         "_len", "_capacity", "_is_empty", "_contains", "_eq", "_first", "_last", "_peek", "_free",
-        "_retain", "_release", "_clone", "_clone_field", "_keys", "_values",
+        "_retain", "_release", "_clone", "_clone_field", "_own_field", "_keys", "_values",
     ];
     const READ_PARTS: &[&str] = &[
         "_get", "_contains_", "_index_of", "_count_of", "_binary_search", "_format", "_join",
@@ -1349,6 +1561,8 @@ fn cow_call_only_reads(name: &str) -> bool {
         || name.starts_with("gos_rt_str_")
         || name.starts_with("gos_rt_fmt")
         || name.starts_with("gos_rt_print")
+        // A JSON writer step copies the text of what it is handed.
+        || name.starts_with("gos_rt_serde_wr_")
         || matches!(
             name,
             "__concat"
@@ -1453,15 +1667,76 @@ fn cow_ty_is_writable(tcx: &TyCtxt, ty: Ty) -> bool {
     )
 }
 
+/// Whether `body` only reads the vector `vec` names: it is handed to calls that
+/// read, copy, count, or free it, and never moved, stored, or returned.
+fn cow_only_read(body: &Body, vec: Local) -> bool {
+    let reads = |name: Option<&str>, args: &[Operand]| {
+        let handed_whole = args
+            .iter()
+            .filter(|arg| matches!(arg, Operand::Copy(place) if place.local == vec))
+            .all(|arg| cow_operand_local(arg).is_some());
+        handed_whole
+            && name.is_some_and(|name| {
+                COW_ELEMENT_READS.contains(&name)
+                    || matches!(
+                        name,
+                        "gos_rt_len"
+                            | "gos_rt_vec_capacity"
+                            | "gos_rt_vec_clone"
+                            | "gos_rt_vec_clone_field"
+                            // Copies a vector anyone else holds.
+                            | "gos_rt_vec_own_field"
+                            | "gos_rt_vec_free"
+                            | "gos_rt_vec_is_empty"
+                            | "gos_rt_vec_len"
+                            | "gos_rt_vec_retain"
+                    )
+            })
+    };
+    body.blocks.iter().all(|block| {
+        block.stmts.iter().all(|stmt| {
+            if !crate::opt::stmt_mentions_local(stmt, vec) {
+                return true;
+            }
+            match &stmt.kind {
+                StatementKind::Assign { place, rvalue } if place.local == vec => {
+                    // Where the vector comes from is the origins' business.
+                    place.projection.is_empty()
+                        && match rvalue {
+                            Rvalue::Use(Operand::Copy(from)) => from.local != vec,
+                            Rvalue::Use(_) => true,
+                            _ => false,
+                        }
+                }
+                StatementKind::Assign {
+                    rvalue: Rvalue::CallIntrinsic { name, args },
+                    place,
+                } => place.projection.is_empty() && reads(Some(name), args),
+                StatementKind::Assign {
+                    rvalue: Rvalue::Len(_),
+                    ..
+                } => true,
+                _ => false,
+            }
+        }) && (!crate::opt::term_mentions_local(&block.terminator, vec)
+            || matches!(&block.terminator, Terminator::Call { callee, args, destination, .. }
+                if destination.local != vec && reads(cow_call_name(callee), args)))
+    })
+}
+
 impl CowNotes<'_> {
     fn call(&mut self, name: &str, args: &[Operand], site: CowSite, dest: Option<Local>) {
         // A call not known to only read may write what any argument reaches.
         // A retain takes a nested vector out of its parent for an owner of its
         // own, which needs the header the parent's buffer holds alone, as a
-        // write does.
+        // write does. A vector retained only while it is read has no such owner.
         // A program function is judged by its summary (see `cow_scan`).
         if (!cow_call_only_reads(name) && !is_gossamer_function_symbol(name))
-            || name == "gos_rt_vec_retain"
+            || (name == "gos_rt_vec_retain"
+                && !args
+                    .first()
+                    .and_then(cow_operand_local)
+                    .is_some_and(|vec| cow_only_read(self.body, vec)))
         {
             // These calls only read the element passed to them.
             let written = COW_ELEMENT_WRITERS.contains(&name).then_some(1);
@@ -1523,6 +1798,7 @@ fn cow_call_keeps_buffers(name: &str) -> bool {
     // A call that only reads shares nothing, unless what it answers is a copy
     // of a vector or a walk over one, which may share the buffer.
     let copies = name.contains("_clone")
+        || name.contains("_own_field")
         || name.contains("_slice")
         || name.contains("_iter")
         || name.contains("_share");
@@ -1578,7 +1854,7 @@ fn cow_call_may_share(
     let positions: Vec<usize> = args
         .iter()
         .enumerate()
-        .filter(|(_, a)| cow_operand_local(a).is_some_and(|l| derived.contains(&l)))
+        .filter(|(_, a)| cow_operand_base(a).is_some_and(|l| derived.contains(&l)))
         .map(|(i, _)| i)
         .collect();
     let (def, symbol) = match callee {
@@ -1606,7 +1882,7 @@ fn cow_intrinsic_may_share(name: &str, args: &[Operand], derived: &HashSet<Local
     !cow_call_keeps_buffers(name)
         && args
             .iter()
-            .filter_map(cow_operand_local)
+            .filter_map(cow_operand_base)
             .any(|l| derived.contains(&l))
 }
 
@@ -1625,7 +1901,12 @@ fn cow_hoisted_site(
         .iter()
         .filter(|(_, blocks)| blocks.contains(&site.block))
         .min_by_key(|(_, blocks)| blocks.len())?;
-    let derived = cow_derived_locals(origins, vec);
+    // Everything read out of the struct or vector `vec` was read out of may name
+    // `vec`'s buffer as well.
+    let derived: HashSet<Local> = cow_source_locals(origins, vec)
+        .into_iter()
+        .flat_map(|root| cow_derived_locals(origins, root))
+        .collect();
     for &b in blocks {
         let block = &body.blocks[b];
         for stmt in &block.stmts {

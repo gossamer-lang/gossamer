@@ -72,6 +72,12 @@ pub trait Task {
     fn waiting_under(&self) -> i64 {
         0
     }
+
+    /// The addresses of the stack frames a suspended task returns through once
+    /// it resumes, or an empty range when it keeps none.
+    fn live_frames(&self) -> std::ops::Range<usize> {
+        0..0
+    }
 }
 
 impl<F> Task for F

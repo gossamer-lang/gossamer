@@ -21,7 +21,11 @@ use std::os::raw::c_char;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::kind_ops::{self, Kind};
 use super::*;
+
+pub mod streams;
+pub use streams::*;
 
 // ======================================================================
 // std::iter combinators - AOT runtime helpers.
@@ -415,10 +419,20 @@ pub mod lazy_elem_class {
     /// one element wider than a slot. Every element a consumer pulls is a
     /// share of its own, so whatever discards one releases it.
     pub const AGGR_COUNTED: u8 = 4;
+    // Integer registers holding other counted handles.
+    pub use gossamer_abi::lazy_class::{DEQUE, HEAP, JSON, MAP, NODE, SET, VEC, WEAK};
 
     /// Whether each pulled element of `class` is a share the puller owns.
     pub const fn counted(class: u8) -> bool {
-        matches!(class, STRING | AGGR_COUNTED)
+        class >= STRING
+    }
+
+    /// The class compiled code named in `word`.
+    pub fn held(word: i64) -> u8 {
+        match u8::try_from(word) {
+            Ok(class @ VEC..=JSON) => class,
+            _ => crate::c_abi::panic::panic_text("lazy iterator: unknown element class"),
+        }
     }
 }
 
@@ -472,6 +486,10 @@ pub struct GosLazyIterI64 {
     /// Holders of this handle. A frame owns the one it builds; an aggregate
     /// field copied from storage that keeps its own adds one.
     shares: AtomicUsize,
+    /// Where the stream reads the layout of the counted copies it makes, for a
+    /// stream that makes them. Compiled code names the layout once it holds the
+    /// handle.
+    layout: Option<StreamLayout>,
 }
 
 /// How to read a stream's elements without a counted copy. The consumer sets
@@ -493,10 +511,63 @@ enum DirectElements {
 #[repr(C)]
 pub struct GosLazyIterPairI64 {
     kind: LazyStateKind,
-    inner: Box<dyn Iterator<Item = (i64, i64)>>,
+    inner: PairSource,
     classes: [u8; 2],
     /// Holders of this handle, as for [`GosLazyIterI64::shares`].
     shares: AtomicUsize,
+}
+
+/// Where a pair state reads from.
+enum PairSource {
+    Pairs(Box<dyn Iterator<Item = (i64, i64)>>),
+    /// A stream of the pairs' addresses, which a consumer that reads elements
+    /// by address takes back as it was.
+    Elements(
+        Box<dyn Iterator<Item = i64>>,
+        LazyElemTag,
+        Option<DirectElements>,
+    ),
+}
+
+impl PairSource {
+    fn boxed(self) -> Box<dyn Iterator<Item = (i64, i64)>> {
+        match self {
+            Self::Pairs(pairs) => pairs,
+            elements @ Self::Elements(..) => Box::new(elements),
+        }
+    }
+
+    /// The next pair as a counted two-word blob the puller owns.
+    fn next_blob(&mut self) -> Option<i64> {
+        if let Self::Elements(elems, tag, _) = self
+            && tag.class == lazy_elem_class::AGGR_COUNTED
+        {
+            return elems.next();
+        }
+        let (first, second) = self.next()?;
+        let words = [first, second];
+        // SAFETY: `words` is the 16 bytes of the pair, which owns nothing.
+        Some(unsafe { StreamLayout::default().copy_moving(words.as_ptr().cast(), 16) })
+    }
+}
+
+impl Iterator for PairSource {
+    type Item = (i64, i64);
+
+    fn next(&mut self) -> Option<(i64, i64)> {
+        let (elems, class) = match self {
+            Self::Pairs(pairs) => return pairs.next(),
+            Self::Elements(elems, tag, _) => (elems, tag.class),
+        };
+        let slot = elems.next()?;
+        let addr: *const i64 = std::ptr::with_exposed_provenance(slot as usize);
+        // SAFETY: every address names a live two-word element.
+        let pair = unsafe { (addr.read_unaligned(), addr.add(1).read_unaligned()) };
+        // SAFETY: a counted element is a blob this pull owns, given back after
+        // its words are read.
+        unsafe { release_pulled(class, slot) };
+        Some(pair)
+    }
 }
 
 /// One cursor that several handles advance: every holder of a shared handle
@@ -525,6 +596,44 @@ fn share_cursor<T: 'static>(
 /// Gives up one holder's share of `shares`; `true` when it was the last.
 fn release_share(shares: &AtomicUsize) -> bool {
     shares.fetch_sub(1, Ordering::AcqRel) == 1
+}
+
+/// The layout of the counted copies a stream makes of its elements, as the
+/// exposed address of a static blob, shared between the handle and its state.
+/// Zero names elements that own nothing.
+#[derive(Clone, Default)]
+struct StreamLayout(std::sync::Arc<AtomicUsize>);
+
+impl StreamLayout {
+    /// Moves the `bytes` at `words`, with the shares they carry, into a counted
+    /// copy, and answers its address.
+    ///
+    /// # Safety
+    /// `words` holds `bytes` readable bytes this layout describes.
+    unsafe fn copy_moving(&self, words: *const u8, bytes: u64) -> i64 {
+        let meta = match self.0.load(Ordering::Relaxed) {
+            0 => crate::c_abi::rc::LEAF_BLOB_META.as_ptr(),
+            addr => std::ptr::with_exposed_provenance(addr),
+        };
+        // SAFETY: forwarded from the caller.
+        let blob = unsafe { crate::c_abi::rc::gos_rt_rc_alloc_move(bytes, meta, words) };
+        if blob.is_null() {
+            crate::c_abi::panic::panic_text("lazy iterator: out of memory for an element");
+        }
+        blob.expose_provenance() as i64
+    }
+}
+
+/// [`lazy_tagged`] for a stream whose elements are the counted copies `layout`
+/// makes.
+fn lazy_with_layout<I>(tag: LazyElemTag, layout: StreamLayout, iter: I) -> *mut GosLazyIterI64
+where
+    I: Iterator<Item = i64> + 'static,
+{
+    let handle = lazy_tagged(tag, iter);
+    // SAFETY: the handle was just made and nothing else reaches it.
+    unsafe { (*handle).layout = Some(layout) };
+    handle
 }
 
 /// Takes a share of a lazy handle for a copy of the aggregate holding it.
@@ -607,7 +716,6 @@ struct BorrowedGosVecI64 {
     generation: u64,
     mutation_generation: u64,
     len: i64,
-    cap: i64,
     index: i64,
 }
 
@@ -625,7 +733,6 @@ impl Iterator for BorrowedGosVecI64 {
         if crate::c_abi::vec::vec_mutation_stamp(source)
             != (self.generation, self.mutation_generation)
             || source.len != self.len
-            || source.cap != self.cap
         {
             crate::c_abi::panic::panic_text(
                 "borrowed Vec source was structurally mutated during iteration",
@@ -668,6 +775,7 @@ where
         inner: Box::new(iter),
         tag,
         direct,
+        layout: None,
         shares: AtomicUsize::new(1),
     };
     crate::c_abi::rc::region_alloc_handle(state, finalize_region_iter::<GosLazyIterI64>)
@@ -743,9 +851,14 @@ fn lazy_pair_i64<I>(classes: [u8; 2], iter: I) -> *mut GosLazyIterPairI64
 where
     I: Iterator<Item = (i64, i64)> + 'static,
 {
+    lazy_pair_source(classes, PairSource::Pairs(Box::new(iter)))
+}
+
+/// Wrap a pair source as a lazy handle.
+fn lazy_pair_source(classes: [u8; 2], inner: PairSource) -> *mut GosLazyIterPairI64 {
     let state = GosLazyIterPairI64 {
         kind: LazyStateKind::Pair,
-        inner: Box::new(iter),
+        inner,
         classes,
         shares: AtomicUsize::new(1),
     };
@@ -754,8 +867,7 @@ where
 }
 
 /// Gives back the share a pulled element carries when its consumer does not
-/// keep it. Only a `STRING` element is counted; every other class owns
-/// nothing beyond its slot.
+/// keep it. An element of an uncounted class owns nothing beyond its slot.
 unsafe fn release_pulled(class: u8, x: i64) {
     match class {
         lazy_elem_class::STRING => {
@@ -769,6 +881,24 @@ unsafe fn release_pulled(class: u8, x: i64) {
             // SAFETY: an AGGR_COUNTED slot holds a copy blob the puller owns
             // one share of.
             unsafe { crate::c_abi::rc::gos_rt_rc_release(blob) };
+        }
+        class if lazy_elem_class::counted(class) && x != 0 => {
+            let handle: *mut u8 = std::ptr::with_exposed_provenance_mut(x as usize);
+            // SAFETY: the slot holds a live handle of the kind `class` names,
+            // which the puller owns.
+            unsafe {
+                match class {
+                    lazy_elem_class::VEC | lazy_elem_class::HEAP => {
+                        crate::c_abi::map::gos_rt_vec_free(handle.cast());
+                    }
+                    lazy_elem_class::MAP => kind_ops::free(Kind::Map, handle),
+                    lazy_elem_class::SET => kind_ops::free(Kind::Set, handle),
+                    lazy_elem_class::DEQUE => kind_ops::free(Kind::Deque, handle),
+                    lazy_elem_class::JSON => kind_ops::free(Kind::Json, handle),
+                    lazy_elem_class::WEAK => crate::c_abi::rc::gos_rt_rc_weak_release(handle),
+                    _ => crate::c_abi::rc::gos_rt_rc_release(handle),
+                }
+            }
         }
         _ => {}
     }
@@ -787,6 +917,33 @@ unsafe fn share_pulled(class: u8, x: i64) -> i64 {
             let blob: *mut u8 = std::ptr::with_exposed_provenance_mut(x as usize);
             // SAFETY: the storage the element was read from holds a live share.
             unsafe { crate::c_abi::rc::gos_rt_rc_retain(blob) };
+        }
+        class if lazy_elem_class::counted(class) && x != 0 => {
+            let handle: *mut u8 = std::ptr::with_exposed_provenance_mut(x as usize);
+            // A container is a value of its own to whoever pulls it, so it is
+            // copied; a node is shared.
+            // SAFETY: the storage the element was read from holds a live handle
+            // of the kind `class` names.
+            let copy: *mut u8 = unsafe {
+                match class {
+                    lazy_elem_class::VEC | lazy_elem_class::HEAP => {
+                        crate::c_abi::string::gos_rt_vec_clone(handle.cast()).cast()
+                    }
+                    lazy_elem_class::MAP => kind_ops::clone(Kind::Map, handle),
+                    lazy_elem_class::SET => kind_ops::clone(Kind::Set, handle),
+                    lazy_elem_class::DEQUE => kind_ops::clone(Kind::Deque, handle),
+                    lazy_elem_class::JSON => kind_ops::clone(Kind::Json, handle),
+                    lazy_elem_class::WEAK => {
+                        crate::c_abi::rc::gos_rt_rc_weak_retain(handle);
+                        handle
+                    }
+                    _ => {
+                        crate::c_abi::rc::gos_rt_rc_retain(handle);
+                        handle
+                    }
+                }
+            };
+            return copy.expose_provenance() as i64;
         }
         _ => {}
     }
@@ -865,14 +1022,15 @@ impl Iterator for ZipReleasing {
     }
 }
 
-/// Yields `remaining` shares of one `String`, holding a share of its own for
-/// as long as the state lives.
-struct RepeatStr {
+/// Yields `remaining` shares of one counted element, holding a share of its own
+/// for as long as the state lives.
+struct RepeatHeld {
+    class: u8,
     value: i64,
     remaining: usize,
 }
 
-impl Iterator for RepeatStr {
+impl Iterator for RepeatHeld {
     type Item = i64;
 
     fn next(&mut self) -> Option<i64> {
@@ -880,16 +1038,16 @@ impl Iterator for RepeatStr {
             return None;
         }
         self.remaining -= 1;
-        // SAFETY: `self.value` is the live string this repeat holds a share of.
-        Some(unsafe { share_pulled(lazy_elem_class::STRING, self.value) })
+        // SAFETY: `self.value` is a live value of `self.class` this repeat holds a share of.
+        Some(unsafe { share_pulled(self.class, self.value) })
     }
 }
 
-impl Drop for RepeatStr {
+impl Drop for RepeatHeld {
     fn drop(&mut self) {
-        // SAFETY: `self.value` is the string this repeat holds a share of, given back when it
+        // SAFETY: `self.value` is the value this repeat holds a share of, given back when it
         // drops.
-        unsafe { release_pulled(lazy_elem_class::STRING, self.value) };
+        unsafe { release_pulled(self.class, self.value) };
     }
 }
 
@@ -1118,24 +1276,38 @@ type PredPtr = unsafe extern "C-unwind" fn(env: *const u8, x: *const u8) -> bool
 unsafe fn take_lazy_pair_i64(
     iter: *mut GosLazyIterPairI64,
 ) -> (Box<dyn Iterator<Item = (i64, i64)>>, [u8; 2]) {
+    // SAFETY: forwarded from the caller.
+    let (source, classes) = unsafe { take_lazy_pair_source(iter) };
+    (source.boxed(), classes)
+}
+
+/// Consume a lazy pair handle, yielding its source and the class of each half.
+///
+/// # Safety
+///
+/// `iter` is null or a live handle whose share the caller gives up.
+unsafe fn take_lazy_pair_source(iter: *mut GosLazyIterPairI64) -> (PairSource, [u8; 2]) {
     if iter.is_null() {
-        (
-            Box::new(std::iter::empty()),
+        return (
+            PairSource::Pairs(Box::new(std::iter::empty())),
             [lazy_elem_class::WORD, lazy_elem_class::WORD],
-        )
-    } else {
-        // SAFETY: the caller hands over its share of a live handle.
-        let held = unsafe { &mut *iter };
-        // A handle in region storage counts no holders and is dropped by its
-        // pop, so its consumer reads through a cursor shared with it.
-        if crate::c_abi::rc::in_region_arena(iter.cast()) || !release_share(&held.shares) {
-            // Another holder keeps the handle, so both read one cursor.
-            return (share_cursor(&mut held.inner), held.classes);
-        }
-        // SAFETY: that share was the last, so the state is this function's.
-        let state = unsafe { Box::from_raw(iter) };
-        (state.inner, state.classes)
+        );
     }
+    // SAFETY: the caller hands over its share of a live handle.
+    let held = unsafe { &mut *iter };
+    // A handle in region storage counts no holders and is dropped by its
+    // pop, so its consumer reads through a cursor shared with it.
+    if crate::c_abi::rc::in_region_arena(iter.cast()) || !release_share(&held.shares) {
+        // Another holder keeps the handle, so both read one cursor.
+        let empty = PairSource::Pairs(Box::new(std::iter::empty()));
+        let mut pairs = std::mem::replace(&mut held.inner, empty).boxed();
+        let shared = share_cursor(&mut pairs);
+        held.inner = PairSource::Pairs(pairs);
+        return (PairSource::Pairs(shared), held.classes);
+    }
+    // SAFETY: that share was the last, so the state is this function's.
+    let state = unsafe { Box::from_raw(iter) };
+    (state.inner, state.classes)
 }
 
 /// Takes a share of a lazy iterator handle for an aggregate copy that holds
@@ -1196,9 +1368,6 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_next_i64(iter: *mut GosLazyIter
 /// for `None`. The block is the same collector-owned copy an `Option` over a
 /// wide sequence element carries, so the pair stays readable after the next
 /// pull.
-/// Copy-blob layout of a pulled pair: two words and no counted child.
-static PAIR_BLOB_META: [i64; 2] = [gossamer_abi::rc::RC_KIND_STRUCT_GUARDED, 0];
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_next_pair_i64(
     iter: *mut GosLazyIterPairI64,
@@ -1209,25 +1378,12 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_next_pair_i64(
         }
         // SAFETY: the handle remains owned by the caller; this only advances
         // the state in place.
-        let Some((first, second)) = unsafe { &mut *iter }.inner.next() else {
-            return gos_rt_result_new(1, 0);
-        };
-        // The pair is a counted leaf blob the `Some` payload owns, so whatever
-        // releases that option slot gives the pair's storage back. Its words
-        // are the elements themselves, whose shares the puller already holds.
-        let words = [first, second];
-        // SAFETY: `words` is 16 readable bytes and the leaf meta names no child.
-        let blob = unsafe {
-            crate::c_abi::rc::gos_rt_rc_alloc_move(
-                16,
-                PAIR_BLOB_META.as_ptr(),
-                words.as_ptr().cast::<u8>(),
-            )
-        };
-        if blob.is_null() {
-            crate::c_abi::panic::panic_text("lazy pair iterator: out of memory for the pair");
+        match unsafe { &mut *iter }.inner.next_blob() {
+            // The pair is a counted leaf blob the `Some` payload owns, so whatever
+            // releases that option slot gives the pair's storage back.
+            Some(blob) => gos_rt_result_new(0, blob),
+            None => gos_rt_result_new(1, 0),
         }
-        gos_rt_result_new(0, blob.expose_provenance() as i64)
     })
 }
 
@@ -1243,34 +1399,17 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_pair_blobs(
     ffi_entry_passthrough!({
         // SAFETY: `iter` is this shim's pair iterator argument, whose share this call consumes
         // (C-ABI contract).
-        let (pairs, _classes) = unsafe { take_lazy_pair_i64(iter) };
+        let (mut source, _classes) = unsafe { take_lazy_pair_source(iter) };
+        if let PairSource::Elements(elems, tag, direct) = source {
+            return lazy_tagged_direct(tag, direct, elems);
+        }
         let tag = LazyElemTag {
             class: lazy_elem_class::AGGR_COUNTED,
             elem_bytes: 16,
             elem_kind: super::vec::vec_elem_kind::PRIMITIVE,
             source: 0,
         };
-        lazy_tagged(
-            tag,
-            pairs.map(|(first, second)| {
-                let words = [first, second];
-                // SAFETY: `words` is 16 readable bytes and the leaf meta names
-                // no child.
-                let blob = unsafe {
-                    crate::c_abi::rc::gos_rt_rc_alloc_move(
-                        16,
-                        PAIR_BLOB_META.as_ptr(),
-                        words.as_ptr().cast::<u8>(),
-                    )
-                };
-                if blob.is_null() {
-                    crate::c_abi::panic::panic_text(
-                        "lazy pair iterator: out of memory for the pair",
-                    );
-                }
-                blob.expose_provenance() as i64
-            }),
-        )
+        lazy_tagged(tag, std::iter::from_fn(move || source.next_blob()))
     })
 }
 
@@ -1283,25 +1422,10 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_aggr_pairs(
     ffi_entry_passthrough!({
         // SAFETY: `iter` is this shim's lazy iterator argument, whose share this call consumes
         // (C-ABI contract).
-        let (upstream, tag) = unsafe { take_lazy_word(iter) };
-        let counted = tag.class == lazy_elem_class::AGGR_COUNTED;
-        lazy_pair_i64(
+        let (elems, tag, direct) = unsafe { take_lazy_direct(iter) };
+        lazy_pair_source(
             [lazy_elem_class::WORD, lazy_elem_class::WORD],
-            upstream.filter_map(move |slot| {
-                let addr: *const i64 = std::ptr::with_exposed_provenance(slot as usize);
-                if addr.is_null() {
-                    return None;
-                }
-                // SAFETY: every address names a live two-word element; a
-                // counted element is a blob this pull owns.
-                let pair = unsafe { (addr.read_unaligned(), addr.add(1).read_unaligned()) };
-                if counted {
-                    // SAFETY: a counted element's address is a blob this pull owns, given back
-                    // after its words are read.
-                    unsafe { crate::c_abi::rc::gos_rt_rc_release(addr.cast_mut().cast()) };
-                }
-                Some(pair)
-            }),
+            PairSource::Elements(elems, tag, direct),
         )
     })
 }
@@ -1375,16 +1499,16 @@ unsafe fn lazy_from_vec_classed(source: *mut GosVec, class: u8) -> *mut GosLazyI
         generation,
         mutation_generation,
         len: header.len,
-        cap: header.cap,
         index: 0,
     };
-    if class == lazy_elem_class::STRING {
+    if lazy_elem_class::counted(class) {
         // The vec keeps its own share of each element, so a pull mints the
         // puller's.
         return lazy_classed(
             class,
-            // SAFETY: each element of a `String` vec is a live string body the vec keeps.
-            borrowed.map(|x| unsafe { share_pulled(lazy_elem_class::STRING, x) }),
+            // SAFETY: each element is a live value of the kind `class` names, which the vec
+            // keeps.
+            borrowed.map(move |x| unsafe { share_pulled(class, x) }),
         );
     }
     lazy_classed(class, borrowed)
@@ -1411,6 +1535,20 @@ pub unsafe extern "C" fn gos_rt_lazy_iter_from_vec_str(source: *mut GosVec) -> *
     })
 }
 
+/// Lazy borrowed source over a vector of handles of `class`, one of
+/// [`gossamer_abi::lazy_class`]. Each pull hands the puller an element of its
+/// own.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_lazy_iter_from_vec_held(
+    source: *mut GosVec,
+    class: i64,
+) -> *mut GosLazyIterI64 {
+    ffi_entry!({
+        // SAFETY: `source` is this shim's `Vec` argument, null or live (C-ABI contract).
+        unsafe { lazy_from_vec_classed(source, lazy_elem_class::held(class)) }
+    })
+}
+
 /// Lazy borrowed source over a `Vec<T>` whose element is wider than one slot.
 /// Each pull yields the address of a counted copy of the element when
 /// `counted`, and otherwise the address of the element's storage inside the
@@ -1427,7 +1565,6 @@ struct BorrowedGosVecAggr {
     generation: u64,
     mutation_generation: u64,
     len: i64,
-    cap: i64,
     index: i64,
 }
 
@@ -1444,7 +1581,6 @@ impl Iterator for BorrowedGosVecAggr {
         if crate::c_abi::vec::vec_mutation_stamp(source)
             != (self.generation, self.mutation_generation)
             || source.len != self.len
-            || source.cap != self.cap
         {
             crate::c_abi::panic::panic_text(
                 "borrowed Vec source was structurally mutated during iteration",
@@ -1542,7 +1678,6 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_from_vec_aggr(
                 generation: stamp.0,
                 mutation_generation: stamp.1,
                 len: header.len,
-                cap: header.cap,
                 index: 0,
             },
         )
@@ -1716,38 +1851,64 @@ pub extern "C-unwind" fn gos_rt_lazy_iter_once_i64(value: i64) -> *mut GosLazyIt
     ffi_entry_passthrough!({ lazy_i64(std::iter::once(value)) })
 }
 
-/// Lazy repeat of a `String` `n` times. The state takes a share of `value`,
-/// since the caller's binding may end before the stream is drained.
+/// A stream of `n` shares of `value`. The state takes a share of its own, since
+/// the caller's binding may end before the stream is drained.
+///
+/// # Safety
+/// `value` is zero or a live value of the kind `class` names.
+unsafe fn lazy_repeat_held(value: i64, n: i64, class: u8) -> *mut GosLazyIterI64 {
+    if n < 0 {
+        crate::c_abi::panic::panic_text("iter::repeat: count must be non-negative");
+    }
+    let remaining = usize::try_from(n).unwrap_or(0);
+    // SAFETY: `value` is live (caller).
+    let value = unsafe { share_pulled(class, value) };
+    lazy_classed(
+        class,
+        RepeatHeld {
+            class,
+            value,
+            remaining,
+        },
+    )
+}
+
+/// Lazy repeat of a `String` `n` times.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_repeat_str(
     value: i64,
     n: i64,
 ) -> *mut GosLazyIterI64 {
-    ffi_entry_passthrough!({
-        if n < 0 {
-            crate::c_abi::panic::panic_text("iter::repeat: count must be non-negative");
-        }
-        let remaining = usize::try_from(n).unwrap_or(0);
-        // SAFETY: a non-zero `value` is a live string body (C-ABI contract).
-        let value = unsafe { share_pulled(lazy_elem_class::STRING, value) };
-        lazy_classed(lazy_elem_class::STRING, RepeatStr { value, remaining })
-    })
+    // SAFETY: a non-zero `value` is a live string body (C-ABI contract).
+    ffi_entry_passthrough!({ unsafe { lazy_repeat_held(value, n, lazy_elem_class::STRING) } })
 }
 
 /// Lazy single-item `String` iterator.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_once_str(value: i64) -> *mut GosLazyIterI64 {
-    ffi_entry_passthrough!({
-        // SAFETY: a non-zero `value` is a live string body (C-ABI contract).
-        let value = unsafe { share_pulled(lazy_elem_class::STRING, value) };
-        lazy_classed(
-            lazy_elem_class::STRING,
-            RepeatStr {
-                value,
-                remaining: 1,
-            },
-        )
-    })
+    // SAFETY: a non-zero `value` is a live string body (C-ABI contract).
+    ffi_entry_passthrough!({ unsafe { lazy_repeat_held(value, 1, lazy_elem_class::STRING) } })
+}
+
+/// Lazy repeat of a handle of `class` `n` times.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_repeat_held(
+    value: i64,
+    n: i64,
+    class: i64,
+) -> *mut GosLazyIterI64 {
+    // SAFETY: a non-zero `value` is a live handle of `class` (C-ABI contract).
+    ffi_entry_passthrough!({ unsafe { lazy_repeat_held(value, n, lazy_elem_class::held(class)) } })
+}
+
+/// Lazy single-item iterator over a handle of `class`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_once_held(
+    value: i64,
+    class: i64,
+) -> *mut GosLazyIterI64 {
+    // SAFETY: a non-zero `value` is a live handle of `class` (C-ABI contract).
+    ffi_entry_passthrough!({ unsafe { lazy_repeat_held(value, 1, lazy_elem_class::held(class)) } })
 }
 
 /// Lazy `take(n)`.
@@ -1996,6 +2157,20 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_map_str(
     })
 }
 
+/// Lazy `map(f)` whose callback answers a handle of `class`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_map_held(
+    env: *const u8,
+    iter: *mut GosLazyIterI64,
+    class: i64,
+) -> *mut GosLazyIterI64 {
+    ffi_entry_passthrough!({
+        // SAFETY: `env` and `iter` are this shim's arguments; `iter` carries the share this call
+        // consumes (C-ABI contract).
+        unsafe { lazy_map_word(env, iter, lazy_elem_class::held(class)) }
+    })
+}
+
 /// Lazy `filter_map(f)` over word-register elements whose callback answers an
 /// `Option` carrying a payload of `out_class`.
 ///
@@ -2112,14 +2287,13 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_map_aggr(
 /// Lazy `map(f)` whose callback answers an `Option` or a `Result`.
 ///
 /// Each answer moves, with the payload share it carries, into a counted
-/// two-word blob `meta` describes, and the stream hands out the blob's
+/// two-word blob of the stream's layout, and the stream hands out the blob's
 /// address: the one form a lazy stream carries an element wider than a slot
 /// in. A consumer that stops pulling stops the calls with it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_map_carrier(
     env: *const u8,
     iter: *mut GosLazyIterI64,
-    meta: *const i64,
 ) -> *mut GosLazyIterI64 {
     ffi_entry_passthrough!({
         type CarrierFn = unsafe extern "C-unwind" fn(env: *const u8, x: i64) -> i128;
@@ -2140,9 +2314,11 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_map_carrier(
         // SAFETY: `env` is this closure's live environment, whose share the adapter keeps.
         let share = unsafe { EnvShare::new(env) };
         let in_class = in_tag.class;
-        let meta_addr = meta.expose_provenance();
-        lazy_tagged(
+        let layout = StreamLayout::default();
+        let copies = layout.clone();
+        lazy_with_layout(
             tag,
+            layout,
             // SAFETY: `f` is the closure's entry, and the environment share keeps its environment
             // live.
             upstream.map(move |x| unsafe {
@@ -2152,21 +2328,18 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_map_carrier(
                     super::result::gos_rt_result_disc(answer),
                     super::result::gos_rt_result_payload(answer),
                 ];
-                let meta: *const i64 = std::ptr::with_exposed_provenance(meta_addr);
-                // SAFETY: `words` is the 16-byte carrier the callback handed
-                // over, laid out as `meta` describes; the blob takes its share.
-                let blob =
-                    crate::c_abi::rc::gos_rt_rc_alloc_move(16, meta, words.as_ptr().cast::<u8>());
-                if blob.is_null() {
-                    crate::c_abi::panic::panic_text("lazy map: out of memory for an element");
-                }
-                blob.expose_provenance() as i64
+                // SAFETY: `words` is the 16-byte carrier the callback handed over, laid out as
+                // the stream's layout describes; the copy takes its share.
+                copies.copy_moving(words.as_ptr().cast(), 16)
             }),
         )
     })
 }
 
-/// Makes each element of a lazy `map` over struct, tuple, or array results a
+/// Names the layout of a stream's counted elements.
+///
+/// A stream that already counts them records it. For a lazy `map` over struct,
+/// tuple, or array results it makes each element a
 /// counted share its consumer owns.
 ///
 /// The callback answers a block it allocated and no one owns. Each pull moves
@@ -2185,6 +2358,10 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_set_elem_meta(
         }
         // SAFETY: the caller hands over a live lazy handle it still owns.
         let state = unsafe { &mut *iter };
+        if let Some(layout) = &state.layout {
+            layout.0.store(meta.expose_provenance(), Ordering::Relaxed);
+            return;
+        }
         if state.tag.class != lazy_elem_class::AGGR || state.tag.source != 0 {
             return;
         }
@@ -2724,6 +2901,20 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_map_f64_str(
         // SAFETY: `env` and `iter` are this shim's arguments; `iter` carries the share this call
         // consumes (C-ABI contract).
         unsafe { lazy_map_f64_word(env, iter, lazy_elem_class::STRING) }
+    })
+}
+
+/// Lazy `map(f)` from `f64` to a handle of `class`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_map_f64_held(
+    env: *const u8,
+    iter: *mut GosLazyIterI64,
+    class: i64,
+) -> *mut GosLazyIterI64 {
+    ffi_entry_passthrough!({
+        // SAFETY: `env` and `iter` are this shim's arguments; `iter` carries the share this call
+        // consumes (C-ABI contract).
+        unsafe { lazy_map_f64_word(env, iter, lazy_elem_class::held(class)) }
     })
 }
 

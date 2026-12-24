@@ -151,6 +151,7 @@ impl Responses {
 
     /// Writes everything held through `write`, and holds nothing after,
     /// whether or not the write succeeds.
+    #[inline]
     pub(crate) fn write_with(
         &self,
         write: impl FnOnce(&[u8]) -> std::io::Result<()>,

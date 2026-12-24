@@ -73,6 +73,7 @@ struct Names {
 
 impl Names {
     fn report(&mut self, convention: Convention, what: &str, name: &str, span: Span) {
+        let name = &*gossamer_abi::program_symbol::source_spelling(name);
         if convention != self.convention || name.starts_with("__gos_") || follows(convention, name)
         {
             return;

@@ -115,6 +115,17 @@ impl Location {
     }
 }
 
+/// `text` naming every item as the program wrote it. Diagnostic text is built
+/// from the names the compiler works with, which tell apart the items of
+/// different function bodies.
+fn as_written(text: impl Into<String>) -> String {
+    let text = text.into();
+    match gossamer_abi::program_symbol::source_spelling(&text) {
+        std::borrow::Cow::Borrowed(_) => text,
+        std::borrow::Cow::Owned(spelled) => spelled,
+    }
+}
+
 /// One label attached to a diagnostic.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 // The AST's loop `Label` shares the name; the blob schema names each once.
@@ -135,7 +146,7 @@ impl Label {
         Self {
             location,
             primary: true,
-            message: Some(message.into()),
+            message: Some(as_written(message)),
         }
     }
 
@@ -145,7 +156,7 @@ impl Label {
         Self {
             location,
             primary: false,
-            message: Some(message.into()),
+            message: Some(as_written(message)),
         }
     }
 }
@@ -171,8 +182,8 @@ impl Suggestion {
     ) -> Self {
         Self {
             location,
-            message: message.into(),
-            replacement: replacement.into(),
+            message: as_written(message),
+            replacement: as_written(replacement),
         }
     }
 }
@@ -219,7 +230,7 @@ impl Diagnostic {
         Self {
             severity,
             code,
-            title: title.into(),
+            title: as_written(title),
             labels: Vec::new(),
             notes: Vec::new(),
             helps: Vec::new(),
@@ -249,14 +260,14 @@ impl Diagnostic {
     /// Appends a `note:` line.
     #[must_use]
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
-        self.notes.push(note.into());
+        self.notes.push(as_written(note));
         self
     }
 
     /// Appends a `help:` line.
     #[must_use]
     pub fn with_help(mut self, help: impl Into<String>) -> Self {
-        self.helps.push(help.into());
+        self.helps.push(as_written(help));
         self
     }
 

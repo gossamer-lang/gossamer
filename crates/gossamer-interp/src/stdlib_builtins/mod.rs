@@ -303,6 +303,7 @@ pub mod io_streams;
 pub mod iter;
 pub mod json_builtins;
 pub(crate) mod lifecycle;
+pub(crate) mod live_sources;
 pub mod math;
 pub mod math_big;
 pub mod math_bits;

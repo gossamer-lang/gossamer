@@ -1,0 +1,172 @@
+// A `static mut` lent by `&mut`, to a function or as the receiver of a
+// `&mut self` method, is written itself, whatever its type and however deep the
+// place lent; a static starts with the value its declaration computes.
+
+mod methods {
+    struct C { n: i64, v: Vec<i64>
+        fn bump(&mut self) -> i64 { self.n += 1; self.v.push(self.n); self.n } }
+    struct H { c: C, cs: Vec<C>, m: Map<String, C>, a: [C; 2], t: (C, i64), o: Option<C> }
+    fn mk() -> C { C { n: 0, v: #[] } }
+    fn mh() -> H { H { c: mk(), cs: #[mk(), mk()], m: { "a": mk() }, a: [mk(), mk()], t: (mk(), 1), o: Some(mk()) } }
+    fn wr(c: &mut C) { c.bump(); c.v.push(100) }
+    static mut A: C = C { n: 0, v: #[] }
+    static mut L: Vec<C> = #[C { n: 0, v: #[] }]
+    static mut M: Map<String, C> = { "a": C { n: 0, v: #[] } }
+    static mut S: H = H { c: C { n: 0, v: #[] }, cs: #[C { n: 0, v: #[] }], m: { "a": C { n: 0, v: #[] } }, a: [C { n: 0, v: #[] }, C { n: 0, v: #[] }], t: (C { n: 0, v: #[] }, 1), o: Some(C { n: 0, v: #[] }) }
+    pub fn run() {
+        let mut h = mh()
+        h.c.bump(); h.cs[0].bump(); h.m["a"].bump(); h.a[1].bump(); h.t.0.bump()
+        wr(&mut h.c); wr(&mut h.cs[0]); wr(&mut h.m["a"]); wr(&mut h.a[1]); wr(&mut h.t.0)
+        println(f"{h:?}")
+        unsafe {
+            A.bump(); wr(&mut A); println(f"{A}")
+            L[0].bump(); wr(&mut L[0]); println(f"{L}")
+            M["a"].bump(); wr(&mut M["a"]); println(f"{M}")
+            S.c.bump(); wr(&mut S.c); println(f"{S.c}")
+            S.cs[0].bump(); wr(&mut S.cs[0]); println(f"{S.cs}")
+            S.m["a"].bump(); wr(&mut S.m["a"]); println(f"{S.m}")
+            S.a[1].bump(); wr(&mut S.a[1]); println(f"{S.a}")
+            S.t.0.bump(); wr(&mut S.t.0); println(f"{S.t}")
+            for i in 0..2 { println(f"{L[0].bump()} {S.cs[0].bump()}") }
+            println(f"{L} {S.cs}")
+        }
+    }
+}
+
+mod every_type {
+    use std::collections::Deque
+    enum E { A(i64), B(String) }
+    static mut N: i64 = 1
+    static mut F: f64 = 1.0
+    static mut T: String = "a"
+    static mut V: Vec<i64> = #[1]
+    static mut M: Map<String, i64> = { "a": 1 }
+    static mut O: Option<Vec<i64>> = Some(#[1])
+    static mut AR: [i64; 3] = [1, 2, 3]
+    static mut TU: (i64, String) = (1, "x")
+    static mut EN: E = E::A(1)
+    static mut W: Vec<i64> = #[1, 2]
+    static mut ST: Set<i64> = #{ 1 }
+    fn n(x: &mut i64) { *x += 1 }
+    fn f(x: &mut f64) { *x += 1.5 }
+    fn t(x: &mut String) { x.push_str("bc"); *x += "d" }
+    fn v(x: &mut Vec<i64>) { x.push(2); x[0] = 9 }
+    fn v2(x: &mut Vec<i64>) { *x = #[7, 7]; x.push(8) }
+    fn m(x: &mut Map<String, i64>) { x["b"] = 2; x.inc("a") }
+    fn m2(x: &mut Map<String, i64>) { *x = { "z": 1 }; x["y"] = 2 }
+    fn o(x: &mut Option<Vec<i64>>) { if let Some(q) = x { q.push(5) } }
+    fn o2(x: &mut Option<Vec<i64>>) { *x = None }
+    fn ar(x: &mut [i64; 3]) { x[1] = 8; x.swap(0, 2) }
+    fn ar2(x: &mut [i64]) { x[0] = 5 }
+    fn tu(x: &mut (i64, String)) { x.0 += 1; x.1 = "yy" }
+    fn en(x: &mut E) { *x = E::B("q") }
+    fn st(x: &mut Set<i64>) { x.insert(4) }
+    fn two(a: &mut [i64; 3], b: &mut (i64, String)) { a[0] = b.0; b.0 = 100 }
+    pub fn run() {
+        unsafe {
+            n(&mut N); n(&mut N); println(f"{N}")
+            f(&mut F); println(f"{F}")
+            t(&mut T); println(f"{T}")
+            v(&mut V); println(f"{V}")
+            v2(&mut V); println(f"{V}")
+            m(&mut M); println(f"{M["a"]} {M["b"]}")
+            m2(&mut M); println(f"{M["z"]} {M["y"]} {M.len()}")
+            o(&mut O); println(f"{O:?}")
+            o2(&mut O); println(f"{O:?}")
+            ar(&mut AR); println(f"{AR}")
+            ar2(&mut AR); println(f"{AR}")
+            tu(&mut TU); println(f"{TU}")
+            n(&mut TU.0); t(&mut TU.1); println(f"{TU}")
+            n(&mut AR[1]); println(f"{AR}")
+            en(&mut EN); println(f"{EN}")
+            n(&mut W[1]); println(f"{W}")
+            st(&mut ST); println(f"{ST.len()}")
+            two(&mut AR, &mut TU); println(f"{AR} {TU}")
+            { let r = &mut TU; r.0 = 55 }; println(f"{TU}")
+            { let q = &mut N; *q = 77 }; println(f"{N}")
+            if let Some(z) = &mut O { z.push(1) }
+            println(f"{TU}")
+            [1, 2].for_each(|k| TU.0 += k); println(f"{TU}")
+        }
+    }
+}
+
+mod in_place_methods {
+    use std::errors
+    struct R { rows: Vec<Vec<i64>>, m: Map<String, Vec<i64>> }
+    static mut G: Vec<Vec<i64>> = #[#[1], #[2, 3]]
+    static mut S: R = R { rows: #[#[1], #[2, 3]], m: { "a": #[1, 2, 3] } }
+    pub fn run() -> Result<(), errors::Error> {
+        let mut g = #[#[1], #[2, 3]]; g[1].retain(|x| x > 2); println(f"{g}")
+        let mut s = R { rows: #[#[1], #[2, 3]], m: { "a": #[1, 2, 3] } }
+        s.rows[1].retain(|x| x > 2); s.m["a"].retain(|x| x > 1); println(f"{s}")
+        s.rows.retain(|r| r[0] > 1); println(f"{s}")
+        unsafe {
+            G[1].retain(|x| x > 2); println(f"{G}")
+            G.retain(|r| r[0] > 1); println(f"{G}")
+            S.rows[1].retain(|x| x > 2); S.m["a"].retain(|x| x > 1); println(f"{S}")
+            S.rows.retain(|r| r[0] > 1); println(f"{S}")
+            G = #[#[4, 5], #[6]]; G[0].sort_by(|a, b| b.cmp(a)); G[0].sort_by_key(|x| x); G[0].extend(#[1]); G[0].resize(4, 9); G[0].insert(0, 3)?; G[0].remove(1)?; let p = G[0].pop(); println(f"{G} {p:?}")
+            S.m["a"].push(1); S.m["a"].sort(); S.m["a"][0] = 7; S.m["a"].swap(0, 1); println(f"{S}")
+        }
+        Ok(())
+    }
+}
+
+mod first_values {
+    const K: i64 = 5
+    static A: String = "const"
+    static mut B: String = "mut"
+    static mut C: i64 = K * 2 + 1
+    static mut D: i32 = -5
+    static mut E2: f64 = 1.5 * 2.0
+    static mut F: f32 = -0.5
+    static mut G: char = 'z'
+    static mut H: bool = !false
+    static mut I: u64 = 1 << 40
+    static mut J: i128 = 170141183460469231731687303715884105727
+    static mut L: u8 = 'a' as u8
+    static mut M: String = f"x{K}"
+    const W: String = "w"
+    static mut N: String = W
+    static mut O: (String, i64) = ("p", K)
+    static mut P: i64 = C2
+    const C2: i64 = K + 1
+    mod inner { pub static mut Q: String = "q"
+        pub static mut R: i64 = 9
+        pub fn show() { unsafe { Q += "!"; R += 1; println(f"{Q} {R}") } } }
+    pub fn run() { unsafe { println(f"{A} {B} {C} {D} {E2} {F} {G} {H} {I} {J} {L} {M} {N} {O} {P}"); inner::show(); inner::Q.push_str("?"); println(f"{inner::Q}"); G = 'y'; H = false; J -= 1; println(f"{G} {H} {J}") } }
+}
+
+mod many_writes {
+    use std::errors
+    static mut J: i128 = 17014118346046923173168730371588
+    static mut U: u128 = 5
+    static mut S: String = "s"
+    static mut V: Vec<String> = #["a"]
+    struct A { name: String, tags: Vec<String>, m: Map<String, String>
+        fn set(&mut self, n: String) { self.name = n; self.tags = #[n, "t"]; self.m["k"] = n }
+        fn boom(&mut self) { self.tags = #["new"]; self.name = "nn"; panic("boom") } }
+    static mut G: A = A { name: "", tags: #[], m: {} }
+    fn w(x: &mut i128) { *x *= 2 }
+    fn wu(x: &mut u128) { *x += 1 }
+    fn ap(x: &mut String, y: String) { x.push_str(y); *x = f"{x}." }
+    pub fn run() {
+        unsafe {
+            w(&mut J); wu(&mut U); println(f"{J} {U}")
+            for i in 0..2000 { G.set(f"n{i}"); S = ""; ap(&mut S, f"v{i}"); V.push(f"p{i}"); V[0] = f"z{i}"; ap(&mut V[0], "e") }
+            println(f"{G} {S} {V.len()} {V[0]}")
+            let r = cohort { spawn(|| unsafe { G.boom() }) }
+            println(f"{r.is_err()} {G}")
+            G.set("after"); println(f"{G}")
+        }
+    }
+}
+
+fn main() {
+    methods::run()
+    every_type::run()
+    in_place_methods::run().unwrap()
+    first_values::run()
+    many_writes::run()
+}

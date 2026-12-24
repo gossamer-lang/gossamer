@@ -24,12 +24,14 @@ pub fn augment_source(source: &str) -> String {
 type Augmented = (String, Option<SourceFile>);
 
 /// The program as the front end reads it, when that differs from what it
-/// wrote: each field default a function of its own and each type body the
-/// `impl` blocks it stands for. Synthesis reads this copy; the tree handed on
+/// wrote: each item of a function body an item of its module, each field
+/// default a function of its own, and each type body the `impl` blocks it
+/// stands for. Synthesis reads this copy; the tree handed on
 /// to the front end stays as written, which desugars it with the appended
 /// text in place, so a splice of the two numbers its nodes as one parse does.
 fn front_end_reading(parsed: Option<&SourceFile>) -> Option<SourceFile> {
     let mut reading = parsed.filter(|tree| crate::has_front_end_sugar(tree))?.clone();
+    crate::hoist_nested_items(&mut reading);
     crate::synthesize_field_default_fns(&mut reading);
     let _ = crate::desugar_type_bodies(&mut reading);
     Some(reading)

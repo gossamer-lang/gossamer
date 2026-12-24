@@ -4293,7 +4293,13 @@ impl TypeChecker<'_> {
     }
 
     /// Reports `op` ordering a value of `ty`, which has no order.
+    ///
+    /// The `min` and `max` every iterator is given order its items only for a
+    /// program that calls them, so that call is where the order is asked for.
     pub(super) fn require_order(&mut self, ty: Ty, op: &str, span: Span) {
+        if self.synthesized_depth > 0 {
+            return;
+        }
         self.defer_order(ty, &format!("`{op}`"), span);
         if !self.lacks_order(ty) {
             return;

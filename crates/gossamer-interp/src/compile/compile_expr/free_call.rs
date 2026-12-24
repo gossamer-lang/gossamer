@@ -538,10 +538,7 @@ impl<'tcx> FnBuilder<'tcx> {
                 // as an independent value, not an `Arc<Mutex<_>>` alias the
                 // callee could mutate out from under the caller - see
                 // `Op::CloneMapLike`.
-                self.emit(Op::CloneMapLike {
-                    dst: slot,
-                    src: *arg_reg,
-                });
+                self.emit_own_copy(&args[i], slot, *arg_reg);
             } else {
                 self.emit(Op::Move {
                     dst: slot,

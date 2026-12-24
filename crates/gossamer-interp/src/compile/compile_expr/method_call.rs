@@ -19,7 +19,11 @@ impl<'tcx> FnBuilder<'tcx> {
             let answer = self.compile_method_call_dispatch(receiver, name, args, owner, None)?;
             return self.call_global_one(crate::builtins::HANDLER_RESULT_BUILTIN, answer);
         }
-        self.compile_method_call_dispatch(receiver, name, args, owner, bound_trait)
+        let answer = self.compile_method_call_dispatch(receiver, name, args, owner, bound_trait)?;
+        if name.name == "iter" && args.is_empty() {
+            self.tie_iterator_to_place(receiver, answer)?;
+        }
+        Ok(answer)
     }
 
     /// Whether `receiver`'s checked type, seen through references, is a type
@@ -898,6 +902,9 @@ impl<'tcx> FnBuilder<'tcx> {
         // mutation persists - matching the compiled tiers, which mutate
         // the backing storage in place.
         if writes_back {
+            if !matches!(self.tcx.kind(resolved_receiver_ty), Some(TyKind::String)) {
+                self.note_rewritten(name.name.as_str(), receiver_reg, dst);
+            }
             match &receiver.kind {
                 // A `static mut` receiver's storage is the shared cell, which
                 // the place store writes through. A read loads the cell into a
@@ -1034,9 +1041,9 @@ impl<'tcx> FnBuilder<'tcx> {
         bound_trait: Option<&Ident>,
     ) -> RuntimeResult<Option<Reg>> {
         let place = peel_ref_wrappers_expr(receiver);
-        // Direct locals, fields, and indexed elements rooted at locals are
+        // Locals, `static mut`s, and the fields and elements below them are
         // writable places. Temporaries remain values and receive no writeback.
-        if !self.place_root_is_local(place) {
+        if !self.place_root_is_local(place) && !self.place_root_is_mut_static(place) {
             return Ok(None);
         }
         // A receiver whose type is a parameter reaches the method through the

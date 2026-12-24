@@ -354,6 +354,7 @@ pub(crate) fn collect_mut_static_defs(
                 symbol,
                 ty: decl.ty,
                 init,
+                lent: false,
             },
         );
     }
@@ -1666,6 +1667,7 @@ pub(crate) fn lower_fn(
     builder.end_auto_region(regioned, span);
     builder.terminate(Terminator::Return);
     builder.finish_unwind();
+    builder.ensure_carrier_payload_metas();
     let mut body = Body {
         name: decl.name.name.clone(),
         def,

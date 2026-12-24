@@ -848,6 +848,9 @@ fn last_use_skipping(
     local: Local,
     skip: impl Fn(&Statement) -> bool,
 ) -> bool {
+    if crate::ownership::WalkedVecs::of(body).contains(local) {
+        return false;
+    }
     let block = &body.blocks[bi];
     let mut work = match scan_statements_for_local(
         unskipped(&block.stmts[si + 1..], &skip),

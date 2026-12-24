@@ -94,11 +94,16 @@ pub struct GosClientBuilder {
 
 /// A request's path as a Gossamer string, made at its first read and shared
 /// by every later one, so a handler that reads `r.path` more than once
-/// allocates it once. Cleared wherever the request's target changes.
+/// allocates it once, and so does a server whose next request has the same
+/// path. Every read compares it with the request's target first.
 #[derive(Default)]
 pub struct PathText {
     kept: std::sync::atomic::AtomicPtr<c_char>,
 }
+
+/// The longest path a request keeps a string of once it is answered. Longer
+/// ones are rare, and each serving goroutine would hold one.
+const KEPT_PATH_BYTES: usize = 256;
 
 impl PathText {
     /// Gives back the string kept here, if any.
@@ -109,6 +114,18 @@ impl PathText {
         if !old.is_null() {
             // SAFETY: the kept string is a live body this slot holds one share of.
             unsafe { crate::c_abi::string::gos_rt_str_free_typed(old) };
+        }
+    }
+
+    /// Gives the kept string back when it is too long to keep for a request
+    /// that may never ask for it.
+    #[inline]
+    pub(crate) fn release_if_long(&self) {
+        let kept = self.kept.load(std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the kept string is null, which has no bytes, or live while
+        // this slot holds its share.
+        if unsafe { crate::c_abi::string::typed_str_len(kept) } > KEPT_PATH_BYTES {
+            self.clear();
         }
     }
 
@@ -1082,10 +1099,8 @@ pub unsafe extern "C" fn gos_rt_http_request_path(req: *const GosHttpRequest) ->
         let target = request_target_path(&r.url);
         // SAFETY: `req` is a live counted request node.
         let shared = unsafe { crate::c_abi::rc::node_is_shared(req.cast_mut().cast()) };
-        r.path_text.share(
-            target.split(|b| *b == b'?').next().unwrap_or(target),
-            shared,
-        )
+        let end = memchr::memchr(b'?', target).unwrap_or(target.len());
+        r.path_text.share(&target[..end], shared)
     })
 }
 
@@ -1181,6 +1196,7 @@ pub unsafe extern "C" fn gos_rt_http_request_method(req: *const GosHttpRequest) 
 /// # Safety
 ///
 /// `body` is null or a live string body.
+#[inline]
 unsafe fn gos_response_own_body(body: *const c_char) -> *mut c_char {
     if body.is_null() {
         return std::ptr::null_mut();

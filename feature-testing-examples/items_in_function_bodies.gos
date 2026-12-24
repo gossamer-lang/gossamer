@@ -1,0 +1,55 @@
+// Items declared inside function bodies are seen only in their block.
+
+use std::sync
+
+const K: i64 = 1
+struct P { z: i64 }
+fn h(x: i64) -> i64 { x * 1000 }
+fn a() -> i64 { static LIMIT: i64 = 4; LIMIT + K }
+fn b() -> i64 { const K: i64 = 5; K }
+fn c() -> i64 { fn h(x: i64) -> i64 { x + 1 } let y = h(5); let h = 3; y * 10 + h }
+fn d() -> String {
+    #[derive(PartialOrd, Ord)]
+    struct P { x: i64, y: String = "d" }
+    impl P { fn g(&self) -> i64 { self.x + helper(1) } fn make(x: i64) -> P { P { x } } }
+    fn helper(helper: i64) -> i64 { helper + 1 }
+    let mut ps = #[P::make(7), P { x: 2, y: "q" }]
+    ps.sort()
+    let P { x, y } = ps[0]
+    f"{ps} {ps[0].g()} {x} {y} {ps[0] == ps[1]}"
+}
+fn e() -> String {
+    enum E { A, B(i64), C { k: i64 } }
+    fn k() -> i64 { 1 }
+    const K: i64 = 44
+    impl Display for E { fn fmt(&self) -> String { match self { E::A => "a", E::B(n) => f"b{n}", E::C { k } => f"c{k}" } } }
+    let es = #[E::A, E::B(K), E::C { k: 2 + k() }]
+    f"{es} {K}"
+}
+fn f() -> i64 { static mut N: i64 = 3; static mut L: Vec<i64> = #[1, 2]; static HITS: sync::AtomicI64 = sync::AtomicI64::new(5); unsafe { N += 1; L.push(N); HITS.fetch_add(1); N * 10000 + L.len() * 100 + HITS.load() } }
+fn g() -> i64 { type T = i64; newtype U = i64; let x: T = 4; let u: U = 5.into(); let v: i64 = u.into(); x + v }
+fn i() -> i64 {
+    trait Q { fn q(&self) -> i64; fn r(&self) -> i64 { self.q() * 2 } }
+    impl Q for i64 { fn q(&self) -> i64 { self + 3 } }
+    fn all<T: Q>(x: T) -> i64 { x.r() }
+    all(4)
+}
+fn j() -> i64 {
+    struct Up { n: i64 }
+    impl Iterator for Up { type Item = i64; fn next(&mut self) -> Option<i64> { self.n += 1; if self.n > 4 { None } else { Some(self.n) } } }
+    struct Bye { s: String }
+    impl Drop for Bye { fn drop(&mut self) { println(f"drop {self.s}") } }
+    let _b = Bye { s: "x" }
+    Up { n: 0 }.map(|x| x * 2).sum()
+}
+fn k(n: i64) -> i64 {
+    if n > 0 { fn h(x: i64) -> i64 { x + 1 } h(n) } else { fn h(x: i64) -> i64 { x + 2 } { fn h(x: i64) -> i64 { x + 3 } h(n) * 100 } + h(n) }
+}
+fn l() -> i64 { fn fact(n: i64) -> i64 { if n < 2 { 1 } else { n * fact(n - 1) } } let f = |h: i64| { const Z: i64 = 2; h * Z }; f(fact(4)) + #[1, 2].map(fact).sum() }
+struct S { n: i64 }
+impl S { fn m(&self) -> i64 { static mut CALLS: i64 = 0; const K: i64 = 9; unsafe { CALLS += 1; CALLS * K + self.n } } }
+mod inner { pub fn w() -> i64 { static mut N: i64 = 50; const V: i64 = 2; unsafe { N += V; N } } }
+fn main() {
+    println(f"{a()} {b()} {c()}"); println(d()); println(e()); println(f"{f()} {f()} {g()} {i()} {j()} {k(1)} {k(0)} {l()}")
+    println(f"{S { n: 1 }.m()} {S { n: 1 }.m()} {inner::w()} {inner::w()} {h(1)} {P { z: 1 }}")
+}

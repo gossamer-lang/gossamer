@@ -1,0 +1,227 @@
+// A callback's `mut` parameter is a value of its own: writing it leaves the
+// source's elements and a fold's seed alone.
+
+mod elements {
+    struct W { m: Map<String, i64>, k: i64 }
+    fn grow(mut m: Map<String, i64>) -> Map<String, i64> { m.insert("g", 1); m }
+    pub fn run() {
+        let xs = #[{ "a": 1 }, { "b": 2 }]
+        println(f"{xs.map(|mut m| { m.insert("z", 9); m })} {xs}")
+        println(f"{xs.iter().map(|mut m| { m.insert("y", 9); m }).collect()} {xs}")
+        println(f"{xs.map(grow)} {xs}")
+        println(f"{xs.filter(|mut m| { m.insert("x", 9); m.len() == 2 })} {xs}")
+        xs.for_each(|mut m| { m.insert("w", 9) })
+        println(xs)
+        println(f"{xs.fold({"s": 0}, |mut a, m| { a.insert("t", m.len()); a })} {xs}")
+        println(f"{xs.reduce(|mut a, m| { a.insert("r", m.len()); a }):?} {xs}")
+        println(f"{xs.find(|mut m| { m.insert("v", 9); true }):?} {xs}")
+        println(f"{xs.any(|mut m| { m.insert("u", 9); false })} {xs}")
+        println(f"{xs.par_map(|m| { let mut q = m; q.insert("p", 1); q })} {xs}")
+        println(f"{xs.flat_map(|mut m| { m.insert("f", 1); #[m, m] })} {xs}")
+        println(f"{xs.filter_map(|mut m| { m.insert("fm", 1); Some(m) })} {xs}")
+        println(f"{xs.min_by_key(|mut m| { m.insert("mk", 1); m.len() }):?} {xs}")
+        let ws = #[W { m: { "a": 1 }, k: 1 }]
+        println(f"{ws.map(|mut w| { w.m.insert("z", 9); w.k = 5; w })} {ws}")
+        let ts = #[({ "a": 1 }, 2)]
+        println(f"{ts.map(|mut t| { t.0.insert("z", 9); t })} {ts}")
+        let o = Some({ "a": 1 })
+        println(f"{o.map(|mut m| { m.insert("z", 9); m }):?} {o:?}")
+        let o = Some(#{ 1 })
+        println(f"{o.map(|mut m| { m.insert(9); m.len() }):?} {o:?} {o.unwrap_or(#{3})}")
+        let r: Result<Map<String, i64>, String> = Ok({ "a": 1 })
+        println(f"{r.map(|mut m| { m.insert("z", 9); m }):?} {r:?} {r.and_then(|mut m| { m.insert("q", 9); Ok(m) }):?} {r:?}")
+        let ds = #[Deque::from([1])]
+        println(f"{ds.map(|mut d| { d.push_back(2); d.len() })} {ds}")
+        let vs = #[#[1]]
+        println(f"{vs.map(|mut d| { d.push(2); d.len() })} {vs}")
+        let mm = { "k": { "a": 1 } }
+        println(f"{mm.map(|(k, mut v)| { v.insert("z", 1); v.len() })} {mm}")
+        let mut srt = #[{ "a": 1, "b": 2 }, { "c": 1 }]
+        srt.sort_by_key(|mut m| { m.insert("key", 1); m.len() })
+        println(srt)
+        let s = { "init": 0 }
+        println(f"{#[1, 2].scan(s, |mut a, b| { a.insert(f"{b}", b); a })} {s}")
+    }
+}
+
+mod structs {
+    struct K { a: i64, s: String }
+    struct N { k: K, v: Vec<i64> }
+    enum E { A(Vec<i64>), B(i64) }
+    pub fn run() {
+        let xs = #["ab", "cd"]
+        println(f"{xs.map(|mut s| { s += "x"; s })} {xs}")
+        println(f"{xs.map(|mut s| { s.push('x'); s })} {xs}")
+        let ar = #[[1, 2], [3, 4]]
+        println(f"{ar.map(|mut a| { a[0] = 9; a })} {ar}")
+        let ks = #[K { a: 1, s: "q" }]
+        println(f"{ks.map(|mut k| { k.a = 9; k.s += "z"; k })} {ks}")
+        let ns = #[N { k: K { a: 1, s: "q" }, v: #[1] }]
+        println(f"{ns.map(|mut k| { k.k.a = 9; k.v.push(3); k.v[0] = 5; k })} {ns}")
+        println(f"{ns.filter(|mut k| { k.k.a = 9; k.v.push(3); true })} {ns}")
+        let es = #[E::A(#[1])]
+        println(f"{es.map(|mut e| { if let E::A(v) = &mut e { v.push(2) }; e })} {es}")
+        let os = #[Some(#[1]), None]
+        println(f"{os.map(|mut e| { if let Some(v) = &mut e { v.push(2) }; e })} {os}")
+        let ts = #[(1, "a")]
+        println(f"{ts.map(|mut t| { t.0 = 5; t.1 += "b"; t })} {ts}")
+        let gs = #[#[#[1]]]
+        println(f"{gs.map(|mut g| { g[0].push(2); g[0][0] = 7; g })} {gs}")
+        let m = { "a": #[1] }
+        println(f"{m.map(|(k, mut v)| { v.push(4); v })} {m}")
+        let ct = (#[1], { "a": 1 })
+        let mut c2 = ct.clone()
+        c2.0.push(3); c2.1.insert("z", 1)
+        println(f"{ct} {c2}")
+        let cn = #[{ "a": 1 }]
+        let mut cc = cn[0].clone()
+        cc.insert("b", 2)
+        println(f"{cn} {cc}")
+        let o1 = Some({ "a": 1 })
+        let mut o2 = o1.clone()
+        if let Some(m) = &mut o2 { m.insert("q", 1) }
+        println(f"{o1:?} {o2:?}")
+        let mut n2 = ns[0].clone()
+        n2.v.push(8)
+        println(f"{ns} {n2}")
+        println(f"{Some(#[1]).map(|mut v| { v.push(2); v }):?}")
+    }
+}
+
+mod named_functions {
+    struct W { m: Map<String, i64>, v: Vec<i64> }
+    fn app(f: Fn(Map<String, i64>) -> i64, m: Map<String, i64>) -> i64 { f(m) }
+    fn apv(f: Fn(Vec<i64>) -> i64, m: Vec<i64>) -> i64 { f(m) }
+    fn apw(f: Fn(W) -> i64, m: W) -> i64 { f(m) }
+    fn grow(mut m: Map<String, i64>) -> i64 { m.insert("g", 1); m.len() }
+    pub fn run() {
+        let m = { "a": 1 }
+        let v = #[1]
+        let w = W { m: { "a": 1 }, v: #[1] }
+        let f = |mut q: Map<String, i64>| { q.insert("z", 1); q.len() }
+        println(f"{f(m)} {m} {app(f, m)} {m} {app(grow, m)} {m} {app(|mut q| { q.insert("y", 1); q.len() }, m)} {m}")
+        println(f"{apv(|mut q| { q.push(1); q.len() }, v)} {v}")
+        println(f"{apw(|mut q| { q.m.insert("y", 1); q.v.push(4); q.m.len() }, w)} {w}")
+        let fs = #[grow]
+        println(f"{fs[0](m)} {m}")
+    }
+}
+
+mod folds {
+    fn step(mut a: Map<String, i64>, x: i64) -> Map<String, i64> { a.insert(f"{x}", x); a }
+    fn merge(mut a: Map<String, i64>, b: Map<String, i64>) -> Map<String, i64> { for (k, v) in b { a.inc(k, v) }; a }
+    pub fn run() {
+        let s = { "s": 0 }
+        let xs = #[{ "a": 1 }, { "b": 2 }, { "c": 3 }]
+        println(f"{#[1, 2].fold(s, |mut a, b| { a.insert(f"{b}", b); a })} {s}")
+        println(f"{(1..4).fold(s, |mut a, b| { a.insert(f"{b}", b); a })} {s}")
+        println(f"{#[1, 2].fold(s, step)} {s}")
+        println(f"{#[1, 2].iter().map(|x| x + 1).fold(s, step)} {s}")
+        let st = |mut a: Map<String, i64>, b: i64| { a.insert(f"{b}", b); a }
+        println(f"{#[1, 2].fold(s, st)} {s}")
+        println(f"{xs.reduce(merge):?} {xs}")
+        println(f"{xs.reduce(|mut a, m| { a.insert("w", 1); m }):?} {xs}")
+        println(f"{xs.iter().reduce(|mut a, m| { a.insert("w", 1); m }):?} {xs}")
+        println(f"{xs.fold(s, |mut a, m| { a.insert("w", 1); m })} {xs} {s}")
+        println(f"{xs.fold(s, merge)} {xs} {s}")
+        println(f"{xs.par_reduce(s, merge)} {xs} {s}")
+        println(f"{xs.par_reduce(s, |mut a, b| { for (k, v) in b { a.inc(k, v) }; a })} {xs} {s}")
+        println(f"{#[1, 2].scan(s, step)} {s}")
+        println(f"{#[1, 2].scan(s, st)} {s}")
+        let v = #[0]
+        println(f"{#[1, 2].fold(v, |mut a, b| { a.push(b); a })} {v}")
+        let t = (#[0], { "q": 1 })
+        println(f"{#[1, 2].fold(t, |mut a, b| { a.0.push(b); a.1.insert("b", b); a })} {t}")
+        let ss = #{ 1 }
+        println(f"{#[1, 2, 3].fold(ss, |mut a, b| { a.insert(b); a }).len()} {ss}")
+    }
+}
+
+mod fold_seeds {
+    struct N { v: Vec<i64>, m: Map<String, i64> }
+    enum E { A(Vec<i64>), B(i64) }
+    enum L { Cons(i64, L), Nil }
+    pub fn run() {
+        let n = N { v: #[0], m: { "q": 1 } }
+        println(f"{#[1, 2].fold(n, |mut a, b| { a.v.push(b); a.m.insert("b", b); a })} {n}")
+        let ns = #[n, N { v: #[7], m: {} }]
+        println(f"{ns.reduce(|mut a, b| { a.v.push(b.v.len()); a.m.insert("b", 3); a }):?} {ns}")
+        println(f"{ns.iter().reduce(|mut a, b| { a.v.push(b.v.len()); a.m.insert("b", 3); a }):?} {ns}")
+        let e = E::A(#[0])
+        println(f"{#[1, 2].fold(e, |mut a, b| { if let E::A(v) = &mut a { v.push(b) }; a })} {e}")
+        let es = #[e, E::A(#[5])]
+        println(f"{es.reduce(|mut a, b| { if let E::A(v) = &mut a { v.push(9) }; a }):?} {es}")
+        println(f"{es.iter().reduce(|mut a, b| { if let E::A(v) = &mut a { v.push(9) }; a }):?} {es}")
+        let l = L::Cons(1, L::Cons(2, L::Nil))
+        println(f"{#[1, 2].fold(l, |mut a, b| { if let L::Cons(v, next) = &mut a { *next = L::Nil }; a })} {l}")
+        println(f"{#[l].map(|mut a| { if let L::Cons(v, next) = &mut a { *next = L::Nil }; a })} {l}")
+        let o = Some(#[0])
+        println(f"{#[1, 2].fold(o, |mut a, b| { if let Some(v) = &mut a { v.push(b) }; a }):?} {o:?}")
+        let ar = [#[0], #[1]]
+        println(f"{#[1, 2].fold(ar, |mut a, b| { a[0].push(b); a })} {ar}")
+        let ts = #[(#[0], { "q": 1 }), (#[1], {})]
+        println(f"{ts.reduce(|mut a, b| { a.0.push(8); a.1.insert("k", 1); a }):?} {ts}")
+        println(f"{ts.iter().reduce(|mut a, b| { a.0.push(8); a.1.insert("k", 1); a }):?} {ts}")
+        let vs = #[#[1], #[2]]
+        println(f"{vs.iter().reduce(|mut a, b| { a.push(8); a }):?} {vs}")
+        println(f"{vs.fold(#[], |mut a, b| { a.push(b); a })} {vs}")
+        println(f"{vs.fold(#[9], |mut a, b| { a.push(1); b })} {vs}")
+    }
+}
+
+mod fold_steps {
+    struct W { m: Map<String, i64>, v: Vec<i64> }
+    struct K { ws: Vec<W>, base: W
+        fn all(&self) -> W { self.ws.fold(self.base, |mut a, w| { for x in w.v { a.v.push(x) }; a }) }
+    }
+    fn tot<T>(xs: Vec<T>) -> (Vec<T>, i64) { xs.fold((#[], 0), |mut a, x| { a.0.push(x); a.1 += 1; a }) }
+    fn parse(xs: Vec<String>) -> Option<W> {
+        let w = xs.fold(W { m: {}, v: #[] }, |mut a, s| { if let Some(n) = s.to_i64() { a.v.push(n) } else { a.m.inc(s); () }; a })
+        Some(w)
+    }
+    pub fn run() {
+        let ws = #[W { m: { "a": 1 }, v: #[1] }, W { m: { "b": 1 }, v: #[2] }, W { m: { "c": 1 }, v: #[3] }]
+        println(f"{K { ws: ws, base: ws[0] }.all()} {ws}")
+        println(f"{tot(#["a", "b"])} {tot(#[1, 2, 3])}")
+        println(f"{parse(#["1", "x", "x", "4"]):?}")
+        let w0 = W { m: {}, v: #[] }
+        println(f"{(1..=4).fold(w0, |mut a, x| { a.v.push(x); a })} {w0}")
+        println(f"{(1..=4).rev().map(|x| x * 2).fold(w0, |mut a, x| { a.v.push(x); a })} {w0}")
+        println(f"{[1, 2].fold(w0, |mut a, x| { a.v.push(x); a })}")
+        println(f"{[1, 2].iter().fold(w0, |mut a, x| { a.v.push(x); a })}")
+        let mp = { "k": 1, "l": 2 }
+        println(f"{mp.fold(w0, |mut a, (k, v)| { a.m.insert(k, v); a.v.push(v); a })}")
+        println(f"{"abc".chars().fold(w0, |mut a, c| { a.m.insert(f"{c}", 1); a })}")
+        println(f"{#[(1, "x"), (2, "y")].fold(w0, |mut a, (n, s)| { a.m.insert(s, n); a })}")
+        println(f"{#[1, 2, 3].iter().enumerate().fold(w0, |mut a, (i, x)| { a.v.push(i * x); a })}")
+        println(f"{ws.reduce(|mut a, w| { a.v.push(w.v.len()); a }):?} {ws}")
+        println(f"{ws.reduce(|mut a, w| { a.v.push(9); if w.v[0] == 2 { w } else { a } }):?} {ws}")
+        let none: Vec<W> = #[]
+        println(f"{none.reduce(|mut a, w| { a.v.push(1); a }):?}")
+        println(f"{ws.iter().filter(|w| w.v[0] > 1).reduce(|mut a, w| { a.v.push(w.v[0]); a }):?}")
+        let mut seen = 0
+        let r = ws.fold(w0, |mut a, w| { seen += 1; let t = seen; a.v.push(t); match w { W { m, v } => { if v[0] == 2 { a.v.push(100) }; a } } })
+        println(f"{r} {seen}")
+        let mut ys = #[1, 2]
+        println(f"{ys.fold(w0, |mut a, y| { ys.push(y); a.v.push(y); a })} {ys}")
+        println(f"{#[#[1], #[2]].fold(w0, |mut a, xs| xs.fold(a, |mut b, x| { b.v.push(x); b }))}")
+        println(f"{#[1, 2].fold([#[0], #[1]], |mut a, mut x| { x += 1; a[0].push(x); a })}")
+        println(f"{#[#[1], #[2]].fold(w0, |mut a, mut x| { x.push(5); a.v.push(x.len()); a })}")
+        let f = |s: W| s.fold_it()
+        println(f"{f(w0)}")
+        let u = #[1, 2, 3].fold(w0, |mut a, x| { if x == 2 { return a }; a.v.push(x); a })
+        println(f"{u}")
+        println(f"{#[1, 2].fold((0, #[0]), |mut acc, x| { acc.0 += x; acc.1.push(x); (acc.0, acc.1) })}")
+        println(f"{#[1, 2].fold((0, #[0]), |mut acc, x| { let n, v = acc; (n + x, v) })}")
+    }
+    impl W { fn fold_it(&self) -> i64 { self.v.fold((0, #[0]), |mut a, x| { a.0 += x; a }).0 } }
+}
+
+fn main() {
+    elements::run()
+    structs::run()
+    named_functions::run()
+    folds::run()
+    fold_seeds::run()
+    fold_steps::run()
+}

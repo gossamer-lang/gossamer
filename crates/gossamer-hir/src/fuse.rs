@@ -70,9 +70,9 @@ enum Stage {
     Enumerate,
     /// `take(n)` - end the loop before the next pull once `n` elements have
     /// passed.
-    Take(i64),
+    Take(Count),
     /// `skip(n)` - drop the first `n` elements that reach it.
-    Skip(i64),
+    Skip(Count),
     /// `step_by(k)` - keep the first element that reaches it and every `k`-th
     /// one after.
     StepBy(StepCount),
@@ -87,6 +87,15 @@ enum Stage {
     SkipWhile(HirExpr),
     /// `filter_map(f)` - pass on the payload of each `Some` that `f` answers.
     FilterMap(HirExpr),
+}
+
+/// The `n` of a `take(n)` or a `skip(n)`.
+enum Count {
+    /// A literal of at least zero.
+    Literal(i64),
+    /// A computed count, evaluated once ahead of the loop, and the panic
+    /// message for one below zero.
+    Computed(HirExpr, &'static str),
 }
 
 /// The `k` of a `step_by(k)`.
@@ -108,11 +117,11 @@ enum Step<'p> {
     },
     Take {
         counter: String,
-        limit: i64,
+        limit: Bound,
     },
     Skip {
         counter: String,
-        count: i64,
+        count: Bound,
     },
     Stride {
         counter: String,
@@ -130,6 +139,13 @@ enum Step<'p> {
         skipping: String,
     },
     FilterMap(&'p HirExpr),
+}
+
+/// The count a stage compares its counter with: a literal, or the binding
+/// that holds it.
+enum Bound {
+    Literal(i64),
+    Named(String),
 }
 
 /// How the fused loop reads the element at its counter.
@@ -634,6 +650,7 @@ impl Fuser<'_> {
                             }
                         );
                         stages_rev.reverse();
+                        name_computed_counts(&mut stages_rev, reversed, eager)?;
                         return Some((walk, stages_rev, eager));
                     }
                     match call {
@@ -642,8 +659,8 @@ impl Fuser<'_> {
                             stages_rev.push(Stage::Filter(one_closure(&args[0])?.clone()));
                         }
                         ("enumerate", 0) => stages_rev.push(Stage::Enumerate),
-                        ("take", 1) => stages_rev.push(Stage::Take(count_literal(&args[0], 0)?)),
-                        ("skip", 1) => stages_rev.push(Stage::Skip(count_literal(&args[0], 0)?)),
+                        ("take", 1) => stages_rev.push(Stage::Take(self.count(&args[0])?)),
+                        ("skip", 1) => stages_rev.push(Stage::Skip(self.count(&args[0])?)),
                         ("step_by", 1) => {
                             let step = match count_literal(&args[0], 1) {
                                 Some(step) => StepCount::Literal(step),
@@ -703,8 +720,16 @@ impl Fuser<'_> {
             Source::Bytes { base, .. } => Source::Bytes { base, reversed },
         };
         stages_rev.reverse();
-        name_computed_steps(&mut stages_rev, reversed, eager)?;
+        name_computed_counts(&mut stages_rev, reversed, eager)?;
         Some((Walk::Counted(source), stages_rev, eager))
+    }
+
+    /// The count a `take` or a `skip` is given.
+    fn count(&self, arg: &HirExpr) -> Option<Count> {
+        match count_literal(arg, 0) {
+            Some(count) => Some(Count::Literal(count)),
+            None => is_i64(self.tcx, arg.ty).then(|| Count::Computed(arg.clone(), "")),
+        }
     }
 
     /// `m.iter()`, `m.keys()`, or `m.values()` over a `Map` binding of scalar
@@ -1273,7 +1298,7 @@ impl Fuser<'_> {
         for step in steps {
             if let Step::Take { counter, limit } = step {
                 let taken = self.path(counter, i64_ty, span);
-                let limit = self.int_lit(*limit, i64_ty, span);
+                let limit = self.bound(limit, span);
                 let done = self.binary(HirBinaryOp::Ge, taken, limit, bool_ty, span);
                 let stop = self.break_if(done, span);
                 body_stmts.push(stop);
@@ -1367,7 +1392,7 @@ impl Fuser<'_> {
         for step in steps {
             if let Step::Take { counter, limit } = step {
                 let taken = self.path(counter, i64_ty, span);
-                let limit = self.int_lit(*limit, i64_ty, span);
+                let limit = self.bound(limit, span);
                 let done = self.binary(HirBinaryOp::Ge, taken, limit, bool_ty, span);
                 let stop = self.break_if(done, span);
                 body_stmts.push(stop);
@@ -1570,11 +1595,11 @@ impl Fuser<'_> {
                     match stage {
                         Stage::Take(limit) => Step::Take {
                             counter,
-                            limit: *limit,
+                            limit: self.bind_count(limit, stmts, span),
                         },
                         Stage::Skip(count) => Step::Skip {
                             counter,
-                            count: *count,
+                            count: self.bind_count(count, stmts, span),
                         },
                         Stage::StepBy(StepCount::Literal(step)) => Step::Stride {
                             counter,
@@ -1663,7 +1688,7 @@ impl Fuser<'_> {
         for step in steps {
             if let Step::Take { counter, limit } = step {
                 let taken = self.path(counter, i64_ty, span);
-                let limit = self.int_lit(*limit, i64_ty, span);
+                let limit = self.bound(limit, span);
                 let done = self.binary(HirBinaryOp::Ge, taken, limit, bool_ty, span);
                 let stop = self.break_if(done, span);
                 body_stmts.push(stop);
@@ -1775,7 +1800,7 @@ impl Fuser<'_> {
             }
             Step::Skip { counter, count } => {
                 let seen = self.path(counter, i64_ty, span);
-                let limit = self.int_lit(*count, i64_ty, span);
+                let limit = self.bound(count, span);
                 let skipping = self.binary(HirBinaryOp::Lt, seen, limit, bool_ty, span);
                 let up = self.step_stmt(counter, HirBinaryOp::Add, span);
                 let rest = self.build_body(steps, i + 1, elem, terminal, acc, result_ty, span);
@@ -2097,37 +2122,77 @@ impl Fuser<'_> {
     /// computed one panics below one, as the runtime adapter does.
     fn bind_stride(&mut self, name: &str, step: StepCount, stmts: &mut Vec<HirStmt>, span: Span) {
         let i64_ty = self.tcx.int_ty(IntTy::I64);
-        let (value, message) = match step {
-            StepCount::Literal(step) => (self.int_lit(step, i64_ty, span), None),
-            StepCount::Computed(expr, message) => (expr, Some(message)),
-        };
+        match step {
+            StepCount::Literal(step) => {
+                let value = self.int_lit(step, i64_ty, span);
+                let s = self.let_stmt(name, false, i64_ty, value, span);
+                stmts.push(s);
+            }
+            StepCount::Computed(value, message) => {
+                self.bind_at_least(name, value, 1, message, stmts, span);
+            }
+        }
+    }
+
+    /// The bound a `take` or a `skip` counts to; a computed one is bound ahead
+    /// of the loop and panics below zero, as the runtime adapter does.
+    fn bind_count(&mut self, count: &Count, stmts: &mut Vec<HirStmt>, span: Span) -> Bound {
+        match count {
+            Count::Literal(count) => Bound::Literal(*count),
+            Count::Computed(value, message) => {
+                let name = self.temp_name("count");
+                let value = self.reclone(value);
+                self.bind_at_least(&name, value, 0, message, stmts, span);
+                Bound::Named(name)
+            }
+        }
+    }
+
+    /// A read of a stage's bound.
+    fn bound(&mut self, bound: &Bound, span: Span) -> HirExpr {
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        match bound {
+            Bound::Literal(count) => self.int_lit(*count, i64_ty, span),
+            Bound::Named(name) => self.path(name, i64_ty, span),
+        }
+    }
+
+    /// `let name = value; if name < least { panic(message) }`
+    fn bind_at_least(
+        &mut self,
+        name: &str,
+        value: HirExpr,
+        least: i64,
+        message: &str,
+        stmts: &mut Vec<HirStmt>,
+        span: Span,
+    ) {
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let bool_ty = self.tcx.bool_ty();
+        let never = self.tcx.never();
+        let string_ty = self.tcx.string_ty();
         let s = self.let_stmt(name, false, i64_ty, value, span);
         stmts.push(s);
-        if let Some(message) = message {
-            let bool_ty = self.tcx.bool_ty();
-            let never = self.tcx.never();
-            let string_ty = self.tcx.string_ty();
-            let read = self.path(name, i64_ty, span);
-            let one = self.int_lit(1, i64_ty, span);
-            let below = self.binary(HirBinaryOp::Lt, read, one, bool_ty, span);
-            let text = self.expr(
-                string_ty,
-                span,
-                HirExprKind::Literal(HirLiteral::String(message.to_string())),
-            );
-            let callee = self.path("panic", never, span);
-            let raise = self.expr(
-                never,
-                span,
-                HirExprKind::Call {
-                    callee: Box::new(callee),
-                    args: vec![text],
-                },
-            );
-            let raise = self.expr_stmt(raise, span);
-            let check = self.if_stmt(below, vec![raise], None, span);
-            stmts.push(check);
-        }
+        let read = self.path(name, i64_ty, span);
+        let least = self.int_lit(least, i64_ty, span);
+        let below = self.binary(HirBinaryOp::Lt, read, least, bool_ty, span);
+        let text = self.expr(
+            string_ty,
+            span,
+            HirExprKind::Literal(HirLiteral::String(message.to_string())),
+        );
+        let callee = self.path("panic", never, span);
+        let raise = self.expr(
+            never,
+            span,
+            HirExprKind::Call {
+                callee: Box::new(callee),
+                args: vec![text],
+            },
+        );
+        let raise = self.expr_stmt(raise, span);
+        let check = self.if_stmt(below, vec![raise], None, span);
+        stmts.push(check);
     }
 
     /// The forward step past the current element. A walk with a `more` flag
@@ -2617,6 +2682,9 @@ impl Fuser<'_> {
             span,
         );
         rename_in(&mut body, &renames);
+        if stmts.is_empty() {
+            return body;
+        }
         self.block(stmts, Some(body), ty, span)
     }
 
@@ -2646,6 +2714,9 @@ impl Fuser<'_> {
             span,
         );
         rename_in(&mut body, &renames);
+        if stmts.is_empty() {
+            return body;
+        }
         self.block(stmts, Some(body), ty, span)
     }
 
@@ -3103,24 +3174,51 @@ fn range_source(tcx: &TyCtxt, expr: &HirExpr) -> Option<Source> {
     })
 }
 
-/// An integer literal count of at least `min`. A computed count keeps the
-/// runtime adapter, which checks it when the chain is built and panics on one
-/// out of range.
-/// Gives each computed `step_by` the panic message of the adapter it stands
-/// for: the eager `Vec::step_by` or the lazy `iter::step_by`. A computed step
+/// Gives each computed count and step the panic message of the adapter it
+/// stands for: the eager `Vec` method or the lazy `iter` one. A computed step
 /// advances the counter of a forward walk, so it can only be the first stage
-/// over one; `None` otherwise.
-fn name_computed_steps(stages: &mut [Stage], reversed: bool, eager: bool) -> Option<()> {
+/// over one, and an eager count is checked after the closures before it have
+/// run; `None` where the loop could not do the same.
+fn name_computed_counts(stages: &mut [Stage], reversed: bool, eager: bool) -> Option<()> {
+    let mut closures = false;
     for (at, stage) in stages.iter_mut().enumerate() {
-        if let Stage::StepBy(StepCount::Computed(_, message)) = stage {
-            if at != 0 || reversed {
-                return None;
+        match stage {
+            Stage::StepBy(StepCount::Computed(_, message)) => {
+                if at != 0 || reversed {
+                    return None;
+                }
+                *message = if eager {
+                    "Vec::step_by: count must be positive"
+                } else {
+                    "iter::step_by: step must be positive"
+                };
             }
-            *message = if eager {
-                "Vec::step_by: count must be positive"
-            } else {
-                "iter::step_by: step must be positive"
-            };
+            Stage::Take(Count::Computed(_, message)) => {
+                *message = if eager {
+                    "Vec::take: count must be non-negative"
+                } else {
+                    "iter::take: count must be non-negative"
+                };
+                if eager && closures {
+                    return None;
+                }
+            }
+            Stage::Skip(Count::Computed(_, message)) => {
+                *message = if eager {
+                    "Vec::skip: count must be non-negative"
+                } else {
+                    "iter::skip: count must be non-negative"
+                };
+                if eager && closures {
+                    return None;
+                }
+            }
+            Stage::Map(_)
+            | Stage::Filter(_)
+            | Stage::TakeWhile(_)
+            | Stage::SkipWhile(_)
+            | Stage::FilterMap(_) => closures = true,
+            _ => {}
         }
     }
     Some(())
@@ -3131,6 +3229,7 @@ fn is_computed_step(stage: &Stage) -> bool {
     matches!(stage, Stage::StepBy(StepCount::Computed(..)))
 }
 
+/// An integer literal count of at least `min`.
 fn count_literal(expr: &HirExpr, min: i64) -> Option<i64> {
     let HirExprKind::Literal(HirLiteral::Int(text)) = &expr.kind else {
         return None;

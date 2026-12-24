@@ -6,8 +6,37 @@
 - Fixed: a server that stayed behind on its connections kept starting goroutines to serve them. They took memory, and requests waited in line behind them. A worker now calls another goroutine only when none is due to look at its connections.
 - Fixed: when a client sent several requests at once and one of their handlers waited, its response could arrive up to 40 ms late. HTTP connections now send small writes without waiting for the client to acknowledge the one before.
 - An idle worker's serving goroutine waits for connections itself instead of being put to sleep and woken for each one, and a request's head is read in one pass into one buffer, so each request costs less CPU.
-- `json::encode` and typed JSON responses write numbers and text faster.
+- `json::encode` and typed JSON responses write a struct's members in one step, and write numbers and text faster.
+- Copying a list that is only read, and freeing the copy, costs less, and encoding a list of structs that hold lists no longer copies the outer list (native builds).
+- A list taken out of an enum by `match`, then passed to a function as its last use, is handed over instead of copied (native builds).
+- A server with many requests waiting in a sleep spends less CPU on waking each one.
+- When a few busy connections land on the same worker while others sit idle, the busy ones now move to a worker with time to spare, so a server uses all its cores under an uneven load.
+- Passing a collection to a function held in a variable or a parameter no longer copies it when the function only reads it (native builds).
+- `xs.iter().take(n)` and `skip(n)` with a computed `n` now run as one loop with the rest of the chain, as they do with a literal count.
+- A `map` closure or a `let` block that ends in a struct literal no longer copies the struct's fields a second time (native builds).
+- Security: the HTTP server answers 400 to a request whose body length is unclear, such as one with two lengths or a malformed one, or with a transfer encoding it does not support. A proxy in front could read such a request differently and let a second one through inside it.
+- Fixed: `middleware::compress_gzip` compressed a response for a client that refused gzip with `Accept-Encoding: gzip;q=0`.
+- Fixed: a collection passed to a function, matched on, or walked by a `for` loop or a sequence method changed when a closure called meanwhile wrote the variable it came from. It now keeps the value it had. In a native build, such a `match` could also read freed memory.
+- Fixed: `a().iter().take(b())`, and the other iterator methods and `fold`, called `b` before `a`. The parts of a chain now run in the order they are written.
 - Fixed: `self` in a `use` list, as in `use std::sync::{self, channel}`, was accepted but did not bring the module into scope.
+- Reading the lists held by the elements of a list, in a loop or a `map`, no longer copies the whole outer list when another copy of it exists (native builds).
+- `fold` and `reduce` that build a struct or a tuple holding a list or a map take time in proportion to the steps, not to its square (native builds).
+- Native builds: iterators over every element type (`bool`, small integers, `f32`, `i128`, lists, maps, sets, enums) and over fixed arrays can be advanced with `next()`, passed to functions, and returned from them, as on the VM.
+- Functions that take an `Iterator<T>` accept any iterator over `T`, and a closure passed to a method with type parameters of its own gets its parameter types from the call. Such calls now check their arguments.
+- `xs[a..b] = values` works in native builds, and `sort_by_key(|mut x| ..)` is accepted.
+- A function body can declare any item: statics, enums, traits, `impl` blocks, type aliases, and modules now work there as constants, functions, and structs do, with derives, field defaults, `Display`, and `Drop`. Before, most of them stopped the VM or the native build, and a `static mut` in a function lost its writes in native builds.
+- `impl Iterator` with an `Item` that has no order is accepted. Calling `min` or `max` on such an iterator is the error.
+- Fixed: an iterator over a list follows that list on every tier. It sees each later write to it, including writes to a field of an element, to a list inside another list, and to a `static mut`, and it neither sees nor stops for writes to a copy. An iterator over a fixed array walks the elements the array held when the iterator was made.
+- Fixed: a closure or function with a `mut` parameter, given to `map`, `filter`, `fold`, `Option::map`, or another method that takes a callback, could change the elements of the source or the starting value of the fold.
+- Fixed in native builds: `f(&mut S)`, where `S` is a `static mut` struct, tuple, array, `Option`, enum, number, or string, changed a copy or crashed. A `&mut self` method called on a `static mut`, or on a part of one, lost its writes on every tier.
+- Fixed in native builds: a `static mut` string started empty instead of with its declared value, and so did a number computed with a shift or a cast, which started at 0.
+- Fixed: a `static mut` of type `i128` or `u128` stopped the program on the VM when its value needed more than 64 bits.
+- Fixed on the VM: statics with the same name in different modules shared one value, so writing one changed the others, and a constant read as `super::LIMIT` could answer another module's.
+- Fixed on the VM: an in-place method on a range of a `static mut` list inside a module, such as `LIST[0..2].sort()`, had no effect.
+- Fixed in native builds: some values shared storage with their copy, so writing one changed the other. This happened when a parameter was assigned to an existing variable, when a tuple or a fixed array was cloned, when an enum was passed to a `mut` parameter, and when `swap`, `fill`, or `resize` ran on a list inside another list or struct.
+- Fixed in native builds: `zip`, `chain`, `flat_map`, `take_while`, and other methods over an endless iterator never ended, even when their consumer stopped.
+- Fixed in native builds: `fill` on a list of small integers, `bool`, or `f32` inside a struct wrote wrong values, and lists or maps answered by `next()`, `find_map`, `reduce`, and `fold` were never freed.
+- Fixed: two iterator types of the same name in different modules were given each other's item type.
 
 ## 0.94.2 - HTTP servers on many cores
 

@@ -2308,8 +2308,7 @@ fn emit_named_struct_fmt_impl(
     aliases: &HashMap<String, gossamer_ast::Type>,
     params: &HashSet<String>,
 ) {
-    let mut tmpl = String::new();
-    tmpl.push_str(name);
+    let mut tmpl = source_spelling(name).into_owned();
     // A struct with no fields reads as it is written, `Name {}`.
     if field_names.is_empty() {
         tmpl.push_str(" {{}}");
@@ -2477,7 +2476,8 @@ fn emit_tuple_struct_derive_impl(
             })
             .unzip();
         out.push_str(&format!(
-            "    fn {render_method}(&self) -> String {{ format(\"{bare}({})\", {}) }}\n",
+            "    fn {render_method}(&self) -> String {{ format(\"{}({})\", {}) }}\n",
+            source_spelling(bare),
             placeholders.join(", "),
             argvals.join(", ")
         ));

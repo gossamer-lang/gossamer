@@ -1890,6 +1890,34 @@ pub enum WideOp {
         /// Register holding the value to store.
         value: Reg,
     },
+    /// Ties the iterator in `iter`, just made over the sequence at
+    /// `root.path`, to that place, so it sees what the program writes there.
+    WalkPlace {
+        /// Register holding the iterator.
+        iter: Reg,
+        /// Register holding the root local.
+        root: Reg,
+        /// The steps from the root to the sequence.
+        path: Box<[PlaceStep]>,
+    },
+    /// Copies the value in `src` to `dst` with buffers of its own in place of
+    /// those an iterator walks, so a write to the copy is none to the source.
+    Detach {
+        /// Register the copy goes to.
+        dst: Reg,
+        /// Register holding the value copied.
+        src: Reg,
+    },
+    /// Tells the iterators over the place holding `old` that a method
+    /// answered `new` as its next contents.
+    SourceRewritten {
+        /// Register holding the sequence the method was called on.
+        old: Reg,
+        /// Register holding the method's answer.
+        new: Reg,
+        /// Whether the answer may have another number of elements.
+        resized: bool,
+    },
     /// `root.path.resize(len, fill)` for a Vec reached through `path`, grown
     /// in its own storage for the same reason as [`Self::PlaceSet`].
     PlaceVecResize {

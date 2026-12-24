@@ -1649,11 +1649,17 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// Whether `e` is a struct literal (`S { .. }`), which builds a value of its own.
+/// Whether `e` builds a struct where it stands: a struct literal, or a block
+/// that ends in one. Nothing else holds the value yet.
 fn is_struct_literal(e: &HirExpr) -> bool {
-    matches!(&e.kind, HirExprKind::Call { callee, .. }
-        if matches!(&callee.kind, HirExprKind::Path { segments, def: None }
-            if matches!(segments.as_slice(), [only] if only.name == "__struct")))
+    match &e.kind {
+        HirExprKind::Block(block) => block.tail.as_deref().is_some_and(is_struct_literal),
+        HirExprKind::Call { callee, .. } => {
+            matches!(&callee.kind, HirExprKind::Path { segments, def: None }
+                if matches!(segments.as_slice(), [only] if only.name == "__struct"))
+        }
+        _ => false,
+    }
 }
 
 /// Runtime constructors whose results are fresh owned values: every shim the

@@ -1,0 +1,72 @@
+// A list read out of a row is a value of its own, whether the rows are only read
+// or another copy of them is written.
+
+struct Item { id: i64, tags: Vec<String>, grid: Vec<Vec<i64>> }
+
+fn read(items: Vec<Item>) -> Vec<Item> {
+    let mut out: Vec<Item> = #[]
+    for it in items { out.push(Item { id: it.id, tags: it.tags, grid: it.grid }) }
+    out
+}
+fn keep(items: Vec<Item>) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = #[]
+    for it in items {
+        let t = it.tags
+        out.push(t)
+    }
+    out
+}
+fn write(items: Vec<Item>) -> Vec<i64> {
+    let mut sums: Vec<i64> = #[]
+    for it in items {
+        let mut g = it.grid
+        g[0][0] += 100
+        g[0].push(5)
+        sums.push(g[0].sum())
+    }
+    sums
+}
+fn rows(items: Vec<Item>) -> i64 {
+    let mut n = 0
+    for it in items {
+        let r = it.grid[0]
+        n += r[0] + r.len()
+        let mut q = r
+        q.push(1)
+        n += q.len()
+    }
+    n
+}
+
+fn main() {
+    let mut items: Vec<Item> = #[]
+    for i in 0..3 { items.push(Item { id: i, tags: #[f"t{i}"], grid: #[#[i, 2], #[3]] }) }
+    let mut copy = items
+    let mut a = read(items)
+    a[0].tags.push("a")
+    a[1].grid[0].push(9)
+    a[2].grid[1][0] = 77
+    let mut k = keep(items)
+    k[0].push("k")
+    println(write(items))
+    println(rows(items))
+    let first = items[0].tags
+    items[0].tags.push("later")
+    items[0].grid[0][0] = 8
+    copy[1].grid[0][1] = 6
+    println(first)
+    println(items)
+    println(copy)
+    println(a)
+    println(k)
+    let held = items
+    let worker = spawn(|| {
+        let mut n = 0
+        for it in held { n += it.tags.len() + it.grid[0].sum() }
+        n
+    })
+    let mut here = 0
+    for it in items { here += it.tags.len() + it.grid[0].sum() }
+    items[2].grid[0].push(1000)
+    println(f"{worker.join():?} {here}")
+}

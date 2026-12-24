@@ -1887,9 +1887,12 @@ pub mod server {
             }
             let value = value.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                let parsed = value.parse::<usize>().map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length")
-                })?;
+                let parsed = Some(value)
+                    .filter(|text| text.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|text| text.parse::<usize>().ok())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length")
+                    })?;
                 if content_length_seen && parsed != content_length {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,

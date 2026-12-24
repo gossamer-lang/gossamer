@@ -2135,6 +2135,7 @@ unsafe fn map_get_str_opt_bytes(map: &GosMap, key_bytes: &[u8]) -> i128 {
 ///
 /// # Safety
 /// `map` is a live map.
+#[inline]
 pub(crate) unsafe fn map_get_str_value(map: &GosMap, key_bytes: &[u8]) -> Option<i64> {
     let storage = map.storage.read();
     let payload: Option<i64> = match &*storage {
@@ -4592,6 +4593,22 @@ fn report_released_twice(v: &GosVec) {
 /// `v` is a live, non-region vector header that no one else holds.
 #[inline(never)]
 unsafe fn reclaim_vec(v: *mut GosVec) {
+    // SAFETY: `v` is live and this was its last share (contract).
+    if unsafe { crate::c_abi::vec::free_shared_copy(v) } {
+        return;
+    }
+    // SAFETY: as above.
+    unsafe { reclaim_vec_and_buffer(v) };
+}
+
+/// Frees `v` with its elements and buffer, each only when no other header
+/// holds it.
+///
+/// # Safety
+///
+/// As [`reclaim_vec`].
+#[inline(never)]
+unsafe fn reclaim_vec_and_buffer(v: *mut GosVec) {
     crate::c_abi::ledger::vec_dec();
     // SAFETY: `v` is live (this `unsafe fn`'s contract).
     if crate::c_abi::vec::vec_is_str_view(unsafe { &*v }) {
@@ -4667,6 +4684,7 @@ unsafe fn reclaim_vec(v: *mut GosVec) {
 ///
 /// `boxed` describes a live buffer its caller holds and gives up here; the
 /// header itself is the caller's to free.
+#[inline]
 pub(crate) unsafe fn vec_release_buffer(boxed: &GosVec) {
     // Only a share raises a buffer's holder count, and it marks every header
     // holding the buffer, so an unmarked header is its buffer's one holder.

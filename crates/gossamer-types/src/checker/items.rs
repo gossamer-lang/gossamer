@@ -135,6 +135,9 @@ impl TypeChecker<'_> {
                 ItemKind::Impl(decl) => {
                     self.validate_declared_bounds(&decl.generics, &decl.where_clause, item.span);
                     self.collect_impl_signatures(decl, module_path);
+                    if item.attrs.has_word("gos_synthesized") && decl.trait_ref.is_none() {
+                        self.note_iterator_order_methods(decl, module_path);
+                    }
                     // A `cmp` the source wrote is the type's order. The
                     // synthesized field-by-field one carries the marker, and
                     // is the order every ordering primitive already reads.
@@ -1126,6 +1129,22 @@ impl TypeChecker<'_> {
         }
     }
 
+    /// Records the associated types `decl` supplies for `self_ty`, in the
+    /// impl's own generic scope, so a projection through a parameter resolves
+    /// against this impl with the instantiation's type arguments in place of
+    /// its own.
+    fn record_impl_assoc_types(&mut self, decl: &ImplDecl, self_ty: Ty) {
+        for item in &decl.items {
+            if let ImplItem::Type { name, ty, .. } = item {
+                let scope = self.enter_generic_scope(&decl.generics);
+                let resolved = self.type_from_ast(ty);
+                self.leave_generic_scope(scope);
+                self.tcx
+                    .record_impl_assoc_type(&name.name, self_ty, resolved);
+            }
+        }
+    }
+
     pub(super) fn collect_impl_signatures(&mut self, decl: &ImplDecl, module_path: &[String]) {
         // Self-type names for receiver-keyed method return types.
         // Generic impls are skipped: their returns may mention
@@ -1188,6 +1207,8 @@ impl TypeChecker<'_> {
         let prev_impl_generics = self.current_impl_generics.replace(decl.generics.clone());
         let prev_impl_where =
             std::mem::replace(&mut self.current_impl_where, decl.where_clause.clone());
+        // A call checked ahead of this impl reads what it supplies.
+        self.record_impl_assoc_types(decl, impl_self_ty);
         for item in &decl.items {
             if let ImplItem::Fn(fn_decl) = item {
                 self.collect_impl_fn_signature(
@@ -1246,12 +1267,8 @@ impl TypeChecker<'_> {
                     .insert((name.clone(), fn_decl.name.name.clone()), bounds.clone());
             }
         }
-        // A method with its own type parameters is registered too,
-        // as long as its RETURN names none of them: `fn arg<T:
-        // Arg>(self, v: T) -> Cmd` answers a `Cmd` at every call
-        // site, so recording it is what keeps a field read through
-        // the result checked. Without this the call typed as a fresh
-        // variable and `c.no_such_field` passed `gos check`.
+        // A method with const parameters of its own is registered by its
+        // return, as long as that names none of them.
         let method_ret_is_concrete = fn_decl.generics.params.is_empty()
             || fn_decl.ret.as_ref().is_some_and(|ty| {
                 let scope = self.enter_fn_generic_scope(&fn_decl.generics);
@@ -1259,7 +1276,19 @@ impl TypeChecker<'_> {
                 self.leave_generic_scope(scope);
                 !self.ty_mentions_generic_param(resolved)
             });
+        // A method whose own type parameters each call instantiates, however
+        // concrete its return is.
+        let own_type_params = !fn_decl.generics.params.is_empty()
+            && fn_decl
+                .generics
+                .params
+                .iter()
+                .all(|param| matches!(param, gossamer_ast::GenericParam::Type { .. }));
         if let Some(names) = self_names
+            && own_type_params
+        {
+            self.record_own_generic_method_sig(fn_decl, names);
+        } else if let Some(names) = self_names
             && method_ret_is_concrete
         {
             // A method with its own type parameters contributes its
@@ -1294,14 +1323,6 @@ impl TypeChecker<'_> {
                 self.method_arities
                     .insert((name.clone(), fn_decl.name.name.clone()), arity);
             }
-        } else if let Some(names) = self_names
-            && fn_decl
-                .generics
-                .params
-                .iter()
-                .all(|param| matches!(param, gossamer_ast::GenericParam::Type { .. }))
-        {
-            self.record_own_generic_method_sig(fn_decl, names);
         } else if !decl.generics.params.is_empty()
             && let Some(names) = owner_names
         {
@@ -1353,9 +1374,8 @@ impl TypeChecker<'_> {
         }
     }
 
-    /// Records a method on a concrete user type whose own type parameters
-    /// reach its return. It answers a different type at each call site, so
-    /// the signature keeps those parameters rigid and every call
+    /// Records a method with type parameters of its own on a concrete user
+    /// type. The signature keeps those parameters rigid, and every call
     /// instantiates them from its own arguments.
     pub(super) fn record_own_generic_method_sig(&mut self, fn_decl: &FnDecl, names: &[String]) {
         let scope = self.enter_fn_generic_scope(&fn_decl.generics);
@@ -1781,18 +1801,10 @@ impl TypeChecker<'_> {
                     let init = self.check_expr_expecting(value, Expectation::HasType(annotated));
                     self.unify(annotated, init, value.span);
                 }
-                ImplItem::Type { name, ty, .. } => {
-                    // Recorded in the impl's own generic scope, so a projection
-                    // through a parameter resolves against this impl with the
-                    // instantiation's type arguments in place of its own.
-                    let scope = self.enter_generic_scope(&decl.generics);
-                    let resolved = self.type_from_ast(ty);
-                    self.leave_generic_scope(scope);
-                    self.tcx
-                        .record_impl_assoc_type(&name.name, self_ty, resolved);
-                }
+                ImplItem::Type { .. } => {}
             }
         }
+        self.record_impl_assoc_types(decl, self_ty);
         self.current_impl_generics = prev_impl_generics;
         self.current_impl_where = prev_impl_where;
         self.current_impl_assoc = prev_impl_assoc;

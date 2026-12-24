@@ -607,13 +607,9 @@ impl<'a> Builder<'a> {
                 while let TyKind::Ref { inner, .. } = self.tcx.kind_of(iter_ty) {
                     iter_ty = *inner;
                 }
-                match self.tcx.kind_of(iter_ty) {
+                match *self.tcx.kind_of(iter_ty) {
                     TyKind::Iterator(elem) | TyKind::Range(elem) => {
-                        let substs = gossamer_types::Substs::from_types([*elem]);
-                        self.tcx.intern(gossamer_types::TyKind::Adt {
-                            def: gossamer_resolve::DefId::local(u32::MAX - 1),
-                            substs,
-                        })
+                        self.option_payload_adt_ty(elem)
                     }
                     _ => self.option_i64_adt_ty(),
                 }
@@ -1600,14 +1596,14 @@ impl<'a> Builder<'a> {
         // The dispatch table above names an advance from the element type,
         // which cannot tell an address-carrying stream of pairs from the pair
         // state `zip` and `enumerate` build, so the lowered state decides.
-        if (runtime_symbol.is_none() || self.local_aggr_iter.contains(&receiver_local))
+        if (runtime_symbol.is_none() || self.holds_aggr_state(receiver_local))
             && method.name.as_str() == "next"
             && args.is_empty()
             && let TyKind::Iterator(elem) = self.tcx.kind_of(lowered_recv_ty).clone()
         {
             // An address-carrying stream advances through the word shim: its
             // slot is the element's address, which the `Some` payload is.
-            runtime_symbol = if self.local_aggr_iter.contains(&receiver_local) {
+            runtime_symbol = if self.holds_aggr_state(receiver_local) {
                 Some("gos_rt_lazy_iter_next_i64")
             } else {
                 self.lazy_iter_next_symbol(elem)
@@ -2112,7 +2108,7 @@ impl<'a> Builder<'a> {
         let Some(expected) = expected else {
             return false;
         };
-        if self.is_enum_ty(expected) {
+        if self.is_enum_ty(expected) && !self.tcx.is_flat_enum_ty(expected) {
             return false;
         }
         if !matches!(

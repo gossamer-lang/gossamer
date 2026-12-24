@@ -67,14 +67,17 @@ fn rvalue_places(rvalue: &Rvalue) -> Vec<&Place> {
         }
     }
     match rvalue {
-        Rvalue::Use(o) | Rvalue::Cast { operand: o, .. } | Rvalue::UnaryOp { operand: o, .. } => {
+        Rvalue::Use(o)
+        | Rvalue::Cast { operand: o, .. }
+        | Rvalue::UnaryOp { operand: o, .. }
+        | Rvalue::Repeat { value: o, .. } => {
             op(o).into_iter().collect()
         }
         Rvalue::BinaryOp { lhs, rhs, .. } => op(lhs).into_iter().chain(op(rhs)).collect(),
         Rvalue::CallIntrinsic { args, .. } => args.iter().filter_map(op).collect(),
         Rvalue::Aggregate { operands, .. } => operands.iter().filter_map(op).collect(),
         Rvalue::Ref { place, .. } | Rvalue::Len(place) => vec![place],
-        _ => Vec::new(),
+        Rvalue::StaticLoad(_) => Vec::new(),
     }
 }
 
@@ -152,14 +155,14 @@ pub(crate) fn elide_dead_source_copies(body: &mut Body, tcx: &TyCtxt) {
             let sites: Vec<(usize, usize)> = booked
                 .iter()
                 .map(|b| (bi, b.at))
-                .chain(releases.iter().copied())
+                .chain(releases.iter().flatten().copied())
                 .collect();
             if sites.iter().any(|s| claimed.contains(s)) {
                 continue;
             }
             claimed.extend(sites.iter().copied());
             for &p in &compensate {
-                for &(qb, qi) in &releases {
+                for &(qb, qi) in &releases[0] {
                     inserted.push((p, body.blocks[qb].stmts[qi].clone()));
                 }
             }
@@ -182,11 +185,11 @@ pub(crate) fn elide_dead_source_copies(body: &mut Body, tcx: &TyCtxt) {
 }
 
 /// The release statements of `source` that give back exactly the `booked`
-/// parts, when every path from `from` meets them in one block before any other
-/// mention of the storage below `base`, before leaving the body normally, and
-/// before coming back to the copy; with the predecessors of that block that
-/// reach it without passing the copy, which must give the parts back
-/// themselves. `None` otherwise.
+/// parts, when every path from `from` meets a block holding all of them before
+/// any other mention of the storage below `base`, before leaving the body
+/// normally, and before coming back to the copy; with the blocks that join those paths
+/// without passing the copy, which must give the parts back themselves. `None`
+/// otherwise.
 fn source_releases_on_every_path(
     body: &Body,
     succs: &[Vec<usize>],
@@ -245,18 +248,14 @@ fn source_releases_on_every_path(
         }
         Ok(None)
     };
-    let mut releases: Option<Vec<(usize, usize)>> = None;
+    let mut releases: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut seen = vec![false; body.blocks.len()];
     let mut stack: Vec<(usize, usize)> = vec![(start_block, start_stmt)];
     while let Some((bi, from)) = stack.pop() {
         match scan(bi, from) {
             Err(()) => return None,
             Ok(Some(found)) => {
-                match &releases {
-                    None => releases = Some(found),
-                    Some(known) if *known == found => {}
-                    Some(_) => return None,
-                }
+                releases.push(found);
                 continue;
             }
             Ok(None) => {}
@@ -285,91 +284,103 @@ fn source_releases_on_every_path(
             }
         }
     }
-    let at = releases?;
-    let release_block = at.first()?.0;
-    let compensate = if release_block == start_block
-        || !reachable_without(succs, release_block, start_block)
-    {
+    if releases.is_empty() {
+        return None;
+    }
+    let ends: Vec<usize> = releases.iter().map(|found| found[0].0).collect();
+    let compensate = if ends.contains(&start_block) {
         Vec::new()
     } else {
-        compensating_predecessors(succs, start_block, release_block)?
+        compensating_predecessors(body, succs, start_block, &ends, source, base)?
     };
-    Some(SourceReleases { at, compensate })
+    Some(SourceReleases {
+        at: releases,
+        compensate,
+    })
 }
 
-/// Where a moved source's releases are, and the blocks that must give its
-/// parts back themselves.
+/// Where a moved source's releases are, each block's together, and the blocks
+/// that must give its parts back themselves.
 struct SourceReleases {
-    at: Vec<(usize, usize)>,
+    at: Vec<Vec<(usize, usize)>>,
     compensate: Vec<usize>,
 }
 
-/// The predecessors of `release_block` that reach it without passing the
-/// copy in `start_block`. A path that reaches the releases that way still
-/// owes the source's own share, so each such predecessor gives it back
-/// itself, and only the copy's paths hand it over. `None` when a
-/// predecessor lies on both kinds of path, or has another successor.
+/// The blocks that must give the source's parts back themselves: those outside
+/// the copy's paths that lead into one. A path that never made the copy still
+/// owes the source's own share, and it can only pay before it joins a path
+/// that handed the share over. `None` when such a block has another successor,
+/// or could still read the parts once they are given back.
 fn compensating_predecessors(
+    body: &Body,
     succs: &[Vec<usize>],
     start_block: usize,
-    release_block: usize,
+    release_blocks: &[usize],
+    source: Local,
+    base: &[Projection],
 ) -> Option<Vec<usize>> {
-    let on_copy = reachable_avoiding(succs, &succs[start_block], release_block);
-    let off_copy = reachable_avoiding(succs, &[0], start_block);
+    let on_copy = reachable_avoiding(succs, &succs[start_block], release_blocks);
+    let off_copy = reachable_avoiding(succs, &[0], &[start_block]);
+    let joined = |b: usize| on_copy[b] || release_blocks.contains(&b);
+    let outside = |b: usize| off_copy[b] && !joined(b) && b != start_block;
     let mut compensate = Vec::new();
+    let mut joins_early = false;
     for (p, next) in succs.iter().enumerate() {
-        if !next.contains(&release_block) {
+        if !outside(p) || !next.iter().any(|&b| joined(b)) {
             continue;
         }
-        match (on_copy[p] || p == start_block, off_copy[p]) {
-            (true, true) => return None,
-            (false, true) if next.len() == 1 => compensate.push(p),
-            (false, true) => return None,
-            _ => {}
+        if next.len() != 1 || term_mentions_local(&body.blocks[p].terminator, source) {
+            return None;
         }
+        joins_early |= !release_blocks.contains(&next[0]);
+        compensate.push(p);
+    }
+    // Between an early join and the release, a path may still use what it read
+    // out of the parts without a share of its own.
+    let reads = |b: usize| {
+        let block = &body.blocks[b];
+        block.stmts.iter().any(|stmt| reads_overlapping(stmt, source, base))
+            || matches!(&block.terminator, Terminator::Call { args, .. }
+                if args.iter().any(|arg| matches!(arg, Operand::Copy(p) if p.local == source)))
+    };
+    if joins_early && (0..succs.len()).any(|b| outside(b) && reads(b)) {
+        return None;
     }
     Some(compensate)
 }
 
-/// The blocks reachable from `from` on paths that never enter `avoided`.
-fn reachable_avoiding(succs: &[Vec<usize>], from: &[usize], avoided: usize) -> Vec<bool> {
+/// Whether `stmt` reads the storage of `local` below `base` other than to
+/// release it.
+fn reads_overlapping(stmt: &Statement, local: Local, base: &[Projection]) -> bool {
+    let StatementKind::Assign { rvalue, .. } = &stmt.kind else {
+        return stmt_mentions_local(stmt, local);
+    };
+    let releases = matches!(rvalue, Rvalue::CallIntrinsic { name, .. }
+        if name.ends_with("_release") || name.ends_with("_free") || name.ends_with("_free_typed"));
+    !releases
+        && rvalue_places(rvalue).iter().any(|p| {
+            p.local == local
+                && (p.projection.iter().any(|x| !matches!(x, Projection::Field(_)))
+                    || paths_overlap(&p.projection, base))
+        })
+}
+
+/// The blocks reachable from `from` on paths that never enter one of `avoided`.
+fn reachable_avoiding(succs: &[Vec<usize>], from: &[usize], avoided: &[usize]) -> Vec<bool> {
     let mut seen = vec![false; succs.len()];
-    let mut stack: Vec<usize> = from.iter().copied().filter(|&b| b != avoided).collect();
+    let mut stack: Vec<usize> = from.iter().copied().filter(|b| !avoided.contains(b)).collect();
     for &b in &stack {
         seen[b] = true;
     }
     while let Some(b) = stack.pop() {
         for &s in &succs[b] {
-            if s != avoided && !seen[s] {
+            if !avoided.contains(&s) && !seen[s] {
                 seen[s] = true;
                 stack.push(s);
             }
         }
     }
     seen
-}
-
-/// Whether `target` is reachable from the entry block on a path that never
-/// enters `avoided`.
-fn reachable_without(succs: &[Vec<usize>], target: usize, avoided: usize) -> bool {
-    if avoided == 0 {
-        return false;
-    }
-    let mut seen = vec![false; succs.len()];
-    let mut stack = vec![0usize];
-    seen[0] = true;
-    while let Some(b) = stack.pop() {
-        if b == target {
-            return true;
-        }
-        for &s in &succs[b] {
-            if s != avoided && !seen[s] {
-                seen[s] = true;
-                stack.push(s);
-            }
-        }
-    }
-    false
 }
 
 /// The shares the drop schedule books for the copy at `si` into `dst`, read

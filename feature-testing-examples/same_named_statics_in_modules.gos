@@ -1,0 +1,34 @@
+// Statics and constants of one name in several modules each keep their own value.
+
+use std::sync
+
+static LIMIT: i64 = 3
+static HITS: sync::AtomicI64 = sync::AtomicI64::new(5)
+static NAMES: Vec<String> = #["root"]
+const K: i64 = 1
+static mut N: i64 = 1
+static mut H: Vec<i64> = #[1]
+mod a {
+    use std::sync
+    pub static LIMIT: i64 = 30
+    pub static HITS: sync::AtomicI64 = sync::AtomicI64::new(50)
+    pub static NAMES: Vec<String> = #["a"]
+    pub const K: i64 = 10
+    pub static mut N: i64 = 10
+    pub static mut H: Vec<i64> = #[10]
+    pub fn run() { unsafe { N += 1; H.push(N); HITS.fetch_add(1); println(f"{LIMIT} {HITS.load()} {NAMES} {K} {N} {H} {super::N} {super::H}"); super::N += 100; super::H.push(7) } }
+}
+mod b {
+    use std::sync
+    pub static LIMIT: i64 = 300
+    pub static HITS: sync::AtomicI64 = sync::AtomicI64::new(500)
+    pub static NAMES: Vec<String> = #["b"]
+    pub const K: i64 = 100
+    pub static mut N: i64 = 100
+    pub static mut H: Vec<i64> = #[100]
+    pub fn run() { unsafe { N += 1; H.push(N); HITS.fetch_add(1); println(f"{LIMIT} {HITS.load()} {NAMES} {K} {N} {H} {super::a::N} {super::a::H}"); super::a::H.push(8); let f = |x: i64| { N += x; H.push(x) }; f(3); println(f"{N} {H}") } }
+}
+fn main() {
+    a::run(); b::run()
+    unsafe { N += 1; H.push(N); HITS.fetch_add(1); println(f"{LIMIT} {HITS.load()} {NAMES} {K} {N} {H}"); println(f"{a::LIMIT} {a::HITS.load()} {a::NAMES} {a::K} {a::N} {a::H} {b::LIMIT} {b::HITS.load()} {b::NAMES} {b::K} {b::N} {b::H}") }
+}

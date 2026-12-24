@@ -56,12 +56,17 @@ use super::Builder;
 /// against the real receiver.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum LazyElemFamily {
-    /// `i64`, carried by value in an integer register.
+    /// An integer of up to 64 bits, a `bool`, a `char`, or a fieldless enum,
+    /// carried by value in an integer register.
     Word,
-    /// `f64`, carried as its 64-bit pattern and read back in an SSE register.
+    /// A float, carried as the 64-bit pattern of its `f64` value and read back
+    /// in an SSE register.
     Float,
     /// A managed pointer word (`String`).
     Ptr,
+    /// A pointer word of the [`gossamer_abi::lazy_class`] class it holds, which
+    /// each pull hands out as a share of its own.
+    Held(u8),
     /// Two `i64` fields on the dedicated pair state `zip` / `enumerate` build.
     PairWord,
     /// The address of an element whose storage is wider than one slot. The
@@ -78,25 +83,37 @@ impl LazyElemFamily {
     pub(crate) fn word_or_float_suffix(self) -> &'static str {
         match self {
             Self::Float => "f64",
-            Self::Word | Self::Ptr | Self::PairWord | Self::Aggr => "i64",
+            Self::Word | Self::Ptr | Self::Held(_) | Self::PairWord | Self::Aggr => "i64",
         }
     }
 
     /// Suffix of the producer symbol that hands out one value of this family:
-    /// a `String` stream counts the share each pull carries, so it has
-    /// producers of its own.
+    /// a counted stream accounts for the share each pull carries, so it has
+    /// producers of its own. A `held` producer also takes
+    /// [`Self::class_arg`].
     pub(crate) fn value_suffix(self) -> &'static str {
         match self {
             Self::Ptr => "str",
+            Self::Held(_) => "held",
             other => other.word_or_float_suffix(),
         }
     }
 
-    /// Runtime symbol that borrows a sequence of this family as lazy state.
+    /// The class a `held` producer takes after its other arguments.
+    pub(crate) fn class_arg(self) -> Option<Operand> {
+        match self {
+            Self::Held(class) => Some(Operand::Const(ConstValue::Int(i128::from(class)))),
+            _ => None,
+        }
+    }
+
+    /// Runtime symbol that borrows a sequence of this family as lazy state,
+    /// given the sequence and [`Self::class_arg`].
     pub(crate) fn vec_source_symbol(self) -> &'static str {
         match self {
             Self::Float => "gos_rt_lazy_iter_from_vec_f64",
             Self::Ptr => "gos_rt_lazy_iter_from_vec_str",
+            Self::Held(_) => "gos_rt_lazy_iter_from_vec_held",
             Self::Aggr => "gos_rt_lazy_iter_from_vec_aggr",
             Self::Word | Self::PairWord => "gos_rt_lazy_iter_from_vec_i64",
         }
@@ -205,17 +222,38 @@ impl<'a> Builder<'a> {
             self.pop_scope();
             return result;
         }
-        // A call that writes its receiver below a struct, tuple, or array
-        // `static mut` (`CATALOG.table.insert(k, v)`) works on the static's
-        // value, which is then stored back into the cell.
+        // A `String` static is rewritten by the call that grows it, so the
+        // method runs on a reference to the static's own storage.
         if gossamer_types::is_mutating_method_name(method.name.as_str())
-            && let Some((root, sref)) = self.aggregate_static_root(receiver)
+            && matches!(receiver.kind, HirExprKind::Path { .. })
+            && matches!(self.tcx.kind_of(receiver.ty), TyKind::String)
+            && let Some(lent) = self.lend_static_place(receiver, span)
+        {
+            let name = format!("__lent_static_{}", receiver.id.0);
+            self.push_scope();
+            self.bind_local(&name, lent);
+            let root_ty = self.locals[lent.0 as usize].ty;
+            let rewritten = super::expr::replace_place_root(receiver, &name, Some(root_ty));
+            let result = self.lower_method_call(&rewritten, method, args, ty, span, owner);
+            self.pop_scope();
+            return result;
+        }
+        // A call that writes its receiver below a struct, tuple, or array
+        // `static mut` (`CATALOG.table.insert(k, v)`), or an array one itself
+        // (`BOARD.swap(0, 1)`), works on the static's value, which is then
+        // stored back into the cell.
+        if gossamer_types::is_mutating_method_name(method.name.as_str())
+            && let Some((root, sref)) = self.aggregate_static_root(receiver).or_else(|| {
+                self.by_value_static(receiver)
+                    .filter(|sref| matches!(self.tcx.kind_of(sref.ty), TyKind::Array { .. }))
+                    .map(|sref| (receiver, sref))
+            })
         {
             let held = self.lower_expr(root)?;
             let name = format!("__static_place_{}", receiver.id.0);
             self.push_scope();
             self.bind_local(&name, held);
-            let rewritten = super::expr::replace_place_root(receiver, &name);
+            let rewritten = super::expr::replace_place_root(receiver, &name, None);
             let result = self.lower_method_call(&rewritten, method, args, ty, span, owner);
             self.pop_scope();
             self.emit_mark_shared_if_rc(held, span);
@@ -363,20 +401,12 @@ impl<'a> Builder<'a> {
             }
             if matches!(
                 self.tcx.kind_of(receiver_ty),
-                TyKind::Vec(_) | TyKind::Slice(_)
+                TyKind::Vec(_) | TyKind::Slice(_) | TyKind::Array { .. }
             ) {
-                let helper = family.vec_source_symbol();
-                let source = self.lower_expr(receiver)?;
-                let dest = self.fresh(ty);
-                let next = self.new_block(span);
-                self.terminate(Terminator::Call {
-                    callee: Operand::Const(ConstValue::Str(helper.to_string())),
-                    args: vec![Operand::Copy(Place::local(source))],
-                    destination: Place::local(dest),
-                    target: Some(next),
-                });
-                self.set_current(next);
-                return Some(dest);
+                // A fixed array has no header an iterator could keep, so the
+                // iterator walks a `Vec` of its elements as they are now.
+                let source = self.lower_iter_vec_arg(receiver)?;
+                return Some(self.emit_vec_source(family, source, ty, span));
             }
         }
         // An iterator over elements wider than a slot, lowered as a value,
@@ -394,9 +424,11 @@ impl<'a> Builder<'a> {
             }
             if matches!(
                 self.tcx.kind_of(receiver_ty),
-                TyKind::Vec(_) | TyKind::Slice(_)
+                TyKind::Vec(_) | TyKind::Slice(_) | TyKind::Array { .. }
             ) {
-                let source = self.lower_expr(receiver)?;
+                // A fixed array has no header an iterator could keep, so the
+                // iterator walks a `Vec` of its elements as they are now.
+                let source = self.lower_iter_vec_arg(receiver)?;
                 return Some(self.canonical_wide_iterator(source, ty, span));
             }
         }
@@ -914,7 +946,23 @@ impl<'a> Builder<'a> {
                     TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
                 )
             });
-        let receiver_local = if let Some(declared_ref_ty) = user_receiver_ref_ty {
+        let writes_receiver = user_receiver_ref_ty.is_some_and(|declared| {
+            matches!(
+                self.tcx.kind_of(declared),
+                TyKind::Ref {
+                    mutability: gossamer_types::Mutbl::Mut,
+                    ..
+                }
+            )
+        });
+        let lent_static = if writes_receiver {
+            self.lend_static_place(receiver, span)
+        } else {
+            None
+        };
+        let receiver_local = if let Some(lent) = lent_static {
+            lent
+        } else if let Some(declared_ref_ty) = user_receiver_ref_ty {
             // A chained by-value method result is not a source-level place,
             // but it is materialised in a MIR local and can be borrowed for
             // the next `&self` / `&mut self` call. Requiring
@@ -1163,25 +1211,46 @@ impl<'a> Builder<'a> {
     /// slot, and the runtime's own class tag asserts the same agreement from
     /// the other side.
     pub(crate) fn lazy_iter_elem_family(&self, elem: Ty) -> Option<LazyElemFamily> {
-        match self.tcx.kind_of(elem) {
-            TyKind::Int(gossamer_types::IntTy::I64) => Some(LazyElemFamily::Word),
-            // A `char` occupies a word slot like an `i64`, so the same
-            // element family reads it. A narrower integer is packed at its
-            // own width and is not one.
-            TyKind::Char => Some(LazyElemFamily::Word),
-            TyKind::String => Some(LazyElemFamily::Ptr),
-            TyKind::Float(gossamer_types::FloatTy::F64) => Some(LazyElemFamily::Float),
-            TyKind::Tuple(_) if crate::lower::helpers::lazy_iter_is_pair_state(self.tcx, elem) => {
-                Some(LazyElemFamily::PairWord)
-            }
-            _ => None,
+        use crate::lower::helpers::HandleContainer;
+        use gossamer_abi::lazy_class;
+        if self.lazy_elem_is_addressed(elem) {
+            return crate::lower::helpers::lazy_iter_is_pair_state(self.tcx, elem)
+                .then_some(LazyElemFamily::PairWord);
         }
+        match self.tcx.kind_of(elem) {
+            TyKind::Int(_) | TyKind::Bool | TyKind::Char => return Some(LazyElemFamily::Word),
+            TyKind::String => return Some(LazyElemFamily::Ptr),
+            TyKind::Float(_) => return Some(LazyElemFamily::Float),
+            TyKind::Vec(_) | TyKind::Slice(_) => {
+                return Some(LazyElemFamily::Held(lazy_class::VEC));
+            }
+            TyKind::HashMap { .. } => return Some(LazyElemFamily::Held(lazy_class::MAP)),
+            TyKind::JsonValue => return Some(LazyElemFamily::Held(lazy_class::JSON)),
+            _ => {}
+        }
+        if let Some(container) = crate::lower::helpers::handle_container(self.tcx, elem) {
+            return Some(LazyElemFamily::Held(match container {
+                HandleContainer::Set => lazy_class::SET,
+                HandleContainer::Deque => lazy_class::DEQUE,
+                HandleContainer::Heap => lazy_class::HEAP,
+            }));
+        }
+        if self.tcx.is_weak_ty(elem) {
+            return Some(LazyElemFamily::Held(lazy_class::WEAK));
+        }
+        if self.tcx.is_counted_node(elem) {
+            return Some(LazyElemFamily::Held(lazy_class::NODE));
+        }
+        self.tcx
+            .fieldless_enum_bytes(elem)
+            .map(|_| LazyElemFamily::Word)
     }
 
     /// Whether a lazy stream carries `elem` as the address of its storage: a
-    /// tuple, a struct, or an array.
+    /// tuple, a struct, an array, or a 128-bit integer.
     pub(crate) fn lazy_elem_is_addressed(&self, elem: Ty) -> bool {
         match self.tcx.kind_of(elem) {
+            _ if self.tcx.is_wide_int(elem) || self.tcx.is_inline_enum_ty(elem) => true,
             TyKind::Tuple(_) | TyKind::Array { .. } => true,
             // An `Option` / `Result` is a discriminant and a payload word.
             TyKind::Adt { def, .. } if def.local == u32::MAX || def.local == u32::MAX - 1 => true,

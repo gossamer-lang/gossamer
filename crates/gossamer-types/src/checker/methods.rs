@@ -618,6 +618,9 @@ impl TypeChecker<'_> {
         self.note_method_instance(receiver, method, args, span);
         self.check_by_value_argument_aliases(args);
         self.note_method_order(method, receiver, args, span);
+        if args.is_empty() {
+            self.note_iterator_order(method, receiver, ty, span);
+        }
         ty
     }
 

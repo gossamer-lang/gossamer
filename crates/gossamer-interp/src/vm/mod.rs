@@ -1487,7 +1487,6 @@ pub(crate) fn overwrite_range(
 ) -> RuntimeResult<()> {
     for offset in lo..hi {
         let elem = index_get(src, &Value::Int((offset - lo) as i64))?;
-        crate::stdlib_builtins::iter::note_vec_element_replacement(base, offset as i64, &elem);
         run::index_set_value(base, offset as i64, elem)?;
     }
     Ok(())

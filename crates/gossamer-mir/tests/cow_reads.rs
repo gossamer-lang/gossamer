@@ -11,7 +11,8 @@ mod common;
 use gossamer_hir::{lift_closures, lower_source_file};
 use gossamer_lex::SourceMap;
 use gossamer_mir::{
-    Body, Local, Operand, Rvalue, StatementKind, collect_program_effects, lower_program, optimise,
+    Body, ConstValue, Local, Operand, Rvalue, StatementKind, Terminator, collect_program_effects,
+    inline_general, inline_small_callees, inline_trivial_wrappers, lower_program, optimise,
     optimise_debug,
 };
 use gossamer_parse::autoderive::parse_with_autoderive;
@@ -281,4 +282,113 @@ fn writing_a_vector_field_of_a_copied_element_still_unshares() {
          }\n",
     );
     assert!(unshares(body(&bodies, "tag")) > 0);
+}
+
+/// Unshares of the vector the first parameter holds.
+fn unshares_of_first_parameter(body: &Body) -> usize {
+    body.blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter(|stmt| {
+            matches!(
+                &stmt.kind,
+                StatementKind::Assign { rvalue: Rvalue::CallIntrinsic { name, args }, .. }
+                    if *name == "gos_rt_vec_unshare"
+                        && matches!(args.first(), Some(Operand::Copy(p))
+                            if p.projection.is_empty() && p.local == Local(1))
+            )
+        })
+        .count()
+}
+
+#[test]
+fn building_rows_from_the_lists_of_other_rows_leaves_those_shared() {
+    let bodies = lower(
+        "struct Item { id: i64, tags: Vec<String> }\n\
+         fn looped(items: Vec<Item>) -> Vec<Item> {\n\
+         let mut out: Vec<Item> = #[]\n\
+         for it in items { out.push(Item { id: it.id, tags: it.tags }) }\n\
+         out\n\
+         }\n\
+         fn mapped(items: Vec<Item>, n: i64) -> Vec<Item> {\n\
+         items.iter().take(n).map(|it| Item { id: it.id, tags: it.tags }).collect()\n\
+         }\n",
+    );
+    assert_eq!(unshares_of_first_parameter(body(&bodies, "looped")), 0);
+    assert_eq!(unshares_of_first_parameter(body(&bodies, "mapped")), 0);
+}
+
+#[test]
+fn a_mapped_struct_literal_takes_one_copy_of_each_list() {
+    let bodies = lower(
+        "struct Item { id: i64, tags: Vec<String> }\n\
+         fn mapped(items: Vec<Item>) -> Vec<Item> {\n\
+         items.iter().map(|it| { let id = it.id + 1\n Item { id, tags: it.tags } }).collect()\n\
+         }\n",
+    );
+    let copies = body(&bodies, "mapped")
+        .blocks
+        .iter()
+        .filter(|block| {
+            matches!(&block.terminator, Terminator::Call { callee: Operand::Const(ConstValue::Str(name)), .. }
+                if name.starts_with("gos_rt_vec_clone") || name == "gos_rt_vec_own_field")
+        })
+        .count();
+    assert_eq!(copies, 1);
+}
+
+#[test]
+fn keeping_a_list_read_out_of_a_row_still_unshares() {
+    let bodies = lower(
+        "struct Item { id: i64, tags: Vec<String> }\n\
+         fn fill(mut items: Vec<Item>) -> i64 {\n\
+         items[0].tags.push(\"x\")\n\
+         items.len()\n\
+         }\n",
+    );
+    assert!(unshares_of_first_parameter(body(&bodies, "fill")) > 0);
+}
+
+#[test]
+fn encoding_rows_that_hold_lists_leaves_the_outer_list_shared() {
+    let (mut bodies, tcx) = common::lower(
+        r#"
+use std::encoding::json
+
+struct Row {
+    id: i64
+    tags: Vec<String>
+}
+
+struct Page {
+    rows: Vec<Row>
+}
+
+fn text(page: Page) -> String {
+    json::encode(page).unwrap_or("")
+}
+
+fn main() {
+    let page = Page { rows: #[Row { id: 1, tags: #["a", "b"] }] }
+    println(text(page))
+}
+"#,
+    );
+    // The element's own walk is written into the outer one, as a native build
+    // writes it, so the steps are handed places inside the list's elements.
+    inline_trivial_wrappers(&mut bodies);
+    inline_small_callees(&mut bodies, &tcx);
+    inline_general(&mut bodies, &tcx);
+    for body in &mut bodies {
+        optimise(body, &tcx);
+    }
+    let walks: Vec<&Body> = bodies
+        .iter()
+        .filter(|body| body.name.starts_with("__gos_serde_"))
+        .collect();
+    let names: Vec<&str> = bodies.iter().map(|body| body.name.as_str()).collect();
+    assert!(!walks.is_empty(), "no encoder among {names:?}");
+    for walk in walks {
+        assert_eq!(unshares(walk), 0, "{} only reads its value", walk.name);
+    }
 }

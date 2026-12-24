@@ -1,0 +1,48 @@
+use std::encoding::json
+
+struct Rating { score: i64, count: i64 }
+struct Item {
+    id: i64
+    name: String
+    price: f64
+    ratio: f32
+    small: u8
+    big: u64
+    active: bool
+    letter: char
+    tags: Vec<String>
+    rating: Rating
+    note: Option<String>
+    nums: Vec<i64>
+}
+struct Tiny { on: bool }
+struct Only { tags: Vec<String> }
+struct Wide { a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, j: i64, k: i64, l: i64, m: i64, n: String }
+struct LongKey {
+    #[rename("kéy_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_end")]
+    v: i64
+    w: i64
+}
+
+fn item(n: i64) -> Item {
+    Item {
+        id: 0 - n, name: f"a\"b<{n}>é\u{2028}", price: n as f64 * 1.5, ratio: 0.1, small: 255
+        big: u64::MAX, active: n % 2 != 0, letter: 'x', tags: #["one", "", "a longer tag that \\ escapes\n", "é"]
+        rating: Rating { score: i64::MIN, count: i64::MAX }, note: if n > 1 { Some("n") } else { None }, nums: #[1, 23, 456, 7890, 12345]
+    }
+}
+
+fn main() {
+    println(json::encode(#[item(1), item(2)]).unwrap())
+    println(json::encode(Tiny { on: true }).unwrap())
+    println(json::encode(Only { tags: #[] }).unwrap())
+    println(json::encode(Wide { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10, k: 11, l: 12, m: 13, n: "end" }).unwrap())
+    println(json::encode(LongKey { v: 7, w: 8 }).unwrap())
+    println(json::encode(#["a", "b"]).unwrap())
+    println(json::encode((1, "t", 2.0)).unwrap())
+    let long = "0123456789".repeat(9000)
+    let text = json::encode(Only { tags: #[long, "x", long] }).unwrap()
+    println(f"{text.len()} {json::decode::<Only>(text).unwrap().tags.len()}")
+    println(f"{json::encode(#[1.5, f64::NAN]).is_err()} {json::encode((f64::INFINITY, 1)).is_err()}")
+    println(json::encode_pretty(item(3)).unwrap())
+}

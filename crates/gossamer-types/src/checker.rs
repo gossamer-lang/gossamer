@@ -1366,6 +1366,9 @@ struct TypeChecker<'a> {
     /// Types an ordering operation needs ordered, with what needs it, checked
     /// once inference settles.
     deferred_orders: Vec<(Ty, String, Span)>,
+    /// The types whose `min` and `max` are the ones every iterator is given,
+    /// keyed by type and method: such a call orders the iterator's items.
+    iterator_order_methods: std::collections::HashSet<(String, String)>,
     /// The ordered container types already in [`Self::deferred_orders`].
     noted_ordered_containers: HashSet<Ty>,
     /// Every method name a trait declares, defaults included, in declaration
@@ -1648,6 +1651,7 @@ impl<'a> TypeChecker<'a> {
             type_decl_spans: HashMap::new(),
             derived_order_defs: Vec::new(),
             deferred_orders: Vec::new(),
+            iterator_order_methods: std::collections::HashSet::new(),
             noted_ordered_containers: HashSet::new(),
             trait_declared_methods: HashMap::new(),
             claimed_trait_impls: HashMap::new(),
@@ -1966,6 +1970,13 @@ impl<'a> TypeChecker<'a> {
             TyKind::Adt { def, substs } => (*def, substs.clone()),
             _ => return None,
         };
+        // Two modules may each declare a type of one name, so the impl is found
+        // by the type's identity where its arguments are all types.
+        if substs.as_slice().len() == substs.types().len()
+            && let Some(supplied) = self.tcx.impl_assoc_type(assoc, resolved)
+        {
+            return Some(supplied);
+        }
         let name = self.tcx.def_name(def)?.to_string();
         let written = self.assoc.assoc_type_for_self(&name, assoc).cloned()?;
         let params = self
@@ -2933,7 +2944,13 @@ impl<'a> TypeChecker<'a> {
             Some(
                 TyKind::Vec(inner)
                 | TyKind::Slice(inner)
+                | TyKind::Iterator(inner)
+                | TyKind::Range(inner)
+                | TyKind::Sender(inner)
+                | TyKind::Receiver(inner)
+                | TyKind::JoinHandle(inner)
                 | TyKind::Array { elem: inner, .. }
+                | TyKind::Simd { elem: inner, .. }
                 | TyKind::Ref { inner, .. },
             ) => self.ty_mentions_generic_param_at(*inner, depth + 1, seen),
             Some(TyKind::Tuple(parts)) => {
@@ -2957,6 +2974,11 @@ impl<'a> TypeChecker<'a> {
                 }
                 false
             }
+            Some(TyKind::FnPtr(sig) | TyKind::FnTrait(sig)) => sig
+                .inputs
+                .iter()
+                .chain(std::iter::once(&sig.output))
+                .any(|part| self.ty_mentions_generic_param_at(*part, depth + 1, seen)),
             _ => false,
         }
     }
@@ -3013,7 +3035,24 @@ impl<'a> TypeChecker<'a> {
         match (self.tcx.kind_of(param_ty), self.tcx.kind_of(arg_ty)) {
             (TyKind::Ref { inner: p, .. }, TyKind::Ref { inner: a, .. })
             | (TyKind::Vec(p), TyKind::Vec(a))
-            | (TyKind::Slice(p), TyKind::Slice(a)) => self.infer_const_args(*p, *a, out),
+            | (TyKind::Slice(p), TyKind::Slice(a))
+            | (TyKind::Iterator(p), TyKind::Iterator(a))
+            | (TyKind::Sender(p), TyKind::Sender(a))
+            | (TyKind::Receiver(p), TyKind::Receiver(a))
+            | (TyKind::JoinHandle(p), TyKind::JoinHandle(a)) => {
+                self.infer_const_args(*p, *a, out);
+            }
+            (
+                TyKind::HashMap {
+                    key: pk, value: pv, ..
+                },
+                TyKind::HashMap {
+                    key: ak, value: av, ..
+                },
+            ) => {
+                self.infer_const_args(*pk, *ak, out);
+                self.infer_const_args(*pv, *av, out);
+            }
             (TyKind::Ref { inner: p, .. }, _) => self.infer_const_args(*p, arg_ty, out),
             (TyKind::Array { elem: pe, len: pl }, TyKind::Array { elem: ae, len: al })
             | (
@@ -3111,6 +3150,35 @@ impl<'a> TypeChecker<'a> {
             TyKind::Slice(elem) => {
                 let elem = self.forward_const_params(elem, forwarded);
                 self.tcx.intern(TyKind::Slice(elem))
+            }
+            TyKind::Iterator(elem) => {
+                let elem = self.forward_const_params(elem, forwarded);
+                self.tcx.intern(TyKind::Iterator(elem))
+            }
+            TyKind::Sender(elem) => {
+                let elem = self.forward_const_params(elem, forwarded);
+                self.tcx.intern(TyKind::Sender(elem))
+            }
+            TyKind::Receiver(elem) => {
+                let elem = self.forward_const_params(elem, forwarded);
+                self.tcx.intern(TyKind::Receiver(elem))
+            }
+            TyKind::JoinHandle(elem) => {
+                let elem = self.forward_const_params(elem, forwarded);
+                self.tcx.intern(TyKind::JoinHandle(elem))
+            }
+            TyKind::HashMap {
+                key,
+                value,
+                ordered,
+            } => {
+                let key = self.forward_const_params(key, forwarded);
+                let value = self.forward_const_params(value, forwarded);
+                self.tcx.intern(TyKind::HashMap {
+                    key,
+                    value,
+                    ordered,
+                })
             }
             TyKind::Tuple(elems) => {
                 let elems = elems
@@ -3255,6 +3323,22 @@ impl<'a> TypeChecker<'a> {
                         value: new_v,
                         ordered,
                     })
+                }
+            }
+            TyKind::Iterator(elem) => {
+                let new = self.subst_generics_in_ty(elem, substs, const_substs);
+                if new == elem {
+                    ty
+                } else {
+                    self.tcx.intern(TyKind::Iterator(new))
+                }
+            }
+            TyKind::Range(elem) => {
+                let new = self.subst_generics_in_ty(elem, substs, const_substs);
+                if new == elem {
+                    ty
+                } else {
+                    self.tcx.intern(TyKind::Range(new))
                 }
             }
             TyKind::Sender(inner) => {

@@ -126,7 +126,7 @@ impl fmt::Display for Value {
                 }
                 write_struct(
                     out,
-                    source_facing_nested_item_name(inner.name.as_str()),
+                    &source_facing_item_name(inner.name.as_str()),
                     &inner.fields.to_vec(),
                 )
             }
@@ -525,7 +525,7 @@ pub(super) fn repr_value(value: &Value) -> String {
             repr_binary_heap(value, inner.name.as_str())
         }
         Value::Struct(inner) => repr_struct(
-            source_facing_nested_item_name(inner.name.as_str()),
+            &source_facing_item_name(inner.name.as_str()),
             &inner.fields.to_vec(),
         ),
         Value::Map(map) => {
@@ -760,7 +760,7 @@ fn repr_struct(name: &str, fields: &[(&'static str, Value)]) -> String {
     )
 }
 
-fn source_facing_nested_item_name(name: &str) -> &str {
+fn source_facing_item_name(name: &str) -> std::borrow::Cow<'_, str> {
     // A user type's identity carries the modules containing it, so two
     // modules may declare the same name; a rendered value shows the name as
     // declared. A stdlib type whose own name is a path (`errors::Error`,
@@ -771,17 +771,7 @@ fn source_facing_nested_item_name(name: &str) -> &str {
         Some(_) => name.rsplit("::").next().unwrap_or(name),
         None => name,
     };
-    let Some(rest) = name.strip_prefix("__gos_nested_") else {
-        return name;
-    };
-    let Some((def, source_name)) = rest.split_once('_') else {
-        return name;
-    };
-    if def.bytes().all(|byte| byte.is_ascii_digit()) && !source_name.is_empty() {
-        source_name
-    } else {
-        name
-    }
+    gossamer_abi::program_symbol::source_spelling(name)
 }
 
 /// The colon-joined cause chain an `errors::Error` renders as ("outer: mid:

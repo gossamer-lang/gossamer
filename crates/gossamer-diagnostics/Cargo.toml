@@ -12,6 +12,7 @@ description = "Structured diagnostics for the Gossamer compiler - codes, labels,
 workspace = true
 
 [dependencies]
+gossamer-abi = { workspace = true }
 gossamer-lex = { workspace = true }
 serde = { workspace = true }
 
