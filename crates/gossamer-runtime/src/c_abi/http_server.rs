@@ -607,6 +607,14 @@ struct InFlightRequest<'a> {
     state: Option<&'a std::sync::atomic::AtomicU8>,
 }
 
+impl InFlightRequest<'_> {
+    /// Leaves the request in flight, for [`TrackedConn::end_request`] to end
+    /// once its response is written.
+    fn stay(mut self) {
+        self.state = None;
+    }
+}
+
 impl Drop for InFlightRequest<'_> {
     fn drop(&mut self) {
         if let Some(state) = self.state {
@@ -766,7 +774,8 @@ fn serve_tls_connection(
         return Served::Ended;
     };
     // The TLS handshake has the same time limit as a request head.
-    transport.set_read_deadline(ReadPhase::Header.deadline(&site.limits));
+    transport
+        .set_read_deadline(ReadPhase::Header.deadline(&site.limits, crate::platform::coarse_now));
     let Some(tls) = TlsServerConn::accept(session, transport) else {
         return Served::Ended;
     };
@@ -785,6 +794,9 @@ struct HttpConnection<C> {
     clock: ReadClock,
     /// Whether it has answered a request, which makes its next wait idle time.
     answered_one: bool,
+    /// Finished responses its socket had no room for when they were written
+    /// with other connections'.
+    unsent: Vec<u8>,
 }
 
 impl<C> HttpConnection<C>
@@ -800,6 +812,7 @@ where
             site,
             clock: ReadClock::default(),
             answered_one: false,
+            unsent: Vec::new(),
         })
         .serve(kit)
     }
@@ -810,6 +823,26 @@ where
     C: HttpIo + crate::ws_upgrade::Stream + 'static,
 {
     fn serve(mut self: Box<Self>, kit: &mut ServerKit) -> Served {
+        // Responses are left for a write with others' only where the socket
+        // itself can be written to.
+        #[cfg(any(unix, windows))]
+        let socket = self.conn.peer_socket();
+        #[cfg(not(any(unix, windows)))]
+        let socket: Option<RawPeerSocket> = None;
+        let hold = kit.hold && socket.is_some();
+        if !self.unsent.is_empty() {
+            cold_path();
+            let unsent = std::mem::take(&mut self.unsent);
+            if HttpIo::write_all(&mut self.conn, &unsent).is_err()
+                || !self.wrote_held(crate::platform::coarse_now())
+            {
+                return Served::Ended;
+            }
+        }
+        if let Some(input) = kit.input.take() {
+            let spare = kit.scratch().accum.adopt(input);
+            super::http_conns::keep_spare(spare);
+        }
         let next = {
             let this = &mut *self;
             let site = &*this.site;
@@ -833,12 +866,17 @@ where
                     &mut this.clock,
                     &mut this.answered_one,
                     kit.scratch(),
+                    hold,
                 )
             }
         };
         match next {
             None => Served::Ended,
             Some(ConnNext::Rest) => Served::Rest(self),
+            Some(ConnNext::RestHeld) => match socket {
+                Some(socket) => Served::Held { conn: self, socket },
+                None => Served::Ended,
+            },
             Some(ConnNext::Move(to)) => Served::Move { to, conn: self },
             Some(ConnNext::Takeover(takeover)) => Served::Upgraded(Box::new(move || {
                 cold_path();
@@ -859,6 +897,32 @@ where
         Option<crate::platform::Instant>,
     )> {
         self.conn.resting_place()
+    }
+
+    fn read_ahead_socket(&mut self) -> Option<RawPeerSocket> {
+        // What is unsent goes first, on a goroutine that can wait to write it.
+        if self.unsent.is_empty() {
+            self.conn.read_ahead_socket()
+        } else {
+            None
+        }
+    }
+
+    fn was_read_ahead(&mut self, read: usize, room: usize) {
+        self.conn.was_read_ahead(read, room);
+    }
+
+    fn keep_unsent(&mut self, responses: &[u8]) {
+        self.unsent.extend_from_slice(responses);
+    }
+
+    fn wrote_held(&mut self, now: crate::platform::Instant) -> bool {
+        self.clock
+            .enter_at(&mut self.conn, ReadPhase::Idle, &self.site.limits, || now);
+        if let Some(tracked) = self.conn.tracked() {
+            tracked.end_request();
+        }
+        !self.site.gate.as_ref().is_some_and(RequestGate::closing)
     }
 }
 
@@ -1268,6 +1332,15 @@ trait HttpIo {
     fn tracked(&self) -> Option<&TrackedConn> {
         None
     }
+    /// The socket the connection's next bytes can be read from for it,
+    /// without waiting, by whoever serves it next. `None` where the bytes on
+    /// the wire are not the connection's own, or a read must be its own.
+    fn read_ahead_socket(&self) -> Option<RawPeerSocket> {
+        None
+    }
+    /// Hears that `read` bytes were read from that socket, where `room` could
+    /// have been.
+    fn was_read_ahead(&mut self, _read: usize, _room: usize) {}
 }
 
 /// `None` for a read that found nothing and did not wait.
@@ -1521,6 +1594,19 @@ impl HttpIo for GoroutineTcpConn {
     fn tracked(&self) -> Option<&TrackedConn> {
         self.tracked.as_ref()
     }
+    // Windows reports a socket ready again only after a read through the
+    // registered stream found nothing, so the connection reads for itself
+    // there.
+    #[cfg(unix)]
+    fn read_ahead_socket(&self) -> Option<RawPeerSocket> {
+        self.registration
+            .as_ref()
+            .map(|_| raw_peer_socket(&self.stream))
+    }
+    #[cfg(unix)]
+    fn was_read_ahead(&mut self, read: usize, room: usize) {
+        self.drained = read < room;
+    }
 }
 
 #[cfg(test)]
@@ -1542,6 +1628,9 @@ impl HttpIo for HttpConn {
 struct Output<'a> {
     responses: super::http_responses::Responses,
     in_flight: Option<InFlightRequest<'a>>,
+    /// Whether a finished response may stay unwritten while its connection
+    /// has nothing more to answer.
+    hold: bool,
 }
 
 impl<'a> Output<'a> {
@@ -1571,12 +1660,12 @@ impl<'a> Output<'a> {
         response: &[u8],
         more: bool,
     ) -> std::io::Result<()> {
-        if !more && self.responses.is_empty() {
+        let held = self.hold && response.len() <= super::http_conns::HELD_RESPONSE_BYTES;
+        if !more && !held && self.responses.is_empty() {
             conn.write_all(response)?;
         } else {
-            cold_path();
             self.responses.push(response);
-            if more && !self.responses.is_full() {
+            if (more || held) && !self.responses.is_full() {
                 return Ok(());
             }
             self.flush(conn)?;
@@ -1613,13 +1702,19 @@ enum ReadPhase {
 impl ReadPhase {
     /// The deadline for a phase starting now. It covers the whole phase, so sending
     /// one byte at a time does not extend it.
-    fn deadline(self, limits: &ServerLimits) -> Option<crate::platform::Instant> {
+    fn deadline(
+        self,
+        limits: &ServerLimits,
+        now: impl FnOnce() -> crate::platform::Instant,
+    ) -> Option<crate::platform::Instant> {
         let ms = match self {
             Self::Idle => limits.idle_timeout_ms,
             Self::Header => limits.read_header_timeout_ms,
             Self::Body => limits.read_body_timeout_ms,
         };
-        (ms != 0).then(|| crate::platform::coarse_deadline(std::time::Duration::from_millis(ms)))
+        (ms != 0).then(|| {
+            crate::platform::coarse_deadline_from(now(), std::time::Duration::from_millis(ms))
+        })
     }
 }
 
@@ -1631,9 +1726,20 @@ struct ReadClock {
 
 impl ReadClock {
     fn enter<C: HttpIo>(&mut self, conn: &mut C, phase: ReadPhase, limits: &ServerLimits) {
+        self.enter_at(conn, phase, limits, crate::platform::coarse_now);
+    }
+
+    /// Like [`ReadClock::enter`], with the coarse time to count from.
+    fn enter_at<C: HttpIo>(
+        &mut self,
+        conn: &mut C,
+        phase: ReadPhase,
+        limits: &ServerLimits,
+        now: impl FnOnce() -> crate::platform::Instant,
+    ) {
         if self.phase != Some(phase) {
             self.phase = Some(phase);
-            conn.set_read_deadline(phase.deadline(limits));
+            conn.set_read_deadline(phase.deadline(limits, now));
         }
     }
 }
@@ -1666,6 +1772,13 @@ impl ReadBuf {
             self.start = 0;
         }
         &mut self.buf
+    }
+
+    /// Takes `bytes` as the unread ones, and answers the buffer it had. It
+    /// holds no unread bytes of its own when called.
+    fn adopt(&mut self, bytes: Vec<u8>) -> Vec<u8> {
+        self.start = 0;
+        std::mem::replace(&mut self.buf, bytes)
     }
 
     /// Drops every byte, and a buffer too large to keep.
@@ -1704,6 +1817,15 @@ enum ReadMore {
 /// is written.
 #[inline]
 fn read_more<C: HttpIo>(conn: &mut C, output: &mut Output<'_>, accum: &mut ReadBuf) -> ReadMore {
+    if output.hold && accum.is_empty() {
+        // What is held is written with the responses of the connections
+        // served next, unless this one has more to answer first.
+        return match conn.read_if_ready(accum.for_read()) {
+            Ok(None) => ReadMore::Rest,
+            Ok(Some(n)) if n > 0 => ReadMore::Read,
+            Ok(Some(_)) | Err(_) => ReadMore::Ended,
+        };
+    }
     if output.flush(conn).is_err() {
         return ReadMore::Ended;
     }
@@ -1742,6 +1864,7 @@ unsafe fn handle_http_conn<C: HttpIo>(conn: &mut C, env_addr: usize, fn_addr: us
             &mut ReadClock::default(),
             &mut false,
             &mut ConnScratch::new(),
+            false,
         )
     });
 }
@@ -1783,6 +1906,9 @@ enum ConnNext {
     Takeover(ConnTakeover),
     /// It waits for its next request with nothing read or unwritten.
     Rest,
+    /// It waits for its next request once its responses, held with those of
+    /// other connections, are written.
+    RestHeld,
     /// It waits for its next request with nothing read or unwritten, and
     /// should wait on this worker, which is asleep while this one has more
     /// connections than it can serve.
@@ -1803,17 +1929,37 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
     clock: &mut ReadClock,
     answered_one: &mut bool,
     scratch: &mut ConnScratch,
+    hold: bool,
 ) -> Option<ConnNext> {
     let mut output = Output {
         responses: scratch.responses.take().unwrap_or_default(),
         in_flight: None,
+        hold,
     };
-    let next =
+    let mut next =
         // SAFETY: this function's contract is the one the callee states.
         unsafe { answer_http_requests(conn, serving, &mut output, clock, answered_one, scratch) };
     // However the connection goes on, its finished responses go out first, and
-    // the next connection finds none of its bytes.
-    let written = output.flush(conn);
+    // the next connection finds none of its bytes. A connection that rests
+    // leaves them to be written with those of the connections served next.
+    let written = if hold
+        && matches!(next, Some(ConnNext::Rest))
+        && !output.responses.is_empty()
+        && super::http_conns::hold_responses(&output.responses)
+    {
+        // The request stays in flight until its response is written
+        // (`Connection::wrote_held`).
+        if let Some(in_flight) = output.in_flight.take() {
+            in_flight.stay();
+        }
+        next = Some(ConnNext::RestHeld);
+        Ok(())
+    } else {
+        if hold && matches!(next, Some(ConnNext::Rest)) {
+            clock.enter(conn, ReadPhase::Idle, serving.limits);
+        }
+        output.flush(conn)
+    };
     scratch.accum.reset();
     scratch.response_buf.clear();
     release_idle_buffer(&mut scratch.response_buf);
@@ -1902,7 +2048,10 @@ fn read_request<C: HttpIo>(
                     } else {
                         ReadPhase::Header
                     };
-                    clock.enter(conn, phase, limits);
+                    // A held response starts the idle time once it is written.
+                    if !(output.hold && phase == ReadPhase::Idle) {
+                        clock.enter(conn, phase, limits);
+                    }
                     match read_more(conn, output, &mut scratch.accum) {
                         ReadMore::Read => continue,
                         ReadMore::Rest => return NextRequest::Rest,
@@ -5590,6 +5739,167 @@ mod tests {
         server.stop();
     }
 
+    /// Answers a request with its own target, or with the length of its body
+    /// when it has one.
+    unsafe extern "C-unwind" fn target_or_length_handler(
+        _env: *mut u8,
+        req: *mut GosHttpRequest,
+    ) -> i128 {
+        // SAFETY: the server passes a live request.
+        let req = unsafe { &*req };
+        let text = if req.body.is_empty() {
+            req.url.clone()
+        } else {
+            req.body.len().to_string()
+        };
+        let response =
+            // SAFETY: the argument is a live string made for the call.
+            unsafe { gos_rt_http_response_text_new(200, crate::c_abi::string::test_gos_str(&text)) };
+        super::super::result::pack_result(0, response as i64)
+    }
+
+    /// Reads one response and answers its body, or `None` when the connection
+    /// ended or went quiet first.
+    fn body_of(mut client: &TcpStream) -> Option<String> {
+        use std::io::Read;
+        let mut got = Vec::new();
+        let mut byte = [0u8; 1];
+        while !got.ends_with(b"\r\n\r\n") {
+            match client.read(&mut byte) {
+                Ok(1) => got.push(byte[0]),
+                _ => return None,
+            }
+        }
+        let head = String::from_utf8(got).ok()?;
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))?
+            .parse()
+            .ok()?;
+        let mut body = vec![0u8; length];
+        client.read_exact(&mut body).ok()?;
+        String::from_utf8(body).ok()
+    }
+
+    /// Connects `count` clients to a server that answers with
+    /// [`target_or_length_handler`], each once the one before has been
+    /// answered.
+    fn echoed_clients(server: &TestServer, count: usize) -> Vec<TcpStream> {
+        (0..count)
+            .map(|_| {
+                let client = server.client();
+                send(&client, "/");
+                assert_eq!(body_of(&client).as_deref(), Some("/"));
+                client
+            })
+            .collect()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
+    fn connections_ready_together_each_get_their_own_answers_in_order() {
+        use std::io::Write;
+        let server = TestServer::start(target_or_length_handler, 0, ServerLimits::default());
+        // More than one connection is ready on every worker at once.
+        let clients = echoed_clients(&server, 300);
+        for round in 0..3 {
+            for (index, mut client) in clients.iter().enumerate() {
+                let request = format!(
+                    "GET /first/{round}/{index} HTTP/1.1\r\nHost: x\r\n\r\n\
+                     GET /second/{round}/{index} HTTP/1.1\r\nHost: x\r\n\r\n"
+                );
+                client.write_all(request.as_bytes()).expect("send");
+            }
+            for (index, client) in clients.iter().enumerate() {
+                assert_eq!(body_of(client), Some(format!("/first/{round}/{index}")));
+                assert_eq!(body_of(client), Some(format!("/second/{round}/{index}")));
+            }
+        }
+        drop(clients);
+        server.stop();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
+    fn requests_longer_than_one_read_are_answered_among_others() {
+        use std::io::Write;
+        let server = TestServer::start(target_or_length_handler, 0, ServerLimits::default());
+        let clients = echoed_clients(&server, 120);
+        let long = "x".repeat(9000);
+        for (index, mut client) in clients.iter().enumerate() {
+            let request = if index % 3 == 0 {
+                format!("POST /long HTTP/1.1\r\nHost: x\r\nContent-Length: 9000\r\n\r\n{long}")
+            } else {
+                format!("GET /short/{index} HTTP/1.1\r\nHost: x\r\n\r\n")
+            };
+            client.write_all(request.as_bytes()).expect("send");
+        }
+        for (index, client) in clients.iter().enumerate() {
+            let expected = if index % 3 == 0 {
+                "9000".to_string()
+            } else {
+                format!("/short/{index}")
+            };
+            assert_eq!(body_of(client), Some(expected));
+        }
+        drop(clients);
+        server.stop();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
+    fn a_finished_response_does_not_wait_for_a_handler_that_waits() {
+        use std::sync::atomic::AtomicBool;
+        unsafe extern "C-unwind" fn wait_if_asked(env: *mut u8, req: *mut GosHttpRequest) -> i128 {
+            // SAFETY: the test passes a live flag as the environment, and the
+            // server a live request.
+            let (released, req) = unsafe { (&*env.cast::<AtomicBool>(), &*req) };
+            match req.url_path_only() {
+                "/release" => released.store(true, Ordering::Release),
+                "/wait" => {
+                    while !released.load(Ordering::Acquire) {
+                        let soon =
+                            crate::platform::Instant::now() + std::time::Duration::from_millis(1);
+                        assert!(crate::netpoll::sleep_until(soon));
+                    }
+                }
+                _ => {}
+            }
+            ok_result()
+        }
+        let released = AtomicBool::new(false);
+        let server = TestServer::start(
+            wait_if_asked,
+            (&raw const released).expose_provenance(),
+            ServerLimits::default(),
+        );
+        // More than one connection is ready on every worker at once, so the
+        // handlers that wait run among ones that do not.
+        let clients = server.answered_clients(300);
+        let waits = |index: usize| index % 4 == 3;
+        for (index, client) in clients.iter().enumerate() {
+            send(client, if waits(index) { "/wait" } else { "/now" });
+        }
+        for (index, client) in clients.iter().enumerate() {
+            if !waits(index) {
+                assert!(answered(client), "connection {index} is answered meanwhile");
+            }
+        }
+        let releaser = server.client();
+        send(&releaser, "/release");
+        assert!(answered(&releaser));
+        for (index, client) in clients.iter().enumerate() {
+            if waits(index) {
+                assert!(
+                    answered(client),
+                    "connection {index} is answered once released"
+                );
+            }
+        }
+        drop((clients, releaser));
+        server.stop();
+    }
+
     #[test]
     #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
     fn a_connection_between_requests_is_closed_at_its_idle_limit() {
@@ -5602,6 +5912,30 @@ mod tests {
         send(&client, "/");
         assert!(answered(&client));
         assert!(closed(&client));
+        server.stop();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
+    fn connections_answered_together_are_closed_at_their_idle_limit() {
+        let limits = ServerLimits {
+            idle_timeout_ms: 400,
+            ..ServerLimits::default()
+        };
+        let server = TestServer::start(plain_ok_handler, 0, limits);
+        // The idle limit counts from a connection's first answer, so none
+        // passes while they connect.
+        let clients: Vec<_> = (0..100).map(|_| server.client()).collect();
+        let began = std::time::Instant::now();
+        for client in &clients {
+            send(client, "/");
+        }
+        assert!(clients.iter().all(answered));
+        assert!(clients.iter().all(closed));
+        assert!(
+            began.elapsed() >= std::time::Duration::from_millis(400),
+            "no connection closes before its idle limit"
+        );
         server.stop();
     }
 

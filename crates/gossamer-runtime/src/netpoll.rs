@@ -730,8 +730,13 @@ impl RestingPlace {
     }
 
     /// Leaves `open` here until its socket can be read from or `deadline`
-    /// passes, which both put it on the desk.
-    pub(crate) fn rest(self, open: Open, deadline: Option<Instant>) -> Result<(), Awake> {
+    /// passes, which both put it on the desk. `now` is a recent coarse time.
+    pub(crate) fn rest(
+        self,
+        open: Open,
+        deadline: Option<Instant>,
+        now: Instant,
+    ) -> Result<(), Awake> {
         let desc = &self.desc;
         if desc
             .read
@@ -740,7 +745,7 @@ impl RestingPlace {
         {
             return Err(Awake::Ready(open));
         }
-        if deadline.is_some_and(crate::platform::is_past) {
+        if deadline.is_some_and(|at| crate::platform::is_past_at(at, now)) {
             return Err(Awake::TimedOut(open));
         }
         // In place before the word says so: the pass that reads the word

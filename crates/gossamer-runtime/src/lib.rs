@@ -548,6 +548,8 @@ pub fn collect_process_allocator(force: bool) {
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod accept;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod batch_send;
 pub mod builtins;
 pub mod c_abi;
 pub mod canonical_path;

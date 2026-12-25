@@ -3176,7 +3176,10 @@ The scheduler is an M:N work-stealing scheduler:
 
 The network poller (epoll on Linux, kqueue on macOS/BSD, IOCP on
 Windows) parks goroutines blocked on I/O without holding the
-underlying OS thread. Same path covers `time::sleep` (timer wheel),
+underlying OS thread. On Linux an HTTP server reads the connections that
+are ready together, and writes their responses, in one `io_uring` call
+each where the kernel allows it; `GOSSAMER_IO_URING=0` turns that off. A
+goroutine parks the same way in `time::sleep`,
 `channel.recv` / `channel.send` on a full or empty channel,
 `sync::Mutex` contention, and `sync::WaitGroup::wait`. Scheduler-aware network
 and selected HTTP/filesystem/process operations use a shared blocking pool.

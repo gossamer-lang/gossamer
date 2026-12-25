@@ -1446,6 +1446,7 @@ impl crate::sched::Task for GoroutineTask {
         self.ffi_errno = crate::c_abi::ffi::swap_ffi_errno(worker_errno);
         self.arena = crate::c_abi::rc::take_arena_state();
         gossamer_coro::clear_current_yielder();
+        crate::c_abi::http_conns::write_pending();
         if done { Step::Done } else { Step::Yield }
     }
 }

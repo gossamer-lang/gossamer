@@ -14,7 +14,6 @@
 
 #![forbid(unsafe_code)]
 
-pub mod channel;
 // The work-stealing M:N scheduler needs OS threads, crossbeam deques,
 // and a mio netpoller - none available on wasm32. The wasm playground
 // runs goroutines cooperatively to completion (the eager coro shim),
@@ -26,18 +25,11 @@ pub mod multi;
 #[path = "multi_wasm.rs"]
 pub mod multi;
 pub mod poller;
-pub mod queue;
-pub mod scheduler;
-pub mod select;
 pub mod task;
 
-pub use channel::{Channel, RecvResult, SendResult};
 // The single-threaded scheduler runs no goroutine on the program's behalf.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use multi::Service;
 pub use multi::{MultiScheduler, MultiStats, ParkReason, ParkedReasonCounts, SchedTask, SendTask};
-pub use poller::{Interest, MockPoller, OsPoller, PollSource, Poller, Readiness};
-pub use queue::RunQueue;
-pub use scheduler::{SchedStats, Scheduler};
-pub use select::{SelectOp, SelectOutcome, poll_select};
+pub use poller::{Interest, OsPoller, PollSource, Poller, Readiness};
 pub use task::{Gid, Step, Task};

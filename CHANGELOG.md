@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.94.4 - HTTP servers under load
+
+- An HTTP server that finds several connections ready reads them all, runs their handlers one after another, and writes the responses together, so each request costs less CPU under load. A finished response waits this way only for requests to routes that have been answering in under 0.1 ms. On Linux each group of reads or writes is one system call, through io_uring, where there were two calls for every request. Where io_uring is missing or refused, as in a container with the default Docker seccomp profile, each read and write is a call of its own. `GOSSAMER_IO_URING=0` turns it off.
+- In static Linux builds, inserting near the front of a long list and other moves of overlapping memory are faster, and so are copies and fills over 2 KB on processors without fast string moves.
+
 ## 0.94.3 - Less work and memory for each request
 
 - A request whose handler waits, in a sleep or on another goroutine, holds about half the stack memory it did, so a server with many waiting requests uses much less memory.

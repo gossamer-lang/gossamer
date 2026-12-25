@@ -1,17 +1,11 @@
 //! Network poller abstraction.
 //!
 //! The poller is the bridge between a parked goroutine waiting on
-//! I/O readiness and the OS-level mechanism that delivers it. Two
-//! concrete implementations live here:
-//!
-//! - [`MockPoller`] - deterministic, in-memory; readiness events are
-//!   synthesised by the caller. Used by unit tests.
-//! - [`OsPoller`] - `mio`-backed, wraps `epoll` (Linux), `kqueue`
-//!   (macOS/BSD), or IOCP (Windows). Production runtime path.
-//!
-//! Both implementations satisfy the [`Poller`] trait. The scheduler
-//! integrates with the trait, never with the underlying OS handle,
-//! so swapping implementations during tests is mechanical.
+//! I/O readiness and the OS-level mechanism that delivers it.
+//! [`OsPoller`] is `mio`-backed: `epoll` on Linux, `kqueue` on
+//! macOS and BSD, IOCP on Windows. It serves the threads outside the
+//! scheduler; a worker's goroutines wait in the worker's own poller
+//! (`crate::netpoll`).
 //!
 //! Timers piggy-back on the same event loop: callers register a
 //! deadline through [`OsPoller::add_timer`]; the next call to
@@ -22,6 +16,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
 use std::io;
 use std::time::Duration;
@@ -83,58 +78,6 @@ pub trait Poller: Send {
     }
 }
 
-/// Deterministic in-memory poller used by tests and by platforms that
-/// do not yet have an OS backend. Callers fire readiness events
-/// explicitly via [`MockPoller::fire`].
-#[derive(Debug, Default)]
-pub struct MockPoller {
-    registrations: HashMap<(PollSource, Interest), Gid>,
-    pending: Vec<Readiness>,
-}
-
-impl MockPoller {
-    /// Returns a fresh poller with no registered sources.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Synthesises a readiness event for `source` + `interest`. The
-    /// corresponding goroutine, if registered, will be delivered on
-    /// the next call to [`Poller::drain`].
-    pub fn fire(&mut self, source: PollSource, interest: Interest) {
-        if let Some(gid) = self.registrations.remove(&(source, interest)) {
-            self.pending.push(Readiness {
-                source,
-                interest,
-                gid,
-            });
-        }
-    }
-}
-
-impl Poller for MockPoller {
-    fn register(&mut self, source: PollSource, interest: Interest, gid: Gid) {
-        self.registrations.insert((source, interest), gid);
-    }
-
-    fn deregister(&mut self, source: PollSource, interest: Interest) {
-        self.registrations.remove(&(source, interest));
-    }
-
-    fn drain(&mut self) -> Vec<Readiness> {
-        std::mem::take(&mut self.pending)
-    }
-}
-
-/// Production poller backed by `mio` (epoll / kqueue / IOCP).
-///
-/// The poller owns a `mio::Poll` plus a `mio::Registry`, and tracks
-/// every registered source in a side map so deregister calls can
-/// look up the underlying [`mio::event::Source`] handle. Sources are
-/// registered by the network code via [`OsPoller::register_io`],
-/// which wraps the registration with the [`Interest`] -> mio
-/// translation.
 /// Reserved mio token for the internal `mio::Waker` that lets us
 /// interrupt a long-blocking `poll()` from another thread (e.g.
 /// when a goroutine registers a new I/O source while the poller
@@ -145,8 +88,8 @@ const INTERRUPT_TOKEN: mio::Token = mio::Token(0);
 
 /// `mio`-backed OS poller. Holds the `mio::Poll` handle plus
 /// bookkeeping for outstanding registrations (one entry per
-/// `(PollSource, Interest)` pair), the timer wheel, and the
-/// pending readiness buffer drained between polls.
+/// `(PollSource, Interest)` pair), the timers in order of their
+/// deadlines, and the readiness buffer drained between polls.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct OsPoller {
     /// The kernel poll handle, locked apart from the bookkeeping below so a
