@@ -2117,6 +2117,9 @@ fn has_jit_eligible_fn(program: &HirProgram) -> bool {
             HirItemKind::Const(_) | HirItemKind::Static(_) | HirItemKind::Adt(_) => {}
         }
     }
+    // Bytecode compares values itself, so the content-equality helpers run
+    // only once a body that calls for one is compiled.
+    bodies.retain(|decl| !gossamer_mir::is_content_eq_helper(&decl.name.name));
     let names: rustc_hash::FxHashSet<&str> =
         bodies.iter().map(|decl| decl.name.name.as_str()).collect();
     // One walk per body, collecting the names it calls, rather than one walk
@@ -2713,9 +2716,12 @@ mod tests {
     use crate::validate::validate_chunk;
 
     fn hir_for_jit_admission(source: &str) -> HirProgram {
+        // The text a run loads: the program and what the toolchain appends.
+        let source = gossamer_parse::autoderive::augment_source(source);
         let mut map = gossamer_lex::SourceMap::new();
-        let file = map.add_file("jit-admission.gos", source.to_string());
-        let (mut sf, parse_diagnostics) = gossamer_parse::parse_source_file(source, file);
+        let file = map.add_file("jit-admission.gos", source.clone());
+        let (mut sf, parse_diagnostics) =
+            gossamer_parse::autoderive::parse_with_autoderive(&source, file);
         assert!(parse_diagnostics.is_empty(), "parse: {parse_diagnostics:?}");
         let (mut resolutions, resolve_diagnostics) = gossamer_resolve::resolve_source_file(&sf);
         let _ = gossamer_types::normalize_caller_side_spellings(&mut sf, &mut resolutions);

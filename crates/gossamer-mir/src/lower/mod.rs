@@ -651,13 +651,19 @@ pub(crate) const TUPLE_EQ_HELPERS: [&str; 5] = [
     "__gos_tuple6_eq",
 ];
 
+/// Whether `name` is one of the content-equality helpers every program
+/// carries. Only compiled code calls them, for an `==` it lowers.
+#[must_use]
+pub fn is_content_eq_helper(name: &str) -> bool {
+    matches!(name, SEQ_EQ_HELPER | MAP_EQ_HELPER) || TUPLE_EQ_HELPERS.contains(&name)
+}
+
 /// Names the content-equality helpers in `tcx`, so `==` on a list or a map
 /// whose elements have no descriptor can call the one made for them.
 fn register_content_eq_helpers(program: &HirProgram, tcx: &mut TyCtxt) {
     for item in &program.items {
         if let (HirItemKind::Fn(func), Some(def)) = (&item.kind, item.def)
-            && (matches!(func.name.name.as_str(), SEQ_EQ_HELPER | MAP_EQ_HELPER)
-                || TUPLE_EQ_HELPERS.contains(&func.name.name.as_str()))
+            && is_content_eq_helper(func.name.name.as_str())
         {
             tcx.register_def_name(def, func.name.name.clone());
         }

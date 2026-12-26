@@ -165,6 +165,8 @@ struct Resolver {
     /// share one namespace, and an import's own source is a package or a
     /// Rust binding this unit cannot see the items of.
     unit_import_names: std::collections::HashSet<String>,
+    /// The names each module scope imports, apart by who wrote the import.
+    import_names: crate::synthetic_imports::ImportNames,
     /// Declaring module and declared visibility of every item this unit
     /// defines, keyed by its [`DefId`]. Drives the `pub` check.
     item_homes: std::collections::HashMap<DefId, ItemHome>,
@@ -246,6 +248,7 @@ impl Resolver {
             local_module_paths: std::collections::HashSet::new(),
             local_item_paths: std::collections::HashSet::new(),
             unit_import_names: std::collections::HashSet::new(),
+            import_names: crate::synthetic_imports::ImportNames::default(),
             item_homes: std::collections::HashMap::new(),
             module_visibility: std::collections::HashMap::new(),
             current_module: Vec::new(),
@@ -271,6 +274,7 @@ impl Resolver {
         self.local_item_paths = collect_item_paths(&source.items);
         self.enum_variant_names = collect_enum_variant_names(&source.items);
         self.unit_import_names = collect_import_names(&source.uses);
+        self.import_names = crate::synthetic_imports::ImportNames::of(source);
         self.precollect_project_aliases(source);
         self.collect_imports(&source.uses, &source.items);
         self.collect_items(&source.items);
@@ -286,9 +290,11 @@ impl Resolver {
             .iter()
             .filter_map(|path| path.rsplit("::").next().map(str::to_string))
             .collect();
-        for (name, span) in
-            crate::synthetic_imports::program_reaches_through_synthetic_imports(source, &modules)
-        {
+        for (name, span) in crate::synthetic_imports::program_reaches_through_synthetic_imports(
+            source,
+            &self.import_names,
+            &modules,
+        ) {
             self.emit(ResolveError::UnresolvedName { name }, span);
         }
     }
@@ -395,7 +401,24 @@ impl Resolver {
         // Any other qualified path fails on its head segment; comparing the
         // whole path against bare names would only ever find noise.
         let target = name.split("::").next().unwrap_or(name);
-        gossamer_diagnostics::suggest(target, self.scopes.visible_names(), 2).map(str::to_string)
+        let reachable = self
+            .scopes
+            .visible_names()
+            .filter(|known| !self.only_toolchain_imports(known));
+        gossamer_diagnostics::suggest(target, reachable, 2).map(str::to_string)
+    }
+
+    /// Whether `name` is in scope here only through an import the toolchain
+    /// added for its own code, which the program's text cannot name.
+    fn only_toolchain_imports(&self, name: &str) -> bool {
+        self.import_names.only_synthetic(&self.current_module, name)
+            && [
+                self.scopes.lookup_type(name),
+                self.scopes.lookup_value(name),
+            ]
+            .into_iter()
+            .flatten()
+            .all(|binding| matches!(binding.resolution, Resolution::Import { .. }))
     }
 
     fn alloc_def(&mut self, node: NodeId, kind: DefKind) -> DefId {

@@ -1,0 +1,149 @@
+// `name @ pattern` and `&mut name` in a `let`, a parameter, a `for`, a
+// closure, and a `match` arm. Each name is a value of its own: a write
+// through one does not show through another.
+
+struct P {
+    x: i64
+    y: i64
+}
+
+struct Bag {
+    items: Vec<i64>
+    n: i64
+}
+
+enum Shape {
+    Dot(i64)
+    Box { w: i64, h: i64 }
+}
+
+fn bump(n: &mut i64) -> i64 {
+    let &mut seen = n
+    *n += 1
+    seen
+}
+
+fn total(pair @ (a, b): (i64, i64)) -> i64 {
+    pair.0 + a + b
+}
+
+fn grow(mut all @ (a, b): (i64, i64)) -> i64 {
+    all = (all.0 + 10, all.1)
+    all.0 + a + b
+}
+
+fn stretch(mut list @ (first, more): (Vec<i64>, i64)) -> i64 {
+    list.0.push(9)
+    list.0.len() + first.len() + more
+}
+
+fn first(opt: Option<i64>) -> i64 {
+    let whole @ Some(n) = opt else { return -1 }
+    match whole {
+        Some(m) => m + n
+        None => 0
+    }
+}
+
+fn lets() {
+    let mut whole @ inner = 7
+    whole = 8
+    println(f"{whole} {inner}")
+    let mut all @ part = #[1, 2]
+    all.push(3)
+    println(f"{all} {part}")
+    let pair @ (a, b) = (1, "x")
+    println(f"{pair.0} {a} {b}")
+    let p @ P { x, y } = P { x: 3, y: 4 }
+    println(f"{p.x} {x} {y}")
+    let mut value = 9
+    let &mut exclusive = &mut value
+    value = 10
+    println(f"{exclusive} {value}")
+    let mut n = 5
+    println(f"{bump(&mut n)} {n}")
+    let mut text @ copy = "ab"
+    text += "c"
+    println(f"{text} {copy}")
+    let mut changed @ kept = Bag { items: #[1], n: 1 }
+    changed.items.push(2)
+    changed.n = 5
+    println(f"{changed.items} {changed.n} {kept.items} {kept.n}")
+}
+
+fn nested() {
+    let left @ same, right = 1, 2
+    println(f"{left} {same} {right}")
+    let mut a @ b, c = 1, 2
+    a = 9
+    println(f"{a} {b} {c}")
+    let mut grown @ kept, tail = #[1], "t"
+    grown.push(2)
+    println(f"{grown} {kept} {tail}")
+    let P { x: px @ qx, y } = P { x: 5, y: 6 }
+    println(f"{px} {qx} {y}")
+    let Bag { items: mut own @ seen, n } = Bag { items: #[1], n: 2 }
+    own.push(5)
+    println(f"{own} {seen} {n}")
+    let outer @ (inner @ (p, q), r) = ((1, 2), 3)
+    println(f"{outer.1} {inner.0} {p} {q} {r}")
+    let found @ Some(v) = Some(3) else { return }
+    println(f"{found:?} {v}")
+}
+
+fn arms() {
+    match (1, #[1, 2]) {
+        (mut x @ y, mut v @ w) => {
+            x += 1
+            v.push(3)
+            println(f"{x} {y} {v} {w}")
+        }
+    }
+    match (5, "k") {
+        (x @ mut y, s @ mut t) => {
+            y += 1
+            t += "z"
+            println(f"{x} {y} {s} {t}")
+        }
+    }
+    match #[1] {
+        v @ mut w => {
+            w.push(2)
+            println(f"{v} {w}")
+        }
+    }
+    match Shape::Dot(4) {
+        mut s @ Shape::Dot(n) => {
+            s = Shape::Box { w: n, h: n }
+            match s {
+                Shape::Dot(_) => println("dot")
+                Shape::Box { w, h } => println(f"box {w} {h} {n}")
+            }
+        }
+        Shape::Box { w, h } => println(f"{w} {h}")
+    }
+    if let Some(mut got @ kept) = Some(#[7]) {
+        got.push(8)
+        println(f"{got} {kept}")
+    }
+    if let Some(mut n @ m) = Some(3) {
+        n += 1
+        println(f"{n} {m}")
+    }
+}
+
+fn main() {
+    lets()
+    nested()
+    arms()
+    println(f"{total((3, 4))} {grow((1, 2))} {stretch((#[4, 5], 1))}")
+    println(f"{first(Some(4))} {first(None)}")
+    let rows = #[(#[1], 1), (#[2], 2)]
+    for mut row @ (head, n) in rows {
+        row.0.push(n + 10)
+        println(f"{row.0} {head} {n}")
+    }
+    println(f"{rows}")
+    let add = |all @ (a, b): (i64, i64)| all.0 + a + b
+    println(f"{add((5, 6))}")
+}

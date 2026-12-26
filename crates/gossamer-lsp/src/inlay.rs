@@ -286,7 +286,9 @@ impl Walker<'_> {
         if !worth_showing(&rendered) {
             return;
         }
-        if !self.in_range(pattern.span.end) {
+        // The unit also holds text the toolchain appended, which the editor
+        // has no position for.
+        if !self.doc.in_document(pattern.span.end) || !self.in_range(pattern.span.end) {
             return;
         }
         let (line, character) = self.doc.offset_to_position(pattern.span.end);

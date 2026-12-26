@@ -2284,6 +2284,9 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/enum_struct_variant_guarded_fields.gos"),
     spec("feature-testing-examples/struct_update_base.gos"),
     spec("feature-testing-examples/at_binding_subpattern.gos"),
+    // `name @ pattern` and `&mut name` wherever a pattern binds, each name a
+    // value of its own.
+    spec("feature-testing-examples/let_at_and_reference_patterns.gos"),
     spec("feature-testing-examples/scheduler_drain.gos"),
     spec("feature-testing-examples/static_mut_basic.gos"),
     spec("feature-testing-examples/static_mut_goroutines.gos"),
