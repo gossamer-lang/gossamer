@@ -120,7 +120,7 @@ enum CsvEdit {
     Read(usize),
     /// `unwrap_or_vec(res, d) -> v` becomes `unwrap_or_empty(res) -> v`.
     Unwrap(usize),
-    /// `gos_rt_vec_clone(v) -> r` becomes a move.
+    /// The copy of `v` into its binding becomes a move.
     Move(usize, Local, Local),
     /// `gos_rt_vec_free(t)` becomes the table's free.
     Free(usize, usize),
@@ -197,14 +197,14 @@ fn plan_csv_table(body: &Body, read: usize) -> Option<CsvPlan> {
             if dest.local == t {
                 // The answer's own definition, or the move into a binding.
                 if (t == v && name == "gos_rt_result_unwrap_or_vec")
-                    || (t != v && name == "gos_rt_vec_clone")
+                    || (t != v && csv_copies_answer(name))
                 {
                     continue;
                 }
                 return None;
             }
             match (name, args) {
-                ("gos_rt_vec_clone", [src]) if bare(src, t) && t == v => {
+                (name, [src]) if csv_copies_answer(name) && bare(src, t) && t == v => {
                     tables.push(dest.local);
                     retyped.push(dest.local);
                     edits.push(CsvEdit::Move(bi, t, dest.local));
@@ -226,6 +226,12 @@ fn plan_csv_table(body: &Body, read: usize) -> Option<CsvPlan> {
         }
     }
     Some(CsvPlan { edits, retyped })
+}
+
+/// Whether `name` copies the answer into the binding that holds it. The
+/// answer is released right after, so the copy is a move of the table.
+fn csv_copies_answer(name: &str) -> bool {
+    matches!(name, "gos_rt_vec_clone" | "gos_rt_vec_own_field")
 }
 
 /// Whether the statement at `site` releases the payload of `res` as a

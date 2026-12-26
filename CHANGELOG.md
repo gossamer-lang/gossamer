@@ -17,6 +17,7 @@
 - Fixed: "did you mean" for a misspelled name could offer a standard module the program never imported, such as `toml` for `totl`.
 - Fixed: the language server showed type hints at the top of the file for code the toolchain adds to a program.
 - Fixed: `GOS_MIR_NO_DCE=1` stopped the build of a program that declares a generic function with an internal error.
+- Fixed: since 0.94.3, a native build of a program that only indexes the answer of `csv::read` built every record and field as a value of its own, instead of reading the fields where they lie in the document.
 - In static Linux builds, inserting near the front of a long list and other moves of overlapping memory are faster, and so are copies and fills over 2 KB on processors without fast string moves.
 
 ## 0.94.3 - Less work and memory for each request
