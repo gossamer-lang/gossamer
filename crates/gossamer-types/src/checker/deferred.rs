@@ -1691,6 +1691,7 @@ impl TypeChecker<'_> {
         {
             let method = method.name.name.clone();
             self.check_receiver_element_borrow(receiver, &method, rest);
+            self.note_receiver_argument_aliases(receiver, &method, rest);
         }
         self.check_by_value_argument_aliases(args);
         self.record_qualified_method_const_generic_args(callee, &arg_tys);

@@ -2368,6 +2368,93 @@ impl TypeChecker<'_> {
         }
     }
 
+    /// Notes each `&mut` argument of a method call that names the receiver's
+    /// place, a place inside it, or one it sits inside: the method would read
+    /// its receiver while it writes the same storage through the reference.
+    /// Two elements of one sequence may differ, and the call checks them when
+    /// it runs. A method the program declares takes its receiver in place, so
+    /// [`Self::check_receiver_argument_aliases`] reports these once the
+    /// receiver's type says whose method runs.
+    pub(super) fn note_receiver_argument_aliases(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) {
+        if !matches!(
+            receiver.kind,
+            ExprKind::Path(_) | ExprKind::FieldAccess { .. } | ExprKind::Index { .. }
+        ) {
+            return;
+        }
+        let Some(place) = PlacePath::of(receiver) else {
+            return;
+        };
+        for arg in args {
+            let ExprKind::Unary {
+                op: UnaryOp::RefMut,
+                operand,
+            } = &arg.kind
+            else {
+                continue;
+            };
+            if !PlacePath::of(operand).is_some_and(|reached| reached.surely_overlaps(&place)) {
+                continue;
+            }
+            self.receiver_argument_aliases.push(ReceiverArgumentAlias {
+                receiver: receiver.id,
+                method: method.to_string(),
+                error: TypeError::MutableReferenceConflict {
+                    root: place.root.clone(),
+                    borrower: "the receiver of the call".to_string(),
+                },
+                span: arg.span,
+            });
+        }
+    }
+
+    /// Reports the calls [`Self::note_receiver_argument_aliases`] noted whose
+    /// method the program declares on a type it reads in place.
+    pub(super) fn check_receiver_argument_aliases(&mut self) {
+        for alias in std::mem::take(&mut self.receiver_argument_aliases) {
+            let Some(receiver_ty) = self.table.get(alias.receiver) else {
+                continue;
+            };
+            let receiver_ty = self.peel_refs(receiver_ty);
+            if !self.reads_callers_storage(receiver_ty) {
+                continue;
+            }
+            let Some(owner) = self.receiver_method_owner_name(receiver_ty) else {
+                continue;
+            };
+            let key = (owner, alias.method);
+            if self.user_type_decls.contains(&key.0)
+                && (self.inherent_method_requires_mut.contains_key(&key)
+                    || self.trait_impl_method_requires_mut.contains_key(&key))
+            {
+                self.emit(alias.error, alias.span);
+            }
+        }
+    }
+
+    /// Whether a value of `ty` handed to a callee is read through the
+    /// caller's storage, where a scalar or a string is a value of its own.
+    fn reads_callers_storage(&self, ty: Ty) -> bool {
+        !matches!(
+            self.tcx.kind(ty),
+            Some(
+                TyKind::Bool
+                    | TyKind::Char
+                    | TyKind::Int(_)
+                    | TyKind::Float(_)
+                    | TyKind::String
+                    | TyKind::Unit
+                    | TyKind::Error
+                    | TyKind::Var(_)
+            )
+        )
+    }
+
     /// Rejects a by-value argument that reads storage a `&mut` argument of
     /// the same call reaches - the same place, a place inside it, or one it
     /// sits inside: the callee would read the caller's storage through that
@@ -2449,19 +2536,7 @@ impl TypeChecker<'_> {
         let root = place.root;
         let recorded = self.table.get(arg.id)?;
         let ty = self.peel_refs(recorded);
-        let scalar = matches!(
-            self.tcx.kind(ty),
-            Some(
-                TyKind::Bool
-                    | TyKind::Char
-                    | TyKind::Int(_)
-                    | TyKind::Float(_)
-                    | TyKind::String
-                    | TyKind::Unit
-                    | TyKind::Error
-                    | TyKind::Var(_)
-            )
-        );
+        let scalar = !self.reads_callers_storage(ty);
         (!scalar).then(|| {
             (
                 root,
@@ -3804,6 +3879,18 @@ impl TypeChecker<'_> {
 /// The place a `base[lo..hi]` window names, as a key two windows of one place
 /// share: a binding reached through fields and indexes that are bindings or
 /// literals, which evaluating again names the same place.
+/// A `&mut` method call argument that reaches the storage the receiver names.
+pub(super) struct ReceiverArgumentAlias {
+    /// The receiver expression.
+    receiver: gossamer_ast::NodeId,
+    /// The method called.
+    method: String,
+    /// The diagnostic to report.
+    error: TypeError,
+    /// Where to report it.
+    span: gossamer_lex::Span,
+}
+
 /// A place as its root binding and the steps below it, for deciding whether
 /// two call arguments reach the same storage.
 struct PlacePath {
@@ -3842,6 +3929,17 @@ impl PlacePath {
             ExprKind::Unary { operand, .. } => Self::of(operand),
             _ => None,
         }
+    }
+
+    /// Whether the two places share storage whatever their indexes are: one
+    /// is the other or lies inside it, with no element step on the way.
+    fn surely_overlaps(&self, other: &Self) -> bool {
+        self.overlaps(other)
+            && !self
+                .steps
+                .iter()
+                .zip(&other.steps)
+                .any(|(step, _)| *step == PlaceStep::Element)
     }
 
     /// Whether the two places share storage: one is the other or lies

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.94.5 - Stacks and queues of small values
+
+- Native code keeps a small element popped from a `Vec` or from the front of a `Deque` in registers: a tuple of numbers, a struct of a few fields. It used to pass through memory in a form the processor could not read back until the writes that built it had finished, so a loop that pushes and pops such elements, like a search that keeps coordinates on a stack, runs faster.
+- A small value pushed onto a `Vec` or a `Deque` that has room is written from registers, with no copy on the stack first.
+- `==` and `!=` on an enum whose variants carry no data compare one number in native code, where they tested each variant in turn.
+- Fixed: a `&mut self` method handed, by value, its own receiver (`s.absorb(s)`), a field of it (`s.keep(s.items)`), or the sequence its receiver is an element of (`grid[0].among(grid)`) reads that argument before the call on every tier. In a native build the method saw its own writes through the argument, and on the VM `s.absorb(s)` stopped the program with GX0001.
+- A `&mut` argument that names the receiver of the same method call, a field of it, or the sequence it sits in (`s.peek(&mut s)`, `cells[0].among(&mut cells)`) is GT0043, as two overlapping `&mut` arguments of a function call already were. Two elements of one sequence are still checked when the call runs.
+
 ## 0.94.4 - Goroutines that cost less memory
 
 - A goroutine starts on a short stack beside others and continues on a large one when it needs the room, so recursion still reaches 1 GiB. A waiting goroutine no longer holds page tables and two mappings of its own, so a program can run many more goroutines before it reaches the host's memory or mapping limit. `GOSSAMER_GOROUTINE_STACK` still gives every goroutine one stack of a fixed size.

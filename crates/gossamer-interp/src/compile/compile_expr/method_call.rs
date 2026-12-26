@@ -1222,7 +1222,19 @@ impl<'tcx> FnBuilder<'tcx> {
             Some(reg) => reg,
             None => self.compile_expr(place)?,
         };
-        let arg_regs = self.finish_args(args, pending, &mut takes)?;
+        let mut arg_regs = self.finish_args(args, pending, &mut takes)?;
+        // An argument that is the receiver itself (`s.absorb(s)`) is read
+        // before the receiver leaves its register.
+        for reg in &mut arg_regs {
+            if *reg == place_reg {
+                let read = self.alloc_reg();
+                self.emit(Op::Move {
+                    dst: read,
+                    src: place_reg,
+                });
+                *reg = read;
+            }
+        }
         let cell = self.alloc_reg();
         // A field receiver (`cx.canvas`) leaves its struct for the call, so the
         // value moved below is the only share of it.

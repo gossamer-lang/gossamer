@@ -983,13 +983,18 @@ impl Transfer<'_> {
                 if destination.projection.is_empty() && self.is_reference(destination.local) {
                     state.forget_reference(destination.local);
                     for op in args {
-                        if let Operand::Copy(p) = op
-                            && self.is_reference(p.local)
-                        {
+                        let Operand::Copy(p) = op else {
+                            continue;
+                        };
+                        if self.is_reference(p.local) {
                             for root in state.roots_of(p.local) {
                                 state.add_borrower(root, destination.local);
                                 state.set(root, Base::Shared);
                             }
+                        } else if p.projection.is_empty() && self.carries_handle(p) {
+                            // The reference answered may point into the
+                            // handle's storage, as an element address does.
+                            state.add_borrower(p.local, destination.local);
                         }
                     }
                 }

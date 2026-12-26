@@ -1575,6 +1575,13 @@ pub(crate) fn move_vec_clone_of_dead_local(
         if vec_local_live_into(body, target.as_u32() as usize, src) {
             continue;
         }
+        // An element address answered from the vector and used after the
+        // copy reads and writes the storage the copy would hand over.
+        if element_addresses_of(body, tcx, src)
+            .any(|address| vec_local_live_into(body, target.as_u32() as usize, address))
+        {
+            continue;
+        }
         rewrites.push((bi, src, dst, *target));
     }
     for (bi, src, dst, target) in rewrites {
@@ -1597,6 +1604,33 @@ pub(crate) fn move_vec_clone_of_dead_local(
             inlined: None,
         });
     }
+}
+
+/// The reference locals a call answers when handed `vec`: addresses that may
+/// lie inside its storage.
+fn element_addresses_of<'b>(
+    body: &'b Body,
+    tcx: &'b TyCtxt,
+    vec: Local,
+) -> impl Iterator<Item = Local> + 'b {
+    body.blocks.iter().filter_map(move |block| {
+        let Terminator::Call {
+            args, destination, ..
+        } = &block.terminator
+        else {
+            return None;
+        };
+        let answers_reference = destination.projection.is_empty()
+            && body
+                .locals
+                .get(destination.local.0 as usize)
+                .is_some_and(|decl| matches!(tcx.kind_of(decl.ty), TyKind::Ref { .. }));
+        (answers_reference
+            && args
+                .iter()
+                .any(|arg| matches!(arg, Operand::Copy(p) if p.local == vec)))
+        .then_some(destination.local)
+    })
 }
 
 /// Whether `local` holds a vector no other name can reach: every value it is

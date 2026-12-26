@@ -185,6 +185,58 @@ fn tuple_get_const_index(expr: &HirExpr) -> Option<usize> {
 }
 
 impl<'a> Builder<'a> {
+    /// Whether `arg` is a by-value read of a place that shares storage with
+    /// the place `receiver` names, of a type read through that storage.
+    fn reads_receivers_storage(&self, receiver: &HirExpr, arg: &HirExpr) -> bool {
+        matches!(
+            arg.kind,
+            HirExprKind::Path { .. }
+                | HirExprKind::Field { .. }
+                | HirExprKind::TupleIndex { .. }
+                | HirExprKind::Index { .. }
+        ) && !matches!(
+            self.tcx.kind_of(arg.ty),
+            TyKind::Int(_)
+                | TyKind::Float(_)
+                | TyKind::Bool
+                | TyKind::Char
+                | TyKind::String
+                | TyKind::Unit
+        ) && Self::call_may_write_place(arg, Some(receiver), &[])
+    }
+
+    /// Binds each argument that [`Self::reads_receivers_storage`] to a value
+    /// of its own in the open scope, and answers the arguments with a path to
+    /// that binding in its place.
+    fn bind_arguments_read_first(
+        &mut self,
+        receiver: &HirExpr,
+        args: &[HirExpr],
+    ) -> Option<Vec<HirExpr>> {
+        let mut read_first = Vec::with_capacity(args.len());
+        for arg in args {
+            if !self.reads_receivers_storage(receiver, arg) {
+                read_first.push(arg.clone());
+                continue;
+            }
+            let read = self.lower_expr(arg)?;
+            let own = self.fresh(self.locals[read.0 as usize].ty);
+            self.emit_owned_clone_binding(read, own, arg.span);
+            let name = format!("__read_first_{}", arg.id.0);
+            self.bind_local(&name, own);
+            read_first.push(HirExpr {
+                id: arg.id,
+                span: arg.span,
+                ty: arg.ty,
+                kind: HirExprKind::Path {
+                    segments: vec![Ident::new(name)],
+                    def: None,
+                },
+            });
+        }
+        Some(read_first)
+    }
+
     pub(crate) fn lower_method_call(
         &mut self,
         receiver: &HirExpr,
@@ -955,6 +1007,23 @@ impl<'a> Builder<'a> {
                 }
             )
         });
+        // A by-value argument that reads the receiver's place, or storage
+        // around it, is read before the receiver is borrowed: the method then
+        // writes its receiver apart from the value it was handed.
+        if writes_receiver
+            && args
+                .iter()
+                .any(|arg| self.reads_receivers_storage(receiver, arg))
+        {
+            self.push_scope();
+            let result = self
+                .bind_arguments_read_first(receiver, args)
+                .and_then(|read_first| {
+                    self.lower_method_call(receiver, method, &read_first, ty, span, owner)
+                });
+            self.pop_scope();
+            return result;
+        }
         let lent_static = if writes_receiver {
             self.lend_static_place(receiver, span)
         } else {

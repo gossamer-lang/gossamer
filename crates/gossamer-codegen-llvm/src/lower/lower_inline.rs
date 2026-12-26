@@ -3099,9 +3099,9 @@ impl<'a> Lowerer<'a> {
         writeln!(self.out, "{slow}:").unwrap();
         // Growing can report a capacity past the address space.
         self.emit_panic_site_line();
-        let elem_ty = match elem_kind {
-            DequePushElem::Slots => "ptr",
-            DequePushElem::Word => "i64",
+        let (elem_ty, elem) = match elem_kind {
+            DequePushElem::Slots => ("ptr", self.pushed_element_for_shim(&elem, bytes)),
+            DequePushElem::Word => ("i64", elem),
         };
         writeln!(
             self.out,
@@ -3170,11 +3170,7 @@ impl<'a> Lowerer<'a> {
         let off = self.fresh();
         writeln!(self.out, "  {off} = mul i64 {head}, {bytes}").unwrap();
         let ea = self.elem_addr(&data, &off);
-        writeln!(
-            self.out,
-            "  call void @llvm.memcpy.p0.p0.i64(ptr {out}, ptr {ea}, i64 {bytes}, i1 false)"
-        )
-        .unwrap();
+        let fast_words = self.read_popped_element(&out, &ea, bytes);
         let head1 = self.fresh();
         writeln!(self.out, "  {head1} = add i64 {head}, 1").unwrap();
         writeln!(
@@ -3185,12 +3181,14 @@ impl<'a> Lowerer<'a> {
         writeln!(self.out, "  br label %{cont}").unwrap();
         let cold_start = self.out.len();
         writeln!(self.out, "{slow}:").unwrap();
+        let spill = self.popped_element_spill(&out, &fast_words);
         let called = self.fresh();
         writeln!(
             self.out,
-            "  {called} = call i64 @gos_rt_deque_pop_front_into(ptr {deque_ptr}, ptr {out})"
+            "  {called} = call i64 @gos_rt_deque_pop_front_into(ptr {deque_ptr}, ptr {spill})"
         )
         .unwrap();
+        let slow_words = self.load_words(&spill, fast_words.len(), "");
         writeln!(self.out, "  br label %{cont}").unwrap();
         self.mark_cold(cold_start);
         writeln!(self.out, "{cont}:").unwrap();
@@ -3200,6 +3198,7 @@ impl<'a> Lowerer<'a> {
             "  {disc} = phi i64 [ 0, %{fast} ], [ {called}, %{slow} ]"
         )
         .unwrap();
+        self.store_popped_element(&out, (&fast_words, &fast), (&slow_words, &slow));
         if !is_unit(self.tcx, self.body.local_ty(destination.local)) {
             let dest_ty = render_ty(self.tcx, self.body.local_ty(destination.local));
             let dslot = local_slot(destination.local);
@@ -3335,6 +3334,88 @@ impl<'a> Lowerer<'a> {
         (bytes > 0 && bytes % 8 == 0 && bytes <= 32).then_some(bytes)
     }
 
+    /// Loads `words` consecutive 8-byte words starting at `base`.
+    fn load_words(&mut self, base: &str, words: usize, tbaa: &str) -> Vec<String> {
+        (0..words)
+            .map(|i| {
+                let addr = self.fresh();
+                writeln!(
+                    self.out,
+                    "  {addr} = getelementptr i8, ptr {base}, i64 {}",
+                    i * 8
+                )
+                .unwrap();
+                let word = self.fresh();
+                writeln!(self.out, "  {word} = load i64, ptr {addr}, align 8{tbaa}").unwrap();
+                word
+            })
+            .collect()
+    }
+
+    /// Reads the element at `elem` that an inline pop hands to the caller's
+    /// storage `out`. An element of a few whole words is answered as values,
+    /// for [`Self::store_popped_element`] to write once both paths join: the
+    /// caller's storage is then written in this body alone, never through the
+    /// shim, so its fields stay in registers. Any other element is copied to
+    /// `out` here and the answer is empty.
+    fn read_popped_element(&mut self, out: &str, elem: &str, bytes: i64) -> Vec<String> {
+        if bytes % 8 == 0 && bytes <= 32 {
+            let words = usize::try_from(bytes / 8).unwrap_or(0);
+            return self.load_words(elem, words, TBAA_DATA);
+        }
+        writeln!(
+            self.out,
+            "  call void @llvm.memcpy.p0.p0.i64(ptr {out}, ptr {elem}, i64 {bytes}, i1 false)"
+        )
+        .unwrap();
+        Vec::new()
+    }
+
+    /// Where the shim of an inline pop writes the element: storage of this
+    /// body's own when the fast path answered `fast_words`, else `out`.
+    fn popped_element_spill(&mut self, out: &str, fast_words: &[String]) -> String {
+        if fast_words.is_empty() {
+            out.to_string()
+        } else {
+            self.entry_alloca(&format!("[{} x i64], align 8", fast_words.len()))
+        }
+    }
+
+    /// Writes the words an inline pop read on its fast path, or its shim
+    /// wrote on its slow path, to the caller's storage `out`. Each side is
+    /// its words and the block they come from.
+    fn store_popped_element(
+        &mut self,
+        out: &str,
+        (fast_words, fast): (&[String], &str),
+        (slow_words, slow): (&[String], &str),
+    ) {
+        // Every phi of a block precedes its other instructions.
+        let merged: Vec<String> = fast_words
+            .iter()
+            .zip(slow_words)
+            .map(|(fast_word, slow_word)| {
+                let word = self.fresh();
+                writeln!(
+                    self.out,
+                    "  {word} = phi i64 [ {fast_word}, %{fast} ], [ {slow_word}, %{slow} ]"
+                )
+                .unwrap();
+                word
+            })
+            .collect();
+        for (i, word) in merged.iter().enumerate() {
+            let dst = self.fresh();
+            writeln!(
+                self.out,
+                "  {dst} = getelementptr i8, ptr {out}, i64 {}",
+                i * 8
+            )
+            .unwrap();
+            writeln!(self.out, "  store i64 {word}, ptr {dst}, align 8").unwrap();
+        }
+    }
+
     /// Inline `gos_rt_vec_pop_into(vec, out)`: the last element's bytes move
     /// into the caller's storage and the length drops by one.
     ///
@@ -3379,20 +3460,21 @@ impl<'a> Lowerer<'a> {
         let off = self.fresh();
         writeln!(self.out, "  {off} = mul i64 {newlen}, {bytes}").unwrap();
         let ea = self.elem_addr(&data, &off);
-        writeln!(
-            self.out,
-            "  call void @llvm.memcpy.p0.p0.i64(ptr {out}, ptr {ea}, i64 {bytes}, i1 false)"
-        )
-        .unwrap();
+        // An element of a few whole words travels as values: the caller's
+        // storage is then written here alone, never through the shim, so its
+        // fields stay in registers.
+        let fast_words = self.read_popped_element(&out, &ea, bytes);
         writeln!(self.out, "  br label %{cont}").unwrap();
         let cold_start = self.out.len();
         writeln!(self.out, "{slow}:").unwrap();
+        let spill = self.popped_element_spill(&out, &fast_words);
         let called = self.fresh();
         writeln!(
             self.out,
-            "  {called} = call i64 @gos_rt_vec_pop_into(ptr {vec_ptr}, ptr {out})"
+            "  {called} = call i64 @gos_rt_vec_pop_into(ptr {vec_ptr}, ptr {spill})"
         )
         .unwrap();
+        let slow_words = self.load_words(&spill, fast_words.len(), "");
         writeln!(self.out, "  br label %{cont}").unwrap();
         self.mark_cold(cold_start);
         writeln!(self.out, "{cont}:").unwrap();
@@ -3402,6 +3484,7 @@ impl<'a> Lowerer<'a> {
             "  {disc} = phi i64 [ 0, %{popped} ], [ {called}, %{slow} ]"
         )
         .unwrap();
+        self.store_popped_element(&out, (&fast_words, &popped), (&slow_words, &slow));
         if !is_unit(self.tcx, self.body.local_ty(destination.local)) {
             let dest_ty = render_ty(self.tcx, self.body.local_ty(destination.local));
             let dslot = local_slot(destination.local);
@@ -3613,6 +3696,20 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The address a push's shim reads the element at `value` from. An
+    /// element of a few whole words is copied to storage of this body's own
+    /// first, on the shim's path alone: the value's storage is then read in
+    /// this body only, and its fields stay in registers where the push has
+    /// room.
+    fn pushed_element_for_shim(&mut self, value: &str, bytes: i64) -> String {
+        if bytes % 8 != 0 || bytes > 64 {
+            return value.to_string();
+        }
+        let spill = self.entry_alloca(&format!("[{} x i64], align 8", bytes / 8));
+        self.emit_small_aggregate_copy(&spill, value, bytes);
+        spill
+    }
+
     /// Emits the spare-capacity path of an aggregate-element push: the
     /// element's bytes move into the slot past the end and the length grows
     /// by one. Growth, and a null receiver, stay with the runtime shim.
@@ -3653,11 +3750,12 @@ impl<'a> Lowerer<'a> {
         writeln!(self.out, "  br label %{cont}").unwrap();
         let cold_start = self.out.len();
         writeln!(self.out, "{slow}:").unwrap();
+        let pushed = self.pushed_element_for_shim(val_addr, bytes);
         // Growing can report a capacity past the address space.
         self.emit_panic_site_line();
         writeln!(
             self.out,
-            "  call void @gos_rt_vec_push(ptr {vec_ptr}, ptr {val_addr})"
+            "  call void @gos_rt_vec_push(ptr {vec_ptr}, ptr {pushed})"
         )
         .unwrap();
         writeln!(self.out, "  br label %{cont}").unwrap();
