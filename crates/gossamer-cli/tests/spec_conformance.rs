@@ -673,6 +673,24 @@ fn main() {
 }
 
 #[test]
+fn spec_7_5_mutable_argument_naming_the_receiver_is_rejected() {
+    let src = r"
+struct Bag {
+    items: Vec<i64>
+
+    fn absorb(&mut self, other: &mut Bag) { self.items.push(other.items.len()) }
+}
+fn main() {
+    let mut bag = Bag { items: #[1] }
+    bag.absorb(&mut bag)
+}
+";
+    let (ok, _stdout, stderr) = run_check("spec_7_5_receiver_alias", src);
+    assert!(!ok, "a `&mut` argument must not name the call's receiver");
+    assert!(stderr.contains("GT0043"), "expected GT0043, got: {stderr}");
+}
+
+#[test]
 fn a_grouped_std_import_binds_its_modules_beside_toolchain_imports() {
     // `use std::process::Command` brings in wrapper code whose own imports of
     // `errors`, `fs`, and `process` the toolchain adds; a module's grouped
