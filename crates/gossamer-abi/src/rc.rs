@@ -305,7 +305,9 @@ pub fn rc_alloc_entry_for<'a>(
 
 /// The per-thread block compiled code bumps an open region's slab through:
 /// the slab's base (null with no region open or no slab yet), the offset in
-/// use, the slab's end offset, and the objects bumped into it.
+/// use, the slab's end offset, and the objects bumped into it. Its last word
+/// is the thread's stack limit, which compiled code checks on entry to a
+/// function that may recurse.
 pub mod region_bump {
     /// The block a compiled program defines, one per thread.
     pub const PROGRAM_BLOCK_SYMBOL: &str = "gos_rt_region_bump_tls";
@@ -319,6 +321,14 @@ pub mod region_bump {
     pub const END_OFFSET: i64 = 16;
     /// Offset of the count of objects bumped into the innermost region.
     pub const OBJS_OFFSET: i64 = 24;
+    /// Offset of the address below which a function that checks its stack
+    /// continues on a large one; `0` where it never does.
+    pub const STACK_LIMIT_OFFSET: i64 = 32;
+    /// Words in the block.
+    pub const WORDS: usize = 5;
+    /// The runtime entry that runs a function's `$large` thunk on a large
+    /// stack.
+    pub const LARGE_STACK_CALL_SYMBOL: &str = "gos_rt_large_stack_call";
     /// Every bump is a whole number of these bytes.
     pub const ALIGN: i64 = 8;
 }

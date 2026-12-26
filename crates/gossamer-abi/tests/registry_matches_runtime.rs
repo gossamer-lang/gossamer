@@ -60,6 +60,8 @@ fn abi_of_rust(ty: &str) -> Option<AbiType> {
     if ty.starts_with('*')
         || ty.starts_with("unsafe extern \"C\" fn(")
         || ty.starts_with("extern \"C\" fn(")
+        || ty.starts_with("unsafe extern \"C-unwind\" fn(")
+        || ty.starts_with("extern \"C-unwind\" fn(")
     {
         return Some(AbiType::Ptr);
     }

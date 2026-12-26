@@ -770,7 +770,10 @@ fn ty_is_comparable(
             }
             let name = seg.name.name.as_str();
             if !seg.generics.is_empty() {
-                return is_equatable_container_head(name) && generic_args_all(seg, inner);
+                // A generic user type compares when it does for the arguments
+                // it is given here: `more: Vec<Wrap<T>>` inside `Wrap<T>`.
+                return (is_equatable_container_head(name) || comparable.contains(name))
+                    && generic_args_all(seg, inner);
             }
             if is_noncomparable_head(name) {
                 return false;
@@ -809,7 +812,8 @@ fn ty_is_orderable(
             }
             let name = seg.name.name.as_str();
             if !seg.generics.is_empty() {
-                return is_orderable_container_head(name) && generic_args_all(seg, inner);
+                return (is_orderable_container_head(name) || orderable.contains(name))
+                    && generic_args_all(seg, inner);
             }
             if is_noncomparable_head(name) {
                 return false;

@@ -4561,8 +4561,10 @@ pub unsafe extern "C" fn gos_rt_vec_free(v: *mut GosVec) {
             return;
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        // Elements that are vectors themselves come back here, as deep as the
+        // value nests.
         // SAFETY: this release took the header's last share.
-        unsafe { reclaim_vec(v) };
+        gossamer_coro::with_room(|| unsafe { reclaim_vec(v) });
     });
 }
 
@@ -6955,6 +6957,21 @@ unsafe fn append_string_canonical(word: i64, out: &mut Vec<u8>) {
 }
 
 unsafe fn append_enum_canonical(node: *mut u8, desc: *const i64, out: &mut Vec<u8>) -> bool {
+    // A key nests as deep as the program built it.
+    // SAFETY: this `unsafe fn`'s contract, handed on unchanged.
+    gossamer_coro::with_room(|| unsafe { append_enum_canonical_in_place(node, desc, out) })
+}
+
+/// [`append_enum_canonical`] on the stack it is called on.
+///
+/// # Safety
+///
+/// As [`append_enum_canonical`].
+unsafe fn append_enum_canonical_in_place(
+    node: *mut u8,
+    desc: *const i64,
+    out: &mut Vec<u8>,
+) -> bool {
     let raw = node as usize;
     let base = crate::c_abi::rc::untag_rc(node);
     if desc.is_null() {

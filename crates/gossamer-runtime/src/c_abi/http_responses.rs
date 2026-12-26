@@ -48,7 +48,7 @@ impl Held {
 /// `socket` is an open, non-blocking TCP socket for as long as the answer is
 /// used.
 #[cfg(unix)]
-pub(crate) unsafe fn borrow_stream(
+pub(super) unsafe fn borrow_stream(
     socket: RawPeerSocket,
 ) -> std::mem::ManuallyDrop<std::net::TcpStream> {
     use std::os::fd::FromRawFd;
@@ -63,7 +63,7 @@ pub(crate) unsafe fn borrow_stream(
 /// `socket` is an open, non-blocking TCP socket for as long as the answer is
 /// used.
 #[cfg(windows)]
-pub(crate) unsafe fn borrow_stream(
+pub(super) unsafe fn borrow_stream(
     socket: RawPeerSocket,
 ) -> std::mem::ManuallyDrop<std::net::TcpStream> {
     use std::os::windows::io::FromRawSocket;
@@ -128,11 +128,6 @@ impl Responses {
         self.held_len.get() == 0
     }
 
-    /// How many bytes are held, sent or not.
-    pub(crate) fn len(&self) -> usize {
-        self.held_len.get()
-    }
-
     /// Whether enough is held that it should be written now.
     pub(crate) fn is_full(&self) -> bool {
         self.held_len.get() >= MAX_HELD_BYTES
@@ -145,17 +140,6 @@ impl Responses {
         let held = unsafe { &mut *self.held.get() };
         held.bytes.extend_from_slice(response);
         self.held_len.set(held.bytes.len());
-    }
-
-    /// Moves everything held and not yet sent to the end of `into`.
-    pub(crate) fn move_into(&self, into: &mut Vec<u8>) {
-        // SAFETY: nothing else uses the responses during this call (see
-        // `Responses`).
-        let held = unsafe { &mut *self.held.get() };
-        into.extend_from_slice(&held.bytes[held.sent..]);
-        held.bytes.clear();
-        held.sent = 0;
-        self.held_len.set(0);
     }
 
     /// Lets the handler about to run on `socket`'s connection send these

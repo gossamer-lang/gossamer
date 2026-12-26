@@ -996,9 +996,24 @@ const SPECS: &[Spec] = &[
     // `main` and a goroutine recurse past any fixed stack size: stacks grow
     // on demand to a memory-based limit on every tier.
     spec("feature-testing-examples/deep_recursion_grows.gos"),
+    // A goroutine's short stack continues on a large one for every source of
+    // depth: recursion, callbacks, a large frame, a nested value.
+    spec("feature-testing-examples/goroutine_stack_continues.gos"),
+    // A struct that holds its own type in a list compares and orders by
+    // value.
+    spec("feature-testing-examples/recursive_struct_equality.gos"),
+    // A list, map, tuple, struct, or enum whose elements hold a map or a set
+    // compares by its contents.
+    spec("feature-testing-examples/container_equality.gos"),
+    // The same in a program whose own names match the prelude's: an imported
+    // `Map`, variants named `None` and `Some`.
+    spec("feature-testing-examples/container_equality_beside_program_names.gos"),
     // Ordering is declared: a derived or written `cmp` orders a user type,
     // and equality stays structural.
     spec("feature-testing-examples/derived_order.gos"),
+    // An enum orders by its own declaration where another enum, or the
+    // prelude, has variants of the same names.
+    spec("feature-testing-examples/enum_order_beside_shared_variant_names.gos"),
     // Pattern destructuring in function parameters (tuple / struct /
     // tuple-struct), bound via a fresh local + injected destructuring let.
     spec("feature-testing-examples/param_destructure.gos"),

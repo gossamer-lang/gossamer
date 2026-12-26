@@ -160,9 +160,9 @@ pub(crate) fn variant_owner_of(variant: &str) -> Option<&'static str> {
 
 /// Installs the variant-to-rank table ordering compares enum values by.
 ///
-/// A `Value::Variant` carries only its own name, so the position it was
-/// declared at - which is what "lexicographic by variant rank" means - is
-/// recorded here. A name two enums declare at different positions maps to
+/// A program enum's value reads its rank from its tag
+/// ([`crate::value::variant_rank`]); this table ranks a variant that carries
+/// only its name. A name two enums declare at different positions maps to
 /// neither, exactly as [`set_variant_owners`] drops an ambiguous name.
 pub(crate) fn set_variant_ranks(ranks: &[(String, i64)]) {
     let mut table: std::collections::HashMap<&'static str, i64> =
@@ -174,6 +174,11 @@ pub(crate) fn set_variant_ranks(ranks: &[(String, i64)]) {
         table.insert(crate::value::intern_type_name(name), rank);
     }
     for (variant, rank) in ranks {
+        // A program variant spelled as one of those is told apart by its tag,
+        // so the name keeps the prelude's rank.
+        if matches!(variant.as_str(), "Some" | "Ok" | "None" | "Err") {
+            continue;
+        }
         let variant = crate::value::intern_type_name(variant);
         match table.get(variant) {
             Some(existing) if *existing != *rank => {

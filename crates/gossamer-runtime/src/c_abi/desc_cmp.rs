@@ -25,8 +25,8 @@ use super::*;
 //                    field count followed by that many descriptors
 //   DESC_SELF        the enclosing enum's own descriptor, for a field
 //                    whose type is that enum
-//   DESC_ENUM_REF    a `u16` distance back to an enclosing DESC_ENUM entry,
-//                    for a field whose type is that enum
+//   DESC_ENUM_REF    a `u16` distance back to an enclosing entry, for a
+//                    field whose type is that enum or struct
 //   DESC_FLAT_ENUM   region count, each region's slot span, variant count,
 //                    then per variant its field count followed by, per
 //                    field, its region and its descriptor; the value is a
@@ -940,9 +940,13 @@ pub(crate) unsafe fn compare_desc_in(
             let start = unsafe { enum_ref_target(tags, *cursor) };
             *cursor += 3;
             let mut c = start;
+            // A value that holds its own type nests as deep as the program
+            // built it.
             // SAFETY: the reference names an enclosing entry, and the values are laid out as
             // it describes.
-            unsafe { compare_desc_in(mode, a, b, tags, &mut c, CmpStorage::Inline, Some(start)) }
+            gossamer_coro::with_room(|| unsafe {
+                compare_desc_in(mode, a, b, tags, &mut c, CmpStorage::Inline, Some(start))
+            })
         }
         gossamer_abi::DESC_SELF => {
             *cursor += 1;
@@ -952,7 +956,9 @@ pub(crate) unsafe fn compare_desc_in(
             let mut c = start;
             // SAFETY: a self-reference names the enclosing descriptor entry, and the values are
             // nodes of it.
-            unsafe { compare_desc_in(mode, a, b, tags, &mut c, CmpStorage::ByWord, self_desc) }
+            gossamer_coro::with_room(|| unsafe {
+                compare_desc_in(mode, a, b, tags, &mut c, CmpStorage::ByWord, self_desc)
+            })
         }
         gossamer_abi::TUPLE_TAG_I128 | gossamer_abi::TUPLE_TAG_U128
             if storage == CmpStorage::ByWord =>

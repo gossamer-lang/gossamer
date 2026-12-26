@@ -68,7 +68,7 @@ pub(crate) use type_tag::empty_struct_fields;
 pub use type_tag::{TypeTag, intern_field_name};
 pub(crate) use type_tag::{
     empty_value_arc, intern_inline_sites, intern_owned_variant_tag, intern_type_name,
-    intern_type_tag, variant_tag_owner,
+    intern_type_tag, variant_rank, variant_tag_owner,
 };
 use type_tag::{
     intern_struct_field_names, intern_struct_field_names_2, type_tag_from_static, variant_fields,
@@ -1244,7 +1244,7 @@ impl MapKey {
             // A variant with named fields is held as a struct of the
             // variant's name, and orders by its rank as any variant does.
             Value::Struct(inner) => Self::Agg(Box::new(AggKey {
-                rank: crate::builtins::variant_rank_of(inner.name.as_str()).unwrap_or(0),
+                rank: variant_rank(&inner.name).unwrap_or(0),
                 name: inner.name.clone(),
                 fields: inner
                     .fields
@@ -1255,7 +1255,7 @@ impl MapKey {
                 held: HeldValue::default(),
             })),
             Value::Variant(inner) => Self::Agg(Box::new(AggKey {
-                rank: crate::builtins::variant_rank_of(inner.name.as_str()).unwrap_or(0),
+                rank: variant_rank(&inner.name).unwrap_or(0),
                 name: inner.name.clone(),
                 fields: inner.fields.iter().map(Self::from_value).collect(),
                 shape: AggShape::Variant,
@@ -1310,7 +1310,7 @@ impl MapKey {
                 held: HeldValue::default(),
             })),
             Value::Struct(inner) => Self::Agg(Box::new(AggKey {
-                rank: crate::builtins::variant_rank_of(inner.name.as_str()).unwrap_or(0),
+                rank: variant_rank(&inner.name).unwrap_or(0),
                 name: inner.name.clone(),
                 fields: inner
                     .fields
@@ -1321,7 +1321,7 @@ impl MapKey {
                 held: HeldValue::default(),
             })),
             Value::Variant(inner) => Self::Agg(Box::new(AggKey {
-                rank: crate::builtins::variant_rank_of(inner.name.as_str()).unwrap_or(0),
+                rank: variant_rank(&inner.name).unwrap_or(0),
                 name: inner.name.clone(),
                 fields: inner.fields.iter().map(Self::rendered).collect(),
                 shape: AggShape::Variant,
@@ -1705,16 +1705,6 @@ impl Value {
         variant_with_tag_and_fields(name, SmallVec::from_buf([first, second]))
     }
 
-    /// Constructs the boxed `Variant` representation unconditionally, never the
-    /// native form. Required where a genuine `Variant` is the contract - most
-    /// importantly `native_enum_to_variant`, which converts a native handle to
-    /// the boxed form for equality / display / serde; routing it back through
-    /// [`Value::variant`] would rebuild a native handle and loop forever.
-    #[must_use]
-    pub(crate) fn variant_boxed(name: &'static str, fields: Vec<Value>) -> Self {
-        let name = type_tag_from_static(name);
-        Self::variant_with_tag(name, fields)
-    }
     /// Constructs a [`Value::Struct`].
     #[must_use]
     pub fn struct_(name: impl AsRef<str>, mut fields: Vec<(&'static str, Value)>) -> Self {

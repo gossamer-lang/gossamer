@@ -190,7 +190,8 @@ fn callee_names(body: &Body, name_of_def: &HashMap<DefId, String>) -> Vec<String
 
 /// Strongly connected components of the graph `edges`, each component
 /// listed after every component it reaches.
-fn strongly_connected_components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+#[must_use]
+pub fn strongly_connected_components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
     const UNVISITED: usize = usize::MAX;
     let n = edges.len();
     let mut index = vec![UNVISITED; n];

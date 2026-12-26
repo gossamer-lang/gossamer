@@ -105,6 +105,8 @@ impl<'a> Lowerer<'a> {
             entry_allocas: Vec::new(),
             sret_bodies: std::collections::BTreeSet::new(),
             direct_bodies: std::collections::BTreeSet::new(),
+            stack_check: None,
+            stack_signature: super::stack_check::StackSignature::default(),
             address_taken: std::cell::OnceCell::new(),
             params_in_place: std::cell::OnceCell::new(),
             const_tables: gossamer_mir::constant_table_locals(body, tcx),
@@ -282,8 +284,13 @@ impl<'a> Lowerer<'a> {
         // back in: they belong to the entry block, and the blocks that need
         // them have not been lowered yet.
         let entry_end = self.out.len();
-        // Unconditional jump into the MIR entry block.
-        writeln!(self.out, "  br label %bb0").unwrap();
+        // Into the MIR entry block, past the stack check if the body makes
+        // one.
+        if self.stack_check == Some(crate::emit::StackCheck::InBody) {
+            self.emit_stack_check();
+        } else {
+            writeln!(self.out, "  br label %bb0").unwrap();
+        }
         self.frame_line_preds = block_predecessors(self.body);
         self.frame_line_lowered = vec![false; self.body.blocks.len()];
         self.frame_line_out = vec![None; self.body.blocks.len()];
@@ -338,11 +345,13 @@ impl<'a> Lowerer<'a> {
             render_ty(self.tcx, self.body.local_ty(Local::RETURN))
         };
         let mut params = String::new();
+        let mut args = Vec::new();
         for i in 0..self.body.arity {
             if i > 0 {
                 params.push_str(", ");
             }
             let p_ty = crate::ty::body_param_llvm_ty(self.tcx, self.body, i);
+            args.push((p_ty.clone(), format!("%p{i}")));
             // `readonly nocapture`: the body's only use of a by-pointer
             // aggregate parameter is the entry memcpy that copies it into this
             // frame's own slot - it never writes through the pointer and never
@@ -380,7 +389,29 @@ impl<'a> Lowerer<'a> {
             // builds its answer there and may read it back, so the slot is
             // not `writeonly`.
             params.push_str("ptr noalias nocapture %sret");
+            args.push(("ptr".to_string(), "%sret".to_string()));
         }
+        let symbol = escape_ident(&mangle_fn_name(&self.body.name));
+        let ret_ext = if ret_ty == "i1" { "zeroext " } else { "" };
+        self.stack_signature = super::stack_check::StackSignature {
+            ret_ty: ret_ty.clone(),
+            symbol: symbol.clone(),
+            args,
+        };
+        // A body with a large frame is reached through a wrapper that takes
+        // its name; the body itself must keep its frame out of the wrapper's.
+        let wrapped = self.stack_check == Some(crate::emit::StackCheck::Wrapper);
+        if wrapped {
+            self.emit_stack_wrapper(ret_ext, &params);
+        }
+        let (linkage, name) = if wrapped {
+            (
+                "internal ",
+                format!("{symbol}{}", super::stack_check::WRAPPED_BODY_SUFFIX),
+            )
+        } else {
+            ("", symbol)
+        };
         // A body that reads its own call stack keeps a frame of its own, so
         // `runtime::backtrace()` names its caller in an optimized build: it is
         // never inlined, its calls are never turned into jumps that would
@@ -388,17 +419,16 @@ impl<'a> Lowerer<'a> {
         // table the stack walk steps through it with.
         let keep_frame = if self.body_reads_backtrace() {
             " noinline uwtable \"disable-tail-calls\"=\"true\""
+        } else if wrapped {
+            " noinline"
         } else {
             ""
         };
         writeln!(
             self.out,
-            "define {ret_ext}{ret_ty} @\"{name}\"({params}) #0{keep_frame}{personality} {{",
-            name = escape_ident(&mangle_fn_name(&self.body.name)),
-            // The runtime reads a closure's `bool` result as a full byte, so the upper bits
-            // must be zero.
-            ret_ext = if ret_ty == "i1" { "zeroext " } else { "" },
-            params = params,
+            // The runtime reads a closure's `bool` result as a full byte, so
+            // `ret_ext` keeps the upper bits zero.
+            "define {linkage}{ret_ext}{ret_ty} @\"{name}\"({params}) #0{keep_frame}{personality} {{",
             personality = if self
                 .unwind
                 .as_ref()

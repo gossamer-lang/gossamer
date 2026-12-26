@@ -228,6 +228,10 @@ impl Vm {
                 if !gossamer_coro::stack_guard_armed() && depth >= MAX_UNGUARDED_CALL_DEPTH {
                     return Err(RuntimeError::StackOverflow(depth));
                 }
+                #[cfg(target_arch = "wasm32")]
+                let Some(_nested) = crate::vm::NestedApply::enter(&self.nested_applies) else {
+                    return Err(RuntimeError::StackOverflow(depth));
+                };
                 self.call_depth.set(depth + 1);
 
                 // Push a frame on the call stack so a runtime error

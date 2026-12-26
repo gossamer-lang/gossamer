@@ -633,6 +633,37 @@ pub(crate) fn walk_exprs(expr: &HirExpr, visit: &mut dyn FnMut(&HirExpr)) {
     }
 }
 
+/// The function that compares two lists element by element, which every
+/// program carries.
+pub(crate) const SEQ_EQ_HELPER: &str = "__gos_seq_eq";
+
+/// The function that compares two maps entry by entry, which every program
+/// carries.
+pub(crate) const MAP_EQ_HELPER: &str = "__gos_map_eq";
+
+/// The functions that compare two tuples field by field, by arity from two
+/// fields up, which every program carries.
+pub(crate) const TUPLE_EQ_HELPERS: [&str; 5] = [
+    "__gos_tuple2_eq",
+    "__gos_tuple3_eq",
+    "__gos_tuple4_eq",
+    "__gos_tuple5_eq",
+    "__gos_tuple6_eq",
+];
+
+/// Names the content-equality helpers in `tcx`, so `==` on a list or a map
+/// whose elements have no descriptor can call the one made for them.
+fn register_content_eq_helpers(program: &HirProgram, tcx: &mut TyCtxt) {
+    for item in &program.items {
+        if let (HirItemKind::Fn(func), Some(def)) = (&item.kind, item.def)
+            && (matches!(func.name.name.as_str(), SEQ_EQ_HELPER | MAP_EQ_HELPER)
+                || TUPLE_EQ_HELPERS.contains(&func.name.name.as_str()))
+        {
+            tcx.register_def_name(def, func.name.name.clone());
+        }
+    }
+}
+
 /// The program-wide tables the lowering of every body reads.
 pub(crate) struct ProgramTables {
     structs: HashMap<String, Vec<String>>,
@@ -656,6 +687,7 @@ impl ProgramTables {
     /// Reads every table off `program`, registering its inline enums in `tcx`.
     pub(crate) fn collect(program: &HirProgram, tcx: &mut TyCtxt) -> Self {
         mark_const_layout_callables(program, tcx);
+        register_content_eq_helpers(program, tcx);
         let (structs, struct_defs) = collect_struct_fields(program);
         keep_word_fields_where_required(program, &struct_defs, tcx);
         let enums = collect_enum_variants(program, tcx);

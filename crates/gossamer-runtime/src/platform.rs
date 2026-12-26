@@ -108,28 +108,14 @@ pub fn prefetch(addresses: std::ops::Range<usize>) {
 /// The time `after` from now, up to two timer ticks late and never early.
 #[must_use]
 pub fn coarse_deadline(after: std::time::Duration) -> Instant {
-    coarse_deadline_from(coarse_now(), after)
-}
-
-/// The time `after` from `now`, a [`coarse_now`] read a moment ago: up to two
-/// timer ticks late and never early.
-#[must_use]
-pub fn coarse_deadline_from(now: Instant, after: std::time::Duration) -> Instant {
-    now + after + COARSE_TICK
+    coarse_now() + after + COARSE_TICK
 }
 
 /// Whether `at` has passed. Exact, and reads the precise clock only when `at`
 /// is within a tick.
 #[must_use]
 pub fn is_past(at: Instant) -> bool {
-    is_past_at(at, coarse_now())
-}
-
-/// Whether `at` has passed, where `now` is a [`coarse_now`] read a moment ago.
-/// The precise clock decides when `at` is within a tick of it.
-#[must_use]
-pub fn is_past_at(at: Instant, now: Instant) -> bool {
-    now + COARSE_TICK >= at && Instant::now() >= at
+    coarse_now() + COARSE_TICK >= at && Instant::now() >= at
 }
 
 /// Seconds since the Unix epoch, to within a timer tick.

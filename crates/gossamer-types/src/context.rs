@@ -1931,6 +1931,17 @@ impl TyCtxt {
         self.def_names.get(&def).map(String::as_str)
     }
 
+    /// The definition registered under exactly `name`, if one is. The
+    /// lowerer finds the helper functions every program carries this way.
+    #[must_use]
+    pub fn def_named(&self, name: &str) -> Option<gossamer_resolve::DefId> {
+        self.def_names
+            .iter()
+            .filter(|(_, registered)| registered.as_str() == name)
+            .map(|(def, _)| *def)
+            .min_by_key(|def| def.local)
+    }
+
     /// The handle whose [`Ty::as_u32`] is `index`, when this context
     /// interned one; reads back the ids a specialisation's name spells.
     #[must_use]

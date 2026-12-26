@@ -1,0 +1,100 @@
+// An enum orders by the position it declares each variant at, also where
+// another enum declares variants of the same names in another order, and
+// where its variants are spelled like the prelude's.
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum First { Red, Green, Blue(i64), Pt { x: i64 } }
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Second { Pt { y: i64, x: i64 }, Blue(i64), Green, Red }
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Level { None, Some, Ok(i64), Err { why: String } }
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Holder { colour: First, n: i64 }
+
+fn firsts(n: i64) -> Vec<First> {
+    let mut out = #[]
+    for i in 0..n {
+        out.push(First::Pt { x: i })
+        out.push(First::Blue(i))
+        out.push(First::Green)
+        out.push(First::Red)
+    }
+    out
+}
+
+fn seconds(n: i64) -> Vec<Second> {
+    let mut out = #[]
+    for i in 0..n {
+        out.push(Second::Red)
+        out.push(Second::Green)
+        out.push(Second::Blue(i))
+        out.push(Second::Pt { y: i, x: 1 })
+    }
+    out
+}
+
+fn main() {
+    let mut a = firsts(2)
+    a.sort()
+    println(a)
+    println(f"{a.iter().min():?} {a.iter().max():?}")
+    println(f"{a.binary_search(First::Blue(1)):?}")
+    let mut b = seconds(2)
+    b.sort()
+    println(b)
+    println(f"{b.iter().min():?} {b.iter().max():?}")
+
+    let mut set = BTreeSet::new()
+    for colour in firsts(1) { set.insert(colour) }
+    println(set)
+    let mut map = BTreeMap::new()
+    for colour in seconds(1) { map.insert(colour, 1) }
+    println(map)
+    let mut heap = MinHeap::new()
+    for colour in firsts(1) { heap.push(colour) }
+    println(f"{heap.pop():?} {heap.pop():?}")
+
+    println((First::Blue(1), 1) < (First::Red, 0))
+    println(#[First::Blue(1)] < #[First::Red])
+    println(Option::Some(First::Blue(1)) < Option::Some(First::Red))
+    println(Option::Some(First::Blue(1)) == Option::Some(First::Blue(1)))
+    println(Ok(2) < Ok(1))
+    println(Second::Pt { x: 1, y: 2 } == Second::Pt { y: 2, x: 1 })
+    println(f"{Second::Pt { x: 1, y: 2 }:?} {First::Pt { x: 4 }:?}")
+    println(First::Pt { x: 1 } < First::Red)
+    println(Second::Pt { y: 2, x: 1 } < Second::Red)
+    println(First::Red.max(First::Green))
+
+    let mut held = #[Holder { colour: First::Blue(1), n: 1 }, Holder { colour: First::Red, n: 2 }]
+    held.sort()
+    println(held)
+    let mut pairs = #[(Second::Red, 1), (Second::Green, 2), (Second::Blue(3), 3)]
+    pairs.sort()
+    println(pairs)
+
+    let mut levels = #[Level::Err { why: "x" }, Level::Ok(3), Level::Some, Level::None]
+    levels.sort()
+    println(levels)
+    println(Level::None < Level::Some)
+    let mut options: Vec<Option<i64>> = #[Option::Some(2), Option::None, Option::Some(1)]
+    options.sort()
+    println(f"{options:?}")
+    let mut results: Vec<Result<i64, String>> = #[Result::Err("e"), Result::Ok(2), Result::Ok(1)]
+    results.sort()
+    println(f"{results:?}")
+
+    let worker = spawn(|| {
+        let mut inside = firsts(1)
+        inside.sort()
+        let mut carried: Vec<Option<i64>> = #[Option::Some(2), Option::None, Option::Some(1)]
+        carried.sort()
+        println(f"{carried:?}")
+        (inside, Second::Pt { x: 1, y: 2 })
+    })
+    let inside, built = worker.join().unwrap()
+    println(inside)
+    println(built == Second::Pt { y: 2, x: 1 })
+}

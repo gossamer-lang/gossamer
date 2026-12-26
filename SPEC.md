@@ -1108,6 +1108,10 @@ let x = 1.0
 let p = Point { x, y: 2.0 }
 ```
 
+**Evaluation order.** A literal's field values are evaluated in the order the
+type declares its fields, whatever order the literal writes them in. This
+holds for a struct and for a struct-shaped variant, on every tier.
+
 **Functional record update.** A struct literal may spread a base value
 with `..base` and override individual fields:
 
@@ -3132,14 +3136,18 @@ program's functions runs to completion first. The bytecode VM polls every 1,024
 loop back edges. `spawn(|| expr)` starts one. `main` and every goroutine run on a stack that
 grows on demand to the stack limit: 1 GiB, Go's limit for a goroutine, or
 half the memory the program may use (its control group's limit, else the
-host's) where that is less. The stack is reserved address space, committed a
-page at a time as frames reach it, so recursion is bounded by the memory its
-frames take rather than by a frame count, and the bytecode VM's heap frames
-take the same limit. Past it a recursion reports `GX0008`; a frame larger than
-a page probes each page it spans, so it reaches the guard page rather than
-stepping over it. A finished goroutine's stack returns to a shared pool with
-all but its top pages handed back to the system. `GOSSAMER_GOROUTINE_STACK`
-sets a goroutine's stack in bytes instead, clamped to a 32 KiB minimum.
+host's) where that is less. `main`'s stack is reserved address space, committed
+a page at a time as frames reach it. A goroutine of a compiled program starts
+on a short stack beside the others and continues on a stack like `main`'s when
+a function that can recurse finds it running low, so a waiting goroutine holds
+a page or two and recursion is bounded by the memory its frames take rather
+than by a frame count; the bytecode VM's heap frames take the same limit. Past
+it a recursion reports `GX0008`; a frame larger than a page probes each page
+it spans, so it reaches the guard page rather than stepping over it. A function
+that calls C or a Rust binding runs on the large stack. A finished goroutine's
+stack returns to a shared pool with all but its top pages handed back to the
+system. `GOSSAMER_GOROUTINE_STACK` gives every goroutine one stack of that many
+bytes instead, clamped to a 32 KiB minimum.
 
 **Argument discipline.** After `spawn(|| f(x))` returns, the caller may continue to
 use `x`; Gossamer has no source-level ownership transfer. Every value a
@@ -3176,10 +3184,7 @@ The scheduler is an M:N work-stealing scheduler:
 
 The network poller (epoll on Linux, kqueue on macOS/BSD, IOCP on
 Windows) parks goroutines blocked on I/O without holding the
-underlying OS thread. On Linux an HTTP server reads the connections that
-are ready together, and writes their responses, in one `io_uring` call
-each where the kernel allows it; `GOSSAMER_IO_URING=0` turns that off. A
-goroutine parks the same way in `time::sleep`,
+underlying OS thread. Same path covers `time::sleep` (timer wheel),
 `channel.recv` / `channel.send` on a full or empty channel,
 `sync::Mutex` contention, and `sync::WaitGroup::wait`. Scheduler-aware network
 and selected HTTP/filesystem/process operations use a shared blocking pool.

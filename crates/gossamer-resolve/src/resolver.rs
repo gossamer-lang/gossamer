@@ -23,6 +23,7 @@ use crate::scope::{Binding, ScopeStack};
 #[must_use]
 pub fn resolve_source_file(source: &SourceFile) -> (Resolutions, Vec<ResolveDiagnostic>) {
     let mut resolver = Resolver::new();
+    resolver.appended_text = source.program_end.map(|end| (source.file, end));
     resolver.run(source);
     (resolver.resolutions, resolver.diagnostics)
 }
@@ -191,6 +192,12 @@ struct Resolver {
     /// Depth of enclosing compiler-synthesized items. Visibility is a
     /// property of source the user wrote, so checks pause inside them.
     synthesized_depth: usize,
+    /// Where the text the toolchain appended to the program begins.
+    appended_text: Option<(gossamer_lex::FileId, u32)>,
+    /// Depth of enclosing items written in that text. A bare `None`, `Some`,
+    /// `Ok` or `Err` there names the prelude variant, whatever variant of
+    /// that spelling the program imports.
+    appended_depth: usize,
     /// Every module-scoped item, under its bare name, for the autoderive
     /// bodies the pass splices at the unit root. Those bodies name the
     /// user's types without a module path and have no source position for a
@@ -247,6 +254,8 @@ impl Resolver {
             imported_dependencies: std::collections::HashSet::new(),
             imported_module_heads: std::collections::HashSet::new(),
             synthesized_depth: 0,
+            appended_text: None,
+            appended_depth: 0,
             synthesized_scope: std::collections::HashMap::new(),
             ambiguous_variants: std::collections::HashMap::new(),
             initializing: Vec::new(),
@@ -635,6 +644,9 @@ impl Resolver {
     /// The variant a `use` brought into the module being resolved under
     /// `name`.
     fn imported_variant(&self, name: &str) -> Option<DefId> {
+        if self.names_prelude_variant(name) {
+            return None;
+        }
         let path = self
             .variant_imports
             .get(&(self.current_module.clone(), name.to_string()))?;
@@ -1371,8 +1383,17 @@ impl Resolver {
             .and_then(|binding| self.localized(name, binding))
     }
 
+    /// Whether `name` is written in the toolchain's appended text and spells
+    /// a prelude variant, which is what it means there.
+    fn names_prelude_variant(&self, name: &str) -> bool {
+        self.appended_depth > 0 && PRELUDE_VARIANTS.contains(&name)
+    }
+
     /// [`ScopeStack::lookup_value`] as the module being resolved sees it.
     fn lookup_value_here(&self, name: &str) -> Option<Binding> {
+        if self.names_prelude_variant(name) {
+            return Some(Binding::import(crate::scope::PRELUDE_SENTINEL));
+        }
         if let Some((layer, binding)) = self.scopes.lookup_value_inner_at(name) {
             return self.nearer_import_or(name, layer, binding);
         }
@@ -2034,10 +2055,19 @@ impl Resolver {
                     .is_some_and(|seg| is_compiler_generated(&seg.name.name)),
                 _ => false,
             };
+        let appended = self
+            .appended_text
+            .is_some_and(|(file, from)| item.span.file == file && item.span.start >= from);
         if synthesized {
             self.synthesized_depth += 1;
         }
+        if appended {
+            self.appended_depth += 1;
+        }
         self.resolve_item_inner(item);
+        if appended {
+            self.appended_depth -= 1;
+        }
         if synthesized {
             self.synthesized_depth -= 1;
         }

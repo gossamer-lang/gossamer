@@ -51,14 +51,6 @@ impl Drop for LiveConn {
     }
 }
 
-#[cfg(test)]
-impl LiveConn {
-    /// A place in a count of its own, for a connection no server accepted.
-    pub(crate) fn alone() -> Self {
-        Self(Arc::new(AtomicUsize::new(1)))
-    }
-}
-
 /// Accepts on `listener` until the server shuts down. Answers `false` when the
 /// listener itself failed. No connection is accepted once this returns.
 pub(crate) fn accept_until_shutdown(listener: TcpListener, admission: Admission) -> bool {

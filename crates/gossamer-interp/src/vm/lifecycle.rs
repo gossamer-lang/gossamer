@@ -47,6 +47,8 @@ impl Vm {
             call_stack: RefCell::new(Vec::new()),
             native_fault_frames: RefCell::new(Vec::new()),
             call_depth: Cell::new(0),
+            #[cfg(target_arch = "wasm32")]
+            nested_applies: Cell::new(0),
             heap_frame_bytes: Cell::new(0),
             source_map: None,
             collect_comptime: Cell::new(false),
@@ -116,6 +118,8 @@ impl Vm {
             call_stack: RefCell::new(Vec::new()),
             native_fault_frames: RefCell::new(Vec::new()),
             call_depth: Cell::new(0),
+            #[cfg(target_arch = "wasm32")]
+            nested_applies: Cell::new(0),
             heap_frame_bytes: Cell::new(0),
             // Worker VMs run already-compiled chunks; the source map is
             // a compile-time input only, and `Op::CovHit` bumps the
@@ -2553,11 +2557,11 @@ impl Vm {
                 }
                 gossamer_hir::HirAdtKind::Enum(variants) => {
                     let type_name = decl.name.name.as_str();
-                    for variant in variants {
+                    for (rank, variant) in variants.iter().enumerate() {
                         let variant_name = variant.name.name.as_str();
                         let qualified = format!("{type_name}::{variant_name}");
                         let sentinel = Value::variant_with_tag(
-                            crate::value::intern_owned_variant_tag(type_name, variant_name),
+                            crate::value::intern_owned_variant_tag(type_name, variant_name, rank),
                             Vec::new(),
                         );
                         if let Some(prefix) = &module_prefix {
@@ -2566,7 +2570,11 @@ impl Vm {
                                 Global::Value(sentinel.clone()),
                             );
                         }
-                        globals.insert(intern(variant_name), Global::Value(sentinel.clone()));
+                        // A bare `None`, `Some`, `Ok` or `Err` is the prelude's
+                        // variant; this enum's is reached through the enum.
+                        if !matches!(variant_name, "None" | "Some" | "Ok" | "Err") {
+                            globals.insert(intern(variant_name), Global::Value(sentinel.clone()));
+                        }
                         globals.insert(intern(&qualified), Global::Value(sentinel));
                     }
                 }
@@ -3344,6 +3352,7 @@ fn build_native_enum_shapes(
                     .map(|(vname, tys, names)| NativeVariantShape {
                         name: intern_type_name(vname),
                         field_names: names.iter().map(|n| intern_type_name(n)).collect(),
+                        tag: std::sync::OnceLock::new(),
                         fields: tys
                             .iter()
                             .map(|t| match tcx.kind_of(*t) {

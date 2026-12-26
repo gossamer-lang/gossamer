@@ -417,10 +417,17 @@ mod autoderive_tests {
                    \t// enum AlsoNotAType { A }\n\
                    }\n";
         assert!(!super::source_may_need_ast_synthesis(&super::SourceTokens::new(src)));
-        assert_eq!(
-            super::augment_source(src),
-            format!("{src}{}", super::GENERATED_SECTION_MARKER)
-        );
+        assert_eq!(super::augment_source(src), with_only_the_equality_helpers(src));
+    }
+
+    /// `src` as a program that needs nothing synthesized for it comes out:
+    /// closed by the marker, then the equality helpers every program carries.
+    fn with_only_the_equality_helpers(src: &str) -> String {
+        format!(
+            "{src}\n{}{}",
+            super::GENERATED_SECTION_MARKER,
+            super::reserve_std_module_heads(super::CONTENT_EQ_HELPERS, &["collections"])
+        )
     }
 
     #[test]
@@ -445,10 +452,7 @@ mod autoderive_tests {
     #[test]
     fn a_literal_regex_needs_no_synthesized_code() {
         let src = "use std::regex\nfn main() { let _ = regex::compile(\"^[a]+$\") }\n";
-        assert_eq!(
-            super::augment_source(src),
-            format!("{src}{}", super::GENERATED_SECTION_MARKER)
-        );
+        assert_eq!(super::augment_source(src), with_only_the_equality_helpers(src));
     }
 
     #[test]

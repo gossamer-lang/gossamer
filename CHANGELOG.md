@@ -1,8 +1,17 @@
 # Changelog
 
-## 0.94.4 - HTTP servers under load
+## 0.94.4 - Goroutines that cost less memory
 
-- An HTTP server that finds several connections ready reads them all, runs their handlers one after another, and writes the responses together, so each request costs less CPU under load. A finished response waits this way only for requests to routes that have been answering in under 0.1 ms. On Linux each group of reads or writes is one system call, through io_uring, where there were two calls for every request. Where io_uring is missing or refused, as in a container with the default Docker seccomp profile, each read and write is a call of its own. `GOSSAMER_IO_URING=0` turns it off.
+- A goroutine starts on a short stack beside others and continues on a large one when it needs the room, so recursion still reaches 1 GiB. A waiting goroutine no longer holds page tables and two mappings of its own: a program can run a million goroutines, where it stopped near 130,000, or near 32,000 on a host with the default mapping limit. `GOSSAMER_GOROUTINE_STACK` still gives every goroutine one stack of a fixed size.
+- Fixed: in a native build, `==`, `<`, sorting, and `contains` on a struct that holds its own type in a list (`struct Tree { kids: Vec<Tree> }`) compared the lists by identity, so two equal values were unequal.
+- Fixed: in a native build, `==` on a list, map, tuple, struct, or enum whose elements hold a map or a set compared those by identity, so `{"a": {"b": 1}} == {"a": {"b": 1}}` was false.
+- Fixed: on the VM, `==` and `<` on a generic struct that holds its own type in a list (`struct Wrap<T> { more: Vec<Wrap<T>> }`) stopped the program with "name `Wrap::eq` is not bound".
+- Fixed: in the browser playground, comparing two values nested thousands deep, or printing one, ended the program with no output. Comparing works at any depth now, and a print nested past what the browser allows reports `GX0008`.
+- Fixed: a program that imports a variant named `None`, `Some`, `Ok` or `Err` (`use Level::{None, Some}`) could not use a standard type written in Gossamer, such as `sync::Map`; the build stopped with a type mismatch reported in generated code.
+- Fixed: on the VM, an enum's values came out in the wrong order from `sort`, `min`, `max`, `binary_search`, `BTreeSet`, `BTreeMap`, the heaps, and `<` on a tuple, list, or `Option` holding one, when another enum declared variants of the same names in a different order, when its variants were named `None`, `Some`, `Ok` or `Err`, or inside a spawned goroutine.
+- Fixed: on the VM, a struct-shaped variant written with its fields out of declared order (`Shape::Rect { h: 1, w: 2 }`) was unequal to the same value written in order, when another enum declared a variant of that name or the value was built in a spawned goroutine. Its field values are now evaluated in declared order on every tier, as a struct's are.
+- Fixed: in a native build, `Option::Some(x)`, `Result::Ok(x)` and `Result::Err(e)` written through their type compared a struct, enum, or list inside them by identity, so `Option::Some(p) == Option::Some(p)` was false.
+- Fixed: a native build of `Ok(1) < Ok(2)`, where nothing states the error type, stopped with an internal error.
 - In static Linux builds, inserting near the front of a long list and other moves of overlapping memory are faster, and so are copies and fills over 2 KB on processors without fast string moves.
 
 ## 0.94.3 - Less work and memory for each request

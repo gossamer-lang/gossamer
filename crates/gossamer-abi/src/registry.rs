@@ -1373,6 +1373,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt!("gos_rt_json_writer_str", (Ptr, Ptr) -> Void, Both, "Token writer: write a string value."),
     rt!("gos_rt_json_writer_u64", (Ptr, I64) -> Void, Both, "Token writer: write an integer declared u64 / usize."),
     rt!("gos_rt_json_writer_value", (Ptr, Ptr) -> Void, Both, "Token writer: write a json::Value the caller keeps."),
+    rt_unwind!("gos_rt_large_stack_call", (Ptr, Ptr) -> Void, Llvm, "Run a function's `$large` thunk, passed with its packed arguments, on a large stack: called by a function whose goroutine's stack slot runs low."),
     rt_unwind!("gos_rt_lazy_iter_aggr_pairs", (Ptr) -> Ptr, Both, "Read a stream of (i64, i64) element addresses as the lazy pair state."),
     rt_unwind!("gos_rt_lazy_iter_all_f64", (Ptr, Ptr) -> I64, Both, "Short-circuiting all over lazy Iterator<f64>."),
     rt_unwind!("gos_rt_lazy_iter_all_i64", (Ptr, Ptr) -> I64, Both, "Short-circuiting all over lazy Iterator<i64>."),
