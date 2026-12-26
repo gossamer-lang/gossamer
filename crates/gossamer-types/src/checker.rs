@@ -156,6 +156,7 @@ impl TypeChecker<'_> {
         self.check_deferred_shift_amounts();
         self.check_deferred_mutating_receivers();
         self.check_element_receiver_borrows();
+        self.check_receiver_argument_aliases();
         self.check_deferred_private_fields();
         self.check_deferred_field_receivers();
         self.check_deferred_structural();
@@ -1009,6 +1010,9 @@ struct TypeChecker<'a> {
     /// that captures the element's binding, reported once every receiver's
     /// method is known and only where the method writes its receiver.
     element_receiver_borrows: Vec<(NodeId, String, TypeError, Span)>,
+    /// Method calls whose argument reaches the storage the receiver names,
+    /// reported once the receiver's type says whose method runs.
+    receiver_argument_aliases: Vec<ReceiverArgumentAlias>,
     /// Field accesses whose receiver was still an inference variable when
     /// the access was checked, re-examined once inference has settled.
     deferred_private_fields: Vec<(Ty, String, Span, Vec<String>)>,
@@ -1561,6 +1565,7 @@ impl<'a> TypeChecker<'a> {
             deferred_projections: Vec::new(),
             deferred_mutating_receivers: Vec::new(),
             element_receiver_borrows: Vec::new(),
+            receiver_argument_aliases: Vec::new(),
             deferred_private_fields: Vec::new(),
             deferred_field_receivers: Vec::new(),
             unannotated_closure_params: Vec::new(),
@@ -5932,6 +5937,7 @@ pub use method_catalog::{
     is_set_method, is_slice_sequence_method, is_tuple_method, is_tuple_rejected_method,
     is_vec_only_sequence_method, iterator_adapter_is_lazy, iterator_receiver_accepts_method,
 };
+use operators::ReceiverArgumentAlias;
 
 #[cfg(test)]
 mod string_method_tests {

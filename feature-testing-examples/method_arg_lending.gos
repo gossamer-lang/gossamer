@@ -1,7 +1,10 @@
 // A struct read from a place and passed by value to a method that only reads
 // it is not copied (`link.plans[0].run(link.folder.eng)`). When a `&mut`
 // operand of the same call may write that place (`rows[i].absorb(rows[j])`
-// with `i == j`), the argument is still read before the call.
+// with `i == j`), the argument is still read before the call. So is one that
+// is the receiver itself (`s.swallow(s)`), a field of it (`s.keep(s.items)`),
+// or the sequence the receiver sits in (`grid[0].among(grid)`): the method
+// writes its receiver apart from the value it was handed.
 
 struct Engine {
     tables: Map<String, i64>
@@ -50,7 +53,56 @@ impl Acc {
     }
 }
 
+struct Bag {
+    n: i64
+    items: Vec<i64>
+
+    fn swallow(&mut self, other: Bag) -> i64 {
+        self.n = 7
+        self.items.push(1)
+        other.n * 100 + other.items.len()
+    }
+
+    fn among(&mut self, all: Vec<Bag>) -> i64 {
+        self.n = 9
+        self.items.push(4)
+        all[0].n * 100 + all[0].items.len() * 10 + all.len()
+    }
+
+    fn keep(&mut self, items: Vec<i64>) -> i64 {
+        self.items.push(5)
+        self.items[0] = 8
+        items[0] * 10 + items.len()
+    }
+}
+
+struct Crate {
+    inner: Bag
+
+    fn touch(&mut self, bag: Bag) -> i64 {
+        self.inner.n = 40
+        self.inner.items.push(6)
+        bag.n * 10 + bag.items.len()
+    }
+}
+
+fn overlapping_receivers() {
+    let mut s = Bag { n: 1, items: #[1, 2] }
+    println(s.swallow(s))
+    println(f"{s.n} {s.items}")
+    println(s.keep(s.items))
+    println(f"{s.items}")
+    let mut grid = #[Bag { n: 1, items: #[] }, Bag { n: 2, items: #[3] }]
+    println(grid[0].among(grid))
+    println(grid[1].among(grid))
+    println(f"{grid[0].n} {grid[0].items} {grid[1].n} {grid[1].items}")
+    let mut c = Crate { inner: Bag { n: 3, items: #[2] } }
+    println(c.touch(c.inner))
+    println(f"{c.inner.n} {c.inner.items}")
+}
+
 fn main() {
+    overlapping_receivers()
     let mut link = Link {
         folder: Folder { eng: Engine { tables: { "world": 10, "users": 20 }, generation: 3 } }
         plans: #[Prepared {}]

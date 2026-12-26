@@ -2169,7 +2169,17 @@ fn emit_enum_derive_impl(
         }
         out.push_str("        }\n    }\n");
     }
-    if want_eq {
+    let fieldless = decl
+        .variants
+        .iter()
+        .all(|v| matches!(v.body, StructBody::Unit));
+    if want_eq && fieldless {
+        // Two values of an enum without payloads are equal exactly when
+        // their discriminants are, which is one integer comparison.
+        out.push_str(&format!(
+            "    fn eq(&self, other: &{name}) -> bool {{ *self as i64 == other as i64 }}\n"
+        ));
+    } else if want_eq {
         // Nested single matches (a tuple `match (self, other)` over enum
         // variant patterns isn't reliably matched): match `self`'s variant,
         // then match `other` against the same variant inside the arm.

@@ -3053,6 +3053,10 @@ valid, including array-to-slice and Vec-to-slice coercion.
 - `&mut Vec<T>` / `&mut [T]` parameters do carry write-through to the
   caller (§3.4), so the marker is load-bearing for that data flow. The
   scope-local exclusivity rules apply to these references too.
+- A call to a `&mut self` method holds the one write path to its receiver.
+  A `&mut` argument may not name the receiver or a field of it (`GT0043`),
+  and a by-value argument that reads the receiver is read before the call
+  writes it.
 - Returning or storing a reference is rejected. Use an owned return value or
   keep the view at a direct call boundary.
 - `spawn` and `Sender::send` reject reference payloads. Owned Vec values are

@@ -312,6 +312,70 @@ fn sibling_fields_of_one_root_are_disjoint_call_arguments() {
 }
 
 #[test]
+fn a_mutable_reference_argument_may_not_name_the_receivers_storage() {
+    let cell = "struct Cell { n: i64, v: Vec<i64> }\n\
+                impl Cell {\n\
+                fn peek(&self, other: &mut Cell) -> i64 { other.n = 5\n self.n }\n\
+                fn take(&mut self, other: &mut Cell) { self.n += other.n\n other.n = 0 }\n\
+                fn absorb(&mut self, other: Cell) -> i64 { self.n = 7\n other.n }\n\
+                fn count(&self, n: &mut i64) { *n += self.n }\n\
+                }\n\
+                struct Pair { a: Cell, b: Cell }\n";
+    let overlapping = [
+        (
+            "the receiver of a reading method",
+            "fn main() { let mut s = Cell { n: 1, v: #[] }\n let _ = s.peek(&mut s) }",
+        ),
+        (
+            "the receiver of a writing method",
+            "fn main() { let mut s = Cell { n: 1, v: #[] }\n s.take(&mut s) }",
+        ),
+        (
+            "the sequence an element receiver sits in",
+            "impl Cell { fn among(&self, all: &mut Vec<Cell>) -> i64 { all.push(Cell { n: 0, v: #[] })\n self.n } }\n\
+             fn main() { let mut cs = #[Cell { n: 1, v: #[] }]\n let _ = cs[0].among(&mut cs) }",
+        ),
+        (
+            "a field of the receiver",
+            "fn main() { let mut s = Cell { n: 1, v: #[] }\n s.count(&mut s.n) }",
+        ),
+        (
+            "the struct the receiver field sits in",
+            "impl Cell { fn within(&self, p: &mut Pair) -> i64 { p.b.n = 1\n self.n } }\n\
+             fn main() { let mut p = Pair { a: Cell { n: 1, v: #[] }, b: Cell { n: 2, v: #[] } }\n let _ = p.a.within(&mut p) }",
+        ),
+    ];
+    for (name, body) in overlapping {
+        assert_rejected(
+            name,
+            &format!("{cell}{body}"),
+            ExpectedError::MutableReferenceConflict,
+        );
+    }
+    let accepted = [
+        (
+            "a sibling field of the receiver",
+            "fn main() { let mut p = Pair { a: Cell { n: 1, v: #[] }, b: Cell { n: 2, v: #[] } }\n println(p.a.peek(&mut p.b)) }",
+        ),
+        (
+            "another element of the receiver's sequence",
+            "fn main() { let mut cs = #[Cell { n: 1, v: #[] }, Cell { n: 2, v: #[] }]\n cs[0].take(&mut cs[1])\n println(cs[0].n) }",
+        ),
+        (
+            "another binding",
+            "fn main() { let s = Cell { n: 1, v: #[] }\n let mut t = Cell { n: 2, v: #[] }\n println(s.peek(&mut t)) }",
+        ),
+        (
+            "the receiver by value, which the call copies first",
+            "fn main() { let mut s = Cell { n: 1, v: #[] }\n println(s.absorb(s)) }",
+        ),
+    ];
+    for (name, body) in accepted {
+        assert_accepted(name, &format!("{cell}{body}"));
+    }
+}
+
+#[test]
 fn mutable_windows_borrow_part_of_a_sequence() {
     assert_accepted(
         "window arguments, nested windows, receivers, and named windows",
