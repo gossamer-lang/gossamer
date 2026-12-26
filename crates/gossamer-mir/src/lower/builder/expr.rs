@@ -1815,6 +1815,15 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
         }
+        // A list, map, or tuple whose elements hold a map or a set has no descriptor
+        // the runtime can compare it by, so the program's own helper compares
+        // it element by element.
+        if matches!(op, HirBinaryOp::Eq | HirBinaryOp::Ne) {
+            let tys = [lhs.ty, self.locals[lhs_local.0 as usize].ty];
+            if let Some(dest) = self.lower_content_eq(op, lhs_local, rhs_local, &tys, span) {
+                return Some(dest);
+            }
+        }
         // Tuple comparison: route `==`/`!=`/`<`/`<=`/`>`/`>=` to a runtime
         // structural compare over the flat slot buffer (the VM compares
         // tuples element-wise at runtime). Only tuples of scalar/string
@@ -2854,6 +2863,9 @@ impl<'a> Builder<'a> {
             TyKind::Char => Some(vec![4]),
             TyKind::String => Some(vec![5]),
             TyKind::Unit => Some(vec![gossamer_abi::TUPLE_TAG_UNIT]),
+            // A type nothing in the program determined (the error of
+            // `Ok(1) < Ok(2)`) has no value to order.
+            TyKind::Var(_) => Some(vec![gossamer_abi::TUPLE_TAG_UNIT]),
             TyKind::JsonValue => Some(vec![gossamer_abi::DESC_JSON]),
             TyKind::Array {
                 elem,
@@ -2939,7 +2951,7 @@ impl<'a> Builder<'a> {
                     }
                     return Some(out);
                 }
-                if let Some(index) = enclosing.iter().rposition(|e| e.def == def) {
+                if let Some(index) = enclosing.iter().rposition(|e| e.ty == peeled) {
                     let target = enclosing[index];
                     // `DESC_SELF` reads the innermost enum's node through its
                     // word; a by-value enum's slots are read in place.
@@ -2952,7 +2964,7 @@ impl<'a> Builder<'a> {
                 if let Some(layout) = self.tcx.flat_enum_layout(peeled).cloned() {
                     let mut inner = enclosing.to_vec();
                     inner.push(Enclosing {
-                        def,
+                        ty: peeled,
                         at,
                         by_value: true,
                     });
@@ -2965,10 +2977,18 @@ impl<'a> Builder<'a> {
                     let fields = fields.to_vec();
                     let arity = u8::try_from(fields.len()).ok()?;
                     let mut out = vec![gossamer_abi::TUPLE_TAG_NESTED, arity];
+                    // A field reaches this struct again through a collection
+                    // (`kids: Vec<Tree>`), and refers back to this entry there.
+                    let mut inner = enclosing.to_vec();
+                    inner.push(Enclosing {
+                        ty: peeled,
+                        at,
+                        by_value: true,
+                    });
                     for f in &fields {
                         out.extend(self.ordering_stream_inner(
                             *f,
-                            enclosing,
+                            &inner,
                             at + out.len(),
                             depth + 1,
                         )?);
@@ -2987,7 +3007,7 @@ impl<'a> Builder<'a> {
                 let mut out = vec![gossamer_abi::DESC_ENUM, inline, count];
                 let mut inner = enclosing.to_vec();
                 inner.push(Enclosing {
-                    def,
+                    ty: peeled,
                     at,
                     by_value: false,
                 });
@@ -3180,6 +3200,11 @@ impl<'a> Builder<'a> {
             return cmp;
         }
 
+        if let Some(local) =
+            self.lower_content_eq(HirBinaryOp::Eq, lhs_local, rhs_local, &[ty, lhs_ty], span)
+        {
+            return local;
+        }
         // A map and a set are equal to one holding the same entries, whatever
         // order those went in and whichever storage each side settled into,
         // so both route to the runtime's content comparison rather than to
@@ -3305,6 +3330,101 @@ impl<'a> Builder<'a> {
             span,
         );
         cmp
+    }
+
+    /// Whether two values of `ty` are equal by what they hold rather than by
+    /// the word that stands for them: a list, a map, a set, an `Option` or
+    /// `Result`, or a struct or enum the program declares.
+    fn compares_by_content(&self, ty: Ty) -> bool {
+        use gossamer_types::TyKind;
+        let ty = self.tcx.peel_nominal(self.peel_ref_ty(ty));
+        match self.tcx.kind_of(ty) {
+            TyKind::Vec(_) | TyKind::Slice(_) | TyKind::HashMap { .. } => true,
+            TyKind::Tuple(elems) => elems.iter().any(|elem| self.compares_by_content(*elem)),
+            TyKind::Adt { def, .. } => {
+                self.is_set_ty(ty)
+                    || self.is_result_or_option_adt(ty)
+                    || (def.local < u32::MAX - 64
+                        && (self.tcx.struct_field_tys(*def).is_some()
+                            || self.tcx.enum_variant_tys(*def).is_some()))
+            }
+            _ => false,
+        }
+    }
+
+    /// `==` / `!=` on a list, a map, or a tuple the runtime has no descriptor
+    /// for, through the helper function the program carries: it compares
+    /// element by element with the elements' own `==`. `None` for any other
+    /// type.
+    fn lower_content_eq(
+        &mut self,
+        op: HirBinaryOp,
+        lhs_local: Local,
+        rhs_local: Local,
+        tys: &[Ty],
+        span: Span,
+    ) -> Option<Local> {
+        use gossamer_types::TyKind;
+        let (helper, args) = tys.iter().find_map(|ty| {
+            let ty = self.peel_ref_ty(*ty);
+            match self.tcx.kind_of(ty) {
+                TyKind::Vec(elem) | TyKind::Slice(elem)
+                    if self.compares_by_content(*elem) && self.ordering_stream(ty).is_none() =>
+                {
+                    Some((crate::lower::SEQ_EQ_HELPER, vec![*elem]))
+                }
+                TyKind::HashMap {
+                    key,
+                    value,
+                    ordered: false,
+                } if self.compares_by_content(*value)
+                    && self.map_value_compare(ty).is_some_and(|v| v.kind == 0) =>
+                {
+                    Some((crate::lower::MAP_EQ_HELPER, vec![*key, *value]))
+                }
+                TyKind::Tuple(elems)
+                    if (2..=crate::lower::TUPLE_EQ_HELPERS.len() + 1).contains(&elems.len())
+                        && elems.iter().any(|elem| self.compares_by_content(*elem))
+                        && self.ordering_stream(ty).is_none() =>
+                {
+                    Some((
+                        crate::lower::TUPLE_EQ_HELPERS[elems.len() - 2],
+                        elems.clone(),
+                    ))
+                }
+                _ => None,
+            }
+        })?;
+        let def = self.tcx.def_named(helper)?;
+        let bool_ty = self.tcx.bool_ty();
+        let eq = self.fresh(bool_ty);
+        let next = self.new_block(span);
+        self.terminate(Terminator::Call {
+            callee: Operand::FnRef {
+                def,
+                substs: gossamer_types::Substs::from_types(args),
+            },
+            args: vec![
+                Operand::Copy(Place::local(lhs_local)),
+                Operand::Copy(Place::local(rhs_local)),
+            ],
+            destination: Place::local(eq),
+            target: Some(next),
+        });
+        self.set_current(next);
+        if !matches!(op, HirBinaryOp::Ne) {
+            return Some(eq);
+        }
+        let dest = self.fresh(bool_ty);
+        self.emit_assign(
+            Place::local(dest),
+            Rvalue::UnaryOp {
+                op: UnOp::Not,
+                operand: Operand::Copy(Place::local(eq)),
+            },
+            span,
+        );
+        Some(dest)
     }
 
     /// How the runtime reads a map's value word for `==`: `0` a word, `1` an
@@ -5697,12 +5817,12 @@ pub(crate) const fn narrow_int_width(ty: gossamer_types::IntTy) -> Option<u32> {
     }
 }
 
-/// An enum whose ordering descriptor is being written around a field: its
-/// definition, the byte its entry begins at, and whether its values are
+/// A struct or enum whose ordering descriptor is being written around a
+/// field: its type, the byte its entry begins at, and whether its values are
 /// stored by value rather than as a node.
 #[derive(Clone, Copy)]
 struct Enclosing {
-    def: gossamer_resolve::DefId,
+    ty: Ty,
     at: usize,
     by_value: bool,
 }

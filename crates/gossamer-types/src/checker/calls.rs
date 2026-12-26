@@ -737,6 +737,16 @@ impl TypeChecker<'_> {
         {
             return Some(ret);
         }
+        // `Option::Some(x)`, `Result::Ok(x)`, `Result::Err(e)`: a prelude
+        // constructor written through its type is typed as its bare spelling.
+        if matches!(
+            (module, last),
+            (["Option"], "Some") | (["Result"], "Ok" | "Err")
+        ) && !matches!(self.tcx.kind(resolved), Some(TyKind::FnDef { .. }))
+            && let Some(ty) = self.check_bare_intrinsic_call(last, arg_tys, callee)
+        {
+            return Some(ty);
+        }
         let is_strings_call = matches!(module, ["strings"] | ["std", "strings"]);
         let has_specialized_combinator_sig = combinator_module_name(module)
             .is_some_and(|m| Self::std_combinator_arity(m, last).is_some());

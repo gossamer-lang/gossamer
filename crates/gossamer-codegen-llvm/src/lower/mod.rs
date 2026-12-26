@@ -228,6 +228,11 @@ pub(crate) struct Lowerer<'a> {
     /// Bodies reached only by direct calls this module emits; see
     /// `collect_direct_bodies`. Their by-pointer parameters are `noalias`.
     pub(crate) direct_bodies: std::collections::BTreeSet<String>,
+    /// How this body checks the room left on its stack, if it does; see
+    /// `emit::stack_checks`.
+    pub(crate) stack_check: Option<crate::emit::StackCheck>,
+    /// The signature the check passes on, written by the prelude.
+    pub(crate) stack_signature: stack_check::StackSignature,
     /// Locals whose address the body takes, found on first use. Such a local
     /// cannot be a callee's answer slot: the callee may reach it another way.
     pub(crate) address_taken: std::cell::OnceCell<std::collections::HashSet<u32>>,
@@ -628,6 +633,7 @@ mod node_aliases;
 mod operand;
 mod rvalue;
 mod setup;
+pub(crate) mod stack_check;
 mod stmt;
 mod unwind;
 

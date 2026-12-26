@@ -1,0 +1,32 @@
+// Comparing containers that hold maps works in a program whose own names
+// match the ones the prelude uses: an imported `Map`, variants named `None`
+// and `Some`, and a function named `collections`.
+
+use {
+    std::sync::Map
+    Level::{None, Some}
+}
+
+#[derive(PartialEq)]
+enum Level { None, Some }
+
+fn collections() -> i64 { 2 }
+
+fn main() {
+    let a = #[{ "k": 1 }, { "k": 2 }]
+    let b = #[{ "k": 1 }, { "k": 2 }]
+    let c = #[{ "k": 1 }, { "k": 3 }]
+    println(a == b)
+    println(a == c)
+    let nested = { "outer": { "inner": #[1, 2] } }
+    let same = { "outer": { "inner": #[1, 2] } }
+    let other = { "outer": { "inner": #[1, 3] } }
+    println(nested == same)
+    println(nested == other)
+    println((1, { "k": 1 }) == (1, { "k": 1 }))
+    let shared = Map::new()
+    shared.insert("n", "1")
+    println(shared.get("n") == Option::Some("1"))
+    println(None == Some)
+    println(collections())
+}

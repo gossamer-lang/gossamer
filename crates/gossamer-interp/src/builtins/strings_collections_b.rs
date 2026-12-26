@@ -1780,9 +1780,15 @@ fn values_equal_for_assertion(a: &Value, b: &Value) -> bool {
 }
 
 fn builtin_struct_new(args: &[Value]) -> RuntimeResult<Value> {
-    let name: String = match args.first() {
-        Some(Value::String(s)) => s.as_str().to_string(),
-        _ => String::new(),
+    // A struct-shaped variant of a program enum arrives as that variant's
+    // sentinel, whose tag the built value keeps.
+    let (name, tag): (String, Option<crate::value::TypeTag>) = match args.first() {
+        Some(Value::String(s)) => (s.as_str().to_string(), None),
+        Some(Value::Variant(sentinel)) => (
+            sentinel.name.as_str().to_string(),
+            Some(sentinel.name.clone()),
+        ),
+        _ => (String::new(), None),
     };
     // Collect (field_name, value) pairs in source-literal order.
     // The synthetic `"__base"` key carries the functional-update
@@ -1867,7 +1873,10 @@ fn builtin_struct_new(args: &[Value]) -> RuntimeResult<Value> {
                 .collect()
         }
     });
-    Ok(Value::struct_(name, Arc::unwrap_or_clone(Arc::new(fields))))
+    Ok(match tag {
+        Some(tag) => Value::struct_with_tag(tag, fields),
+        None => Value::struct_(name, fields),
+    })
 }
 
 fn builtin_channel_new(args: &[Value]) -> RuntimeResult<Value> {

@@ -35,6 +35,17 @@ fn totals(text: String) -> Totals {
     t
 }
 
+struct Point { x: f64, y: f64 }
+
+fn points(text: String) -> Vec<Point> {
+    let records = csv::read(text).unwrap_or(#[])
+    let mut points = Vec::with_capacity(records.len())
+    for record in records {
+        points.push(Point { x: record[1].to_f64().unwrap_or(0.0), y: record[2].to_f64().unwrap_or(0.0) })
+    }
+    points
+}
+
 fn kept(text: String) -> String {
     let records = csv::read(text).unwrap_or(#[])
     let mut names: Vec<String> = #[]
@@ -49,6 +60,7 @@ fn main() {
     let t = totals(doc)
     println(f"rows {t.rows} fields {t.fields} sum {t.sum} ints {t.ints} flags {t.flags} named {t.named}")
     println(f"kept {kept(doc)}")
+    println(f"points {points(doc)}")
     let bad = totals("a,1,2,true\n\"open,1,2,true\n")
     println(f"rejected rows {bad.rows} sum {bad.sum}")
     let empty = totals("")

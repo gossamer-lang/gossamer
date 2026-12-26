@@ -613,6 +613,7 @@ thread_local! {
         BumpCache {
             state: std::cell::Cell::new(BumpState::EMPTY),
             objs: std::cell::Cell::new(0),
+            stack_limit: std::cell::Cell::new(0),
         }
     };
     /// This thread's bump block once resolved: the program's own when it
@@ -633,6 +634,9 @@ static BUMP_SOURCE: std::sync::OnceLock<extern "C" fn() -> *mut u8> = std::sync:
 struct BumpCache {
     state: std::cell::Cell<BumpState>,
     objs: std::cell::Cell<usize>,
+    /// The thread's stack limit, which `gossamer_coro` writes and compiled
+    /// code reads; the runtime's own block never holds one.
+    stack_limit: std::cell::Cell<usize>,
 }
 
 // Compiled code reads the block at these offsets on 64-bit targets only; a
@@ -654,6 +658,8 @@ const _: () = {
             == region_bump::END_OFFSET
     );
     assert!(std::mem::offset_of!(BumpCache, objs) as i64 == region_bump::OBJS_OFFSET);
+    assert!(std::mem::offset_of!(BumpCache, stack_limit) as i64 == region_bump::STACK_LIMIT_OFFSET);
+    assert!(std::mem::size_of::<BumpCache>() == region_bump::WORDS * 8);
     assert!(RC_ALIGN as i64 == region_bump::ALIGN);
 };
 
@@ -703,7 +709,42 @@ pub extern "C" fn gos_rt_region_bump_adopt(source: extern "C" fn() -> *mut u8) {
     if BUMP_SOURCE.set(source).is_ok() {
         debug_assert_eq!(region_depth(), 0);
         BUMP_BLOCK.with(|b| b.set(std::ptr::null()));
+        // A program with a block of its own checks the block's stack limit,
+        // so its goroutines may start on short stacks.
+        #[cfg(not(target_arch = "wasm32"))]
+        gossamer_coro::adopt_stack_limit_word(program_stack_limit_word);
     }
+}
+
+/// The calling thread's stack limit word in the program's bump block.
+#[cfg(not(target_arch = "wasm32"))]
+extern "C" fn program_stack_limit_word() -> *mut usize {
+    BUMP_SOURCE.get().map_or(std::ptr::null_mut(), |source| {
+        source()
+            .cast::<BumpCache>()
+            .cast_const()
+            .wrapping_byte_add(std::mem::offset_of!(BumpCache, stack_limit))
+            .cast::<usize>()
+            .cast_mut()
+    })
+}
+
+/// Runs `thunk(pack)` on a large stack. A compiled function calls this with
+/// its `$large` thunk when the stack limit says its goroutine's slot runs
+/// low; the thunk calls the function again with the arguments packed in
+/// `pack` and stores what it answers there.
+///
+/// # Safety
+///
+/// `thunk` is the calling function's `$large` thunk and `pack` the argument
+/// block that thunk reads.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn gos_rt_large_stack_call(
+    thunk: unsafe extern "C-unwind" fn(*mut u8),
+    pack: *mut u8,
+) {
+    // SAFETY: the caller's contract.
+    gossamer_coro::on_large_stack(|| unsafe { thunk(pack) });
 }
 
 /// Detaches the active arena from this worker at a coroutine yield boundary.

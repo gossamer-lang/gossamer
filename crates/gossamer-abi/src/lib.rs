@@ -203,10 +203,11 @@ pub const DESC_BOXED: u8 = 30;
 /// and the field's own descriptor.
 pub const DESC_FLAT_ENUM: u8 = 27;
 
-/// Ordering-descriptor tag for a field whose type is an enum described
-/// further out than the innermost enclosing one, as mutually recursive enums
-/// reach each other. Two bytes follow: how far back, as a little-endian
-/// `u16` byte count from this tag, that enum's [`DESC_ENUM`] entry begins.
+/// Ordering-descriptor tag for a field whose type is described further out:
+/// an enum other than the innermost enclosing one, as mutually recursive
+/// enums reach each other, or a struct that holds its own type in a
+/// collection. Two bytes follow: how far back, as a little-endian `u16` byte
+/// count from this tag, that type's entry begins.
 pub const DESC_ENUM_REF: u8 = 28;
 
 /// Ordering-descriptor tag for a `json::Value`: the slot holds its handle,

@@ -1445,11 +1445,11 @@ dependencies = [
 
 [[package]]
 name = "gossamer-abi"
-version = "0.94.3"
+version = "0.94.4"
 
 [[package]]
 name = "gossamer-ast"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "gossamer-abi",
  "gossamer-lex",
@@ -1475,7 +1475,7 @@ version = "0.75.19"
 
 [[package]]
 name = "gossamer-binding-host"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "gossamer-binding-abi",
  "gossamer-codegen-cranelift",
@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-cli"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1556,7 +1556,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-codegen-cranelift"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "anyhow",
  "backtrace",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-codegen-llvm"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "anyhow",
  "gossamer-abi",
@@ -1605,14 +1605,14 @@ dependencies = [
 
 [[package]]
 name = "gossamer-core"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "gossamer-coro"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "corosensei",
  "libc",
@@ -1621,7 +1621,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-diagnostics"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "gossamer-abi",
  "gossamer-ast",
@@ -1635,7 +1635,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-driver"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1665,7 +1665,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-hir"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "gossamer-abi",
  "gossamer-ast",
@@ -1678,7 +1678,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-interp"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "gossamer-abi",
  "gossamer-ast",
@@ -1706,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-lex"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "insta",
  "serde",
@@ -1718,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-lint"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "gossamer-abi",
  "gossamer-ast",
@@ -1730,7 +1730,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-lsp"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "gossamer-ast",
  "gossamer-diagnostics",
@@ -1750,7 +1750,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-mcp"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "gossamer-lsp",
  "gossamer-std",
@@ -1758,14 +1758,14 @@ dependencies = [
 
 [[package]]
 name = "gossamer-mimalloc-sys"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "gossamer-mir"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "gossamer-abi",
  "gossamer-ast",
@@ -1781,7 +1781,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-parse"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "gossamer-abi",
  "gossamer-ast",
@@ -1795,7 +1795,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-pkg"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
@@ -1817,7 +1817,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-playground"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "console_error_panic_hook",
  "gossamer-ast",
@@ -1835,7 +1835,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-resolve"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "gossamer-ast",
  "gossamer-diagnostics",
@@ -1848,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-runtime"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
@@ -1946,14 +1946,14 @@ dependencies = [
 
 [[package]]
 name = "gossamer-sched"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "gossamer-runtime",
 ]
 
 [[package]]
 name = "gossamer-std"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -2028,7 +2028,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-template"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "serde_json",
  "thiserror 2.0.18",
@@ -2036,7 +2036,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-types"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "gossamer-abi",
  "gossamer-ast",
@@ -2053,7 +2053,7 @@ dependencies = [
 
 [[package]]
 name = "gossamer-ws"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "parking_lot",
  "thiserror 2.0.18",
@@ -4713,7 +4713,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.94.3"
+version = "0.94.4"
 dependencies = [
  "anyhow",
  "gossamer-ast",

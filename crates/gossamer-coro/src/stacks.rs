@@ -110,7 +110,7 @@ fn physical_memory_bytes() -> Option<u64> {
 /// The range is page aligned, not empty, inside one stack's writable mapping,
 /// and holds no live frame.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
-unsafe fn release_touched(start: usize, end: usize) {
+pub(crate) unsafe fn release_touched(start: usize, end: usize) {
     let page = page_size();
     // Stacks grow one page at a time, so if the page just under `end` was never
     // touched, none of the range was. Checking that one page is enough.
@@ -170,7 +170,7 @@ pub(crate) struct GrowableStack {
 }
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]
-fn page_size() -> usize {
+pub(crate) fn page_size() -> usize {
     // SAFETY: `sysconf` reads a system constant and touches no memory.
     usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096)
 }
@@ -285,9 +285,72 @@ unsafe impl corosensei::stack::Stack for GrowableStack {
     }
 }
 
-/// The stack type goroutines and `main` run on.
+/// The stack `main` runs on, and a goroutine once its slot runs low.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub(crate) type ProgramStack = GrowableStack;
+
+/// The stack a goroutine starts on.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub(crate) enum GoroutineStack {
+    /// A slot beside others, continued on a large stack when it runs low.
+    Slot(crate::slots::SlotStack),
+    /// Address space for the whole limit, for a program that does not
+    /// check the room left.
+    Whole(GrowableStack),
+}
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+impl GoroutineStack {
+    /// The address below which compiled code continues on a large stack;
+    /// `0` for a stack that holds the whole limit.
+    pub(crate) fn compiled_limit(&self) -> usize {
+        match self {
+            Self::Slot(slot) => slot.compiled_limit(),
+            Self::Whole(_) => 0,
+        }
+    }
+
+    /// The lowest address frames may reach on a slot, just above its guard
+    /// page: the recursion guard's budget ends there, so a fault on the
+    /// guard page reads as the stack running out. `None` for a stack that
+    /// holds the whole limit, which keeps a margin above its guard page.
+    pub(crate) fn guard_floor(&self) -> Option<usize> {
+        match self {
+            Self::Slot(slot) => Some(corosensei::stack::Stack::limit(slot).get()),
+            Self::Whole(_) => None,
+        }
+    }
+
+    /// Hands every page below the top `keep` bytes back to the system.
+    pub(crate) fn release_below(&self, keep: usize) {
+        match self {
+            Self::Slot(slot) => slot.release_below(keep),
+            Self::Whole(stack) => stack.release_below(keep),
+        }
+    }
+}
+
+// SAFETY: each variant upholds the contract itself.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+unsafe impl corosensei::stack::Stack for GoroutineStack {
+    fn base(&self) -> corosensei::stack::StackPointer {
+        match self {
+            Self::Slot(slot) => slot.base(),
+            Self::Whole(stack) => stack.base(),
+        }
+    }
+
+    fn limit(&self) -> corosensei::stack::StackPointer {
+        match self {
+            Self::Slot(slot) => slot.limit(),
+            Self::Whole(stack) => stack.limit(),
+        }
+    }
+}
+
+/// Windows grows a default stack in place, so a goroutine starts on one.
+#[cfg(all(not(unix), not(target_arch = "wasm32")))]
+pub(crate) type GoroutineStack = corosensei::stack::DefaultStack;
 
 /// Windows reserves a default stack's address space and commits it a guard
 /// page at a time as it grows, which is the growth this module asks for.
@@ -343,6 +406,65 @@ pub fn on_growable_stack<R>(bytes: usize, f: impl FnOnce() -> R) -> R {
     });
     asan_fiber::returned(fiber);
     outcome.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+thread_local! {
+    /// A large stack kept for the next goroutine on this thread whose slot
+    /// runs low, so a call that crosses the limit again and again maps
+    /// nothing.
+    static LARGE_STACK: std::cell::RefCell<Option<GrowableStack>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Bytes at the top of a kept large stack left committed.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+const LARGE_STACK_KEEP_BYTES: usize = 64 * 1024;
+
+/// Runs `f` on a large stack when the calling goroutine is on a slot, and
+/// in place otherwise. The large stack holds the whole stack limit, so
+/// nothing running on it continues elsewhere again: recursion past the
+/// limit reaches its guard page. A panic in `f` resumes on the slot.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub fn on_large_stack<R>(f: impl FnOnce() -> R) -> R {
+    if crate::slots::stack_limit() == 0 {
+        return f();
+    }
+    let kept = LARGE_STACK.with(|kept| kept.borrow_mut().take());
+    let Ok(mut stack) = kept.map_or_else(|| GrowableStack::new(crate::stack_size()), Ok) else {
+        return f();
+    };
+    let budget = (stack.len - page_size()).saturating_sub(crate::STACK_GUARD_MARGIN);
+    let slot_limit = crate::slots::swap_stack_limit(0);
+    let fiber = asan_fiber::enter(&stack);
+    let outcome = corosensei::on_stack(&mut stack, move || {
+        let caller = asan_fiber::entered(fiber);
+        let slot_guard = crate::set_stack_guard(crate::current_stack_ptr(), budget);
+        // The switch back is announced before the stack is left, a panic's
+        // included, so the panic travels out as a value.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        crate::set_stack_guard(slot_guard.0, slot_guard.1);
+        asan_fiber::leave(caller);
+        outcome
+    });
+    asan_fiber::returned(fiber);
+    // The goroutine may have moved to another thread while `f` waited, so
+    // the limit goes to the thread it runs on now.
+    crate::slots::swap_stack_limit(slot_limit);
+    stack.release_below(LARGE_STACK_KEEP_BYTES);
+    LARGE_STACK.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if kept.is_none() {
+            *kept = Some(stack);
+        }
+    });
+    outcome.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
+
+/// Without slots every stack holds the whole limit already.
+#[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+pub fn on_large_stack<R>(f: impl FnOnce() -> R) -> R {
+    f()
 }
 
 /// `AddressSanitizer` keeps shadow memory per stack and must be told of each

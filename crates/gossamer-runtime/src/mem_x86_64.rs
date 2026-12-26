@@ -7,37 +7,61 @@
 //! to 64 bytes is a few unaligned loads and stores, up to [`VECTOR_LOOP_MAX`]
 //! is a loop of 64-byte vector moves (AVX when available, else SSE2), and
 //! anything longer is `rep movsb` / `rep stosb`, which only pays off at that
-//! size. glibc splits the same way. musl compares one byte per step; here
+//! size, and only on a CPU that says its byte moves are fast (ERMS). On any
+//! other, and for a copy that runs from the end, the vector loop takes every
+//! length. glibc splits the same way. musl compares one byte per step; here
 //! sixteen bytes compare per SSE2 instruction.
 //!
 //! The copy and fill loops are inline assembly, and the compare loop is made
 //! of vector intrinsics, so the optimiser has nothing to turn back into a
 //! call to the routine being defined.
 
-use std::arch::x86_64::{__cpuid, __m128i, _mm_set1_epi8};
+use std::arch::x86_64::{__cpuid, __cpuid_count, __m128i, _mm_set1_epi8};
 use std::ptr::{read_unaligned, write_unaligned};
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// The longest copy or fill made with a vector loop; longer ones use
-/// `rep movsb` / `rep stosb`.
+/// The longest copy or fill made with a vector loop where [`fast_byte_moves`]
+/// holds; longer ones use `rep movsb` / `rep stosb`.
 const VECTOR_LOOP_MAX: usize = 2048;
 
-/// Whether 256-bit AVX moves are available: the CPU has AVX and the OS saves
-/// its registers. Detected on first use and cached.
-fn avx_usable() -> bool {
-    const UNKNOWN: u8 = 0;
-    const NO: u8 = 1;
-    const YES: u8 = 2;
-    static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
-    match STATE.load(Ordering::Relaxed) {
-        NO => false,
-        YES => true,
-        _ => {
-            let usable = detect_avx();
-            STATE.store(if usable { YES } else { NO }, Ordering::Relaxed);
-            usable
-        }
+/// Set in [`cpu`]'s answer once it has been detected.
+const DETECTED: u8 = 1;
+/// 256-bit AVX moves are available: the CPU has AVX and the OS saves its
+/// registers.
+const AVX: u8 = 2;
+/// `rep movsb` and `rep stosb` are fast, which the CPU reports as ERMS.
+const ERMS: u8 = 4;
+
+/// What this CPU offers these routines, detected on first use and cached.
+#[inline]
+fn cpu() -> u8 {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let state = STATE.load(Ordering::Relaxed);
+    if state != 0 {
+        return state;
     }
+    let mut found = DETECTED;
+    if detect_avx() {
+        found |= AVX;
+    }
+    if detect_erms() {
+        found |= ERMS;
+    }
+    STATE.store(found, Ordering::Relaxed);
+    found
+}
+
+fn avx_usable() -> bool {
+    cpu() & AVX != 0
+}
+
+fn fast_byte_moves() -> bool {
+    cpu() & ERMS != 0
+}
+
+/// CPUID leaf 7 reports ERMS in EBX bit 9.
+fn detect_erms() -> bool {
+    __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & (1 << 9) != 0
 }
 
 /// CPUID leaf 1 reports AVX (ECX bit 28) and OSXSAVE (bit 27); XCR0 bits 1
@@ -359,27 +383,6 @@ unsafe fn rep_movsb_forward(dst: *mut u8, src: *const u8, n: usize) {
     }
 }
 
-/// Copies `n` bytes back to front with `rep movsb` under the direction flag.
-///
-/// # Safety
-/// `src` is readable and `dst` writable for `n >= 1` bytes.
-#[inline]
-unsafe fn rep_movsb_backward(dst: *mut u8, src: *const u8, n: usize) {
-    // SAFETY: the caller guarantees both ranges; the direction flag is set for
-    // the copy alone and cleared again, as the ABI requires at every call.
-    unsafe {
-        std::arch::asm!(
-            "std",
-            "rep movsb",
-            "cld",
-            inout("rcx") n => _,
-            inout("rdi") dst.add(n - 1) => _,
-            inout("rsi") src.add(n - 1) => _,
-            options(nostack)
-        );
-    }
-}
-
 /// `memcpy` over non-overlapping ranges.
 ///
 /// # Safety
@@ -391,7 +394,7 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, n: usize) {
     unsafe {
         if n <= 64 {
             copy_upto_64(dst, src, n);
-        } else if n <= VECTOR_LOOP_MAX {
+        } else if n <= VECTOR_LOOP_MAX || !fast_byte_moves() {
             if avx_usable() {
                 copy_forward_avx(dst, src, n);
             } else {
@@ -417,17 +420,15 @@ pub(crate) unsafe fn copy_overlapping(dst: *mut u8, src: *const u8, n: usize) {
         let forward = (dst as usize).wrapping_sub(src as usize) >= n;
         if n <= 64 {
             copy_upto_64(dst, src, n);
-        } else if n <= VECTOR_LOOP_MAX {
+        } else if n <= VECTOR_LOOP_MAX || !forward || !fast_byte_moves() {
             match (forward, avx_usable()) {
                 (true, true) => copy_forward_avx(dst, src, n),
                 (true, false) => copy_forward_sse(dst, src, n),
                 (false, true) => copy_backward_avx(dst, src, n),
                 (false, false) => copy_backward_sse(dst, src, n),
             }
-        } else if forward {
-            rep_movsb_forward(dst, src, n);
         } else {
-            rep_movsb_backward(dst, src, n);
+            rep_movsb_forward(dst, src, n);
         }
     }
 }
@@ -444,7 +445,7 @@ pub(crate) unsafe fn fill(dst: *mut u8, byte: u8, n: usize) {
     // the vector loops take `n > 64` as they require, and `rep stosb` runs with
     // the direction flag clear, as the ABI leaves it.
     unsafe {
-        if n > 64 && n <= VECTOR_LOOP_MAX {
+        if n > 64 && (n <= VECTOR_LOOP_MAX || !fast_byte_moves()) {
             let value = _mm_set1_epi8(byte as i8);
             if avx_usable() {
                 fill_avx(dst, value, n);
@@ -757,9 +758,10 @@ mod tests {
     fn vector_loops_copy_and_fill_like_byte_loops_with_and_without_avx() {
         let src = long_pattern();
         each_loop_kind(|avx| {
+            // The loops take any length on a CPU without fast byte moves.
             for n in (65..=super::VECTOR_LOOP_MAX)
                 .step_by(7)
-                .chain([65, 127, 128, 129])
+                .chain([65, 127, 128, 129, 2500, 3073])
             {
                 for offset in [0usize, 1, 13] {
                     let mut got = vec![0xAAu8; n + 32];

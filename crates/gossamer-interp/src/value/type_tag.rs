@@ -65,35 +65,68 @@ impl PartialEq<&str> for TypeTag {
     }
 }
 
+/// What the tag of a program enum's variant says about it.
+#[derive(Clone, Copy)]
+struct OwnedVariant {
+    owner: &'static str,
+    /// Position the enum declares the variant at.
+    rank: i64,
+}
+
 /// The tag every value of the variant `variant` of the program enum `owner`
 /// carries: the variant's name, under an identity of its own, so a value
-/// knows its enum even where another enum declares a variant of that name.
-pub(crate) fn intern_owned_variant_tag(owner: &str, variant: &str) -> TypeTag {
-    type Owned = rustc_hash::FxHashMap<(String, String), TypeTag>;
+/// knows its enum and the position that enum declares it at, even where
+/// another enum declares a variant of that name.
+pub(crate) fn intern_owned_variant_tag(owner: &str, variant: &str, rank: usize) -> TypeTag {
+    type Owned = rustc_hash::FxHashMap<(String, String, usize), TypeTag>;
     static OWNED: OnceLock<parking_lot::Mutex<Owned>> = OnceLock::new();
     let table = OWNED.get_or_init(|| parking_lot::Mutex::new(Owned::default()));
     let mut guard = table.lock();
-    if let Some(tag) = guard.get(&(owner.to_string(), variant.to_string())) {
+    let key = (owner.to_string(), variant.to_string(), rank);
+    if let Some(tag) = guard.get(&key) {
         return tag.clone();
     }
     let tag = TypeTag(Arc::from(variant));
-    variant_owners()
-        .write()
-        .insert(tag.id(), intern_type_name(owner));
-    guard.insert((owner.to_string(), variant.to_string()), tag.clone());
+    owned_variants().write().insert(
+        tag.id(),
+        OwnedVariant {
+            owner: intern_type_name(owner),
+            rank: i64::try_from(rank).unwrap_or(i64::MAX),
+        },
+    );
+    guard.insert(key, tag.clone());
     tag
 }
 
-fn variant_owners() -> &'static parking_lot::RwLock<rustc_hash::FxHashMap<u64, &'static str>> {
-    static OWNERS: OnceLock<parking_lot::RwLock<rustc_hash::FxHashMap<u64, &'static str>>> =
+fn owned_variants() -> &'static parking_lot::RwLock<rustc_hash::FxHashMap<u64, OwnedVariant>> {
+    static OWNED: OnceLock<parking_lot::RwLock<rustc_hash::FxHashMap<u64, OwnedVariant>>> =
         OnceLock::new();
-    OWNERS.get_or_init(|| parking_lot::RwLock::new(rustc_hash::FxHashMap::default()))
+    OWNED.get_or_init(|| parking_lot::RwLock::new(rustc_hash::FxHashMap::default()))
 }
 
 /// The program enum a variant value with tag `tag` belongs to, when the tag
 /// came from [`intern_owned_variant_tag`].
 pub(crate) fn variant_tag_owner(tag: &TypeTag) -> Option<&'static str> {
-    variant_owners().read().get(&tag.id()).copied()
+    owned_variants()
+        .read()
+        .get(&tag.id())
+        .map(|owned| owned.owner)
+}
+
+/// The position ordering compares a variant by: the one its enum declares it
+/// at, which a program enum's tag records, and for any other variant the one
+/// its name has.
+pub(crate) fn variant_rank(tag: &TypeTag) -> Option<i64> {
+    let owned = owned_variants()
+        .read()
+        .get(&tag.id())
+        .map(|owned| owned.rank);
+    owned.or_else(|| match tag.as_str() {
+        // The discriminant every tier stores for the prelude's carriers.
+        "Some" | "Ok" => Some(0),
+        "None" | "Err" => Some(1),
+        name => crate::builtins::variant_rank_of(name),
+    })
 }
 
 /// Returns a `&'static str` identity for `name`, allocating once

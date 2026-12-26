@@ -64,6 +64,7 @@ pub fn lower_source_file(
         import_targets: collect_import_targets(&source.uses),
         ctor_arity: collect_ctor_arities(&source.items),
         struct_fields: collect_struct_fields(&source.items),
+        variant_fields: collect_variant_fields(resolutions, &source.items),
         unit_structs: collect_unit_structs(resolutions, &source.items),
         const_literals: collect_const_literals(resolutions, &source.items),
         dependency_modules: collect_dependency_modules(&source.items),
@@ -738,6 +739,46 @@ fn collect_struct_fields_into(
     }
 }
 
+/// Field names of every struct-shaped variant, in declaration order, keyed by
+/// the enum's definition and the variant's name.
+fn collect_variant_fields(
+    resolutions: &Resolutions,
+    items: &[AstItem],
+) -> std::collections::HashMap<(gossamer_resolve::DefId, String), Vec<String>> {
+    fn visit(
+        resolutions: &Resolutions,
+        items: &[AstItem],
+        out: &mut std::collections::HashMap<(gossamer_resolve::DefId, String), Vec<String>>,
+    ) {
+        for item in items {
+            match &item.kind {
+                AstItemKind::Enum(decl) => {
+                    let Some(def) = resolutions.definition_of(item.id) else {
+                        continue;
+                    };
+                    for variant in &decl.variants {
+                        if let gossamer_ast::StructBody::Named(fields) = &variant.body {
+                            out.insert(
+                                (def, variant.name.name.clone()),
+                                fields.iter().map(|field| field.name.name.clone()).collect(),
+                            );
+                        }
+                    }
+                }
+                AstItemKind::Mod(decl) => {
+                    if let gossamer_ast::ModBody::Inline(inner) = &decl.body {
+                        visit(resolutions, inner, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut fields = std::collections::HashMap::new();
+    visit(resolutions, items, &mut fields);
+    fields
+}
+
 fn struct_literal_positional_index(name: &str) -> Option<usize> {
     let idx = name.parse::<usize>().ok()?;
     if idx.to_string() == name {
@@ -890,6 +931,10 @@ struct Lowerer<'a> {
     /// initialized positionally inside braces, and those temporary positions
     /// are rewritten to real field names before MIR lowering.
     struct_fields: std::collections::HashMap<String, Vec<String>>,
+    /// Source-order field names of every struct-shaped variant, keyed by its
+    /// enum and its name, so a literal's fields follow its own enum's
+    /// declaration where another enum declares a variant of that name.
+    variant_fields: std::collections::HashMap<(gossamer_resolve::DefId, String), Vec<String>>,
     /// Structs whose one value is spelled by naming the struct.
     unit_structs: std::collections::HashSet<gossamer_resolve::DefId>,
     /// Canonical `mod::name` segments of every inline-module function,

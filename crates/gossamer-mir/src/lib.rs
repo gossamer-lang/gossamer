@@ -54,7 +54,7 @@ pub use lower::helpers::{
     AggregateOwnershipField, aggregate_ownership_fields, is_option_slot_holder,
     option_slot_helpers, value_ownership_fields,
 };
-pub use lower::{is_payload_view, map_value_owner_marker};
+pub use lower::{is_content_eq_helper, is_payload_view, map_value_owner_marker};
 pub use lower::{lower_program, mangle_callable_shape};
 pub use monomorph::{
     Template, bind_template_params, check_generic_layouts, drop_library_templates, mangled_name,

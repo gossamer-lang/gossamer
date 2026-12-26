@@ -136,13 +136,19 @@ pub fn swap_joinable_spawn(joinable: bool) -> bool {
     IN_JOINABLE_SPAWN.with(|c| c.replace(joinable))
 }
 
+mod slots;
 mod stacks;
 #[cfg(not(target_arch = "wasm32"))]
 use corosensei::{Coroutine, CoroutineResult, Yielder};
+pub use slots::{
+    SLOT_RESERVE_BYTES, adopt_stack_limit_word, packed_stacks, slot_runs_low, stack_limit,
+    with_room,
+};
 #[cfg(not(target_arch = "wasm32"))]
-use stacks::ProgramStack;
+use stacks::GoroutineStack;
 pub use stacks::{
-    MAX_STACK_BYTES, memory_bytes, on_growable_stack, on_growable_stack_now, stack_limit_bytes,
+    MAX_STACK_BYTES, memory_bytes, on_growable_stack, on_growable_stack_now, on_large_stack,
+    stack_limit_bytes,
 };
 
 /// Finished goroutines' stacks, shared by every thread: a goroutine is
@@ -162,19 +168,31 @@ const STACK_POOL_DEPTH: usize = 1024;
 const RECYCLED_STACK_KEEP_BYTES: usize = 64 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
-static STACK_POOL: parking_lot::Mutex<Vec<ProgramStack>> = parking_lot::Mutex::new(Vec::new());
+static STACK_POOL: parking_lot::Mutex<Vec<GoroutineStack>> = parking_lot::Mutex::new(Vec::new());
 
-/// A stack of [`stack_size`] bytes: a pooled one, else a fresh reservation.
+/// A stack for a new goroutine: a pooled one, else a fresh slot, or a
+/// reservation of [`stack_size`] bytes where goroutines do not run on slots.
 #[cfg(not(target_arch = "wasm32"))]
-fn take_stack() -> std::io::Result<ProgramStack> {
-    let pooled = STACK_POOL.lock().pop();
-    pooled.map_or_else(|| ProgramStack::new(stack_size()), Ok)
+fn take_stack() -> std::io::Result<GoroutineStack> {
+    if let Some(pooled) = STACK_POOL.lock().pop() {
+        return Ok(pooled);
+    }
+    #[cfg(unix)]
+    {
+        if packed_stacks() {
+            slots::SlotStack::new().map(GoroutineStack::Slot)
+        } else {
+            stacks::GrowableStack::new(stack_size()).map(GoroutineStack::Whole)
+        }
+    }
+    #[cfg(not(unix))]
+    GoroutineStack::new(stack_size())
 }
 
 /// Returns a finished goroutine's stack to the pool, or unmaps it when the
 /// pool is full.
 #[cfg(not(target_arch = "wasm32"))]
-fn recycle_stack(stack: ProgramStack) {
+fn recycle_stack(stack: GoroutineStack) {
     // A pooled stack holds only the pages a shallow goroutine uses, whatever
     // depth its last goroutine reached.
     #[cfg(unix)]
@@ -190,7 +208,7 @@ fn recycle_stack(stack: ProgramStack) {
 pub fn trim_stack_cache(keep: usize) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let surplus: Vec<ProgramStack> = {
+        let surplus: Vec<GoroutineStack> = {
             let mut pool = STACK_POOL.lock();
             let at = keep.min(pool.len());
             pool.split_off(at)
@@ -299,12 +317,18 @@ pub fn arm_stack_guard(budget: usize) {
     STACK_BUDGET.with(|b| b.set(budget));
 }
 
+/// The guard's origin and budget on this thread, `(0, 0)` when unarmed.
+#[cfg(not(target_arch = "wasm32"))]
+fn stack_guard() -> (usize, usize) {
+    (STACK_ORIGIN.with(Cell::get), STACK_BUDGET.with(Cell::get))
+}
+
 /// Overwrites the guard origin/budget and returns the previous pair,
 /// so [`Goroutine::resume`] can re-arm a migrated goroutine on its
 /// new worker and restore the worker's prior state afterward.
 #[cfg(not(target_arch = "wasm32"))]
 fn set_stack_guard(origin: usize, budget: usize) -> (usize, usize) {
-    let prev = (STACK_ORIGIN.with(Cell::get), STACK_BUDGET.with(Cell::get));
+    let prev = stack_guard();
     STACK_ORIGIN.with(|o| o.set(origin));
     STACK_BUDGET.with(|b| b.set(budget));
     prev
@@ -393,10 +417,16 @@ pub fn disarm_stack_guard() {
 pub struct Goroutine {
     /// Taken out only by `drop`, which hands a finished coroutine's stack
     /// to [`recycle_stack`].
-    coro: std::mem::ManuallyDrop<Coroutine<(), (), (), ProgramStack>>,
+    coro: std::mem::ManuallyDrop<Coroutine<(), (), (), GoroutineStack>>,
     published: Arc<Published>,
     /// This goroutine's [`local_word`], held here while it is suspended.
     local: usize,
+    /// Its [`stack_limit`], held here while it is suspended: its slot's, or
+    /// `0` on a stack that holds the whole limit.
+    limit: usize,
+    /// The recursion guard's origin and budget for the stack it suspended
+    /// on, `(0, 0)` before its body armed one.
+    guard: (usize, usize),
     /// The stack pointer at its last [`suspend`], or `0` before the first.
     suspended_at: usize,
 }
@@ -407,9 +437,7 @@ pub struct Goroutine {
 struct Published {
     /// The goroutine's yielder, null until the body starts.
     yielder: AtomicPtr<()>,
-    /// The address its stack starts from, so [`Goroutine::resume`] can re-arm
-    /// the byte-budget guard on another worker thread. `0` until the body
-    /// starts.
+    /// The address its first stack starts from. `0` until the body starts.
     stack_origin: AtomicUsize,
 }
 
@@ -455,6 +483,10 @@ impl Goroutine {
         });
         let publish = Arc::clone(&published);
         let stack = take_stack()?;
+        #[cfg(unix)]
+        let (limit, floor) = (stack.compiled_limit(), stack.guard_floor());
+        #[cfg(not(unix))]
+        let (limit, floor) = (0, None::<usize>);
         let coro = Coroutine::with_stack(stack, move |yielder: &Yielder<(), ()>, ()| {
             // The yielder is a stack value with an address that is
             // stable for the lifetime of the coroutine. Two writes
@@ -473,10 +505,13 @@ impl Goroutine {
             publish.yielder.store(ptr, Ordering::Release);
             set_current_yielder(ptr);
             // Arm the byte-budget recursion guard at the shallowest
-            // point of this goroutine's stack, and publish the origin
-            // so a post-migration `resume` can re-arm the new worker.
+            // point of this goroutine's stack. `resume` keeps what is
+            // armed with the goroutine from then on.
             let origin = current_stack_ptr();
-            let budget = stack_size().saturating_sub(STACK_GUARD_MARGIN);
+            let budget = floor.map_or_else(
+                || stack_size().saturating_sub(STACK_GUARD_MARGIN),
+                |floor| origin.saturating_sub(floor),
+            );
             publish.stack_origin.store(origin, Ordering::Release);
             let _ = set_stack_guard(origin, budget);
             // contain panics inside the
@@ -502,6 +537,8 @@ impl Goroutine {
             coro: std::mem::ManuallyDrop::new(coro),
             published,
             local: 0,
+            limit,
+            guard: (0, 0),
             suspended_at: 0,
         })
     }
@@ -527,14 +564,15 @@ impl Goroutine {
     /// to the caller. (Suspended-then-resumed coroutines do not panic
     /// from the resume site itself.)
     pub fn resume(&mut self) -> bool {
-        // Re-arm the byte-budget guard for this goroutine before
-        // switching to its stack: it may resume on a different worker
-        // than the one that first ran (and armed) it. The body arms
-        // the guard itself on the very first resume (origin still 0
-        // here). Restore the worker's prior state afterward.
-        let origin = self.published.stack_origin.load(Ordering::Acquire);
-        let restore = (origin != 0)
-            .then(|| set_stack_guard(origin, stack_size().saturating_sub(STACK_GUARD_MARGIN)));
+        // The guard and the limit describe the stack the goroutine is on,
+        // a large one it continued on included, and it may resume on a
+        // different worker than the one it last ran on, so both travel
+        // with it. The body arms the guard itself on the first resume.
+        let worker_guard = stack_guard();
+        if self.guard.0 != 0 {
+            let _ = set_stack_guard(self.guard.0, self.guard.1);
+        }
+        let worker_limit = slots::swap_stack_limit(self.limit);
         let outer = LOCAL_WORD.with(|word| word.replace(self.local));
         let done = match self.coro.resume(()) {
             CoroutineResult::Yield(()) => {
@@ -544,9 +582,8 @@ impl Goroutine {
             CoroutineResult::Return(()) => true,
         };
         self.local = LOCAL_WORD.with(|word| word.replace(outer));
-        if let Some((o, b)) = restore {
-            let _ = set_stack_guard(o, b);
-        }
+        self.limit = slots::swap_stack_limit(worker_limit);
+        self.guard = set_stack_guard(worker_guard.0, worker_guard.1);
         done
     }
 
@@ -554,10 +591,10 @@ impl Goroutine {
     /// it resumes, innermost first. Empty before its first [`suspend`].
     #[must_use]
     pub fn live_frames(&self) -> std::ops::Range<usize> {
-        if self.suspended_at == 0 {
+        if self.suspended_at == 0 || self.suspended_at > self.guard.0 {
             return 0..0;
         }
-        self.suspended_at..self.published.stack_origin.load(Ordering::Acquire)
+        self.suspended_at..self.guard.0
     }
 
     /// Returns whether the goroutine has finished.

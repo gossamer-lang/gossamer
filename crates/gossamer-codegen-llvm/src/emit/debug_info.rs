@@ -266,10 +266,18 @@ pub(super) fn emit_dwarf_metadata(out: &mut String, bodies: &[Body]) {
     let mut in_switch = false;
     for line in out.lines() {
         if line.starts_with("define ") {
+            // A body with a large frame is emitted under a second symbol,
+            // behind a wrapper that has no source position of its own.
+            let wrapper = line.contains(crate::lower::stack_check::STACK_WRAPPER_ATTRIBUTE);
             current = first_llvm_symbol(line)
-                .and_then(|symbol| subprograms.get(&symbol).copied())
+                .and_then(|symbol| {
+                    let body = symbol
+                        .strip_suffix(crate::lower::stack_check::WRAPPED_BODY_SUFFIX)
+                        .unwrap_or(&symbol);
+                    subprograms.get(body).copied()
+                })
                 .map(|(id, line, column, file)| (id, file, line, column, file))
-                .filter(|_| line.ends_with(" {"));
+                .filter(|_| line.ends_with(" {") && !wrapper);
             if let (Some((scope, ..)), Some(head)) = (current, line.strip_suffix(" {")) {
                 let _ = writeln!(rewritten, "{head} !dbg !{scope} {{");
             } else {

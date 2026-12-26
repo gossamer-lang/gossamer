@@ -113,12 +113,6 @@ fn prune_unreachable_enabled(
     unnamed: &HashSet<String>,
     enabled: bool,
 ) -> PruneReport {
-    if !enabled {
-        return PruneReport {
-            kept: bodies.len(),
-            pruned: 0,
-        };
-    }
     let live = reachable(bodies, roots, scope, unnamed);
     // A program in which no root resolves to a body is not one whose
     // reachable set is empty - it is one whose roots cannot be named
@@ -129,6 +123,15 @@ fn prune_unreachable_enabled(
         .iter()
         .any(|root| bodies.iter().any(|b| b.name == *root))
     {
+        return PruneReport {
+            kept: bodies.len(),
+            pruned: 0,
+        };
+    }
+    if !enabled {
+        // A generic template compiles only as its instantiations, so one
+        // nothing names is not a body the backend can take.
+        bodies.retain(|body| live.contains(&body.name) || !unnamed.contains(&body.name));
         return PruneReport {
             kept: bodies.len(),
             pruned: 0,
@@ -469,5 +472,25 @@ mod tests {
         );
         assert_eq!(report.kept, 2);
         assert_eq!(report.pruned, 0);
+    }
+
+    #[test]
+    fn the_disable_switch_still_drops_a_template_nothing_names() {
+        let mut tcx = TyCtxt::new();
+        let mut bodies = vec![
+            body(&mut tcx, "main", &[]),
+            body(&mut tcx, "dead", &[]),
+            body(&mut tcx, "template", &[]),
+        ];
+        let report = prune_unreachable_enabled(
+            &mut bodies,
+            &["main".to_string()],
+            Scope::Exact,
+            &HashSet::from(["template".to_string()]),
+            false,
+        );
+        assert_eq!(report.kept, 2);
+        assert_eq!(report.pruned, 0);
+        assert!(bodies.iter().all(|body| body.name != "template"));
     }
 }

@@ -929,7 +929,9 @@ fn connect_calls(text: &str, plan: &UnwindPlan, sites: Option<&SitePads>) -> Opt
             "  {CATCHING_BUFFER} = alloca [{} x i8], align 16\n",
             buffer_words * SLOT_BYTES
         );
-        if let Some(at) = out.find("\nentry:\n") {
+        // The body is the last function in `out`: a wrapper that checks the
+        // stack for it comes first.
+        if let Some(at) = out.rfind("\nentry:\n") {
             out.insert_str(at + "\nentry:\n".len(), &alloca);
         }
     }

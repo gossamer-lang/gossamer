@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.94.4 - Goroutines that cost less memory
+
+- A goroutine starts on a short stack beside others and continues on a large one when it needs the room, so recursion still reaches 1 GiB. A waiting goroutine no longer holds page tables and two mappings of its own, so a program can run many more goroutines before it reaches the host's memory or mapping limit. `GOSSAMER_GOROUTINE_STACK` still gives every goroutine one stack of a fixed size.
+- Fixed: in a native build, `==`, `<`, sorting, and `contains` on a struct that holds its own type in a list (`struct Tree { kids: Vec<Tree> }`) compared the lists by identity, so two equal values were unequal.
+- Fixed: in a native build, `==` on a list, map, tuple, struct, or enum whose elements hold a map or a set compared those by identity, so `{"a": {"b": 1}} == {"a": {"b": 1}}` was false.
+- Fixed: on the VM, `==` and `<` on a generic struct that holds its own type in a list (`struct Wrap<T> { more: Vec<Wrap<T>> }`) stopped the program with "name `Wrap::eq` is not bound".
+- Fixed: in the browser playground, comparing two values nested thousands deep, or printing one, ended the program with no output. Comparing works at any depth now, and a print nested past what the browser allows reports `GX0008`.
+- Fixed: a program that imports a variant named `None`, `Some`, `Ok` or `Err` (`use Level::{None, Some}`) could not use a standard type written in Gossamer, such as `sync::Map`; the build stopped with a type mismatch reported in generated code.
+- Fixed: on the VM, an enum's values came out in the wrong order from `sort`, `min`, `max`, `binary_search`, `BTreeSet`, `BTreeMap`, the heaps, and `<` on a tuple, list, or `Option` holding one, when another enum declared variants of the same names in a different order, when its variants were named `None`, `Some`, `Ok` or `Err`, or inside a spawned goroutine.
+- Fixed: on the VM, a struct-shaped variant written with its fields out of declared order (`Shape::Rect { h: 1, w: 2 }`) was unequal to the same value written in order, when another enum declared a variant of that name or the value was built in a spawned goroutine. Its field values are now evaluated in declared order on every tier, as a struct's are.
+- Fixed: in a native build, `Option::Some(x)`, `Result::Ok(x)` and `Result::Err(e)` written through their type compared a struct, enum, or list inside them by identity, so `Option::Some(p) == Option::Some(p)` was false.
+- Fixed: a native build of `Ok(1) < Ok(2)`, where nothing states the error type, stopped with an internal error.
+- Fixed: a native build of `let whole @ part = value` or `let &mut n = &mut value` stopped with an internal error, and so did `gos run` once it compiled the function.
+- Fixed: in compiled code, a `mut` name bound with `@` beside another name for the same value (`mut x @ y` in a `match` arm or in a `let` list) shared the value with it, so a write through one showed through the other.
+- Fixed: "did you mean" for a misspelled name could offer a standard module the program never imported, such as `toml` for `totl`.
+- Fixed: the language server showed type hints at the top of the file for code the toolchain adds to a program.
+- Fixed: `GOS_MIR_NO_DCE=1` stopped the build of a program that declares a generic function with an internal error.
+- Fixed: since 0.94.3, a native build of a program that only indexes the answer of `csv::read` built every record and field as a value of its own, instead of reading the fields where they lie in the document.
+- In static Linux builds, inserting near the front of a long list and other moves of overlapping memory are faster, and so are copies and fills over 2 KB on processors without fast string moves.
+
 ## 0.94.3 - Less work and memory for each request
 
 - A request whose handler waits, in a sleep or on another goroutine, holds about half the stack memory it did, so a server with many waiting requests uses much less memory.

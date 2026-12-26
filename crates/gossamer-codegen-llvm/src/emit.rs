@@ -40,6 +40,8 @@ use thunks::{
     render_spawn_wide_cabi_thunk, shape_thunk_param_tys, validate_global_decl_shape,
 };
 mod stable_symbols;
+mod stack_checks;
+pub(crate) use stack_checks::StackCheck;
 mod toolchain;
 pub use toolchain::{
     LlvmToolStatus, MINIMUM_LLVM_MAJOR, PREFERRED_LLVM_MAJOR, clang_runtime_dirs,
@@ -1416,6 +1418,7 @@ fn render_chunk_module(
         std::collections::BTreeSet::new();
     let sret_bodies = collect_sret_bodies(ctx.all_bodies, ctx.tcx);
     let direct_bodies = collect_direct_bodies(ctx.all_bodies);
+    let stack_checks = stack_checks::collect_stack_checks(ctx.all_bodies, ctx.tcx, &direct_bodies);
 
     let mut pending: Vec<(usize, BodyCopy)> = chunk_indices
         .iter()
@@ -1453,6 +1456,7 @@ fn render_chunk_module(
             }
             lowerer.sret_bodies.clone_from(&sret_bodies);
             lowerer.direct_bodies.clone_from(&direct_bodies);
+            lowerer.stack_check = stack_checks.get(&body.name).copied();
 
             let text = lowerer.lower()?;
             let module_globals = lowerer.take_module_globals();
@@ -1765,26 +1769,13 @@ fn linkonce_definition(rest: &str, comdat: Option<&str>) -> Result<String, Build
             "a lowered body's parameter list does not close",
         ));
     };
+    // The comdat follows every attribute of the function, string-valued ones
+    // included, and comes before a personality.
     let tail = &line[at..];
-    let mut words = tail.split(' ').filter(|word| !word.is_empty()).peekable();
-    let mut consumed = 0;
-    while let Some(word) = words.peek() {
-        if *word == "unnamed_addr" || *word == "local_unnamed_addr" || word.starts_with('#') {
-            consumed += 1;
-            words.next();
-        } else {
-            break;
-        }
-    }
-    for word in tail
-        .split(' ')
-        .filter(|word| !word.is_empty())
-        .take(consumed)
-    {
-        at = line[at..]
-            .find(word)
-            .map_or(at, |found| at + found + word.len());
-    }
+    at += tail
+        .find(" personality ")
+        .or_else(|| tail.rfind(" {"))
+        .unwrap_or(tail.len());
     Ok(format!(
         "define linkonce_odr {} comdat($\"{comdat}\"){}",
         &rest[..at],
@@ -2330,9 +2321,19 @@ fn module_header(triple: &str) -> String {
         }
         None => "",
     };
+    let words = gossamer_abi::rc::region_bump::WORDS;
+    // A Linux program's own block sits at a fixed offset from the thread
+    // pointer, so each read is one instruction. A library may be loaded into
+    // a process that has laid its threads out already, and keeps the general
+    // model.
+    let model = if LIBRARY_NAME.get().is_none() && host_triple().contains("linux") {
+        "thread_local(localexec)"
+    } else {
+        "thread_local"
+    };
     writeln!(
         out,
-        "@\"{block}\" = linkonce_odr hidden thread_local global [4 x i64] zeroinitializer{comdat}, align 8"
+        "@\"{block}\" = linkonce_odr hidden {model} global [{words} x i64] zeroinitializer{comdat}, align 8"
     )
     .unwrap();
     writeln!(out).unwrap();
@@ -2393,6 +2394,7 @@ fn render_module_to_path(
 
     let sret_bodies = collect_sret_bodies(bodies, tcx);
     let direct_bodies = collect_direct_bodies(bodies);
+    let stack_checks = stack_checks::collect_stack_checks(bodies, tcx, &direct_bodies);
     let cabi_handlers = collect_cabi_handlers(bodies);
     let cabi_thunk_sites = collect_cabi_thunk_sites(bodies);
     let cabi_env_trampoline_sites = collect_cabi_env_trampoline_sites(bodies, tcx);
@@ -2414,6 +2416,7 @@ fn render_module_to_path(
         }
         lowerer.sret_bodies.clone_from(&sret_bodies);
         lowerer.direct_bodies.clone_from(&direct_bodies);
+        lowerer.stack_check = stack_checks.get(&body.name).copied();
         match lowerer.lower() {
             Ok(text) => {
                 body_w

@@ -369,6 +369,9 @@ pub struct Vm {
     /// Current Gossamer call depth for this goroutine's VM. Incremented
     /// on every `apply` entry, decremented on return.
     pub(crate) call_depth: Cell<usize>,
+    /// How many `apply` calls are nested on the native stack right now.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) nested_applies: Cell<usize>,
     /// Bytes held by this goroutine's suspended heap frames. A call that
     /// would take it past `heap_frame_limit()` is refused with
     /// `RuntimeError::StackOverflow`, so recursion depth is bounded by the
@@ -1154,6 +1157,37 @@ pub(crate) enum Global {
 /// `gos` binary arms the guard on every VM thread, so there the limit is
 /// [`heap_frame_limit`] and the stack guard instead.
 const MAX_UNGUARDED_CALL_DEPTH: usize = 4_096;
+
+/// How deep `apply` may nest inside itself in a browser. A call the VM makes
+/// from native code (a formatter run for each element of a list, a
+/// comparison of two nested values) nests on the engine's own call stack,
+/// which is far shorter than a thread's and which no guard here can see;
+/// past its end the module traps and the program gets no answer.
+#[cfg(target_arch = "wasm32")]
+const MAX_NESTED_APPLY_DEPTH: usize = 150;
+
+/// One more `apply` nested on the native stack, for as long as it lives.
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct NestedApply<'a>(&'a Cell<usize>);
+
+#[cfg(target_arch = "wasm32")]
+impl<'a> NestedApply<'a> {
+    /// Counts one more nested `apply`, or answers `None` at the limit.
+    pub(crate) fn enter(depth: &'a Cell<usize>) -> Option<Self> {
+        if depth.get() >= MAX_NESTED_APPLY_DEPTH {
+            return None;
+        }
+        depth.set(depth.get() + 1);
+        Some(Self(depth))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for NestedApply<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
 
 /// Bytes of suspended heap frames one goroutine may hold: the limit its
 /// native stack grows to, so deep recursion is bounded by the memory its
@@ -2083,6 +2117,9 @@ fn has_jit_eligible_fn(program: &HirProgram) -> bool {
             HirItemKind::Const(_) | HirItemKind::Static(_) | HirItemKind::Adt(_) => {}
         }
     }
+    // Bytecode compares values itself, so the content-equality helpers run
+    // only once a body that calls for one is compiled.
+    bodies.retain(|decl| !gossamer_mir::is_content_eq_helper(&decl.name.name));
     let names: rustc_hash::FxHashSet<&str> =
         bodies.iter().map(|decl| decl.name.name.as_str()).collect();
     // One walk per body, collecting the names it calls, rather than one walk
@@ -2260,7 +2297,33 @@ fn truthy(v: &Value) -> RuntimeResult<bool> {
     }
 }
 
+/// Whether `a` and `b` are equal: scalars by value, and a value that holds
+/// others by what it holds. Held values wait in a list rather than on the
+/// native stack, so a value nested thousands deep compares where that stack
+/// is short, as it is in a browser.
 pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
+    let mut pending = Vec::new();
+    if !values_equal_shallow(a, b, &mut pending) {
+        return false;
+    }
+    while let Some((x, y)) = pending.pop() {
+        if !values_equal_shallow(&x, &y, &mut pending) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Leaves `x` and `y` to be compared once the values around them have been.
+fn compare_later(pending: &mut Vec<(Value, Value)>, x: &Value, y: &Value) -> bool {
+    pending.push((x.clone(), y.clone()));
+    true
+}
+
+/// Whether `a` and `b` are equal as far as they can be told apart without
+/// looking inside the values they hold; each pair of held values still to
+/// compare is added to `pending`.
+fn values_equal_shallow(a: &Value, b: &Value, pending: &mut Vec<(Value, Value)>) -> bool {
     // 0.7.0 flag::Cell auto-deref. Either side being a `__Cell`
     // struct unwraps to its current value before comparison, so
     // `flags.output == "text"` works without the user typing `*`.
@@ -2293,7 +2356,7 @@ pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
                     .fields
                     .iter()
                     .zip(vb.fields.iter())
-                    .all(|(x, y)| values_equal(x, y))
+                    .all(|(x, y)| compare_later(pending, x, y))
         }
         // Struct-payload enum variants (`Rect { w, h }`) are stored as
         // `Value::Struct` keyed by the variant name, so a derived enum's
@@ -2303,7 +2366,7 @@ pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
             if let Some(xa) = crate::stdlib_builtins::drop_box::boxed_value(a_ref)
                 && let Some(xb) = crate::stdlib_builtins::drop_box::boxed_value(b_ref)
             {
-                return values_equal(&xa, &xb);
+                return compare_later(pending, &xa, &xb);
             }
             // A set is a handle struct over a registry slot, so comparing its
             // fields would compare handle identity. Two sets are equal when
@@ -2320,14 +2383,18 @@ pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
                     .fields
                     .iter()
                     .zip(sb.fields.iter())
-                    .all(|((na, x), (nb, y))| na == nb && values_equal(x, y))
+                    .all(|((na, x), (nb, y))| na == nb && compare_later(pending, x, y))
         }
         // Tuples and vec/array values compare structurally, element-wise.
         // The compiled tiers route these to a field-wise desugar / runtime
         // helper; without this `(1, 2) == (1, 2)` and `[1, 2] == [1, 2]`
         // were identity-`false` on the VM.
         (Value::Tuple(xa), Value::Tuple(xb)) => {
-            xa.len() == xb.len() && xa.iter().zip(xb.iter()).all(|(x, y)| values_equal(x, y))
+            xa.len() == xb.len()
+                && xa
+                    .iter()
+                    .zip(xb.iter())
+                    .all(|(x, y)| compare_later(pending, x, y))
         }
         (Value::FloatArray(xa), Value::FloatArray(xb)) => {
             xa.stride == xb.stride && xa.data == xb.data
@@ -2363,18 +2430,27 @@ pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
             let xa = map_entries(a_ref);
             let xb = map_entries(b_ref);
             xa.len() == xb.len()
-                && xa
-                    .iter()
-                    .all(|(key, value)| xb.get(key).is_some_and(|other| values_equal(value, other)))
+                && xa.iter().all(|(key, value)| {
+                    xb.get(key)
+                        .is_some_and(|other| compare_later(pending, value, other))
+                })
         }
         // Native enum handles compare structurally through the boxed
         // representation (rare fallback; derived `==` routes through
         // match dispatch instead).
-        (Value::NativeEnum(a), _) => values_equal(&crate::value::native_enum_to_variant(a), b_ref),
-        (_, Value::NativeEnum(b)) => values_equal(a_ref, &crate::value::native_enum_to_variant(b)),
+        (Value::NativeEnum(a), _) => {
+            compare_later(pending, &crate::value::native_enum_to_variant(a), b_ref)
+        }
+        (_, Value::NativeEnum(b)) => {
+            compare_later(pending, a_ref, &crate::value::native_enum_to_variant(b))
+        }
         _ => match (seq_elements(a_ref), seq_elements(b_ref)) {
             (Some(xa), Some(xb)) => {
-                xa.len() == xb.len() && xa.iter().zip(xb.iter()).all(|(x, y)| values_equal(x, y))
+                xa.len() == xb.len()
+                    && xa
+                        .iter()
+                        .zip(xb.iter())
+                        .all(|(x, y)| compare_later(pending, x, y))
             }
             _ => false,
         },
@@ -2509,20 +2585,16 @@ pub(crate) fn value_ordering(a: &Value, b: &Value) -> RuntimeResult<std::cmp::Or
 /// declares.
 fn variant_parts(value: &Value) -> Option<(Option<i64>, &str, Vec<Value>)> {
     match value {
-        Value::Variant(v) => {
-            let name = v.name.as_str();
-            Some((
-                crate::builtins::variant_rank_of(name),
-                name,
-                v.fields.to_vec(),
-            ))
-        }
+        Value::Variant(v) => Some((
+            crate::value::variant_rank(&v.name),
+            v.name.as_str(),
+            v.fields.to_vec(),
+        )),
         Value::Struct(s) => {
-            let name = s.name.as_str();
-            let rank = crate::builtins::variant_rank_of(name)?;
+            let rank = crate::value::variant_rank(&s.name)?;
             Some((
                 Some(rank),
-                name,
+                s.name.as_str(),
                 s.fields.iter().map(|(_, v)| v.clone()).collect(),
             ))
         }
@@ -2644,9 +2716,12 @@ mod tests {
     use crate::validate::validate_chunk;
 
     fn hir_for_jit_admission(source: &str) -> HirProgram {
+        // The text a run loads: the program and what the toolchain appends.
+        let source = gossamer_parse::autoderive::augment_source(source);
         let mut map = gossamer_lex::SourceMap::new();
-        let file = map.add_file("jit-admission.gos", source.to_string());
-        let (mut sf, parse_diagnostics) = gossamer_parse::parse_source_file(source, file);
+        let file = map.add_file("jit-admission.gos", source.clone());
+        let (mut sf, parse_diagnostics) =
+            gossamer_parse::autoderive::parse_with_autoderive(&source, file);
         assert!(parse_diagnostics.is_empty(), "parse: {parse_diagnostics:?}");
         let (mut resolutions, resolve_diagnostics) = gossamer_resolve::resolve_source_file(&sf);
         let _ = gossamer_types::normalize_caller_side_spellings(&mut sf, &mut resolutions);

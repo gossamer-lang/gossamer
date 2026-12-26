@@ -68,11 +68,14 @@ impl Lowerer<'_> {
         }
         // The literal's fields follow the declaration of the struct it builds,
         // found by identity; a bare name reaches one only no other module shares.
-        let layout_key = if self.struct_fields.contains_key(&name) {
-            name.clone()
-        } else {
-            declared_name
-        };
+        // A variant's fields come from its own enum, whatever struct or
+        // other enum's variant shares its name.
+        let declared = self
+            .variant_literal_fields(node, &declared_name)
+            .or_else(|| self.struct_fields.get(&name))
+            .or_else(|| self.struct_fields.get(&declared_name))
+            .cloned();
+        let declared = declared.as_deref();
         let error_ty = self.error_ty();
         let string_ty = self.error_ty();
         let mut args = Vec::with_capacity(1 + fields.len() * 2 + 2);
@@ -82,8 +85,8 @@ impl Lowerer<'_> {
             ty: string_ty,
             kind: HirExprKind::Literal(HirLiteral::String(name)),
         });
-        let field_names = self.resolve_struct_literal_field_names(&layout_key, fields);
-        let field_order = self.struct_literal_field_order(&layout_key, fields, &field_names);
+        let field_names = Self::resolve_struct_literal_field_names(declared, fields);
+        let field_order = Self::struct_literal_field_order(declared, fields, &field_names);
         for idx in field_order {
             let field = &fields[idx];
             args.push(HirExpr {
@@ -214,13 +217,23 @@ impl Lowerer<'_> {
         (name, declared_name)
     }
 
+    /// The declared field names of the struct-shaped variant `variant` a
+    /// literal at `node` builds, found through the enum the literal's type
+    /// names.
+    fn variant_literal_fields(&self, node: NodeId, variant: &str) -> Option<&Vec<String>> {
+        let ty = self.table.get(node)?;
+        let gossamer_types::TyKind::Adt { def, .. } = self.tcx.kind(ty)? else {
+            return None;
+        };
+        self.variant_fields.get(&(*def, variant.to_string()))
+    }
+
     fn struct_literal_field_order(
-        &self,
-        struct_name: &str,
+        declared: Option<&[String]>,
         fields: &[gossamer_ast::StructExprField],
         resolved_names: &std::collections::HashMap<usize, String>,
     ) -> Vec<usize> {
-        let Some(declared) = self.struct_fields.get(struct_name) else {
+        let Some(declared) = declared else {
             return (0..fields.len()).collect();
         };
         let mut order = Vec::with_capacity(fields.len());
@@ -245,11 +258,10 @@ impl Lowerer<'_> {
     }
 
     fn resolve_struct_literal_field_names(
-        &self,
-        struct_name: &str,
+        declared: Option<&[String]>,
         fields: &[gossamer_ast::StructExprField],
     ) -> std::collections::HashMap<usize, String> {
-        let Some(declared) = self.struct_fields.get(struct_name) else {
+        let Some(declared) = declared else {
             return std::collections::HashMap::new();
         };
         let declared_by_name: std::collections::HashMap<&str, usize> = declared

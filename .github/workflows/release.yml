@@ -275,31 +275,27 @@ jobs:
   # A `gos` targets, by default, the macOS it was built for.
   build-macos:
     name: macOS ${{ matrix.macos }} ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-latest
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: aarch64
-            runner: xcode-27
             target: aarch64-apple-darwin
             macos: "15.0"
             cpu: apple-m1
             asset: macos
           - arch: x86_64
-            runner: xcode-27
             target: x86_64-apple-darwin
             macos: "15.0"
             cpu: x86-64-v3
             asset: macos
           - arch: aarch64
-            runner: xcode-27
             target: aarch64-apple-darwin
             macos: "12.0"
             cpu: apple-m1
             asset: macos12
           - arch: x86_64
-            runner: xcode-27
             target: x86_64-apple-darwin
             macos: "12.0"
             cpu: x86-64-v2
@@ -368,6 +364,28 @@ jobs:
         with:
           name: gos-${{ matrix.asset }}-${{ matrix.arch }}
           path: gos-*-${{ matrix.asset }}-${{ matrix.arch }}.zip
+
+  # The archives are built on macos-latest. Nothing is published until they
+  # have built and run programs on the newest macOS, against its SDK.
+  check-macos-27:
+    name: macOS packages on macOS 27
+    needs: build-macos
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/install-llvm
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: rustup set profile minimal
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: gos-macos*-aarch64
+          path: packages
+      - name: Build and run programs with each package
+        run: |
+          for asset in macos macos12; do
+            scripts/check-macos-package.sh "$PWD"/packages/gos-$asset-aarch64/*.zip
+          done
 
   build-windows:
     name: Windows x86_64
@@ -485,7 +503,7 @@ jobs:
 
   publish:
     name: Publish release
-    needs: [build-linux-x86_64, build-linux-aarch64, build-macos, build-windows, build-freebsd]
+    needs: [build-linux-x86_64, build-linux-aarch64, build-macos, check-macos-27, build-windows, build-freebsd]
     runs-on: ubuntu-latest
     permissions:
       contents: write

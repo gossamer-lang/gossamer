@@ -467,6 +467,17 @@ fn build_string_map_capacity_main() -> (Body, TyCtxt) {
     (body, tcx)
 }
 
+/// The text of the function `symbol` names. A function that takes the large
+/// stack on entry keeps its body under a second symbol, behind a wrapper.
+fn definition<'a>(ir: &'a str, symbol: &str) -> Option<&'a str> {
+    let named = |suffix: &str| {
+        let head = format!("@\"{symbol}{suffix}\"(");
+        ir.split("define ")
+            .find(|f| f.lines().next().is_some_and(|line| line.contains(&head)))
+    };
+    named("$deep").or_else(|| named(""))
+}
+
 #[test]
 fn const_int_zero_emits_store_i64() {
     let (body, tcx) = build_const_int_main(0);
@@ -1091,10 +1102,7 @@ fn a_foreign_field_write_at_a_constant_offset_is_an_inline_store() {
     for (helper, value, width, store) in cases {
         let (body, tcx) = build_ffi_put_main(helper, value, width);
         let ir = render_ir_to_string(&[body], &tcx, false).unwrap();
-        let main = ir
-            .split("define ")
-            .find(|f| f.contains("@\"gos_main\"("))
-            .unwrap_or_else(|| panic!("main is defined:\n{ir}"));
+        let main = definition(&ir, "gos_main").unwrap_or_else(|| panic!("main is defined:\n{ir}"));
         assert!(main.contains(store), "{helper} stores inline:\n{main}");
         assert!(
             !main.contains(&format!("@{helper}(")),
@@ -1200,10 +1208,7 @@ fn a_foreign_scalar_of_a_constant_class_is_an_inline_load_or_store() {
     for (helper, class, value, shapes) in cases {
         let (body, tcx) = build_ffi_scalar_main(helper, class, value);
         let ir = render_ir_to_string(&[body], &tcx, false).unwrap();
-        let main = ir
-            .split("define ")
-            .find(|f| f.contains("@\"gos_main\"("))
-            .unwrap_or_else(|| panic!("main is defined:\n{ir}"));
+        let main = definition(&ir, "gos_main").unwrap_or_else(|| panic!("main is defined:\n{ir}"));
         for shape in shapes {
             assert!(
                 main.contains(shape),
@@ -1303,8 +1308,7 @@ fn native_static_finalizer_is_shared_across_stores_and_functions() {
 
 fn gos_main_ir(body: Body, tcx: &TyCtxt) -> String {
     let ir = render_ir_to_string(&[body], tcx, false).unwrap();
-    ir.split("define ")
-        .find(|f| f.contains("@\"gos_main\"("))
+    definition(&ir, "gos_main")
         .unwrap_or_else(|| panic!("main is defined:\n{ir}"))
         .to_string()
 }
@@ -1432,10 +1436,7 @@ fn build_byte_array_answer() -> (Vec<Body>, TyCtxt) {
 fn a_body_answering_through_caller_storage_builds_its_answer_there() {
     let (bodies, tcx) = build_byte_array_answer();
     let ir = render_ir_to_string(&bodies, &tcx, false).expect("render");
-    let fill = ir
-        .split("define ")
-        .find(|f| f.contains("@\"gosu_fill\"("))
-        .unwrap_or_else(|| panic!("fill is defined:\n{ir}"));
+    let fill = definition(&ir, "gosu_fill").unwrap_or_else(|| panic!("fill is defined:\n{ir}"));
     assert!(fill.contains("ptr noalias nocapture %sret"), "{fill}");
     assert!(
         !fill.contains("%l0 = alloca"),
@@ -1453,8 +1454,7 @@ fn a_body_answering_through_caller_storage_builds_its_answer_there() {
 }
 
 fn gos_main_ir_of(ir: &str) -> String {
-    ir.split("define ")
-        .find(|f| f.contains("@\"gos_main\"("))
+    definition(ir, "gos_main")
         .unwrap_or_else(|| panic!("main is defined:\n{ir}"))
         .to_string()
 }
@@ -1530,10 +1530,7 @@ fn a_direct_callee_reads_its_aggregate_parameters_in_the_callers_storage() {
     let (bodies, tcx) =
         build_triple_param_call(vec![Operand::Copy(place(1)), Operand::Copy(place(3))]);
     let ir = render_ir_to_string(&bodies, &tcx, false).expect("render");
-    let first = ir
-        .split("define ")
-        .find(|f| f.contains("@\"gosu_first\"("))
-        .unwrap_or_else(|| panic!("first is defined:\n{ir}"));
+    let first = definition(&ir, "gosu_first").unwrap_or_else(|| panic!("first is defined:\n{ir}"));
     assert!(
         first.contains("ptr noalias readonly nocapture %p0"),
         "{first}"
@@ -1694,7 +1691,8 @@ fn a_region_copy_is_bumped_inline_off_the_program_block() {
         "a region copy should be bumped inline:\n{ir}"
     );
     assert!(
-        ir.contains("thread_local global [4 x i64]"),
+        ir.contains("thread_local global [5 x i64]")
+            || ir.contains("thread_local(localexec) global [5 x i64]"),
         "every module defines the per-thread bump block:\n{ir}"
     );
     assert!(

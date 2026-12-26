@@ -241,6 +241,8 @@ pub struct NativeVariantShape {
     /// Field names of a struct variant, parallel to `fields`; empty for a
     /// tuple or unit variant.
     pub field_names: Vec<&'static str>,
+    /// The tag the VM's own values of this variant carry, found on first use.
+    pub tag: std::sync::OnceLock<super::TypeTag>,
 }
 
 impl NativeVariantShape {
@@ -1005,14 +1007,19 @@ pub fn native_enum_to_variant(owner: &NativeEnumOwner) -> Value {
     let fields: Vec<Value> = (0..variant.fields.len())
         .map(|i| deep_native_value(native_enum_field(owner, i)))
         .collect();
+    // The tag the VM's own values of this variant carry.
+    let tag = variant
+        .tag
+        .get_or_init(|| super::intern_owned_variant_tag(owner.shape.enum_name, variant.name, disc))
+        .clone();
     // The VM holds a struct variant as a struct named by its variant.
     if !variant.field_names.is_empty() {
-        return Value::struct_(
-            variant.name,
+        return Value::struct_with_tag(
+            tag,
             variant.field_names.iter().copied().zip(fields).collect(),
         );
     }
-    Value::variant_boxed(variant.name, fields)
+    Value::variant_with_tag(tag, fields)
 }
 
 /// Deep-converts any `Value::NativeEnum` reachable through a value (directly,
@@ -1191,6 +1198,7 @@ mod native_consume_tests {
                     name: intern_type_name(VARIANT),
                     fields: Vec::new(),
                     field_names: Vec::new(),
+                    tag: std::sync::OnceLock::new(),
                 }],
                 rc_meta: std::sync::OnceLock::new(),
             });
@@ -1212,6 +1220,7 @@ mod native_consume_tests {
                     name: intern_type_name(VARIANT),
                     fields: Vec::new(),
                     field_names: Vec::new(),
+                    tag: std::sync::OnceLock::new(),
                 }],
                 rc_meta: std::sync::OnceLock::new(),
             });
@@ -1235,6 +1244,7 @@ mod native_consume_tests {
                     name: intern_type_name("ConsumeLeaf"),
                     fields: vec![NativeFieldKind::I64],
                     field_names: Vec::new(),
+                    tag: std::sync::OnceLock::new(),
                 }],
                 rc_meta: std::sync::OnceLock::new(),
             });
@@ -1247,6 +1257,7 @@ mod native_consume_tests {
                     name: intern_type_name("ConsumeNode"),
                     fields: vec![NativeFieldKind::Enum(base)],
                     field_names: Vec::new(),
+                    tag: std::sync::OnceLock::new(),
                 }],
                 rc_meta: std::sync::OnceLock::new(),
             });

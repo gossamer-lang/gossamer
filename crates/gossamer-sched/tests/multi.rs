@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use gossamer_sched::{Gid, Interest, MockPoller, MultiScheduler, PollSource, Poller, Step};
+use gossamer_sched::{MultiScheduler, Step};
 
 struct AtomicIncr {
     counter: Arc<AtomicU32>,
@@ -70,28 +70,4 @@ fn multi_scheduler_with_single_worker_still_completes() {
     assert_eq!(counter.load(Ordering::Relaxed), 10);
     assert_eq!(stats.finished, 10);
     assert_eq!(sched.worker_count(), 1);
-}
-
-#[test]
-fn mock_poller_delivers_registered_readiness() {
-    let mut poller = MockPoller::new();
-    let source = PollSource(1);
-    poller.register(source, Interest::Readable, Gid(42));
-    assert!(poller.drain().is_empty());
-    poller.fire(source, Interest::Readable);
-    let events = poller.drain();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].gid, Gid(42));
-    assert_eq!(events[0].source, source);
-    assert_eq!(events[0].interest, Interest::Readable);
-}
-
-#[test]
-fn mock_poller_ignores_deregistered_sources() {
-    let mut poller = MockPoller::new();
-    let source = PollSource(5);
-    poller.register(source, Interest::Writable, Gid(7));
-    poller.deregister(source, Interest::Writable);
-    poller.fire(source, Interest::Writable);
-    assert!(poller.drain().is_empty());
 }

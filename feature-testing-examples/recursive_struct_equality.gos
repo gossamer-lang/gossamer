@@ -1,0 +1,50 @@
+// A struct that holds its own type in a list compares and orders by its
+// whole value, however deep it nests.
+
+#[derive(PartialOrd, Ord)]
+struct Tree {
+    value: i64
+    kids: Vec<Tree>
+}
+
+#[derive(PartialOrd, Ord)]
+struct Wrap<T> {
+    item: T
+    more: Vec<Wrap<T>>
+}
+
+fn leaf(value: i64) -> Tree {
+    Tree { value, kids: #[] }
+}
+
+fn chain(depth: i64) -> Tree {
+    let mut t = leaf(0)
+    for i in 1..depth { t = Tree { value: i, kids: #[t] } }
+    t
+}
+
+fn main() {
+    let a = Tree { value: 1, kids: #[leaf(2), leaf(3)] }
+    let b = Tree { value: 1, kids: #[leaf(2), leaf(3)] }
+    let c = Tree { value: 1, kids: #[leaf(2), leaf(4)] }
+    println(f"equal {a == b} {a != b} {a == c} {a != c}")
+    println(f"empty {leaf(1) == leaf(1)} {leaf(1) == leaf(2)}")
+    println(f"order {a < c} {c < a} {a <= b} {leaf(1) < a}")
+
+    let mut forest = #[c, a, leaf(9), leaf(0)]
+    forest.sort()
+    println(f"sorted {forest.map(|t| t.value * 10 + t.kids.len())}")
+    println(f"contains {forest.contains(b)} {forest.contains(leaf(5))}")
+
+    let nested = #[#[leaf(1)], #[leaf(1), leaf(2)]]
+    println(f"lists {nested[0] == #[leaf(1)]} {nested[0] == nested[1]}")
+
+    let w = Wrap { item: 1, more: #[Wrap { item: 2, more: #[] }] }
+    let x = Wrap { item: 1, more: #[Wrap { item: 2, more: #[] }] }
+    let y = Wrap { item: 1, more: #[Wrap { item: 3, more: #[] }] }
+    println(f"generic {w == x} {w == y} {w != y} {w < y}")
+
+    println(f"deep {chain(50000) == chain(50000)} {chain(50000) == chain(49999)}")
+    let on_goroutine = spawn(|| chain(50000) == chain(50000))
+    println(f"deep goroutine {on_goroutine.join().unwrap()}")
+}

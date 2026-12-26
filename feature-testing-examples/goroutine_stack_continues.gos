@@ -1,0 +1,63 @@
+// A goroutine starts on a short stack and continues on a large one when
+// that runs low, wherever the depth comes from: a function that calls
+// itself, two that call each other, a callback the runtime runs, a frame
+// larger than the short stack, or a value the runtime walks.
+
+struct Tree {
+    value: i64
+    kids: Vec<Tree>
+}
+
+fn depth(n: i64) -> i64 {
+    if n == 0 { 0 } else { depth(n - 1) + 1 }
+}
+
+fn even(n: i64) -> bool { if n == 0 { true } else { odd(n - 1) } }
+fn odd(n: i64) -> bool { if n == 0 { false } else { even(n - 1) } }
+
+fn large_frame(seed: i64) -> i64 {
+    let mut grid = [0i64; 100000]
+    for i in 0..100000 { grid[i] = seed + i }
+    grid[99999] - grid[0]
+}
+
+fn through(f: Fn(i64) -> i64, n: i64) -> i64 {
+    if n == 0 { f(0) } else { through(f, n - 1) + 1 }
+}
+
+fn chain(levels: i64) -> Tree {
+    let mut t = Tree { value: 0, kids: #[] }
+    for i in 1..levels { t = Tree { value: i, kids: #[t] } }
+    t
+}
+
+fn fall(n: i64) -> i64 {
+    if n == 0 { panic("reached the bottom") }
+    fall(n - 1) + 1
+}
+
+fn main() {
+    let a = spawn(|| depth(150000))
+    let b = spawn(|| even(150001))
+    let c = spawn(|| large_frame(7))
+    let d = spawn(|| through(|x| x + large_frame(1), 20000))
+    let e = spawn(|| f"{chain(3000)}".len())
+    let f = spawn(|| fall(100000))
+    let g = spawn(|| {
+        let mut xs = #[]
+        for i in 0..20000 { xs.push((i * 7919) % 10007) }
+        xs.sort_by(|p, q| p.cmp(q))
+        xs[0] + xs[19999] + depth(100000)
+    })
+    println(f"depth {a.join().unwrap()}")
+    println(f"even {b.join().unwrap()}")
+    println(f"large frame {c.join().unwrap()}")
+    println(f"callback {d.join().unwrap()}")
+    println(f"printed {e.join().unwrap()}")
+    println(f"panic {f.join().is_err()}")
+    println(f"sorted {g.join().unwrap()}")
+    let many = (0..2000).map(|i| spawn(|| depth(i % 50))).collect()
+    let mut total = 0
+    for task in many { total += task.join().unwrap() }
+    println(f"many {total}")
+}

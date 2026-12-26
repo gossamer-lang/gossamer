@@ -1159,7 +1159,95 @@ impl<'a> Builder<'a> {
         self.expr_span = outer;
     }
 
+    /// Lowers a `let` whose pattern is `name @ sub` or `&sub` as the plain
+    /// bindings it stands for, each taking its value as any `let` does.
+    /// Answers whether the statement was one of those.
+    fn lower_let_of_outer_pattern(&mut self, stmt: &HirStmt) -> bool {
+        let HirStmtKind::Let {
+            pattern,
+            ty,
+            init: Some(init),
+        } = &stmt.kind
+        else {
+            return false;
+        };
+        let binding = |pattern: HirPat, ty, init| HirStmt {
+            id: stmt.id,
+            span: stmt.span,
+            kind: HirStmtKind::Let {
+                pattern,
+                ty,
+                init: Some(init),
+            },
+        };
+        match &pattern.kind {
+            HirPatKind::At { name, mutable, sub } => {
+                let whole = HirPat {
+                    id: pattern.id,
+                    span: pattern.span,
+                    ty: pattern.ty,
+                    kind: HirPatKind::Binding {
+                        name: name.clone(),
+                        mutable: *mutable,
+                    },
+                };
+                self.lower_stmt_kind(&binding(whole, *ty, init.clone()));
+                self.lower_let_from_binding(sub, name);
+                true
+            }
+            HirPatKind::Ref { inner, .. } => {
+                let referent = match &init.kind {
+                    HirExprKind::Unary {
+                        op: HirUnaryOp::RefShared | HirUnaryOp::RefMut,
+                        operand,
+                    } => (**operand).clone(),
+                    _ => HirExpr {
+                        id: pattern.id,
+                        span: init.span,
+                        ty: inner.ty,
+                        kind: HirExprKind::Unary {
+                            op: HirUnaryOp::Deref,
+                            operand: Box::new(init.clone()),
+                        },
+                    },
+                };
+                self.lower_stmt_kind(&binding((**inner).clone(), inner.ty, referent));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Lowers `let pattern = name`: the pattern takes its value from the
+    /// binding `name`, as a `let` that reads it would.
+    pub(crate) fn lower_let_from_binding(&mut self, pattern: &HirPat, name: &Ident) {
+        let ty = self
+            .lookup_local(&name.name)
+            .map_or(pattern.ty, |bound| self.locals[bound.0 as usize].ty);
+        let read = HirExpr {
+            id: pattern.id,
+            span: pattern.span,
+            ty,
+            kind: HirExprKind::Path {
+                segments: vec![name.clone()],
+                def: None,
+            },
+        };
+        self.lower_stmt_kind(&HirStmt {
+            id: pattern.id,
+            span: pattern.span,
+            kind: HirStmtKind::Let {
+                pattern: pattern.clone(),
+                ty: pattern.ty,
+                init: Some(read),
+            },
+        });
+    }
+
     fn lower_stmt_kind(&mut self, stmt: &HirStmt) {
+        if self.lower_let_of_outer_pattern(stmt) {
+            return;
+        }
         match &stmt.kind {
             HirStmtKind::Let { pattern, ty, init } => {
                 let local = self.push_local(*ty, param_name(pattern), param_mutable(pattern));

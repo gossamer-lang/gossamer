@@ -14,58 +14,95 @@ use gossamer_ast::visitor::{Visitor, walk_expr, walk_item, walk_type};
 use gossamer_ast::{Expr, ExprKind, Item, ItemKind, NodeId, SourceFile, Type, TypeKind, UseTarget};
 use gossamer_lex::Span;
 
+/// The names each module scope imports, apart by who wrote the import.
+#[derive(Debug, Default)]
+pub(crate) struct ImportNames {
+    /// Names only the toolchain's own imports bind, by module scope.
+    synthetic: HashMap<String, HashSet<String>>,
+    /// Names the program's imports bind, by module scope.
+    written: HashMap<String, HashSet<String>>,
+}
+
+impl ImportNames {
+    /// The import names of `source`.
+    pub(crate) fn of(source: &SourceFile) -> Self {
+        let mut names = Self::default();
+        for use_decl in &source.uses {
+            let last = match &use_decl.target {
+                UseTarget::Module(path) => path.segments.last().map(|s| s.name.clone()),
+                UseTarget::Project { .. } => None,
+            };
+            // A grouped import binds each entry's name, and `self` in it the
+            // module the group is written under.
+            let bound: Vec<String> = match &use_decl.list {
+                None => use_decl
+                    .alias
+                    .as_ref()
+                    .map(|alias| alias.name.clone())
+                    .or(last)
+                    .into_iter()
+                    .collect(),
+                Some(entries) => entries
+                    .iter()
+                    .filter_map(|entry| match &entry.alias {
+                        Some(alias) => Some(alias.name.clone()),
+                        None if entry.name.name == "self" && entry.prefix.is_empty() => {
+                            last.clone()
+                        }
+                        None if entry.name.name == "self" => {
+                            entry.prefix.last().map(|segment| segment.name.clone())
+                        }
+                        None => Some(entry.name.name.clone()),
+                    })
+                    .collect(),
+            };
+            let scope = use_decl.module.join("::");
+            let side = if use_decl.synthetic {
+                &mut names.synthetic
+            } else {
+                &mut names.written
+            };
+            side.entry(scope).or_default().extend(bound);
+        }
+        names
+    }
+
+    /// Whether `name`, written in `module`, is imported there only by the
+    /// toolchain.
+    pub(crate) fn only_synthetic(&self, module: &[String], name: &str) -> bool {
+        let mut synthetic = false;
+        for scope in (0..=module.len()).map(|depth| module[..depth].join("::")) {
+            if self
+                .written
+                .get(&scope)
+                .is_some_and(|names| names.contains(name))
+            {
+                return false;
+            }
+            synthetic |= self
+                .synthetic
+                .get(&scope)
+                .is_some_and(|names| names.contains(name));
+        }
+        synthetic
+    }
+}
+
 /// Each program-text path whose first segment is a module only a synthetic
 /// import binds in the scope it is written in, with that segment's name.
 #[must_use]
 pub(crate) fn program_reaches_through_synthetic_imports(
     source: &SourceFile,
+    imports: &ImportNames,
     local_modules: &HashSet<String>,
 ) -> Vec<(String, Span)> {
-    let mut synthetic: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut written: HashMap<String, HashSet<String>> = HashMap::new();
-    for use_decl in &source.uses {
-        let last = match &use_decl.target {
-            UseTarget::Module(path) => path.segments.last().map(|s| s.name.clone()),
-            UseTarget::Project { .. } => None,
-        };
-        // A grouped import binds each entry's name, and `self` in it the
-        // module the group is written under.
-        let names: Vec<String> = match &use_decl.list {
-            None => use_decl
-                .alias
-                .as_ref()
-                .map(|alias| alias.name.clone())
-                .or(last)
-                .into_iter()
-                .collect(),
-            Some(entries) => entries
-                .iter()
-                .filter_map(|entry| match &entry.alias {
-                    Some(alias) => Some(alias.name.clone()),
-                    None if entry.name.name == "self" && entry.prefix.is_empty() => last.clone(),
-                    None if entry.name.name == "self" => {
-                        entry.prefix.last().map(|segment| segment.name.clone())
-                    }
-                    None => Some(entry.name.name.clone()),
-                })
-                .collect(),
-        };
-        let scope = use_decl.module.join("::");
-        let bound = if use_decl.synthetic {
-            &mut synthetic
-        } else {
-            &mut written
-        };
-        bound.entry(scope).or_default().extend(names);
-    }
-    if synthetic.is_empty() {
+    if imports.synthetic.is_empty() {
         return Vec::new();
     }
     let mut walk = Walk {
         source,
         local_modules,
-        synthetic: &synthetic,
-        written: &written,
+        imports,
         desugared: source.desugared_paths.iter().copied().collect(),
         module: Vec::new(),
         out: Vec::new(),
@@ -77,8 +114,7 @@ pub(crate) fn program_reaches_through_synthetic_imports(
 struct Walk<'a> {
     source: &'a SourceFile,
     local_modules: &'a HashSet<String>,
-    synthetic: &'a HashMap<String, HashSet<String>>,
-    written: &'a HashMap<String, HashSet<String>>,
+    imports: &'a ImportNames,
     desugared: HashSet<NodeId>,
     module: Vec<String>,
     out: Vec<(String, Span)>,
@@ -88,25 +124,7 @@ impl Walk<'_> {
     /// Whether `head`, written in the current module, reaches a module only
     /// through a synthetic import.
     fn only_synthetic(&self, head: &str) -> bool {
-        if self.local_modules.contains(head) {
-            return false;
-        }
-        let scopes = (0..=self.module.len()).map(|depth| self.module[..depth].join("::"));
-        let mut synthetic = false;
-        for scope in scopes {
-            if self
-                .written
-                .get(&scope)
-                .is_some_and(|names| names.contains(head))
-            {
-                return false;
-            }
-            synthetic |= self
-                .synthetic
-                .get(&scope)
-                .is_some_and(|names| names.contains(head));
-        }
-        synthetic
+        !self.local_modules.contains(head) && self.imports.only_synthetic(&self.module, head)
     }
 
     fn check(&mut self, id: NodeId, span: Span, head: Option<&str>) {

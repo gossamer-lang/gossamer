@@ -171,6 +171,9 @@ impl<'tcx> FnBuilder<'tcx> {
         if let Some(reg) = self.try_compile_variant_constructor(callee, args)? {
             return Ok(reg);
         }
+        if let Some(reg) = self.try_compile_struct_variant(callee, args, result_ty)? {
+            return Ok(reg);
+        }
         if let Some(reg) = self.try_compile_struct2_i64(callee, args, result_ty)? {
             return Ok(reg);
         }
@@ -1002,6 +1005,65 @@ impl<'tcx> FnBuilder<'tcx> {
         self.splice_window(&base, &range, elems)
     }
 
+    /// The constant holding the sentinel of the variant `variant` of the enum
+    /// `def`: an empty value under the tag every value of that variant
+    /// carries. `None` when `def` declares no such variant.
+    fn owned_variant_const(
+        &mut self,
+        def: gossamer_resolve::DefId,
+        variant: &str,
+    ) -> Option<ConstIdx> {
+        let rank = self
+            .tcx
+            .enum_variant_names(def)?
+            .iter()
+            .position(|name| name == variant)?;
+        let owner = self.tcx.def_name(def).unwrap_or_default().to_string();
+        Some(self.const_idx(
+            ConstKey::Variant(format!("{owner}::{variant}")),
+            Value::variant_with_tag(
+                crate::value::intern_owned_variant_tag(&owner, variant, rank),
+                Vec::new(),
+            ),
+        ))
+    }
+
+    /// Builds a struct-shaped variant (`Shape::Rect { w, h }`) under its
+    /// enum's tag for it, so the value knows its enum and its declared
+    /// position where another enum declares a variant of that name.
+    fn try_compile_struct_variant(
+        &mut self,
+        callee: &HirExpr,
+        args: &[HirExpr],
+        result_ty: Ty,
+    ) -> RuntimeResult<Option<Reg>> {
+        let HirExprKind::Path { segments, .. } = &callee.kind else {
+            return Ok(None);
+        };
+        if !matches!(segments.as_slice(), [segment] if segment.name == "__struct") {
+            return Ok(None);
+        }
+        let Some(HirExprKind::Literal(HirLiteral::String(variant))) =
+            args.first().map(|arg| &arg.kind)
+        else {
+            return Ok(None);
+        };
+        let Some(TyKind::Adt { def, .. }) = self.tcx.kind(result_ty) else {
+            return Ok(None);
+        };
+        let Some(idx) = self.owned_variant_const(*def, variant) else {
+            return Ok(None);
+        };
+        let sentinel = self.alloc_reg();
+        self.emit(Op::LoadConst { dst: sentinel, idx });
+        let mut regs = Vec::with_capacity(args.len());
+        regs.push(sentinel);
+        for arg in &args[1..] {
+            regs.push(self.compile_expr(arg)?);
+        }
+        self.emit_global_call("__struct", &regs).map(Some)
+    }
+
     /// Lowers common payload enum constructors directly. The generic call
     /// path has to load a constructor sentinel, materialize an argument span,
     /// and rediscover that sentinel at runtime. The variant identity is
@@ -1023,22 +1085,9 @@ impl<'tcx> FnBuilder<'tcx> {
         let Some(variant) = segments.last() else {
             return Ok(None);
         };
-        if !self
-            .tcx
-            .enum_variant_names(*def)
-            .is_some_and(|names| names.iter().any(|name| name == &variant.name))
-        {
+        let Some(name_idx) = self.owned_variant_const(*def, &variant.name) else {
             return Ok(None);
-        }
-
-        let owner = self.tcx.def_name(*def).unwrap_or_default().to_string();
-        let name_idx = self.const_idx(
-            ConstKey::Variant(format!("{owner}::{}", variant.name)),
-            Value::variant_with_tag(
-                crate::value::intern_owned_variant_tag(&owner, &variant.name),
-                Vec::new(),
-            ),
-        );
+        };
         let first = self.compile_expr(&args[0])?;
         let take_first = matches!(args[0].kind, HirExprKind::Call { .. })
             || self.consumable_path(&args[0]).is_some();

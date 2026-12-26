@@ -471,3 +471,56 @@ fn unit_variants_rc_calls_are_pinned() {
         ],
     );
 }
+
+/// `csv::read`'s answer read only by index is a table over the document's
+/// text; one whose fields are kept is the records themselves.
+#[test]
+fn csv_read_only_by_index_builds_a_table() {
+    let root = workspace_root();
+    let out_dir = std::env::temp_dir().join(format!("gos-csv-table-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let output = Command::new(env!("CARGO_BIN_EXE_gos"))
+        .args(["build", "--release", "--out-dir"])
+        .arg(&out_dir)
+        .arg(root.join("feature-testing-examples/csv_indexed_reads.gos"))
+        .env("GOS_LLVM_DUMP_MIR", "1")
+        .output()
+        .expect("run gos build");
+    let _ = std::fs::remove_dir_all(&out_dir);
+    assert!(
+        output.status.success(),
+        "gos build failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let dump = String::from_utf8_lossy(&output.stderr);
+    let functions = mir_functions(&dump);
+    let calls = |function: &str, callee: &str| {
+        let (_, blocks) = functions
+            .iter()
+            .find(|(name, _)| *name == function)
+            .unwrap_or_else(|| panic!("no MIR for {function} in the dump"));
+        blocks
+            .iter()
+            .flatten()
+            .filter(|line| line.contains(&format!("\"{callee}\"")))
+            .count()
+    };
+    for function in ["totals", "points"] {
+        assert_eq!(
+            calls(function, "gos_rt_csv_table"),
+            1,
+            "{function} reads a table"
+        );
+        assert_eq!(
+            calls(function, "gos_rt_csv_read"),
+            0,
+            "{function} builds no records"
+        );
+    }
+    assert_eq!(
+        calls("kept", "gos_rt_csv_read"),
+        1,
+        "kept holds the records"
+    );
+    assert_eq!(calls("kept", "gos_rt_csv_table"), 0, "kept reads no table");
+}

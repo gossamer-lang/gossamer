@@ -196,6 +196,49 @@ fn key_exchange_wrappers(
     }
 }
 
+/// What `==` on a list, a map, or a tuple calls when its elements hold a map
+/// or a set:
+/// the runtime compares such an element by the word that stands for it, and
+/// these compare it with the element type's own `==`.
+const CONTENT_EQ_HELPERS: &str = r"
+fn __gos_seq_eq<T>(a: [T], b: [T]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn __gos_map_eq<K, V>(a: collections::Map<K, V>, b: collections::Map<K, V>) -> bool {
+    if a.len() != b.len() { return false }
+    for (k, v) in a {
+        if !b.contains_key(k) { return false }
+        if v != b[k] { return false }
+    }
+    true
+}
+
+fn __gos_tuple2_eq<A, B>(a: (A, B), b: (A, B)) -> bool {
+    a.0 == b.0 && a.1 == b.1
+}
+
+fn __gos_tuple3_eq<A, B, C>(a: (A, B, C), b: (A, B, C)) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2
+}
+
+fn __gos_tuple4_eq<A, B, C, D>(a: (A, B, C, D), b: (A, B, C, D)) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3
+}
+
+fn __gos_tuple5_eq<A, B, C, D, E>(a: (A, B, C, D, E), b: (A, B, C, D, E)) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.4 == b.4
+}
+
+fn __gos_tuple6_eq<A, B, C, D, E, F>(a: (A, B, C, D, E, F), b: (A, B, C, D, E, F)) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.4 == b.4 && a.5 == b.5
+}
+";
+
 fn synthesize_stdlib_wrappers(source: &str, parsed: Option<&SourceFile>) -> String {
     // A wrapper set declares top-level items, so it is injected only for a
     // module the source reached through `use std::...`: a project with its
@@ -221,7 +264,7 @@ fn synthesize_stdlib_wrappers(source: &str, parsed: Option<&SourceFile>) -> Stri
         })
     };
 
-    let mut stdlib_wrappers = String::new();
+    let mut stdlib_wrappers = String::from(CONTENT_EQ_HELPERS);
     let by_path = |modules: &[(&str, &str)], out: &mut String| {
         for (module, wrappers) in modules {
             if (mentions_path(source, &format!("{module}::")) && from_std(module))

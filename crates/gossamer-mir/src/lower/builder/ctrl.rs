@@ -714,8 +714,17 @@ impl<'a> Builder<'a> {
             } => self.own_mut_binding(&name.name, span),
             HirPatKind::At { name, mutable, sub } => {
                 self.own_mut_pattern_bindings(sub, span);
-                if *mutable {
-                    self.own_mut_binding(&name.name, span);
+                // `name` and a binding of `sub` that took the whole value
+                // read one local, so a `mut` one of the two needs another.
+                let whole = self.lookup_local(&name.name);
+                let mut below = Vec::new();
+                collect_pattern_binding_names(sub, &mut below);
+                let shared =
+                    whole.is_some() && below.iter().any(|bound| self.lookup_local(bound) == whole);
+                let mut written = std::collections::HashSet::new();
+                gossamer_hir::collect_mutable_pattern_names(sub, &mut written);
+                if *mutable || (shared && !written.is_empty()) {
+                    self.own_binding(&name.name, *mutable, shared, span);
                 }
             }
             HirPatKind::Tuple(subs) | HirPatKind::Variant { fields: subs, .. } => {
@@ -761,6 +770,14 @@ impl<'a> Builder<'a> {
     /// Rebinds `name` to a copy of the value it names when that value holds a
     /// container a write would reach through a shared handle.
     fn own_mut_binding(&mut self, name: &str, span: Span) {
+        self.own_binding(name, true, false, span);
+    }
+
+    /// Rebinds `name` to a local of its own that holds the value it names.
+    /// A value with no container below it is copied whenever it is read, so
+    /// it takes the local only when `shared` says another binding reads the
+    /// one it has.
+    fn own_binding(&mut self, name: &str, mutable: bool, shared: bool, span: Span) {
         use gossamer_types::TyKind;
         let Some(view) = self.lookup_local(name) else {
             return;
@@ -786,9 +803,18 @@ impl<'a> Builder<'a> {
             _ => self.set_clone_symbol_for_local(view).is_some(),
         };
         if !holds_container {
+            if shared {
+                let own = self.push_local(ty, Some(Ident::new(name)), mutable);
+                self.emit_assign(
+                    Place::local(own),
+                    Rvalue::Use(Operand::Copy(Place::local(view))),
+                    span,
+                );
+                self.bind_local(name, own);
+            }
             return;
         }
-        let own = self.push_local(ty, Some(Ident::new(name)), true);
+        let own = self.push_local(ty, Some(Ident::new(name)), mutable);
         if let Some(rk) = self.local_runtime_kind.get(&view).copied() {
             self.local_runtime_kind.insert(own, rk);
         }
@@ -2965,9 +2991,24 @@ impl<'a> Builder<'a> {
             HirPatKind::Binding { name, .. } => {
                 self.bind_local(name.name.as_str(), aggregate);
             }
-            HirPatKind::At { name, sub, .. } => {
-                self.bind_local(name.name.as_str(), aggregate);
-                self.bind_aggregate_let_pattern(aggregate, sub, span);
+            // `name` and what `sub` binds are values of their own: a write
+            // through one does not show through the other.
+            HirPatKind::At { name, mutable, sub } => {
+                let ty = self.locals[aggregate.0 as usize].ty;
+                let whole = self.push_local(ty, Some(Ident::new(name.name.as_str())), *mutable);
+                if let Some(kind) = self.local_runtime_kind.get(&aggregate).copied() {
+                    self.local_runtime_kind.insert(whole, kind);
+                }
+                if let Some(struct_name) = self.local_struct.get(&aggregate).cloned() {
+                    self.local_struct.insert(whole, struct_name);
+                }
+                self.emit_assign(
+                    Place::local(whole),
+                    Rvalue::Use(Operand::Copy(Place::local(aggregate))),
+                    span,
+                );
+                self.bind_local(name.name.as_str(), whole);
+                self.lower_let_from_binding(sub, name);
             }
             HirPatKind::Ref { inner, .. } => {
                 self.bind_aggregate_let_pattern(aggregate, inner, span);

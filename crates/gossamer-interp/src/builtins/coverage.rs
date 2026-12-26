@@ -479,6 +479,11 @@ pub const VM_NATIVE_EXEMPT: &[(&str, &str)] = &[
          these shims are its compiled forms",
     ),
     (
+        "gos_rt_large_stack_call",
+        "the VM keeps its frames in a stack value of its own and runs each goroutine \
+         on a thread, so no call continues on a second native stack",
+    ),
+    (
         "gos_rt_race_access",
         "the VM runs goroutines under its own scheduler and has no instrumented \
          memory accesses to report",
