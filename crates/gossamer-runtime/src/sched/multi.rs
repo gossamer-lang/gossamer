@@ -3501,7 +3501,12 @@ mod tests {
         });
         let gid = Gid(100);
         sched.park(gid, ParkReason::Sync, 0, task);
-        crate::platform::sleep(Duration::from_millis(2));
+        // The wait is measured on the coarse clock, whose tick may be longer
+        // than any fixed sleep, so the test waits for that clock to advance.
+        let parked = crate::platform::coarse_now();
+        while waited_since(parked) < Duration::from_millis(1) {
+            crate::platform::sleep(Duration::from_micros(200));
+        }
         assert!(sched.unpark(gid));
         assert!(
             sched.park_wait_stats().sync_micros >= 1_000,
