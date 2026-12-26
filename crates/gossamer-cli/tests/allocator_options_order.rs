@@ -19,42 +19,50 @@ fn main() {
 }
 "#;
 
-/// The allocator counters two identical runs report alike. Windows purges on
-/// a timer, so how often it commits memory again depends on timing there.
+/// The allocator counters a configuration decides. Windows purges on a timer,
+/// so how often it commits memory again depends on timing there.
 const COUNTERS: &[&str] = if cfg!(windows) {
     &["mmaps"]
 } else {
     &["mmaps", "commits"]
 };
 
-/// The program's output, the [`COUNTERS`] from the statistics the allocator
-/// prints at exit when `MIMALLOC_SHOW_STATS` is set, and those statistics
-/// whole, for a failure to show.
-fn os_calls(bin: &PathBuf, extra_env: &[(&str, &str)]) -> (String, Vec<String>, String) {
-    let mut cmd = Command::new(bin);
-    cmd.env("MIMALLOC_SHOW_STATS", "1");
-    for (key, value) in extra_env {
-        cmd.env(key, value);
+/// How many times each configuration runs. The allocator places its arena at
+/// a random address and maps one more table for each 512 MiB boundary the
+/// heap crosses, so a run can report one mapping more than the configuration
+/// needs. The smallest count over the runs is the one it needs.
+const RUNS: usize = 6;
+
+/// The program's output, the smallest value of each of the [`COUNTERS`] over
+/// [`RUNS`] runs, from the statistics the allocator prints at exit when
+/// `MIMALLOC_SHOW_STATS` is set, and the last run's statistics whole, for a
+/// failure to show.
+fn os_calls(bin: &PathBuf, extra_env: &[(&str, &str)]) -> (String, Vec<u64>, String) {
+    let mut smallest = vec![u64::MAX; COUNTERS.len()];
+    let mut stdout = String::new();
+    let mut stats = String::new();
+    for _ in 0..RUNS {
+        let mut cmd = Command::new(bin);
+        cmd.env("MIMALLOC_SHOW_STATS", "1");
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        let out = cmd.output().expect("run the program");
+        assert!(out.status.success(), "{out:?}");
+        stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        stats = String::from_utf8_lossy(&out.stderr).into_owned();
+        for (name, least) in COUNTERS.iter().zip(&mut smallest) {
+            let count = stats
+                .lines()
+                .find_map(|line| {
+                    let value = line.trim().strip_prefix(name)?.trim().strip_prefix(':')?;
+                    value.split_whitespace().next()?.parse::<u64>().ok()
+                })
+                .unwrap_or_else(|| panic!("no `{name}` in the allocator statistics:\n{stats}"));
+            *least = (*least).min(count);
+        }
     }
-    let out = cmd.output().expect("run the program");
-    assert!(out.status.success(), "{out:?}");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let counts: Vec<String> = stderr
-        .lines()
-        .map(str::trim)
-        .filter(|line| COUNTERS.iter().any(|name| line.starts_with(name)))
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect();
-    assert_eq!(
-        counts.len(),
-        COUNTERS.len(),
-        "no allocator statistics:\n{stderr}"
-    );
-    (
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        counts,
-        stderr.into_owned(),
-    )
+    (stdout, smallest, stats)
 }
 
 #[test]
@@ -75,12 +83,6 @@ fn reading_the_purge_delay_from_the_environment_leaves_the_arenas_unchanged() {
         .join(format!("words{}", std::env::consts::EXE_SUFFIX));
 
     let (plain_out, plain, plain_stats) = os_calls(&bin, &[]);
-    let (_, again, again_stats) = os_calls(&bin, &[]);
-    assert_eq!(
-        again, plain,
-        "two identical runs mapped memory differently, so the counts cannot \
-         show the variable's effect:\n{plain_stats}\n{again_stats}"
-    );
     // The default delay, so the setting itself changes nothing.
     let (set_out, set, set_stats) = os_calls(&bin, &[("GOS_ALLOC_PURGE_DELAY", "1000")]);
     assert_eq!(plain_out.trim(), "5000");
