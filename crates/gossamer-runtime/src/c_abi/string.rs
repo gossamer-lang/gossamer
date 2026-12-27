@@ -2214,6 +2214,75 @@ const SHORT_TEXT_BYTES: usize = 64;
 /// allocation leaves of such a string, with nothing else to decide.
 fn alloc_short_text(text: &[u8]) -> *mut c_char {
     let len = text.len();
+    // SAFETY: the new body has room for the `len` bytes of `text`, which the
+    // copy fills before anything reads them.
+    unsafe {
+        let content = alloc_short_body(len);
+        copy_small_bytes(text.as_ptr(), content, len);
+        finish_short_body(content, len, is_ascii_text(text))
+    }
+}
+
+/// A string holding the `len` low bytes of `hi:lo`, at most 32, whose other
+/// bytes are zero.
+///
+/// The stores have the widths and places [`copy_small_bytes`] would use, so a
+/// later read of the string finds each of its words in one store.
+pub(crate) fn alloc_word_text(lo: u128, hi: u128, len: usize) -> *mut c_char {
+    debug_assert!(len <= 32);
+    if len == 0 {
+        return empty_string();
+    }
+    if crate::c_abi::ledger::instrumentation_armed() || crate::c_abi::rc::region_is_active() {
+        let mut bytes = [0u8; 32];
+        bytes[..16].copy_from_slice(&lo.to_le_bytes());
+        bytes[16..].copy_from_slice(&hi.to_le_bytes());
+        return alloc_cstring_from_slices(&[&bytes[..len]]);
+    }
+    let ascii = (lo | hi) & u128::from_ne_bytes([0x80; 16]) == 0;
+    // SAFETY: the new body has room for `len` bytes, and each store below
+    // covers bytes inside `0..len`, together all of them.
+    unsafe {
+        let content = alloc_short_body(len);
+        let store = |at: usize, word: u64| {
+            content.add(at).cast::<u64>().write_unaligned(word.to_le());
+        };
+        if len >= 16 {
+            // The last sixteen bytes, which start inside `lo` unless all
+            // thirty-two are used.
+            let from = 8 * (len as u32 - 16);
+            let last = lo.checked_shr(from).unwrap_or(0) | hi.checked_shl(128 - from).unwrap_or(0);
+            store(0, lo as u64);
+            store(8, (lo >> 64) as u64);
+            store(len - 16, last as u64);
+            store(len - 8, (last >> 64) as u64);
+        } else if len >= 8 {
+            store(0, lo as u64);
+            store(len - 8, (lo >> (8 * (len - 8))) as u64);
+        } else if len >= 4 {
+            let last = (lo >> (8 * (len - 4))) as u32;
+            content.cast::<u32>().write_unaligned((lo as u32).to_le());
+            content
+                .add(len - 4)
+                .cast::<u32>()
+                .write_unaligned(last.to_le());
+        } else {
+            for at in 0..len {
+                *content.add(at) = (lo >> (8 * at)) as u8;
+            }
+        }
+        finish_short_body(content, len, ascii)
+    }
+}
+
+/// The content of a new string body for `len` bytes, one to
+/// [`SHORT_TEXT_BYTES`], with its header written and its content not.
+///
+/// # Safety
+///
+/// The caller fills the content and passes it to [`finish_short_body`].
+#[inline]
+unsafe fn alloc_short_body(len: usize) -> *mut u8 {
     debug_assert!((1..=SHORT_TEXT_BYTES).contains(&len));
     let total = prefixed_block_len(len);
     // SAFETY: 8 is a power of two, and `total` is a small non-zero size.
@@ -2242,10 +2311,22 @@ fn alloc_short_text(text: &[u8]) -> *mut c_char {
             .cast::<u32>()
             .write_unaligned((len as u32).to_le());
         *header.add(12) = STR_BUILDER_TAG;
-        copy_small_bytes(text.as_ptr(), content, len);
+        content
+    }
+}
+
+/// Ends the string whose `len` bytes of content are written at `content`.
+///
+/// # Safety
+///
+/// `content` is from [`alloc_short_body`] for the same `len`, and filled.
+#[inline]
+unsafe fn finish_short_body(content: *mut u8, len: usize, ascii: bool) -> *mut c_char {
+    // SAFETY: the block holds the terminator and the index footer past `len`.
+    unsafe {
         *content.add(len) = 0;
         let body = content.cast::<c_char>();
-        if is_ascii_text(text) {
+        if ascii {
             let footer = content.add(len + 1).cast::<u32>();
             footer.write_unaligned(STR_INDEX_ASCII);
         } else {
@@ -3491,6 +3572,27 @@ pub unsafe extern "C" fn gos_rt_str_to_lower(s: *const c_char) -> *mut c_char {
     })
 }
 
+/// The first index of `byte` in `text`.
+///
+/// A name or a path part is a few bytes, which a plain loop reads sooner than
+/// a vector search is set up.
+#[inline]
+pub(crate) fn byte_find(text: &[u8], byte: u8) -> Option<usize> {
+    if text.len() < 16 {
+        return text.iter().position(|b| *b == byte);
+    }
+    memchr::memchr(byte, text)
+}
+
+/// The first index at which `needle` appears in `text`; an empty needle
+/// appears at the start.
+pub(crate) fn bytes_find(text: &[u8], needle: &[u8]) -> Option<usize> {
+    match needle {
+        [byte] => byte_find(text, *byte),
+        _ => memchr::memmem::find(text, needle),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_str_contains(s: *const c_char, needle: *const c_char) -> i32 {
     ffi_entry!({
@@ -3501,18 +3603,7 @@ pub unsafe extern "C" fn gos_rt_str_contains(s: *const c_char, needle: *const c_
         let s = unsafe { gos_str_arg_bytes(s) };
         // SAFETY: `needle` is a String argument from compiled code, null or a live string body for the whole call.
         let n = unsafe { gos_str_arg_bytes(needle) };
-        if n.is_empty() {
-            return 1;
-        }
-        if s.len() < n.len() {
-            return 0;
-        }
-        for i in 0..=(s.len() - n.len()) {
-            if &s[i..i + n.len()] == n {
-                return 1;
-            }
-        }
-        0
+        i32::from(bytes_find(s, n).is_some())
     })
 }
 
@@ -3554,21 +3645,13 @@ pub unsafe extern "C" fn gos_rt_str_find(s: *const c_char, needle: *const c_char
         let s = unsafe { gos_str_arg_bytes(s) };
         // SAFETY: `needle` is a String argument from compiled code, null or a live string body for the whole call.
         let n = unsafe { gos_str_arg_bytes(needle) };
-        if n.is_empty() {
-            return 0;
-        }
-        if s.len() < n.len() {
+        let Some(at) = bytes_find(s, n) else {
             return -1;
-        }
-        for i in 0..=(s.len() - n.len()) {
-            if &s[i..i + n.len()] == n {
-                // SAFETY: `s` is valid UTF-8 and `i` is where a match of the UTF-8 needle starts,
-                // a char boundary.
-                let prefix = unsafe { std::str::from_utf8_unchecked(&s[..i]) };
-                return prefix.chars().count() as i64;
-            }
-        }
-        -1
+        };
+        // SAFETY: `s` is valid UTF-8 and `at` is where a match of the UTF-8 needle starts, a char
+        // boundary.
+        let prefix = unsafe { std::str::from_utf8_unchecked(&s[..at]) };
+        prefix.chars().count() as i64
     })
 }
 

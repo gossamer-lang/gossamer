@@ -120,13 +120,7 @@ impl Builder {
 /// or `None` when it doesn't.
 #[must_use]
 pub fn index_of(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    if needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 /// Returns `true` when `haystack` contains `needle`.

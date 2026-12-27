@@ -201,6 +201,22 @@ pub(super) fn emit_win64_rt_call(
     })
 }
 
+/// The 128-bit integer type of the arm of `carrier` that the constant
+/// `payload` fills. A constant carries no type of its own, and such a payload
+/// is boxed however small its value.
+pub(super) fn wide_const_arm_ty(
+    tcx: &TyCtxt,
+    carrier: Ty,
+    disc: &Operand,
+    payload: &Operand,
+) -> Option<Ty> {
+    let (Operand::Const(ConstValue::Int(disc)), Operand::Const(_)) = (disc, payload) else {
+        return None;
+    };
+    tcx.carrier_payload_ty(carrier, usize::try_from(*disc).ok()?)
+        .filter(|ty| tcx.is_wide_int(*ty))
+}
+
 /// Copies a two-word `[disc, payload]` carrier into a fresh heap block and
 /// returns the block's address, the form a Result/Option payload takes when
 /// the payload is itself a carrier.
@@ -573,8 +589,13 @@ fn lower_inline_result_carrier_call(
                     }
                 }
                 Some(arg) => {
+                    let const_ty = args.first().and_then(|disc| {
+                        let carrier = resolve_place_ty(tcx, body, destination);
+                        wide_const_arm_ty(tcx, carrier, disc, arg)
+                    });
+                    let hint = const_ty.map(|_| types::I128);
                     let raw =
-                        lower_operand(module, builder, locals, body, tcx, arg, None, intrinsics)?;
+                        lower_operand(module, builder, locals, body, tcx, arg, hint, intrinsics)?;
                     if value_type(raw, builder) == types::I128 {
                         // A payload that is itself a two-word carrier
                         // (`Some(Some(v))`, `Ok(Err(e))`, an inline user
@@ -584,9 +605,14 @@ fn lower_inline_result_carrier_call(
                         // two words back from that address. A carrier whose
                         // box meta is registered is a counted blob holding its
                         // own share of the payload, as on the LLVM tier.
-                        let carrier_meta = match arg {
+                        let payload_ty = match arg {
                             Operand::Copy(place) if place.projection.is_empty() => {
-                                let ty = body.local_ty(place.local);
+                                Some(body.local_ty(place.local))
+                            }
+                            _ => const_ty,
+                        };
+                        let carrier_meta = match payload_ty {
+                            Some(ty) => {
                                 // A 128-bit integer payload is boxed into its
                                 // counted copy the same way.
                                 let is_carrier = matches!(

@@ -1,0 +1,77 @@
+// The `drop` of a value matched out of a temporary enum runs when the statement
+// that made the enum ends, also for a recursive enum, which lives in a node.
+
+struct Noisy { name: String }
+
+impl Drop for Noisy {
+    fn drop(&mut self) { println(f"drop {self.name}") }
+}
+
+enum Chain {
+    Link(Vec<Noisy>, Chain)
+    End
+}
+
+enum One {
+    Got(Noisy, i64)
+    Nope(One)
+}
+
+fn chain(name: String) -> Chain {
+    if name == "" { return Chain::End }
+    Chain::Link(#[Noisy { name }], Chain::End)
+}
+
+fn longer(name: String) -> Chain { Chain::Link(#[Noisy { name: f"{name} outer" }], chain(f"{name} inner")) }
+
+fn one(name: String) -> One { One::Got(Noisy { name }, 2) }
+
+fn count(items: Vec<Noisy>) -> i64 { items.len() }
+
+fn early(name: String) -> i64 {
+    match chain(name) {
+        Chain::Link(items, _) => { if items.len() == 1 { return 10 } }
+        Chain::End => println("end")
+    }
+    println("not reached for a link")
+    0
+}
+
+fn main() {
+    match chain("chain") {
+        Chain::Link(items, _) => println(items.len())
+        Chain::End => println("end")
+    }
+    println("after chain")
+    if let One::Got(_, n) = one("one") { println(n) }
+    println("after one")
+    if let One::Got(held, _) = one("held") { println(held.name) }
+    println("after held")
+    for name in ["a", "", "b"] {
+        match chain(name) {
+            Chain::Link(items, _) => println(count(items))
+            Chain::End => println("end")
+        }
+        println(f"after {name}")
+    }
+    match longer("long") {
+        Chain::Link(_, Chain::Link(items, _)) => println(items[0].name)
+        _ => println("short")
+    }
+    println("after long")
+    println(early("early"))
+    let mut out: Vec<Vec<Noisy>> = #[]
+    match chain("stored") {
+        Chain::Link(items, _) => out.push(items)
+        Chain::End => println("end")
+    }
+    println(f"stored {out.len()}")
+    let kept = chain("kept")
+    match kept {
+        Chain::Link(items, _) => println(items.len())
+        Chain::End => println("end")
+    }
+    let again = kept
+    println("end of main")
+    if let Chain::Link(items, _) = again { println(items[0].name) }
+}

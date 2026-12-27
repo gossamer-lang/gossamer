@@ -791,6 +791,7 @@ unsafe fn mark_shared(payload: *mut u8) {
         }
         // SAFETY: `p` is a live counted node whose children this walk visits.
         unsafe {
+            share_finalized(p);
             visit_children_raw(p, |c| work.push(c));
             // A container child is reached from other threads through this
             // node, so the counted values it holds switch to atomic counting
@@ -1841,25 +1842,35 @@ pub(crate) unsafe fn rc_alloc_global(size: u64, meta: *const i64) -> *mut u8 {
 pub trait ManagedHandle: Sized + Send + Sync + 'static {
     /// The `RC_KIND_FINALIZED` layout naming this type's finalizer.
     fn meta() -> *const i64;
+
+    /// Prepares what the value holds for other goroutines to reach. Called
+    /// once, by the goroutine that alone holds the value, before it publishes
+    /// it.
+    fn mark_shared(&self) {}
 }
 
 /// Implements [`ManagedHandle`] for a runtime handle type. With `leaf`, the
 /// type's drop gives back no share of a counted node other than strings, so it
-/// runs in place at the node's last release (see [`drop_managed_leaf`]).
+/// runs in place at the node's last release (see [`drop_managed_leaf`]). A
+/// function after it is the type's [`ManagedHandle::mark_shared`].
 macro_rules! managed_handle {
     ($ty:ty) => {
         impl $crate::c_abi::rc::ManagedHandle for $ty {
             fn meta() -> *const i64 {
-                static META: std::sync::OnceLock<[i64; 2]> = std::sync::OnceLock::new();
+                static META: std::sync::OnceLock<[i64; 3]> = std::sync::OnceLock::new();
                 META.get_or_init(|| $crate::c_abi::rc::finalized_meta::<$ty>())
                     .as_ptr()
             }
         }
     };
-    ($ty:ty, leaf) => {
+    ($ty:ty, leaf, $mark:path) => {
         impl $crate::c_abi::rc::ManagedHandle for $ty {
+            fn mark_shared(&self) {
+                $mark(self);
+            }
+
             fn meta() -> *const i64 {
-                static META: std::sync::OnceLock<[i64; 2]> = std::sync::OnceLock::new();
+                static META: std::sync::OnceLock<[i64; 3]> = std::sync::OnceLock::new();
                 // SAFETY: the declaring module states that dropping the type
                 // gives back no counted node but strings.
                 META.get_or_init(|| unsafe { $crate::c_abi::rc::leaf_finalized_meta::<$ty>() })
@@ -1954,15 +1965,56 @@ unsafe fn drop_inline<T>(words: *mut std::mem::MaybeUninit<u64>) {
     unsafe { std::ptr::drop_in_place(words.cast::<T>()) };
 }
 
+/// The address of `T`'s [`ManagedHandle::mark_shared`], as the third word of
+/// its layout.
+fn share_hook<T: ManagedHandle>() -> i64 {
+    /// # Safety
+    ///
+    /// `payload` is the payload of a live node [`alloc_managed`] built for `T`.
+    unsafe extern "C" fn share_managed<T: ManagedHandle>(payload: *const u8) {
+        // SAFETY: the payload holds a live `T` (this function's contract).
+        unsafe { &*payload.cast::<T>() }.mark_shared();
+    }
+    let hook: unsafe extern "C" fn(*const u8) = share_managed::<T>;
+    hook as usize as i64
+}
+
+/// Runs the [`ManagedHandle::mark_shared`] of `payload` when it is a finalized
+/// node.
+///
+/// # Safety
+///
+/// `payload` is a live node this goroutine alone holds.
+unsafe fn share_finalized(payload: *mut u8) {
+    // SAFETY: `payload` is a live node (this function's contract).
+    let meta = unsafe { meta_of(header_ptr(payload)) };
+    if meta.is_null() {
+        return;
+    }
+    // SAFETY: a non-null meta table's first word is its kind.
+    let kind = unsafe { *meta };
+    if gossamer_abi::rc::rc_kind(kind) != gossamer_abi::rc::RC_KIND_FINALIZED {
+        return;
+    }
+    // SAFETY: a finalized layout's third word is its share hook's address.
+    let addr = unsafe { *meta.add(2) } as usize;
+    // SAFETY: `addr` is the function `share_hook` stored for this node's type.
+    let hook: unsafe extern "C" fn(*const u8) =
+        unsafe { std::mem::transmute(std::ptr::with_exposed_provenance::<()>(addr)) };
+    // SAFETY: the node is live and its payload holds the `T` the hook takes.
+    unsafe { hook(payload) };
+}
+
 /// The `RC_KIND_FINALIZED` layout for `T`.
 #[must_use]
-pub fn finalized_meta<T: 'static>() -> [i64; 2] {
+pub fn finalized_meta<T: ManagedHandle>() -> [i64; 3] {
     let finalizer: unsafe extern "C" fn(*mut u8) = drop_managed::<T>;
     [
         // A finalized node names no children, so no cycle can pass through
         // it and a release it survives buffers nothing for the collector.
         gossamer_abi::rc::RC_KIND_FINALIZED | gossamer_abi::rc::RC_KIND_ACYCLIC,
         finalizer as usize as i64,
+        share_hook::<T>(),
     ]
 }
 
@@ -1972,13 +2024,14 @@ pub fn finalized_meta<T: 'static>() -> [i64; 2] {
 ///
 /// Dropping a `T` gives back no share of a counted node other than strings,
 /// whose release never enters the release walk.
-pub unsafe fn leaf_finalized_meta<T: 'static>() -> [i64; 2] {
+pub unsafe fn leaf_finalized_meta<T: ManagedHandle>() -> [i64; 3] {
     let finalizer: unsafe extern "C" fn(*mut u8) = drop_managed_leaf::<T>;
     [
         // A finalized node names no children, so no cycle can pass through
         // it and a release it survives buffers nothing for the collector.
         gossamer_abi::rc::RC_KIND_FINALIZED | gossamer_abi::rc::RC_KIND_ACYCLIC,
         finalizer as usize as i64,
+        share_hook::<T>(),
     ]
 }
 
@@ -2395,72 +2448,6 @@ unsafe fn acquire_last_share(h: *mut RcHeader) {
     // SAFETY: the caller passes a live shared header, counted atomically.
     let count = unsafe { AtomicU32::from_ptr(std::ptr::addr_of_mut!((*h).strong)) };
     count.load(Ordering::Acquire);
-}
-
-/// Release for an exclusive tree teardown that must NOT defer to the cycle
-/// collector. Identical to [`gos_rt_rc_release`] except a node that survives
-/// the decrement is never buffered as a cycle candidate, and a node that
-/// reaches zero has its buffered bit cleared before reclamation - so the block
-/// is freed immediately instead of waiting for a collection slice that may
-/// never run before exit. The caller (the VM's native-enum tree teardown) owns
-/// the whole tree exclusively and has already cleared child slots, so there is
-/// no live cycle to observe and no child to double-release. Null-safe.
-pub unsafe fn rc_release_no_buffer(payload: *mut u8) {
-    let payload = untag_rc(payload);
-    if payload.is_null() || in_region_arena(payload) {
-        return;
-    }
-    // SAFETY: this `unsafe fn`'s caller passes `payload` live; non-null, checked above.
-    if unsafe { crate::c_abi::string::is_gos_string(payload.cast()) } {
-        // SAFETY: `payload` is a live string body (the probe above), whose share this release
-        // gives back.
-        unsafe { crate::c_abi::string::gos_rt_str_free(payload.cast()) };
-        return;
-    }
-    // SAFETY: this `unsafe fn`'s caller passes `payload` live; non-null, checked above.
-    let h = unsafe { header_ptr(payload) };
-    // SAFETY: `h` is the header of the live node `payload`.
-    let d = unsafe { dec_strong(h) };
-    if d.skip {
-        return;
-    }
-    if d.next != 0 {
-        // Survived: deliberately do NOT buffer as a cycle root. A tree being
-        // torn down exclusively has no live cycle for the collector to find.
-        return;
-    }
-    // SAFETY: `payload` is the node whose count just reached zero, `h` its header.
-    if unsafe { defer_armed_drop(payload, h) } {
-        return;
-    }
-    if d.shared {
-        // SAFETY: `h` is the header of the node whose count just reached zero.
-        unsafe { acquire_last_share(h) };
-        // A shared object's flag bits are never mutated non-atomically;
-        // `try_reclaim` takes the atomic claim path. A stale buffered pin
-        // defers the free to the owning thread's next collection slice.
-        // SAFETY: `payload` is a live node whose count just reached zero.
-        unsafe { try_reclaim(payload) };
-        return;
-    }
-    // SAFETY: `h` is the header of the live, thread-local node `payload`.
-    unsafe { set_color(h, COLOR_BLACK) };
-    // Clear any buffered pin a prior release may have set so `try_reclaim`
-    // frees the block now rather than leaving it for the collector. The pin
-    // and the candidate-buffer entry are dropped together: a freed block
-    // must never linger in `ROOTS`, or a later collection dereferences it.
-    // SAFETY: `h` is the header of the live node `payload`.
-    if unsafe { is_buffered(h) } {
-        ROOTS.with(|r| {
-            r.borrow_mut().remove(payload);
-        });
-        // SAFETY: `h` is the header of the live, thread-local node `payload`.
-        unsafe { set_buffered(h, false) };
-    }
-    // Child slots are already cleared by the caller, so there are no
-    // children to release here.
-    // SAFETY: `payload` is a live node whose count just reached zero.
-    unsafe { try_reclaim(payload) };
 }
 
 /// Strong reference count of an RC-managed node, or `0` for a node the
@@ -3167,13 +3154,20 @@ pub(crate) fn rc_check_enabled() -> bool {
         match RC_CHECK_ENABLED.load(Ordering::Relaxed) {
             1 => false,
             2 => true,
-            _ => {
-                let on = std::env::var_os("GOS_RC_CHECK").is_some();
-                RC_CHECK_ENABLED.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-                on
-            }
+            _ => read_rc_check(),
         }
     }
+}
+
+/// Reads `GOS_RC_CHECK` for [`rc_check_enabled`], once.
+// Out of line so that a release keeps no stack space for the lookup.
+#[cfg(not(test))]
+#[cold]
+#[inline(never)]
+fn read_rc_check() -> bool {
+    let on = std::env::var_os("GOS_RC_CHECK").is_some();
+    RC_CHECK_ENABLED.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 #[cold]

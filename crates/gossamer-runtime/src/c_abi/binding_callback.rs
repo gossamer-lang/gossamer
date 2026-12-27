@@ -369,7 +369,8 @@ mod tests {
     /// the binding calls it. The registration's own share keeps it live.
     #[test]
     fn a_registered_callback_holds_a_share_of_its_closure_environment() {
-        let meta: [i64; 2] = [8, 0];
+        // A struct with no counted fields.
+        let meta: [i64; 2] = [gossamer_abi::rc::RC_KIND_STRUCT, 0];
         // SAFETY: `meta` describes an 8-byte payload with no counted fields.
         let env = unsafe { gos_rt_rc_alloc(8, meta.as_ptr()) };
         assert!(!env.is_null(), "the test environment allocated");

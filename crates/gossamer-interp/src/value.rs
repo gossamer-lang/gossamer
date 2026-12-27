@@ -55,7 +55,10 @@ pub use native::{
     registry_stats_for_test,
 };
 use native::{RegistryEntry, register_heap, take_heap};
-pub(crate) use native::{is_sync_handle_def, native_vec_struct_to_array};
+pub(crate) use native::{
+    is_sync_handle_def, native_vec_struct_to_array, release_native_enum_tree,
+    release_native_vec_enum, release_native_vec_str_enum,
+};
 use render::repr_value;
 pub use render::uint_leaves;
 pub(crate) use render::{
@@ -1002,7 +1005,6 @@ impl WeakValue {
                     Some(Value::NativeEnum(Arc::new(NativeEnumOwner {
                         ptr: r.ptr,
                         shape: Arc::clone(&r.shape),
-                        owned: false,
                     })))
                 } else if base != 0
                     && unsafe { gossamer_runtime::c_abi::rc_strong_count(base as *mut u8) } > 0
@@ -1013,7 +1015,6 @@ impl WeakValue {
                     Some(Value::NativeEnum(Arc::new(NativeEnumOwner {
                         ptr: r.ptr,
                         shape: Arc::clone(&r.shape),
-                        owned: false,
                     })))
                 } else {
                     None

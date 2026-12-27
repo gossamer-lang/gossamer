@@ -1212,8 +1212,10 @@ impl<'a> Builder<'a> {
                 .map(|index| Local(u32::try_from(index).expect("local overflow")))
                 .filter(|local| {
                     // A counted handle is given back at its last use already:
-                    // what is left is an aggregate, a sequence, or an `Option`
-                    // or `Result` carrier that holds a cleanup by value.
+                    // what is left is an aggregate, a sequence, an `Option`
+                    // or `Result` carrier that holds a cleanup by value, or
+                    // an enum, whose matched payloads are read in place and
+                    // so outlive the last use of the enum itself.
                     let ty = self.locals[local.0 as usize].ty;
                     let held_by_value = match self.tcx.kind_of(ty) {
                         // A copy of a tuple or an array, and a call handed one
@@ -1226,7 +1228,11 @@ impl<'a> Builder<'a> {
                         _ if self.map_or_set_clone_symbol(ty).is_some() => {
                             !handed_on.contains(local)
                         }
-                        TyKind::Adt { def, .. } => self.tcx.struct_field_tys(*def).is_some(),
+                        TyKind::Adt { def, .. } => {
+                            self.tcx.struct_field_tys(*def).is_some()
+                                || (self.tcx.enum_variant_tys(*def).is_some()
+                                    && !handed_on.contains(local))
+                        }
                         _ => false,
                     };
                     !bound.contains(local)

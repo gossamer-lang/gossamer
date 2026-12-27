@@ -210,6 +210,24 @@ pub fn unpark(gid: Gid) {
     }
 }
 
+/// Goroutines looked at together ahead of waking them.
+const WAKE_BATCH: usize = 16;
+
+/// Wakes the goroutines in `woken`, which is left empty.
+pub(crate) fn unpark_all(woken: &mut Vec<u32>) {
+    for batch in woken.chunks(WAKE_BATCH) {
+        // Each wake reads the goroutine's task, which a long wait has left in
+        // main memory. Asked for together, the tasks arrive together.
+        if batch.len() > 1 && BOOTED.get().is_some() {
+            scheduler().fetch_parked(batch);
+        }
+        for &gid in batch {
+            unpark(Gid(gid));
+        }
+    }
+    woken.clear();
+}
+
 /// Wakes every parked goroutine whose task waits under a cohort `woken`
 /// answers true for.
 pub fn unpark_parked_where(woken: fn(i64) -> bool) {
@@ -1282,7 +1300,7 @@ pub fn try_spawn(task: Box<dyn FnOnce() + Send + 'static>) -> Option<Gid> {
     let coro = gossamer_coro::Goroutine::try_new(task).ok()?;
     scheduler().try_spawn(GoroutineTask {
         coro,
-        arena: crate::c_abi::rc::ArenaState::empty(),
+        arena: None,
         isolated_faults: false,
         joinable: false,
         ffi_errno: crate::c_abi::ffi::ForeignErrors::default(),
@@ -1339,7 +1357,7 @@ fn service_task(task: Box<dyn FnOnce() + Send + 'static>) -> Option<GoroutineTas
     let coro = gossamer_coro::Goroutine::try_new(task).ok()?;
     Some(GoroutineTask {
         coro,
-        arena: crate::c_abi::rc::ArenaState::empty(),
+        arena: None,
         isolated_faults: false,
         joinable: false,
         ffi_errno: crate::c_abi::ffi::ForeignErrors::default(),
@@ -1368,7 +1386,7 @@ pub fn spawn(task: Box<dyn FnOnce() + Send + 'static>) -> Gid {
     let coro = gossamer_coro::Goroutine::new(task);
     scheduler().spawn(GoroutineTask {
         coro,
-        arena: crate::c_abi::rc::ArenaState::empty(),
+        arena: None,
         isolated_faults: false,
         joinable: false,
         ffi_errno: crate::c_abi::ffi::ForeignErrors::default(),
@@ -1390,7 +1408,8 @@ struct GoroutineTask {
     /// Active arena regions travel with the coroutine, not the scheduler
     /// worker. See `c_abi::rc::ArenaState` for why a worker-local arena is
     /// unsound when a parked task is resumed after worker retirement.
-    arena: crate::c_abi::rc::ArenaState,
+    /// `None` while the goroutine has no region open, as most never do.
+    arena: Option<Box<crate::c_abi::rc::ArenaState>>,
     /// The goroutine's own fault domain and joinable-body flag. Each lives in
     /// a worker thread-local while the goroutine runs and here while it is
     /// parked, since several goroutines take turns on one worker.
@@ -1422,10 +1441,9 @@ impl crate::sched::Task for GoroutineTask {
 
     fn step(&mut self) -> Step {
         self.started = true;
-        crate::c_abi::rc::install_arena_state(std::mem::replace(
-            &mut self.arena,
-            crate::c_abi::rc::ArenaState::empty(),
-        ));
+        if let Some(arena) = self.arena.take() {
+            crate::c_abi::rc::install_arena_state(*arena);
+        }
         // The closure inside the coroutine's first `resume()` sets
         // the worker's TLS yielder. Subsequent steps need the
         // worker to re-set it from the slot the closure published.
@@ -1444,7 +1462,9 @@ impl crate::sched::Task for GoroutineTask {
         self.isolated_faults = crate::c_abi::panic::swap_isolated_faults(worker_faults);
         self.joinable = gossamer_coro::swap_joinable_spawn(worker_joinable);
         self.ffi_errno = crate::c_abi::ffi::swap_ffi_errno(worker_errno);
-        self.arena = crate::c_abi::rc::take_arena_state();
+        if crate::c_abi::rc::region_depth() > 0 {
+            self.arena = Some(Box::new(crate::c_abi::rc::take_arena_state()));
+        }
         gossamer_coro::clear_current_yielder();
         if done { Step::Done } else { Step::Yield }
     }

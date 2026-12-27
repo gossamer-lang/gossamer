@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use parking_lot::Mutex;
 
 use super::http_accept::LiveConn;
-use super::http_server::ConnScratch;
+use super::http_server::{Bench, ConnScratch, HandlerCall, Resumed};
 use crate::platform::Instant;
 use crate::sched::multi::HostedWait;
 use crate::sched::{Gid, ParkReason, Service};
@@ -38,10 +38,69 @@ pub(crate) enum Served {
     Upgraded(Box<dyn FnOnce() + Send>),
 }
 
+/// What [`Connection::begin`] found to do.
+pub(crate) enum Begun {
+    /// A whole request, read into the kit, for its handler to answer.
+    Request(HandlerCall),
+    /// Nothing has arrived, so the connection can rest.
+    Rest,
+    /// The connection is over.
+    Ended,
+    /// Something [`Connection::serve`] has to see to. What was read is in the
+    /// kit.
+    Serve,
+}
+
+/// How a connection goes on after [`Connection::conclude`].
+pub(crate) enum Concluded {
+    /// The answer is written. The next request may have arrived.
+    Next,
+    /// The answer is written, and the connection should wait for its next
+    /// request on this worker.
+    Move(usize),
+    /// The connection is over.
+    Ended,
+    /// The answer is not written yet, and writing it may wait or run more of
+    /// the program: [`Connection::resume`] goes on with it.
+    Resume(Resumed),
+}
+
 /// A connection a serving goroutine answers requests on.
+///
+/// Most requests are read and answered without waiting, by
+/// [`Connection::begin`] and [`Connection::conclude`] on the worker's own
+/// stack. Neither suspends its goroutine nor runs any of the program. The rest
+/// go through [`Connection::serve`], which may do both.
 pub(crate) trait Connection: Send {
     /// Answers the requests that have arrived.
     fn serve(self: Box<Self>, kit: &mut ServerKit) -> Served;
+
+    /// Reads the next request if it has arrived whole.
+    fn begin(&mut self, _kit: &mut ServerKit, _bench: &mut Bench) -> Begun {
+        Begun::Serve
+    }
+
+    /// Writes what the handler of `call` answered.
+    fn conclude(
+        &mut self,
+        _call: &HandlerCall,
+        result: i128,
+        _kit: &mut ServerKit,
+        _bench: &mut Bench,
+    ) -> Concluded {
+        Concluded::Resume(Resumed::Handled(Ok(result)))
+    }
+
+    /// Finishes the answer to `call`, then answers the requests that have
+    /// arrived since.
+    fn resume(
+        self: Box<Self>,
+        _call: HandlerCall,
+        _resumed: Resumed,
+        kit: &mut ServerKit,
+    ) -> Served {
+        self.serve(kit)
+    }
 
     /// Where the connection waits for its next request and until when, or
     /// `None` when it cannot wait.
@@ -165,6 +224,13 @@ struct DeskState {
     hosted: bool,
 }
 
+impl DeskState {
+    /// Whether connections wait that no goroutine is about to look at.
+    fn needs_server(&self) -> bool {
+        !self.ready.is_empty() && !self.called && self.returning == 0
+    }
+}
+
 impl Desk {
     pub(crate) fn new(index: Option<usize>) -> Self {
         Self {
@@ -179,6 +245,21 @@ impl Desk {
         self.state.lock().ready.push_back(open);
     }
 
+    /// Adds the connections in `arrived`, which is left empty.
+    /// [`Desk::call_server`] must follow.
+    pub(crate) fn arrive_all(&self, arrived: &mut Vec<Open>) {
+        if arrived.is_empty() {
+            return;
+        }
+        // Each is served once those before it are, which is time enough for
+        // its state to reach the cache.
+        for open in &*arrived {
+            let conn = std::ptr::from_ref(&*open.conn).cast::<u8>().addr();
+            crate::platform::prefetch(conn..conn + size_of_val(&*open.conn));
+        }
+        self.state.lock().ready.extend(arrived.drain(..));
+    }
+
     /// How many connections wait for a goroutine.
     pub(crate) fn waiting(&self) -> usize {
         self.state.lock().ready.len()
@@ -189,7 +270,7 @@ impl Desk {
     pub(crate) fn call_server(&'static self) {
         {
             let mut state = self.state.lock();
-            if state.ready.is_empty() || state.called || state.returning > 0 {
+            if !state.needs_server() {
                 return;
             }
             state.called = true;
@@ -233,35 +314,126 @@ impl Desk {
     }
 
     /// Serves connections on this goroutine for as long as it is of use.
+    ///
+    /// The goroutine's stack holds this loop and a handler. What lies between
+    /// two handlers happens in one visit to the worker's stack, so a handler
+    /// that waits leaves little behind to go cold.
     fn serve(&'static self, mut kit: ServerKit) {
         let _serving = Serving::enter(self);
         let mut burst = 0;
+        let mut work = Work::Nothing;
+        let mut result = 0;
         loop {
-            let (taken, more) = {
-                let mut state = self.state.lock();
-                let taken = state.ready.pop_front();
-                (taken, !state.ready.is_empty())
-            };
-            let Some(Open { conn, seat }) = taken else {
-                crate::sched::multi::count_served(std::mem::take(&mut burst));
-                if !self.wait_for_work() {
-                    return;
+            let turn = gossamer_coro::on_worker_stack(|| {
+                self.turn(&mut kit, &mut work, result, &mut burst)
+            });
+            match turn {
+                Turn::Handle => {
+                    let Work::Running(run) = &work else {
+                        continue;
+                    };
+                    // SAFETY: `run` holds the open connection its call came
+                    // from, and the kit is not used until the handler is done.
+                    match unsafe { run.call.run() } {
+                        Ok(answer) => result = answer,
+                        Err(panic) => {
+                            burst += 1;
+                            go_on(&mut kit, &mut work, Some(Resumed::Handled(Err(panic))));
+                        }
+                    }
                 }
-                continue;
-            };
-            if more {
-                self.call_server();
-            }
-            let served = conn.serve(&mut kit);
-            carry_on(seat, served, &mut kit);
-            burst += 1;
-            if burst == BURST {
-                crate::sched::multi::count_served(std::mem::take(&mut burst));
-                self.state.lock().returning += 1;
-                crate::sched_global::yield_goroutine();
-                self.state.lock().returning -= 1;
+                Turn::GoOn => {
+                    burst += 1;
+                    go_on(&mut kit, &mut work, None);
+                }
+                Turn::Idle => {
+                    crate::sched::multi::count_served(std::mem::take(&mut burst));
+                    if !self.wait_for_work() {
+                        return;
+                    }
+                }
+                Turn::GiveWay => {
+                    crate::sched::multi::count_served(std::mem::take(&mut burst));
+                    self.state.lock().returning += 1;
+                    crate::sched_global::yield_goroutine();
+                    self.state.lock().returning -= 1;
+                }
             }
         }
+    }
+
+    /// Writes the answer of the request in `work`, if any, and finds the
+    /// next request to run a handler for. Never suspends the goroutine.
+    // Must not be inlined: its frame belongs on the worker's stack, and the
+    // thread-local it reads is that of the thread running it now.
+    #[inline(never)]
+    fn turn(
+        &'static self,
+        kit: &mut ServerKit,
+        work: &mut Work,
+        result: i128,
+        burst: &mut u32,
+    ) -> Turn {
+        BENCH.with_borrow_mut(|bench| {
+            let mut next = None;
+            if let Work::Running(mut run) = std::mem::take(work) {
+                let conn = &mut run.open.conn;
+                let memory = std::ptr::from_ref(&**conn).cast::<u8>().addr();
+                run.call.fetch_ahead(memory..memory + size_of_val(&**conn));
+                match conn.conclude(&run.call, result, kit, bench) {
+                    Concluded::Next => next = Some(run.open),
+                    Concluded::Ended => *burst += 1,
+                    Concluded::Move(to) => {
+                        *work = Work::Left(Left::Move(run.open, to));
+                        return Turn::GoOn;
+                    }
+                    Concluded::Resume(resumed) => {
+                        *work = Work::Left(Left::Resume(run, resumed));
+                        return Turn::GoOn;
+                    }
+                }
+            }
+            loop {
+                let mut open = if let Some(open) = next.take() {
+                    open
+                } else {
+                    if *burst >= BURST {
+                        return Turn::GiveWay;
+                    }
+                    let (taken, call) = {
+                        let mut state = self.state.lock();
+                        let taken = state.ready.pop_front();
+                        (taken, state.needs_server())
+                    };
+                    let Some(open) = taken else {
+                        return Turn::Idle;
+                    };
+                    if call {
+                        self.call_server();
+                    }
+                    open
+                };
+                match open.conn.begin(kit, bench) {
+                    Begun::Request(call) => {
+                        *work = Work::Running(Running {
+                            open,
+                            call,
+                            arena: crate::c_abi::rc::RequestArenaGuard::new(),
+                        });
+                        return Turn::Handle;
+                    }
+                    Begun::Rest => {
+                        next = rest(open);
+                        *burst += u32::from(next.is_none());
+                    }
+                    Begun::Ended => *burst += 1,
+                    Begun::Serve => {
+                        *work = Work::Left(Left::Serve(open));
+                        return Turn::GoOn;
+                    }
+                }
+            }
+        })
     }
 
     /// Has the goroutine that waits in its worker's place look again.
@@ -366,6 +538,91 @@ impl Desk {
     }
 }
 
+thread_local! {
+    /// The buffers this worker's connections read into and answer from.
+    static BENCH: std::cell::RefCell<Bench> = std::cell::RefCell::default();
+}
+
+/// A connection whose request a handler answers.
+struct Running {
+    open: Open,
+    call: HandlerCall,
+    /// Closes the arena regions the handler left open, once its answer is
+    /// written.
+    arena: crate::c_abi::rc::RequestArenaGuard,
+}
+
+/// The connection a serving goroutine holds between two [`Desk::turn`]s.
+#[derive(Default)]
+enum Work {
+    #[default]
+    Nothing,
+    Running(Running),
+    Left(Left),
+}
+
+/// What a [`Desk::turn`] left for the goroutine's own stack, where it may
+/// wait.
+enum Left {
+    /// [`Connection::serve`].
+    Serve(Open),
+    /// Hands the connection to this worker.
+    Move(Open, usize),
+    /// [`Connection::resume`].
+    Resume(Running, Resumed),
+}
+
+/// What a serving goroutine does after a [`Desk::turn`].
+enum Turn {
+    /// Runs the handler of the connection in its [`Work`].
+    Handle,
+    /// Sees to what its [`Work`] was left with, in [`go_on`].
+    GoOn,
+    /// Waits until a connection is ready.
+    Idle,
+    /// Lets the others on its worker run.
+    GiveWay,
+}
+
+/// Sees to what `work` was left with, or to `resumed` for the handler that
+/// just ran.
+// Must not be inlined: a goroutine whose handler waits would hold its frame.
+#[cold]
+#[inline(never)]
+fn go_on(kit: &mut ServerKit, work: &mut Work, resumed: Option<Resumed>) {
+    let left = match (std::mem::take(work), resumed) {
+        (Work::Running(run), Some(resumed)) => Left::Resume(run, resumed),
+        (Work::Left(left), _) => left,
+        (Work::Nothing | Work::Running(_), _) => return,
+    };
+    match left {
+        Left::Serve(Open { conn, seat }) => {
+            let served = conn.serve(kit);
+            carry_on(seat, served, kit);
+        }
+        Left::Move(Open { conn, seat }, to) => carry_on(seat, Served::Move { to, conn }, kit),
+        Left::Resume(run, resumed) => {
+            let Running { open, call, arena } = run;
+            let Open { conn, seat } = open;
+            let served = conn.resume(call, resumed, kit);
+            drop(arena);
+            carry_on(seat, served, kit);
+        }
+    }
+}
+
+/// Leaves `open` where it waits for its next request. Answers it back when
+/// that has arrived already, and `None` once it rests or is over.
+fn rest(mut open: Open) -> Option<Open> {
+    let (place, until) = open.conn.resting_place()?;
+    open.seat.move_to(place.desk());
+    // SAFETY: `place` is the one `open` just answered.
+    match unsafe { place.rest(open, until) } {
+        Ok(()) | Err(crate::netpoll::Awake::TimedOut) => None,
+        Err(crate::netpoll::Awake::Ready(open)) => Some(open),
+    }
+}
+
 /// Counts a goroutine among those serving at a desk.
 struct Serving(&'static Desk);
 
@@ -425,17 +682,10 @@ fn carry_on(mut seat: Seat, mut served: Served, kit: &mut ServerKit) {
                     Err(kept) => kept,
                 }
             }
-            Served::Rest(mut conn) => {
-                let Some((place, until)) = conn.resting_place() else {
-                    return;
-                };
-                seat.move_to(place.desk());
-                match place.rest(Open { conn, seat }, until) {
-                    Ok(()) => return,
-                    Err(crate::netpoll::Awake::Ready(open)) => open,
-                    Err(crate::netpoll::Awake::TimedOut(_closed)) => return,
-                }
-            }
+            Served::Rest(conn) => match rest(Open { conn, seat }) {
+                Some(open) => open,
+                None => return,
+            },
         };
         seat = open.seat;
         served = open.conn.serve(kit);

@@ -1,0 +1,37 @@
+// `==` and `!=` over `Option` and `Result` values that hold a scalar.
+
+#[derive(PartialEq)]
+struct Slot { at: Option<i64>, mark: char }
+
+fn half(n: i64) -> Result<i64, bool> { if n % 2 == 0 { Ok(n / 2) } else { Err(n > 10) } }
+
+fn main() {
+    let none: Option<i64> = None
+    let mut last: Option<i64> = Some(7)
+    println(f"{Some(7) == last} {Some(8) == last} {none == last} {none == None}")
+    println(f"{Some(7) != last} {Some(8) != last} {none != last} {none != None}")
+    last = None
+    println(f"{last == none} {last == Some(0)} {Some(0) == last}")
+
+    let small: Option<u8> = Some(255)
+    let signed: Option<i8> = Some(-1)
+    println(f"{small == Some(255)} {small == Some(254)} {signed == Some(-1)} {signed == Some(1)}")
+    let big: Option<u64> = Some(u64::MAX)
+    println(f"{big == Some(u64::MAX)} {big == Some(0)}")
+    let flag: Option<bool> = Some(false)
+    println(f"{flag == Some(false)} {flag == Some(true)} {flag == None}")
+    let letter: Option<char> = Some('z')
+    println(f"{letter == Some('z')} {letter == Some('y')}")
+
+    println(f"{half(4) == Ok(2)} {half(4) == Ok(3)} {half(3) == Err(false)} {half(13) == Err(false)}")
+    println(f"{half(4) == half(4)} {half(3) == half(4)} {half(0) != Err(false)}")
+
+    let wide: Option<i128> = Some(170141183460469231731687303715884105727)
+    println(f"{wide == Some(170141183460469231731687303715884105727)} {wide == Some(1)}")
+    let nan: Option<f64> = Some(f64::NAN)
+    println(f"{nan == nan} {Some(0.0) == Some(-0.0)} {Some(1.5) == Some(1.5)}")
+
+    let a = Slot { at: Some(3), mark: 'a' }
+    println(f"{a == Slot { at: Some(3), mark: 'a' }} {a == Slot { at: None, mark: 'a' }}")
+    println(f"{a.at == Some(3)} {a.at.is_some() && a.at == none}")
+}

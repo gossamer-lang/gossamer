@@ -8,6 +8,7 @@ mod elision_tests {
     use super::{
         bounds_check_elim, elide_borrowed_holder_rc, elide_moved_aggregate_shares,
         elide_redundant_rc_pairs, elide_settled_guarded_walks, move_stored_rc_shares, move_vec_clone_of_dead_local,
+        share_vec_clones_of_dead_payloads,
         elide_vec_clone_of_fresh_temporary,
         fuse_slice_parse_ranges, local_branch_bounds_check_elim, loop_body_has_exactly_one_vec_push,
         reserve_bound_available_at_entry, reserve_vecs_for_counted_push_loops,
@@ -3403,6 +3404,83 @@ mod elision_tests {
         assert!(!is_goto(&body.blocks[1].terminator));
     }
 
+    /// `L7 = find()`, `L1 = L7.1`, and `L2 = gos_rt_vec_clone(L1)` followed by
+    /// `<after>`, with `<before>` between the read and the copy.
+    fn payload_clone_body(
+        tcx: &mut TyCtxt,
+        before: Vec<Statement>,
+        after: Vec<Statement>,
+    ) -> Body {
+        let mut read = vec![assign(
+            Place::local(Local(1)),
+            Rvalue::Use(Operand::Copy(payload())),
+        )];
+        read.push(rc_call(4, "gos_rt_vec_retain", Place::local(Local(1))));
+        read.extend(before);
+        let mut body = vec_clone_body(tcx, read, after);
+        let i64_ty = tcx.int_ty(gossamer_types::IntTy::I64);
+        let answer = tcx.intern(gossamer_types::TyKind::Tuple(vec![i64_ty, body.locals[1].ty]));
+        body.locals.push(decl(answer));
+        body.blocks[0].terminator = Terminator::Call {
+            callee: Operand::Const(ConstValue::Str("find".into())),
+            args: vec![],
+            destination: Place::local(Local(7)),
+            target: Some(BlockId(1)),
+        };
+        body.blocks[2].stmts.push(rc_call(5, "gos_rt_vec_free", payload()));
+        body
+    }
+
+    fn payload() -> Place {
+        Place { local: Local(7), projection: vec![Projection::Field(1)] }
+    }
+
+    /// Whether the copy in `body` became a share of the payload.
+    fn payload_is_shared(mut body: Body, tcx: &TyCtxt) -> bool {
+        let user_fns = std::iter::once("find".to_string()).collect();
+        share_vec_clones_of_dead_payloads(&mut body, tcx, &user_fns);
+        is_goto(&body.blocks[1].terminator)
+    }
+
+    #[test]
+    fn a_copy_of_an_answered_payload_never_read_again_becomes_a_share() {
+        let mut tcx = TyCtxt::new();
+        let body = payload_clone_body(&mut tcx, vec![], vec![]);
+        assert!(payload_is_shared(body, &tcx));
+    }
+
+    #[test]
+    fn a_payload_copy_stays_when_the_payload_or_its_answer_is_read() {
+        let len_of = |place: Place| {
+            assign(
+                Place::local(Local(3)),
+                Rvalue::CallIntrinsic {
+                    name: "gos_rt_vec_len",
+                    args: vec![Operand::Copy(place)],
+                },
+            )
+        };
+        let mut tcx = TyCtxt::new();
+        for place in [Place::local(Local(1)), payload(), Place::local(Local(7))] {
+            let body = payload_clone_body(&mut tcx, vec![], vec![len_of(place)]);
+            assert!(!payload_is_shared(body, &tcx));
+        }
+        // Another name taken for the payload before the copy.
+        for source in [Place::local(Local(1)), payload()] {
+            let alias = assign(Place::local(Local(6)), Rvalue::Use(Operand::Copy(source)));
+            let body = payload_clone_body(&mut tcx, vec![alias], vec![]);
+            assert!(!payload_is_shared(body, &tcx));
+        }
+    }
+
+    #[test]
+    fn a_payload_copy_stays_when_no_function_of_the_program_answered_it() {
+        let mut tcx = TyCtxt::new();
+        let mut body = payload_clone_body(&mut tcx, vec![], vec![]);
+        share_vec_clones_of_dead_payloads(&mut body, &tcx, &std::collections::HashSet::new());
+        assert!(!is_goto(&body.blocks[1].terminator));
+    }
+
     #[test]
     fn a_copy_stays_when_the_source_was_shared_with_another_name() {
         let mut tcx = TyCtxt::new();
@@ -3543,5 +3621,152 @@ mod exit_tail_tests {
         for exit in [1, 2] {
             assert!(matches!(body.blocks[exit].terminator, Terminator::Goto { .. }));
         }
+    }
+}
+
+#[cfg(test)]
+mod branch_store_tests {
+    use gossamer_lex::{SourceMap, Span};
+    use gossamer_types::{IntTy, Mutbl, TyCtxt, TyKind};
+
+    use super::share_stores_of_branches;
+    use crate::ir::{
+        BasicBlock, BinOp, BlockId, Body, ConstValue, Local, LocalDecl, Operand, Place, Rvalue,
+        Statement, StatementKind, Terminator,
+    };
+
+    const XS: u32 = 1;
+    const COND: u32 = 2;
+    const K: u32 = 3;
+    const A: u32 = 4;
+    const B: u32 = 5;
+    const I: u32 = 6;
+    const UNIT: u32 = 7;
+
+    fn copy(local: u32) -> Operand {
+        Operand::Copy(Place::local(Local(local)))
+    }
+
+    fn step(span: Span, local: u32, op: BinOp) -> Statement {
+        Statement {
+            kind: StatementKind::Assign {
+                place: Place::local(Local(local)),
+                rvalue: Rvalue::BinaryOp {
+                    op,
+                    lhs: copy(local),
+                    rhs: Operand::Const(ConstValue::Int(1)),
+                },
+            },
+            span,
+            inlined: None,
+        }
+    }
+
+    fn store(index: u32, value: u32, target: u32) -> Terminator {
+        Terminator::Call {
+            callee: Operand::Const(ConstValue::Str("gos_rt_vec_set_i64".to_string())),
+            args: vec![copy(XS), copy(index), copy(value)],
+            destination: Place::local(Local(UNIT)),
+            target: Some(BlockId(target)),
+        }
+    }
+
+    /// `if cond { xs[k] = a; i op 1 } else { xs[other_index] = b }`.
+    fn branch_with_stores(other_index: u32, op: BinOp) -> (Body, TyCtxt) {
+        let mut tcx = TyCtxt::new();
+        let int = tcx.int_ty(IntTy::I64);
+        let boolean = tcx.bool_ty();
+        let unit = tcx.unit();
+        let vec = tcx.intern(TyKind::Vec(int));
+        let vec_ref = tcx.intern(TyKind::Ref {
+            mutability: Mutbl::Mut,
+            inner: vec,
+        });
+        let mut map = SourceMap::new();
+        let span = Span::new(map.add_file("t.gos", ""), 0, 0);
+        let locals = [unit, vec_ref, boolean, int, int, int, int, unit]
+            .map(|ty| LocalDecl {
+                ty,
+                debug_name: None,
+                mutable: true,
+                region: false,
+            })
+            .to_vec();
+        let blocks = [
+            (
+                Vec::new(),
+                Terminator::SwitchInt {
+                    discriminant: copy(COND),
+                    arms: vec![(0, BlockId(3))],
+                    default: BlockId(1),
+                },
+            ),
+            (Vec::new(), store(K, A, 2)),
+            (vec![step(span, I, op)], Terminator::Goto { target: BlockId(4) }),
+            (Vec::new(), store(other_index, B, 4)),
+            (Vec::new(), Terminator::Return),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, (stmts, terminator))| BasicBlock {
+            id: BlockId(u32::try_from(id).unwrap()),
+            stmts,
+            terminator,
+            span,
+            terminator_span: None,
+            terminator_inlined: None,
+        })
+        .collect();
+        let body = Body {
+            name: "put".to_string(),
+            def: None,
+            arity: 6,
+            locals,
+            blocks,
+            span,
+            shared_stores: Vec::new(),
+            lent_slots: Vec::new(),
+            view_roots: Vec::new(),
+            lent_copies: Vec::new(),
+            address_params: Vec::new(),
+        };
+        (body, tcx)
+    }
+
+    fn stores(body: &Body, wanted: &str) -> usize {
+        body.blocks
+            .iter()
+            .filter(|block| {
+                matches!(
+                    &block.terminator,
+                    Terminator::Call { callee: Operand::Const(ConstValue::Str(name)), .. }
+                        if name == wanted
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn stores_to_one_element_share_one_unchecked_store_and_keep_the_checked_ones() {
+        let (mut body, tcx) = branch_with_stores(K, BinOp::WrappingAdd);
+        share_stores_of_branches(&mut body, &tcx);
+        crate::verify::debug_verify_body(&body);
+        assert_eq!(stores(&body, "gos_rt_vec_set_i64_unchecked"), 1);
+        assert_eq!(stores(&body, "gos_rt_vec_set_i64"), 2);
+        assert_eq!(stores(&body, "gos_rt_vec_len"), 1);
+    }
+
+    #[test]
+    fn stores_to_different_elements_stay_apart() {
+        let (mut body, tcx) = branch_with_stores(I, BinOp::WrappingAdd);
+        share_stores_of_branches(&mut body, &tcx);
+        assert_eq!(stores(&body, "gos_rt_vec_set_i64_unchecked"), 0);
+    }
+
+    #[test]
+    fn a_step_that_can_overflow_after_the_store_keeps_the_branch() {
+        let (mut body, tcx) = branch_with_stores(K, BinOp::Add);
+        share_stores_of_branches(&mut body, &tcx);
+        assert_eq!(stores(&body, "gos_rt_vec_set_i64_unchecked"), 0);
     }
 }

@@ -702,6 +702,22 @@ impl TyCtxt {
         matches!(self.kind_of(ty), TyKind::Int(it) if it.is_wide())
     }
 
+    /// The type of the payload an `Option` / `Result` of type `carrier` holds
+    /// under discriminant `disc` (`Some` and `Ok` are 0), or `None` for an arm
+    /// without one and for any other type.
+    #[must_use]
+    pub fn carrier_payload_ty(&self, carrier: Ty, disc: usize) -> Option<Ty> {
+        let TyKind::Adt { def, substs } = self.kind(carrier)? else {
+            return None;
+        };
+        let types = substs.types();
+        match def.local {
+            n if n == u32::MAX - 1 && disc == 0 => types.first().copied(),
+            n if n == u32::MAX => types.get(disc.min(1)).copied(),
+            _ => None,
+        }
+    }
+
     /// Whether `ty` is an `Option` / `Result` / inline enum, held by value in
     /// two words, a discriminant and a payload.
     #[must_use]

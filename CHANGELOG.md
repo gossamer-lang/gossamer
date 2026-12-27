@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.94.6 - Waiting requests that cost less
+
+- An HTTP server with many requests waiting at once, in a sleep or on another goroutine, answers more requests with less CPU. Between two handlers the runtime works on the worker thread's own stack, which stays in the processor's cache, instead of on the stack of the goroutine that waited.
+- A sleep, and waking many sleeping goroutines at once, costs less CPU.
+- A native function that must clean up when a panic passes through it uses less stack, so goroutines inside such functions hold less memory.
+- A list matched out of a function's answer and passed on (`match find(key) { Found::Hit(items) => keep(items) .. }`) is handed over instead of copied when nothing reads it again (native builds).
+- An `if` and `else` that both assign to the same element (`if a < b { out[k] = a } else { out[k] = b }`) share one store in release builds, so a loop like the merge step of a sort runs faster when the condition is hard to predict.
+- `==` and `!=` on an `Option` or a `Result` of integers, `bool`, or `char` compare in place in native code, with no call into the runtime.
+- Native builds make a short f-string of text, integers, `bool`, and `char` with fewer steps.
+- `contains` and `find` on a `String`, and the search in `std::bytes`, take time in proportion to the text, however long the needle is.
+- Fixed: on the VM, matching on the answer of a small function that returns its own argument (`match same(first) { .. }`) emptied the caller's `first`, which then printed `<void>`.
+- Fixed: in a native build, `let mut b = a` right after `let a = make()` made both names one list when the list's elements have an `impl Drop`: a change through `b` showed in `a`, and the elements' `drop` ran at the wrong time.
+- Fixed: in compiled code, a value with an `impl Drop` that was matched out of a temporary recursive enum was dropped when the function returned. Its `drop` now runs when the statement ends, as on the VM.
+- Fixed: under `gos run`, a compiled function that answered one enum more than once (`(f, f)`), or kept an enum it was passed, could free that enum while it was still in use.
+- Fixed: under `gos run`, comparing or printing an `Option` or a `Result` that holds a small constant `i128` or `u128` could crash.
+
 ## 0.94.5 - Stacks and queues of small values
 
 - Native code keeps a small element popped from a `Vec` or from the front of a `Deque` in registers: a tuple of numbers, a struct of a few fields. It used to pass through memory in a form the processor could not read back until the writes that built it had finished, so a loop that pushes and pops such elements, like a search that keeps coordinates on a stack, runs faster.

@@ -46,9 +46,9 @@ fn process_start() -> &'static Instant {
     PROCESS_START.get_or_init(Instant::now)
 }
 
-/// How long ago `parked_at`, a coarse reading, was.
-fn waited_since(parked_at: Instant) -> Duration {
-    crate::platform::coarse_now().saturating_duration_since(parked_at)
+/// How long ago `since`, a coarse reading, was.
+fn waited_since(since: Instant) -> Duration {
+    crate::platform::coarse_now().saturating_duration_since(since)
 }
 
 fn micros_since_start(at: Instant) -> u64 {
@@ -109,7 +109,7 @@ pub trait SchedTask: Task + Send {}
 impl<T: Task + Send> SchedTask for T {}
 
 /// Boxed schedulable task moved through the deques and injector.
-pub type SendTask = Box<dyn SchedTask + Send>;
+pub type SendTask = Box<GidStamped<dyn SchedTask + Send>>;
 
 /// Reason a goroutine has been parked. Carried alongside the task in
 /// the `parked` table so introspection / debugging tools can attribute
@@ -437,13 +437,14 @@ thread_local! {
     static ON_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The pool index of the scheduler worker running on this thread, if any.
 /// Goroutines one wake may fetch ahead of running them. More would push one
 /// another out of the cache again before they run.
 const FETCHED_AHEAD: usize = 32;
 
-/// Bytes of a goroutine's innermost frames fetched ahead of its next run.
-const FETCHED_FRAME_BYTES: usize = 4096;
+/// Bytes of a goroutine's innermost frames fetched ahead of its next run: the
+/// calls between its wait and the code that goes on after it. The frames
+/// further out are often not reached before the next wait.
+const FETCHED_FRAME_BYTES: usize = 1024;
 
 /// Asks the processor for the memory a parked goroutine's next run starts
 /// with: its task, and the frames it returns through.
@@ -451,10 +452,10 @@ const FETCHED_FRAME_BYTES: usize = 4096;
 /// A goroutine that waited behind thousands of others finds its frames in main
 /// memory, and each return needs the address the one before it loads, so they
 /// would arrive one at a time.
-fn fetch_ahead(entry: &ParkedEntry) {
-    let task = std::ptr::from_ref(&*entry.task).cast::<u8>().addr();
-    crate::platform::prefetch(task..task + std::mem::size_of_val(&*entry.task));
-    let frames = &entry.frames;
+fn fetch_ahead(task: &SendTask) {
+    let memory = std::ptr::from_ref(&**task).cast::<u8>().addr();
+    crate::platform::prefetch(memory..memory + std::mem::size_of_val(&**task));
+    let frames = &task.parked.frames;
     crate::platform::prefetch(frames.start..frames.end.min(frames.start + FETCHED_FRAME_BYTES));
 }
 
@@ -469,22 +470,22 @@ struct LocalWoken {
 }
 
 impl LocalWoken {
-    /// Keeps `entry`'s task when this thread is the live worker of `scheduler`
-    /// it is pinned to, answering it back otherwise.
+    /// Keeps `task` when this thread is the live worker of `scheduler` it is
+    /// pinned to, answering it back otherwise.
     fn offer(
         &mut self,
         scheduler: *const Shared,
         home: usize,
-        entry: ParkedEntry,
-    ) -> Result<(), ParkedEntry> {
+        task: SendTask,
+    ) -> Result<(), SendTask> {
         if self.index == Some(home) && std::ptr::eq(self.scheduler, scheduler) {
             if self.tasks.len() < FETCHED_AHEAD {
-                fetch_ahead(&entry);
+                fetch_ahead(&task);
             }
-            self.tasks.push(entry.task);
+            self.tasks.push(task);
             Ok(())
         } else {
-            Err(entry)
+            Err(task)
         }
     }
 }
@@ -734,9 +735,7 @@ pub(crate) fn wait_for_worker(poller: &'static crate::netpoll::Poller) -> Hosted
         slot.last_yield_micros
             .store(micros_since_start(ended), Ordering::Release);
         shared.note_running_again();
-        for gid in woken.drain(..) {
-            crate::sched_global::unpark(Gid(gid));
-        }
+        crate::sched_global::unpark_all(&mut woken);
         WOKEN.set(woken);
         if local_woken_pending() {
             queue_local_woken(deque);
@@ -761,6 +760,7 @@ fn local_woken_pending() -> bool {
     LOCAL_WOKEN.with_borrow(|local| !local.tasks.is_empty())
 }
 
+/// The pool index of the scheduler worker running on this thread, if any.
 pub(crate) fn current_worker_index() -> Option<usize> {
     CURRENT_SLOT.with(|current| current.borrow().as_ref().map(|slot| slot.index))
 }
@@ -870,7 +870,7 @@ const PARK_SHARDS: usize = crate::sigquit::ID_TABLES;
 /// wake-before-park race window.
 #[derive(Default)]
 struct ParkShard {
-    entries: GidMap<ParkedEntry>,
+    entries: GidMap<SendTask>,
     early: GidSet,
 }
 
@@ -1006,21 +1006,16 @@ impl WatchdogBell {
     }
 }
 
-struct ParkedEntry {
-    task: SendTask,
-    #[allow(
-        dead_code,
-        reason = "captured for introspection / scheduler debugging; readers will land alongside diagnostic surface"
-    )]
+/// How a parked goroutine waits, kept with its task so the parked table holds
+/// no more than a pointer for each and stays in the cache however many wait.
+struct Parked {
     reason: ParkReason,
-    /// Hint indicating which worker this task previously ran on, used
-    /// to maintain locality on resume.
-    home: usize,
     /// Whether a thread other than `home`'s worker can end the wait.
     woken_elsewhere: bool,
-    parked_at: Instant,
-    /// The task's [`Task::live_frames`], kept here so a wake reads them
-    /// without reading the task.
+    /// The worker the task last ran on, which a wake puts it back on.
+    home: usize,
+    since: Instant,
+    /// The task's [`Task::live_frames`].
     frames: std::ops::Range<usize>,
 }
 
@@ -1300,12 +1295,7 @@ impl MultiScheduler {
         // thread-local before each `step` and clears it after. This
         // is a no-op when the race detector is disabled (the only
         // cost is one TLS write per step).
-        Some(GidStamped {
-            gid,
-            inner: task,
-            homed: None,
-            service,
-        })
+        Some(GidStamped::new(gid, service, task))
     }
 
     /// Queues `admitted` on worker `index`, or answers it back when that
@@ -1542,21 +1532,18 @@ impl MultiScheduler {
     /// is held until [`Self::unpark`] resurrects it. The `home` hint
     /// indicates which worker should pick the task back up; values
     /// outside the worker count fall through to the injector.
-    pub fn park(&self, gid: Gid, reason: ParkReason, home: usize, task: SendTask) {
+    pub fn park(&self, gid: Gid, reason: ParkReason, home: usize, mut task: SendTask) {
         let mut shard = self.inner.park_shard(gid).lock();
         // The caller names no wake source, so any thread may end the wait.
         self.inner.note_parked(reason, home, true);
-        shard.entries.insert(
-            gid,
-            ParkedEntry {
-                frames: task.live_frames(),
-                task,
-                reason,
-                home,
-                woken_elsewhere: true,
-                parked_at: crate::platform::coarse_now(),
-            },
-        );
+        task.parked = Parked {
+            reason,
+            woken_elsewhere: true,
+            home,
+            since: crate::platform::coarse_now(),
+            frames: task.live_frames(),
+        };
+        shard.entries.insert(gid, task);
         drop(shard);
         self.inner
             .stats
@@ -1564,6 +1551,19 @@ impl MultiScheduler {
             .parks
             .fetch_add(1, Ordering::Relaxed);
         self.trace_event("park", gid, Some(reason));
+    }
+
+    /// Asks the processor for what [`Self::unpark`] reads of each of these
+    /// goroutines' tasks.
+    pub(crate) fn fetch_parked(&self, gids: &[u32]) {
+        for &gid in gids {
+            let gid = Gid(gid);
+            let shard = self.inner.park_shard(gid).lock();
+            if let Some(task) = shard.entries.get(&gid) {
+                let parked = std::ptr::from_ref(&task.parked).addr();
+                crate::platform::prefetch(parked..parked + size_of::<Parked>());
+            }
+        }
     }
 
     /// Wakes every parked task whose [`Task::waiting_under`] cohort `woken`
@@ -1576,7 +1576,7 @@ impl MultiScheduler {
                 shard
                     .entries
                     .iter()
-                    .filter(|(_, entry)| woken(entry.task.waiting_under()))
+                    .filter(|(_, task)| woken(task.waiting_under()))
                     .map(|(gid, _)| *gid),
             );
         }
@@ -1608,7 +1608,7 @@ impl MultiScheduler {
         // often because of the coarser timer-wake granularity that
         // widens the netpoller's deliver→worker park interleaving.)
         let mut shard = self.inner.park_shard(gid).lock();
-        let Some(reason) = shard.entries.get(&gid).map(|entry| entry.reason) else {
+        let Some(reason) = shard.entries.get(&gid).map(|task| task.parked.reason) else {
             // An early wake may be the one a deadlock check is waiting to
             // see, so it counts as a change under way while it lands.
             let _change = crate::sched_global::begin_scheduler_change();
@@ -1622,23 +1622,25 @@ impl MultiScheduler {
         // the wake or after, so its wake changes nothing the check reads.
         let _change = matches!(reason, ParkReason::Chan | ParkReason::Sync)
             .then(crate::sched_global::begin_scheduler_change);
-        let Some(entry) = shard.entries.remove(&gid) else {
+        let Some(task) = shard.entries.remove(&gid) else {
             return false;
         };
-        self.inner.note_unparked(&entry);
+        self.inner.note_unparked(reason);
         drop(shard);
-        self.inner
-            .park_wait
-            .add(entry.reason, waited_since(entry.parked_at));
+        let Parked {
+            woken_elsewhere,
+            home,
+            since,
+            ..
+        } = task.parked;
+        self.inner.park_wait.add(reason, waited_since(since));
         self.trace_event("unpark", gid, None);
-        let home = entry.home;
-        let woken_elsewhere = entry.woken_elsewhere;
         // Woken on the thread of the worker it is pinned to (a readiness its
         // own poller read, a send from a goroutine beside it), the goroutine
         // joins that worker's queue directly: the worker is running, so it
         // needs no wake, and no other thread touches the list.
         let scheduler = Arc::as_ptr(&self.inner);
-        let entry = match LOCAL_WOKEN.with_borrow_mut(|local| local.offer(scheduler, home, entry)) {
+        let task = match LOCAL_WOKEN.with_borrow_mut(|local| local.offer(scheduler, home, task)) {
             Ok(()) => {
                 self.inner.note_queued(home, woken_elsewhere);
                 self.inner
@@ -1648,7 +1650,7 @@ impl MultiScheduler {
                     .fetch_add(1, Ordering::Relaxed);
                 return true;
             }
-            Err(entry) => entry,
+            Err(task) => task,
         };
         // INVARIANT (retired-inbox handoff): an inbox push for a
         // worker slot is legal only while holding the `workers`
@@ -1667,7 +1669,7 @@ impl MultiScheduler {
                 // OS threads while suspended. Push onto the worker's
                 // private inbox; the worker drains it before its main
                 // deque on the next iteration.
-                slot.inbox.push(entry.task);
+                slot.inbox.push(task);
                 self.inner.note_queued(home, woken_elsewhere);
                 let slot = Arc::clone(slot);
                 drop(workers);
@@ -1678,7 +1680,7 @@ impl MultiScheduler {
                 // replacement, shutdown). Hand the task to the
                 // global injector so any live worker picks it up.
                 drop(workers);
-                self.inner.injector.push(entry.task);
+                self.inner.injector.push(task);
                 self.inner.note_queued(home, woken_elsewhere);
                 self.wake_any();
             }
@@ -1707,8 +1709,8 @@ impl MultiScheduler {
             if !shard.early.is_empty() {
                 return None;
             }
-            for entry in shard.entries.values() {
-                match entry.reason {
+            for task in shard.entries.values() {
+                match task.parked.reason {
                     ParkReason::Chan => on_channels += 1,
                     ParkReason::Sync => {}
                     ParkReason::Other | ParkReason::Io | ParkReason::Timer => return None,
@@ -1739,8 +1741,8 @@ impl MultiScheduler {
     pub fn parked_reason_counts(&self) -> ParkedReasonCounts {
         let mut counts = ParkedReasonCounts::default();
         for shard in &self.inner.parked {
-            for entry in shard.lock().entries.values() {
-                match entry.reason {
+            for task in shard.lock().entries.values() {
+                match task.parked.reason {
                     ParkReason::Other => counts.other += 1,
                     ParkReason::Chan => counts.chan += 1,
                     ParkReason::Sync => counts.sync += 1,
@@ -2193,17 +2195,14 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                     let waiting_under = task.waiting_under();
                     let mut parked = shared.park_shard(gid).lock();
                     shared.note_parked(reason, index, woken_elsewhere);
-                    parked.entries.insert(
-                        gid,
-                        ParkedEntry {
-                            frames: task.live_frames(),
-                            task,
-                            reason,
-                            home: index,
-                            woken_elsewhere,
-                            parked_at: now,
-                        },
-                    );
+                    task.parked = Parked {
+                        reason,
+                        woken_elsewhere,
+                        home: index,
+                        since: now,
+                        frames: task.live_frames(),
+                    };
+                    parked.entries.insert(gid, task);
                     shared.stats.shard().parks.fetch_add(1, Ordering::Relaxed);
                     shared.trace_event("park", gid, Some(reason));
                     // Race-window protection: if `unpark(gid)`
@@ -2218,12 +2217,12 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                     if parked.early.remove(&gid)
                         || crate::c_abi::cohort::waits_under_cancelled(waiting_under)
                     {
-                        if let Some(entry) = parked.entries.remove(&gid) {
-                            shared.note_unparked(&entry);
+                        if let Some(task) = parked.entries.remove(&gid) {
+                            shared.note_unparked(reason);
                             drop(parked);
                             shared
                                 .park_wait
-                                .add(entry.reason, waited_since(entry.parked_at));
+                                .add(reason, waited_since(task.parked.since));
                             shared.trace_event("unpark", gid, None);
                             // Back onto this worker's own deque, never the
                             // global injector. This goroutine parked on this
@@ -2234,9 +2233,8 @@ fn worker_loop(index: usize, deque: Deque<SendTask>, slot: Arc<WorkerSlot>, shar
                             // before the suspend and used after it, such as
                             // the current-goroutine id, resolves against
                             // whichever thread resumed the stack.
-                            let (home, woken_elsewhere) = (entry.home, entry.woken_elsewhere);
-                            deque.push(entry.task);
-                            shared.note_queued(home, woken_elsewhere);
+                            deque.push(task);
+                            shared.note_queued(index, woken_elsewhere);
                             shared.stats.shard().unparks.fetch_add(1, Ordering::Relaxed);
                         }
                     } else if blocked_on_program {
@@ -2278,10 +2276,10 @@ impl Shared {
         }
     }
 
-    /// Counts a goroutine leaving the parked set `entry` put it in. Call
+    /// Counts a goroutine parked for `reason` leaving the parked set. Call
     /// [`Self::note_queued`] once its task is queued to run.
-    fn note_unparked(&self, entry: &ParkedEntry) {
-        if matches!(entry.reason, ParkReason::Chan | ParkReason::Sync) {
+    fn note_unparked(&self, reason: ParkReason) {
+        if matches!(reason, ParkReason::Chan | ParkReason::Sync) {
             self.parked_on_program.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -3025,17 +3023,39 @@ const POLL_EVERY_STEPS: u32 = 61;
 /// value when the task touches a sync primitive. Cleared after
 /// the step so the host thread's gid does not pollute work the
 /// scheduler queue runs between tasks.
-struct GidStamped<T> {
+// The fields a step and a wake use come first, ahead of the task itself.
+#[repr(C)]
+pub struct GidStamped<T: ?Sized> {
     gid: Gid,
-    inner: T,
+    /// How it waits, written each time it parks.
+    parked: Parked,
     /// The placement count of the worker this goroutine was placed on,
     /// released when the goroutine is.
     homed: Option<Arc<HomedCount>>,
     /// The scheduler's count of its kind, when this is a service goroutine.
     service: Option<Arc<AtomicUsize>>,
+    inner: T,
 }
 
-impl<T> Drop for GidStamped<T> {
+impl<T> GidStamped<T> {
+    fn new(gid: Gid, service: Option<Arc<AtomicUsize>>, inner: T) -> Self {
+        Self {
+            gid,
+            parked: Parked {
+                reason: ParkReason::Other,
+                woken_elsewhere: false,
+                home: 0,
+                since: crate::platform::coarse_now(),
+                frames: 0..0,
+            },
+            homed: None,
+            service,
+            inner,
+        }
+    }
+}
+
+impl<T: ?Sized> Drop for GidStamped<T> {
     fn drop(&mut self) {
         if let Some(homed) = &self.homed {
             homed.fetch_sub(1, Ordering::Relaxed);
@@ -3043,7 +3063,7 @@ impl<T> Drop for GidStamped<T> {
     }
 }
 
-impl<T: Task> Task for GidStamped<T> {
+impl<T: Task + ?Sized> Task for GidStamped<T> {
     fn live_frames(&self) -> std::ops::Range<usize> {
         self.inner.live_frames()
     }
@@ -3094,6 +3114,11 @@ impl<T: Task> Task for GidStamped<T> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// A task as the scheduler holds it.
+    fn stamped<T: Task + Send + 'static>(task: T) -> SendTask {
+        Box::new(GidStamped::new(Gid(0), None, task))
+    }
 
     struct CountTask {
         counter: Arc<AtomicUsize>,
@@ -3199,7 +3224,7 @@ mod tests {
         let sched = MultiScheduler::new(1);
         let deque: Deque<SendTask> = Deque::new_fifo();
         let slot = idle_slot(&sched, &deque);
-        slot.inbox.push(Box::new(CountTask {
+        slot.inbox.push(stamped(CountTask {
             counter: Arc::new(AtomicUsize::new(0)),
             budget: 1,
         }));
@@ -3337,7 +3362,7 @@ mod tests {
         let slot = idle_slot(&sched, &deque);
         let ran = Arc::new(Mutex::new(Vec::new()));
         let noted = |number| {
-            Box::new(Noted {
+            stamped(Noted {
                 number,
                 ran: Arc::clone(&ran),
             })
@@ -3471,7 +3496,7 @@ mod tests {
         let sched = MultiScheduler::new(2);
         sched.start();
         // Push a parked task directly.
-        let task: SendTask = Box::new(CountTask {
+        let task: SendTask = stamped(CountTask {
             counter: Arc::new(AtomicUsize::new(0)),
             budget: 1,
         });
@@ -3495,7 +3520,7 @@ mod tests {
     #[cfg_attr(miri, ignore)] // starts worker threads that sigaltstack; Miri has no signals
     fn park_wait_stats_accumulate_by_reason() {
         let sched = MultiScheduler::new(1);
-        let task: SendTask = Box::new(CountTask {
+        let task: SendTask = stamped(CountTask {
             counter: Arc::new(AtomicUsize::new(0)),
             budget: 1,
         });
@@ -3519,7 +3544,7 @@ mod tests {
     #[cfg_attr(miri, ignore)] // starts worker threads that sigaltstack; Miri has no signals
     fn execution_trace_records_park_and_unpark() {
         let sched = MultiScheduler::new(1);
-        let task: SendTask = Box::new(CountTask {
+        let task: SendTask = stamped(CountTask {
             counter: Arc::new(AtomicUsize::new(0)),
             budget: 1,
         });
@@ -3547,7 +3572,7 @@ mod tests {
         let sched = MultiScheduler::new(4);
         sched.start();
         let counter = Arc::new(AtomicUsize::new(0));
-        let task: SendTask = Box::new(CountTask {
+        let task: SendTask = stamped(CountTask {
             counter: Arc::clone(&counter),
             budget: 1,
         });
@@ -3622,7 +3647,7 @@ mod tests {
         sched.start();
         sched.grow_pool();
         let counter = Arc::new(AtomicUsize::new(0));
-        let task: SendTask = Box::new(CountTask {
+        let task: SendTask = stamped(CountTask {
             counter: Arc::clone(&counter),
             budget: 1,
         });

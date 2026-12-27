@@ -1,0 +1,42 @@
+// An enum a compiled function answers more than once, or answers inside another
+// value, while its caller still holds it.
+
+enum Json { Num(i64), Text(String), Arr(Vec<Json>), Obj(Vec<(String, Json)>), Pair(Json, Json) }
+struct Opaque { by: Map<String, Json>, f: Vec<Map<String, i64>> }
+fn hide(j: Json) -> Opaque { Opaque { by: { "k": j }, f: #[] } }
+fn twice(j: Json) -> (Json, Json) { (j, j) }
+fn same(j: Json) -> Json { j }
+fn pick(a: Json, b: Json, f: bool) -> Json { if f { a } else { b } }
+fn wrap(j: Json) -> Json { Json::Arr(#[j, j, Json::Num(1)]) }
+fn obj(j: Json) -> Json { Json::Obj(#[("a", j), ("b", Json::Pair(j, j))]) }
+fn split(j: Json) -> (Json, Json) { match j { Json::Pair(a, b) => (a, b), _ => (j, Json::Num(0)) } }
+fn items(j: Json) -> Json { match j { Json::Arr(xs) => Json::Arr(xs), Json::Obj(ps) => Json::Obj(ps), _ => j } }
+fn both(j: Json) -> (Json, Json) { (items(j), j) }
+fn ok(j: Json, f: bool) -> Result<Json, String> { if f { Ok(j) } else { Err("no") } }
+fn some(j: Json) -> Option<Json> { Some(j) }
+fn make(n: i64) -> Json { Json::Obj(#[("n", Json::Num(n)), ("t", Json::Text(f"text {n}")), ("l", Json::Arr(#[Json::Text(f"in {n}"), Json::Num(n)]))]) }
+fn run(n: i64) -> i64 {
+    let hidden = hide(make(n))
+    let one = make(n)
+    let local = Json::Pair(Json::Text(f"local {n}"), Json::Arr(#[one, Json::Text("x")]))
+    let a, b = twice(one)
+    let c = same(local)
+    let d = pick(local, one, n % 2 == 0)
+    let w = wrap(d)
+    let o = obj(w)
+    let l, r = split(local)
+    let i, k = both(w)
+    let mut total = 0
+    match a { Json::Obj(ps) => total += ps.len(), _ => total += 100 }
+    match ok(o, true) { Ok(Json::Obj(ps)) => total += ps.len(), Ok(_) => total += 50, Err(_) => total += 7 }
+    if let Some(Json::Arr(xs)) = some(i) { total += xs.len() }
+    let text = f"{b} {c} {l} {r} {k} {o} {hidden.by}"
+    total + text.len()
+}
+fn main() {
+    println(run(1))
+    println(run(2))
+    let mut t = 0
+    for n in 0..50 { t += run(n % 10) }
+    println(t)
+}

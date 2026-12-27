@@ -228,7 +228,7 @@ pub struct RequestContextSite {
     /// When the request's context is cancelled by time, if ever.
     pub deadline: Option<crate::platform::Instant>,
     /// The connection's watch for its client leaving.
-    pub(crate) watch: std::sync::Arc<super::http_server::PeerWatch>,
+    pub(crate) watch: LentWatch,
     /// Whether the request the site belongs to is being served; a context
     /// opened outside that window has nothing to bound it. Atomic, since a
     /// request a handler kept may be read elsewhere when the server ends it.
@@ -239,10 +239,78 @@ impl Clone for RequestContextSite {
     fn clone(&self) -> Self {
         Self {
             deadline: self.deadline,
-            watch: std::sync::Arc::clone(&self.watch),
+            watch: self.watch.clone(),
             live: std::sync::atomic::AtomicBool::new(
                 self.live.load(std::sync::atomic::Ordering::Acquire),
             ),
+        }
+    }
+}
+
+/// A connection's watch as a request of its holds it. The connection outlives
+/// the handler of every request it reads, so it lends the watch without
+/// counting it, and only a request its handler kept takes a share of its own.
+pub(crate) struct LentWatch {
+    watch: std::mem::ManuallyDrop<std::sync::Arc<super::http_server::PeerWatch>>,
+    /// Whether this holds a share. Atomic, since a request a handler kept may
+    /// be read elsewhere when it takes one.
+    owned: std::sync::atomic::AtomicBool,
+}
+
+impl LentWatch {
+    /// Lends `watch`.
+    ///
+    /// # Safety
+    ///
+    /// Once `watch` may be gone, this is dropped and otherwise left alone,
+    /// unless [`Self::keep`] ran before.
+    pub(crate) unsafe fn new(watch: &std::sync::Arc<super::http_server::PeerWatch>) -> Self {
+        // SAFETY: the copy gives back no share unless `keep` takes one, and is
+        // read only while a share is held (this function's contract).
+        let watch = unsafe { std::ptr::read(watch) };
+        Self {
+            watch: std::mem::ManuallyDrop::new(watch),
+            owned: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Takes a share, for a request that outlives its handler. Called by the
+    /// connection's goroutine, while the lent watch is still held.
+    pub(crate) fn keep(&self) {
+        if !self.owned.load(Ordering::Relaxed) {
+            std::mem::forget(std::sync::Arc::clone(&self.watch));
+            self.owned.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether this is `watch`.
+    pub(crate) fn is(&self, watch: &std::sync::Arc<super::http_server::PeerWatch>) -> bool {
+        std::sync::Arc::ptr_eq(&self.watch, watch)
+    }
+}
+
+impl std::ops::Deref for LentWatch {
+    type Target = std::sync::Arc<super::http_server::PeerWatch>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.watch
+    }
+}
+
+impl Clone for LentWatch {
+    fn clone(&self) -> Self {
+        Self {
+            watch: std::mem::ManuallyDrop::new(std::sync::Arc::clone(&self.watch)),
+            owned: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+}
+
+impl Drop for LentWatch {
+    fn drop(&mut self) {
+        if *self.owned.get_mut() {
+            // SAFETY: this holds a share, given back once, here.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.watch) };
         }
     }
 }
@@ -368,7 +436,14 @@ pub struct GosHttpResponse {
 }
 
 // A response's drop frees its body string and Rust-owned buffers only.
-super::rc::managed_handle!(GosHttpResponse, leaf);
+super::rc::managed_handle!(GosHttpResponse, leaf, share_response);
+
+/// The body string is counted atomically once another goroutine can reach the
+/// response. Until then only the goroutine that made it counts it.
+fn share_response(response: &GosHttpResponse) {
+    // SAFETY: the response holds a live string or null.
+    unsafe { crate::c_abi::string::gos_rt_str_mark_shared(response.body.as_ptr()) };
+}
 
 super::rc::managed_handle!(GosHttpRequest);
 
@@ -513,6 +588,22 @@ unsafe fn request_copy_handle(req: *const GosHttpRequest) -> *mut GosHttpRequest
     }
     // SAFETY: `req` is non-null and live (this function's contract).
     request_handle(request_copy(unsafe { &*req }))
+}
+
+/// Has a served request its handler kept hold its connection's watch itself,
+/// now that the handler has returned.
+///
+/// # Safety
+///
+/// `request` is a live request whose connection is still open.
+pub(crate) unsafe fn settle_request(request: *const GosHttpRequest) {
+    // SAFETY: `request` is a live counted node (this function's contract).
+    if !unsafe { crate::c_abi::rc::node_held_alone(request.cast_mut().cast()) } {
+        // SAFETY: as above.
+        if let Some(site) = unsafe { &*request }.context_site.as_ref() {
+            site.watch.keep();
+        }
+    }
 }
 
 /// Allocates `response` as a counted handle holding the caller's one share.
@@ -1099,7 +1190,7 @@ pub unsafe extern "C" fn gos_rt_http_request_path(req: *const GosHttpRequest) ->
         let target = request_target_path(&r.url);
         // SAFETY: `req` is a live counted request node.
         let shared = unsafe { crate::c_abi::rc::node_is_shared(req.cast_mut().cast()) };
-        let end = memchr::memchr(b'?', target).unwrap_or(target.len());
+        let end = crate::c_abi::string::byte_find(target, b'?').unwrap_or(target.len());
         r.path_text.share(&target[..end], shared)
     })
 }
@@ -1208,16 +1299,11 @@ unsafe fn gos_response_own_body(body: *const c_char) -> *mut c_char {
     share_body(body)
 }
 
-/// A new share of the live body string `body`. The response holding it may
-/// be released on another goroutine than the one that made the string, so
-/// the string is counted atomically from here on.
+/// A new share of the live body string `body`.
 fn share_body(body: *const c_char) -> *mut c_char {
-    // SAFETY: `body` is a live string body (callers' contract); marking and
-    // retaining a literal does nothing.
-    unsafe {
-        crate::c_abi::string::gos_rt_str_mark_shared(body);
-        crate::c_abi::string::gos_rt_str_retain_typed(body);
-    }
+    // SAFETY: `body` is a live string body (callers' contract); retaining a
+    // literal does nothing.
+    unsafe { crate::c_abi::string::gos_rt_str_retain_typed(body) };
     body.cast_mut()
 }
 
@@ -1628,6 +1714,8 @@ unsafe fn set_response_field(response: &mut GosHttpResponse, field: i64, value: 
         0 => response.status = value,
         1 => {
             response.body = ResponseText::new(alloc_cstring(text().as_bytes()));
+            // Other goroutines may already reach the response.
+            share_response(response);
             response.body_bytes = None;
         }
         2 => {
@@ -3093,6 +3181,23 @@ pub unsafe extern "C" fn gos_rt_http_stream_next_chunk(rs: *const i64, max_bytes
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    #[test]
+    fn a_response_shares_its_body_with_other_goroutines_only_once_it_is_shared() {
+        use crate::c_abi::string::{STR_SHARED, str_count_word};
+        let body = alloc_cstring(b"a body of its own");
+        // SAFETY: every string and response is used while a share of it is
+        // held, and given back once.
+        unsafe {
+            let response = gos_rt_http_response_text_new(200, body);
+            assert_eq!(str_count_word(body), 2);
+            crate::c_abi::rc::gos_rt_rc_mark_shared(response.cast());
+            assert_eq!(str_count_word(body), 2 | STR_SHARED);
+            gos_rt_http_response_free(response);
+            assert_eq!(str_count_word(body), 1 | STR_SHARED);
+            crate::c_abi::string::gos_rt_str_free(body);
+        }
+    }
 
     #[test]
     fn the_cached_path_is_counted_for_the_slot_and_each_reader() {

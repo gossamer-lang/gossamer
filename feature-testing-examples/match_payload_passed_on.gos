@@ -1,0 +1,168 @@
+// A vector matched out of a call's answer and passed to a function that may
+// change or keep it: every other name for its elements reads what it held.
+
+struct Noisy { name: String }
+
+impl Drop for Noisy {
+    fn drop(&mut self) { println(f"drop {self.name}") }
+}
+
+enum Found {
+    Hit(i64, Vec<String>)
+    Other(Vec<String>)
+    Miss
+}
+
+enum Held {
+    Some2(Vec<Noisy>)
+    Empty
+}
+
+struct Store {
+    items: Vec<String>
+    rows: Vec<Vec<i64>>
+}
+
+enum Rows {
+    All(Vec<Vec<i64>>)
+    None2
+}
+
+struct Kept { items: Vec<String> }
+
+fn grow(mut items: Vec<String>) -> i64 {
+    items.push("grown")
+    items[0] = "changed"
+    items.len()
+}
+
+fn keep(items: Vec<String>, view: Fn(Kept) -> i64) -> i64 { view(Kept { items }) }
+
+fn change_rows(mut rows: Vec<Vec<i64>>) -> i64 {
+    rows[0].push(9)
+    rows[0][0] = 7
+    rows[0].len()
+}
+
+fn hold(items: Vec<Noisy>, view: Fn(Vec<Noisy>) -> i64) -> i64 { view(items) }
+
+fn fresh(key: String) -> Found {
+    if key == "" { return Found::Miss }
+    if key == "other" { return Found::Other(#[key]) }
+    Found::Hit(1, #[key, "b"])
+}
+
+fn same(f: Found) -> Found { f }
+
+fn noisy(name: String) -> Held {
+    if name == "" { Held::Empty } else { Held::Some2(#[Noisy { name }]) }
+}
+
+impl Store {
+    fn all(&self) -> Found { Found::Hit(2, self.items) }
+    fn grid(&self) -> Rows { if self.rows.is_empty() { Rows::None2 } else { Rows::All(self.rows) } }
+}
+
+fn answered(key: String) -> i64 {
+    match fresh(key) {
+        Found::Hit(n, items) => grow(items) + n
+        Found::Other(items) => keep(items, |k| k.items.len())
+        Found::Miss => -1
+    }
+}
+
+fn read_again(key: String) {
+    match fresh(key) {
+        Found::Hit(_, items) => {
+            let n = grow(items)
+            println(f"{n} {items}")
+            println(f"{keep(items, |k| k.items.len())} {items}")
+        }
+        _ => println("nothing")
+    }
+}
+
+fn whole_read_again(key: String) {
+    let found = fresh(key)
+    match found {
+        Found::Hit(n, items) => println(grow(items) + n)
+        _ => println("nothing")
+    }
+    match found {
+        Found::Hit(_, items) => println(f"still {items}")
+        _ => println("still nothing")
+    }
+}
+
+fn still_stored() {
+    let store = Store { items: #["x", "y"], rows: #[#[1, 2], #[3]] }
+    match store.all() {
+        Found::Hit(_, items) => println(grow(items))
+        _ => println("nothing")
+    }
+    match store.grid() {
+        Rows::All(rows) => println(change_rows(rows))
+        Rows::None2 => println("no rows")
+    }
+    println(f"{store.items} {store.rows}")
+}
+
+fn still_named() {
+    let first = fresh("named")
+    match same(first) {
+        Found::Hit(_, items) => println(grow(items))
+        _ => println("nothing")
+    }
+    if let Found::Hit(_, items) = first { println(f"first {items}") }
+}
+
+fn in_a_loop() {
+    let mut kept: Vec<Vec<String>> = #[]
+    for key in ["p", "other", "", "q"] {
+        match fresh(key) {
+            Found::Hit(n, items) => {
+                kept.push(items)
+                println(grow(items) + n)
+            }
+            Found::Other(items) => println(grow(items))
+            Found::Miss => println("miss")
+        }
+    }
+    println(kept)
+}
+
+fn cleanup_order() {
+    match noisy("held") {
+        Held::Some2(items) => {
+            println(hold(items, |xs| xs.len()))
+            println("after hold")
+        }
+        Held::Empty => println("empty")
+    }
+    println("after match")
+}
+
+fn made(name: String) -> Vec<Noisy> { #[Noisy { name }] }
+
+fn second_name() {
+    let a = made("first")
+    {
+        let mut b = a
+        b.push(Noisy { name: "second" })
+        println(b.len())
+    }
+    println(f"after block {a.len()}")
+}
+
+fn main() {
+    println(answered("a"))
+    println(answered("other"))
+    println(answered(""))
+    read_again("again")
+    whole_read_again("whole")
+    still_stored()
+    still_named()
+    in_a_loop()
+    cleanup_order()
+    second_name()
+}

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::http_accept::Accepted;
-use super::http_conns::{Connection, Served, ServerKit};
+use super::http_conns::{Begun, Concluded, Connection, Served, ServerKit};
 use super::*;
 
 // ---------------------------------------------------------------
@@ -174,7 +174,7 @@ impl ConnScratch {
             upgrade,
             accum: ReadBuf::default(),
             responses: None,
-            response_buf: Vec::with_capacity(512),
+            response_buf: Vec::new(),
         }
     }
 
@@ -192,6 +192,30 @@ impl ConnScratch {
         let request = &mut *self.request;
         request.context_site = None;
         release_idle_buffer(&mut request.body);
+    }
+
+    /// Starts the request just read: its deadline runs from here, and its
+    /// context is opened the first time its handler asks for one. A peer that
+    /// goes away while the handler runs cancels whatever the request opened,
+    /// so work it asked for stops instead of being paid for after it left.
+    #[inline]
+    fn open_request(&mut self, limits: &ServerLimits) {
+        let deadline = (limits.request_timeout_ms != 0).then(|| {
+            cold_path();
+            crate::platform::coarse_deadline(std::time::Duration::from_millis(
+                limits.request_timeout_ms,
+            ))
+        });
+        if let Some(site) = self.request.context_site.as_mut() {
+            site.deadline = deadline;
+            site.live.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Whether the request opened a context, whose end may wake or start
+    /// goroutines.
+    fn request_opened_context(&self, watch: &PeerWatch) -> bool {
+        self.request.context != 0 || watch.ctx.load(std::sync::atomic::Ordering::Acquire) != 0
     }
 
     /// Empties what the last request brought and its handler left on it.
@@ -223,11 +247,14 @@ impl ConnScratch {
             self.request.replace(scratch_request(&self.upgrade));
         }
         match self.request.context_site.as_mut() {
-            Some(site) if Arc::ptr_eq(&site.watch, watch) => {}
+            Some(site) if site.watch.is(watch) => {}
             site => {
                 let fresh = crate::c_abi::http_client::RequestContextSite {
                     deadline: None,
-                    watch: Arc::clone(watch),
+                    // SAFETY: the connection holds `watch` until its handler
+                    // returns, when `HandlerCall::run` has a request the
+                    // handler kept take a share.
+                    watch: unsafe { crate::c_abi::http_client::LentWatch::new(watch) },
                     live: std::sync::atomic::AtomicBool::new(false),
                 };
                 match site {
@@ -596,7 +623,14 @@ impl<'a> ConnGate<'a> {
         }) {
             return None;
         }
-        Some(InFlightRequest { state })
+        Some(self.entered())
+    }
+
+    /// The mark a request already in flight left on the connection.
+    fn entered(&self) -> InFlightRequest<'_> {
+        InFlightRequest {
+            state: self.state.as_deref(),
+        }
     }
 }
 
@@ -785,6 +819,9 @@ struct HttpConnection<C> {
     clock: ReadClock,
     /// Whether it has answered a request, which makes its next wait idle time.
     answered_one: bool,
+    /// Whether its last request was one only [`Connection::serve`] reads, as
+    /// the next one then likely is.
+    outgrown: bool,
 }
 
 impl<C> HttpConnection<C>
@@ -800,16 +837,18 @@ where
             site,
             clock: ReadClock::default(),
             answered_one: false,
+            outgrown: false,
         })
         .serve(kit)
     }
-}
 
-impl<C> Connection for HttpConnection<C>
-where
-    C: HttpIo + crate::ws_upgrade::Stream + 'static,
-{
-    fn serve(mut self: Box<Self>, kit: &mut ServerKit) -> Served {
+    /// Answers the requests that have arrived, after `resumed`, one that
+    /// [`Connection::conclude`] left unfinished.
+    fn serve_from(
+        mut self: Box<Self>,
+        resumed: Option<(Persistence, Resumed)>,
+        kit: &mut ServerKit,
+    ) -> Served {
         let next = {
             let this = &mut *self;
             let site = &*this.site;
@@ -817,6 +856,12 @@ where
                 .gate
                 .as_ref()
                 .map(|gate| ConnGate::new(gate, this.conn.tracked()));
+            let mut progress = Progress {
+                clock: &mut this.clock,
+                answered_one: &mut this.answered_one,
+                outgrown: &mut this.outgrown,
+                resumed,
+            };
             // SAFETY: `site` holds a live handler environment and its compiled
             // method, by its own contract.
             unsafe {
@@ -830,8 +875,7 @@ where
                         gate: gate.as_ref(),
                         watch: &this.watch.0,
                     },
-                    &mut this.clock,
-                    &mut this.answered_one,
+                    &mut progress,
                     kit.scratch(),
                 )
             }
@@ -850,6 +894,129 @@ where
                 takeover.run(conn);
             })),
         }
+    }
+}
+
+impl<C> Connection for HttpConnection<C>
+where
+    C: HttpIo + crate::ws_upgrade::Stream + 'static,
+{
+    fn serve(self: Box<Self>, kit: &mut ServerKit) -> Served {
+        self.serve_from(None, kit)
+    }
+
+    fn begin(&mut self, kit: &mut ServerKit, bench: &mut Bench) -> Begun {
+        let site = &*self.site;
+        if !C::HAS_NOW || self.outgrown || site.fn_addr == 0 {
+            return Begun::Serve;
+        }
+        if site.gate.as_ref().is_some_and(RequestGate::closing) {
+            cold_path();
+            return Begun::Ended;
+        }
+        let limits = &site.limits;
+        if limits.on_panic != 0 {
+            cold_path();
+            super::panic::keep_fault_traces();
+        }
+        let phase = if self.answered_one {
+            ReadPhase::Idle
+        } else {
+            ReadPhase::Header
+        };
+        self.clock.enter(&mut self.conn, phase, limits);
+        let read = match self.conn.read_now(bench.reads()) {
+            Ok(None) => return Begun::Rest,
+            Ok(Some(n)) if n > 0 => n,
+            Ok(Some(_)) | Err(_) => return Begun::Ended,
+        };
+        let read = &bench.reads()[..read];
+        let scratch = kit.scratch();
+        scratch.renew_request(&self.watch.0, &self.peer);
+        let whole = match parse_head(read, &mut scratch.request) {
+            HeadParse::Ready(head, header_end) => head
+                .whole_request(header_end, read.len(), limits)
+                .then_some((head, header_end)),
+            HeadParse::Incomplete | HeadParse::Refused => None,
+        };
+        let Some((head, header_end)) = whole else {
+            cold_path();
+            scratch.accum.for_read().extend_from_slice(read);
+            return Begun::Serve;
+        };
+        self.clock = ReadClock::default();
+        self.answered_one = true;
+        if !self.conn.tracked().is_none_or(TrackedConn::begin_request) {
+            cold_path();
+            return Begun::Ended;
+        }
+        scratch.open_request(limits);
+        scratch.request.body.extend_from_slice(&read[header_end..]);
+        Begun::Request(HandlerCall {
+            fn_addr: site.fn_addr,
+            env_addr: site.env_addr,
+            request: scratch.request.as_ptr(),
+            persistence: head.connection,
+            watch: shared_memory(&self.watch.0).start,
+            poll_entry: self.conn.poll_entry().start,
+        })
+    }
+
+    fn conclude(
+        &mut self,
+        call: &HandlerCall,
+        result: i128,
+        kit: &mut ServerKit,
+        bench: &mut Bench,
+    ) -> Concluded {
+        let scratch = kit.scratch();
+        // SAFETY: the compiled handler answered `result`, a
+        // `Result<http::Response, _>` carrier.
+        let plain = unsafe { answers_plainly(result) };
+        if !plain || scratch.upgrade.is_offered() || scratch.request_opened_context(&self.watch.0) {
+            cold_path();
+            return Concluded::Resume(Resumed::Handled(Ok(result)));
+        }
+        let mut keep_alive = !call.persistence.ends();
+        bench.answer.clear();
+        // SAFETY: `result` holds a live response, which nothing reads after
+        // it is dropped here.
+        unsafe {
+            extract_response_into(
+                result,
+                &mut bench.answer,
+                &mut keep_alive,
+                call.persistence.http_1_0,
+            );
+            drop_handler_result(result);
+        }
+        end_request_context(&mut scratch.request, &self.watch.0);
+        gos_rt_gc_reset();
+        scratch.release_request();
+        let written = self.conn.write_now(&bench.answer);
+        let sent = matches!(written, Ok(n) if n == bench.answer.len());
+        if let Ok(n) = written
+            && !sent
+        {
+            cold_path();
+            let responses = scratch.responses.get_or_insert_default();
+            responses.push(&bench.answer[n..]);
+            release_idle_buffer(&mut bench.answer);
+            return Concluded::Resume(Resumed::Unsent { keep_alive });
+        }
+        release_idle_buffer(&mut bench.answer);
+        if let Some(tracked) = self.conn.tracked() {
+            tracked.end_request();
+        }
+        if !sent || !keep_alive {
+            cold_path();
+            return Concluded::Ended;
+        }
+        crate::sched::multi::take_idle_peer().map_or(Concluded::Next, Concluded::Move)
+    }
+
+    fn resume(self: Box<Self>, call: HandlerCall, resumed: Resumed, kit: &mut ServerKit) -> Served {
+        self.serve_from(Some((call.persistence, resumed)), kit)
     }
 
     fn resting_place(
@@ -1196,6 +1363,98 @@ fn build_server_config_from_pem(
 
 type HandlerFn = unsafe extern "C-unwind" fn(env: *mut u8, req: *mut GosHttpRequest) -> i128;
 
+/// What a handler answered, or the panic that ended it.
+type Handled = std::thread::Result<i128>;
+
+/// A request read and ready for its handler, and what its answer needs.
+#[derive(Clone, Copy)]
+pub(crate) struct HandlerCall {
+    /// The entry address of the compiled handler.
+    fn_addr: usize,
+    /// The live environment it takes.
+    env_addr: usize,
+    /// The serving goroutine's own request.
+    request: *mut GosHttpRequest,
+    persistence: Persistence,
+    /// The addresses of the connection's [`PeerWatch`] and poll entry, the
+    /// latter 0 when it has none.
+    watch: usize,
+    poll_entry: usize,
+}
+
+impl HandlerCall {
+    /// Runs the handler. A panicking one is a server fault, not the
+    /// program's, so it ends here.
+    ///
+    /// # Safety
+    ///
+    /// The connection this came from is still open and holds its server's
+    /// handler environment, and the kit it was read into is untouched.
+    pub(crate) unsafe fn run(&self) -> Handled {
+        // SAFETY: `fn_addr` came from `gos_fn_addr("T::serve")` at the
+        // program's `http::serve(addr, app)` call. The address is recovered
+        // through the exposed-provenance API the rest of the C-ABI uses.
+        let handler: HandlerFn = unsafe {
+            std::mem::transmute::<*const (), HandlerFn>(std::ptr::with_exposed_provenance(
+                self.fn_addr,
+            ))
+        };
+        // SAFETY: the environment and the request are live, by this function's
+        // contract.
+        let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            handler(self.env_addr as *mut u8, self.request)
+        }));
+        // SAFETY: the kit still holds its share of the request.
+        unsafe { crate::c_abi::http_client::settle_request(self.request) };
+        handled
+    }
+
+    /// Asks for the memory the answer goes on to use, `conn`'s included, so it
+    /// arrives together. A handler that waited comes back to a connection that
+    /// thousands of others have pushed out of the cache.
+    pub(crate) fn fetch_ahead(&self, conn: std::ops::Range<usize>) {
+        for (start, bytes) in [
+            (conn.start, conn.len()),
+            (self.request.addr(), size_of::<GosHttpRequest>()),
+            (self.watch, size_of::<PeerWatch>()),
+            (self.poll_entry, crate::netpoll::POLL_ENTRY_BYTES),
+        ] {
+            if start != 0 {
+                crate::platform::prefetch(start..start + bytes);
+            }
+        }
+    }
+}
+
+/// What is left to do for a request whose answer may wait.
+pub(crate) enum Resumed {
+    /// The handler is done and nothing of its answer is written.
+    Handled(Handled),
+    /// The answer is with the kit's responses, and the socket took no more.
+    Unsent { keep_alive: bool },
+}
+
+/// How much one read takes from a socket at most.
+const BENCH_READ_BYTES: usize = 64 * 1024;
+
+/// The buffers a worker reads requests into and writes answers from. One pair
+/// serves all its connections, since neither is needed while a handler runs.
+#[derive(Default)]
+pub(crate) struct Bench {
+    reads: Vec<u8>,
+    answer: Vec<u8>,
+}
+
+impl Bench {
+    /// The buffer a read goes into.
+    fn reads(&mut self) -> &mut [u8] {
+        if self.reads.is_empty() {
+            self.reads = vec![0; BENCH_READ_BYTES];
+        }
+        &mut self.reads
+    }
+}
+
 /// A server's `on_panic` hook: the request, the panic's message and its
 /// call stack, returning the response sent in place of the fixed 500.
 type PanicHookFn = unsafe extern "C-unwind" fn(
@@ -1257,6 +1516,18 @@ trait HttpIo {
     /// Sets the deadline for later waits in [`HttpIo::read_into`], or removes it.
     fn set_read_deadline(&mut self, _at: Option<crate::platform::Instant>) {}
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()>;
+    /// Whether [`HttpIo::read_now`] and [`HttpIo::write_now`] work here.
+    const HAS_NOW: bool = false;
+    /// Reads once into `into` without waiting, `None` when nothing has
+    /// arrived.
+    fn read_now(&mut self, _into: &mut [u8]) -> std::io::Result<Option<usize>> {
+        Ok(None)
+    }
+    /// Writes what the transport takes of `buf` without waiting, and answers
+    /// how much that was.
+    fn write_now(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Ok(0)
+    }
     /// The socket behind this transport, for a peer-liveness peek. `None`
     /// where there is no descriptor to peek - a TLS session's plaintext is
     /// not the wire, and an in-memory transport has no peer at all.
@@ -1268,6 +1539,18 @@ trait HttpIo {
     fn tracked(&self) -> Option<&TrackedConn> {
         None
     }
+    /// The memory of the connection's entry with its poller, empty when it has
+    /// none.
+    fn poll_entry(&self) -> std::ops::Range<usize> {
+        0..0
+    }
+}
+
+/// The memory `shared` and its counts take.
+pub(crate) fn shared_memory<T>(shared: &Arc<T>) -> std::ops::Range<usize> {
+    let value = Arc::as_ptr(shared).addr();
+    let counts = std::mem::align_of::<T>().max(2 * size_of::<usize>());
+    value - counts..value + size_of::<T>()
 }
 
 /// `None` for a read that found nothing and did not wait.
@@ -1514,9 +1797,30 @@ impl HttpIo for GoroutineTcpConn {
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         std::io::Write::write_all(self, buf)
     }
+    const HAS_NOW: bool = true;
+    fn read_now(&mut self, into: &mut [u8]) -> std::io::Result<Option<usize>> {
+        self.waits_to_read = false;
+        let read = std::io::Read::read(self, into);
+        self.waits_to_read = true;
+        some_if_ready(read)
+    }
+    fn write_now(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        loop {
+            match std::io::Write::write(&mut self.stream, buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(0),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                written => return written,
+            }
+        }
+    }
     #[cfg(any(unix, windows))]
     fn peer_socket(&self) -> Option<RawPeerSocket> {
         Some(raw_peer_socket(&self.stream))
+    }
+    fn poll_entry(&self) -> std::ops::Range<usize> {
+        self.registration
+            .as_ref()
+            .map_or(0..0, crate::netpoll::Registration::entry_memory)
     }
     fn tracked(&self) -> Option<&TrackedConn> {
         self.tracked.as_ref()
@@ -1739,8 +2043,12 @@ unsafe fn handle_http_conn<C: HttpIo>(conn: &mut C, env_addr: usize, fn_addr: us
                 gate: None,
                 watch: &watch.0,
             },
-            &mut ReadClock::default(),
-            &mut false,
+            &mut Progress {
+                clock: &mut ReadClock::default(),
+                answered_one: &mut false,
+                outgrown: &mut false,
+                resumed: None,
+            },
             &mut ConnScratch::new(),
         )
     });
@@ -1776,6 +2084,30 @@ struct ConnServing<'a> {
     watch: &'a Arc<PeerWatch>,
 }
 
+/// How far a connection has come, kept from one request to the next.
+struct Progress<'a> {
+    /// The time limit of the request being read.
+    clock: &'a mut ReadClock,
+    /// Whether the connection has answered a request.
+    answered_one: &'a mut bool,
+    /// Whether the last request was one [`Connection::begin`] leaves to
+    /// [`Connection::serve`].
+    outgrown: &'a mut bool,
+    /// A request already read whose answer comes first.
+    resumed: Option<(Persistence, Resumed)>,
+}
+
+/// A request whose handler is done, or which needs none.
+struct Answering {
+    persistence: Persistence,
+    /// End of the request in the read buffer.
+    req_end: usize,
+    /// Whether bytes past `req_end` have arrived.
+    more: bool,
+    /// What the handler answered, `None` for a server that has none.
+    handled: Option<Handled>,
+}
+
 /// How a connection goes on once this goroutine stops answering its requests.
 enum ConnNext {
     /// A request upgraded it, and the `101` that switches protocols is
@@ -1790,9 +2122,9 @@ enum ConnNext {
 }
 
 /// Answers the requests that arrive on a connection under one server's
-/// limits. Answers `None` when the connection is over. `clock` and
-/// `answered_one` are the connection's, kept while it rests, and `scratch` is
-/// the serving goroutine's.
+/// limits. Answers `None` when the connection is over. `progress` is the
+/// connection's, kept while it rests, and `scratch` is the serving
+/// goroutine's.
 ///
 /// # Safety
 ///
@@ -1800,8 +2132,7 @@ enum ConnNext {
 unsafe fn handle_http_conn_limited<C: HttpIo>(
     conn: &mut C,
     serving: &ConnServing<'_>,
-    clock: &mut ReadClock,
-    answered_one: &mut bool,
+    progress: &mut Progress<'_>,
     scratch: &mut ConnScratch,
 ) -> Option<ConnNext> {
     let mut output = Output {
@@ -1810,7 +2141,7 @@ unsafe fn handle_http_conn_limited<C: HttpIo>(
     };
     let next =
         // SAFETY: this function's contract is the one the callee states.
-        unsafe { answer_http_requests(conn, serving, &mut output, clock, answered_one, scratch) };
+        unsafe { answer_http_requests(conn, serving, &mut output, progress, scratch) };
     // However the connection goes on, its finished responses go out first, and
     // the next connection finds none of its bytes.
     let written = output.flush(conn);
@@ -1975,6 +2306,148 @@ fn read_request<C: HttpIo>(
     }
 }
 
+/// Reports the panic `payload` a handler ended in and answers what the
+/// server's panic hook makes of it, if it has one.
+///
+/// Kept out of [`answer_http_requests`], as is every step no ordinary request
+/// takes: that frame stays on the goroutine's stack while a handler waits.
+///
+/// # Safety
+///
+/// `on_panic` is 0 or a live hook environment.
+#[cold]
+#[inline(never)]
+unsafe fn recover_from_panic(
+    payload: &Box<dyn std::any::Any + Send>,
+    on_panic: usize,
+    request: &mut crate::c_abi::http_client::HeldRequest,
+) -> Option<i128> {
+    let message = panic_message(payload);
+    report_request_panic(&message, request);
+    // SAFETY: the hook is live by this function's contract, and the request is
+    // the connection's own.
+    unsafe { recover_with_hook(on_panic, &message, request.as_ptr()) }
+}
+
+/// Writes a streamed response (`Response::stream`): its head, then what its
+/// reader yields, in chunked frames and without buffering. Answers whether the
+/// connection can go on.
+///
+/// # Safety
+///
+/// `result` is a handler's answer whose `Ok` payload is a live response that
+/// streams `handle`, and nothing reads it after this.
+#[cold]
+#[inline(never)]
+unsafe fn answer_with_stream<C: HttpIo>(
+    conn: &mut C,
+    output: &mut Output<'_>,
+    scratch: &mut ConnScratch,
+    watch: &PeerWatch,
+    result: i128,
+    handle: i64,
+) -> bool {
+    end_request_context(&mut scratch.request, watch);
+    // SAFETY: `result` is a live handler answer, by this function's contract.
+    unsafe {
+        extract_stream_head_into(result, &mut scratch.response_buf);
+        drop_handler_result(result);
+    }
+    gos_rt_gc_reset();
+    output.responses.push(&scratch.response_buf);
+    // A stream that fails midway closes the connection without the last
+    // chunk, so the client sees that it was cut short (RFC 7230 section 4.1).
+    output.flush(conn).is_ok() && drain_stream_chunked(conn, handle)
+}
+
+/// Reads the next request and runs its handler. Answers `Err` with how the
+/// connection goes on when there is none.
+///
+/// # Safety
+///
+/// As [`handle_http_conn_limited`].
+unsafe fn next_handled<'a, C: HttpIo>(
+    conn: &mut C,
+    serving: &ConnServing<'a>,
+    output: &mut Output<'a>,
+    progress: &mut Progress<'_>,
+    scratch: &mut ConnScratch,
+) -> Result<Answering, Option<ConnNext>> {
+    let ConnServing {
+        env_addr,
+        fn_addr,
+        limits,
+        gate,
+        watch,
+        ..
+    } = *serving;
+    let answered_one = *progress.answered_one;
+    let request = read_request(conn, serving, output, scratch, progress.clock, answered_one);
+    let ReadyRequest {
+        head,
+        header_end,
+        req_end,
+        chunked: chunked_req,
+    } = match request {
+        NextRequest::Ready(ready) => ready,
+        NextRequest::Rest => return Err(Some(ConnNext::Rest)),
+        NextRequest::Ended => return Err(None),
+    };
+    *progress.answered_one = true;
+    if !output.begin_request(gate) {
+        cold_path();
+        return Err(None);
+    }
+    let more = scratch.accum.len() > req_end;
+    *progress.outgrown = more || chunked_req.is_some();
+    let mut answering = Answering {
+        persistence: head.connection,
+        req_end,
+        more,
+        handled: None,
+    };
+    if fn_addr == 0 {
+        cold_path();
+        return Ok(answering);
+    }
+    scratch.open_request(limits);
+    let body = match &chunked_req {
+        Some(c) => &c.body[..],
+        None => &scratch.accum[header_end..req_end],
+    };
+    scratch.request.body.extend_from_slice(body);
+    let call = HandlerCall {
+        fn_addr,
+        env_addr,
+        request: scratch.request.as_ptr(),
+        persistence: head.connection,
+        watch: shared_memory(watch).start,
+        poll_entry: conn.poll_entry().start,
+    };
+    // Finished responses do not wait for this handler when it waits:
+    // its worker sends them if it suspends. A transport with no
+    // socket of its own to send on writes them before it runs.
+    let handler_run = if output.responses.is_empty() {
+        None
+    } else if let Some(socket) = conn.peer_socket() {
+        Some(output.responses.handler_runs(socket))
+    } else if output.flush(conn).is_err() {
+        return Err(None);
+    } else {
+        None
+    };
+    // A panicking handler is a server fault, not the program's: the
+    // client gets a 500 and the operator gets the record naming the
+    // request, exactly as the bytecode VM reports it.
+    // SAFETY: the handler's environment is live by this function's contract,
+    // and `conn` and `scratch` are borrowed for as long as it runs.
+    answering.handled = Some(unsafe { call.run() });
+    let start = std::ptr::from_mut(conn).addr();
+    call.fetch_ahead(start..start + size_of::<C>());
+    drop(handler_run);
+    Ok(answering)
+}
+
 /// The request loop of [`handle_http_conn_limited`], leaving in `output` the
 /// responses it did not write.
 ///
@@ -1985,13 +2458,10 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
     conn: &mut C,
     serving: &ConnServing<'a>,
     output: &mut Output<'a>,
-    clock: &mut ReadClock,
-    answered_one: &mut bool,
+    progress: &mut Progress<'_>,
     scratch: &mut ConnScratch,
 ) -> Option<ConnNext> {
     let ConnServing {
-        env_addr,
-        fn_addr,
         limits,
         gate,
         watch,
@@ -2002,109 +2472,55 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
         super::panic::keep_fault_traces();
     }
     loop {
-        let request = read_request(conn, serving, output, scratch, clock, *answered_one);
-        let ReadyRequest {
-            head,
-            header_end,
-            req_end,
-            chunked: chunked_req,
-        } = match request {
-            NextRequest::Ready(ready) => ready,
-            NextRequest::Rest => return Some(ConnNext::Rest),
-            NextRequest::Ended => return None,
-        };
-        *answered_one = true;
-
-        scratch.response_buf.clear();
         // A handler can park on I/O, a channel, or a timer. Its arena state
         // remains attached to that coroutine while parked, and this guard
         // closes any raw regions it left open on every exit path below,
         // including write timeout, peer shutdown, and unwinding.
         let _request_arena = crate::c_abi::rc::RequestArenaGuard::new();
-        if !output.begin_request(gate) {
-            cold_path();
-            return None;
-        }
-        let more = scratch.accum.len() > req_end;
-
+        let answering = match progress.resumed.take() {
+            Some((persistence, Resumed::Handled(handled))) => {
+                output.in_flight = gate.map(ConnGate::entered);
+                Answering {
+                    persistence,
+                    req_end: 0,
+                    more: false,
+                    handled: Some(handled),
+                }
+            }
+            Some((_, Resumed::Unsent { keep_alive })) => {
+                output.in_flight = gate.map(ConnGate::entered);
+                if output.flush(conn).is_err() || !keep_alive {
+                    return None;
+                }
+                output.in_flight = None;
+                continue;
+            }
+            // SAFETY: this function's contract is the one the callee states.
+            None => match unsafe { next_handled(conn, serving, output, progress, scratch) } {
+                Ok(answering) => answering,
+                Err(next) => return next,
+            },
+        };
+        let Answering {
+            persistence,
+            req_end,
+            more,
+            handled,
+        } = answering;
         // A request the connection outlives keeps it; one that names its
         // own end closes it once the answer is written.
         let mut keep_alive = true;
-        if fn_addr == 0 {
-            cold_path();
-            // Legacy stub path: ignore the request, send static
-            // 200/ok. No arena allocation happens here.
-            scratch.response_buf.extend_from_slice(STATIC_OK_RESPONSE);
-        } else {
-            // The request's context is opened the first time its handler
-            // asks for one; the deadline it will expire at starts here, with
-            // the request. A peer that goes away while the handler runs
-            // cancels whatever the request opened, so work it asked for stops
-            // instead of being paid for after it left.
-            let request_deadline = (limits.request_timeout_ms != 0).then(|| {
-                cold_path();
-                crate::platform::coarse_deadline(std::time::Duration::from_millis(
-                    limits.request_timeout_ms,
-                ))
-            });
-            if let Some(site) = scratch.request.context_site.as_mut() {
-                site.deadline = request_deadline;
-                site.live.store(true, std::sync::atomic::Ordering::Release);
-            }
-
-            let body = match &chunked_req {
-                Some(c) => &c.body[..],
-                None => &scratch.accum[header_end..req_end],
-            };
-            scratch.request.body.extend_from_slice(body);
-            keep_alive = !head.connection.ends();
-
-            // SAFETY: `fn_addr` came from `gos_fn_addr("T::serve")`
-            // at the user's `http::serve(addr, app)` call site;
-            // env_addr is the `&app` pointer passed alongside.
-            // The address is recovered through the exposed-provenance API the
-            // rest of the C-ABI uses, so the pointer it produces carries the
-            // provenance the ptr-to-int cast at the call site exposed.
-            let handler: HandlerFn = unsafe {
-                std::mem::transmute::<*const (), HandlerFn>(std::ptr::with_exposed_provenance(
-                    fn_addr,
-                ))
-            };
-            let env_ptr = env_addr as *mut u8;
-            let req_ptr: *mut GosHttpRequest = scratch.request.as_ptr();
-            // Finished responses do not wait for this handler when it waits:
-            // its worker sends them if it suspends. A transport with no
-            // socket of its own to send on writes them before it runs.
-            let handler_run = if output.responses.is_empty() {
-                None
-            } else if let Some(socket) = conn.peer_socket() {
-                Some(output.responses.handler_runs(socket))
-            } else if output.flush(conn).is_err() {
-                return None;
-            } else {
-                None
-            };
-            // A panicking handler is a server fault, not the program's: the
-            // client gets a 500 and the operator gets the record naming the
-            // request, exactly as the bytecode VM reports it.
-            let handled =
-                // SAFETY: `handler` is the compiled handler at `fn_addr`, whose environment
-                // `env_addr` is live (this `unsafe fn`'s contract), and `req_ptr` is this
-                // connection's own request.
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                    handler(env_ptr, req_ptr)
-                }));
-            drop(handler_run);
+        scratch.response_buf.clear();
+        if let Some(handled) = handled {
+            keep_alive = !persistence.ends();
             let result_ptr = match handled {
                 Ok(result) => result,
                 Err(payload) => {
-                    cold_path();
-                    let message = panic_message(&payload);
-                    report_request_panic(&message, &scratch.request);
                     // SAFETY: `on_panic` is 0 or the live hook environment the server holds a
-                    // share of, and `req_ptr` is this connection's own request.
-                    let recovered =
-                        unsafe { recover_with_hook(limits.on_panic, &message, req_ptr) };
+                    // share of.
+                    let recovered = unsafe {
+                        recover_from_panic(&payload, limits.on_panic, &mut scratch.request)
+                    };
                     if let Some(result) = recovered {
                         result
                     } else {
@@ -2125,26 +2541,10 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             };
             // SAFETY: the compiled handler answered `result_ptr`, a `Result<http::Response, _>` carrier.
             if let Some(handle) = unsafe { streamed_ok_handle(result_ptr) } {
-                cold_path();
-                end_request_context(&mut scratch.request, watch);
-                // Streamed response (`Response::stream`): write the
-                // head, then drain the upstream reader straight to
-                // the connection in chunked frames - no buffering.
-                // SAFETY: the compiled handler answered `result_ptr`, a `Result<http::Response, _>` carrier.
-                unsafe { extract_stream_head_into(result_ptr, &mut scratch.response_buf) };
-                // SAFETY: the compiled handler answered `result_ptr`, whose `Ok` payload is a
-                // live response nothing reads after this.
-                unsafe { drop_handler_result(result_ptr) };
-                gos_rt_gc_reset();
-                output.responses.push(&scratch.response_buf);
-                if output.flush(conn).is_err() {
-                    return None;
-                }
-                if !drain_stream_chunked(conn, handle) {
-                    // Mid-stream failure: close WITHOUT the terminal
-                    // frame so the client detects truncation
-                    // (RFC 7230 §4.1 - an unterminated chunked body
-                    // is incomplete). Mirrors the std server.
+                // SAFETY: the compiled handler answered `result_ptr`, whose `Ok` payload is the
+                // live response `handle` streams, and nothing reads it after this.
+                if !unsafe { answer_with_stream(conn, output, scratch, watch, result_ptr, handle) }
+                {
                     return None;
                 }
                 if !keep_alive {
@@ -2160,7 +2560,7 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
                     result_ptr,
                     &mut scratch.response_buf,
                     &mut keep_alive,
-                    head.connection.http_1_0,
+                    persistence.http_1_0,
                 )
             } {
                 cold_path();
@@ -2183,6 +2583,9 @@ unsafe fn answer_http_requests<'a, C: HttpIo>(
             // been written, so a suspended handler can never have its live
             // region reset by a later request on this connection.
             gos_rt_gc_reset();
+        } else {
+            cold_path();
+            scratch.response_buf.extend_from_slice(STATIC_OK_RESPONSE);
         }
         let takeover = scratch.upgrade.take();
         if output
@@ -2970,6 +3373,19 @@ impl Persistence {
 struct Head {
     framing: Framing,
     connection: Persistence,
+}
+
+impl Head {
+    /// Whether this head, ending at `header_end`, and a body within `limits`
+    /// are exactly the `read` bytes that arrived, with nothing to grant first.
+    fn whole_request(&self, header_end: usize, read: usize, limits: &ServerLimits) -> bool {
+        let framing = &self.framing;
+        let body = framing.content_length.unwrap_or(0);
+        !framing.chunked
+            && framing.expects != Some(true)
+            && body <= limits.max_body_bytes
+            && header_end.checked_add(body) == Some(read)
+    }
 }
 
 /// The positions of every `:` and `\n` in a request head, in order. They come
@@ -3818,6 +4234,18 @@ pub(crate) unsafe fn extract_response_into(
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(body_bytes);
     true
+}
+
+/// Whether `result` holds a response that is written whole.
+///
+/// # Safety
+///
+/// `result` is a compiled handler's answer.
+unsafe fn answers_plainly(result: i128) -> bool {
+    super::result::gos_rt_result_disc(result) == 0
+        && super::result::gos_rt_result_payload(result) != 0
+        // SAFETY: this function's contract is the one the callee states.
+        && unsafe { streamed_ok_handle(result) }.is_none()
 }
 
 /// Returns the stream-registry handle when `result` is an Ok
@@ -5666,6 +6094,54 @@ mod tests {
         let request = &scratch.request;
         assert!(request.params.is_empty() && request.values.is_empty());
         assert!(request.body.is_empty() && request.context_site.is_none());
+    }
+
+    /// A handler that keeps its request.
+    unsafe extern "C-unwind" fn keeping_handler(
+        env: *mut u8,
+        request: *mut GosHttpRequest,
+    ) -> i128 {
+        // SAFETY: the server passes a live request and the environment this
+        // handler was registered with.
+        unsafe {
+            crate::c_abi::rc::gos_rt_rc_retain(request.cast());
+            plain_ok_handler(env, request)
+        }
+    }
+
+    #[test]
+    fn only_a_kept_request_holds_the_watch_of_its_connection() {
+        let handlers: [(HandlerFn, usize); 2] = [(plain_ok_handler, 1), (keeping_handler, 2)];
+        for (handler, holders) in handlers {
+            let mut scratch = ConnScratch::new();
+            let watch = PeerWatch::begin(None);
+            let count = Arc::clone(&watch.0);
+            scratch.renew_request(&watch.0, "");
+            let request = scratch.request.as_ptr();
+            assert_eq!(Arc::strong_count(&count), 2);
+            let call = HandlerCall {
+                fn_addr: handler as *const () as usize,
+                env_addr: 0,
+                request,
+                persistence: Persistence::default(),
+                watch: 0,
+                poll_entry: 0,
+            };
+            // SAFETY: `watch` and `scratch` stand for the open connection and
+            // the kit, both live, and the handlers take no environment.
+            let answer = unsafe { call.run() }.expect("the handler answers");
+            // SAFETY: nothing reads the answer after this.
+            unsafe { drop_handler_result(answer) };
+            assert_eq!(Arc::strong_count(&count), 1 + holders);
+            scratch.release_request();
+            drop(watch);
+            assert_eq!(Arc::strong_count(&count), holders);
+            if holders == 2 {
+                // SAFETY: gives back the share the handler kept.
+                unsafe { crate::c_abi::rc::gos_rt_rc_release(request.cast()) };
+            }
+            assert_eq!(Arc::strong_count(&count), 1);
+        }
     }
 
     #[test]

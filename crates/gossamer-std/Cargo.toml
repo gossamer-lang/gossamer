@@ -32,6 +32,7 @@ gossamer-ws = { workspace = true }
 thiserror = { workspace = true }
 parking_lot = { workspace = true }
 crossbeam-channel = { workspace = true }
+memchr = "2"
 
 # Regular expressions (`std::regex`).
 regex = { version = "1", default-features = false, features = ["std", "unicode", "perf"] }

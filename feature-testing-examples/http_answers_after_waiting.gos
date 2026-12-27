@@ -1,0 +1,197 @@
+// What a handler answers after it waited reaches its client whole, whatever
+// the answer is: a body larger than the socket takes at once, an error, a
+// panic, a stream, or one of several requests sent together. Requests that
+// arrive in pieces, with a body, or on a connection that ends are answered the
+// same way, on a connection that has waited before.
+
+use std::{errors, http, net, process, sync, time}
+use std::http::router
+
+const LARGE: i64 = 6_000_000
+
+fn wait() { time::sleep(5) }
+
+fn feed(body: http::ResponseStream) {
+    for i in 0..3 {
+        wait()
+        let _ = body.write(f"part-{i};")
+    }
+    body.close()
+}
+
+fn routes(gate: sync::Receiver<i64>) -> router::Router {
+    router::Router::new()
+        .get("/text", |_r| {
+            wait()
+            Ok(http::Response::text(200, "waited"))
+        })
+        .get("/large", |_r| {
+            wait()
+            Ok(http::Response::text(200, "x".repeat(LARGE)))
+        })
+        .get("/error", |_r| {
+            wait()
+            Err(errors::new("after waiting"))
+        })
+        .get("/panic", |_r| {
+            wait()
+            panic("after waiting")
+        })
+        .get("/stream", |_r| {
+            wait()
+            let body = http::ResponseStream::new()
+            cohort { spawn(|| feed(body)) }?
+            Ok(http::Response::stream(200, "text/plain", body))
+        })
+        .get("/gate", |_r| {
+            let _ = gate.recv()
+            Ok(http::Response::text(200, "opened"))
+        })
+        .post("/echo", |r| {
+            wait()
+            Ok(http::Response::text(200, f"<{r.body}>"))
+        })
+}
+
+fn connect(addr: String) -> net::TcpStream {
+    let conn = net::TcpStream::connect(addr).unwrap()
+    let _ = conn.set_read_timeout_ms(20_000)
+    conn
+}
+
+/// Reads from `conn` until what arrived contains `needle` or it ends.
+fn read_until(conn: net::TcpStream, needle: String) -> String {
+    let mut text = ""
+    while !text.contains(needle) {
+        match conn.read(65_536) {
+            Ok(bytes) => {
+                if bytes.len() == 0 { return text }
+                text += String::from_utf8(bytes).unwrap_or("")
+            }
+            Err(e) => return f"{text} (read failed: {e})"
+        }
+    }
+    text
+}
+
+fn send(conn: net::TcpStream, text: String) { conn.write_all(text.as_bytes()).unwrap() }
+
+fn request(path: String) -> String { f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n" }
+
+fn status_of(text: String) -> String { text.split(" ").get(1).unwrap_or("none") }
+
+fn main() {
+    let tx, rx = sync::channel()
+    let server = http::Server::new()
+    server.listen("127.0.0.1:0").unwrap()
+    let addr = server.addr()
+    let handler = routes(rx)
+    spawn(|| server.serve(handler))
+
+    // One connection, so each answer follows the ones before it.
+    let conn = connect(addr)
+    for path in #["/text", "/error", "/text", "/panic", "/text"] {
+        send(conn, request(path))
+        let answer = read_until(conn, if path == "/text" { "waited" } else { "\r\n\r\n" })
+        println(f"{path}: {status_of(answer)}")
+        if path != "/text" { time::sleep(20) }
+    }
+
+    large_answer_to_a_slow_reader(addr)
+
+    let streamed = connect(addr)
+    send(streamed, request("/stream"))
+    let parts = read_until(streamed, "part-2;")
+    println(f"stream: {parts.contains("part-0;") && parts.contains("part-2;")}")
+
+    pieces(addr)
+    together(addr)
+    many_waiting(addr, tx)
+
+    let last = connect(addr)
+    send(last, "GET /text HTTP/1.0\r\nHost: x\r\n\r\n")
+    let ended = read_until(last, "never sent")
+    println(f"ends after one: {ended.contains("waited") && ended.contains("close")}")
+    process::exit(0)
+}
+
+/// Lets the socket fill before it reads, so the server has to wait to write.
+fn large_answer_to_a_slow_reader(addr: String) {
+    let conn = connect(addr)
+    send(conn, request("/large"))
+    time::sleep(100)
+    let mut got = 0
+    let mut others = 0
+    let mut started = false
+    while got < LARGE {
+        let bytes = conn.read(1_000_000).unwrap()
+        if bytes.len() == 0 { break }
+        let mut text = String::from_utf8(bytes).unwrap_or("")
+        if !started {
+            text = text.split("\r\n\r\n").get(1).unwrap_or("")
+            started = true
+        }
+        got += text.len()
+        others += text.replace("x", "").len()
+    }
+    println(f"large: {got == LARGE}, others: {others}")
+    send(conn, request("/text"))
+    println(f"after it: {status_of(read_until(conn, "waited"))}")
+}
+
+/// Sends a request, and then its body, a piece at a time.
+fn pieces(addr: String) {
+    let conn = connect(addr)
+    for round in 0..2 {
+        for piece in #["POST /echo HT", "TP/1.1\r\nHost: x\r\nContent-", "Length: 10\r\n\r\n", "01234", "56789"] {
+            send(conn, piece)
+            time::sleep(10)
+        }
+        println(f"pieces {round}: {read_until(conn, ">").contains("<0123456789>")}")
+        send(conn, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nwhole")
+        println(f"whole {round}: {read_until(conn, ">").contains("<whole>")}")
+        send(conn, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n")
+        println(f"chunked {round}: {read_until(conn, ">").contains("<abcde>")}")
+    }
+}
+
+fn count_x(text: String) -> i64 { text.len() - text.replace("x", "").len() }
+
+/// Two requests in one write, then one alone.
+fn together(addr: String) {
+    let conn = connect(addr)
+    send(conn, request("/text") + request("/large"))
+    let mut text = read_until(conn, "waited")
+    println(f"together: {status_of(text)}")
+    let mut body = count_x(text)
+    while body < LARGE {
+        text = String::from_utf8(conn.read(1_000_000).unwrap()).unwrap_or("")
+        if text.len() == 0 { break }
+        body += count_x(text)
+    }
+    println(f"second whole: {body >= LARGE}")
+    send(conn, request("/text"))
+    println(f"alone again: {status_of(read_until(conn, "waited"))}")
+}
+
+/// More handlers wait at once than a worker keeps goroutines for.
+fn many_waiting(addr: String, gate: sync::Sender<i64>) {
+    let mut conns = #[]
+    for _ in 0..200 {
+        let conn = connect(addr)
+        send(conn, request("/gate"))
+        conns.push(conn)
+    }
+    for i in 0..200 { gate.send(i) }
+    let mut opened = 0
+    for conn in conns {
+        if read_until(conn, "opened").contains("opened") { opened += 1 }
+    }
+    println(f"opened: {opened}")
+    for conn in conns { send(conn, request("/text")) }
+    let mut waited = 0
+    for conn in conns {
+        if read_until(conn, "waited").contains("waited") { waited += 1 }
+    }
+    println(f"and again: {waited}")
+}
