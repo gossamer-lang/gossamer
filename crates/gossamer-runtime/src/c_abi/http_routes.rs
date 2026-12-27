@@ -140,14 +140,16 @@ pub struct RadixNode {
     rest: Vec<u32>,
 }
 
+/// Appends a fresh node to the arena and returns its index.
 fn push_radix_node(nodes: &mut Vec<RadixNode>) -> usize {
     nodes.push(RadixNode::default());
     nodes.len() - 1
 }
 
-fn common_prefix_len(a: &[String], b: &[String]) -> usize {
+/// Length of the shared segment prefix of `left` and `right`.
+fn common_prefix_len(left: &[String], right: &[String]) -> usize {
     let mut matched = 0;
-    while matched < a.len() && matched < b.len() && a[matched] == b[matched] {
+    while matched < left.len() && matched < right.len() && left[matched] == right[matched] {
         matched += 1;
     }
     matched
