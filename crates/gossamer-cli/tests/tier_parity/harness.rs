@@ -2933,6 +2933,7 @@ const DEDICATED_FEATURE_TESTING_EXAMPLES: &[&str] = &[
     // it needs concurrent clients, which the SPECS walk does not drive.
     "http_channel_pool.gos",
     "http_bare_handler.gos",
+    "http_router_large_table.gos",
     "http_plain_fn_handler.gos",
     "http_status_reason.gos",
     "http_handler_closure_params.gos",
