@@ -104,28 +104,185 @@ pub fn route_segments_match(
     }
 }
 
-/// First-segment bucket index over a route table. A route whose first
-/// segment is a literal lives in that segment's bucket; capture-first,
-/// rest-first and root routes are candidates for every path. Selection
-/// stays first-match by registration order: candidates arrive lowest
-/// index first and the walker takes the first that matches.
+/// Dispatch index over a route table, maintained at registration
+/// past `ROUTE_INDEX_THRESHOLD` routes. Literal-first routes are
+/// keyed by first segment in a hash bucket (one lookup per request,
+/// independent of table size); capture-first, rest-first and root
+/// routes live in a segment radix arena whose shared capture edge
+/// keeps their candidate set proportional to the path, not to their
+/// count. Selection stays first-match by registration order:
+/// candidates arrive lowest index first and the walker takes the
+/// first that matches.
 #[derive(Clone, Default)]
 pub struct RouteIndex {
     /// Literal first segment -> route indices, registration order.
     by_first: HashMap<String, Vec<u32>>,
-    /// Routes with no literal first segment: candidates for any path.
-    always: Vec<u32>,
+    /// Radix arena for routes without a literal first segment;
+    /// node 0 is the root.
+    capture_arena: Vec<RadixNode>,
+}
+
+/// One node of the segment radix tree. Literal edges carry
+/// compressed segment runs, so nodes exist only where patterns
+/// diverge or end; the capture edge consumes one segment and
+/// rest routes terminate at the node they diverge from.
+#[derive(Clone, Default)]
+pub struct RadixNode {
+    /// Compressed literal edges: (segment run, child node). First
+    /// segments are distinct among siblings.
+    literal_edges: Vec<(Vec<String>, u32)>,
+    /// Child reached by any single capture segment.
+    capture: Option<u32>,
+    /// Routes ending exactly at this node.
+    terminal: Vec<u32>,
+    /// Routes whose next segment is a rest capture at this node:
+    /// they match any remainder, including empty.
+    rest: Vec<u32>,
+}
+
+fn push_radix_node(nodes: &mut Vec<RadixNode>) -> usize {
+    nodes.push(RadixNode::default());
+    nodes.len() - 1
+}
+
+fn common_prefix_len(a: &[String], b: &[String]) -> usize {
+    let mut matched = 0;
+    while matched < a.len() && matched < b.len() && a[matched] == b[matched] {
+        matched += 1;
+    }
+    matched
+}
+
+/// Inserts one compiled pattern into the radix arena. Literal runs
+/// become (or split) compressed edges; captures descend the shared
+/// capture edge; rest captures terminate the insertion at the node.
+/// A literal run is maximal (only literals) by construction, and a
+/// split edge's shared prefix length is positive because edges are
+/// only found by a matching first segment.
+fn radix_insert(nodes: &mut Vec<RadixNode>, segments: &[RouteSegment], idx: u32) {
+    if nodes.is_empty() {
+        nodes.push(RadixNode::default());
+    }
+    let mut node = 0usize;
+    let mut i = 0usize;
+    loop {
+        if i == segments.len() {
+            nodes[node].terminal.push(idx);
+            return;
+        }
+        match &segments[i] {
+            RouteSegment::CaptureAll(_) => {
+                nodes[node].rest.push(idx);
+                return;
+            }
+            RouteSegment::Capture(_) => {
+                if let Some(child) = nodes[node].capture {
+                    node = child as usize;
+                } else {
+                    let child = push_radix_node(nodes);
+                    nodes[node].capture = Some(child as u32);
+                    node = child;
+                }
+                i += 1;
+            }
+            RouteSegment::Literal(first) => {
+                let mut run: Vec<String> = Vec::new();
+                let mut j = i;
+                while j < segments.len() {
+                    match &segments[j] {
+                        RouteSegment::Literal(lit) => {
+                            run.push(lit.clone());
+                            j += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                let edge_pos = nodes[node]
+                    .literal_edges
+                    .iter()
+                    .position(|(segs, _)| segs.first() == Some(first));
+                match edge_pos {
+                    None => {
+                        let child = push_radix_node(nodes);
+                        nodes[node].literal_edges.push((run, child as u32));
+                        node = child;
+                        i = j;
+                    }
+                    Some(pos) => {
+                        let common = common_prefix_len(&nodes[node].literal_edges[pos].0, &run);
+                        if common == nodes[node].literal_edges[pos].0.len() {
+                            let child = nodes[node].literal_edges[pos].1 as usize;
+                            node = child;
+                            i += common;
+                        } else {
+                            let old_child = nodes[node].literal_edges[pos].1;
+                            let old_segs = nodes[node].literal_edges[pos].0.clone();
+                            let mid = push_radix_node(nodes);
+                            nodes[node].literal_edges[pos].0 = old_segs[..common].to_vec();
+                            nodes[node].literal_edges[pos].1 = mid as u32;
+                            nodes[mid]
+                                .literal_edges
+                                .push((old_segs[common..].to_vec(), old_child));
+                            if common == run.len() {
+                                node = mid;
+                                i += common;
+                            } else {
+                                let leaf = push_radix_node(nodes);
+                                nodes[mid]
+                                    .literal_edges
+                                    .push((run[common..].to_vec(), leaf as u32));
+                                node = leaf;
+                                i = j;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collect every route index the radix tree can reach for the raw
+/// `path_segs`: matching literal edges (compared decoded) and the
+/// capture edge descend, rest routes at any visited node match the
+/// remainder. Candidates are confirmed by `route_segments_match`.
+fn radix_candidates(nodes: &[RadixNode], path_segs: &[&str], out: &mut Vec<u32>) {
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    while let Some((node_idx, depth)) = stack.pop() {
+        let node = &nodes[node_idx];
+        out.extend(node.rest.iter().copied());
+        if depth == path_segs.len() {
+            out.extend(node.terminal.iter().copied());
+            continue;
+        }
+        for (segs, child) in &node.literal_edges {
+            if segs.len() <= path_segs.len() - depth
+                && segs
+                    .iter()
+                    .zip(&path_segs[depth..])
+                    .all(|(lit, raw)| decode_segment(raw).as_ref() == lit.as_str())
+            {
+                stack.push((*child as usize, depth + segs.len()));
+            }
+        }
+        if let Some(child) = node.capture {
+            stack.push((child as usize, depth + 1));
+        }
+    }
 }
 
 impl RouteIndex {
     /// An empty index; routes are added with `push`.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            by_first: HashMap::new(),
+            capture_arena: Vec::new(),
+        }
     }
 
-    /// Builds an index over every route's compiled segments, in
-    /// registration order.
+    /// Builds an index over every route's compiled segments,
+    /// in registration order.
     #[must_use]
     pub fn build<'a>(segments: impl Iterator<Item = &'a [RouteSegment]>) -> Self {
         let mut index = Self::new();
@@ -141,20 +298,23 @@ impl RouteIndex {
             Some(RouteSegment::Literal(lit)) => {
                 self.by_first.entry(lit.clone()).or_default().push(idx);
             }
-            _ => self.always.push(idx),
+            _ => radix_insert(&mut self.capture_arena, segments, idx),
         }
     }
 
-    /// Candidate route indices for a path whose first decoded segment
-    /// is `first` (`None` for the root path), ascending registration
-    /// order. Every route that could match the path is included.
+    /// Candidate route indices for the raw `path_segs`, ascending
+    /// registration order. Every route that could match is included.
     #[must_use]
-    pub fn candidates(&self, first: Option<&str>) -> Vec<u32> {
-        let mut out: Vec<u32> = self.always.clone();
-        if let Some(f) = first {
-            if let Some(idxs) = self.by_first.get(f) {
+    pub fn candidates(&self, path_segs: &[&str]) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        if let Some(first) = path_segs.first() {
+            let decoded = decode_segment(first);
+            if let Some(idxs) = self.by_first.get(decoded.as_ref()) {
                 out.extend(idxs.iter().copied());
             }
+        }
+        if !self.capture_arena.is_empty() {
+            radix_candidates(&self.capture_arena, path_segs, &mut out);
         }
         out.sort_unstable();
         out
@@ -237,12 +397,51 @@ mod tests {
             let linear = compiled
                 .iter()
                 .position(|pattern| route_segments_match(pattern, &segs).is_some());
-            let first = segs.first().map(|s| decode_segment(s));
             let bucketed = index
-                .candidates(first.as_deref())
+                .candidates(&segs)
                 .into_iter()
                 .find(|&i| route_segments_match(&compiled[i as usize], &segs).is_some());
             assert_eq!(bucketed, linear.map(|i| i as u32), "path {path}");
         }
+    }
+    #[test]
+    fn hybrid_candidates_select_the_same_first_match() {
+        let mut patterns: Vec<String> = Vec::new();
+        for i in 0..600 {
+            patterns.push(format!("/{{c{i}}}/x"));
+        }
+        for i in 0..500 {
+            patterns.push(format!("/r{i}/x"));
+        }
+        patterns.push("/health".to_string());
+        patterns.push("/users/{id}".to_string());
+        patterns.push("/a b/{id}".to_string());
+        patterns.push("/files/{path...}".to_string());
+        patterns.push("/".to_string());
+        let compiled: Vec<Vec<RouteSegment>> =
+            patterns.iter().map(|p| parse_route_pattern(p)).collect();
+        let index = RouteIndex::build(compiled.iter().map(Vec::as_slice));
+        for path in [
+            "/health",
+            "/users/abc",
+            "/a%20b/xyz",
+            "/files/a/b.txt",
+            "/",
+            "/en/x",
+            "/r42/x",
+            "/nope/deep/path",
+        ] {
+            let segs = split_path(path);
+            let linear = compiled
+                .iter()
+                .position(|pattern| route_segments_match(pattern, &segs).is_some());
+            let radix = index
+                .candidates(&segs)
+                .into_iter()
+                .find(|&i| route_segments_match(&compiled[i as usize], &segs).is_some());
+            assert_eq!(radix, linear.map(|i| i as u32), "path {path}");
+        }
+        let segs = split_path("/health");
+        assert!(index.candidates(&segs).contains(&1100));
     }
 }

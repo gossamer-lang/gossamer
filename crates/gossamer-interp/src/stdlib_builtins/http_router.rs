@@ -313,15 +313,10 @@ pub(crate) fn native_router_serve(
         };
         match &locked.index {
             None => locked.routes.iter().find_map(|route| try_route(route)),
-            Some(index) => {
-                let first = path_segs
-                    .first()
-                    .map(|s| gossamer_runtime::c_abi::http_routes::decode_segment(s));
-                index
-                    .candidates(first.as_deref())
-                    .iter()
-                    .find_map(|&i| try_route(&locked.routes[i as usize]))
-            }
+            Some(index) => index
+                .candidates(&path_segs)
+                .iter()
+                .find_map(|&i| try_route(&locked.routes[i as usize])),
         }
     };
     let Some((handler, captures)) = matched else {
@@ -537,15 +532,10 @@ pub(crate) fn builtin_router_lookup(args: &[Value]) -> RuntimeResult<Value> {
             .iter()
             .position(|route| try_route(route))
             .map(|i| i as u32),
-        Some(index) => {
-            let first = path_segs
-                .first()
-                .map(|s| gossamer_runtime::c_abi::http_routes::decode_segment(s));
-            index
-                .candidates(first.as_deref())
-                .into_iter()
-                .find(|&i| try_route(&locked.routes[i as usize]))
-        }
+        Some(index) => index
+            .candidates(&path_segs)
+            .into_iter()
+            .find(|&i| try_route(&locked.routes[i as usize])),
     };
     match matched {
         Some(idx) => Ok(some_variant(Value::Int(idx as i64))),
