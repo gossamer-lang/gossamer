@@ -257,6 +257,11 @@ impl<'a> Builder<'a> {
     }
 
     fn is_fresh_user_call_result(&self, value: Local) -> bool {
+        // A binding may be the call's destination itself, and what a binding
+        // names is no temporary.
+        if self.named_locals.contains(&value) {
+            return false;
+        }
         let Some(cur) = self.current else {
             return false;
         };

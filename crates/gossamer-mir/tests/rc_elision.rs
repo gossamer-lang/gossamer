@@ -428,18 +428,24 @@ const ROUTER: &str = "enum Match {\n\
     Match::Missing => (\"none\", \"\")\n}\n}\n";
 
 #[test]
-fn a_payload_matched_out_of_a_temporary_moves_when_its_arms_share_an_exit() {
-    let (bodies, _) = lower(ROUTER);
+fn a_payload_matched_out_of_a_temporary_takes_no_share_to_be_read() {
+    let (bodies, _) = lower(&ROUTER.replace("answer(view, path, params)", "f\"{params.len()}\""));
     let respond = body(&bodies, "respond");
     assert_eq!(count_calls(respond, "gos_rt_vec_retain"), 0);
+    assert_eq!(count_calls(respond, "gos_rt_vec_clone"), 0);
 }
 
 #[test]
-fn a_matched_payload_handed_on_at_its_last_read_is_copied_only_when_shared() {
+fn a_matched_payload_handed_on_at_its_last_read_is_shared_with_each_call() {
     let (bodies, _) = lower(ROUTER);
     let respond = body(&bodies, "respond");
     assert_eq!(count_calls(respond, "gos_rt_vec_clone"), 0);
-    assert_eq!(count_calls(respond, "gos_rt_vec_own_field"), 2);
+    assert_eq!(count_calls(respond, "gos_rt_vec_own_field"), 0);
+    assert_eq!(
+        count_calls(respond, "gos_rt_vec_retain"),
+        2,
+        "one share for each of the two calls"
+    );
 }
 
 #[test]

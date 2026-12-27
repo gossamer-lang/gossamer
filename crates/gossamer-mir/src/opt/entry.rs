@@ -161,6 +161,12 @@ fn optimise_with_bounds_limit(
     crate::verify::debug_verify_body(body);
     move_elements_out_of_walked_vecs(body);
     crate::verify::debug_verify_body(body);
+    // The JIT, which passes no limit, does not turn branches into conditional
+    // moves. Before the pass below, which places the unsharing each store needs.
+    if versioning_candidate_limit.is_some() {
+        share_stores_of_branches(body, tcx);
+        crate::verify::debug_verify_body(body);
+    }
     unshare_written_vectors(body, tcx, effects);
     crate::verify::debug_verify_body(body);
     // After every pass that reads a store by its name.

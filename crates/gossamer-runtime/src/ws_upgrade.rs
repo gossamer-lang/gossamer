@@ -106,6 +106,12 @@ impl UpgradeSlot {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Whether the request made an offer nothing has taken.
+    #[must_use]
+    pub fn is_offered(&self) -> bool {
+        self.0.offered.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Removes and answers the offer, if the request made one.
     #[must_use]
     pub fn take(&self) -> Option<Takeover> {

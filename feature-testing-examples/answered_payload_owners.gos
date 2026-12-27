@@ -1,0 +1,103 @@
+// A list matched out of a call's answer and changed, where the function answers
+// what something else still holds: a field, a map value, an element, a static.
+
+use std::sync::MutexCell
+
+enum Found {
+    Hit(i64, Vec<String>)
+    Miss
+}
+
+struct Store {
+    found: Found
+    by: Map<String, Found>
+    list: Vec<Found>
+    last: Option<Vec<String>>
+    pair: (i64, Vec<String>)
+}
+
+struct Boxed { n: i64, items: Vec<String> }
+
+static KEPT: MutexCell<Vec<String>> = MutexCell::new(#["s1", "s2"])
+
+fn grow(mut items: Vec<String>) -> i64 {
+    items.push("grown")
+    items[0] = "changed"
+    items.len()
+}
+
+fn hold(items: Vec<String>) -> Boxed { Boxed { n: 1, items } }
+
+impl Store {
+    fn field(&self, n: i64) -> Found {
+        if n < 0 { return Found::Miss }
+        let mut total = 0
+        for i in 0..n { total += i }
+        if total > 1000 { println("large") }
+        self.found
+    }
+    fn of(&self, key: String) -> Found { self.by.get(key).unwrap_or(Found::Miss) }
+    fn at(&self, i: i64) -> Found { self.list[i] }
+    fn recent(&self) -> Option<Vec<String>> { self.last }
+    fn both(&self) -> (i64, Vec<String>) { self.pair }
+    fn boxed(&self) -> Boxed { Boxed { n: 2, items: self.pair.1 } }
+}
+
+fn pick(a: Found, b: Found, first: bool) -> Found {
+    println("picking")
+    if first { a } else { b }
+}
+
+fn frozen(site: Frozen<Store>) -> Found { site.found }
+
+fn kept() -> Option<Vec<String>> { Some(KEPT.get()) }
+
+fn twice(f: Found) -> (Found, Found) { (f, f) }
+
+fn store() -> Store {
+    let hit = Found::Hit(1, #["f1", "f2"])
+    Store {
+        found: hit
+        by: { "k": Found::Hit(2, #["m1", "m2"]) }
+        list: #[Found::Hit(3, #["l1", "l2"]), Found::Miss]
+        last: Some(#["o1", "o2"])
+        pair: (4, #["p1", "p2"])
+    }
+}
+
+fn show(s: Store) {
+    println(f"{s.found} {s.by} {s.list} {s.last:?} {s.pair}")
+}
+
+fn main() {
+    let s = store()
+    match s.field(3) { Found::Hit(n, xs) => println(grow(xs) + n), Found::Miss => println("miss") }
+    match s.of("k") { Found::Hit(n, xs) => println(grow(xs) + n), Found::Miss => println("miss") }
+    match s.at(0) { Found::Hit(n, xs) => println(grow(xs) + n), Found::Miss => println("miss") }
+    match s.recent() { Some(xs) => println(grow(xs)), None => println("none") }
+    let n, xs = s.both()
+    println(grow(xs) + n)
+    let b = s.boxed()
+    println(grow(b.items) + b.n)
+    show(s)
+    let one = Found::Hit(5, #["a1", "a2"])
+    let two = Found::Hit(6, #["b1", "b2"])
+    for first in [true, false, true] {
+        match pick(one, two, first) { Found::Hit(n, xs) => println(grow(xs) + n), Found::Miss => println("miss") }
+    }
+    println(f"{one} {two}")
+    let site = Frozen::new(store())
+    match frozen(site) { Found::Hit(n, xs) => println(grow(xs) + n), Found::Miss => println("miss") }
+    println(site.found)
+    match kept() { Some(xs) => println(grow(xs)), None => println("none") }
+    println(KEPT.get())
+    let l, r = twice(one)
+    match l { Found::Hit(n, xs) => println(grow(xs) + n), Found::Miss => println("miss") }
+    println(f"{r} {one}")
+    let mut held: Vec<Boxed> = #[]
+    for _ in 0..3 {
+        match s.field(2) { Found::Hit(_, xs) => held.push(hold(xs)), Found::Miss => println("miss") }
+        held[0].items.push("more")
+    }
+    println(f"{held} {s.found}")
+}

@@ -280,7 +280,17 @@ impl<'tcx> FnBuilder<'tcx> {
         self.capture_cells.truncate(capture_cell_mark);
         self.current_inline_site = caller_site;
         self.inlining.pop();
-        Ok(Some(result?))
+        // A body that hands a parameter straight back leaves its answer in
+        // the argument's register, which may be a caller binding's home. A
+        // call answers a value of its own, and callers may empty its register.
+        let result = result?;
+        if arg_regs
+            .iter()
+            .any(|arg| arg.kind == result.kind && arg.reg == result.reg)
+        {
+            return Ok(Some(self.bind_to_fresh(result)));
+        }
+        Ok(Some(result))
     }
 }
 

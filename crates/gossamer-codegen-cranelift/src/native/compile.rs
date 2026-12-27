@@ -1128,16 +1128,21 @@ pub(super) fn capture_clif<T>(lower: impl FnOnce() -> T) -> (T, HashMap<String, 
 /// The copy-blob meta symbols of the aggregate payloads `body` wraps in a
 /// `Result` / `Option` carrier or stores as a map entry's value.
 fn carrier_payload_copy_metas(body: &Body, tcx: &TyCtxt) -> Vec<String> {
-    let payload_meta = |args: &[gossamer_mir::Operand], at: usize| {
-        let gossamer_mir::Operand::Copy(place) = args.get(at)? else {
-            return None;
-        };
-        if !place.projection.is_empty() {
-            return None;
-        }
+    let payload_meta = |args: &[gossamer_mir::Operand], at: usize, dest: &gossamer_mir::Place| {
         // A carrier payload is boxed under its structural meta when one is
         // registered, the way the constructor lowering picks it.
-        let ty = body.local_ty(place.local);
+        let ty = match args.get(at)? {
+            gossamer_mir::Operand::Copy(place) if place.projection.is_empty() => {
+                body.local_ty(place.local)
+            }
+            constant @ gossamer_mir::Operand::Const(_) => super::lowering_calls::wide_const_arm_ty(
+                tcx,
+                super::ty::resolve_place_ty(tcx, body, dest),
+                args.first()?,
+                constant,
+            )?,
+            _ => return None,
+        };
         let structural = format!("gos_rc_meta_boxaggr_{}", ty.as_u32());
         let carrier_box = format!("gos_rc_meta_carrierbox_{}", ty.as_u32());
         tcx.rc_meta(&structural)
@@ -1158,11 +1163,11 @@ fn carrier_payload_copy_metas(body: &Body, tcx: &TyCtxt) -> Vec<String> {
     for block in &body.blocks {
         for stmt in &block.stmts {
             if let gossamer_mir::StatementKind::Assign {
+                place,
                 rvalue: gossamer_mir::Rvalue::CallIntrinsic { name, args },
-                ..
             } = &stmt.kind
                 && let Some(at) = boxed_arg(name)
-                && let Some(sym) = payload_meta(args, at)
+                && let Some(sym) = payload_meta(args, at, place)
             {
                 metas.push(sym);
             }
@@ -1170,10 +1175,11 @@ fn carrier_payload_copy_metas(body: &Body, tcx: &TyCtxt) -> Vec<String> {
         if let gossamer_mir::Terminator::Call {
             callee: gossamer_mir::Operand::Const(gossamer_mir::ConstValue::Str(name)),
             args,
+            destination,
             ..
         } = &block.terminator
             && let Some(at) = boxed_arg(name)
-            && let Some(sym) = payload_meta(args, at)
+            && let Some(sym) = payload_meta(args, at, destination)
         {
             metas.push(sym);
         }

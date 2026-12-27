@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.94.6 - Waiting requests that cost less
+
+- HTTP servers with many waiting requests answer more of them with less CPU. Between handlers, the runtime now does its own work on the worker thread's stack instead of the waiting goroutine's.
+- Sleeping costs less CPU, and so does waking many goroutines at once.
+- Native functions that clean up after a panic use less stack, so goroutines inside them hold less memory.
+- Native builds hand over a list matched out of a function's answer (`match find(key) { Found::Hit(items) => keep(items) .. }`) instead of copying it, when nothing reads it again.
+- Release builds run an `if` and `else` that assign to the same element (`if a < b { out[k] = a } else { out[k] = b }`) faster when the condition is hard to predict.
+- Native code compares an `Option` or `Result` of integers, `bool`, or `char` in place, without calling the runtime.
+- Native builds make short f-strings of text, integers, `bool`, and `char` in fewer steps.
+- `contains` and `find` on a `String`, and searches in `std::bytes`, no longer slow down when the needle is long.
+- Fixed: on the VM, matching on a small function that returns its own argument (`match same(first) { .. }`) emptied the caller's `first`.
+- Fixed: in native builds, `let mut b = a` right after `let a = make()` made both names share one list when its elements have an `impl Drop`. Changes to `b` showed up in `a`, and `drop` ran at the wrong time.
+- Fixed: compiled code waited until the function returned to drop a value with an `impl Drop` matched out of a temporary recursive enum. It now drops the value when the statement ends, as the VM does.
+- Fixed: under `gos run`, a compiled function that returned one enum twice (`(f, f)`), or kept an enum it received, could free it too early.
+- Fixed: `gos run` could crash when it compared or printed an `Option` or `Result` holding a small constant `i128` or `u128`.
+- Fixed: native servers failed to start when `listen_tls` got a configuration made in the call (`server.listen_tls(addr, tls::ServerConfig::new(cert, key)?)`).
+
 ## 0.94.5 - Stacks and queues of small values
 
 - Native code keeps a small element popped from a `Vec` or from the front of a `Deque` in registers: a tuple of numbers, a struct of a few fields. It used to pass through memory in a form the processor could not read back until the writes that built it had finished, so a loop that pushes and pops such elements, like a search that keeps coordinates on a stack, runs faster.

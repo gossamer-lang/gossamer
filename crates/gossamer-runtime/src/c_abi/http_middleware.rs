@@ -921,6 +921,71 @@ fn response_body_len(response: &GosHttpResponse) -> usize {
     }
 }
 
+/// The request phase: a control that sheds load, rejects an oversized body, or
+/// demands a credential answers here, before the inner handler runs, which is
+/// the only point at which shedding load saves any work.
+///
+/// Kept out of [`gos_rt_middleware_serve`], as are the steps after the
+/// handler: that frame stays on the goroutine's stack for as long as the
+/// handler waits, so it holds only what the handler's call needs.
+#[inline(never)]
+fn answer_before_handler(m: &GosMiddleware, req: &GosHttpRequest) -> Option<i128> {
+    let request = RequestParts {
+        headers: RequestHeaders::Bag(&req.headers),
+        body_len: crate::c_abi::http_client::request_body_slice(req).len(),
+        peer_addr: &req.peer,
+    };
+    match apply_request(m.kind, m.config(), &request) {
+        Before::Answer(parts) => Some(shed_response(&parts)),
+        Before::Continue => None,
+    }
+}
+
+/// The recoverer's answer to a handler that panicked with `payload`.
+#[cold]
+#[inline(never)]
+fn answer_handler_panic(payload: &Box<dyn std::any::Any + Send>, req: &GosHttpRequest) -> i128 {
+    report_handler_panic(payload, req);
+    shed_response(&shed(500, b"internal server error", &[]))
+}
+
+/// Applies `m`'s transform to the inner handler's `response`.
+#[inline(never)]
+fn transform_response(m: &GosMiddleware, req: &GosHttpRequest, response: &mut GosHttpResponse) {
+    let accepts_gzip = m.kind == middleware_kind::COMPRESS_GZIP
+        && req.headers.get("accept-encoding").is_some_and(names_gzip);
+    // The body's bytes move through the transform rather than being
+    // copied, and a body kept as a string is copied out only for a
+    // transform that reads it.
+    let body_len = response_body_len(response);
+    let kept_bytes = response.body_bytes.take();
+    let had_bytes = kept_bytes.is_some();
+    let existing = match kept_bytes {
+        Some(bytes) => bytes,
+        None if !reads_body(m.kind, accepts_gzip) || response.body.as_ptr().is_null() => Vec::new(),
+        // SAFETY: a live response's non-null `body` is the string it owns.
+        None => unsafe { crate::c_abi::gos_str_arg_bytes(response.body.as_ptr()) }.to_vec(),
+    };
+    let given = (existing.as_ptr(), existing.len());
+    let mut parts = ResponseParts {
+        status: response.status,
+        body: existing,
+        body_len,
+        headers: std::mem::take(&mut response.headers),
+    };
+    apply_with_request(m.kind, m.config(), &mut parts, accepts_gzip);
+    response.status = parts.status;
+    response.headers = parts.headers;
+    // A transform that changes the body gives it a new vector; one that
+    // leaves it alone leaves the response's body as it was.
+    if (parts.body.as_ptr(), parts.body.len()) != given {
+        response.body = crate::c_abi::http_client::ResponseText::pending();
+        response.body_bytes = Some(parts.body);
+    } else if had_bytes {
+        response.body_bytes = Some(parts.body);
+    }
+}
+
 /// `HandlerFn` for a composed middleware: runs the inner handler then
 /// applies the response transform. Passed to `gos_rt_http_serve` as the
 /// serve fn when the handler is a `GosMiddleware`.
@@ -942,22 +1007,9 @@ pub unsafe extern "C-unwind" fn gos_rt_middleware_serve(
                 crate::c_abi::errors::error_new_from_bytes(b"middleware: missing inner handler");
             return crate::c_abi::result::pack_result(1, err as i64);
         }
-        // Request phase: a control that sheds load, rejects an oversized
-        // body, or demands a credential answers here, before the inner
-        // handler runs - which is the only point at which shedding load
-        // saves any work.
-        let before = {
-            // SAFETY: `req` is this shim's live request for the call (C-ABI contract).
-            let r = unsafe { &*req };
-            let request = RequestParts {
-                headers: RequestHeaders::Bag(&r.headers),
-                body_len: crate::c_abi::http_client::request_body_slice(r).len(),
-                peer_addr: &r.peer,
-            };
-            apply_request(m.kind, m.config(), &request)
-        };
-        if let Before::Answer(parts) = before {
-            return shed_response(&parts);
+        // SAFETY: `req` is this shim's live request for the call (C-ABI contract).
+        if let Some(answer) = answer_before_handler(m, unsafe { &*req }) {
+            return answer;
         }
         // SAFETY: inner_serve_addr came from `gos_fn_addr` over a
         // `HandlerFn`-shaped serve symbol ({Struct}::serve or a nested
@@ -976,8 +1028,7 @@ pub unsafe extern "C-unwind" fn gos_rt_middleware_serve(
             // reports it rather than this wrapper swallowing it.
             Err(payload) if m.kind == middleware_kind::RECOVERER => {
                 // SAFETY: `req` is this shim's live request for the call (C-ABI contract).
-                report_handler_panic(&payload, unsafe { &*req });
-                return shed_response(&shed(500, b"internal server error", &[]));
+                return answer_handler_panic(&payload, unsafe { &*req });
             }
             Err(payload) => std::panic::resume_unwind(payload),
         };
@@ -996,41 +1047,8 @@ pub unsafe extern "C-unwind" fn gos_rt_middleware_serve(
         {
             return inner_result;
         }
-        let accepts_gzip = m.kind == middleware_kind::COMPRESS_GZIP
-            // SAFETY: `req` is this shim's live request for the call (C-ABI contract).
-            && unsafe { &*req }.headers.get("accept-encoding").is_some_and(names_gzip);
-        // The body's bytes move through the transform rather than being
-        // copied, and a body kept as a string is copied out only for a
-        // transform that reads it.
-        let body_len = response_body_len(response);
-        let kept_bytes = response.body_bytes.take();
-        let had_bytes = kept_bytes.is_some();
-        let existing = match kept_bytes {
-            Some(bytes) => bytes,
-            None if !reads_body(m.kind, accepts_gzip) || response.body.as_ptr().is_null() => {
-                Vec::new()
-            }
-            // SAFETY: a live response's non-null `body` is the string it owns.
-            None => unsafe { crate::c_abi::gos_str_arg_bytes(response.body.as_ptr()) }.to_vec(),
-        };
-        let given = (existing.as_ptr(), existing.len());
-        let mut parts = ResponseParts {
-            status: response.status,
-            body: existing,
-            body_len,
-            headers: std::mem::take(&mut response.headers),
-        };
-        apply_with_request(m.kind, m.config(), &mut parts, accepts_gzip);
-        response.status = parts.status;
-        response.headers = parts.headers;
-        // A transform that changes the body gives it a new vector; one that
-        // leaves it alone leaves the response's body as it was.
-        if (parts.body.as_ptr(), parts.body.len()) != given {
-            response.body = crate::c_abi::http_client::ResponseText::pending();
-            response.body_bytes = Some(parts.body);
-        } else if had_bytes {
-            response.body_bytes = Some(parts.body);
-        }
+        // SAFETY: `req` is this shim's live request for the call (C-ABI contract).
+        transform_response(m, unsafe { &*req }, response);
         inner_result
     })
 }

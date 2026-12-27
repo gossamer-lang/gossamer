@@ -2303,12 +2303,7 @@ unsafe fn vec_set_slots(
 /// still drop their strings / nested vecs here.
 pub(crate) unsafe fn vec_release_owned_children(v: &GosVec) {
     if rc_trace_enabled() {
-        eprintln!(
-            "VDEEPF  v={:p} children={} kind={}",
-            std::ptr::from_ref(v),
-            vec_slot_children(v).map_or(0, <[_]>::len),
-            v.elem_kind
-        );
+        trace_deep_free(v);
     }
     let Some(children) = vec_slot_children(v) else {
         return;
@@ -2526,6 +2521,19 @@ pub(crate) fn trace_count(what: &str, v: *const GosVec, old_rc: Option<u16>) {
         Some(old_rc) => eprintln!("{what} v={v:p} old_rc={old_rc}"),
         None => eprintln!("{what} v={v:p}"),
     }
+}
+
+/// Prints the line of [`rc_trace_enabled`]'s trace for the elements of `v`.
+// Out of line for the reason `trace_count` is.
+#[cold]
+#[inline(never)]
+fn trace_deep_free(v: &GosVec) {
+    eprintln!(
+        "VDEEPF  v={:p} children={} kind={}",
+        std::ptr::from_ref(v),
+        vec_slot_children(v).map_or(0, <[_]>::len),
+        v.elem_kind
+    );
 }
 
 /// Bump a non-region `GosVec`'s strong count by one (the header-RC

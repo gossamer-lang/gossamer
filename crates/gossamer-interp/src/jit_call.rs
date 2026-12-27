@@ -939,7 +939,7 @@ fn build_variant_to_native_enum_inner(
 /// `Vec<E>` field (a `*mut GosVec` of 8-byte `PRIMITIVE` slots, each a
 /// native enum pointer - the compiled-tier `Vec<Enum>` byte layout
 /// `value::native::native_vec_enum_to_array` reads and
-/// [`free_native_vec_enum`] frees). Returns the vec pointer as `i64`, or
+/// `release_native_vec_enum` frees). Returns the vec pointer as `i64`, or
 /// `None` (freeing any partial state) if an element isn't a marshallable
 /// enum.
 fn marshal_vec_enum(elems: &[Value], eidx: u32) -> Option<i64> {
@@ -955,11 +955,10 @@ fn marshal_vec_enum(elems: &[Value], eidx: u32) -> Option<i64> {
         for elem in elems {
             let child = match elem {
                 Value::Variant(inner) => build_variant_to_native_enum(inner, &eshape),
-                // A live VM node is marshalled as a FRESH, exclusively-owned
-                // native copy (round-trip through a Variant), never an alias:
-                // the vec then owns every element outright, so teardown is a
-                // uniform drain-to-zero with no shared-node double free and the
-                // VM keeps its own node untouched.
+                // A live VM node is marshalled as a FRESH native copy
+                // (round-trip through a Variant), never an alias: the vec then
+                // owns the one share of every element, and the VM keeps its
+                // own node untouched.
                 Value::NativeEnum(h) if h.shape.index == eidx => {
                     match crate::value::native_enum_to_variant(h) {
                         Value::Variant(inner) => build_variant_to_native_enum(&inner, &eshape),
@@ -969,7 +968,7 @@ fn marshal_vec_enum(elems: &[Value], eidx: u32) -> Option<i64> {
                 _ => None,
             };
             let Some(cptr) = child else {
-                free_native_vec_enum(v as i64, eidx);
+                crate::value::release_native_vec_enum(v as i64, eidx);
                 return None;
             };
             let slot = cptr.to_ne_bytes();
@@ -983,7 +982,7 @@ fn marshal_vec_enum(elems: &[Value], eidx: u32) -> Option<i64> {
 /// `Vec<(String, E)>` field (a `*mut GosVec` of 16-byte `PRIMITIVE` slots
 /// laid out `[*c_char @ +0][native-enum ptr @ +8]` - the compiled-tier
 /// `Vec<(String, Enum)>` byte layout `value::native::native_vec_str_enum_to_array`
-/// reads and [`free_native_vec_str_enum`] frees). Returns the vec pointer as
+/// reads and `release_native_vec_str_enum` frees). Returns the vec pointer as
 /// `i64`, or `None` (freeing any partial state) if an element isn't a
 /// marshallable `(String, enum)` pair.
 fn marshal_vec_str_enum(elems: &[Value], eidx: u32) -> Option<i64> {
@@ -998,11 +997,11 @@ fn marshal_vec_str_enum(elems: &[Value], eidx: u32) -> Option<i64> {
         }
         for elem in elems {
             let Value::Tuple(t) = elem else {
-                free_native_vec_str_enum(v as i64, eidx);
+                crate::value::release_native_vec_str_enum(v as i64, eidx);
                 return None;
             };
             let (Some(Value::String(key)), Some(vval)) = (t.first(), t.get(1)) else {
-                free_native_vec_str_enum(v as i64, eidx);
+                crate::value::release_native_vec_str_enum(v as i64, eidx);
                 return None;
             };
             let key_ptr = rt::alloc_cstring(key.as_str().as_bytes()) as i64;
@@ -1020,7 +1019,7 @@ fn marshal_vec_str_enum(elems: &[Value], eidx: u32) -> Option<i64> {
             };
             let Some(val_ptr) = child else {
                 rt::gos_rt_str_free(key_ptr as *mut c_char);
-                free_native_vec_str_enum(v as i64, eidx);
+                crate::value::release_native_vec_str_enum(v as i64, eidx);
                 return None;
             };
             let mut slot = [0u8; 16];
@@ -1054,14 +1053,14 @@ fn free_built_field(kind: NativeFieldKind, word: i64, high: i64, ownership: Buil
         }
         (NativeFieldKind::Enum(eidx), BuiltFieldOwnership::FreshOwned) => {
             if let Some(s) = crate::value::native_shape(eidx) {
-                free_native_enum(word, &s);
+                crate::value::release_native_enum_tree(word as usize, &s);
             }
         }
         (NativeFieldKind::VecEnum(eidx), BuiltFieldOwnership::FreshOwned) => {
-            free_native_vec_enum(word, eidx);
+            crate::value::release_native_vec_enum(word, eidx);
         }
         (NativeFieldKind::VecStrEnumTuple(eidx), BuiltFieldOwnership::FreshOwned) => {
-            free_native_vec_str_enum(word, eidx);
+            crate::value::release_native_vec_str_enum(word, eidx);
         }
         (NativeFieldKind::VecStr, BuiltFieldOwnership::FreshOwned) => {
             if word != 0 {
@@ -1132,63 +1131,6 @@ fn build_native_vec_scalar_struct(elems: &[Value], sidx: u32) -> Option<i64> {
         }
         Some(vec_ptr as i64)
     }
-}
-
-/// Recursively frees a native `Vec<E>` field word (a `*mut GosVec` of 8-byte
-/// native-enum pointer slots): each element enum is released by its whole
-/// strong count, then the `PRIMITIVE` buffer is shallow-freed.
-fn free_native_vec_enum(word: i64, eidx: u32) {
-    if word == 0 {
-        return;
-    }
-    let v = word as *mut rt::vec::GosVec;
-    if let Some(s) = crate::value::native_shape(eidx) {
-        // SAFETY: live `GosVec` of 8-byte enum-pointer slots.
-        let len = unsafe { rt::gos_rt_vec_len(v) }.max(0);
-        for j in 0..len {
-            let elem = unsafe { rt::gos_rt_vec_get_i64(v, j) };
-            free_native_enum(elem, &s);
-        }
-    }
-    // SAFETY: owns this `PRIMITIVE` vec; shallow-frees the buffer (elements
-    // were freed above).
-    unsafe { rt::gos_rt_vec_free(v) };
-}
-
-/// Recursively frees a native `Vec<(String, E)>` field word (a `*mut GosVec`
-/// of 16-byte `[cstr][enum]` slots): each key cstring and element enum is
-/// freed, both slot words are nulled, then the buffer is reclaimed (the
-/// nulled slots make any deep-free walk a no-op - no double free).
-fn free_native_vec_str_enum(word: i64, eidx: u32) {
-    if word == 0 {
-        return;
-    }
-    let v = word as *mut rt::vec::GosVec;
-    let s = crate::value::native_shape(eidx);
-    // SAFETY: live `GosVec` of 16-byte `[cstr][enum]` slots.
-    let len = unsafe { rt::gos_rt_vec_len(v) }.max(0);
-    for j in 0..len {
-        let p = unsafe { rt::gos_rt_vec_get_ptr(v, j) };
-        if p.is_null() {
-            continue;
-        }
-        // SAFETY: 16-byte slot: cstring word at +0, enum pointer at +8.
-        let key_word = unsafe { p.cast::<i64>().read_unaligned() };
-        if key_word != 0 {
-            unsafe { rt::gos_rt_str_free(key_word as *mut c_char) };
-        }
-        let val_word = unsafe { p.add(8).cast::<i64>().read_unaligned() };
-        if let Some(s) = &s {
-            free_native_enum(val_word, s);
-        }
-        // SAFETY: writing slot words of a vec we own.
-        unsafe {
-            p.cast::<i64>().write_unaligned(0);
-            p.add(8).cast::<i64>().write_unaligned(0);
-        }
-    }
-    // SAFETY: owns this vec; with slots nulled its own free walks nothing.
-    unsafe { rt::gos_rt_vec_free(v) };
 }
 
 /// Releases the native enum temporaries built to cross the JIT boundary,
@@ -1355,7 +1297,6 @@ fn fieldless_enum_value(sidx: u32, word: i64) -> Value {
         Some(shape) => Value::NativeEnum(Arc::new(crate::value::NativeEnumOwner {
             ptr: word as usize,
             shape,
-            owned: true,
         })),
         None => Value::Unit,
     }
@@ -1708,91 +1649,6 @@ fn read_native_struct(ptr: i64, shape: &NativeStructShape) -> Value {
     }))
 }
 
-/// Recursively frees a uniquely-owned native heap-enum DOM (the value a
-/// JIT-compiled `parse` allocated and returned): each `Vec` field's elements
-/// and buffer, each tuple key cstring, each string field, and nested enum
-/// nodes, then the node block itself. Every child slot is zeroed before the
-/// node's own release, so the node-meta child walk finds null slots and frees
-/// nothing twice - the explicit recursion (which alone reaches the
-/// `PRIMITIVE`-tagged `Vec` elements the meta cannot) owns the teardown. The
-/// DOM is uniquely owned (the parse result, never aliased), so each node is
-/// released by its whole strong count, absorbing the leaked `?`-propagation
-/// retains the compiled tier leaves on every extracted payload (the same
-/// over-retention the AOT tier exhibits).
-fn free_native_enum(ptr: i64, shape: &crate::value::NativeEnumShape) {
-    use crate::value::native_enum_disc;
-    let base = (ptr as usize) & !7;
-    if shape.by_index || base == 0 {
-        return;
-    }
-    let disc = native_enum_disc(ptr as usize, shape);
-    if let Some(variant) = shape.variants.get(disc) {
-        for (i, kind) in variant.fields.iter().enumerate() {
-            // The node's meta releases a string vector, a carrier's payload,
-            // a struct box, and a vector of structs as the node is freed below,
-            // so their words stay.
-            if matches!(
-                kind,
-                NativeFieldKind::VecStr
-                    | NativeFieldKind::Carrier(_)
-                    | NativeFieldKind::InlineStruct { .. }
-                    | NativeFieldKind::VecStruct(_)
-                    | NativeFieldKind::VecI64
-                    | NativeFieldKind::VecF64
-                    | NativeFieldKind::VecU8
-            ) {
-                continue;
-            }
-            let slot = (base + variant.slot(i) * 8) as *mut i64;
-            // SAFETY: payload slot `i` is inside the node's allocation.
-            let word = unsafe { *slot };
-            match kind {
-                NativeFieldKind::Str => {
-                    if word != 0 {
-                        // SAFETY: a live cstring built for this Str payload.
-                        unsafe { rt::gos_rt_str_free(word as *mut c_char) };
-                    }
-                }
-                NativeFieldKind::Enum(eidx) => {
-                    if let Some(s) = crate::value::native_shape(*eidx) {
-                        free_native_enum(word, &s);
-                    }
-                }
-                NativeFieldKind::VecEnum(eidx) => free_native_vec_enum(word, *eidx),
-                NativeFieldKind::VecStrEnumTuple(eidx) => {
-                    free_native_vec_str_enum(word, *eidx);
-                }
-                NativeFieldKind::I64
-                | NativeFieldKind::F64
-                | NativeFieldKind::Bool
-                | NativeFieldKind::Char
-                | NativeFieldKind::Struct(_)
-                | NativeFieldKind::SyncHandle(_)
-                | NativeFieldKind::VecStr
-                | NativeFieldKind::InlineStruct { .. }
-                | NativeFieldKind::VecStruct(_)
-                | NativeFieldKind::VecI64
-                | NativeFieldKind::VecF64
-                | NativeFieldKind::VecU8
-                | NativeFieldKind::Carrier(_) => {}
-            }
-            // Null the slot so the node-meta release below skips this child
-            // (it was already reclaimed above) - no double free.
-            // SAFETY: writing a payload slot we own.
-            unsafe { *slot = 0 };
-        }
-    }
-    // Reclaim the node fully: release it by its whole strong count (>= 1).
-    // Children were freed and nulled above, so the meta walk on the final
-    // (count-reaching-zero) release frees nothing twice. A region / immortal
-    // node reports count 0 and is released once as a harmless no-op.
-    // SAFETY: `base` is a uniquely-owned node; releasing it to zero reclaims it.
-    let strong = unsafe { rt::rc_strong_count(base as *mut u8) }.max(1);
-    for _ in 0..strong {
-        unsafe { rt::gos_rt_rc_release(base as *mut u8) };
-    }
-}
-
 /// Carriers built for a call's parameters, each word pair at a stable address
 /// the body reads through. Each holds one share of its payload and the body
 /// only borrows it, so the shares are given back when the dispatch ends, by
@@ -1879,7 +1735,6 @@ fn carrier_payload_to_value(shape: CarrierShape, at: usize, word: i64) -> Value 
             Value::NativeEnum(Arc::new(crate::value::NativeEnumOwner {
                 ptr: word as usize,
                 shape: enum_shape,
-                owned: false,
             }))
         }
         CarrierNode::Option | CarrierNode::Result => {
@@ -1888,23 +1743,6 @@ fn carrier_payload_to_value(shape: CarrierShape, at: usize, word: i64) -> Value 
             let inner = unsafe { rt::gos_rt_carrier_from_box(word) };
             carrier_to_value(shape, at, inner as i64, (inner >> 64) as i64)
         }
-    }
-}
-
-/// Gives back one share of the native enum `ptr`: the whole tree when the
-/// share is its last, as the runtime's release alone does not reach the
-/// strings and vectors its nodes hold.
-fn release_enum_share(ptr: i64, shape: &crate::value::NativeEnumShape) {
-    let base = (ptr as usize) & !7;
-    if shape.by_index || base == 0 {
-        return;
-    }
-    // SAFETY: `base` is a live node the caller holds a share of.
-    if unsafe { rt::rc_strong_count(base as *mut u8) } <= 1 {
-        free_native_enum(ptr, shape);
-    } else {
-        // SAFETY: as above; another share keeps the node alive.
-        unsafe { rt::gos_rt_rc_release(base as *mut u8) };
     }
 }
 
@@ -1932,7 +1770,7 @@ pub(crate) fn release_carrier_words(shape: CarrierShape, at: usize, disc: i64, p
                 .enum_shape()
                 .and_then(crate::value::native_shape)
                 .unwrap();
-            release_enum_share(payload, &enum_shape);
+            crate::value::release_native_enum_tree(payload as usize, &enum_shape);
         }
         CarrierNode::Option | CarrierNode::Result => {
             let slot = [disc, payload];
@@ -2266,7 +2104,6 @@ fn decode_tuple_elem(elem: TupleElem, word: i64) -> Value {
             Some(shape) => Value::NativeEnum(Arc::new(crate::value::NativeEnumOwner {
                 ptr: word as usize,
                 shape,
-                owned: true,
             })),
             None => Value::Unit,
         },
@@ -2402,13 +2239,13 @@ fn free_natives(natives: &[NativeArg], ret: Option<(JitKind, i64)>) {
 /// it), paired with the caller's binding the final value is read back into.
 type StrCell = (Box<i64>, Arc<ThreadConfinedCell>);
 
-/// Recursively frees the native enum trees marshalled in for `EnumPtr`
-/// `Value::Variant` params (each was built by `build_variant_to_native_enum`
-/// with strong count 1, owned end-to-end by the trampoline).
+/// Gives back the trampoline's share of each native enum tree marshalled in
+/// for an `EnumPtr` `Value::Variant` param. A body that answered or stored one
+/// holds a share of its own.
 fn free_built_enums(built: &[(i64, u32)]) {
     for &(ptr, idx) in built {
         if let Some(s) = crate::value::native_shape(idx) {
-            free_native_enum(ptr, &s);
+            crate::value::release_native_enum_tree(ptr as usize, &s);
         }
     }
 }
@@ -4284,7 +4121,7 @@ pub(crate) fn prepare(jit: std::sync::Arc<JitFn>) -> Option<Prepared> {
     // (a `Vec<Enum>` / `Vec<(String, Enum)>` field, transitively) routes
     // through the native path: marshalling a bytecode `Value::Variant` in
     // (deep, including its `Vec` fields) and freeing the temporaries needs
-    // `free_native_enum`, which the flat node-meta release of the scalar fast
+    // `release_native_enum_tree`, which the flat node-meta release of the scalar fast
     // path can't do. A scalar/string-only enum (e.g. an arithmetic-expression
     // tree) stays on the cheaper fast path - its shape has no `Vec` fields.
     let enum_param_deep = jit
@@ -4346,7 +4183,7 @@ pub(crate) fn prepare(jit: std::sync::Arc<JitFn>) -> Option<Prepared> {
 
 /// `true` when a native enum `shape` (transitively) carries a `Vec<Enum>` or
 /// `Vec<(String, Enum)>` variant field, so a value of it must be torn down
-/// with [`free_native_enum`] rather than a flat node-meta release.
+/// with `release_native_enum_tree` rather than a flat node-meta release.
 fn shape_needs_deep_free(idx: u32) -> bool {
     fn walk(idx: u32, seen: &mut Vec<u32>) -> bool {
         if seen.contains(&idx) {
@@ -4528,7 +4365,6 @@ pub(crate) fn invoke_prepared(p: &Prepared, args: &[Value], graph_cache: &GraphC
                     crate::value::NativeEnumOwner {
                         ptr: raw as usize,
                         shape,
-                        owned: true,
                     },
                 )));
             }
@@ -4563,10 +4399,9 @@ fn invoke_prepared_native(p: &Prepared, args: &[Value], graph_cache: &GraphCache
     // reclaimed with this vector once the body returns.
     let mut array_backings: Vec<Box<[i64]>> = Vec::new();
     // Native enum trees marshalled in for `EnumPtr` `Value::Variant` params:
-    // `(native ptr, shape index)`. The trampoline owns each end to end and
-    // frees it with `free_native_enum` after the call (the body only borrows
-    // it - params are borrowed, the caller releases - so a fresh result can't
-    // alias and be left dangling).
+    // `(native ptr, shape index)`. The trampoline holds one share of each and
+    // gives it back after the call; the body borrows it, and takes a share of
+    // its own of whatever it answers or stores.
     let mut built_enums: Vec<(i64, u32)> = Vec::new();
     // `&mut String` write-through cells: a heap-boxed slot holding the native
     // string pointer, passed as `*mut *mut c_char` so the body's append /
@@ -4776,7 +4611,7 @@ fn invoke_prepared_native(p: &Prepared, args: &[Value], graph_cache: &GraphCache
                 Value::NativeEnum(h) if h.shape.index == *idx => Slot::I(h.ptr as i64),
                 // Bytecode enum: marshal the whole `Value::Variant` tree (its
                 // scalar / string / enum / `Vec` fields) into the compiled
-                // representation, recording it for `free_native_enum` teardown.
+                // representation, recording it for release after the call.
                 Value::Variant(vinner) => {
                     let Some(ptr) = crate::value::native_shape(*idx)
                         .and_then(|s| build_variant_to_native_enum(vinner, &s))
@@ -4984,7 +4819,6 @@ fn invoke_prepared_native(p: &Prepared, args: &[Value], graph_cache: &GraphCache
             let v = Value::NativeEnum(Arc::new(crate::value::NativeEnumOwner {
                 ptr: payload as usize,
                 shape,
-                owned: true,
             }));
             Value::variant("Ok", vec![v])
         } else {
@@ -5039,7 +4873,6 @@ fn invoke_prepared_native(p: &Prepared, args: &[Value], graph_cache: &GraphCache
         let v = Value::NativeEnum(Arc::new(crate::value::NativeEnumOwner {
             ptr: ret_ptr as usize,
             shape,
-            owned: true,
         }));
         (v, None)
     } else if let Some(elems) = p.tuple_return {

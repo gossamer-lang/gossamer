@@ -42,13 +42,7 @@ unsafe fn cstr_to_string(p: *const c_char) -> String {
 /// First index at which `needle` appears in `haystack`, or `None`.
 /// Bit-identical to `gossamer_std::bytes::index_of`.
 fn bytes_index_of(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    if needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    crate::c_abi::string::bytes_find(haystack, needle)
 }
 
 /// Splits `haystack` on every `separator` occurrence into owned chunks.

@@ -1531,7 +1531,8 @@ mod static_path_tests {
     /// whatever the allocator has since put there.
     #[test]
     fn a_registered_route_holds_a_share_of_its_handler_environment() {
-        let meta: [i64; 2] = [8, 0];
+        // A struct with no counted fields.
+        let meta: [i64; 2] = [gossamer_abi::rc::RC_KIND_STRUCT, 0];
         // SAFETY: every pointer argument is a value this test built above and still holds live; a
         // null one is accepted by the callee.
         let env = unsafe { crate::c_abi::rc::gos_rt_rc_alloc(8, meta.as_ptr()) };
@@ -1560,7 +1561,8 @@ mod static_path_tests {
     /// counts its shares atomically, which registration is what establishes.
     #[test]
     fn a_registered_route_marks_its_handler_environment_shared() {
-        let meta: [i64; 2] = [8, 0];
+        // A struct with no counted fields.
+        let meta: [i64; 2] = [gossamer_abi::rc::RC_KIND_STRUCT, 0];
         // SAFETY: every pointer argument is a value this test built above and still holds live; a
         // null one is accepted by the callee.
         let env = unsafe { crate::c_abi::rc::gos_rt_rc_alloc(8, meta.as_ptr()) };

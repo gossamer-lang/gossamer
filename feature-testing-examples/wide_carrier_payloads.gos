@@ -1,0 +1,21 @@
+// Small 128-bit integers held in an `Option` or a `Result`.
+
+struct Wide { at: Option<i128>, both: Result<u128, i128>, plain: i128 }
+fn some(f: bool) -> Option<i128> { if f { Some(7) } else { None } }
+fn res(n: i64) -> Result<u128, i128> { if n > 0 { Ok(9) } else { Err(-3) } }
+fn nested(f: bool) -> Option<Option<i128>> { if f { Some(Some(-1)) } else { Some(None) } }
+fn main() {
+    let w = Wide { at: Some(3), both: Err(-4), plain: 5 }
+    println(f"{w.at:?} {w.both:?} {w.plain}")
+    println(f"{some(true) == Some(7)} {some(true) == Some(8)} {some(false) == None} {some(false) == Some(0)}")
+    println(f"{res(1) == Ok(9)} {res(0) == Err(-3)} {res(0) == Ok(9)} {res(1):?}")
+    println(f"{nested(true):?} {nested(false):?} {nested(true) == Some(Some(-1))}")
+    let m: Map<String, i128> = { "a": 5, "b": -6 }
+    println(f"{m["a"]} {m.get("b"):?} {m.get("c"):?} {m.get("b") == Some(-6)}")
+    let mut v: Vec<Option<i128>> = #[Some(1), None]
+    v.push(Some(-2))
+    println(f"{v} {v[2] == Some(-2)}")
+    let zero: Option<i128> = Some(0)
+    println(f"{zero.unwrap_or(4)} {some(false).unwrap_or(4)}")
+    match res(0) { Ok(n) => println(n), Err(e) => println(e) }
+}

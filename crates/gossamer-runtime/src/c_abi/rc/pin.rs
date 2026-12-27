@@ -467,6 +467,7 @@ mod tests {
     fn a_value_that_holds_cleanup_keeps_its_count() {
         static DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         struct Noted;
+        crate::c_abi::rc::managed_handle!(Noted);
         impl Drop for Noted {
             fn drop(&mut self) {
                 DROPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

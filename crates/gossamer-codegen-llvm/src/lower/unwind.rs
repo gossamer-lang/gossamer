@@ -29,6 +29,9 @@ pub(crate) const EXCEPTION_SLOT: &str = "%gos.unwind.exc";
 /// The alloca a catching call passes its callee, arguments, and results in.
 const CATCHING_BUFFER: &str = "%gos.unwind.ctx";
 
+/// The runtime call that runs a landing pad's thunk, catching its fault.
+const TRY_CALL_IN_PAD: &str = "gos_rt_unwind_try_call_in_pad";
+
 /// The runtime calls that keep the frame record a panic report reads. They are
 /// `extern "C"`, which no panic unwinds out of, so none needs an edge to a pad.
 const FRAME_LINE_CALLS: &[&str] = &[
@@ -724,6 +727,68 @@ impl<'a> CallLine<'a> {
         (text, name)
     }
 
+    /// What [`Self::pad_helper`] answers: whether a fault unwound, with the
+    /// call's own answer when it has one.
+    fn pad_answer(&self) -> String {
+        if self.ret == "void" {
+            "i32".to_string()
+        } else {
+            format!("{{ i32, {} }}", self.ret)
+        }
+    }
+
+    /// The function a landing pad makes this call through, as a module-level
+    /// definition, and its name. It holds the buffer `thunk` reads, so a body
+    /// needs no stack for one on the calls that return normally.
+    fn pad_helper(&self, thunk: &str) -> (String, String) {
+        let name = thunk.replacen("@gos.unwind.thunk.", "@gos.unwind.pad.", 1);
+        let answer = self.pad_answer();
+        let values: Vec<&str> = self
+            .args
+            .iter()
+            .map(|(ty, _)| &ty[..type_len(ty).unwrap_or(ty.len())])
+            .collect();
+        let mut text = format!("define internal {answer} {name}(ptr %callee");
+        for (index, ty) in values.iter().enumerate() {
+            let _ = write!(text, ", {ty} %a{index}");
+        }
+        let _ = writeln!(text, ") noinline cold {{\nentry:");
+        let _ = writeln!(
+            text,
+            "  %ctx = alloca [{} x i8], align 16",
+            self.words() * SLOT_BYTES
+        );
+        text.push_str("  store ptr %callee, ptr %ctx\n");
+        for (index, ty) in values.iter().enumerate() {
+            let offset = (1 + index) * SLOT_BYTES;
+            let _ = writeln!(
+                text,
+                "  %p{index} = getelementptr inbounds i8, ptr %ctx, i64 {offset}"
+            );
+            let _ = writeln!(text, "  store {ty} %a{index}, ptr %p{index}");
+        }
+        let _ = writeln!(
+            text,
+            "  %st = call i32 @{TRY_CALL_IN_PAD}(ptr {thunk}, ptr %ctx)"
+        );
+        if self.ret == "void" {
+            text.push_str("  ret i32 %st\n}");
+        } else {
+            let offset = (1 + self.args.len()) * SLOT_BYTES;
+            let _ = write!(
+                text,
+                "  %f = icmp ne i32 %st, 0\n  br i1 %f, label %faulted, label %returned\n\
+                 faulted:\n  ret {answer} {{ i32 1, {ret} undef }}\n\
+                 returned:\n  %rp = getelementptr inbounds i8, ptr %ctx, i64 {offset}\n  \
+                 %r = load {ret}, ptr %rp\n  \
+                 %a = insertvalue {answer} {{ i32 0, {ret} undef }}, {ret} %r, 1\n  \
+                 ret {answer} %a\n}}",
+                ret = self.ret
+            );
+        }
+        (text, name)
+    }
+
     /// The words of a catching call's buffer this call needs.
     fn words(&self) -> usize {
         1 + self.args.len() + usize::from(self.ret != "void")
@@ -778,6 +843,47 @@ fn write_catching_call(
             "  %gos.cc.{id}.rp = getelementptr inbounds i8, ptr {ctx}, i64 {offset}"
         );
         let _ = writeln!(out, "  {result} = load {}, ptr %gos.cc.{id}.rp", call.ret);
+    }
+}
+
+/// Writes a landing pad's catching call for `call` through `helper`, which
+/// branches to `bb{pad}` when a fault unwinds out of the callee and continues
+/// at label `resumed`.
+fn write_pad_call(
+    out: &mut String,
+    call: &CallLine<'_>,
+    helper: &str,
+    pad: u32,
+    resumed: &str,
+    id: u32,
+) {
+    let answer = call.pad_answer();
+    let mut args = format!("ptr {}", call.callee);
+    for (ty, value) in &call.args {
+        let value_ty = &ty[..type_len(ty).unwrap_or(ty.len())];
+        let _ = write!(args, ", {value_ty} {value}");
+    }
+    let has_answer = call.ret != "void";
+    let answered = if has_answer { "a" } else { "st" };
+    let _ = writeln!(
+        out,
+        "  %gos.cc.{id}.{answered} = call {answer} {helper}({args}){}",
+        call.meta
+    );
+    if has_answer {
+        let _ = writeln!(
+            out,
+            "  %gos.cc.{id}.st = extractvalue {answer} %gos.cc.{id}.a, 0"
+        );
+    }
+    let _ = writeln!(out, "  %gos.cc.{id}.f = icmp ne i32 %gos.cc.{id}.st, 0");
+    let _ = writeln!(
+        out,
+        "  br i1 %gos.cc.{id}.f, label %bb{pad}, label %{resumed}"
+    );
+    let _ = writeln!(out, "{resumed}:");
+    if let (Some(result), true) = (call.result, has_answer) {
+        let _ = writeln!(out, "  {result} = extractvalue {answer} %gos.cc.{id}.a, 1");
     }
 }
 
@@ -864,13 +970,22 @@ fn connect_calls(text: &str, plan: &UnwindPlan, sites: Option<&SitePads>) -> Opt
             let call = call?;
             let (thunk_text, thunk_name) = call.thunk();
             thunks.push(thunk_text);
-            buffer_words = buffer_words.max(call.words());
-            let (shim, pad) = if in_pad {
-                ("gos_rt_unwind_try_call_in_pad", plan.note_pad)
+            if in_pad {
+                let (helper_text, helper) = call.pad_helper(&thunk_name);
+                thunks.push(helper_text);
+                write_pad_call(&mut out, &call, &helper, plan.note_pad, &resumed, id);
             } else {
-                ("gos_rt_unwind_try_call", plan.cleanup_pad)
-            };
-            write_catching_call(&mut out, &call, &thunk_name, shim, pad, &resumed, id);
+                buffer_words = buffer_words.max(call.words());
+                write_catching_call(
+                    &mut out,
+                    &call,
+                    &thunk_name,
+                    "gos_rt_unwind_try_call",
+                    plan.cleanup_pad,
+                    &resumed,
+                    id,
+                );
+            }
         } else {
             let site = sites.and_then(|sites| sites.key(&known));
             if site
@@ -1443,6 +1558,24 @@ mod tests {
             Some(("ptr byval({ i64, i64 }) align 8", "%v"))
         );
         assert_eq!(split_arg("i64 0"), Some(("i64", "0")));
+    }
+
+    #[test]
+    fn a_landing_pads_call_keeps_its_buffer_out_of_the_body() {
+        let call = CallLine::parse("%r = call i64 @give(ptr nonnull %l1, double %x), !dbg !7")
+            .expect("the line is a call");
+        let (_, thunk) = call.thunk();
+        let (helper_text, helper) = call.pad_helper(&thunk);
+        assert!(helper_text.contains("%ctx = alloca [64 x i8], align 16"));
+        assert!(helper_text.contains(") noinline cold {"));
+        let mut out = String::new();
+        write_pad_call(&mut out, &call, &helper, 3, "inv.0", 0);
+        assert!(!out.contains("alloca") && !out.contains(CATCHING_BUFFER));
+        assert!(out.contains(&format!(
+            "= call {{ i32, i64 }} {helper}(ptr @give, ptr %l1, double %x), !dbg !7"
+        )));
+        assert!(out.contains("br i1 %gos.cc.0.f, label %bb3, label %inv.0"));
+        assert!(out.ends_with("  %r = extractvalue { i32, i64 } %gos.cc.0.a, 1\n"));
     }
 
     #[test]

@@ -532,20 +532,12 @@ impl<'a> Lowerer<'a> {
                 Some(self.body.local_ty(place.local))
             }
             _ => {
-                let Some(TyKind::Adt { def, substs }) = self.tcx.kind(carrier) else {
-                    return Ok(None);
-                };
-                let types = substs.types();
                 // A constant discriminant names the arm; `Some` and `Ok` are 0.
                 let arm = match disc {
                     Operand::Const(ConstValue::Int(n)) => usize::try_from(*n).unwrap_or(0),
                     _ => 0,
                 };
-                match def.local {
-                    n if n == u32::MAX - 1 && arm == 0 => types.first().copied(),
-                    n if n == u32::MAX => types.get(arm.min(1)).copied(),
-                    _ => None,
-                }
+                self.tcx.carrier_payload_ty(carrier, arm)
             }
         };
         let Some(payload_ty) = payload_ty.filter(|ty| self.tcx.is_wide_int(*ty)) else {

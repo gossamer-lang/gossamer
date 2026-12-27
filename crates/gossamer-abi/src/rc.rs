@@ -59,10 +59,12 @@ pub const RC_KIND_STRUCT_GUARDED: i64 = 6;
 pub const RC_KIND_SLOT_CHILDREN: i64 = 7;
 
 /// Layout of a runtime object the runtime itself allocated, such as a lock:
-/// `[kind, finalizer]`, where `finalizer` is the address of an
-/// `unsafe extern "C" fn(*mut u8)` that drops the payload in place. The node
-/// has no counted children; its last release runs the finalizer before the
-/// block is freed.
+/// `[kind, finalizer, share]`, where `finalizer` is the address of an
+/// `unsafe extern "C" fn(*mut u8)` that drops the payload in place, and
+/// `share` that of an `unsafe extern "C" fn(*const u8)` that prepares it for
+/// other goroutines. The node has no counted children; its last release runs
+/// the finalizer before the block is freed, and `share` runs once, before the
+/// node is first published.
 pub const RC_KIND_FINALIZED: i64 = 8;
 
 /// `meta[0]` flag above the kind bits: no object laid out by this meta can

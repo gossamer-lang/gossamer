@@ -1,7 +1,7 @@
 // One `http::Server` accepting on a plain and a TLS listener at once: the
 // same handler answers both, under the same body budget. The fixed ports are
 // this fixture's own.
-use std::{http, net, process, time, tls}
+use std::{errors, http, net, process, time, tls}
 
 const CA: String = "-----BEGIN CERTIFICATE-----\nMIIBpDCCAUmgAwIBAgIUHyduEeFdF38I0DxCOXdYOi/Qi2kwCgYIKoZIzj0EAwIw\nHjEcMBoGA1UEAwwTR29zc2FtZXIgRml4dHVyZSBDQTAgFw0yNjExMjYxMDMwMjFa\nGA8yMTI2MTEwMjEwMzAyMVowHjEcMBoGA1UEAwwTR29zc2FtZXIgRml4dHVyZSBD\nQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABGr+5syS/ELdZodU91XvWp0H11d6\nWbs4jKSMVXiXkbd+oEBYfY8y2hONo9NsYB2H2sln+bHwC1v/6r6/6w+u0vOjYzBh\nMB0GA1UdDgQWBBQMHKXKgVJSNnaV1+tTthpk2mX0GDAfBgNVHSMEGDAWgBQMHKXK\ngVJSNnaV1+tTthpk2mX0GDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIB\nBjAKBggqhkjOPQQDAgNJADBGAiEAp1mq/UJpjMAMWDhGfWZFnavMiQNKzaB28cZS\n/KfMygICIQCdl0q/Z0TZt9HyyWz1+kRVmPqxryXqX2GpXJOeyWUntg==\n-----END CERTIFICATE-----\n"
 
@@ -68,23 +68,32 @@ fn secure(addr: String, request: String) -> String {
     }
 }
 
+// The server keeps a configuration the program holds no name for.
+fn listen_with_its_own(server: http::Server, addr: String) -> Result<(), errors::Error> {
+    server.listen_tls(addr, tls::ServerConfig::new(CERT, KEY)?)
+}
+
 fn main() {
     let plain_addr = "127.0.0.1:23961"
     let tls_addr = "127.0.0.1:23964"
+    let inline_addr = "127.0.0.1:23965"
     let config = tls::ServerConfig::new(CERT, KEY).unwrap()
     let server = http::Server::new().max_body_bytes(8)
     server.listen(plain_addr).unwrap()
     server.listen_tls(tls_addr, config).unwrap()
+    listen_with_its_own(server, inline_addr).unwrap()
     println(f"addr is the plain listener: {server.addr() == plain_addr}")
     spawn(|| {
         let _ = server.serve(App { })
     })
     await_ready(plain_addr)
     await_ready(tls_addr)
+    await_ready(inline_addr)
     let get = "GET /one HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
     let big = "POST /two HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20\r\nConnection: close\r\n\r\n01234567890123456789"
     println(f"plain: {plain(plain_addr, get)}")
     println(f"tls: {secure(tls_addr, get)}")
+    println(f"tls, configured in the call: {secure(inline_addr, get)}")
     println(f"plain over budget: {plain(plain_addr, big).split(" | ").first().unwrap_or("")}")
     println(f"tls over budget: {secure(tls_addr, big).split(" | ").first().unwrap_or("")}")
     process::exit(0)

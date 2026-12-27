@@ -3717,6 +3717,10 @@ impl<'a> Builder<'a> {
             .iter()
             .map(|ty| self.peel_ref_ty(*ty))
             .find(|ty| self.is_result_or_option_adt(*ty))?;
+        // Payloads that are equal exactly when their words are need no call.
+        if self.carrier_payloads_are_plain_words(carrier) {
+            return Some(self.lower_unordered_carrier_eq(op, lhs_local, rhs_local, carrier, span));
+        }
         let Some(desc) = self.ordering_stream(carrier) else {
             // Equality is also defined for unordered payloads, including an
             // enum with a Map arm. Compare the active arm through its typed
@@ -3732,6 +3736,23 @@ impl<'a> Builder<'a> {
             Operand::Const(ConstValue::Str(desc_text)),
         ];
         Some(self.lower_equality_call(op, "gos_rt_desc_eq", args, span))
+    }
+
+    /// Whether every payload of an `Option` / `Result` type is an integer of
+    /// at most 64 bits, a `bool`, or a `char`. A float is left out because its
+    /// equality is not its bits', and a 128-bit integer because it is boxed.
+    fn carrier_payloads_are_plain_words(&self, carrier: Ty) -> bool {
+        use gossamer_types::{IntTy, TyKind};
+        let TyKind::Adt { substs, .. } = self.tcx.kind_of(carrier) else {
+            return false;
+        };
+        let payloads = substs.types();
+        !payloads.is_empty()
+            && payloads.iter().all(|ty| match self.tcx.kind_of(*ty) {
+                TyKind::Int(width) => !matches!(width, IntTy::I128 | IntTy::U128),
+                TyKind::Bool | TyKind::Char => true,
+                _ => false,
+            })
     }
 
     fn lower_unordered_carrier_eq(

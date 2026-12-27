@@ -1,0 +1,113 @@
+// Both sides of an `if` write one element of one vector.
+
+fn merge(out: &mut Vec<i32>, a: [i32], b: [i32]) {
+    let mut i = 0
+    let mut j = 0
+    let mut k = 0
+    while i < a.len() && j < b.len() {
+        if a[i] <= b[j] {
+            out[k] = a[i]
+            i += 1
+        } else {
+            out[k] = b[j]
+            j += 1
+        }
+        k += 1
+    }
+    while i < a.len() {
+        out[k] = a[i]
+        i += 1
+        k += 1
+    }
+    while j < b.len() {
+        out[k] = b[j]
+        j += 1
+        k += 1
+    }
+}
+
+// Each side steps the index it stored at.
+fn step_index(xs: &mut Vec<i64>, flags: [bool]) -> i64 {
+    let mut at = 0
+    for flag in flags {
+        if flag {
+            xs[at] = 7
+            at += 1
+        } else {
+            xs[at] = -7
+            at += 2
+        }
+    }
+    at
+}
+
+// Each side reads the vector it writes.
+fn within(xs: &mut Vec<f64>, n: i64) {
+    for i in 1..n {
+        if xs[i] < xs[i - 1] { xs[i] = xs[i - 1] } else { xs[0] = xs[i] }
+        if xs[i] > 2.5 { xs[i] = xs[0] } else { xs[i] = xs[i - 1] }
+    }
+}
+
+fn narrow(bytes: &mut Vec<u8>, marks: &mut Vec<bool>, letters: &mut Vec<char>) {
+    for i in 0..bytes.len() {
+        let low = bytes[i] < 128
+        if low { bytes[i] = 255 } else { bytes[i] = 1 }
+        if low { marks[i] = true } else { marks[i] = false }
+        if low { letters[i] = 'a' } else { letters[i] = 'z' }
+    }
+}
+
+// The copy keeps the values it was made with.
+fn shared_copy() {
+    let mut xs = #[1, 2, 3]
+    let before = xs
+    for i in 0..3 {
+        if xs[i] % 2 == 0 { xs[i] = 20 } else { xs[i] = 10 }
+    }
+    println(f"{before} {xs}")
+}
+
+fn put(xs: &mut Vec<i64>, k: i64, first: bool) {
+    if first { xs[k] = 1 } else { xs[k] = 2 }
+}
+
+fn out_of_range(k: i64, first: bool) {
+    let ended = cohort {
+        let task = spawn(|| {
+            let mut xs = #[0, 0, 0]
+            put(&mut xs, k, first)
+            xs
+        })
+        match task.join() {
+            Ok(xs) => println(f"{xs}")
+            Err(e) => println(e)
+        }
+    }
+    println(ended.is_ok())
+}
+
+fn main() {
+    let mut out: Vec<i32> = #[0; 9]
+    merge(&mut out, [1, 4, 4, 9], [2, 3, 4, 10, 11])
+    println(f"{out}")
+
+    let mut xs = #[0; 6]
+    println(step_index(&mut xs, [true, false, true, false]))
+    println(f"{xs}")
+
+    let mut floats = #[3.5, 1.5, 4.5, 2.0, 0.5]
+    within(&mut floats, 5)
+    println(f"{floats}")
+
+    let mut bytes: Vec<u8> = #[0, 200, 127, 128]
+    let mut marks = #[false; 4]
+    let mut letters = #[' '; 4]
+    narrow(&mut bytes, &mut marks, &mut letters)
+    println(f"{bytes} {marks} {letters}")
+
+    shared_copy()
+    out_of_range(1, true)
+    out_of_range(3, true)
+    out_of_range(-1, false)
+}

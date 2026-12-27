@@ -947,6 +947,7 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
         crate::opt::elide_vec_clone_of_dead_aggregate_source(body, &user_fn_names);
         crate::opt::compact_nested_vecs_on_outliving_store(body, tcx);
         crate::opt::move_vec_clone_of_dead_local(body, tcx, &user_fn_names);
+        crate::opt::share_vec_clones_of_dead_payloads(body, tcx, &user_fn_names);
         crate::opt::share_read_only_vec_bindings(body, tcx);
         // Follows the drop passes, so the carrier releases they place are part
         // of what it accounts for.

@@ -37,11 +37,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 use std::cell::Cell;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicPtr, AtomicUsize};
 
 /// Payload type for Gossamer-originated panics. Raised by the
 /// runtime's `gos_rt_panic` on the goroutine path and recognised by
@@ -136,6 +132,8 @@ pub fn swap_joinable_spawn(joinable: bool) -> bool {
     IN_JOINABLE_SPAWN.with(|c| c.replace(joinable))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod asan_fiber;
 mod slots;
 mod stacks;
 #[cfg(not(target_arch = "wasm32"))]
@@ -418,7 +416,10 @@ pub struct Goroutine {
     /// Taken out only by `drop`, which hands a finished coroutine's stack
     /// to [`recycle_stack`].
     coro: std::mem::ManuallyDrop<Coroutine<(), (), (), GoroutineStack>>,
-    published: Arc<Published>,
+    /// The goroutine's yielder, null until its body starts.
+    yielder: *mut (),
+    /// The stack pointer at its last [`suspend`], or `0` before the first.
+    suspended_at: usize,
     /// This goroutine's [`local_word`], held here while it is suspended.
     local: usize,
     /// Its [`stack_limit`], held here while it is suspended: its slot's, or
@@ -427,18 +428,8 @@ pub struct Goroutine {
     /// The recursion guard's origin and budget for the stack it suspended
     /// on, `(0, 0)` before its body armed one.
     guard: (usize, usize),
-    /// The stack pointer at its last [`suspend`], or `0` before the first.
-    suspended_at: usize,
-}
-
-/// What a goroutine's body tells the workers that resume it, written once as
-/// the body starts.
-#[cfg(not(target_arch = "wasm32"))]
-struct Published {
-    /// The goroutine's yielder, null until the body starts.
-    yielder: AtomicPtr<()>,
-    /// The address its first stack starts from. `0` until the body starts.
-    stack_origin: AtomicUsize,
+    /// The bounds of the stack it suspended on, for the sanitizer.
+    bounds: asan_fiber::Bounds,
 }
 
 // SAFETY: the coroutine's stack and saved register state are
@@ -477,32 +468,22 @@ impl Goroutine {
     /// (`vm.max_map_count`), which a stack's guard page makes a program hit at
     /// roughly half that many live goroutines.
     pub fn try_new(main: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<Self> {
-        let published = Arc::new(Published {
-            yielder: AtomicPtr::new(std::ptr::null_mut()),
-            stack_origin: AtomicUsize::new(0),
-        });
-        let publish = Arc::clone(&published);
         let stack = take_stack()?;
         #[cfg(unix)]
         let (limit, floor) = (stack.compiled_limit(), stack.guard_floor());
         #[cfg(not(unix))]
         let (limit, floor) = (0, None::<usize>);
+        let bounds = asan_fiber::bounds_of(&stack);
         let coro = Coroutine::with_stack(stack, move |yielder: &Yielder<(), ()>, ()| {
+            let _stay = asan_fiber::Stay::for_goroutine();
             // The yielder is a stack value with an address that is
-            // stable for the lifetime of the coroutine. Two writes
-            // happen on first entry:
-            //
-            // 1. `Published::yielder` - published so subsequent resumes
-            //    (which the scheduler initiates from a worker M
-            //    that may differ from this one) can read the
-            //    pointer and re-arm the worker's TLS_YIELDER.
-            // 2. `set_current_yielder` - bootstrap value for *this*
-            //    first resume, so `suspend()` can find the yielder
-            //    before the worker had a chance to set TLS itself.
+            // stable for the lifetime of the coroutine. The resume that
+            // starts the body reads it back from the thread-local once the
+            // body suspends, and a later resume, on whichever worker, sets
+            // it from there.
             let ptr = std::ptr::from_ref::<Yielder<(), ()>>(yielder)
                 .cast::<()>()
                 .cast_mut();
-            publish.yielder.store(ptr, Ordering::Release);
             set_current_yielder(ptr);
             // Arm the byte-budget recursion guard at the shallowest
             // point of this goroutine's stack. `resume` keeps what is
@@ -512,7 +493,6 @@ impl Goroutine {
                 || stack_size().saturating_sub(STACK_GUARD_MARGIN),
                 |floor| origin.saturating_sub(floor),
             );
-            publish.stack_origin.store(origin, Ordering::Release);
             let _ = set_stack_guard(origin, budget);
             // contain panics inside the
             // goroutine body so they don't propagate to the
@@ -535,11 +515,12 @@ impl Goroutine {
         });
         Ok(Self {
             coro: std::mem::ManuallyDrop::new(coro),
-            published,
+            yielder: std::ptr::null_mut(),
+            suspended_at: 0,
             local: 0,
             limit,
             guard: (0, 0),
-            suspended_at: 0,
+            bounds,
         })
     }
 
@@ -549,7 +530,7 @@ impl Goroutine {
     /// thread-local state before calling [`Self::resume`].
     #[must_use]
     pub fn yielder_ptr(&self) -> *mut () {
-        self.published.yielder.load(Ordering::Acquire)
+        self.yielder
     }
 
     /// Resumes execution of the goroutine. Returns `true` when the
@@ -574,8 +555,12 @@ impl Goroutine {
         }
         let worker_limit = slots::swap_stack_limit(self.limit);
         let outer = LOCAL_WORD.with(|word| word.replace(self.local));
-        let done = match self.coro.resume(()) {
+        let away = asan_fiber::Away::to_goroutine(self.bounds);
+        let resumed = self.coro.resume(());
+        self.bounds = away.back();
+        let done = match resumed {
             CoroutineResult::Yield(()) => {
+                self.yielder = CURRENT_YIELDER.with(Cell::get);
                 self.suspended_at = SUSPENDED_AT.with(Cell::get);
                 false
             }
@@ -667,12 +652,6 @@ impl Goroutine {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-thread_local! {
-    /// Where the goroutine that last suspended on this thread left its stack.
-    static SUSPENDED_AT: Cell<usize> = const { Cell::new(0) };
-}
-
 thread_local! {
     /// The running goroutine's [`local_word`], or the thread's own when no
     /// goroutine runs on it.
@@ -714,6 +693,9 @@ impl Drop for Goroutine {
             let coro = unsafe { std::mem::ManuallyDrop::take(&mut self.coro) };
             recycle_stack(coro.into_stack());
         } else {
+            // A coroutine that never started has no stack to go to.
+            let _away =
+                (!self.yielder.is_null()).then(|| asan_fiber::Away::to_goroutine(self.bounds));
             // SAFETY: `drop` runs once and nothing reads `self.coro` after this drop; a
             // suspended coroutine unwinds its own stack here.
             unsafe { std::mem::ManuallyDrop::drop(&mut self.coro) };
@@ -728,6 +710,12 @@ thread_local! {
     /// Code paths that want to suspend the calling goroutine read
     /// this and call `suspend()` on the yielder.
     static CURRENT_YIELDER: Cell<*mut ()> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// Where the goroutine that last suspended on this thread left its stack.
+    static SUSPENDED_AT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Sets the thread-local current-yielder pointer. Called by the
@@ -777,7 +765,75 @@ pub fn suspend() {
     // the worker's stack.
     let yielder: &Yielder<(), ()> = unsafe { &*ptr.cast::<Yielder<(), ()>>() };
     SUSPENDED_AT.with(|at| at.set(current_stack_ptr()));
+    let _away = asan_fiber::Away::to_worker();
     yielder.suspend(());
+}
+
+/// Runs `f` on the stack of the worker thread that resumed the calling
+/// goroutine, or in place when the caller is no goroutine.
+///
+/// A worker's own stack is in use all the time, so it stays in the
+/// processor's caches, where the stack of a goroutine that waited behind
+/// thousands of others does not. What the runtime does for a goroutine
+/// between two waits is cheaper there, and leaves the goroutine's stack with
+/// little to hold.
+///
+/// `f` must not suspend: until it returns it counts as code outside any
+/// goroutine, so [`in_goroutine`] is false and [`suspend`] panics. It must
+/// not run Gossamer code either, which relies on the stack it runs on being
+/// able to grow.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn on_worker_stack<R>(f: impl FnOnce() -> R) -> R {
+    /// Puts back what describes the goroutine's stack, on an unwind too.
+    struct Returned {
+        yielder: *mut (),
+        guard: (usize, usize),
+        limit: usize,
+    }
+    impl Drop for Returned {
+        fn drop(&mut self) {
+            let _ = slots::swap_stack_limit(self.limit);
+            let _ = set_stack_guard(self.guard.0, self.guard.1);
+            set_current_yielder(self.yielder);
+        }
+    }
+    /// Lets a closure cross to the other stack, which belongs to this thread.
+    struct SameThread<F>(F);
+    // SAFETY: the closure runs on the calling thread and has returned before
+    // the caller goes on, so nothing in it reaches another thread.
+    unsafe impl<F> Send for SameThread<F> {}
+    impl<R, F: FnOnce() -> R> SameThread<F> {
+        fn run(self) -> R {
+            (self.0)()
+        }
+    }
+
+    let ptr = CURRENT_YIELDER.with(Cell::get);
+    if ptr.is_null() {
+        return f();
+    }
+    let _returned = Returned {
+        yielder: ptr,
+        guard: set_stack_guard(0, 0),
+        limit: slots::swap_stack_limit(0),
+    };
+    clear_current_yielder();
+    // SAFETY: the scheduler sets this pointer to the yielder of the goroutine
+    // running on this thread, which is the caller, so the yielder is live and
+    // the worker below it is suspended in the resume that runs the caller.
+    let yielder: &Yielder<(), ()> = unsafe { &*ptr.cast::<Yielder<(), ()>>() };
+    let f = SameThread(f);
+    let _away = asan_fiber::Away::to_worker();
+    yielder.on_parent_stack(move || {
+        let _visit = asan_fiber::Visit::new();
+        f.run()
+    })
+}
+
+/// Runs `f` in place: a goroutine runs on the one stack there is.
+#[cfg(target_arch = "wasm32")]
+pub fn on_worker_stack<R>(f: impl FnOnce() -> R) -> R {
+    f()
 }
 
 /// Suspension is unavailable on single-threaded wasm32 (no stackful
@@ -801,6 +857,7 @@ pub fn suspend() {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::sync::Mutex;
 
     #[test]
@@ -903,6 +960,69 @@ mod tests {
         let deep = frames_held_at_depth(32);
         assert!(!shallow.is_empty());
         assert!(deep.len() > shallow.len());
+    }
+
+    #[test]
+    fn worker_stack_is_the_resuming_threads_and_the_goroutine_goes_on_after() {
+        let seen: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_inside = Arc::clone(&seen);
+        let mut g = Goroutine::new(Box::new(move || {
+            let own = current_stack_ptr();
+            let guard = stack_guard();
+            let there = on_worker_stack(|| {
+                assert!(!in_goroutine());
+                current_stack_ptr()
+            });
+            let unwound = std::panic::catch_unwind(|| on_worker_stack(|| panic!("inside")));
+            assert!(unwound.is_err());
+            assert!(in_goroutine());
+            assert_eq!(stack_guard(), guard);
+            suspend();
+            let again = on_worker_stack(current_stack_ptr);
+            *seen_inside.lock().unwrap() = vec![own, there, again];
+        }));
+        let here = current_stack_ptr();
+        set_current_yielder(g.yielder_ptr());
+        assert!(!g.resume());
+        set_current_yielder(g.yielder_ptr());
+        assert!(g.resume());
+        clear_current_yielder();
+        let seen = seen.lock().unwrap();
+        let near = |at: usize| here.abs_diff(at) < 256 * 1024;
+        assert!(!near(seen[0]), "the goroutine has a stack of its own");
+        assert!(near(seen[1]) && near(seen[2]));
+    }
+
+    #[test]
+    fn a_goroutine_moves_between_threads_and_unwinds_when_dropped_suspended() {
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let held = Dropped(Arc::clone(&dropped));
+        let mut g = Goroutine::new(Box::new(move || {
+            let _held = held;
+            loop {
+                let caught = std::panic::catch_unwind(|| on_worker_stack(|| panic!("inside")));
+                assert!(caught.is_err());
+                suspend();
+            }
+        }));
+        let turn = |mut g: Goroutine| {
+            set_current_yielder(g.yielder_ptr());
+            assert!(!g.resume());
+            clear_current_yielder();
+            g
+        };
+        g = turn(g);
+        g = std::thread::spawn(move || turn(g)).join().unwrap();
+        g = turn(g);
+        assert!(!dropped.load(Ordering::Acquire));
+        drop(g);
+        assert!(dropped.load(Ordering::Acquire));
     }
 
     #[test]

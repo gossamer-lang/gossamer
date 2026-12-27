@@ -3,6 +3,7 @@
 include!("opt/entry.rs");
 include!("opt/unbox_carriers.rs");
 include!("opt/reserve.rs");
+include!("opt/payload_shares.rs");
 include!("opt/inline.rs");
 include!("opt/simple_passes.rs");
 include!("opt/rc_cleanup.rs");
@@ -26,6 +27,7 @@ include!("opt/field_count_loops.rs");
 include!("opt/pop_into.rs");
 include!("opt/exit_releases.rs");
 include!("opt/exit_tails.rs");
+include!("opt/branch_stores.rs");
 include!("opt/region_pops.rs");
 include!("opt/move_forward.rs");
 include!("opt/move_out.rs");

@@ -21,9 +21,11 @@
 //! bounds a stalled peer, where seconds matter and a few milliseconds of slack
 //! do not.
 
+use std::cell::UnsafeCell;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -71,33 +73,54 @@ pub struct PollDesc {
     /// read the count before checking its condition sees one that landed
     /// before it parked.
     interrupts: AtomicU64,
-    /// The connection that waits here for its next request, held while `read`
-    /// is `RESTING`.
-    resting: Mutex<Option<Open>>,
+    /// The connection that waits here for its next request.
+    ///
+    /// Whoever moves `read` out of `RESTING` owns this place until it stores
+    /// `read` again. While `read` is not `RESTING`, the goroutine serving the
+    /// connection does.
+    resting: UnsafeCell<Option<Open>>,
 }
 
+// SAFETY: `read` passes `resting`, whose connection is `Send`, from one thread
+// to the next, so no two reach it at once. The other fields are atomics.
+unsafe impl Sync for PollDesc {}
+
 impl PollDesc {
-    /// Records that the socket can be read from.
-    fn notify_reader(&self, desk: &Desk, woken: &mut Vec<u32>) {
+    /// Records that the socket can be read from, answering the connection that
+    /// rested here until now, if one did.
+    fn notify_reader(&self, woken: &mut Vec<u32>) -> Option<Open> {
         let previous = self.read.swap(READY, Ordering::AcqRel);
         if previous == RESTING {
-            self.wake_resting(desk);
-        } else {
-            push_waiter(previous, woken);
+            // SAFETY: the swap took `read` out of `RESTING`.
+            return unsafe { self.wake_resting() };
+        }
+        push_waiter(previous, woken);
+        None
+    }
+
+    /// Records that the socket can be written to.
+    fn notify_writer(&self, woken: &mut Vec<u32>) {
+        // Every event of a socket reports its room to write as well. Room a
+        // waiter has yet to use needs no second record: one that uses it now
+        // writes after this event.
+        if self.write.load(Ordering::Acquire) != READY {
+            push_waiter(self.write.swap(READY, Ordering::AcqRel), woken);
         }
     }
 
-    /// Puts the connection resting here on `desk`. The caller took `read` out
-    /// of `RESTING`.
-    fn wake_resting(&self, desk: &Desk) {
-        let resting = self.resting.lock().take();
+    /// Takes the connection resting here, for a desk.
+    ///
+    /// # Safety
+    ///
+    /// The caller took `read` out of `RESTING`.
+    unsafe fn wake_resting(&self) -> Option<Open> {
+        // SAFETY: the place is the caller's until `read` is stored below.
+        let resting = unsafe { (*self.resting.get()).take() };
         self.read_deadline.store(0, Ordering::Release);
         // The connection reads before it waits again, so it needs no word of
         // the readiness that woke it.
         self.read.store(EMPTY, Ordering::Release);
-        if let Some(open) = resting {
-            desk.arrive(open);
-        }
+        resting
     }
 
     fn slots(&self, direction: Direction) -> (&AtomicU64, &AtomicU64) {
@@ -113,6 +136,8 @@ impl PollDesc {
 struct Driver {
     poll: mio::Poll,
     events: mio::Events,
+    /// The connections a pass found ready, put on the desk together.
+    arrived: Vec<Open>,
 }
 
 /// Registered sockets and sleep timers for one worker index, or for the
@@ -123,6 +148,9 @@ pub(crate) struct Poller {
     waker: mio::Waker,
     descs: Mutex<Slab>,
     timers: Mutex<Timers>,
+    /// The latest moment, in nanoseconds past [`epoch`], a pass has fired the
+    /// due timers of: every timer up to it has left `timers`.
+    fired_through: AtomicU64,
     /// Deadline, in nanoseconds past [`epoch`], a blocked pass sleeps until,
     /// or 0 while no pass is blocked.
     sleeping_until: AtomicU64,
@@ -140,26 +168,34 @@ pub(crate) struct Poller {
     desk: Desk,
 }
 
-/// One sleeping goroutine. `claimed` is taken by whichever of the poller (the
-/// deadline came) and the sleeper (it woke for another reason, a cancellation)
-/// gets there first, so a sleep that ended early never unparks its goroutine
-/// later, in the middle of some other wait.
-struct Timer {
+/// Names one pending timer of a poller: its deadline, and a number that tells
+/// apart the timers due at the same moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct TimerKey {
     at: u64,
+    seq: u32,
+}
+
+/// One sleeping goroutine. A server can have one per request it is answering,
+/// so an entry is kept to two words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Timer {
+    key: TimerKey,
     gid: u32,
-    claimed: Arc<AtomicBool>,
-    /// For the deadline of a [`Registration::park_until_ready`], the waiter
-    /// word the goroutine parked in. The deadline wakes it only by taking
-    /// that word, as readiness does, so exactly one of them unparks it.
-    slot: Option<SlotClaim>,
 }
 
 /// A poller's pending timers.
 #[derive(Default)]
 struct Timers {
     heap: BinaryHeap<Reverse<Timer>>,
-    /// Entries in `heap` whose goroutine woke first and withdrew them.
-    cancelled: usize,
+    next_seq: u32,
+    /// Entries in `heap` whose goroutine woke before the deadline, which wake
+    /// nothing.
+    withdrawn: HashSet<TimerKey>,
+    /// For the deadline of a [`Registration::park_until_ready`], the waiter
+    /// word the goroutine parked in. The deadline wakes it only by taking
+    /// that word, as readiness does, so exactly one of them unparks it.
+    claims: HashMap<TimerKey, SlotClaim>,
 }
 
 /// A parked waiter word: the descriptor, the direction, and the value the
@@ -177,26 +213,6 @@ impl SlotClaim {
         let (slot, _) = self.desc.slots(self.direction);
         slot.compare_exchange(self.waiter, EMPTY, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
-    }
-}
-
-impl PartialEq for Timer {
-    fn eq(&self, other: &Self) -> bool {
-        (self.at, self.gid) == (other.at, other.gid)
-    }
-}
-
-impl Eq for Timer {}
-
-impl PartialOrd for Timer {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Timer {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.at, self.gid).cmp(&(other.at, other.gid))
     }
 }
 
@@ -248,11 +264,13 @@ impl Poller {
             driver: Mutex::new(Driver {
                 poll,
                 events: mio::Events::with_capacity(256),
+                arrived: Vec::new(),
             }),
             registry,
             waker,
             descs: Mutex::new(Slab::default()),
             timers: Mutex::new(Timers::default()),
+            fired_through: AtomicU64::new(0),
             sleeping_until: AtomicU64::new(0),
             deadlines_armed: AtomicBool::new(false),
             next_sweep: AtomicU64::new(u64::MAX),
@@ -269,9 +287,7 @@ impl Poller {
     /// Makes what a pass found ready runnable: the goroutines in `woken`,
     /// which is left empty, and one to serve the connections on the desk.
     pub(crate) fn deliver(&'static self, woken: &mut Vec<u32>) {
-        for gid in woken.drain(..) {
-            crate::sched_global::unpark(Gid(gid));
-        }
+        crate::sched_global::unpark_all(woken);
         self.desk.call_server();
     }
 
@@ -284,7 +300,7 @@ impl Poller {
     #[cfg(not(miri))]
     pub(crate) fn holds_waiters(&self) -> bool {
         let timers = self.timers.lock();
-        timers.heap.len() > timers.cancelled
+        timers.heap.len() > timers.withdrawn.len()
             || self.descs.lock().entries.iter().any(Option::is_some)
     }
 
@@ -323,7 +339,11 @@ impl Poller {
         } else {
             Some(Duration::ZERO)
         };
-        let Driver { poll, events } = &mut *driver;
+        let Driver {
+            poll,
+            events,
+            arrived,
+        } = &mut *driver;
         // An interrupted or refused poll delivers nothing; the next pass
         // polls again.
         let polled = poll.poll(events, timeout).is_ok();
@@ -339,12 +359,14 @@ impl Poller {
                 };
                 let failed = event.is_error();
                 if failed || event.is_readable() || event.is_read_closed() {
-                    desc.notify_reader(&self.desk, woken);
+                    arrived.extend(desc.notify_reader(woken));
                 }
                 if failed || event.is_writable() || event.is_write_closed() {
-                    push_waiter(desc.write.swap(READY, Ordering::AcqRel), woken);
+                    desc.notify_writer(woken);
                 }
             }
+            drop(descs);
+            self.desk.arrive_all(arrived);
         }
         drop(driver);
         let ended = Instant::now();
@@ -359,7 +381,7 @@ impl Poller {
             .lock()
             .heap
             .peek()
-            .map_or(u64::MAX, |Reverse(t)| t.at);
+            .map_or(u64::MAX, |Reverse(t)| t.key.at);
         if self.deadlines_armed.load(Ordering::Acquire) {
             next_timer.min(self.next_sweep.load(Ordering::Acquire))
         } else {
@@ -370,15 +392,25 @@ impl Poller {
     fn fire_due(&self, now: u64, woken: &mut Vec<u32>) {
         {
             let mut timers = self.timers.lock();
-            while timers.heap.peek().is_some_and(|Reverse(t)| t.at <= now) {
-                let Some(Reverse(timer)) = timers.heap.pop() else {
+            while timers.heap.peek().is_some_and(|Reverse(t)| t.key.at <= now) {
+                let Some(Reverse(Timer { key, gid })) = timers.heap.pop() else {
                     break;
                 };
-                if timer.claimed.swap(true, Ordering::AcqRel) {
-                    timers.cancelled = timers.cancelled.saturating_sub(1);
-                } else if timer.slot.as_ref().is_none_or(SlotClaim::take) {
-                    woken.push(timer.gid);
+                if !timers.withdrawn.is_empty() && timers.withdrawn.remove(&key) {
+                    continue;
                 }
+                let claim = if timers.claims.is_empty() {
+                    None
+                } else {
+                    timers.claims.remove(&key)
+                };
+                if claim.is_none_or(|claim| claim.take()) {
+                    woken.push(gid);
+                }
+            }
+            // Written under the lock, once every timer it covers is gone.
+            if now > self.fired_through.load(Ordering::Relaxed) {
+                self.fired_through.store(now, Ordering::Release);
             }
         }
         if !self.deadlines_armed.load(Ordering::Acquire)
@@ -399,11 +431,13 @@ impl Poller {
                 (&desc.read, &desc.read_deadline),
                 (&desc.write, &desc.write_deadline),
             ] {
+                // Read first, and before the deadline: a connection rests
+                // with its deadline already stored.
+                let waiter = slot.load(Ordering::SeqCst);
                 let at = deadline.load(Ordering::Acquire);
                 if at == 0 {
                     continue;
                 }
-                let waiter = slot.load(Ordering::Acquire);
                 if at <= now
                     && waiter >= RESTING
                     && slot
@@ -411,7 +445,10 @@ impl Poller {
                         .is_ok()
                 {
                     if waiter == RESTING {
-                        desc.wake_resting(&self.desk);
+                        // SAFETY: the exchange took the word out of `RESTING`.
+                        if let Some(open) = unsafe { desc.wake_resting() } {
+                            self.desk.arrive(open);
+                        }
                     } else {
                         push_waiter(waiter, woken);
                     }
@@ -427,34 +464,70 @@ impl Poller {
         }
     }
 
-    /// Adds `timer` to the heap, ending a blocked pass that would sleep past
-    /// it; a pass not blocked reads the heap before it next blocks.
-    fn push_timer(&self, timer: Timer) {
-        let at = timer.at;
-        self.timers.lock().heap.push(Reverse(timer));
+    /// Adds a timer that wakes `gid` at `at`, ending a blocked pass that would
+    /// sleep past it; a pass not blocked reads the heap before it next blocks.
+    fn push_timer(&self, at: u64, gid: Gid, claim: Option<SlotClaim>) -> TimerKey {
+        let key = {
+            let mut timers = self.timers.lock();
+            // A pass that reached `at` first has fired what was due by then,
+            // so the timer is due just after it: `withdraw_timer` reads a
+            // deadline that is not later as fired.
+            let at = at.max(self.fired_through.load(Ordering::Relaxed) + 1);
+            let key = TimerKey {
+                at,
+                seq: timers.next_seq,
+            };
+            timers.next_seq = timers.next_seq.wrapping_add(1);
+            timers.heap.push(Reverse(Timer {
+                key,
+                gid: gid.as_u32(),
+            }));
+            if let Some(claim) = claim {
+                timers.claims.insert(key, claim);
+            }
+            key
+        };
         let sleeping_until = self.sleeping_until.load(Ordering::Acquire);
-        if sleeping_until != 0 && at < sleeping_until {
+        if sleeping_until != 0 && key.at < sleeping_until {
             self.wake();
+        }
+        key
+    }
+
+    /// Withdraws a timer when it has not fired, for a goroutine that may have
+    /// woken before its deadline.
+    ///
+    /// The entry stays in the heap, inert; once withdrawn entries are half the
+    /// heap they are dropped together, so a wait that often ends early holds
+    /// no more memory than the waits still pending.
+    // The check is inlined and the rest is not: a goroutine woken by its timer
+    // then opens no further stack frame on a stack long out of the caches.
+    #[inline]
+    fn withdraw_timer(&self, key: TimerKey) {
+        if key.at > self.fired_through.load(Ordering::Acquire) {
+            self.withdraw_pending(key);
         }
     }
 
-    /// Withdraws the timer whose flag is `claimed` when it has not fired, for
-    /// a goroutine that woke before its deadline.
-    ///
-    /// The entry stays in the heap, inert, and is counted; once withdrawn
-    /// entries are half the heap they are dropped together, so a wait that
-    /// often ends early holds no more memory than the waits still pending.
-    fn cancel_timer(&self, claimed: &AtomicBool) {
-        if claimed.swap(true, Ordering::AcqRel) {
+    /// The part of [`Self::withdraw_timer`] for a timer that had not fired.
+    #[cold]
+    #[inline(never)]
+    fn withdraw_pending(&self, key: TimerKey) {
+        let mut timers = self.timers.lock();
+        if key.at <= self.fired_through.load(Ordering::Relaxed) {
             return;
         }
-        let mut timers = self.timers.lock();
-        timers.cancelled += 1;
-        if timers.cancelled * 2 > timers.heap.len() {
-            timers
-                .heap
-                .retain(|Reverse(t)| !t.claimed.load(Ordering::Acquire));
-            timers.cancelled = 0;
+        let Timers {
+            heap,
+            withdrawn,
+            claims,
+            ..
+        } = &mut *timers;
+        claims.remove(&key);
+        withdrawn.insert(key);
+        if withdrawn.len() * 2 > heap.len() {
+            heap.retain(|Reverse(t)| !withdrawn.contains(&t.key));
+            withdrawn.clear();
         }
     }
 
@@ -464,9 +537,16 @@ impl Poller {
         // Pairs with the fence in `fire_due`: either the sweep clearing the
         // flag reads the deadline just stored, or this reads the flag clear.
         std::sync::atomic::fence(Ordering::SeqCst);
+        self.arm_published(at);
+    }
+
+    /// [`Self::arm_deadline`] for a deadline published by a `SeqCst` exchange
+    /// of its waiter word, which orders it before this as a fence would.
+    #[inline]
+    fn arm_published(&self, at: u64) {
         // Most deadlines are a fixed time away, so they come after the
         // earliest and nothing is written.
-        if !self.deadlines_armed.load(Ordering::Relaxed)
+        if !self.deadlines_armed.load(Ordering::SeqCst)
             || at < self.next_sweep.load(Ordering::Relaxed)
         {
             self.sweep_by(at);
@@ -516,9 +596,10 @@ pub(crate) fn worker_poller(index: usize) -> Option<&'static Poller> {
     worker_pollers().get(index)?.get()?.as_ref().ok()
 }
 
-#[cfg(not(miri))]
 /// Every worker index that has a poller, for the watchdog's pass over the
 /// ones no worker occupies.
+// Miri runs without the watchdog, so only the tests need this there.
+#[cfg(any(test, not(miri)))]
 pub(crate) fn worker_poller_indices() -> impl Iterator<Item = (usize, &'static Poller)> {
     worker_pollers()
         .iter()
@@ -573,7 +654,15 @@ pub struct Registration {
     poller: &'static Poller,
 }
 
+/// The size of a registered socket's entry with its poller.
+pub(crate) const POLL_ENTRY_BYTES: usize = size_of::<PollDesc>() + 2 * size_of::<usize>();
+
 impl Registration {
+    /// The memory of the socket's entry with its poller.
+    pub(crate) fn entry_memory(&self) -> std::ops::Range<usize> {
+        crate::c_abi::http_server::shared_memory(&self.desc)
+    }
+
     /// Registers `source` for readiness in both directions with the calling
     /// worker's poller.
     pub fn new(source: &mut impl mio::event::Source) -> io::Result<Self> {
@@ -625,11 +714,10 @@ impl Registration {
         Ok(())
     }
 
-    /// Where an HTTP connection on the registered socket can wait with no
-    /// goroutine.
+    /// Where the HTTP connection that holds this can wait with no goroutine.
     pub(crate) fn resting_place(&self) -> RestingPlace {
         RestingPlace {
-            desc: Arc::clone(&self.desc),
+            desc: NonNull::from(&*self.desc),
             poller: self.poller,
         }
     }
@@ -711,7 +799,8 @@ impl Registration {
 /// Where a connection waits for its next request with no goroutine: its
 /// socket's entry with the poller that reads the socket's readiness.
 pub(crate) struct RestingPlace {
-    desc: Arc<PollDesc>,
+    /// Held by the connection it was made for.
+    desc: NonNull<PollDesc>,
     poller: &'static Poller,
 }
 
@@ -719,8 +808,8 @@ pub(crate) struct RestingPlace {
 pub(crate) enum Awake {
     /// Something arrived since it last read.
     Ready(Open),
-    /// The time it may wait had already passed.
-    TimedOut(Open),
+    /// The time it may wait had already passed, and the connection is closed.
+    TimedOut,
 }
 
 impl RestingPlace {
@@ -731,36 +820,46 @@ impl RestingPlace {
 
     /// Leaves `open` here until its socket can be read from or `deadline`
     /// passes, which both put it on the desk.
-    pub(crate) fn rest(self, open: Open, deadline: Option<Instant>) -> Result<(), Awake> {
-        let desc = &self.desc;
-        if desc
-            .read
-            .compare_exchange(READY, EMPTY, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+    ///
+    /// # Safety
+    ///
+    /// `open` is the connection this place was made for, open since.
+    pub(crate) unsafe fn rest(self, open: Open, deadline: Option<Instant>) -> Result<(), Awake> {
+        // SAFETY: `open` holds the entry. Its connection is this call's until
+        // the exchange below leaves it to the poller, and nothing reads the
+        // entry after that.
+        let desc = unsafe { self.desc.as_ref() };
+        if desc.read.load(Ordering::Acquire) == READY {
+            desc.read.store(EMPTY, Ordering::Release);
             return Err(Awake::Ready(open));
         }
         if deadline.is_some_and(crate::platform::is_past) {
-            return Err(Awake::TimedOut(open));
+            drop(open);
+            return Err(Awake::TimedOut);
         }
         // In place before the word says so: the pass that reads the word
         // takes the connection.
-        *desc.resting.lock() = Some(open);
-        if let Some(at) = deadline {
-            let at = nanos_at(at);
+        // SAFETY: `read` is not `RESTING`, so the place is this goroutine's.
+        unsafe { *desc.resting.get() = Some(open) };
+        let at = deadline.map(nanos_at);
+        if let Some(at) = at {
             desc.read_deadline.store(at, Ordering::Release);
-            self.poller.arm_deadline(at);
         }
         if desc
             .read
-            .compare_exchange(EMPTY, RESTING, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(EMPTY, RESTING, Ordering::SeqCst, Ordering::Acquire)
             .is_ok()
         {
+            if let Some(at) = at {
+                self.poller.arm_published(at);
+            }
             return Ok(());
         }
+        // SAFETY: `read` never became `RESTING`, so the place is still this
+        // goroutine's.
+        let kept = unsafe { (*desc.resting.get()).take() };
         desc.read_deadline.store(0, Ordering::Release);
         desc.read.store(EMPTY, Ordering::Release);
-        let kept = desc.resting.lock().take();
         kept.map_or(Ok(()), |open| Err(Awake::Ready(open)))
     }
 }
@@ -843,9 +942,7 @@ impl Registration {
         if deadline.is_some_and(|at| Instant::now() >= at) {
             return Wake::TimedOut;
         }
-        // Set until a deadline timer is pushed, so a wait that pushed none has
-        // nothing to withdraw.
-        let claimed = Arc::new(AtomicBool::new(true));
+        let mut timer = None;
         park_waiter(self.poller, ParkReason::Io, |parker| {
             let me = u64::from(parker.gid.as_u32()) + WAITER;
             if slot
@@ -870,16 +967,15 @@ impl Registration {
                 return;
             }
             if let Some(at) = deadline {
-                claimed.store(false, Ordering::Release);
-                self.poller.push_timer(Timer {
-                    at: nanos_at(at),
-                    gid: parker.gid.as_u32(),
-                    claimed: Arc::clone(&claimed),
-                    slot: Some(claim),
-                });
+                timer = Some(
+                    self.poller
+                        .push_timer(nanos_at(at), parker.gid, Some(claim)),
+                );
             }
         });
-        self.poller.cancel_timer(&claimed);
+        if let Some(timer) = timer {
+            self.poller.withdraw_timer(timer);
+        }
         if slot.swap(EMPTY, Ordering::AcqRel) == READY {
             Wake::Ready
         } else if deadline.is_some_and(|at| Instant::now() >= at) {
@@ -936,18 +1032,15 @@ pub fn sleep_until(deadline: Instant) -> bool {
         return false;
     };
     let at = nanos_at(deadline);
-    let claimed = Arc::new(AtomicBool::new(false));
+    let mut timer = None;
     park_waiter(poller, ParkReason::Timer, |parker| {
-        poller.push_timer(Timer {
-            at,
-            gid: parker.gid.as_u32(),
-            claimed: Arc::clone(&claimed),
-            slot: None,
-        });
+        timer = Some(poller.push_timer(at, parker.gid, None));
     });
     // Woken early, the entry still in the heap must not wake this goroutine
-    // later; woken by the deadline, this finds it already taken.
-    poller.cancel_timer(&claimed);
+    // later, in the middle of some other wait.
+    if let Some(timer) = timer {
+        poller.withdraw_timer(timer);
+    }
     true
 }
 
@@ -986,6 +1079,59 @@ mod tests {
         fn deregister(&mut self, _registry: &mio::Registry) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    fn fired(poller: &Poller, now: u64) -> Vec<u32> {
+        let mut woken = Vec::new();
+        poller.fire_due(now, &mut woken);
+        woken
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // opens a kernel poll handle, which Miri cannot
+    fn timers_fire_in_order_and_a_withdrawn_one_wakes_nothing() {
+        let poller = Poller::new(None).expect("a poller");
+        let _late = poller.push_timer(300, Gid(3), None);
+        let early = poller.push_timer(100, Gid(1), None);
+        let dropped = poller.push_timer(200, Gid(2), None);
+        let _also_late = poller.push_timer(300, Gid(4), None);
+        assert_eq!(fired(&poller, 99), Vec::<u32>::new());
+        assert_eq!(fired(&poller, 150), [1]);
+        // One that fired is not in the heap, so withdrawing it leaves nothing.
+        poller.withdraw_timer(early);
+        assert!(poller.timers.lock().withdrawn.is_empty());
+        poller.withdraw_timer(dropped);
+        assert_eq!(poller.timers.lock().withdrawn.len(), 1);
+        assert_eq!(fired(&poller, 300), [3, 4]);
+        assert!(poller.timers.lock().withdrawn.is_empty());
+        assert_eq!(poller.next_due(), u64::MAX);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // opens a kernel poll handle, which Miri cannot
+    fn a_timer_set_behind_the_last_pass_can_still_be_withdrawn() {
+        let poller = Poller::new(None).expect("a poller");
+        assert_eq!(fired(&poller, 1_000), Vec::<u32>::new());
+        let overdue = poller.push_timer(400, Gid(7), None);
+        let second = poller.push_timer(400, Gid(8), None);
+        poller.withdraw_timer(overdue);
+        assert_eq!(fired(&poller, 1_001), [8]);
+        poller.withdraw_timer(second);
+        assert!(poller.timers.lock().withdrawn.is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // opens a kernel poll handle, which Miri cannot
+    fn withdrawn_timers_do_not_pile_up() {
+        let poller = Poller::new(None).expect("a poller");
+        let kept = poller.push_timer(5_000, Gid(1), None);
+        for gid in 2..1_000 {
+            let timer = poller.push_timer(9_000, Gid(gid), None);
+            poller.withdraw_timer(timer);
+        }
+        assert!(poller.timers.lock().heap.len() <= 3);
+        assert_eq!(fired(&poller, 5_000), [1]);
+        assert!(kept.at <= poller.fired_through.load(Ordering::Relaxed));
     }
 
     #[test]

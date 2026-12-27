@@ -291,37 +291,25 @@ pub struct NativeEnumOwner {
     pub ptr: usize,
     /// Layout for VM-side structural access.
     pub shape: Arc<NativeEnumShape>,
-    /// `true` when this handle exclusively owns the whole tree it roots (a
-    /// value returned from a JIT body to the VM). Its drop frees the tree via
-    /// the shape walk, tolerating the caller-cleans over-retention the native
-    /// code leaves. `false` for a borrowed handle read out of a parent's field
-    /// (`native_enum_field`), whose drop balances a single retain and must not
-    /// touch the parent-owned subtree.
-    pub owned: bool,
 }
 
-/// Releases one reference to a native enum value, also reclaiming the `Vec`
-/// and string payloads the node-meta release does not reach (a `Vec<Enum>` /
-/// `Vec<(String, Enum)>` field is a separate `GosVec` the node's child-layout
-/// meta does not list). Native nodes are refcounted - the VM retains a child
-/// when it reads a field - so this releases each owned reference exactly once:
-/// only when a node is the *last* owner (strong count <= 1) are its `Vec` /
-/// string children reclaimed. Enum-pointer children are left to the runtime's
-/// own meta cascade, which is iterative and so safe for deep recursive trees
-/// (an explicit walk here would overflow the native stack on a depth-20 tree).
-fn release_native_enum_tree(ptr: usize, shape: &NativeEnumShape) {
+/// Gives back one reference to a native enum value. A node whose last
+/// reference this is gives back each payload it holds through its shape, since
+/// the child layout a node is built under may leave out its vectors of enums.
+/// A node something else still holds, which a body may answer more than once
+/// (`(f, f)`), only loses the one reference. The worklist keeps a deep tree
+/// off the native stack.
+pub(crate) fn release_native_enum_tree(root_ptr: usize, root_shape: &Arc<NativeEnumShape>) {
     use gossamer_runtime::c_abi as rt;
-    let base = ptr & !7;
-    if base == 0 {
-        return;
-    }
-    // SAFETY: `base` is a live runtime-managed node; reading its strong count
-    // is valid. Single-threaded per VM, so the count is stable across the
-    // check-then-reclaim below.
-    let last = unsafe { rt::rc_strong_count(base as *mut u8) } <= 1;
-    if last {
-        let disc = native_enum_disc(ptr, shape);
-        if let Some(variant) = shape.variants.get(disc) {
+    let mut pending = vec![(root_ptr, Arc::clone(root_shape))];
+    while let Some((ptr, shape)) = pending.pop() {
+        let base = ptr & !7;
+        if base == 0 || shape.by_index {
+            continue;
+        }
+        // SAFETY: `base` is a live runtime-managed node this reference holds.
+        let last = unsafe { rt::rc_strong_count(base as *mut u8) } <= 1;
+        if last && let Some(variant) = shape.variants.get(native_enum_disc(ptr, &shape)) {
             for (i, kind) in variant.fields.iter().enumerate() {
                 let slot = (base + variant.slot(i) * 8) as *mut i64;
                 // SAFETY: payload slot inside the node's allocation.
@@ -331,50 +319,57 @@ fn release_native_enum_tree(ptr: usize, shape: &NativeEnumShape) {
                         if word != 0 {
                             // SAFETY: a live owned cstring body.
                             unsafe { rt::gos_rt_str_free(word as *mut std::os::raw::c_char) };
-                            // SAFETY: writing a slot we own.
-                            unsafe { *slot = 0 };
                         }
                     }
-                    NativeFieldKind::VecEnum(eidx) => {
-                        release_native_vec_enum(word, *eidx);
-                        // SAFETY: writing a slot we own.
-                        unsafe { *slot = 0 };
-                    }
+                    NativeFieldKind::VecEnum(eidx) => release_native_vec_enum(word, *eidx),
                     NativeFieldKind::VecStrEnumTuple(eidx) => {
                         release_native_vec_str_enum(word, *eidx);
-                        // SAFETY: writing a slot we own.
-                        unsafe { *slot = 0 };
                     }
-                    // Enum-pointer children, string vectors, and carrier
-                    // payloads are reclaimed by the runtime's meta cascade on
-                    // the release below. Scalars own nothing.
-                    NativeFieldKind::Enum(_)
-                    | NativeFieldKind::VecStr
-                    | NativeFieldKind::Carrier(_)
-                    | NativeFieldKind::InlineStruct { .. }
+                    NativeFieldKind::Enum(eidx) => {
+                        let Some(child) = native_shape(*eidx) else {
+                            continue;
+                        };
+                        pending.push((word as usize, child));
+                    }
+                    NativeFieldKind::VecStr
                     | NativeFieldKind::VecStruct(_)
                     | NativeFieldKind::VecI64
                     | NativeFieldKind::VecF64
-                    | NativeFieldKind::VecU8
-                    | NativeFieldKind::Struct(_)
-                    | NativeFieldKind::SyncHandle(_)
-                    | NativeFieldKind::I64
+                    | NativeFieldKind::VecU8 => {
+                        if word != 0 {
+                            // SAFETY: the node's own share of a live vector.
+                            unsafe { rt::gos_rt_vec_free(word as *mut rt::vec::GosVec) };
+                        }
+                    }
+                    NativeFieldKind::Carrier(carrier) => {
+                        // SAFETY: a carrier field spans two payload words.
+                        let payload = unsafe { *slot.add(1) };
+                        crate::jit_call::release_carrier_words(*carrier, 0, word, payload);
+                        // SAFETY: writing the carrier's second slot, which this node owns.
+                        unsafe { *slot.add(1) = 0 };
+                    }
+                    NativeFieldKind::I64
                     | NativeFieldKind::F64
                     | NativeFieldKind::Bool
-                    | NativeFieldKind::Char => {}
+                    | NativeFieldKind::Char
+                    | NativeFieldKind::Struct(_)
+                    | NativeFieldKind::InlineStruct { .. }
+                    | NativeFieldKind::SyncHandle(_) => continue,
                 }
+                // The payload's share is given back, so the release below
+                // finds nothing in the slot.
+                // SAFETY: writing a slot this node owns.
+                unsafe { *slot = 0 };
             }
         }
+        // SAFETY: `base` is a live node; this balances one owning reference.
+        unsafe { rt::gos_rt_rc_release(base as *mut u8) };
     }
-    // SAFETY: `base` is a live node; releasing balances one owning reference.
-    // When the count reaches zero the runtime frees the node and cascades to
-    // its (still-live) enum-pointer children.
-    unsafe { rt::gos_rt_rc_release(base as *mut u8) };
 }
 
 /// Releases one reference to each element of a native `Vec<Enum>` and frees the
 /// buffer. Called only from the last-owner path of [`release_native_enum_tree`].
-fn release_native_vec_enum(word: i64, eidx: u32) {
+pub(crate) fn release_native_vec_enum(word: i64, eidx: u32) {
     use gossamer_runtime::c_abi as rt;
     if word == 0 {
         return;
@@ -395,7 +390,7 @@ fn release_native_vec_enum(word: i64, eidx: u32) {
 /// Releases one reference to each `(String, Enum)` element of a native
 /// `Vec<(String, Enum)>` (freeing key cstrings, releasing enum values) and
 /// frees the buffer.
-fn release_native_vec_str_enum(word: i64, eidx: u32) {
+pub(crate) fn release_native_vec_str_enum(word: i64, eidx: u32) {
     use gossamer_runtime::c_abi as rt;
     if word == 0 {
         return;
@@ -432,148 +427,7 @@ fn release_native_vec_str_enum(word: i64, eidx: u32) {
 
 impl Drop for NativeEnumOwner {
     fn drop(&mut self) {
-        if self.shape.by_index {
-            return;
-        }
-        let base = self.ptr & !7;
-        if self.owned && base != 0 {
-            free_exclusive_enum_tree(self.ptr, Arc::clone(&self.shape));
-        } else {
-            release_native_enum_tree(self.ptr, &self.shape);
-        }
-    }
-}
-
-/// Completely frees an exclusively-owned native enum tree via its VM-side
-/// shape. Discovers every reachable node once (a shared node in a DAG is
-/// visited a single time), reclaims each node's `String` / `Vec` payloads and
-/// clears its enum-pointer slots so a release cannot re-enter the runtime
-/// cascade, then drains each node's strong count to zero. Iterative worklist,
-/// so a deep tree does not overflow the native stack. Sound only for an
-/// exclusively-owned root (guaranteed by the caller's `strong_count <= 1`
-/// gate): each node's whole reference count belongs to this tree, so draining
-/// it frees exactly once - a shared subtree still held elsewhere is never
-/// routed here.
-fn free_exclusive_enum_tree(root_ptr: usize, root_shape: Arc<NativeEnumShape>) {
-    use gossamer_runtime::c_abi as rt;
-    let root_base = root_ptr & !7;
-    if root_base == 0 {
-        return;
-    }
-    // (base, full pointer for discriminant reads, shape) for each node.
-    let mut seen: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
-    let mut nodes: Vec<(usize, usize, Arc<NativeEnumShape>)> = Vec::new();
-    seen.insert(root_base);
-    let mut work = vec![(root_ptr, root_shape)];
-    while let Some((ptr, shape)) = work.pop() {
-        let base = ptr & !7;
-        if base == 0 {
-            continue;
-        }
-        nodes.push((base, ptr, Arc::clone(&shape)));
-        let disc = native_enum_disc(ptr, &shape);
-        let Some(variant) = shape.variants.get(disc) else {
-            continue;
-        };
-        for (i, kind) in variant.fields.iter().enumerate() {
-            if let NativeFieldKind::Enum(eidx) = kind
-                && let Some(cshape) = native_shape(*eidx)
-            {
-                // SAFETY: payload slot inside the node's allocation.
-                let cword = unsafe { *((base + variant.slot(i) * 8) as *const i64) } as usize;
-                let cbase = cword & !7;
-                if cbase != 0 && seen.insert(cbase) {
-                    work.push((cword, cshape));
-                }
-            }
-        }
-    }
-    // Reclaim `String` / `Vec` payloads and clear every enum-pointer slot so the
-    // strong-count drain below cannot re-enter the runtime cascade.
-    for (base, ptr, shape) in &nodes {
-        let disc = native_enum_disc(*ptr, shape);
-        let Some(variant) = shape.variants.get(disc) else {
-            continue;
-        };
-        for (i, kind) in variant.fields.iter().enumerate() {
-            let slot = (*base + variant.slot(i) * 8) as *mut i64;
-            // SAFETY: payload slot inside the node's allocation.
-            let payload_word = unsafe { *slot };
-            match kind {
-                NativeFieldKind::Str => {
-                    if payload_word != 0 {
-                        // SAFETY: a live owned cstring body.
-                        unsafe { rt::gos_rt_str_free(payload_word as *mut std::os::raw::c_char) };
-                        // SAFETY: writing a slot we own.
-                        unsafe { *slot = 0 };
-                    }
-                }
-                NativeFieldKind::VecEnum(eidx) => {
-                    release_native_vec_enum(payload_word, *eidx);
-                    // SAFETY: writing a slot we own.
-                    unsafe { *slot = 0 };
-                }
-                NativeFieldKind::VecStrEnumTuple(eidx) => {
-                    release_native_vec_str_enum(payload_word, *eidx);
-                    // SAFETY: writing a slot we own.
-                    unsafe { *slot = 0 };
-                }
-                NativeFieldKind::Enum(_) => {
-                    // SAFETY: writing a slot we own; the child is freed below.
-                    unsafe { *slot = 0 };
-                }
-                // The drain below frees each node without walking its
-                // children, so every counted payload is given back here.
-                NativeFieldKind::VecStr
-                | NativeFieldKind::VecStruct(_)
-                | NativeFieldKind::VecI64
-                | NativeFieldKind::VecF64
-                | NativeFieldKind::VecU8 => {
-                    if payload_word != 0 {
-                        // SAFETY: the node's own share of a live vector.
-                        unsafe { rt::gos_rt_vec_free(payload_word as *mut rt::vec::GosVec) };
-                        // SAFETY: writing a slot we own.
-                        unsafe { *slot = 0 };
-                    }
-                }
-                NativeFieldKind::Carrier(carrier) => {
-                    // SAFETY: a carrier field spans two payload words.
-                    let high = unsafe { *slot.add(1) };
-                    crate::jit_call::release_carrier_words(*carrier, 0, payload_word, high);
-                    // SAFETY: writing the carrier's slots, which we own.
-                    unsafe {
-                        *slot = 0;
-                        *slot.add(1) = 0;
-                    }
-                }
-                NativeFieldKind::I64
-                | NativeFieldKind::F64
-                | NativeFieldKind::Bool
-                | NativeFieldKind::Char
-                | NativeFieldKind::Struct(_)
-                | NativeFieldKind::InlineStruct { .. }
-                | NativeFieldKind::SyncHandle(_) => {}
-            }
-        }
-    }
-    // Drain each node's strong count to zero and free it. Slots are cleared, so
-    // no release re-enters the cascade; the no-buffer release reclaims each node
-    // immediately instead of leaving an over-retained interior node parked as a
-    // cycle-collection candidate.
-    for (base, _, _) in &nodes {
-        // SAFETY: `base` is a live runtime-managed node reached from the root.
-        let rc = unsafe { rt::rc_strong_count(*base as *mut u8) };
-        for _ in 0..rc.max(0) {
-            // Re-check before each release so a node already driven to zero by
-            // an earlier iteration (a shared node reached along two paths whose
-            // count this teardown already drained) is never released past zero
-            // into freed memory.
-            if unsafe { rt::rc_strong_count(*base as *mut u8) } <= 0 {
-                break;
-            }
-            // SAFETY: exclusively owned and count still positive.
-            unsafe { rt::rc_release_no_buffer(*base as *mut u8) };
-        }
+        release_native_enum_tree(self.ptr, &self.shape);
     }
 }
 
@@ -676,9 +530,8 @@ pub fn register_native_shapes<R>(build: impl FnOnce(u32) -> (Vec<Arc<NativeEnumS
         );
         // Step 8 builds native for every registered shape, including
         // `Vec`-bearing enums (e.g. a JSON-like `List(Vec<Node>)`). A marshalled
-        // `Vec` element is a fresh, exclusively-owned native copy - never an
-        // alias of a live VM node - so construction and teardown stay uniform
-        // (drain-to-zero) with no mixed-ownership double free.
+        // `Vec` element is a fresh native copy, never an alias of a live VM
+        // node, so the vector owns the one share of each element.
         for variant in &shape.variants {
             names
                 .entry(variant.name)
@@ -770,7 +623,6 @@ pub fn native_enum_field(owner: &NativeEnumOwner, idx: usize) -> Value {
             Value::NativeEnum(Arc::new(NativeEnumOwner {
                 ptr: word as usize,
                 shape: Arc::clone(&shape),
-                owned: false,
             }))
         }
         NativeFieldKind::VecEnum(eidx) => native_vec_enum_to_array(word, *eidx),
@@ -875,7 +727,6 @@ pub fn native_enum_field_consume(owner: &mut NativeEnumOwner, idx: usize) -> Opt
     Some(Value::NativeEnum(Arc::new(NativeEnumOwner {
         ptr: word as usize,
         shape: Arc::clone(&shape),
-        owned: false,
     })))
 }
 
@@ -933,7 +784,6 @@ pub(crate) fn native_vec_enum_to_array(word: i64, eidx: u32) -> Value {
         out.push(Value::NativeEnum(Arc::new(NativeEnumOwner {
             ptr: elem as usize,
             shape: Arc::clone(&eshape),
-            owned: false,
         })));
     }
     Value::Array(Arc::new(out))
@@ -987,7 +837,6 @@ pub(crate) fn native_vec_str_enum_to_array(word: i64, eidx: u32) -> Value {
             Value::NativeEnum(Arc::new(NativeEnumOwner {
                 ptr: val_word as usize,
                 shape: Arc::clone(&eshape),
-                owned: false,
             }))
         };
         out.push(Value::Tuple(Arc::from(vec![key, val])));
@@ -1282,7 +1131,6 @@ mod native_consume_tests {
         let mut owner = NativeEnumOwner {
             ptr: parent as usize,
             shape: Arc::clone(&parent_shape),
-            owned: false,
         };
         let moved = native_enum_field_consume(&mut owner, 0).expect("unique child moves");
         assert_eq!(
