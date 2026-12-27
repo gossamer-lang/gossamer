@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Above this many routes the walkers switch from a linear
@@ -39,25 +40,34 @@ pub fn parse_route_pattern(pattern: &str) -> Vec<RouteSegment> {
     out
 }
 
-/// Splits a request path into decoded segments, once per request.
-/// Segments are compared and captured decoded, as Go's `ServeMux` does:
-/// percent-encoding is how a URL carries a value, not part of the value.
-/// The path is split before decoding, so an encoded `/` stays inside its
-/// segment.
+/// Percent-decodes one raw path segment, borrowing the text when
+/// it carries no escape.
 #[must_use]
-pub fn split_path(path: &str) -> Vec<String> {
-    path.split('/')
-        .filter(|s| !s.is_empty())
-        .map(|s| crate::codec::percent::decode(s, crate::codec::percent::Component::Path))
-        .collect()
+pub fn decode_segment(raw: &str) -> Cow<'_, str> {
+    crate::codec::percent::decode_path_cow(raw)
 }
 
-/// Match decoded `path_segs` against a parsed route pattern, collecting
-/// `{name}` captures. Returns `Some(params)` on a match (params empty
-/// when the pattern is fully literal), `None` when it does not match.
+/// Splits a request path into raw segments, once per request.
+/// Segments stay borrowed slices of `path`; decoding happens lazily
+/// in the matcher (literal compares and captures), so an unescaped
+/// path allocates only the slice list. Percent-encoding is how a URL
+/// carries a value, not part of the value: decoding before capture
+/// keeps an encoded `/` inside its segment.
+#[must_use]
+pub fn split_path(path: &str) -> Vec<&str> {
+    let mut out = Vec::with_capacity(path.bytes().filter(|b| *b == b'/').count() + 1);
+    out.extend(path.split('/').filter(|s| !s.is_empty()));
+    out
+}
+
+/// Match raw `path_segs` (from `split_path`) against a parsed route
+/// pattern, collecting `{name}` captures decoded. Returns
+/// `Some(params)` on a match (params empty when the pattern is fully
+/// literal), `None` when it does not match. Literal segments compare
+/// in decoded form, as Go's `ServeMux` does.
 pub fn route_segments_match(
     segments: &[RouteSegment],
-    path_segs: &[String],
+    path_segs: &[&str],
 ) -> Option<Vec<(String, String)>> {
     let mut params: Vec<(String, String)> = Vec::new();
     let mut i = 0;
@@ -65,19 +75,21 @@ pub fn route_segments_match(
     while i < segments.len() {
         match &segments[i] {
             RouteSegment::CaptureAll(name) => {
-                params.push((name.clone(), path_segs[j..].join("/")));
+                let rest: Vec<Cow<str>> =
+                    path_segs[j..].iter().map(|s| decode_segment(s)).collect();
+                params.push((name.clone(), rest.join("/")));
                 return Some(params);
             }
             RouteSegment::Capture(name) => {
                 if j >= path_segs.len() {
                     return None;
                 }
-                params.push((name.clone(), path_segs[j].clone()));
+                params.push((name.clone(), decode_segment(path_segs[j]).into_owned()));
                 i += 1;
                 j += 1;
             }
             RouteSegment::Literal(lit) => {
-                if j >= path_segs.len() || path_segs[j] != *lit {
+                if j >= path_segs.len() || decode_segment(path_segs[j]).as_ref() != lit.as_str() {
                     return None;
                 }
                 i += 1;
@@ -154,17 +166,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_path_decodes_and_drops_empty_segments() {
-        assert_eq!(
-            split_path("/a%20b//c/"),
-            vec!["a b".to_string(), "c".to_string()]
-        );
-        assert_eq!(split_path("/"), Vec::<String>::new());
-        assert_eq!(split_path(""), Vec::<String>::new());
-        assert_eq!(
-            split_path("/x%2Fy/z"),
-            vec!["x/y".to_string(), "z".to_string()]
-        );
+    fn split_path_borrows_raw_segments() {
+        assert_eq!(split_path("/a%20b//c/"), vec!["a%20b", "c"]);
+        assert!(split_path("/").is_empty());
+        assert!(split_path("").is_empty());
+        assert_eq!(split_path("/x%2Fy/z"), vec!["x%2Fy", "z"]);
+    }
+
+    #[test]
+    fn literals_compare_decoded_and_captures_decode() {
+        let segs = parse_route_pattern("/a b/{id}");
+        let hit = route_segments_match(&segs, &split_path("/a%20b/x%2Fy"));
+        assert_eq!(hit, Some(vec![("id".to_string(), "x/y".to_string())]));
+        // A pattern literal is compared in decoded form: the raw
+        // pattern text "a%20b" does not match the decoded segment.
+        let raw = parse_route_pattern("/a%20b");
+        assert_eq!(route_segments_match(&raw, &split_path("/a%20b")), None);
     }
 
     #[test]
@@ -220,8 +237,9 @@ mod tests {
             let linear = compiled
                 .iter()
                 .position(|pattern| route_segments_match(pattern, &segs).is_some());
+            let first = segs.first().map(|s| decode_segment(s));
             let bucketed = index
-                .candidates(segs.first().map(String::as_str))
+                .candidates(first.as_deref())
                 .into_iter()
                 .find(|&i| route_segments_match(&compiled[i as usize], &segs).is_some());
             assert_eq!(bucketed, linear.map(|i| i as u32), "path {path}");

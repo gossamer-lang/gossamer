@@ -148,21 +148,6 @@ fn maintain_table_index(table: &mut RouterTable) {
     }
 }
 
-/// Candidate route indices for one dispatch: the bucket index when
-/// the table has outgrown the linear scan, every route otherwise.
-/// Registration order is preserved either way, so first-match
-/// selection is identical.
-fn table_candidates(
-    routes: &[Route],
-    index: Option<&gossamer_runtime::c_abi::http_routes::RouteIndex>,
-    path_segs: &[String],
-) -> Vec<u32> {
-    match index {
-        Some(index) => index.candidates(path_segs.first().map(String::as_str)),
-        None => (0..routes.len() as u32).collect(),
-    }
-}
-
 type SharedTable = parking_lot::Mutex<RouterTable>;
 
 // Static router-builtin tables are kept at module scope rather than
@@ -315,20 +300,29 @@ pub(crate) fn native_router_serve(
     let path_segs = gossamer_runtime::c_abi::http_routes::split_path(&path);
     let matched = {
         let locked = table.lock();
-        table_candidates(&locked.routes, locked.index.as_ref(), &path_segs)
-            .iter()
-            .find_map(|&i| {
-                let route = &locked.routes[i as usize];
-                if route.method.is_empty() || route.method.eq_ignore_ascii_case(&method) {
-                    gossamer_runtime::c_abi::http_routes::route_segments_match(
-                        &route.segments,
-                        &path_segs,
-                    )
-                    .map(|caps| (route.handler.clone(), caps))
-                } else {
-                    None
-                }
-            })
+        let try_route = |route: &Route| {
+            if route.method.is_empty() || route.method.eq_ignore_ascii_case(&method) {
+                gossamer_runtime::c_abi::http_routes::route_segments_match(
+                    &route.segments,
+                    &path_segs,
+                )
+                .map(|caps| (route.handler.clone(), caps))
+            } else {
+                None
+            }
+        };
+        match &locked.index {
+            None => locked.routes.iter().find_map(|route| try_route(route)),
+            Some(index) => {
+                let first = path_segs
+                    .first()
+                    .map(|s| gossamer_runtime::c_abi::http_routes::decode_segment(s));
+                index
+                    .candidates(first.as_deref())
+                    .iter()
+                    .find_map(|&i| try_route(&locked.routes[i as usize]))
+            }
+        }
     };
     let Some((handler, captures)) = matched else {
         return Ok(ok_variant(http_404_response()));
@@ -529,18 +523,30 @@ pub(crate) fn builtin_router_lookup(args: &[Value]) -> RuntimeResult<Value> {
     let path = arg_str(args.get(2));
     let path_segs = gossamer_runtime::c_abi::http_routes::split_path(&path);
     let locked = table.lock();
-    let matched = table_candidates(&locked.routes, locked.index.as_ref(), &path_segs)
-        .iter()
-        .find(|&&i| {
-            let route = &locked.routes[i as usize];
-            (route.method.is_empty() || route.method == method)
-                && gossamer_runtime::c_abi::http_routes::route_segments_match(
-                    &route.segments,
-                    &path_segs,
-                )
-                .is_some()
-        })
-        .copied();
+    let try_route = |route: &Route| {
+        (route.method.is_empty() || route.method == method)
+            && gossamer_runtime::c_abi::http_routes::route_segments_match(
+                &route.segments,
+                &path_segs,
+            )
+            .is_some()
+    };
+    let matched = match &locked.index {
+        None => locked
+            .routes
+            .iter()
+            .position(|route| try_route(route))
+            .map(|i| i as u32),
+        Some(index) => {
+            let first = path_segs
+                .first()
+                .map(|s| gossamer_runtime::c_abi::http_routes::decode_segment(s));
+            index
+                .candidates(first.as_deref())
+                .into_iter()
+                .find(|&i| try_route(&locked.routes[i as usize]))
+        }
+    };
     match matched {
         Some(idx) => Ok(some_variant(Value::Int(idx as i64))),
         None => Ok(none_variant()),
