@@ -392,6 +392,9 @@ mod tests {
             "/r7/x",
             "/u9/abc",
             "/nope/deep/path",
+            "/en/x/deep",
+            "/en/some/deep/path",
+            "/en",
         ] {
             let segs = split_path(path);
             let linear = compiled
@@ -418,6 +421,8 @@ mod tests {
         patterns.push("/a b/{id}".to_string());
         patterns.push("/files/{path...}".to_string());
         patterns.push("/".to_string());
+        patterns.push("/{a}/x/{b}".to_string());
+        patterns.push("/{lang}/{rest...}".to_string());
         let compiled: Vec<Vec<RouteSegment>> =
             patterns.iter().map(|p| parse_route_pattern(p)).collect();
         let index = RouteIndex::build(compiled.iter().map(Vec::as_slice));

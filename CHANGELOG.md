@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Route dispatch on the VM and in native builds splits the request path once and, past 64 routes, consults a first-segment index instead of re-splitting the path for every route checked. A route deep in a large table now answers in the same time as the first route (native, measured: behind 512 routes, 16.6 microseconds down to 184 nanoseconds per dispatch).
+- Route dispatch on the VM and in native builds splits the request path once and, past 64 routes, consults a hybrid index — literal-first routes by their first segment, capture-first routes under a shared capture edge — instead of re-splitting the path for every route checked. A route deep in a large table now answers in the same time as the first route (native, measured: behind 512 routes, 16.6 microseconds down to 184 nanoseconds per dispatch).
 
 ## 0.94.6 - Waiting requests that cost less
 
