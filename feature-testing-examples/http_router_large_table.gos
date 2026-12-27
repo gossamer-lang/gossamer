@@ -1,5 +1,5 @@
 // A router table past the bucket-index threshold must dispatch
-// identically on every tier. Eighty pad routes push the table over
+// identically on every tier. Forty capture-first routes and eighty pad routes push the table over
 // the threshold on both Gos tiers (interp builtin and compiled
 // C-ABI); a handler-less route registered with `router::add` after
 // the threshold must still be found by `router::lookup`, a capture
@@ -38,6 +38,11 @@ fn await_ready(url: String) {
 
 fn main() {
     let mut r = router::Router::new()
+    let mut i = 0
+    while i < 40 {
+        r = r.get(f"/{{t{i}}}/x", lit)
+        i += 1
+    }
     let mut i = 0
     while i < 80 {
         r = r.get(f"/pad{i}/x", lit)
