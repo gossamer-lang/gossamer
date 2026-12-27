@@ -47,16 +47,16 @@ fn main() {
     r = r.get("/users/me", lit)
     let _ = router::add(r, "GET", "/late/{id}")
     match router::lookup(r, "GET", "/late/42") {
-        Some(idx) => println("lookup late=Some({})", idx),
-        None => println("lookup late=None"),
+        Some(idx) => println("lookup late=Some({})", idx)
+        None => println("lookup late=None")
     }
     match router::lookup(r, "GET", "/users/me") {
-        Some(idx) => println("lookup dup=Some({})", idx),
-        None => println("lookup dup=None"),
+        Some(idx) => println("lookup dup=Some({})", idx)
+        None => println("lookup dup=None")
     }
     match router::lookup(r, "GET", "/nope/deep") {
-        Some(idx) => println("lookup miss=Some({})", idx),
-        None => println("lookup miss=None"),
+        Some(idx) => println("lookup miss=Some({})", idx)
+        None => println("lookup miss=None")
     }
     spawn(|| {
         if let Err(e) = http::serve("127.0.0.1:23901", r) {
@@ -65,16 +65,16 @@ fn main() {
     })
     await_ready("http://127.0.0.1:23901/users/42")
     match http::get("http://127.0.0.1:23901/users/42", Vec::from([])) {
-        Ok(resp) => println("serve cap status={} body={}", resp.status, resp.body),
-        Err(e) => println("serve cap error: {}", e),
+        Ok(resp) => println("serve cap status={} body={}", resp.status, resp.body)
+        Err(e) => println("serve cap error: {}", e)
     }
     match http::get("http://127.0.0.1:23901/users/me", Vec::from([])) {
-        Ok(resp) => println("serve dup status={} body={}", resp.status, resp.body),
-        Err(e) => println("serve dup error: {}", e),
+        Ok(resp) => println("serve dup status={} body={}", resp.status, resp.body)
+        Err(e) => println("serve dup error: {}", e)
     }
     match http::get("http://127.0.0.1:23901/nope/deep", Vec::from([])) {
-        Ok(resp) => println("serve miss status={}", resp.status),
-        Err(e) => println("serve miss error: {}", e),
+        Ok(resp) => println("serve miss status={}", resp.status)
+        Err(e) => println("serve miss error: {}", e)
     }
     process::exit(0)
 }
