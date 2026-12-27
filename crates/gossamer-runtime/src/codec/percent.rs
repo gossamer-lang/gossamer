@@ -1,5 +1,7 @@
 //! Percent-encoding (RFC 3986) for URL queries, paths, and form values.
 
+use std::borrow::Cow;
+
 /// Which URL component a text is escaped for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Component {
@@ -72,6 +74,17 @@ pub fn decode(text: &str, component: Component) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `decode` for a path segment, borrowing the text when it carries
+/// no escape to resolve.
+#[must_use]
+pub fn decode_path_cow(text: &str) -> Cow<'_, str> {
+    if text.contains('%') {
+        Cow::Owned(decode(text, Component::Path))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 /// Unescapes `text`, refusing a malformed escape or a result that is not

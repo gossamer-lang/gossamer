@@ -243,6 +243,26 @@ fn http_bare_handler_parity_across_tiers() {
     );
 }
 
+/// A table past the bucket-index threshold must dispatch identically
+/// on every tier: routes registered with `router::add` after the
+/// threshold are found by lookup, first-match order decides between
+/// a capture and a later literal, captures reach handlers, and a
+/// miss answers 404.
+#[test]
+fn http_router_large_table_parity_across_tiers() {
+    self_terminating_server_parity(
+        "feature-testing-examples/http_router_large_table.gos",
+        &[
+            "lookup late=Some(82)",
+            "lookup dup=Some(80)",
+            "lookup miss=None",
+            "serve cap status=200 body=cap:42",
+            "serve dup status=200 body=cap:me",
+            "serve miss status=404",
+        ],
+    );
+}
+
 /// A plain `fn` handler must dispatch on every tier: it carries no
 /// environment, so it reaches the runtime's two-argument handler ABI
 /// through the MIR-synthesized `::__env_wrap` thunk. Covers the direct

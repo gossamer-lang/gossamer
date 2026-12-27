@@ -31,6 +31,9 @@ use super::*;
 
 pub struct GosRouter {
     routes: Vec<GosRoute>,
+    /// First-segment bucket index, built once the table passes
+    /// `ROUTE_INDEX_THRESHOLD` routes and maintained on registration.
+    index: Option<super::http_routes::RouteIndex>,
 }
 
 /// Pins every route handler of `router` before a server starts using it.
@@ -64,7 +67,35 @@ struct GosRoute {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_router_new() -> *mut GosRouter {
-    ffi_entry!({ Box::into_raw(Box::new(GosRouter { routes: Vec::new() })) })
+    ffi_entry!({
+        Box::into_raw(Box::new(GosRouter {
+            routes: Vec::new(),
+            index: None,
+        }))
+    })
+}
+
+/// Maintains `router`'s bucket index after a route push: builds it
+/// when the table crosses the threshold, extends it incrementally
+/// beyond that.
+fn maintain_router_index(router: &mut GosRouter) {
+    use super::http_routes::ROUTE_INDEX_THRESHOLD;
+    if router.routes.len() == ROUTE_INDEX_THRESHOLD + 1 {
+        router.index = Some(super::http_routes::RouteIndex::build(
+            router.routes.iter().map(|route| route.segments.as_slice()),
+        ));
+    } else if let Some(index) = &mut router.index {
+        let idx = (router.routes.len() - 1) as u32;
+        index.push(idx, &router.routes[idx as usize].segments);
+    }
+}
+
+/// Pushes one route and maintains the bucket index. Every
+/// registration path (verb, bare-fn, pattern-only) goes through
+/// here so the index stays complete at any table size.
+fn router_push_route(router: &mut GosRouter, route: GosRoute) {
+    router.routes.push(route);
+    maintain_router_index(router);
 }
 
 /// Registers `pattern` under an already-decoded verb.
@@ -116,13 +147,16 @@ unsafe fn router_add_verb(
     // SAFETY: this `unsafe fn`'s caller passes `env` live or null, which `gos_rt_rc_mark_shared`
     // accepts.
     unsafe { crate::c_abi::rc::gos_rt_rc_mark_shared(env) };
-    r.routes.push(GosRoute {
-        method: method.to_ascii_uppercase(),
-        segments,
-        env: env as usize,
-        fn_addr: fn_addr as usize,
-        bare: false,
-    });
+    router_push_route(
+        r,
+        GosRoute {
+            method: method.to_ascii_uppercase(),
+            segments,
+            env: env as usize,
+            fn_addr: fn_addr as usize,
+            bare: false,
+        },
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -176,13 +210,16 @@ pub unsafe extern "C" fn gos_rt_router_add_pattern(
             unsafe { crate::c_abi::gos_str_arg_string(pattern) }
         };
         let segments = super::http_routes::parse_route_pattern(&pat);
-        r.routes.push(GosRoute {
-            method: m,
-            segments,
-            env: 0,
-            fn_addr: 0,
-            bare: false,
-        });
+        router_push_route(
+            r,
+            GosRoute {
+                method: m,
+                segments,
+                env: 0,
+                fn_addr: 0,
+                bare: false,
+            },
+        );
     });
 }
 
@@ -214,11 +251,31 @@ pub unsafe extern "C" fn gos_rt_router_lookup(
             // SAFETY: `path` is a String argument from compiled code, null or a live string body for the whole call.
             unsafe { crate::c_abi::gos_str_arg_string(path) }
         };
-        for (i, route) in r.routes.iter().enumerate() {
-            if (route.method.is_empty() || route.method == m)
-                && super::http_routes::route_segments_match(&route.segments, &p).is_some()
-            {
-                return crate::c_abi::result::gos_rt_result_new(0, i as i64);
+        let path_segs = super::http_routes::split_path(&p);
+        match &r.index {
+            None => {
+                for (i, route) in r.routes.iter().enumerate() {
+                    if (route.method.is_empty() || route.method == m)
+                        && super::http_routes::route_segments_match(&route.segments, &path_segs)
+                            .is_some()
+                    {
+                        return crate::c_abi::result::gos_rt_result_new(0, i as i64);
+                    }
+                }
+            }
+            Some(index) => {
+                let first = path_segs
+                    .first()
+                    .map(|s| super::http_routes::decode_segment(s));
+                for i in index.candidates(first.as_deref()) {
+                    let route = &r.routes[i as usize];
+                    if (route.method.is_empty() || route.method == m)
+                        && super::http_routes::route_segments_match(&route.segments, &path_segs)
+                            .is_some()
+                    {
+                        return crate::c_abi::result::gos_rt_result_new(0, i64::from(i));
+                    }
+                }
             }
         }
         crate::c_abi::result::gos_rt_result_new(1, 0)
@@ -257,13 +314,16 @@ unsafe fn router_add_bare(
         fn_addr as usize,
         super::fn_registry::FnKind::HttpHandlerBare,
     );
-    r.routes.push(GosRoute {
-        method: m,
-        segments,
-        env: 0,
-        fn_addr: fn_addr as usize,
-        bare: true,
-    });
+    router_push_route(
+        r,
+        GosRoute {
+            method: m,
+            segments,
+            env: 0,
+            fn_addr: fn_addr as usize,
+            bare: true,
+        },
+    );
 }
 
 /// Convenience verb-specific entry points that map cleanly to
@@ -524,47 +584,63 @@ pub unsafe extern "C-unwind" fn gos_rt_router_serve(
         // for the call (C-ABI contract). The borrow ends inside the scrutinee, before the
         // `(*req).params` write below.
         let path = unsafe { (*req).url_path_only() };
-        for route in &r.routes {
+        let path_segs = super::http_routes::split_path(path);
+        let dispatch = |route: &GosRoute| -> Option<i128> {
             if !route.method.is_empty() {
                 // SAFETY: `req` is this shim's `GosHttpRequest` argument, non-null
                 // (checked above), live for the call (C-ABI contract).
                 let method = unsafe { &(*req).method };
                 if !route.method.eq_ignore_ascii_case(method) {
-                    continue;
+                    return None;
                 }
             }
-            if let Some(params) = super::http_routes::route_segments_match(&route.segments, path) {
-                // SAFETY: `req` is this shim's `GosHttpRequest` argument, non-null (checked
-                // above), live for the call and not otherwise accessed during it (C-ABI
-                // contract).
-                unsafe { (*req).params = params };
-                if route.bare {
-                    super::fn_registry::verify(
-                        route.fn_addr,
-                        super::fn_registry::FnKind::HttpHandlerBare,
-                    );
-                    type BareFn = unsafe extern "C-unwind" fn(req: *mut GosHttpRequest) -> i128;
-                    // SAFETY: the route's address is a compiled bare handler (C-ABI contract),
-                    // which `fn_registry::verify` has checked.
-                    let handler: BareFn =
-                        unsafe { std::mem::transmute(crate::c_abi::code_address(route.fn_addr)) };
-                    // SAFETY: `handler` takes the request, which is non-null (checked above) and
-                    // live for the call (C-ABI contract).
-                    return unsafe { handler(req) };
-                }
+            let params = super::http_routes::route_segments_match(&route.segments, &path_segs)?;
+            // SAFETY: `req` is this shim's `GosHttpRequest` argument, non-null (checked
+            // above), live for the call and not otherwise accessed during it (C-ABI
+            // contract).
+            unsafe { (*req).params = params };
+            if route.bare {
                 super::fn_registry::verify(
                     route.fn_addr,
-                    super::fn_registry::FnKind::HttpHandlerEnv,
+                    super::fn_registry::FnKind::HttpHandlerBare,
                 );
-                type HandlerFn =
-                    unsafe extern "C-unwind" fn(env: *mut u8, req: *mut GosHttpRequest) -> i128;
-                // SAFETY: the route's address is a compiled handler of this shape (C-ABI
-                // contract), which `fn_registry::verify` has checked.
-                let handler: HandlerFn =
+                type BareFn = unsafe extern "C-unwind" fn(req: *mut GosHttpRequest) -> i128;
+                // SAFETY: the route's address is a compiled bare handler (C-ABI contract),
+                // which `fn_registry::verify` has checked.
+                let handler: BareFn =
                     unsafe { std::mem::transmute(crate::c_abi::code_address(route.fn_addr)) };
-                // SAFETY: `handler` takes the route's environment, which the route holds a share
-                // of, and the live request.
-                return unsafe { handler(route.env as *mut u8, req) };
+                // SAFETY: `handler` takes the request, which is non-null (checked above) and
+                // live for the call (C-ABI contract).
+                return Some(unsafe { handler(req) });
+            }
+            super::fn_registry::verify(route.fn_addr, super::fn_registry::FnKind::HttpHandlerEnv);
+            type HandlerFn =
+                unsafe extern "C-unwind" fn(env: *mut u8, req: *mut GosHttpRequest) -> i128;
+            // SAFETY: the route's address is a compiled handler of this shape (C-ABI
+            // contract), which `fn_registry::verify` has checked.
+            let handler: HandlerFn =
+                unsafe { std::mem::transmute(crate::c_abi::code_address(route.fn_addr)) };
+            // SAFETY: `handler` takes the route's environment, which the route holds a share
+            // of, and the live request.
+            Some(unsafe { handler(route.env as *mut u8, req) })
+        };
+        match &r.index {
+            None => {
+                for route in &r.routes {
+                    if let Some(result) = dispatch(route) {
+                        return result;
+                    }
+                }
+            }
+            Some(index) => {
+                let first = path_segs
+                    .first()
+                    .map(|s| super::http_routes::decode_segment(s));
+                for idx in index.candidates(first.as_deref()) {
+                    if let Some(result) = dispatch(&r.routes[idx as usize]) {
+                        return result;
+                    }
+                }
             }
         }
         router_404_result()

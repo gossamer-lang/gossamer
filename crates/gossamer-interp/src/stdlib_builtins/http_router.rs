@@ -122,12 +122,30 @@ use super::*;
 pub(crate) struct Route {
     method: String,
     pattern: String,
+    segments: Vec<gossamer_runtime::c_abi::http_routes::RouteSegment>,
     handler: Value,
 }
 
 #[derive(Default)]
 pub(crate) struct RouterTable {
     pub(crate) routes: Vec<Route>,
+    index: Option<gossamer_runtime::c_abi::http_routes::RouteIndex>,
+}
+
+/// Maintains a table's bucket index after a route push: builds it
+/// when the table crosses the threshold, extends it incrementally
+/// beyond that. Registration is boot-time work on the registering
+/// goroutine; dispatch only reads.
+fn maintain_table_index(table: &mut RouterTable) {
+    use gossamer_runtime::c_abi::http_routes::ROUTE_INDEX_THRESHOLD;
+    if table.routes.len() == ROUTE_INDEX_THRESHOLD + 1 {
+        table.index = Some(gossamer_runtime::c_abi::http_routes::RouteIndex::build(
+            table.routes.iter().map(|route| route.segments.as_slice()),
+        ));
+    } else if let Some(index) = &mut table.index {
+        let idx = (table.routes.len() - 1) as u32;
+        index.push(idx, &table.routes[idx as usize].segments);
+    }
 }
 
 type SharedTable = parking_lot::Mutex<RouterTable>;
@@ -224,11 +242,16 @@ pub(crate) fn router_method_add(verb: &'static str, args: &[Value]) -> RuntimeRe
     let Some(table) = args.first().and_then(router_of) else {
         return Ok(err_variant("Router method: first arg must be a Router"));
     };
-    table.lock().routes.push(Route {
+    let pattern = arg_str(args.get(1));
+    let segments = gossamer_runtime::c_abi::http_routes::parse_route_pattern(&pattern);
+    let mut locked = table.lock();
+    locked.routes.push(Route {
         method: verb.to_string(),
-        pattern: arg_str(args.get(1)),
+        pattern,
+        segments,
         handler: args.get(2).cloned().unwrap_or(Value::Unit),
     });
+    maintain_table_index(&mut locked);
     Ok(args.first().cloned().unwrap_or(Value::Unit))
 }
 
@@ -274,13 +297,33 @@ pub(crate) fn native_router_serve(
     // pass, so selection and capture use identical matcher semantics.
     // The handler is cloned out so the table's lock is not held while the
     // handler runs, which may itself add routes.
-    let matched = table.lock().routes.iter().find_map(|route| {
-        if route.method.is_empty() || route.method.eq_ignore_ascii_case(&method) {
-            pattern_captures(&route.pattern, &path).map(|caps| (route.handler.clone(), caps))
-        } else {
-            None
+    let path_segs = gossamer_runtime::c_abi::http_routes::split_path(&path);
+    let matched = {
+        let locked = table.lock();
+        let try_route = |route: &Route| {
+            if route.method.is_empty() || route.method.eq_ignore_ascii_case(&method) {
+                gossamer_runtime::c_abi::http_routes::route_segments_match(
+                    &route.segments,
+                    &path_segs,
+                )
+                .map(|caps| (route.handler.clone(), caps))
+            } else {
+                None
+            }
+        };
+        match &locked.index {
+            None => locked.routes.iter().find_map(|route| try_route(route)),
+            Some(index) => {
+                let first = path_segs
+                    .first()
+                    .map(|s| gossamer_runtime::c_abi::http_routes::decode_segment(s));
+                index
+                    .candidates(first.as_deref())
+                    .iter()
+                    .find_map(|&i| try_route(&locked.routes[i as usize]))
+            }
         }
-    });
+    };
     let Some((handler, captures)) = matched else {
         return Ok(ok_variant(http_404_response()));
     };
@@ -459,11 +502,16 @@ pub(crate) fn builtin_router_add(args: &[Value]) -> RuntimeResult<Value> {
     let Some(table) = args.first().and_then(router_of) else {
         return Ok(err_variant("router::add: first arg must be a Router"));
     };
-    table.lock().routes.push(Route {
+    let pattern = arg_str(args.get(2));
+    let segments = gossamer_runtime::c_abi::http_routes::parse_route_pattern(&pattern);
+    let mut locked = table.lock();
+    locked.routes.push(Route {
         method: arg_str(args.get(1)).to_ascii_uppercase(),
-        pattern: arg_str(args.get(2)),
+        pattern,
+        segments,
         handler: Value::Unit,
     });
+    maintain_table_index(&mut locked);
     Ok(ok_variant(Value::Unit))
 }
 
@@ -473,25 +521,36 @@ pub(crate) fn builtin_router_lookup(args: &[Value]) -> RuntimeResult<Value> {
     };
     let method = arg_str(args.get(1)).to_ascii_uppercase();
     let path = arg_str(args.get(2));
-    let matched = table.lock().routes.iter().position(|route| {
+    let path_segs = gossamer_runtime::c_abi::http_routes::split_path(&path);
+    let locked = table.lock();
+    let try_route = |route: &Route| {
         (route.method.is_empty() || route.method == method)
-            && pattern_matches(&route.pattern, &path)
-    });
+            && gossamer_runtime::c_abi::http_routes::route_segments_match(
+                &route.segments,
+                &path_segs,
+            )
+            .is_some()
+    };
+    let matched = match &locked.index {
+        None => locked
+            .routes
+            .iter()
+            .position(|route| try_route(route))
+            .map(|i| i as u32),
+        Some(index) => {
+            let first = path_segs
+                .first()
+                .map(|s| gossamer_runtime::c_abi::http_routes::decode_segment(s));
+            index
+                .candidates(first.as_deref())
+                .into_iter()
+                .find(|&i| try_route(&locked.routes[i as usize]))
+        }
+    };
     match matched {
         Some(idx) => Ok(some_variant(Value::Int(idx as i64))),
         None => Ok(none_variant()),
     }
-}
-
-/// Match `path` against a route `pattern`, collecting `{name}` and
-/// `{name...}` captures: the compiled tier's matcher, so route selection
-/// and captures agree across tiers.
-pub(crate) fn pattern_captures(pattern: &str, path: &str) -> Option<Vec<(String, String)>> {
-    gossamer_runtime::c_abi::http_routes::route_captures(pattern, path)
-}
-
-pub(crate) fn pattern_matches(pattern: &str, path: &str) -> bool {
-    pattern_captures(pattern, path).is_some()
 }
 
 #[cfg(test)]
