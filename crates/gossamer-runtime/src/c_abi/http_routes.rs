@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Above this many routes the walkers switch from a linear
-/// first-match scan to the first-segment bucket index.
+/// first-match scan to the segment tree index.
 pub const ROUTE_INDEX_THRESHOLD: usize = 64;
 
 /// One segment of a compiled route pattern.
