@@ -31,6 +31,9 @@ use super::*;
 
 pub struct GosRouter {
     routes: Vec<GosRoute>,
+    /// First-segment bucket index, built once the table passes
+    /// `ROUTE_INDEX_THRESHOLD` routes and maintained on registration.
+    index: Option<super::http_routes::RouteIndex>,
 }
 
 /// Pins every route handler of `router` before a server starts using it.
@@ -64,7 +67,12 @@ struct GosRoute {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_router_new() -> *mut GosRouter {
-    ffi_entry!({ Box::into_raw(Box::new(GosRouter { routes: Vec::new() })) })
+    ffi_entry!({
+        Box::into_raw(Box::new(GosRouter {
+            routes: Vec::new(),
+            index: None,
+        }))
+    })
 }
 
 /// Registers `pattern` under an already-decoded verb.
@@ -77,6 +85,32 @@ pub extern "C" fn gos_rt_router_new() -> *mut GosRouter {
 /// `router`, `pattern`, and `env` are each null or live, `router` accessed by
 /// nothing else during the call, and `fn_addr` is a compiled handler taking
 /// `env` and a request.
+/// Maintains `router`'s bucket index after a route push: builds it
+/// when the table crosses the threshold, extends it incrementally
+/// beyond that.
+fn maintain_router_index(router: &mut GosRouter) {
+    use super::http_routes::ROUTE_INDEX_THRESHOLD;
+    if router.routes.len() == ROUTE_INDEX_THRESHOLD + 1 {
+        router.index = Some(super::http_routes::RouteIndex::build(
+            router.routes.iter().map(|route| route.segments.as_slice()),
+        ));
+    } else if let Some(index) = &mut router.index {
+        let idx = (router.routes.len() - 1) as u32;
+        index.push(idx, &router.routes[idx as usize].segments);
+    }
+}
+
+/// Candidate route indices for one dispatch: the bucket index when
+/// the table has outgrown the linear scan, every route otherwise.
+/// Registration order is preserved either way, so first-match
+/// selection is identical.
+fn route_candidates(router: &GosRouter, path_segs: &[String]) -> Vec<u32> {
+    match &router.index {
+        Some(index) => index.candidates(path_segs.first().map(String::as_str)),
+        None => (0..router.routes.len() as u32).collect(),
+    }
+}
+
 unsafe fn router_add_verb(
     router: *mut GosRouter,
     method: &str,
@@ -123,6 +157,7 @@ unsafe fn router_add_verb(
         fn_addr: fn_addr as usize,
         bare: false,
     });
+    maintain_router_index(r);
 }
 
 #[unsafe(no_mangle)]
@@ -214,11 +249,13 @@ pub unsafe extern "C" fn gos_rt_router_lookup(
             // SAFETY: `path` is a String argument from compiled code, null or a live string body for the whole call.
             unsafe { crate::c_abi::gos_str_arg_string(path) }
         };
-        for (i, route) in r.routes.iter().enumerate() {
+        let path_segs = super::http_routes::split_path(&p);
+        for i in route_candidates(r, &path_segs) {
+            let route = &r.routes[i as usize];
             if (route.method.is_empty() || route.method == m)
-                && super::http_routes::route_segments_match(&route.segments, &p).is_some()
+                && super::http_routes::route_segments_match(&route.segments, &path_segs).is_some()
             {
-                return crate::c_abi::result::gos_rt_result_new(0, i as i64);
+                return crate::c_abi::result::gos_rt_result_new(0, i64::from(i));
             }
         }
         crate::c_abi::result::gos_rt_result_new(1, 0)
@@ -264,6 +301,7 @@ unsafe fn router_add_bare(
         fn_addr: fn_addr as usize,
         bare: true,
     });
+    maintain_router_index(r);
 }
 
 /// Convenience verb-specific entry points that map cleanly to
@@ -524,7 +562,9 @@ pub unsafe extern "C-unwind" fn gos_rt_router_serve(
         // for the call (C-ABI contract). The borrow ends inside the scrutinee, before the
         // `(*req).params` write below.
         let path = unsafe { (*req).url_path_only() };
-        for route in &r.routes {
+        let path_segs = super::http_routes::split_path(path);
+        for idx in route_candidates(r, &path_segs) {
+            let route = &r.routes[idx as usize];
             if !route.method.is_empty() {
                 // SAFETY: `req` is this shim's `GosHttpRequest` argument, non-null
                 // (checked above), live for the call (C-ABI contract).
@@ -533,7 +573,9 @@ pub unsafe extern "C-unwind" fn gos_rt_router_serve(
                     continue;
                 }
             }
-            if let Some(params) = super::http_routes::route_segments_match(&route.segments, path) {
+            if let Some(params) =
+                super::http_routes::route_segments_match(&route.segments, &path_segs)
+            {
                 // SAFETY: `req` is this shim's `GosHttpRequest` argument, non-null (checked
                 // above), live for the call and not otherwise accessed during it (C-ABI
                 // contract).
