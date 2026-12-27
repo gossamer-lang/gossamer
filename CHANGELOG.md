@@ -2,7 +2,7 @@
 
 ## 0.94.7 - Safer checks and faster routing
 
-- `http::router` splits each request path once, and a table of more than 64 routes looks up the first path segment instead of checking every route. Dispatch is faster on the VM and in native builds, and a route deep in a large table answers about as fast as the first one.
+- `http::router` splits each request path once, and a table of more than 64 routes finds its candidates in a tree of path segments instead of checking every route. Dispatch is faster on the VM and in native builds, and a route deep in a large table answers about as fast as the first one.
 - `a ** b` is GP0061, which names `a.pow(b)`. It used to check clean and multiply (`2 ** 10` printed 20).
 - `*` on a literal (`*5`) is GT0154, as it already was on any other value that is not a `&mut`.
 - Calling a type name (`str(5)`, `Vec(5)`, `time::Duration(5)`) or a value that is data (`point(3)`, `opt(3)`) is GT0022 from `gos check`. These used to check clean and stop the program when run.

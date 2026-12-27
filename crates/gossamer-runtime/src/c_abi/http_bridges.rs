@@ -31,7 +31,7 @@ use super::*;
 
 pub struct GosRouter {
     routes: Vec<GosRoute>,
-    /// First-segment bucket index, built once the table passes
+    /// Segment tree index, built once the table passes
     /// `ROUTE_INDEX_THRESHOLD` routes and maintained on registration.
     index: Option<super::http_routes::RouteIndex>,
 }
@@ -75,7 +75,7 @@ pub extern "C" fn gos_rt_router_new() -> *mut GosRouter {
     })
 }
 
-/// Maintains `router`'s bucket index after a route push: builds it
+/// Maintains `router`'s route index after a route push: builds it
 /// when the table crosses the threshold, extends it incrementally
 /// beyond that.
 fn maintain_router_index(router: &mut GosRouter) {
@@ -90,7 +90,7 @@ fn maintain_router_index(router: &mut GosRouter) {
     }
 }
 
-/// Pushes one route and maintains the bucket index. Every
+/// Pushes one route and maintains the route index. Every
 /// registration path (verb, bare-fn, pattern-only) goes through
 /// here so the index stays complete at any table size.
 fn router_push_route(router: &mut GosRouter, route: GosRoute) {

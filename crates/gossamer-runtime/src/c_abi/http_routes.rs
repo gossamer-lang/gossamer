@@ -176,26 +176,25 @@ fn insert_node(nodes: &mut Vec<Node>, segments: &[RouteSegment], idx: u32) {
     nodes[node].terminal.push(idx);
 }
 
-/// Collects every route index the tree can reach for the raw
-/// `path_segs`, descending literal and capture children; rest routes
-/// match at any visited node. Candidates are confirmed by
-/// `route_segments_match`.
-fn collect_candidates(nodes: &[Node], path_segs: &[&str], out: &mut Vec<u32>) {
-    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
-    while let Some((node_idx, depth)) = stack.pop() {
-        let node = &nodes[node_idx];
-        out.extend(node.rest.iter().copied());
-        if depth == path_segs.len() {
-            out.extend(node.terminal.iter().copied());
-            continue;
+/// Collects every route index reachable from `node` for the raw
+/// `path_segs` still to match, descending literal and capture children;
+/// rest routes match at any visited node. Candidates are confirmed by
+/// `route_segments_match`. Recursion goes no deeper than the longest
+/// registered pattern.
+fn collect_candidates(nodes: &[Node], node: u32, path_segs: &[&str], out: &mut Vec<u32>) {
+    let node = &nodes[node as usize];
+    out.extend_from_slice(&node.rest);
+    let Some((first, remaining)) = path_segs.split_first() else {
+        out.extend_from_slice(&node.terminal);
+        return;
+    };
+    if !node.literal.is_empty() {
+        if let Some(&child) = node.literal.get(decode_segment(first).as_ref()) {
+            collect_candidates(nodes, child, remaining, out);
         }
-        let segment = decode_segment(path_segs[depth]);
-        if let Some(child) = node.literal.get(segment.as_ref()) {
-            stack.push((*child as usize, depth + 1));
-        }
-        if let Some(child) = node.capture {
-            stack.push((child as usize, depth + 1));
-        }
+    }
+    if let Some(child) = node.capture {
+        collect_candidates(nodes, child, remaining, out);
     }
 }
 
@@ -228,7 +227,7 @@ impl RouteIndex {
     pub fn candidates(&self, path_segs: &[&str]) -> Vec<u32> {
         let mut out: Vec<u32> = Vec::new();
         if !self.nodes.is_empty() {
-            collect_candidates(&self.nodes, path_segs, &mut out);
+            collect_candidates(&self.nodes, 0, path_segs, &mut out);
         }
         out.sort_unstable();
         out

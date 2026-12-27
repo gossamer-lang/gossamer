@@ -132,7 +132,7 @@ pub(crate) struct RouterTable {
     index: Option<gossamer_runtime::c_abi::http_routes::RouteIndex>,
 }
 
-/// Maintains a table's bucket index after a route push: builds it
+/// Maintains a table's route index after a route push: builds it
 /// when the table crosses the threshold, extends it incrementally
 /// beyond that. Registration is boot-time work on the registering
 /// goroutine; dispatch only reads.

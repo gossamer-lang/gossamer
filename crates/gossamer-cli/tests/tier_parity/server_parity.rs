@@ -243,7 +243,7 @@ fn http_bare_handler_parity_across_tiers() {
     );
 }
 
-/// A table past the bucket-index threshold must dispatch identically
+/// A table past the route-index threshold must dispatch identically
 /// on every tier: routes registered with `router::add` after the
 /// threshold are found by lookup, first-match order decides between
 /// a capture and a later literal, captures reach handlers, and a
