@@ -38,15 +38,10 @@ pub fn adopt_stack_limit_word(source: extern "C" fn() -> *mut usize) {
 
 /// Whether new goroutines run on slots: the program checks the limit, the
 /// platform has slots, and no explicit stack size was asked for.
-///
-/// `AddressSanitizer` is told of each stack switch by the coroutine library,
-/// which names a goroutine's first stack when it resumes one. A goroutine
-/// that waited on a large stack would resume with the wrong bounds, so a
-/// sanitized build gives every goroutine a whole stack.
 #[must_use]
 pub fn packed_stacks() -> bool {
     static PACKED: OnceLock<bool> = OnceLock::new();
-    cfg!(all(unix, not(target_arch = "wasm32"), not(asan)))
+    cfg!(all(unix, not(target_arch = "wasm32")))
         && LIMIT_WORD_SOURCE.get().is_some()
         && *PACKED.get_or_init(|| std::env::var_os("GOSSAMER_GOROUTINE_STACK").is_none())
 }

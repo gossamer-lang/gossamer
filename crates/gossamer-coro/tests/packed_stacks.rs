@@ -3,7 +3,7 @@
 //! These run in a process of their own, because handing the word over
 //! changes the stack every later goroutine starts on.
 
-#![cfg(all(unix, not(miri), not(asan)))]
+#![cfg(all(unix, not(miri)))]
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};

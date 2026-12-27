@@ -9,6 +9,9 @@
 
 use std::sync::OnceLock;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::asan_fiber::{Away, Stay, bounds_of};
+
 /// The most any stack grows to, `main`'s and every goroutine's: Go's limit
 /// for a goroutine on a 64-bit host. A stack is reserved address space, so
 /// the bound also keeps as many goroutines as the host's mapping limit
@@ -389,7 +392,9 @@ pub fn on_growable_stack<R>(bytes: usize, f: impl FnOnce() -> R) -> R {
     let Ok(stack) = ProgramStack::new(bytes) else {
         return f();
     };
+    let away = Away::on_call(bounds_of(&stack));
     let outcome = corosensei::on_stack(stack, move || {
+        let _stay = Stay::for_call();
         let restore = GuardRestore(crate::set_stack_guard(
             crate::current_stack_ptr(),
             bytes.saturating_sub(crate::STACK_GUARD_MARGIN),
@@ -401,6 +406,7 @@ pub fn on_growable_stack<R>(bytes: usize, f: impl FnOnce() -> R) -> R {
         drop(restore);
         outcome
     });
+    let _ = away.back();
     outcome.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
 }
 
@@ -432,7 +438,9 @@ pub fn on_large_stack<R>(f: impl FnOnce() -> R) -> R {
     };
     let budget = (stack.len - page_size()).saturating_sub(crate::STACK_GUARD_MARGIN);
     let slot_limit = crate::slots::swap_stack_limit(0);
+    let away = Away::on_call(bounds_of(&stack));
     let outcome = corosensei::on_stack(&mut stack, move || {
+        let _stay = Stay::for_call();
         let slot_guard = crate::set_stack_guard(crate::current_stack_ptr(), budget);
         // The guard is put back before the stack is left, a panic's included,
         // so the panic travels out as a value.
@@ -440,6 +448,7 @@ pub fn on_large_stack<R>(f: impl FnOnce() -> R) -> R {
         crate::set_stack_guard(slot_guard.0, slot_guard.1);
         outcome
     });
+    let _ = away.back();
     // The goroutine may have moved to another thread while `f` waited, so
     // the limit goes to the thread it runs on now.
     crate::slots::swap_stack_limit(slot_limit);

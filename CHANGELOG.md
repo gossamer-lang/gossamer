@@ -2,19 +2,20 @@
 
 ## 0.94.6 - Waiting requests that cost less
 
-- An HTTP server with many requests waiting at once, in a sleep or on another goroutine, answers more requests with less CPU. Between two handlers the runtime works on the worker thread's own stack, which stays in the processor's cache, instead of on the stack of the goroutine that waited.
-- A sleep, and waking many sleeping goroutines at once, costs less CPU.
-- A native function that must clean up when a panic passes through it uses less stack, so goroutines inside such functions hold less memory.
-- A list matched out of a function's answer and passed on (`match find(key) { Found::Hit(items) => keep(items) .. }`) is handed over instead of copied when nothing reads it again (native builds).
-- An `if` and `else` that both assign to the same element (`if a < b { out[k] = a } else { out[k] = b }`) share one store in release builds, so a loop like the merge step of a sort runs faster when the condition is hard to predict.
-- `==` and `!=` on an `Option` or a `Result` of integers, `bool`, or `char` compare in place in native code, with no call into the runtime.
-- Native builds make a short f-string of text, integers, `bool`, and `char` with fewer steps.
-- `contains` and `find` on a `String`, and the search in `std::bytes`, take time in proportion to the text, however long the needle is.
-- Fixed: on the VM, matching on the answer of a small function that returns its own argument (`match same(first) { .. }`) emptied the caller's `first`, which then printed `<void>`.
-- Fixed: in a native build, `let mut b = a` right after `let a = make()` made both names one list when the list's elements have an `impl Drop`: a change through `b` showed in `a`, and the elements' `drop` ran at the wrong time.
-- Fixed: in compiled code, a value with an `impl Drop` that was matched out of a temporary recursive enum was dropped when the function returned. Its `drop` now runs when the statement ends, as on the VM.
-- Fixed: under `gos run`, a compiled function that answered one enum more than once (`(f, f)`), or kept an enum it was passed, could free that enum while it was still in use.
-- Fixed: under `gos run`, comparing or printing an `Option` or a `Result` that holds a small constant `i128` or `u128` could crash.
+- HTTP servers with many waiting requests answer more of them with less CPU. Between handlers, the runtime now does its own work on the worker thread's stack instead of the waiting goroutine's.
+- Sleeping costs less CPU, and so does waking many goroutines at once.
+- Native functions that clean up after a panic use less stack, so goroutines inside them hold less memory.
+- Native builds hand over a list matched out of a function's answer (`match find(key) { Found::Hit(items) => keep(items) .. }`) instead of copying it, when nothing reads it again.
+- Release builds run an `if` and `else` that assign to the same element (`if a < b { out[k] = a } else { out[k] = b }`) faster when the condition is hard to predict.
+- Native code compares an `Option` or `Result` of integers, `bool`, or `char` in place, without calling the runtime.
+- Native builds make short f-strings of text, integers, `bool`, and `char` in fewer steps.
+- `contains` and `find` on a `String`, and searches in `std::bytes`, no longer slow down when the needle is long.
+- Fixed: on the VM, matching on a small function that returns its own argument (`match same(first) { .. }`) emptied the caller's `first`.
+- Fixed: in native builds, `let mut b = a` right after `let a = make()` made both names share one list when its elements have an `impl Drop`. Changes to `b` showed up in `a`, and `drop` ran at the wrong time.
+- Fixed: compiled code waited until the function returned to drop a value with an `impl Drop` matched out of a temporary recursive enum. It now drops the value when the statement ends, as the VM does.
+- Fixed: under `gos run`, a compiled function that returned one enum twice (`(f, f)`), or kept an enum it received, could free it too early.
+- Fixed: `gos run` could crash when it compared or printed an `Option` or `Result` holding a small constant `i128` or `u128`.
+- Fixed: native servers failed to start when `listen_tls` got a configuration made in the call (`server.listen_tls(addr, tls::ServerConfig::new(cert, key)?)`).
 
 ## 0.94.5 - Stacks and queues of small values
 

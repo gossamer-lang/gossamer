@@ -45,10 +45,5 @@ collapsible_if = "allow"
 corosensei = "0.3"
 parking_lot = { workspace = true }
 
-# `AddressSanitizer` keeps its records per stack, so in a sanitized build the
-# library tells it of each switch between stacks.
-[target.'cfg(all(sanitize = "address", not(target_arch = "wasm32")))'.dependencies]
-corosensei = { version = "0.3", features = ["sanitizer"] }
-
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

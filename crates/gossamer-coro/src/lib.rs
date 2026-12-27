@@ -132,6 +132,8 @@ pub fn swap_joinable_spawn(joinable: bool) -> bool {
     IN_JOINABLE_SPAWN.with(|c| c.replace(joinable))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod asan_fiber;
 mod slots;
 mod stacks;
 #[cfg(not(target_arch = "wasm32"))]
@@ -426,6 +428,8 @@ pub struct Goroutine {
     /// The recursion guard's origin and budget for the stack it suspended
     /// on, `(0, 0)` before its body armed one.
     guard: (usize, usize),
+    /// The bounds of the stack it suspended on, for the sanitizer.
+    bounds: asan_fiber::Bounds,
 }
 
 // SAFETY: the coroutine's stack and saved register state are
@@ -469,7 +473,9 @@ impl Goroutine {
         let (limit, floor) = (stack.compiled_limit(), stack.guard_floor());
         #[cfg(not(unix))]
         let (limit, floor) = (0, None::<usize>);
+        let bounds = asan_fiber::bounds_of(&stack);
         let coro = Coroutine::with_stack(stack, move |yielder: &Yielder<(), ()>, ()| {
+            let _stay = asan_fiber::Stay::for_goroutine();
             // The yielder is a stack value with an address that is
             // stable for the lifetime of the coroutine. The resume that
             // starts the body reads it back from the thread-local once the
@@ -514,6 +520,7 @@ impl Goroutine {
             local: 0,
             limit,
             guard: (0, 0),
+            bounds,
         })
     }
 
@@ -548,7 +555,10 @@ impl Goroutine {
         }
         let worker_limit = slots::swap_stack_limit(self.limit);
         let outer = LOCAL_WORD.with(|word| word.replace(self.local));
-        let done = match self.coro.resume(()) {
+        let away = asan_fiber::Away::to_goroutine(self.bounds);
+        let resumed = self.coro.resume(());
+        self.bounds = away.back();
+        let done = match resumed {
             CoroutineResult::Yield(()) => {
                 self.yielder = CURRENT_YIELDER.with(Cell::get);
                 self.suspended_at = SUSPENDED_AT.with(Cell::get);
@@ -683,6 +693,9 @@ impl Drop for Goroutine {
             let coro = unsafe { std::mem::ManuallyDrop::take(&mut self.coro) };
             recycle_stack(coro.into_stack());
         } else {
+            // A coroutine that never started has no stack to go to.
+            let _away =
+                (!self.yielder.is_null()).then(|| asan_fiber::Away::to_goroutine(self.bounds));
             // SAFETY: `drop` runs once and nothing reads `self.coro` after this drop; a
             // suspended coroutine unwinds its own stack here.
             unsafe { std::mem::ManuallyDrop::drop(&mut self.coro) };
@@ -752,6 +765,7 @@ pub fn suspend() {
     // the worker's stack.
     let yielder: &Yielder<(), ()> = unsafe { &*ptr.cast::<Yielder<(), ()>>() };
     SUSPENDED_AT.with(|at| at.set(current_stack_ptr()));
+    let _away = asan_fiber::Away::to_worker();
     yielder.suspend(());
 }
 
@@ -809,7 +823,11 @@ pub fn on_worker_stack<R>(f: impl FnOnce() -> R) -> R {
     // the worker below it is suspended in the resume that runs the caller.
     let yielder: &Yielder<(), ()> = unsafe { &*ptr.cast::<Yielder<(), ()>>() };
     let f = SameThread(f);
-    yielder.on_parent_stack(move || f.run())
+    let _away = asan_fiber::Away::to_worker();
+    yielder.on_parent_stack(move || {
+        let _visit = asan_fiber::Visit::new();
+        f.run()
+    })
 }
 
 /// Runs `f` in place: a goroutine runs on the one stack there is.
@@ -973,6 +991,38 @@ mod tests {
         let near = |at: usize| here.abs_diff(at) < 256 * 1024;
         assert!(!near(seen[0]), "the goroutine has a stack of its own");
         assert!(near(seen[1]) && near(seen[2]));
+    }
+
+    #[test]
+    fn a_goroutine_moves_between_threads_and_unwinds_when_dropped_suspended() {
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let held = Dropped(Arc::clone(&dropped));
+        let mut g = Goroutine::new(Box::new(move || {
+            let _held = held;
+            loop {
+                let caught = std::panic::catch_unwind(|| on_worker_stack(|| panic!("inside")));
+                assert!(caught.is_err());
+                suspend();
+            }
+        }));
+        let turn = |mut g: Goroutine| {
+            set_current_yielder(g.yielder_ptr());
+            assert!(!g.resume());
+            clear_current_yielder();
+            g
+        };
+        g = turn(g);
+        g = std::thread::spawn(move || turn(g)).join().unwrap();
+        g = turn(g);
+        assert!(!dropped.load(Ordering::Acquire));
+        drop(g);
+        assert!(dropped.load(Ordering::Acquire));
     }
 
     #[test]

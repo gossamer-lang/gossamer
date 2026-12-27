@@ -34,15 +34,22 @@ use super::http_server::ServerLimits;
 pub struct GosHttpServer {
     limits: Mutex<ServerLimits>,
     listener: Mutex<Option<std::net::TcpListener>>,
-    /// The TLS listeners `listen_tls` bound: each listener, its live
-    /// configuration's registry id, and its bound address.
-    tls: Mutex<Vec<(std::net::TcpListener, i64, String)>>,
+    /// The TLS listeners `listen_tls` bound.
+    tls: Mutex<Vec<TlsListener>>,
     /// The addresses of the TLS listeners `serve` accepts on, which a
     /// shutdown wakes.
     tls_bound: Mutex<Vec<String>>,
     bound_addr: Mutex<String>,
     shutdown: Arc<AtomicBool>,
     conns: Arc<super::http_server::OpenConns>,
+}
+
+/// A listener `listen_tls` bound, waiting for `serve`.
+struct TlsListener {
+    listener: std::net::TcpListener,
+    /// Held here, since the program's own handle may go before `serve`.
+    config: Arc<crate::tls_server::LiveConfig>,
+    addr: String,
 }
 
 impl GosHttpServer {
@@ -270,9 +277,9 @@ pub unsafe extern "C" fn gos_rt_http_server_listen_tls(
         let Some(server) = server_at(handle) else {
             return err_result("http::Server::listen_tls: stale server handle");
         };
-        if crate::tls_server::live(config_id).is_none() {
+        let Some(config) = crate::tls_server::live(config_id) else {
             return err_result("http::Server::listen_tls: the configuration was released");
-        }
+        };
         let addr_s = if addr.is_null() {
             "0.0.0.0:8443".to_string()
         } else {
@@ -283,10 +290,14 @@ pub unsafe extern "C" fn gos_rt_http_server_listen_tls(
             Ok(l) => l,
             Err(e) => return err_result(&format!("http::Server::listen_tls: {e}")),
         };
-        let bound = listener
+        let addr = listener
             .local_addr()
             .map_or_else(|_| addr_s.clone(), |a| a.to_string());
-        server.tls.lock().push((listener, config_id, bound));
+        server.tls.lock().push(TlsListener {
+            listener,
+            config,
+            addr,
+        });
         crate::c_abi::result::pack_result(0, 0)
     })
 }
@@ -340,17 +351,17 @@ pub unsafe extern "C" fn gos_rt_http_server_serve(
         server
             .tls_bound
             .lock()
-            .extend(tls.iter().map(|(_, _, addr)| addr.clone()));
-        for (tls_listener, config_id, _) in tls {
-            let Some(live) = crate::tls_server::live(config_id) else {
-                return err_result("http::Server::serve: a TLS configuration was released");
-            };
+            .extend(tls.iter().map(|t| t.addr.clone()));
+        for TlsListener {
+            listener, config, ..
+        } in tls
+        {
             let site = Arc::clone(&site);
             tls_loops.push(std::thread::spawn(move || {
                 super::http_server::serve_listener(
-                    tls_listener,
+                    listener,
                     site,
-                    Some(Box::new(move || live.current())),
+                    Some(Box::new(move || config.current())),
                 )
             }));
         }
@@ -406,7 +417,7 @@ pub extern "C" fn gos_rt_http_server_shutdown(handle: i64, deadline_ms: i64) -> 
         // The acceptor is blocked in `accept()`; a self-connect wakes it
         // so it observes the flag instead of waiting for the next client.
         let mut addrs = vec![server.bound_addr.lock().clone()];
-        addrs.extend(server.tls.lock().iter().map(|(_, _, addr)| addr.clone()));
+        addrs.extend(server.tls.lock().iter().map(|t| t.addr.clone()));
         addrs.extend(server.tls_bound.lock().iter().cloned());
         for addr in addrs {
             if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
