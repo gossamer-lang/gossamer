@@ -1,8 +1,9 @@
 // A router table past the bucket-index threshold must dispatch
-// identically on every tier. Eighty pad routes push the table over
-// the threshold on both Gos tiers (interp builtin and compiled
-// C-ABI); a handler-less route registered with `router::add` after
-// the threshold must still be found by `router::lookup`, a capture
+// identically on every tier. Forty capture-first routes, eighty pad
+// routes and twenty shared-prefix routes push the table over the
+// threshold on both Gos tiers (interp builtin and compiled C-ABI);
+// a handler-less route registered with `router::add` after the
+// threshold must still be found by `router::lookup`, a capture
 // registered before a literal must win by first-match order, and
 // captures must reach handlers through `r.path_value`.
 //
@@ -39,8 +40,18 @@ fn await_ready(url: String) {
 fn main() {
     let mut r = router::Router::new()
     let mut i = 0
+    while i < 40 {
+        r = r.get(f"/{{t{i}}}/x", lit)
+        i += 1
+    }
+    let mut i = 0
     while i < 80 {
         r = r.get(f"/pad{i}/x", lit)
+        i += 1
+    }
+    let mut i = 0
+    while i < 20 {
+        r = r.get(f"/api/v1/r{i}", lit)
         i += 1
     }
     r = r.get("/users/{id}", cap)
@@ -49,6 +60,10 @@ fn main() {
     match router::lookup(r, "GET", "/late/42") {
         Some(idx) => println("lookup late=Some({})", idx)
         None => println("lookup late=None")
+    }
+    match router::lookup(r, "GET", "/api/v1/r7") {
+        Some(idx) => println("lookup shared=Some({})", idx)
+        None => println("lookup shared=None")
     }
     match router::lookup(r, "GET", "/users/me") {
         Some(idx) => println("lookup dup=Some({})", idx)

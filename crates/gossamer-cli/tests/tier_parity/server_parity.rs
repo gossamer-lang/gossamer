@@ -253,8 +253,9 @@ fn http_router_large_table_parity_across_tiers() {
     self_terminating_server_parity(
         "feature-testing-examples/http_router_large_table.gos",
         &[
-            "lookup late=Some(82)",
-            "lookup dup=Some(80)",
+            "lookup late=Some(142)",
+            "lookup shared=Some(127)",
+            "lookup dup=Some(140)",
             "lookup miss=None",
             "serve cap status=200 body=cap:42",
             "serve dup status=200 body=cap:me",

@@ -264,10 +264,7 @@ pub unsafe extern "C" fn gos_rt_router_lookup(
                 }
             }
             Some(index) => {
-                let first = path_segs
-                    .first()
-                    .map(|s| super::http_routes::decode_segment(s));
-                for i in index.candidates(first.as_deref()) {
+                for i in index.candidates(&path_segs) {
                     let route = &r.routes[i as usize];
                     if (route.method.is_empty() || route.method == m)
                         && super::http_routes::route_segments_match(&route.segments, &path_segs)
@@ -633,10 +630,7 @@ pub unsafe extern "C-unwind" fn gos_rt_router_serve(
                 }
             }
             Some(index) => {
-                let first = path_segs
-                    .first()
-                    .map(|s| super::http_routes::decode_segment(s));
-                for idx in index.candidates(first.as_deref()) {
+                for idx in index.candidates(&path_segs) {
                     if let Some(result) = dispatch(&r.routes[idx as usize]) {
                         return result;
                     }
