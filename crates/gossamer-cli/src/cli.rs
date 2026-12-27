@@ -603,9 +603,9 @@ enum Command {
         /// global process state that parallelism would corrupt.
         #[arg(long, conflicts_with = "parallel")]
         serial: bool,
-        /// Output format. Defaults to the human-readable line
-        /// format. `junit` writes `JUnit` XML to stdout.
-        #[arg(long)]
+        /// Output format: `human` (the default line format) or
+        /// `junit`, which writes `JUnit` XML to stdout.
+        #[arg(long, value_parser = ["human", "junit"])]
         format: Option<String>,
         /// Optional path to write `JUnit` XML output to. If omitted
         /// while `--format junit`, the XML goes to stdout.
@@ -2043,6 +2043,13 @@ mod tests {
     #[test]
     fn unknown_subcommand_is_rejected() {
         assert!(Cli::try_parse_from(["gos", "execute", "hello.gos"]).is_err());
+    }
+
+    #[test]
+    fn test_format_is_a_closed_set() {
+        assert!(Cli::try_parse_from(["gos", "test", "--format", "junit"]).is_ok());
+        assert!(Cli::try_parse_from(["gos", "test", "--format", "human"]).is_ok());
+        assert!(Cli::try_parse_from(["gos", "test", "--format", "json"]).is_err());
     }
 
     #[test]

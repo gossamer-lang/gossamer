@@ -165,6 +165,10 @@ struct Resolver {
     /// share one namespace, and an import's own source is a package or a
     /// Rust binding this unit cannot see the items of.
     unit_import_names: std::collections::HashSet<String>,
+    /// Span of each `use` declaration, with whether it is the plain
+    /// `use PATH` form, so a diagnostic over a declaration knows what a
+    /// corrected path may replace.
+    use_decl_forms: std::collections::HashMap<Span, bool>,
     /// The names each module scope imports, apart by who wrote the import.
     import_names: crate::synthetic_imports::ImportNames,
     /// Declaring module and declared visibility of every item this unit
@@ -248,6 +252,7 @@ impl Resolver {
             local_module_paths: std::collections::HashSet::new(),
             local_item_paths: std::collections::HashSet::new(),
             unit_import_names: std::collections::HashSet::new(),
+            use_decl_forms: std::collections::HashMap::new(),
             import_names: crate::synthetic_imports::ImportNames::default(),
             item_homes: std::collections::HashMap::new(),
             module_visibility: std::collections::HashMap::new(),
@@ -274,6 +279,11 @@ impl Resolver {
         self.local_item_paths = collect_item_paths(&source.items);
         self.enum_variant_names = collect_enum_variant_names(&source.items);
         self.unit_import_names = collect_import_names(&source.uses);
+        self.use_decl_forms = source
+            .uses
+            .iter()
+            .map(|decl| (decl.span, is_plain_use(decl)))
+            .collect();
         self.import_names = crate::synthetic_imports::ImportNames::of(source);
         self.precollect_project_aliases(source);
         self.collect_imports(&source.uses, &source.items);
@@ -364,8 +374,17 @@ impl Resolver {
             ResolveError::UnknownModulePath { path } => self.closest_local_module_path(path),
             _ => None,
         };
-        self.diagnostics
-            .push(ResolveDiagnostic::new(error, span).with_candidate(candidate));
+        let use_decl = match &error {
+            ResolveError::UnknownModulePath { .. } | ResolveError::UnknownStdItem { .. } => {
+                self.use_decl_forms.get(&span).copied()
+            }
+            _ => None,
+        };
+        self.diagnostics.push(
+            ResolveDiagnostic::new(error, span)
+                .with_candidate(candidate)
+                .with_use_decl(use_decl),
+        );
     }
 
     /// Closest module of this unit to a `crate::` / `super::` / `self::` path
@@ -405,7 +424,8 @@ impl Resolver {
             .scopes
             .visible_names()
             .filter(|known| !self.only_toolchain_imports(known));
-        gossamer_diagnostics::suggest(target, reachable, 2).map(str::to_string)
+        let budget = crate::diagnostic::spelling_budget(target);
+        gossamer_diagnostics::suggest(target, reachable, budget).map(str::to_string)
     }
 
     /// Whether `name` is in scope here only through an import the toolchain
@@ -4191,6 +4211,17 @@ fn collect_item_paths(items: &[gossamer_ast::Item]) -> std::collections::HashSet
     let mut out = std::collections::HashSet::new();
     walk(items, "", &mut out);
     out
+}
+
+/// Whether `decl` is written as `use PATH` and nothing more, so its whole
+/// span can be rewritten from a path alone.
+fn is_plain_use(decl: &UseDecl) -> bool {
+    matches!(decl.target, UseTarget::Module(_))
+        && decl.alias.is_none()
+        && decl.list.is_none()
+        && decl.cfg.is_none()
+        && !decl.glob
+        && decl.group.is_none()
 }
 
 /// Every name the unit's `use` declarations bind from outside it, renames

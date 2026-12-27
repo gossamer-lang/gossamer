@@ -320,7 +320,8 @@ unsafe fn boxed_map(boxed: *mut super::vec::GosVec) -> Option<*const super::map:
         return None;
     }
     // SAFETY: a non-empty map-element vector holds a map handle in its first word.
-    let map = unsafe { vec.ptr.cast::<*const super::map::GosMap>().read() };
+    let map = unsafe { vec.ptr.cast::<usize>().read() };
+    let map = std::ptr::with_exposed_provenance::<super::map::GosMap>(map);
     (!map.is_null()).then_some(map)
 }
 

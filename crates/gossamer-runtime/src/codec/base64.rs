@@ -272,11 +272,12 @@ mod tests {
 
     #[test]
     fn the_canonical_reader_agrees_with_the_scalar_one() {
+        const ROUNDS: usize = if cfg!(miri) { 1_000 } else { 20_000 };
         // Text drawn from the alphabet, padding, whitespace, and a refused
         // byte, so every shape either reader can meet comes up.
         let pool = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/== \n*";
         let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-        for _ in 0..20_000 {
+        for _ in 0..ROUNDS {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;

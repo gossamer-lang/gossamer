@@ -5765,6 +5765,7 @@ mod shared_count_tests {
 
     #[test]
     fn a_shared_string_counts_retains_and_releases_from_many_threads() {
+        const ROUNDS: usize = if cfg!(miri) { 500 } else { 10_000 };
         let s = super::test_gos_str("shared-count-marker");
         // SAFETY: `s` is a live managed string built above.
         unsafe { gos_rt_str_mark_shared(s) };
@@ -5775,7 +5776,7 @@ mod shared_count_tests {
             .map(|_| {
                 std::thread::spawn(move || {
                     let s = addr as *const std::ffi::c_char;
-                    for _ in 0..10_000 {
+                    for _ in 0..ROUNDS {
                         // SAFETY: the test holds a share of `s` until every worker is joined.
                         unsafe {
                             gos_rt_str_retain_typed(s);

@@ -1234,6 +1234,14 @@ pub enum TypeError {
         /// The operand as written.
         operand: String,
     },
+    /// A bare type name read as a value: a primitive, a prelude or standard
+    /// library type, an enum, a trait, a `type` or `newtype` name, or a type
+    /// parameter where an expression is expected.
+    #[error("`{name}` is a type, not a value")]
+    TypeAsValue {
+        /// The type name as written.
+        name: String,
+    },
     /// `fn main` declared a return type other than `()` or a `Result`.
     #[error("`main` returns `()` or `Result<(), E>`; set the exit status with `process::exit(n)`")]
     MainReturnType,
@@ -1342,6 +1350,10 @@ pub enum TypeError {
     StringParseRetired {
         /// The `to_T()` spelling this site wants.
         suggestion: String,
+        /// Whether the reported span is a method name that `suggestion`
+        /// replaces as it stands: a method call with no turbofish. The free
+        /// form and a turbofish need more than the name rewritten.
+        renames_in_place: bool,
     },
     /// An `enum Name : uN` named a width too narrow for its variants.
     #[error("`{name}` declares {count} variants, which `u{bits}` cannot represent")]
@@ -1828,6 +1840,7 @@ impl TypeError {
             Self::BindingCallbackUntyped { .. } => "binding-callback-untyped",
             Self::ReferenceArgumentNeedsDeref { .. } => "reference-argument-needs-deref",
             Self::DerefOfValue { .. } => "deref-of-value",
+            Self::TypeAsValue { .. } => "type-as-value",
             Self::UnbuildableType { .. } => "unbuildable-type",
             Self::MainReturnType => "main-return-type",
             Self::DerefWriteToNonReference { .. } => "deref-write-to-non-reference",
@@ -1995,6 +2008,7 @@ impl TypeError {
             Self::ReferenceArgumentNeedsDeref { .. } => "GT0082",
             Self::DerefWriteToNonReference { .. } => "GT0083",
             Self::DerefOfValue { .. } => "GT0154",
+            Self::TypeAsValue { .. } => "GT0160",
             Self::UnbuildableType { .. } => "GT0155",
             Self::MainReturnType => "GT0156",
             Self::EnumReprTooNarrow { .. } => "GT0081",
@@ -3047,19 +3061,22 @@ impl TypeDiagnostic {
                          the context expects",
                     );
             }
-            TypeError::StringParseRetired { suggestion } => {
-                out = out
-                    .with_help(format!("write `{suggestion}()`"))
-                    .with_note(
-                        "`to_i64`, `to_u8`, `to_f64`, `to_bool`, and the other `to_<type>` \
+            TypeError::StringParseRetired {
+                suggestion,
+                renames_in_place,
+            } => {
+                out = out.with_help(format!("write `{suggestion}()`")).with_note(
+                    "`to_i64`, `to_u8`, `to_f64`, `to_bool`, and the other `to_<type>` \
                          methods parse the whole string and answer an `Option<T>`; add \
                          `.ok_or(..)` where a `Result` is wanted",
-                    )
-                    .with_suggestion(gossamer_diagnostics::Suggestion::replacement(
+                );
+                if *renames_in_place {
+                    out = out.with_suggestion(gossamer_diagnostics::Suggestion::replacement(
                         location,
                         format!("write `{suggestion}()`"),
-                        format!("{suggestion}()"),
+                        suggestion.clone(),
                     ));
+                }
             }
             TypeError::TransparentWrapper { wrapper, inner } => {
                 out = out
@@ -3144,6 +3161,13 @@ impl TypeDiagnostic {
                         "drop the `*`".to_string(),
                         String::new(),
                     ));
+            }
+            TypeError::TypeAsValue { name } => {
+                out = out.with_help(format!(
+                    "`{name}` names a type: it stands in a type position (`let x: {name}`) or \
+                     heads a longer path (`{name}::..`); write the value itself, as a literal, a \
+                     constructor, or a variant"
+                ));
             }
             TypeError::DerefWriteToNonReference { name } => {
                 out = out.with_help(deref_write_help(name)).with_note(

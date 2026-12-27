@@ -1450,3 +1450,20 @@ fn a_cfg_bang_points_at_the_item_attribute_not_a_call() {
         "cfg! should steer to the attribute: {text}"
     );
 }
+
+#[test]
+fn an_adjacent_pair_of_stars_is_named_as_a_power_operator_once() {
+    let mut map = SourceMap::new();
+    let source = "fn main() {\n    let y = 3\n    println(2 ** y)\n}\n";
+    let file = map.add_file("test.gos", source.to_string());
+    let (_, diags) = parse_source_file(source, file);
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    let diag = diags[0].to_diagnostic();
+    assert!(diag.title.contains("power operators"), "{}", diag.title);
+    assert!(diag.suggestions.is_empty(), "{:?}", diag.suggestions);
+
+    let spaced = "fn scale(k: i64, p: &mut i64) -> i64 { k * *p }\n";
+    let file = map.add_file("spaced.gos", spaced.to_string());
+    let (_, diags) = parse_source_file(spaced, file);
+    assert!(diags.is_empty(), "{diags:?}");
+}

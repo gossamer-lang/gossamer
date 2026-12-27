@@ -581,8 +581,8 @@ pub unsafe extern "C-unwind" fn gos_rt_router_serve(
         // SAFETY: `router` is a handle from compiled code, checked non-null above and live for the whole call.
         let r = unsafe { &*router };
         // SAFETY: `req` is this shim's `GosHttpRequest` argument, non-null (checked above), live
-        // for the call (C-ABI contract). The borrow ends inside the scrutinee, before the
-        // `(*req).params` write below.
+        // for the call (C-ABI contract). Nothing reads `path` or the segments borrowed from it
+        // after the `(*req).params` write in `dispatch`.
         let path = unsafe { (*req).url_path_only() };
         let path_segs = super::http_routes::split_path(path);
         let dispatch = |route: &GosRoute| -> Option<i128> {

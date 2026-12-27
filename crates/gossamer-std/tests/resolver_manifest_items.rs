@@ -83,3 +83,31 @@ fn resolver_macro_item_table_matches_manifest() {
          entry lets that call pass `gos check` and fail at run time"
     );
 }
+
+#[test]
+fn resolver_type_item_table_matches_manifest() {
+    use gossamer_std::registry::StdItemKind;
+
+    let mut manifest: Vec<String> = Vec::new();
+    for module in gossamer_std::manifest::ALL_MODULES {
+        let path = module.path.strip_prefix("std::").unwrap_or(module.path);
+        for item in module.items {
+            if matches!(item.kind, StdItemKind::Type | StdItemKind::Trait) {
+                manifest.push(format!("{path}::{}", item.name));
+            }
+        }
+    }
+    manifest.sort();
+    manifest.dedup();
+
+    let table: Vec<String> = gossamer_resolve::STDLIB_TYPE_ITEMS
+        .iter()
+        .map(|path| (*path).to_string())
+        .collect();
+    assert_eq!(
+        table, manifest,
+        "STDLIB_TYPE_ITEMS drifted from the manifest's types and traits; the \
+         checker reports one of these read as a value, so a missing entry lets \
+         it pass `gos check` and fail at run time"
+    );
+}

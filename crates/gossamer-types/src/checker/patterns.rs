@@ -1839,6 +1839,16 @@ impl TypeChecker<'_> {
         if let Some(ty) = self.check_assoc_const_path(path, span) {
             return self.record(node, ty);
         }
+        // A callee is reported as a call (`i64(5)` is not callable).
+        if !self.callee_path_nodes.contains(&node) && self.path_names_only_a_type(node, path) {
+            self.emit(
+                TypeError::TypeAsValue {
+                    name: written_path(path),
+                },
+                span,
+            );
+            return self.tcx.error_ty();
+        }
         let Some(resolution) = self.resolutions.get(node) else {
             return self.check_std_path_value(node, path, span);
         };
@@ -2167,6 +2177,28 @@ impl TypeChecker<'_> {
         }
     }
 
+    /// Whether the whole path names a type and nothing a program can read or
+    /// call. A longer path reaches a member of a type (`i64::MAX`).
+    pub(super) fn path_names_only_a_type(
+        &self,
+        node: NodeId,
+        path: &gossamer_ast::PathExpr,
+    ) -> bool {
+        let resolution = self.resolutions.get(node);
+        if let [segment] = path.segments.as_slice()
+            && resolution.is_some_and(|found| names_only_a_type(found, &segment.name.name))
+        {
+            return true;
+        }
+        matches!(resolution, None | Some(Resolution::Import { .. }))
+            && self
+                .resolved_value_path_names(node, path)
+                .split_first()
+                .is_some_and(|(head, item)| {
+                    head == "std" && gossamer_resolve::is_stdlib_type_item(&item.join("::"))
+                })
+    }
+
     pub(super) fn check_std_path_value(
         &mut self,
         node: NodeId,
@@ -2363,5 +2395,38 @@ fn is_comparison_chain(expr: &Expr) -> bool {
             rhs,
         } => is_comparison_chain(lhs) && is_comparison_chain(rhs),
         _ => false,
+    }
+}
+
+/// The path as the program spells it, without its generic arguments.
+pub(super) fn written_path(path: &gossamer_ast::PathExpr) -> String {
+    let names: Vec<&str> = path
+        .segments
+        .iter()
+        .map(|segment| segment.name.name.as_str())
+        .collect();
+    names.join("::")
+}
+
+/// Whether a one-segment path with this resolution can only name a type: a
+/// primitive, a prelude type nothing redeclares, an enum, a trait, a type
+/// alias, or a type parameter. A struct is left out, since a unit struct is
+/// built by its bare name.
+fn names_only_a_type(resolution: Resolution, name: &str) -> bool {
+    match resolution {
+        Resolution::Primitive(_) => true,
+        Resolution::Import { use_id } => {
+            use_id == gossamer_ast::NodeId::DUMMY && gossamer_resolve::is_prelude_type(name)
+        }
+        Resolution::Def { kind, .. } => {
+            matches!(
+                kind,
+                gossamer_resolve::DefKind::Enum
+                    | gossamer_resolve::DefKind::Trait
+                    | gossamer_resolve::DefKind::TypeAlias
+                    | gossamer_resolve::DefKind::TypeParam
+            )
+        }
+        Resolution::Local(_) | Resolution::Err => false,
     }
 }

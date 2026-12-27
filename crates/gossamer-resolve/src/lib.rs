@@ -47,9 +47,9 @@ pub use resolver::{project_dep_module_name, resolve_source_file};
 pub use scope::{is_prelude_type, is_prelude_value};
 pub use stdlib_exports::{
     STDLIB_MACRO_ITEMS, STDLIB_MANIFEST_ITEMS, STDLIB_MODULE_PATHS, STDLIB_MODULES,
-    STDLIB_QUALIFIED, canonical_stdlib_path, is_stdlib_item_path, is_stdlib_qualified,
-    is_stdlib_type_path, sole_stdlib_module_exporting, stdlib_macro_named,
-    stdlib_module_item_names, stdlib_type_member_names,
+    STDLIB_QUALIFIED, STDLIB_TYPE_ITEMS, canonical_stdlib_path, is_stdlib_item_path,
+    is_stdlib_qualified, is_stdlib_type_item, is_stdlib_type_path, sole_stdlib_module_exporting,
+    stdlib_macro_named, stdlib_module_item_names, stdlib_type_member_names,
 };
 
 pub use external::{

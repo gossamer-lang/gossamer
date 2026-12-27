@@ -789,3 +789,79 @@ fn a_root_import_after_a_modules_same_named_import_still_binds_at_the_root() {
     let (_, diags) = resolve_source_file(&sf);
     assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
 }
+
+#[test]
+fn a_corrected_import_path_keeps_the_declaration_it_sits_in() {
+    let suggestions = |source: &str| -> (Vec<String>, Vec<String>) {
+        let sf = parse(source);
+        let (_, diags) = resolve_source_file(&sf);
+        let diag = diags
+            .iter()
+            .find(|d| {
+                matches!(
+                    d.error,
+                    ResolveError::UnknownStdItem { .. } | ResolveError::UnknownModulePath { .. }
+                )
+            })
+            .expect("the import names nothing")
+            .to_diagnostic(&[]);
+        (
+            diag.suggestions
+                .into_iter()
+                .map(|suggestion| suggestion.replacement)
+                .collect(),
+            diag.helps,
+        )
+    };
+
+    let (plain, _) = suggestions("use std::collections::deque\n\nfn main() {}\n");
+    assert_eq!(plain, ["use std::collections::Deque"]);
+
+    let (module, _) = suggestions("use std::colections\n\nfn main() {}\n");
+    assert_eq!(module, ["use std::collections"]);
+
+    let (listed, helps) = suggestions("use std::collections::{deque, Map}\n\nfn main() {}\n");
+    assert!(listed.is_empty(), "{listed:?}");
+    assert!(
+        helps
+            .iter()
+            .any(|help| help.contains("std::collections::Deque")),
+        "{helps:?}"
+    );
+}
+
+#[test]
+fn a_path_that_fails_on_its_head_is_not_rewritten_whole() {
+    let rendered = |source: &str| {
+        let sf = parse(source);
+        let (_, diags) = resolve_source_file(&sf);
+        diags
+            .iter()
+            .find(|d| matches!(d.error, ResolveError::UnresolvedName { .. }))
+            .expect("the name is unresolved")
+            .to_diagnostic(&[])
+    };
+
+    let std_path = rendered("fn main() { std::process::exit(1) }\n");
+    assert!(
+        std_path.suggestions.is_empty(),
+        "{:?}",
+        std_path.suggestions
+    );
+    assert!(
+        std_path.helps.iter().any(|help| help.contains("use std::")),
+        "{:?}",
+        std_path.helps
+    );
+
+    let short = rendered("fn main() {\n    let xs = #[1]\n    println(len(xs))\n}\n");
+    assert!(short.suggestions.is_empty(), "{:?}", short.suggestions);
+
+    let typo = rendered("fn total(x: i64) -> i64 { x }\nfn main() { println(totl(1)) }\n");
+    let rewrites: Vec<&str> = typo
+        .suggestions
+        .iter()
+        .map(|suggestion| suggestion.replacement.as_str())
+        .collect();
+    assert_eq!(rewrites, ["total"]);
+}
