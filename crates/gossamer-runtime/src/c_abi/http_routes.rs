@@ -335,13 +335,13 @@ mod tests {
         assert_eq!(split_path("/x%2Fy/z"), vec!["x%2Fy", "z"]);
     }
 
+    /// Pattern literals are compared in decoded form: the raw pattern
+    /// text "a%20b" does not match the decoded segment.
     #[test]
     fn literals_compare_decoded_and_captures_decode() {
         let segs = parse_route_pattern("/a b/{id}");
         let hit = route_segments_match(&segs, &split_path("/a%20b/x%2Fy"));
         assert_eq!(hit, Some(vec![("id".to_string(), "x/y".to_string())]));
-        // A pattern literal is compared in decoded form: the raw
-        // pattern text "a%20b" does not match the decoded segment.
         let raw = parse_route_pattern("/a%20b");
         assert_eq!(route_segments_match(&raw, &split_path("/a%20b")), None);
     }
