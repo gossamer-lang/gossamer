@@ -1,0 +1,131 @@
+// `for x in &mut xs` binds each element's own place, whatever the element
+// holds and wherever the sequence lives, and a copy taken before the loop
+// keeps its value.
+
+struct Item {
+    n: i64
+    xs: Vec<i64>
+
+    fn grow(&mut self) { self.n += 1; self.xs.push(self.n) }
+}
+
+struct Table { rows: Vec<Vec<i64>> }
+
+static mut TALLY: [i64; 3] = [1, 2, 3]
+
+fn widen(row: &mut Vec<i64>) { row.push(42); row[0] = 6 }
+
+fn raise(rows: &mut Vec<Vec<i64>>) {
+    for row in rows { widen(row) }
+}
+
+fn first_over(xs: &mut Vec<i64>, limit: i64) -> Option<i64> {
+    for x in &mut xs[..] {
+        *x += 1
+        if *x > limit { return Some(*x) }
+    }
+    None
+}
+
+fn elements() {
+    let mut lists = #[#[1, 2], #[3]]
+    let before = lists
+    for row in &mut lists { row[0] = 7; row.push(8) }
+    println(f"{lists} {before}")
+
+    let mut numbers = #[1, 2, 3]
+    for n in &mut numbers { *n *= 10 }
+    println(numbers)
+
+    let mut words = #["a", "b"]
+    for w in &mut words { *w += "!" }
+    println(words)
+
+    let mut sets = #[#{ 1 }, #{ 3 }]
+    for s in &mut sets { s.insert(2) }
+    println(f"{sets[0].len()} {sets[1].contains(2)}")
+
+    let mut maps = #[{ "a": 1 }, { "a": 5 }]
+    let kept = maps
+    let mut total = 0
+    for m in &mut maps {
+        m["b"] = 2
+        for (_, v) in m { total += v }
+    }
+    println(f"{total} {maps} {kept}")
+
+    let mut options = #[Some(#[1]), None]
+    let whole = options
+    for o in &mut options {
+        if let Some(v) = o { v.push(2) }
+    }
+    println(f"{options} {whole}")
+
+    let mut items = #[Item { n: 1, xs: #[1] }, Item { n: 5, xs: #[] }]
+    let old = items
+    for it in &mut items { it.grow() }
+    println(f"{items} {old}")
+}
+
+fn patterns() {
+    let mut pairs = #[(1, 2), (3, 4)]
+    for (a, b) in &mut pairs { *b += *a }
+    println(pairs)
+
+    let mut tagged = #[("x", #[1]), ("y", #[2])]
+    for (_, list) in &mut tagged { list.push(9) }
+    println(tagged)
+
+    let mut items = #[Item { n: 1, xs: #[1] }]
+    for Item { n, xs } in &mut items { xs.push(n) }
+    println(items)
+}
+
+fn sources() {
+    let mut fixed = [#[1], #[2]]
+    for row in &mut fixed { row.push(0) }
+    println(fixed)
+
+    let mut table = Table { rows: #[#[1], #[2]] }
+    for row in &mut table.rows { row.push(3) }
+    raise(&mut table.rows)
+    println(table)
+
+    let mut window = #[1, 2, 3, 4]
+    for x in &mut window[1..3] { *x = 0 }
+    println(window)
+
+    let mut by_name = { "a": #[#[1], #[2]], "b": #[#[3]] }
+    for row in &mut by_name["a"] {
+        row.push(4)
+        if row[0] == 1 { continue }
+        row.push(5)
+        break
+    }
+    println(by_name)
+
+    unsafe {
+        for x in &mut TALLY { *x += 1 }
+        println(TALLY)
+    }
+
+    let mut limits = #[1, 5, 9]
+    println(f"{first_over(&mut limits, 5):?} {limits}")
+
+    let mut grid = #[#[#[1, 2], #[3]], #[#[4]]]
+    'rows: for plane in &mut grid {
+        for row in plane {
+            for x in row {
+                *x += 1
+                if *x == 4 { continue 'rows }
+            }
+        }
+    }
+    println(grid)
+}
+
+fn main() {
+    elements()
+    patterns()
+    sources()
+}

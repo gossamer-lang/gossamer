@@ -4658,6 +4658,20 @@ pub fn function(module_path: &str, name: &str) -> Option<&'static StdFunctionSig
         .find(|sig| sig.module_path == module_path)
 }
 
+/// The `math` functions a number answers in method position (`x.sqrt()`):
+/// those whose first parameter is an `f64`.
+pub fn math_method_names() -> impl Iterator<Item = &'static str> {
+    STD_FUNCTION_SIGNATURES
+        .iter()
+        .filter(|sig| {
+            sig.module_path == "std::math"
+                && parse_signature(sig.signature)
+                    .and_then(|shape| shape.params.first().map(|param| param.ty == "f64"))
+                    .unwrap_or(false)
+        })
+        .map(|sig| sig.name)
+}
+
 /// Every signature row for a function called `name`, in table order.
 fn rows_named(name: &str) -> &'static [&'static StdFunctionSignature] {
     type Index = std::collections::HashMap<&'static str, Vec<&'static StdFunctionSignature>>;

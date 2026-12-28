@@ -1,0 +1,56 @@
+// A copy of a list keeps its value when the original is written below its
+// elements, whatever the element is.
+
+struct Cell {
+    n: i64
+    xs: Vec<i64>
+}
+
+enum Slot {
+    Full(Vec<i64>)
+    Empty
+}
+
+struct Holder { slot: Option<Vec<i64>> }
+
+fn main() {
+    let mut rows = #[#[Cell { n: 0, xs: #[1] }]]
+    let before = rows
+    rows[0][0].n += 100
+    rows[0][0].xs.push(2)
+    println(f"{rows} {before}")
+
+    let mut walked = #[#[Cell { n: 0, xs: #[] }, Cell { n: 1, xs: #[] }]]
+    let walked_before = walked
+    for j in 0..walked.len() {
+        for i in 0..walked[j].len() { walked[j][i].n += 100 }
+    }
+    println(f"{walked} {walked_before}")
+
+    let mut pairs = #[#[(1, 2)]]
+    let pairs_before = pairs
+    pairs[0][0].1 = 9
+    println(f"{pairs} {pairs_before}")
+
+    let mut options = #[Some(#[1]), None]
+    let options_before = options
+    if let Some(v) = &mut options[0] { v.push(2) }
+    println(f"{options} {options_before}")
+
+    let mut slots = #[Slot::Full(#[1]), Slot::Empty]
+    let slots_before = slots
+    if let Slot::Full(v) = &mut slots[0] { v.push(2) }
+    println(f"{slots} {slots_before}")
+
+    let mut holder = Holder { slot: Some(#[1]) }
+    let holder_before = holder
+    if let Some(v) = &mut holder.slot { v.push(2) }
+    println(f"{holder} {holder_before}")
+
+    let mut lists: Map<String, Vec<i64>> = { "a": #[4, 5] }
+    let lists_before = lists
+    let last = lists.or_insert("a", #[]).pop()
+    lists.or_insert("a", #[]).push(8)
+    lists.or_insert("b", #[]).push(9)
+    println(f"{last:?} {lists} {lists_before}")
+}

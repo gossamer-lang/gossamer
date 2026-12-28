@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GT0161]: A `for` loop walked `&mut` of a map, a set, or a `String`. Those - here
+--- framed ---
+error[GT0161]: A `for` loop walked `&mut` of a map, a set, or a `String`. Those
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

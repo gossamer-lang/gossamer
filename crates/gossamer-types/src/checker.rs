@@ -1132,7 +1132,7 @@ struct TypeChecker<'a> {
     display_placeholders: std::collections::BTreeMap<NodeId, (u32, String)>,
     /// The type parameters each generic function or method renders with
     /// `{}`, by parameter index, with where it renders them.
-    displayed_params: HashMap<rendered_options::DisplayOwner, Vec<(u32, Span)>>,
+    displayed_params: HashMap<rendered_options::DisplayOwner, Vec<rendered_options::RenderedParam>>,
     /// How a call of each method of a generic `impl` fills its type
     /// parameters, by the type and the method's name.
     method_param_sources: HashMap<(DefId, String), rendered_options::MethodParamSources>,

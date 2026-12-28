@@ -1740,37 +1740,7 @@ impl<'a> Builder<'a> {
         result
     }
 
-    /// Coerce the receiver and build the operand list for the fallback call.
-    /// Loads the container pointer a vec slot holds. The loop binding for a
-    /// `&mut` element is the slot's address, so a method call dereferences it
-    /// once to reach the container itself.
-    pub(super) fn load_slot_pointer(&mut self, slot: Local, slot_ty: Ty, span: Span) -> Local {
-        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
-        let inner_ty = match self.tcx.kind_of(slot_ty) {
-            TyKind::Ref { inner, .. } => *inner,
-            _ => slot_ty,
-        };
-        let zero = self.fresh(i64_ty);
-        self.emit_assign(
-            Place::local(zero),
-            Rvalue::Use(Operand::Const(ConstValue::Int(0))),
-            span,
-        );
-        let loaded = self.fresh(inner_ty);
-        let next = self.new_block(span);
-        self.terminate(Terminator::Call {
-            callee: Operand::Const(ConstValue::Str("gos_load".to_string())),
-            args: vec![
-                Operand::Copy(Place::local(slot)),
-                Operand::Copy(Place::local(zero)),
-            ],
-            destination: Place::local(loaded),
-            target: Some(next),
-        });
-        self.set_current(next);
-        loaded
-    }
-
+    /// Coerces the receiver and builds the operand list for the fallback call.
     pub(super) fn build_fallback_arg_operands(
         &mut self,
         runtime_symbol: Option<&'static str>,
@@ -1781,15 +1751,6 @@ impl<'a> Builder<'a> {
         callee_effects: Option<&crate::lower::helpers::effects::FnEffects>,
         span: Span,
     ) -> Option<(Local, Vec<Operand>, Vec<ArgWriteback>)> {
-        // A `&mut` for-loop binds a heap-container element to its slot
-        // address; the container the method acts on is the pointer that slot
-        // holds, so load it before dispatch.
-        let receiver_local =
-            if runtime_symbol.is_some() && self.slot_ref_locals.contains(&receiver_local) {
-                self.load_slot_pointer(receiver_local, receiver.ty, span)
-            } else {
-                receiver_local
-            };
         let receiver_local = match runtime_symbol {
             Some(sym) if sym.starts_with("gos_rt_vec_") || sym == "gos_rt_strings_join" => {
                 match self
@@ -2580,48 +2541,6 @@ impl<'a> Builder<'a> {
             return MethodLowering::Pass;
         }
         let (_, recv_kind) = self.receiver_dispatch_kinds(receiver);
-        // An integer's magnitude is computed as a word and narrowed back to
-        // the receiver's width, which wraps `i8::MIN` to itself as unary `-`
-        // does, so the value never leaves its type's range.
-        if name == "abs"
-            && args.is_empty()
-            && let TyKind::Int(int) = recv_kind
-        {
-            let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
-            let recv_ty = self.tcx.int_ty(int);
-            let value = match self.lower_expr(receiver) {
-                Some(value) => value,
-                None => return MethodLowering::Handled(None),
-            };
-            let wide = self.fresh(i64_ty);
-            self.emit_assign(
-                Place::local(wide),
-                Rvalue::Cast {
-                    operand: Operand::Copy(Place::local(value)),
-                    target: i64_ty,
-                },
-                span,
-            );
-            let magnitude = self.emit_combinator_call(
-                "gos_rt_math_abs_i64",
-                vec![Operand::Copy(Place::local(wide))],
-                i64_ty,
-                span,
-            );
-            if recv_ty == i64_ty {
-                return MethodLowering::Handled(Some(magnitude));
-            }
-            let narrowed = self.fresh(recv_ty);
-            self.emit_assign(
-                Place::local(narrowed),
-                Rvalue::Cast {
-                    operand: Operand::Copy(Place::local(magnitude)),
-                    target: recv_ty,
-                },
-                span,
-            );
-            return MethodLowering::Handled(Some(narrowed));
-        }
         // The bounds keep their own typed lowering.
         if matches!(name, "abs" | "min" | "max" | "clamp") {
             return MethodLowering::Pass;

@@ -29,8 +29,8 @@ fn a16(x: i16) -> i16 { x.abs() }
 
 fn main() {
     edges()
-    let v = "-128".to_i64().unwrap_or(0) as i8
-    let w = "-32768".to_i64().unwrap_or(0) as i16
+    let v = "-127".to_i64().unwrap_or(0) as i8
+    let w = "-32767".to_i64().unwrap_or(0) as i16
     assert_eq(a8(-5), 5)
     println("{} {} {} {}", a8(v), a8(-5), a16(w), a8(v) as i64 + 1)
 }

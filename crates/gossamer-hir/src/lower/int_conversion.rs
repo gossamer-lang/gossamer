@@ -309,6 +309,87 @@ impl Lowerer<'_> {
         }
     }
 
+    /// `x.abs()` on an integer: `x` when it is not negative
+    /// and `-x` when it is, with the overflow panic for the type's least
+    /// value, whose magnitude the type cannot hold. `None` for a float, and
+    /// for an `abs` the program declares.
+    pub(super) fn lower_integer_abs(&mut self, expr: &AstExpr) -> Option<HirExpr> {
+        let span = expr.span;
+        let gossamer_ast::ExprKind::MethodCall {
+            receiver: operand,
+            name,
+            args,
+            ..
+        } = &expr.kind
+        else {
+            return None;
+        };
+        if name.name != "abs" || !args.is_empty() || self.table.method_owner(expr.id).is_some() {
+            return None;
+        }
+        let mut ty = self.ty_of(operand.id);
+        let mut references = 0;
+        while let TyKind::Ref { inner, .. } = *self.tcx.kind_of(ty) {
+            ty = inner;
+            references += 1;
+        }
+        let TyKind::Int(int) = *self.tcx.kind_of(ty) else {
+            return None;
+        };
+        let mut value = self.lower_expr(operand);
+        for _ in 0..references {
+            value = HirExpr {
+                id: self.fresh(),
+                span,
+                ty,
+                kind: HirExprKind::Unary {
+                    op: HirUnaryOp::Deref,
+                    operand: Box::new(value),
+                },
+            };
+        }
+        if !int.is_signed() {
+            return Some(value);
+        }
+        let name = format!("__gos_abs_{}", self.fresh().0);
+        let bind = self.conv_let(&name, value, span);
+        let (_, least, _) = int_bounds(int);
+        let least = self.conv_int_literal(true, least, ty, span);
+        let zero = self.conv_int_literal(false, 0, ty, span);
+        let read = self.conv_path(&name, ty, span);
+        let fits = self.conv_compare(HirBinaryOp::Ne, read, least, span);
+        let message = self.conv_text(
+            "attempt to take an absolute value with overflow".to_string(),
+            span,
+        );
+        let check = self.panic_unless(fits, message, span);
+        let read = self.conv_path(&name, ty, span);
+        let negated = HirExpr {
+            id: self.fresh(),
+            span,
+            ty,
+            kind: HirExprKind::Unary {
+                op: HirUnaryOp::Neg,
+                operand: Box::new(read),
+            },
+        };
+        let negated = self.prefixed(vec![check], negated, span);
+        let read = self.conv_path(&name, ty, span);
+        let negative = self.conv_compare(HirBinaryOp::Lt, read, zero, span);
+        let read = self.conv_path(&name, ty, span);
+        let magnitude = HirExpr {
+            id: self.fresh(),
+            span,
+            ty,
+            kind: HirExprKind::If {
+                condition: Box::new(negative),
+                then_branch: Box::new(negated),
+                else_branch: Some(Box::new(read)),
+            },
+        };
+        Some(self.prefixed(vec![bind], magnitude, span))
+    }
+
     /// The index `index` of a sequence, array, slice, or string, as every tier
     /// reads it.
     ///

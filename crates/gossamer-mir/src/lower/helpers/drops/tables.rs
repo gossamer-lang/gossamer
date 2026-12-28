@@ -24,31 +24,41 @@ pub(super) fn reads_response_only(name: &str) -> bool {
     )
 }
 
-/// Whether a map answered by a call of `name` is the caller's own table.
-pub(super) fn answers_owned_map(name: &str) -> bool {
+/// Whether `name` builds an empty map, in the spelling of the language or of
+/// the runtime. Every pass that tags, frees, or tracks a new map asks this, so
+/// an ordered map is handled as a hashed one is.
+pub(crate) fn constructs_map(name: &str) -> bool {
     matches!(
-        name,
+        bare_collection_name(name),
         "gos_rt_map_new"
             | "gos_rt_map_new_with_capacity"
             | "gos_rt_map_new_with_capacity_typed"
-            | "gos_rt_map_clone"
-            | "gos_rt_map_window"
             | "Map::new"
-            | "collections::Map::new"
             | "Map::with_capacity"
-            | "collections::Map::with_capacity"
-            | "Map::from"
-            | "collections::Map::from"
             | "HashMap::new"
-            | "collections::HashMap::new"
             | "HashMap::with_capacity"
-            | "HashMap::from"
-            | "collections::HashMap::from"
             | "BTreeMap::new"
-            | "collections::BTreeMap::new"
-            | "BTreeMap::from"
-            | "collections::BTreeMap::from"
-    ) || name.starts_with("gos_rt_map_range_")
+    )
+}
+
+/// A collection function's name without the module path it was reached by.
+fn bare_collection_name(name: &str) -> &str {
+    let name = name.strip_prefix("std::").unwrap_or(name);
+    name.strip_prefix("collections::").unwrap_or(name)
+}
+
+/// Whether a call of `name` answers a map the caller must free.
+pub(super) fn answers_owned_map(name: &str) -> bool {
+    constructs_map(name)
+        || matches!(
+            bare_collection_name(name),
+            "gos_rt_map_clone"
+                | "gos_rt_map_window"
+                | "Map::from"
+                | "HashMap::from"
+                | "BTreeMap::from"
+        )
+        || name.starts_with("gos_rt_map_range_")
         || takes_element_out(name)
         || name.starts_with("gos_rt_chan_recv")
         || name.starts_with("gos_rt_chan_try_recv")
@@ -562,7 +572,7 @@ pub(crate) fn insert_drops_at_returns(
     let ctor_to_free = |name: &str| -> Option<&'static str> {
         match name {
             // Runtime-symbol form (used by some peephole sites).
-            "gos_rt_map_new" | "gos_rt_map_new_with_capacity" => Some("gos_rt_map_free"),
+            _ if constructs_map(name) => Some("gos_rt_map_free"),
             "gos_rt_vec_new"
             | "gos_rt_vec_with_capacity"
             | "gos_rt_vec_repeat_primitive"
@@ -622,16 +632,6 @@ pub(crate) fn insert_drops_at_returns(
             // The cranelift backend's `lower_intrinsic_call` table
             // routes these straight to the runtime helper, so the
             // drop pass needs to recognise both forms.
-            "Map::new"
-            | "collections::Map::new"
-            | "HashMap::new"
-            | "collections::HashMap::new"
-            | "Map::with_capacity"
-            | "collections::Map::with_capacity"
-            | "HashMap::with_capacity"
-            | "collections::HashMap::with_capacity"
-            | "BTreeMap::new"
-            | "collections::BTreeMap::new" => Some("gos_rt_map_free"),
             "Vec::new" | "Vec::with_capacity" => Some("gos_rt_vec_free"),
             "Set::new"
             | "collections::Set::new"

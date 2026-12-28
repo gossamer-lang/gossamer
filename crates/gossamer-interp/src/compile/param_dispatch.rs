@@ -493,7 +493,14 @@ fn renders_param_value(decl: &HirFn, tcx: &TyCtxt) -> bool {
                 && segments.last().is_some_and(|segment| {
                     matches!(
                         segment.name.as_str(),
-                        "__concat" | "__debug" | "println" | "print" | "eprintln" | "format"
+                        "__concat"
+                            | "__debug"
+                            | "__gos_field_debug"
+                            | "__gos_field_display"
+                            | "println"
+                            | "print"
+                            | "eprintln"
+                            | "format"
                     )
                 })
                 && args.iter().any(|arg| mentions_param(tcx, arg.ty))

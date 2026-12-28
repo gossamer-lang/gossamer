@@ -1832,7 +1832,7 @@ impl<'a> Builder<'a> {
                     default: body,
                 });
                 self.set_current(body);
-                let (elem, _) = self.load_vec_element(vec, counter, elem_ty, false, span);
+                let (elem, _) = self.load_vec_element(vec, counter, elem_ty, span);
                 self.emit_assign(
                     Place::local(counter),
                     Rvalue::BinaryOp {

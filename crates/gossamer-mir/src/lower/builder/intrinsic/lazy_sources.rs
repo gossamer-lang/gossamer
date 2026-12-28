@@ -115,7 +115,6 @@ impl<'a> Builder<'a> {
                 for_loop.loop_pat,
                 for_loop.body,
                 span,
-                false,
             );
         }
         // An aggregate-keyed map stores its keys as flat content bytes under a

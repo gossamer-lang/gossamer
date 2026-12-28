@@ -9,6 +9,9 @@ impl<'tcx> FnBuilder<'tcx> {
         args: &[HirExpr],
         result_ty: Ty,
     ) -> RuntimeResult<Reg> {
+        if let Some(renamed) = self.field_rendering_of(callee, args) {
+            return self.compile_call_ex(&renamed, args, result_ty);
+        }
         // The release of a binding its block or arm answers: the register
         // holds the answered value, so it stays as it is.
         if let HirExprKind::Path { segments, .. } = &callee.kind
@@ -718,7 +721,7 @@ impl<'tcx> FnBuilder<'tcx> {
     /// Whether the call may move `arg`'s compiled register `reg` into its
     /// argument slot: the home of a local read for the last time here, or the
     /// fresh result of an expression no binding owns.
-    pub(super) fn arg_reg_consumable(&self, arg: &HirExpr, reg: Reg) -> bool {
+    pub(crate) fn arg_reg_consumable(&self, arg: &HirExpr, reg: Reg) -> bool {
         match self.consumable_path(arg) {
             Some(name) => self
                 .lookup_local(name)
@@ -1286,6 +1289,39 @@ impl<'tcx> FnBuilder<'tcx> {
             second_i,
         });
         Ok(Some(dst))
+    }
+
+    /// The renderer a `__gos_field_debug` / `__gos_field_display` call names
+    /// once this instantiation knows its argument's type: a `String` or
+    /// `char` reads quoted, and anything else renders through the channel the
+    /// placeholder stands for. `None` while the type is a parameter.
+    fn field_rendering_of(&self, callee: &HirExpr, args: &[HirExpr]) -> Option<HirExpr> {
+        let HirExprKind::Path {
+            segments,
+            def: None,
+        } = &callee.kind
+        else {
+            return None;
+        };
+        let ([only], [value]) = (segments.as_slice(), args) else {
+            return None;
+        };
+        let channel = match only.name.as_str() {
+            "__gos_field_debug" => "__debug",
+            "__gos_field_display" => "__concat",
+            _ => return None,
+        };
+        let ty = self.unwrap_ref(self.static_ty(value));
+        let target = match self.tcx.kind(ty)? {
+            TyKind::Param { .. } | TyKind::Var(_) | TyKind::Error => return None,
+            TyKind::String | TyKind::Char => "__gos_debug_quote",
+            _ => channel,
+        };
+        let mut renamed = callee.clone();
+        if let HirExprKind::Path { segments, .. } = &mut renamed.kind {
+            segments[0] = gossamer_ast::Ident::new(target);
+        }
+        Some(renamed)
     }
 
     /// True when a call renders its arguments through `Display`.

@@ -104,7 +104,6 @@ impl<'a> Builder<'a> {
             mut_receiver_reloads: HashMap::new(),
             lent_statics: Vec::new(),
             array_write_backs: HashMap::new(),
-            slot_ref_locals: std::collections::HashSet::new(),
             local_elem_struct: HashMap::new(),
             local_closure: HashMap::new(),
             local_fn_name: HashMap::new(),

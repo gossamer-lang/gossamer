@@ -1,12 +1,13 @@
-//! `Option` and `Result` values rendered as text: `{}`, `println(x)`, and
-//! `to_string()` have no text for one.
+//! Values rendered as text whose type decides whether they have one: an
+//! `Option` or a `Result` under `{}`, `println(x)`, and `to_string()`, and a
+//! generic type with no `fmt` rendered through a type parameter.
 
 use gossamer_ast::{Expr, FnDecl, FnParam, GenericParam, ImplDecl, NodeId};
 use gossamer_lex::Span;
 use gossamer_resolve::DefId;
 
 use super::{OPTION_DEF_LOCAL, RESULT_DEF_LOCAL, TypeChecker};
-use crate::{Ty, TyKind, TypeError};
+use crate::{NotDisplayableClass, Ty, TyKind, TypeError};
 
 /// A generic function, or a method of a generic `impl`, by the type it is
 /// declared on and its name.
@@ -26,8 +27,20 @@ pub(super) struct MethodParamSources {
     call_args: Vec<Option<usize>>,
 }
 
-/// A value `{}` renders, waiting for inference to settle its type.
+/// How a value is rendered: `{}` or `{:?}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Channel {
+    Display,
+    Debug,
+}
+
+/// A type parameter a generic function renders, by its index, with where and
+/// how it is rendered.
+pub(super) type RenderedParam = (u32, Span, Channel);
+
+/// A value `{}` or `{:?}` renders, waiting for inference to settle its type.
 pub(super) struct Displayed {
+    channel: Channel,
     value: NodeId,
     span: Span,
     fix_at: Option<(u32, String)>,
@@ -47,14 +60,16 @@ pub(super) struct GenericInstance {
 }
 
 impl TypeChecker<'_> {
-    /// Notes a value `{}` renders, by its expression. Compiler-synthesized
-    /// bodies render what they choose and have no call site to fix.
-    pub(super) fn note_displayed_node(&mut self, value: NodeId, span: Span) {
+    /// Notes a value `{}` or `{:?}` renders, by its expression.
+    /// Compiler-synthesized bodies render what they choose and have no call
+    /// site to fix.
+    pub(super) fn note_displayed_node(&mut self, value: NodeId, span: Span, channel: Channel) {
         if self.in_synthesized_body() {
             return;
         }
         let fix_at = self.display_placeholders.get(&value).cloned();
         self.deferred_displayed.push(Displayed {
+            channel,
             value,
             span,
             fix_at,
@@ -84,13 +99,15 @@ impl TypeChecker<'_> {
                 Some(TyKind::Param { idx, .. }) => {
                     if let Some(function) = displayed.function.clone() {
                         let params = self.displayed_params.entry(function).or_default();
-                        if !params.contains(&(idx.0, displayed.span)) {
-                            params.push((idx.0, displayed.span));
+                        let rendered = (idx.0, displayed.span, displayed.channel);
+                        if !params.contains(&rendered) {
+                            params.push(rendered);
                         }
                     }
                 }
                 _ => {
-                    if self.is_carrier(resolved)
+                    if displayed.channel == Channel::Display
+                        && self.is_carrier(resolved)
                         && reported.insert((displayed.span.start, displayed.span.end))
                     {
                         let fix_at = displayed
@@ -114,7 +131,7 @@ impl TypeChecker<'_> {
     }
 
     /// The calls that make a generic function's rendered type parameter an
-    /// `Option` or a `Result`. A call forwarding the parameter of a generic
+    /// `Option` or a `Result`, or a generic type with no `fmt`. A call forwarding the parameter of a generic
     /// caller makes that caller render its own parameter, so the walk runs
     /// until no caller gains one.
     fn check_displayed_instances(&mut self) {
@@ -126,7 +143,7 @@ impl TypeChecker<'_> {
                 let Some(params) = self.displayed_params.get(&instance.callee).cloned() else {
                     continue;
                 };
-                for (idx, rendered_at) in params {
+                for (idx, rendered_at, channel) in params {
                     let Some(var) = instance.vars.get(idx as usize) else {
                         continue;
                     };
@@ -135,13 +152,15 @@ impl TypeChecker<'_> {
                         Some(TyKind::Param { idx: forwarded, .. }) => {
                             if let Some(caller) = instance.caller.clone() {
                                 let params = self.displayed_params.entry(caller).or_default();
-                                if !params.contains(&(forwarded.0, rendered_at)) {
-                                    params.push((forwarded.0, rendered_at));
+                                let rendered = (forwarded.0, rendered_at, channel);
+                                if !params.contains(&rendered) {
+                                    params.push(rendered);
                                     grew = true;
                                 }
                             }
                         }
-                        _ if self.is_carrier(resolved)
+                        _ if channel == Channel::Display
+                            && self.is_carrier(resolved)
                             && reported.insert((instance.span.start, instance.span.end)) =>
                         {
                             let ty = self.render_public_ty(resolved);
@@ -156,7 +175,19 @@ impl TypeChecker<'_> {
                                 instance.span,
                             );
                         }
-                        _ => {}
+                        _ => {
+                            if let Some(ty) = self.generic_without_fmt(resolved)
+                                && reported.insert((instance.span.start, instance.span.end))
+                            {
+                                self.emit(
+                                    TypeError::ValueNotDisplayable {
+                                        ty,
+                                        class: NotDisplayableClass::GenericWithoutDebug,
+                                    },
+                                    instance.span,
+                                );
+                            }
+                        }
                     }
                 }
             }

@@ -456,7 +456,9 @@ of the model:
   `200u8 << 2 == 32`. A signed `MIN / -1` and `MIN % -1` panic, as an
   overflowing `+` does (`attempt to divide with overflow`, `attempt to
   calculate the remainder with overflow`); `x.checked_div(y)` answers
-  `None` there. Unary `-` on an unsigned integer is GT0001:
+  `None` there. `x.abs()` of a signed `MIN` panics too (`attempt to take an
+  absolute value with overflow`), and `x.checked_abs()` answers `None`.
+  Unary `-` on an unsigned integer is GT0001:
   `0 -% x` is the value that wraps, `-(x as i64)` the signed negation.
 - `/` truncates toward zero and `%` answers a remainder with the sign of
   the value it divides, as in C, Rust, and Go: `-7 / 2 == -3` and
@@ -904,7 +906,10 @@ value leaves the map for the length of the call, the callee writes it, and
 it is stored back under the same key; a missing key panics as a read of it
 does. Assignments and mutating method calls through a map entry
 (`m[k][i] = v`, `m[a][b] += 1`, `m[k].items.push(x)`) follow the same rule,
-with the right-hand side and the arguments evaluated first. Passing the same root twice as `&mut` in one call
+with the right-hand side and the arguments evaluated first. A method call whose
+answer is used (`let last = m[k].pop()`) writes the entry too. `let r = &mut
+m[k]` and a `match` on `&mut m[k]` store the entry back when their block ends,
+by a `return` or a panic included. Passing the same root twice as `&mut` in one call
 (`f(&mut v, &mut v)`) is rejected. References cannot cross a goroutine
 boundary, so `spawn(|| f(&mut v))` is rejected.
 
@@ -1947,6 +1952,14 @@ A `for` over a collection walks the value it held when the loop began, as a
 elements of the collection it walks changes the collection after the loop,
 not which elements the loop visits: `for x in xs { if x == 2 { xs.remove(..) } }`
 over `#[1, 2, 2, 3]` visits all four elements and leaves `#[1, 3]`.
+
+A `for` over `&mut xs`, where `xs` is a `Vec`, a fixed array, a slice, or a
+window of one, binds a `&mut` to each element in turn: `for row in &mut grid {
+row.push(0) }` and `for n in &mut xs { *n += 1 }` write the elements in place,
+whatever type they hold. A tuple or struct pattern binds a `&mut` to each part
+it names (`for (a, b) in &mut pairs { *b += *a }`). A map, a set, and a
+`String` give a loop their elements to read, so a `for` over `&mut` of one is
+`GT0161`. Write a map's values by key: `for k in m.keys() { m[k] += 1 }`.
 
 A `Result` or an `Option` is not a sequence, and a `for` over one is
 rejected (`GT0067`). Each holds at most one value and carries no element
@@ -3917,7 +3930,8 @@ differences have a Stable contract.
 - Every encoder answers `Result<String, errors::Error>`.
   `json::encode(value)` writes the text `json::encode::<T>` writes: a
   struct's members in declaration order under their keys, a float with its
-  fraction (`1.0`), a `json::Value` object's and a map's keys sorted.
+  fraction (`1.0`), or with an exponent when it is below `1e-6` or at least
+  `1e21` (`5e-324`, `1e21`), a `json::Value` object's and a map's keys sorted.
   `sort: true` on any encoder (`json::encode(v, sort: true)`,
   `json::encode::<T>`, `yaml::encode::<T>`, `toml::encode::<T>`) orders a
   struct's members by key. `json::encode_pretty` lays the same members out

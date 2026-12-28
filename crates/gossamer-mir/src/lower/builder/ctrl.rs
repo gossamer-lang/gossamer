@@ -4604,7 +4604,6 @@ impl<'a> Builder<'a> {
                 for_loop.loop_pat,
                 for_loop.body,
                 span,
-                false,
             );
         }
         match &for_loop.iter_expr.kind {

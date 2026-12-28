@@ -62,6 +62,11 @@ pub struct CallSummary {
     /// Whether the value the callee answers is observable only through the
     /// caller's destination.
     pub returns_unique: bool,
+    /// Whether the value the callee answers is observable only through the
+    /// caller's destination when every argument the callee may keep was
+    /// observable only through that argument: a function that answers its
+    /// own parameter answers a value as unique as the one it was handed.
+    pub returns_unique_arguments: bool,
 }
 
 impl CallSummary {
@@ -71,6 +76,7 @@ impl CallSummary {
         Self {
             retains: vec![false; arity],
             returns_unique: true,
+            returns_unique_arguments: true,
         }
     }
 
@@ -86,6 +92,10 @@ impl CallSummary {
         }
         if self.returns_unique && !other.returns_unique {
             self.returns_unique = false;
+            changed = true;
+        }
+        if self.returns_unique_arguments && !other.returns_unique_arguments {
+            self.returns_unique_arguments = false;
             changed = true;
         }
         changed
@@ -251,8 +261,8 @@ pub fn strongly_connected_components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
 fn summarize(body: &Body, tcx: &TyCtxt, summaries: &CallSummaries) -> CallSummary {
     // Only a tracked return value needs the dataflow; every other body
     // answers a value with no handle to share.
-    let returns_unique = body.locals.first().is_none_or(|decl| !tracks(tcx, decl.ty)) || {
-        let facts = analyze(body, tcx, summaries);
+    let answers_unique = |parameters: Base| {
+        let facts = analyze_from(body, tcx, summaries, parameters);
         body.blocks.iter().all(|block| {
             !matches!(block.terminator, Terminator::Return)
                 || facts.at(
@@ -264,12 +274,16 @@ fn summarize(body: &Body, tcx: &TyCtxt, summaries: &CallSummaries) -> CallSummar
                 ) == Uniqueness::Unique
         })
     };
+    let untracked = body.locals.first().is_none_or(|decl| !tracks(tcx, decl.ty));
+    let returns_unique = untracked || answers_unique(Base::Shared);
+    let returns_unique_arguments = returns_unique || answers_unique(Base::Unique);
     let retains = (1..=body.arity)
         .map(|param| param_escapes(body, tcx, summaries, Local(param)))
         .collect();
     CallSummary {
         retains,
         returns_unique,
+        returns_unique_arguments,
     }
 }
 
@@ -466,6 +480,18 @@ pub fn analyze<'b>(
     tcx: &'b TyCtxt,
     summaries: &'b CallSummaries,
 ) -> UniquenessFacts<'b> {
+    analyze_from(body, tcx, summaries, Base::Shared)
+}
+
+/// [`analyze`] with every by-value parameter in state `parameters` on entry.
+/// A reference parameter names a place of the caller's, so it is always
+/// shared.
+fn analyze_from<'b>(
+    body: &'b Body,
+    tcx: &'b TyCtxt,
+    summaries: &'b CallSummaries,
+    parameters: Base,
+) -> UniquenessFacts<'b> {
     let n_locals = body.locals.len();
     let n_blocks = body.blocks.len();
     let liveness = Liveness::compute(body, tcx);
@@ -477,9 +503,10 @@ pub fn analyze<'b>(
     let mut start = State::new(&slots);
     for param in 1..=body.arity as usize {
         if param < n_locals {
+            let reference = matches!(tcx.kind_of(body.locals[param].ty), TyKind::Ref { .. });
             start.set(
                 Local(u32::try_from(param).unwrap_or(u32::MAX)),
-                Base::Shared,
+                if reference { Base::Shared } else { parameters },
             );
         }
     }
@@ -889,14 +916,15 @@ impl Transfer<'_> {
 
     /// Applies a call's effect on its arguments. An argument the callee
     /// keeps is handed on; one it only reads leaves its holder's state alone
-    /// but absorbs whatever the call stores into it.
+    /// but absorbs whatever the call stores into it. Answers the state of the
+    /// arguments handed on, taken together.
     fn call_effects(
         &self,
         state: &mut State,
         args: &[Operand],
         kept_no_handle: impl Fn(usize) -> bool,
         live_after: &LiveAfter<'_>,
-    ) {
+    ) -> Base {
         let mut stored = Base::Unique;
         let mut receivers: Vec<Local> = Vec::new();
         for (i, op) in args.iter().enumerate() {
@@ -920,6 +948,7 @@ impl Transfer<'_> {
             }
             state.widen(receiver, stored);
         }
+        stored
     }
 
     /// The state `block`'s terminator hands every successor, and those
@@ -940,7 +969,7 @@ impl Transfer<'_> {
                 let summary = self.summaries.get(callee);
                 let answer = match (summary, callee) {
                     (Some(summary), _) => {
-                        self.call_effects(
+                        let handed = self.call_effects(
                             &mut state,
                             args,
                             |i| !summary.retains.get(i).copied().unwrap_or(true),
@@ -948,6 +977,8 @@ impl Transfer<'_> {
                         );
                         if summary.returns_unique {
                             Base::Unique
+                        } else if summary.returns_unique_arguments {
+                            handed
                         } else {
                             Base::Shared
                         }
@@ -1038,6 +1069,29 @@ fn reverse_postorder(body: &Body) -> Vec<usize> {
     }
     post.reverse();
     post
+}
+
+/// The blocks a panic enters: every arm of the switch on the body's unwind
+/// probe but the default, which is the body proper.
+fn unwind_pads(body: &Body) -> Vec<usize> {
+    body.blocks
+        .iter()
+        .filter_map(|block| match &block.terminator {
+            Terminator::SwitchInt {
+                discriminant: Operand::Copy(place),
+                arms,
+                ..
+            } if body.locals[place.local.0 as usize]
+                .debug_name
+                .as_ref()
+                .is_some_and(|name| name.name == crate::UNWIND_PROBE_NAME) =>
+            {
+                Some(arms.iter().map(|(_, pad)| pad.0 as usize))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect()
 }
 
 fn successors(terminator: &Terminator) -> Vec<BlockId> {
@@ -1517,7 +1571,13 @@ impl Liveness {
         }
         let mut live_in = vec![LocalSet::new(n_locals); n_blocks];
         let mut live_out = vec![LocalSet::new(n_locals); n_blocks];
-        let preds = predecessors(body);
+        let mut preds = predecessors(body);
+        // A panic in any call enters the pads that run the pending `defer`s,
+        // so what they read is live throughout the body.
+        let pads = unwind_pads(body);
+        for &pad in &pads {
+            preds[pad] = (0..n_blocks).collect();
+        }
         let mut work: Vec<usize> = (0..n_blocks).collect();
         let mut queued = vec![true; n_blocks];
         while let Some(bi) = work.pop() {
@@ -1527,6 +1587,9 @@ impl Liveness {
                 if let Some(set) = live_in.get(succ.0 as usize) {
                     out.union(set);
                 }
+            }
+            for &pad in &pads {
+                out.union(&live_in[pad]);
             }
             let mut live = out.clone();
             live.subtract(&kills[bi]);

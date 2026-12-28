@@ -2459,6 +2459,13 @@ pub const REGISTRY: &[(&str, &str)] = &[
             Write the value: a literal, a constructor, or a variant.",
     ),
     (
+        "GT0161",
+        "A `for` loop walked `&mut` of a map, a set, or a `String`. Those\n\
+            hand the loop their elements to read, so the `&mut` does nothing.\n\
+            To change a map's values, write by key:\n\
+            `for k in m.keys() { m[k] += 1 }`. `--fix` drops the `&mut`.",
+    ),
+    (
         "GX0001",
         "An operation received a value of an incompatible type. The\n\
                      diagnostic names the type that was required and the type\n\

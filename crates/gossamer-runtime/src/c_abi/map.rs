@@ -3289,8 +3289,11 @@ pub(crate) unsafe fn map_format_desc_stream(
     key_desc: usize,
     val_desc: usize,
 ) -> *mut c_char {
+    if m.is_null() {
+        return alloc_cstring(b"{}");
+    }
     {
-        // SAFETY: this `unsafe fn`'s caller passes `m` null or live.
+        // SAFETY: `m` is non-null, checked above, and live by this `unsafe fn`'s contract.
         let aggregate = unsafe { map_aggregate_entries(m) };
         if !aggregate.is_empty() {
             let mut out = String::from("{");
@@ -3334,7 +3337,7 @@ pub(crate) unsafe fn map_format_desc_stream(
         }
         // A key descriptor naming the unsigned tag orders its keys unsigned.
         let unsigned_keys = tags.byte(key_desc) == 1;
-        // SAFETY: this `unsafe fn`'s caller passes `m` null or live.
+        // SAFETY: `m` is non-null, checked above, and live by this `unsafe fn`'s contract.
         let entries = unsafe { map_word_entries(m, unsigned_keys) };
         let mut out = String::from("{");
         let mut first = true;
@@ -3353,8 +3356,15 @@ pub(crate) unsafe fn map_format_desc_stream(
                 unsafe { render_desc_value(&mut out, slot, tags, &mut c) };
             }
             out.push_str(": ");
+            let word = match value {
+                EntryValue::Text(bytes) => {
+                    out.push_str(&format!("{:?}", String::from_utf8_lossy(&bytes)));
+                    continue;
+                }
+                EntryValue::Word(word) => word,
+            };
             let mut c = val_desc;
-            let slot = std::ptr::from_ref(&value).cast::<u8>();
+            let slot = std::ptr::from_ref(&word).cast::<u8>();
             // SAFETY: `slot` addresses the value word, laid out as `val_desc` describes.
             unsafe { render_desc_storage(&mut out, slot, tags, &mut c, Storage::ByWord) };
         }
@@ -3363,41 +3373,71 @@ pub(crate) unsafe fn map_format_desc_stream(
     }
 }
 
-/// Key/value words of a map in deterministic key order - unsigned for a key
-/// declared `u64` / `usize`, signed for every other integer key. A string key
-/// travels as its own bytes; shapes whose values are not single words yield
-/// nothing.
-unsafe fn map_word_entries(
-    m: *const GosMap,
-    unsigned_keys: bool,
-) -> Vec<(Option<Vec<u8>>, i64, i64)> {
+/// A map entry's value as its storage keeps it: a word the value descriptor
+/// reads, or the bytes of a `String`.
+enum EntryValue {
+    Word(i64),
+    Text(Vec<u8>),
+}
+
+/// The bytes of a string key, the word of any other key, and the value.
+type WordEntry = (Option<Vec<u8>>, i64, EntryValue);
+
+/// The entries of a map keyed by a word or a string, in deterministic key
+/// order - unsigned for a key declared `u64` / `usize`, signed for every other
+/// integer key. A string key travels as its bytes, beside an unused key word.
+/// A map keyed by an aggregate yields nothing: [`map_aggregate_entries`]
+/// reads it.
+unsafe fn map_word_entries(m: *const GosMap, unsigned_keys: bool) -> Vec<WordEntry> {
     // SAFETY: `m` is non-null (checked by the caller) and live (this `unsafe fn`'s caller).
     let map = unsafe { &*m };
     let storage = map.storage.read();
-    match &*storage {
-        MapStorage::I64I64(inner) => {
-            let mut out: Vec<(Option<Vec<u8>>, i64, i64)> =
-                inner.iter().map(|(k, v)| (None, *k, *v)).collect();
-            if inner.is_ordered() {
-            } else if unsigned_keys {
-                out.sort_unstable_by_key(|(_, k, _)| *k as u64);
-            } else {
-                out.sort_unstable_by_key(|(_, k, _)| *k);
-            }
-            out
-        }
-        MapStorage::StrI64(inner) => {
-            let mut out: Vec<(Option<Vec<u8>>, i64, i64)> = inner
+    let text = |bytes: &[u8]| EntryValue::Text(bytes.to_vec());
+    let (mut out, ordered): (Vec<WordEntry>, bool) = match &*storage {
+        MapStorage::I64I64(inner) => (
+            inner
                 .iter()
-                .map(|(k, v)| (Some(k.as_slice().to_vec()), 0, *v))
-                .collect();
-            if !inner.is_ordered() {
-                out.sort_by(|a, b| a.0.cmp(&b.0));
+                .map(|(k, v)| (None, *k, EntryValue::Word(*v)))
+                .collect(),
+            inner.is_ordered(),
+        ),
+        MapStorage::I64Str(inner) => (
+            inner
+                .iter()
+                .map(|(k, v)| (None, *k, text(v.as_ref())))
+                .collect(),
+            inner.is_ordered(),
+        ),
+        MapStorage::StrI64(inner) => (
+            inner
+                .iter()
+                .map(|(k, v)| (Some(k.as_slice().to_vec()), 0, EntryValue::Word(*v)))
+                .collect(),
+            inner.is_ordered(),
+        ),
+        MapStorage::StrStr(inner) => (
+            inner
+                .iter()
+                .map(|(k, v)| (Some(k.as_slice().to_vec()), 0, text(v.as_ref())))
+                .collect(),
+            inner.is_ordered(),
+        ),
+        MapStorage::Empty
+        | MapStorage::Bytes(_)
+        | MapStorage::SkeyVal { .. }
+        | MapStorage::EkeyVal { .. } => return Vec::new(),
+    };
+    if !ordered {
+        let word_order = |key: i64| {
+            if unsigned_keys {
+                key as u64
+            } else {
+                (key as u64) ^ (1 << 63)
             }
-            out
-        }
-        _ => Vec::new(),
+        };
+        out.sort_unstable_by(|a, b| (&a.0, word_order(a.1)).cmp(&(&b.0, word_order(b.1))));
     }
+    out
 }
 
 /// One entry of a map keyed by an aggregate, for the descriptor walk: the
@@ -7461,6 +7501,51 @@ mod map_iter_tests {
             );
             gos_rt_map_free(map);
         }
+    }
+
+    #[test]
+    fn a_descriptor_renders_string_values_of_word_and_string_keyed_maps() {
+        // The key descriptor, then the value descriptor.
+        let render = |map: *const GosMap, key: u8| {
+            let stream = [key, 5];
+            // SAFETY: `map` is null or a live map, and the stream holds a leaf tag for each side.
+            let text =
+                unsafe { map_format_desc_stream(map, DescStream::bare(stream.as_ptr()), 0, 1) };
+            // SAFETY: `text` is the fresh string the formatter answered.
+            let answer = unsafe { crate::c_abi::gos_str_arg_lossy(text) }.into_owned();
+            // SAFETY: `text` is owned here and read for the last time above.
+            unsafe { crate::c_abi::string::gos_rt_str_free(text) };
+            answer
+        };
+        // SAFETY: every pointer argument is a value this test built above and still holds live.
+        unsafe {
+            let by_name = gos_rt_map_new(8, 8);
+            for (key, value) in [("b", "two"), ("a", "one")] {
+                gos_rt_map_insert_str_str(
+                    by_name,
+                    crate::c_abi::string::test_gos_str(key),
+                    crate::c_abi::string::test_gos_str(value),
+                );
+            }
+            assert_eq!(render(by_name, 5), r#"{"a": "one", "b": "two"}"#);
+            gos_rt_map_free(by_name);
+
+            let by_number = gos_rt_map_new(8, 8);
+            for (key, value) in [(2, "two"), (-1, "minus")] {
+                gos_rt_map_insert_i64_str(
+                    by_number,
+                    key,
+                    crate::c_abi::string::test_gos_str(value),
+                );
+            }
+            assert_eq!(render(by_number, 0), r#"{-1: "minus", 2: "two"}"#);
+            assert_eq!(
+                render(by_number, 1),
+                r#"{2: "two", 18446744073709551615: "minus"}"#
+            );
+            gos_rt_map_free(by_number);
+        }
+        assert_eq!(render(std::ptr::null(), 0), "{}");
     }
 
     #[test]

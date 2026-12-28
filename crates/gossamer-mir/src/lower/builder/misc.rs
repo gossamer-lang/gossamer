@@ -505,20 +505,8 @@ impl<'a> Builder<'a> {
         body: &HirExpr,
         span: Span,
     ) -> Option<Local> {
-        let yields_mut_refs = matches!(
-            self.tcx.kind_of(iter_expr.ty),
-            gossamer_types::TyKind::Ref {
-                mutability: gossamer_types::Mutbl::Mut,
-                inner,
-            } if matches!(
-                self.tcx.kind_of(*inner),
-                gossamer_types::TyKind::Vec(_)
-                    | gossamer_types::TyKind::Slice(_)
-                    | gossamer_types::TyKind::Array { .. }
-            )
-        );
         let iter_local = self.lower_expr(iter_expr)?;
-        self.lower_for_vec_over_local(iter_local, elem_ty, loop_pat, body, span, yields_mut_refs)
+        self.lower_for_vec_over_local(iter_local, elem_ty, loop_pat, body, span)
     }
 
     /// Iterates an already-lowered `GosVec` local (`iter_local`) by index,
@@ -532,7 +520,6 @@ impl<'a> Builder<'a> {
         loop_pat: &HirPat,
         body: &HirExpr,
         span: Span,
-        yields_mut_refs: bool,
     ) -> Option<Local> {
         let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
 
@@ -584,7 +571,7 @@ impl<'a> Builder<'a> {
         // below, which reads each field via `gos_load(slot, i*8)`. Set on the
         // `gos_rt_vec_get_ptr` path; `None` for the by-value `i128` path.
         let (elem_local, tuple_slot_ptr) =
-            self.load_vec_element(iter_local, counter, elem_ty, yields_mut_refs, span);
+            self.load_vec_element(iter_local, counter, elem_ty, span);
         match &loop_pat.kind {
             HirPatKind::Binding { name, mutable } => {
                 let elem_local = self.owned_struct_binding(elem_local, elem_ty, loop_pat.ty, span);
@@ -851,7 +838,6 @@ impl<'a> Builder<'a> {
         iter_local: Local,
         counter: Local,
         elem_ty: Ty,
-        yields_mut_refs: bool,
         span: Span,
     ) -> (Local, Option<Local>) {
         let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
@@ -860,37 +846,7 @@ impl<'a> Builder<'a> {
         // directly into the loop var - not via `gos_rt_vec_get_ptr` (which
         // would bind the slot address and let `match` decode garbage) nor the
         // 8-byte `gos_load` (which drops the payload).
-        let elem_local = if yields_mut_refs {
-            let ref_ty = self.tcx.intern(gossamer_types::TyKind::Ref {
-                mutability: gossamer_types::Mutbl::Mut,
-                inner: elem_ty,
-            });
-            let ptr_local = self.fresh(ref_ty);
-            let after_ptr = self.new_block(span);
-            self.terminate(Terminator::Call {
-                callee: Operand::Const(ConstValue::Str("gos_rt_vec_get_ptr".to_string())),
-                args: vec![
-                    Operand::Copy(Place::local(iter_local)),
-                    Operand::Copy(Place::local(counter)),
-                ],
-                destination: Place::local(ptr_local),
-                target: Some(after_ptr),
-            });
-            self.set_current(after_ptr);
-            // A heap-container element's slot holds a pointer, so a method
-            // call on this binding has to load it; an assignment through the
-            // binding still writes the slot. Scalar and inline-aggregate
-            // elements are addressed directly and need no such load.
-            if matches!(
-                self.tcx.kind_of(elem_ty),
-                gossamer_types::TyKind::Vec(_)
-                    | gossamer_types::TyKind::Slice(_)
-                    | gossamer_types::TyKind::HashMap { .. }
-            ) {
-                self.slot_ref_locals.insert(ptr_local);
-            }
-            ptr_local
-        } else if matches!(
+        let elem_local = if matches!(
             self.tcx.kind_of(elem_ty),
             gossamer_types::TyKind::Adt { def, .. } if def.local == u32::MAX || def.local == u32::MAX - 1
         ) {
@@ -1065,7 +1021,7 @@ impl<'a> Builder<'a> {
             target: Some(next),
         });
         self.set_current(next);
-        self.lower_for_vec_over_local(vec_local, elem_ty, loop_pat, body, span, false)
+        self.lower_for_vec_over_local(vec_local, elem_ty, loop_pat, body, span)
     }
 
     pub(crate) fn lower_for_range(

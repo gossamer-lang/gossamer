@@ -195,12 +195,6 @@ fn builtin_math_exp(args: &[Value]) -> RuntimeResult<Value> {
 fn builtin_math_ln(args: &[Value]) -> RuntimeResult<Value> {
     Ok(Value::Float(math_arg(args).ln()))
 }
-fn builtin_math_abs(args: &[Value]) -> RuntimeResult<Value> {
-    if let Some(Value::Int(n)) = args.first() {
-        return Ok(Value::Int(n.saturating_abs()));
-    }
-    Ok(Value::Float(math_arg(args).abs()))
-}
 fn builtin_math_floor(args: &[Value]) -> RuntimeResult<Value> {
     Ok(Value::Float(math_arg(args).floor()))
 }

@@ -863,6 +863,7 @@ mod big_integers;
 mod for_loop;
 mod int_conversion;
 mod items;
+mod lent_elements;
 mod literals;
 pub use literals::is_map_literal_block;
 mod json_set;
@@ -1345,7 +1346,20 @@ impl Lowerer<'_> {
         for arg in args.iter_mut() {
             // A `DynValue` holds a value whose text depends on the channel:
             // its string reads as itself under `{}` and quoted under `{:?}`.
+            let mut shown = arg.ty;
+            while let gossamer_types::TyKind::Ref { inner, .. } = self.tcx.kind_of(shown) {
+                shown = *inner;
+            }
             let renderer = match self.tcx.kind_of(arg.ty) {
+                // Each instantiation chooses the rendering of its own type.
+                _ if debug
+                    && matches!(
+                        self.tcx.kind_of(shown),
+                        gossamer_types::TyKind::Param { .. }
+                    ) =>
+                {
+                    "__gos_field_debug"
+                }
                 gossamer_types::TyKind::DynValue if debug => "__gos_dyn_debug",
                 gossamer_types::TyKind::DynValue => "__gos_dyn_display",
                 gossamer_types::TyKind::String | gossamer_types::TyKind::Char if debug => {
@@ -1472,11 +1486,20 @@ impl Lowerer<'_> {
         if let Some(wrapped) = self.lower_call_with_entry_args(expr) {
             return wrapped;
         }
+        if let AstExprKind::MethodCall { receiver, .. } = &expr.kind
+            && self.table.writes_receiver(receiver.id)
+            && let Some(written) = self
+                .desugar_or_insert_mutation(expr)
+                .or_else(|| self.desugar_map_index_mutation(expr))
+        {
+            return written;
+        }
         if let Some(rendered) = self.lower_template_render(expr) {
             return rendered;
         }
         if let Some(call) = self
             .lower_big_method(expr)
+            .or_else(|| self.lower_integer_abs(expr))
             .or_else(|| self.lower_sequence_order_method(expr))
             .or_else(|| self.lower_partition_point(expr))
         {
@@ -2010,12 +2033,26 @@ impl Lowerer<'_> {
             }
             AstExprKind::Match { scrutinee, arms } => {
                 let discarded = self.discarded_value == Some(expr.id);
-                HirExprKind::Match {
-                    scrutinee: Box::new(self.lower_expr(scrutinee)),
+                let (lent, scrutinee) = self
+                    .lend_entry_reference(scrutinee)
+                    .unwrap_or_else(|| (Vec::new(), self.lower_expr(scrutinee)));
+                let matched = HirExprKind::Match {
+                    scrutinee: Box::new(scrutinee),
                     arms: arms
                         .iter()
                         .map(|arm| self.lower_match_arm(arm, discarded))
                         .collect(),
+                };
+                if lent.is_empty() {
+                    matched
+                } else {
+                    let matched = HirExpr {
+                        id: self.fresh(),
+                        span: expr.span,
+                        ty: self.ty_of(expr.id),
+                        kind: matched,
+                    };
+                    self.prefixed(lent, matched, expr.span).kind
                 }
             }
             AstExprKind::Loop { body, label } => HirExprKind::Loop {
@@ -3400,6 +3437,10 @@ impl Lowerer<'_> {
         for stmt in &block.stmts {
             if let Some(guard) = self.lower_guard_let(stmt) {
                 stmts.extend(guard);
+                continue;
+            }
+            if let Some(lent) = self.lower_entry_reference_let(stmt) {
+                stmts.extend(lent);
                 continue;
             }
             stmts.push(self.lower_stmt(stmt));

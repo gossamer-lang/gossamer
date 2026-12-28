@@ -1180,6 +1180,10 @@ pub(crate) struct FnBuilder<'tcx> {
     /// closure-body sub-builders and during call inlining, so those
     /// contexts never consume.
     pub(crate) consumable: std::collections::HashSet<String>,
+    /// The local the assignment being compiled replaces, when the call that
+    /// makes its new value may take the old one: see
+    /// [`FnBuilder::replaced_by_call`].
+    pub(crate) replaced_local: Option<String>,
 }
 
 /// Where `span` starts in the source a traceback names.

@@ -6622,6 +6622,66 @@ fn main() {
     assert_eq!(lines, vec![16, 17, 19, 20], "{diags:?}");
 }
 
+#[test]
+fn a_generic_render_of_a_struct_without_debug_is_rejected_at_the_call() {
+    let source = r#"
+struct Plain<T> { v: T }
+
+struct Shown<T> { v: T }
+
+impl<T> Debug for Shown<T> {
+    fn fmt(&self) -> String { "shown" }
+}
+
+fn show<T>(x: T) { println(f"{x}") }
+
+fn debug<T>(x: T) { println(f"{x:?}") }
+
+fn relay<U>(y: U) { show(y) }
+
+fn main() {
+    debug(Shown { v: 1 })
+    show(Plain { v: 1 })
+    debug(Plain { v: 1 })
+    relay(Plain { v: 1 })
+}
+"#;
+    let lines: Vec<usize> = run(source)
+        .diagnostics
+        .iter()
+        .filter(|diag| diag.error.code() == "GT0062")
+        .map(|diag| source[..diag.span.start as usize].lines().count())
+        .collect();
+    assert_eq!(lines, vec![18, 19, 20]);
+}
+
+#[test]
+fn a_mutable_loop_walks_sequences_and_refuses_keyed_collections() {
+    let refused = |body: &str| {
+        run(&format!("fn main() {{\n    {body}\n}}\n"))
+            .diagnostics
+            .iter()
+            .filter(|diag| diag.error.code() == "GT0161")
+            .count()
+    };
+    for body in [
+        "let mut m = {1: 2}\n    for (k, v) in &mut m { println(k + v) }",
+        "let mut m = BTreeMap::from([(1, 2)])\n    for (k, v) in &mut m { println(k + v) }",
+        "let mut s = #{1}\n    for x in &mut s { println(x) }",
+        "let mut t = \"ab\"\n    for c in &mut t { println(c) }",
+    ] {
+        assert_eq!(refused(body), 1, "{body}");
+    }
+    for body in [
+        "let mut v = #[1]\n    for x in &mut v { *x += 1 }",
+        "let mut v = [1]\n    for x in &mut v { *x += 1 }",
+        "let mut v = #[1, 2]\n    for x in &mut v[..1] { *x += 1 }",
+        "let mut m = {1: 2}\n    for (k, v) in m { println(k + v) }",
+    ] {
+        assert_eq!(refused(body), 0, "{body}");
+    }
+}
+
 fn exclusive_conflicts(source: &str) -> Vec<String> {
     run(source)
         .diagnostics

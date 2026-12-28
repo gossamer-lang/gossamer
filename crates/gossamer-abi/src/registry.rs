@@ -1588,7 +1588,7 @@ pub const REGISTRY: &[RuntimeEntry] = &[
     rt_vec!("gos_rt_map_values_vec_u64", (Ptr) -> Ptr, Both, "gos_rt_map_values_vec for a map whose keys were declared u64: values in unsigned key order."),
     rt!("gos_rt_map_window", (Ptr, I64, I64, I64) -> Ptr, Cranelift, "A new BTreeMap of the entries ranked lo..hi, moved out of the source when the flag is set and copied otherwise."),
     rt!("gos_rt_math_abs", (F64) -> F64, Both, "Compute the absolute value of an f64."),
-    rt!("gos_rt_math_abs_i64", (I64) -> I64, Both, "Magnitude of an i64, saturating at i64::MAX for i64::MIN."),
+    rt_unwind!("gos_rt_math_abs_i64", (I64) -> I64, Both, "Magnitude of an i64; i64::MIN panics."),
     rt!("gos_rt_math_acos", (F64) -> F64, Both, "Compute the arccosine of an f64 in radians."),
     rt!("gos_rt_math_asin", (F64) -> F64, Both, "Compute the arcsine of an f64 in radians."),
     rt!("gos_rt_math_atan", (F64) -> F64, Both, "Compute the arctangent of an f64 in radians."),

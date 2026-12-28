@@ -614,7 +614,7 @@ impl TypeChecker<'_> {
         self.check_receiver_element_borrow(receiver, method, args);
         self.note_receiver_argument_aliases(receiver, method, args);
         if method == "to_string" && args.is_empty() {
-            self.note_displayed_node(receiver.id, span);
+            self.note_displayed_node(receiver.id, span, super::rendered_options::Channel::Display);
         }
         self.note_method_instance(receiver, method, args, span);
         self.check_by_value_argument_aliases(args);
@@ -1874,6 +1874,8 @@ impl TypeChecker<'_> {
             .iter()
             .filter(|(_, owners)| owners.contains(owner))
             .map(|(method, _)| method.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .collect()
     }
 
@@ -1883,6 +1885,7 @@ impl TypeChecker<'_> {
         // here: rendering a structural one needs the interner mutably, and a
         // diagnostic is a listing rather than a decision.
         let mut out = self.tabled_method_names(resolved);
+        out.extend(self.scalar_method_names(resolved));
         let owner = self
             .builtin_impl_owner(resolved)
             .map(str::to_string)
@@ -1898,6 +1901,32 @@ impl TypeChecker<'_> {
             }
         }
         out
+    }
+
+    /// The methods a number, `bool`, or `char` answers: the ones the language
+    /// declares for the type, and for a number the `math` functions reached in
+    /// method position. In name order.
+    fn scalar_method_names(&self, resolved: Ty) -> Vec<String> {
+        let mut names: Vec<&'static str> = match self.tcx.kind(resolved) {
+            Some(TyKind::Int(int)) => crate::stdlib_signatures::math_method_names()
+                .chain(gossamer_parse::autoderive::primitive_method_names(
+                    int.as_str(),
+                ))
+                .collect(),
+            Some(TyKind::Float(float)) => crate::stdlib_signatures::math_method_names()
+                .chain(gossamer_parse::autoderive::primitive_method_names(
+                    float.as_str(),
+                ))
+                .collect(),
+            Some(TyKind::Char) => {
+                gossamer_parse::autoderive::primitive_method_names("char").collect()
+            }
+            _ => return Vec::new(),
+        };
+        names.extend(["clone", "to_string"]);
+        names.sort_unstable();
+        names.dedup();
+        names.into_iter().map(str::to_string).collect()
     }
 
     /// The method surface a receiver carries on its own, before any `impl`

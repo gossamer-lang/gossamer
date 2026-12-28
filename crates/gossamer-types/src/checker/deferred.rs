@@ -1,5 +1,6 @@
 //! Checks that wait for the whole program: spawn scopes, deferred reference storage, and expectations.
 
+use super::rendered_options::Channel;
 use super::{
     BinaryOp, CATALOG_TYPE_PARAM_SLOTS, DeferredStructural, DeferredStructuralKind, Expectation,
     Expr, ExprKind, FnDecl, FnParam, FnSig, HashMap, HashSet, INT_SUFFIXES, IntTy, Label, Literal,
@@ -1644,14 +1645,19 @@ impl TypeChecker<'_> {
             && let [segment] = path.segments.as_slice()
         {
             match segment.name.name.as_str() {
-                "__concat" => {
+                "__concat" | "__debug" => {
+                    let channel = if segment.name.name == "__debug" {
+                        Channel::Debug
+                    } else {
+                        Channel::Display
+                    };
                     for arg in args {
-                        self.note_displayed_node(arg.id, arg.span);
+                        self.note_displayed_node(arg.id, arg.span, channel);
                     }
                 }
                 "__fmt_pad" | "__fmt_radix" | "__fmt_upper" => {
                     if let Some(arg) = args.first() {
-                        self.note_displayed_node(arg.id, arg.span);
+                        self.note_displayed_node(arg.id, arg.span, Channel::Display);
                     }
                 }
                 _ => {}

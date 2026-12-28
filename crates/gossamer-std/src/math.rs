@@ -260,10 +260,11 @@ pub fn max_i64(x: i64, y: i64) -> i64 {
     x.max(y)
 }
 
-/// Absolute value of `x`, saturating at `i64::MAX` for `i64::MIN`.
+/// Absolute value of `x`, or `None` for `i64::MIN`, whose magnitude is past
+/// `i64::MAX`.
 #[must_use]
-pub fn abs_i64(x: i64) -> i64 {
-    x.saturating_abs()
+pub fn abs_i64(x: i64) -> Option<i64> {
+    x.checked_abs()
 }
 
 /// Arbitrary-precision signed/unsigned integers.
@@ -433,8 +434,8 @@ mod tests {
     fn integer_helpers() {
         assert_eq!(min_i64(-5, 3), -5);
         assert_eq!(max_i64(-5, 3), 3);
-        assert_eq!(abs_i64(-7), 7);
-        assert_eq!(abs_i64(i64::MIN), i64::MAX);
+        assert_eq!(abs_i64(-7), Some(7));
+        assert_eq!(abs_i64(i64::MIN), None);
     }
 
     #[test]

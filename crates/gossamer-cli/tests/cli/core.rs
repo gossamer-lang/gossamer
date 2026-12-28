@@ -2576,6 +2576,45 @@ fn a_write_to_a_copy_taken_out_of_a_mut_match_is_reported() {
 }
 
 #[test]
+fn fix_drops_the_mut_reference_of_a_loop_over_a_map_or_a_set() {
+    let src = "fn main() {\n    let mut stock = {\"pear\": 1}\n    for (_, n) in &mut stock { println(n) }\n    let mut seen = #{4}\n    for s in &mut seen { println(s) }\n}\n";
+    let out = common::gos_check_str(src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("error[GT0161]").count(), 2, "{stderr}");
+    let file = common::source_file(src);
+    let fixed = Command::new(gos_bin())
+        .args(["check", "--fix"])
+        .arg(&file)
+        .output()
+        .expect("spawn gos check --fix");
+    assert!(fixed.status.success(), "{}", String::from_utf8_lossy(&fixed.stderr));
+    let text = std::fs::read_to_string(&file).expect("read the fixed source");
+    assert!(text.contains("in stock {") && text.contains("in seen {"), "{text}");
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_misspelled_number_method_is_answered_from_the_whole_table_in_one_order() {
+    let src = "fn main() {\n    let n = 5\n    println(n.chekced_add(1))\n    let x = 2.0\n    println(x.sqrtt())\n}\n";
+    // Each check reads a file of its own, so the lines naming it are left out.
+    let report = || -> String {
+        let out = common::gos_check_str(src);
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("-->"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let first = report();
+    assert!(first.contains("checked_add") && first.contains("sqrt"), "{first}");
+    for _ in 0..4 {
+        assert_eq!(report(), first);
+    }
+}
+
+#[test]
 fn fix_rewrites_a_value_assigned_to_a_reference_and_a_reference_to_a_reference() {
     let src = "enum ListNode { Link(ListNode, i64), End }\n\nfn walk(l: &mut ListNode) {\n    if let ListNode::Link(next, _) = l {\n        walk(&mut  next)\n    }\n}\n\nfn truncate(l: &mut ListNode) {\n    l = ListNode::End\n}\n\nfn main() {\n    let mut head = ListNode::Link(ListNode::End, 1)\n    walk(&mut head)\n    truncate(&mut head)\n    println(head)\n}\n";
     let out = common::gos_check_str(src);

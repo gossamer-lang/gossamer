@@ -368,7 +368,10 @@ extend(&mut items)     // items is now #[1, 2, 1]
   through. `&mut xs[lo..hi]` is a window of `xs` (`fill(&mut px[2..6], 0)`),
   and `xs[1..4].sort()` sorts that part in place, as `xs[1..4][0] = 9`
   writes `xs[1]`; a bare `xs[lo..hi]` read is a copy. Only `Vec` resizes; `insert` / `remove` answer a `Result`.
-- `for x in xs` over any collection - no `.iter()`, no `*x`. A `Result` or
+- `for x in xs` over any collection - no `.iter()`, no `*x`.
+  `for x in &mut xs { *x += 1 }` (`x.push(1)`, `x.n += 1`) writes a sequence's
+  elements in place; over a map or a set it is GT0161 (`for k in m.keys() {
+  m[k] += 1 }`). A `Result` or
   `Option` is not iterable: take the value first. A `Deque`, `Queue`,
   `Stack`, or heap is drained in turn: `while let Some(x) = q.pop()`. The
   loop walks `xs` as it was when the loop began; changing `xs` in the body

@@ -3297,20 +3297,84 @@ fn filter(store: &mut Store, app: &mut App, index: i64) {
 }
 
 #[test]
-fn mutable_sequence_slot_replacement_acquires_before_displacing_its_previous_vector() {
+fn mutable_loop_element_replacement_stores_a_share_into_the_element() {
     let source = r"
 fn replace(rows: &mut [Vec<i64>]) { for row in rows { *row = #[7] } }
 ";
     let (bodies, _) = build(source);
-    let body = bodies.iter().find(|body| body.name == "replace").expect("replace");
-    assert!(body.blocks.iter().any(|block| block.stmts.windows(3).any(|stmts| {
-        matches!((&stmts[0].kind, &stmts[1].kind, &stmts[2].kind), (
-            StatementKind::Assign { rvalue: Rvalue::CallIntrinsic { name: "gos_rt_vec_retain", .. }, .. },
-            StatementKind::Assign { rvalue: Rvalue::CallIntrinsic { name: "gos_rt_vec_free", args }, .. },
-            StatementKind::Assign { place, .. }
-        ) if place.projection.as_slice() == [gossamer_mir::Projection::Deref]
-            && matches!(args.first(), Some(Operand::Copy(old)) if old == place))
-    })), "a mutable element slot must acquire its incoming vector before freeing the displaced one");
+    let body = bodies
+        .iter()
+        .find(|body| body.name == "replace")
+        .expect("replace");
+    let stores_a_share = body.blocks.iter().any(|block| {
+        let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            args,
+            ..
+        } = &block.terminator
+        else {
+            return false;
+        };
+        let [Operand::Copy(rows), _, Operand::Copy(stored)] = args.as_slice() else {
+            return false;
+        };
+        name == "gos_rt_vec_set_i64"
+            && rows.local == Local(1)
+            && block.stmts.iter().any(|stmt| {
+                matches!(&stmt.kind, StatementKind::Assign {
+                    rvalue: Rvalue::CallIntrinsic { name: "gos_rt_vec_retain", args },
+                    ..
+                } if matches!(args.first(), Some(Operand::Copy(kept)) if kept == stored))
+            })
+    });
+    assert!(
+        stores_a_share,
+        "the element's store gives back what it displaces, so the new list needs a share first"
+    );
+}
+
+/// The arguments `body` copies before a call, by the copy's name.
+fn value_clones(source: &str, name: &str) -> usize {
+    let (bodies, _) = build(source);
+    let body = bodies.iter().find(|body| body.name == name).expect(name);
+    body.blocks
+        .iter()
+        .filter(|block| {
+            matches!(&block.terminator, Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(callee)), ..
+            } if callee == "gos_rt_vec_clone")
+        })
+        .count()
+}
+
+#[test]
+fn an_argument_the_call_replaces_moves_into_the_callee() {
+    let source = r"
+fn put(mut v: Vec<i64>, i: i64) -> Vec<i64> { v[0] = i; v }
+fn moved() -> i64 {
+    let mut v = #[0, 0]
+    for i in 0..5 { v = put(v, i) }
+    v[0]
+}
+fn kept() -> i64 {
+    let mut v = #[0, 0]
+    let mut total = 0
+    for i in 0..5 {
+        let w = put(v, i)
+        total += w[0] + v[0]
+    }
+    total
+}
+fn deferred() -> i64 {
+    let mut v = #[0, 0]
+    defer println(v[0])
+    for i in 0..5 { v = put(v, i) }
+    v[0]
+}
+";
+    assert_eq!(value_clones(source, "moved"), 0);
+    assert_eq!(value_clones(source, "kept"), 1);
+    assert_eq!(value_clones(source, "deferred"), 1, "a panic in the call runs the defer");
 }
 
 /// The intrinsic names a body calls, in block and statement order.
@@ -3672,4 +3736,39 @@ fn copy_escapes() -> Named {
     // A returned copy takes its counts as the return value.
     let escapes = bodies.iter().find(|body| body.name == "copy_escapes").expect("copy_escapes");
     assert!(field_retains_at(escapes, 0) > 0);
+}
+
+#[test]
+fn an_ordered_map_built_from_pairs_counts_its_struct_values_as_a_hashed_one_does() {
+    let source = |map: &str| {
+        format!(
+            r"
+struct Count {{ n: i64 }}
+
+fn main() {{
+    let m = {map}::from([(1, Count {{ n: 0 }})])
+    println(m[1].n)
+}}
+"
+        )
+    };
+    for map in ["Map", "BTreeMap"] {
+        let (bodies, _) = build(&source(map));
+        let main = bodies.iter().find(|body| body.name == "main").expect("main");
+        let marks = main
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .filter(|stmt| {
+                matches!(
+                    &stmt.kind,
+                    StatementKind::Assign {
+                        rvalue: Rvalue::CallIntrinsic { name, .. },
+                        ..
+                    } if *name == "gos_rt_map_set_blob_values"
+                )
+            })
+            .count();
+        assert_eq!(marks, 1, "{map}");
+    }
 }
