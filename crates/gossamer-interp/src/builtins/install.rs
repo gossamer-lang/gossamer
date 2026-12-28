@@ -118,8 +118,8 @@ fn install_math_builtins(globals: &mut Vec<(&'static str, Value)>) {
     globals.push(("ln", builtin("ln", builtin_math_ln)));
     globals.push(("log", builtin("log", builtin_math_ln)));
     globals.push(("math::ln", builtin("math::ln", builtin_math_ln)));
-    globals.push(("abs", builtin("abs", builtin_math_abs)));
-    globals.push(("math::abs", builtin("math::abs", builtin_math_abs)));
+    globals.push(("abs", builtin("abs", crate::stdlib_builtins::math::builtin_math_abs)));
+    globals.push(("math::abs", builtin("math::abs", crate::stdlib_builtins::math::builtin_math_abs)));
     globals.push(("floor", builtin("floor", builtin_math_floor)));
     globals.push(("math::floor", builtin("math::floor", builtin_math_floor)));
     globals.push(("ceil", builtin("ceil", builtin_math_ceil)));

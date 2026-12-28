@@ -1023,6 +1023,15 @@ fn table_names() -> impl Iterator<Item = &'static str> {
     METHODS.iter().map(|m| m.name)
 }
 
+/// The methods declared for the primitive `ty` (`i64`, `char`), whether or not
+/// a program calls them.
+pub fn primitive_method_names(ty: &str) -> impl Iterator<Item = &'static str> {
+    METHODS
+        .iter()
+        .filter(move |m| m.receivers.types().contains(&ty))
+        .map(|m| m.name)
+}
+
 /// The names `source` spells in method (`.name(`) or associated
 /// (`Type::name(`) position, and the names each primitive's own `impl`
 /// blocks already define.

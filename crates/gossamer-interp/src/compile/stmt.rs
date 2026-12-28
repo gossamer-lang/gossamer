@@ -460,7 +460,14 @@ impl<'tcx> FnBuilder<'tcx> {
                 // RHS in the destination kind so no box /
                 // unbox round-trip happens in hot loops.
                 let rhs_start = self.cur_idx();
-                let src_tr = self.compile_assigned_value(value)?;
+                let replaced = match segments.as_slice() {
+                    [name] => self.replaced_by_call(&name.name, value),
+                    _ => None,
+                };
+                let outer = std::mem::replace(&mut self.replaced_local, replaced);
+                let compiled = self.compile_assigned_value(value);
+                self.replaced_local = outer;
+                let src_tr = compiled?;
                 if self.expr_has_uint_display_provenance(value) {
                     self.uint_display_locals.insert(target.reg);
                 } else {
@@ -475,6 +482,18 @@ impl<'tcx> FnBuilder<'tcx> {
                 if let Some(cell) = self.capture_cell_for_local(target) {
                     let src_v = self.as_value(src_tr);
                     self.rebind_capture_cell(target.reg, cell, src_v);
+                    return Ok(());
+                }
+                if target.kind == RegKind::Value
+                    && src_tr.kind == RegKind::Value
+                    && self.arg_reg_consumable(value, src_tr.reg)
+                {
+                    // Nothing reads the answer's register again, so the local
+                    // is the value's only holder and writes it in place.
+                    self.emit(Op::MoveConsume {
+                        dst: target.reg,
+                        src: src_tr.reg,
+                    });
                     return Ok(());
                 }
                 self.emit_move_into(target, src_tr);

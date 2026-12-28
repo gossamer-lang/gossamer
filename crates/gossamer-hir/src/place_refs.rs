@@ -153,6 +153,14 @@ fn place_root(expr: &HirExpr) -> Option<(&HirExprKind, usize)> {
                 return None;
             }
             HirExprKind::Index { base, .. } => base,
+            // A place below a reference the expansion put here.
+            HirExprKind::Unary {
+                op: HirUnaryOp::RefMut | HirUnaryOp::RefShared,
+                operand,
+            } if steps > 0 => {
+                cursor = operand;
+                continue;
+            }
             root @ HirExprKind::Path { .. } => return Some((root, steps)),
             _ => return None,
         };
@@ -173,6 +181,7 @@ fn hoist_place_indices(
             HirExprKind::Field { receiver, .. } | HirExprKind::TupleIndex { receiver, .. } => {
                 walk(receiver, name, ids, out);
             }
+            HirExprKind::Unary { operand, .. } => walk(operand, name, ids, out),
             HirExprKind::Index { base, index } => {
                 walk(base, name, ids, out);
                 if matches!(index.kind, HirExprKind::Literal(_)) {

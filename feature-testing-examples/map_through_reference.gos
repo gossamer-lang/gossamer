@@ -1,0 +1,30 @@
+// A map or a set walked through a `&mut` reference to an element visits every
+// entry, as the element itself does.
+
+fn total(m: &mut Map<String, i64>) -> i64 {
+    let mut sum = 0
+    for (_, v) in m { sum += v }
+    sum
+}
+
+fn main() {
+    let mut maps = #[{ "a": 1 }, { "a": 5, "b": 6 }]
+    println(total(&mut maps[1]))
+    let mut sum = 0
+    {
+        let m = &mut maps[1]
+        for (_, v) in m { sum += v }
+        for pair in m { sum += pair.1 }
+    }
+    println(sum)
+
+    let mut sets = #[#{ 1, 2 }]
+    let s = &mut sets[0]
+    let mut members = 0
+    for v in s { members += v }
+    println(members)
+
+    let mut ordered = #[BTreeMap::from([(1, 2), (3, 4)])]
+    let b = &mut ordered[0]
+    for (k, v) in b { println(f"{k} {v}") }
+}

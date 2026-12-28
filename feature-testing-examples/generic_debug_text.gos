@@ -1,0 +1,20 @@
+// `{:?}` in a generic function renders each instantiation's value as it would
+// where the type is written: a `String` or `char` quoted, a whole float with
+// its `.0`.
+
+#[derive(Debug)]
+struct Wrap<T> { v: T }
+
+fn show<T>(x: T) { println(f"{x:?} {x}") }
+
+fn twice<T>(x: T) { show(x); show(#[x]) }
+
+fn main() {
+    show("hi")
+    show('c')
+    show(3.0)
+    show(4)
+    show((1, "a"))
+    show(Wrap { v: "in" })
+    twice("both")
+}

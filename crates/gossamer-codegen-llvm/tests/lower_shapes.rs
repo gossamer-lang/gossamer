@@ -137,58 +137,6 @@ fn build_const_int_main(value: i64) -> (Body, TyCtxt) {
     (body, tcx)
 }
 
-fn build_integer_abs_main() -> (Body, TyCtxt) {
-    let mut tcx = TyCtxt::new();
-    let i64_ty = tcx.intern(TyKind::Int(IntTy::I64));
-    let body = Body {
-        name: "main".to_string(),
-        def: None,
-        arity: 0,
-        locals: vec![
-            LocalDecl {
-                ty: i64_ty,
-                debug_name: None,
-                mutable: false,
-                region: false,
-            },
-            LocalDecl {
-                ty: i64_ty,
-                debug_name: None,
-                mutable: false,
-                region: false,
-            },
-        ],
-        blocks: vec![BasicBlock {
-            id: BlockId(0),
-            stmts: vec![
-                const_int_assign(1, -42),
-                Statement {
-                    span: dummy_span(),
-                    kind: StatementKind::Assign {
-                        place: place(0),
-                        rvalue: Rvalue::CallIntrinsic {
-                            name: "abs",
-                            args: vec![Operand::Copy(place(1))],
-                        },
-                    },
-                    inlined: None,
-                },
-            ],
-            terminator: Terminator::Return,
-            span: dummy_span(),
-            terminator_span: None,
-            terminator_inlined: None,
-        }],
-        span: dummy_span(),
-        shared_stores: Vec::new(),
-        lent_slots: Vec::new(),
-        view_roots: Vec::new(),
-        lent_copies: Vec::new(),
-        address_params: Vec::new(),
-    };
-    (body, tcx)
-}
-
 fn build_vec_pop_main() -> (Body, TyCtxt) {
     let mut tcx = TyCtxt::new();
     let unit = tcx.intern(TyKind::Unit);
@@ -806,29 +754,7 @@ fn fixed_u8_array_keeps_one_slot_per_element() {
 }
 
 #[test]
-fn integer_abs_saturates_inline_without_a_call() {
-    let (body, tcx) = build_integer_abs_main();
-    let ir = render_ir_to_string(&[body], &tcx, false).unwrap();
-    assert!(
-        ir.contains("call i64 @llvm.abs.i64(i64"),
-        "integer abs should be the integer intrinsic:\n{ir}"
-    );
-    assert!(
-        ir.contains("i64 9223372036854775807"),
-        "integer abs should saturate `i64::MIN` as the runtime helper does:\n{ir}"
-    );
-    assert!(
-        !ir.contains("@gos_rt_math_abs_i64("),
-        "integer abs should not call the runtime helper:\n{ir}"
-    );
-    assert!(
-        !ir.contains("llvm.fabs.f64"),
-        "integer abs must not call the floating-point intrinsic:\n{ir}"
-    );
-}
-
-#[test]
-fn integer_abs_of_a_computed_value_is_inline_too() {
+fn integer_abs_is_inline() {
     let source = "fn spread(a: (i64, i64), b: (i64, i64)) -> i64 { (a.0 - b.0).abs() + (a.1 - b.1).abs() }\n\
                   fn main() { println(spread((1, 2), (5, -3))) }\n";
     let (bodies, tcx) = build_from_source(source);
@@ -836,10 +762,6 @@ fn integer_abs_of_a_computed_value_is_inline_too() {
     assert!(
         !ir.contains("call i64 @gos_rt_math_abs_i64("),
         "integer abs should not call the runtime helper:\n{ir}"
-    );
-    assert!(
-        ir.contains("@llvm.abs.i64("),
-        "integer abs should be the integer intrinsic:\n{ir}"
     );
 }
 

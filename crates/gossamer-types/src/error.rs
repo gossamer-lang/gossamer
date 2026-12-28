@@ -1211,6 +1211,17 @@ pub enum TypeError {
         /// Name of the reference binding.
         name: String,
     },
+    /// `for .. in &mut m` over a map, set, or string, whose elements have no
+    /// `&mut`.
+    #[error("a `for` loop over `{ty}` reads its elements, so `&mut` has no effect here")]
+    MutLoopOverKeyed {
+        /// The collection's type.
+        ty: String,
+        /// The collection as written.
+        collection: String,
+        /// Whether it is a map, whose values are written by key.
+        map: bool,
+    },
     /// A write through a `Frozen` value.
     #[error("`{name}` is `Frozen` and can't be written; change a copy from `{name}.get()` instead")]
     WriteThroughFrozen {
@@ -1875,6 +1886,7 @@ impl TypeError {
             Self::MutableReferenceToImmutable { .. } => "mutable-reference-to-immutable",
             Self::AssignToReference { .. } => "assign-to-reference",
             Self::MutRefOfMutRef { .. } => "mut-ref-of-mut-ref",
+            Self::MutLoopOverKeyed { .. } => "mut-loop-over-keyed",
             Self::WriteThroughFrozen { .. } => "write-through-frozen",
             Self::MutableReferenceConflict { .. } => "mutable-reference-conflict",
             Self::ExclusiveAccessConflict { .. } => "exclusive-access-conflict",
@@ -2015,6 +2027,7 @@ impl TypeError {
             Self::MutableReferenceToImmutable { .. } => "GT0032",
             Self::AssignToReference { .. } => "GT0157",
             Self::MutRefOfMutRef { .. } => "GT0158",
+            Self::MutLoopOverKeyed { .. } => "GT0161",
             Self::WriteThroughFrozen { .. } => "GT0159",
             Self::MutableReferenceConflict { .. } => "GT0043",
             Self::ExclusiveAccessConflict { .. } => "GT0153",
@@ -2921,6 +2934,20 @@ impl TypeDiagnostic {
                         "call `{name}.get()`, change the copy, and freeze it with `Frozen::new`"
                     ))
                     .with_note("every holder of a `Frozen` value reads the same value");
+            }
+            TypeError::MutLoopOverKeyed {
+                collection, map, ..
+            } => {
+                if *map {
+                    out = out.with_help(format!(
+                        "to change the values, write by key: `for k in {collection}.keys() {{ {collection}[k] = .. }}`"
+                    ));
+                }
+                out = out.with_suggestion(gossamer_diagnostics::Suggestion::replacement(
+                    location,
+                    "drop the `&mut`",
+                    collection.clone(),
+                ));
             }
             TypeError::MutRefOfMutRef { name } => {
                 out = out.with_suggestion(gossamer_diagnostics::Suggestion::replacement(

@@ -571,20 +571,7 @@ fn write_value(out: &mut String, value: &Value) {
         Value::Uint(n) => {
             let _ = write!(out, "{n}");
         }
-        // JSON has no spelling for NaN or an infinity, so a non-finite value
-        // is written `null`, as serde_json and `JSON.stringify` write it.
-        Value::Number(n) if !n.is_finite() => out.push_str("null"),
-        Value::Number(n) => {
-            // An integer-valued `f64` renders with a trailing `.0` so it
-            // round-trips as a float (matching serde_json); a `Number`
-            // reaching here always had a fractional part or exponent in the
-            // source, so preserving the float shape is correct.
-            if n.fract() == 0.0 {
-                let _ = write!(out, "{n}.0");
-            } else {
-                let _ = write!(out, "{n}");
-            }
-        }
+        Value::Number(n) => out.push_str(&gossamer_runtime::builtins::format_json_tree_float(*n)),
         Value::String(s) => write_string(out, s),
         Value::Array(values) => {
             out.push('[');
@@ -698,12 +685,9 @@ fn write_value_to<W: std::io::Write>(out: &mut W, value: &Value) -> std::io::Res
         }
         Value::Int(n) => write!(out, "{n}"),
         Value::Uint(n) => write!(out, "{n}"),
-        // A non-finite float has no JSON spelling, so it renders as the zero
-        // the boxed form stores for it.
-        Value::Number(n) if !n.is_finite() => write!(out, "0.0"),
-        Value::Number(n) if n.fract() == 0.0 => write!(out, "{n}.0"),
-        Value::Number(n) if !n.is_finite() => out.write_all(b"null"),
-        Value::Number(n) => write!(out, "{n}"),
+        Value::Number(n) => {
+            out.write_all(gossamer_runtime::builtins::format_json_tree_float(*n).as_bytes())
+        }
         Value::String(s) => write_string_to(out, s),
         Value::Array(values) => {
             out.write_all(b"[")?;

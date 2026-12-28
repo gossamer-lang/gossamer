@@ -2912,6 +2912,20 @@ const SPECS: &[Spec] = &[
         ),
         ..spec("feature-testing-examples/exclusive_element_borrow_rejected.gos")
     },
+    spec("feature-testing-examples/mut_loop_elements.gos"),
+    spec("feature-testing-examples/map_entry_call_answers.gos"),
+    spec("feature-testing-examples/nested_copy_writes.gos"),
+    spec("feature-testing-examples/map_through_reference.gos"),
+    spec("feature-testing-examples/nested_string_maps.gos"),
+    spec("feature-testing-examples/generic_debug_text.gos"),
+    spec("feature-testing-examples/integer_abs.gos"),
+    spec("feature-testing-examples/json_float_exponents.gos"),
+    spec("feature-testing-examples/returned_parameter_moves.gos"),
+    Spec {
+        allow_nonzero: true,
+        stderr_contains: Some("attempt to take an absolute value with overflow"),
+        ..spec("feature-testing-examples/integer_abs_overflow.gos")
+    },
     spec("feature-testing-examples/json_encode_map_walk.gos"),
     spec("feature-testing-examples/find_nested_row_owned.gos"),
     spec("feature-testing-examples/map_for_whole_pair.gos"),

@@ -176,9 +176,16 @@ pub(crate) fn arg_f64(args: &[Value], idx: usize) -> f64 {
     }
 }
 
+/// The magnitude of `n`, or the overflow panic for `i64::MIN`.
+fn checked_abs(n: i64) -> RuntimeResult<Value> {
+    math_std::abs_i64(n).map(Value::Int).ok_or_else(|| {
+        crate::RuntimeError::Panic(gossamer_runtime::builtins::ABS_OVERFLOW.to_string())
+    })
+}
+
 pub(crate) fn builtin_math_abs(args: &[Value]) -> RuntimeResult<Value> {
     match args.first() {
-        Some(Value::Int(n)) => return Ok(Value::Int(math_std::abs_i64(*n))),
+        Some(Value::Int(n)) => return checked_abs(*n),
         // An unsigned value is its own magnitude.
         Some(Value::Uint(n)) => return Ok(Value::Uint(*n)),
         _ => {}
@@ -404,7 +411,7 @@ pub(crate) fn builtin_math_max_i64(args: &[Value]) -> RuntimeResult<Value> {
 }
 pub(crate) fn builtin_math_abs_i64(args: &[Value]) -> RuntimeResult<Value> {
     let x = args.first().and_then(value_to_int).unwrap_or(0);
-    Ok(Value::Int(math_std::abs_i64(x)))
+    checked_abs(x)
 }
 pub(crate) fn builtin_math_fmod(args: &[Value]) -> RuntimeResult<Value> {
     Ok(Value::Float(math_std::fmod(

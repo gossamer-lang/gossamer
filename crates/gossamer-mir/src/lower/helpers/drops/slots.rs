@@ -675,12 +675,6 @@ pub(crate) fn insert_vec_elem_metas(
                 | "gos_rt_map_values_carrier_u64"
         )
     };
-    let is_map_ctor = |name: &str| -> bool {
-        matches!(
-            name,
-            "Map::new" | "HashMap::new" | "gos_rt_map_new" | "gos_rt_map_new_with_capacity"
-        )
-    };
     let elem_ty_of = |l: Local, tcx: &gossamer_types::TyCtxt| -> Option<gossamer_types::Ty> {
         let i = l.0 as usize;
         if i >= n_locals {
@@ -922,17 +916,17 @@ pub(crate) fn insert_vec_elem_metas(
                     }
                     stmt_inserts.push((bi, si + 1, place.local, meta));
                 }
-                if is_map_ctor(name)
+                if super::tables::constructs_map(name)
                     && let Some(meta) = map_value_owner(place.local)
                 {
                     stmt_inserts.push((bi, si + 1, place.local, meta));
                 }
-                if is_map_ctor(name)
+                if super::tables::constructs_map(name)
                     && let Some(meta) = map_float_keys(place.local)
                 {
                     stmt_inserts.push((bi, si + 1, place.local, meta));
                 }
-                if is_map_ctor(name)
+                if super::tables::constructs_map(name)
                     && let Some(meta) = map_ordered(place.local)
                 {
                     stmt_inserts.push((bi, si + 1, place.local, meta));
@@ -955,17 +949,17 @@ pub(crate) fn insert_vec_elem_metas(
                 }
                 head_inserts.push((t.0 as usize, destination.local, meta));
             }
-            if is_map_ctor(name)
+            if super::tables::constructs_map(name)
                 && let Some(meta) = map_value_owner(destination.local)
             {
                 head_inserts.push((t.0 as usize, destination.local, meta));
             }
-            if is_map_ctor(name)
+            if super::tables::constructs_map(name)
                 && let Some(meta) = map_float_keys(destination.local)
             {
                 head_inserts.push((t.0 as usize, destination.local, meta));
             }
-            if is_map_ctor(name)
+            if super::tables::constructs_map(name)
                 && let Some(meta) = map_ordered(destination.local)
             {
                 head_inserts.push((t.0 as usize, destination.local, meta));

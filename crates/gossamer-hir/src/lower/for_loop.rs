@@ -13,7 +13,7 @@ use gossamer_types::{TyCtxt, TypeTable};
 use crate::exclusive_access::may_hold_closure;
 use crate::tree::{
     HirBlock, HirExpr, HirExprKind, HirLiteral, HirMatchArm, HirPat, HirPatKind, HirStmt,
-    HirStmtKind,
+    HirStmtKind, HirUnaryOp,
 };
 
 use super::{BTREE_SET_DEF_LOCAL, HASH_SET_DEF_LOCAL, Lowerer};
@@ -178,8 +178,17 @@ impl Lowerer<'_> {
         label: Option<String>,
         span: Span,
     ) -> HirExprKind {
+        if let Some(walk) = self.lower_for_mut_elements(pattern, iter, body, label.clone(), span) {
+            return walk;
+        }
         let snapshot = self.body_writes_iterated_binding(iter, body);
         let mut iter_expr = self.lower_expr(iter);
+        // A map or set behind a reference is walked as the value it names.
+        if let gossamer_types::TyKind::Ref { inner, .. } = *self.tcx.kind_of(iter_expr.ty)
+            && self.is_keyed_collection(inner)
+        {
+            iter_expr = self.referent(iter_expr, inner);
+        }
         // A `Frozen` sequence or map is walked where it lies: the loop reads
         // the value it shares through a peek, as an index does, never a copy.
         if let Some(payload) = self.tcx.frozen_payload(iter_expr.ty) {
@@ -212,6 +221,32 @@ impl Lowerer<'_> {
             ty: unit,
             is_comptime: false,
         })
+    }
+
+    fn is_keyed_collection(&self, ty: gossamer_types::Ty) -> bool {
+        matches!(self.tcx.kind_of(ty), gossamer_types::TyKind::HashMap { .. })
+            || matches!(self.tcx.kind_of(ty), gossamer_types::TyKind::Adt { def, .. }
+                if matches!(def.local, HASH_SET_DEF_LOCAL | BTREE_SET_DEF_LOCAL))
+    }
+
+    /// The value of type `ty` that `reference` names: `place` of a written
+    /// `&mut place`, and `*reference` otherwise.
+    fn referent(&mut self, reference: HirExpr, ty: gossamer_types::Ty) -> HirExpr {
+        match reference.kind {
+            HirExprKind::Unary {
+                op: HirUnaryOp::RefMut,
+                operand,
+            } => *operand,
+            kind => HirExpr {
+                id: self.fresh(),
+                span: reference.span,
+                ty,
+                kind: HirExprKind::Unary {
+                    op: HirUnaryOp::Deref,
+                    operand: Box::new(HirExpr { kind, ..reference }),
+                },
+            },
+        }
     }
 
     /// Whether `expr` is a path of fields below a `Frozen` value (`site.routes`),
@@ -551,6 +586,21 @@ impl Lowerer<'_> {
             .kind
     }
 
+    /// A `for` over the integer range `range`, binding `index`, whose body is
+    /// already lowered.
+    pub(super) fn lower_for_range(
+        &mut self,
+        index: HirPat,
+        range: HirExpr,
+        body: HirExpr,
+        label: Option<String>,
+        span: Span,
+    ) -> HirExprKind {
+        let ty = self.error_ty();
+        let next_call = self.method_call(range, "next", Vec::new(), ty, span);
+        self.assemble_walk(index, next_call, body, label, span).kind
+    }
+
     /// Splits a `for` pattern into the shape every backend's loop walks - a
     /// binding, `_`, or a tuple of those - and the `let` statements that
     /// destructure the rest at the top of the body. A struct, nested tuple,
@@ -639,6 +689,20 @@ impl Lowerer<'_> {
     ) -> HirExpr {
         let written_pat = self.lower_pat(pattern);
         let (loop_pat, destructures) = self.flatten_for_pattern(written_pat);
+        let written_body = self.lower_discarded(body);
+        let body = self.prefixed(destructures, written_body, span);
+        self.assemble_walk(loop_pat, next_call, body, label, span)
+    }
+
+    /// `loop { match next_call { Some(loop_pat) => body, None => break } }`.
+    fn assemble_walk(
+        &mut self,
+        loop_pat: HirPat,
+        next_call: HirExpr,
+        body_expr: HirExpr,
+        label: Option<String>,
+        span: Span,
+    ) -> HirExpr {
         let pat_ty = loop_pat.ty;
         let some_pat = HirPat {
             id: self.fresh(),
@@ -657,25 +721,6 @@ impl Lowerer<'_> {
                 name: Ident::new("None"),
                 fields: Vec::new(),
             },
-        };
-        let written_body = self.lower_discarded(body);
-        let body_expr = if destructures.is_empty() {
-            written_body
-        } else {
-            let (body_ty, body_span) = (written_body.ty, written_body.span);
-            HirExpr {
-                id: self.fresh(),
-                span: body_span,
-                ty: body_ty,
-                kind: HirExprKind::Block(HirBlock {
-                    id: self.fresh(),
-                    span: body_span,
-                    stmts: destructures,
-                    tail: Some(Box::new(written_body)),
-                    ty: body_ty,
-                    is_comptime: false,
-                }),
-            }
         };
         let unit_ty = self.unit();
         let break_expr = HirExpr {

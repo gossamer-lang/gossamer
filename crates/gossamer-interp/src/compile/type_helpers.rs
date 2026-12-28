@@ -860,7 +860,7 @@ fn hir_place_root_is(expr: &HirExpr, name: &str) -> bool {
 }
 
 /// Applies `f` to `expr` and every expression nested inside it.
-fn walk_hir_expr(expr: &HirExpr, f: &mut impl FnMut(&HirExpr)) {
+pub(super) fn walk_hir_expr(expr: &HirExpr, f: &mut impl FnMut(&HirExpr)) {
     use gossamer_hir::{HirArrayExpr, HirSelectOp, HirStmtKind};
     f(expr);
     match &expr.kind {

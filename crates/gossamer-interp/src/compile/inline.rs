@@ -197,6 +197,14 @@ impl<'tcx> FnBuilder<'tcx> {
         for arg in args {
             arg_regs.push(self.compile_expr_ex(arg)?);
         }
+        // Read in the caller's scope, which is where the names resolve.
+        let handed_over: Vec<bool> = args
+            .iter()
+            .zip(&arg_regs)
+            .map(|(arg, typed)| {
+                typed.kind == RegKind::Value && self.arg_reg_consumable(arg, typed.reg)
+            })
+            .collect();
         self.inlining.push(name);
         self.inlined_nodes += info.cost;
         // The callee's instructions carry the call they came from, so a
@@ -217,6 +225,7 @@ impl<'tcx> FnBuilder<'tcx> {
         // compiles - a callee local sharing a caller name must not be
         // moved on the caller's read-once proof.
         let saved_consumable = std::mem::take(&mut self.consumable);
+        let saved_replaced = self.replaced_local.take();
         // The callee's own bindings never need a capture cell: an
         // inlinable body holds no closure. Its scope stack is swapped
         // out, so record the caller's active cells and restore them
@@ -248,7 +257,14 @@ impl<'tcx> FnBuilder<'tcx> {
                 // case free, and is exactly what a `mut` parameter must
                 // not do: it takes the caller's value, not the caller's
                 // variable.
-                let bound = if takes_own_value {
+                let bound = if *mutable && handed_over[idx] {
+                    let dst = self.alloc_reg();
+                    self.emit(Op::MoveConsume { dst, src: arg.reg });
+                    TypedReg {
+                        reg: dst,
+                        kind: RegKind::Value,
+                    }
+                } else if takes_own_value {
                     let dst = self.alloc_reg();
                     self.emit_own_copy(&args[idx], dst, arg.reg);
                     TypedReg {
@@ -275,6 +291,7 @@ impl<'tcx> FnBuilder<'tcx> {
         // exit path, including the error path, before surfacing the result.
         self.scopes = saved_scopes;
         self.consumable = saved_consumable;
+        self.replaced_local = saved_replaced;
         self.capture_cell_names = saved_cell_names;
         self.walked = saved_walked;
         self.capture_cells.truncate(capture_cell_mark);

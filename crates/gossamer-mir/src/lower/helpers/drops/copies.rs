@@ -530,9 +530,7 @@ pub(crate) fn release_mapped_payloads(body: &mut Body, tcx: &gossamer_types::TyC
 /// what the frame owns.
 pub(crate) fn container_ctor_free(name: &str) -> Option<&'static str> {
     match name {
-        "gos_rt_map_new" | "gos_rt_map_new_with_capacity" | "Map::new" | "HashMap::new" => {
-            Some("gos_rt_map_free")
-        }
+        _ if super::tables::constructs_map(name) => Some("gos_rt_map_free"),
         "gos_rt_vec_new" | "gos_rt_vec_with_capacity" | "Vec::new" => Some("gos_rt_vec_free"),
         "gos_rt_set_new" | "gos_rt_btree_set_new" | "Set::new" => Some("gos_rt_set_free"),
         _ => None,

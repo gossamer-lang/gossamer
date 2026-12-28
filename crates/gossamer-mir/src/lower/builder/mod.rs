@@ -131,11 +131,6 @@ pub(crate) struct Builder<'a> {
     /// where a vector packs narrower elements, so the callee writes the copy
     /// and the call's continuation stores it back into the array.
     pub(crate) array_write_backs: HashMap<Local, (Local, Local)>,
-    /// Locals bound to the *address* of a vec slot by a `&mut` for-loop.
-    /// The slot of a heap-container element holds a pointer, so a method
-    /// call on such a binding loads that pointer before dispatching, while
-    /// an assignment through the binding still stores into the slot.
-    pub(crate) slot_ref_locals: std::collections::HashSet<Local>,
     /// For locals that hold an array/tuple whose element type is a
     /// known struct, records that struct's name. Used to resolve
     /// field projections through `a[i].x` when the type checker left

@@ -1,0 +1,61 @@
+// A call that writes a map entry keeps its write wherever the call stands: as
+// a value, an argument, a return value, inside a closure, or below a borrowed
+// entry a `return` leaves early.
+
+struct C {
+    n: i64
+
+    fn bump(&mut self) -> i64 { self.n += 1; self.n }
+}
+
+struct H {
+    m: Map<String, C>
+
+    fn go(&mut self, k: String) -> i64 { self.m[k].bump() }
+}
+
+fn early(m: &mut Map<String, Vec<i64>>) -> i64 {
+    for x in &mut m["a"] {
+        *x += 10
+        if *x > 11 { return *x }
+    }
+    0
+}
+
+fn main() {
+    let mut m = { "a": C { n: 0 } }
+    let b = m["a"].bump()
+    println(f"{b} {m["a"].bump()} {m["a"].n}")
+    let mut h = H { m: { "k": C { n: 5 } } }
+    println(f"{h.go("k")} {h.m["k"].n}")
+    let mut mv = { "a": #[1, 2, 3] }
+    println(f"{mv["a"].pop():?} {mv["a"].remove(0):?} {mv}")
+    println(f"{early(&mut mv)} {mv}")
+    let mut ms = { "a": #{ 1 } }
+    println(f"{ms["a"].insert(3)} {ms["a"].len()}")
+    let mut mm = { 1: { 2: C { n: 0 } } }
+    println(f"{mm[1][2].bump()} {mm[1][2].n}")
+    let mut mi = { "a": { "x": 1 } }
+    println(f"{mi["a"].inc("x")} {mi["a"].remove("x"):?} {mi}")
+    let mut mt = { "a": (1, #[1, 2]) }
+    println(f"{mt["a"].1.pop():?} {mt}")
+    let mut md = { "a": Deque::from([1, 2]) }
+    println(f"{md["a"].pop_front():?} {md}")
+    let mut mo = { "a": Some(#[1]) }
+    if let Some(inner) = &mut mo["a"] { inner.push(3) }
+    println(f"{mo}")
+    let mut bt = BTreeMap::from([(1, C { n: 0 })])
+    println(f"{bt[1].bump()} {bt[1].n}")
+    let f = || m["a"].bump()
+    println(f"{f()} {m["a"].n}")
+    let mut g: Map<String, Vec<i64>> = { "a": #[4, 5] }
+    println(f"{g.or_insert("a", #[]).pop():?} {g}")
+    let mut gs: Map<String, C> = {}
+    println(f"{gs.or_insert("a", C { n: 1 }).bump()} {gs["a"].n}")
+    {
+        let r = &mut mv["a"]
+        r.push(77)
+        r[0] = 5
+    }
+    println(f"{mv}")
+}

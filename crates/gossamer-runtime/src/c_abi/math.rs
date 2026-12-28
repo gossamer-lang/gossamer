@@ -158,11 +158,14 @@ pub extern "C" fn gos_rt_math_trunc(x: f64) -> f64 {
     ffi_entry!({ x.trunc() })
 }
 
-/// Integer path for `math::abs(x)`, saturating at `i64::MAX`
-/// for `i64::MIN`.
+/// Integer path for `math::abs(x)`; `i64::MIN`, whose magnitude is past
+/// `i64::MAX`, raises the overflow panic.
 #[unsafe(no_mangle)]
-pub extern "C" fn gos_rt_math_abs_i64(x: i64) -> i64 {
-    x.saturating_abs()
+pub extern "C-unwind" fn gos_rt_math_abs_i64(x: i64) -> i64 {
+    match x.checked_abs() {
+        Some(magnitude) => magnitude,
+        None => crate::c_abi::panic::panic_text(crate::builtins::ABS_OVERFLOW),
+    }
 }
 
 fn normalize_wrapping_int(value: u64, bits: i64, signed: i64) -> i64 {

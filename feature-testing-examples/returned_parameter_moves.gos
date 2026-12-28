@@ -1,0 +1,53 @@
+// A function that writes its `mut` parameter and answers it, called as
+// `v = f(v)`, leaves every other holder of the value as it was.
+
+struct Buf { items: Vec<i64> }
+
+fn put(mut v: Vec<i64>, i: i64) -> Vec<i64> { v[0] = i; v }
+
+fn add(mut s: String, c: char) -> String { s.push(c); s }
+
+fn count(mut m: Map<i64, i64>, k: i64) -> Map<i64, i64> { m.inc(k); m }
+
+fn fill(mut b: Buf, i: i64) -> Buf { b.items.push(i); b }
+
+fn pick(mut a: Vec<i64>, b: Vec<i64>, first: bool) -> Vec<i64> {
+    a.push(1)
+    if first { a } else { b }
+}
+
+fn main() {
+    let mut v = #[0, 0]
+    let start = v
+    for i in 0..5 { v = put(v, i) }
+    println(f"{v} {start}")
+
+    let mut kept = #[]
+    for i in 5..8 {
+        v = put(v, i)
+        kept.push(v)
+    }
+    println(f"{v} {kept}")
+
+    let other = put(v, 99)
+    println(f"{v} {other}")
+
+    let mut s = ""
+    for c in "abc" { s = add(s, c) }
+    let longer = add(s, 'd')
+    println(f"{s} {longer}")
+
+    let mut m = {}
+    for i in 0..6 { m = count(m, i % 2) }
+    println(m)
+
+    let mut b = Buf { items: #[] }
+    let empty = b
+    for i in 0..3 { b = fill(b, i) }
+    println(f"{b} {empty}")
+
+    let mut p = #[7]
+    p = pick(p, p, true)
+    p = pick(p, p, false)
+    println(p)
+}

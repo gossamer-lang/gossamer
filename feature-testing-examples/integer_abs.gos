@@ -1,0 +1,16 @@
+// `abs` answers in the receiver's own type at every width.
+
+fn narrow(x: i8) -> i8 { x.abs() }
+
+fn through(x: &mut i64) -> i64 { x.abs() }
+
+fn main() {
+    let mut n = -4
+    println(f"{narrow(-3)} {narrow(i8::MIN + 1)} {through(&mut n)} {(-7).abs()}")
+    println(f"{(-5i16).abs()} {(-6i32).abs()} {(-3i128).abs()} {5u8.abs()} {u64::MAX.abs()}")
+    println(f"{i64::MAX.abs()} {(i64::MIN + 1).abs()} {(-1.5).abs()}")
+    println(#[-1, 2, -3].map(|v| v.abs()))
+    println(i64::MIN.checked_abs().is_none())
+    let distance = (3 - 10).abs() + (10 - 3).abs()
+    println(distance)
+}

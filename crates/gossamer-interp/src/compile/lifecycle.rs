@@ -91,6 +91,7 @@ impl<'tcx> FnBuilder<'tcx> {
             mut_ref_params: Vec::new(),
             i64_params: Vec::new(),
             consumable: std::collections::HashSet::new(),
+            replaced_local: None,
         }
     }
 

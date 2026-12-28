@@ -1,0 +1,9 @@
+// The magnitude of a signed type's least value does not fit the type, so `abs`
+// of it stops the program as an overflowing `+` does.
+
+fn narrow(x: i8) -> i8 { x.abs() }
+
+fn main() {
+    println(narrow(-127))
+    println(narrow(-128))
+}

@@ -702,17 +702,20 @@ fn write_html_safe(bytes: &[u8], mut append: impl FnMut(&[u8])) {
 }
 
 /// Writes a JSON float the way the language writes the same value, so a
-/// number inside a document reads as the one `{}` shows for it. Rust's
-/// shortest-round-trip float writer would spell large and small magnitudes in
-/// exponent form, which no other rendering in the language uses. A value with
-/// no fractional part keeps a `.0` so it stays a float on the way back in, and
-/// NaN or an infinity, which JSON cannot spell, is written `null`.
+/// number inside a document reads as the one `{}` shows for it. A magnitude
+/// whose decimal is mostly zeros takes an exponent, which every JSON reader
+/// accepts. A value with no fractional part keeps a `.0` so it stays a float
+/// on the way back in, and NaN or an infinity, which JSON cannot spell, is
+/// written `null`.
 fn write_language_float<W: std::io::Write + ?Sized>(
     writer: &mut W,
     value: f64,
 ) -> std::io::Result<()> {
     if !value.is_finite() {
         return writer.write_all(b"null");
+    }
+    if crate::builtins::json_float_takes_exponent(value) {
+        return write!(writer, "{value:e}");
     }
     let mut text = crate::builtins::FloatText::new();
     writer.write_all(crate::builtins::f64_display(value, &mut text))?;
@@ -2445,6 +2448,8 @@ mod tests {
         let reference = |value: f64| {
             if !value.is_finite() {
                 "null".to_string()
+            } else if value != 0.0 && (value.abs() >= 1e21 || value.abs() < 1e-6) {
+                format!("{value:e}")
             } else if value.fract() == 0.0 {
                 format!("{value}.0")
             } else {

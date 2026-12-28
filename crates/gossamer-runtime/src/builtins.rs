@@ -41,8 +41,9 @@ pub fn format_float(f: f64) -> String {
 }
 
 /// A float as a `json::Value` tree writes it: its `{}` spelling, with `.0`
-/// after an integral value so the number reads back as a float, or `null`
-/// for NaN or an infinity.
+/// after an integral value so the number reads back as a float, an exponent
+/// past [`json_float_takes_exponent`]'s bounds, or `null` for NaN or an
+/// infinity.
 #[must_use]
 pub fn format_json_tree_float(f: f64) -> String {
     let mut out = Vec::with_capacity(FLOAT_LAYOUT_CAP);
@@ -51,10 +52,27 @@ pub fn format_json_tree_float(f: f64) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The panic text of `abs` on a type's least value, whose magnitude the type
+/// cannot hold.
+pub const ABS_OVERFLOW: &str = "attempt to take an absolute value with overflow";
+
+/// Whether JSON text writes the finite `f` with an exponent (`1e21`,
+/// `5e-324`): past the magnitudes where a plain decimal is mostly zeros, at
+/// the same bounds `JSON.stringify` uses.
+#[must_use]
+pub fn json_float_takes_exponent(f: f64) -> bool {
+    let magnitude = f.abs();
+    magnitude != 0.0 && !(1e-6..1e21).contains(&magnitude)
+}
+
 /// Appends `f` to `out` as [`format_json_tree_float`] spells it.
 pub fn write_json_tree_float(out: &mut Vec<u8>, f: f64) {
     if !f.is_finite() {
         out.extend_from_slice(b"null");
+        return;
+    }
+    if json_float_takes_exponent(f) {
+        out.extend_from_slice(format!("{f:e}").as_bytes());
         return;
     }
     // `Display` writes plain decimals, so a whole value is exactly one
@@ -534,6 +552,8 @@ mod float_display_tests {
         write_json_tree_float(&mut json, x);
         let expected = if !x.is_finite() {
             String::from("null")
+        } else if x != 0.0 && !(1e-6..1e21).contains(&x.abs()) {
+            format!("{x:e}")
         } else if format!("{x}").contains('.') {
             format!("{x}")
         } else {

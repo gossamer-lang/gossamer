@@ -1,0 +1,6 @@
+// ERROR: GT0161
+
+fn main() {
+    let mut stock = {"pear": 1}
+    for (_, count) in &mut stock { println(count) }
+}

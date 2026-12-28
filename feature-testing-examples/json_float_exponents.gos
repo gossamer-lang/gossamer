@@ -1,0 +1,28 @@
+// JSON writes a float whose plain decimal would be mostly zeros with an
+// exponent, and reads it back to the same value.
+
+use std::encoding::json
+
+struct Reading { v: f64 }
+
+fn main() {
+    let values = #[
+        0.0
+        1.0
+        0.1
+        1e-6
+        9e-7
+        5e-324
+        1e20
+        1e21
+        -2.5e300
+        f64::MAX
+    ]
+    for v in values {
+        let text = json::encode(v).unwrap()
+        println(f"{text} {json::decode::<f64>(text).unwrap() == v}")
+    }
+    println(json::encode(Reading { v: 1e22 }).unwrap())
+    println(json::encode(values).unwrap())
+    println(json::to_value(1e-9).unwrap())
+}

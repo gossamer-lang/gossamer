@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.94.8 - Loops, copies, and map entries that keep every write
+
+- `for row in &mut grid { row.push(0) }` changes each element in place, whatever type it holds: lists, maps, sets, strings, options, structs, and tuples. A pattern binds the parts (`for (a, b) in &mut pairs { *b += *a }`). Such writes used to be lost, land in a copy taken earlier, or differ between `gos run` and native builds.
+- A `for` over `&mut` of a map, a set, or a `String` is the new GT0161. The `&mut` never did anything there. Write a map's values by key: `for k in m.keys() { m[k] += 1 }`.
+- `x.abs()` on an integer panics when the answer does not fit its type (`i64::MIN.abs()`), as `+` does. It used to answer `i64::MAX` on `i64` and wrap on narrower types. `x.checked_abs()` answers `None`.
+- `v = f(v)` hands `v` to a function that takes it as a `mut` parameter instead of copying it on each call, on the VM and in native builds.
+- JSON writes a very large or very small float with an exponent (`1e21`, `5e-324`) instead of hundreds of digits.
+- Fixed: a method call that changes a map entry and answers a value (`let last = m[k].pop()`) could lose the change when the call was an argument, a returned value, or inside a closure. So could a write through `let r = &mut m[k]` or a `match` on `&mut m[k]`.
+- Fixed: in native builds, writing below an element (`rows[0][0].n += 1`) could also change a copy of `rows` made earlier.
+- Fixed: on the VM, `m.or_insert(k, #[]).pop()` answered the value but left it in the map.
+- Fixed: a `for` over a map or set behind a `&mut` reference visited nothing or stopped the program.
+- Fixed: in native builds and the JIT, a map with `String` values could print as `{}` inside an `Option` or another collection.
+- Fixed: in native builds, a `BTreeMap` built from pairs (`BTreeMap::from([(1, point)])`) could free a struct value while the map still held it.
+- Fixed: `{x:?}` in a generic function did not quote a `String` or a `char`.
+- A generic function that prints its argument, called with a generic struct that has no `Debug`, is GT0062 at the call, as printing that struct directly is.
+- Fixed: the method suggested for a misspelled name could change from one run to the next, and integer and `f64` methods were missing from the suggestions.
+
 ## 0.94.7 - Safer checks and faster routing
 
 - `http::router` splits each request path once, and a table of more than 64 routes finds its candidates in a tree of path segments instead of checking every route. Dispatch is faster on the VM and in native builds, and a route deep in a large table answers about as fast as the first one.

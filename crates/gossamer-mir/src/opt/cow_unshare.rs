@@ -99,6 +99,7 @@ const COW_ELEMENT_WRITERS: &[&str] = &[
 /// Reads answering an element of the vector in argument 0: its word (a
 /// nested vector's header) or its address.
 const COW_ELEMENT_READS: &[&str] = &[
+    "gos_rt_vec_get_i128",
     "gos_rt_vec_get_i64",
     "gos_rt_vec_get_i64_unchecked",
     "gos_rt_vec_get_ptr",
@@ -160,6 +161,7 @@ fn cow_operand_base(op: &Operand) -> Option<Local> {
 /// own first (see the module comment).
 fn unshare_written_vectors(body: &mut Body, tcx: &TyCtxt, effects: &ProgramEffects) {
     const OWNED_PUSH: &str = "gos_rt_vec_push_owned";
+    name_indexed_vectors(body, tcx);
     let mut scan = cow_scan(body, tcx, effects);
     keep_walked_rows_in_place(body, tcx, &mut scan);
     let (mut sites, mut hoists) = cow_unshare_sites(body, tcx, effects, scan);
@@ -324,6 +326,77 @@ fn only_unsharing_uses(body: &Body, v: Local) -> bool {
     true
 }
 
+/// Splits a read through an index of a vector that is itself reached through a
+/// field or an element (`x = s.rows[i]`) so the vector is a local of its own,
+/// which a check can name.
+fn name_indexed_vectors(body: &mut Body, tcx: &TyCtxt) {
+    for b in 0..body.blocks.len() {
+        let mut s = 0;
+        while s < body.blocks[b].stmts.len() {
+            let stmt = &body.blocks[b].stmts[s];
+            let split = match &stmt.kind {
+                StatementKind::Assign {
+                    place,
+                    rvalue: Rvalue::Use(Operand::Copy(src)) | Rvalue::Ref { place: src, .. },
+                } if place.projection.is_empty()
+                    && cow_ty_is_writable(tcx, body.locals[place.local.0 as usize].ty) =>
+                {
+                    (1..src.projection.len()).find_map(|step| {
+                        if !matches!(src.projection[step], Projection::Index(_)) {
+                            return None;
+                        }
+                        let holder = Place {
+                            local: src.local,
+                            projection: src.projection[..step].to_vec(),
+                        };
+                        let ty = crate::uniqueness::place_ty(tcx, body, &holder)?;
+                        cow_ty_is_vec(tcx, ty).then_some((holder, ty))
+                    })
+                }
+                _ => None,
+            };
+            if let Some((holder, ty)) = split {
+                let span = stmt.span;
+                let inlined = stmt.inlined.clone();
+                let steps = holder.projection.len();
+                let named = Local(u32::try_from(body.locals.len()).unwrap_or(u32::MAX));
+                body.locals.push(LocalDecl {
+                    ty,
+                    debug_name: None,
+                    mutable: false,
+                    region: false,
+                });
+                if let StatementKind::Assign {
+                    rvalue: Rvalue::Use(Operand::Copy(src)) | Rvalue::Ref { place: src, .. },
+                    ..
+                } = &mut body.blocks[b].stmts[s].kind
+                {
+                    src.local = named;
+                    src.projection.drain(..steps);
+                }
+                body.blocks[b].stmts.insert(
+                    s,
+                    Statement {
+                        kind: StatementKind::Assign {
+                            place: Place::local(named),
+                            rvalue: Rvalue::Use(Operand::Copy(holder)),
+                        },
+                        span,
+                        inlined,
+                    },
+                );
+            }
+            s += 1;
+        }
+    }
+}
+
+/// Whether `src` reads an element of the vector its local holds.
+fn cow_reads_through_index(body: &Body, tcx: &TyCtxt, src: &Place) -> bool {
+    matches!(src.projection.first(), Some(Projection::Index(_)))
+        && cow_ty_is_vec(tcx, body.locals[src.local.0 as usize].ty)
+}
+
 /// The element reads, writes, and inline stores of a body.
 struct CowScan {
     origins: HashMap<Local, Vec<CowOrigin>>,
@@ -359,7 +432,16 @@ fn cow_scan(body: &Body, tcx: &TyCtxt, effects: &ProgramEffects) -> CowScan {
                 Rvalue::Use(Operand::Copy(src)) | Rvalue::Ref { place: src, .. }
                     if !src.projection.is_empty() =>
                 {
-                    origins.entry(place.local).or_default().push(CowOrigin::Through(src.local));
+                    let origin = if cow_reads_through_index(body, tcx, src) {
+                        CowOrigin::Element {
+                            container: src.local,
+                            site,
+                            address: false,
+                        }
+                    } else {
+                        CowOrigin::Through(src.local)
+                    };
+                    origins.entry(place.local).or_default().push(origin);
                 }
                 Rvalue::CallIntrinsic { name, args } => {
                     let mut notes = CowNotes {
@@ -1760,8 +1842,9 @@ impl CowNotes<'_> {
                 });
         }
         // A word read through a pointer, such as a field of the element a
-        // loop stands on.
-        if (name == COW_PAYLOAD_READ || name == "gos_load")
+        // loop stands on, or the payload of a carrier stored in the element.
+        if (name == COW_PAYLOAD_READ
+            || matches!(name, "gos_load" | "gos_enum_load" | "gos_enum_word_addr"))
             && let (Some(dest), Some(cell)) = (dest, args.first().and_then(cow_operand_local))
         {
             self.origins

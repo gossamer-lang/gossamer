@@ -1,0 +1,51 @@
+// A map whose values are strings renders its entries wherever it stands: in
+// another map, a list, a tuple, an `Option`, a struct, or an enum. An ordered
+// map built from pairs shares each value with what reads it.
+
+struct Site {
+    name: String
+    links: Map<String, String>
+}
+
+enum Node {
+    Text(String)
+    Table(Map<i64, String>)
+}
+
+struct Count {
+    n: i64
+    label: String
+
+    fn bump(&mut self) -> i64 { self.n += 1; self.n }
+}
+
+fn label(n: i64) -> String { f"entry number {n}" }
+
+fn main() {
+    let by_name = { "b": "two", "a": "one" }
+    let by_number = { 2: "two", -1: "minus" }
+    println(f"{({ "x": by_name })} {({ 1: by_number })}")
+    println(f"{#[by_name]} {#[by_number, {}]}")
+    println(f"{(by_name, 1)} {(by_number, "t")}")
+    println(f"{#[Some(by_name), None]} {Some(by_number):?}")
+    println(f"{Site { name: "s", links: by_name }}")
+    println(f"{#[Node::Text("t"), Node::Table(by_number)]}")
+    let ordered = BTreeMap::from([(1, BTreeMap::from([("z", "last"), ("y", "first")]))])
+    println(f"{ordered} {ordered[1]}")
+    let large = { u64::MAX: "top", 1u64: "low" }
+    println(f"{#[large]}")
+    let quoted = { "k": "a \"b\"\n" }
+    println(f"{#[quoted]}")
+
+    let mut counts = BTreeMap::from([(2, Count { n: 0, label: label(2) }), (1, Count { n: 5, label: label(1) })])
+    println(f"{counts[1].bump()} {counts[1].n} {counts[2].label} {counts}")
+    counts.insert(1, Count { n: 9, label: label(9) })
+    println(f"{counts[1].label} {counts.len()}")
+    let maybe = BTreeMap::from([(1, Some(label(3))), (2, None)])
+    println(f"{maybe[1]:?} {maybe}")
+    let pairs = BTreeMap::from([(1, (4, label(4)))])
+    println(f"{pairs[1].1} {pairs}")
+    let nodes = BTreeMap::from([(1, Node::Text(label(5)))])
+    if let Node::Text(t) = nodes[1] { println(t) }
+    println(f"{nodes}")
+}

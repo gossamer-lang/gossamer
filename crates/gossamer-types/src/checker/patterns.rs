@@ -162,6 +162,7 @@ impl TypeChecker<'_> {
         let iter_ty = self.check_expr(iter);
         self.reject_unbounded_generic_iteration(iter_ty, iter.span);
         self.reject_wrapper_iteration(iter_ty, iter.span);
+        self.reject_mut_loop_over_keyed(iter);
         self.mark_consumed_iterator_expr("into_iter", iter, iter_ty);
         self.push_scope();
         // Derive the pattern's type from the iterator: arrays/slices
@@ -319,6 +320,46 @@ impl TypeChecker<'_> {
         };
         let name = name.to_string();
         self.emit(TypeError::IterableWrapper { name, taken }, span);
+    }
+
+    /// Reports `for .. in &mut m` over a map, a set, or a `String`: the loop
+    /// reads their elements, so the `&mut` writes nothing.
+    fn reject_mut_loop_over_keyed(&mut self, iter: &Expr) {
+        let ExprKind::Unary {
+            op: gossamer_ast::UnaryOp::RefMut,
+            operand,
+        } = &iter.kind
+        else {
+            return;
+        };
+        let Some(ty) = self.table.get(operand.id) else {
+            return;
+        };
+        let resolved = self.peel_refs(self.infer.resolve(self.tcx, ty));
+        let map = matches!(self.tcx.kind(resolved), Some(TyKind::HashMap { .. }));
+        let keyed = map
+            || match self.tcx.kind(resolved) {
+                Some(TyKind::String) => true,
+                Some(TyKind::Adt { def, .. }) => {
+                    matches!(def.local, HASH_SET_DEF_LOCAL | BTREE_SET_DEF_LOCAL)
+                }
+                _ => false,
+            };
+        if !keyed {
+            return;
+        }
+        let mut printer = gossamer_ast::Printer::new();
+        printer.print_expr(operand);
+        let collection = printer.finish();
+        let ty = self.render_public_ty(resolved);
+        self.emit(
+            TypeError::MutLoopOverKeyed {
+                ty,
+                collection,
+                map,
+            },
+            iter.span,
+        );
     }
 
     /// The type a `for` loop over `iter` binds each turn, when its type names

@@ -283,7 +283,32 @@ impl Lowerer<'_> {
         let key_stmt = self.entry_let_stmt(span, &key_name, key_ty, false, key);
         let initial = initial.map(|value| self.lower_expr(value));
         let mut index_stmts = Vec::new();
-        let mut target = self.entry_path(span, &slot_name, value_ty);
+        let slot = self.entry_path(span, &slot_name, value_ty);
+        let target = self.project_place_steps(slot, &steps, &mut index_stmts, span);
+        frames.push(EntryFrame {
+            key_stmt,
+            map_place,
+            key_name,
+            key_ty,
+            slot_name,
+            value_ty,
+            initial,
+            index_stmts,
+        });
+        Some(OpenEntry { target, frames })
+    }
+
+    /// `root` projected through `steps` (outermost first, as
+    /// [`Self::split_map_place`] answers them), each index evaluated once into
+    /// a binding appended to `binds`.
+    pub(super) fn project_place_steps(
+        &mut self,
+        root: HirExpr,
+        steps: &[&AstExpr],
+        binds: &mut Vec<HirStmt>,
+        span: Span,
+    ) -> HirExpr {
+        let mut target = root;
         for step in steps.iter().rev() {
             let ty = self.ty_of(step.id);
             target = match &step.kind {
@@ -305,13 +330,7 @@ impl Lowerer<'_> {
                     let index = self.lower_sequence_index(index);
                     let index_ty = index.ty;
                     let index_name = format!("__gos_map_slot_index_{}", self.fresh().0);
-                    index_stmts.push(self.entry_let_stmt(
-                        span,
-                        &index_name,
-                        index_ty,
-                        false,
-                        index,
-                    ));
+                    binds.push(self.entry_let_stmt(span, &index_name, index_ty, false, index));
                     let index = self.entry_path(span, &index_name, index_ty);
                     HirExpr {
                         id: self.fresh(),
@@ -326,17 +345,7 @@ impl Lowerer<'_> {
                 _ => self.project_entry_value(target, &[*step], span),
             };
         }
-        frames.push(EntryFrame {
-            key_stmt,
-            map_place,
-            key_name,
-            key_ty,
-            slot_name,
-            value_ty,
-            initial,
-            index_stmts,
-        });
-        Some(OpenEntry { target, frames })
+        target
     }
 
     /// Runs `writes` against an opened entry, then `result`, and answers
@@ -472,7 +481,7 @@ impl Lowerer<'_> {
         }
     }
 
-    fn entry_let_stmt(
+    pub(super) fn entry_let_stmt(
         &mut self,
         span: Span,
         name: &str,
@@ -1401,14 +1410,19 @@ impl Lowerer<'_> {
             return None;
         }
         let map_ty = self.ty_of(map_expr.id);
-        let gossamer_types::TyKind::HashMap { value, .. } = self.tcx.kind_of(map_ty) else {
+        let gossamer_types::TyKind::HashMap { value, .. } = *self.tcx.kind_of(map_ty) else {
             return None;
         };
-        // Struct / tuple values only - the copy-then-lose shape this
-        // write-back exists for. Vec values keep the engineered borrow
-        // path; scalar values have no mutating methods to chain.
+        if let Some(written) =
+            self.desugar_or_insert_answer(expr, entry, map_expr, inner_args, &projections)
+        {
+            return Some(written);
+        }
+        // Struct and tuple values only. A collection value mutated as a
+        // statement is borrowed in place by every tier; a scalar has no
+        // mutating method to chain.
         if !matches!(
-            self.tcx.kind_of(*value),
+            self.tcx.kind_of(value),
             gossamer_types::TyKind::Adt { .. } | gossamer_types::TyKind::Tuple(_)
         ) {
             return None;
@@ -1447,28 +1461,83 @@ impl Lowerer<'_> {
             ty: outer_ty,
             kind: mutate_kind,
         };
-        let mutate_stmt = HirStmt {
-            id: self.fresh(),
-            span,
-            kind: HirStmtKind::Expr {
-                expr: mutate_call,
-                has_semi: true,
-            },
-        };
         let insert_call = self.entry_insert_call(span, map_again, key_ty, value_ty);
-        Some(HirExpr {
-            id: self.fresh(),
+        if outer_ty != unit_ty {
+            let result = self.entry_let_stmt(span, "__entry_result", outer_ty, false, mutate_call);
+            let store = self.unit_stmt(insert_call.kind, span);
+            let answer = self.entry_path(span, "__entry_result", outer_ty);
+            return Some(self.prefixed(vec![k_let, v_let, result, store], answer, span));
+        }
+        let mutate_stmt = self.unit_stmt(mutate_call.kind, span);
+        Some(self.prefixed(vec![k_let, v_let, mutate_stmt], insert_call, span))
+    }
+
+    /// `m.or_insert(k, d).pop()` on a collection value, where the call's
+    /// answer is read: fills the entry, then runs the call on the value taken
+    /// out of the map and stores it back, as `m[k].pop()` does.
+    fn desugar_or_insert_answer(
+        &mut self,
+        expr: &AstExpr,
+        entry: &AstExpr,
+        map: &AstExpr,
+        entry_args: &[AstExpr],
+        projections: &[&AstExpr],
+    ) -> Option<HirExpr> {
+        let AstExprKind::MethodCall { name, args, .. } = &expr.kind else {
+            return None;
+        };
+        let answer_ty = self.ty_of(expr.id);
+        let value_ty = self.ty_of(entry.id);
+        let collection = matches!(
+            self.tcx.kind_of(value_ty),
+            gossamer_types::TyKind::Vec(_) | gossamer_types::TyKind::HashMap { .. }
+        );
+        if !projections.is_empty() || answer_ty == self.unit() || !collection {
+            return None;
+        }
+        let [key, default] = entry_args else {
+            return None;
+        };
+        let span = expr.span;
+        let tag = self.fresh().0;
+        let given_name = format!("__gos_filled_key_{tag}");
+        let key_name = format!("__gos_map_slot_key_{tag}");
+        let slot_name = format!("__gos_map_slot_{tag}");
+        let key = self.lower_expr(key);
+        let key_ty = key.ty;
+        let mut stmts = vec![self.entry_let_stmt(span, &given_name, key_ty, false, key)];
+        let default = self.lower_expr(default);
+        let map_place = self.lower_expr(map);
+        let given = self.entry_path(span, &given_name, key_ty);
+        let fill = self.method_call(
+            map_place.clone(),
+            "or_insert",
+            vec![given, default],
+            value_ty,
             span,
-            ty: unit_ty,
-            kind: HirExprKind::Block(HirBlock {
-                id: self.fresh(),
-                span,
-                stmts: vec![k_let, v_let, mutate_stmt],
-                tail: Some(Box::new(insert_call)),
-                ty: unit_ty,
-                is_comptime: false,
-            }),
-        })
+        );
+        stmts.push(self.unit_stmt(fill.kind, span));
+        let (binds, args) = self.bind_call_operands(args, span);
+        stmts.extend(binds);
+        let given = self.entry_path(span, &given_name, key_ty);
+        let key_stmt = self.entry_let_stmt(span, &key_name, key_ty, false, given);
+        let target = self.entry_path(span, &slot_name, value_ty);
+        let call = self.method_call(target.clone(), &name.name, args, answer_ty, span);
+        let opened = OpenEntry {
+            target,
+            frames: vec![EntryFrame {
+                key_stmt,
+                map_place,
+                key_name,
+                key_ty,
+                slot_name,
+                value_ty,
+                initial: None,
+                index_stmts: Vec::new(),
+            }],
+        };
+        let closed = self.close_entry(opened, Vec::new(), Some(call), span);
+        Some(self.prefixed(stmts, closed, span))
     }
 
     /// Desugars `m[k].method(args)`, or the same on any place below an
@@ -1490,13 +1559,7 @@ impl Lowerer<'_> {
         self.split_map_place(receiver)?;
         // The arguments are evaluated before the entry opens, so they read
         // the map as it stands.
-        let mut binds = Vec::new();
-        let mut lowered_args = Vec::with_capacity(args.len());
-        for arg in args {
-            let (bind, value) = self.bind_entry_operand(arg, span);
-            binds.extend(bind);
-            lowered_args.push(value);
-        }
+        let (binds, lowered_args) = self.bind_call_operands(args, span);
         let entry = self.open_entry(receiver, None, span)?;
         let target = entry.target.clone();
         let call = self.method_call(target, name.name.as_str(), lowered_args, outer_ty, span);
@@ -1517,6 +1580,19 @@ impl Lowerer<'_> {
         let name = format!("__gos_map_operand_{}", self.fresh().0);
         let bind = self.entry_let_stmt(span, &name, ty, false, lowered);
         (vec![bind], self.entry_path(span, &name, ty))
+    }
+
+    /// The arguments of a call on a map entry, each evaluated into a binding
+    /// before the entry opens.
+    fn bind_call_operands(&mut self, args: &[AstExpr], span: Span) -> (Vec<HirStmt>, Vec<HirExpr>) {
+        let mut binds = Vec::new();
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            let (bind, value) = self.bind_entry_operand(arg, span);
+            binds.extend(bind);
+            values.push(value);
+        }
+        (binds, values)
     }
 
     /// `value` reached through `projections` (outermost first), the field

@@ -594,7 +594,8 @@ impl super::FnBuilder<'_> {
     pub(crate) fn consumable_path<'a>(&self, expr: &'a HirExpr) -> Option<&'a str> {
         if let HirExprKind::Path { segments, .. } = &expr.kind
             && let [seg] = segments.as_slice()
-            && self.consumable.contains(seg.name.as_str())
+            && (self.consumable.contains(seg.name.as_str())
+                || self.replaced_local.as_deref() == Some(seg.name.as_str()))
             && let Some(home) = self.lookup_local(&seg.name)
             && !self.reference_alias_regs.contains(&home.reg)
             && !self.mut_ref_params.contains(&home.reg)
@@ -603,6 +604,45 @@ impl super::FnBuilder<'_> {
         } else {
             None
         }
+    }
+
+    /// The name of local `name` when `value`, the call whose answer replaces
+    /// it, reads it once, as an argument: nothing sees the old value after
+    /// that read, so the argument may take it. `None` when a pending `defer`
+    /// reads the local, which a panic inside the call would run, or when a
+    /// closure shares it.
+    pub(crate) fn replaced_by_call(&self, name: &str, value: &HirExpr) -> Option<String> {
+        fn is_argument(expr: &HirExpr, name: &str) -> bool {
+            match &expr.kind {
+                HirExprKind::Path { segments, .. } => {
+                    matches!(segments.as_slice(), [seg] if seg.name == name)
+                }
+                HirExprKind::Call { args, .. } => args.iter().any(|arg| is_argument(arg, name)),
+                _ => false,
+            }
+        }
+        let mentions = |expr: &HirExpr| {
+            let mut count = 0;
+            super::type_helpers::walk_hir_expr(expr, &mut |inner| {
+                if let HirExprKind::Path { segments, .. } = &inner.kind
+                    && matches!(segments.as_slice(), [seg] if seg.name == name)
+                {
+                    count += 1;
+                }
+            });
+            count
+        };
+        let home = self.lookup_local(name)?;
+        let taken = matches!(value.kind, HirExprKind::Call { .. })
+            && is_argument(value, name)
+            && mentions(value) == 1
+            && self.capture_cell_for_local(home).is_none()
+            && !self
+                .defer_stack
+                .iter()
+                .flatten()
+                .any(|deferred| mentions(deferred) > 0);
+        taken.then(|| name.to_string())
     }
 
     /// `true` when `expr`'s compiled value register is safe to move out
