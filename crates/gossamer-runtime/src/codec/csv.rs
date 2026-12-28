@@ -658,10 +658,11 @@ mod tests {
 
     #[test]
     fn the_skipping_scan_splits_as_the_bytewise_reading_does() {
+        const ROUNDS: usize = if cfg!(miri) { 10 } else { 200 };
         const ALPHABET: &[u8] = b"ab,,\"\n\r  xyz";
         let mut state = 0x2545_f491_4f6c_dd1du64;
         for length in 0..48 {
-            for _ in 0..200 {
+            for _ in 0..ROUNDS {
                 let text: String = (0..length)
                     .map(|_| {
                         state ^= state << 13;

@@ -4007,7 +4007,13 @@ impl TypeChecker<'_> {
             // its own terms.
             "parse" => {
                 let suggestion = self.string_parse_replacement(expected);
-                self.emit(TypeError::StringParseRetired { suggestion }, span);
+                self.emit(
+                    TypeError::StringParseRetired {
+                        suggestion,
+                        renames_in_place: generics.is_empty(),
+                    },
+                    span,
+                );
                 self.string_parse_ret("String::parse", generics, expected, span)
             }
             _ if is_string_method(method) => self.fresh(),

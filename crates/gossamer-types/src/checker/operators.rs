@@ -1186,7 +1186,13 @@ impl TypeChecker<'_> {
                 let resolved = self.infer.resolve(self.tcx, operand_ty);
                 match self.tcx.kind(resolved) {
                     Some(TyKind::Ref { inner, .. }) => *inner,
-                    Some(TyKind::Var(_) | TyKind::Error) | None => operand_ty,
+                    // A literal is a value whatever type inference settles
+                    // on for it, so it is reported before its type is known.
+                    Some(TyKind::Var(_) | TyKind::Error) | None
+                        if !matches!(operand.kind, gossamer_ast::ExprKind::Literal(_)) =>
+                    {
+                        operand_ty
+                    }
                     // A flag's cell reads as the value `parse` stored in it.
                     Some(_)
                         if matches!(operand.kind, gossamer_ast::ExprKind::Path(_))
@@ -1203,7 +1209,7 @@ impl TypeChecker<'_> {
                     {
                         operand_ty
                     }
-                    Some(_) => {
+                    _ => {
                         let mut printer = gossamer_ast::Printer::new();
                         printer.print_expr(operand);
                         // The `*` sits just before its operand; a parenthesised

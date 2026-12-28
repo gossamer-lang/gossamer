@@ -1,0 +1,12 @@
+---
+source: crates/gossamer-diagnostics/tests/snapshots.rs
+expression: rendered
+---
+--- plain ---
+error[GT0160]: A type name was written where a value is expected: a primitive such - here
+--- framed ---
+error[GT0160]: A type name was written where a value is expected: a primitive such
+  --> snap.gos:2:5
+     2 |     let x = 1
+       |     ^^^^^
+     error: here

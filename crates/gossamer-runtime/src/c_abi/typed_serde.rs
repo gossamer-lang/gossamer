@@ -1167,26 +1167,26 @@ const ROW_VALUE_BYTES: usize = 24;
 ///
 /// # Safety
 ///
-/// `plan` is the compiler's: whole pieces, followed in the same literal by
-/// [`Cursor::BLOCK`](super::json_escape::Cursor::BLOCK) bytes more. Each word of `values` holds what its piece's
-/// kind says, a pointer being null or live for the call.
+/// `plan` is the compiler's literal: whole pieces, then `row::PADDING` bytes
+/// that end it. Each word of `values` holds what its piece's kind says, a
+/// pointer being null or live for the call.
 #[inline]
 unsafe fn write_row(writer: &mut SerdeWriter, plan: &[u8], values: &[i64]) {
     use super::json_escape::Cursor;
     use gossamer_abi::row;
 
     let mut non_finite = None;
+    let pieces = &plan[..plan.len().saturating_sub(row::PADDING)];
     let mut cursor = Cursor::new(
         &mut writer.bytes,
-        plan.len() + values.len() * ROW_VALUE_BYTES,
+        pieces.len() + values.len() * ROW_VALUE_BYTES,
     );
     let mut value = values.as_ptr();
     let mut piece = plan.as_ptr();
-    let end = plan.as_ptr_range().end;
+    let end = pieces.as_ptr_range().end;
     while piece < end {
-        // SAFETY: the plan is whole pieces, a block past each piece's text is
-        // in the same literal, and a value piece has its word (this
-        // function's contract).
+        // SAFETY: the pieces are whole, `plan` holds a block past each one's
+        // text, and a value piece has its word (this function's contract).
         let (kind, word) = unsafe {
             let kind = piece.read();
             let length = usize::from(piece.add(1).read()) - 1;
@@ -1243,8 +1243,8 @@ unsafe fn write_row(writer: &mut SerdeWriter, plan: &[u8], values: &[i64]) {
     }
 }
 
-/// Runs [`write_row`] on the writer `w` names, for the plan of `len` bytes at
-/// `plan`.
+/// Runs [`write_row`] on the writer `w` names, for the plan at `plan`, whose
+/// pieces are `len` bytes.
 ///
 /// # Safety
 ///
@@ -1253,8 +1253,9 @@ unsafe fn write_row(writer: &mut SerdeWriter, plan: &[u8], values: &[i64]) {
 #[inline]
 unsafe fn row_of(w: i64, plan: *const c_char, len: i64, values: &[i64]) {
     ffi_entry!({
-        // SAFETY: `plan` and `len` name the plan (this function's contract).
-        let plan = unsafe { literal(plan, len) };
+        // SAFETY: the plan's literal is `len` bytes of pieces and its padding
+        // (this function's contract).
+        let plan = unsafe { literal(plan, len + gossamer_abi::row::PADDING as i64) };
         // SAFETY: `w` is a writer handle, and the plan and the values belong
         // together (this function's contract).
         unsafe { with_writer_state(w, |writer| write_row(writer, plan, values)) };
@@ -1655,22 +1656,21 @@ mod tests {
     }
 
     /// A plan of `pieces`, followed by the padding its literal carries.
-    fn plan_of(pieces: &[(u8, &str)]) -> (Vec<u8>, usize) {
+    fn plan_of(pieces: &[(u8, &str)]) -> Vec<u8> {
         let mut plan = Vec::new();
         for (kind, text) in pieces {
             plan.push(*kind);
             plan.push(u8::try_from(text.len() + 1).expect("a short text"));
             plan.extend_from_slice(text.as_bytes());
         }
-        let len = plan.len();
-        plan.resize(len + gossamer_abi::row::PADDING, b' ');
-        (plan, len)
+        plan.resize(plan.len() + gossamer_abi::row::PADDING, b' ');
+        plan
     }
 
     #[test]
     fn a_row_writes_each_kind_of_member_after_its_text() {
         use gossamer_abi::row;
-        let (plan, len) = plan_of(&[
+        let plan = plan_of(&[
             (row::I64, "{\"a\":"),
             (row::U64, ",\"b\":"),
             (row::BOOL, ",\"c\":"),
@@ -1683,7 +1683,7 @@ mod tests {
         let values = [i64::MIN, -1, 1, text.expose_provenance() as i64, 0];
         // SAFETY: the plan is whole pieces with its padding, and each word is
         // of its piece's kind: a live string, and a null list.
-        unsafe { write_row(&mut writer, &plan[..len], &values) };
+        unsafe { write_row(&mut writer, &plan, &values) };
         assert_eq!(
             String::from_utf8(writer.bytes).expect("text"),
             r#"[{"a":-9223372036854775808,"b":18446744073709551615,"c":true,"d":"q\"\n","e":[]}"#
@@ -1696,7 +1696,7 @@ mod tests {
     fn a_long_text_in_a_row_leaves_room_for_the_pieces_after_it() {
         use gossamer_abi::row;
         let long_key = "k".repeat(row::MAX_TEXT);
-        let (plan, len) = plan_of(&[
+        let plan = plan_of(&[
             (row::STR, ""),
             (row::I64, &long_key),
             (row::TEXT, &long_key),
@@ -1707,11 +1707,7 @@ mod tests {
             let mut writer = SerdeWriter::with_bytes(Vec::new());
             // SAFETY: as above: a live string and an integer.
             unsafe {
-                write_row(
-                    &mut writer,
-                    &plan[..len],
-                    &[text.expose_provenance() as i64, 7],
-                );
+                write_row(&mut writer, &plan, &[text.expose_provenance() as i64, 7]);
                 crate::c_abi::gos_rt_str_free(text);
             }
             let want = format!("\"{body}\"{long_key}7{long_key}");

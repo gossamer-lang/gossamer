@@ -163,7 +163,7 @@ pub const COLLECTIONS: StdModule = StdModule {
         StdItem {
             name: "Vec",
             kind: StdItemKind::Type,
-            doc: "Growable contiguous sequence. Vec literals use `[a, b]` and empty Vec literals use `[]`.",
+            doc: "Growable contiguous sequence. Vec literals use `#[a, b]` and empty Vec literals use `#[]`.",
         },
         StdItem {
             name: "Deque",

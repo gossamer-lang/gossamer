@@ -2450,6 +2450,15 @@ pub const REGISTRY: &[(&str, &str)] = &[
             copy, and freeze it with `Frozen::new`.",
     ),
     (
+        "GT0160",
+        "A type name was written where a value is expected: a primitive such\n\
+            as `i64`, a prelude or standard library type such as `Vec` or\n\
+            `time::Duration`, an enum, a trait, a `type` or `newtype` name, or a\n\
+            type parameter. A type is named in a type position (`let n: i64`)\n\
+            or as the head of a longer path (`i64::MAX`, `Shape::Circle(2.0)`).\n\
+            Write the value: a literal, a constructor, or a variant.",
+    ),
+    (
         "GX0001",
         "An operation received a value of an incompatible type. The\n\
                      diagnostic names the type that was required and the type\n\

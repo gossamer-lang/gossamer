@@ -1,0 +1,95 @@
+// A router table past the route-index threshold must dispatch
+// identically on every tier. Forty capture-first routes, eighty pad
+// routes and twenty shared-prefix routes push the table over the
+// threshold on both Gos tiers (interp builtin and compiled C-ABI);
+// a handler-less route registered with `router::add` after the
+// threshold must still be found by `router::lookup`, a capture
+// registered before a literal must win by first-match order, and
+// captures must reach handlers through `r.path_value`.
+//
+// Self-terminating: the client runs in main and exits explicitly,
+// so the fixture can be compared across tiers as a plain
+// stdout-parity run. Binds a fixed loopback port - serialized under
+// SERVER_PORT_LOCK by `http_router_large_table_parity_across_tiers`
+// in crates/gossamer-cli/tests/tier_parity.rs.
+
+use std::http
+use std::http::router
+use std::process
+use std::time
+
+fn lit(_r: http::Request) -> http::Response {
+    http::Response::text(200, "lit")
+}
+
+fn cap(r: http::Request) -> http::Response {
+    http::Response::text(200, "cap:" + r.path_value("id"))
+}
+
+fn await_ready(url: String) {
+    let mut tries = 0
+    while tries < 400 {
+        if let Ok(_) = http::get(url, Vec::from([])) {
+            return
+        }
+        time::sleep(25)
+        tries += 1
+    }
+}
+
+fn main() {
+    let mut r = router::Router::new()
+    let mut i = 0
+    while i < 40 {
+        r = r.get(f"/{{t{i}}}/x", lit)
+        i += 1
+    }
+    let mut i = 0
+    while i < 80 {
+        r = r.get(f"/pad{i}/x", lit)
+        i += 1
+    }
+    let mut i = 0
+    while i < 20 {
+        r = r.get(f"/api/v1/r{i}", lit)
+        i += 1
+    }
+    r = r.get("/users/{id}", cap)
+    r = r.get("/users/me", lit)
+    let _ = router::add(r, "GET", "/late/{id}")
+    match router::lookup(r, "GET", "/late/42") {
+        Some(idx) => println("lookup late=Some({})", idx)
+        None => println("lookup late=None")
+    }
+    match router::lookup(r, "GET", "/api/v1/r7") {
+        Some(idx) => println("lookup shared=Some({})", idx)
+        None => println("lookup shared=None")
+    }
+    match router::lookup(r, "GET", "/users/me") {
+        Some(idx) => println("lookup dup=Some({})", idx)
+        None => println("lookup dup=None")
+    }
+    match router::lookup(r, "GET", "/nope/deep") {
+        Some(idx) => println("lookup miss=Some({})", idx)
+        None => println("lookup miss=None")
+    }
+    spawn(|| {
+        if let Err(e) = http::serve("127.0.0.1:23901", r) {
+            eprintln("serve failed: {e}")
+        }
+    })
+    await_ready("http://127.0.0.1:23901/users/42")
+    match http::get("http://127.0.0.1:23901/users/42", Vec::from([])) {
+        Ok(resp) => println("serve cap status={} body={}", resp.status, resp.body)
+        Err(e) => println("serve cap error: {}", e)
+    }
+    match http::get("http://127.0.0.1:23901/users/me", Vec::from([])) {
+        Ok(resp) => println("serve dup status={} body={}", resp.status, resp.body)
+        Err(e) => println("serve dup error: {}", e)
+    }
+    match http::get("http://127.0.0.1:23901/nope/deep", Vec::from([])) {
+        Ok(resp) => println("serve miss status={}", resp.status)
+        Err(e) => println("serve miss error: {}", e)
+    }
+    process::exit(0)
+}

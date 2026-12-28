@@ -63,6 +63,10 @@ pub(crate) const DETACHED_GO: Declined = (
     "write `spawn(|| expr)`, which a `cohort { }` (or `main`) joins; the closure body runs in \
      the goroutine, so bind an argument that must be evaluated at the spawn site first",
 );
+pub(crate) const POWER_OPERATOR: Declined = (
+    "power operators (`**`)",
+    "write `base.pow(exponent)`; `a * *b` with a space multiplies by what a `&mut` holds",
+);
 pub(crate) const COMPREHENSIONS: Declined = (
     "comprehensions",
     "chain the iterator: `xs.iter().filter(..).map(..).collect()`",

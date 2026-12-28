@@ -218,7 +218,19 @@ impl Parser<'_> {
                     }
                     self.report_leading_operator(op);
                 }
-                self.bump();
+                let first = self.bump();
+                // `a ** b` reads as a power in most languages; here it would
+                // parse as `a * (*b)`, so the adjacent pair is named instead.
+                if op == BinaryOp::Mul
+                    && self.at_punct(Punct::Star)
+                    && self.peek().span.start == first.span.end
+                {
+                    let second = self.bump();
+                    self.report_declined(
+                        crate::declined::POWER_OPERATOR,
+                        first.span.join(second.span),
+                    );
+                }
                 if is_non_associative_compare(op)
                     && self.peek_matches_compare_after_parse(op, precedence)
                 {

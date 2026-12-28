@@ -948,8 +948,15 @@ mod tests {
 
     #[test]
     fn a_byte_is_escaped_alike_wherever_it_stands_in_a_word() {
-        for byte in 0..=u8::MAX {
-            for len in 1..=49 {
+        // Miri checks the memory each copy touches, which a plain, an escaped,
+        // and a wide byte cover, in text of up to two blocks and one byte.
+        let (bytes, longest) = if cfg!(miri) {
+            (vec![b'b', b'"', 0xe2], 33)
+        } else {
+            ((0..=u8::MAX).collect(), 49)
+        };
+        for byte in bytes {
+            for len in 1..=longest {
                 for at in 0..len {
                     let mut text = vec![b'a'; len];
                     text[at] = byte;

@@ -786,7 +786,13 @@ impl TypeChecker<'_> {
             // The free form is the same operation as the method, so it takes
             // the same one parse surface.
             let suggestion = self.string_parse_replacement(expected);
-            self.emit(TypeError::StringParseRetired { suggestion }, callee.span);
+            self.emit(
+                TypeError::StringParseRetired {
+                    suggestion,
+                    renames_in_place: false,
+                },
+                callee.span,
+            );
             let generics = path
                 .segments
                 .last()
@@ -2237,6 +2243,30 @@ impl TypeChecker<'_> {
         let callee_kind = self.tcx.kind_of(resolved_callee).clone();
         let qualified_path_callee =
             matches!(&callee.kind, ExprKind::Path(p) if p.segments.len() >= 2);
+        let resolution = self.resolutions.get(callee.id);
+        // A type builds through its literal, a variant, or `Type::new(..)`.
+        if let ExprKind::Path(path) = &callee.kind
+            && self.path_names_only_a_type(callee.id, path)
+        {
+            self.emit(
+                TypeError::NotCallable {
+                    ty: super::patterns::written_path(path),
+                },
+                callee.span,
+            );
+            return;
+        }
+        // A struct or enum value held in a binding, or computed by the callee
+        // expression, is data: a constructor is a path to the type.
+        let value_callee = match &callee.kind {
+            ExprKind::Path(_) => matches!(resolution, Some(Resolution::Local(_))),
+            _ => true,
+        };
+        if value_callee && matches!(callee_kind, TyKind::Adt { .. }) {
+            let ty = self.render_public_ty(resolved_callee);
+            self.emit(TypeError::NotCallable { ty }, callee.span);
+            return;
+        }
         if matches!(callee_kind, TyKind::Var(_)) {
             self.deferred_structural.push(DeferredStructural {
                 ty: resolved_callee,

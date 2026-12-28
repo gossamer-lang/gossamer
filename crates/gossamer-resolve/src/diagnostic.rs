@@ -61,11 +61,47 @@ const BUILTIN_TYPE_NAMES: &[&str] = &[
     "isize", "usize", "f32", "f64",
 ];
 
+/// Edit distance within which another name counts as a misspelling of
+/// `name`. Two edits on a name of three characters or fewer reach names that
+/// share one letter with it.
+pub(crate) fn spelling_budget(name: &str) -> usize {
+    if name.chars().count() <= 3 { 1 } else { 2 }
+}
+
+/// Attaches `path` as the corrected spelling of the path at `location`.
+///
+/// `use_decl` says what the location covers (see
+/// [`ResolveDiagnostic::use_decl`]): replacing a declaration that carries
+/// more than its path would drop the rest of it, so there the path is named
+/// and the edit is left to the writer.
+fn with_path_correction(
+    out: gossamer_diagnostics::Diagnostic,
+    location: gossamer_diagnostics::Location,
+    use_decl: Option<bool>,
+    path: &str,
+) -> gossamer_diagnostics::Diagnostic {
+    let message = format!("did you mean `{path}`?");
+    match use_decl {
+        None => out.with_suggestion(gossamer_diagnostics::Suggestion::replacement(
+            location,
+            message,
+            path.to_string(),
+        )),
+        Some(true) => out.with_suggestion(gossamer_diagnostics::Suggestion::replacement(
+            location,
+            message,
+            format!("use {path}"),
+        )),
+        Some(false) => out.with_help(message),
+    }
+}
+
 fn unknown_module_help(
     out: gossamer_diagnostics::Diagnostic,
     location: gossamer_diagnostics::Location,
     path: &str,
     candidate: Option<&str>,
+    use_decl: Option<bool>,
 ) -> gossamer_diagnostics::Diagnostic {
     if BUILTIN_TYPE_NAMES.contains(&path) {
         return out.with_help(format!(
@@ -77,11 +113,7 @@ fn unknown_module_help(
     // reader needs.
     if is_relative_path(path) {
         return match candidate {
-            Some(known) => out.with_suggestion(gossamer_diagnostics::Suggestion::replacement(
-                location,
-                format!("did you mean `{known}`?"),
-                known.to_string(),
-            )),
+            Some(known) => with_path_correction(out, location, use_decl, known),
             None => out.with_help(
                 "a `crate::` / `super::` / `self::` path names a module of this package \
                  or an item one declares; a file is a module, so add the file that \
@@ -91,11 +123,7 @@ fn unknown_module_help(
         };
     }
     match closest_module_path(path) {
-        Some(known) => out.with_suggestion(gossamer_diagnostics::Suggestion::replacement(
-            location,
-            format!("did you mean `std::{known}`?"),
-            format!("std::{known}"),
-        )),
+        Some(known) => with_path_correction(out, location, use_decl, &format!("std::{known}")),
         None => out.with_help(
             "a standard library path is spelled in full, as in \
              `use std::encoding::json`; `gos doc std` lists the modules"
@@ -117,6 +145,11 @@ pub struct ResolveDiagnostic {
     /// scope stack, so the candidate is captured at the point of failure;
     /// nothing downstream can reconstruct that scope.
     pub in_scope_candidate: Option<String>,
+    /// Set when `span` covers a whole `use` declaration instead of a path:
+    /// `true` for the plain `use PATH` form, `false` for one that carries
+    /// more (an alias, a brace list, a group, a `cfg`, a glob). A corrected
+    /// path replaces a plain declaration whole and is only named otherwise.
+    pub use_decl: Option<bool>,
 }
 
 impl ResolveDiagnostic {
@@ -127,6 +160,7 @@ impl ResolveDiagnostic {
             error,
             span,
             in_scope_candidate: None,
+            use_decl: None,
         }
     }
 
@@ -134,6 +168,14 @@ impl ResolveDiagnostic {
     #[must_use]
     pub fn with_candidate(mut self, candidate: Option<String>) -> Self {
         self.in_scope_candidate = candidate;
+        self
+    }
+
+    /// Records that the span is a whole `use` declaration, and whether it is
+    /// the plain `use PATH` form.
+    #[must_use]
+    pub const fn with_use_decl(mut self, use_decl: Option<bool>) -> Self {
+        self.use_decl = use_decl;
         self
     }
 }
@@ -596,6 +638,12 @@ impl ResolveDiagnostic {
             if let Some(help) = declined {
                 return out.with_help(help);
             }
+            if name == "std" {
+                return out.with_help(
+                    "a standard library item is named through its module: write \
+                     `use std::<module>` with the file's imports, then `<module>::<item>`",
+                );
+            }
             if let Some(renamed) = crate::stdlib_exports::renamed_std_function(name) {
                 return out.with_suggestion(Suggestion::replacement(
                     location,
@@ -634,17 +682,38 @@ impl ResolveDiagnostic {
             }
             // The scope-derived candidate is checked first: it is the only
             // one that can name a local, a parameter, or a closure binding.
+            let budget = spelling_budget(name);
             if let Some(suggestion) = self
                 .in_scope_candidate
                 .as_deref()
-                .or_else(|| suggest(name, in_scope.iter().copied(), 2))
-                .or_else(|| suggest(name, crate::scope::prelude_suggestion_names(), 2))
+                .or_else(|| suggest(name, in_scope.iter().copied(), budget))
+                .or_else(|| suggest(name, crate::scope::prelude_suggestion_names(), budget))
             {
-                out = out.with_suggestion(Suggestion::replacement(
-                    location,
-                    format!("did you mean `{suggestion}`?"),
-                    suggestion.to_string(),
-                ));
+                let message = format!("did you mean `{suggestion}`?");
+                let written = (self.span.end - self.span.start) as usize;
+                out = if written == name.len() {
+                    out.with_suggestion(Suggestion::replacement(
+                        location,
+                        message,
+                        suggestion.to_string(),
+                    ))
+                } else if !name.contains("::") && written > name.len() {
+                    // A path that fails on its head is reported over the
+                    // whole path; the candidate stands for the head alone,
+                    // which is where the path starts.
+                    let head = Span::new(
+                        self.span.file,
+                        self.span.start,
+                        self.span.start + name.len() as u32,
+                    );
+                    out.with_suggestion(Suggestion::replacement(
+                        Location::new(head.file, head),
+                        message,
+                        suggestion.to_string(),
+                    ))
+                } else {
+                    out.with_help(message)
+                };
             }
         } else {
             out = self.with_error_specific_help(out);
@@ -792,9 +861,13 @@ impl ResolveDiagnostic {
                 plural,
                 optional,
             } => missing_argument_help(out, missing, *plural, optional),
-            ResolveError::UnknownModulePath { path } => {
-                unknown_module_help(out, location, path, self.in_scope_candidate.as_deref())
-            }
+            ResolveError::UnknownModulePath { path } => unknown_module_help(
+                out,
+                location,
+                path,
+                self.in_scope_candidate.as_deref(),
+                self.use_decl,
+            ),
             ResolveError::DuplicateItem { name } => out.with_help(format!(
                 "rename or remove one `{name}` declaration in this module"
             )),
@@ -808,11 +881,12 @@ impl ResolveDiagnostic {
             ResolveError::UnknownStdItem { name, module } => {
                 let exports = crate::stdlib_exports::stdlib_module_item_names(module);
                 match suggest(name, exports.iter().copied(), 2) {
-                    Some(known) => out.with_suggestion(Suggestion::replacement(
+                    Some(known) => with_path_correction(
+                        out,
                         location,
-                        format!("did you mean `std::{module}::{known}`?"),
-                        format!("std::{module}::{known}"),
-                    )),
+                        self.use_decl,
+                        &format!("std::{module}::{known}"),
+                    ),
                     None => out.with_help(format!(
                         "`gos doc std::{module}` lists what this module exports"
                     )),

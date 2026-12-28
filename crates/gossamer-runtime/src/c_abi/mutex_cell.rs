@@ -447,7 +447,8 @@ pub(crate) unsafe fn guards_no_cleanup(payload: *mut u8) -> bool {
         vec_elem_kind::PRIMITIVE | vec_elem_kind::STRING => true,
         vec_elem_kind::VEC if held.len > 0 && !held.ptr.is_null() => {
             // SAFETY: a non-empty vector-element box holds a vector handle first.
-            let inner = unsafe { held.ptr.cast::<*const super::vec::GosVec>().read() };
+            let inner = unsafe { held.ptr.cast::<usize>().read() };
+            let inner = std::ptr::with_exposed_provenance::<super::vec::GosVec>(inner);
             // SAFETY: the box keeps the vector alive.
             !inner.is_null()
                 && matches!(
@@ -489,7 +490,8 @@ unsafe fn boxed_map(boxed: *mut super::vec::GosVec) -> Option<*const super::map:
         return None;
     }
     // SAFETY: a non-empty map-element vector holds a map handle in its first word.
-    let map = unsafe { vec.ptr.cast::<*const super::map::GosMap>().read() };
+    let map = unsafe { vec.ptr.cast::<usize>().read() };
+    let map = std::ptr::with_exposed_provenance::<super::map::GosMap>(map);
     (!map.is_null()).then_some(map)
 }
 

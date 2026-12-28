@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.94.7 - Safer checks and faster routing
+
+- `http::router` splits each request path once, and a table of more than 64 routes finds its candidates in a tree of path segments instead of checking every route. Dispatch is faster on the VM and in native builds, and a route deep in a large table answers about as fast as the first one.
+- `a ** b` is GP0061, which names `a.pow(b)`. It used to check clean and multiply (`2 ** 10` printed 20).
+- `*` on a literal (`*5`) is GT0154, as it already was on any other value that is not a `&mut`.
+- Calling a type name (`str(5)`, `Vec(5)`, `time::Duration(5)`) or a value that is data (`point(3)`, `opt(3)`) is GT0022 from `gos check`. These used to check clean and stop the program when run.
+- A type name where a value is expected (`let f = i64`, `let v = Vec`, or the bare name of an enum, a trait, an alias, a type parameter or a standard library type) is the new GT0160.
+- Fixed: `gos check --fix` could rewrite a path it did not know into a similar name that means something else (`std::process::exit(1)` became `str(1)`) and report success. A correction now replaces only the misspelled part of a path, and a name of three characters or fewer is matched within one edit.
+- Fixed: the correction offered for a misspelled `use` path replaced the whole line, `use` included.
+- A `std::` path used without its import is answered with the `use` line to add.
+- Fixed: the rewrite offered for a retired `parse` call left code that does not check (`to_i64()()`, `to_i64()::<i64>()`). `gos check --fix` now rewrites `s.parse()` to the `to_<type>` method, and the forms that need more than a rename (`s.parse::<i64>()`, `strings::parse(s)`) carry the replacement as help.
+- Fixed: `gos doc` showed `[a, b]` as the `Vec` literal. It is `#[a, b]`.
+- `gos test --format` rejects any value but `human` and `junit`. Other values (`json`) used to be accepted and ignored.
+
 ## 0.94.6 - Waiting requests that cost less
 
 - HTTP servers with many waiting requests answer more of them with less CPU. Between handlers, the runtime now does its own work on the worker thread's stack instead of the waiting goroutine's.

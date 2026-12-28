@@ -6909,3 +6909,124 @@ fn a_drop_type_is_told_apart_from_a_same_named_type_of_another_module() {
         refused.fatal
     );
 }
+
+#[test]
+fn a_dereferenced_literal_is_reported_before_its_type_is_inferred() {
+    let checked = run("fn main() {\n    let z = *10\n    println(z)\n}\n");
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.error, TypeError::DerefOfValue { .. })),
+        "{:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn a_prelude_type_name_or_a_data_value_is_not_a_callee() {
+    for source in [
+        "fn main() { println(str(5)) }\n",
+        "fn main() { let v = Vec(5)\n println(1) }\n",
+        "fn main() { let v = Option(5)\n println(1) }\n",
+        "enum E { A, B }\nfn main() { let v = E(5)\n println(1) }\n",
+        "trait T { fn a(&self) -> i64 }\nfn main() { let v = T(5)\n println(1) }\n",
+        "type Id = i64\nfn main() { let v = Id(5)\n println(1) }\n",
+        "newtype Id = i64\nfn main() { let v = Id(5)\n println(1) }\n",
+        "fn same<T>(x: T) -> T { T(x) }\nfn main() { println(same(1)) }\n",
+        "use std::time\nfn main() { let v = time::Duration(5)\n println(1) }\n",
+        "struct P { x: i64 }\nfn main() { let p = P { x: 1 }\n println(p(3)) }\n",
+        "fn main() { let o = Some(1)\n println(o(3)) }\n",
+        "fn main() { let n = \"42\".to_i64()()\n println(1) }\n",
+    ] {
+        let checked = run(source);
+        assert!(
+            checked
+                .diagnostics
+                .iter()
+                .any(|d| matches!(d.error, TypeError::NotCallable { .. })),
+            "{source}: {:?}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
+fn constructors_and_function_values_stay_callable() {
+    let checked = run("struct Pair(i64, i64)\n\
+         struct Op { apply: Fn(i64) -> i64 }\n\
+         fn twice(x: i64) -> i64 { x * 2 }\n\
+         fn main() {\n    let p = Pair(1, 2)\n    let f = twice\n    \
+         let op = Op { apply: |x| x + 1 }\n    \
+         println(p.0 + f(3) + (op.apply)(4))\n}\n");
+    assert!(
+        !checked
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.error, TypeError::NotCallable { .. })),
+        "{:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn the_string_parse_rewrite_is_offered_only_where_renaming_the_method_is_the_whole_edit() {
+    let replacements = |source: &str| -> Vec<String> {
+        run(source)
+            .diagnostics
+            .iter()
+            .filter(|d| matches!(d.error, TypeError::StringParseRetired { .. }))
+            .flat_map(|d| d.to_diagnostic().suggestions)
+            .map(|suggestion| suggestion.replacement)
+            .collect()
+    };
+    assert_eq!(
+        replacements("fn main() {\n    let n: i64 = \"42\".parse().unwrap()\n    println(n)\n}\n"),
+        ["to_i64"]
+    );
+    assert!(
+        replacements(
+            "fn main() {\n    let n = \"42\".parse::<i64>().unwrap()\n    println(n)\n}\n"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_bare_type_name_is_not_a_value() {
+    for source in [
+        "fn main() {\n    let f = i64\n    println(1)\n}\n",
+        "fn main() {\n    let f = Vec\n    println(1)\n}\n",
+        "enum E { A, B }\nfn main() {\n    let f = E\n    println(1)\n}\n",
+        "trait T { fn a(&self) -> i64 }\nfn main() {\n    let f = T\n    println(1)\n}\n",
+        "type Id = i64\nfn main() {\n    let f = Id\n    println(1)\n}\n",
+        "newtype Id = i64\nfn main() {\n    let f = Id\n    println(1)\n}\n",
+        "fn same<T>(x: T) -> T {\n    let f = T\n    x\n}\nfn main() { println(same(1)) }\n",
+        "use std::time::Duration\nfn main() {\n    let f = Duration\n    println(1)\n}\n",
+        "use std::time\nfn main() {\n    let f = time::Duration\n    println(1)\n}\n",
+    ] {
+        let checked = run(source);
+        assert!(
+            checked
+                .diagnostics
+                .iter()
+                .any(|d| matches!(d.error, TypeError::TypeAsValue { .. })),
+            "{source}: {:?}",
+            checked.diagnostics
+        );
+    }
+    let valid = run("struct Unit\nenum E { A, B }\ntype F = E\n\
+         fn size<const N: usize>(xs: [i64; N]) -> usize { N }\n\
+         fn main() {\n    let u = Unit\n    let g = F::A\n    \
+         let e = E::A\n    let m = i64::MAX\n    let v: Vec<i64> = #[]\n    \
+         println(f\"{m} {v.len()}\")\n    let _ = u\n    let _ = e\n    \
+         let _ = g\n    let _ = size([1, 2])\n}\n");
+    assert!(
+        !valid
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.error, TypeError::TypeAsValue { .. })),
+        "{:?}",
+        valid.diagnostics
+    );
+}
