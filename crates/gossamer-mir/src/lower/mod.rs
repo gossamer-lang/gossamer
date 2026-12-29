@@ -843,9 +843,6 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
     let user_fn_names: std::collections::HashSet<String> =
         bodies.iter().map(|body| body.name.clone()).collect();
     let callee_params = crate::opt::CalleeParams::compute(bodies, tcx);
-    // Which callees borrow a `json::Value` they are handed, so the carrier a
-    // combinator reads the handle out of can be reclaimed after the call.
-    let json_borrowing_fns = collect_json_borrowing_fns(bodies, tcx);
     let carrier_abi = flat_carriers::CarrierAbi::collect(bodies, tcx.flat_carrier_calls());
     // Each body runs the passes below in this order. A pass that interns a type
     // or registers a meta in `tcx` runs over the bodies in order, so what it
@@ -904,6 +901,16 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
     for body in rest.iter_mut() {
         record_channel_elem_kind(body, tcx);
     }
+    // Which callees borrow a `json::Value` they are handed, so the carrier a
+    // combinator reads the handle out of can be reclaimed after the call, and
+    // a caller frees the handle it passed. Read here, once every body answers
+    // a lent handle as a copy.
+    let json_borrowing_fns = {
+        let (done, rest) = bodies.split_at(start);
+        let all: Vec<&Body> = done.iter().chain(rest.iter()).collect();
+        collect_json_borrowing_fns(&all, tcx)
+    };
+    let rest = &mut bodies[start..];
     for_each_body(rest, tcx, |body, tcx| {
         shadow_rebound_counted_parameters(body, tcx);
         clear_region_on_call_results(body);
@@ -1026,6 +1033,7 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
             crate::opt::elide_redundant_rc_pairs(body, tcx);
             crate::opt::elide_borrowed_holder_rc(body, tcx, &callees);
             crate::opt::elide_lent_parameter_fields(body, tcx);
+            crate::opt::elide_lent_shares(body, tcx, &callees);
             // A copy whose source is never read again keeps one share instead
             // of two; it leaves alone any value whose release runs a cleanup.
             crate::opt::elide_dead_source_copies(body, tcx);

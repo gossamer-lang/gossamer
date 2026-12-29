@@ -2745,6 +2745,15 @@ impl Vm {
                                             data.iter().map(|n| *n as f64).collect(),
                                         ));
                                     }
+                                    // A flat store with no slot for this value
+                                    // becomes a generic array, so the value is kept.
+                                    (store, value)
+                                        if !crate::value::flat_store_takes(store, value) =>
+                                    {
+                                        if let Some(items) = crate::value::boxed_elements(store) {
+                                            *recv = Value::Array(Arc::new(items));
+                                        }
+                                    }
                                     _ => {}
                                 }
                                 match recv {
@@ -5959,6 +5968,15 @@ pub(super) fn vec_extend_value(recv: &mut Value, items: Value) -> RuntimeResult<
 pub(super) fn vec_push_value(recv: &mut Value, new_value: Value) {
     if let Some(promoted) = promote_scalar_push(recv, &new_value) {
         *recv = promoted;
+        return;
+    }
+    // A flat store with no slot for this value becomes a generic array, so
+    // the value is kept.
+    if !crate::value::flat_store_takes(recv, &new_value)
+        && let Some(mut items) = crate::value::boxed_elements(recv)
+    {
+        items.push(new_value);
+        *recv = Value::Array(Arc::new(items));
         return;
     }
     match recv {

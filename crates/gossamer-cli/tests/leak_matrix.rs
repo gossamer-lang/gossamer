@@ -1873,6 +1873,115 @@ fn main() {
 "#,
     ),
     (
+        // Rows built from elements a closure only reads, and a context lent
+        // to a view: the callee counts what it keeps and nothing else.
+        "rows_and_contexts_built_from_lent_parameters",
+        r#"
+struct Item { name: String, tags: Vec<String>, n: i64 }
+struct Row { name: String, tags: Vec<String>, total: i64 }
+struct Site { name: String, n: i64 }
+struct Ctx { site: Frozen<Site>, params: Vec<(String, String)>, state: Option<String> }
+struct Handler { site: Frozen<Site> }
+
+impl Handler {
+    fn answer(&self, view: Fn(i64, Ctx) -> Result<i64, String>, r: i64, params: Vec<(String, String)>, st: Option<String>) -> i64 {
+        match view(r, Ctx { site: self.site, params, state: st }) {
+            Ok(v) => v
+            Err(e) => -e.len()
+        }
+    }
+}
+
+fn make(n: i64) -> Item { Item { name: f"item-{n}", tags: #[f"a{n}", f"b{n}"], n } }
+
+fn rows(items: Vec<Item>, m: i64) -> Vec<Row> {
+    items.iter().map(|it| Row { name: it.name, tags: it.tags, total: it.n * m }).collect()
+}
+
+fn first(r: i64, ctx: Ctx) -> Result<i64, String> {
+    if r % 7 == 0 { return Err(f"refused at {ctx.site.name}") }
+    Ok(r + ctx.site.n + ctx.params.len() + ctx.state.unwrap_or("").len())
+}
+
+fn kept(r: i64, mut ctx: Ctx) -> Result<i64, String> {
+    ctx.params.push(("k", f"{r}"))
+    Ok(ctx.params.len() + r)
+}
+
+fn main() {
+    let base = #[make(1), make(2), make(3)]
+    let h = Handler { site: Frozen::new(Site { name: "site", n: 5 }) }
+    let mut total = 0
+    for round in 0..20000 {
+        let made = rows(base, round)
+        total += made[round % 3].total + made[0].tags.len()
+        total += h.answer(first, round, #[("a", f"{round}")], Some(f"st{round}"))
+        total += h.answer(kept, round, #[("b", f"{round}")], None)
+    }
+    println(total)
+}
+"#,
+    ),
+    (
+        // A `json::Value` handed to a function that answers one, and a
+        // document rebuilt level by level: the caller frees the value it
+        // passed, and each rebuilt level goes with its request.
+        "json_values_passed_to_functions_that_answer_one",
+        r#"
+use std::encoding::json
+
+fn reordered(v: json::Value, k: i64) -> json::Value {
+    if let Some(items) = json::as_array(v) {
+        let n = items.len()
+        if n == 0 { return v }
+        let turn = k % n
+        return json::Value::Array((0..n).map(|at| reordered(items[n - 1 - (at + n - turn) % n], k)).collect())
+    }
+    if let Some(members) = json::entries(v) {
+        return json::Value::object(members.map(|(key, value)| (key, reordered(value, k))))
+    }
+    v
+}
+
+fn same(v: json::Value, k: i64) -> json::Value {
+    if k < 0 { return json::Value::Null }
+    v
+}
+
+fn once(text: String, k: i64) -> i64 {
+    let Ok(doc) = json::parse(text) else { return 0 }
+    let kept = same(doc, k)
+    match json::encode(reordered(kept, k)) {
+        Ok(out) => out.len() + json::len(doc).unwrap_or(0)
+        Err(_) => 0
+    }
+}
+
+struct Refused { status: i64, message: String }
+
+// The document passes through a result whose error is a struct.
+fn checked(text: String, k: i64) -> Result<i64, Refused> {
+    let doc = json::parse(text).map_err(|e| Refused { status: 400, message: f"body: {e}" })?
+    let out = json::encode(reordered(doc, k)).map_err(|e| Refused { status: 500, message: f"{e}" })?
+    Ok(out.len())
+}
+
+fn main() {
+    let item = "{\"uid\":482913077,\"lines\":[1,2,3],\"note\":\"a note of some length to hold\",\"deep\":{\"a\":[1.5,[2,3]],\"b\":null}}"
+    let text = f"{{\"orders\":[{item},{item},{item},{item},{item},{item},{item},{item}]}}"
+    let mut total = 0
+    for round in 0..60000 {
+        total += once(text, round)
+        match checked(if round % 100 == 0 { "{bad" } else { text }, round) {
+            Ok(n) => total += n
+            Err(e) => total += e.status + e.message.len()
+        }
+    }
+    println(total)
+}
+"#,
+    ),
+    (
         // A block whose value keeps a `Frozen` box of channels and is never
         // read: the box lives outside any region, so the block is not one.
         "frozen_field_in_an_unread_block_value",

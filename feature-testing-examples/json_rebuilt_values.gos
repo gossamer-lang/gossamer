@@ -1,0 +1,81 @@
+// A `json::Value` rebuilt level by level (every array reversed and turned,
+// every object rebuilt from its entries) reads, compares, and renders as the
+// value it spells, a function that answers its `json::Value` argument leaves
+// the caller's value usable, and `-0` is the integer zero.
+use std::encoding::json
+
+fn reordered(v: json::Value, k: i64) -> json::Value {
+    if let Some(items) = json::as_array(v) {
+        let n = items.len()
+        if n == 0 { return v }
+        let turn = k % n
+        return json::Value::Array((0..n).map(|at| reordered(items[n - 1 - (at + n - turn) % n], k)).collect())
+    }
+    if let Some(members) = json::entries(v) {
+        return json::Value::object(members.map(|(key, value)| (key, reordered(value, k))))
+    }
+    v
+}
+
+fn same(v: json::Value, flag: bool) -> json::Value {
+    if flag { return json::Value::Null }
+    v
+}
+
+struct Refused {
+    status: i64
+    message: String
+}
+
+// The document passes through a result whose error is a struct.
+fn checked(text: String, k: i64) -> Result<String, Refused> {
+    let doc = json::parse(text).map_err(|e| Refused { status: 400, message: f"body: {e}" })?
+    let out = json::encode(reordered(doc, k)).map_err(|e| Refused { status: 500, message: f"{e}" })?
+    Ok(out)
+}
+
+fn describe(v: json::Value) -> String {
+    let keys = json::keys(v).map(|ks| ks.join(",")).unwrap_or("-")
+    let len = json::len(v).unwrap_or(-1)
+    f"{json::encode(v).unwrap_or("?")} keys={keys} len={len} null={json::is_null(v)}"
+}
+
+fn main() {
+    let text = "{\"version\":4,\"tags\":[\"a\",\"b\",\"c\",\"d\"],\"orders\":[{\"uid\":482913077,\"lines\":[1,2,3],\"note\":\"x<y & \\u00e9\"},{\"uid\":731004512,\"lines\":[],\"deep\":{\"a\":[1.5,[2,-0,3]],\"b\":null}}]}"
+    let doc = json::parse(text).unwrap()
+    for k in #[0, 1, 2, 7] {
+        println(json::encode(reordered(doc, k)).unwrap_or("?"))
+    }
+    let built = reordered(doc, 1)
+    println(describe(built))
+    println(describe(json::get(built, "orders").unwrap()))
+    println(describe(json::at(json::get(built, "tags").unwrap(), 0).unwrap()))
+    println(f"{json::pointer(built, "/orders/0/deep/a/1"):?} {json::get(built, "missing").is_none()} {json::at(built, 0).is_none()}")
+    println(f"{built == reordered(doc, 1)} {built == doc} {reordered(reordered(doc, 0), 0) == doc}")
+    println(json::encode_pretty(json::get(built, "tags").unwrap()).unwrap_or("?"))
+    let mut changed = built
+    json::set(&mut changed, "version", json::Value::Int(5))
+    println(f"{json::get(changed, "version"):?} {json::get(built, "version"):?}")
+    let pairs = json::Value::object(#[("b", json::Value::Int(1)), ("a", built), ("b", json::Value::Bool(true))])
+    println(f"{json::keys(pairs):?} {json::get(pairs, "b"):?} {json::len(pairs):?}")
+    let kept = same(doc, false)
+    let gone = same(doc, true)
+    println(f"{kept == doc} {json::is_null(gone)} {json::len(doc):?}")
+    for zero in #["-0", "[-0, 0, -1]", "[-0.0, 1.5]", "{\"n\":-0}"] {
+        let v = json::parse(zero).unwrap()
+        println(f"{json::encode(v).unwrap_or("?")} {json::as_i64(v):?} {json::encode(reordered(v, 1)).unwrap_or("?")}")
+    }
+    for body in #["[1,[2,3],{\"a\":[4,5]}]", "[1,"] {
+        match checked(body, 1) {
+            Ok(out) => println(out)
+            Err(e) => println(f"{e.status} {e.message.len() > 6}")
+        }
+    }
+    let mut total = 0
+    for round in 0..300 {
+        total += checked(text, round).map(|out| out.len()).unwrap_or(0)
+        total += json::encode(reordered(doc, round)).unwrap_or("").len()
+        total += json::len(same(doc, round % 2 == 0)).unwrap_or(0)
+    }
+    println(total)
+}

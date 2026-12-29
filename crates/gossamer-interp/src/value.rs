@@ -153,6 +153,47 @@ pub fn filled_vec<T>(count: usize, mut fill: impl FnMut() -> T) -> RuntimeResult
     Ok(storage)
 }
 
+/// Whether the flat store `store` holds a pushed or inserted `value` in its
+/// own element type. A generic array, and anything that is no sequence,
+/// takes every value.
+pub(crate) fn flat_store_takes(store: &Value, value: &Value) -> bool {
+    match store {
+        Value::IntArray(_) => matches!(
+            value,
+            Value::Int(_) | Value::Float(_) | Value::Wide(_) | Value::WideInline(..)
+        ),
+        Value::ByteArray(_) | Value::InlineByteArray(_) | Value::ByteVec(_) => {
+            matches!(value, Value::Int(_))
+        }
+        Value::FloatVec(_) => matches!(value, Value::Float(_) | Value::Int(_)),
+        Value::CharVec(_) => matches!(value, Value::Char(_)),
+        Value::BoolVec(_) => matches!(value, Value::Bool(_)),
+        _ => true,
+    }
+}
+
+/// The elements of the flat store `store` as values, with room for one more:
+/// the generic array a sequence becomes when it is given a value its flat
+/// store has no slot for, as a `Vec<json::Value>` that started with numbers
+/// is. `None` for anything that is not a flat store.
+pub(crate) fn boxed_elements(store: &Value) -> Option<Vec<Value>> {
+    fn boxed<T>(items: impl ExactSizeIterator<Item = T>, value: impl Fn(T) -> Value) -> Vec<Value> {
+        let mut out = Vec::with_capacity(items.len() + 1);
+        out.extend(items.map(value));
+        out
+    }
+    match store {
+        Value::IntArray(data) => Some(boxed(data.iter(), |n| Value::Int(*n))),
+        Value::ByteArray(data) => Some(boxed(data.iter(), |b| Value::Int(i64::from(*b)))),
+        Value::InlineByteArray(data) => Some(boxed(data.iter(), |b| Value::Int(i64::from(*b)))),
+        Value::ByteVec(data) => Some(boxed(data.iter(), |b| Value::Int(i64::from(*b)))),
+        Value::FloatVec(data) => Some(boxed(data.iter(), |f| Value::Float(*f))),
+        Value::CharVec(data) => Some(boxed(data.iter(), |c| Value::Char(*c))),
+        Value::BoolVec(data) => Some(boxed(data.iter(), |b| Value::Bool(*b))),
+        _ => None,
+    }
+}
+
 /// Copy of `items` that keeps its capacity. A mutating builtin answers the receiver's storage
 /// rebuilt, and that rebuilt storage is the vector whose `capacity()` the program observes.
 #[must_use]

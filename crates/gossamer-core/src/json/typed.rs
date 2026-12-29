@@ -1621,10 +1621,6 @@ fn table_ranges(encoded: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
 fn number_value(text: &str) -> Option<Value> {
     let is_float = text.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'));
     if !is_float {
-        // `-0` keeps its sign, which only a float can.
-        if text == "-0" {
-            return Some(Value::Number(-0.0));
-        }
         if let Ok(n) = text.parse::<i64>() {
             return Some(Value::Int(n));
         }
@@ -2115,7 +2111,7 @@ mod tests {
             read("18446744073709551615"),
             format!("0 {} {}", u64::MAX, u64::MAX as f64)
         );
-        assert_eq!(read("-0"), "0 0 -0");
+        assert_eq!(read("-0"), "0 0 0");
         assert_eq!(read("1e30"), "0 0 1000000000000000000000000000000");
     }
 

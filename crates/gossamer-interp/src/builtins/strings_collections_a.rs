@@ -844,6 +844,15 @@ fn builtin_str_find(args: &[Value]) -> RuntimeResult<Value> {
 
 fn builtin_push(args: &[Value]) -> RuntimeResult<Value> {
     let extra = args.get(1);
+    // A flat store with no slot for this value becomes a generic array, so
+    // the value is kept.
+    if let (Some(store), Some(value)) = (args.first(), extra)
+        && !crate::value::flat_store_takes(store, value)
+        && let Some(mut items) = crate::value::boxed_elements(store)
+    {
+        items.push(value.clone());
+        return Ok(Value::Array(Arc::new(items)));
+    }
     match args.first() {
         Some(Value::Array(parts)) => {
             // First scalar push into an empty generic array switches it to

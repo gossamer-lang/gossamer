@@ -1,0 +1,140 @@
+// A function that only reads a parameter's fields takes no count of its own
+// on them: the caller holds them for the whole call. What the function keeps
+// (a row it answers, a value it stores) has a count of its own, a context it
+// lends to a view has none, and a callback that replaces the caller's
+// variable in the middle of the call changes nothing the callee reads.
+struct Item {
+    name: String
+    tags: Vec<String>
+    n: i64
+}
+
+struct Row {
+    name: String
+    tags: Vec<String>
+    total: i64
+}
+
+fn label(n: i64) -> String { f"item-{n}-{n * 7}" }
+
+fn make(n: i64) -> Item { Item { name: label(n), tags: #[label(n + 1), label(n + 2)], n } }
+
+fn pick(it: Item, all: &mut Vec<Item>) -> String {
+    all.clear()
+    all.push(make(99))
+    it.name
+}
+
+fn row(it: Item, all: &mut Vec<Item>) -> Row {
+    all.clear()
+    all.push(make(97))
+    Row { name: it.name, tags: it.tags, total: it.n * 2 }
+}
+
+fn rows(items: Vec<Item>, m: i64) -> Vec<Row> {
+    items.iter().map(|it| Row { name: it.name, tags: it.tags, total: it.n * m }).collect()
+}
+
+fn either(it: Item, flag: bool) -> Row {
+    if flag {
+        return Row { name: it.name, tags: #[], total: 1 }
+    }
+    let t = it.tags
+    Row { name: f"{it.name}!", tags: t, total: t.len() }
+}
+
+// The callback runs before the parameter's fields are read.
+fn after(it: Item, f: Fn() -> i64) -> Row {
+    let n = f()
+    Row { name: it.name, tags: it.tags, total: n + it.n }
+}
+
+struct Site {
+    name: String
+    n: i64
+}
+
+struct Ctx {
+    site: Frozen<Site>
+    params: Vec<(String, String)>
+    state: Option<String>
+}
+
+struct Handler {
+    site: Frozen<Site>
+    item: Item
+
+    fn answer(&self, view: Fn(i64, Ctx) -> Result<i64, String>, r: i64, params: Vec<(String, String)>, st: Option<String>) -> i64 {
+        match view(r, Ctx { site: self.site, params, state: st }) {
+            Ok(v) => v
+            Err(e) => -e.len()
+        }
+    }
+
+    fn after(&self, f: Fn() -> i64) -> Row {
+        let n = f()
+        Row { name: self.item.name, tags: self.item.tags, total: n + self.item.n }
+    }
+}
+
+fn first(r: i64, ctx: Ctx) -> Result<i64, String> {
+    if r < 0 { return Err(f"negative at {ctx.site.name}") }
+    Ok(r + ctx.site.n + ctx.params.len() + ctx.state.unwrap_or("").len())
+}
+
+// A view that keeps what it was lent.
+fn kept(r: i64, mut ctx: Ctx) -> Result<i64, String> {
+    ctx.params.push(("k", f"{r}"))
+    Ok(ctx.params.len() + r)
+}
+
+fn handler(n: i64) -> Handler { Handler { site: Frozen::new(Site { name: f"site-{n}", n }), item: make(n) } }
+
+fn main() {
+    let mut xs = #[make(1), make(2), make(3)]
+    let held = xs[1]
+    println(f"{pick(held, &mut xs)} {xs.len()} {xs[0].name}")
+    let mut zs = #[make(6), make(7)]
+    let last = zs[1]
+    let r = row(last, &mut zs)
+    println(f"{r.name} {r.tags} {r.total} {zs[0].name}")
+    let base = #[make(10), make(11), make(12)]
+    let mut out = rows(base, 3)
+    out[0].tags.push("extra")
+    out[1].name = "renamed"
+    println(f"{out[0].tags} {out[1].name} {out[2].total}")
+    println(f"{base[0].tags} {base[1].name}")
+    let frozen = Frozen::new(base)
+    let again = rows(frozen.get(), 5)
+    println(f"{again[2].name} {again[2].tags} {again[2].total}")
+    let one = either(base[0], true)
+    let two = either(base[1], false)
+    println(f"{one.name} {one.tags} {two.name} {two.tags} {two.total}")
+    let mut cur = make(1)
+    let a = after(cur, || {
+        cur = make(2)
+        3
+    })
+    println(f"{a.name} {a.tags} {a.total} | {cur.name}")
+    let mut h = handler(20)
+    let c = h.after(|| {
+        h = handler(21)
+        5
+    })
+    println(f"{c.name} {c.tags} {c.total} | {h.item.name}")
+    let params = #[("a", "1"), ("b", "2")]
+    println(f"{h.answer(first, 4, params, Some("state"))} {h.answer(first, -1, #[], None)} {h.answer(kept, 2, params, None)} {params.len()}")
+    let mut total = 0
+    for round in 0..500 {
+        let made = rows(base, round)
+        total += made[round % 3].total + made[0].tags.len()
+        total += h.answer(first, round, #[("a", f"{round}")], Some(f"st{round}"))
+        total += h.answer(kept, round, params, None)
+        let q = h.after(|| {
+            h = handler(round)
+            round
+        })
+        total += q.total + q.name.len()
+    }
+    println(f"{total} {params.len()}")
+}

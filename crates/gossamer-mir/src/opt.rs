@@ -33,4 +33,5 @@ include!("opt/move_forward.rs");
 include!("opt/move_out.rs");
 include!("opt/own_fields.rs");
 include!("opt/cow_unshare.rs");
+include!("opt/lent_shares.rs");
 include!("opt/tests.rs");

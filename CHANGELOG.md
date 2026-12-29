@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.94.9 - Dynamic JSON that frees its values, and fewer counts on reads
+
+- Fixed: in native builds and the JIT, a `json::Value` was never freed when it was passed to a function that answers a `json::Value` (`fn pick(v: json::Value) -> json::Value`), or read with `?` from a result whose error is a struct (`json::parse(text).map_err(|e| Refused { reason: f"{e}" })?`). A program that handled documents either way kept growing.
+- `json::Value::Array(items)` and `json::Value::object(pairs)` keep the values they are given instead of copying each one, so rebuilding a nested document level by level costs its size once and not once per level.
+- Fixed: with the JIT off (`GOS_JIT=0`), a `Vec<json::Value>` that began with a number dropped the later values that were not numbers, such as a nested array or a string.
+- `-0` in JSON is the integer 0 on every tier, for `json::parse` and `json::decode`. It used to read as the float `-0.0`, so `[-0]` was written back as `[-0.0]`.
+- A function or closure that only reads the fields of a struct argument no longer counts those fields on entry and gives the counts back on return, in native builds and the JIT. A closure that builds a row from each element (`items.iter().map(|it| Row { name: it.name, tags: it.tags })`) counts only what the row keeps.
+- A struct built only to be handed to a call (`view(r, Ctx { site: self.site, params })`) no longer counts the values it is built from.
+
 ## 0.94.8 - Loops, copies, and map entries that keep every write
 
 - `for row in &mut grid { row.push(0) }` changes each element in place, whatever type it holds: lists, maps, sets, strings, options, structs, and tuples. A pattern binds the parts (`for (a, b) in &mut pairs { *b += *a }`). Such writes used to be lost, land in a copy taken earlier, or differ between `gos run` and native builds.
