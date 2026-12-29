@@ -225,6 +225,55 @@ pub(super) fn ty_reaches_json_value(tcx: &gossamer_types::TyCtxt, ty: gossamer_t
     walk(tcx, ty, &mut Vec::new())
 }
 
+/// Whether `stmt` is a release of `carrier` that gives back a counted blob
+/// payload and leaves any other payload, a `json::Value` handle among them,
+/// as it is.
+fn releases_blob_payload_only(stmt: &Statement, carrier: Local) -> bool {
+    matches!(&stmt.kind, StatementKind::Assign {
+        rvalue: Rvalue::CallIntrinsic { name, args },
+        ..
+    } if name.starts_with("gos_rt_option_slot_release")
+        && matches!(args.as_slice(), [Operand::Copy(p)]
+            if p.projection.is_empty() && p.local == carrier))
+}
+
+/// Whether nothing reads `carrier` after statement `si` of block `bi`, on any
+/// path, before it is written again, counting a release that leaves a handle
+/// alone as no read: such a release hands the handle to nobody, so the read
+/// before it took the handle for good.
+fn handle_read_is_last(body: &Body, bi: usize, si: usize, carrier: Local) -> bool {
+    let kept = |stmts: &[Statement]| -> Vec<Statement> {
+        stmts
+            .iter()
+            .filter(|stmt| !releases_blob_payload_only(stmt, carrier))
+            .cloned()
+            .collect()
+    };
+    let block = &body.blocks[bi];
+    let mut work = match scan_for_local(
+        &kept(&block.stmts[si + 1..]),
+        Some(&block.terminator),
+        carrier,
+    ) {
+        LocalScan::Mentioned => return false,
+        LocalScan::Redefined => return true,
+        LocalScan::Clear => successors_of(&block.terminator),
+    };
+    let mut seen = vec![false; body.blocks.len()];
+    while let Some(b) = work.pop() {
+        if b >= body.blocks.len() || std::mem::replace(&mut seen[b], true) {
+            continue;
+        }
+        let block = &body.blocks[b];
+        match scan_for_local(&kept(&block.stmts), Some(&block.terminator), carrier) {
+            LocalScan::Mentioned => return false,
+            LocalScan::Redefined => {}
+            LocalScan::Clear => work.extend(successors_of(&block.terminator)),
+        }
+    }
+    true
+}
+
 /// Frees provably single-owner `json::Value` handle locals.
 ///
 /// `gos_rt_json_parse` / `gos_rt_json_get` mint one heap handle per
@@ -417,6 +466,10 @@ pub(crate) fn insert_json_frees(
         Some(Operand::Copy(p)) if p.projection.is_empty() => Some(p.local.0),
         _ => None,
     };
+    // Reads that take a handle out of a carrier the frame keeps only to give
+    // back its other arm: `(block, statement, carrier, handle)`. The carrier
+    // is emptied right after such a read, so its own release finds nothing.
+    let mut taken: Vec<(usize, usize, u32, usize)> = Vec::new();
     let borrowed = {
         let mut borrowed = vec![false; n_locals];
         for (bi, block) in body.blocks.iter().enumerate() {
@@ -432,7 +485,21 @@ pub(crate) fn insert_json_frees(
                     && !resets(block.stmts.get(si + 1), carrier)
                     && !stmt_is_last_use(body, bi, si, Local(carrier))
                 {
-                    borrowed[place.local.0 as usize] = true;
+                    let handle = place.local.0 as usize;
+                    // A `Result<json::Value, E>` whose `E` is a struct is
+                    // released at every exit for that struct's sake. Such a
+                    // release never reaches a handle, so a handle read out
+                    // before it, with no other read after, is the frame's.
+                    let takes_handle = *name == "gos_rt_result_payload"
+                        && (carrier as usize) < n_locals
+                        && is_carrier[carrier as usize]
+                        && matches!(tcx.kind_of(body.locals[handle].ty), TyKind::JsonValue)
+                        && handle_read_is_last(body, bi, si, Local(carrier));
+                    if takes_handle {
+                        taken.push((bi, si, carrier, handle));
+                    } else {
+                        borrowed[handle] = true;
+                    }
                 }
             }
             if let Terminator::Call {
@@ -674,13 +741,17 @@ pub(crate) fn insert_json_frees(
                 Rvalue::Aggregate { operands, .. } => {
                     let fields =
                         aggregate_rc_field_paths(tcx, body.locals[place.local.0 as usize].ty);
+                    // The return value takes its operands as they are: its
+                    // fields are the caller's from here on.
+                    let acquires = place.local.0 != 0;
                     for (index, a) in operands.iter().enumerate() {
                         // The aggregate's field acquisition clones this handle
                         // into its destination slot. Its source remains owned
                         // by the frame and must be released too.
-                        let cloned = fields.iter().any(|(path, kind)| {
-                            *kind == FieldRcKind::Json && path.as_slice() == [index as u32]
-                        });
+                        let cloned = acquires
+                            && fields.iter().any(|(path, kind)| {
+                                *kind == FieldRcKind::Json && path.as_slice() == [index as u32]
+                            });
                         check_op(a, cloned, false, &is_carrier, &mut candidate);
                     }
                 }
@@ -853,6 +924,29 @@ pub(crate) fn insert_json_frees(
                 end_gaps[bi].push(free_stmt(l, span, &mut next_local));
             }
         }
+    }
+    for &(bi, si, carrier, handle) in &taken {
+        // A carrier that turned out to hold another holder's handle keeps it.
+        if borrowed[handle] {
+            continue;
+        }
+        pre_gaps[bi].push((
+            si + 1,
+            Statement {
+                kind: StatementKind::Assign {
+                    place: Place::local(Local(carrier)),
+                    rvalue: Rvalue::CallIntrinsic {
+                        name: "gos_rt_result_new",
+                        args: vec![
+                            Operand::Const(ConstValue::Int(1)),
+                            Operand::Const(ConstValue::Int(0)),
+                        ],
+                    },
+                },
+                span: body.blocks[bi].span,
+                inlined: None,
+            },
+        ));
     }
     for bi in (0..nb).rev() {
         pre_gaps[bi].sort_by_key(|(si, _)| std::cmp::Reverse(*si));

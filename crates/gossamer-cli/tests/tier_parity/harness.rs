@@ -2930,6 +2930,9 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/find_nested_row_owned.gos"),
     spec("feature-testing-examples/map_for_whole_pair.gos"),
     spec("feature-testing-examples/body_listed_iterator.gos"),
+    spec("feature-testing-examples/lent_parameter_shares.gos"),
+    spec("feature-testing-examples/json_rebuilt_values.gos"),
+    spec("feature-testing-examples/json_results_with_struct_errors.gos"),
     Spec {
         allow_nonzero: true,
         stderr_contains: Some(STRUCTURALLY_MUTATED),

@@ -1341,11 +1341,6 @@ impl<'a> Parser<'a> {
     fn number_value(&self, text: &str) -> Result<Value, Error> {
         let is_float = text.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'));
         if !is_float {
-            // `-0` keeps its sign, which only a float can, as serde_json and
-            // the compiled tiers read it.
-            if text == "-0" {
-                return Ok(Value::Number(-0.0));
-            }
             if let Ok(n) = text.parse::<i64>() {
                 return Ok(Value::Int(n));
             }

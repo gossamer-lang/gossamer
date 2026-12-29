@@ -1098,14 +1098,19 @@ impl JsonBorrowingFns {
 /// The callers of `option::and_then` / `result::map` and their siblings pass
 /// the payload to one of these bodies, which is what lets the carrier holding
 /// it be reclaimed after the call.
+///
+/// Read after `copy_returned_lent_tables` has run on every body: a body that
+/// answers a parameter then answers a handle of its own through
+/// `gos_rt_json_clone`, which borrows, and its caller keeps and frees the
+/// handle it passed.
 pub(crate) fn collect_json_borrowing_fns(
-    bodies: &[Body],
+    bodies: &[&Body],
     tcx: &gossamer_types::TyCtxt,
 ) -> JsonBorrowingFns {
     let mut out = JsonBorrowingFns::default();
     // The definitions each candidate hands a parameter to.
     let mut candidates: Vec<(&Body, Vec<gossamer_resolve::DefId>)> = Vec::new();
-    for body in bodies {
+    for &body in bodies {
         let Some(handed_to) = json_params_handed_to(body, tcx) else {
             continue;
         };
@@ -1115,7 +1120,7 @@ pub(crate) fn collect_json_borrowing_fns(
     }
     // Instances of one generic function share a definition, which borrows only
     // when each of them does.
-    for body in bodies {
+    for &body in bodies {
         if let Some(def) = body.def
             && takes_json_param(body, tcx)
             && !out.names.contains(&body.name)

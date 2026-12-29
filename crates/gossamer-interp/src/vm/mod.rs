@@ -2816,6 +2816,37 @@ mod tests {
     }
 
     #[test]
+    fn a_push_a_flat_store_has_no_slot_for_keeps_the_value() {
+        // A `Vec<json::Value>` holds numbers, strings, and nested values
+        // alike; one that started with a number is a flat store.
+        let mut floats = Value::FloatVec(Arc::new(vec![1.5]));
+        let nested = Value::Array(Arc::new(vec![Value::Int(2)]));
+        run::vec_push_value(&mut floats, nested.clone());
+        run::vec_push_value(&mut floats, Value::Int(4));
+        let Value::Array(items) = &floats else {
+            panic!("a generic array holds what a float store cannot");
+        };
+        assert!(
+            matches!(items.as_slice(), [Value::Float(first), Value::Array(_), Value::Int(4)] if *first == 1.5)
+        );
+
+        let mut ints = Value::IntArray(Arc::new(vec![1, 2]));
+        run::vec_push_value(&mut ints, Value::String("x".into()));
+        let Value::Array(items) = &ints else {
+            panic!("a generic array holds what an integer store cannot");
+        };
+        assert!(matches!(
+            items.as_slice(),
+            [Value::Int(1), Value::Int(2), Value::String(_)]
+        ));
+
+        // A value the store does have a slot for stays in it.
+        let mut same = Value::IntArray(Arc::new(vec![1]));
+        run::vec_push_value(&mut same, Value::Int(2));
+        assert!(matches!(&same, Value::IntArray(data) if data.as_slice() == [1, 2]));
+    }
+
+    #[test]
     fn vec_push_promotes_inline_byte_storage_without_dropping_values() {
         let mut receiver =
             Value::InlineByteArray(Arc::new(smallvec::SmallVec::<[u8; 1024]>::default()));

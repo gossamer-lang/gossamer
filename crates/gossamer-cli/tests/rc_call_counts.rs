@@ -232,11 +232,13 @@ fn aggregate_walk_rc_calls_are_pinned() {
                     clone: 0,
                 },
             ),
+            // The caller holds `s` for the whole call, so the loops over its
+            // fields walk them without a count of their own.
             (
                 "walk",
                 RcCounts {
-                    retain: 1,
-                    release: 1,
+                    retain: 0,
+                    release: 0,
                     clone: 0,
                 },
             ),

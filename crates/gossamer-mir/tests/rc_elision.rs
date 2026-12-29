@@ -458,3 +458,119 @@ fn a_vec_read_after_it_is_handed_on_is_still_copied() {
     let f = body(&bodies, "f");
     assert_eq!(count_calls(f, "gos_rt_vec_own_field"), 0);
 }
+
+const ROWS: &str = "struct Item {\n name: String\n tags: Vec<String>\n n: i64\n}\n\
+struct Row {\n name: String\n tags: Vec<String>\n total: i64\n}\n";
+
+#[test]
+fn a_row_built_from_a_parameter_counts_only_what_the_row_keeps() {
+    let source = format!(
+        "{ROWS}fn row(it: Item, m: i64) -> Row {{\n Row {{ name: it.name, tags: it.tags, total: it.n * m }}\n}}\n"
+    );
+    let (bodies, _) = lower(&source);
+    let row = body(&bodies, "row");
+    assert_eq!(
+        count_calls(row, "gos_rt_str_retain_typed"),
+        1,
+        "the row's share of the name"
+    );
+    assert_eq!(count_calls(row, "gos_rt_str_free_typed"), 0);
+    assert_eq!(count_calls(row, "gos_rt_vec_free"), 0);
+}
+
+#[test]
+fn a_parameter_handed_whole_to_a_writing_callee_keeps_its_share() {
+    let source = "struct Label {\n text: String\n hits: i64\n}\n\
+fn extend(label: &mut Label) {\n label.text = label.text + \"+\"\n label.hits += 1\n}\n\
+fn twice(mut label: Label) -> String {\n extend(&mut label)\n extend(&mut label)\n label.text\n}\n\
+fn through_copy(label: Label) -> String {\n let mut own = label\n extend(&mut own)\n own.text\n}\n";
+    let (bodies, _) = lower(source);
+    for name in ["twice", "through_copy"] {
+        assert!(
+            count_calls(body(&bodies, name), "gos_rt_str_retain_typed") >= 1,
+            "{name} writes its own copy of the text, so it holds a share of it"
+        );
+    }
+}
+
+#[test]
+fn an_aggregate_lent_to_a_function_value_takes_no_share_of_its_fields() {
+    let source = "struct Site {\n name: String\n n: i64\n}\n\
+struct Ctx {\n site: Frozen<Site>\n params: Vec<(String, String)>\n state: Option<String>\n}\n\
+struct Handler {\n site: Frozen<Site>\n}\n\
+impl Handler {\n fn answer(&self, view: Fn(i64, Ctx) -> Result<i64, String>, r: i64, params: Vec<(String, String)>, st: Option<String>) -> i64 {\n  \
+match view(r, Ctx { site: self.site, params, state: st }) {\n   Ok(v) => v\n   Err(_) => -1\n  }\n }\n}\n";
+    let (bodies, _) = lower(source);
+    let answer = body(&bodies, "Handler::answer");
+    for helper in [
+        "gos_rt_rc_retain",
+        "gos_rt_rc_release",
+        "gos_rt_vec_retain",
+        "gos_rt_vec_free",
+        "gos_rt_result_payload_retain",
+    ] {
+        assert_eq!(count_calls(answer, helper), 0, "{helper}");
+    }
+}
+
+#[test]
+fn a_parameter_field_kept_past_the_call_still_takes_its_share() {
+    let source =
+        format!("{ROWS}fn keep(it: Item, into: &mut Vec<String>) {{\n into.push(it.name)\n}}\n");
+    let (bodies, _) = lower(&source);
+    assert_eq!(
+        count_calls(body(&bodies, "keep"), "gos_rt_str_retain_typed"),
+        1,
+        "the vector's share of the name"
+    );
+}
+
+#[test]
+fn a_caller_frees_the_json_value_it_passes_to_a_function_that_answers_it() {
+    let source = "use std::encoding::json\n\
+fn same(v: json::Value, k: i64) -> json::Value {\n if k < 0 { return json::Value::Null }\n v\n}\n\
+fn once(text: String, k: i64) -> i64 {\n let doc = json::parse(text).unwrap()\n let out = same(doc, k)\n \
+if json::is_null(out) { 1 } else { 0 }\n}\n";
+    let (bodies, _) = lower(source);
+    // `same` answers a handle of its own, so the caller holds two.
+    assert_eq!(count_calls(body(&bodies, "same"), "gos_rt_json_clone"), 1);
+    let once = body(&bodies, "once");
+    let returns = once
+        .blocks
+        .iter()
+        .filter(|block| matches!(block.terminator, Terminator::Return))
+        .count();
+    assert!(
+        count_calls(once, "gos_rt_json_free") >= 2 * returns,
+        "the document and the answer are each freed at every return"
+    );
+}
+
+#[test]
+fn a_json_value_read_through_a_result_with_a_struct_error_is_freed() {
+    let source = "use std::encoding::json\n\
+struct Refused {\n status: i64\n message: String\n}\n\
+fn checked(text: String) -> Result<i64, Refused> {\n \
+let doc = json::parse(text).map_err(|e| Refused { status: 400, message: f\"body: {e}\" })?\n \
+Ok(json::len(doc).unwrap_or(0))\n}\n";
+    let (bodies, _) = lower(source);
+    assert!(
+        count_calls(body(&bodies, "checked"), "gos_rt_json_free") >= 1,
+        "the document is the function's to free"
+    );
+}
+
+#[test]
+fn a_json_value_answered_inside_a_result_is_not_freed_by_the_function() {
+    let source = "use std::encoding::json\n\
+struct Refused {\n status: i64\n message: String\n}\n\
+fn wrap(text: String) -> Result<json::Value, Refused> {\n \
+let doc = json::parse(text).map_err(|e| Refused { status: 400, message: f\"body: {e}\" })?\n \
+Ok(doc)\n}\n";
+    let (bodies, _) = lower(source);
+    assert_eq!(
+        count_calls(body(&bodies, "wrap"), "gos_rt_json_free"),
+        0,
+        "the document leaves in the answer, which is the caller's to free"
+    );
+}

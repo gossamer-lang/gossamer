@@ -408,7 +408,7 @@ impl<const RECORD: bool> Walk<'_, RECORD> {
 
     /// Reads the number at the cursor, recording its value as the checking
     /// walk does: an integer that fits an `i64` as `Int`, one that fits a
-    /// `u64` as `Uint`, and any other number, `-0` included, as `Float`.
+    /// `u64` as `Uint`, and any other number as `Float`.
     fn number(&mut self) -> Option<()> {
         let start = self.at;
         let (kind, word) = self.read_number()?;
@@ -452,10 +452,11 @@ impl<const RECORD: bool> Walk<'_, RECORD> {
             // of zero.
             (true, Some(magnitude)) if digits.count <= 18 => {
                 let magnitude = magnitude as i64;
-                match (negative, magnitude) {
-                    (true, 0) => (TapeKind::Float, (-0.0f64).to_bits()),
-                    (true, n) => (TapeKind::Int, (-n) as u64),
-                    (false, n) => (TapeKind::Int, n as u64),
+                // A whole number is an integer whatever its sign: `-0` is 0.
+                if negative {
+                    (TapeKind::Int, (-magnitude) as u64)
+                } else {
+                    (TapeKind::Int, magnitude as u64)
                 }
             }
             (false, Some(mantissa)) => {

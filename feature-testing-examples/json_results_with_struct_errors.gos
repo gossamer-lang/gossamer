@@ -1,0 +1,69 @@
+// A `json::Value` that travels through results whose error is a struct: one
+// built from text and answered in `Ok`, one read with `?` and stored in a
+// document, and one read from a body with `map_err`. Each is freed once, by
+// whoever holds it last, and none while its result is still in use.
+use std::encoding::json
+
+struct HttpError {
+    status: i64
+    message: String
+}
+
+impl HttpError {
+    fn bad_request(message: String) -> HttpError { HttpError { status: 400, message } }
+}
+
+struct Post {
+    id: i64
+    title: String = ""
+}
+
+fn from_text(kinds: Vec<(String, String)>, name: String, text: String) -> Result<json::Value, HttpError> {
+    let kind = kinds.iter().find(|(k, _)| k == name).map(|(_, kind)| kind).unwrap_or("")
+    Ok(match kind {
+        "integer" => json::Value::Int(text.to_i64().ok_or_else(|| HttpError::bad_request(f"{name}: expected an integer, found \"{text}\""))?)
+        _ => json::Value::String(text)
+    })
+}
+
+fn decode(params: Vec<(String, String)>, kinds: Vec<(String, String)>, body: String) -> Result<Post, HttpError> {
+    let mut doc = json::Value::object(#[])
+    for (name, text) in params {
+        if json::get(doc, name).is_none() {
+            json::set(&mut doc, name, from_text(kinds, name, text)?)
+        }
+    }
+    if body.trim() != "" {
+        let parsed = json::parse(body).map_err(|e| HttpError::bad_request(f"body: {e}"))?
+        let Some(members) = json::entries(parsed) else {
+            return Err(HttpError::bad_request("body: expected a JSON object"))
+        }
+        for (name, value) in members {
+            if json::get(doc, name).is_none() {
+                json::set(&mut doc, name, value)
+            }
+        }
+    }
+    json::from_value::<Post>(doc).map_err(|e| HttpError::bad_request(f"{e}"))
+}
+
+fn show(r: Result<Post, HttpError>) -> String {
+    match r {
+        Ok(p) => f"ok {p.id} {p.title}"
+        Err(e) => f"err {e.status} {e.message}"
+    }
+}
+
+fn main() {
+    let kinds = #[("id", "integer"), ("title", "string")]
+    println(show(decode(#[("id", "7"), ("title", "a")], kinds, "")))
+    println(show(decode(#[("id", "x")], kinds, "")))
+    println(show(decode(#[("id", "7")], kinds, "{\"title\":\"from body\",\"id\":9}")))
+    println(show(decode(#[], kinds, "[1]")))
+    println(show(decode(#[], kinds, "{bad")))
+    let mut total = 0
+    for round in 0..500 {
+        total += show(decode(#[("id", f"{round}"), ("title", "t")], kinds, "{\"extra\":1}")).len()
+    }
+    println(total)
+}
