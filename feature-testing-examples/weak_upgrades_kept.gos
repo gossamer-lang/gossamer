@@ -1,0 +1,30 @@
+// Options holding an upgraded value: copied, stored, returned, and replaced.
+
+struct Node { name: String, kids: Vec<String> }
+struct Keep { o: Option<Node> }
+fn up(w: Weak<Node>) -> Option<Node> { w.upgrade() }
+fn mk() -> Option<Node> { let n = Node { name: "kept".to_uppercase(), kids: #["k".to_uppercase()] }
+    let w = n.downgrade()
+    let o = w.upgrade()
+    o }
+fn main() {
+    let n = Node { name: "ab".to_uppercase(), kids: #["x".to_uppercase()] }
+    let w = n.downgrade()
+    let mut last: Option<Node> = None
+    for i in 0..3 { let o = w.upgrade()
+        last = o
+        if let Some(k) = o { println(f"{i} {k.name}") } }
+    println(f"{last:?}")
+    let k = Keep { o: w.upgrade() }
+    println(f"{k.o:?}")
+    let all = #[w.upgrade(), last, w.upgrade()]
+    println(all.len())
+    if let Some(x) = all[1] { println(x.kids[0]) }
+    let c = w.upgrade()
+    let f = || match c { Some(z) => z.name, None => "none" }
+    println(f())
+    if let Some(q) = up(w) { println(q.name) }
+    println(f"{mk():?}")
+    last = Some(Node { name: "new".to_uppercase(), kids: #[] })
+    println(last.unwrap().name)
+}

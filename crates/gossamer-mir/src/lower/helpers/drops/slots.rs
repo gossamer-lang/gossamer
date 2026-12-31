@@ -381,14 +381,15 @@ pub(super) fn collect_field_rc(
                     TyKind::String => Some(SLOT_KIND_STRING),
                     TyKind::Vec(_) | TyKind::Slice(_) => Some(SLOT_KIND_VEC),
                     TyKind::HashMap { .. } => Some(SLOT_KIND_MAP),
+                    TyKind::JsonValue => Some(SLOT_KIND_JSON),
                     TyKind::Adt { .. } if handle_container(tcx, t).is_some() => {
                         handle_container(tcx, t).map(handle_slot_kind)
                     }
                     TyKind::Adt { .. } if tcx.is_rc_managed(t) => Some(SLOT_KIND_RC_NODE),
-                    // A carrier boxes a struct, tuple, or nested carrier
-                    // payload into a copy blob whatever its width, a
+                    // A carrier boxes a struct, tuple, array, or nested
+                    // carrier payload into a copy blob whatever its width, a
                     // one-field struct included.
-                    TyKind::Tuple(_) => Some(SLOT_KIND_RC_NODE),
+                    TyKind::Tuple(_) | TyKind::Array { .. } => Some(SLOT_KIND_RC_NODE),
                     TyKind::Adt { def, .. }
                         if def.local == u32::MAX || def.local == u32::MAX - 1 =>
                     {
@@ -617,6 +618,7 @@ pub fn map_value_owner_marker(
         TyKind::String => return Some("gos_rt_map_set_str_values"),
         // A table carries no reference count, so each entry owns a copy.
         TyKind::HashMap { .. } => return Some("gos_rt_map_set_map_values"),
+        TyKind::JsonValue => return Some("gos_rt_map_set_json_values"),
         _ => {}
     }
     if let Some(container) = handle_container(tcx, value) {
@@ -670,6 +672,8 @@ pub(crate) fn insert_vec_elem_metas(
                 | "gos_rt_vec_with_capacity_typed"
                 | "gos_rt_vec_repeat_primitive"
                 | "gos_rt_vec_from_arr"
+                | "gos_rt_vec_borrow_arr"
+                | "gos_rt_vec_borrow_arr_into"
                 | "gos_rt_nested_arr_to_vec"
                 | "gos_rt_map_values_carrier"
                 | "gos_rt_map_values_carrier_u64"
@@ -737,17 +741,21 @@ pub(crate) fn insert_vec_elem_metas(
         RcElems,
         VecElems,
         WeakElems,
+        StrElems,
+        MapElems,
+        JsonElems,
         /// The marker naming how the map owns its values.
         MapValues(&'static str),
         MapFloatKeys,
         MapOrdered {
             unsigned: bool,
         },
-        /// The key type writes its own `cmp`, which the tree calls: the
-        /// comparator's symbol, and whether it takes its keys by address.
+        /// The key type, or a type inside it, has a hand-written `cmp`, which the
+        /// tree calls: the comparator's symbol or the key's description, and
+        /// which of the two it is ([`gossamer_abi::cmp_form`]).
         MapOrderedBy {
-            comparator: String,
-            by_address: bool,
+            order: String,
+            form: i64,
             unsigned: bool,
         },
     }
@@ -797,6 +805,9 @@ pub(crate) fn insert_vec_elem_metas(
             key = *inner;
         }
         let name = match tcx.kind_of(key) {
+            // A generic type's function is an instance, which the key's
+            // description reaches.
+            TyKind::Adt { substs, .. } if !substs.is_empty() => return None,
             TyKind::Adt { def, .. } | TyKind::Nominal { def, .. } => tcx.def_name(*def)?,
             _ => return None,
         };
@@ -842,8 +853,13 @@ pub(crate) fn insert_vec_elem_metas(
         );
         match user_comparator(key) {
             Some((comparator, by_address)) => Some(VecMeta::MapOrderedBy {
-                comparator,
-                by_address,
+                order: comparator,
+                form: cmp_form(by_address),
+                unsigned,
+            }),
+            None if let Some(description) = tcx.key_order(key) => Some(VecMeta::MapOrderedBy {
+                order: description.to_string(),
+                form: gossamer_abi::cmp_form::DESCRIBED,
                 unsigned,
             }),
             None => Some(VecMeta::MapOrdered { unsigned }),
@@ -880,9 +896,10 @@ pub(crate) fn insert_vec_elem_metas(
         None
     };
 
-    // A vec built from an array, or from a map's values, holds raw copies of
-    // elements the array or map still owns. Each list below is inserted in reverse, so the share call is
-    // queued ahead of the tag it has to follow.
+    // A vec built from an array, or from a map's values, holds raw copies of elements the array or
+    // map still owns. A borrowed view of an array adds no references: its tag tells a copy made
+    // from it to add them. Each list below is inserted in reverse, so the share call is queued
+    // ahead of the tag it has to follow.
     let copies_elements = |name: &str, meta: &VecMeta| {
         matches!(
             name,
@@ -894,7 +911,26 @@ pub(crate) fn insert_vec_elem_metas(
                 | VecMeta::RcElems
                 | VecMeta::VecElems
                 | VecMeta::WeakElems
+                | VecMeta::StrElems
+                | VecMeta::MapElems
+                | VecMeta::JsonElems
         )
+    };
+    // Every other constructor is given its text and table elements by calls that
+    // tag the vec themselves.
+    let array_copy_meta = |name: &str, l: Local| -> Option<VecMeta> {
+        if !matches!(
+            name,
+            "gos_rt_vec_from_arr" | "gos_rt_vec_borrow_arr" | "gos_rt_vec_borrow_arr_into"
+        ) {
+            return None;
+        }
+        match tcx.kind_of(elem_ty_of(l, tcx)?) {
+            TyKind::String => Some(VecMeta::StrElems),
+            TyKind::HashMap { .. } => Some(VecMeta::MapElems),
+            TyKind::JsonValue => Some(VecMeta::JsonElems),
+            _ => None,
+        }
     };
     // (block, stmt-gap, dest local, meta) for statement ctors; block-head
     // inserts at the call target for terminator ctors.
@@ -909,7 +945,8 @@ pub(crate) fn insert_vec_elem_metas(
                 && place.projection.is_empty()
             {
                 if is_vec_ctor(name)
-                    && let Some(meta) = vec_meta_of(place.local)
+                    && let Some(meta) =
+                        vec_meta_of(place.local).or_else(|| array_copy_meta(name, place.local))
                 {
                     if copies_elements(name, &meta) {
                         stmt_inserts.push((bi, si + 1, place.local, VecMeta::ShareElements));
@@ -943,6 +980,7 @@ pub(crate) fn insert_vec_elem_metas(
         {
             if is_vec_ctor(name)
                 && let Some(meta) = vec_meta_of(destination.local)
+                    .or_else(|| array_copy_meta(name, destination.local))
             {
                 if copies_elements(name, &meta) {
                     head_inserts.push((t.0 as usize, destination.local, VecMeta::ShareElements));
@@ -996,30 +1034,36 @@ pub(crate) fn insert_vec_elem_metas(
                 args: vec![Operand::Copy(Place::local(l))],
             },
             VecMeta::MapOrderedBy {
-                comparator,
-                by_address,
+                order,
+                form,
                 unsigned,
             } => {
-                let address = Local(u32::try_from(*next_unit).expect("local overflow"));
-                *next_unit += 1;
-                word_locals.push(address.0);
-                prelude = Some(Statement {
-                    kind: StatementKind::Assign {
-                        place: Place::local(address),
-                        rvalue: Rvalue::CallIntrinsic {
-                            name: "gos_fn_addr",
-                            args: vec![Operand::Const(ConstValue::Str(comparator.clone()))],
+                let order = Operand::Const(ConstValue::Str(order.clone()));
+                let order = if *form == gossamer_abi::cmp_form::DESCRIBED {
+                    order
+                } else {
+                    let address = Local(u32::try_from(*next_unit).expect("local overflow"));
+                    *next_unit += 1;
+                    word_locals.push(address.0);
+                    prelude = Some(Statement {
+                        kind: StatementKind::Assign {
+                            place: Place::local(address),
+                            rvalue: Rvalue::CallIntrinsic {
+                                name: "gos_fn_addr",
+                                args: vec![order],
+                            },
                         },
-                    },
-                    span,
-                    inlined: None,
-                });
+                        span,
+                        inlined: None,
+                    });
+                    Operand::Copy(Place::local(address))
+                };
                 Rvalue::CallIntrinsic {
                     name: "gos_rt_map_set_ordered_by",
                     args: vec![
                         Operand::Copy(Place::local(l)),
-                        Operand::Copy(Place::local(address)),
-                        Operand::Const(ConstValue::Int(i128::from(*by_address))),
+                        order,
+                        Operand::Const(ConstValue::Int(i128::from(*form))),
                         Operand::Const(ConstValue::Int(i128::from(*unsigned))),
                     ],
                 }
@@ -1059,6 +1103,18 @@ pub(crate) fn insert_vec_elem_metas(
             },
             VecMeta::WeakElems => Rvalue::CallIntrinsic {
                 name: "gos_rt_vec_mark_weak_elems",
+                args: vec![Operand::Copy(Place::local(l))],
+            },
+            VecMeta::StrElems => Rvalue::CallIntrinsic {
+                name: "gos_rt_vec_mark_str_elems",
+                args: vec![Operand::Copy(Place::local(l))],
+            },
+            VecMeta::MapElems => Rvalue::CallIntrinsic {
+                name: "gos_rt_vec_mark_map_elems",
+                args: vec![Operand::Copy(Place::local(l))],
+            },
+            VecMeta::JsonElems => Rvalue::CallIntrinsic {
+                name: "gos_rt_vec_mark_json_elems",
                 args: vec![Operand::Copy(Place::local(l))],
             },
         };
@@ -1235,6 +1291,40 @@ fn only_read(body: &Body, locals: &[Local], reads: &[&str], defs: &[(usize, Loca
     })
 }
 
+/// Whether a call with `args` reads an element out of a typed container (an
+/// index, a pop, a map or `Option` read) into `dest`. Compiled code already
+/// holds such a value in its type's layout: the result's type is a direct type
+/// argument of an argument's.
+fn reads_typed_element(
+    body: &Body,
+    tcx: &gossamer_types::TyCtxt,
+    args: &[Operand],
+    dest: Local,
+) -> bool {
+    use gossamer_types::TyKind;
+    let peeled = |mut ty: gossamer_types::Ty| {
+        while let TyKind::Ref { inner, .. } = tcx.kind_of(ty) {
+            ty = *inner;
+        }
+        ty
+    };
+    let dest_ty = peeled(body.locals[dest.0 as usize].ty);
+    args.iter().any(|arg| {
+        let Operand::Copy(place) = arg else {
+            return false;
+        };
+        if !place.projection.is_empty() {
+            return false;
+        }
+        match tcx.kind_of(peeled(body.locals[place.local.0 as usize].ty)) {
+            TyKind::Vec(e) | TyKind::Slice(e) | TyKind::Array { elem: e, .. } => *e == dest_ty,
+            TyKind::HashMap { key, value, .. } => *key == dest_ty || *value == dest_ty,
+            TyKind::Adt { substs, .. } => substs.types().contains(&dest_ty),
+            _ => false,
+        }
+    })
+}
+
 /// Repacks each vector of packed tuples a runtime shim answers
 /// (`gos_rt_vec_pack_tuples`). A shim that builds tuples (`zip`, a map's
 /// pairs) writes one word per element; the program reads the tuple type's
@@ -1264,13 +1354,14 @@ pub(crate) fn pack_runtime_built_tuples(
     for (bi, block) in body.blocks.iter().enumerate() {
         if let Terminator::Call {
             callee: Operand::Const(ConstValue::Str(name)),
+            args,
             destination,
             target: Some(_),
-            ..
         } = &block.terminator
             && destination.projection.is_empty()
             && name.starts_with("gos_rt_")
             && !user_fn_names.contains(name.as_str())
+            && !reads_typed_element(body, tcx, args, destination.local)
             && let Some(desc) = packed_elem_desc(body, destination.local)
         {
             sites.push((bi, destination.local, desc));
@@ -1453,30 +1544,8 @@ pub(crate) fn insert_narrow_vec_settles(
         !user_fn_names.contains(name)
             && !matches!(name, "gos_rt_vec_borrow_arr" | "gos_rt_vec_borrow_arr_into")
     };
-    // A call reading an element out of a typed container (an index, a pop,
-    // a map or `Option` read) answers a value compiled code already holds
-    // settled: the result's type is a direct type argument of an argument's.
-    let reads_element = |args: &[Operand], dest: Local| -> bool {
-        let dest_ty = body.locals[dest.0 as usize].ty;
-        args.iter().any(|arg| {
-            let Operand::Copy(place) = arg else {
-                return false;
-            };
-            if !place.projection.is_empty() {
-                return false;
-            }
-            let mut ty = body.locals[place.local.0 as usize].ty;
-            while let TyKind::Ref { inner, .. } = tcx.kind_of(ty) {
-                ty = *inner;
-            }
-            match tcx.kind_of(ty) {
-                TyKind::Vec(e) | TyKind::Slice(e) | TyKind::Array { elem: e, .. } => *e == dest_ty,
-                TyKind::HashMap { key, value, .. } => *key == dest_ty || *value == dest_ty,
-                TyKind::Adt { substs, .. } => substs.types().contains(&dest_ty),
-                _ => false,
-            }
-        })
-    };
+    let reads_element =
+        |args: &[Operand], dest: Local| -> bool { reads_typed_element(body, tcx, args, dest) };
     let mut stmt_settles: Vec<(usize, usize, Local, (i64, i64))> = Vec::new();
     let mut head_settles: Vec<(usize, Local, (i64, i64))> = Vec::new();
     for (bi, block) in body.blocks.iter().enumerate() {

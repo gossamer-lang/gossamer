@@ -35,7 +35,7 @@ const EMITTED_CODES: &[&str] = &[
     "GT0117", "GT0118", "GT0119", "GT0120", "GT0121", "GT0122", "GT0123", "GT0124", "GT0125",
     "GT0126", "GT0127", "GT0128", "GT0129", "GT0130", "GT0131", "GT0132", "GT0133", "GT0134",
     "GT0135", "GT0136", "GT0137", "GT0138", "GT0154", "GT0155", "GT0156", "GT0157", "GT0158",
-    "GT0159", "GT0160", "GT0161", "GM0001",
+    "GT0159", "GT0160", "GT0161", "GT0162", "GM0001",
     "GM0002", // Arena-escape safety (gossamer-types/src/arena_escape.rs).
     "GM0003", // Runtime (gossamer-interp/src/value.rs).
     "GX0001", "GX0002", "GX0003", "GX0004", "GX0005", "GX0006", "GX0007", "GX0008", "GX0009",

@@ -1,0 +1,31 @@
+// Generic structs and enums rendered with their own and derived text.
+struct Own { v: Vec<i64> }
+impl Debug for Own { fn fmt(&self) -> String { f"own{self.v.len()}" } }
+impl Display for Own { fn fmt(&self) -> String { f"shown{self.v.len()}" } }
+enum Pick { A(Vec<i64>), B }
+impl Debug for Pick { fn fmt(&self) -> String { match self { Pick::A(v) => f"a{v.len()}", Pick::B => "b" } } }
+enum Plain { P(Vec<u64>), Q }
+struct Closes { n: i64 }
+impl Drop for Closes { fn drop(&mut self) {} }
+#[derive(Debug)]
+struct Tagged<X> { x: X, n: i64 }
+#[derive(Debug)]
+enum Either<X> { Left(X, i64), Named { x: X, big: u64 }, No }
+struct Count<X> { x: Vec<X> }
+impl<X> Debug for Count<X> { fn fmt(&self) -> String { f"count{self.x.len()}" } }
+struct One<X> { x: X }
+impl<X> Debug for One<X> { fn fmt(&self) -> String { f"one {self.x:?}" } }
+fn main() {
+    let o = Own { v: #[1, 2] }
+    let c = Closes { n: 3 }
+    println(f"1 {Tagged { x: o, n: 1 }:?} {Tagged { x: o, n: 1 }}")
+    println(f"2 {Either::Left(o, 1):?} {Either::Left(o, 1)}")
+    println(f"3 {Tagged { x: Pick::A(#[1]), n: 1 }:?} {Either::Left(Pick::B, 2):?}")
+    println(f"4 {Tagged { x: Plain::P(#[u64::MAX]), n: 1 }:?} {Either::Left(Plain::Q, 2):?}")
+    println(f"5 {Tagged { x: c, n: 1 }:?} {Either::Left(c, 2):?}")
+    println(f"6 {Either::Left(u64::MAX, 2):?} {Either::Named { x: #[1.0f32], big: u64::MAX }:?}")
+    println(f"7 {Count { x: #[#[1, 2]] }:?} {Tagged { x: Count { x: #[1] }, n: 1 }:?}")
+    println(f"8 {One { x: #[1, 2] }:?} {One { x: o }:?} {One { x: Either::Left(#[1], 2) }:?}")
+    println(f"9 {#[Either::Left(#[1], 2)]:?} {(Either::Left(o, 2), 1):?} {Some(Either::Left(#[c], 2)):?}")
+    println(f"10 {Either::Left("s", 1):?} {Either::Left('c', 1)} {Either::Left("s", 1)} {Tagged { x: Some("s"), n: 1 }} {Either::Left(Either::Left("q", 1), 2)}")
+}

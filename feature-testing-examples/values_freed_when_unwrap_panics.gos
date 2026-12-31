@@ -1,0 +1,39 @@
+//! A goroutine that panics on `unwrap` or `expect` frees the values it holds.
+
+use std::sync::channel
+
+struct Node { id: i64, name: String, kids: Vec<String> }
+enum Tree { Leaf(String), Node(Vec<Tree>) }
+fn made(i: i64) -> Option<Node> { if i < 0 { Some(Node { id: i, name: f"{i}", kids: #[] }) } else { None } }
+fn text(i: i64) -> String { "a long enough text to be on the heap ".repeat(20) + f"{i}" }
+fn fails(i: i64) -> Result<Node, String> { if i < 0 { Ok(Node { id: i, name: f"n{i}", kids: #[] }) } else { Err(text(i)) } }
+fn a(i: i64) -> i64 { let s = #[text(i), text(1)]; let m = { "k": text(2) }; let n = made(i).unwrap(); s.len() + n.id + m.len() }
+fn b(i: i64) -> i64 { let s = Tree::Node(#[Tree::Leaf(text(i))]); let n = fails(i).unwrap(); if let Tree::Node(v) = s { v.len() + n.id } else { 0 } }
+fn c(i: i64) -> i64 { let s = Node { id: 1, name: text(i), kids: #[text(1)] }; let n = made(i).expect(f"no {s.name}"); s.id + n.id }
+fn d(i: i64, mut s: String, xs: Vec<String>) -> i64 { let t = s + "x"; s += "y"; let n = made(i).unwrap(); s.len() + n.id + xs.len() + t.len() }
+fn e(i: i64) -> i64 { let mut xs = #[]; let s = text(i); xs.push(s); let n = made(i).unwrap(); s.len() + n.id + xs.len() }
+fn f(i: i64) -> i64 { let s = text(i); let tx, rx = channel(1); tx.send(s); let n = match made(i) { Some(x) => x, None => { tx.close(); let o = #[s, s]; panic(f"gone {s.len()} {o}") } }; s.len() + n.id + rx.recv().unwrap().len() }
+fn g(i: i64) -> i64 { let n = fails(i).unwrap_err(); let q = made(0 - 1).unwrap(); let r = made(q.id + 1).unwrap(); n.len() + r.id }
+
+fn run(which: String, i: i64) -> i64 {
+    match which {
+        "a" => a(i)
+        "b" => b(i)
+        "c" => c(i)
+        "d" => d(i, text(i), #[text(3)])
+        "e" => e(i)
+        "f" => f(i)
+        _ => g(i)
+    }
+}
+
+fn main() {
+    for which in ["a", "b", "c", "d", "e", "f", "g"] {
+        let mut total = 0
+        for i in 0..20 {
+            let h = spawn(|| run(which, i))
+            if let Err(message) = h.join() { total += message.len() }
+        }
+        println(f"{which} {total}")
+    }
+}

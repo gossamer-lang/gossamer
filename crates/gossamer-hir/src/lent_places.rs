@@ -28,6 +28,9 @@ use crate::tree::{
     for_each_child_expr_mut,
 };
 
+/// Prefix of the bindings that evaluate an operand ahead of the others.
+pub const HELD_NAME: &str = "__held_";
+
 /// Reads each place a closure writes into a value of its own where `program`
 /// lends it to code that may run one.
 pub(crate) fn settle_lent_places(program: &mut HirProgram, tcx: &TyCtxt, ids: &mut HirIdGenerator) {
@@ -61,7 +64,7 @@ fn static_defs(program: &HirProgram) -> HashSet<DefId> {
 
 /// A place as the binding it is rooted at and the fields below it, up to the
 /// first index.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PlacePath {
     root: String,
     fields: Vec<String>,
@@ -142,6 +145,7 @@ impl Pass<'_> {
         for_each_child_expr_in_block(&body.block, &mut |e| self.closure_writes(e, &mut written));
         self.written = written;
         self.order_chains(&mut body.block);
+        self.order_operands(&mut body.block);
         if self.written.is_empty() {
             return;
         }
@@ -179,18 +183,7 @@ impl Pass<'_> {
 
     /// Adds to `out` every place rooted at one of `free` that `expr` writes.
     fn writes(&self, expr: &HirExpr, free: &HashSet<String>, out: &mut Vec<PlacePath>) {
-        let place = match &expr.kind {
-            HirExprKind::Assign { place, .. } => Some(place),
-            HirExprKind::Unary {
-                op: HirUnaryOp::RefMut,
-                operand,
-            } => Some(operand),
-            HirExprKind::MethodCall { receiver, name, .. } if self.writes_receiver(&name.name) => {
-                Some(receiver)
-            }
-            _ => None,
-        };
-        if let Some(path) = place.and_then(|place| PlacePath::of(place))
+        if let Some(path) = self.written_place(expr).and_then(PlacePath::of)
             && free.contains(&path.root)
             && !out.contains(&path)
         {
@@ -293,7 +286,7 @@ impl Pass<'_> {
     /// in its place, and answers the binding's statement.
     fn hold(&mut self, value: &mut HirExpr) -> HirStmt {
         let (ty, span) = (value.ty, value.span);
-        let name = format!("__held_{}", self.next);
+        let name = format!("{HELD_NAME}{}", self.next);
         self.next += 1;
         let read = self.expr(
             ty,

@@ -26,9 +26,7 @@ impl<'a> Builder<'a> {
                 if self.resolved_chain_ty(ty).is_some()
                     && self
                         .enum_payload_ty(args[1].ty, usize::from(joined == "result::or_else"))
-                        .is_some_and(|payload| {
-                            matches!(self.tcx.kind_of(payload), TyKind::Float(_))
-                        }) =>
+                        .is_some_and(|payload| self.callback_takes_no_word(payload)) =>
             {
                 let dest_ty = self.resolved_chain_ty(ty)?;
                 let slot = u8::from(joined == "result::or_else");
@@ -41,9 +39,9 @@ impl<'a> Builder<'a> {
                 Some(self.lower_chain_inline(recv, closure, recv_ty, dest_ty, slot, span))
             }
             ("option::filter", 2)
-                if self.enum_payload_ty(args[1].ty, 0).is_some_and(|payload| {
-                    matches!(self.tcx.kind_of(payload), TyKind::Float(_))
-                }) =>
+                if self
+                    .enum_payload_ty(args[1].ty, 0)
+                    .is_some_and(|payload| self.callback_takes_no_word(payload)) =>
             {
                 let recv = self.lower_expr(&args[1])?;
                 let recv_ty = self.locals[recv.0 as usize].ty;
@@ -159,6 +157,9 @@ impl<'a> Builder<'a> {
                 let opt = self.lower_expr(&args[1])?;
                 let payload = self.enum_payload_ty(args[1].ty, 0).unwrap_or(i64_ty);
                 let dest_ty = self.option_payload_adt_ty(payload);
+                if crate::lower::helpers::table_payload_kind(self.tcx, payload).is_some() {
+                    return Some(self.lower_or_inline(opt, alt, dest_ty, span));
+                }
                 Some(self.emit_combinator_call(
                     "gos_rt_option_or",
                     vec![

@@ -43,6 +43,7 @@ pub mod wide;
 pub use channel::{
     Channel, RecvOutcome, SelectWaiter, SendOutcome, deadlock_error, wake_all_channel_waiters,
 };
+pub(crate) use descriptor::method_render_descriptor;
 pub use descriptor::{
     element_render_descriptor, json_descriptor, keyed_walk_descriptor, ordering_descriptor,
     render_descriptor, repl_render_descriptor,
@@ -63,7 +64,7 @@ use render::repr_value;
 pub use render::uint_leaves;
 pub(crate) use render::{
     ELEM_DESC_MARKER, described_set_order, elem_desc_of, error_chain_text, f32_render_slot,
-    uint_desc, vec_render_items, vec_render_text,
+    method_render_call, uint_desc, vec_render_items, vec_render_text,
 };
 pub use smol_str::SmolStr;
 #[cfg(not(target_arch = "wasm32"))]

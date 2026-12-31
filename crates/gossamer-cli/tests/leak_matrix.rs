@@ -1982,6 +1982,390 @@ fn main() {
 "#,
     ),
     (
+        // Values sent through channels and left unread, goroutine results
+        // nobody joins, and options taken out of a list of options.
+        "channel_values_and_unjoined_results",
+        r#"
+use std::encoding::json
+use std::sync::channel
+
+struct Page { body: Option<json::Value> }
+
+fn doc(n: i64) -> json::Value {
+    json::parse(f"{{\"n\":{n},\"note\":\"a longer note\"}}").unwrap_or(json::Value::Null)
+}
+
+fn name(n: i64) -> String { f"a name long enough to be allocated {n}" }
+
+fn main() {
+    let mut total = 0
+    for i in 0..20000 {
+        let v = doc(i)
+        let page = Page { body: Some(v) }
+        total += f"{page}".len()
+        let docs, first = channel(4)
+        docs.send(Some(v))
+        docs.send(Some(doc(i)))
+        if let Some(Some(d)) = first.recv() { total += json::len(d).unwrap_or(0) }
+        let texts, text = channel(4)
+        let _ = cohort {
+            spawn(|| { texts.send(Some(name(i))); texts.send(Some(name(i))) })
+            spawn(|| name(i))
+            spawn(|| doc(i))
+            if let Some(Some(t)) = text.recv() { total += t.len() }
+        }
+        let mut names = #[Some(name(i)), None]
+        let taken = names.remove(0)
+        total += taken.unwrap().unwrap().len()
+    }
+    println(total)
+}
+"#,
+    ),
+    (
+        // Goroutine results of every kind, joined and unjoined.
+        "goroutine_results",
+        r#"
+struct Row { names: Vec<String>, seen: Map<i64, String> }
+
+fn row(n: i64) -> Row { Row { names: #[f"name {n}"], seen: {n: f"seen {n}"} } }
+
+fn maybe(n: i64) -> Result<Map<String, i64>, Vec<String>> {
+    if n % 2 == 0 { Ok({f"key {n}": n}) } else { Err(#[f"none {n}"]) }
+}
+
+fn main() {
+    let mut total = 0
+    for i in 0..20000 {
+        let _ = cohort(policy: Policy::CollectAll) {
+            total += spawn(|| row(i)).join().unwrap().names.len()
+            total += spawn(|| {f"key {i}": i}).join().unwrap().len()
+            total += spawn(|| Deque::from([f"item {i}"])).join().unwrap().len()
+            match spawn(|| maybe(i)).join().unwrap() {
+                Ok(found) => total += found.len()
+                Err(names) => total += names.len()
+            }
+            spawn(|| row(i))
+            spawn(|| #{f"key {i}"})
+            spawn(|| maybe(i))
+            spawn(|| { let held = f"held {i}"; || held.len() })
+        }
+    }
+    println(total)
+}
+"#,
+    ),
+    (
+        // Goroutines that panic on `unwrap` or `expect` with values in use.
+        "unwrap_panics",
+        r#"
+use std::sync::channel
+
+struct Node { id: i64, name: String, kids: Vec<String> }
+enum Tree { Leaf(String), Node(Vec<Tree>) }
+fn made(i: i64) -> Option<Node> { if i < 0 { Some(Node { id: i, name: f"{i}", kids: #[] }) } else { None } }
+fn text(i: i64) -> String { "a long enough text to be on the heap ".repeat(20) + f"{i}" }
+fn fails(i: i64) -> Result<Node, String> { if i < 0 { Ok(Node { id: i, name: "n", kids: #[] }) } else { Err(text(i)) } }
+fn a(i: i64) -> i64 { let s = #[text(i), text(1)]; let m = {"k": text(2)}; let n = made(i).unwrap(); s.len() + n.id + m.len() }
+fn b(i: i64) -> i64 { let s = Tree::Node(#[Tree::Leaf(text(i))]); let n = fails(i).unwrap(); if let Tree::Node(v) = s { v.len() + n.id } else { 0 } }
+fn c(i: i64) -> i64 { let s = Node { id: 1, name: text(i), kids: #[text(1)] }; let n = made(i).expect(f"no {s.name}"); s.id + n.id }
+fn d(i: i64, mut s: String, xs: Vec<String>) -> i64 { let t = s + "x"; s += "y"; let n = made(i).unwrap(); s.len() + n.id + xs.len() + t.len() }
+fn e(i: i64) -> i64 { let mut xs = #[]; let s = text(i); xs.push(s); let n = made(i).unwrap(); s.len() + n.id + xs.len() }
+fn f(i: i64) -> i64 { let s = text(i); let tx, rx = channel(1); tx.send(s); let n = match made(i) { Some(x) => x, None => { tx.close(); let o = #[s, s]; panic(f"gone {s.len()} {o}") } }; s.len() + n.id + rx.recv().unwrap().len() }
+fn g(i: i64) -> i64 { let n = fails(i).unwrap_err(); let q = made(0 - 1).unwrap(); let r = made(q.id + 1).unwrap(); n.len() + r.id }
+
+fn main() {
+    let mut failed = 0
+    for n in 0..20000 {
+        if spawn(|| a(n)).join().is_err() { failed += 1 }
+        if spawn(|| b(n)).join().is_err() { failed += 1 }
+        if spawn(|| c(n)).join().is_err() { failed += 1 }
+        if spawn(|| d(n, text(n), #[text(3)])).join().is_err() { failed += 1 }
+        if spawn(|| f(n)).join().is_err() { failed += 1 }
+        if spawn(|| g(n)).join().is_err() { failed += 1 }
+    }
+    println(failed)
+}
+"#,
+    ),
+    (
+        // Goroutines that panic with values in use, started from `main`.
+        "goroutine_panics",
+        r#"
+struct Row { names: Vec<String>, seen: Map<i64, String> }
+
+fn row(n: i64) -> Row { Row { names: #[f"name {n}"], seen: {n: f"seen {n}"} } }
+
+fn moved(n: i64) -> Row {
+    let first = row(n)
+    let second = first
+    if n % 2 == 0 { panic(f"moved {n}") }
+    second
+}
+
+fn from_list(rows: Vec<Row>, n: i64) -> Row {
+    let found = rows[0]
+    if n % 2 == 0 { panic("from a list") }
+    found
+}
+
+fn passed(text: String, n: i64) -> String {
+    let kept = text
+    if n >= 0 { panic("passed") }
+    kept
+}
+
+fn change(text: &mut String, n: i64) {
+    *text = f"changed {n}"
+    if n >= 0 { panic("changed") }
+}
+
+fn changed(n: i64) -> i64 {
+    let mut text = f"text {n}"
+    change(&mut text, n)
+    text.len()
+}
+
+fn main() {
+    let mut failed = 0
+    for n in 0..60000 {
+        if spawn(|| passed(f"text {n}", n)).join().is_err() { failed += 1 }
+        if spawn(|| changed(n)).join().is_err() { failed += 1 }
+        if spawn(|| moved(n)).join().is_err() { failed += 1 }
+        if spawn(|| from_list(#[row(n)], n)).join().is_err() { failed += 1 }
+    }
+    println(failed)
+}
+"#,
+    ),
+    (
+        // Options inside results, and maps with option values.
+        "nested_options",
+        r#"
+use std::{errors, encoding::json}
+
+struct Person { tags: Vec<i64>, name: String }
+
+fn text(n: i64) -> Result<Option<String>, errors::Error> {
+    if n % 3 == 0 { return Err(errors::new(f"no {n}")) }
+    if n.rem_euclid(3) == 1 { return Ok(None) }
+    Ok(Some(f"text {n}"))
+}
+
+fn person(n: i64) -> Option<Person> { Some(Person { tags: #[n], name: f"person {n}" }) }
+
+fn main() {
+    let mut total = 0
+    for n in 0..60000 {
+        if let Ok(Some(value)) = spawn(|| Some(f"text {n}")).join() { total += value.len() }
+        if let Ok(inner) = text(n) {
+            let copy = inner
+            total += copy.unwrap_or("").len()
+        }
+        let mut names = {1: Some(f"first {n}")}
+        let read = names[1]
+        names[1] = read
+        let old = names.insert(1, None)
+        if let Some(Some(name)) = old { total += name.len() }
+        let mut people = {1: person(n)}
+        people.clear()
+        let _ = people.or_insert(1, person(n + 1))
+        for (key, who) in people { if who.is_some() { total += key } }
+        let kept = text(n).ok().or(Some(Some("none")))
+        total += kept.is_some() as i64
+        let pairs = #[Some([f"left {n}", f"right {n}"]), None]
+        let numbers = #[Some([n, 1, 2]), None]
+        total += pairs.len() + numbers.len()
+        let values = #[Some(json::Value::String(f"value {n}")), None]
+        let first = values.first()
+        total += f"{first:?}".len()
+    }
+    println(total)
+}
+"#,
+    ),
+    (
+        // Lists, maps, and options replaced through parameters, elements, and
+        // struct fields after being read.
+        "values_replaced_while_read",
+        r#"
+struct Slot { name: Option<String>, tags: Vec<String> }
+
+fn text(n: i64) -> String { f"a text long enough to be allocated {n}" }
+
+fn regrown(mut names: Vec<String>, mut counts: Map<String, i64>, n: i64) -> i64 {
+    names = #[text(n), names[0]]
+    counts = {names[1]: n}
+    names.len() + counts.len()
+}
+
+fn replace_first(slots: &mut Vec<Option<String>>) { slots[0] = slots[1] }
+
+fn one_path(pick: bool, n: i64) -> Map<String, i64> {
+    let found = {text(n): n}
+    if pick { return found }
+    {text(n + 1): n}
+}
+
+fn maybe(n: i64) -> Option<Slot> {
+    if n % 2 == 0 { Some(Slot { name: Some(text(n)), tags: #[text(n + 1)] }) } else { None }
+}
+
+fn main() {
+    let mut total = 0
+    for i in 0..60000 {
+        total += regrown(#[text(i)], {text(i): 1}, i)
+        let mut slots = #[Some(text(i)), Some(text(i + 1))]
+        replace_first(&mut slots)
+        if let Some(mut slot) = maybe(i) {
+            let before = slot.name
+            slot.name = Some(text(i + 2))
+            slot.name = slot.name
+            slot.tags[0] = slot.tags[0]
+            total += before.unwrap_or("").len() + slot.tags.len()
+        }
+        total += one_path(i % 3 == 0, i).len()
+        total += maybe(i * 2).unwrap().tags.len()
+        let longest = slots.iter().fold(None, |best: Option<String>, next| {
+            if best.is_some() { best } else { next }
+        })
+        total += longest.unwrap_or("").len()
+    }
+    println(total)
+}
+"#,
+    ),
+    (
+        // JSON values replaced and read inside options, structs, enums, maps,
+        // lists, queues, and closures.
+        "json_values_in_containers",
+        r#"
+use std::encoding::json
+
+struct Page { body: Option<json::Value>, rows: Vec<Option<json::Value>> }
+
+enum Message { Data(json::Value), Maybe(Option<json::Value>), Empty }
+
+fn doc(n: i64) -> json::Value {
+    json::parse(f"{{\"n\":{n},\"list\":[1,2,3,4],\"note\":\"a longer note\"}}").unwrap_or(json::Value::Null)
+}
+
+fn size(v: json::Value) -> i64 { json::len(v).unwrap_or(0) }
+
+fn replace(slot: &mut Option<json::Value>, n: i64) -> () { *slot = Some(doc(n)) }
+
+fn main() {
+    let fallback = doc(0)
+    let mut total = 0
+    for i in 0..40000 {
+        let mut slot = Some(doc(i))
+        let before = slot
+        if let Some(v) = &mut slot { json::set(v, "k", json::Value::Int(i)) }
+        replace(&mut slot, i)
+        total += size(slot.unwrap_or(fallback)) + size(before.unwrap_or(doc(i)))
+        let mut page = Page { body: slot, rows: #[before, None] }
+        page.rows[1] = page.rows[0]
+        page.rows[0] = Some(doc(i))
+        page.body = None
+        let mut message = Message::Data(doc(i))
+        if let Message::Data(v) = message { total += size(v) }
+        message = Message::Maybe(page.rows[1])
+        if let Message::Maybe(Some(v)) = message { total += size(v) }
+        let mut m: Map<String, json::Value> = {}
+        m["a"] = doc(i)
+        m["a"] = doc(i + 1)
+        total += size(m.or_insert("a", doc(i))) + size(m.or_insert("b", doc(i)))
+        let mut waiting: Deque<Option<json::Value>> = Deque::new()
+        waiting.push_back(slot)
+        waiting.push_back(Some(m["a"]))
+        while let Some(Some(v)) = waiting.pop_front() { total += size(v) }
+        let mut names: Deque<Option<String>> = Deque::new()
+        names.push_back(Some(f"a name long enough to be allocated {i}"))
+        if let Some(Some(name)) = names.pop_front() { total += name.len() }
+        let read = || size(page.rows[0].unwrap_or(fallback))
+        total += read()
+    }
+    println(total)
+}
+"#,
+    ),
+    (
+        // A document changed again and again and then returned, alone or
+        // inside an `Ok`, and one parsed with a default: each value the
+        // document held goes when the next replaces it.
+        "json_documents_rebuilt_and_defaulted",
+        r#"
+use std::encoding::json
+use std::errors
+
+fn counted(text: String, rounds: i64) -> json::Value {
+    let mut doc = json::parse(text).unwrap_or(json::Value::Null)
+    let mut i = 0
+    while i < rounds {
+        doc = json::set(doc, "count", json::Value::Int(i))
+        json::set(&mut doc, "seen", json::Value::Bool(true))
+        i += 1
+    }
+    doc
+}
+
+fn counted_ok(text: String, rounds: i64) -> Result<json::Value, errors::Error> {
+    let mut doc = json::parse(text)?
+    let mut i = 0
+    while i < rounds {
+        json::set(&mut doc, "count", json::Value::Int(i))
+        i += 1
+    }
+    Ok(doc)
+}
+
+fn put(doc: &mut json::Value, n: i64) -> () {
+    json::set(doc, "k", json::Value::Int(n))
+}
+
+fn replace(doc: &mut json::Value, n: i64) -> () {
+    *doc = json::Value::Array(#[json::Value::Int(n), *doc])
+}
+
+fn with_tag(mut doc: json::Value) -> json::Value {
+    put(&mut doc, 1)
+    doc
+}
+
+struct Page { body: json::Value }
+
+fn main() {
+    let text = "{\"orders\":[{\"lines\":[1,2,3],\"note\":\"a note\"},[4,[5,6]]],\"note\":\"n\"}"
+    let fallback = json::parse("[9]").unwrap_or(json::Value::Null)
+    let mut total = 0
+    for round in 0..40000 {
+        total += json::len(counted(text, 8)).unwrap_or(0)
+        total += json::len(counted_ok(text, 8).unwrap_or(json::Value::Null)).unwrap_or(0)
+        let doc = json::parse(if round % 10 == 0 { "{bad" } else { text }).unwrap_or(fallback)
+        total += json::len(json::get(doc, "orders").unwrap_or(doc)).unwrap_or(0)
+        let mut rows = #[json::parse(text).unwrap_or(json::Value::Null), json::Value::Int(round)]
+        let first = rows[0]
+        rows[0] = json::Value::Null
+        total += json::len(first).unwrap_or(0)
+        let mut changed = json::parse(text).unwrap_or(json::Value::Null)
+        let was = changed
+        for n in 0..4 { put(&mut changed, n) }
+        replace(&mut changed, round)
+        put(&mut rows[1], round)
+        replace(&mut rows[0], round)
+        let mut page = Page { body: was }
+        put(&mut page.body, round)
+        let mut by_name = {"a": was}
+        put(&mut by_name["a"], round)
+        for v in #[changed, was, rows[0], page.body, by_name["a"], with_tag(was)] {
+            total += json::len(v).unwrap_or(0)
+        }
+    }
+    println(total)
+}
+"#,
+    ),
+    (
         // A block whose value keeps a `Frozen` box of channels and is never
         // read: the box lives outside any region, so the block is not one.
         "frozen_field_in_an_unread_block_value",

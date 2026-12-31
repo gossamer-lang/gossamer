@@ -200,7 +200,10 @@ impl<'a> Builder<'a> {
                 let result_local = self.loop_stack[idx].result;
                 let defer_depth = self.loop_stack[idx].defer_depth;
                 if let (Some(value), Some(result)) = (value, result_local) {
+                    let shared = self.answers_shared_place(value, None);
                     if let Some(value_local) = self.lower_expr(value) {
+                        let value_local =
+                            self.branch_result_value(value_local, result, shared, expr.span);
                         self.emit_assign(
                             Place::local(result),
                             Rvalue::Use(Operand::Copy(Place::local(value_local))),
@@ -833,8 +836,31 @@ impl<'a> Builder<'a> {
             // the C-ABI shim exactly like a lifted bare closure.
             let resolved_name = gossamer_types::std_fn_values::rt_symbol_for_std_fn(&joined_name)
                 .map_or(joined_name, str::to_string);
-            self.record_fn_name(local, resolved_name.clone());
-            Operand::Const(ConstValue::Str(resolved_name))
+            // A comparison for a generic type is compiled once for each
+            // element type, which its first parameter names, so the value is
+            // that instance of the function.
+            let element = match self.tcx.kind_of(pinned_ty) {
+                gossamer_types::TyKind::FnTrait(sig) => sig.inputs.first().copied(),
+                _ => None,
+            };
+            let instance = self
+                .tcx
+                .generic_comparator(&resolved_name)
+                .zip(element)
+                .and_then(|(def, ty)| match self.tcx.kind_of(ty) {
+                    gossamer_types::TyKind::Adt { substs, .. } => Some((def, substs.clone())),
+                    _ => None,
+                });
+            if let Some((def, substs)) = instance {
+                self.locals[local.0 as usize].ty = self.tcx.intern(gossamer_types::TyKind::FnDef {
+                    def,
+                    substs: substs.clone(),
+                });
+                Operand::FnRef { def, substs }
+            } else {
+                self.record_fn_name(local, resolved_name.clone());
+                Operand::Const(ConstValue::Str(resolved_name))
+            }
         };
         self.emit_assign(Place::local(local), Rvalue::Use(operand), span);
         Some(local)
@@ -1115,6 +1141,9 @@ impl<'a> Builder<'a> {
                 {
                     let pointee = *pointee;
                     let mutability = *mutability;
+                    if mutability == gossamer_types::Mutbl::Not {
+                        return Some(self.read_shared_reference(inner, span));
+                    }
                     let scalar_pointee = matches!(
                         self.tcx.kind_of(pointee),
                         gossamer_types::TyKind::Int(_)
@@ -1131,7 +1160,7 @@ impl<'a> Builder<'a> {
                     // a container given one stores the address of a slot
                     // that is about to go away, and a one-word element
                     // store writes the pointer where the value belongs.
-                    if self.aggregate_deref_copies(pointee) {
+                    if self.aggregate_deref_copies(pointee) || self.tcx.is_flat_enum_ty(pointee) {
                         let dest = self.fresh(pointee);
                         let mut place = Place::local(inner);
                         place.projection.push(crate::ir::Projection::Deref);
@@ -1245,6 +1274,53 @@ impl<'a> Builder<'a> {
             span,
         );
         Some(local)
+    }
+
+    /// The value the shared reference in `reference` refers to, in a local of
+    /// the value's type. Any other local is returned as it is.
+    ///
+    /// A scalar is loaded, and a value stored as a run of slots is copied. A
+    /// shared reference to any other value (a string, a collection, an enum's
+    /// node, an `Option`) carries the value itself.
+    pub(crate) fn read_shared_reference(&mut self, reference: Local, span: Span) -> Local {
+        use gossamer_types::TyKind;
+        let TyKind::Ref {
+            inner,
+            mutability: gossamer_types::Mutbl::Not,
+        } = *self.tcx.kind_of(self.locals[reference.0 as usize].ty)
+        else {
+            return reference;
+        };
+        let rvalue = match self.tcx.kind_of(inner) {
+            TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Bool
+            | TyKind::Char
+            | TyKind::Duration
+            | TyKind::Instant => Rvalue::CallIntrinsic {
+                name: "gos_load",
+                args: vec![
+                    Operand::Copy(Place::local(reference)),
+                    Operand::Const(ConstValue::Int(0)),
+                ],
+            },
+            _ if self.aggregate_deref_copies(inner) || self.tcx.is_flat_enum_ty(inner) => {
+                Rvalue::Use(Operand::Copy(Place {
+                    local: reference,
+                    projection: vec![crate::ir::Projection::Deref],
+                }))
+            }
+            // Every place that stores a JSON value frees the handle it stores,
+            // so each read takes a new one.
+            TyKind::JsonValue => Rvalue::CallIntrinsic {
+                name: "gos_rt_json_clone",
+                args: vec![Operand::Copy(Place::local(reference))],
+            },
+            _ => Rvalue::Use(Operand::Copy(Place::local(reference))),
+        };
+        let dest = self.fresh(inner);
+        self.emit_assign(Place::local(dest), rvalue, span);
+        dest
     }
 
     /// Whether `*p` on a reference to `ty` answers a copy of the value
@@ -1761,7 +1837,7 @@ impl<'a> Builder<'a> {
         // checker has already typed the result as that method's return type
         // (`ty`) and rejected ADT operands with no such impl, so a present
         // `impl_methods` entry is the method the call must reach.
-        if let Some(method) = arith_overload_method(op) {
+        if let Some(method) = op.operator_method() {
             let sname = self
                 .adt_dispatch_name(lhs.ty)
                 .or_else(|| self.adt_dispatch_name(self.locals[lhs_local.0 as usize].ty))
@@ -2566,6 +2642,8 @@ impl<'a> Builder<'a> {
             let src_names_fn = self.local_fn_name.contains_key(&value_local);
             if dest_callable && (src_is_fn_def || src_names_fn) {
                 value_local = self.coerce_to_fn_trait_if_needed(value_local, place.ty, span);
+            } else if let Some(callable) = self.callable_type_of(value_local) {
+                value_local = self.coerce_to_fn_trait_if_needed(value_local, callable, span);
             }
         }
         // A container read out of a binding the program still reaches is
@@ -2577,6 +2655,10 @@ impl<'a> Builder<'a> {
                 | HirExprKind::Field { .. }
                 | HirExprKind::TupleIndex { .. }
                 | HirExprKind::Index { .. }
+                | HirExprKind::Unary {
+                    op: HirUnaryOp::Deref,
+                    ..
+                }
         ) {
             let value_ty = self.locals[value_local.0 as usize].ty;
             // A set, deque, or heap read out of a tuple or struct field keeps
@@ -2705,14 +2787,27 @@ impl<'a> Builder<'a> {
         depth: u32,
     ) -> Option<Vec<u8>> {
         let layout = self.tcx.packed_layout(ty)?;
-        if self.tcx.packed_leaves(ty).is_none() {
+        let leaves = self.tcx.packed_leaves(ty);
+        let scalars = leaves.filter(|_| !self.scalars_write_own_order(ty, 0));
+        if scalars.is_none() {
             return self.packed_ordering_stream_with_nested(ty, &layout, enclosing, at, depth);
         }
         self.tcx.packed_scalar_desc(ty)
     }
 
-    /// The [`gossamer_abi::DESC_PACKED`] descriptor of a packed struct that
-    /// holds more than scalars: its scalar fields as leaves at their offsets,
+    /// Whether a value inside the packed value `ty` of scalars has a
+    /// hand-written `cmp` or `eq`.
+    fn scalars_write_own_order(&self, ty: Ty, depth: u32) -> bool {
+        depth < 12
+            && self.inline_field_tys(ty).is_some_and(|fields| {
+                fields.iter().any(|field| {
+                    self.writes_own_order(*field) || self.scalars_write_own_order(*field, depth + 1)
+                })
+            })
+    }
+
+    /// The [`gossamer_abi::DESC_PACKED`] descriptor of a packed struct or
+    /// tuple that holds more than scalars: its scalar fields as leaves at their offsets,
     /// every other field as a nested leaf carrying the field's own
     /// descriptor, in declaration order.
     fn packed_ordering_stream_with_nested(
@@ -2723,10 +2818,13 @@ impl<'a> Builder<'a> {
         at: usize,
         depth: u32,
     ) -> Option<Vec<u8>> {
-        let gossamer_types::TyKind::Adt { def, substs } = self.tcx.kind_of(ty) else {
-            return None;
+        let fields = match self.tcx.kind_of(ty) {
+            gossamer_types::TyKind::Adt { def, substs } => {
+                self.tcx.adt_field_tys(*def, substs)?.to_vec()
+            }
+            gossamer_types::TyKind::Tuple(fields) => fields.clone(),
+            _ => return None,
         };
-        let fields = self.tcx.adt_field_tys(*def, substs)?.to_vec();
         let mut out = vec![
             gossamer_abi::DESC_PACKED,
             u8::try_from(layout.size / 8).ok()?,
@@ -2735,7 +2833,15 @@ impl<'a> Builder<'a> {
         for (index, (field, offset)) in fields.iter().zip(&layout.field_offsets).enumerate() {
             out.extend(u16::try_from(*offset).ok()?.to_le_bytes());
             if self.tcx.packed_scalar_bytes(*field).is_some() {
-                out.push(self.packed_leaf_kind(*field));
+                if self.writes_own_order(*field) {
+                    out.push(gossamer_abi::packed_leaf::DECLARED);
+                    out.push(self.packed_leaf_kind(*field));
+                    let whole =
+                        self.ordering_stream_inner(*field, enclosing, at + out.len(), depth + 1)?;
+                    out.extend(whole);
+                } else {
+                    out.push(self.packed_leaf_kind(*field));
+                }
             } else {
                 // The field's own descriptor, placed where it begins in the
                 // whole stream, so a type that reaches itself refers back to
@@ -2764,6 +2870,9 @@ impl<'a> Builder<'a> {
         let mut peeled = ty;
         while let TyKind::Ref { inner, .. } = self.tcx.kind_of(peeled) {
             peeled = *inner;
+        }
+        if self.writes_own_order(peeled) {
+            return self.ordering_stream(peeled);
         }
         if let Some(stream) = self.packed_ordering_stream(peeled) {
             return Some(stream);
@@ -2836,7 +2945,7 @@ impl<'a> Builder<'a> {
         at: usize,
         depth: u32,
     ) -> Option<Vec<u8>> {
-        use gossamer_types::{ArrayLen, IntTy, TyKind};
+        use gossamer_types::TyKind;
         if depth > 12 {
             return None;
         }
@@ -2849,6 +2958,189 @@ impl<'a> Builder<'a> {
                 _ => break,
             }
         }
+        if self.writes_own_order(peeled) {
+            self.declared_orders.borrow_mut().push(peeled);
+            let mut out = self.declared_entry(peeled)?;
+            out.extend(self.structural_stream(peeled, enclosing, at + out.len(), depth)?);
+            return Some(out);
+        }
+        self.structural_stream(peeled, enclosing, at, depth)
+    }
+
+    /// Whether the program writes a `cmp` or `eq` for `ty`.
+    pub(crate) fn writes_own_order(&self, ty: Ty) -> bool {
+        self.written_function(ty, gossamer_ast::USER_COMPARATOR_PREFIX)
+            .or_else(|| self.written_function(ty, gossamer_ast::USER_EQUALITY_PREFIX))
+            .is_some()
+    }
+
+    /// Whether comparing two values of `ty` may run a `cmp` or `eq` the
+    /// program writes, for `ty` or for a value inside it.
+    fn reaches_own_order(&self, ty: Ty) -> bool {
+        self.ordering_stream(ty)
+            .is_some_and(|stream| stream.contains(&gossamer_abi::DESC_DECLARED))
+    }
+
+    /// The program's function for `ty` under `prefix`, if it has one.
+    pub(crate) fn written_function(&self, ty: Ty, prefix: &str) -> Option<String> {
+        let gossamer_types::TyKind::Adt { def, substs } = self.tcx.kind(ty)? else {
+            return None;
+        };
+        let name = format!("{prefix}{}", self.tcx.def_name(*def)?.replace("::", "__"));
+        let callable = if substs.is_empty() {
+            self.fn_ret_names.contains_key(&name)
+        } else {
+            self.tcx.generic_comparator(&name).is_some()
+        };
+        callable.then_some(name)
+    }
+
+    /// The [`gossamer_abi::DESC_DECLARED`] tag and type number of `ty`.
+    fn declared_entry(&self, ty: Ty) -> Option<Vec<u8>> {
+        let id = self.declared_id(ty)?;
+        let mut out = vec![gossamer_abi::DESC_DECLARED];
+        out.extend(gossamer_abi::declared_id_bytes(id));
+        Some(out)
+    }
+
+    fn declared_id(&self, ty: Ty) -> Option<u64> {
+        let gossamer_types::TyKind::Adt { def, substs } = self.tcx.kind(ty)? else {
+            return None;
+        };
+        let mut name = self.tcx.def_name(*def)?.to_string();
+        if !substs.is_empty() {
+            name.push(' ');
+            name.push_str(&gossamer_types::printer::render_ty(self.tcx, ty));
+        }
+        Some(gossamer_abi::declared_type_id(&name))
+    }
+
+    /// The address of the program's function for `ty` under `prefix`: the
+    /// instance made for the type's arguments when it is generic.
+    fn written_function_address(&self, ty: Ty, prefix: &str) -> Option<Rvalue> {
+        let name = self.written_function(ty, prefix)?;
+        let gossamer_types::TyKind::Adt { substs, .. } = self.tcx.kind_of(ty) else {
+            return None;
+        };
+        if let Some(def) = self.tcx.generic_comparator(&name) {
+            return Some(Rvalue::Use(Operand::FnRef {
+                def,
+                substs: substs.clone(),
+            }));
+        }
+        Some(Rvalue::CallIntrinsic {
+            name: "gos_fn_addr",
+            args: vec![Operand::Const(ConstValue::Str(name))],
+        })
+    }
+
+    /// Records how to order the keys of each `BTreeMap` in the body whose key
+    /// holds a value with a hand-written `cmp`.
+    fn describe_ordered_keys(&mut self) {
+        use gossamer_types::TyKind;
+        let mut keys: Vec<Ty> = Vec::new();
+        for decl in &self.locals {
+            let mut ty = decl.ty;
+            while let TyKind::Ref { inner, .. } = self.tcx.kind_of(ty) {
+                ty = *inner;
+            }
+            if let TyKind::HashMap {
+                key, ordered: true, ..
+            } = self.tcx.kind_of(ty)
+                && !keys.contains(key)
+            {
+                keys.push(*key);
+            }
+        }
+        for key in keys {
+            if let Some(description) = self.own_order_description(key) {
+                self.tcx.register_key_order(key, description);
+            }
+        }
+    }
+
+    /// The description that orders values of `ty`, when `ty` holds an enum with
+    /// payloads or a value with a hand-written `cmp`. The bytes such a key
+    /// encodes to do not order it: an enum's payloads are encoded to be told
+    /// apart, not compared.
+    pub(crate) fn own_order_description(&self, ty: Ty) -> Option<String> {
+        const NEEDS_DESCRIPTION: [u8; 3] = [
+            gossamer_abi::DESC_ENUM,
+            gossamer_abi::DESC_FLAT_ENUM,
+            gossamer_abi::DESC_DECLARED,
+        ];
+        let stream = self.ordering_stream(ty)?;
+        stream
+            .iter()
+            .any(|tag| NEEDS_DESCRIPTION.contains(tag))
+            .then(|| stream.iter().map(|&b| b as char).collect())
+    }
+
+    /// Records, at the start of the body, the functions of every type whose
+    /// own `cmp` or `eq` a comparison in it reaches through a descriptor.
+    pub(crate) fn record_declared_orders(&mut self) {
+        self.describe_ordered_keys();
+        let mut types = self.declared_orders.take();
+        types.sort_unstable_by_key(|ty| ty.as_u32());
+        types.dedup();
+        let mut stmts = Vec::new();
+        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+        let unit_ty = self.tcx.unit();
+        let span = self.blocks[0].span;
+        for ty in types {
+            // A template is only the source of its instances, each of which
+            // records the types it compares.
+            if crate::monomorph::ty_contains_param(self.tcx, ty) {
+                continue;
+            }
+            let Some(id) = self.declared_id(ty) else {
+                continue;
+            };
+            let mut args = vec![Operand::Const(ConstValue::Int(i128::from(id)))];
+            for prefix in [
+                gossamer_ast::USER_COMPARATOR_PREFIX,
+                gossamer_ast::USER_EQUALITY_PREFIX,
+            ] {
+                args.push(match self.written_function_address(ty, prefix) {
+                    Some(function) => {
+                        let address = self.fresh(i64_ty);
+                        stmts.push((address, function));
+                        Operand::Copy(Place::local(address))
+                    }
+                    None => Operand::Const(ConstValue::Int(0)),
+                });
+            }
+            let by_address =
+                self.tcx.elem_is_addressed_aggregate(ty) || self.tcx.is_flat_enum_ty(ty);
+            args.push(Operand::Const(ConstValue::Int(i128::from(cmp_form(
+                by_address,
+            )))));
+            let record = Rvalue::CallIntrinsic {
+                name: "gos_rt_declare_order",
+                args,
+            };
+            stmts.push((self.fresh(unit_ty), record));
+        }
+        let entry = stmts.into_iter().map(|(local, rvalue)| Statement {
+            kind: StatementKind::Assign {
+                place: Place::local(local),
+                rvalue,
+            },
+            span,
+            inlined: None,
+        });
+        self.blocks[0].stmts.splice(0..0, entry);
+    }
+
+    /// [`Self::ordering_stream_inner`] for a type compared by what it holds.
+    fn structural_stream(
+        &self,
+        peeled: Ty,
+        enclosing: &[Enclosing],
+        at: usize,
+        depth: u32,
+    ) -> Option<Vec<u8>> {
+        use gossamer_types::{ArrayLen, IntTy, TyKind};
         match self.tcx.kind_of(peeled) {
             TyKind::Int(IntTy::I128) => Some(vec![gossamer_abi::TUPLE_TAG_I128]),
             TyKind::Int(IntTy::U128) => Some(vec![gossamer_abi::TUPLE_TAG_U128]),
@@ -3001,7 +3293,8 @@ impl<'a> Builder<'a> {
                 if self.tcx.fieldless_enum_bytes(peeled).is_some() {
                     return Some(vec![FLAT_TAG_UNSIGNED]);
                 }
-                let variants = self.tcx.enum_variant_tys(def)?.to_vec();
+                let variants = self.tcx.enum_variant_tys_of(def, &substs)?.to_vec();
+                let declared = self.tcx.enum_variant_tys(def)?.to_vec();
                 let count = u8::try_from(variants.len()).ok()?;
                 let inline = u8::from(self.tcx.is_inline_enum_ty(peeled));
                 let mut out = vec![gossamer_abi::DESC_ENUM, inline, count];
@@ -3011,9 +3304,12 @@ impl<'a> Builder<'a> {
                     at,
                     by_value: false,
                 });
-                for fields in &variants {
+                for (fields, declared) in variants.iter().zip(&declared) {
                     out.push(u8::try_from(fields.len()).ok()?);
-                    for f in fields {
+                    for (f, declared) in fields.iter().zip(declared) {
+                        if self.parameter_payload_is_boxed(*declared, *f) {
+                            out.push(gossamer_abi::DESC_BOXED);
+                        }
                         out.extend(self.ordering_stream_inner(
                             *f,
                             &inner,
@@ -3054,6 +3350,10 @@ impl<'a> Builder<'a> {
                 // A unit-only enum keeps only its discriminant in a shared
                 // word, where its own descriptor would read two slots.
                 if crate::lower::flat_enums::is_unit_only_enum(self.tcx, *field) {
+                    if self.writes_own_order(*field) {
+                        self.declared_orders.borrow_mut().push(*field);
+                        out.extend(self.declared_entry(*field)?);
+                    }
                     out.push(0);
                 } else {
                     out.extend(self.ordering_stream_inner(
@@ -3115,6 +3415,9 @@ impl<'a> Builder<'a> {
             && int_ty.is_wide()
         {
             return Some((1, vec![self.scalar_cmp_tag(peeled)?]));
+        }
+        if self.writes_own_order(peeled) {
+            return Some((1, self.ordering_stream(peeled)?));
         }
         // A packed struct is one descriptor entry, however many slots it spans.
         if let Some(stream) = self.packed_ordering_stream(peeled) {
@@ -3378,7 +3681,8 @@ impl<'a> Builder<'a> {
                     value,
                     ordered: false,
                 } if self.compares_by_content(*value)
-                    && self.map_value_compare(ty).is_some_and(|v| v.kind == 0) =>
+                    && (self.map_value_compare(ty).is_some_and(|v| v.kind == 0)
+                        || self.reaches_own_order(*value)) =>
                 {
                     Some((crate::lower::MAP_EQ_HELPER, vec![*key, *value]))
                 }
@@ -5759,25 +6063,6 @@ fn int_assoc_const(segments: &[&str]) -> Option<(gossamer_types::IntTy, i128)> {
         _ => return None,
     };
     Some((ty, value))
-}
-
-/// Operator-overload impl-method name for an arithmetic binary operator
-/// (`+` -> `add`, `-` -> `sub`, `*` -> `mul`, `/` -> `div`), or `None` for
-/// operators that do not dispatch to a user method.
-fn arith_overload_method(op: HirBinaryOp) -> Option<&'static str> {
-    match op {
-        HirBinaryOp::Add => Some("add"),
-        HirBinaryOp::Sub => Some("sub"),
-        HirBinaryOp::Mul => Some("mul"),
-        HirBinaryOp::Div => Some("div"),
-        HirBinaryOp::Rem => Some("rem"),
-        HirBinaryOp::BitAnd => Some("bitand"),
-        HirBinaryOp::BitOr => Some("bitor"),
-        HirBinaryOp::BitXor => Some("bitxor"),
-        HirBinaryOp::Shl => Some("shl"),
-        HirBinaryOp::Shr => Some("shr"),
-        _ => None,
-    }
 }
 
 /// Bit width of an integer type narrower than the i64 the arithmetic ops

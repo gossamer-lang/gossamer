@@ -78,6 +78,7 @@ impl<'tcx> FnBuilder<'tcx> {
             loop_stack: Vec::new(),
             pending_loop_label: None,
             defer_stack: Vec::new(),
+            inherited_last_uses: None,
             unwind_table: Vec::new(),
             unwind_region_start: 0,
             running_defers: Vec::new(),

@@ -281,6 +281,40 @@ pub extern "C" fn gos_rt_bits_count_zeros(x: i64) -> i64 {
     i64::from((x as u64).count_zeros())
 }
 
+/// The bitmask of 16 lane tests, each 0 or 1, with lane `i` at bit `i`.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    reason = "one argument per lane, so compiled code passes tests it holds in registers"
+)]
+#[unsafe(no_mangle)]
+pub extern "C" fn gos_rt_bits_from_lanes(
+    lane0: i64,
+    lane1: i64,
+    lane2: i64,
+    lane3: i64,
+    lane4: i64,
+    lane5: i64,
+    lane6: i64,
+    lane7: i64,
+    lane8: i64,
+    lane9: i64,
+    lane10: i64,
+    lane11: i64,
+    lane12: i64,
+    lane13: i64,
+    lane14: i64,
+    lane15: i64,
+) -> i64 {
+    [
+        lane0, lane1, lane2, lane3, lane4, lane5, lane6, lane7, lane8, lane9, lane10, lane11,
+        lane12, lane13, lane14, lane15,
+    ]
+    .into_iter()
+    .rev()
+    .fold(0, |bits, lane| (bits << 1) | lane)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_bits_leading_zeros(x: i64) -> i64 {
     i64::from((x as u64).leading_zeros())

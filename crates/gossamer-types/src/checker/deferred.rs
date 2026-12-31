@@ -1625,6 +1625,7 @@ impl TypeChecker<'_> {
                     if matches!(other, TyKind::Adt { .. }) && self.adt_name_of(cur).is_some() {
                         self.record(base.id, cur);
                         if let Some(ret) = self.adt_op_method_ret(cur, "index", 1) {
+                            self.record_operator_const_args(base.id, cur, "index");
                             return ret;
                         }
                     }

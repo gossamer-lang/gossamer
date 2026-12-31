@@ -186,7 +186,7 @@ impl TypeChecker<'_> {
     }
 
     /// The element type of `ty` when it is `ffi::View<T>`.
-    fn ffi_view_elem(&mut self, ty: Ty) -> Option<Ty> {
+    pub(super) fn ffi_view_elem(&mut self, ty: Ty) -> Option<Ty> {
         let (_, name, args) = self.adt_name(ty)?;
         (name == VIEW_TYPE).then(|| args.first().copied()).flatten()
     }

@@ -109,6 +109,22 @@ impl<'a> Builder<'a> {
         crate::monomorph::subst_param_ty(self.tcx, param, &subst_tys)
     }
 
+    /// The `Fn` type of the function in `local`, or `None` when there is none
+    /// or its signature is generic.
+    pub(crate) fn callable_type_of(&mut self, local: Local) -> Option<Ty> {
+        use gossamer_types::TyKind;
+        let sig = match self.tcx.kind_of(self.locals[local.0 as usize].ty) {
+            TyKind::FnDef { def, substs } if substs.is_empty() => gossamer_types::FnSig {
+                inputs: self.fn_inputs.get(def)?.clone(),
+                output: *self.fn_returns.get(def)?,
+            },
+            TyKind::FnPtr(sig) if self.local_fn_name.contains_key(&local) => sig.clone(),
+            _ => return None,
+        };
+        let callable = self.tcx.intern(TyKind::FnTrait(sig));
+        (!self.tcx.ty_contains_param(callable)).then_some(callable)
+    }
+
     /// [`Self::instantiate_param_ty`] for a callee named without a `FnDef`, a
     /// method among them: the instantiation is read off the argument's own
     /// type, matched position by position against the parameter's.
@@ -398,6 +414,72 @@ impl<'a> Builder<'a> {
             target: Some(next),
         });
         self.set_current(next);
+        // What the goroutine returns, so the runtime can free a result that is
+        // never joined, and count one that is wider than a word.
+        let carrier = self.is_result_or_option_adt(elem);
+        let copied = carrier
+            || self.tcx.is_wide_int(elem)
+            || (self.tcx.elem_is_addressed_aggregate(elem) && !self.is_by_value_enum_ty(elem));
+        let meta = if copied {
+            // As for any boxed value, the layout that lists every counted field
+            // is used when the type has one.
+            let copy_meta = self.ensure_aggr_copy_meta(elem);
+            let box_meta = if carrier {
+                self.ensure_carrier_box_meta(elem)
+            } else {
+                None
+            };
+            self.ensure_aggr_struct_meta(elem)
+                .or(box_meta)
+                .or(copy_meta)
+        } else {
+            None
+        };
+        let returned = match self.tcx.kind_of(elem) {
+            _ if meta.is_some() => {
+                let bytes = if carrier {
+                    16
+                } else {
+                    self.type_slot_bytes(elem).max(8)
+                };
+                Some(format!("B{bytes}"))
+            }
+            TyKind::String => Some("S".to_string()),
+            TyKind::Vec(_) | TyKind::Slice(_) => Some("V".to_string()),
+            TyKind::JsonValue => Some("J".to_string()),
+            // A closure comes back as its environment, which is counted.
+            TyKind::FnPtr(_) => Some("R".to_string()),
+            _ if self.tcx.is_counted_node(elem) => Some("R".to_string()),
+            _ => crate::lower::helpers::table_payload_kind(self.tcx, elem).map(|kind| {
+                let table = match kind {
+                    5 => "M",
+                    6 => "E",
+                    7 => "D",
+                    _ => "V",
+                };
+                table.to_string()
+            }),
+        };
+        let setters = [
+            ("gos_rt_chan_set_elem_desc", returned),
+            ("gos_rt_chan_set_result_meta", meta),
+        ];
+        for (name, shape) in setters {
+            let Some(shape) = shape else { continue };
+            let unit = self.tcx.unit();
+            let sink = self.fresh(unit);
+            self.emit_assign(
+                Place::local(sink),
+                Rvalue::CallIntrinsic {
+                    name,
+                    args: vec![
+                        Operand::Copy(Place::local(dest)),
+                        Operand::Const(ConstValue::Str(shape)),
+                    ],
+                },
+                span,
+            );
+        }
         Some(dest)
     }
 
@@ -1141,8 +1223,18 @@ impl<'a> Builder<'a> {
         // and keep the bits; reading the integer register hands the joiner
         // whatever happened to be in it.
         const RET_F64: i64 = 3;
+        const RET_WIDE: i64 = 4;
+        // A `bool` result sets only the low byte of its register.
+        const RET_BOOL: i64 = 5;
         if matches!(self.tcx.kind_of(elem), TyKind::Float(_)) {
             return (RET_F64, ERR_KIND_NONE);
+        }
+        if matches!(self.tcx.kind_of(elem), TyKind::Bool) {
+            return (RET_BOOL, ERR_KIND_NONE);
+        }
+        // A 128-bit integer comes back in two registers.
+        if self.tcx.is_wide_int(elem) {
+            return (RET_WIDE, ERR_KIND_NONE);
         }
         let TyKind::Adt { def, substs } = self.tcx.kind_of(elem).clone() else {
             return (1, ERR_KIND_NONE);
@@ -1269,6 +1361,15 @@ impl<'a> Builder<'a> {
             .and_then(|vs| vs.get(variant_idx as usize))
             .and_then(|vname| self.enums.field_tys_of(enum_name, vname))
             .unwrap_or_default();
+        // A value a type parameter stands for is placed by the type it has here.
+        let field_tys: Vec<Ty> = field_tys
+            .iter()
+            .enumerate()
+            .map(|(i, &declared)| match payload.get(i) {
+                Some(value) => self.placed_payload_ty(declared, self.locals[value.0 as usize].ty),
+                None => declared,
+            })
+            .collect();
         let payload_offsets = self.variant_payload_offsets(&field_tys, n_args);
         // Payload bytes only: the discriminant lives in the RC header byte.
         let bytes = i128::from(self.variant_payload_bytes(&field_tys, n_args));
@@ -1466,6 +1567,15 @@ impl<'a> Builder<'a> {
                     use gossamer_abi::rc::{RC_CHILD_KIND_SHIFT, RC_CHILD_VEC};
                     child_offsets.push(child_word | (RC_CHILD_VEC << RC_CHILD_KIND_SHIFT));
                     counted_payloads[i] = Some("gos_rt_vec_retain");
+                } else if matches!(
+                    self.tcx.kind_of(payload_ty),
+                    gossamer_types::TyKind::JsonValue
+                ) {
+                    // The node frees the handle it stores, so it stores a new one.
+                    use gossamer_abi::rc::{RC_CHILD_JSON, RC_CHILD_KIND_SHIFT};
+                    child_offsets.push(child_word | (RC_CHILD_JSON << RC_CHILD_KIND_SHIFT));
+                    payload_locals.push(self.own_json_handle(payload_local, span));
+                    continue;
                 } else if let Some((kind, retain)) = self.shared_handle_capture(payload_ty) {
                     // A map, set, deque, or heap is owned by the node the same
                     // way, through the count its handle keeps.
@@ -1485,6 +1595,13 @@ impl<'a> Builder<'a> {
                     ));
                     blob_carrier_payloads[i] = true;
                 } else {
+                    if self.carries_json(payload_ty) {
+                        payload_locals.push(self.own_json_handle(payload_local, span));
+                        child_offsets.extend(crate::lower::helpers::carrier_heap_child_entries(
+                            self.tcx, payload_ty, child_word,
+                        ));
+                        continue;
+                    }
                     // An `Option` / `Result` holding a heap value hands the
                     // carrier's share to the node, whose release gives it back.
                     child_offsets.extend(crate::lower::helpers::carrier_heap_child_entries(
@@ -1683,7 +1800,11 @@ impl<'a> Builder<'a> {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
-        let symbol = format!("gos_rc_meta_{sanitised}_v{variant_idx}");
+        // Two instances of a generic enum may hold different counted words, so
+        // the layout is part of the name.
+        let layout = Self::layout_suffix(child_offsets);
+        let cyclic = if acyclic { "" } else { "_c" };
+        let symbol = format!("gos_rc_meta_{sanitised}_v{variant_idx}{cyclic}{layout}");
         let kind = if acyclic {
             RC_KIND_STRUCT | RC_KIND_ACYCLIC
         } else {

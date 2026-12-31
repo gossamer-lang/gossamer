@@ -338,6 +338,17 @@ impl<'a> Builder<'a> {
         {
             return self.lower_foreign_call(args, ty, span);
         }
+        // A whole-vector `Simd` operation is one intrinsic over its operands.
+        if let HirExprKind::Path {
+            segments,
+            def: None,
+        } = &callee.kind
+            && let [only] = segments.as_slice()
+            && let Some(name) = gossamer_hir::whole_vector_intrinsic(&only.name)
+        {
+            let intrinsic = super::foreign::FfiIntrinsic::Runtime(name);
+            return self.lower_ffi_intrinsic(intrinsic, args, ty, span);
+        }
         if let HirExprKind::Path {
             segments,
             def: None,
@@ -532,6 +543,17 @@ impl<'a> Builder<'a> {
             if joined == "String::from"
                 && args.len() == 1
                 && !self.impl_methods.contains_key(joined.as_str())
+            {
+                return self.lower_expr(&args[0]);
+            }
+            // There is nothing to join to a single literal.
+            if joined == "__concat"
+                && let [
+                    HirExpr {
+                        kind: HirExprKind::Literal(gossamer_hir::HirLiteral::String(_)),
+                        ..
+                    },
+                ] = args
             {
                 return self.lower_expr(&args[0]);
             }

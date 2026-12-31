@@ -1,0 +1,138 @@
+// A `Result` works as a map or set key, alone or inside a struct, a tuple, or
+// an enum.
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Point {
+    x: i64
+    y: i64
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Job {
+    id: i64
+    outcome: Result<i64, String>
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    Start(i64)
+    Done(Option<i64>, Result<i64, String>)
+    Idle
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Tree<T> {
+    Leaf(T)
+    Pair(Option<T>, Result<T, String>)
+    Empty
+}
+
+fn plain_results() {
+    let mut m: Map<Result<i64, String>, i64> = {}
+    m.insert(Ok(1), 10)
+    m.insert(Err("late"), 20)
+    m.insert(Ok(1), 11)
+    m[Err("lost")] = 30
+    let late: Result<i64, String> = Err("late")
+    println(format("{} {} {}", m[Ok(1)], m[late], m.len()))
+    println(format("{} {}", m.contains_key(Err("lost")), m.contains_key(Err("none"))))
+    println(format("{:?}", m.remove(Err("lost"))))
+    let mut keys = m.keys()
+    keys.sort()
+    println(keys)
+    let mut total = 0
+    for (k, v) in m {
+        if let Err(text) = k { total += text.len() }
+        total += v
+    }
+    println(total)
+}
+
+fn results_in_sets() {
+    let mut s: Set<Result<String, i64>> = #{}
+    s.insert(Ok("x"))
+    s.insert(Err(3))
+    s.insert(Ok("x"))
+    let x: Result<String, i64> = Ok("x")
+    println(format("{} {} {}", s.contains(x), s.contains(Err(4)), s.len()))
+    let ordered: BTreeSet<Result<i64, String>> = BTreeSet::from(#[Err("b"), Ok(3), Ok(-1), Err("a")])
+    println(ordered)
+    let floats: BTreeSet<Result<f64, i64>> = BTreeSet::from(#[Ok(2.5), Err(1), Ok(-0.5)])
+    println(floats)
+    let units: Set<Result<(), String>> = Set::from(#[Ok(()), Err("e"), Ok(())])
+    println(units.len())
+}
+
+fn results_with_wide_payloads() {
+    let mut m: BTreeMap<Result<Point, Vec<String>>, i64> = BTreeMap::new()
+    m.insert(Ok(Point { x: 2, y: 1 }), 1)
+    m.insert(Err(#["b", "a"]), 2)
+    m.insert(Ok(Point { x: 1, y: 9 }), 3)
+    m.insert(Err(#["a"]), 4)
+    m.insert(Ok(Point { x: 2, y: 1 }), 5)
+    println(m)
+    println(format("{:?} {:?}", m.get(Ok(Point { x: 1, y: 9 })), m.get(Err(#["a", "b"]))))
+    println(format("{:?}", m.first_key_value()))
+    let mut nested: Map<Result<Option<i64>, Result<String, i64>>, String> = {}
+    nested.insert(Ok(Some(1)), "some")
+    nested.insert(Ok(None), "none")
+    nested.insert(Err(Ok("inner")), "ok")
+    nested.insert(Err(Err(7)), "err")
+    println(format("{} {} {} {}", nested[Ok(Some(1))], nested[Ok(None)], nested[Err(Ok("inner"))], nested[Err(Err(7))]))
+    println(nested.len())
+}
+
+fn results_inside_keys() {
+    let mut jobs: Map<Job, String> = {}
+    jobs.insert(Job { id: 1, outcome: Ok(1) }, "ok")
+    jobs.insert(Job { id: 1, outcome: Err("a") }, "failed")
+    println(format("{} {}", jobs[Job { id: 1, outcome: Err("a") }], jobs.len()))
+    let mut pairs: BTreeMap<(i64, Result<i64, String>), i64> = BTreeMap::new()
+    pairs.insert((2, Ok(5)), 1)
+    pairs.insert((1, Err("z")), 2)
+    pairs.insert((1, Ok(9)), 3)
+    println(pairs.keys())
+    let steps = { Step::Start(2): "two", Step::Done(Some(1), Err("e")): "failed", Step::Idle: "idle" }
+    println(format("{} {} {}", steps[Step::Start(2)], steps[Step::Done(Some(1), Err("e"))], steps[Step::Idle]))
+    println(steps.get(Step::Done(Some(1), Err("f"))).is_none())
+    let seen = #{ Step::Done(None, Ok(1)), Step::Start(1), Step::Done(None, Ok(1)) }
+    println(format("{} {}", seen.len(), seen.contains(Step::Done(None, Ok(1)))))
+    let trees = { Tree::Leaf("a"): 1, Tree::Pair(None, Ok("k")): 2, Tree::Empty: 3 }
+    println(format("{} {} {}", trees[Tree::Leaf("a")], trees[Tree::Pair(None, Ok("k"))], trees[Tree::Empty]))
+    let mut ordered: BTreeMap<Step, i64> = BTreeMap::new()
+    ordered.insert(Step::Idle, 1)
+    ordered.insert(Step::Done(None, Ok(1)), 2)
+    ordered.insert(Step::Done(Some(0), Err("x")), 3)
+    ordered.insert(Step::Start(5), 4)
+    println(ordered.keys())
+    let lookup = Map::from(#[(Step::Start(1), 1), (Step::Done(None, Err("q")), 2)])
+    println(lookup[Step::Done(None, Err("q"))])
+}
+
+fn keys_read_again_after_a_lookup() {
+    let mut m: Map<Option<String>, i64> = {}
+    m.insert(Some("late"), 20)
+    m.insert(None, 1)
+    let k: Option<String> = Some("late")
+    let found = m.get(k)
+    let has = m.contains_key(k)
+    println(format("{:?} {} {} {:?}", found, has, m[k], k))
+    let mut s: Set<Result<i64, String>> = #{}
+    let e: Result<i64, String> = Err("x")
+    s.insert(e)
+    let has = s.contains(e)
+    s.remove(e)
+    println(format("{} {} {:?}", has, s.len(), e))
+    let removed = m.remove(k)
+    println(format("{:?} {:?} {}", removed, k, m.len()))
+    m.insert(Some("back"), 2)
+    for (key, v) in m { println(format("{:?} {}", key, v)) }
+}
+
+fn main() {
+    keys_read_again_after_a_lookup()
+    plain_results()
+    results_in_sets()
+    results_with_wide_payloads()
+    results_inside_keys()
+}

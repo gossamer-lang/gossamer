@@ -1,0 +1,30 @@
+// `fold` with an `Option` as the running value.
+fn built_in_place() {
+    let o = Some(#[0])
+    println(f"{#[1, 2].fold(o, |mut a, b| { if let Some(v) = &mut a { v.push(b) }; a }):?} {o:?}")
+}
+fn read_in_place() {
+    let o = Some(#[0])
+    let r = #[1, 2].fold(o, |mut a, b| { println(b); a })
+    println(f"{r:?}")
+    let r = #[1, 2].fold(o, |mut a, b| { if let Some(v) = &mut a { println(f"{b}"); v.push(b) }; a })
+    println(f"{r:?}")
+    let r = #[1, 2].fold(o, |mut a, b| { if let Some(v) = &mut a { let c = b; v.push(c + 5) }; a })
+    println(f"{r:?}")
+}
+fn left_alone() {
+    let o = Some(#[0])
+    let r = #[1, 2].fold(o, |mut a, b| { println(b); a })
+    println(r.is_some())
+}
+fn results() {
+    let start: Result<i64, String> = Ok(1)
+    let r = #[1, 2, 3].fold(start, |acc, n| match acc { Ok(v) => Ok(v + n), Err(e) => Err(e) })
+    println(f"{r:?}")
+}
+fn main() {
+    built_in_place()
+    read_in_place()
+    left_alone()
+    results()
+}

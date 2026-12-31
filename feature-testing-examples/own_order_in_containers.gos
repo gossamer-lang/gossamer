@@ -1,0 +1,143 @@
+//! A type's own `eq` and `cmp` decide wherever its values are compared.
+
+struct Key {
+    n: i64
+    note: String
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: Key) -> bool { self.n == other.n }
+}
+
+impl Ord for Key {
+    fn cmp(&self, other: Key) -> i64 { other.n - self.n }
+}
+
+struct Small { n: i64 }
+
+impl Ord for Small {
+    fn cmp(&self, other: Small) -> i64 { other.n - self.n }
+}
+
+enum Level { Low, Mid, High }
+
+impl Ord for Level {
+    fn cmp(&self, other: Level) -> i64 { other as i64 - self as i64 }
+}
+
+enum Shape {
+    Dot(i64, String)
+    Empty
+}
+
+impl PartialEq for Shape {
+    fn eq(&self, other: Shape) -> bool {
+        match (self, other) {
+            (Shape::Dot(a, _), Shape::Dot(b, _)) => a == b
+            (Shape::Empty, Shape::Empty) => true
+            _ => false
+        }
+    }
+}
+
+impl Ord for Shape {
+    fn cmp(&self, other: Shape) -> i64 {
+        match (self, other) {
+            (Shape::Dot(a, _), Shape::Dot(b, _)) => b - a
+            (Shape::Empty, Shape::Empty) => 0
+            (Shape::Empty, _) => -1
+            _ => 1
+        }
+    }
+}
+
+#[derive(PartialOrd, Ord)]
+struct Holder {
+    level: Level
+    small: Small
+    flag: bool
+    list: Vec<Key>
+}
+
+fn key(n: i64, note: String) -> Key { Key { n, note } }
+
+fn equal() {
+    let a, b, c = key(1, "a"), key(1, "b"), key(2, "c")
+    println(f"direct {a == b} {a == c}")
+    println(f"list {#[a] == #[b]} {#[a] == #[c]} {#[#[a]] == #[#[b]]}")
+    println(f"tuple {(a, 1) == (b, 1)} {(a, 1) == (c, 1)} {(a, "x") == (b, "x")}")
+    println(f"option {Some(a) == Some(b)} {Some(a) == Some(c)}")
+    println(f"array {[a] == [b]} {[a] == [c]}")
+    let ma, mb, mc = { "k": a }, { "k": b }, { "k": c }
+    println(f"map {ma == mb} {ma == mc}")
+    println(f"contains {#[a].contains(b)} {[a].contains(b)} {#[(a, 1)].contains((b, 1))} {#[a].index_of(b):?}")
+    println(f"count {#[a, b, c].count_of(a)} {#[a, b, c].dedup().len()}")
+    println(f"enum {Shape::Dot(1, "x") == Shape::Dot(1, "y")} {#[Shape::Dot(1, "x")] == #[Shape::Dot(1, "y")]} {Some(Shape::Empty) == Some(Shape::Dot(1, ""))}")
+    println(f"enum pair {(Shape::Dot(1, "x"), 1) == (Shape::Dot(1, "y"), 1)}")
+}
+
+fn order() {
+    let a, b = key(1, "a"), key(2, "b")
+    let s, t = Small { n: 1 }, Small { n: 2 }
+    println(f"direct {a < b} {s < t} {Level::Low < Level::High}")
+    println(f"list {#[a] < #[b]} {#[s] < #[t]} {#[Level::Low] < #[Level::High]}")
+    println(f"tuple {(a, 1) < (b, 1)} {(1, s) < (1, t)} {(1, Level::Low) < (1, Level::High)}")
+    println(f"narrow {(1 as u8, Level::Low, true) < (1 as u8, Level::High, true)}")
+    println(f"option {Some(a) < Some(b)} {Some(s) < Some(t)} {Some(Level::Low) < Some(Level::High)}")
+    println(f"array {[a] < [b]} {[s] < [t]} {[Level::Low] < [Level::High]}")
+    println(f"enum {(Shape::Dot(1, ""), 1) < (Shape::Dot(2, ""), 1)} {#[Shape::Empty] < #[Shape::Dot(1, "")]}")
+    let x = Holder { level: Level::Low, small: s, flag: true, list: #[a] }
+    let y = Holder { level: Level::High, small: s, flag: true, list: #[a] }
+    let z = Holder { level: Level::Low, small: s, flag: true, list: #[b] }
+    println(f"holder {x < y} {x < z} {#[x] < #[y]} {(x, 1) < (z, 1)}")
+}
+
+fn sorted() {
+    let mut pairs = #[(Small { n: 1 }, "one"), (Small { n: 3 }, "three"), (Small { n: 2 }, "two")]
+    pairs.sort()
+    println(pairs)
+    let mut lists = #[#[Small { n: 1 }], #[Small { n: 3 }], #[Small { n: 2 }]]
+    lists.sort()
+    println(lists)
+    let mut levels = #[(1, Level::Low), (1, Level::High), (1, Level::Mid)]
+    levels.sort()
+    println(levels)
+    let mut words = #["b", "ccc", "aa"]
+    words.sort_by_key(|w| (Small { n: w.len() }, w))
+    println(words)
+    words.sort_by_key(|w| #[Small { n: 0 - w.len() }])
+    println(words)
+    println(f"{pairs.iter().max():?} {pairs.iter().min():?}")
+    println(f"{pairs.binary_search((Small { n: 2 }, "two")):?}")
+}
+
+fn containers() {
+    let mut heap = MaxHeap::from([(Small { n: 1 }, 1), (Small { n: 3 }, 3), (Small { n: 2 }, 2)])
+    let mut out = #[]
+    while let Some((_, v)) = heap.pop() { out.push(v) }
+    println(out)
+    let mut tree: BTreeMap<(Small, i64), i64> = BTreeMap::new()
+    for n in [2, 1, 3] { tree.insert((Small { n }, 0), n) }
+    println(tree.values())
+    let mut by_list: BTreeMap<Vec<Small>, i64> = BTreeMap::new()
+    for n in [2, 1, 3] { by_list.insert(#[Small { n }], n) }
+    println(by_list.values())
+    let mut set: BTreeSet<(Level, i64)> = BTreeSet::new()
+    for l in [Level::Mid, Level::Low, Level::High] { set.insert((l, 1)) }
+    println(set)
+    let mut held: BTreeMap<Holder, i64> = BTreeMap::new()
+    for n in [2, 1, 3] {
+        held.insert(Holder { level: Level::Low, small: Small { n }, flag: false, list: #[] }, n)
+    }
+    println(held.values())
+}
+
+fn main() {
+    equal()
+    order()
+    sorted()
+    containers()
+    let mut shared = #[Frozen::new(key(1, "a")), Frozen::new(key(3, "c")), Frozen::new(key(2, "b"))]
+    shared.sort_by_key(|k| k.n)
+    println(shared.map(|k| k.n))
+}

@@ -2161,6 +2161,17 @@ pub(super) fn lower_terminator(
                 let mut typed_param_tys: Vec<ir::Type> = Vec::with_capacity(args.len());
                 for (i, _) in args.iter().enumerate() {
                     let want = match &fn_sig {
+                        // A closure takes a two-word carrier it reads by
+                        // reference as the address of the words.
+                        Some(sig_ref)
+                            if !is_plain_fn
+                                && sig_ref.inputs.get(i).is_some_and(|input| {
+                                    matches!(tcx.kind_of(*input), TyKind::Ref { .. })
+                                        && is_inline_two_word_ty(tcx, *input)
+                                }) =>
+                        {
+                            ptr_ty
+                        }
                         Some(sig_ref) if i < sig_ref.inputs.len() => {
                             callable_slot_ty(tcx, sig_ref.inputs[i], module)
                         }

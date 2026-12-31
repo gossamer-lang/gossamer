@@ -140,6 +140,8 @@ pub fn lower_source_file(
     );
     crate::accessors::inline_field_accessors(&mut program, lowerer.tcx, &mut lowerer.ids);
     crate::place_refs::inline_place_references(&mut program, &mut lowerer.ids);
+    // Last, so a place an expansion above writes a reference into is read too.
+    crate::self_values::read_stored_references(&mut program, &mut *lowerer.tcx, &mut lowerer.ids);
     program
 }
 
@@ -868,11 +870,13 @@ mod literals;
 pub use literals::is_map_literal_block;
 mod json_set;
 mod map_index;
+mod match_source;
 mod mutex_cell;
 mod mutex_guard;
 mod patterns;
 mod rwlock;
 mod simd;
+pub use simd::whole_vector_intrinsic;
 mod template_render;
 mod testing_checks;
 mod try_op;
@@ -1048,9 +1052,16 @@ impl Lowerer<'_> {
     /// Appends the values a call hands its callee's const generic parameters,
     /// which the callee receives as trailing parameters.
     fn append_const_generic_args(&mut self, callee: NodeId, args: &mut Vec<HirExpr>, span: Span) {
-        let Some(consts) = self.table.const_generic_args(callee) else {
-            return;
-        };
+        let consts = self.table.const_generic_args(callee).unwrap_or_default();
+        self.push_const_args(consts.to_vec(), args, span);
+    }
+
+    fn push_const_args(
+        &mut self,
+        consts: Vec<gossamer_types::ConstGenericArg>,
+        args: &mut Vec<HirExpr>,
+        span: Span,
+    ) {
         let lowered: Vec<(HirExprKind, gossamer_types::Ty)> = consts
             .iter()
             .map(|arg| match arg {
@@ -1687,6 +1698,99 @@ impl Lowerer<'_> {
             })
     }
 
+    /// `unwrap`, `expect`, and their `_err` forms on a `Result`, whose panic
+    /// message shows the value. Rendering it needs the value's type.
+    fn lower_checked_unwrap(
+        &mut self,
+        receiver: &AstExpr,
+        name: &Ident,
+        args: &[AstExpr],
+        expr: &AstExpr,
+    ) -> Option<HirExprKind> {
+        match (name.name.as_str(), args) {
+            ("expect", [message]) => self.desugar_expect(receiver, Some(message), expr),
+            ("unwrap", []) if self.is_result_expr(receiver) => {
+                self.desugar_expect(receiver, None, expr)
+            }
+            ("unwrap_err", []) | ("expect_err", [_]) if self.is_result_expr(receiver) => {
+                self.desugar_expect_err(receiver, args.first(), expr)
+            }
+            _ => None,
+        }
+    }
+
+    /// A narrow signed integer's magnitude is taken as a word and narrowed
+    /// back, which wraps `i8::MIN` to itself as unary `-` does, so the value
+    /// stays in its type's range on every tier.
+    fn lower_narrow_abs(
+        &mut self,
+        receiver: &AstExpr,
+        name: &Ident,
+        span: Span,
+    ) -> Option<HirExprKind> {
+        let narrow = self.narrow_signed_int_of(receiver.id)?;
+        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+        let widened = HirExpr {
+            id: self.fresh(),
+            span,
+            ty: i64_ty,
+            kind: HirExprKind::Cast {
+                value: Box::new(self.lower_expr(receiver)),
+                ty: i64_ty,
+            },
+        };
+        let magnitude = HirExpr {
+            id: self.fresh(),
+            span,
+            ty: i64_ty,
+            kind: HirExprKind::MethodCall {
+                receiver: Box::new(widened),
+                name: name.clone(),
+                args: Vec::new(),
+                owner: None,
+                bound_trait: None,
+            },
+        };
+        Some(HirExprKind::Cast {
+            value: Box::new(magnitude),
+            ty: narrow,
+        })
+    }
+
+    /// `it.join(sep)` on an iterator joins what it yields: the elements are
+    /// collected first, and a sequence joins them.
+    fn lower_iterator_join(
+        &mut self,
+        receiver: &AstExpr,
+        name: &Ident,
+        separator: &AstExpr,
+        expr: &AstExpr,
+    ) -> Option<HirExprKind> {
+        let receiver_ty = self.ty_of(receiver.id);
+        let gossamer_types::TyKind::Iterator(elem) = *self.tcx.kind_of(receiver_ty) else {
+            return None;
+        };
+        let collected = HirExpr {
+            id: self.fresh(),
+            span: expr.span,
+            ty: self.tcx.intern(gossamer_types::TyKind::Vec(elem)),
+            kind: HirExprKind::MethodCall {
+                receiver: Box::new(self.lower_expr(receiver)),
+                name: Ident::new("collect"),
+                args: Vec::new(),
+                owner: None,
+                bound_trait: None,
+            },
+        };
+        Some(HirExprKind::MethodCall {
+            receiver: Box::new(collected),
+            name: name.clone(),
+            args: vec![self.lower_expr(separator)],
+            owner: None,
+            bound_trait: None,
+        })
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "single dispatch match over every AST expression kind; splitting it would scatter the one-to-one HIR mapping"
@@ -1700,22 +1804,12 @@ impl Lowerer<'_> {
                 self.lower_struct_literal(expr.id, path, &[], None, expr.span)
             }
             AstExprKind::Path(path) => self.lower_path_expr(expr.id, path),
-            AstExprKind::Call { callee, args } => {
-                if let Some(lowered) = self.lower_simd_call(expr, callee, args) {
-                    lowered
-                } else if let Some(lowered) =
-                    self.lower_sequence_order_call(callee, args, expr.span)
-                {
-                    lowered
-                } else if let Some(lowered) = self.lower_reverse_call(callee, args, expr.span) {
-                    lowered
-                } else if let Some(lowered) = self.lower_tuple_struct_call(callee, args, expr.span)
-                {
-                    lowered
-                } else {
-                    self.lower_plain_call(callee, args, expr)
-                }
-            }
+            AstExprKind::Call { callee, args } => self
+                .lower_simd_call(expr, callee, args)
+                .or_else(|| self.lower_sequence_order_call(callee, args, expr.span))
+                .or_else(|| self.lower_reverse_call(callee, args, expr.span))
+                .or_else(|| self.lower_tuple_struct_call(callee, args, expr.span))
+                .unwrap_or_else(|| self.lower_plain_call(callee, args, expr)),
             AstExprKind::MethodCall {
                 receiver,
                 name,
@@ -1746,35 +1840,11 @@ impl Lowerer<'_> {
                 if let Some(call) = self.lower_on_panic(receiver, name, args, expr.span) {
                     return call;
                 }
-                // `it.join(sep)` on an iterator joins what it yields: the
-                // elements are collected first, and a sequence joins them.
                 if name.name == "join"
                     && let [separator] = args.as_slice()
-                    && let receiver_ty = self.ty_of(receiver.id)
-                    && let gossamer_types::TyKind::Iterator(elem) =
-                        self.tcx.kind_of(receiver_ty).clone()
+                    && let Some(joined) = self.lower_iterator_join(receiver, name, separator, expr)
                 {
-                    let span = expr.span;
-                    let vec_ty = self.tcx.intern(gossamer_types::TyKind::Vec(elem));
-                    let collected = HirExpr {
-                        id: self.fresh(),
-                        span,
-                        ty: vec_ty,
-                        kind: HirExprKind::MethodCall {
-                            receiver: Box::new(self.lower_expr(receiver)),
-                            name: Ident::new("collect"),
-                            args: Vec::new(),
-                            owner: None,
-                            bound_trait: None,
-                        },
-                    };
-                    return HirExprKind::MethodCall {
-                        receiver: Box::new(collected),
-                        name: name.clone(),
-                        args: vec![self.lower_expr(separator)],
-                        owner: None,
-                        bound_trait: None,
-                    };
+                    return joined;
                 }
                 if name.name == "try_into"
                     && args.is_empty()
@@ -1784,26 +1854,7 @@ impl Lowerer<'_> {
                 {
                     return kind;
                 }
-                if name.name == "expect"
-                    && args.len() == 1
-                    && let Some(kind) = self.desugar_expect(receiver, Some(&args[0]), expr)
-                {
-                    return kind;
-                }
-                // `Result::unwrap` names the error it found, which only the
-                // error's own type can render.
-                if name.name == "unwrap"
-                    && args.is_empty()
-                    && self.is_result_expr(receiver)
-                    && let Some(kind) = self.desugar_expect(receiver, None, expr)
-                {
-                    return kind;
-                }
-                if (name.name == "unwrap_err" && args.is_empty()
-                    || name.name == "expect_err" && args.len() == 1)
-                    && self.is_result_expr(receiver)
-                    && let Some(kind) = self.desugar_expect_err(receiver, args.first(), expr)
-                {
+                if let Some(kind) = self.lower_checked_unwrap(receiver, name, args, expr) {
                     return kind;
                 }
                 if let Some(kind) =
@@ -1867,40 +1918,11 @@ impl Lowerer<'_> {
                         args: call_args,
                     };
                 }
-                // A narrow signed integer's magnitude is taken as a word and
-                // narrowed back, which wraps `i8::MIN` to itself as unary `-`
-                // does, so the value stays in its type's range on every tier.
                 if name.name == "abs"
                     && args.is_empty()
-                    && let Some(narrow) = self.narrow_signed_int_of(receiver.id)
+                    && let Some(magnitude) = self.lower_narrow_abs(receiver, name, expr.span)
                 {
-                    let span = expr.span;
-                    let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
-                    let widened = HirExpr {
-                        id: self.fresh(),
-                        span,
-                        ty: i64_ty,
-                        kind: HirExprKind::Cast {
-                            value: Box::new(self.lower_expr(receiver)),
-                            ty: i64_ty,
-                        },
-                    };
-                    let magnitude = HirExpr {
-                        id: self.fresh(),
-                        span,
-                        ty: i64_ty,
-                        kind: HirExprKind::MethodCall {
-                            receiver: Box::new(widened),
-                            name: name.clone(),
-                            args: Vec::new(),
-                            owner: None,
-                            bound_trait: None,
-                        },
-                    };
-                    return HirExprKind::Cast {
-                        value: Box::new(magnitude),
-                        ty: narrow,
-                    };
+                    return magnitude;
                 }
                 // `x.to_bits()` and `x.mul_add(a, b)` are the method
                 // spellings of `f64::to_bits(x)` and `f64::mul_add(x, a, b)`;
@@ -1981,6 +2003,13 @@ impl Lowerer<'_> {
                 let value_ty = self.ty_of(expr.id);
                 self.map_index_read(map, key, value_ty, expr.span).kind
             }
+            AstExprKind::Index { base, index }
+                if let Some(owner) = self.operator_impl_owner(base.id) =>
+            {
+                let node = base.id;
+                let (base, index) = (self.lower_expr(base), self.lower_expr(index));
+                self.operator_call(node, owner, "index", base, vec![index])
+            }
             AstExprKind::Index { base, index } => HirExprKind::Index {
                 base: Box::new(self.lower_expr(base)),
                 index: Box::new(self.lower_sequence_index(index)),
@@ -1999,6 +2028,19 @@ impl Lowerer<'_> {
                 op: UnaryOp::Neg,
                 operand,
             } if let Some(kind) = self.lower_big_neg(operand, expr.span) => kind,
+            AstExprKind::Unary {
+                op: op @ (UnaryOp::Neg | UnaryOp::Not),
+                operand,
+            } if let Some(owner) = self.operator_impl_owner(operand.id) => {
+                let node = operand.id;
+                let method = if matches!(op, UnaryOp::Neg) {
+                    "neg"
+                } else {
+                    "not"
+                };
+                let operand = self.lower_expr(operand);
+                self.operator_call(node, owner, method, operand, Vec::new())
+            }
             AstExprKind::Unary { op, operand } => {
                 let operand = match self.entry_arg_targets.remove(&expr.id) {
                     Some(target) => target,
@@ -2033,15 +2075,19 @@ impl Lowerer<'_> {
             }
             AstExprKind::Match { scrutinee, arms } => {
                 let discarded = self.discarded_value == Some(expr.id);
-                let (lent, scrutinee) = self
+                let (mut lent, mut source) = self
                     .lend_entry_reference(scrutinee)
                     .unwrap_or_else(|| (Vec::new(), self.lower_expr(scrutinee)));
+                let lowered: Vec<_> = arms
+                    .iter()
+                    .map(|arm| self.lower_match_arm(arm, discarded))
+                    .collect();
+                if self.match_outlives_source((scrutinee, source.ty), arms, &lowered) {
+                    lent.push(self.bind_match_source(&mut source));
+                }
                 let matched = HirExprKind::Match {
-                    scrutinee: Box::new(scrutinee),
-                    arms: arms
-                        .iter()
-                        .map(|arm| self.lower_match_arm(arm, discarded))
-                        .collect(),
+                    scrutinee: Box::new(source),
+                    arms: lowered,
                 };
                 if lent.is_empty() {
                     matched
@@ -2158,7 +2204,17 @@ impl Lowerer<'_> {
         // An operator implemented for this right-hand type calls the method
         // the checker chose for it.
         if let Some(method) = self.table.operator_method(lhs.id).map(str::to_string) {
-            return wrapping_call(&method, self.lower_expr(lhs), self.lower_expr(rhs));
+            let owner = self.nominal_impl_owner(lhs.id);
+            let node = lhs.id;
+            let (lhs, rhs) = (self.lower_expr(lhs), self.lower_expr(rhs));
+            return self.operator_call(node, owner, &method, lhs, vec![rhs]);
+        }
+        if let Some(method) = lower_binary_op(op).operator_method()
+            && let Some(owner) = self.nominal_impl_owner(lhs.id)
+        {
+            let node = lhs.id;
+            let (lhs, rhs) = (self.lower_expr(lhs), self.lower_expr(rhs));
+            return self.operator_call(node, Some(owner), method, lhs, vec![rhs]);
         }
         let lhs = self.lower_expr(lhs);
         let rhs = self.lower_expr(rhs);
@@ -2166,6 +2222,63 @@ impl Lowerer<'_> {
             op: lower_binary_op(op),
             lhs: Box::new(lhs),
             rhs: Box::new(rhs),
+        }
+    }
+
+    /// The type an operator applied to `operand` is implemented for, when the
+    /// operator is lowered to a call: `Some(None)` calls the method of the
+    /// operand's type, `Some(Some(owner))` that of an opaque alias.
+    #[allow(
+        clippy::option_option,
+        reason = "whether to call and which alias to name are separate facts"
+    )]
+    fn operator_impl_owner(&mut self, operand: NodeId) -> Option<Option<String>> {
+        if let Some(owner) = self.nominal_impl_owner(operand) {
+            return Some(Some(owner));
+        }
+        (!self.table.operator_const_args(operand).is_empty()).then_some(None)
+    }
+
+    /// The call of the operator method `method` on `receiver`, the operand at
+    /// `node`.
+    ///
+    /// `owner` is the opaque alias the receiver is typed by, if it is one.
+    /// Its impl is filed under the alias's name, and past lowering the
+    /// receiver is the alias's representation, so the call names the impl.
+    fn operator_call(
+        &mut self,
+        node: NodeId,
+        owner: Option<String>,
+        method: &str,
+        receiver: HirExpr,
+        mut args: Vec<HirExpr>,
+    ) -> HirExprKind {
+        let consts = self.table.operator_const_args(node).to_vec();
+        self.push_const_args(consts, &mut args, receiver.span);
+        let Some(owner) = owner else {
+            return HirExprKind::MethodCall {
+                receiver: Box::new(receiver),
+                name: Ident::new(method),
+                args,
+                owner: None,
+                bound_trait: None,
+            };
+        };
+        let span = receiver.span;
+        let ty = self.error_ty();
+        let callee = HirExpr {
+            id: self.fresh(),
+            span,
+            ty,
+            kind: HirExprKind::Path {
+                segments: vec![Ident::new(&owner), Ident::new(method)],
+                def: None,
+            },
+        };
+        args.insert(0, receiver);
+        HirExprKind::Call {
+            callee: Box::new(callee),
+            args,
         }
     }
 
@@ -2462,13 +2575,23 @@ impl Lowerer<'_> {
             let source = if matches!(op, AssignOp::Assign) {
                 source
             } else {
-                let chosen = self.table.operator_method(target.id).map(str::to_string);
+                let chosen = self.compound_operator_method(op, target.id);
+                let owner = self.nominal_impl_owner(target.id);
                 let kind = if let Some(shift) = masked_shift_assign_op(op) {
                     self.lower_masked_shift(shift, lowered_target.clone(), source, target.span)
                 } else {
-                    match chosen.as_deref().or_else(|| wrapping_assign_method(op)) {
-                        Some(method) => wrapping_call(method, lowered_target.clone(), source),
-                        None => HirExprKind::Binary {
+                    match (chosen, wrapping_assign_method(op)) {
+                        (Some(method), _) => self.operator_call(
+                            target.id,
+                            owner,
+                            &method,
+                            lowered_target.clone(),
+                            vec![source],
+                        ),
+                        (None, Some(method)) => {
+                            wrapping_call(method, lowered_target.clone(), source)
+                        }
+                        (None, None) => HirExprKind::Binary {
                             op: compound_assign_to_binary(op),
                             lhs: Box::new(lowered_target.clone()),
                             rhs: Box::new(source),
@@ -2650,7 +2773,9 @@ impl Lowerer<'_> {
         if let Some(kind) = self.lower_map_index_assign(op, place, value, outer.span) {
             return kind;
         }
-        let chosen = self.table.operator_method(place.id).map(str::to_string);
+        let chosen = self
+            .compound_operator_method(op, place.id)
+            .map(|method| (place.id, method, self.nominal_impl_owner(place.id)));
         let mut lowered_place = self.lower_expr(place);
         if matches!(op, AssignOp::Assign) {
             match self.assign_window(lowered_place, value, outer.span) {
@@ -2679,17 +2804,32 @@ impl Lowerer<'_> {
         self.assign_through(op, chosen, lowered_place, lowered_value, outer.span)
     }
 
+    /// The operator method a compound assignment to `place` calls: the one the
+    /// checker chose by the value's type, or an opaque alias's own.
+    fn compound_operator_method(&mut self, op: AssignOp, place: NodeId) -> Option<String> {
+        if let Some(method) = self.table.operator_method(place) {
+            return Some(method.to_string());
+        }
+        if matches!(op, AssignOp::Assign) || wrapping_assign_method(op).is_some() {
+            return None;
+        }
+        self.nominal_impl_owner(place)?;
+        compound_assign_to_binary(op)
+            .operator_method()
+            .map(str::to_string)
+    }
+
     /// `place op value` over lowered operands, through the operator method
     /// the checker chose for a compound assignment when there is one.
     fn assign_through(
         &mut self,
         op: AssignOp,
-        chosen: Option<String>,
+        chosen: Option<(NodeId, String, Option<String>)>,
         lowered_place: HirExpr,
         lowered_value: HirExpr,
         span: Span,
     ) -> HirExprKind {
-        if let Some(method) = chosen
+        if let Some((node, method, owner)) = chosen
             && !matches!(op, AssignOp::Assign)
         {
             // A compound operator implemented for this right-hand type writes
@@ -2699,7 +2839,13 @@ impl Lowerer<'_> {
                 id: self.fresh(),
                 span,
                 ty,
-                kind: wrapping_call(&method, lowered_place.clone(), lowered_value),
+                kind: self.operator_call(
+                    node,
+                    owner,
+                    &method,
+                    lowered_place.clone(),
+                    vec![lowered_value],
+                ),
             };
             return HirExprKind::Assign {
                 place: Box::new(lowered_place),
@@ -3272,18 +3418,26 @@ impl Lowerer<'_> {
         anchor_depth
     }
 
+    /// The value of a numeric limit constant such as `i64::MAX`.
+    fn numeric_limit(&self, node: NodeId, path: &gossamer_ast::PathExpr) -> Option<HirLiteral> {
+        let [ty_name, name] = path.segments.as_slice() else {
+            return None;
+        };
+        if !matches!(self.resolutions.get(node), Some(Resolution::Primitive(_))) {
+            return None;
+        }
+        let constant = gossamer_resolve::limit_constant(&ty_name.name.name, &name.name.name)?;
+        Some(match constant.literal {
+            gossamer_resolve::LimitLiteral::Int(text) => HirLiteral::Int(text),
+            gossamer_resolve::LimitLiteral::Float(text) => HirLiteral::Float(text),
+        })
+    }
+
     fn lower_path_expr(&mut self, node: NodeId, path: &gossamer_ast::PathExpr) -> HirExprKind {
         // A numeric limit constant folds to its literal, so every tier
         // compiles the same value.
-        if let [ty_name, name] = path.segments.as_slice()
-            && matches!(self.resolutions.get(node), Some(Resolution::Primitive(_)))
-            && let Some(constant) =
-                gossamer_resolve::limit_constant(&ty_name.name.name, &name.name.name)
-        {
-            return HirExprKind::Literal(match constant.literal {
-                gossamer_resolve::LimitLiteral::Int(text) => HirLiteral::Int(text),
-                gossamer_resolve::LimitLiteral::Float(text) => HirLiteral::Float(text),
-            });
+        if let Some(limit) = self.numeric_limit(node, path) {
+            return HirExprKind::Literal(limit);
         }
         let mut segments: Vec<Ident> = path.segments.iter().map(|s| s.name.clone()).collect();
         if is_prelude_variant_path(&segments) && !self.names_program_item(node) {
@@ -3394,6 +3548,13 @@ impl Lowerer<'_> {
                 kind: gossamer_resolve::DefKind::Mod,
             }) if segments.len() > 1 => {
                 let _ = def;
+                None
+            }
+            // A const parameter is a binding of the body, so a closure captures it.
+            Some(Resolution::Def {
+                kind: gossamer_resolve::DefKind::Const,
+                ..
+            }) if segments.len() == 1 && self.current_generic_names.contains(&segments[0].name) => {
                 None
             }
             Some(Resolution::Def { def, .. }) => Some(def),

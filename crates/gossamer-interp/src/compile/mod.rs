@@ -1116,6 +1116,9 @@ pub(crate) struct FnBuilder<'tcx> {
     /// `continue` emit the pending frames at their exit edge before the
     /// jump. The same block-scoped LIFO contract the compiled tiers use.
     pub(crate) defer_stack: Vec<Vec<HirExpr>>,
+    /// Locals of the enclosing block that the block about to be compiled reads
+    /// last, with the address of that block.
+    pub(crate) inherited_last_uses: Option<(*const HirBlock, Vec<String>)>,
     /// Faulting spans of the chunk and the landing pads they continue at.
     pub(crate) unwind_table: Vec<crate::bytecode::UnwindEntry>,
     /// First instruction of the span whose pending deferred expressions are
@@ -1278,7 +1281,7 @@ mod block;
 mod call_expr;
 mod closure;
 mod param_dispatch;
-pub(crate) use param_dispatch::{Callable, ParamDispatch, mentions_param};
+pub(crate) use param_dispatch::{Callable, ParamDispatch, keeps_order, mentions_param, type_parts};
 mod compile_expr;
 mod consume;
 mod control_flow;

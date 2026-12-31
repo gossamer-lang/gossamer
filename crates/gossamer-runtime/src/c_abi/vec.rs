@@ -997,6 +997,13 @@ pub(crate) unsafe fn vec_unshare(v: *mut GosVec) {
     if vec_flags(vec) & VEC_SHARED_FLAG == 0 {
         return;
     }
+    // The vector outlives a region open here unless it is in one, so its new
+    // buffer and the copies of its elements come from the heap.
+    if vec_flags(vec) & VEC_REGION_FLAG == 0 && crate::c_abi::rc::region_is_active() {
+        // SAFETY: as this function's contract states.
+        crate::c_abi::rc::outside_regions(|| unsafe { vec_separate(v) });
+        return;
+    }
     // SAFETY: as this function's contract states.
     unsafe { vec_separate(v) };
 }
@@ -1649,23 +1656,41 @@ pub unsafe extern "C" fn gos_rt_vec_window(v: *mut GosVec, lo: i64, hi: i64) -> 
                     .add(lo as usize * parent.elem_bytes as usize)
             })
         };
-        crate::c_abi::ledger::vec_inc();
-        let window = Box::into_raw(Box::new(GosVec {
-            len: hi - lo,
-            cap: hi - lo,
-            elem_bytes: parent.elem_bytes,
-            elem_kind: parent.elem_kind,
-            region_flag: std::sync::atomic::AtomicU8::new(VEC_WINDOW_FLAGS),
-            rc: std::sync::atomic::AtomicU16::new(1),
+        window_header(
             ptr,
-            side: SideWord::with_layout(parent.side.layout()),
-        }));
-        crate::c_abi::ledger::vec_inline_alloc(std::mem::size_of::<GosVec>(), || {
-            // SAFETY: `window` is the block `Box::into_raw` just returned.
-            unsafe { allocator_usable_bytes(window.cast(), std::mem::size_of::<GosVec>()) }
-        });
-        window
+            hi - lo,
+            parent.elem_bytes,
+            parent.elem_kind,
+            parent.side.layout(),
+        )
     })
+}
+
+/// A header over `len` elements at `ptr` that another vector or array owns. Its
+/// release frees the header alone.
+fn window_header(
+    ptr: SyncRawPtr<u8>,
+    len: i64,
+    elem_bytes: u32,
+    elem_kind: u8,
+    layout: *const i64,
+) -> *mut GosVec {
+    crate::c_abi::ledger::vec_inc();
+    let window = Box::into_raw(Box::new(GosVec {
+        len,
+        cap: len,
+        elem_bytes,
+        elem_kind,
+        region_flag: std::sync::atomic::AtomicU8::new(VEC_WINDOW_FLAGS),
+        rc: std::sync::atomic::AtomicU16::new(1),
+        ptr,
+        side: SideWord::with_layout(layout),
+    }));
+    crate::c_abi::ledger::vec_inline_alloc(std::mem::size_of::<GosVec>(), || {
+        // SAFETY: `window` is the block `Box::into_raw` just returned.
+        unsafe { allocator_usable_bytes(window.cast(), std::mem::size_of::<GosVec>()) }
+    });
+    window
 }
 
 /// Allocate a GosVec header from the active region if one is open (so it is
@@ -1737,6 +1762,33 @@ pub(crate) unsafe fn vec_elem_meta(v: *const GosVec) -> *const i64 {
     }
 }
 
+/// Declared width of a mapped element, clamped to the widths the Vec storage
+/// addresses. A zero or negative argument means the call site had no width to
+/// declare, which reads back as the word-slot default.
+///
+/// A width past one word is a flat slot block - a tuple or struct result - and
+/// the output vec strides by the whole block, because every reader addresses
+/// such an element inline rather than through a handle.
+pub(crate) fn mapped_stride(out_bytes: i64) -> u32 {
+    match out_bytes {
+        1 | 2 | 4 => out_bytes as u32,
+        n if n > 8 => u32::try_from(n).unwrap_or(8),
+        _ => 8,
+    }
+}
+
+/// An empty vec for results `out_bytes` wide, which the callback returns as
+/// slot blocks when `by_block`.
+pub(crate) fn mapped_vec(out_bytes: i64, by_block: bool) -> *mut GosVec {
+    let stride = mapped_stride(out_bytes);
+    let kind = if by_block {
+        flat_aggregate_kind(stride)
+    } else {
+        vec_elem_kind::PRIMITIVE
+    };
+    gos_rt_vec_new_typed(stride, kind)
+}
+
 /// One owned heap child inside each element slot of a vec whose elements
 /// hold counted children. Laid out as one entry of a slot layout blob
 /// (`[count, (gate, disc_word, word, kind) * count]`, four words), so a blob's
@@ -1765,6 +1817,12 @@ impl VecSlotChild {
             word: word as i64,
             kind: kind as i64,
         }
+    }
+
+    /// The four words of this entry in a slot layout blob.
+    #[must_use]
+    pub(crate) fn words(&self) -> [i64; 4] {
+        [self.gate, self.disc_word, self.word, self.kind]
     }
 
     /// Word index (8-byte units) of the discriminant within the slot.
@@ -2025,16 +2083,13 @@ pub unsafe extern "C-unwind" fn gos_rt_vec_borrow_arr(
         if len < 0 {
             crate::c_abi::panic::panic_text("Vec length must be non-negative");
         }
-        let view_elem_bytes = elem_bytes.max(8);
-        let v = alloc_box_vec(view_elem_bytes, vec_elem_kind::PRIMITIVE, 0, 0);
-        // SAFETY: `v` is the fresh vec made above, and `data` this shim's array argument of `len`
-        // elements (C-ABI contract).
-        unsafe {
-            (*v).len = len;
-            (*v).cap = len;
-            (*v).ptr = SyncRawPtr::new(data.cast_mut());
-        }
-        v
+        window_header(
+            SyncRawPtr::new(data.cast_mut()),
+            len,
+            elem_bytes.max(8),
+            vec_elem_kind::PRIMITIVE,
+            std::ptr::null(),
+        )
     })
 }
 
@@ -2687,8 +2742,12 @@ pub(crate) unsafe fn vec_share_owned_elements(src: *const GosVec, out: *mut GosV
     // SAFETY: `src` is non-null (checked above), and this `unsafe fn`'s caller passes a live
     // `Vec`.
     let s = unsafe { &*src };
-    // A copy of narrow signed or `f32` elements reads them as the source does.
-    if matches!(s.elem_kind, vec_elem_kind::SIGNED | vec_elem_kind::F32) {
+    // A copy of narrow signed, `f32`, or plain aggregate elements reads them as
+    // the source does.
+    if matches!(
+        s.elem_kind,
+        vec_elem_kind::SIGNED | vec_elem_kind::F32 | vec_elem_kind::AGGR_FLAT
+    ) {
         // SAFETY: `out` is non-null (checked above) and, by this function's caller, a live `Vec`
         // not otherwise accessed during the call.
         let o = unsafe { &mut *out };
@@ -2888,7 +2947,7 @@ pub unsafe extern "C" fn gos_rt_vec_mark_signed_elems(v: *mut GosVec) {
 
 /// A copy of `v` holding a scalar of a packed element type at one word per
 /// element, the layout the deques and scalar heaps keep. A vector already at
-/// a word or wider is copied as it is.
+/// a word or wider, or of packed aggregates, is copied as it is.
 ///
 /// # Safety
 /// `v` is null or a live `GosVec`.
@@ -2897,7 +2956,7 @@ pub(crate) unsafe fn vec_word_copy(v: *const GosVec) -> *mut GosVec {
     let Some(src) = (unsafe { VecView::of(v) }) else {
         return gos_rt_vec_new(8);
     };
-    if src.width() >= 8 {
+    if src.width() >= 8 || vec_elem_is_inline_aggregate(src.header()) {
         // SAFETY: `v` is non-null here and live (this `unsafe fn`'s contract).
         return unsafe { crate::c_abi::string::gos_rt_vec_clone(v) };
     }
@@ -3101,6 +3160,22 @@ pub unsafe extern "C" fn gos_rt_vec_mark_map_elems(v: *mut GosVec) {
         return;
     }
     vec.elem_kind = vec_elem_kind::MAP;
+}
+
+/// Tags `v` as owning `json::Value` elements ([`vec_elem_kind::JSON`]):
+/// `gos_rt_vec_free` frees each handle and storage duplication copies each
+/// one. Only a `PRIMITIVE` vec is re-tagged; no-op for null / region vecs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_vec_mark_json_elems(v: *mut GosVec) {
+    if v.is_null() {
+        return;
+    }
+    // SAFETY: `v` is a handle from compiled code, checked non-null above and live for the whole call.
+    let vec = unsafe { &mut *v };
+    if vec_is_region(vec) || vec.elem_kind != vec_elem_kind::PRIMITIVE || vec.elem_bytes != 8 {
+        return;
+    }
+    vec.elem_kind = vec_elem_kind::JSON;
 }
 
 /// Width of the header prefix every inline element access reads: length at
@@ -3819,6 +3894,17 @@ pub(crate) fn vec_elem_is_inline_aggregate(v: &GosVec) -> bool {
         )
 }
 
+/// The kind of a vector whose elements are plain aggregates `elem_bytes` wide.
+/// One no wider than a word needs its kind to say so; a wider one is inline by
+/// its width.
+pub(crate) const fn flat_aggregate_kind(elem_bytes: u32) -> u8 {
+    if elem_bytes <= 8 {
+        vec_elem_kind::AGGR_FLAT
+    } else {
+        vec_elem_kind::PRIMITIVE
+    }
+}
+
 /// The payload word for an element handed back as an owned value.
 ///
 /// A word-wide element is the value itself. A wider one is a flat slot block
@@ -3957,18 +4043,16 @@ pub(crate) unsafe fn vec_store_owned_word(v: &GosVec, idx: i64, value: i64) {
         return;
     }
     // SAFETY: the caller passes `idx` in `[0, len)`.
-    unsafe { vec_release_owned_elem(v, idx, value) };
+    unsafe { vec_release_owned_elem(v, idx) };
     // SAFETY: the caller passes `idx` in `[0, len)`.
     unsafe { vec_elem_store_i64(v, idx, value) };
 }
 
-/// Gives back the share the slot at `idx` holds, for an element kind whose
-/// word is a handle the vector owns.
+/// Releases the element at `idx` before a store replaces it.
 ///
-/// The vector's teardown releases one share per slot, so a store that replaces
-/// a handle has to return the outgoing one here or the vector's own count is
-/// the only thing left naming it.
-pub(crate) unsafe fn vec_release_owned_elem(v: &GosVec, idx: i64, incoming: i64) {
+/// The stored handle always comes with an added reference, so `xs[0] = xs[0]`
+/// releases one too.
+pub(crate) unsafe fn vec_release_owned_elem(v: &GosVec, idx: i64) {
     if v.elem_bytes != 8 || v.ptr.is_null() || idx < 0 || idx >= v.len {
         return;
     }
@@ -3976,8 +4060,7 @@ pub(crate) unsafe fn vec_release_owned_elem(v: &GosVec, idx: i64, incoming: i64)
     let p = unsafe { v.ptr.add((idx as usize) * 8) };
     // SAFETY: `p` addresses one 8-byte element.
     let raw = unsafe { slot_read_word(p) }.expose_provenance();
-    // A slot storing back what it already holds keeps its one share.
-    if raw == 0 || raw == (incoming as usize) {
+    if raw == 0 {
         return;
     }
     let old: *mut u8 = std::ptr::with_exposed_provenance_mut(raw);
@@ -6252,8 +6335,7 @@ pub unsafe extern "C" fn gos_rt_main_exit_code_err(disc: i64, payload: i64) -> i
             if !msg.is_null() {
                 // SAFETY: `msg` is the fresh non-null rendering, owned here.
                 unsafe {
-                    crate::c_abi::gos_rt_eprint_str(msg);
-                    crate::c_abi::gos_rt_eprintln();
+                    crate::c_abi::gos_rt_eprintln(msg);
                     crate::c_abi::gos_rt_str_free(msg);
                 }
             }

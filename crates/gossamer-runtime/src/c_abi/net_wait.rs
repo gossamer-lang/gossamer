@@ -140,6 +140,9 @@ thread_local! {
 /// Runs `f` over at least `len` bytes of room this thread keeps, zeroed only
 /// when the room grows. `f` must not park: the room belongs to the thread,
 /// not to the goroutine.
+// Not inlined: a goroutine that parks between two calls may be on another
+// thread, and each call must find that thread's room.
+#[inline(never)]
 pub fn with_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     if len > SCRATCH_LIMIT {
         return f(&mut vec![0; len]);

@@ -14,6 +14,11 @@
 /// longest matching entry is the one that answers for a helper.
 pub const VM_NATIVE_EXEMPT: &[(&str, &str)] = &[
     (
+        "gos_rt_declare_order",
+        "the VM calls a type's own `cmp` and `eq` by name wherever it compares \
+         two of its values, so it keeps no table of their addresses",
+    ),
+    (
         "gos_rt_netip_normalize_result",
         "the VM's `netip::normalize` builtin answers the same `Result` from \
          `gossamer_std::net_ip_typed::normalize`",
@@ -434,6 +439,11 @@ pub const VM_NATIVE_EXEMPT: &[(&str, &str)] = &[
         "gos_rt_os_*",
         "the VM implements these in `stdlib_builtins/os.rs` and \
          `stdlib_builtins/os_user.rs` over the same OS calls",
+    ),
+    (
+        "gos_rt_raise_recorded_panic",
+        "the VM records these panics too and raises them with \
+         `__raise_comparison_panic`",
     ),
     (
         "gos_rt_panic_*",

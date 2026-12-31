@@ -48,6 +48,10 @@ impl<'a> Builder<'a> {
                 "gos_rt_bits_leading_zeros",
                 self.tcx.int_ty(gossamer_types::IntTy::I64),
             ),
+            "__gos_bits_from_lanes" => (
+                "gos_rt_bits_from_lanes",
+                self.tcx.int_ty(gossamer_types::IntTy::U64),
+            ),
             "math::bits::trailing_zeros" => (
                 "gos_rt_bits_trailing_zeros",
                 self.tcx.int_ty(gossamer_types::IntTy::I64),

@@ -574,31 +574,67 @@ impl<'a> Builder<'a> {
     }
 
     /// `Set::from(values)` where `values` is a sequence *value* rather than a
-    /// literal list: the elements are only known at run time, so the runtime
-    /// builds the set from the buffer in one call.
+    /// literal list. Signed integers and strings go to the runtime in one
+    /// call; any other element is inserted the way `s.insert(v)` inserts it.
     fn lower_set_from_sequence(
         &mut self,
         arg: &HirExpr,
         span: Span,
+        result_ty: gossamer_types::Ty,
         runtime_kind: &'static str,
     ) -> Option<Local> {
-        let elem_ty = self.for_loop_elem_ty(arg)?;
-        let is_i64 = matches!(
-            map_key_kind_from(self.tcx, self.peel_ref_ty(elem_ty)),
-            MapKeyKind::I64
-        );
-        let callee = match (runtime_kind, is_i64) {
-            ("collections::BTreeSet", true) => "gos_rt_btree_set_from_vec_i64",
-            ("collections::BTreeSet", false) => "gos_rt_btree_set_from_vec_str",
-            (_, true) => "gos_rt_set_from_vec_i64",
-            (_, false) => "gos_rt_set_from_vec_str",
+        use gossamer_types::{IntTy, TyKind};
+        let raw_elem_ty = self.for_loop_elem_ty(arg)?;
+        let elem_ty = self.peel_ref_ty(raw_elem_ty);
+        let set_ty = self.set_ctor_ty(result_ty);
+        let ordered = runtime_kind == "collections::BTreeSet";
+        let whole = match self.tcx.kind_of(elem_ty) {
+            TyKind::Int(int) if !int.is_wide() && !matches!(int, IntTy::U64 | IntTy::Usize) => {
+                Some(if ordered {
+                    "gos_rt_btree_set_from_vec_i64"
+                } else {
+                    "gos_rt_set_from_vec_i64"
+                })
+            }
+            TyKind::String => Some(if ordered {
+                "gos_rt_btree_set_from_vec_str"
+            } else {
+                "gos_rt_set_from_vec_str"
+            }),
+            _ => None,
         };
-        let set_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
-        let set = self.emit_stdlib_free_call(callee, set_ty, std::slice::from_ref(arg), span)?;
-        self.local_runtime_kind.insert(set, runtime_kind);
-        if runtime_kind == "collections::BTreeSet" {
-            self.order_set_by_element(set, self.peel_ref_ty(elem_ty), span);
+        if let Some(callee) = whole {
+            let set =
+                self.emit_stdlib_free_call(callee, set_ty, std::slice::from_ref(arg), span)?;
+            self.local_runtime_kind.insert(set, runtime_kind);
+            return Some(set);
         }
+        let seq = self.lower_expr(arg)?;
+        let seq_ty = self.peel_ref_ty(self.locals[seq.0 as usize].ty);
+        if !matches!(self.tcx.kind_of(seq_ty), TyKind::Vec(_) | TyKind::Slice(_)) {
+            return None;
+        }
+        let ctor = if ordered {
+            "gos_rt_btree_set_new"
+        } else {
+            "gos_rt_set_new"
+        };
+        let set = self.emit_stdlib_free_call(ctor, set_ty, &[], span)?;
+        self.local_runtime_kind.insert(set, runtime_kind);
+        if ordered {
+            self.order_set_by_element(set, elem_ty, span);
+        }
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let len = self.emit_combinator_call(
+            "gos_rt_vec_len",
+            vec![Operand::Copy(Place::local(seq))],
+            i64_ty,
+            span,
+        );
+        self.emit_counted_loop(len, span, |b, counter| {
+            let (value, _) = b.load_vec_element(seq, counter, elem_ty, span);
+            b.insert_set_element(set, value, elem_ty, span);
+        });
         Some(set)
     }
 
@@ -613,27 +649,38 @@ impl<'a> Builder<'a> {
 
     /// Seats a `BTreeSet`'s elements by the type's own `cmp` when it writes
     /// one, or by a user enum's derived `cmp`, through the comparator the
-    /// program compiled for that type. Any other element type the language
+    /// program compiled for that type, and unsigned words and floats by
+    /// value. Any other element type the language
     /// orders needs no call: the constructor already answers a set in that
     /// order.
     fn order_set_by_element(&mut self, set: Local, elem: gossamer_types::Ty, span: Span) {
-        let Some(name) = self.user_comparator_name(elem) else {
-            return;
-        };
-        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
-        let address = self.fresh(i64_ty);
-        self.emit_assign(
-            Place::local(address),
-            Rvalue::CallIntrinsic {
-                name: "gos_fn_addr",
-                args: vec![Operand::Const(ConstValue::Str(name))],
-            },
-            span,
-        );
         // An aggregate crosses the comparator's boundary by the address of
         // its slots, a node or a scalar by the word that names it.
         let by_address =
             self.tcx.elem_is_addressed_aggregate(elem) || self.tcx.is_flat_enum_ty(elem);
+        let (order, form) = if let Some(name) = self.user_comparator_name(elem) {
+            let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+            let address = self.fresh(i64_ty);
+            let function = Rvalue::CallIntrinsic {
+                name: "gos_fn_addr",
+                args: vec![Operand::Const(ConstValue::Str(name))],
+            };
+            self.emit_assign(Place::local(address), function, span);
+            (Operand::Copy(Place::local(address)), cmp_form(by_address))
+        } else if let Some(description) = self.own_order_description(elem) {
+            (
+                Operand::Const(ConstValue::Str(description)),
+                gossamer_abi::cmp_form::DESCRIBED,
+            )
+        } else {
+            use gossamer_types::{IntTy, TyKind};
+            let form = match self.tcx.kind_of(elem) {
+                TyKind::Int(IntTy::U64 | IntTy::Usize) => gossamer_abi::cmp_form::UNSIGNED,
+                TyKind::Float(_) => gossamer_abi::cmp_form::FLOAT,
+                _ => return,
+            };
+            (Operand::Const(ConstValue::Int(0)), form)
+        };
         let unit_ty = self.tcx.unit();
         let dest = self.fresh(unit_ty);
         self.emit_assign(
@@ -642,8 +689,8 @@ impl<'a> Builder<'a> {
                 name: "gos_rt_set_ordered_by",
                 args: vec![
                     Operand::Copy(Place::local(set)),
-                    Operand::Copy(Place::local(address)),
-                    Operand::Const(ConstValue::Int(i128::from(by_address))),
+                    order,
+                    Operand::Const(ConstValue::Int(i128::from(form))),
                 ],
             },
             span,
@@ -653,18 +700,19 @@ impl<'a> Builder<'a> {
     /// The comparator the program declares or derives for `ty`, `None` for a
     /// type the language orders on its own.
     fn user_comparator_name(&self, ty: gossamer_types::Ty) -> Option<String> {
+        if matches!(self.tcx.kind(ty)?, gossamer_types::TyKind::Adt { substs, .. } if !substs.is_empty())
+        {
+            // A generic type's function is an instance, which its description
+            // reaches ([`Self::own_order_description`]).
+            return None;
+        }
+        if let Some(name) = self.written_function(ty, gossamer_ast::USER_COMPARATOR_PREFIX) {
+            return Some(name);
+        }
         let gossamer_types::TyKind::Adt { def, .. } = self.tcx.kind(ty)? else {
             return None;
         };
         let registered = self.tcx.def_name(*def)?;
-        let name = format!(
-            "{}{}",
-            gossamer_ast::USER_COMPARATOR_PREFIX,
-            registered.replace("::", "__")
-        );
-        if self.fn_ret_names.contains_key(&name) {
-            return Some(name);
-        }
         // A user enum's derived order is its `cmp`: the bytes an element
         // encodes to do not order its fields as the variant declares them.
         let has_payload = self
@@ -683,12 +731,13 @@ impl<'a> Builder<'a> {
         &mut self,
         arg: &HirExpr,
         span: Span,
+        result_ty: gossamer_types::Ty,
         runtime_kind: &'static str,
     ) -> Option<Local> {
         let HirExprKind::Array(gossamer_hir::HirArrayExpr::List(items)) = &arg.kind else {
             return None;
         };
-        let set_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+        let set_ty = self.set_ctor_ty(result_ty);
         let ctor = if runtime_kind == "collections::BTreeSet" {
             "gos_rt_btree_set_new"
         } else {
@@ -702,49 +751,57 @@ impl<'a> Builder<'a> {
             let elem = self.peel_ref_ty(first.ty);
             self.order_set_by_element(set, elem, span);
         }
-        let bool_ty = self.tcx.bool_ty();
         for item in items {
             let mut value = self.lower_expr(item)?;
             value = self.auto_deref_cell(value, item.span);
             let value_ty = self.peel_ref_ty(item.ty);
-            let aggregate_desc = self
-                .is_aggregate_key(value_ty)
-                .then(|| self.key_descriptor(value_ty))
-                .flatten();
-            // A user enum's value is a counted node, keyed by the same
-            // discriminant-and-payload bytes `s.insert(v)` uses.
-            let enum_desc = if aggregate_desc.is_none() && self.struct_name_of(value_ty).is_none() {
-                self.ensure_enum_eq_desc(value_ty)
-            } else {
-                None
-            };
-            let rt = if aggregate_desc.is_some() {
-                "gos_rt_set_insert_skey"
-            } else if enum_desc.is_some() {
-                "gos_rt_set_insert_ekey"
-            } else if matches!(map_key_kind_from(self.tcx, value_ty), MapKeyKind::I64) {
-                "gos_rt_set_insert_i64"
-            } else {
-                "gos_rt_set_insert"
-            };
-            let mut call_args = vec![
-                Operand::Copy(Place::local(set)),
-                Operand::Copy(Place::local(value)),
-            ];
-            if let Some(desc) = aggregate_desc.or(enum_desc) {
-                call_args.push(Operand::Const(ConstValue::Str(desc)));
-            }
-            let inserted = self.fresh(bool_ty);
-            let next = self.new_block(item.span);
-            self.terminate(Terminator::Call {
-                callee: Operand::Const(ConstValue::Str(rt.to_string())),
-                args: call_args,
-                destination: Place::local(inserted),
-                target: Some(next),
-            });
-            self.set_current(next);
+            self.insert_set_element(set, value, value_ty, item.span);
         }
         Some(set)
+    }
+
+    /// Emits the insert of `value`, a `value_ty`, into `set`.
+    fn insert_set_element(
+        &mut self,
+        set: Local,
+        value: Local,
+        value_ty: gossamer_types::Ty,
+        span: Span,
+    ) {
+        let aggregate_desc = self
+            .is_aggregate_key(value_ty)
+            .then(|| self.key_descriptor(value_ty))
+            .flatten();
+        // A user enum's value is a counted node, keyed by the same
+        // discriminant-and-payload bytes `s.insert(v)` uses.
+        let enum_desc = if aggregate_desc.is_none() && self.struct_name_of(value_ty).is_none() {
+            self.ensure_enum_eq_desc(value_ty)
+        } else {
+            None
+        };
+        let rt = if aggregate_desc.is_some() {
+            "gos_rt_set_insert_skey"
+        } else if enum_desc.is_some() {
+            "gos_rt_set_insert_ekey"
+        } else if matches!(map_key_kind_from(self.tcx, value_ty), MapKeyKind::I64) {
+            "gos_rt_set_insert_i64"
+        } else {
+            "gos_rt_set_insert"
+        };
+        let value = if matches!(self.tcx.kind_of(value_ty), gossamer_types::TyKind::Float(_)) {
+            self.emit_float_bits(value, span)
+        } else {
+            value
+        };
+        let mut args = vec![
+            Operand::Copy(Place::local(set)),
+            Operand::Copy(Place::local(value)),
+        ];
+        if let Some(desc) = aggregate_desc.or(enum_desc) {
+            args.push(Operand::Const(ConstValue::Str(desc)));
+        }
+        let bool_ty = self.tcx.bool_ty();
+        let _ = self.emit_combinator_call(rt, args, bool_ty, span);
     }
 
     /// `Map::from(seq)` / `BTreeMap::from(seq)` over a runtime sequence of
@@ -892,9 +949,15 @@ impl<'a> Builder<'a> {
         if self.is_aggregate_key(key_ty) && key_descriptor.is_none() {
             return None;
         }
-        let insert = match &key_descriptor {
-            Some(_) => "gos_rt_map_insert_skey_opt",
-            None => self.map_insert_helper(map_ty),
+        // A user enum key hashes by discriminant and payload.
+        let (insert, key_descriptor) = if let Some(desc) = key_descriptor {
+            ("gos_rt_map_insert_skey_opt", Some(desc))
+        } else if self.struct_name_of(key_ty).is_none()
+            && let Some(desc) = self.ensure_enum_eq_desc(key_ty)
+        {
+            ("gos_rt_map_insert_ekey_opt", Some(desc))
+        } else {
+            (self.map_insert_helper(map_ty), None)
         };
         // An aggregate value crosses as one handle word: the backend copies
         // its slots into a reference-counted blob, and the blob owns each
@@ -909,94 +972,53 @@ impl<'a> Builder<'a> {
         let map = self.emit_stdlib_free_call(ctor, map_ty, &[], span)?;
 
         let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
-        let bool_ty = self.tcx.bool_ty();
         let len = self.emit_combinator_call(
             "gos_rt_vec_len",
             vec![Operand::Copy(Place::local(seq))],
             i64_ty,
             span,
         );
-        let counter = self.push_local(i64_ty, None, true);
-        self.emit_assign(
-            Place::local(counter),
-            Rvalue::Use(Operand::Const(ConstValue::Int(0))),
-            span,
-        );
-
-        let header = self.new_block(span);
-        let body_block = self.new_block(span);
-        let exit = self.new_block(span);
-        self.terminate(Terminator::Goto { target: header });
-
-        self.set_current(header);
-        let cmp = self.fresh(bool_ty);
-        self.emit_assign(
-            Place::local(cmp),
-            Rvalue::BinaryOp {
-                op: BinOp::Lt,
-                lhs: Operand::Copy(Place::local(counter)),
-                rhs: Operand::Copy(Place::local(len)),
-            },
-            span,
-        );
-        self.terminate(Terminator::SwitchInt {
-            discriminant: Operand::Copy(Place::local(cmp)),
-            arms: vec![(0, exit)],
-            default: body_block,
+        self.emit_counted_loop(len, span, |b, counter| {
+            // An aggregate local holds the element's address, so the pair's
+            // fields project off it without per-shape offset arithmetic.
+            let pair = b.emit_combinator_call(
+                "gos_rt_vec_get_ptr",
+                vec![
+                    Operand::Copy(Place::local(seq)),
+                    Operand::Copy(Place::local(counter)),
+                ],
+                elem_ty,
+                span,
+            );
+            let key = b.fresh(key_ty);
+            b.emit_assign(
+                Place::local(key),
+                Rvalue::Use(Operand::Copy(Place {
+                    local: pair,
+                    projection: vec![crate::ir::Projection::Field(0)],
+                })),
+                span,
+            );
+            let value = b.fresh(val_ty);
+            b.emit_assign(
+                Place::local(value),
+                Rvalue::Use(Operand::Copy(Place {
+                    local: pair,
+                    projection: vec![crate::ir::Projection::Field(1)],
+                })),
+                span,
+            );
+            let mut args = vec![
+                Operand::Copy(Place::local(map)),
+                Operand::Copy(Place::local(key)),
+            ];
+            if let Some(desc) = key_descriptor {
+                args.push(Operand::Const(ConstValue::Str(desc)));
+            }
+            args.push(Operand::Copy(Place::local(value)));
+            let prior_ty = b.option_payload_adt_ty(val_ty);
+            let _ = b.emit_combinator_call(insert, args, prior_ty, span);
         });
-
-        self.set_current(body_block);
-        // An aggregate local holds the element's address, so the pair's
-        // fields project off it without per-shape offset arithmetic.
-        let pair = self.emit_combinator_call(
-            "gos_rt_vec_get_ptr",
-            vec![
-                Operand::Copy(Place::local(seq)),
-                Operand::Copy(Place::local(counter)),
-            ],
-            elem_ty,
-            span,
-        );
-        let key = self.fresh(key_ty);
-        self.emit_assign(
-            Place::local(key),
-            Rvalue::Use(Operand::Copy(Place {
-                local: pair,
-                projection: vec![crate::ir::Projection::Field(0)],
-            })),
-            span,
-        );
-        let value = self.fresh(val_ty);
-        self.emit_assign(
-            Place::local(value),
-            Rvalue::Use(Operand::Copy(Place {
-                local: pair,
-                projection: vec![crate::ir::Projection::Field(1)],
-            })),
-            span,
-        );
-        let mut args = vec![
-            Operand::Copy(Place::local(map)),
-            Operand::Copy(Place::local(key)),
-        ];
-        if let Some(desc) = key_descriptor {
-            args.push(Operand::Const(ConstValue::Str(desc)));
-        }
-        args.push(Operand::Copy(Place::local(value)));
-        let prior_ty = self.option_payload_adt_ty(val_ty);
-        let _ = self.emit_combinator_call(insert, args, prior_ty, span);
-        self.emit_assign(
-            Place::local(counter),
-            Rvalue::BinaryOp {
-                op: BinOp::Add,
-                lhs: Operand::Copy(Place::local(counter)),
-                rhs: Operand::Const(ConstValue::Int(1)),
-            },
-            span,
-        );
-        self.terminate(Terminator::Goto { target: header });
-
-        self.set_current(exit);
         Some(map)
     }
 
@@ -1313,10 +1335,21 @@ impl<'a> Builder<'a> {
         }
         if matches!(
             joined.as_str(),
+            "Set::new" | "collections::Set::new" | "HashSet::new" | "collections::HashSet::new"
+        ) && args.is_empty()
+        {
+            let set_ty = self.set_ctor_ty(result_ty);
+            let set = self.emit_stdlib_free_call("gos_rt_set_new", set_ty, &[], span)?;
+            self.local_runtime_kind.insert(set, "collections::HashSet");
+            self.fresh_results.insert(set);
+            return Some(set);
+        }
+        if matches!(
+            joined.as_str(),
             "BTreeSet::new" | "collections::BTreeSet::new"
         ) && args.is_empty()
         {
-            let set_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+            let set_ty = self.set_ctor_ty(result_ty);
             let set = self.emit_stdlib_free_call("gos_rt_btree_set_new", set_ty, &[], span)?;
             self.local_runtime_kind.insert(set, "collections::BTreeSet");
             if let Some(elem) = self.adt_first_type_argument(result_ty) {
@@ -1365,11 +1398,15 @@ impl<'a> Builder<'a> {
             "Set::from" | "collections::Set::from" | "HashSet::from" | "collections::HashSet::from"
         ) && let [arg] = args
         {
-            if let Some(set) = self.lower_set_from_array(arg, span, "collections::HashSet") {
+            if let Some(set) =
+                self.lower_set_from_array(arg, span, result_ty, "collections::HashSet")
+            {
                 self.fresh_results.insert(set);
                 return Some(set);
             }
-            if let Some(set) = self.lower_set_from_sequence(arg, span, "collections::HashSet") {
+            if let Some(set) =
+                self.lower_set_from_sequence(arg, span, result_ty, "collections::HashSet")
+            {
                 self.fresh_results.insert(set);
                 return Some(set);
             }
@@ -1379,11 +1416,15 @@ impl<'a> Builder<'a> {
             "BTreeSet::from" | "collections::BTreeSet::from"
         ) && let [arg] = args
         {
-            if let Some(set) = self.lower_set_from_array(arg, span, "collections::BTreeSet") {
+            if let Some(set) =
+                self.lower_set_from_array(arg, span, result_ty, "collections::BTreeSet")
+            {
                 self.fresh_results.insert(set);
                 return Some(set);
             }
-            if let Some(set) = self.lower_set_from_sequence(arg, span, "collections::BTreeSet") {
+            if let Some(set) =
+                self.lower_set_from_sequence(arg, span, result_ty, "collections::BTreeSet")
+            {
                 self.fresh_results.insert(set);
                 return Some(set);
             }
@@ -1451,6 +1492,25 @@ impl<'a> Builder<'a> {
             self.tcx.kind_of(result_ty),
             gossamer_types::TyKind::HashMap { .. }
         ) {
+            result_ty
+        } else {
+            self.tcx.int_ty(gossamer_types::IntTy::I64)
+        }
+    }
+
+    /// The type a set constructor's result takes: the set it was checked as,
+    /// whose element type decides how it prints, or the bare handle word where
+    /// the checker names none.
+    fn set_ctor_ty(&mut self, result_ty: gossamer_types::Ty) -> gossamer_types::Ty {
+        if matches!(
+            self.handle_runtime_kind(result_ty),
+            Some("collections::HashSet" | "collections::BTreeSet")
+        ) && self.adt_first_type_argument(result_ty).is_some_and(|elem| {
+            !matches!(
+                self.tcx.kind_of(elem),
+                gossamer_types::TyKind::Var(_) | gossamer_types::TyKind::Error
+            )
+        }) {
             result_ty
         } else {
             self.tcx.int_ty(gossamer_types::IntTy::I64)

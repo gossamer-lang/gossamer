@@ -72,7 +72,7 @@ use gossamer_mir::{
     BasicBlock, BinOp, Body, ConstValue, Local, Operand, Place, Projection, Rvalue, Statement,
     StatementKind, Terminator, UnOp,
 };
-use gossamer_types::{FloatTy, IntTy, Ty, TyCtxt, TyKind};
+use gossamer_types::{FloatTy, InlineRequest, IntTy, Ty, TyCtxt, TyKind};
 
 impl<'a> Lowerer<'a> {
     pub(crate) fn new(body: &'a Body, tcx: &'a TyCtxt) -> Self {
@@ -98,6 +98,7 @@ impl<'a> Lowerer<'a> {
             strings: std::rc::Rc::new(std::cell::RefCell::new(StringPool::default())),
             current_block: None,
             preempt_headers: std::collections::HashSet::new(),
+            unroll_latches: std::collections::HashSet::new(),
             capture_summary: gossamer_mir::CaptureSummary::default(),
             cabi_handlers: std::collections::BTreeMap::new(),
             cabi_thunk_sites: std::collections::BTreeSet::new(),
@@ -274,6 +275,7 @@ impl<'a> Lowerer<'a> {
         }
         self.emit_debug_variables();
         self.plan_preemption_polls();
+        self.unroll_latches = unroll::full_unroll_latches(self.body);
         // Copy function parameters into their local slots so
         // the rest of the body uniformly reads through
         // `local_slot`. MIR reserves `_1..=_arity` as
@@ -422,7 +424,12 @@ impl<'a> Lowerer<'a> {
         } else if wrapped {
             " noinline"
         } else {
-            ""
+            match self.tcx.inline_request(self.body.span) {
+                Some(InlineRequest::Hint) => " inlinehint",
+                Some(InlineRequest::Always) => " alwaysinline",
+                Some(InlineRequest::Never) => " noinline",
+                None => "",
+            }
         };
         writeln!(
             self.out,
@@ -881,9 +888,7 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             if self.param_is_by_pointer(i) {
-                let slots = slot_count(self.tcx, local_ty);
-                let bytes = aggregate_storage_bytes(self.tcx, local_ty)
-                    .unwrap_or_else(|| u64::from(slots.unwrap_or(1).max(1)) * 8);
+                let bytes = crate::ty::aggregate_copy_bytes(self.tcx, local_ty);
                 writeln!(
                     self.out,
                     "  call void @llvm.memcpy.p0.p0.i64(ptr {slot}, ptr %p{i}, i64 {bytes}, i1 false)"

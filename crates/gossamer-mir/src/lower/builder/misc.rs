@@ -789,11 +789,6 @@ impl<'a> Builder<'a> {
         Some(self.lower_unit(span))
     }
 
-    /// Reads element `index` of the `GosVec` in `vec` as a local of `elem_ty`,
-    /// in the shape a loop body binds it: a scalar or handle as its word, a
-    /// by-value `Option`/`Result` as its two words, an inline aggregate as the
-    /// address of its slots, and a `&mut` element as the slot address. The
-    /// second value is the slot address when the read went through one.
     /// The loop binding for an element the source holds as `&S` while the
     /// pattern binds an `S`: a map's struct values are snapshotted as the
     /// addresses of the map's own blobs. The binding is the struct read
@@ -813,6 +808,9 @@ impl<'a> Builder<'a> {
         else {
             return elem;
         };
+        if self.tcx.is_wide_int(inner) {
+            return self.read_shared_reference(elem, span);
+        }
         if self.struct_name_of(inner).is_none()
             || matches!(
                 self.tcx.kind_of(bound_ty),
@@ -833,6 +831,11 @@ impl<'a> Builder<'a> {
         owned
     }
 
+    /// Reads element `index` of the `GosVec` in `vec` as a local of `elem_ty`,
+    /// in the shape a loop body binds it: a scalar or handle as its word, a
+    /// by-value `Option`/`Result` as its two words, an inline aggregate as the
+    /// address of its slots, and a `&mut` element as the slot address. The
+    /// second value is the slot address when the read went through one.
     pub(crate) fn load_vec_element(
         &mut self,
         iter_local: Local,

@@ -31,6 +31,7 @@ mod lift;
 mod lower;
 mod par;
 mod place_refs;
+mod self_values;
 mod serde;
 mod tree;
 
@@ -48,11 +49,12 @@ pub use foreign_boundary::{
 pub use fuse::fuse_iter_pipelines;
 pub use gossamer_ast::STATIC_INIT_FN;
 pub use ids::{HirId, HirIdGenerator};
+pub use lent_places::HELD_NAME;
 pub use lift::{
     LIFTED_CLOSURE_PREFIX, capture_env_offset, collect_free_vars, collect_mutable_pattern_names,
     collect_pattern_names, is_capture_env_load, lift_closures, shadowed_global_names,
 };
-pub use lower::{is_map_literal_block, lower_source_file};
+pub use lower::{is_map_literal_block, lower_source_file, whole_vector_intrinsic};
 pub use par::PAR_RUN;
 pub use serde::{
     HirSerde, HirSerdeField, HirSerdeVariant, is_serde_writing_walk, serde_step_symbol,

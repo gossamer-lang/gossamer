@@ -18,6 +18,10 @@ use crate::ty::{Type, TypePath};
 /// reaches them only through a function of this shape.
 pub const USER_COMPARATOR_PREFIX: &str = "__gos_cmp_";
 
+/// Name prefix of the function the autoderive pass emits for a type whose
+/// source has a hand-written `eq`: it returns zero for two equal values.
+pub const USER_EQUALITY_PREFIX: &str = "__gos_eq_";
+
 /// Name prefix of the synthesized field-by-field comparator, for the ordering
 /// primitives that cannot compare an aggregate element on their own.
 pub const STRUCTURAL_COMPARATOR_PREFIX: &str = "__gos_ord_";

@@ -102,8 +102,7 @@ fn lends_table_values(name: &str) -> bool {
 /// the word is that kind on each of them and one ungated kind says so.
 /// Otherwise an arm with no count holds a scalar the walk must not read as a
 /// pointer (`Ok(3)` beside `Err(Bad { .. })`), so each counted arm is named by
-/// a kind gated on its discriminant. A payload wider than a word travels as a
-/// counted copy.
+/// a kind gated on its discriminant.
 fn carrier_payload_kinds(
     tcx: &gossamer_types::TyCtxt,
     payloads: &[gossamer_types::Ty],
@@ -122,16 +121,8 @@ fn carrier_payload_kinds(
             TyKind::Tuple(_) | TyKind::Array { .. } | TyKind::Adt { .. } => {
                 let mut inner = Vec::new();
                 send_layout_entries(tcx, t, 0, depth + 1, &mut inner);
-                if inner.is_empty() {
-                    None
-                } else if tcx.slot_bytes(t) > 8 {
-                    Some(RC_CHILD_RC)
-                } else {
-                    // A one-word aggregate is its one word, stored in place.
-                    inner
-                        .first()
-                        .map(|entry| entry >> gossamer_abi::rc::RC_CHILD_KIND_SHIFT)
-                }
+                // An aggregate payload is a counted copy, whatever its size.
+                (!inner.is_empty()).then_some(RC_CHILD_RC)
             }
             _ if tcx.is_rc_managed(t) => Some(RC_CHILD_RC),
             _ => None,
@@ -215,8 +206,10 @@ pub(super) fn send_layout_entries(
             // discriminant; a `None` payload word is zero, which the walk
             // skips, and a scalar payload is never a counted kind.
             TyKind::Adt { def, substs } if is_carrier_def(def) => {
+                // A one-word `Option` field is its payload word alone.
+                let payload = word + i64::from(!tcx.is_niche_field(ty, index));
                 for kind in carrier_payload_kinds(tcx, &substs.types(), depth) {
-                    out.push(entry(kind, word + 1));
+                    out.push(entry(kind, payload));
                 }
             }
             _ if tcx.is_weak_ty(fty) => out.push(entry(gossamer_abi::rc::RC_CHILD_WEAK, word)),
@@ -241,19 +234,32 @@ pub(crate) fn record_channel_elem_kind(body: &mut Body, tcx: &mut gossamer_types
 
     let kind_of = |ty: gossamer_types::Ty| -> Option<i64> {
         let mut cur = ty;
-        loop {
-            match tcx.kind_of(cur) {
-                TyKind::Ref { inner, .. } => cur = *inner,
-                TyKind::String => return Some(1),
-                TyKind::Vec(_) | TyKind::Slice(_) => return Some(2),
-                // A struct or tuple travels as one counted node whose own
-                // teardown reaches its fields.
-                TyKind::Adt { def, .. } if def.local < u32::MAX - 16 => {
-                    return tcx.struct_field_tys(*def).map(|_| 3);
-                }
-                TyKind::Tuple(_) => return Some(3),
-                _ => return None,
+        while let TyKind::Ref { inner, .. } = tcx.kind_of(cur) {
+            cur = *inner;
+        }
+        if let Some(table) = table_payload_kind(tcx, cur) {
+            return Some(match table {
+                5 => 6,
+                6 => 7,
+                7 => 8,
+                _ => 2,
+            });
+        }
+        match tcx.kind_of(cur) {
+            TyKind::String => Some(1),
+            TyKind::Vec(_) | TyKind::Slice(_) => Some(2),
+            TyKind::JsonValue => Some(4),
+            // A struct, a tuple, or an array is sent as one counted copy, and an
+            // `Option` or a `Result` as a counted box.
+            TyKind::Tuple(_) | TyKind::Array { .. } => Some(3),
+            TyKind::Adt { def, .. } if is_carrier_def(*def) => Some(3),
+            TyKind::Adt { def, .. }
+                if def.local < u32::MAX - 16 && tcx.struct_field_tys(*def).is_some() =>
+            {
+                Some(3)
             }
+            _ if tcx.is_wide_int(cur) || tcx.is_counted_node(cur) => Some(3),
+            _ => None,
         }
     };
 
@@ -270,6 +276,10 @@ pub(crate) fn record_channel_elem_kind(body: &mut Body, tcx: &mut gossamer_types
             }
             TyKind::Vec(_) | TyKind::Slice(_) => {
                 out.push('V');
+                true
+            }
+            TyKind::JsonValue => {
+                out.push('J');
                 true
             }
             TyKind::Int(_) | TyKind::Bool | TyKind::Char | TyKind::Float(_) => {
@@ -429,6 +439,65 @@ fn answers_argument_or_none(name: &str) -> bool {
     matches!(name, "gos_rt_option_or" | "gos_rt_option_filter")
 }
 
+/// Marks the locals that hold only references and are read only as arguments
+/// of a call through a function value.
+fn references_lent_to_callbacks(body: &Body) -> Vec<bool> {
+    let n_locals = body.locals.len();
+    let mut defined = vec![false; n_locals];
+    let mut other_use = vec![false; n_locals];
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                StatementKind::Assign { place, rvalue } => {
+                    let dest = place.local.0 as usize;
+                    if place.projection.is_empty() && matches!(rvalue, Rvalue::Ref { .. }) {
+                        defined[dest] = true;
+                    } else {
+                        other_use[dest] = true;
+                    }
+                    for_each_rvalue_place(rvalue, &mut |p| {
+                        other_use[p.local.0 as usize] = true;
+                    });
+                }
+                other => for_each_stmt_place(other, &mut |p| {
+                    other_use[p.local.0 as usize] = true;
+                }),
+            }
+        }
+        match &block.terminator {
+            Terminator::Call {
+                callee,
+                args,
+                destination,
+                ..
+            } => {
+                other_use[destination.local.0 as usize] = true;
+                let through_value = matches!(callee, Operand::Copy(_));
+                if let Operand::Copy(p) = callee {
+                    other_use[p.local.0 as usize] = true;
+                }
+                for arg in args {
+                    if let Operand::Copy(p) = arg
+                        && !(through_value && p.projection.is_empty())
+                    {
+                        other_use[p.local.0 as usize] = true;
+                    }
+                }
+            }
+            other => {
+                for (local, used) in other_use.iter_mut().enumerate() {
+                    *used |= crate::opt::term_mentions_local(other, Local(local as u32));
+                }
+            }
+        }
+    }
+    defined
+        .into_iter()
+        .zip(other_use)
+        .map(|(defined, other)| defined && !other)
+        .collect()
+}
+
 /// Gives back the `String` / `Vec` payload of every carrier local the frame
 /// owns, on every path.
 ///
@@ -453,11 +522,13 @@ pub(crate) fn own_carrier_payloads(
 ) {
     use gossamer_types::TyKind;
 
-    // Entry points that read a carrier's discriminant and nothing else.
+    // Entry points that read a carrier's discriminant, or mark its payload as
+    // shared between goroutines, and store nothing.
     fn queries_arm(name: &str) -> bool {
         matches!(
             name,
-            "gos_rt_result_is_ok"
+            "gos_rt_aggr_mark_shared_children"
+                | "gos_rt_result_is_ok"
                 | "gos_rt_result_is_err"
                 | "gos_rt_result_disc"
                 | "gos_rt_option_is_some"
@@ -533,7 +604,12 @@ pub(crate) fn own_carrier_payloads(
             }
         })
         .collect();
-    if kinds.iter().all(Option::is_none) {
+    let of_json: Vec<bool> = body
+        .locals
+        .iter()
+        .map(|decl| carries_json(tcx, decl.ty))
+        .collect();
+    if kinds.iter().all(Option::is_none) && !of_json.contains(&true) {
         return;
     }
     let is_carrier = |local: usize| local < n_locals && kinds[local].is_some();
@@ -623,6 +699,10 @@ pub(crate) fn own_carrier_payloads(
         false
     };
 
+    // Whether a copy of such a view into `local` adds a reference.
+    let counts_borrowed_copy =
+        |local: usize| body.locals[local].debug_name.is_some() || whole_defs[local] > 1;
+
     /// Where a consuming mention sits, which decides where the emptying goes.
     #[derive(Clone, Copy)]
     enum Site {
@@ -640,6 +720,7 @@ pub(crate) fn own_carrier_payloads(
     let mut comparator_temp = vec![true; n_locals];
     {
         let mut built = vec![false; n_locals];
+        let mut compared = vec![false; n_locals];
         for block in &body.blocks {
             for stmt in &block.stmts {
                 match &stmt.kind {
@@ -685,9 +766,12 @@ pub(crate) fn own_carrier_payloads(
                     for op in std::iter::once(callee).chain(args) {
                         if let Operand::Copy(p) = op
                             && (p.local.0 as usize) < n_locals
-                            && !(reads_only && p.projection.is_empty())
                         {
-                            comparator_temp[p.local.0 as usize] = false;
+                            if reads_only && p.projection.is_empty() {
+                                compared[p.local.0 as usize] = true;
+                            } else {
+                                comparator_temp[p.local.0 as usize] = false;
+                            }
                         }
                     }
                 }
@@ -700,8 +784,10 @@ pub(crate) fn own_carrier_payloads(
                 }
             }
         }
-        for (local, built) in built.into_iter().enumerate() {
-            comparator_temp[local] &= built;
+        // One that nothing reads is an ordinary value, which the field walk
+        // releases, so it counts what it is built from.
+        for (local, (built, compared)) in built.into_iter().zip(compared).enumerate() {
+            comparator_temp[local] &= built && compared;
         }
         // A slot the builder lent to a comparison is one too, whichever
         // runtime comparison reads it.
@@ -758,6 +844,8 @@ pub(crate) fn own_carrier_payloads(
     // `(carrier, block, stmt)`: an aggregate built at that statement took a
     // share of the carrier's payload.
     let mut aggregate_shares: Vec<(usize, usize, usize)> = Vec::new();
+    // The same for a carrier of a `json::Value`, which `insert_json_frees` releases.
+    let mut json_shares: Vec<(usize, usize, usize)> = Vec::new();
     let mut withdrawn = vec![false; n_locals];
     // `(carrier, block, stmt)`: stores and returns whose source keeps the
     // share it holds, so the copy takes one.
@@ -777,6 +865,7 @@ pub(crate) fn own_carrier_payloads(
         }
     };
 
+    let lent_to_callbacks = references_lent_to_callbacks(body);
     for (bi, block) in body.blocks.iter().enumerate() {
         for (si, stmt) in block.stmts.iter().enumerate() {
             // The give-back of an arm a call left unheld belongs to that call's
@@ -822,12 +911,13 @@ pub(crate) fn own_carrier_payloads(
                             views.push((dest, Site::Stmt(bi, si)));
                             true
                         }
-                        // A `mut` binding of an element a container still
-                        // holds, or a local also given values of its own, is
-                        // a value of its own: it takes its own share.
+                        // A binding of an element a container still holds
+                        // keeps its value when the container is written, and a
+                        // local also given other values releases them, so
+                        // each needs a reference.
                         Rvalue::Use(Operand::Copy(src))
                             if src.projection.is_empty()
-                                && (body.locals[dest].mutable || whole_defs[dest] > 1)
+                                && counts_borrowed_copy(dest)
                                 && (src.local.0 as usize) < n_locals
                                 && reads_borrowed(src.local.0 as usize) =>
                         {
@@ -895,14 +985,17 @@ pub(crate) fn own_carrier_payloads(
                     {
                         shared_copies.push((s, bi, si));
                     }
+                    // `let u = t` adds a reference for `u`, so `t` is not used up.
+                    let adds_a_reference = place.projection.is_empty()
+                        && is_carrier(dest)
+                        && counts_borrowed_copy(dest)
+                        && reads_borrowed(s);
                     if lent_param(s) {
                         escapes.push((s, Site::Stmt(bi, si)));
-                    } else {
+                    } else if !adds_a_reference {
                         if place.projection.is_empty()
                             && is_carrier(dest)
                             && kinds[s] == kinds[dest]
-                            && !((body.locals[dest].mutable || whole_defs[dest] > 1)
-                                && reads_borrowed(s))
                         {
                             copies.push((dest, s));
                         }
@@ -997,6 +1090,12 @@ pub(crate) fn own_carrier_payloads(
                         && owns_carrier_fields(dest) =>
                 {
                     for op in operands {
+                        if let Operand::Copy(p) = op
+                            && p.projection.is_empty()
+                            && of_json.get(p.local.0 as usize).copied().unwrap_or(false)
+                        {
+                            json_shares.push((p.local.0 as usize, bi, si));
+                        }
                         match op {
                             // An aggregate's carrier field owns the payload of
                             // either arm, which its field walk gives back.
@@ -1020,6 +1119,15 @@ pub(crate) fn own_carrier_payloads(
                     mutable: true,
                     place: p,
                 } if p.projection.is_empty() && is_carrier(p.local.0 as usize) => {}
+                // A callback reads a two-word accumulator or element through its
+                // address and returns before the frame touches it again.
+                Rvalue::Ref {
+                    mutable: false,
+                    place: p,
+                } if p.projection.is_empty()
+                    && is_carrier(p.local.0 as usize)
+                    && place.projection.is_empty()
+                    && lent_to_callbacks[dest] => {}
                 _ => for_each_rvalue_place(rvalue, &mut |p| {
                     if (p.local.0 as usize) < n_locals {
                         withdrawn[p.local.0 as usize] = true;
@@ -1093,10 +1201,13 @@ pub(crate) fn own_carrier_payloads(
                     // takes its by-value parameters as borrows it cannot
                     // outlive, so a carrier handed to one stays this frame's.
                     if !is_carrier(l)
+                        || (sends_on_a_channel(name) && box_owns_payload(body.locals[l].ty))
                         || reads_table_carrier(name)
                         || renders_args(name)
                         || (idx == 0 && queries_arm(name))
-                        || name.starts_with("gos_rt_vec_push")
+                        // A keyed lookup reads its key and keeps none of it.
+                        || (idx == 1 && name.contains("_skey") && super::copies_string_key(name))
+                        || is_element_push(name)
                         || map_copies_value
                         || reads_boxed_carrier(name)
                         || gossamer_callee
@@ -1131,7 +1242,8 @@ pub(crate) fn own_carrier_payloads(
                                     && destination.projection.is_empty()
                                     && (super::tables::takes_element_out(n)
                                         || n.starts_with("gos_rt_chan_recv")
-                                        || n.starts_with("gos_rt_chan_try_recv")))));
+                                        || n.starts_with("gos_rt_chan_try_recv")
+                                        || n == "gos_rt_join"))));
                     if box_owns_payload(body.locals[dest].ty) {
                         views.push((dest, Site::Call(bi)));
                     } else if !popped_box {
@@ -1336,7 +1448,7 @@ pub(crate) fn own_carrier_payloads(
                 matches!(
                     place.projection.last(),
                     Some(crate::ir::Projection::Index(_))
-                ) && !reads_borrowed(local)
+                ) && (counts_borrowed_copy(local) || !reads_borrowed(local))
             }
             _ => false,
         };
@@ -1389,6 +1501,7 @@ pub(crate) fn own_carrier_payloads(
     });
     if (0..n_locals).all(|l| !owner(l))
         && aggregate_shares.is_empty()
+        && json_shares.is_empty()
         && views.is_empty()
         && escapes.is_empty()
         && handed_shares.is_empty()
@@ -1479,6 +1592,20 @@ pub(crate) fn own_carrier_payloads(
         let span = body.blocks[bi].span;
         inserts.push((bi, si + 1, RETAIN, retain_stmt(sink, local, span)));
     }
+    for &(local, bi, si) in &json_shares {
+        let sink = new_local(body);
+        let span = body.blocks[bi].span;
+        let mut retain = retain_stmt(sink, local, span);
+        if let StatementKind::Assign {
+            rvalue: Rvalue::CallIntrinsic { args, .. },
+            ..
+        } = &mut retain.kind
+        {
+            args[1] = Operand::Const(ConstValue::Int(i128::from(JSON_PAYLOAD_KIND)));
+            args[2] = Operand::Const(ConstValue::Int(0));
+        }
+        inserts.push((bi, si + 1, RETAIN, retain));
+    }
     // A store through `&mut Option<T>` replaces the caller's carrier, whose
     // counted payload goes back first; the stored value's share is handed
     // over with it.
@@ -1523,7 +1650,7 @@ pub(crate) fn own_carrier_payloads(
             && index.projection.is_empty()
             && (vec.local.0 as usize) < n_locals
             && let gossamer_types::TyKind::Vec(elem) | gossamer_types::TyKind::Slice(elem) =
-                tcx.kind_of(body.locals[vec.local.0 as usize].ty)
+                tcx.kind_of(pointee_of(tcx, body.locals[vec.local.0 as usize].ty))
             && let Some((ok, err)) = payload_kind(*elem)
         {
             let slot = Place {
@@ -1531,10 +1658,13 @@ pub(crate) fn own_carrier_payloads(
                 projection: vec![crate::ir::Projection::Index(index.local)].into(),
             };
             // An element read out of a container (`v[0] = v[1]`) is still the
-            // container's, so the new place takes a share of its own.
+            // container's, so the new place adds a reference. A
+            // binding of one owns its value and hands that share over.
             let view = match stored {
                 Operand::Copy(p)
-                    if p.projection.is_empty() && reads_borrowed(p.local.0 as usize) =>
+                    if p.projection.is_empty()
+                        && reads_borrowed(p.local.0 as usize)
+                        && !owner(p.local.0 as usize) =>
                 {
                     Some(p.local.0 as usize)
                 }

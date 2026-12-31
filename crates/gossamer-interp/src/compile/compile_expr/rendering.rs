@@ -7,63 +7,27 @@ impl<'tcx> FnBuilder<'tcx> {
     /// one `impl` in the program declares it. Two or more is genuinely
     /// ambiguous without the receiver's type, so the caller keeps the
     /// by-name dispatch.
-    /// `xs.join(sep)` where the sequence's element type supplies its own
-    /// rendering: the separator and that method's qualified name travel to
-    /// the runtime, which dispatches per element.
+    /// `xs.join(sep)` where an element, or a value inside one, supplies its own
+    /// rendering: the elements travel to the runtime marked with the functions
+    /// that render them.
     pub(super) fn try_compile_rendered_join(
         &mut self,
         receiver: &HirExpr,
         separator: &HirExpr,
     ) -> RuntimeResult<Option<Reg>> {
-        let mut seq_ty = receiver.ty;
-        while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(seq_ty) {
-            seq_ty = *inner;
-        }
-        let elem_ty = match self.tcx.kind(seq_ty) {
-            Some(TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. }) => *elem,
-            _ => return Ok(None),
-        };
-        let elem_ty = self.tcx.frozen_payload(elem_ty).unwrap_or(elem_ty);
-        let Some(method) = self.user_rendering_qualified_name(elem_ty, "to_string") else {
+        let seq_ty = self.unwrap_ref(self.static_ty(receiver));
+        let Some(TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. }) =
+            self.tcx.kind(seq_ty)
+        else {
             return Ok(None);
         };
-        let receiver_reg = self.compile_expr(receiver)?;
+        if !self.ty_contains_user_rendering(*elem, "to_string") {
+            return Ok(None);
+        }
+        let receiver_reg = self.compile_rendered_copy(receiver, "to_string")?;
         let sep_reg = self.compile_expr(separator)?;
-        let method_reg = self.alloc_reg();
-        let const_idx = self.const_idx(
-            ConstKey::String(method.clone()),
-            Value::String(method.as_str().into()),
-        );
-        self.emit(Op::LoadConst {
-            dst: method_reg,
-            idx: const_idx,
-        });
-        let args_start = self.next_reg;
-        self.next_reg = self
-            .next_reg
-            .checked_add(2)
-            .expect("register overflow reserving join args");
-        self.ensure_reg_slot(args_start + 1);
-        self.emit(Op::Move {
-            dst: args_start,
-            src: sep_reg,
-        });
-        self.emit(Op::Move {
-            dst: args_start + 1,
-            src: method_reg,
-        });
-        let dst = self.alloc_reg();
-        let name_idx = self.global_idx("__join_rendered");
-        let cache_idx = self.alloc_cache_idx();
-        self.emit(Op::MethodCall {
-            dst,
-            receiver: receiver_reg,
-            name_idx,
-            args: args_start,
-            argc: 2,
-            cache_idx,
-        });
-        Ok(Some(dst))
+        self.emit_global_call("__join_rendered", &[receiver_reg, sep_reg])
+            .map(Some)
     }
 
     /// The fully qualified `Type::method` a user `impl` supplies to render
@@ -109,18 +73,12 @@ impl<'tcx> FnBuilder<'tcx> {
         arg: &HirExpr,
         method: &str,
     ) -> RuntimeResult<Option<Reg>> {
-        // A generic type whose instantiation the value alone cannot spell - a
-        // field declared with a type parameter that holds a `Vec` or a `u64` -
-        // takes the walk below, which hands its method the renderer's described
-        // copy. Any other type calls its method directly: the body reads the
-        // value, so a descriptor has nothing to spell for it.
+        // A type with a rendering method is called directly, except where the
+        // method is compiled per instantiation: the marker names that one.
         let static_ty = self.static_ty(arg);
-        let spelled_by_instantiation = self.uint_leaves_desc(static_ty).is_some()
-            && matches!(
-                self.tcx.kind(static_ty),
-                Some(TyKind::Adt { substs, .. }) if !substs.types().is_empty()
-            );
-        if self.has_user_rendering(static_ty, method) && !spelled_by_instantiation {
+        if self.has_user_rendering(static_ty, method)
+            && self.instance_renderer(static_ty, method).is_none()
+        {
             let name = Ident {
                 name: method.to_string(),
             };
@@ -128,136 +86,41 @@ impl<'tcx> FnBuilder<'tcx> {
                 .compile_method_call(arg, &name, &[], None, None)
                 .map(Some);
         }
-        // A container, tuple, or `Option` holding such a type renders its
-        // elements the same way, at any depth. The value carries its type
-        // name at run time, so the walk resolves each element's method
-        // itself; this only decides whether the walk is worth entering.
-        if !self.ty_contains_user_rendering(self.static_ty(arg), method) {
+        if !self.ty_contains_user_rendering(static_ty, method) {
             return Ok(None);
         }
-        let idx = self.global_idx("__render_display");
-        let callee_reg = self.alloc_reg();
-        self.emit(Op::LoadGlobal {
-            dst: callee_reg,
-            idx,
-        });
-        let compiled = self.compile_expr(arg)?;
-        // The walk sees values, and a `Vec` and a fixed array share one
-        // runtime representation while a `u64` shares a slot with an
-        // `i64`. The descriptor built from the static type travels with
-        // the renderer's private copy so the walk spells both the way a
-        // program that wrote them spells them.
-        let value = match self.uint_leaves_desc(self.static_ty(arg)) {
-            Some(desc) => {
-                let dst = self.alloc_reg();
-                let desc_idx = self.const_idx(
-                    ConstKey::String(desc.clone()),
-                    Value::String(desc.as_str().into()),
-                );
-                self.emit(Op::UintLeaves {
-                    dst,
-                    src: compiled,
-                    desc_idx,
-                });
-                dst
-            }
-            None => compiled,
-        };
-        // An enum value carries only its variant name at run time, so the
-        // walk cannot name the type whose `impl` renders it. The compiler
-        // knows both, and hands over `Variant=Type::method` lines for every
-        // enum nested in the operand.
-        let mut aliases = String::new();
-        self.collect_variant_rendering_aliases(self.static_ty(arg), method, &mut aliases);
-        let alias_reg = self.alloc_reg();
-        let const_idx = self.const_idx(
-            ConstKey::String(aliases.clone()),
-            Value::String(aliases.as_str().into()),
-        );
-        self.emit(Op::LoadConst {
-            dst: alias_reg,
-            idx: const_idx,
-        });
-        let method_reg = self.alloc_reg();
-        let method_idx = self.const_idx(
-            ConstKey::String(method.to_string()),
-            Value::String(method.into()),
-        );
-        self.emit(Op::LoadConst {
-            dst: method_reg,
-            idx: method_idx,
-        });
-        let args_start = self.next_reg;
-        self.next_reg = self
-            .next_reg
-            .checked_add(3)
-            .expect("register overflow reserving render args");
-        self.ensure_reg_slot(args_start + 2);
-        self.emit(Op::Move {
-            dst: args_start,
-            src: value,
-        });
-        self.emit(Op::Move {
-            dst: args_start + 1,
-            src: alias_reg,
-        });
-        self.emit(Op::Move {
-            dst: args_start + 2,
-            src: method_reg,
-        });
-        let dst = self.alloc_reg();
-        let cache_idx = self.alloc_cache_idx();
-        self.emit(Op::Call {
-            dst,
-            callee: callee_reg,
-            args: args_start,
-            argc: 3,
-            cache_idx,
-            may_have_cells: true,
-        });
-        Ok(Some(dst))
+        let value = self.compile_rendered_copy(arg, method)?;
+        self.emit_global_call("__render_display", &[value])
+            .map(Some)
     }
 
-    /// Appends one `Variant=Type::method` line per variant of every enum
-    /// nested in `ty` whose own type supplies a rendering, so the runtime
-    /// walk can resolve a variant value back to its enum.
-    fn collect_variant_rendering_aliases(&self, ty: Ty, method: &str, out: &mut String) {
-        let mut resolved = ty;
-        while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(resolved) {
-            resolved = *inner;
-        }
-        match self.tcx.kind(resolved) {
-            Some(TyKind::Adt { def, substs }) => {
-                let (def, substs) = (*def, substs.clone());
-                if let Some(qualified) = self.user_rendering_qualified_name(resolved, method)
-                    && let Some(names) = self.tcx.enum_variant_names(def)
-                {
-                    for variant in names {
-                        out.push_str(variant);
-                        out.push('=');
-                        out.push_str(&qualified);
-                        out.push('\n');
-                    }
-                }
-                for arg in substs.types() {
-                    self.collect_variant_rendering_aliases(arg, method, out);
-                }
-            }
-            Some(TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. }) => {
-                self.collect_variant_rendering_aliases(*elem, method, out);
-            }
-            Some(TyKind::Tuple(elems)) => {
-                for elem in elems.clone() {
-                    self.collect_variant_rendering_aliases(elem, method, out);
-                }
-            }
-            Some(TyKind::HashMap { key, value, .. }) => {
-                let (key, value) = (*key, *value);
-                self.collect_variant_rendering_aliases(key, method, out);
-                self.collect_variant_rendering_aliases(value, method, out);
-            }
-            _ => {}
-        }
+    /// The copy of `arg` a renderer reads: every part whose type has a
+    /// `method` is marked with the function to call, and the rest is described
+    /// by its static type.
+    fn compile_rendered_copy(&mut self, arg: &HirExpr, method: &str) -> RuntimeResult<Reg> {
+        let ty = self.static_ty(arg);
+        let desc = crate::value::method_render_descriptor(self.tcx, ty, &|part| {
+            self.instance_renderer(part, method)
+                .map(str::to_string)
+                .or_else(|| self.user_rendering_qualified_name(part, method))
+        });
+        let src = self.compile_expr(arg)?;
+        let Some(desc) = desc else {
+            return Ok(src);
+        };
+        let dst = self.alloc_reg();
+        let desc_idx = self.const_idx(
+            ConstKey::String(desc.clone()),
+            Value::String(desc.as_str().into()),
+        );
+        self.emit(Op::UintLeaves { dst, src, desc_idx });
+        Ok(dst)
+    }
+
+    /// The chunk that renders `ty` through `method`, when that method is
+    /// compiled per instantiation.
+    fn instance_renderer(&self, ty: Ty, method: &str) -> Option<&'tcx str> {
+        self.dispatch?.renderer(self.unwrap_ref(ty), method)
     }
 
     /// Whether `ty`, or a type nested inside it, supplies its own rendering
@@ -265,35 +128,16 @@ impl<'tcx> FnBuilder<'tcx> {
     /// The walk follows type arguments, never a struct's fields, so it ends
     /// where the written type does.
     fn ty_contains_user_rendering(&self, ty: Ty, method: &str) -> bool {
-        let mut resolved = ty;
-        while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(resolved) {
-            resolved = *inner;
-        }
-        if self.has_user_rendering(resolved, method) {
-            return true;
-        }
-        match self.tcx.kind(resolved) {
-            Some(TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. }) => {
-                self.ty_contains_user_rendering(*elem, method)
-            }
-            Some(TyKind::Tuple(elems)) => elems
-                .clone()
-                .iter()
-                .any(|elem| self.ty_contains_user_rendering(*elem, method)),
-            Some(TyKind::HashMap { key, value, .. }) => {
-                let (key, value) = (*key, *value);
-                self.ty_contains_user_rendering(key, method)
-                    || self.ty_contains_user_rendering(value, method)
-            }
-            Some(TyKind::Adt { substs, .. }) => substs
-                .types()
-                .clone()
+        self.has_user_rendering(ty, method)
+            || crate::compile::type_parts(self.tcx, self.unwrap_ref(ty))
                 .into_iter()
-                .any(|arg| self.ty_contains_user_rendering(arg, method)),
-            _ => false,
-        }
+                .any(|part| self.ty_contains_user_rendering(part, method))
     }
 
+    /// The single `Type::method` key matching bare `method`, when exactly
+    /// one `impl` in the program declares it. Two or more is genuinely
+    /// ambiguous without the receiver's type, so the caller keeps the
+    /// by-name dispatch.
     pub(super) fn sole_impl_method(&self, method: &str) -> Option<String> {
         let suffix = format!("::{method}");
         let mut found: Option<&String> = None;

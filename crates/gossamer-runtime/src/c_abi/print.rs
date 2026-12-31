@@ -532,11 +532,22 @@ pub unsafe extern "C" fn gos_rt_eprint_str(s: *const c_char) {
     });
 }
 
-/// `eprint_str` followed by a newline. Mirrors `gos_rt_println`
-/// for the stderr path.
+/// Writes a string and a newline to stderr in one write, so lines from several
+/// goroutines stay whole.
+///
+/// # Safety
+///
+/// `s` is null or a live string body.
 #[unsafe(no_mangle)]
-pub extern "C" fn gos_rt_eprintln() {
+pub unsafe extern "C" fn gos_rt_eprintln(s: *const c_char) {
     ffi_entry!({
-        write_terminal(2, b"\n");
+        let text = if s.is_null() {
+            b"" as &[u8]
+        } else {
+            // SAFETY: `s` is a live string body for the whole call (contract).
+            unsafe { crate::c_abi::gos_str_arg_bytes(s) }
+        };
+        gos_rt_flush_stdout();
+        write_terminal(2, &[text, b"\n"].concat());
     });
 }

@@ -1,0 +1,65 @@
+// Iterators that only some paths finish, that move through several names, or
+// that come out of a struct, and results collected or picked out of them.
+
+enum Shape {
+    Dot
+    Named(String)
+    Sized(String, i64)
+}
+
+struct Feed { words: Iterator<String> }
+
+fn words() -> Vec<String> { #["a".to_uppercase(), "b".to_uppercase()] }
+
+fn pick(it: Iterator<String>, n: i64) -> String {
+    let mut j = it
+    let first = j.next().unwrap_or("none")
+    if n > 1 { return first }
+    let rest = j.collect()
+    f"{first} {rest}"
+}
+
+fn count<T>(it: Iterator<T>) -> i64 { it.count() }
+
+fn renamed_in_a_loop() {
+    let xs = words()
+    let mut n = 0
+    loop {
+        let it = xs.iter().map(|s| s + "!")
+        n += 1
+        if n == 2 { continue }
+        if n > 5 { break }
+        let mut k = it
+        if n == 3 { println(k.join("-")) } else { println(k.next().unwrap()) }
+    }
+}
+
+fn checked(xs: Vec<i64>) -> Result<Vec<String>, String> {
+    xs.iter().map(|x| if x > 0 { Ok(f"n{x}") } else { Err(f"bad {x}") }).collect()
+}
+
+fn text(s: Option<Shape>) -> String {
+    match s {
+        Some(Shape::Dot) => "dot"
+        Some(Shape::Named(n)) => n
+        Some(Shape::Sized(n, k)) => f"{n} {k}"
+        None => "nothing"
+    }
+}
+
+fn main() {
+    let xs = words()
+    for n in 0..3 { println(pick(xs.iter(), n)) }
+    renamed_in_a_loop()
+    let feed = Feed { words: xs.iter().map(|s| s + "?") }
+    println(count(feed.words))
+    println(f"{checked(#[1, 2]):?} {checked(#[1, -2]):?}")
+    let shapes = #[
+        Shape::Dot
+        Shape::Named("n".to_uppercase())
+        Shape::Sized("s".to_uppercase(), 4)
+    ]
+    println(text(shapes.find(|s| if let Shape::Sized(_, k) = s { k > 3 } else { false })))
+    println(text(shapes.find(|s| if let Shape::Sized(_, k) = s { k > 9 } else { false })))
+    println(text(shapes.last()))
+}

@@ -3,7 +3,8 @@
 use gossamer_hir::lower_source_file;
 use gossamer_lex::SourceMap;
 use gossamer_mir::{
-    Body, ConstValue, Operand, Terminator, inline_small_callees, inline_trivial_wrappers, optimise,
+    Body, ConstValue, Operand, Terminator, inline_general, inline_small_callees,
+    inline_trivial_wrappers, optimise,
 };
 use gossamer_parse::parse_source_file;
 use gossamer_resolve::resolve_source_file;
@@ -55,12 +56,36 @@ fn small_callee_is_inlined_today() {
         "fn dbl(x: i64) -> i64 { x * 2 }\n\
          fn use_it(n: i64) -> i64 { dbl(n) + 1 }\n",
     );
-    inline_trivial_wrappers(&mut bodies);
+    inline_trivial_wrappers(&mut bodies, &tcx);
     inline_small_callees(&mut bodies, &tcx);
     for b in &mut bodies {
         optimise(b, &tcx);
     }
     assert_eq!(call_count(&bodies, "use_it"), 0, "dbl should inline away");
+}
+
+#[test]
+fn an_inline_attribute_decides_whether_a_call_stays() {
+    // Twelve steps are more than the inliner takes unasked.
+    let steps = "    y = (y * 3) ^ (y >> 2)\n".repeat(12);
+    let calls = |attribute: &str| {
+        let (mut bodies, tcx) = lower(&format!(
+            "{attribute}\nfn mix(x: i64) -> i64 {{\n    let mut y = x\n{steps}    y\n}}\n\
+             {attribute}\nfn dbl(x: i64) -> i64 {{ x * 2 }}\n\
+             fn use_mix(n: i64) -> i64 {{ mix(n) + 1 }}\n\
+             fn use_dbl(n: i64) -> i64 {{ dbl(n) + 1 }}\n"
+        ));
+        inline_trivial_wrappers(&mut bodies, &tcx);
+        inline_small_callees(&mut bodies, &tcx);
+        inline_general(&mut bodies, &tcx);
+        (
+            call_count(&bodies, "use_mix"),
+            call_count(&bodies, "use_dbl"),
+        )
+    };
+    assert_eq!(calls(""), (1, 0));
+    assert_eq!(calls("#[inline]"), (0, 0));
+    assert_eq!(calls("#[inline(never)]"), (1, 1));
 }
 
 #[test]

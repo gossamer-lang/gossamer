@@ -9,6 +9,13 @@ fn reads_own_backtrace(body: &Body) -> bool {
     })
 }
 
+/// Whether calls of `body` stay calls: it reads the call stack, or the source
+/// says `#[inline(never)]`.
+fn stays_a_call(body: &Body, tcx: &TyCtxt) -> bool {
+    reads_own_backtrace(body)
+        || tcx.inline_request(body.span) == Some(gossamer_types::InlineRequest::Never)
+}
+
 /// Detects trivial wrapper functions (a two-block body whose entry block
 /// immediately calls another function with all params forwarded in order)
 /// and rewrites every call site to invoke the inner function directly,
@@ -16,13 +23,13 @@ fn reads_own_backtrace(body: &Body) -> bool {
 ///
 /// Must be called before [`optimise`] so that subsequent copy-propagation
 /// and dead-store passes see the tightened call graph.
-pub fn inline_trivial_wrappers(bodies: &mut [Body]) {
+pub fn inline_trivial_wrappers(bodies: &mut [Body], tcx: &TyCtxt) {
     if !inlining_enabled() {
         return;
     }
     let mut wrappers: HashMap<String, Operand> = HashMap::new();
     for body in bodies.iter() {
-        if let Some(inner_callee) = detect_wrapper_callee(body) {
+        if let Some(inner_callee) = detect_wrapper_callee(body, tcx) {
             wrappers.insert(body.name.clone(), inner_callee);
         }
     }
@@ -47,8 +54,8 @@ pub fn inline_trivial_wrappers(bodies: &mut [Body]) {
 /// - bb0: no statements, `Call` terminator whose args are exactly the
 ///   params `Local(1)..=Local(arity)` forwarded in source order.
 /// - bb1: no statements, `Return` terminator.
-fn detect_wrapper_callee(body: &Body) -> Option<Operand> {
-    if body.blocks.len() != 2 || reads_own_backtrace(body) {
+fn detect_wrapper_callee(body: &Body, tcx: &TyCtxt) -> Option<Operand> {
+    if body.blocks.len() != 2 || stays_a_call(body, tcx) {
         return None;
     }
     let bb0 = &body.blocks[0];
@@ -104,6 +111,9 @@ const INLINE_COST_LIMIT: usize = 40;
 /// dispatched on a constant mode). Mid-window callees are still registered
 /// as candidates so the application pass can make this per-call-site choice.
 const INLINE_CONST_ARG_COST_LIMIT: usize = 60;
+
+/// Cost ceiling for a callee marked `#[inline]`.
+const INLINE_REQUESTED_COST_LIMIT: usize = 160;
 
 /// Total weighted growth one caller may accrue from inlining before
 /// further inlines into it are skipped - caps caller blow-up when a
@@ -193,7 +203,9 @@ pub fn inline_small_callees(bodies: &mut [Body], tcx: &TyCtxt) {
     }
     let mut inlineables: HashMap<String, InlineableCallee> = HashMap::new();
     for body in bodies.iter() {
-        if let Some(ic) = try_build_inlineable(body) {
+        if !stays_a_call(body, tcx)
+            && let Some(ic) = try_build_inlineable(body)
+        {
             inlineables.insert(body.name.clone(), ic);
         }
     }
@@ -551,6 +563,12 @@ fn try_build_general(body: &Body, tcx: &TyCtxt, call_sites: usize) -> Option<Gen
     } else {
         body_cost(body)
     };
+    let requested = tcx.inline_request(body.span).is_some();
+    let cost = if requested && cost <= INLINE_REQUESTED_COST_LIMIT {
+        cost.min(INLINE_COST_LIMIT)
+    } else {
+        cost
+    };
     // Register candidates up to the const-arg promotion ceiling; the
     // application pass admits the mid-window ones only at constant-fed
     // call sites.
@@ -611,7 +629,7 @@ pub fn inline_general(bodies: &mut [Body], tcx: &TyCtxt) {
             matches!(&blk.terminator, Terminator::Call { callee, .. }
                 if callee_body_name(callee, &def_to_name).as_deref() == Some(b.name.as_str()))
         });
-        if self_recursive || reads_own_backtrace(b) {
+        if self_recursive || stays_a_call(b, tcx) {
             continue;
         }
         let sites = call_sites.get(b.name.as_str()).copied().unwrap_or(0);

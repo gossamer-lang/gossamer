@@ -565,6 +565,7 @@ mod comptime_gate_tests {
         // value they are handed, as the rest of `sync` does, and a drop type's
         // box leaves hold the record they are handed.
         let pure_prefixes: &[&str] = &[
+            "__gos_bits_from_lanes",
             "__gos_codegen",
             "__gos_debug_quote",
             "__gos_drop_",

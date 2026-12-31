@@ -1484,7 +1484,8 @@ impl<'a> Builder<'a> {
                 let fallback = self.lower_expr(&args[0])?;
                 let opt = self.lower_expr(&args[1])?;
                 let payload_ty = self.enum_payload_ty(args[1].ty, 0).unwrap_or(i64_ty);
-                if self.tcx.elem_is_addressed_aggregate(payload_ty)
+                if (self.tcx.elem_is_addressed_aggregate(payload_ty)
+                    || crate::lower::helpers::table_payload_kind(self.tcx, payload_ty).is_some())
                     && !self.carrier_payload_is_carrier(args[1].ty)
                 {
                     return Some(self.lower_unwrap_or_inline(
@@ -1674,14 +1675,12 @@ impl<'a> Builder<'a> {
             // value, or the closure applied to the `Err` payload.
             ("result::unwrap_or_else", 2) => {
                 let payload_ty = self.enum_payload_ty(args[1].ty, 0).unwrap_or(i64_ty);
+                let err_ty = self.enum_payload_ty(args[1].ty, 1).unwrap_or(i64_ty);
                 if self.tcx.elem_is_addressed_aggregate(payload_ty)
                     || self.carrier_payload_is_carrier(args[1].ty)
-                    || matches!(
-                        self.tcx.kind_of(payload_ty),
-                        gossamer_types::TyKind::Float(_)
-                    )
+                    || self.callback_takes_no_word(payload_ty)
+                    || self.callback_takes_no_word(err_ty)
                 {
-                    let err_ty = self.enum_payload_ty(args[1].ty, 1).unwrap_or(i64_ty);
                     let closure = self.lower_iter_closure(&args[0], &[err_ty], payload_ty, span)?;
                     let res_local = self.lower_expr(&args[1])?;
                     return Some(self.lower_unwrap_or_inline(
@@ -1873,11 +1872,12 @@ impl<'a> Builder<'a> {
             let recv = self.lower_expr(receiver)?;
             // The runtime helpers hand the fallback's answer back as an integer
             // word, so a float or a wider value is produced in this frame.
+            let err_ty = self.enum_payload_ty(receiver_ty, 1).unwrap_or(i64_ty);
             if self.tcx.elem_is_addressed_aggregate(payload_ty)
                 || self.carrier_payload_is_carrier(receiver_ty)
-                || matches!(self.tcx.kind_of(payload_ty), TyKind::Float(_))
+                || self.callback_takes_no_word(payload_ty)
+                || (!is_option && self.callback_takes_no_word(err_ty))
             {
-                let err_ty = self.enum_payload_ty(receiver_ty, 1).unwrap_or(i64_ty);
                 let inputs: Vec<Ty> = if is_option { Vec::new() } else { vec![err_ty] };
                 let closure = self.lower_iter_closure(closure_arg, &inputs, payload_ty, span)?;
                 return Some(self.lower_unwrap_or_inline(
@@ -1920,7 +1920,7 @@ impl<'a> Builder<'a> {
         if let Some(slot) = chain_slot
             && let Some(dest_ty) = self.resolved_chain_ty(ty)
             && let Some(payload_ty) = self.enum_payload_ty(receiver_ty, usize::from(slot))
-            && matches!(self.tcx.kind_of(payload_ty), TyKind::Float(_))
+            && self.callback_takes_no_word(payload_ty)
         {
             let recv = self.lower_expr(receiver)?;
             let closure = self.lower_iter_closure(closure_arg, &[payload_ty], dest_ty, span)?;
@@ -1931,7 +1931,7 @@ impl<'a> Builder<'a> {
         if method.name.as_str() == "filter"
             && is_option
             && let Some(payload_ty) = self.enum_payload_ty(receiver_ty, 0)
-            && matches!(self.tcx.kind_of(payload_ty), TyKind::Float(_))
+            && self.callback_takes_no_word(payload_ty)
         {
             let recv = self.lower_expr(receiver)?;
             let bool_ty = self.tcx.bool_ty();

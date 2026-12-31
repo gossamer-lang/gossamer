@@ -148,6 +148,14 @@ fn float_arg(args: &[Value], index: usize) -> f64 {
     }
 }
 
+/// The bitmask of a mask's lane tests, lane `i` at bit `i`.
+pub(crate) fn builtin_bits_from_lanes(args: &[Value]) -> RuntimeResult<Value> {
+    let bits = args.iter().enumerate().fold(0, |bits, (lane, test)| {
+        bits | (i64::from(matches!(test, Value::Bool(true))) << lane)
+    });
+    Ok(Value::Int(bits))
+}
+
 /// `f64::mul_add(x, a, b) -> f64`: `x * a + b` with one rounding.
 pub(crate) fn builtin_f64_mul_add(args: &[Value]) -> RuntimeResult<Value> {
     Ok(Value::Float(gossamer_runtime::c_abi::gos_rt_f64_mul_add(

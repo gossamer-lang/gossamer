@@ -1,0 +1,63 @@
+// `Option` and `Result` methods over payloads two words wide: a 128-bit
+// integer, and another `Option`.
+
+fn wide(some: bool) -> Option<i128> {
+    if some { Some(3) } else { None }
+}
+
+fn failed() -> Result<i64, i128> {
+    Err(5)
+}
+
+fn worked() -> Result<i128, String> {
+    Ok(5)
+}
+
+fn unwrapping() {
+    println(wide(true).unwrap())
+    println(wide(true).expect("a number"))
+    println(#[wide(true)][0].unwrap())
+    println("77".to_i128().unwrap() + 1)
+    println(#[1i128, 9].iter().max().unwrap())
+    println({ "a": 5i128 }.get("a").unwrap())
+    println(failed().unwrap_err())
+    println(170141183460469231731687303715884105727i128.checked_sub(1).unwrap())
+}
+
+fn callbacks() {
+    println(wide(true).map(|x| x + 1).unwrap())
+    println(wide(true).and_then(|x| Some(x + 1)).unwrap_or(9))
+    println(wide(true).filter(|x| x > 5).is_some())
+    println(wide(false).unwrap_or_else(|| 8))
+    println(wide(true).map_or(0, |x| x + 1))
+    println(worked().map(|x| x * 2).unwrap())
+    println(worked().and_then(|x| Ok(x + 1)).unwrap())
+    println(f"{failed().map_err(|e| e * 2):?}")
+    println(failed().unwrap_or_else(|e| if e == 5 { 1 } else { 2 }))
+    let again: Result<i64, i128> = failed().or_else(|e| Err(e + 1))
+    println(f"{again:?}")
+    let float: Result<i64, f64> = Err(2.5)
+    println(float.unwrap_or_else(|e| if e > 2.0 { 1 } else { 0 }))
+}
+
+fn nested() {
+    let name = Some(Some("abc"))
+    println(name.map(|x| x.unwrap()).unwrap())
+    println(name.and_then(|x| x).unwrap())
+    println(name.map_or("z", |x| x.unwrap()))
+    println(name.filter(|x| x.is_none()).is_some())
+    let by_key = { "a": Some("x") }
+    println(by_key.get("a").and_then(|x| x).unwrap())
+    let kept: Result<Option<i64>, String> = Ok(Some(3))
+    println(kept.map(|x| x.unwrap()).unwrap())
+    let error: Result<i64, Option<i64>> = Err(Some(5))
+    println(error.unwrap_or_else(|e| e.unwrap()))
+    println(f"{error.map(|x| x + 1):?} {error.map_err(|e| e.unwrap()):?}")
+    println(f"{Some(Some(-1i128)):?} {#[Some(Some(3i128)), Some(None), None]}")
+}
+
+fn main() {
+    unwrapping()
+    callbacks()
+    nested()
+}

@@ -993,7 +993,10 @@ pub unsafe extern "C" fn gos_rt_rc_make_unique(slot: *mut u64, size: u64) {
 /// it at scope end, at which point the outstanding weak count keeps the cell
 /// allocated until the last `Weak` is released.
 ///
-/// The cell is always allocated globally, never bump-allocated in an enclosing
+/// The cell is a copy blob, so each `Option` holding an upgraded value retains
+/// and releases it through the slot helpers.
+///
+/// It is always allocated globally, never bump-allocated in an enclosing
 /// `arena { … }`: weak liveness is per-object, and a region block reclaims its
 /// slab wholesale without individual accounting.
 #[unsafe(no_mangle)]
@@ -1003,25 +1006,30 @@ pub unsafe extern "C" fn gos_rt_rc_weak_cell(
     src: *const u8,
 ) -> *mut u8 {
     let total = (size as usize).saturating_add(RC_HEADER_SIZE);
+    // A blob is told apart by its layout, so a value of plain words has one too.
+    let meta = if meta.is_null() {
+        LEAF_BLOB_META.as_ptr()
+    } else {
+        meta
+    };
     let Some(meta_id) = meta_intern(meta) else {
         return std::ptr::null_mut();
     };
-    let base = rc_block_alloc_zeroed(total);
-    if base.is_null() {
+    let h = owner_blob_header(total, true);
+    if h.is_null() {
         return std::ptr::null_mut();
     }
-    let h = base as *mut RcHeader;
-    // SAFETY: `base` is a fresh zeroed block of at least `RC_HEADER_SIZE`.
+    // SAFETY: `h` is the header of a fresh zeroed block.
     unsafe {
         (*h).strong = 1;
         (*h).weak = AtomicU8::new(0);
-        (*h).disc = 0;
+        (*h).disc = COPY_BLOB_DISC;
         (*h).meta_id = meta_id;
     }
     rc_live_inc();
     crate::c_abi::ledger::rc_alloc(size as usize, 0, false, false);
-    // SAFETY: the payload begins one header past the block base.
-    let payload = unsafe { base.add(RC_HEADER_SIZE) };
+    // SAFETY: the payload begins one header past the block's header.
+    let payload = unsafe { h.cast::<u8>().add(RC_HEADER_SIZE) };
     if src.is_null() {
         return payload;
     }

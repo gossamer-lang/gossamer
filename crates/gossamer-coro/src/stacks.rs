@@ -423,6 +423,29 @@ thread_local! {
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 const LARGE_STACK_KEEP_BYTES: usize = 64 * 1024;
 
+/// Takes the large stack this thread kept, if it has one.
+// `on_large_stack` may return on another thread than it started on. Not inlining
+// makes each call find the thread-locals of the thread it runs on.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[inline(never)]
+fn take_large_stack() -> Option<GrowableStack> {
+    LARGE_STACK.with(|kept| kept.borrow_mut().take())
+}
+
+/// Keeps `stack` for this thread's next goroutine that runs low, and frees it
+/// when the thread already kept one.
+// Not inlined for the same reason as `take_large_stack`.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[inline(never)]
+fn keep_large_stack(stack: GrowableStack) {
+    LARGE_STACK.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if kept.is_none() {
+            *kept = Some(stack);
+        }
+    });
+}
+
 /// Runs `f` on a large stack when the calling goroutine is on a slot, and
 /// in place otherwise. The large stack holds the whole stack limit, so
 /// nothing running on it continues elsewhere again: recursion past the
@@ -432,8 +455,9 @@ pub fn on_large_stack<R>(f: impl FnOnce() -> R) -> R {
     if crate::slots::stack_limit() == 0 {
         return f();
     }
-    let kept = LARGE_STACK.with(|kept| kept.borrow_mut().take());
-    let Ok(mut stack) = kept.map_or_else(|| GrowableStack::new(crate::stack_size()), Ok) else {
+    let Ok(mut stack) =
+        take_large_stack().map_or_else(|| GrowableStack::new(crate::stack_size()), Ok)
+    else {
         return f();
     };
     let budget = (stack.len - page_size()).saturating_sub(crate::STACK_GUARD_MARGIN);
@@ -453,12 +477,7 @@ pub fn on_large_stack<R>(f: impl FnOnce() -> R) -> R {
     // the limit goes to the thread it runs on now.
     crate::slots::swap_stack_limit(slot_limit);
     stack.release_below(LARGE_STACK_KEEP_BYTES);
-    LARGE_STACK.with(|kept| {
-        let mut kept = kept.borrow_mut();
-        if kept.is_none() {
-            *kept = Some(stack);
-        }
-    });
+    keep_large_stack(stack);
     outcome.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
 }
 

@@ -67,6 +67,7 @@ pub(crate) use index::*;
 pub(crate) use misc::*;
 pub(crate) use self_deref::*;
 
+pub(crate) use drops::holder_copies::field_ty_at;
 pub use drops::lent_payloads::is_payload_view;
 pub use drops::slots::map_value_owner_marker;
 pub use drops::{

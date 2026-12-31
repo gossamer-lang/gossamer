@@ -1,0 +1,20 @@
+//! Searching a sequence uses the element type's own `eq`.
+
+#[derive(Debug)]
+struct K { n: i64, note: String }
+impl PartialEq for K { fn eq(&self, other: K) -> bool { self.n == other.n } }
+enum E { A(i64, String), B }
+impl PartialEq for E { fn eq(&self, other: E) -> bool { match (self, other) { (E::A(x, _), E::A(y, _)) => x == y, (E::B, E::B) => true, _ => false } } }
+fn main() {
+    let a, b = K { n: 1, note: "a" }, K { n: 1, note: "b" }
+    let xs = #[a, K { n: 2, note: "c" }]
+    println(f"vec contains {xs.contains(b)}")
+    println(f"index_of {xs.index_of(b):?}")
+    println(f"array contains {[a].contains(b)}")
+    println(f"count_of {xs.count_of(b)}")
+    let mut ys = #[a, b, b]
+    ys = ys.dedup()
+    println(f"dedup {ys.len()}")
+    println(f"enum {#[E::A(1, "x")].contains(E::A(1, "y"))} {E::A(1, "x") == E::A(1, "y")}")
+    println(f"slice {xs[0..1].contains(b)}")
+}

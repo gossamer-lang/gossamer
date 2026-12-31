@@ -334,6 +334,12 @@ impl<'tcx> FnBuilder<'tcx> {
             if let Some(sname) = self
                 .adt_type_name(self.static_ty(lhs))
                 .or_else(|| self.adt_type_name(self.static_ty(rhs)))
+                .filter(|sname| {
+                    // A generic function also compares types that declare no
+                    // order, which the structural compare below covers.
+                    !crate::compile::mentions_param(self.tcx, lhs.ty)
+                        || self.fn_param_tys.contains_key(&format!("{sname}::cmp"))
+                })
             {
                 return self.compile_struct_cmp(&sname, op, lhs, rhs);
             }
@@ -344,7 +350,7 @@ impl<'tcx> FnBuilder<'tcx> {
         // global is present. `adt_type_name` covers enums and generic
         // instantiations (`Wrap<f64>` -> `Wrap`), unlike the layout-keyed
         // struct-`==` route above.
-        if let Some(method) = arith_overload_method(op) {
+        if let Some(method) = op.operator_method() {
             if let Some(sname) = self
                 .adt_type_name(self.static_ty(lhs))
                 .or_else(|| self.adt_type_name(self.static_ty(rhs)))

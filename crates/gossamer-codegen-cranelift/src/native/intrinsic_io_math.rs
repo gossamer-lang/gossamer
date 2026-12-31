@@ -945,14 +945,14 @@ pub(super) fn lower_intrinsic_call_io_math(
             let s = emit_args_to_concat_string(
                 module, builder, locals, body, tcx, args, intrinsics, " ",
             )?;
-            let eprint_fn = intrinsics.extern_fn_by_name(module, "gos_rt_eprint_str")?;
+            let write = if name == "eprintln" {
+                "gos_rt_eprintln"
+            } else {
+                "gos_rt_eprint_str"
+            };
+            let eprint_fn = intrinsics.extern_fn_by_name(module, write)?;
             let eprint_ref = module.declare_func_in_func(eprint_fn, builder.func);
             builder.ins().call(eprint_ref, &[s]);
-            if name == "eprintln" {
-                let nl_fn = intrinsics.extern_fn_by_name(module, "gos_rt_eprintln")?;
-                let nl_ref = module.declare_func_in_func(nl_fn, builder.func);
-                let _ = builder.ins().call(nl_ref, &[]);
-            }
             // The joined message is a string of this frame's own for any
             // argument, and the stderr writer copies it out.
             if !args.is_empty() {
@@ -1361,6 +1361,7 @@ pub(super) fn lower_intrinsic_call_io_math(
         | "gos_rt_map_set_map_values"
         | "gos_rt_map_set_set_values"
         | "gos_rt_map_set_deque_values"
+        | "gos_rt_map_set_json_values"
         | "gos_rt_map_set_heap_values"
         | "gos_rt_map_set_weak_values"
         | "gos_rt_map_set_float_keys" => {
@@ -1383,6 +1384,7 @@ pub(super) fn lower_intrinsic_call_io_math(
                 "gos_rt_map_set_map_values" => "gos_rt_map_set_map_values",
                 "gos_rt_map_set_set_values" => "gos_rt_map_set_set_values",
                 "gos_rt_map_set_deque_values" => "gos_rt_map_set_deque_values",
+                "gos_rt_map_set_json_values" => "gos_rt_map_set_json_values",
                 "gos_rt_map_set_heap_values" => "gos_rt_map_set_heap_values",
                 "gos_rt_map_set_weak_values" => "gos_rt_map_set_weak_values",
                 "gos_rt_map_set_str_values" => "gos_rt_map_set_str_values",
@@ -1552,7 +1554,8 @@ pub(super) fn lower_intrinsic_call_io_math(
         | "gos_rt_aggr_pin_children"
         | "gos_rt_aggr_zero_guarded"
         | "gos_rt_vec_set_elem_meta"
-        | "gos_rt_lazy_iter_set_elem_meta" => {
+        | "gos_rt_lazy_iter_set_elem_meta"
+        | "gos_rt_chan_set_result_meta" => {
             // A walk takes the aggregate's own storage and the static blob
             // naming its guarded children; a vec or lazy-handle tag takes the
             // handle.
@@ -1561,7 +1564,9 @@ pub(super) fn lower_intrinsic_call_io_math(
             };
             let takes_handle = matches!(
                 name,
-                "gos_rt_vec_set_elem_meta" | "gos_rt_lazy_iter_set_elem_meta"
+                "gos_rt_vec_set_elem_meta"
+                    | "gos_rt_lazy_iter_set_elem_meta"
+                    | "gos_rt_chan_set_result_meta"
             );
             let spilled = if takes_handle {
                 None
@@ -1651,6 +1656,7 @@ pub(super) fn lower_intrinsic_call_io_math(
                 "gos_rt_aggr_pin_children" => "gos_rt_aggr_pin_children",
                 "gos_rt_aggr_zero_guarded" => "gos_rt_aggr_zero_guarded",
                 "gos_rt_lazy_iter_set_elem_meta" => "gos_rt_lazy_iter_set_elem_meta",
+                "gos_rt_chan_set_result_meta" => "gos_rt_chan_set_result_meta",
                 _ => "gos_rt_vec_set_elem_meta",
             };
             let f = intrinsics.extern_fn(module, sym, &[ptr_ty, ptr_ty], &[])?;
@@ -2707,6 +2713,35 @@ pub(super) fn lower_intrinsic_call_io_math(
                 &intrinsics.body_cl_types,
                 destination.local,
                 v,
+            );
+            Ok(true)
+        }
+        "gos_rt_bits_from_lanes" => {
+            let mut bits = builder.ins().iconst(types::I64, 0);
+            for (lane, arg) in args.iter().enumerate() {
+                if matches!(arg, Operand::Const(ConstValue::Bool(false))) {
+                    continue;
+                }
+                let test = lower_operand(
+                    module,
+                    builder,
+                    locals,
+                    body,
+                    tcx,
+                    arg,
+                    Some(types::I64),
+                    intrinsics,
+                )?;
+                let test = coerce_arg_to(builder, test, types::I64)?;
+                let bit = builder.ins().ishl_imm_u(test, lane as i64);
+                bits = builder.ins().bor(bits, bit);
+            }
+            define_var_to(
+                builder,
+                locals,
+                &intrinsics.body_cl_types,
+                destination.local,
+                bits,
             );
             Ok(true)
         }

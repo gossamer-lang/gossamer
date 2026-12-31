@@ -75,6 +75,12 @@ pub const STORE_FLOAT: &str = "__gos_ffi_store_float";
 pub const VIEW_CHECK: &str = "__gos_ffi_view_check";
 /// `__gos_ffi_view_range_check(lo, hi, len)`: an `ffi::View` sub-view's.
 pub const VIEW_RANGE_CHECK: &str = "__gos_ffi_view_range_check";
+/// `view.__window(offset, count)`: the `count` elements from `offset`,
+/// range-checked, as `Simd::load` reads them.
+pub(crate) const VIEW_WINDOW: &str = "__window";
+/// `view.__lane(i)`: one element of a `VIEW_WINDOW`, whose range check
+/// already covers `i`.
+pub(crate) const VIEW_LANE: &str = "__lane";
 /// `__gos_ffi_view_len_check(len, found)`: `ffi::View::copy_from`'s.
 pub const VIEW_LEN_CHECK: &str = "__gos_ffi_view_len_check";
 /// `__gos_ffi_atomic_rmw(address, op, width, value) -> i64`.
@@ -716,6 +722,8 @@ impl Boundary<'_> {
     }
 
     /// `base + index * size`, the address of element `index` of a C array.
+    /// The caller keeps `index` inside the array, so the address is computed
+    /// without overflow checks, which would keep adjacent loads apart.
     fn element_at(&mut self, base: &str, index: &str, size: u32, span: Span) -> HirExpr {
         let u64_ty = self.tcx.int_ty(IntTy::U64);
         let i64_ty = self.tcx.int_ty(IntTy::I64);
@@ -725,8 +733,8 @@ impl Boundary<'_> {
             self.cast(local, u64_ty, span)
         };
         let size = self.int_lit(i64::from(size), u64_ty, span);
-        let offset = self.binary(HirBinaryOp::Mul, at, size, u64_ty, span);
-        self.binary(HirBinaryOp::Add, base, offset, u64_ty, span)
+        let offset = self.method(at, "__gos_wrapping_mul", vec![size], u64_ty, span);
+        self.method(base, "__gos_wrapping_add", vec![offset], u64_ty, span)
     }
 
     /// `{ let mut index = 0; while index < len { body; index = index + 1 } }`.
@@ -1542,6 +1550,14 @@ impl Boundary<'_> {
                 Some(self.block(stmts, None, unit, span))
             }
             ("slice", [lo, hi]) => self.view_slice(&parts, stmts, lo, hi, span),
+            (VIEW_WINDOW, [offset, count]) => self.view_window(&parts, stmts, offset, count, span),
+            (VIEW_LANE, [lane]) => {
+                let at = self.fresh("i");
+                stmts.push(self.let_stmt(&at, false, i64_ty, lane.clone(), span));
+                let address = self.element_at(&base, &at, size, span);
+                let value = self.load_element(address, elem, &mut stmts, span)?;
+                Some(self.block(stmts, Some(value), elem, span))
+            }
             ("to_vec", []) => self.view_to_vec(&parts, stmts, span),
             ("copy_from", [values]) => self.view_copy_from(&parts, stmts, values, span),
             ("fill", [value]) => self.view_fill(&parts, stmts, value, span),
@@ -1577,13 +1593,110 @@ impl Boundary<'_> {
             let len = self.local(len, i64_ty, span);
             self.call_named(VIEW_RANGE_CHECK, vec![lo, hi, len], unit, span)
         };
-        stmts.push(self.expr_stmt(check, span));
+        let outside = self.outside(&low, &[(&low, &high), (&high, len)], span);
+        stmts.push(self.check_if(outside, check, span));
         let address = self.element_at(base, &low, size, span);
         let count = {
             let hi = self.local(&high, i64_ty, span);
             let lo = self.local(&low, i64_ty, span);
             self.binary(HirBinaryOp::Sub, hi, lo, i64_ty, span)
         };
+        let sub = self.view_value(view_ty, address, count, span)?;
+        Some(self.block(stmts, Some(sub), view_ty, span))
+    }
+
+    /// `v.__window(offset, count)`: a view of `count` elements from `offset`.
+    fn view_window(
+        &mut self,
+        parts: &ViewParts,
+        mut stmts: Vec<HirStmt>,
+        offset: &HirExpr,
+        count: &HirExpr,
+        span: Span,
+    ) -> Option<HirExpr> {
+        let ViewParts {
+            view_ty,
+            size,
+            ref base,
+            ref len,
+            ..
+        } = *parts;
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let bool_ty = self.tcx.bool_ty();
+        let unit = self.tcx.unit();
+        let low = self.fresh("lo");
+        stmts.push(self.let_stmt(&low, false, i64_ty, offset.clone(), span));
+        let lanes = self.fresh("n");
+        stmts.push(self.let_stmt(&lanes, false, i64_ty, count.clone(), span));
+        let outside = {
+            let lo = self.local(&low, i64_ty, span);
+            let zero = self.int_lit(0, i64_ty, span);
+            let before = self.binary(HirBinaryOp::Lt, lo, zero, bool_ty, span);
+            let len = self.local(len, i64_ty, span);
+            let lanes = self.local(&lanes, i64_ty, span);
+            let last = self.binary(HirBinaryOp::Sub, len, lanes, i64_ty, span);
+            let lo = self.local(&low, i64_ty, span);
+            let after = self.binary(HirBinaryOp::Gt, lo, last, bool_ty, span);
+            self.binary(HirBinaryOp::Or, before, after, bool_ty, span)
+        };
+        let check = {
+            let lo = self.local(&low, i64_ty, span);
+            let start = self.local(&low, i64_ty, span);
+            let lanes = self.local(&lanes, i64_ty, span);
+            let hi = self.binary(HirBinaryOp::Add, start, lanes, i64_ty, span);
+            let len = self.local(len, i64_ty, span);
+            self.call_named(VIEW_RANGE_CHECK, vec![lo, hi, len], unit, span)
+        };
+        stmts.push(self.check_if(outside, check, span));
+        let address = self.element_at(base, &low, size, span);
+        let lanes = self.local(&lanes, i64_ty, span);
+        let window = self.view_value(view_ty, address, lanes, span)?;
+        Some(self.block(stmts, Some(window), view_ty, span))
+    }
+
+    /// `if outside { check }`. The comparison is made in place, so an access
+    /// inside a view costs no call; only one outside it reaches `check`, which
+    /// panics.
+    fn check_if(&mut self, outside: HirExpr, check: HirExpr, span: Span) -> HirStmt {
+        let unit = self.tcx.unit();
+        let check = self.expr_stmt(check, span);
+        let check = self.block(vec![check], None, unit, span);
+        let guard = self.expr(
+            unit,
+            span,
+            HirExprKind::If {
+                condition: Box::new(outside),
+                then_branch: Box::new(check),
+                else_branch: None,
+            },
+        );
+        self.expr_stmt(guard, span)
+    }
+
+    /// `name < 0 || upper.0 > upper.1 || ..`: whether a position is below zero
+    /// or any `(position, limit)` pair is out of order.
+    fn outside(&mut self, name: &str, upper: &[(&str, &str)], span: Span) -> HirExpr {
+        let i64_ty = self.tcx.int_ty(IntTy::I64);
+        let bool_ty = self.tcx.bool_ty();
+        let position = self.local(name, i64_ty, span);
+        let zero = self.int_lit(0, i64_ty, span);
+        let below = self.binary(HirBinaryOp::Lt, position, zero, bool_ty, span);
+        upper.iter().fold(below, |seen, (position, limit)| {
+            let position = self.local(position, i64_ty, span);
+            let limit = self.local(limit, i64_ty, span);
+            let past = self.binary(HirBinaryOp::Gt, position, limit, bool_ty, span);
+            self.binary(HirBinaryOp::Or, seen, past, bool_ty, span)
+        })
+    }
+
+    /// The view of type `view_ty` over `len` elements at `address`.
+    fn view_value(
+        &mut self,
+        view_ty: Ty,
+        address: HirExpr,
+        len: HirExpr,
+        span: Span,
+    ) -> Option<HirExpr> {
         let name = self
             .tcx
             .def_name(match self.tcx.kind_of(view_ty) {
@@ -1591,13 +1704,12 @@ impl Boundary<'_> {
                 _ => return None,
             })?
             .to_string();
-        let sub = self.struct_lit(
+        Some(self.struct_lit(
             &name,
-            vec![("__addr", address), ("__len", count)],
+            vec![("__addr", address), ("__len", len)],
             view_ty,
             span,
-        );
-        Some(self.block(stmts, Some(sub), view_ty, span))
+        ))
     }
 
     /// `v.to_vec()`: every element copied into a `Vec`.
@@ -1708,10 +1820,16 @@ impl Boundary<'_> {
     fn view_check(&mut self, index: &str, len: &str, stmts: &mut Vec<HirStmt>, span: Span) {
         let i64_ty = self.tcx.int_ty(IntTy::I64);
         let unit = self.tcx.unit();
+        let bool_ty = self.tcx.bool_ty();
+        let below = self.outside(index, &[], span);
+        let position = self.local(index, i64_ty, span);
+        let limit = self.local(len, i64_ty, span);
+        let past = self.binary(HirBinaryOp::Ge, position, limit, bool_ty, span);
+        let outside = self.binary(HirBinaryOp::Or, below, past, bool_ty, span);
         let at = self.local(index, i64_ty, span);
         let len = self.local(len, i64_ty, span);
         let check = self.call_named(VIEW_CHECK, vec![at, len], unit, span);
-        stmts.push(self.expr_stmt(check, span));
+        stmts.push(self.check_if(outside, check, span));
     }
 
     /// The `ty` at `address`: a direct load for a scalar, a copy for a

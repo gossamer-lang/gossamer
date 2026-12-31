@@ -55,7 +55,10 @@ pub fn stack_limit() -> usize {
 }
 
 /// Replaces the calling thread's limit and answers the one it had.
+// Not inlined: a goroutine may have changed threads since its last call, and
+// each call must find the thread-locals of the thread it runs on.
 #[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
 pub(crate) fn swap_stack_limit(limit: usize) -> usize {
     let word = LIMIT_WORD.with(Cell::get);
     let word = if word.is_null() {

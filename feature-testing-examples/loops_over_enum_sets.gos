@@ -1,0 +1,29 @@
+//! Loops over sets of enums.
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Tree { Leaf(String), Node(Vec<Tree>) }
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Item<T> { Pair(T, i64), One(T), Empty }
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Chain { Link(i64, Chain), End }
+
+fn main() {
+    let mut trees: Set<Tree> = #{}
+    trees.insert(Tree::Node(#[Tree::Leaf("a")]))
+    trees.insert(Tree::Node(#[Tree::Leaf("a")]))
+    for t in trees { println(t) }
+    let mut items: Set<Item<Vec<String>>> = #{}
+    items.insert(Item::Pair(#["x", "y"], 4))
+    for x in items {
+        if let Item::Pair(v, n) = x { println(f"{v} {n}") }
+    }
+    let mut chains: BTreeSet<Chain> = BTreeSet::new()
+    chains.insert(Chain::Link(2, Chain::End))
+    chains.insert(Chain::End)
+    chains.insert(Chain::Link(1, Chain::Link(5, Chain::End)))
+    for c in chains { println(c) }
+    println(chains.to_vec())
+    println(chains.iter().map(|c| f"{c}").collect())
+}

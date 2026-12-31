@@ -742,16 +742,19 @@ pub(crate) fn native_vec_struct_to_array(word: i64, sidx: u32) -> Value {
         return Value::Array(Arc::new(Vec::new()));
     };
     let v = word as *const gossamer_runtime::c_abi::vec::GosVec;
-    // SAFETY: `v` is a live `GosVec` whose elements are `shape.words` slots.
+    let elem_bytes = shape.vec_elem_bytes() as usize;
+    // SAFETY: `v` is a live `GosVec` whose elements are `elem_bytes` wide.
     let len = unsafe { gossamer_runtime::c_abi::gos_rt_vec_len(v) }.max(0);
     let out = (0..len)
         .map(|i| {
             // SAFETY: `i` is in bounds.
             let at = unsafe { gossamer_runtime::c_abi::gos_rt_vec_get_ptr(v, i) };
-            let slots: Vec<i64> = (0..shape.words)
-                // SAFETY: the element spans `shape.words` initialised slots.
-                .map(|w| unsafe { at.add(w * 8).cast::<i64>().read_unaligned() })
-                .collect();
+            let mut slots = vec![0i64; shape.words.max(1)];
+            // SAFETY: the element spans `elem_bytes` initialised bytes, which `slots` has room
+            // for.
+            unsafe {
+                std::ptr::copy_nonoverlapping(at, slots.as_mut_ptr().cast::<u8>(), elem_bytes);
+            }
             crate::jit_call::read_nested_struct(&slots, 0, &shape)
         })
         .collect();
@@ -915,6 +918,22 @@ pub struct NativeStructShape {
     pub placements: Vec<NativeFieldPlacement>,
     /// Words the native block spans.
     pub words: usize,
+}
+
+impl NativeStructShape {
+    /// The bytes one of these structs takes as an element of a native `Vec`:
+    /// its words, or less for a packed struct whose fields end inside one
+    /// ([`gossamer_abi::packed_elem_stride`]).
+    pub(crate) fn vec_elem_bytes(&self) -> u32 {
+        let words = u32::try_from(self.words.max(1)).unwrap_or(u32::MAX / 8);
+        self.placements
+            .iter()
+            .map(|place| place.offset + u32::from(place.bytes))
+            .max()
+            .map_or(words * 8, |end| {
+                gossamer_abi::packed_elem_stride(end, words)
+            })
+    }
 }
 
 /// The bytes one struct field occupies in the native block: a word for a

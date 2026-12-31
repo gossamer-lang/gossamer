@@ -3427,11 +3427,10 @@ fn collected(ps: Vec<P>) -> i64 {
     );
 }
 
-/// `find` over wrapped elements answers `Some(element)` through the shared
-/// carrier constructor, so the element's box layout is registered and the
-/// answer's holder gives the box back.
+/// `find` over optional numbers stores its result in place, so there is no box
+/// to make or to release.
 #[test]
-fn found_carrier_element_is_given_back_by_its_holder() {
+fn a_found_optional_number_is_held_without_a_box() {
     let source = r"
 fn hit(opts: Vec<Option<i64>>) -> bool {
     let r = opts.iter().find(|o| o == Some(3))
@@ -3440,10 +3439,11 @@ fn hit(opts: Vec<Option<i64>>) -> bool {
 ";
     let (bodies, _) = build(source);
     let body = bodies.iter().find(|b| b.name == "hit").expect("hit");
+    let boxes = ["gos_rt_enum_box_aggr", "gos_rt_result_new_owned", "gos_rt_option_slot_release"];
+    let names = intrinsic_names(body);
     assert!(
-        intrinsic_names(body).contains(&"gos_rt_option_slot_release"),
-        "the found carrier's boxed payload is released: {:?}",
-        intrinsic_names(body)
+        !names.iter().any(|name| boxes.contains(name)),
+        "the found option is held in place: {names:?}"
     );
 }
 

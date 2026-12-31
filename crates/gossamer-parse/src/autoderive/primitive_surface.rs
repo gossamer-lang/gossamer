@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use gossamer_ast::ImplItem;
 use gossamer_lex::{Keyword, Lexer, Punct, SourceMap, Token, TokenKind};
 
 /// The types a method is declared for.
@@ -20,6 +21,10 @@ enum Receivers {
     Signed,
     Unsigned,
     Integers,
+    /// The integers a machine word holds.
+    WordIntegers,
+    /// `i128` and `u128`.
+    WideIntegers,
     Floats,
     /// The totally ordered scalars and `String`.
     Ordered,
@@ -40,6 +45,10 @@ impl Receivers {
             Self::Signed => SIGNED,
             Self::Unsigned => UNSIGNED,
             Self::Integers => INTEGERS,
+            Self::WordIntegers => &[
+                "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize",
+            ],
+            Self::WideIntegers => &["i128", "u128"],
             Self::Floats => &["f64", "f32"],
             Self::Ordered => &[
                 "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128",
@@ -782,16 +791,17 @@ const METHODS: &[Method] = &[
     ),
     method(
         "count_ones",
-        Receivers::Integers,
+        Receivers::WordIntegers,
+        &[],
+        "fn count_ones(&self) -> i64 { __gos_bits::count_ones((*self as% U) as u64) }",
+    ),
+    method(
+        "count_ones",
+        Receivers::WideIntegers,
         &[],
         r"fn count_ones(&self) -> i64 {
-        let mut x = *self as U
-        let mut n = 0
-        while x != 0 {
-            x = x & (x -% 1)
-            n += 1
-        }
-        n
+        let x = *self as% U
+        __gos_bits::count_ones(x as% u64) + __gos_bits::count_ones((x >> 64) as u64)
     }",
     ),
     method(
@@ -802,31 +812,38 @@ const METHODS: &[Method] = &[
     ),
     method(
         "leading_zeros",
-        Receivers::Integers,
+        Receivers::WordIntegers,
         &[],
         r"fn leading_zeros(&self) -> i64 {
-        let mut x = *self as U
-        let mut n = T::BITS as i64
-        while x != 0 {
-            x = x >> 1
-            n -= 1
-        }
-        n
+        __gos_bits::leading_zeros((*self as% U) as u64) - (64 - T::BITS as i64)
+    }",
+    ),
+    method(
+        "leading_zeros",
+        Receivers::WideIntegers,
+        &[],
+        r"fn leading_zeros(&self) -> i64 {
+        let x = *self as% U
+        let high = (x >> 64) as u64
+        if high != 0 { __gos_bits::leading_zeros(high) } else { 64 + __gos_bits::leading_zeros(x as% u64) }
     }",
     ),
     method(
         "trailing_zeros",
-        Receivers::Integers,
+        Receivers::WordIntegers,
         &[],
         r"fn trailing_zeros(&self) -> i64 {
-        let mut x = *self as U
-        if x == 0 { return T::BITS as i64 }
-        let mut n = 0
-        while x & 1 == 0 {
-            x = x >> 1
-            n += 1
-        }
-        n
+        if *self == 0 { T::BITS as i64 } else { __gos_bits::trailing_zeros((*self as% U) as u64) }
+    }",
+    ),
+    method(
+        "trailing_zeros",
+        Receivers::WideIntegers,
+        &[],
+        r"fn trailing_zeros(&self) -> i64 {
+        let x = *self as% U
+        let low = x as% u64
+        if low != 0 { __gos_bits::trailing_zeros(low) } else { 64 + __gos_bits::trailing_zeros((x >> 64) as u64) }
     }",
     ),
 ];
@@ -1003,6 +1020,16 @@ pub(crate) fn synthesize_format_helpers(source: &str, tokens: &SourceTokens<'_>)
         out.push_str(FORMAT_EXPONENT_SOURCE);
     }
     out
+}
+
+/// The name the generated integer methods call `std::math::bits` by, which no
+/// module of the program can have.
+pub(super) const BITS_ALIAS: &str = "__gos_bits";
+
+/// Whether `item` is named like a generated method that calls [`BITS_ALIAS`].
+pub(super) fn counts_bits(item: &ImplItem) -> bool {
+    matches!(item, ImplItem::Fn(decl)
+        if matches!(decl.name.name.as_str(), "count_ones" | "leading_zeros" | "trailing_zeros"))
 }
 
 /// The unsigned type of `ty`'s width.

@@ -1838,7 +1838,12 @@ pub const REGISTRY: &[(&str, &str)] = &[
             the closure is never handed to anything that says what it takes, so\n\
             nothing decides the parameter's type. The field's layout depends on\n\
             that type: annotate the parameter, `|r: http::Request| r.path`, or\n\
-            pass the closure where its parameter type is known.",
+            pass the closure where its parameter type is known.\n\
+            \n\
+            The same code marks a pattern on a `&mut` value whose payload type is\n\
+            decided only later: `let mut o = None`, then `if let Some(x) = &mut o`,\n\
+            then `o = Some(1)`. A number binds as a copy and a list as a `&mut`,\n\
+            so write the type at the declaration: `let mut o: Option<i64> = None`.",
     ),
     (
         "GT0093",
@@ -2464,6 +2469,15 @@ pub const REGISTRY: &[(&str, &str)] = &[
             hand the loop their elements to read, so the `&mut` does nothing.\n\
             To change a map's values, write by key:\n\
             `for k in m.keys() { m[k] += 1 }`. `--fix` drops the `&mut`.",
+    ),
+    (
+        "GT0162",
+        "An `eq`, `cmp`, `partial_cmp`, `fmt` or `hash` written for a type with\n\
+            a const parameter used that parameter, and no array field of the\n\
+            type has it as its length. Lists, maps, sorting and printing call\n\
+            these methods with the values alone, so the parameter is unknown\n\
+            there. Store it in a field when the value is built, and read the\n\
+            field.",
     ),
     (
         "GX0001",

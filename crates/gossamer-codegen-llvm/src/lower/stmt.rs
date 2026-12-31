@@ -366,6 +366,11 @@ impl<'a> Lowerer<'a> {
         place: &Place,
         rvalue: &Rvalue,
     ) -> Result<(), BuildError> {
+        if let Rvalue::CallIntrinsic { name, args } = rvalue
+            && let Some(op) = name.strip_prefix("gos_simd_")
+        {
+            return self.lower_whole_vector_op(op, args, place);
+        }
         // A struct local holding its source's address takes the source's.
         if place.projection.is_empty()
             && self.node_aliases.contains(&place.local)
@@ -624,9 +629,7 @@ impl<'a> Lowerer<'a> {
                 }
                 let src_leaf_ty = self.place_leaf_ty(src_place);
                 if is_aggregate(self.tcx, src_leaf_ty) {
-                    let bytes = aggregate_storage_bytes(self.tcx, leaf_ty).unwrap_or_else(|| {
-                        u64::from(slot_count(self.tcx, leaf_ty).unwrap_or(1).max(1)) * 8
-                    });
+                    let bytes = crate::ty::aggregate_copy_bytes(self.tcx, leaf_ty);
                     let src_addr = if src_place.projection.is_empty() {
                         local_slot(src_place.local)
                     } else {
@@ -736,7 +739,7 @@ impl<'a> Lowerer<'a> {
             && dest_slots.is_some_and(|n| n >= 1)
             && (leaf_llvm == "ptr" || (leaf_llvm == "i64" && dest_slots.is_some_and(|n| n >= 2)));
         if heap_aggregate_store {
-            let bytes = u64::from(dest_slots.unwrap_or(1).max(1)) * 8;
+            let bytes = crate::ty::aggregate_copy_bytes(self.tcx, dest_ty_mir);
             let src_ptr = if leaf_llvm == "ptr" {
                 value.clone()
             } else {
@@ -841,7 +844,11 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
             Terminator::Goto { target } => {
-                writeln!(self.out, "  br label %bb{}", target.as_u32()).unwrap();
+                let closes_unrolled = self
+                    .current_block
+                    .is_some_and(|block| self.unroll_latches.contains(&block));
+                let mark = if closes_unrolled { UNROLL_FULL } else { "" };
+                writeln!(self.out, "  br label %bb{}{mark}", target.as_u32()).unwrap();
                 Ok(())
             }
             Terminator::SwitchInt {
@@ -936,6 +943,7 @@ pub(crate) fn takes_slot_address(name: &str) -> bool {
             | "gos_rt_option_slot_take"
             | "gos_rt_vec_set_elem_meta"
             | "gos_rt_lazy_iter_set_elem_meta"
+            | "gos_rt_chan_set_result_meta"
             | "gos_rt_vec_set_slot_children"
             | "gos_rt_map_set_blob_values"
             | "gos_rt_map_set_vec_values"
@@ -943,6 +951,7 @@ pub(crate) fn takes_slot_address(name: &str) -> bool {
             | "gos_rt_map_set_map_values"
             | "gos_rt_map_set_set_values"
             | "gos_rt_map_set_deque_values"
+            | "gos_rt_map_set_json_values"
             | "gos_rt_map_set_heap_values"
             | "gos_rt_map_set_weak_values"
             | "gos_rt_map_set_float_keys"

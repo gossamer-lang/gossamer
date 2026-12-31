@@ -376,7 +376,7 @@ fn main() {
     );
     // The element's own walk is written into the outer one, as a native build
     // writes it, so the steps are handed places inside the list's elements.
-    inline_trivial_wrappers(&mut bodies);
+    inline_trivial_wrappers(&mut bodies, &tcx);
     inline_small_callees(&mut bodies, &tcx);
     inline_general(&mut bodies, &tcx);
     for body in &mut bodies {

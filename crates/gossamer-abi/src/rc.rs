@@ -160,12 +160,18 @@ pub const RC_CHILD_WEAK_ERR: i64 = 18;
 /// onto the same document, and release drops that independent handle.
 pub const RC_CHILD_JSON: i64 = 19;
 /// Child kind: a `Map` in a carrier field's payload word on the `Ok` arm. The
-/// seven kinds after it are the `Err` arm, then both arms of a `Set`, a deque,
-/// and a heap.
+/// nine kinds after it are the `Err` arm, then both arms of a `Set`, a deque,
+/// a heap, and a `json::Value`.
 pub const RC_CHILD_MAP_OK: i64 = 20;
 /// The tables a carrier can hold, in the order of the kinds from
 /// [`RC_CHILD_MAP_OK`] on.
-const GATED_TABLES: [i64; 4] = [RC_CHILD_MAP, RC_CHILD_SET, RC_CHILD_DEQUE, RC_CHILD_HEAP];
+const GATED_TABLES: [i64; 5] = [
+    RC_CHILD_MAP,
+    RC_CHILD_SET,
+    RC_CHILD_DEQUE,
+    RC_CHILD_HEAP,
+    RC_CHILD_JSON,
+];
 
 /// The child kind for a carrier field whose payload is a heap value of child
 /// kind `base` (`RC_CHILD_RC`, `RC_CHILD_VEC`, `RC_CHILD_WEAK`, or a table) on

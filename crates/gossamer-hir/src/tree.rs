@@ -628,6 +628,27 @@ pub enum HirBinaryOp {
     Or,
 }
 
+impl HirBinaryOp {
+    /// The method an `impl` of the operator's trait writes, or `None` for an
+    /// operator no such trait covers.
+    #[must_use]
+    pub fn operator_method(self) -> Option<&'static str> {
+        match self {
+            Self::Add => Some("add"),
+            Self::Sub => Some("sub"),
+            Self::Mul => Some("mul"),
+            Self::Div => Some("div"),
+            Self::Rem => Some("rem"),
+            Self::BitAnd => Some("bitand"),
+            Self::BitOr => Some("bitor"),
+            Self::BitXor => Some("bitxor"),
+            Self::Shl => Some("shl"),
+            Self::Shr => Some("shr"),
+            _ => None,
+        }
+    }
+}
+
 /// One arm of a `match` expression.
 #[derive(Debug, Clone)]
 pub struct HirMatchArm {

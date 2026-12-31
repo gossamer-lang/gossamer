@@ -1062,6 +1062,14 @@ pub(super) fn lower_intrinsic_call_collections(
             let cap = builder.ins().iconst(types::I64, count);
             let call = builder.ins().call(fref, &[k, v, cap]);
             let map_ptr = builder.inst_results(call)[0];
+            // A float key orders by its value, which the storage has to know
+            // before it is made.
+            if matches!(tcx.kind_of(tcx.peel_nominal(*key_ty)), TyKind::Float(_)) {
+                let mark =
+                    intrinsics.extern_fn(module, "gos_rt_map_set_float_keys", &[ptr_ty], &[])?;
+                let mark = module.declare_func_in_func(mark, builder.func);
+                builder.ins().call(mark, &[map_ptr]);
+            }
             // A `BTreeMap` takes its ordered storage while it is still empty,
             // so the entries below land in the ordered tree.
             if name.ends_with("BTreeMap::from") {

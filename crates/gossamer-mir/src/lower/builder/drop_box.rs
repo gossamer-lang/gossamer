@@ -70,7 +70,7 @@ impl Builder<'_> {
     /// when it is a struct or a tuple, and a one-element tuple of it otherwise,
     /// which the answer's flag says.
     fn box_record_ty(&mut self, payload: Ty) -> (Ty, bool) {
-        if self.is_inline_aggregate_ty(payload) {
+        if self.inline_aggregate_field_tys(payload).is_some() {
             (payload, false)
         } else {
             (self.tcx.intern(TyKind::Tuple(vec![payload])), true)

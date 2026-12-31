@@ -108,8 +108,10 @@ pub(crate) enum RouterHandlerAbi {
 /// instead of a heap node. An enum is inline-able iff every variant has at most
 /// one field and that field fits in a single 8-byte slot (scalar / String /
 /// Vec / map / ref / fn-pointer / handle). Multi-field variants (e.g. a tree
-/// node) keep the heap-node representation.
+/// node) keep the heap-node representation. An enum a map or set is keyed by
+/// also needs payloads that all order alike, since they share one word.
 fn register_inline_enums(program: &HirProgram, tcx: &mut TyCtxt) {
+    let keys = tcx.keyed_tys();
     for item in &program.items {
         let HirItemKind::Adt(adt) = &item.kind else {
             continue;
@@ -125,8 +127,17 @@ fn register_inline_enums(program: &HirProgram, tcx: &mut TyCtxt) {
             continue;
         }
         if let gossamer_types::TyKind::Adt { def, .. } = tcx.kind_of(adt.self_ty) {
-            let def_local = def.local;
-            tcx.register_inline_enum_def(def_local);
+            let def = *def;
+            let mut orders = variants
+                .iter()
+                .filter_map(|v| v.struct_field_tys.as_deref()?.first())
+                .map(|ty| tcx.word_order(*ty));
+            let first = orders.next();
+            let mixed = orders.any(|order| Some(order) != first);
+            if mixed && flat_enums::is_keyed(tcx, &keys, def) {
+                continue;
+            }
+            tcx.register_inline_enum_def(def.local);
         }
     }
 }
@@ -694,6 +705,7 @@ impl ProgramTables {
     pub(crate) fn collect(program: &HirProgram, tcx: &mut TyCtxt) -> Self {
         mark_const_layout_callables(program, tcx);
         register_content_eq_helpers(program, tcx);
+        register_generic_comparators(program, tcx);
         let (structs, struct_defs) = collect_struct_fields(program);
         keep_word_fields_where_required(program, &struct_defs, tcx);
         let enums = collect_enum_variants(program, tcx);
@@ -896,35 +908,32 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
         read_packed_elements_by_value(body, tcx);
         pack_runtime_built_tuples(body, tcx, &user_fn_names);
         release_mapped_payloads(body, tcx);
+        clear_region_on_call_carriers(body, tcx);
         own_carrier_payloads(body, tcx, &user_fn_names);
     });
     for body in rest.iter_mut() {
         record_channel_elem_kind(body, tcx);
     }
-    // Which callees borrow a `json::Value` they are handed, so the carrier a
-    // combinator reads the handle out of can be reclaimed after the call, and
-    // a caller frees the handle it passed. Read here, once every body answers
-    // a lent handle as a copy.
-    let json_borrowing_fns = {
-        let (done, rest) = bodies.split_at(start);
-        let all: Vec<&Body> = done.iter().chain(rest.iter()).collect();
-        collect_json_borrowing_fns(&all, tcx)
-    };
-    let rest = &mut bodies[start..];
     for_each_body(rest, tcx, |body, tcx| {
         shadow_rebound_counted_parameters(body, tcx);
+        let rebound_tables = shadow_rebound_tables(body, tcx);
         clear_region_on_call_results(body);
         free_overwritten_ctor_values(body, tcx, &container_ctor_free);
         own_sequence_slot_stores(body, tcx);
-        insert_drops_at_returns(body, tcx, &user_fn_names);
+        let merged_tables = insert_drops_at_returns(body, tcx, &user_fn_names);
+        free_iterators_left_unread(body, tcx);
         complete_ok_or_err_kind(body, tcx);
         clone_json_field_reads(body, tcx);
         insert_rc_releases(body, tcx, &callee_params);
+        free_owners_beside_returned_parameters(body);
         own_array_element_stores(body, tcx);
         retain_borrowed_fallback_payloads(body, tcx);
-        insert_aggr_copy_drops(body, tcx);
+        insert_aggr_copy_drops(body, tcx, &callee_params);
         clone_lent_json_payloads(body, tcx);
-        insert_json_frees(body, tcx, &json_borrowing_fns);
+        insert_json_frees(body, tcx, &callee_params);
+        reuse_freed_json_updates(body);
+        count_rebound_tables(body, tcx, &rebound_tables);
+        count_merged_tables(body, tcx, &merged_tables);
     });
     for body in rest.iter_mut() {
         insert_vec_elem_metas(body, tcx, &user_fn_names);
@@ -1024,6 +1033,7 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
             }
         }
         let callees = crate::opt::CalleeParams::compute(bodies, tcx);
+        let sign_ty = tcx.int_ty(gossamer_types::IntTy::I32);
         for_each_body(&mut bodies[start..], tcx, |body, tcx| {
             // These only remove a retain paired with a release, or a release
             // of nothing, and never a scope-bound holder's own count, so no
@@ -1048,6 +1058,7 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
             // A release sunk to the edge that leaves its local's blocks can
             // land right after the copy that moves the local out.
             crate::opt::elide_redundant_rc_pairs(body, tcx);
+            crate::opt::compare_swapped_values_once(body, tcx, sign_ty);
         });
     }
     for_each_body(&mut bodies[start..], tcx, |body, tcx| {
@@ -1099,6 +1110,18 @@ pub(crate) fn finish_lowered_bodies(bodies: &mut Vec<Body>, start: usize, tcx: &
             crate::opt::own_copies_of_dying_vecs(body, tcx);
         }
     });
+    // After every pass that places or removes a count, so the ones it takes
+    // out with a block are all there are.
+    let readers = frame_closures::capture_readers(bodies);
+    if !readers.is_empty() {
+        for body in &mut bodies[start..] {
+            frame_closures::keep_closures_in_frame(body, &readers, tcx);
+        }
+    }
+    let unit = tcx.unit();
+    for_each_body(&mut bodies[start..], tcx, |body, tcx| {
+        recorded_panics::raise_recorded_panics(body, tcx, unit);
+    });
     // Last, so a closure it copies is copied whole and finished.
     address_params::mark_carrier_address_params(bodies, start, tcx);
     #[cfg(debug_assertions)]
@@ -1111,9 +1134,11 @@ pub mod builder;
 pub(crate) mod carrier_ref;
 pub(crate) mod flat_carriers;
 pub(crate) mod flat_enums;
+mod frame_closures;
 pub mod helpers;
 pub(crate) mod instantiate;
 mod niche_fields;
+mod recorded_panics;
 
 pub(crate) use builder::Builder;
 pub use helpers::*;

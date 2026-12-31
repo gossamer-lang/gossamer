@@ -1,0 +1,19 @@
+//! Each instance of a generic enum frees the values it holds.
+
+enum Item<T> { Pair(T, i64), One(T), Empty }
+fn mk<T>(x: T, n: i64) -> Item<T> { if n > 0 { Item::Pair(x, n) } else { Item::One(x) } }
+fn go(n: i64) -> i64 {
+    let a = mk("s" + f"{n}", 1)
+    let b = mk(n + 1, 2)
+    let c = mk(#[n, n], 3)
+    let d = mk(Some(f"t{n}"), 4)
+    let mut t = 0
+    if let Item::Pair(s, _) = a { t += s.len() }
+    if let Item::Pair(s, _) = b { t += s }
+    if let Item::Pair(s, _) = c { t += s.len() }
+    if let Item::Pair(Some(s), _) = d { t += s.len() }
+    t
+}
+fn main() { let mut t = 0
+    for i in 0..1000 { t += go(i) }
+    println(t) }

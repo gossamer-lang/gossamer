@@ -19,9 +19,32 @@ pub enum KeyOrder {
     /// The order the key type's own `cmp` answers, reached through the named
     /// comparator the program compiled for that type.
     User(&'static str),
+    /// The order the key type gives, read through its ordering descriptor: a
+    /// `u64` / `usize` somewhere inside the key orders unsigned.
+    Described(&'static str),
+    /// The order the entries went in: a renderer's copy of a map already in
+    /// its order.
+    Listed,
+    /// The order of the values the keys spell, where a value inside a key may
+    /// belong to a type that has a hand-written `cmp`.
+    Held,
 }
 
 impl KeyOrder {
+    /// The order a compiled constructor passes for its key type: a descriptor
+    /// for a type with a `u64` / `usize` inside it, a set flag for an unsigned
+    /// integer, and otherwise the language's own.
+    #[must_use]
+    pub fn of_argument(arg: Option<&Value>) -> Self {
+        match arg {
+            Some(Value::String(desc)) => {
+                Self::Described(crate::value::intern_type_name(desc.as_str()))
+            }
+            Some(Value::Int(flag)) if *flag != 0 => Self::Unsigned,
+            _ => Self::Natural,
+        }
+    }
+
     /// Orders two keys.
     #[must_use]
     pub fn cmp(self, a: &MapKey, b: &MapKey) -> Ordering {
@@ -36,6 +59,15 @@ impl KeyOrder {
             }
             (Self::User(comparator), _, _) => {
                 crate::vm::user_order::order(comparator, a, b).unwrap_or_else(|| a.cmp(b))
+            }
+            (Self::Listed, _, _) => Ordering::Less,
+            (Self::Described(desc), _, _) => {
+                let described =
+                    |key: &MapKey| crate::value::uint_leaves(&key.to_value(), desc.as_bytes());
+                crate::vm::value_ordering(&described(a), &described(b)).unwrap_or_else(|_| a.cmp(b))
+            }
+            (Self::Held, _, _) => {
+                crate::vm::value_ordering(&a.to_value(), &b.to_value()).unwrap_or_else(|_| a.cmp(b))
             }
             _ => a.cmp(b),
         }
@@ -154,11 +186,15 @@ impl VmMap {
     /// the map. An empty tree holds nothing the new order would reseat.
     fn settle_order(&mut self, key: &MapKey) {
         if let Self::Tree(tree, order) = self
-            && *order == KeyOrder::Natural
+            && matches!(order, KeyOrder::Natural | KeyOrder::Described(_))
             && tree.is_empty()
-            && let Some(comparator) = crate::vm::user_order::comparator_for(key)
         {
-            *order = KeyOrder::User(comparator);
+            if let Some(comparator) = crate::vm::user_order::comparator_for(key) {
+                *order = KeyOrder::User(comparator);
+            } else if *order == KeyOrder::Natural && crate::vm::user_order::may_hold_user_order(key)
+            {
+                *order = KeyOrder::Held;
+            }
         }
     }
 

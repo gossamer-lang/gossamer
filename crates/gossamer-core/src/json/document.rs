@@ -103,12 +103,35 @@ impl ParsedTape {
             .members
             .get_or_init(|| self.tape.objects.iter().map(|_| OnceLock::new()).collect());
         table[ordinal].get_or_init(|| {
-            let mut keyed: Vec<(Cow<'_, str>, u32)> = self
-                .children(index)
-                .map(|key| (self.string(key), key))
-                .collect();
-            // A stable sort leaves equal keys in document order, so the last
-            // of each run is the member a map keeps.
+            let keys: Vec<u32> = self.children(index).collect();
+            if keys
+                .iter()
+                .all(|&key| self.node(key).kind() == TapeKind::Str)
+            {
+                // A key with no escape is its text between the quotes, so the keys compare
+                // by their bytes in the document.
+                let mut named: Vec<(&[u8], u32)> = keys
+                    .iter()
+                    .map(|&key| {
+                        let span = self.span(key).as_bytes();
+                        (&span[1..span.len() - 1], key)
+                    })
+                    .collect();
+                if named.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+                    return keys.into_boxed_slice();
+                }
+                // A stable sort leaves equal keys in document order, so the last of each
+                // run is the member a map stores.
+                named.sort_by(|a, b| a.0.cmp(b.0));
+                return named
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, (name, _))| named.get(i + 1).is_none_or(|next| next.0 != *name))
+                    .map(|(_, &(_, key))| key)
+                    .collect();
+            }
+            let mut keyed: Vec<(Cow<'_, str>, u32)> =
+                keys.iter().map(|&key| (self.string(key), key)).collect();
             keyed.sort_by(|a, b| a.0.cmp(&b.0));
             keyed
                 .iter()
@@ -424,7 +447,8 @@ mod tests {
     fn reads_alike(text: &str) {
         let (source, tape) = super::super::validate_to_tape(text.as_bytes()).unwrap();
         let doc = ParsedTape::new(source, tape.unwrap());
-        let tree = super::super::parse(text).unwrap();
+        // A tape keeps the last of equal keys.
+        let tree = super::super::parse_with(text, super::super::DuplicateKeys::UseLast).unwrap();
         assert_eq!(ValueRef::Tape(&doc, 0).to_value(), tree, "{text}");
         let (a, b) = (ValueRef::Tape(&doc, 0), ValueRef::Value(&tree));
         assert_eq!(a.len(), b.len(), "{text}");
@@ -450,6 +474,18 @@ mod tests {
             "[]",
             "{}",
             r#"{"k1": 1, "k2": 2, "k3": 3, "k4": 4, "k5": 5, "k6": 6, "k7": 7, "k8": 8, "k9": 9, "k0": 0}"#,
+        ] {
+            reads_alike(text);
+        }
+    }
+
+    #[test]
+    fn members_come_in_key_order_with_the_last_of_equal_keys() {
+        for text in [
+            r#"{"ab!": 1, "ab": 2, "b": 3, "a": 4, "ab": 5, " ": 6, "": 7}"#,
+            r#"{"a": 1, "ab": 2, "b": 3}"#,
+            r#"{"b": 1, "a\tb": 2, "a": 3, "a\u0041": 4, "aA": 5}"#,
+            r#"{"é": 1, "z": 2, "😀": 3, "e": 4}"#,
         ] {
             reads_alike(text);
         }

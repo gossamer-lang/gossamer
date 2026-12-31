@@ -562,6 +562,27 @@ pub(crate) fn collect_fn_returns(
     out
 }
 
+/// Records in `tcx` the functions that compare two values of a generic type
+/// with a hand-written `cmp` or `eq`.
+pub(crate) fn register_generic_comparators(program: &HirProgram, tcx: &mut TyCtxt) {
+    for item in &program.items {
+        let (HirItemKind::Fn(decl), Some(def)) = (&item.kind, item.def) else {
+            continue;
+        };
+        let name = decl.name.name.as_str();
+        let compares = name.starts_with(gossamer_ast::USER_COMPARATOR_PREFIX)
+            || name.starts_with(gossamer_ast::USER_EQUALITY_PREFIX);
+        let over_generic = decl.params.first().is_some_and(|param| {
+            matches!(tcx.kind_of(param.ty), gossamer_types::TyKind::Adt { substs, .. } if !substs.is_empty())
+        });
+        // One that takes a const parameter as well cannot be called with the
+        // two values alone.
+        if compares && over_generic && decl.params.len() == 2 {
+            tcx.register_generic_comparator(name, def);
+        }
+    }
+}
+
 /// Declared return types keyed by callable name: free functions by
 /// bare name, impl methods by their `Struct::method` mangled name.
 /// Drives the bare-`http::Response` handler thunk lookup at HTTP
@@ -1667,6 +1688,7 @@ pub(crate) fn lower_fn(
     builder.end_auto_region(regioned, span);
     builder.terminate(Terminator::Return);
     builder.finish_unwind();
+    builder.record_declared_orders();
     builder.ensure_carrier_payload_metas();
     let mut body = Body {
         name: decl.name.name.clone(),
@@ -1788,5 +1810,15 @@ pub(crate) fn pattern_kind_label(pattern: &HirPat) -> &'static str {
         HirPatKind::Ref { .. } => "reference",
         HirPatKind::Rest => "rest",
         HirPatKind::At { .. } => "at-binding",
+    }
+}
+
+/// The [`gossamer_abi::cmp_form`] of a function that orders two values, given
+/// whether it takes them by address.
+pub(crate) fn cmp_form(by_address: bool) -> i64 {
+    if by_address {
+        gossamer_abi::cmp_form::ADDRESS
+    } else {
+        gossamer_abi::cmp_form::WORD
     }
 }

@@ -432,11 +432,6 @@ impl<'a> Builder<'a> {
         });
         self.set_current(next);
 
-        // A `json::Value` field is handed over as the caller's own handle, so a
-        // struct carrying one leaves every box in the vector alone.
-        let owns_every_value = !field_tys
-            .iter()
-            .any(|&fty| matches!(self.tcx.kind_of(self.peel_ref_ty(fty)), TyKind::JsonValue));
         for (i, (name, &fty)) in field_names.iter().zip(field_tys.iter()).enumerate() {
             // Read the struct field by index projection.
             let field_local = self.fresh(fty);
@@ -505,7 +500,7 @@ impl<'a> Builder<'a> {
                     let dest = self.fresh(json_val_ty);
                     let next = self.new_block(span);
                     self.terminate(Terminator::Call {
-                        callee: Operand::Const(ConstValue::Str("gos_rt_json_identity".to_string())),
+                        callee: Operand::Const(ConstValue::Str("gos_rt_json_clone".to_string())),
                         args: vec![Operand::Copy(Place::local(field_local))],
                         destination: Place::local(dest),
                         target: Some(next),
@@ -533,61 +528,24 @@ impl<'a> Builder<'a> {
             self.set_current(next);
         }
 
-        // Build the json::Value object from the KV pairs vec. The constructor
-        // takes the boxes this walk built, so no level of a nested value is
-        // copied; a field that WAS a `json::Value` is the caller's own handle,
-        // so that shape keeps the borrowing form.
+        // Build the object from the pairs. The constructor takes the boxes this
+        // walk built, so no level of a nested value is copied.
         let json_obj = self.fresh(json_val_ty);
         let next = self.new_block(span);
-        let ctor = if owns_every_value {
-            "gos_rt_json_value_object_owned"
-        } else {
-            "gos_rt_json_value_object"
-        };
         self.terminate(Terminator::Call {
-            callee: Operand::Const(ConstValue::Str(ctor.to_string())),
+            callee: Operand::Const(ConstValue::Str(
+                "gos_rt_json_value_object_owned".to_string(),
+            )),
             args: vec![Operand::Copy(Place::local(pairs_vec))],
             destination: Place::local(json_obj),
             target: Some(next),
         });
         self.set_current(next);
-        if owns_every_value {
-            self.emit_assign(
-                Place::local(pairs_vec),
-                Rvalue::Use(Operand::Const(ConstValue::Int(0))),
-                span,
-            );
-            return Some(json_obj);
-        }
-
-        // Free the pairs vec immediately after use - it was only borrowed by
-        // gos_rt_json_value_object, so we own it and must release it here.
-        // Doing this inline (rather than relying on insert_drops_at_returns)
-        // keeps the free inside the JSON arm only: the drop-at-return pass
-        // operates on all return paths unconditionally, so a pairs_vec drop
-        // at the Return block would also fire along the text-mode arm where
-        // pairs_vec was never initialised, producing gos_rt_vec_free(garbage).
-        //
-        // The constructor copied every value it was handed, so the boxes this
-        // walk built die with the vector. A field that WAS a `json::Value` is
-        // the caller's own handle and is left alone.
-        let free_dest = self.fresh(unit_ty);
-        let next = self.new_block(span);
-        self.terminate(Terminator::Call {
-            callee: Operand::Const(ConstValue::Str("gos_rt_vec_free".to_string())),
-            args: vec![Operand::Copy(Place::local(pairs_vec))],
-            destination: Place::local(free_dest),
-            target: Some(next),
-        });
-        self.set_current(next);
-        // Re-assign pairs_vec to a sentinel so insert_drops_at_returns sees a
-        // re-assignment and disqualifies it from emitting a second free at Return.
         self.emit_assign(
             Place::local(pairs_vec),
             Rvalue::Use(Operand::Const(ConstValue::Int(0))),
             span,
         );
-
         Some(json_obj)
     }
 
@@ -720,6 +678,7 @@ impl<'a> Builder<'a> {
             elem_slot
         };
         let obj = self.build_json_value(elem_local, elem_ty, span)?;
+        let obj = self.own_json_member(obj, elem_ty, span);
         let push_dest = self.fresh(unit_ty);
         let after_push = self.new_block(span);
         self.terminate(Terminator::Call {
@@ -747,42 +706,13 @@ impl<'a> Builder<'a> {
         self.terminate(Terminator::Goto { target: header });
 
         self.set_current(exit);
-        // The constructor takes the element boxes this walk built; an element
-        // that WAS a `json::Value` is the caller's own handle, so that shape
-        // keeps the borrowing form.
-        let owns_elements = !matches!(self.tcx.kind_of(elem_ty), TyKind::JsonValue);
+        // The constructor takes the element boxes this walk built.
         let json_arr = self.fresh(json_val_ty);
         let next = self.new_block(span);
-        let ctor = if owns_elements {
-            "gos_rt_json_value_array_owned"
-        } else {
-            "gos_rt_json_value_array"
-        };
         self.terminate(Terminator::Call {
-            callee: Operand::Const(ConstValue::Str(ctor.to_string())),
+            callee: Operand::Const(ConstValue::Str("gos_rt_json_value_array_owned".to_string())),
             args: vec![Operand::Copy(Place::local(elems))],
             destination: Place::local(json_arr),
-            target: Some(next),
-        });
-        self.set_current(next);
-        if owns_elements {
-            self.emit_assign(
-                Place::local(elems),
-                Rvalue::Use(Operand::Const(ConstValue::Int(0))),
-                span,
-            );
-            return Some(json_arr);
-        }
-
-        // The array constructor only borrowed the slots, so the vec holding
-        // them is released here, and the sentinel keeps the drop-at-return
-        // pass from freeing it a second time.
-        let free_dest = self.fresh(unit_ty);
-        let next = self.new_block(span);
-        self.terminate(Terminator::Call {
-            callee: Operand::Const(ConstValue::Str("gos_rt_vec_free".to_string())),
-            args: vec![Operand::Copy(Place::local(elems))],
-            destination: Place::local(free_dest),
             target: Some(next),
         });
         self.set_current(next);
@@ -791,7 +721,6 @@ impl<'a> Builder<'a> {
             Rvalue::Use(Operand::Const(ConstValue::Int(0))),
             span,
         );
-
         Some(json_arr)
     }
 
@@ -1023,9 +952,7 @@ impl<'a> Builder<'a> {
         if lends && !self.is_lent_handle_ty(value_ty) {
             self.share_lent_fields(value_local, value_ty, span);
         }
-        let member = self
-            .build_json_value(value_local, value_ty, span)
-            .unwrap_or_else(|| self.build_json_null(span));
+        let member = self.build_owned_json_member(value_local, value_ty, span);
         // The word readers lend the stored value: the map keeps its share. A
         // handle's local takes the sentinel, so the drop pass releases no
         // share it never took; an aggregate's took shares of its fields above.
@@ -1068,18 +995,13 @@ impl<'a> Builder<'a> {
 
         self.set_current(exit);
         // The constructor takes the value boxes this walk built, and the
-        // vector with them; a `json::Value` value is the caller's own handle,
-        // so that shape keeps the borrowing form.
-        let owns_values = !matches!(self.tcx.kind_of(value_ty), TyKind::JsonValue);
+        // vector with them.
         let json_obj = self.fresh(json_val_ty);
         let next = self.new_block(span);
-        let ctor = if owns_values {
-            "gos_rt_json_value_object_owned_keyed"
-        } else {
-            "gos_rt_json_value_object_keyed"
-        };
         self.terminate(Terminator::Call {
-            callee: Operand::Const(ConstValue::Str(ctor.to_string())),
+            callee: Operand::Const(ConstValue::Str(
+                "gos_rt_json_value_object_owned_keyed".to_string(),
+            )),
             args: vec![
                 Operand::Copy(Place::local(pairs_vec)),
                 Operand::Const(ConstValue::Int(i128::from(key_kind))),
@@ -1093,17 +1015,6 @@ impl<'a> Builder<'a> {
             Rvalue::Use(Operand::Const(ConstValue::Int(0))),
             span,
         );
-        if !owns_values {
-            let free_dest = self.fresh(unit_ty);
-            let next = self.new_block(span);
-            self.terminate(Terminator::Call {
-                callee: Operand::Const(ConstValue::Str("gos_rt_vec_free".to_string())),
-                args: vec![Operand::Copy(Place::local(pairs_vec))],
-                destination: Place::local(free_dest),
-                target: Some(next),
-            });
-            self.set_current(next);
-        }
         let free_dest = self.fresh(unit_ty);
         let next = self.new_block(span);
         self.terminate(Terminator::Call {
@@ -1204,6 +1115,7 @@ impl<'a> Builder<'a> {
                 span,
             );
             let elem_json = self.build_json_value(field_local, elem_ty, span)?;
+            let elem_json = self.own_json_member(elem_json, elem_ty, span);
             let push_dest = self.fresh(unit_ty);
             let next = self.new_block(span);
             self.terminate(Terminator::Call {
@@ -1218,44 +1130,57 @@ impl<'a> Builder<'a> {
             self.set_current(next);
         }
 
-        // The constructor takes the element boxes this walk built; an element
-        // that WAS a `json::Value` is the caller's own handle, so a tuple
-        // carrying one keeps the borrowing form.
-        let owns_elements = !elem_tys
-            .iter()
-            .any(|&t| matches!(self.tcx.kind_of(t), TyKind::JsonValue));
+        // The constructor takes the element boxes this walk built.
         let json_arr = self.fresh(json_val_ty);
         let next = self.new_block(span);
-        let ctor = if owns_elements {
-            "gos_rt_json_value_array_owned"
-        } else {
-            "gos_rt_json_value_array"
-        };
         self.terminate(Terminator::Call {
-            callee: Operand::Const(ConstValue::Str(ctor.to_string())),
+            callee: Operand::Const(ConstValue::Str("gos_rt_json_value_array_owned".to_string())),
             args: vec![Operand::Copy(Place::local(elems))],
             destination: Place::local(json_arr),
             target: Some(next),
         });
         self.set_current(next);
 
-        if !owns_elements {
-            let free_dest = self.fresh(unit_ty);
-            let next = self.new_block(span);
-            self.terminate(Terminator::Call {
-                callee: Operand::Const(ConstValue::Str("gos_rt_vec_free".to_string())),
-                args: vec![Operand::Copy(Place::local(elems))],
-                destination: Place::local(free_dest),
-                target: Some(next),
-            });
-            self.set_current(next);
-        }
         self.emit_assign(
             Place::local(elems),
             Rvalue::Use(Operand::Const(ConstValue::Int(0))),
             span,
         );
         Some(json_arr)
+    }
+
+    /// The JSON value of `local`, as a handle the object or array being built
+    /// takes over, or `null` for a shape this lowering cannot walk.
+    fn build_owned_json_member(
+        &mut self,
+        local: Local,
+        ty: gossamer_types::Ty,
+        span: Span,
+    ) -> Local {
+        match self.build_json_value(local, ty, span) {
+            Some(built) => self.own_json_member(built, ty, span),
+            None => self.build_json_null(span),
+        }
+    }
+
+    /// `built`, the JSON value of a member of type `ty`, as a handle the
+    /// object or array being built takes over. A member that is a
+    /// `json::Value` already is the program's, so it is given a new handle.
+    fn own_json_member(&mut self, built: Local, ty: gossamer_types::Ty, span: Span) -> Local {
+        let ty = self.peel_ref_ty(ty);
+        if !matches!(self.tcx.kind_of(ty), gossamer_types::TyKind::JsonValue) {
+            return built;
+        }
+        let dest = self.fresh(ty);
+        let next = self.new_block(span);
+        self.terminate(Terminator::Call {
+            callee: Operand::Const(ConstValue::Str("gos_rt_json_clone".to_string())),
+            args: vec![Operand::Copy(Place::local(built))],
+            destination: Place::local(dest),
+            target: Some(next),
+        });
+        self.set_current(next);
+        dest
     }
 
     /// A JSON `null`, for a value whose shape this lowering cannot walk.

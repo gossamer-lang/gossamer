@@ -1,0 +1,50 @@
+// A `let mut` binding takes any function of its type: a closure that captures,
+// one that does not, or a named function. Every call runs the current one.
+
+struct Button { label: String, action: Fn(i64) -> i64 }
+
+fn increment(x: i64) -> i64 { x + 1 }
+fn double(x: i64) -> i64 { x * 2 }
+fn run(f: Fn(i64) -> i64, x: i64) -> i64 { f(x) }
+fn adder(n: i64) -> Fn(i64) -> i64 { |x: i64| x + n }
+
+fn main() {
+    let n = 10
+    let mut plain = |x: i64| x + 1
+    println(plain(5))
+    plain = |x: i64| x * 3
+    println(f"{plain(5)} {run(plain, 5)}")
+    plain = |x: i64| x * n
+    println(f"{plain(5)} {run(plain, 5)}")
+
+    let mut named = increment
+    println(named(5))
+    named = double
+    println(f"{named(5)} {run(named, 5)}")
+
+    let mut current = |x: i64| x + n
+    for i in 0..3 {
+        let previous = current
+        println(f"{current(1)} {run(current, 1)} {#[1, 2].map(current)}")
+        if i == 0 { current = |x: i64| x * n + i } else { current = increment }
+        println(f"{previous(1)} {current(1)}")
+    }
+
+    let mut button = Button { label: "ok", action: |x: i64| x - n }
+    println((button.action)(3))
+    button.action = double
+    println(f"{button.label} {(button.action)(3)}")
+
+    let mut count = 0
+    let mut change = |x: i64| count += x
+    change(2)
+    change = |x: i64| count -= x * 10
+    change(1)
+    println(count)
+
+    // Closures that stay in the function that makes them, and one that leaves.
+    let digits = 4096 + 512 + 7
+    let digit = |shift: i64| (digits >> shift) & 15
+    let copy = digit
+    println(f"{digit(0)} {digit(8)} {copy(12)} {adder(digits)(1)}")
+}

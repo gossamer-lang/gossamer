@@ -97,7 +97,10 @@ pub use checker::{
     typecheck_source_file, typecheck_source_file_for_repl_inspection,
 };
 pub use closure_cycles::{CLOSURE_SELF_CYCLE_LINT, ClosureSelfCycle, find_closure_self_cycles};
-pub use context::{FlatEnumLayout, PackedLayout, PlainLayout, TyCtxt, UNION_TYPE_NAME};
+pub use context::{
+    FlatEnumLayout, InlineRequest, LaneLowering, PackedLayout, PlainLayout, TyCtxt,
+    UNION_TYPE_NAME, WordOrder,
+};
 pub use day_durations::{DAY_DURATION_LINT, DayDuration, find_day_durations};
 pub use definite_assignment::{UnassignedReadDiagnostic, check_definite_assignment};
 pub use drop_uses::check_drop_uses;
@@ -138,7 +141,7 @@ pub use stdlib_signatures::{
     function_signature as stdlib_function_signature,
 };
 pub use subst::{GenericArg, Substs};
-pub use table::{ConstGenericArg, TypeTable};
+pub use table::{ConstGenericArg, LengthOf, MethodConstParam, TypeTable};
 pub use trait_index::{
     ImplEntry, ImplFnId, ImplId, ImplIndex, ImplMethod, MethodResolution, TraitDiagnostic,
     TraitEntry, TraitError,

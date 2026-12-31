@@ -761,7 +761,7 @@ enum StoreSite {
 }
 
 /// The type at `path` inside the aggregate `ty`.
-pub(super) fn field_ty_at(
+pub(crate) fn field_ty_at(
     tcx: &gossamer_types::TyCtxt,
     ty: gossamer_types::Ty,
     path: &[u32],
@@ -871,11 +871,17 @@ fn slot_table_shape(
     }
     let holder = body.locals[place.local.0 as usize].ty;
     let slot = match (site, rvalue) {
-        (StoreSite::Intrinsic(1), Rvalue::CallIntrinsic { name, .. })
+        (StoreSite::Intrinsic(1), Rvalue::CallIntrinsic { name, args })
             if matches!(*name, "gos_rt_result_new" | "gos_rt_result_new_owned") =>
         {
+            // The discriminant picks `Ok` / `Some` or `Err`; `None` has no
+            // payload type, and its second word is a placeholder.
+            let arm = match crate::lower::flat_carriers::constant_operand(body, args.first()?) {
+                Operand::Const(ConstValue::Int(disc)) => usize::try_from(disc).ok()?,
+                _ => 0,
+            };
             match tcx.kind_of(holder) {
-                TyKind::Adt { substs, .. } => *substs.types().first()?,
+                TyKind::Adt { substs, .. } => *substs.types().get(arm)?,
                 _ => return None,
             }
         }

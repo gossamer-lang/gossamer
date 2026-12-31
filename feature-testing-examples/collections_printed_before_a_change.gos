@@ -1,0 +1,29 @@
+// A collection printed before a later argument changes it.
+struct S { v: Vec<i64> }
+impl S { fn take(&mut self) -> i64 { self.v.push(7); 1 } }
+fn main() {
+    more()
+    let mut v = #[1, 2, 3]
+    println(f"{v} {v.pop():?} {v}")
+    let mut m = { 1: 2 }
+    println(f"{m} {m.insert(5, 6):?} {m}")
+    let mut t: BTreeMap<i64, i64> = { 1: 2, 3: 4 }
+    println(f"{t} {t.pop_first():?} {t}")
+    let mut s = #{ 1, 2 }
+    println(f"{s} {s.insert(9)} {s}")
+    let mut b: BTreeSet<i64> = #{ 1, 2 }
+    println(f"{b} {b.pop_last():?} {b}")
+    let mut d: Deque<i64> = Deque::from([1, 2])
+    println(f"{d} {d.pop_front():?} {d}")
+    let mut h: MinHeap<i64> = MinHeap::from([4, 2])
+    println(f"{h} {h.pop():?} {h}")
+    let mut w = S { v: #[1] }
+    println(f"{w} {w.take()} {w}")
+    println(format("{} {:?} {}", t, t.pop_first(), t))
+}
+fn more() {
+    let mut c: Map<String, i32> = { "a": 1 }
+    println(f"{c} {c.inc("a")} {c} {c.or_insert("b", 4)} {c} {c.remove("a"):?} {c}")
+    let mut u: BTreeMap<u8, u8> = { 1: 1 }
+    println(f"{u} {u.inc(1)} {u} {u.first_key_value():?} {u.pop_last():?} {u.len()}")
+}

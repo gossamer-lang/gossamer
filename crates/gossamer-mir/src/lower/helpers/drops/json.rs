@@ -2,43 +2,122 @@
 
 use super::*;
 
-/// A field's JSON handle belongs to its aggregate. Give a binding read from
-/// that field an independent handle before its aggregate can be overwritten or
-/// released, including a field returned directly to the caller.
+/// A JSON handle in a struct field or an enum's payload belongs to that value.
+/// Gives a binding read from one a new handle before the value can be
+/// overwritten or released, including one returned directly to the caller. An
+/// `Option` or `Result` read out of an enum's payload is given one the same
+/// way.
 pub(crate) fn clone_json_field_reads(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
+    let reloads = references_of_one_variable(body);
     for block in &mut body.blocks {
-        for stmt in &mut block.stmts {
-            let StatementKind::Assign { place, rvalue } = &mut stmt.kind else {
-                continue;
-            };
-            if !place.projection.is_empty()
-                || !matches!(
-                    tcx.kind_of(body.locals[place.local.0 as usize].ty),
-                    gossamer_types::TyKind::JsonValue
-                )
-            {
-                continue;
-            }
-            if let Rvalue::Use(Operand::Copy(source)) = rvalue
-                && !source.projection.is_empty()
-            {
-                *rvalue = Rvalue::CallIntrinsic {
-                    name: "gos_rt_json_clone",
-                    args: vec![Operand::Copy(source.clone())],
-                };
-            }
+        for si in 1..block.stmts.len() {
+            name_reloaded_reference(tcx, &body.locals, &reloads, &mut block.stmts[si - 1..=si]);
         }
     }
+    for bi in 0..body.blocks.len() {
+        let mut stmts = Vec::with_capacity(body.blocks[bi].stmts.len());
+        for mut stmt in std::mem::take(&mut body.blocks[bi].stmts) {
+            let span = stmt.span;
+            let StatementKind::Assign { place, rvalue } = &mut stmt.kind else {
+                stmts.push(stmt);
+                continue;
+            };
+            let ty = body.locals[place.local.0 as usize].ty;
+            let whole = is_json_ty(tcx, ty);
+            if !place.projection.is_empty() || !(whole || carries_json(tcx, ty)) {
+                stmts.push(stmt);
+                continue;
+            }
+            match rvalue {
+                // A carrier read back after a call given a `&mut` of it is the same value.
+                Rvalue::Use(Operand::Copy(source))
+                    if !whole
+                        && source.projection.as_slice() == [crate::ir::Projection::Deref]
+                        && reloads.contains(&(place.local, source.local)) =>
+                {
+                    stmts.push(stmt);
+                }
+                Rvalue::Use(Operand::Copy(source)) if !source.projection.is_empty() => {
+                    *rvalue = own_handle_of(source.clone(), whole);
+                    stmts.push(stmt);
+                }
+                Rvalue::CallIntrinsic {
+                    name: "gos_enum_load" | "gos_load_i128",
+                    ..
+                } => {
+                    let owner = place.clone();
+                    let read = push_json_local(body, ty);
+                    *place = Place::local(read);
+                    stmts.push(stmt);
+                    stmts.push(assign_at(
+                        owner,
+                        own_handle_of(Place::local(read), whole),
+                        span,
+                    ));
+                }
+                _ => stmts.push(stmt),
+            }
+        }
+        body.blocks[bi].stmts = stmts;
+    }
+}
+
+/// Rewrites `read = *r; carrier = read`, which brings an `Option` or a `Result`
+/// back after a call given `r = &mut carrier`, to assign `carrier = *r`. The
+/// value already belongs to the variable, so the read takes no handle.
+fn name_reloaded_reference(
+    tcx: &gossamer_types::TyCtxt,
+    locals: &[LocalDecl],
+    reloads: &std::collections::HashSet<(Local, Local)>,
+    pair: &mut [Statement],
+) {
+    let [read, reload] = pair else { return };
+    let StatementKind::Assign {
+        place: read,
+        rvalue: Rvalue::Use(Operand::Copy(source)),
+    } = &mut read.kind
+    else {
+        return;
+    };
+    let StatementKind::Assign {
+        place: carrier,
+        rvalue: Rvalue::Use(Operand::Copy(value)),
+    } = &mut reload.kind
+    else {
+        return;
+    };
+    if source.projection.as_slice() == [crate::ir::Projection::Deref]
+        && carrier.projection.is_empty()
+        && value == read
+        && read.projection.is_empty()
+        && carries_json(tcx, locals[read.local.0 as usize].ty)
+        && reloads.contains(&(carrier.local, source.local))
+    {
+        *value = source.clone();
+        *read = carrier.clone();
+    }
+}
+
+/// Whether `ty` is an `Option` or a `Result` whose first payload is a
+/// `json::Value`.
+pub(super) fn carries_json(tcx: &gossamer_types::TyCtxt, ty: gossamer_types::Ty) -> bool {
+    matches!(tcx.kind_of(ty), gossamer_types::TyKind::Adt { def, substs }
+        if (def.local == u32::MAX || def.local == u32::MAX - 1)
+            && substs.types().first().is_some_and(|payload| is_json_ty(tcx, *payload)))
 }
 
 /// `true` when `name` answers a handle a container still holds (an element
 /// of a `Vec`, a deque, a map, or an aggregate), which the frame borrows.
 fn reads_container_handle(name: &str) -> bool {
-    name == "gos_load"
+    matches!(
+        name,
+        "gos_load" | "gos_enum_load" | "gos_load_i128" | "gos_rt_vec_first"
+    ) || name.starts_with("gos_rt_deque_peek")
         || name.starts_with("gos_rt_vec_get")
         || name.starts_with("gos_rt_iter")
         || name.starts_with("gos_rt_deque_get")
         || name.starts_with("gos_rt_map_get")
+        || name.starts_with("gos_rt_map_or_insert")
 }
 
 /// Gives a `Some(v)` / `Ok(v)` / `Err(v)` built from a `json::Value` a
@@ -168,13 +247,30 @@ pub(crate) fn clone_lent_json_payloads(body: &mut Body, tcx: &gossamer_types::Ty
 }
 
 /// `true` when `name` is a runtime entry that takes a `json::Value` handle.
-/// `xml::encode` reads the tree `xml::parse` answers, which is a `json::Value`.
+/// `xml::encode` reads the tree `xml::parse` returns, which is a `json::Value`.
 pub(super) fn json_runtime_entry(name: &str) -> bool {
-    name.starts_with("gos_rt_json_") || name == "gos_rt_xml_encode"
+    name.starts_with("gos_rt_json_")
+        || matches!(
+            name,
+            "gos_rt_xml_encode"
+                | "gos_rt_yaml_encode"
+                | "gos_rt_toml_encode"
+                | "gos_rt_serde_rd_new_value"
+                | "gos_rt_serde_wr_json"
+        )
+}
+
+/// `true` when `name` builds a string from its arguments (an `f"..."`), which
+/// only reads them.
+fn formats_its_arguments(name: &str) -> bool {
+    matches!(
+        name,
+        "__concat" | "__debug" | "println" | "print" | "eprintln" | "eprint"
+    )
 }
 
 /// `true` when `name` is a json runtime entry that reads its handle argument
-/// and answers something that never aliases it.
+/// and returns something that never aliases it.
 pub(super) fn json_entry_borrows(name: &str) -> bool {
     json_runtime_entry(name)
         && !matches!(
@@ -183,81 +279,39 @@ pub(super) fn json_entry_borrows(name: &str) -> bool {
         )
 }
 
-/// `true` when a value of `ty` can carry a `json::Value` handle.
-///
-/// A callee that answers one may be handing back the very handle it was
-/// given, which is the one shape where a by-value argument is not a borrow.
-pub(super) fn ty_reaches_json_value(tcx: &gossamer_types::TyCtxt, ty: gossamer_types::Ty) -> bool {
-    fn walk(
-        tcx: &gossamer_types::TyCtxt,
-        ty: gossamer_types::Ty,
-        seen: &mut Vec<gossamer_types::Ty>,
-    ) -> bool {
-        use gossamer_types::TyKind;
-        if seen.contains(&ty) {
-            return false;
-        }
-        seen.push(ty);
-        match tcx.kind_of(ty) {
-            TyKind::JsonValue => true,
-            TyKind::Ref { inner, .. } => walk(tcx, *inner, seen),
-            TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. } => {
-                walk(tcx, *elem, seen)
-            }
-            TyKind::Tuple(elems) => elems.clone().iter().any(|e| walk(tcx, *e, seen)),
-            TyKind::HashMap { key, value, .. } => {
-                let (key, value) = (*key, *value);
-                walk(tcx, key, seen) || walk(tcx, value, seen)
-            }
-            TyKind::Adt { def, substs } => {
-                let def = *def;
-                if substs.types().iter().any(|t| walk(tcx, *t, seen)) {
-                    return true;
-                }
-                match tcx.adt_field_tys(def, substs) {
-                    Some(fields) => fields.to_vec().iter().any(|f| walk(tcx, *f, seen)),
-                    None => false,
-                }
-            }
-            _ => false,
-        }
-    }
-    walk(tcx, ty, &mut Vec::new())
-}
-
-/// Whether `stmt` is a release of `carrier` that gives back a counted blob
-/// payload and leaves any other payload, a `json::Value` handle among them,
-/// as it is.
+/// Whether `stmt` is a release of `carrier` that frees a counted blob payload
+/// and leaves any other payload, a `json::Value` handle among them, as it is.
 fn releases_blob_payload_only(stmt: &Statement, carrier: Local) -> bool {
-    matches!(&stmt.kind, StatementKind::Assign {
+    let StatementKind::Assign {
         rvalue: Rvalue::CallIntrinsic { name, args },
         ..
-    } if name.starts_with("gos_rt_option_slot_release")
-        && matches!(args.as_slice(), [Operand::Copy(p)]
-            if p.projection.is_empty() && p.local == carrier))
+    } = &stmt.kind
+    else {
+        return false;
+    };
+    let of_carrier = |op: &Operand| matches!(op, Operand::Copy(p) if p.projection.is_empty() && p.local == carrier);
+    match args.as_slice() {
+        [released] if name.starts_with("gos_rt_option_slot_release") => of_carrier(released),
+        // Kind 0 for the `Ok` arm: the release frees only the error.
+        [released, Operand::Const(ConstValue::Int(0)), _]
+            if *name == "gos_rt_result_payload_release" =>
+        {
+            of_carrier(released)
+        }
+        _ => false,
+    }
 }
 
-/// Whether nothing reads `carrier` after statement `si` of block `bi`, on any
-/// path, before it is written again, counting a release that leaves a handle
-/// alone as no read: such a release hands the handle to nobody, so the read
-/// before it took the handle for good.
-fn handle_read_is_last(body: &Body, bi: usize, si: usize, carrier: Local) -> bool {
+/// Whether nothing reads `carrier` on any path that starts at one of the
+/// blocks `work`, before it is written again. A release that leaves a handle
+/// alone is no read.
+fn handle_unread_from(body: &Body, mut work: Vec<usize>, carrier: Local) -> bool {
     let kept = |stmts: &[Statement]| -> Vec<Statement> {
         stmts
             .iter()
             .filter(|stmt| !releases_blob_payload_only(stmt, carrier))
             .cloned()
             .collect()
-    };
-    let block = &body.blocks[bi];
-    let mut work = match scan_for_local(
-        &kept(&block.stmts[si + 1..]),
-        Some(&block.terminator),
-        carrier,
-    ) {
-        LocalScan::Mentioned => return false,
-        LocalScan::Redefined => return true,
-        LocalScan::Clear => successors_of(&block.terminator),
     };
     let mut seen = vec![false; body.blocks.len()];
     while let Some(b) = work.pop() {
@@ -272,6 +326,232 @@ fn handle_read_is_last(body: &Body, bi: usize, si: usize, carrier: Local) -> boo
         }
     }
     true
+}
+
+/// Whether nothing reads `carrier` after statement `si` of block `bi`, on any
+/// path, before it is written again, counting a release that leaves a handle
+/// alone as no read: such a release does not touch the handle, so the read
+/// before it took it.
+fn handle_read_is_last(body: &Body, bi: usize, si: usize, carrier: Local) -> bool {
+    let block = &body.blocks[bi];
+    let rest: Vec<Statement> = block.stmts[si + 1..]
+        .iter()
+        .filter(|stmt| !releases_blob_payload_only(stmt, carrier))
+        .cloned()
+        .collect();
+    match scan_for_local(&rest, Some(&block.terminator), carrier) {
+        LocalScan::Mentioned => false,
+        LocalScan::Redefined => true,
+        LocalScan::Clear => handle_unread_from(body, successors_of(&block.terminator), carrier),
+    }
+}
+
+/// The entry that runs the JSON update `name` on a handle the caller gives up.
+/// An object nothing else reads is changed in place.
+fn json_update_taking(name: &str) -> Option<&'static str> {
+    (name == "gos_rt_json_set").then_some("gos_rt_json_set_take")
+}
+
+/// Hands a JSON update the handle of its document when the frame frees that
+/// handle as soon as the update returns.
+///
+/// `doc = json::set(doc, key, value)` lowers to a call that reads `doc`, a
+/// free of `doc`, and a store of the result. The update would copy the object
+/// it is about to drop. Its `_take` entry consumes the handle instead, so the
+/// free goes and the object is changed where it lies.
+pub(crate) fn reuse_freed_json_updates(body: &mut Body) {
+    let mut entries = vec![0usize; body.blocks.len()];
+    for block in &body.blocks {
+        for next in successors_of(&block.terminator) {
+            if let Some(count) = entries.get_mut(next) {
+                *count += 1;
+            }
+        }
+    }
+    for bi in 0..body.blocks.len() {
+        let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            args,
+            target: Some(target),
+            ..
+        } = &body.blocks[bi].terminator
+        else {
+            continue;
+        };
+        let Some(taking) = json_update_taking(name) else {
+            continue;
+        };
+        let Some(Operand::Copy(document)) = args.first() else {
+            continue;
+        };
+        if !document.projection.is_empty() {
+            continue;
+        }
+        let document = document.local;
+        // `json::set(doc, key, doc)` reads `doc` again after the update consumes it.
+        let read_again = args[1..]
+            .iter()
+            .any(|arg| matches!(arg, Operand::Copy(place) if place.local == document));
+        let next = target.0 as usize;
+        if read_again || next == bi || entries.get(next) != Some(&1) {
+            continue;
+        }
+        // The frees that open the next block run before anything reads the document again.
+        let freed = body.blocks[next].stmts.iter().position(|stmt| {
+            matches!(
+                &stmt.kind,
+                StatementKind::Assign {
+                    rvalue: Rvalue::CallIntrinsic { name, args },
+                    ..
+                } if *name == "gos_rt_json_free"
+                    && matches!(args.as_slice(), [Operand::Copy(place)]
+                        if place.projection.is_empty() && place.local == document)
+            )
+        });
+        let Some(freed) = freed else {
+            continue;
+        };
+        let only_frees_before = body.blocks[next].stmts[..freed].iter().all(|stmt| {
+            matches!(
+                &stmt.kind,
+                StatementKind::Nop
+                    | StatementKind::Assign {
+                        rvalue: Rvalue::CallIntrinsic {
+                            name: "gos_rt_json_free",
+                            ..
+                        },
+                        ..
+                    }
+            )
+        });
+        if !only_frees_before {
+            continue;
+        }
+        body.blocks[next].stmts[freed].kind = StatementKind::Nop;
+        if let Terminator::Call { callee, .. } = &mut body.blocks[bi].terminator {
+            *callee = Operand::Const(ConstValue::Str(taking.to_string()));
+        }
+    }
+}
+
+/// Whether a value set at one of `inits` can still be in its local when the
+/// local is `set` again or the function returns, without passing one of the
+/// `given_away` sites. Sites are `(block, statement)`, with `usize::MAX` for
+/// the call that ends the block.
+fn may_keep_value(
+    body: &Body,
+    inits: &[(usize, usize)],
+    set: &[(usize, usize)],
+    given_away: &[(usize, usize)],
+) -> bool {
+    inits.iter().any(|&(init, at)| {
+        let next_in_block = |sites: &[(usize, usize)], block: usize, after: Option<usize>| {
+            sites
+                .iter()
+                .filter(|&&(b, si)| b == block && after.is_none_or(|after| si > after))
+                .map(|&(_, si)| si)
+                .min()
+        };
+        let mut work = vec![(init, Some(at))];
+        let mut seen = vec![false; body.blocks.len()];
+        while let Some((block, after)) = work.pop() {
+            let gives = next_in_block(given_away, block, after);
+            let sets = next_in_block(set, block, after);
+            match (gives, sets) {
+                (Some(gives), Some(sets)) if sets < gives => return true,
+                (Some(_), _) => continue,
+                (None, Some(_)) => return true,
+                (None, None) => {}
+            }
+            if matches!(body.blocks[block].terminator, Terminator::Return) {
+                return true;
+            }
+            for next in successors_of(&body.blocks[block].terminator) {
+                if !std::mem::replace(&mut seen[next], true) {
+                    work.push((next, None));
+                }
+            }
+        }
+        false
+    })
+}
+
+/// The whole-local copies that give a `json::Value` local a value something
+/// else holds (a borrowed local's, or a parameter's), for each local that a
+/// call, or a local with such a value, also gives a new value.
+///
+/// Such a local is rebuilt: `let mut doc = param; doc = json::set(doc, ..)`.
+/// The function frees the later values but not the first, so each assignment
+/// is judged separately.
+fn lent_inits_of_rebuilt_locals(
+    body: &Body,
+    tcx: &gossamer_types::TyCtxt,
+    borrowed: &[bool],
+) -> Vec<(usize, usize)> {
+    use gossamer_types::TyKind;
+    let n_locals = body.locals.len();
+    let arity = body.arity as usize;
+    let is_json = |local: usize| {
+        local < n_locals && matches!(tcx.kind_of(body.locals[local].ty), TyKind::JsonValue)
+    };
+    let lent_source = |local: usize| {
+        is_json(local) && (borrowed.get(local) == Some(&true) || (1..=arity).contains(&local))
+    };
+    // A call that may return a handle something else holds.
+    let may_lend = |name: &str| {
+        reads_container_handle(name)
+            || name.starts_with("gos_rt_option_")
+            || name.starts_with("gos_rt_result_")
+    };
+    let mut lent: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_locals];
+    let mut own = vec![false; n_locals];
+    let mut unknown = vec![false; n_locals];
+    for (bi, block) in body.blocks.iter().enumerate() {
+        for (si, stmt) in block.stmts.iter().enumerate() {
+            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                continue;
+            };
+            let dest = place.local.0 as usize;
+            if !place.projection.is_empty() || dest <= arity || !is_json(dest) {
+                continue;
+            }
+            match rvalue {
+                Rvalue::Use(Operand::Copy(source)) if source.projection.is_empty() => {
+                    let source = source.local.0 as usize;
+                    if lent_source(source) {
+                        lent[dest].push((bi, si));
+                    } else if is_json(source) {
+                        own[dest] = true;
+                    } else {
+                        unknown[dest] = true;
+                    }
+                }
+                Rvalue::Use(Operand::Const(_)) => {}
+                Rvalue::CallIntrinsic { name, .. } if !may_lend(name) => own[dest] = true,
+                _ => unknown[dest] = true,
+            }
+        }
+        if let Terminator::Call {
+            callee,
+            destination,
+            ..
+        } = &block.terminator
+        {
+            let dest = destination.local.0 as usize;
+            if destination.projection.is_empty() && dest > arity && is_json(dest) {
+                match callee {
+                    Operand::Const(ConstValue::Str(name)) if may_lend(name) => {
+                        unknown[dest] = true;
+                    }
+                    _ => own[dest] = true,
+                }
+            }
+        }
+    }
+    (0..n_locals)
+        .filter(|&local| own[local] && !unknown[local])
+        .flat_map(|local| lent[local].iter().copied())
+        .collect()
 }
 
 /// Frees provably single-owner `json::Value` handle locals.
@@ -289,8 +569,1183 @@ fn handle_read_is_last(body: &Body, bi: usize, si: usize, carrier: Local) -> boo
 pub(crate) fn insert_json_frees(
     body: &mut Body,
     tcx: &gossamer_types::TyCtxt,
-    json_borrowing_fns: &JsonBorrowingFns,
+    callees: &crate::opt::CalleeParams,
 ) {
+    own_values_from_parameters(body, tcx);
+    copy_stored_values(body, tcx);
+    free_carriers_replaced_through_references(body, tcx);
+    free_carried_values_replaced_in_lists(body, tcx);
+    free_carried_values_replaced_in_arrays(body, tcx);
+    copy_values_handed_over_early(body, tcx);
+    let referenced = own_values_behind_references(body, tcx);
+    own_elements_of_written_containers(body, tcx, callees);
+    loop {
+        let lent_inits = json_frees_pass(body, tcx);
+        if lent_inits.is_empty() {
+            copy_unfreed_values_before_references(body, &referenced);
+            return;
+        }
+        // A local that starts with a value something else holds, and gets new
+        // values later, takes a new handle on the first one. It then owns every
+        // value it has, and the pass can free each when the next replaces it.
+        for (bi, si) in lent_inits {
+            if let StatementKind::Assign { rvalue, .. } = &mut body.blocks[bi].stmts[si].kind
+                && let Rvalue::Use(source) = rvalue
+            {
+                let whole_value = matches!(source, Operand::Copy(place)
+                    if is_json_ty(tcx, body.locals[place.local.0 as usize].ty));
+                *rvalue = Rvalue::CallIntrinsic {
+                    name: if whole_value {
+                        "gos_rt_json_clone"
+                    } else {
+                        "gos_rt_json_own_payload"
+                    },
+                    args: vec![source.clone()],
+                };
+            }
+        }
+    }
+}
+
+/// Whether `ty` is `json::Value`.
+fn is_json_ty(tcx: &gossamer_types::TyCtxt, ty: gossamer_types::Ty) -> bool {
+    matches!(tcx.kind_of(ty), gossamer_types::TyKind::JsonValue)
+}
+
+/// The statement `place = rvalue` at `span`.
+fn assign_at(place: Place, rvalue: Rvalue, span: gossamer_lex::Span) -> Statement {
+    Statement {
+        kind: StatementKind::Assign { place, rvalue },
+        span,
+        inlined: None,
+    }
+}
+
+/// A new handle onto the value `source` reads.
+fn json_clone_of(source: Place) -> Rvalue {
+    Rvalue::CallIntrinsic {
+        name: "gos_rt_json_clone",
+        args: vec![Operand::Copy(source)],
+    }
+}
+
+/// A new handle onto the `json::Value` that `source` holds, or carries in its
+/// `Some` / `Ok` when it is not the `whole` value.
+fn own_handle_of(source: Place, whole: bool) -> Rvalue {
+    Rvalue::CallIntrinsic {
+        name: if whole {
+            "gos_rt_json_clone"
+        } else {
+            "gos_rt_json_own_payload"
+        },
+        args: vec![Operand::Copy(source)],
+    }
+}
+
+/// Adds a `json::Value` local to `body`.
+fn push_json_local(body: &mut Body, ty: gossamer_types::Ty) -> Local {
+    let local = Local(u32::try_from(body.locals.len()).expect("local overflow"));
+    body.locals.push(LocalDecl {
+        ty,
+        debug_name: None,
+        mutable: false,
+        region: false,
+    });
+    local
+}
+
+/// Sends the result of the call that ends block `bi` to a new local, and
+/// returns that local with a new block that runs right after the call and
+/// before its old target.
+fn split_call_result(body: &mut Body, bi: usize, ty: gossamer_types::Ty) -> Option<(Local, usize)> {
+    let Terminator::Call {
+        target: Some(next), ..
+    } = &body.blocks[bi].terminator
+    else {
+        return None;
+    };
+    let next = *next;
+    let read = push_json_local(body, ty);
+    let edge = body.blocks.len();
+    let mut block = body.blocks[bi].clone();
+    block.id = BlockId(u32::try_from(edge).expect("block overflow"));
+    block.stmts = Vec::new();
+    block.terminator = Terminator::Goto { target: next };
+    let id = block.id;
+    body.blocks.push(block);
+    if let Terminator::Call {
+        destination,
+        target,
+        ..
+    } = &mut body.blocks[bi].terminator
+    {
+        *destination = Place::local(read);
+        *target = Some(id);
+    }
+    Some((read, edge))
+}
+
+/// The `(variable, reference)` pairs where the reference is only ever a `&mut`
+/// of that variable.
+fn references_of_one_variable(body: &Body) -> std::collections::HashSet<(Local, Local)> {
+    let mut of: std::collections::HashMap<Local, Option<Local>> = std::collections::HashMap::new();
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                continue;
+            };
+            if !place.projection.is_empty() {
+                continue;
+            }
+            let variable = match rvalue {
+                Rvalue::Ref {
+                    mutable: true,
+                    place: variable,
+                } if variable.projection.is_empty() => Some(variable.local),
+                _ => None,
+            };
+            of.entry(place.local)
+                .and_modify(|known| {
+                    if *known != variable {
+                        *known = None;
+                    }
+                })
+                .or_insert(variable);
+        }
+        if let Terminator::Call { destination, .. } = &block.terminator
+            && destination.projection.is_empty()
+        {
+            of.insert(destination.local, None);
+        }
+    }
+    of.into_iter()
+        .filter_map(|(reference, variable)| Some((variable?, reference)))
+        .collect()
+}
+
+/// Makes every `json::Value` reached through a `&mut` have one owner, and
+/// returns the locals the body takes a `&mut` of.
+///
+/// `*doc = next` frees the value `doc` had, so that value must belong to the
+/// variable behind the reference and to nothing else. A store takes a new
+/// handle on `next`, then frees the old value. A variable the body passes as
+/// `&mut` takes a new handle on each value it is given, and each copy made of
+/// it (`let was = doc`, `rows.push(doc)`) takes one too. Reads through the
+/// reference already do ([`clone_json_field_reads`]).
+fn own_values_behind_references(body: &mut Body, tcx: &gossamer_types::TyCtxt) -> Vec<Local> {
+    free_values_replaced_through_references(body, tcx);
+    let mut referenced: Vec<Local> = Vec::new();
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if let StatementKind::Assign {
+                rvalue:
+                    Rvalue::Ref {
+                        mutable: true,
+                        place,
+                    },
+                ..
+            } = &stmt.kind
+                && place.projection.is_empty()
+                && is_json_ty(tcx, body.locals[place.local.0 as usize].ty)
+                && !referenced.contains(&place.local)
+            {
+                referenced.push(place.local);
+            }
+        }
+    }
+    if referenced.is_empty() {
+        return referenced;
+    }
+    let is_referenced = |op: &Operand| match op {
+        Operand::Copy(place)
+            if place.projection.is_empty() && referenced.contains(&place.local) =>
+        {
+            Some(place.local)
+        }
+        _ => None,
+    };
+    let reads_only = |name: &str| json_entry_borrows(name) || formats_its_arguments(name);
+    let reloads = references_of_one_variable(body);
+    for bi in 0..body.blocks.len() {
+        let mut stmts = Vec::with_capacity(body.blocks[bi].stmts.len());
+        for mut stmt in std::mem::take(&mut body.blocks[bi].stmts) {
+            let span = stmt.span;
+            let StatementKind::Assign { place, rvalue } = &mut stmt.kind else {
+                stmts.push(stmt);
+                continue;
+            };
+            let copied: Vec<&mut Operand> = match rvalue {
+                Rvalue::CallIntrinsic { name, args } if !reads_only(name) => {
+                    args.iter_mut().collect()
+                }
+                Rvalue::Aggregate { operands, .. } => operands.iter_mut().collect(),
+                Rvalue::Repeat { value, .. } => vec![value],
+                _ => Vec::new(),
+            };
+            for operand in copied {
+                if let Some(source) = is_referenced(operand) {
+                    let ty = body.locals[source.0 as usize].ty;
+                    let copy = push_json_local(body, ty);
+                    let clone = json_clone_of(Place::local(source));
+                    stmts.push(assign_at(Place::local(copy), clone, span));
+                    *operand = Operand::Copy(Place::local(copy));
+                }
+            }
+            let given = place.projection.is_empty() && referenced.contains(&place.local);
+            // `doc = *r` after a call given `r = &mut doc` brings back what the call left there,
+            // for a backend that keeps `doc` in a register. The value is `doc`'s already, so this
+            // is a move: the call freed the old one.
+            if given
+                && let Rvalue::CallIntrinsic {
+                    name: "gos_rt_json_clone",
+                    args,
+                } = &*rvalue
+                && let [Operand::Copy(source)] = args.as_slice()
+                && reloads.contains(&(place.local, source.local))
+            {
+                *rvalue = Rvalue::Use(Operand::Copy(source.clone()));
+                stmts.push(stmt);
+                continue;
+            }
+            // `*r` may be `doc` itself, whose old value is freed before the new one is set, so
+            // the read finishes in a separate local.
+            if given
+                && let Rvalue::Use(Operand::Copy(source)) = &*rvalue
+                && (!source.projection.is_empty() || source.local == place.local)
+            {
+                *rvalue = json_clone_of(source.clone());
+            }
+            let reads_place = matches!(&*rvalue, Rvalue::CallIntrinsic { args, .. }
+                if args.iter().any(|op| matches!(op, Operand::Copy(source)
+                    if !source.projection.is_empty() || referenced.contains(&source.local))));
+            if let Rvalue::Use(Operand::Copy(source)) = &*rvalue {
+                if given || (source.projection.is_empty() && referenced.contains(&source.local)) {
+                    *rvalue = json_clone_of(source.clone());
+                }
+            } else if given
+                && !matches!(rvalue, Rvalue::Use(_))
+                && (reads_place
+                    || !matches!(rvalue, Rvalue::CallIntrinsic { name, .. }
+                        if json_entry_borrows(name)))
+            {
+                let owner = place.local;
+                let ty = body.locals[owner.0 as usize].ty;
+                let read = push_json_local(body, ty);
+                *place = Place::local(read);
+                stmts.push(stmt);
+                let clone = json_clone_of(Place::local(read));
+                stmts.push(assign_at(Place::local(owner), clone, span));
+                continue;
+            }
+            stmts.push(stmt);
+        }
+        let span = body.blocks[bi].span;
+        let mut copies: Vec<(usize, Local)> = Vec::new();
+        let mut lent_result = None;
+        if let Terminator::Call {
+            callee,
+            args,
+            destination,
+            ..
+        } = &body.blocks[bi].terminator
+        {
+            let (borrows, answers_own) = match callee {
+                Operand::Const(ConstValue::Str(name)) => {
+                    (reads_only(name), json_entry_borrows(name))
+                }
+                Operand::FnRef { .. } => (true, true),
+                _ => (false, false),
+            };
+            if !borrows {
+                copies.extend(
+                    args.iter()
+                        .enumerate()
+                        .filter_map(|(at, op)| is_referenced(op).map(|source| (at, source))),
+                );
+            }
+            let reads_place = args.iter().any(|op| {
+                matches!(op, Operand::Copy(source) if !source.projection.is_empty()
+                || referenced.contains(&source.local)
+                || matches!(
+                    tcx.kind_of(body.locals[source.local.0 as usize].ty),
+                    gossamer_types::TyKind::Ref { .. }
+                ))
+            });
+            if (!answers_own || reads_place)
+                && destination.projection.is_empty()
+                && referenced.contains(&destination.local)
+            {
+                lent_result = Some(destination.local);
+            }
+        }
+        for (at, source) in copies {
+            let ty = body.locals[source.0 as usize].ty;
+            let copy = push_json_local(body, ty);
+            let clone = json_clone_of(Place::local(source));
+            stmts.push(assign_at(Place::local(copy), clone, span));
+            if let Terminator::Call { args, .. } = &mut body.blocks[bi].terminator {
+                args[at] = Operand::Copy(Place::local(copy));
+            }
+        }
+        body.blocks[bi].stmts = stmts;
+        if let Some(owner) = lent_result {
+            let ty = body.locals[owner.0 as usize].ty;
+            if let Some((read, edge)) = split_call_result(body, bi, ty) {
+                let clone = json_clone_of(Place::local(read));
+                body.blocks[edge]
+                    .stmts
+                    .push(assign_at(Place::local(owner), clone, span));
+            }
+        }
+    }
+    referenced
+}
+
+/// `true` when `name` stores an `Option` or a `Result` in a container that
+/// copies its payload, which leaves the one it was given to the frame.
+fn copies_carrier_into_container(name: &str) -> bool {
+    matches!(
+        name,
+        "gos_rt_vec_push"
+            | "gos_rt_vec_push_owned"
+            | "gos_rt_vec_insert"
+            | "gos_rt_vec_insert_safe"
+            | "gos_rt_vec_insert_slots_safe"
+            | "gos_rt_deque_push_back_wide"
+            | "gos_rt_deque_push_front_wide"
+    ) || (name.starts_with("gos_rt_map_") && name.contains("insert"))
+}
+
+/// Whether every read of the reference `slot` is an argument of a call that
+/// copies the element it points to into a container.
+fn only_copied_into_container(body: &Body, slot: Local) -> bool {
+    body.blocks.iter().all(|block| {
+        let read_by_statement = block.stmts.iter().any(|stmt| {
+            let mut read = false;
+            if let StatementKind::Assign { rvalue, .. } = &stmt.kind {
+                for_each_rvalue_place(rvalue, &mut |place| read |= place.local == slot);
+            }
+            read
+        });
+        let kept_by_call = match &block.terminator {
+            Terminator::Call { callee, args, .. } => {
+                args.iter()
+                    .any(|arg| matches!(arg, Operand::Copy(place) if place.local == slot))
+                    && !matches!(callee, Operand::Const(ConstValue::Str(name))
+                        if copies_carrier_into_container(name))
+            }
+            _ => false,
+        };
+        !read_by_statement && !kept_by_call
+    })
+}
+
+/// Makes each store of an `Option` or a `Result` through a `&mut` free the
+/// `json::Value` it replaces, and takes a new handle on the new one.
+fn free_carriers_replaced_through_references(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
+    let unit_ty = tcx.unit_interned().unwrap_or(body.locals[0].ty);
+    for bi in 0..body.blocks.len() {
+        let mut stmts = Vec::with_capacity(body.blocks[bi].stmts.len());
+        for mut stmt in std::mem::take(&mut body.blocks[bi].stmts) {
+            let span = stmt.span;
+            if let StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Copy(value)),
+            } = &mut stmt.kind
+                && place.projection.as_slice() == [crate::ir::Projection::Deref]
+                && value.projection.is_empty()
+                && carries_json(tcx, body.locals[value.local.0 as usize].ty)
+            {
+                let owned = push_json_local(body, body.locals[value.local.0 as usize].ty);
+                let sink = push_json_local(body, unit_ty);
+                let own = own_handle_of(value.clone(), false);
+                stmts.push(assign_at(Place::local(owned), own, span));
+                stmts.push(assign_at(
+                    Place::local(sink),
+                    release_carried(place.clone()),
+                    span,
+                ));
+                *value = Place::local(owned);
+            }
+            stmts.push(stmt);
+        }
+        body.blocks[bi].stmts = stmts;
+    }
+}
+
+/// The release of the `json::Value` the carrier at `place` holds.
+fn release_carried(place: Place) -> Rvalue {
+    Rvalue::CallIntrinsic {
+        name: "gos_rt_result_payload_release",
+        args: vec![
+            Operand::Copy(place),
+            Operand::Const(ConstValue::Int(i128::from(JSON_PAYLOAD_KIND))),
+            Operand::Const(ConstValue::Int(0)),
+        ],
+    }
+}
+
+/// Makes each store of an `Option` or a `Result` into an element of a fixed
+/// array free the `json::Value` it replaces, and gives the element a new
+/// handle.
+fn free_carried_values_replaced_in_arrays(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
+    let unit_ty = tcx.unit_interned().unwrap_or(body.locals[0].ty);
+    for bi in 0..body.blocks.len() {
+        let mut stmts = Vec::with_capacity(body.blocks[bi].stmts.len());
+        for mut stmt in std::mem::take(&mut body.blocks[bi].stmts) {
+            if let StatementKind::Assign { place, rvalue } = &mut stmt.kind
+                && let Some(elem) = super::slots::replaced_array_element(tcx, &body.locals, place)
+                && carries_json(tcx, elem)
+            {
+                let span = stmt.span;
+                let release = release_carried(place.clone());
+                let sink = push_json_local(body, unit_ty);
+                if let Rvalue::Use(Operand::Copy(value)) = rvalue {
+                    let own = own_handle_of(value.clone(), false);
+                    let owned = Place::local(push_json_local(body, elem));
+                    stmts.push(assign_at(owned.clone(), own, span));
+                    *value = owned;
+                }
+                stmts.push(assign_at(Place::local(sink), release, span));
+            }
+            stmts.push(stmt);
+        }
+        body.blocks[bi].stmts = stmts;
+    }
+}
+
+/// Makes each store of an `Option` or a `Result` into a list element free the
+/// `json::Value` it replaces, and gives the element a new handle.
+fn free_carried_values_replaced_in_lists(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
+    let unit_ty = tcx.unit_interned().unwrap_or(body.locals[0].ty);
+    for bi in 0..body.blocks.len() {
+        let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            args,
+            ..
+        } = &body.blocks[bi].terminator
+        else {
+            continue;
+        };
+        let (
+            "gos_rt_vec_set_i128",
+            [
+                Operand::Copy(list),
+                Operand::Copy(index),
+                Operand::Copy(value),
+            ],
+        ) = (name.as_str(), args.as_slice())
+        else {
+            continue;
+        };
+        let value_ty = body.locals[value.local.0 as usize].ty;
+        if !value.projection.is_empty()
+            || !list.projection.is_empty()
+            || !index.projection.is_empty()
+            || !carries_json(tcx, value_ty)
+        {
+            continue;
+        }
+        let replaced = Place {
+            local: list.local,
+            projection: vec![crate::ir::Projection::Index(index.local)].into(),
+        };
+        let value = value.clone();
+        let span = body.blocks[bi].span;
+        let owned = push_json_local(body, value_ty);
+        let sink = push_json_local(body, unit_ty);
+        let own = Rvalue::CallIntrinsic {
+            name: "gos_rt_json_own_payload",
+            args: vec![Operand::Copy(value)],
+        };
+        let release = release_carried(replaced);
+        let block = &mut body.blocks[bi];
+        block.stmts.push(assign_at(Place::local(owned), own, span));
+        block
+            .stmts
+            .push(assign_at(Place::local(sink), release, span));
+        if let Terminator::Call { args, .. } = &mut block.terminator {
+            args[2] = Operand::Copy(Place::local(owned));
+        }
+    }
+}
+
+/// `carrier.unwrap_or(default)`, whose result is the handle of one of its two
+/// arguments. The frame keeps both, and takes a new handle on the result.
+const UNWRAP_OR: &str = "gos_rt_result_unwrap_or";
+
+/// `true` when `name` sends a value on a channel.
+pub(super) fn sends_on_a_channel(name: &str) -> bool {
+    matches!(
+        name,
+        "gos_rt_chan_send" | "gos_rt_chan_try_send" | "gos_rt_chan_send_select_arm"
+    )
+}
+
+/// `true` when `name` reads the payload out of an `Option` or a `Result`.
+fn extracts_payload(name: &str) -> bool {
+    matches!(
+        name,
+        "gos_rt_result_payload"
+            | "gos_rt_result_unwrap"
+            | "gos_rt_option_unwrap"
+            | "gos_rt_result_expect"
+    ) || reads_boxed_carrier(name)
+        || name.starts_with("gos_rt_result_unwrap_or")
+}
+
+/// Takes a new handle for each `json::Value` a body copies out of a parameter,
+/// which stays the caller's: a copy of the parameter, and the payload of one
+/// that is an `Option` or a `Result`. The payload of any other carrier is
+/// copied out the same way when the carrier is read again, since the carrier
+/// then still owns the handle.
+fn own_values_from_parameters(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
+    let from_parameter = |body: &Body, op: Option<&Operand>| match op {
+        Some(Operand::Copy(place))
+            if place.projection.is_empty() && (1..=body.arity).contains(&place.local.0) =>
+        {
+            Some(body.locals[place.local.0 as usize].ty)
+        }
+        _ => None,
+    };
+    let carrier_of = |body: &Body, args: &[Operand]| match args.first() {
+        Some(Operand::Copy(place))
+            if place.projection.is_empty()
+                && carries_json(tcx, body.locals[place.local.0 as usize].ty) =>
+        {
+            Some(place.local)
+        }
+        _ => None,
+    };
+    for bi in 0..body.blocks.len() {
+        let kept: Vec<bool> = body.blocks[bi]
+            .stmts
+            .iter()
+            .enumerate()
+            .map(|(si, stmt)| match &stmt.kind {
+                StatementKind::Assign {
+                    rvalue: Rvalue::CallIntrinsic { name, args },
+                    ..
+                } if extracts_payload(name) => carrier_of(body, args)
+                    .is_some_and(|carrier| !handle_read_is_last(body, bi, si, carrier)),
+                _ => false,
+            })
+            .collect();
+        let mut stmts = Vec::with_capacity(body.blocks[bi].stmts.len());
+        for (mut stmt, kept) in std::mem::take(&mut body.blocks[bi].stmts)
+            .into_iter()
+            .zip(kept)
+        {
+            let span = stmt.span;
+            let StatementKind::Assign { place, rvalue } = &mut stmt.kind else {
+                stmts.push(stmt);
+                continue;
+            };
+            let dest_ty = body.locals[place.local.0 as usize].ty;
+            match rvalue {
+                Rvalue::Use(op) if place.projection.is_empty() => {
+                    let name = match from_parameter(body, Some(op)) {
+                        Some(ty) if is_json_ty(tcx, ty) => Some("gos_rt_json_clone"),
+                        Some(ty) if carries_json(tcx, ty) => Some("gos_rt_json_own_payload"),
+                        _ => None,
+                    };
+                    if let Some(name) = name {
+                        *rvalue = Rvalue::CallIntrinsic {
+                            name,
+                            args: vec![op.clone()],
+                        };
+                    }
+                    stmts.push(stmt);
+                }
+                Rvalue::CallIntrinsic { name, args }
+                    if extracts_payload(name)
+                        && place.projection.is_empty()
+                        && is_json_ty(tcx, dest_ty)
+                        && (kept
+                            || *name == UNWRAP_OR
+                            || from_parameter(body, args.first()).is_some()) =>
+                {
+                    let owner = place.clone();
+                    let read = push_json_local(body, dest_ty);
+                    *place = Place::local(read);
+                    stmts.push(stmt);
+                    stmts.push(assign_at(owner, json_clone_of(Place::local(read)), span));
+                }
+                // The box of an option in an option keeps the handle in it.
+                Rvalue::CallIntrinsic { name, .. }
+                    if reads_boxed_carrier(name)
+                        && place.projection.is_empty()
+                        && carries_json(tcx, dest_ty) =>
+                {
+                    let owner = place.clone();
+                    let read = push_json_local(body, dest_ty);
+                    *place = Place::local(read);
+                    stmts.push(stmt);
+                    let own = own_handle_of(Place::local(read), false);
+                    stmts.push(assign_at(owner, own, span));
+                }
+                _ => stmts.push(stmt),
+            }
+        }
+        body.blocks[bi].stmts = stmts;
+        if let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            destination,
+            ..
+        } = &body.blocks[bi].terminator
+            && reads_boxed_carrier(name)
+            && destination.projection.is_empty()
+            && carries_json(tcx, body.locals[destination.local.0 as usize].ty)
+        {
+            let owner = destination.clone();
+            let ty = body.locals[owner.local.0 as usize].ty;
+            let span = body.blocks[bi].span;
+            if let Some((read, edge)) = split_call_result(body, bi, ty) {
+                let own = own_handle_of(Place::local(read), false);
+                body.blocks[edge].stmts.push(assign_at(owner, own, span));
+            }
+        }
+        if let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            args,
+            destination,
+            ..
+        } = &body.blocks[bi].terminator
+            && extracts_payload(name)
+            && destination.projection.is_empty()
+            && is_json_ty(tcx, body.locals[destination.local.0 as usize].ty)
+            && (from_parameter(body, args.first()).is_some()
+                || name == UNWRAP_OR
+                || (carrier_of(body, args).is_some_and(|carrier| {
+                    let next = successors_of(&body.blocks[bi].terminator);
+                    !handle_unread_from(body, next, carrier)
+                })))
+        {
+            let owner = destination.clone();
+            let ty = body.locals[owner.local.0 as usize].ty;
+            let span = body.blocks[bi].span;
+            if let Some((read, edge)) = split_call_result(body, bi, ty) {
+                let clone = json_clone_of(Place::local(read));
+                body.blocks[edge].stmts.push(assign_at(owner, clone, span));
+            }
+        }
+    }
+}
+
+/// Gives the `Some` / `Ok` a function builds, and the aggregate it returns, a
+/// new handle on each `json::Value` the body still reads afterwards.
+///
+/// `Some(v)` takes over the handle in `v`. With `v` read again, or put into a
+/// second `Some`, two owners would free the same handle.
+fn copy_values_handed_over_early(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
+    let mut sites: Vec<(usize, usize, usize, Local)> = Vec::new();
+    for (bi, block) in body.blocks.iter().enumerate() {
+        for (si, stmt) in block.stmts.iter().enumerate() {
+            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                continue;
+            };
+            // An aggregate adds a reference to each carrier it is built from
+            // (`own_carrier_payloads`), so only a plain value needs a handle there.
+            let (handed, carriers): (Vec<(usize, &Operand)>, bool) = match rvalue {
+                Rvalue::CallIntrinsic {
+                    name: "gos_rt_result_new",
+                    args,
+                } => (args.iter().enumerate().skip(1).collect(), true),
+                Rvalue::Aggregate { operands, .. } if place.local.0 == 0 => {
+                    (operands.iter().enumerate().collect(), false)
+                }
+                _ => continue,
+            };
+            for (at, op) in &handed {
+                if let Operand::Copy(source) = op
+                    && source.projection.is_empty()
+                    && (is_json_ty(tcx, body.locals[source.local.0 as usize].ty)
+                        || carriers && carries_json(tcx, body.locals[source.local.0 as usize].ty))
+                    && ((1..=body.arity).contains(&source.local.0)
+                        || !stmt_is_last_use(body, bi, si, source.local)
+                        || handed.iter().any(|(other, op)| {
+                            other > at && matches!(op, Operand::Copy(p) if p.local == source.local)
+                        }))
+                {
+                    sites.push((bi, si, *at, source.local));
+                }
+            }
+        }
+    }
+    for &(bi, si, at, source) in sites.iter().rev() {
+        let ty = body.locals[source.0 as usize].ty;
+        let copy = push_json_local(body, ty);
+        let stmt = &mut body.blocks[bi].stmts[si];
+        let span = stmt.span;
+        if let StatementKind::Assign {
+            rvalue:
+                Rvalue::CallIntrinsic { args: ops, .. } | Rvalue::Aggregate { operands: ops, .. },
+            ..
+        } = &mut stmt.kind
+        {
+            ops[at] = Operand::Copy(Place::local(copy));
+        }
+        let clone = assign_at(
+            Place::local(copy),
+            own_handle_of(Place::local(source), is_json_ty(tcx, ty)),
+            span,
+        );
+        body.blocks[bi].stmts.insert(si, clone);
+    }
+}
+
+/// Copies the handle of each `json::Value` stored in a map or sent on a
+/// channel. The map frees its handle with the entry, and the receiver frees
+/// the one it is sent.
+fn copy_stored_values(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
+    let stores = |name: &str| {
+        name.starts_with("gos_rt_map_") && name.contains("insert") || sends_on_a_channel(name)
+    };
+    for bi in 0..body.blocks.len() {
+        let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            args,
+            ..
+        } = &body.blocks[bi].terminator
+        else {
+            continue;
+        };
+        if !stores(name) {
+            continue;
+        }
+        let stored: Vec<(usize, Place)> = args
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(at, op)| match op {
+                Operand::Copy(place)
+                    if place.projection.is_empty()
+                        && is_json_ty(tcx, body.locals[place.local.0 as usize].ty) =>
+                {
+                    Some((at, place.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let span = body.blocks[bi].span;
+        for (at, source) in stored {
+            let ty = body.locals[source.local.0 as usize].ty;
+            let copy = push_json_local(body, ty);
+            body.blocks[bi]
+                .stmts
+                .push(assign_at(Place::local(copy), json_clone_of(source), span));
+            if let Terminator::Call { args, .. } = &mut body.blocks[bi].terminator {
+                args[at] = Operand::Copy(Place::local(copy));
+            }
+        }
+    }
+}
+
+/// Makes each store of a `json::Value` through a `&mut` free the value it
+/// replaces.
+fn free_values_replaced_through_references(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
+    use crate::ir::Projection;
+    let value_behind = |body: &Body, place: &Place| match (
+        place.projection.as_slice(),
+        tcx.kind_of(body.locals[place.local.0 as usize].ty),
+    ) {
+        ([Projection::Deref], gossamer_types::TyKind::Ref { inner, .. })
+            if is_json_ty(tcx, *inner) =>
+        {
+            Some(*inner)
+        }
+        _ => None,
+    };
+    let unit_ty = tcx.unit_interned().unwrap_or(body.locals[0].ty);
+    for bi in 0..body.blocks.len() {
+        let span = body.blocks[bi].span;
+        if let Terminator::Call { destination, .. } = &body.blocks[bi].terminator
+            && let Some(ty) = value_behind(body, destination)
+        {
+            let slot = destination.clone();
+            if let Some((read, edge)) = split_call_result(body, bi, ty) {
+                body.blocks[edge].stmts.push(assign_at(
+                    slot,
+                    Rvalue::Use(Operand::Copy(Place::local(read))),
+                    span,
+                ));
+            }
+        }
+    }
+    for bi in 0..body.blocks.len() {
+        let mut stmts = Vec::with_capacity(body.blocks[bi].stmts.len());
+        for stmt in std::mem::take(&mut body.blocks[bi].stmts) {
+            let span = stmt.span;
+            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                stmts.push(stmt);
+                continue;
+            };
+            let Some(ty) = value_behind(body, place) else {
+                stmts.push(stmt);
+                continue;
+            };
+            let slot = place.clone();
+            // The new handle is taken first, since the value stored may be read from the one
+            // being replaced.
+            let next = push_json_local(body, ty);
+            match rvalue {
+                Rvalue::Use(Operand::Copy(source)) => {
+                    let clone = json_clone_of(source.clone());
+                    stmts.push(assign_at(Place::local(next), clone, span));
+                }
+                other => {
+                    let read = push_json_local(body, ty);
+                    stmts.push(assign_at(Place::local(read), other.clone(), span));
+                    let clone = json_clone_of(Place::local(read));
+                    stmts.push(assign_at(Place::local(next), clone, span));
+                }
+            }
+            let released = Local(u32::try_from(body.locals.len()).expect("local overflow"));
+            body.locals.push(LocalDecl {
+                ty: unit_ty,
+                debug_name: None,
+                mutable: false,
+                region: false,
+            });
+            stmts.push(assign_at(
+                Place::local(released),
+                Rvalue::CallIntrinsic {
+                    name: "gos_rt_json_field_release",
+                    args: vec![Operand::Copy(slot.clone())],
+                },
+                span,
+            ));
+            stmts.push(assign_at(
+                slot,
+                Rvalue::Use(Operand::Copy(Place::local(next))),
+                span,
+            ));
+        }
+        body.blocks[bi].stmts = stmts;
+    }
+}
+
+/// Gives a variable the frame does not free a new value before each `&mut` of
+/// it, since a store through the reference frees what it finds.
+fn copy_unfreed_values_before_references(body: &mut Body, referenced: &[Local]) {
+    let unfreed: Vec<Local> = referenced
+        .iter()
+        .copied()
+        .filter(|local| {
+            !body.blocks.iter().flat_map(|b| &b.stmts).any(|stmt| {
+                matches!(&stmt.kind, StatementKind::Assign {
+                    rvalue: Rvalue::CallIntrinsic { name: "gos_rt_json_free", args },
+                    ..
+                } if matches!(args.as_slice(), [Operand::Copy(place)]
+                    if place.projection.is_empty() && place.local == *local))
+            })
+        })
+        .collect();
+    if unfreed.is_empty() {
+        return;
+    }
+    for block in &mut body.blocks {
+        let mut stmts = Vec::with_capacity(block.stmts.len());
+        for stmt in std::mem::take(&mut block.stmts) {
+            if let StatementKind::Assign {
+                rvalue:
+                    Rvalue::Ref {
+                        mutable: true,
+                        place,
+                    },
+                ..
+            } = &stmt.kind
+                && place.projection.is_empty()
+                && unfreed.contains(&place.local)
+            {
+                let clone = json_clone_of(place.clone());
+                stmts.push(assign_at(place.clone(), clone, stmt.span));
+            }
+            stmts.push(stmt);
+        }
+        block.stmts = stmts;
+    }
+}
+
+/// `true` when `name` reads the element of a sequence, a deque, or a map by
+/// position or key, returning the handle the container holds.
+fn reads_element_by_position(name: &str) -> bool {
+    name.starts_with("gos_rt_vec_get")
+        || name == "gos_rt_vec_first"
+        || name.starts_with("gos_rt_deque_get")
+        || name.starts_with("gos_rt_deque_peek")
+        || name.starts_with("gos_rt_map_get")
+        || name.starts_with("gos_rt_map_or_insert")
+}
+
+/// `true` when the runtime entry `name` leaves every element a container
+/// holds in place: it reads the container, adds to it, or counts it.
+fn keeps_container_elements(name: &str) -> bool {
+    const KEEPING: &[&str] = &[
+        "gos_rt_vec_get",
+        "gos_rt_vec_first",
+        "gos_rt_deque_peek",
+        "gos_rt_vec_len",
+        "gos_rt_vec_is_empty",
+        "gos_rt_vec_push",
+        "gos_rt_vec_unshare",
+        "gos_rt_vec_reserve",
+        "gos_rt_vec_set_slot_children",
+        "gos_rt_vec_retain",
+        "gos_rt_vec_release",
+        "gos_rt_vec_free",
+        "gos_rt_iter",
+        "gos_rt_deque_get",
+        "gos_rt_deque_len",
+        "gos_rt_map_get",
+        "gos_rt_map_len",
+        "gos_rt_json_",
+    ];
+    KEEPING.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// Whether every use of the container `local` in `body` leaves the elements it
+/// holds in place: it is given a value once, and after that only read, added
+/// to, counted, or passed by value. A container read out of a field keeps them
+/// when the value with that field is never written or passed as `&mut`, and
+/// neither is anything else read out of it.
+fn container_keeps_its_elements(
+    body: &Body,
+    tcx: &gossamer_types::TyCtxt,
+    callees: &crate::opt::CalleeParams,
+    local: Local,
+) -> bool {
+    let elements_kept = |local| uses_keep_elements(body, tcx, callees, local);
+    let holder = body
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .find_map(|stmt| match &stmt.kind {
+            StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Copy(src)),
+            } if place.local == local
+                && place.projection.is_empty()
+                && !src.projection.is_empty() =>
+            {
+                Some(src.local)
+            }
+            _ => None,
+        });
+    match holder {
+        None => elements_kept(local),
+        Some(holder) => {
+            elements_kept(local)
+                && body.blocks.iter().flat_map(|b| &b.stmts).all(|stmt| {
+                    let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                        return true;
+                    };
+                    if place.local == holder {
+                        return place.projection.is_empty();
+                    }
+                    match rvalue {
+                        Rvalue::Use(Operand::Copy(src))
+                            if src.local == holder && place.projection.is_empty() =>
+                        {
+                            place.local == local || elements_kept(place.local)
+                        }
+                        Rvalue::Ref { place, .. } => place.local != holder,
+                        _ => true,
+                    }
+                })
+                && body.blocks.iter().all(|block| match &block.terminator {
+                    Terminator::Call { callee, args, .. } => {
+                        args.iter().enumerate().all(|(index, arg)| {
+                            !matches!(arg, Operand::Copy(place) if place.local == holder)
+                                || !callees.may_write(body, tcx, callee, index)
+                        })
+                    }
+                    _ => true,
+                })
+        }
+    }
+}
+
+/// Whether every use of `local` itself leaves the elements it holds in place.
+fn uses_keep_elements(
+    body: &Body,
+    tcx: &gossamer_types::TyCtxt,
+    callees: &crate::opt::CalleeParams,
+    local: Local,
+) -> bool {
+    let names = |op: &Operand| matches!(op, Operand::Copy(place) if place.local == local);
+    let mut definitions = 0usize;
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                if crate::opt::stmt_mentions_local(stmt, local) {
+                    return false;
+                }
+                continue;
+            };
+            if place.local == local {
+                if !place.projection.is_empty() {
+                    return false;
+                }
+                if !matches!(rvalue, Rvalue::Use(Operand::Const(_))) {
+                    definitions += 1;
+                }
+            }
+            let kept = match rvalue {
+                Rvalue::CallIntrinsic { name, args } => {
+                    !args.iter().any(names) || keeps_container_elements(name)
+                }
+                Rvalue::Len(_) => true,
+                other => !crate::opt::rvalue_mentions_local(other, local),
+            };
+            if !kept {
+                return false;
+            }
+        }
+        match &block.terminator {
+            Terminator::Call {
+                callee,
+                args,
+                destination,
+                ..
+            } => {
+                if destination.local == local {
+                    if !destination.projection.is_empty() {
+                        return false;
+                    }
+                    definitions += 1;
+                }
+                let kept = |index: usize| match callee {
+                    Operand::Const(ConstValue::Str(name)) if !callees.is_program_fn(name) => {
+                        keeps_container_elements(name)
+                    }
+                    // A by-value argument is the callee's copy to change.
+                    _ => !callees.may_write(body, tcx, callee, index),
+                };
+                if names(callee)
+                    || args
+                        .iter()
+                        .enumerate()
+                        .any(|(index, arg)| names(arg) && !kept(index))
+                {
+                    return false;
+                }
+            }
+            Terminator::Drop { place, .. } if place.local == local => return false,
+            _ => {}
+        }
+    }
+    definitions <= 1
+}
+
+/// Gives a `json::Value` read out of a container a new handle when the frame
+/// may take that element out of the container afterwards.
+///
+/// `let first = rows[0]` reads the handle `rows` holds, and `rows[0] = other`
+/// frees it. Where every use of the container leaves its elements in place,
+/// the read stays a borrow.
+fn own_elements_of_written_containers(
+    body: &mut Body,
+    tcx: &gossamer_types::TyCtxt,
+    callees: &crate::opt::CalleeParams,
+) {
+    use gossamer_types::TyKind;
+    let is_json = |body: &Body, local: Local| {
+        matches!(
+            tcx.kind_of(body.locals[local.0 as usize].ty),
+            TyKind::JsonValue
+        )
+    };
+    // An `Option<json::Value>` such a read returns has the same handle.
+    let carries_json =
+        |body: &Body, local: Local| carries_json(tcx, body.locals[local.0 as usize].ty);
+    let mut keeps: std::collections::HashMap<Local, bool> = std::collections::HashMap::new();
+    let mut sites: Vec<usize> = Vec::new();
+    for (bi, block) in body.blocks.iter().enumerate() {
+        let Terminator::Call {
+            callee: Operand::Const(ConstValue::Str(name)),
+            args,
+            destination,
+            target: Some(_),
+        } = &block.terminator
+        else {
+            continue;
+        };
+        let Some(Operand::Copy(container)) = args.first() else {
+            continue;
+        };
+        if !reads_element_by_position(name)
+            || !container.projection.is_empty()
+            || !destination.projection.is_empty()
+            || !(is_json(body, destination.local) || carries_json(body, destination.local))
+        {
+            continue;
+        }
+        let kept = *keeps
+            .entry(container.local)
+            .or_insert_with(|| container_keeps_its_elements(body, tcx, callees, container.local));
+        if !kept {
+            sites.push(bi);
+        }
+    }
+    for bi in sites {
+        let Terminator::Call {
+            destination,
+            target: Some(next),
+            ..
+        } = &body.blocks[bi].terminator
+        else {
+            continue;
+        };
+        let (element, next) = (destination.local, *next);
+        let read = Local(u32::try_from(body.locals.len()).expect("local overflow"));
+        body.locals.push(LocalDecl {
+            ty: body.locals[element.0 as usize].ty,
+            debug_name: None,
+            mutable: false,
+            region: false,
+        });
+        // The copy runs on the edge out of the read, so another way into the
+        // next block does not run it.
+        let copy = BlockId(u32::try_from(body.blocks.len()).expect("block overflow"));
+        let span = body.blocks[bi].span;
+        let mut block = body.blocks[bi].clone();
+        block.id = copy;
+        let owning = if is_json(body, element) {
+            "gos_rt_json_clone"
+        } else {
+            "gos_rt_json_own_payload"
+        };
+        block.stmts = vec![Statement {
+            kind: StatementKind::Assign {
+                place: Place::local(element),
+                rvalue: Rvalue::CallIntrinsic {
+                    name: owning,
+                    args: vec![Operand::Copy(Place::local(read))],
+                },
+            },
+            span,
+            inlined: None,
+        }];
+        block.terminator = Terminator::Goto { target: next };
+        body.blocks.push(block);
+        if let Terminator::Call {
+            destination,
+            target,
+            ..
+        } = &mut body.blocks[bi].terminator
+        {
+            *destination = Place::local(read);
+            *target = Some(copy);
+        }
+    }
+}
+
+/// One run of [`insert_json_frees`]. Returns the copies that need a new handle,
+/// as `(block, statement)`, having changed nothing: a copy of a value something
+/// else holds into a local that also gets new values, and a copy of a value that
+/// is used elsewhere too. With none, inserts the frees and returns an empty list.
+fn json_frees_pass(body: &mut Body, tcx: &gossamer_types::TyCtxt) -> Vec<(usize, usize)> {
     use gossamer_types::TyKind;
     let n_locals = body.locals.len();
     let arity = body.arity as usize;
@@ -325,7 +1780,7 @@ pub(crate) fn insert_json_frees(
         }
     }
     if !any {
-        return;
+        return Vec::new();
     }
     let is_json_rt = json_runtime_entry;
     // Entries that read a carrier's arm and hand nothing of its payload out.
@@ -424,7 +1879,7 @@ pub(crate) fn insert_json_frees(
             .get(&env.local.0)
             .copied()
             .flatten()
-            .is_some_and(|n| json_borrowing_fns.has_name(n))
+            .is_some()
     };
     // A handle read out of a container is the container's, not the frame's:
     // the container hands back the slot's word and reclaims it at its own
@@ -439,17 +1894,6 @@ pub(crate) fn insert_json_frees(
     // own release - is a borrow of that carrier's handle as well; ownership
     // moves when the carrier is dead after the extraction, or when the
     // lowering consumes it by resetting it to an empty `Err` right after.
-    let extracts_payload = |name: &str| {
-        matches!(
-            name,
-            "gos_rt_result_payload"
-                | "gos_rt_result_unwrap"
-                | "gos_rt_option_unwrap"
-                | "gos_rt_result_expect"
-                | "gos_rt_result_unwrap_carrier"
-                | "gos_rt_option_unwrap_carrier"
-        ) || name.starts_with("gos_rt_result_unwrap_or")
-    };
     let resets = |stmt: Option<&Statement>, carrier: u32| {
         matches!(
             stmt.map(|s| &s.kind),
@@ -483,7 +1927,10 @@ pub(crate) fn insert_json_frees(
                     && extracts_payload(name)
                     && let Some(carrier) = carrier_arg(args)
                     && !resets(block.stmts.get(si + 1), carrier)
-                    && !stmt_is_last_use(body, bi, si, Local(carrier))
+                    && (*name == UNWRAP_OR
+                        || reads_boxed_carrier(name)
+                        || (1..=body.arity).contains(&carrier)
+                        || !stmt_is_last_use(body, bi, si, Local(carrier)))
                 {
                     let handle = place.local.0 as usize;
                     // A `Result<json::Value, E>` whose `E` is a struct is
@@ -519,7 +1966,12 @@ pub(crate) fn insert_json_frees(
                         .get(t.0 as usize)
                         .is_some_and(|next| resets(next.stmts.first(), carrier))
                 });
-                if !consumed && !terminator_is_last_use(body, bi, Local(carrier)) {
+                if name == UNWRAP_OR
+                    || reads_boxed_carrier(name)
+                    || (!consumed
+                        && ((1..=body.arity).contains(&carrier)
+                            || !terminator_is_last_use(body, bi, Local(carrier))))
+                {
                     borrowed[destination.local.0 as usize] = true;
                 }
             }
@@ -580,6 +2032,10 @@ pub(crate) fn insert_json_frees(
         }
         borrowed
     };
+    let lent_inits = lent_inits_of_rebuilt_locals(body, tcx, &borrowed);
+    if !lent_inits.is_empty() {
+        return lent_inits;
+    }
     for (i, is_borrowed) in borrowed.iter().enumerate() {
         if *is_borrowed {
             candidate[i] = false;
@@ -652,7 +2108,8 @@ pub(crate) fn insert_json_frees(
             }
         }
         if let Terminator::Call { callee, args, .. } = &block.terminator {
-            let allowed = matches!(callee, Operand::Const(ConstValue::Str(n)) if is_json_rt(n));
+            let allowed = matches!(callee, Operand::Const(ConstValue::Str(n))
+                if is_json_rt(n) || formats_its_arguments(n));
             if !allowed {
                 for a in args {
                     count_op(a);
@@ -669,13 +2126,60 @@ pub(crate) fn insert_json_frees(
         for &(src, _, _, _) in &move_edges {
             out_moves[src] += 1;
         }
+        // A copy is a move when nothing reads its source again. Any other copy takes a
+        // new handle, and the frame frees both.
+        let mut shared: Vec<(usize, usize)> = Vec::new();
         for &(src, dest, bi, si) in &move_edges {
-            if out_moves[src] == 1 && value_reads[src] == 0 {
+            let local = Local(u32::try_from(src).expect("local overflow"));
+            if stmt_is_last_use(body, bi, si, local) {
                 moved_from[src] = true;
                 move_inits.push((dest, bi, si));
+            } else if candidate[src] || is_carrier[src] {
+                shared.push((bi, si));
             }
         }
+        if !shared.is_empty() {
+            return shared;
+        }
     }
+    // A handle put into the `Some` / `Ok` a function builds, or into the
+    // aggregate it returns, moves there.
+    let handed_at: Vec<Vec<(usize, usize)>> = {
+        let mut handoffs: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_locals];
+        let mut note = |op: &Operand, site: (usize, usize)| {
+            if let Operand::Copy(p) = op
+                && p.projection.is_empty()
+                && (p.local.0 as usize) < n_locals
+                && matches!(
+                    tcx.kind_of(body.locals[p.local.0 as usize].ty),
+                    TyKind::JsonValue
+                )
+            {
+                handoffs[p.local.0 as usize].push(site);
+            }
+        };
+        for (bi, block) in body.blocks.iter().enumerate() {
+            for (si, stmt) in block.stmts.iter().enumerate() {
+                let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                    continue;
+                };
+                match rvalue {
+                    Rvalue::CallIntrinsic { name, args } if *name == "gos_rt_result_new" => {
+                        if let Some(payload) = args.get(1) {
+                            note(payload, (bi, si));
+                        }
+                    }
+                    Rvalue::Aggregate { operands, .. } if place.local.0 == 0 => {
+                        for operand in operands {
+                            note(operand, (bi, si));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        handoffs
+    };
     // A read withdraws the local unless the site allows its class: a handle
     // and a carrier reach different entry points, so each has its own verdict.
     fn check_op(
@@ -699,6 +2203,9 @@ pub(crate) fn insert_json_frees(
             }
         }
     }
+    let reloads = references_of_one_variable(body);
+    // Where a carrier gives its handle away: the last read of its payload.
+    let mut extracted: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_locals];
     // Init sites per local: (block, stmt-or-terminator marker).
     let mut init_sites: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_locals];
     for (bi, block) in body.blocks.iter().enumerate() {
@@ -711,11 +2218,51 @@ pub(crate) fn insert_json_frees(
             match rvalue {
                 Rvalue::CallIntrinsic { name, args } => {
                     let allowed = is_json_rt(name);
-                    let queries = carrier_query(name);
+                    // A new reference, or a release of the error arm alone, leaves the
+                    // variable the handle it had.
+                    let keeps_the_handle = *name == "gos_rt_result_payload_retain"
+                        || *name == "gos_rt_result_payload_release"
+                            && matches!(args.get(1), Some(Operand::Const(ConstValue::Int(0))));
+                    if extracts_payload(name)
+                        && let Some(carrier) = carrier_arg(args)
+                        && handle_read_is_last(body, bi, si, Local(carrier))
+                    {
+                        extracted[carrier as usize].push((bi, si));
+                    }
+                    let queries = carrier_query(name)
+                        || extracts_payload(name)
+                        || keeps_the_handle
+                        || *name == "gos_rt_json_own_payload"
+                        // A box counts the handle in a carrier put into it.
+                        || *name == "gos_rt_result_new"
+                        // A closure's environment adds a reference right after the store.
+                        || *name == "gos_store_i128"
+                            && block.stmts[si + 1..].iter().take(2).any(|next| {
+                                matches!(
+                                    &next.kind,
+                                    StatementKind::Assign {
+                                        rvalue: Rvalue::CallIntrinsic {
+                                            name: "gos_rt_result_payload_retain",
+                                            args: retained,
+                                        },
+                                        ..
+                                    } if retained.first() == args.get(2)
+                                )
+                            });
                     for a in args {
                         let carrier_ok = queries
                             || matches!(a, Operand::Copy(p) if combinator_borrows(name, args, p.local.0));
-                        check_op(a, allowed, carrier_ok, &is_carrier, &mut candidate);
+                        let handed = matches!(a, Operand::Copy(p)
+                            if handed_at
+                                .get(p.local.0 as usize)
+                                .is_some_and(|sites| sites.contains(&(bi, si))));
+                        check_op(
+                            a,
+                            allowed || handed,
+                            carrier_ok,
+                            &is_carrier,
+                            &mut candidate,
+                        );
                     }
                 }
                 Rvalue::Use(op) => {
@@ -729,7 +2276,25 @@ pub(crate) fn insert_json_frees(
                                 && (place.local.0 as usize) < n_locals
                                 && jv[place.local.0 as usize]
                     );
-                    check_op(op, clean_move, clean_move, &is_carrier, &mut candidate);
+                    // An array element store takes a new handle right after the copy.
+                    let copied_into_slot = matches!(
+                        block.stmts.get(si + 1).map(|next| &next.kind),
+                        Some(StatementKind::Assign {
+                            rvalue: Rvalue::CallIntrinsic {
+                                name: "gos_rt_json_field_clone" | "gos_rt_result_payload_retain",
+                                args,
+                            },
+                            ..
+                        }) if !place.projection.is_empty()
+                            && matches!(args.first(), Some(Operand::Copy(slot)) if slot == place)
+                    );
+                    check_op(
+                        op,
+                        clean_move || copied_into_slot,
+                        clean_move || copied_into_slot,
+                        &is_carrier,
+                        &mut candidate,
+                    );
                 }
                 Rvalue::BinaryOp { lhs, rhs, .. } => {
                     check_op(lhs, false, false, &is_carrier, &mut candidate);
@@ -741,23 +2306,49 @@ pub(crate) fn insert_json_frees(
                 Rvalue::Aggregate { operands, .. } => {
                     let fields =
                         aggregate_rc_field_paths(tcx, body.locals[place.local.0 as usize].ty);
-                    // The return value takes its operands as they are: its
+                    // The return value takes its `json::Value`s as they are: its
                     // fields are the caller's from here on.
                     let acquires = place.local.0 != 0;
                     for (index, a) in operands.iter().enumerate() {
                         // The aggregate's field acquisition clones this handle
                         // into its destination slot. Its source remains owned
                         // by the frame and must be released too.
-                        let cloned = acquires
-                            && fields.iter().any(|(path, kind)| {
-                                *kind == FieldRcKind::Json && path.as_slice() == [index as u32]
-                            });
-                        check_op(a, cloned, false, &is_carrier, &mut candidate);
+                        let cloned = fields.iter().any(|(path, kind)| {
+                            (acquires && matches!(kind, FieldRcKind::Json)
+                                || matches!(
+                                    kind,
+                                    FieldRcKind::Carrier {
+                                        ok: JSON_PAYLOAD_KIND,
+                                        ..
+                                    }
+                                ))
+                                && path.as_slice() == [index as u32]
+                        });
+                        let handed = matches!(a, Operand::Copy(p)
+                            if handed_at
+                                .get(p.local.0 as usize)
+                                .is_some_and(|sites| sites.contains(&(bi, si))));
+                        check_op(a, cloned || handed, cloned, &is_carrier, &mut candidate);
                     }
                 }
                 Rvalue::Repeat { value, .. } => {
                     check_op(value, false, false, &is_carrier, &mut candidate);
                 }
+                // `own_values_behind_references` made the variable the one owner of its value,
+                // so what a call leaves in it is still the frame's to free.
+                Rvalue::Ref {
+                    mutable: true,
+                    place: rp,
+                } if rp.projection.is_empty()
+                    && (is_json_ty(tcx, body.locals[rp.local.0 as usize].ty)
+                        || is_carrier[rp.local.0 as usize]) => {}
+                // A container copies the element a slot reference points to.
+                Rvalue::Ref {
+                    mutable: false,
+                    place: rp,
+                } if rp.projection.is_empty()
+                    && is_carrier[rp.local.0 as usize]
+                    && only_copied_into_container(body, place.local) => {}
                 Rvalue::Ref { place: rp, .. } => {
                     if candidate.get(rp.local.0 as usize).copied().unwrap_or(false) {
                         candidate[rp.local.0 as usize] = false;
@@ -776,6 +2367,10 @@ pub(crate) fn insert_json_frees(
                         }
                         Rvalue::CallIntrinsic { .. } => init_sites[i].push((bi, si)),
                         Rvalue::Use(Operand::Const(ConstValue::Int(_))) => {}
+                        // The variable's value, read back after a call given a `&mut` of it.
+                        Rvalue::Use(Operand::Copy(src))
+                            if src.projection.as_slice() == [crate::ir::Projection::Deref]
+                                && reloads.contains(&(place.local, src.local)) => {}
                         // A move carries the source's ownership, so it hands
                         // over a free only when the source had one to give.
                         Rvalue::Use(Operand::Copy(src))
@@ -810,22 +2405,22 @@ pub(crate) fn insert_json_frees(
                     Operand::Const(ConstValue::Str(n)) => Some(n.as_str()),
                     _ => None,
                 };
-                // A by-value argument to a named user function is a borrow:
-                // the callee cannot outlive the call, and a container it
-                // stores the handle in takes a handle of its own. The shape
-                // that would alias is a callee whose answer can carry the
-                // handle back out, so a destination type reaching a
-                // `json::Value` leaves the frame's handle disowned unless
-                // the callee is known to hand out none of its parameters.
-                let user_call_borrows = matches!(callee, Operand::FnRef { .. })
-                    && (json_borrowing_fns.has_callee(callee)
-                        || ((destination.local.0 as usize) < n_locals
-                            && !ty_reaches_json_value(
-                                tcx,
-                                body.locals[destination.local.0 as usize].ty,
-                            )));
-                let allowed = callee_name.is_some_and(is_json_rt) || user_call_borrows;
+                // An argument to a function or a closure is a borrow: the callee takes a
+                // new handle for whatever it keeps or returns
+                // (`own_values_from_parameters`).
+                let user_call_borrows = runs_program_code(callee);
+                let allowed = callee_name
+                    .is_some_and(|n| is_json_rt(n) || formats_its_arguments(n))
+                    || user_call_borrows;
                 let queries = callee_name.is_some_and(carrier_query);
+                let extracts = callee_name.is_some_and(extracts_payload);
+                if extracts
+                    && callee_name != Some(UNWRAP_OR)
+                    && let Some(carrier) = carrier_arg(args)
+                    && handle_unread_from(body, successors_of(&block.terminator), Local(carrier))
+                {
+                    extracted[carrier as usize].push((bi, usize::MAX));
+                }
                 for a in args {
                     if let Operand::Copy(p) = a
                         && (p.local.0 as usize) < n_locals
@@ -833,10 +2428,15 @@ pub(crate) fn insert_json_frees(
                     {
                         let ok = if is_carrier[p.local.0 as usize] {
                             queries
+                                || extracts
+                                || user_call_borrows
+                                || callee_name.is_some_and(formats_its_arguments)
+                                || callee_name.is_some_and(copies_carrier_into_container)
+                                || callee_name.is_some_and(sends_on_a_channel)
                                 || callee_name
                                     .is_some_and(|n| combinator_borrows(n, args, p.local.0))
                         } else {
-                            allowed
+                            allowed || callee_name == Some(UNWRAP_OR)
                         };
                         if !ok {
                             candidate[p.local.0 as usize] = false;
@@ -865,11 +2465,41 @@ pub(crate) fn insert_json_frees(
             _ => {}
         }
     }
+    // Where each `json::Value` local gives its value away: a move, or a value
+    // put into the `Ok` or the aggregate the function returns.
+    let mut given_away = handed_at;
+    for &(src, _, bi, si) in &move_edges {
+        if moved_from[src] {
+            given_away[src].push((bi, si));
+        }
+    }
+    for (sites, extracted) in given_away.iter_mut().zip(extracted) {
+        sites.extend(extracted);
+    }
+    // An empty carrier has nothing to free, so only the other values count.
+    let sets_a_value = |&(bi, si): &(usize, usize)| {
+        !matches!(
+            body.blocks[bi].stmts.get(si).map(|stmt| &stmt.kind),
+            Some(StatementKind::Assign {
+                rvalue: Rvalue::CallIntrinsic { name: "gos_rt_result_new", args },
+                ..
+            }) if args.iter().all(|arg| matches!(arg, Operand::Const(_)))
+        )
+    };
+    // A local that always gives its value away before it is set again or the
+    // function returns has nothing left to free. Any other is freed at those
+    // points, and cleared where it gives the value away.
     let qualified: Vec<usize> = (0..n_locals)
-        .filter(|&i| candidate[i] && !moved_from[i])
+        .filter(|&i| {
+            let values: Vec<_> = init_sites[i].iter().copied().filter(sets_a_value).collect();
+            candidate[i]
+                && !values.is_empty()
+                && (given_away[i].is_empty()
+                    || may_keep_value(body, &values, &init_sites[i], &given_away[i]))
+        })
         .collect();
     if qualified.is_empty() {
-        return;
+        return Vec::new();
     }
     let unit_ty = tcx.unit_interned().unwrap_or(body.locals[0].ty);
     let mut next_local = body.locals.len();
@@ -925,6 +2555,21 @@ pub(crate) fn insert_json_frees(
             }
         }
     }
+    let mut handed_to_calls = Vec::new();
+    for &l in &qualified {
+        let mut sites = given_away[l].clone();
+        sites.dedup();
+        for (bi, si) in sites {
+            let cleared = Place::local(Local(u32::try_from(l).expect("local overflow")));
+            let nothing = Rvalue::Use(Operand::Const(ConstValue::Int(0)));
+            if si == usize::MAX {
+                // The call reads a copy, so that the carrier is empty before the call returns.
+                handed_to_calls.push((bi, cleared, nothing));
+                continue;
+            }
+            pre_gaps[bi].push((si + 1, assign_at(cleared, nothing, body.blocks[bi].span)));
+        }
+    }
     for &(bi, si, carrier, handle) in &taken {
         // A carrier that turned out to hold another holder's handle keeps it.
         if borrowed[handle] {
@@ -958,6 +2603,26 @@ pub(crate) fn insert_json_frees(
             body.blocks[bi].stmts.push(stmt);
         }
     }
+    let mut call_copies = Vec::new();
+    for (bi, carrier, nothing) in handed_to_calls {
+        let copy = Local(u32::try_from(next_local).expect("local overflow"));
+        next_local += 1;
+        call_copies.push((copy, body.locals[carrier.local.0 as usize].ty));
+        let span = body.blocks[bi].span;
+        let source = carrier.clone();
+        let block = &mut body.blocks[bi];
+        block.stmts.push(assign_at(
+            Place::local(copy),
+            Rvalue::Use(Operand::Copy(source.clone())),
+            span,
+        ));
+        block.stmts.push(assign_at(carrier, nothing, span));
+        if let Terminator::Call { args, .. } = &mut block.terminator
+            && let Some(read @ Operand::Copy(_)) = args.first_mut()
+        {
+            *read = Operand::Copy(Place::local(copy));
+        }
+    }
     // The pre-init frees below read the local's previous value; only
     // some locals get the MIR zero-init, so make it explicit for every
     // qualified local (free of null is a no-op).
@@ -985,6 +2650,10 @@ pub(crate) fn insert_json_frees(
             region: false,
         });
     }
+    for (copy, ty) in call_copies {
+        body.locals[copy.0 as usize].ty = ty;
+    }
+    Vec::new()
 }
 
 /// A vector helper that reads or writes through the vector it is handed

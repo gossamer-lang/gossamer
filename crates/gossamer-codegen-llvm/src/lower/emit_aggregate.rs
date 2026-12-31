@@ -276,7 +276,7 @@ impl<'a> Lowerer<'a> {
                     "  {dst} = getelementptr i64, ptr {base}, i64 {slot_idx}"
                 )
                 .unwrap();
-                let bytes = u64::from(op_slots) * 8;
+                let bytes = crate::ty::aggregate_copy_bytes(self.tcx, op_ty);
                 writeln!(
                     self.out,
                     "  call void @llvm.memcpy.p0.p0.i64(ptr {dst}, ptr {src}, i64 {bytes}, i1 false)"

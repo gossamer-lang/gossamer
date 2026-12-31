@@ -225,11 +225,13 @@ impl Builder<'_> {
             self.emit_assign(Place::local(word), Rvalue::Use(Operand::Copy(place)), span);
             return Some((self.field_out_of_storage(word, field_ty, span), field_ty));
         }
-        // Through a `&mut` a string or a heap enum is named by the address of
+        // Through a `&mut` a string, a `json::Value`, or a heap enum is named by the address of
         // the word holding it, as a `&mut` parameter of either names its
         // caller's; a container is shared by its handle, and a scalar copied.
-        let by_word = matches!(self.tcx.kind_of(field_ty), TyKind::String)
-            || self.tcx.is_payload_enum(field_ty);
+        let by_word = matches!(
+            self.tcx.kind_of(field_ty),
+            TyKind::String | TyKind::JsonValue
+        ) || self.tcx.is_payload_enum(field_ty);
         if mutable && by_word {
             let regions = &layout.regions[..field as usize - 1];
             let words: u32 = 1 + regions

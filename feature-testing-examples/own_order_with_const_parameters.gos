@@ -1,0 +1,19 @@
+//! `eq` and `cmp` written for a type with a const parameter.
+
+struct Block<const N: usize> { xs: [i64; N] }
+impl<const N: usize> Block<N> { fn total(&self) -> i64 { let mut t = 0; for i in 0..N { t += self.xs[i] }; t } }
+impl<const N: usize> PartialEq for Block<N> { fn eq(&self, other: Block<N>) -> bool { let mut same = true; for i in 0..N { same = same && self.xs[i] % 10 == other.xs[i] % 10 }; same } }
+impl<const N: usize> Eq for Block<N> {}
+impl<const N: usize> Ord for Block<N> { fn cmp(&self, other: Block<N>) -> i64 { let mut a, mut b = 0, 0; for i in 0..N { a += self.xs[i]; b += other.xs[i] }; b - a } }
+fn main() {
+    let a, b = Block { xs: [1, 2] }, Block { xs: [11, 12] }
+    let c, d = Block { xs: [1, 2, 3] }, Block { xs: [1, 2, 4] }
+    println(f"{a == b} {(a, 1) == (b, 1)} {#[a].contains(b)} {#[c] == #[d]} {(a, 1) < (b, 1)} {(c, 1) < (d, 1)}")
+    let mut xs = #[a, b]
+    xs.sort()
+    println(xs.map(|x| x.total()))
+    let mut m: BTreeMap<(Block<3>, i64), i64> = BTreeMap::new()
+    m[(c, 1)] = 1
+    m[(d, 1)] = 2
+    println(m.values())
+}

@@ -1427,12 +1427,32 @@ impl TypeChecker<'_> {
         receiver_ty: Ty,
         method: &str,
     ) {
+        let args = self.method_const_args(receiver_ty, method);
+        if !args.is_empty() {
+            self.table.insert_const_generic_args(call_id, args);
+        }
+    }
+
+    /// Records the operator method `method` for the operator applied to
+    /// `operand`, with the const arguments it takes, when it takes any.
+    pub(super) fn record_operator_const_args(&mut self, operand: NodeId, ty: Ty, method: &str) {
+        let args = self.method_const_args(ty, method);
+        if !args.is_empty() {
+            self.table
+                .insert_operator_method(operand, method.to_string());
+            self.table.insert_operator_const_args(operand, args);
+        }
+    }
+
+    /// The const arguments a call of `method` on a value of `receiver_ty`
+    /// passes.
+    fn method_const_args(&mut self, receiver_ty: Ty, method: &str) -> Vec<crate::ConstGenericArg> {
         let resolved = self.peel_refs(self.infer.resolve(self.tcx, receiver_ty));
         let Some(TyKind::Adt { def, substs }) = self.tcx.kind(resolved).cloned() else {
-            return;
+            return Vec::new();
         };
         let Some(owner) = self.tcx.def_name(def).map(ToString::to_string) else {
-            return;
+            return Vec::new();
         };
         let Some(params) = self
             .const_generics
@@ -1440,7 +1460,7 @@ impl TypeChecker<'_> {
             .get(&(owner, method.to_string()))
             .cloned()
         else {
-            return;
+            return Vec::new();
         };
         let mut args = Vec::with_capacity(params.len());
         for (position, ty) in params {
@@ -1450,15 +1470,35 @@ impl TypeChecker<'_> {
                 }
                 Some(crate::GenericArg::ConstParam(idx)) => {
                     let Some(name) = self.const_generic_param_name(*idx) else {
-                        return;
+                        return Vec::new();
                     };
+                    self.report_withheld_const(&name);
                     args.push(crate::ConstGenericArg::Param { name, ty });
                 }
-                _ => return,
+                _ => return Vec::new(),
             }
         }
-        if !args.is_empty() {
-            self.table.insert_const_generic_args(call_id, args);
+        args
+    }
+
+    /// Refuses a use of the const parameter `name` in a method that is called
+    /// with values alone and cannot read `name` from them.
+    fn report_withheld_const(&mut self, name: &str) {
+        let Some(body) = self.const_generics.current_body else {
+            return;
+        };
+        let Some(withheld) = self.const_generics.withheld.get_mut(&body) else {
+            return;
+        };
+        if let Some(at) = withheld.consts.iter().position(|held| held == name) {
+            withheld.consts.remove(at);
+            let error = TypeError::ConstParamNotInValue {
+                name: name.to_string(),
+                method: withheld.method.clone(),
+                ty: withheld.ty.clone(),
+            };
+            let span = withheld.span;
+            self.emit(error, span);
         }
     }
 
@@ -1717,6 +1757,18 @@ impl TypeChecker<'_> {
                 // code looking at an unresolved `Var`. Falls back
                 // to a fresh var for any other variant constructor.
                 let payload_tys = self.payload_types_for_variant(path, ty);
+                for payload in payload_tys.iter().flatten() {
+                    if let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(*payload)
+                        && matches!(self.tcx.kind(*inner), Some(TyKind::Var(_)))
+                        && let Some(variant) = path.segments.last()
+                    {
+                        self.deferred_payload_types.push((
+                            *inner,
+                            variant.name.name.clone(),
+                            pattern.span,
+                        ));
+                    }
+                }
                 for (i, elem) in elems.iter().enumerate() {
                     let elem_ty = payload_tys
                         .as_ref()
@@ -1892,14 +1944,29 @@ impl TypeChecker<'_> {
     /// scrutinee. A scalar copies through the borrow and binds by value; a
     /// heap-shaped payload binds as a borrow so the referent stays live.
     pub(super) fn reference_binding_ty(&mut self, inner: Ty, mutability: Mutbl) -> Ty {
+        let inner = self.infer.resolve(self.tcx, inner);
         let scalar = matches!(
             self.tcx.kind(inner),
             Some(TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char)
-        );
+        ) || self.infer.is_open_numeric(self.tcx, inner);
         if scalar {
             inner
         } else {
             self.tcx.intern(TyKind::Ref { inner, mutability })
+        }
+    }
+
+    /// Reports each payload a pattern bound as a `&mut` whose type turned out
+    /// to be a number, which binds as a copy.
+    pub(super) fn check_deferred_payload_types(&mut self) {
+        for (payload, variant, span) in std::mem::take(&mut self.deferred_payload_types) {
+            let resolved = self.infer.resolve(self.tcx, payload);
+            if matches!(
+                self.tcx.kind(resolved),
+                Some(TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char)
+            ) {
+                self.emit(TypeError::PayloadTypeKnownLate { variant }, span);
+            }
         }
     }
 
@@ -2037,19 +2104,7 @@ impl TypeChecker<'_> {
                 Some(match ref_mutability {
                     Some(mutability) => tys
                         .into_iter()
-                        .map(|inner| {
-                            let scalar = matches!(
-                                self.tcx.kind(inner),
-                                Some(
-                                    TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
-                                )
-                            );
-                            if scalar {
-                                inner
-                            } else {
-                                self.tcx.intern(TyKind::Ref { inner, mutability })
-                            }
-                        })
+                        .map(|inner| self.reference_binding_ty(inner, mutability))
                         .collect(),
                     None => tys,
                 })

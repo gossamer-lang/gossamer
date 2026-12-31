@@ -638,6 +638,7 @@ impl<'a> Lowerer<'a> {
                 | "gos_rt_map_set_map_values"
                 | "gos_rt_map_set_set_values"
                 | "gos_rt_map_set_deque_values"
+                | "gos_rt_map_set_json_values"
                 | "gos_rt_map_set_heap_values"
                 | "gos_rt_map_set_weak_values"
                 | "gos_rt_map_set_float_keys"
@@ -685,7 +686,9 @@ impl<'a> Lowerer<'a> {
         // aggregate's slot address.
         if matches!(
             name,
-            "gos_rt_vec_set_elem_meta" | "gos_rt_lazy_iter_set_elem_meta"
+            "gos_rt_vec_set_elem_meta"
+                | "gos_rt_lazy_iter_set_elem_meta"
+                | "gos_rt_chan_set_result_meta"
         ) {
             if !p.projection.is_empty() {
                 return Ok(());
@@ -1229,9 +1232,12 @@ impl<'a> Lowerer<'a> {
                                 Some(TyKind::Float(FloatTy::F32))
                             )
                         });
-                        if !self.map_kv_supported(*key) {
+                        if !self.map_kv_supported(*key)
+                            || self.tcx.is_wide_int(self.unwrap_ref(*value))
+                        {
                             // An aggregate key is stored as its slot bytes,
-                            // which the key's own descriptor renders.
+                            // which the key's descriptor renders, and a
+                            // 128-bit value in a box its descriptor reads.
                             self.map_aggregate_value_kind(*key, *value, method)
                         } else if f32_kv
                             && let (Some(key_tag), Some(value_tag)) =
@@ -1264,48 +1270,8 @@ impl<'a> Lowerer<'a> {
                             }
                         }
                     }
-                    Some(TyKind::Adt { def, substs }) if matches!(def.local, n if n == u32::MAX - 7 || n == u32::MAX - 18) =>
-                    {
-                        let is_btree = def.local == u32::MAX - 18;
-                        let elem = substs.types().first().copied();
-                        let scalar =
-                            elem.and_then(|elem| match self.tcx.kind(self.unwrap_ref(elem)) {
-                                Some(TyKind::Int(IntTy::U64 | IntTy::Usize)) => {
-                                    Some(ConcatKind::SetUint(is_btree))
-                                }
-                                // Every other integer element is held in the
-                                // set's word, widened to its own value.
-                                Some(TyKind::Int(_)) => Some(ConcatKind::SetI64(is_btree)),
-                                Some(TyKind::String) => Some(ConcatKind::SetString(is_btree)),
-                                // A `bool`, `char`, or float element is one
-                                // word the renderer reads through its tag.
-                                Some(TyKind::Bool) => Some(ConcatKind::SetTagged(3, is_btree)),
-                                Some(TyKind::Char) => Some(ConcatKind::SetTagged(4, is_btree)),
-                                Some(TyKind::Float(FloatTy::F32)) => Some(ConcatKind::SetTagged(
-                                    gossamer_abi::TUPLE_TAG_F32,
-                                    is_btree,
-                                )),
-                                Some(TyKind::Float(_)) => Some(ConcatKind::SetTagged(2, is_btree)),
-                                _ => None,
-                            });
-                        match scalar {
-                            Some(kind) => kind,
-                            // An aggregate element is stored as its slot
-                            // bytes, which its descriptor renders; an enum
-                            // element is stored as the node its descriptor
-                            // reads through.
-                            None => elem
-                                .and_then(|elem| {
-                                    self.value_descriptor(elem, method).map(|desc| (elem, desc))
-                                })
-                                .map_or(ConcatKind::Unsupported, |(elem, desc)| {
-                                    if self.tcx.is_rc_managed(self.unwrap_ref(elem)) {
-                                        ConcatKind::SetEkey(desc, is_btree)
-                                    } else {
-                                        ConcatKind::SetDesc(desc, is_btree)
-                                    }
-                                }),
-                        }
+                    Some(TyKind::Adt { def, substs }) if matches!(def.local, n if n == u32::MAX - 7 || n == u32::MAX - 18) => {
+                        self.set_print_kind(def.local, substs.types().first().copied(), method)
                     }
                     // `{:?}` of an `Option<T>` / `Result<T, E>` with scalar /
                     // String payloads: render through the runtime debug helper.
@@ -1394,27 +1360,79 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Whether `local` holds the bit pattern a float was converted into for
-    /// a one-word store, which is what names a float element at a call whose
-    /// operand is that word.
-    fn local_is_float_bits(&self, local: Local) -> bool {
-        self.body.blocks.iter().any(|block| {
-            matches!(
-                &block.terminator,
+    /// The float type whose bit pattern `local` holds, where it was converted
+    /// for a one-word store. That names a float element at a call whose
+    /// operand is the word.
+    fn float_bits_source(&self, local: Local) -> Option<Ty> {
+        self.body
+            .blocks
+            .iter()
+            .find_map(|block| match &block.terminator {
                 Terminator::Call {
                     callee: Operand::Const(ConstValue::Str(name)),
+                    args,
                     destination,
                     ..
                 } if name == "gos_rt_f64_to_bits"
                     && destination.local == local
-                    && destination.projection.is_empty()
-            )
-        })
+                    && destination.projection.is_empty() =>
+                {
+                    match args.first() {
+                        Some(Operand::Copy(place)) => {
+                            Some(self.unwrap_ref(self.place_leaf_ty(place)))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+    }
+
+    /// How a `Set` or `BTreeSet` whose type names its element renders.
+    fn set_print_kind(&self, def_local: u32, elem: Option<Ty>, method: &str) -> ConcatKind {
+        let is_btree = def_local == u32::MAX - 18;
+        let scalar = elem.and_then(|elem| match self.tcx.kind(self.unwrap_ref(elem)) {
+            Some(TyKind::Int(IntTy::U64 | IntTy::Usize)) => Some(ConcatKind::SetUint(is_btree)),
+            // Every other integer element is widened to a word.
+            Some(TyKind::Int(int)) if !int.is_wide() => Some(ConcatKind::SetI64(is_btree)),
+            Some(TyKind::String) => Some(ConcatKind::SetString(is_btree)),
+            // A `bool`, `char`, or float element is one
+            // word the renderer reads through its tag.
+            Some(TyKind::Bool) => Some(ConcatKind::SetTagged(3, is_btree)),
+            Some(TyKind::Char) => Some(ConcatKind::SetTagged(4, is_btree)),
+            Some(TyKind::Float(FloatTy::F32)) => {
+                Some(ConcatKind::SetTagged(gossamer_abi::TUPLE_TAG_F32, is_btree))
+            }
+            Some(TyKind::Float(_)) => Some(ConcatKind::SetTagged(2, is_btree)),
+            _ => None,
+        });
+        match scalar {
+            Some(kind) => kind,
+            // An aggregate element is stored as its slot
+            // bytes, which its descriptor renders; an enum
+            // element is stored as the node its descriptor
+            // reads through.
+            None => elem
+                .and_then(|elem| self.value_descriptor(elem, method).map(|desc| (elem, desc)))
+                .map_or(ConcatKind::Unsupported, |(elem, desc)| {
+                    if self.tcx.is_rc_managed(self.unwrap_ref(elem)) {
+                        ConcatKind::SetEkey(desc, is_btree)
+                    } else {
+                        ConcatKind::SetDesc(desc, is_btree)
+                    }
+                }),
+        }
     }
 
     fn set_handle_print_kind(&self, local: Local, depth: u8, method: &str) -> Option<ConcatKind> {
         if depth > 8 {
             return None;
+        }
+        if let Some(TyKind::Adt { def, substs }) =
+            self.tcx.kind(self.unwrap_ref(self.body.local_ty(local)))
+            && matches!(def.local, n if n == u32::MAX - 7 || n == u32::MAX - 18)
+        {
+            return Some(self.set_print_kind(def.local, substs.types().first().copied(), method));
         }
         let mut saw_set_ctor = false;
         let mut is_btree = false;
@@ -1530,27 +1548,32 @@ impl<'a> Lowerer<'a> {
                             });
                             // A float element reaches the store as its bit
                             // pattern, so the inserted operand is the word the
-                            // conversion produced rather than the float; the
-                            // conversion itself names the element.
-                            let float_bits = args.get(1).is_some_and(|arg| match arg {
-                                Operand::Copy(place) => {
-                                    place.projection.is_empty()
-                                        && self.local_is_float_bits(place.local)
-                                }
-                                _ => false,
-                            });
-                            elem_kind = Some(if float_bits {
-                                ConcatKind::SetTagged(2, is_btree)
-                            } else {
-                                match elem.and_then(|ty| self.tcx.kind(ty)) {
-                                    Some(TyKind::Int(IntTy::U64 | IntTy::Usize)) => {
-                                        ConcatKind::SetUint(is_btree)
+                            // conversion produced rather than the float.
+                            let elem = args
+                                .get(1)
+                                .and_then(|arg| match arg {
+                                    Operand::Copy(place) if place.projection.is_empty() => {
+                                        self.float_bits_source(place.local)
                                     }
-                                    Some(TyKind::Bool) => ConcatKind::SetTagged(3, is_btree),
-                                    Some(TyKind::Char) => ConcatKind::SetTagged(4, is_btree),
-                                    Some(TyKind::Float(_)) => ConcatKind::SetTagged(2, is_btree),
-                                    _ => ConcatKind::SetI64(is_btree),
+                                    _ => None,
+                                })
+                                .or(elem);
+                            elem_kind = Some(match elem.and_then(|ty| self.tcx.kind(ty)) {
+                                Some(TyKind::Int(IntTy::U64 | IntTy::Usize)) => {
+                                    ConcatKind::SetUint(is_btree)
                                 }
+                                Some(TyKind::Bool) => ConcatKind::SetTagged(3, is_btree),
+                                Some(TyKind::Char) => ConcatKind::SetTagged(4, is_btree),
+                                Some(TyKind::Float(FloatTy::F32)) => {
+                                    ConcatKind::SetTagged(gossamer_abi::TUPLE_TAG_F32, is_btree)
+                                }
+                                Some(TyKind::Float(_)) => ConcatKind::SetTagged(2, is_btree),
+                                Some(TyKind::Adt { .. }) => elem
+                                    .and_then(|ty| self.value_descriptor(ty, method))
+                                    .map_or(ConcatKind::Unsupported, |desc| {
+                                        ConcatKind::SetDesc(desc, is_btree)
+                                    }),
+                                _ => ConcatKind::SetI64(is_btree),
                             });
                         }
                         "gos_rt_set_insert" => elem_kind = Some(ConcatKind::SetString(is_btree)),
@@ -1617,15 +1640,12 @@ impl<'a> Lowerer<'a> {
         // A generic instance is rendered by the instantiation monomorphisation
         // made for its own type arguments.
         let substs = match self.tcx.kind(ty) {
-            Some(TyKind::Adt { substs, .. }) if !substs.types().is_empty() => Some(substs.clone()),
-            _ => None,
+            Some(TyKind::Adt { substs, .. }) => substs.clone(),
+            _ => return None,
         };
         [format!("{path}::{method}"), format!("{bare}::{method}")]
             .into_iter()
-            .map(|base| match &substs {
-                Some(substs) => gossamer_mir::method_mangled_name(&base, substs),
-                None => base,
-            })
+            .flat_map(|base| gossamer_mir::method_instance_names(base, &substs))
             .find(|sym| self.param_tys_by_name.contains_key(sym))
     }
 
@@ -1840,11 +1860,22 @@ impl<'a> Lowerer<'a> {
                     Some(TyKind::Int(IntTy::U64 | IntTy::Usize)) => {
                         Some(vec![gossamer_abi::DESC_SET_I64, ordered | 2])
                     }
-                    Some(TyKind::Int(_) | TyKind::Bool | TyKind::Char) => {
+                    Some(TyKind::Int(int)) if !int.is_wide() => {
                         Some(vec![gossamer_abi::DESC_SET_I64, ordered])
                     }
                     Some(TyKind::String) => Some(vec![gossamer_abi::DESC_SET_STR, ordered]),
-                    _ => None,
+                    kind => {
+                        let stored = match kind {
+                            Some(TyKind::Bool | TyKind::Char | TyKind::Float(_)) => {
+                                gossamer_abi::set_storage::WORD
+                            }
+                            _ if self.tcx.is_rc_managed(elem) => gossamer_abi::set_storage::NODE,
+                            _ => gossamer_abi::set_storage::SLOTS,
+                        };
+                        let mut out = vec![gossamer_abi::DESC_SET, stored];
+                        out.extend(self.value_descriptor_into(elem, fns, method)?);
+                        Some(out)
+                    }
                 }
             }
             // A nested `Result` / `Option` is carried as a pointer to its

@@ -284,7 +284,9 @@ impl SitePads {
 }
 
 /// The blocks `terminator` may continue in.
-fn block_successors(terminator: &gossamer_mir::Terminator) -> Vec<gossamer_mir::BlockId> {
+pub(super) fn block_successors(
+    terminator: &gossamer_mir::Terminator,
+) -> Vec<gossamer_mir::BlockId> {
     use gossamer_mir::Terminator;
     match terminator {
         Terminator::Goto { target } | Terminator::Drop { target, .. } => vec![*target],

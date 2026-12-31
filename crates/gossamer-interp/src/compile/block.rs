@@ -26,7 +26,11 @@ impl<'tcx> FnBuilder<'tcx> {
     ) -> RuntimeResult<BlockResult> {
         self.push_scope();
         self.defer_stack.push(Vec::new());
-        let clear_after_stmt = crate::compile::consume::block_last_use_clears(block);
+        let inherited = self
+            .inherited_last_uses
+            .take_if(|(whose, _)| std::ptr::eq(*whose, block))
+            .map_or_else(Vec::new, |(_, names)| names);
+        let clear_after_stmt = crate::compile::consume::block_last_use_clears(block, &inherited);
         let mut diverges = false;
         // The first register of the last statement a cleanup point follows.
         let mut statement_start: Option<Reg> = None;
@@ -41,9 +45,13 @@ impl<'tcx> FnBuilder<'tcx> {
                 Some(CleanupOp::Release) => {}
                 None => statement_start = Some(register_mark.0),
             }
+            self.inherited_last_uses = statement_block(stmt)
+                .zip(clear_after_stmt.get(idx))
+                .map(|(inner, names)| (std::ptr::from_ref(inner), names.clone()));
             if self.compile_stmt(stmt)? {
                 diverges = true;
             }
+            self.inherited_last_uses = None;
             if !diverges && let Some(names) = clear_after_stmt.get(idx) {
                 self.emit_last_use_clears(names);
             }
@@ -234,6 +242,22 @@ impl<'tcx> FnBuilder<'tcx> {
                 });
             }
         }
+    }
+}
+
+/// The block a statement is made of, `{ .. }` or `let x = { .. }`, as a
+/// `cohort { }` is.
+fn statement_block(stmt: &HirStmt) -> Option<&HirBlock> {
+    let (HirStmtKind::Let {
+        init: Some(expr), ..
+    }
+    | HirStmtKind::Expr { expr, .. }) = &stmt.kind
+    else {
+        return None;
+    };
+    match &expr.kind {
+        HirExprKind::Block(block) => Some(block),
+        _ => None,
     }
 }
 

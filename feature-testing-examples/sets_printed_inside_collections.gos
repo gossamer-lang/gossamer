@@ -1,0 +1,24 @@
+// Sets printed inside lists, maps, tuples, and structs.
+struct P { a: i64, s: String }
+enum F { A(i64), B }
+fn t1() { println(f"{ {1: #{true, false}} } { {1: #{'x'}} } { {1: #{1.5, 0.5}} }") }
+fn t2() { println(f"{ #[#{P { a: 1, s: "q" }}] }") }
+fn t3() { println(f"{ #[#{F::A(1), F::B}] }") }
+fn t4() { println(f"{ (1, #{(1, 2), (0, 3)}) }") }
+fn t5() { let mut d: Deque<P> = Deque::new(); d.push_back(P { a: 1, s: "z" }); println(f"{d} {#[d]}") }
+fn t6() { println(f"{ {1: #{#[1, 2], #[0]}} } { Some(#{#[1]}):? }") }
+fn t7() { println(f"{ {1: #{1i128, 5}} } { #[#{Some(1), None}] }") }
+fn t8() { println(f"{ {"a": {"b": #{P { a: 1, s: "q" }}}} }") }
+struct W { s: Set<P>, m: Map<i64, Set<F>> }
+fn t9() { println(f"{W { s: #{P { a: 1, s: "q" }}, m: {1: #{F::B}} }}") }
+fn main() {
+    t1()
+    t2()
+    t3()
+    t4()
+    t5()
+    t6()
+    t7()
+    t8()
+    t9()
+}

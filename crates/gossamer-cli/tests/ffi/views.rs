@@ -74,6 +74,80 @@ fn main() {
 }
 
 #[test]
+fn a_slice_outside_a_view_panics_the_same_on_every_tier() {
+    for (name, lo, hi) in [
+        ("views-slice-end", 3, 9),
+        ("views-slice-start", -1, 2),
+        ("views-slice-order", 5, 4),
+    ] {
+        let main = format!(
+            r"
+fn main() {{
+    let view = unsafe {{ ffi::View::new(samples_buffer(), 8) }}
+    println(view.slice(8, 8).len())
+    let lo, hi = {lo}, {hi}
+    println(view.slice(lo, hi).len())
+}}
+"
+        );
+        let project = Project::new(name, &fixture_program(&format!("{DECLS}{main}")));
+        project.expect_fault_everywhere(
+            101,
+            &[&format!(
+                "ffi::View range {lo}..{hi} is out of bounds for a view of 8"
+            )],
+        );
+    }
+}
+
+#[test]
+fn a_lane_window_loads_from_a_view() {
+    let project = Project::new(
+        "views-lanes",
+        &fixture_program(&format!(
+            "{DECLS}{}",
+            r#"
+fn main() {
+    let view = unsafe { ffi::View::new(samples_buffer(), 8) }
+    let lanes: Simd<f32, 4> = Simd::load(view, 4)
+    println(f"{lanes:?}")
+    let tail: Simd<f32, 2> = Simd::load(view.slice(5, 8), 1)
+    println(f"{tail:?}")
+}
+"#
+        )),
+    );
+    project.expect_everywhere("Simd([4.5, 5.5, 6.5, 7.5])\nSimd([6.5, 7.5])");
+}
+
+#[test]
+fn a_lane_window_outside_a_view_panics_the_same_on_every_tier() {
+    for (name, offset, range) in [
+        ("views-lanes-end", "5", "5..9"),
+        ("views-lanes-start", "-1", "-1..3"),
+        ("views-lanes-past", "9", "9..13"),
+    ] {
+        let main = format!(
+            r"
+fn main() {{
+    let view = unsafe {{ ffi::View::new(samples_buffer(), 8) }}
+    let offset = {offset}
+    let lanes: Simd<f32, 4> = Simd::load(view, offset)
+    println(lanes[0])
+}}
+"
+        );
+        let project = Project::new(name, &fixture_program(&format!("{DECLS}{main}")));
+        project.expect_fault_everywhere(
+            101,
+            &[&format!(
+                "ffi::View range {range} is out of bounds for a view of 8"
+            )],
+        );
+    }
+}
+
+#[test]
 fn atomics_change_a_foreign_integer() {
     let project = Project::new(
         "views-atomics",

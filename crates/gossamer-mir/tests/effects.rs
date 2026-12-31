@@ -425,7 +425,7 @@ fn main() {
 ";
     let (hir, mut bodies, tcx) = front_end(source);
     let effects = collect_program_effects(&hir, &tcx);
-    gossamer_mir::inline_trivial_wrappers(&mut bodies);
+    gossamer_mir::inline_trivial_wrappers(&mut bodies, &tcx);
     gossamer_mir::inline_small_callees(&mut bodies, &tcx);
     gossamer_mir::inline_general(&mut bodies, &tcx);
     let main = bodies.iter_mut().find(|b| b.name == "main").expect("main");

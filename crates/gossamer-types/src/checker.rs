@@ -149,6 +149,7 @@ impl TypeChecker<'_> {
         self.check_deferred_scalar_method_rejections();
         self.record_deferred_method_owners();
         self.check_deferred_binding_callbacks();
+        self.check_deferred_payload_types();
         self.check_deferred_wrapping_operands();
         self.check_deferred_literal_ranges();
         self.check_deferred_integer_operands();
@@ -1067,6 +1068,9 @@ struct TypeChecker<'a> {
     /// the other operand's type, the operator, and its span. Literal defaulting
     /// settles them, so the integer requirement is checked afterwards.
     deferred_wrapping_operands: Vec<(Ty, Ty, &'static str, Span)>,
+    /// Payloads a pattern bound as a `&mut` while their type was still open,
+    /// with the pattern's variant.
+    deferred_payload_types: Vec<(Ty, String, Span)>,
     /// Unsuffixed integer literals, as (type, spelling, span), a negated one
     /// spelled with its sign. Inference settles the type a literal takes
     /// from its use, so its range is checked once inference is done.
@@ -1429,32 +1433,47 @@ impl LiteralConsts {
         self.mask.iter().any(|is_const| *is_const)
     }
 
-    /// Whether `field_ty` is an array whose length names a const position.
+    /// Whether `field_ty` is an array with a length that names a const
+    /// position, at any depth, or a generic type given one.
     fn is_const_array_field(&self, tcx: &TyCtxt, field_ty: Ty) -> bool {
+        let is_const = |idx: &crate::ParamIdx| {
+            let position = idx.0 as usize;
+            self.mask.get(position).copied().unwrap_or(false)
+        };
         let mut ty = field_ty;
-        while let TyKind::Ref { inner, .. } = tcx.kind_of(ty) {
-            ty = *inner;
+        loop {
+            match tcx.kind_of(ty) {
+                TyKind::Ref { inner, .. } => ty = *inner,
+                TyKind::Array { elem, len } => {
+                    if matches!(len, crate::ArrayLen::Param(idx) if is_const(idx)) {
+                        return true;
+                    }
+                    ty = *elem;
+                }
+                TyKind::Adt { substs, .. } => {
+                    return substs.as_slice().iter().any(|argument| {
+                        matches!(argument, crate::GenericArg::ConstParam(idx) if is_const(idx))
+                    });
+                }
+                _ => return false,
+            }
         }
-        matches!(
-            tcx.kind_of(ty),
-            TyKind::Array { len: crate::ArrayLen::Param(idx), .. }
-                if self.mask.get(idx.0 as usize).copied().unwrap_or(false)
-        )
     }
 
     fn infer_from_field(&mut self, checker: &TypeChecker<'_>, field_ty: Ty, value_ty: Ty) {
-        let Some((idx, len)) = checker.infer_array_const_len(field_ty, value_ty) else {
-            return;
-        };
-        match len {
-            crate::ArrayLen::Concrete(value) => {
-                if let Some(slot) = self.values.get_mut(idx) {
-                    slot.get_or_insert(value as i128);
+        let mut found = Vec::new();
+        checker.infer_const_args(field_ty, value_ty, &mut found);
+        for (idx, len) in found {
+            match len {
+                crate::ArrayLen::Concrete(value) => {
+                    if let Some(slot) = self.values.get_mut(idx) {
+                        slot.get_or_insert(value as i128);
+                    }
                 }
-            }
-            crate::ArrayLen::Param(param) => {
-                if let Some(slot) = self.forwarded.get_mut(idx) {
-                    slot.get_or_insert(param);
+                crate::ArrayLen::Param(param) => {
+                    if let Some(slot) = self.forwarded.get_mut(idx) {
+                        slot.get_or_insert(param);
+                    }
                 }
             }
         }
@@ -1477,10 +1496,58 @@ struct ConstGenerics {
     /// const position.
     param_tys: HashMap<gossamer_resolve::DefId, Vec<Option<Ty>>>,
     /// For a method of a generic `impl` block, keyed by owner and method, the
-    /// impl's const parameters in declaration order: each one's position in
-    /// the impl's parameter list, which is the position the self type's
-    /// arguments carry it at, and its declared type.
+    /// impl's const parameters its callers pass, in declaration order: the
+    /// position each takes among the self type's arguments, and its declared
+    /// type.
     impl_method_params: HashMap<(String, String), Vec<(usize, Ty)>>,
+    /// The methods called with values alone that cannot read some const
+    /// parameter of their `impl` block, by the node of their body.
+    withheld: HashMap<NodeId, WithheldConsts>,
+    /// The body being checked.
+    current_body: Option<NodeId>,
+    /// The methods whose use of their `impl` block's const parameters is
+    /// settled once every signature is known.
+    pending_methods: Vec<ConstImplMethod>,
+}
+
+/// A method of an `impl` block with const parameters.
+struct ConstImplMethod {
+    span: Span,
+    /// Whether containers and printing call it with values alone, so no
+    /// caller can pass a const argument.
+    takes_values_alone: bool,
+    /// The operator methods its body may call.
+    operators: HashSet<String>,
+    /// The names its type is reached by.
+    owners: Vec<String>,
+    name: String,
+    /// The name the program declares it by.
+    written: String,
+    /// The node of its body.
+    body: gossamer_ast::NodeId,
+    has_receiver: bool,
+    self_ty: Ty,
+    /// The functions and methods its body calls, by their last segment.
+    calls: HashSet<String>,
+    consts: Vec<ImplConst>,
+}
+
+/// The const parameters a method that is called with values alone cannot read.
+struct WithheldConsts {
+    method: String,
+    ty: String,
+    span: Span,
+    consts: Vec<String>,
+}
+
+/// One const parameter of an `impl` block, as one of its methods sees it.
+struct ImplConst {
+    name: String,
+    /// The position it takes among the arguments of the block's self type.
+    position: usize,
+    ty: Ty,
+    /// Whether the method's body needs its value.
+    needed: bool,
 }
 
 struct GenericScope {
@@ -1582,6 +1649,7 @@ impl<'a> TypeChecker<'a> {
             receiver_owners: HashMap::new(),
             deferred_binding_callbacks: Vec::new(),
             deferred_wrapping_operands: Vec::new(),
+            deferred_payload_types: Vec::new(),
             deferred_literal_ranges: Vec::new(),
             deferred_integer_operands: Vec::new(),
             deferred_arith_operands: Vec::new(),
@@ -3000,35 +3068,6 @@ impl<'a> TypeChecker<'a> {
     /// error rather than a panic.
     fn subst_params_in_ty(&mut self, ty: Ty, substs: &[Ty]) -> Ty {
         self.subst_generics_in_ty(ty, substs, &[])
-    }
-
-    /// Infers a const generic array length from a call argument: a
-    /// parameter typed `[T; N]` (peeling references) matched against an
-    /// argument of concrete length yields `(N's param index, length)`.
-    fn infer_array_const_len(&self, param_ty: Ty, arg_ty: Ty) -> Option<(usize, crate::ArrayLen)> {
-        let mut p = param_ty;
-        while let TyKind::Ref { inner, .. } = self.tcx.kind_of(p) {
-            p = *inner;
-        }
-        let TyKind::Array {
-            len: crate::ArrayLen::Param(idx),
-            ..
-        } = self.tcx.kind_of(p)
-        else {
-            return None;
-        };
-        let idx = idx.0 as usize;
-        // An argument that is a binding rather than a literal reaches here as
-        // the inference variable its `let` bound, so the length is read after
-        // resolving it: the array's own length is what names the parameter.
-        let mut a = self.infer.resolve(self.tcx, arg_ty);
-        while let TyKind::Ref { inner, .. } = self.tcx.kind_of(a) {
-            a = *inner;
-        }
-        let TyKind::Array { len, .. } = self.tcx.kind_of(a) else {
-            return None;
-        };
-        Some((idx, *len))
     }
 
     /// Every const parameter position `param_ty` names that `arg_ty` supplies a

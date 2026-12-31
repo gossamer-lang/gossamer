@@ -100,6 +100,20 @@ pub(super) const fn is_table_kind(kind: i64) -> bool {
     matches!(kind, 5..=7 | 9)
 }
 
+/// Whether a call of `callee` runs a function or a closure of the program,
+/// rather than an entry of the runtime.
+pub(super) fn runs_program_code(callee: &Operand) -> bool {
+    match callee {
+        // A call through a local runs a closure or a function named as a value.
+        Operand::FnRef { .. } | Operand::Copy(_) => true,
+        Operand::Const(ConstValue::Str(s)) => {
+            (!s.starts_with("gos_rt_") && !s.starts_with("__"))
+                || s.starts_with(gossamer_hir::LIFTED_CLOSURE_PREFIX)
+        }
+        Operand::Const(_) => false,
+    }
+}
+
 /// The free for a `Set`, deque, or heap a Gossamer function or closure
 /// answers: always the caller's own, one the callee built or the copy it makes
 /// of one it was lent (see `copy_returned_lent_tables`).
@@ -108,16 +122,7 @@ fn answered_table_free(
     ty: gossamer_types::Ty,
     callee: &Operand,
 ) -> Option<&'static str> {
-    let gossamer_callee = match callee {
-        // A call through a local runs a closure or a function named as a value.
-        Operand::FnRef { .. } | Operand::Copy(_) => true,
-        Operand::Const(ConstValue::Str(s)) => {
-            (!s.starts_with("gos_rt_") && !s.starts_with("__"))
-                || s.starts_with(gossamer_hir::LIFTED_CLOSURE_PREFIX)
-        }
-        Operand::Const(_) => false,
-    };
-    if !gossamer_callee {
+    if !runs_program_code(callee) {
         return None;
     }
     match handle_container(tcx, ty)? {
@@ -272,6 +277,7 @@ pub(super) fn answers_owned_table_carrier(
                 || hands_over_element(name)
                 || name.starts_with("gos_rt_chan_recv")
                 || name.starts_with("gos_rt_chan_try_recv")
+                || name == "gos_rt_join"
         }
         Operand::Const(_) => false,
     }
@@ -383,11 +389,12 @@ pub(super) fn frame_owned_carriers(
     owned_carrier
 }
 
-/// Gives the caller a share of its own of each table a body returns out of a
-/// variable it assigns more than once, and answers those variables.
+/// Adds a reference for the caller to each table a body returns out of a
+/// variable that is assigned more than once, or that only some paths return.
+/// Returns those variables.
 ///
-/// The variable then stays this frame's, so each table it held gives its share
-/// back when the next one replaces it, the last one at the return.
+/// The function then releases the variable's tables on every path: each one when
+/// the next replaces it, and the last at the return.
 fn share_returned_rebound_tables(
     body: &mut Body,
     tcx: &gossamer_types::TyCtxt,
@@ -411,6 +418,30 @@ fn share_returned_rebound_tables(
             definitions[destination.local.0 as usize] += 1;
         }
     }
+    // `if c { return q }` leaves `q` to this function on the other path. A vector
+    // there is freed by `gos_rt_vec_free_unless_returned`.
+    let counts_partial_returns =
+        super::param_reads::table_clone_symbol(tcx, body.locals[0].ty).is_some();
+    let mut returned: Vec<Option<Local>> = Vec::new();
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if let StatementKind::Assign { place, rvalue } = &stmt.kind
+                && *place == Place::local(Local::RETURN)
+            {
+                returned.push(match rvalue {
+                    Rvalue::Use(Operand::Copy(src)) if src.projection.is_empty() => Some(src.local),
+                    _ => None,
+                });
+            }
+        }
+        if let Terminator::Call { destination, .. } = &block.terminator
+            && *destination == Place::local(Local::RETURN)
+        {
+            returned.push(None);
+        }
+    }
+    let returned_on_some_paths =
+        |table: Local| counts_partial_returns && returned.iter().any(|other| *other != Some(table));
     let mut sites: Vec<(usize, usize, Local)> = Vec::new();
     for (bi, block) in body.blocks.iter().enumerate() {
         for (si, stmt) in block.stmts.iter().enumerate() {
@@ -421,8 +452,10 @@ fn share_returned_rebound_tables(
                 && *place == Place::local(Local::RETURN)
                 && src.projection.is_empty()
                 && src.local.0 > body.arity
-                && body.locals[src.local.0 as usize].ty == body.locals[0].ty
-                && definitions[src.local.0 as usize] > 1
+                // The variable a set literal is built in has no set type.
+                && (counts_partial_returns
+                    || body.locals[src.local.0 as usize].ty == body.locals[0].ty)
+                && (definitions[src.local.0 as usize] > 1 || returned_on_some_paths(src.local))
             {
                 sites.push((bi, si, src.local));
             }
@@ -460,17 +493,305 @@ fn share_returned_rebound_tables(
     sites.into_iter().map(|(_, _, table)| table).collect()
 }
 
+/// Whether every value a return finds in the return slot was copied there from a
+/// parameter and counted for the caller: the last write of the slot on each path
+/// that reaches the return.
+fn returns_counted_parameter(
+    body: &Body,
+    predecessors: &[Vec<usize>],
+    return_block: usize,
+) -> bool {
+    let arity = body.arity as usize;
+    let last_write = |block: &BasicBlock| -> Option<bool> {
+        block.stmts.iter().enumerate().rev().find_map(|(at, stmt)| {
+            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                return None;
+            };
+            if *place != Place::local(Local::RETURN) {
+                return None;
+            }
+            let Rvalue::Use(Operand::Copy(src)) = rvalue else {
+                return Some(false);
+            };
+            let parameter =
+                src.projection.is_empty() && (1..=arity).contains(&(src.local.0 as usize));
+            let counted = block.stmts[at + 1..].iter().any(|next| {
+                matches!(&next.kind, StatementKind::Assign {
+                        rvalue: Rvalue::CallIntrinsic { name: "gos_rt_vec_retain", args },
+                        ..
+                    } if matches!(args.as_slice(), [Operand::Copy(shared)]
+                        if shared == src || *shared == Place::local(Local::RETURN)))
+            });
+            Some(parameter && counted)
+        })
+    };
+    let mut seen = vec![false; body.blocks.len()];
+    let mut pending = vec![return_block];
+    seen[return_block] = true;
+    while let Some(bi) = pending.pop() {
+        match last_write(&body.blocks[bi]) {
+            Some(true) => continue,
+            Some(false) => return false,
+            None => {}
+        }
+        if bi == 0 {
+            return false;
+        }
+        for &pred in &predecessors[bi] {
+            if matches!(&body.blocks[pred].terminator, Terminator::Call { destination, .. }
+                if destination.local == Local::RETURN)
+            {
+                return false;
+            }
+            if !std::mem::replace(&mut seen[pred], true) {
+                pending.push(pred);
+            }
+        }
+    }
+    true
+}
+
+/// Releases a frame's reference to a vector at each return that already counted
+/// the returned value for the caller, even when that is the same vector.
+pub(crate) fn free_owners_beside_returned_parameters(body: &mut Body) {
+    let mut predecessors = vec![Vec::new(); body.blocks.len()];
+    for (bi, block) in body.blocks.iter().enumerate() {
+        for succ in successors_of(&block.terminator) {
+            predecessors[succ].push(bi);
+        }
+    }
+    for bi in 0..body.blocks.len() {
+        if !matches!(body.blocks[bi].terminator, Terminator::Return)
+            || !returns_counted_parameter(body, &predecessors, bi)
+        {
+            continue;
+        }
+        for stmt in &mut body.blocks[bi].stmts {
+            if let StatementKind::Assign {
+                rvalue: Rvalue::CallIntrinsic { name, args },
+                ..
+            } = &mut stmt.kind
+                && *name == "gos_rt_vec_free_unless_returned"
+            {
+                *name = "gos_rt_vec_free";
+                args.truncate(1);
+            }
+        }
+    }
+}
+
+/// A variable that takes a table from more than one place, and the variable one
+/// of those tables is copied from.
+pub(crate) struct MergedTable {
+    into: Local,
+    from: Local,
+}
+
+/// Rewrites each table copy into a variable that several paths set, when one of
+/// them reads the table out of an `Option` or a `Result`, or copies a variable
+/// that several paths set: `let m = match found { Some(m) => m, None => other }`.
+///
+/// Which variable releases the table depends on the path, so `m` has a reference
+/// for each table it is given. The copies become clones here, which the release
+/// passes free like any other new table. [`count_merged_tables`] turns each back
+/// into a copy with an added reference.
+fn clone_merged_tables(body: &mut Body, tcx: &gossamer_types::TyCtxt) -> Vec<MergedTable> {
+    let n = body.locals.len();
+    let arity = body.arity as usize;
+    let mut definitions = vec![0u32; n];
+    let mut other_definition = vec![false; n];
+    let mut sources: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut extracted = vec![false; n];
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                continue;
+            };
+            let d = place.local.0 as usize;
+            if !place.projection.is_empty() {
+                continue;
+            }
+            match rvalue {
+                Rvalue::Use(Operand::Const(ConstValue::Int(0))) => continue,
+                Rvalue::Use(Operand::Copy(src)) if src.projection.is_empty() => {
+                    sources[d].push(src.local.0 as usize);
+                }
+                Rvalue::CallIntrinsic {
+                    name: "gos_rt_result_payload",
+                    ..
+                } => {
+                    extracted[d] = true;
+                    other_definition[d] = true;
+                }
+                _ => other_definition[d] = true,
+            }
+            definitions[d] += 1;
+        }
+        if let Terminator::Call {
+            callee,
+            destination,
+            ..
+        } = &block.terminator
+            && destination.projection.is_empty()
+        {
+            let d = destination.local.0 as usize;
+            definitions[d] += 1;
+            if let Operand::Const(ConstValue::Str(name)) = callee {
+                extracted[d] |= moves_table_carrier(name);
+                other_definition[d] |= returns_borrowed_pointer(name);
+            }
+        }
+    }
+    let same_table = |a: usize, b: usize| body.locals[a].ty == body.locals[b].ty;
+    let varies_by_path = |from: usize| {
+        let mut at = from;
+        for _ in 0..8 {
+            if extracted[at] || definitions[at] > 1 {
+                return true;
+            }
+            match sources[at].as_slice() {
+                [only] if definitions[at] == 1 => at = *only,
+                _ => return false,
+            }
+        }
+        false
+    };
+    let merged: Vec<bool> = (0..n)
+        .map(|i| {
+            i > arity
+                && definitions[i] > 1
+                && !other_definition[i]
+                && !body.locals[i].region
+                && super::param_reads::table_clone_symbol(tcx, body.locals[i].ty).is_some()
+                && sources[i]
+                    .iter()
+                    .all(|&from| from != i && same_table(from, i) && !sources[from].contains(&i))
+                && sources[i].iter().any(|&from| varies_by_path(from))
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut bi = 0;
+    while bi < body.blocks.len() {
+        let site = body.blocks[bi].stmts.iter().position(|stmt| {
+            matches!(&stmt.kind, StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Copy(src)),
+            } if place.projection.is_empty()
+                && src.projection.is_empty()
+                && merged[place.local.0 as usize])
+        });
+        if let Some(si) = site
+            && let StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Copy(src)),
+            } = &body.blocks[bi].stmts[si].kind
+            && let Some(clone) =
+                super::param_reads::table_clone_symbol(tcx, body.locals[place.local.0 as usize].ty)
+        {
+            let (into, from) = (place.local, src.local);
+            let next = BlockId(u32::try_from(body.blocks.len()).expect("block index fits in u32"));
+            let block = &mut body.blocks[bi];
+            let rest = block.stmts.split_off(si + 1);
+            block.stmts.pop();
+            let terminator = std::mem::replace(
+                &mut block.terminator,
+                Terminator::Call {
+                    callee: Operand::Const(ConstValue::Str(clone.to_string())),
+                    args: vec![Operand::Copy(Place::local(from))],
+                    destination: Place::local(into),
+                    target: Some(next),
+                },
+            );
+            let after = BasicBlock {
+                id: next,
+                stmts: rest,
+                terminator,
+                span: block.span,
+                terminator_span: block.terminator_span.take(),
+                terminator_inlined: block.terminator_inlined.clone(),
+            };
+            body.blocks.push(after);
+            out.push(MergedTable { into, from });
+        }
+        bi += 1;
+    }
+    out
+}
+
+/// Turns each clone [`clone_merged_tables`] left into a copy of the table and an
+/// added reference.
+pub(crate) fn count_merged_tables(
+    body: &mut Body,
+    tcx: &gossamer_types::TyCtxt,
+    merged: &[MergedTable],
+) {
+    let unit_ty = tcx.unit_interned().unwrap_or(body.locals[0].ty);
+    for table in merged {
+        let ty = body.locals[table.into.0 as usize].ty;
+        let (Some((retain, _)), Some(clone)) = (
+            table_share_helpers(tcx, ty),
+            super::param_reads::table_clone_symbol(tcx, ty),
+        ) else {
+            continue;
+        };
+        let from = Operand::Copy(Place::local(table.from));
+        let sink = Local(u32::try_from(body.locals.len()).expect("local index fits in u32"));
+        let Some((block, target)) = body.blocks.iter_mut().find_map(|block| {
+            let Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(name)),
+                args,
+                destination,
+                target: Some(target),
+            } = &block.terminator
+            else {
+                return None;
+            };
+            let target = *target;
+            (name == clone
+                && *destination == Place::local(table.into)
+                && args.as_slice() == [from.clone()])
+            .then_some((block, target))
+        }) else {
+            continue;
+        };
+        let span = block.span;
+        let assign = |place: Place, rvalue: Rvalue| Statement {
+            kind: StatementKind::Assign { place, rvalue },
+            span,
+            inlined: None,
+        };
+        block.stmts.extend([
+            assign(Place::local(table.into), Rvalue::Use(from.clone())),
+            assign(
+                Place::local(sink),
+                Rvalue::CallIntrinsic {
+                    name: retain,
+                    args: vec![from],
+                },
+            ),
+        ]);
+        block.terminator = Terminator::Goto { target };
+        body.locals.push(LocalDecl {
+            ty: unit_ty,
+            debug_name: None,
+            mutable: false,
+            region: false,
+        });
+    }
+}
+
 pub(crate) fn insert_drops_at_returns(
     body: &mut Body,
     tcx: &gossamer_types::TyCtxt,
     user_fn_names: &std::collections::HashSet<String>,
-) {
+) -> Vec<MergedTable> {
     use gossamer_types::TyKind;
 
     if body.locals.is_empty() {
-        return;
+        return Vec::new();
     }
     share_extracted_tables(body, tcx);
+    let merged_tables = clone_merged_tables(body, tcx);
     let returned_shared = share_returned_rebound_tables(body, tcx);
     // Balanced share for a Vec element pushed into a vec: the container's
     // element teardown (`gos_rt_vec_free`'s VEC element kind) releases one
@@ -1449,6 +1770,20 @@ pub(crate) fn insert_drops_at_returns(
     // it. Clear this frame's owner record so return cleanup cannot free it
     // after the callee already consumed it.
     // An advance reads the state in place and leaves it with this frame.
+    let copies: Vec<(usize, usize)> = body
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| match &stmt.kind {
+            StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Copy(src)),
+            } if place.projection.is_empty() && src.projection.is_empty() => {
+                Some((src.local.0 as usize, place.local.0 as usize))
+            }
+            _ => None,
+        })
+        .collect();
     for block in &body.blocks {
         let Terminator::Call { callee, args, .. } = &block.terminator else {
             continue;
@@ -1472,7 +1807,19 @@ pub(crate) fn insert_drops_at_returns(
                 && idx < owner_ctor.len()
                 && matches!(tcx.kind_of(body.locals[idx].ty), TyKind::Iterator(_))
             {
-                owner_ctor[idx] = None;
+                // `let mut it = it` is the same iterator, so passing it to a call uses up
+                // both variables.
+                let mut named = vec![idx];
+                let mut seen = 0;
+                while let Some(&local) = named.get(seen) {
+                    seen += 1;
+                    owner_ctor[local] = None;
+                    for &(from, to) in &copies {
+                        if to == local && !named.contains(&from) {
+                            named.push(from);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2221,7 +2568,7 @@ pub(crate) fn insert_drops_at_returns(
     }
 
     if drop_targets.is_empty() && reuse.is_empty() && conditional_vectors.is_empty() {
-        return;
+        return merged_tables;
     }
 
     // Per-target must-init dataflow. For each drop target `L`,
@@ -2648,4 +2995,5 @@ pub(crate) fn insert_drops_at_returns(
             });
         }
     }
+    merged_tables
 }

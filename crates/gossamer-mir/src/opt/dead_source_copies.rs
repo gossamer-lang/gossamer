@@ -288,6 +288,13 @@ fn source_releases_on_every_path(
         return None;
     }
     let ends: Vec<usize> = releases.iter().map(|found| found[0].0).collect();
+    // One release past another frees a value stored in between, not the one the
+    // copy read.
+    let past_a_release: Vec<usize> = ends.iter().flat_map(|&b| succs[b].clone()).collect();
+    let reached = reachable_avoiding(succs, &past_a_release, &[start_block]);
+    if ends.iter().any(|&b| reached[b]) {
+        return None;
+    }
     let compensate = if ends.contains(&start_block) {
         Vec::new()
     } else {

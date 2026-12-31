@@ -229,6 +229,12 @@ pub(crate) struct Builder<'a> {
     /// The landing pads of a body that registers deferred expressions,
     /// `None` for every other body.
     pub(crate) unwind: Option<unwind::UnwindState>,
+    /// Types with a hand-written `cmp` or `eq` that a comparison in this body
+    /// reaches through a descriptor.
+    pub(crate) declared_orders: std::cell::RefCell<Vec<Ty>>,
+    /// The enums whose key layout is being described, innermost last, so a
+    /// payload reaching one of them refers back to it.
+    pub(crate) key_enclosing: std::cell::RefCell<Vec<Ty>>,
     /// `(frame, expression)` positions in `defer_stack` running on the exit
     /// edge being lowered: they are no longer pending there.
     pub(crate) running_defers: Vec<(usize, usize)>,

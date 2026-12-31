@@ -133,7 +133,7 @@ fn for_each_value_operand(body: &Body, f: &mut impl FnMut(&Operand)) {
     }
 }
 
-fn rvalue_operands(rvalue: &Rvalue, f: &mut impl FnMut(&Operand)) {
+pub(crate) fn rvalue_operands(rvalue: &Rvalue, f: &mut impl FnMut(&Operand)) {
     match rvalue {
         Rvalue::Use(op)
         | Rvalue::UnaryOp { operand: op, .. }
@@ -305,7 +305,9 @@ fn keep_read_only_struct_carriers_boxed(
                     Rvalue::CallIntrinsic { name, args }
                         if matches!(*name, "gos_rt_result_new" | "gos_rt_result_new_owned") =>
                     {
-                        matches!(args.first(), Some(Operand::Const(_)))
+                        args.first().is_some_and(|disc| {
+                            matches!(constant_operand(body, disc), Operand::Const(_))
+                        })
                     }
                     Rvalue::Use(Operand::Const(_)) => true,
                     Rvalue::Use(Operand::Copy(source)) => {
@@ -428,6 +430,50 @@ fn needs_boxed_storage(body: &Body, local: Local) -> bool {
         }
     }
     false
+}
+
+/// `op`, or its integer constant when it is a local whose one definition is
+/// that constant, as a discriminant often reaches here.
+pub(super) fn constant_operand(body: &Body, op: &Operand) -> Operand {
+    let Operand::Copy(place) = op else {
+        return op.clone();
+    };
+    if !place.projection.is_empty() {
+        return op.clone();
+    }
+    let mut value = None;
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                StatementKind::Assign {
+                    place: dest,
+                    rvalue,
+                } if dest.local == place.local => {
+                    match (value, dest.projection.is_empty(), rvalue) {
+                        (None, true, Rvalue::Use(Operand::Const(ConstValue::Int(v)))) => {
+                            value = Some(*v);
+                        }
+                        _ => return op.clone(),
+                    }
+                }
+                StatementKind::Nop
+                | StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Assign { .. } => {}
+                _ => {
+                    if crate::opt::stmt_mentions_local(stmt, place.local) {
+                        return op.clone();
+                    }
+                }
+            }
+        }
+        if let Terminator::Call { destination, .. } = &block.terminator
+            && destination.local == place.local
+        {
+            return op.clone();
+        }
+    }
+    value.map_or_else(|| op.clone(), |v| Operand::Const(ConstValue::Int(v)))
 }
 
 fn push_local(body: &mut Body, ty: Ty) -> Local {
@@ -573,50 +619,6 @@ impl Rewriter<'_, '_> {
 
     /// The payload types of the carrier `f` stands for: `Ok` / `Some`, then
     /// `Err` for a `Result`.
-    /// `op`, or the integer constant it names when it is a local whose one
-    /// definition is that constant, as a discriminant often reaches here.
-    fn constant_operand(&self, op: &Operand) -> Operand {
-        let Operand::Copy(place) = op else {
-            return op.clone();
-        };
-        if !place.projection.is_empty() {
-            return op.clone();
-        }
-        let mut value = None;
-        for block in &self.body.blocks {
-            for stmt in &block.stmts {
-                match &stmt.kind {
-                    StatementKind::Assign {
-                        place: dest,
-                        rvalue,
-                    } if dest.local == place.local => {
-                        match (value, dest.projection.is_empty(), rvalue) {
-                            (None, true, Rvalue::Use(Operand::Const(ConstValue::Int(v)))) => {
-                                value = Some(*v);
-                            }
-                            _ => return op.clone(),
-                        }
-                    }
-                    StatementKind::Nop
-                    | StatementKind::StorageLive(_)
-                    | StatementKind::StorageDead(_)
-                    | StatementKind::Assign { .. } => {}
-                    _ => {
-                        if crate::opt::stmt_mentions_local(stmt, place.local) {
-                            return op.clone();
-                        }
-                    }
-                }
-            }
-            if let Terminator::Call { destination, .. } = &block.terminator
-                && destination.local == place.local
-            {
-                return op.clone();
-            }
-        }
-        value.map_or_else(|| op.clone(), |v| Operand::Const(ConstValue::Int(v)))
-    }
-
     fn arms(&self, f: Flat) -> Vec<Ty> {
         match self.tcx.kind_of(f.tuple) {
             TyKind::Tuple(elems) => elems[1..].to_vec(),
@@ -897,7 +899,7 @@ impl Rewriter<'_, '_> {
                 if matches!(name, "gos_rt_result_new" | "gos_rt_result_new_owned")
                     && args.len() == 2 =>
             {
-                let disc = self.constant_operand(&args[0]);
+                let disc = constant_operand(self.body, &args[0]);
                 let payload = args[1].clone();
                 let arms = self.arms(f).len();
                 // `None` carries nothing, so it fills no arm.
@@ -1125,6 +1127,20 @@ impl Rewriter<'_, '_> {
         rvalue
     }
 
+    /// Whether `callee` is an `unwrap` of a flattened carrier into a
+    /// destination of the first arm's type.
+    fn unwraps_flat(&self, callee: &Operand, args: &[Operand], destination: &Place) -> bool {
+        let named = matches!(callee, Operand::Const(ConstValue::Str(name))
+            if matches!(name.as_str(), "gos_rt_option_unwrap" | "gos_rt_result_unwrap"));
+        named
+            && args
+                .first()
+                .and_then(|a| self.flat_operand(a))
+                .and_then(|(_, f)| self.arms(f).first().copied())
+                .zip(self.place_ty(destination))
+                .is_some_and(|(ok, dest)| self.tcx.peel_nominal(dest) == self.tcx.peel_nominal(ok))
+    }
+
     fn rewrite_terminator(&mut self, terminator: Terminator, span: gossamer_lex::Span) {
         let Terminator::Call {
             callee,
@@ -1167,6 +1183,47 @@ impl Rewriter<'_, '_> {
                 span,
             );
             self.terminate(Terminator::Goto { target });
+            return;
+        }
+        if self.unwraps_flat(&callee, &args, &destination)
+            && let Some((local, _)) = args.first().and_then(|a| self.flat_operand(a))
+            && let Some(target) = target
+        {
+            // The value is read in place. Only the arm that panics passes the
+            // helper a carrier, to build the message from.
+            let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+            let disc = self.local(i64_ty);
+            self.assign(
+                Place::local(disc),
+                Rvalue::Use(Operand::Copy(field(local, 0))),
+                span,
+            );
+            let holds = self.new_block(span);
+            let panics = self.new_block(span);
+            self.terminate(Terminator::SwitchInt {
+                discriminant: Operand::Copy(Place::local(disc)),
+                arms: vec![(0, holds)],
+                default: panics,
+            });
+            self.cur = holds;
+            self.assign(
+                destination.clone(),
+                Rvalue::Use(Operand::Copy(field(local, 1))),
+                span,
+            );
+            self.terminate(Terminator::Goto { target });
+            self.cur = panics;
+            for arg in &mut args {
+                if let Some((local, f)) = self.flat_operand(arg) {
+                    *arg = Operand::Copy(Place::local(self.boxed(local, f, span)));
+                }
+            }
+            self.terminate(Terminator::Call {
+                callee,
+                args,
+                destination,
+                target: None,
+            });
             return;
         }
         let callee_flat = self.abi.callee_is_flat(&callee);

@@ -620,10 +620,10 @@ impl<'a> Lowerer<'a> {
         // non-capturing one, and a bare fn all route the same way.
         let spawn_wide_cabi = symbol == crate::emit::CABI_SPAWN_SHIM
             && crate::emit::target_is_windows()
-            && args
-                .get(crate::emit::CABI_SPAWN_RET_WORDS_ARG)
-                .and_then(|w| crate::emit::operand_const_int(self.body, w))
-                == Some(crate::emit::SPAWN_RET_TWO_WORDS);
+            && crate::emit::spawn_returns_two_words(
+                args.get(crate::emit::CABI_SPAWN_RET_WORDS_ARG)
+                    .and_then(|w| crate::emit::operand_const_int(self.body, w)),
+            );
         let mut arg_text = String::new();
         let mut arg_values: Vec<Option<String>> = vec![None; args.len()];
         let mut arg_tys_for_decl: Vec<String> = Vec::new();
@@ -1111,17 +1111,18 @@ impl<'a> Lowerer<'a> {
                         )
                         .unwrap();
                     }
-                } else if let Some(slots) = slot_count(self.tcx, dest_ty_mir) {
+                } else if slot_count(self.tcx, dest_ty_mir).is_some() {
                     // Inline aggregate (struct / tuple / array with a
                     // known field layout): the callee handed us a heap
                     // pointer to fresh storage. Copy the known slots
                     // into our destination's inline alloca so
                     // subsequent field reads use the same flat-slot
                     // shape that locally built aggregates use.
-                    let bytes = u64::from(slots.max(1)) * 8;
+                    let bytes = aggregate_storage_bytes(self.tcx, dest_ty_mir).unwrap_or(8);
+                    let copied = crate::ty::aggregate_copy_bytes(self.tcx, dest_ty_mir);
                     writeln!(
                         self.out,
-                        "  call void @llvm.memcpy.p0.p0.i64(ptr {slot}, ptr {tmp}, i64 {bytes}, i1 false)"
+                        "  call void @llvm.memcpy.p0.p0.i64(ptr {slot}, ptr {tmp}, i64 {copied}, i1 false)"
                     )
                     .unwrap();
                     // A user function returning an inline aggregate heap-copies

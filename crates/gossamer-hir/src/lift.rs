@@ -389,6 +389,7 @@ fn is_synthetic_global<H: std::hash::BuildHasher>(
             .any(|prefix| name.starts_with(prefix))
         || name.starts_with(LIFTED_CLOSURE_PREFIX)
         || name.starts_with(gossamer_ast::USER_COMPARATOR_PREFIX)
+        || name.starts_with(gossamer_ast::USER_EQUALITY_PREFIX)
         || name.starts_with(gossamer_ast::STRUCTURAL_COMPARATOR_PREFIX)
 }
 

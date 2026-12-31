@@ -20,6 +20,8 @@ use std::borrow::Cow;
 use super::json_ref::{JsonRef, Num};
 use super::*;
 
+pub mod edit;
+
 /// The serde_json tree of a document the language's parser read.
 fn serde_from_core(value: gossamer_core::json::Value) -> serde_json::Value {
     use gossamer_core::json::Value as Core;
@@ -96,7 +98,30 @@ enum JsonTree {
 pub(crate) enum JsonNode {
     Array(Vec<GosJson>),
     /// Members in key order, one per key.
-    Object(Vec<(String, GosJson)>),
+    Object(Vec<(JsonKey, GosJson)>),
+}
+
+/// The name of a built object's member.
+pub(crate) enum JsonKey {
+    Owned(String),
+    /// The key string of a parsed document, read where it lies.
+    Parsed(GosJson),
+}
+
+impl JsonKey {
+    fn text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Owned(name) => Cow::Borrowed(name.as_str()),
+            Self::Parsed(key) => key.json_ref().string().unwrap_or_default(),
+        }
+    }
+
+    fn share(&self) -> Self {
+        match self {
+            Self::Owned(name) => Self::Owned(name.clone()),
+            Self::Parsed(key) => Self::Parsed(key.share()),
+        }
+    }
 }
 
 impl JsonNode {
@@ -105,11 +130,11 @@ impl JsonNode {
     fn object(mut pairs: Vec<(String, GosJson)>) -> Self {
         // A stable sort keeps equal keys in the order they were given.
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut members: Vec<(String, GosJson)> = Vec::with_capacity(pairs.len());
-        for pair in pairs {
+        let mut members: Vec<(JsonKey, GosJson)> = Vec::with_capacity(pairs.len());
+        for (name, value) in pairs {
             match members.last_mut() {
-                Some(last) if last.0 == pair.0 => *last = pair,
-                _ => members.push(pair),
+                Some(last) if last.0.text() == name => last.1 = value,
+                _ => members.push((JsonKey::Owned(name), value)),
             }
         }
         Self::Object(members)
@@ -121,7 +146,7 @@ impl JsonNode {
             return None;
         };
         members
-            .binary_search_by(|(name, _)| name.as_str().cmp(key))
+            .binary_search_by(|(name, _)| name.text().as_ref().cmp(key))
             .ok()
             .map(|at| &members[at].1)
     }
@@ -141,6 +166,19 @@ impl JsonNode {
         }
     }
 
+    /// A second node with the same children, each read where it lies.
+    fn share(&self) -> Self {
+        match self {
+            Self::Array(items) => Self::Array(items.iter().map(GosJson::share).collect()),
+            Self::Object(members) => Self::Object(
+                members
+                    .iter()
+                    .map(|(name, value)| (name.share(), value.share()))
+                    .collect(),
+            ),
+        }
+    }
+
     /// The node as a tree of its own.
     fn to_value(&self) -> serde_json::Value {
         match self {
@@ -153,7 +191,7 @@ impl JsonNode {
             Self::Object(members) => serde_json::Value::Object(
                 members
                     .iter()
-                    .map(|(name, value)| (name.clone(), value.json_ref().to_value()))
+                    .map(|(name, value)| (name.text().into_owned(), value.json_ref().to_value()))
                     .collect(),
             ),
         }
@@ -179,6 +217,13 @@ pub struct GosJson {
     view: SyncRawPtr<serde_json::Value>,
     /// The node of a `JsonTree::Tape` this handle reads.
     node: u32,
+    /// How many variables, fields, and elements hold this handle.
+    owners: std::sync::atomic::AtomicU32,
+}
+
+/// The owner count of a handle one place holds.
+const fn one_owner() -> std::sync::atomic::AtomicU32 {
+    std::sync::atomic::AtomicU32::new(1)
 }
 
 impl GosJson {
@@ -189,6 +234,7 @@ impl GosJson {
             tree: std::sync::Arc::new(JsonTree::Value(value)),
             view: SyncRawPtr::NULL,
             node: 0,
+            owners: one_owner(),
         })
     }
 
@@ -208,6 +254,7 @@ impl GosJson {
             tree: std::sync::Arc::new(tree),
             view: SyncRawPtr::NULL,
             node: 0,
+            owners: one_owner(),
         })
     }
 
@@ -222,6 +269,7 @@ impl GosJson {
             tree: std::sync::Arc::clone(&self.tree),
             view,
             node,
+            owners: one_owner(),
         })
     }
 
@@ -234,6 +282,7 @@ impl GosJson {
             })),
             view: SyncRawPtr::NULL,
             node: 0,
+            owners: one_owner(),
         })
     }
 
@@ -243,6 +292,7 @@ impl GosJson {
             tree: std::sync::Arc::clone(&self.tree),
             view: SyncRawPtr::new(self.view.as_const_ptr().cast_mut()),
             node: self.node,
+            owners: one_owner(),
         }
     }
 
@@ -252,6 +302,7 @@ impl GosJson {
             tree: std::sync::Arc::new(JsonTree::Value(serde_json::Value::Null)),
             view: SyncRawPtr::NULL,
             node: 0,
+            owners: one_owner(),
         }
     }
 
@@ -284,9 +335,7 @@ impl GosJson {
     }
 }
 
-/// A JSON handle's operations for the walks over every container kind. A
-/// handle carries no count, so a copy is a handle of its own onto the same
-/// document.
+/// A JSON handle's operations for the walks over every container kind.
 pub(crate) const JSON_OPS: crate::c_abi::kind_ops::KindOps = crate::c_abi::kind_ops::KindOps {
     // SAFETY: the walks pass a live JSON handle (`KindOps`).
     clone: |handle| unsafe { json_clone_handle(handle.cast()).cast() },
@@ -462,9 +511,50 @@ pub unsafe extern "C" fn gos_rt_json_free(j: *mut GosJson) {
     if j.is_null() || crate::c_abi::rc::in_region_arena(j.cast()) {
         return;
     }
-    // SAFETY: `j` is non-null (checked above), a handle a constructor boxed, which this call
-    // consumes (C-ABI contract).
+    // SAFETY: `j` is non-null (checked above), a live handle the caller has counted.
+    if unsafe { &(*j).owners }.fetch_sub(1, std::sync::atomic::Ordering::Release) != 1 {
+        return;
+    }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    // SAFETY: this was the last reference to `j`, a handle a constructor boxed.
     drop(unsafe { Box::from_raw(j) });
+}
+
+/// Adds a reference to the handle `j`. [`gos_rt_json_free`] releases it.
+/// Null-safe.
+///
+/// # Safety
+/// `j` is null or a live JSON handle.
+pub(crate) unsafe fn json_retain(j: *const GosJson) {
+    // A handle in region storage is dropped by its region's pop.
+    if !j.is_null() && !crate::c_abi::rc::in_region_arena(j.cast_mut().cast()) {
+        // SAFETY: `j` is non-null (checked above) and live (the caller's contract).
+        unsafe { &(*j).owners }.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether another place uses the live handle `j`.
+///
+/// # Safety
+/// `j` is a live JSON handle outside a region.
+unsafe fn json_has_other_owners(j: *const GosJson) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe { &(*j).owners }.load(std::sync::atomic::Ordering::Acquire) > 1
+}
+
+/// `carrier`, with the `json::Value` its `Some` / `Ok` arm holds replaced by a
+/// new handle onto the same value, for an element read out of a container as an
+/// `Option`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_json_own_payload(carrier: i128) -> i128 {
+    if crate::c_abi::result::result_disc_of(carrier) != 0 {
+        return carrier;
+    }
+    let payload = crate::c_abi::result::result_payload_of(carrier) as *const GosJson;
+    // SAFETY: the `Some` / `Ok` payload of a carrier of `json::Value` is a live handle or null
+    // (C-ABI contract).
+    let own = unsafe { gos_rt_json_clone(payload) };
+    gos_rt_result_new(0, own as i64)
 }
 
 /// Takes the handle a builder box holds, consuming the box: the child of a
@@ -480,6 +570,15 @@ unsafe fn take_json_handle(p: *mut GosJson) -> GosJson {
         // Its region drops the handle at pop; the value is shared, not moved.
         // SAFETY: `p` is a live handle in region storage.
         return unsafe { &*p }.share();
+    }
+    // SAFETY: `p` is non-null and outside a region (checked above).
+    if unsafe { json_has_other_owners(p) } {
+        // SAFETY: `p` is live, and the caller passes the reference released here.
+        return unsafe {
+            let value = (*p).share();
+            gos_rt_json_free(p);
+            value
+        };
     }
     // SAFETY: `p` is non-null (checked above), a builder box this `unsafe fn`'s caller hands
     // over.
@@ -593,23 +692,25 @@ pub unsafe extern "C" fn gos_rt_json_value_object_owned_keyed(
     })
 }
 
-/// A second handle onto the same document, for a storage that duplicates a
-/// slot holding one.
+/// The handle `p` with one more owner, or a new handle onto the same value
+/// while an `arena` region is open or when `p` was made in one: a region frees
+/// its handles at its end, so none can be shared.
 ///
-/// A handle carries no count of its own - it is a box over a shared tree - so
-/// a copied slot takes a box of its own and the tree's `Arc` gains a holder.
+/// # Safety
+/// `p` is null or a live JSON handle.
 pub(crate) unsafe fn json_clone_handle(p: *const GosJson) -> *mut GosJson {
     if p.is_null() {
         return std::ptr::null_mut();
     }
-    // SAFETY: `p` is non-null (checked above), and this `unsafe fn`'s caller passes a live JSON
-    // value.
-    let src = unsafe { &*p };
-    json_box(GosJson {
-        tree: std::sync::Arc::clone(&src.tree),
-        view: SyncRawPtr::new(src.view.as_const_ptr().cast_mut()),
-        node: src.node,
-    })
+    if crate::c_abi::rc::region_depth() == 0
+        && !crate::c_abi::rc::in_region_arena(p.cast_mut().cast())
+    {
+        // SAFETY: `p` is a live handle (the caller's contract).
+        unsafe { json_retain(p) };
+        return p.cast_mut();
+    }
+    // SAFETY: `p` is non-null (checked above) and live (the caller's contract).
+    json_box(unsafe { &*p }.share())
 }
 
 /// Returns an independently owned handle onto the same JSON document.
@@ -717,9 +818,41 @@ impl RuntimeJsonWriter {
 /// three HTML-significant ASCII bytes, or the lead byte of U+2028 / U+2029.
 #[inline]
 fn first_escape_candidate(bytes: &[u8]) -> Option<usize> {
-    bytes
-        .iter()
-        .position(|&b| matches!(b, b'<' | b'>' | b'&' | 0xe2))
+    /// The bytes an HTML-safe rendering may have to replace, or that start a
+    /// character it may.
+    const CANDIDATE: [bool; 256] = {
+        let mut table = [false; 256];
+        table[b'<' as usize] = true;
+        table[b'>' as usize] = true;
+        table[b'&' as usize] = true;
+        table[0xe2] = true;
+        table
+    };
+    bytes.iter().position(|&b| CANDIDATE[usize::from(b)])
+}
+
+/// Appends the decimal digits of `n`.
+fn push_u64(out: &mut Vec<u8>, mut n: u64) {
+    // `u64::MAX` has 20 digits.
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[at..]);
+}
+
+/// Appends `n` in decimal.
+fn push_i64(out: &mut Vec<u8>, n: i64) {
+    if n < 0 {
+        out.push(b'-');
+    }
+    push_u64(out, n.unsigned_abs());
 }
 
 impl std::io::Write for RuntimeJsonWriter {
@@ -990,7 +1123,10 @@ fn render_handle_compact(json: &GosJson, out: &mut Vec<u8>) {
                 if at > 0 {
                     out.push(b',');
                 }
-                render_string_compact(name, out);
+                match name {
+                    JsonKey::Owned(name) => render_string_compact(name, out),
+                    JsonKey::Parsed(key) => render_handle_compact(key, out),
+                }
                 out.push(b':');
                 render_handle_compact(value, out);
             }
@@ -1062,7 +1198,6 @@ fn render_ref_bytes(value: JsonRef<'_>, pretty: bool) -> Vec<u8> {
 /// know.
 fn render_tape_compact(doc: &super::json_ref::ParsedTape, index: u32, out: &mut Vec<u8>) -> bool {
     use gossamer_core::json::TapeKind;
-    use std::io::Write as _;
     let quoted = |index: u32, out: &mut Vec<u8>| {
         let span = doc.span(index).as_bytes();
         out.push(b'"');
@@ -1073,12 +1208,8 @@ fn render_tape_compact(doc: &super::json_ref::ParsedTape, index: u32, out: &mut 
         TapeKind::Null => out.extend_from_slice(b"null"),
         TapeKind::False => out.extend_from_slice(b"false"),
         TapeKind::True => out.extend_from_slice(b"true"),
-        TapeKind::Int => {
-            let _ = write!(out, "{}", doc.tape().word(index).cast_signed());
-        }
-        TapeKind::Uint => {
-            let _ = write!(out, "{}", doc.tape().word(index));
-        }
+        TapeKind::Int => push_i64(out, doc.tape().word(index).cast_signed()),
+        TapeKind::Uint => push_u64(out, doc.tape().word(index)),
         TapeKind::Str => quoted(index, out),
         TapeKind::StrEscaped => render_string_compact(&doc.string(index), out),
         TapeKind::Float => {
@@ -1823,7 +1954,7 @@ pub unsafe extern "C" fn gos_rt_json_keys_opt(j: *const GosJson) -> i128 {
             Some(JsonNode::Object(members)) => Some(
                 members
                     .iter()
-                    .map(|(name, _)| Cow::Borrowed(name.as_str()))
+                    .map(|(name, _)| name.text())
                     .collect::<Vec<_>>(),
             ),
             Some(JsonNode::Array(_)) => None,
@@ -2199,46 +2330,6 @@ pub unsafe extern "C" fn gos_rt_json_value_object_keyed(
     })
 }
 
-/// `json::set(obj, key, val) -> json::Value`. Returns a new JSON
-/// object with `key` updated to `val`. Appends when the key is new.
-/// If `obj` is not an object, returns `obj` unchanged.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_json_set(
-    obj: *const GosJson,
-    key: *const c_char,
-    val: *const GosJson,
-) -> *mut GosJson {
-    ffi_entry!({
-        // SAFETY: `obj` is this shim's argument, live for the call (C-ABI contract) or null,
-        // which `json_handle` accepts.
-        let Some(parent) = (unsafe { json_handle(obj) }) else {
-            return GosJson::null_ptr();
-        };
-        let v = parent.json_ref();
-        if v.keys().is_none() {
-            return parent.child(v);
-        }
-        let serde_json::Value::Object(mut out) = v.to_value() else {
-            return parent.child(v);
-        };
-        let key_str = if key.is_null() {
-            String::new()
-        } else {
-            // SAFETY: `key` is a String argument from compiled code, null or a live string body for the whole call.
-            unsafe { crate::c_abi::gos_str_arg_string(key) }
-        };
-        // SAFETY: `val` is this shim's argument, live for the call (C-ABI contract) or null,
-        // which `json_borrow` accepts.
-        let new_val = if let Some(child) = unsafe { json_borrow(val) } {
-            child.to_value()
-        } else {
-            serde_json::Value::Null
-        };
-        out.insert(key_str, new_val);
-        GosJson::into_raw(serde_json::Value::Object(out))
-    })
-}
-
 /// A compact JSON document written one token at a time by the compiled
 /// encoder of a typed value: the sink and escaping are the tree renderer's,
 /// so the bytes are the ones `gos_rt_json_render` answers for the same
@@ -2563,6 +2654,8 @@ pub unsafe extern "C" fn gos_rt_json_writer_finish(w: *mut JsonTokenWriter) -> *
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     #[test]
     fn a_parsed_document_renders_from_its_tape_as_the_transcoder_does() {
         let samples = [
@@ -2741,22 +2834,22 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_json_fields_clone_handles_and_release_once() {
+    fn aggregate_json_fields_count_an_owner_and_release_once() {
         let original = GosJson::into_raw(serde_json::json!({"kept": true}));
         let mut field = original;
         // SAFETY: the field contains the live original handle, and each release
-        // below consumes a distinct owned handle or the cleared null field.
+        // below releases one reference or reads the cleared null field.
         unsafe {
+            let owners = |handle: *mut GosJson| (*handle).owners.load(Ordering::Relaxed);
             gos_rt_json_field_clone(&raw mut field);
-            assert_ne!(original, field);
-            assert!(std::sync::Arc::ptr_eq(&(*original).tree, &(*field).tree));
-            assert_eq!(std::sync::Arc::strong_count(&(*field).tree), 2);
+            assert_eq!(original, field);
+            assert_eq!(owners(field), 2);
             gos_rt_json_free(original);
             assert_eq!(
                 (*field).json_ref().to_value(),
                 serde_json::json!({"kept": true})
             );
-            assert_eq!(std::sync::Arc::strong_count(&(*field).tree), 1);
+            assert_eq!(owners(field), 1);
             gos_rt_json_field_release(&raw mut field);
             assert!(field.is_null());
             gos_rt_json_field_release(&raw mut field);
@@ -2781,10 +2874,10 @@ mod tests {
             let copy =
                 crate::c_abi::rc::gos_rt_enum_box_aggr(8, meta.as_ptr(), source.as_ptr().cast());
             let child = copy.cast::<*mut GosJson>().read_unaligned();
-            assert_ne!(child, original);
-            assert_eq!(std::sync::Arc::strong_count(&(*original).tree), 2);
+            assert_eq!(child, original);
+            assert_eq!((*original).owners.load(Ordering::Relaxed), 2);
             crate::c_abi::rc::gos_rt_rc_release(copy);
-            assert_eq!(std::sync::Arc::strong_count(&(*original).tree), 1);
+            assert_eq!((*original).owners.load(Ordering::Relaxed), 1);
             gos_rt_json_free(original);
         }
     }

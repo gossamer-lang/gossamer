@@ -1,0 +1,12 @@
+// ERROR: GT0162
+
+struct Modulo<const M: i64> { v: i64 }
+
+impl<const M: i64> Display for Modulo<M> {
+    fn fmt(&self) -> String { f"{self.v} mod {M}" }
+}
+
+fn main() {
+    let hour: Modulo<24> = Modulo { v: 7 }
+    println(hour)
+}

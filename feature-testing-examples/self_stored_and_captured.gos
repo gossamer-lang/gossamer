@@ -1,0 +1,54 @@
+//! `self` stored in a list, a tuple, an option, a map, or a closure.
+
+struct Tag { name: String, n: i64 }
+
+enum Shape { Dot(i64, String), Empty }
+
+struct Holder { tag: Tag, n: i64 }
+
+impl Tag {
+    fn listed(&self) -> Vec<Tag> { #[self, self] }
+    fn paired(&self) -> (Tag, i64) { (self, 1) }
+    fn some(&self) -> Option<Tag> { Some(self) }
+    fn mapped(&self) -> Map<i64, Tag> { { 1: self } }
+    fn held(&self) -> Holder { Holder { tag: self, n: 1 } }
+    fn later(&self) -> Vec<i64> { #[1, 2].map(|k| k + self.n) }
+}
+
+impl Shape {
+    fn same(&self, other: Shape) -> bool {
+        match (self, other) {
+            (Shape::Dot(a, _), Shape::Dot(b, _)) => a == b
+            (Shape::Empty, Shape::Empty) => true
+            _ => false
+        }
+    }
+    fn listed(&self) -> Vec<Shape> { #[self] }
+}
+
+trait Boxed { fn boxed(&self) -> Vec<(String, i64)> }
+
+impl Boxed for String {
+    fn boxed(&self) -> Vec<(String, i64)> { #[(self, self.len())] }
+}
+
+fn main() {
+    let tag = Tag { name: "ab".to_lowercase(), n: 3 }
+    println(tag.listed())
+    println(tag.paired())
+    println(f"{tag.some():?}")
+    println(tag.mapped())
+    println(tag.held())
+    println(tag.later())
+    let mut copies = tag.listed()
+    copies[0].n = 9
+    println(f"{tag.n} {copies[0].n} {copies[1].n}")
+    let dot = Shape::Dot(1, "x")
+    println(f"{dot.same(Shape::Dot(1, "y"))} {dot.same(Shape::Empty)} {dot.listed()}")
+    println("text".boxed())
+    let mut wide: Map<String, i128> = {}
+    wide["big"] = 170_141_183_460_469_231_731_687_303_715_884_105_727
+    wide["big"] -= 1
+    wide["small"] = -5
+    println(f"{wide["big"]} {wide["small"]} {wide.len()}")
+}

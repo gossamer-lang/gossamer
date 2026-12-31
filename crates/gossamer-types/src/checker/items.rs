@@ -1,18 +1,174 @@
 //! Collecting item signatures and registering declarations.
 
+use std::collections::HashSet;
+
 use super::{
-    Expectation, Expr, ExprKind, FnDecl, FnParam, FnSig, HashMap, ImplDecl, ImplItem, Item,
-    ItemKind, Mutbl, NodeId, OwnGenericMethodSig, Resolution, Span, StructBody, TraitFnSelfSig,
-    TraitItem, Ty, TyKind, TypeChecker, TypeError, Visibility, bare_path_type_name,
-    body_value_span, bound_names, derive_rejection_hint, evaluate_const_int_from_expr,
-    expr_is_static_string_value, impl_self_ty_name, is_compiler_generated, known_builtin_trait,
-    qualified_type_name, render_ty, self_assoc_projection,
+    ConstImplMethod, Expectation, Expr, ExprKind, FnDecl, FnParam, FnSig, HashMap, ImplConst,
+    ImplDecl, ImplItem, Item, ItemKind, Mutbl, NodeId, OwnGenericMethodSig, Resolution, Span,
+    StructBody, TraitFnSelfSig, TraitItem, Ty, TyKind, TypeChecker, TypeError, Visibility,
+    WithheldConsts, bare_path_type_name, body_value_span, bound_names, derive_rejection_hint,
+    evaluate_const_int_from_expr, expr_is_static_string_value, impl_self_ty_name,
+    is_compiler_generated, known_builtin_trait, qualified_type_name, render_ty,
+    self_assoc_projection,
 };
+
+/// Marks the const parameters each of `methods` needs because it calls, or
+/// applies an operator of, a method that is passed one.
+fn mark_consts_reached_by_calls(
+    methods: &mut [ConstImplMethod],
+    measured: &[Vec<Option<crate::table::LengthOf>>],
+) {
+    loop {
+        let passed: HashSet<&str> = methods
+            .iter()
+            .zip(measured)
+            .filter(|(method, measured)| {
+                if method.takes_values_alone {
+                    return false;
+                }
+                let mut consts = method.consts.iter().zip(measured.iter());
+                consts.any(|(param, array)| param.needed && array.is_none())
+            })
+            .map(|(method, _)| method.name.as_str())
+            .collect();
+        let reached: Vec<usize> = methods
+            .iter()
+            .enumerate()
+            .filter(|(_, method)| {
+                method.consts.iter().any(|param| !param.needed)
+                    && (method
+                        .calls
+                        .iter()
+                        .any(|call| passed.contains(call.as_str()))
+                        || !method.takes_values_alone
+                            && method
+                                .operators
+                                .iter()
+                                .any(|call| passed.contains(call.as_str())))
+            })
+            .map(|(at, _)| at)
+            .collect();
+        if reached.is_empty() {
+            break;
+        }
+        for at in reached {
+            for param in &mut methods[at].consts {
+                param.needed = true;
+            }
+        }
+    }
+}
 
 impl TypeChecker<'_> {
     pub(super) fn collect_signatures(&mut self, items: &[Item]) {
         self.collect_signatures_in(items, &mut Vec::new());
         self.settle_discriminants();
+        self.settle_impl_consts();
+    }
+
+    /// Decides how each method of an `impl` block with const parameters comes
+    /// by the ones it needs: its body names one, or it calls a method that
+    /// is passed one. A parameter that is the length of an array `self` holds
+    /// is read there, and any other is passed by the caller.
+    fn settle_impl_consts(&mut self) {
+        let mut methods = std::mem::take(&mut self.const_generics.pending_methods);
+        let measured: Vec<Vec<Option<crate::table::LengthOf>>> = methods
+            .iter()
+            .map(|method| {
+                method
+                    .consts
+                    .iter()
+                    .map(|param| {
+                        method
+                            .has_receiver
+                            .then(|| self.array_measured_by(method.self_ty, param.position))
+                            .flatten()
+                    })
+                    .collect()
+            })
+            .collect();
+        mark_consts_reached_by_calls(&mut methods, &measured);
+        for (method, measured) in methods.into_iter().zip(measured) {
+            let mut passed = Vec::new();
+            let mut params = Vec::new();
+            let mut withheld = Vec::new();
+            for (param, length_of) in method.consts.into_iter().zip(measured) {
+                if method.takes_values_alone && length_of.is_none() {
+                    if param.needed {
+                        let ty = self.adt_name_of(method.self_ty).unwrap_or_default();
+                        self.emit(
+                            TypeError::ConstParamNotInValue {
+                                name: param.name,
+                                method: method.written.clone(),
+                                ty,
+                            },
+                            method.span,
+                        );
+                    } else {
+                        withheld.push(param.name);
+                    }
+                    continue;
+                }
+                if !param.needed {
+                    continue;
+                }
+                if length_of.is_none() {
+                    passed.push((param.position, param.ty));
+                }
+                params.push(crate::table::MethodConstParam {
+                    name: param.name,
+                    ty: param.ty,
+                    length_of,
+                });
+            }
+            if !withheld.is_empty() {
+                let ty = self.adt_name_of(method.self_ty).unwrap_or_default();
+                self.const_generics.withheld.insert(
+                    method.body,
+                    WithheldConsts {
+                        method: method.written.clone(),
+                        ty,
+                        span: method.span,
+                        consts: withheld,
+                    },
+                );
+            }
+            if !passed.is_empty() {
+                for owner in method.owners {
+                    self.const_generics
+                        .impl_method_params
+                        .insert((owner, method.name.clone()), passed.clone());
+                }
+            }
+            if !params.is_empty() {
+                self.table.insert_method_const_params(method.body, params);
+            }
+        }
+    }
+
+    /// The array a value of the struct type `self_ty` holds whose length is
+    /// the type's argument at `position`.
+    fn array_measured_by(
+        &mut self,
+        self_ty: Ty,
+        position: usize,
+    ) -> Option<crate::table::LengthOf> {
+        let TyKind::Adt { def, .. } = self.tcx.kind_of(self_ty) else {
+            return None;
+        };
+        let (field, depth) = self.struct_fields.get(def)?.iter().find_map(|(name, ty)| {
+            let (mut ty, mut depth) = (*ty, 0);
+            while let TyKind::Array { elem, len } = self.tcx.kind_of(ty) {
+                if matches!(len, crate::ArrayLen::Param(idx) if idx.0 as usize == position) {
+                    return Some((name.clone(), depth));
+                }
+                ty = *elem;
+                depth += 1;
+            }
+            None
+        })?;
+        let ty = self.lookup_field_ty_diagnosed(self_ty, &field).ok()?;
+        Some(crate::table::LengthOf { field, ty, depth })
     }
 
     /// Gives each variant of an enum that declares discriminants its value:
@@ -1226,25 +1382,65 @@ impl TypeChecker<'_> {
         self.current_self_ty = prev_self_ty;
     }
 
-    /// The positions and types of the `impl` block's const parameters a
-    /// method receives: those its body names, which is the rule the lowering
-    /// builds the method's parameter list by.
-    fn impl_consts_named_by(&mut self, decl: &ImplDecl, fn_decl: &FnDecl) -> Vec<(usize, Ty)> {
-        decl.generics
-            .params
-            .iter()
-            .enumerate()
-            .filter_map(|(position, param)| match param {
-                gossamer_ast::GenericParam::Const { name, ty, .. }
-                    if fn_decl.body.as_deref().is_some_and(|body| {
-                        gossamer_ast::visitor::expr_mentions_name(body, &name.name)
-                    }) =>
-                {
-                    Some((position, self.type_from_ast(ty)))
-                }
+    /// The const parameters of the `impl` block, with whether the method's
+    /// body names each.
+    fn impl_consts_seen_by(&mut self, decl: &ImplDecl, body: &Expr) -> Vec<ImplConst> {
+        let arguments = self
+            .current_self_ty
+            .and_then(|ty| match self.tcx.kind(ty) {
+                Some(TyKind::Adt { substs, .. }) => Some(substs.clone()),
                 _ => None,
             })
-            .collect()
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for (declared, param) in decl.generics.params.iter().enumerate() {
+            let gossamer_ast::GenericParam::Const { name, ty, .. } = param else {
+                continue;
+            };
+            let position = arguments.as_slice().iter().position(|argument| {
+                matches!(argument, crate::GenericArg::ConstParam(idx) if idx.0 as usize == declared)
+            });
+            let ty = self.type_from_ast(ty);
+            out.push(ImplConst {
+                name: name.name.clone(),
+                position: position.unwrap_or(declared),
+                ty,
+                needed: gossamer_ast::visitor::expr_mentions_name(body, &name.name),
+            });
+        }
+        out
+    }
+
+    /// Records a method of an `impl` block with const parameters, so
+    /// [`Self::settle_impl_consts`] can decide how it comes by them.
+    fn note_const_impl_method(&mut self, decl: &ImplDecl, fn_decl: &FnDecl, owners: &[String]) {
+        if let Some(body) = fn_decl.body.as_deref() {
+            let consts = self.impl_consts_seen_by(decl, body);
+            if !consts.is_empty()
+                && let Some(self_ty) = self.current_self_ty
+            {
+                // A `Display` rendering is filed as `to_string`.
+                let written = match fn_decl.name.name.as_str() {
+                    "to_string" if decl.trait_ref.is_some() => "fmt",
+                    name => name,
+                };
+                let takes_values_alone = decl.trait_ref.is_some()
+                    && matches!(written, "eq" | "cmp" | "partial_cmp" | "fmt" | "hash");
+                self.const_generics.pending_methods.push(ConstImplMethod {
+                    span: body.span,
+                    takes_values_alone,
+                    operators: operators_used(body),
+                    owners: owners.to_vec(),
+                    name: fn_decl.name.name.clone(),
+                    written: written.to_string(),
+                    body: body.id,
+                    has_receiver: matches!(fn_decl.params.first(), Some(FnParam::Receiver(_))),
+                    self_ty,
+                    calls: called_names(body),
+                    consts,
+                });
+            }
+        }
     }
 
     /// Records one `impl` method's signature under the owner names it is
@@ -1349,15 +1545,9 @@ impl TypeChecker<'_> {
                 Some(ty) => self.type_from_ast(ty),
                 None => self.tcx.unit(),
             };
-            let impl_consts = self.impl_consts_named_by(decl, fn_decl);
+            self.note_const_impl_method(decl, fn_decl, names);
             self.leave_generic_scope(scope);
             for name in names {
-                if !impl_consts.is_empty() {
-                    self.const_generics.impl_method_params.insert(
-                        (name.clone(), fn_decl.name.name.clone()),
-                        impl_consts.clone(),
-                    );
-                }
                 if !constraints.is_empty() {
                     self.method_assoc_constraints.insert(
                         (name.clone(), fn_decl.name.name.clone()),
@@ -2186,6 +2376,7 @@ impl TypeChecker<'_> {
         self.collect_write_arg_bindings(body);
         let prev_ret = self.current_fn_ret.replace(ret);
         let prev_fn_name = self.current_fn_name.replace(decl.name.name.clone());
+        let prev_body = self.const_generics.current_body.replace(body.id);
         // The declared return type flows into the body as its expectation
         // to constrain literals and conversions. Container identity does
         // not change: an array literal remains `[T; N]` even when `Vec<T>`
@@ -2205,6 +2396,7 @@ impl TypeChecker<'_> {
         self.finish_ffi_checks();
         self.current_fn_ret = prev_ret;
         self.current_fn_name = prev_fn_name;
+        self.const_generics.current_body = prev_body;
         // A declared `-> ()` says the discard is deliberate, so a body whose
         // tail computes a value is accepted and the value dropped - the same
         // shape a signature with no return type has, written out. Every
@@ -2635,4 +2827,54 @@ impl TypeChecker<'_> {
             );
         }
     }
+}
+
+/// The operator methods the operators in `body` may call.
+fn operators_used(body: &Expr) -> HashSet<String> {
+    use gossamer_ast::{ExprKind, UnaryOp};
+    struct Operators(HashSet<String>);
+    impl gossamer_ast::visitor::Visitor for Operators {
+        fn visit_expr(&mut self, expr: &Expr) {
+            let method = match &expr.kind {
+                ExprKind::Binary { op, .. } => super::arith_op_method(*op),
+                ExprKind::Assign { op, .. } => super::assign_op_method(*op),
+                ExprKind::Unary {
+                    op: UnaryOp::Neg, ..
+                } => Some("neg"),
+                ExprKind::Unary {
+                    op: UnaryOp::Not, ..
+                } => Some("not"),
+                ExprKind::Index { .. } => Some("index"),
+                _ => None,
+            };
+            self.0.extend(method.map(str::to_string));
+            gossamer_ast::visitor::walk_expr(self, expr);
+        }
+    }
+    let mut operators = Operators(HashSet::new());
+    gossamer_ast::visitor::Visitor::visit_expr(&mut operators, body);
+    operators.0
+}
+
+/// The functions and methods `body` calls, by their last segment.
+fn called_names(body: &Expr) -> HashSet<String> {
+    struct Calls(HashSet<String>);
+    impl gossamer_ast::visitor::Visitor for Calls {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let gossamer_ast::ExprKind::MethodCall { name, .. } = &expr.kind {
+                self.0.insert(name.name.clone());
+            }
+            gossamer_ast::visitor::walk_expr(self, expr);
+        }
+
+        fn visit_path_expr(&mut self, path: &gossamer_ast::PathExpr) {
+            if let Some(last) = path.segments.last() {
+                self.0.insert(last.name.name.clone());
+            }
+            gossamer_ast::visitor::walk_path_expr(self, path);
+        }
+    }
+    let mut calls = Calls(HashSet::new());
+    gossamer_ast::visitor::Visitor::visit_expr(&mut calls, body);
+    calls.0
 }

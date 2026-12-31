@@ -3,7 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gossamer_hir::{HirBlock, HirExpr, HirExprKind, HirStmtKind, HirUnaryOp};
+use gossamer_hir::{
+    HELD_NAME, HirBlock, HirExpr, HirExprKind, HirPatKind, HirStmtKind, HirUnaryOp,
+};
 
 /// The writes and whole uses of one function body, keyed by binding name.
 ///
@@ -58,12 +60,25 @@ impl BodyWrites {
     }
 
     fn block(&mut self, block: &HirBlock, deferred: bool) {
+        let mut deferred = deferred;
         for stmt in &block.stmts {
             match &stmt.kind {
                 HirStmtKind::Defer(expr) => self.expr(expr, true),
                 HirStmtKind::Let {
-                    init: Some(init), ..
-                } => self.expr(init, deferred),
+                    pattern,
+                    init: Some(init),
+                    ..
+                } => {
+                    self.expr(init, deferred);
+                    // A value bound ahead of the place it is stored in is
+                    // written after that place in the source.
+                    deferred |= block
+                        .tail
+                        .as_ref()
+                        .is_some_and(|tail| tail.span.start < init.span.start)
+                        && matches!(&pattern.kind, HirPatKind::Binding { name, .. }
+                            if name.name.starts_with(HELD_NAME));
+                }
                 HirStmtKind::Expr { expr, .. } => self.expr(expr, deferred),
                 _ => {}
             }
@@ -139,10 +154,28 @@ impl BodyWrites {
                 self.block(block, deferred);
                 return;
             }
+            // `P { b: g(), a: m }` runs in declared order, so `m` is read
+            // before `g()`, though it is written after it.
+            HirExprKind::Call { args, .. } if !deferred && runs_out_of_order(args) => {
+                for arg in args {
+                    self.expr(arg, true);
+                }
+                return;
+            }
             _ => {}
         }
         gossamer_hir::for_each_child_expr(expr, &mut |child| self.expr(child, deferred));
     }
+}
+
+/// Whether some of `args` run in another order than the source writes them.
+/// A literal has the span of the whole expression, and running it does nothing.
+fn runs_out_of_order(args: &[HirExpr]) -> bool {
+    !args
+        .iter()
+        .filter(|arg| !matches!(arg.kind, HirExprKind::Literal(_)))
+        .map(|arg| arg.span.start)
+        .is_sorted()
 }
 
 /// The binding a place is rooted at: `x`, `x.field`, `x[i]`, `*x`.

@@ -826,6 +826,13 @@ impl<'a> Lowerer<'a> {
             self.store_value_to_place(destination, &dest_ty, &bits);
         } else if dest_ty == "i64" {
             self.store_value_to_place(destination, "i64", &word);
+        } else if self.tcx.is_wide_int(dest_ty_mir) {
+            // The payload word is the address of the number.
+            let as_ptr = self.fresh();
+            writeln!(self.out, "  {as_ptr} = inttoptr i64 {word} to ptr").unwrap();
+            let value = self.fresh();
+            writeln!(self.out, "  {value} = load i128, ptr {as_ptr}, align 8").unwrap();
+            self.store_value_to_place(destination, "i128", &value);
         } else {
             let coerced = self.coerce_llvm_value(&word, "i64", &dest_ty);
             self.store_value_to_place(destination, &dest_ty, &coerced);
@@ -1141,18 +1148,7 @@ impl<'a> Lowerer<'a> {
         {
             return Ok(inlined);
         }
-        if name == "gos_rt_bits_trailing_zeros" && args.len() == 1 {
-            let raw = self.lower_operand(&args[0])?;
-            let ty = self.operand_llvm_ty(&args[0]);
-            let word = self.coerce_llvm_value(&raw, &ty, "i64");
-            self.runtime_refs
-                .insert("declare i64 @llvm.cttz.i64(i64, i1)".to_string());
-            let count = self.fresh();
-            writeln!(
-                self.out,
-                "  {count} = call i64 @llvm.cttz.i64(i64 {word}, i1 false)"
-            )
-            .unwrap();
+        if let Some(count) = self.inline_bit_count(name, args)? {
             return Ok(self.coerce_llvm_value(&count, "i64", &dest_ty));
         }
         if matches!(name, "gos_rt_f64_mul_add" | "gos_rt_f32_mul_add") && args.len() == 3 {
@@ -1524,7 +1520,16 @@ impl<'a> Lowerer<'a> {
             // reinterpreted as an integer). Coerce so the
             // surrounding store / use is well-typed. Compare against the
             // logical return type, not the `<16 x i8>` wire type.
-            if logical_ret != dest_ty && dest_ty != "void" && !dest_ty.is_empty() {
+            // A narrow signed result keeps its sign in the word that holds it.
+            let keeps_sign = matches!(
+                self.tcx.kind_of(self.body.local_ty(dest_local)),
+                TyKind::Int(IntTy::I8 | IntTy::I16 | IntTy::I32)
+            );
+            if keeps_sign && logical_ret == "i32" && dest_ty == "i64" {
+                let word = self.fresh();
+                writeln!(self.out, "  {word} = sext i32 {tmp} to i64").unwrap();
+                Ok(word)
+            } else if logical_ret != dest_ty && dest_ty != "void" && !dest_ty.is_empty() {
                 let coerced = self.coerce_llvm_value(&tmp, &logical_ret, &dest_ty);
                 Ok(coerced)
             } else {
@@ -1933,6 +1938,13 @@ impl<'a> Lowerer<'a> {
             | RawIntrinsic::JitUnsupportedUserIterator => {
                 return Err(BuildError::InternalLoweringBug(
                     "raw pointer intrinsic reached rvalue lowering",
+                ));
+            }
+            // An assignment writes a whole vector into its destination
+            // itself: see `lower_whole_vector_op`.
+            RawIntrinsic::WholeVector => {
+                return Err(BuildError::InternalLoweringBug(
+                    "whole-vector intrinsic outside an assignment",
                 ));
             }
         };

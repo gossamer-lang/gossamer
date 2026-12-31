@@ -1,0 +1,67 @@
+// Sets and maps built from a list, for every kind of element.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct P { a: i64, s: String }
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum F { A(i64), B(String), T(Vec<F>) }
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum U { X, Y }
+fn t1() { let v = #[P { a: 2, s: "x" }, P { a: 1, s: "y" }]; println(f"{Set::from(v)} {BTreeSet::from(v)} {v}") }
+fn t2() { let v = #[F::T(#[F::A(1)]), F::B("q"), F::A(1)]; println(f"{Set::from(v)} {BTreeSet::from(v)} {v}") }
+fn t3() { let v = #[(2, "a"), (1, "b")]; println(f"{Set::from(v)} {BTreeSet::from(v)}") }
+fn t4() { let v = #[Some(2), None, Some(1)]; println(f"{Set::from(v)} {BTreeSet::from(v)}") }
+fn t5() { let v = #[#[2, 1], #[1]]; println(f"{Set::from(v)} {BTreeSet::from(v)}") }
+fn t6() { let v = #[5i128, 1]; println(f"{Set::from(v)} {BTreeSet::from(v)}") }
+fn t7() { let v = #[1.5f32, 0.5]; println(f"{Set::from(v)} {BTreeSet::from(v)}") }
+fn t8() { let v = #['b', 'a']; let w = #[true, false]; let x = #[U::Y, U::X]; let y = #[3u8, 1]; println(f"{Set::from(v)} {BTreeSet::from(v)} {Set::from(w)} {BTreeSet::from(x)} {Set::from(x)} {BTreeSet::from(y)}") }
+fn t9() { let v = #[(P { a: 2, s: "x" }, 1), (P { a: 1, s: "y" }, 2)]; let m: Map<P, i64> = Map::from(v); let b: BTreeMap<P, i64> = BTreeMap::from(v); println(f"{m} {b}") }
+fn t10() { let v = #[(F::B("x"), "q"), (F::A(1), "w")]; let m: Map<F, String> = Map::from(v); let b: BTreeMap<F, String> = BTreeMap::from(v); println(f"{m} {b}") }
+fn t11() { let v = #[(1, P { a: 2, s: "x" }), (0, P { a: 1, s: "y" })]; let m: Map<i64, P> = Map::from(v); let b: BTreeMap<i64, P> = BTreeMap::from(v); println(f"{m} {b}") }
+fn t12() { let v = #[(1.5, 2i128), (0.5, 3)]; let m: Map<f64, i128> = Map::from(v); let b: BTreeMap<f64, i128> = BTreeMap::from(v); println(f"{m} {b}") }
+fn t13() { let v = #[(Some(1), #[1]), (None, #[2])]; let m: Map<Option<i64>, Vec<i64>> = Map::from(v); let b: BTreeMap<Option<i64>, Vec<i64>> = BTreeMap::from(v); println(f"{m} {b}") }
+fn t14() { let m = { 1: 2, 0: 5 }; let v = m.iter().map(|(a, b)| (b, a)).collect(); let b: BTreeMap<i64, i64> = BTreeMap::from(v); println(f"{b} {Set::from(m.keys())} {BTreeSet::from(#{3, 1}.to_vec())}") }
+fn t15() { let v = #["b", "a"]; let q = v.clone(); println(f"{Set::from(v)} {BTreeSet::from(v)} {q} {Set::from([P { a: 2, s: "x" }])}") }
+fn single_precision() {
+    let mut s: Set<f32> = #{}
+    s.insert(0.1f32); s.insert(1.5)
+    let x = 0.3f32
+    s.insert(x)
+    println(f"{s} {s.contains(x)} {s.contains(0.1f32)}")
+    let t: Set<f32> = #{ 0.1, 0.5 }
+    println(f"{t} {#[t]} {t.contains(0.1)}")
+    let v = #[1.5f32, 0.1]
+    let u = Set::from(v)
+    println(f"{u} {u.contains(0.1)} {u == Set::from(v)} {Set::from([0.1f32])}")
+    let mut m: Map<f32, i64> = { 0.1: 1 }
+    m[x] = 2
+    println(f"{m} {m.keys()} {m.get(0.1f32):?}")
+}
+fn mk() -> Set<U> { let mut s = Set::new(); s.insert(U::Y); s }
+struct W { s: Set<U>, b: BTreeSet<U> }
+fn plain_enums() {
+    let s: Set<U> = Set::from([U::X, U::Y])
+    println(f"{s} {mk()} {s.contains(U::X)}")
+    let w = W { s: Set::from([U::X]), b: BTreeSet::from([U::Y, U::X]) }
+    println(f"{w} {w.s} {w.b}")
+    let mut q = #{ U::X }
+    q.insert(U::Y)
+    println(f"{q} {mk().union(q)}")
+}
+fn main() {
+    t1()
+    t2()
+    t3()
+    t4()
+    t5()
+    t6()
+    t7()
+    t8()
+    t9()
+    t10()
+    t11()
+    t12()
+    t13()
+    t14()
+    t15()
+    single_precision()
+    plain_enums()
+}

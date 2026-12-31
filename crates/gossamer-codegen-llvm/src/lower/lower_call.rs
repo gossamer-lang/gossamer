@@ -438,20 +438,7 @@ impl<'a> Lowerer<'a> {
         // A function the program defines is that function, whatever its
         // name's last segment spells (`impl i64 { fn sqrt(&self) }`).
         let program_fn = self.param_tys_by_name.contains_key(&name);
-        // Counting trailing zeros is one instruction; `Mask::first_set`
-        // reaches it once per hit in a scanning loop.
-        if !program_fn && name == "gos_rt_bits_trailing_zeros" && args.len() == 1 {
-            let raw = self.lower_operand(&args[0])?;
-            let ty = self.operand_llvm_ty(&args[0]);
-            let word = self.coerce_llvm_value(&raw, &ty, "i64");
-            self.runtime_refs
-                .insert("declare i64 @llvm.cttz.i64(i64, i1)".to_string());
-            let count = self.fresh();
-            writeln!(
-                self.out,
-                "  {count} = call i64 @llvm.cttz.i64(i64 {word}, i1 false)"
-            )
-            .unwrap();
+        if !program_fn && let Some(count) = self.inline_bit_count(&name, args)? {
             let dest_ty_mir = self.place_leaf_ty(destination);
             if !is_unit(self.tcx, dest_ty_mir) {
                 let dest_ty = render_ty(self.tcx, dest_ty_mir);
@@ -919,15 +906,13 @@ impl<'a> Lowerer<'a> {
             && destination.projection.is_empty()
             && self.vec_operand_elem_is_inline_aggregate(&args[0])
             && is_aggregate(self.tcx, self.body.local_ty(destination.local))
-            && let Some(slots) =
-                slot_count(self.tcx, self.body.local_ty(destination.local)).filter(|&n| n > 0)
+            && slot_count(self.tcx, self.body.local_ty(destination.local)).is_some_and(|n| n > 0)
         {
-            self.lower_vec_get_ptr_aggregate_inline(
-                args,
-                destination,
-                target,
-                u64::from(slots) * 8,
-            )?;
+            // A packed element takes less than its word, and the last one ends
+            // where the buffer does.
+            let bytes =
+                crate::ty::aggregate_copy_bytes(self.tcx, self.body.local_ty(destination.local));
+            self.lower_vec_get_ptr_aggregate_inline(args, destination, target, bytes)?;
             return Ok(());
         }
         // Variant constructor stubs: `Ok(v)`, `Some(v)`, `Err(e)`
@@ -1387,6 +1372,19 @@ impl<'a> Lowerer<'a> {
             "  {map} = call ptr @gos_rt_map_new_with_capacity_typed(i32 {key_kind}, i32 {val_kind}, i64 {count})"
         )
         .unwrap();
+        // A float key orders by its value, which the storage has to know before
+        // it is made.
+        if matches!(
+            self.tcx.kind(self.tcx.peel_nominal(*key_ty)),
+            Some(TyKind::Float(_))
+        ) {
+            declare_rt(&mut self.runtime_refs, "gos_rt_map_set_float_keys");
+            writeln!(
+                self.out,
+                "  call void @gos_rt_map_set_float_keys(ptr {map})"
+            )
+            .unwrap();
+        }
         // A `BTreeMap` takes its ordered storage while it is still empty, so
         // the entries below land in the ordered tree.
         if ordered {
@@ -1972,9 +1970,9 @@ impl<'a> Lowerer<'a> {
                     return Err(BuildError::InternalLoweringBug("gos_enum_init_aggr operands"));
                 };
                 let src_ty = self.place_leaf_ty(src);
-                let Some(words) = slot_count(self.tcx, src_ty) else {
+                if slot_count(self.tcx, src_ty).is_none() {
                     return Err(BuildError::InternalLoweringBug("gos_enum_init_aggr type"));
-                };
+                }
                 let pv = self.lower_operand(node)?;
                 let p_ty = self.operand_llvm_ty(node);
                 let p64 = self.coerce_llvm_value(&pv, &p_ty, "i64");
@@ -1988,7 +1986,7 @@ impl<'a> Lowerer<'a> {
                 let dst = self.fresh();
                 writeln!(self.out, "  {dst} = getelementptr i8, ptr {base}, i64 {off64}").unwrap();
                 let from = self.lower_place_address(src);
-                let bytes = u64::from(words) * 8;
+                let bytes = crate::ty::aggregate_copy_bytes(self.tcx, src_ty);
                 writeln!(
                     self.out,
                     "  call void @llvm.memcpy.p0.p0.i64(ptr {dst}, ptr {from}, i64 {bytes}, i1 false)"

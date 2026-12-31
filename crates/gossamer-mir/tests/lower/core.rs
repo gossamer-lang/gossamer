@@ -928,42 +928,46 @@ fn kept_count(i: i64) -> i64 {
         .iter()
         .find(|body| body.name == "kept_count")
         .expect("kept_count body");
-    let unwraps: Vec<(Local, usize)> = body
-        .blocks
-        .iter()
-        .filter_map(|block| match &block.terminator {
-            Terminator::Call {
-                callee: Operand::Const(ConstValue::Str(name)),
-                destination,
-                target: Some(target),
-                ..
-            } if (name == "gos_rt_result_unwrap" || name == "gos_rt_option_unwrap")
-                && destination.projection.is_empty()
-                && tcx.aggr_copy_meta(body.locals[destination.local.0 as usize].ty).is_some() =>
-            {
-                Some((destination.local, target.0 as usize))
+    // The option is held in place, so its value is read out of a field of it.
+    let mut taken = 0;
+    for block in &body.blocks {
+        for (at, stmt) in block.stmts.iter().enumerate() {
+            let StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Copy(source)),
+            } = &stmt.kind
+            else {
+                continue;
+            };
+            let holds_nodes = place.projection.is_empty()
+                && tcx.aggr_copy_meta(body.locals[place.local.0 as usize].ty).is_some();
+            if !holds_nodes || source.projection.is_empty() {
+                continue;
             }
-            _ => None,
-        })
-        .collect();
-    assert!(!unwraps.is_empty(), "no aggregate unwrap in body: {body:#?}");
-    for (dest, target) in unwraps {
-        let retained = body.blocks[target].stmts.iter().any(|stmt| {
-            matches!(
-                &stmt.kind,
-                StatementKind::Assign {
-                    rvalue: Rvalue::CallIntrinsic { name, args },
-                    ..
-                } if *name == "gos_rt_aggr_retain_children"
-                    && matches!(args.first(), Some(Operand::Copy(p))
-                        if p.projection.is_empty() && p.local == dest)
-            )
-        });
-        assert!(
-            retained,
-            "unwrap destination {dest:?} releases children it never retained; body: {body:#?}"
-        );
+            taken += 1;
+            let next = |wanted: &str, of: Local| {
+                block.stmts[at..].iter().position(|stmt| {
+                    matches!(
+                        &stmt.kind,
+                        StatementKind::Assign {
+                            rvalue: Rvalue::CallIntrinsic { name, args },
+                            ..
+                        } if *name == wanted
+                            && matches!(args.first(), Some(Operand::Copy(p))
+                                if p.projection.is_empty() && p.local == of)
+                    )
+                })
+            };
+            let retained = next("gos_rt_aggr_retain_children", place.local);
+            let released = next("gos_rt_aggr_release_children", source.local);
+            assert!(retained.is_some(), "the value read out takes no share: {body:#?}");
+            assert!(
+                released.is_none() || retained < released,
+                "the option is released before its value takes a share: {body:#?}"
+            );
+        }
     }
+    assert!(taken > 0, "no value read out of the option in body: {body:#?}");
 }
 
 #[test]

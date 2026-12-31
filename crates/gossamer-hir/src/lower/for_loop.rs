@@ -57,7 +57,7 @@ fn iterated_place(expr: &mut HirExpr) -> Option<&mut HirExpr> {
 
 /// The place `expr` itself writes: the target of an assignment, a place lent
 /// `&mut`, or the receiver of a method that writes it.
-fn written_place<'a>(table: &TypeTable, expr: &'a AstExpr) -> Option<&'a AstExpr> {
+pub(super) fn written_place<'a>(table: &TypeTable, expr: &'a AstExpr) -> Option<&'a AstExpr> {
     match &expr.kind {
         AstExprKind::Assign { place, .. } => Some(place),
         AstExprKind::Unary {
@@ -150,10 +150,10 @@ pub(super) fn closure_written_bindings(
 }
 
 /// Finds an expression whose value can hold a closure.
-struct ClosureUse<'a> {
-    table: &'a TypeTable,
-    tcx: &'a TyCtxt,
-    found: bool,
+pub(super) struct ClosureUse<'a> {
+    pub(super) table: &'a TypeTable,
+    pub(super) tcx: &'a TyCtxt,
+    pub(super) found: bool,
 }
 
 impl Visitor for ClosureUse<'_> {

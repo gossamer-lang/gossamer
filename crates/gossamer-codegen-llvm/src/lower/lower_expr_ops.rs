@@ -1320,6 +1320,71 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
+    /// The count a `gos_rt_bits_*` call returns, as the one instruction LLVM
+    /// has for it, or `None` when `name` is another function.
+    pub(crate) fn inline_bit_count(
+        &mut self,
+        name: &str,
+        args: &[Operand],
+    ) -> Result<Option<String>, BuildError> {
+        if name == "gos_rt_bits_from_lanes" {
+            return self.inline_bits_from_lanes(args).map(Some);
+        }
+        let [arg] = args else { return Ok(None) };
+        let (intrinsic, params, zero_flag) = match name {
+            "gos_rt_bits_count_ones" => ("ctpop", "i64", ""),
+            "gos_rt_bits_leading_zeros" => ("ctlz", "i64, i1", ", i1 false"),
+            "gos_rt_bits_trailing_zeros" => ("cttz", "i64, i1", ", i1 false"),
+            _ => return Ok(None),
+        };
+        let raw = self.lower_operand(arg)?;
+        let ty = self.operand_llvm_ty(arg);
+        let word = self.coerce_llvm_value(&raw, &ty, "i64");
+        self.runtime_refs
+            .insert(format!("declare i64 @llvm.{intrinsic}.i64({params})"));
+        let count = self.fresh();
+        writeln!(
+            self.out,
+            "  {count} = call i64 @llvm.{intrinsic}.i64(i64 {word}{zero_flag})"
+        )
+        .unwrap();
+        Ok(Some(count))
+    }
+
+    /// The bitmask of `lanes`, built as a vector of `i1` read as an integer:
+    /// LLVM compares the lanes in one vector instruction and moves the mask
+    /// out in another. Lanes past the last one a vector has are `false`
+    /// constants, which leaves a vector of 2, 4, 8, or 16.
+    fn inline_bits_from_lanes(&mut self, lanes: &[Operand]) -> Result<String, BuildError> {
+        let used = lanes
+            .iter()
+            .rposition(|lane| !matches!(lane, Operand::Const(ConstValue::Bool(false))))
+            .map_or(1, |last| last + 1)
+            .next_power_of_two();
+        let mut vector = "poison".to_string();
+        for (i, lane) in lanes.iter().take(used).enumerate() {
+            let raw = self.lower_operand(lane)?;
+            let ty = self.operand_llvm_ty(lane);
+            let test = self.coerce_llvm_value(&raw, &ty, "i1");
+            let next = self.fresh();
+            writeln!(
+                self.out,
+                "  {next} = insertelement <{used} x i1> {vector}, i1 {test}, i64 {i}"
+            )
+            .unwrap();
+            vector = next;
+        }
+        let packed = self.fresh();
+        writeln!(
+            self.out,
+            "  {packed} = bitcast <{used} x i1> {vector} to i{used}"
+        )
+        .unwrap();
+        let bits = self.fresh();
+        writeln!(self.out, "  {bits} = zext i{used} {packed} to i64").unwrap();
+        Ok(bits)
+    }
+
     /// `x * a + b` rounded once: `llvm.fma` at double width, or for an
     /// `f32` at single width between a truncation and a widening, which are
     /// exact on values an `f32` holds.

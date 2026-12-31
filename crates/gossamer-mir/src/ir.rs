@@ -638,6 +638,10 @@ pub enum RawIntrinsic {
     /// `gos_unwind_probe()`: the value a body's entry switches on to reach
     /// its landing pads, which is never one of their arms when it runs.
     UnwindProbe,
+    /// `gos_simd_<op>(vectors..)`: a lane-wise `Simd` operation on whole
+    /// vectors. Only MIR lowered for the LLVM back end holds one; every
+    /// other tier receives the same operation as a loop over the lanes.
+    WholeVector,
     /// A call to a function declared in an `unsafe extern "C"` block; the
     /// name carries the call's [`ForeignCall`] parts.
     Foreign,
@@ -1167,6 +1171,7 @@ impl RawIntrinsic {
             "gos_rt_weak_opt_payload" => Self::WeakOptPayload,
             "gos_jit_unsupported_user_iterator" => Self::JitUnsupportedUserIterator,
             "gos_unwind_probe" => Self::UnwindProbe,
+            other if other.starts_with("gos_simd_") => Self::WholeVector,
             "f64.sqrt" | "sqrt" => Self::F64Math(F64MathIntrinsic::Sqrt),
             "f64.sin" | "sin" => Self::F64Math(F64MathIntrinsic::Sin),
             "f64.cos" | "cos" => Self::F64Math(F64MathIntrinsic::Cos),
@@ -1209,6 +1214,7 @@ impl RawIntrinsic {
             | Self::EnumStructEq
             | Self::EnumInitAggr => RawIntrinsicArity::Exact(3),
             Self::MapEnumKey => RawIntrinsicArity::Range { min: 3, max: 5 },
+            Self::WholeVector => RawIntrinsicArity::Range { min: 2, max: 3 },
             Self::EnumDiscTag
             | Self::EnumUntag
             | Self::EnumDisc

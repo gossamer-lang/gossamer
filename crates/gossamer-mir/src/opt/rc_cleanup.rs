@@ -818,7 +818,7 @@ fn block_allocates_between(block: &BasicBlock, from: usize, to: usize) -> bool {
 /// The runtime helpers that only read the heap value at argument `index`,
 /// leaving both what it reaches and its reference count alone.
 fn helper_reads_only(name: &str, index: usize) -> bool {
-    // Two strings compared or searched in place, neither kept.
+    // Two strings or lists compared or searched in place, neither kept.
     if index <= 1
         && matches!(
             name,
@@ -831,6 +831,8 @@ fn helper_reads_only(name: &str, index: usize) -> bool {
                 | "gos_rt_str_find"
                 | "gos_rt_str_find_opt"
                 | "gos_rt_vec_contains_str"
+                | "gos_rt_vec_desc_cmp"
+                | "gos_rt_vec_eq"
         )
     {
         return true;
@@ -1466,6 +1468,21 @@ impl CalleeParams {
 }
 
 impl CalleeParams {
+    /// Whether `callee`, a program function or a function value in `body`, may
+    /// write the caller's value through argument `index`.
+    pub(crate) fn may_write(
+        &self,
+        body: &Body,
+        tcx: &TyCtxt,
+        callee: &Operand,
+        index: usize,
+    ) -> bool {
+        match callee {
+            Operand::Const(_) => self.takes_mut(callee, index),
+            _ => !borrows_argument(body, tcx, self, callee, index),
+        }
+    }
+
     /// Whether `callee` is a user function whose parameter `index` is `&mut`.
     /// A generic callee is looked up by its definition: the reference around
     /// a parameter does not depend on the substitution.
@@ -1666,6 +1683,11 @@ fn stmt_use_is_borrow(stmt: &Statement, holder: Local, is_member: &[bool]) -> bo
                 Rvalue::Use(op) | Rvalue::UnaryOp { operand: op, .. } | Rvalue::Cast { operand: op, .. } => {
                     !bare(op)
                 }
+                // Comparing a value only reads it.
+                Rvalue::BinaryOp {
+                    op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+                    ..
+                } => true,
                 Rvalue::BinaryOp { lhs, rhs, .. } => !bare(lhs) && !bare(rhs),
                 Rvalue::Len(_) => true,
                 Rvalue::CallIntrinsic { name, args } => args
@@ -1998,7 +2020,8 @@ fn classify_holder_stmt(
 struct HolderViews {
     /// The references themselves.
     refs: Vec<Local>,
-    /// The references and every value read through one, directly or not.
+    /// The references, and every value read out of the holder or through one of
+    /// them that adds no reference.
     reached: Vec<Local>,
 }
 
@@ -2041,25 +2064,77 @@ impl HolderViews {
                 return None;
             }
         }
+        // What is read out of the holder without adding a reference lives as
+        // long as the holder's value does, and so does what is read out of it.
+        let mut pending = vec![holder];
+        pending.extend(&views.refs);
         views.reached.clone_from(&views.refs);
-        let mut at = 0;
-        while at < views.reached.len() {
-            let from = views.reached[at];
-            at += 1;
-            for &(bi, si) in mentions.of_local(from) {
-                if let Some(StatementKind::Assign {
-                    place,
-                    rvalue: Rvalue::Use(Operand::Copy(src)),
-                }) = si.map(|si| &body.blocks[bi].stmts[si].kind)
-                    && src.local == from
-                    && place.local != from
-                    && !views.reached.contains(&place.local)
+        while let Some(from) = pending.pop() {
+            for &(bi, at) in mentions.of_local(from) {
+                let block = &body.blocks[bi];
+                let read = match at {
+                    Some(si) => Self::read_from(&block.stmts[si], from),
+                    None => Self::unwrapped_from(&block.terminator, from),
+                };
+                if let Some(read) = read
+                    && read != from
+                    && !is_member[read.0 as usize]
+                    && !views.reached.contains(&read)
+                    && !tcx.is_plain_data(body.locals[read.0 as usize].ty)
+                    && (views.refs.contains(&from) || !Self::is_counted(body, mentions, read))
                 {
-                    views.reached.push(place.local);
+                    views.reached.push(read);
+                    pending.push(read);
                 }
             }
         }
         Some(views)
+    }
+
+    /// The local `stmt` fills with the value of `from`, or with a part or
+    /// the payload of it.
+    fn read_from(stmt: &Statement, from: Local) -> Option<Local> {
+        let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+            return None;
+        };
+        let reads = match rvalue {
+            Rvalue::Use(Operand::Copy(src)) => src.local == from,
+            Rvalue::CallIntrinsic { name, args } => {
+                extracts_carrier_payload(name) && rc_bare_local_arg(args) == Some(from)
+            }
+            _ => false,
+        };
+        (reads && place.projection.is_empty()).then_some(place.local)
+    }
+
+    /// The local the call `term` fills with the payload of `from`.
+    fn unwrapped_from(term: &Terminator, from: Local) -> Option<Local> {
+        match term {
+            Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(name)),
+                args,
+                destination,
+                ..
+            } if extracts_carrier_payload(name)
+                && destination.projection.is_empty()
+                && rc_bare_local_arg(args) == Some(from) =>
+            {
+                Some(destination.local)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `local` adds a reference to its value.
+    fn is_counted(body: &Body, mentions: &Mentions, local: Local) -> bool {
+        mentions.of_local(local).iter().any(|&(bi, at)| {
+            at.is_some_and(|si| {
+                matches!(&body.blocks[bi].stmts[si].kind, StatementKind::Assign {
+                    rvalue: Rvalue::CallIntrinsic { name, args }, ..
+                } if is_rc_retain_name(name)
+                    && matches!(args.first(), Some(Operand::Copy(p)) if p.local == local))
+            })
+        })
     }
 
     /// The local that `stmt` makes a reference to `holder`'s node.

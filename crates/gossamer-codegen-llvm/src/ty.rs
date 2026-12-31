@@ -302,6 +302,14 @@ pub(crate) fn aggregate_storage_bytes(tcx: &TyCtxt, ty: Ty) -> Option<u64> {
     slot_count(tcx, ty).map(|slots| u64::from(slots.max(1)) * 8)
 }
 
+/// The bytes that carry an aggregate value: its words, or the element bytes of
+/// a packed value that ends inside its one word. A copy moves these alone, as
+/// either end may be a `Vec` element with another right after it.
+pub(crate) fn aggregate_copy_bytes(tcx: &TyCtxt, ty: Ty) -> u64 {
+    tcx.packed_elem_bytes(ty)
+        .map_or_else(|| aggregate_storage_bytes(tcx, ty).unwrap_or(8), u64::from)
+}
+
 /// Size in slots of a *single element* of an aggregate type -
 /// 1 for scalar arrays, `fields.len()` for arrays of structs,
 /// used to compute the array stride when lowering

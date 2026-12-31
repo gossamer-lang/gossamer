@@ -3951,3 +3951,44 @@ fn main() {
     let out = same_on_every_tier("frozen_map_readers", program);
     assert_eq!(out, "52 3 2\n1 2\n");
 }
+
+#[test]
+fn a_collection_from_a_branch_or_a_loop_is_a_copy_and_is_freed() {
+    let programs = [
+        (
+            "from_branches",
+            include_str!("../../../feature-testing-examples/collections_from_branches.gos"),
+        ),
+        (
+            "with_a_fallback",
+            include_str!("../../../feature-testing-examples/tables_with_a_fallback.gos"),
+        ),
+    ];
+    common::par_map_ordered(&programs, |(name, text)| {
+        same_on_every_tier(name, text);
+    });
+}
+
+#[test]
+fn a_panic_inside_a_callback_ends_its_goroutine_and_leaks_nothing() {
+    same_on_every_tier(
+        "panics_inside_callbacks",
+        include_str!("../../../feature-testing-examples/panics_inside_callbacks.gos"),
+    );
+}
+
+#[test]
+fn a_panic_frees_the_iterator_in_use() {
+    same_on_every_tier(
+        "iterators_freed_after_a_panic",
+        include_str!("../../../feature-testing-examples/iterators_freed_after_a_panic.gos"),
+    );
+}
+
+#[test]
+fn a_result_is_a_key_on_every_tier_and_leaks_nothing() {
+    same_on_every_tier(
+        "results_as_keys",
+        include_str!("../../../feature-testing-examples/results_as_keys.gos"),
+    );
+}

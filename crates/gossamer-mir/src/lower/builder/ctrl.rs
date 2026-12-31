@@ -67,7 +67,7 @@ impl<'a> Builder<'a> {
     /// function's name wraps it into the environment every callable slot holds.
     /// If the value is a container still reachable after the branch (`shared`,
     /// see [`Self::answers_shared_place`]), it is copied, as a `let` would do.
-    fn branch_result_value(
+    pub(super) fn branch_result_value(
         &mut self,
         value: Local,
         result: Local,
@@ -97,15 +97,15 @@ impl<'a> Builder<'a> {
         value
     }
 
-    /// Whether copying `value` needs new storage: a vector, a map or set, or a
-    /// struct or tuple containing a vector.
+    /// Whether copying `value` needs new storage: a vector, a map, set, deque, or
+    /// heap, or a struct or tuple containing a vector.
     fn holds_copied_storage(&self, value: Local) -> bool {
         let ty = self.locals[value.0 as usize].ty;
         if matches!(self.tcx.kind_of(ty), gossamer_types::TyKind::Ref { .. }) {
             return false;
         }
         self.is_vec_like_ty(ty)
-            || matches!(self.tcx.kind_of(ty), gossamer_types::TyKind::HashMap { .. })
+            || self.map_or_set_clone_symbol(ty).is_some()
             || self.set_clone_symbol_for_local(value).is_some()
             || (self.is_inline_aggregate_ty(ty)
                 && crate::lower::aggregate_rc_field_paths(self.tcx, ty)
@@ -117,7 +117,7 @@ impl<'a> Builder<'a> {
     /// variable, or a field or element of one. For a match arm, `pattern` holds the
     /// pattern and the scrutinee. A name bound by the pattern is part of the
     /// scrutinee, so it counts when the scrutinee is a variable, field, or element.
-    fn answers_shared_place(
+    pub(super) fn answers_shared_place(
         &self,
         value: &HirExpr,
         pattern: Option<(&gossamer_hir::HirPat, &HirExpr)>,
@@ -393,7 +393,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        let scrutinee_local = self.lower_expr(scrutinee)?;
+        let scrutinee_local = self.lower_scrutinee(scrutinee, span)?;
         self.temp_scrutinees.insert(scrutinee.id.0, scrutinee_local);
         let join_block = self.new_block(span);
         let result_local = self.fresh(ty);
@@ -545,7 +545,7 @@ impl<'a> Builder<'a> {
         span: Span,
         enum_name: &str,
     ) -> Option<Local> {
-        let scrutinee_local = self.lower_expr(scrutinee)?;
+        let scrutinee_local = self.lower_scrutinee(scrutinee, span)?;
         self.temp_scrutinees.insert(scrutinee.id.0, scrutinee_local);
         let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
 
@@ -825,6 +825,38 @@ impl<'a> Builder<'a> {
         self.bind_local(name, own);
     }
 
+    /// The local a `match` or `if let` reads its scrutinee from. A `&mut` of a
+    /// by-value enum lowers to the enum's local elsewhere, since that local is
+    /// its address; a pattern has to see the `&mut` to bind the payload in
+    /// place, so it is given a reference.
+    fn lower_scrutinee(&mut self, scrutinee: &HirExpr, span: Span) -> Option<Local> {
+        let local = self.lower_expr(scrutinee)?;
+        let is_mut_borrow = matches!(
+            scrutinee.kind,
+            HirExprKind::Unary {
+                op: gossamer_hir::HirUnaryOp::RefMut,
+                ..
+            }
+        );
+        if !is_mut_borrow || !self.tcx.is_flat_enum_ty(self.locals[local.0 as usize].ty) {
+            return Some(local);
+        }
+        let ref_ty = self.tcx.intern(gossamer_types::TyKind::Ref {
+            mutability: gossamer_types::Mutbl::Mut,
+            inner: self.locals[local.0 as usize].ty,
+        });
+        let dest = self.fresh(ref_ty);
+        self.emit_assign(
+            Place::local(dest),
+            Rvalue::Ref {
+                mutable: true,
+                place: Place::local(local),
+            },
+            span,
+        );
+        Some(dest)
+    }
+
     pub(crate) fn lower_match_with_guards(
         &mut self,
         scrutinee: &HirExpr,
@@ -832,7 +864,7 @@ impl<'a> Builder<'a> {
         ty: Ty,
         span: Span,
     ) -> Option<Local> {
-        let scrutinee_local = self.lower_expr(scrutinee)?;
+        let scrutinee_local = self.lower_scrutinee(scrutinee, span)?;
         self.temp_scrutinees.insert(scrutinee.id.0, scrutinee_local);
         let result_local = self.fresh(ty);
         let join = self.new_block(span);
@@ -1417,7 +1449,11 @@ impl<'a> Builder<'a> {
                     (answer, merge)
                 });
                 if let Some(order) = order {
-                    let declared_tys = self.enums.field_tys_of(&matched_enum, &name.name);
+                    let declared_tys = self.placed_variant_tys(
+                        self.locals[scrutinee.0 as usize].ty,
+                        &matched_enum,
+                        &name.name,
+                    );
                     let payload_offsets = self.variant_payload_offsets(
                         declared_tys.as_deref().unwrap_or(&[]),
                         order.len(),
@@ -1757,7 +1793,11 @@ impl<'a> Builder<'a> {
                     // Bind payload fields and check nested patterns by
                     // loading from offsets (i+1)*8 of the scrutinee pointer.
                     let any_payload = self.enums.enum_has_any_payload(&matched_enum);
-                    let declared_tys = self.enums.field_tys_of(&matched_enum, &name.name);
+                    let declared_tys = self.placed_variant_tys(
+                        self.locals[scrutinee.0 as usize].ty,
+                        &matched_enum,
+                        &name.name,
+                    );
                     let payload_offsets = self.variant_payload_offsets(
                         declared_tys.as_deref().unwrap_or(&[]),
                         fields.len(),
@@ -3104,7 +3144,10 @@ impl<'a> Builder<'a> {
     ) -> Local {
         use gossamer_types::TyKind;
         let by_word = self.tcx.is_payload_enum(binding_ty)
-            || matches!(self.tcx.kind_of(binding_ty), TyKind::String);
+            || matches!(
+                self.tcx.kind_of(binding_ty),
+                TyKind::String | TyKind::JsonValue
+            );
         let aggregate = matches!(
             self.tcx.kind_of(binding_ty),
             TyKind::Adt { .. } | TyKind::Tuple(_) | TyKind::Array { .. }
@@ -3165,13 +3208,12 @@ impl<'a> Builder<'a> {
         dest
     }
 
-    /// Binds the payload of the carrier the `&mut` `carrier` names, for an arm
-    /// that writes it in place. The carrier is `[disc, payload]` at the
-    /// reference's address, read as a node whose one payload word sits past
-    /// the discriminant. A struct, tuple, or array payload is a box the carrier
-    /// holds, made its alone and bound as a `&mut` to its value; a string or a
-    /// counted enum is bound by the address of its word; a container is made
-    /// the carrier's alone and bound as its handle.
+    /// Binds the payload of the carrier `carrier` points to, for an arm that writes it in place.
+    /// The carrier is `[disc, payload]` at the reference's address, read as a node whose one
+    /// payload word sits past the discriminant. A struct, tuple, or array payload is a box,
+    /// copied first if shared and bound as a `&mut` to its value; a string, a `json::Value`, or
+    /// a counted enum is bound by the address of its word; a container is copied first if shared
+    /// and bound as its handle.
     fn carrier_payload_through_mut(
         &mut self,
         carrier: Local,
@@ -3204,10 +3246,13 @@ impl<'a> Builder<'a> {
             mutability: gossamer_types::Mutbl::Mut,
             inner: payload,
         });
-        // A counted enum node, a string, and a `Frozen` box are each one
-        // counted word, bound by its slot.
+        // A counted enum node, a string, a `json::Value`, and a `Frozen` box are
+        // each one word a store replaces whole, bound by its slot.
         if self.tcx.is_payload_enum(payload)
-            || matches!(self.tcx.kind_of(payload), TyKind::String)
+            || matches!(
+                self.tcx.kind_of(payload),
+                TyKind::String | TyKind::JsonValue
+            )
             || self.tcx.frozen_payload(payload).is_some()
         {
             let dest = self.fresh(ref_ty);
@@ -3406,7 +3451,7 @@ impl<'a> Builder<'a> {
         let scrut_enum = self.enum_index_name_of(scrut_ty);
         let declared_tys = scrut_enum
             .as_ref()
-            .and_then(|en| self.enums.field_tys_of(en, &name.name))
+            .and_then(|en| self.placed_variant_tys(scrut_ty, en, &name.name))
             .or_else(|| self.enums.variant_field_tys.get(&name.name).cloned());
         let payload_offsets =
             self.variant_payload_offsets(declared_tys.as_deref().unwrap_or(&[]), fields.len());
@@ -3488,7 +3533,10 @@ impl<'a> Builder<'a> {
             let payload_is_aggregate = payload_is_aggregate
                 || (through_mut_slot
                     && (self.tcx.is_payload_enum(binding_ty)
-                        || matches!(self.tcx.kind_of(binding_ty), TyKind::String)));
+                        || matches!(
+                            self.tcx.kind_of(binding_ty),
+                            TyKind::String | TyKind::JsonValue
+                        )));
             let bind_in_place = !scrut_is_inline
                 && payload_is_aggregate
                 && matches!(
@@ -3583,7 +3631,10 @@ impl<'a> Builder<'a> {
                     // each back end's own representation of it.
                     let by_word = through_mut_slot
                         && (self.tcx.is_payload_enum(binding_ty)
-                            || matches!(self.tcx.kind_of(binding_ty), TyKind::String));
+                            || matches!(
+                                self.tcx.kind_of(binding_ty),
+                                TyKind::String | TyKind::JsonValue
+                            ));
                     let reader = if bind_in_place && by_word {
                         "gos_enum_word_addr"
                     } else if bind_in_place && !boxed {
@@ -4374,6 +4425,12 @@ impl<'a> Builder<'a> {
                 .map(|elem| self.peel_ref_ty(elem))
                 .filter(|elem| self.is_aggregate_key(*elem))
                 .and_then(|elem| self.key_descriptor(elem).map(|desc| (elem, desc)));
+            // An enum element is a node, and the snapshot holds the nodes.
+            let enum_elem = self
+                .first_generic_of(probe_expr.ty)
+                .map(|elem| self.peel_ref_ty(elem))
+                .filter(|elem| self.struct_name_of(*elem).is_none())
+                .filter(|elem| self.ensure_enum_eq_desc(*elem).is_some());
             // An integer set's snapshot slots hold the elements' own words, so
             // the loop binds the width the set declares - a `u64` element
             // reads unsigned.
@@ -4392,7 +4449,10 @@ impl<'a> Builder<'a> {
                     None,
                 ),
                 (false, Some((elem, desc))) => (elem, "gos_rt_set_to_vec_skey", Some(desc)),
-                (false, None) => (self.tcx.string_ty(), "gos_rt_set_to_vec", None),
+                (false, None) => match enum_elem {
+                    Some(elem) => (elem, "gos_rt_set_to_vec_ekey", None),
+                    None => (self.tcx.string_ty(), "gos_rt_set_to_vec", None),
+                },
             };
             return self.lower_for_set(
                 probe_expr,

@@ -523,7 +523,7 @@ impl<'a> Builder<'a> {
                 && gossamer_abi::answers_counted_element(name)
                 && destination.projection.is_empty()
                 && let Some(payload) =
-                    self.option_payload_of(self.locals[destination.local.0 as usize].ty)
+                    self.enum_payload_ty(self.locals[destination.local.0 as usize].ty, 0)
                 && (self.is_result_or_option_adt(payload) || self.tcx.is_flat_enum_ty(payload))
             {
                 let _ = self.ensure_aggr_copy_meta(payload);
@@ -599,6 +599,16 @@ impl<'a> Builder<'a> {
         counted.then_some((at, path))
     }
 
+    /// The part of a drop description's symbol that spells its child entries.
+    pub(crate) fn layout_suffix(child_entries: &[i64]) -> String {
+        child_entries.iter().fold(String::new(), |mut out, entry| {
+            use std::fmt::Write as _;
+            // Writing to a `String` cannot fail.
+            let _ = write!(out, "_{entry:x}");
+            out
+        })
+    }
+
     /// Registers the child layout of a lifted closure's environment and
     /// answers the codegen symbol naming it.
     ///
@@ -615,12 +625,7 @@ impl<'a> Builder<'a> {
         // Each instantiation of a generic closure captures values of its own
         // types, so the layout is part of the name: two layouts never share
         // one symbol.
-        let layout = child_entries.iter().fold(String::new(), |mut out, entry| {
-            use std::fmt::Write as _;
-            // Writing to a `String` cannot fail.
-            let _ = write!(out, "_{entry:x}");
-            out
-        });
+        let layout = Self::layout_suffix(child_entries);
         let symbol = format!("gos_rc_meta_closure_{sanitised}{layout}");
         let mut blob = vec![RC_KIND_STRUCT, 1, 0, child_entries.len() as i64];
         blob.extend_from_slice(child_entries);
@@ -655,7 +660,14 @@ impl<'a> Builder<'a> {
         // words as its value takes, as the lifted body's prologue reads them.
         let mut next_word = 1i64;
         for (i, cap) in captures.iter().enumerate() {
-            let mut value_local = self.lower_expr(cap)?;
+            let captured = self.lower_expr(cap)?;
+            // The closure may outlive the method whose `self` it captures, so
+            // the environment stores the value rather than the reference.
+            let mut value_local = if matches!(self.tcx.kind_of(cap.ty), TyKind::Ref { .. }) {
+                captured
+            } else {
+                self.read_shared_reference(captured, span)
+            };
             let value_ty = self.locals[value_local.0 as usize].ty;
             let word = next_word;
             // The closure's body reads this capture back by offset, where
@@ -722,6 +734,13 @@ impl<'a> Builder<'a> {
             ) {
                 child_entries.push(word | (RC_CHILD_VEC << RC_CHILD_KIND_SHIFT));
                 vec_captures[i] = true;
+            } else if matches!(
+                self.tcx.kind_of(value_ty),
+                gossamer_types::TyKind::JsonValue
+            ) {
+                // The environment gets a new handle and frees it when it dies.
+                value_local = self.own_json_handle(value_local, span);
+                child_entries.push(word | (gossamer_abi::rc::RC_CHILD_JSON << RC_CHILD_KIND_SHIFT));
             } else if let Some((kind, retain)) = self
                 .shared_handle_capture(cap.ty)
                 .or_else(|| self.shared_handle_capture(value_ty))
@@ -919,6 +938,38 @@ impl<'a> Builder<'a> {
         }
         self.local_closure.insert(env_local, name.name.clone());
         Some(env_local)
+    }
+
+    /// Whether `ty` is an `Option` or a `Result` whose first payload is a
+    /// `json::Value`.
+    pub(crate) fn carries_json(&self, ty: Ty) -> bool {
+        matches!(self.tcx.kind_of(ty), gossamer_types::TyKind::Adt { def, substs }
+        if (def.local == u32::MAX || def.local == u32::MAX - 1)
+            && substs.types().first().is_some_and(|payload| matches!(
+                self.tcx.kind_of(*payload),
+                gossamer_types::TyKind::JsonValue
+            )))
+    }
+
+    /// `value`, a `json::Value` or a carrier of one, with a new handle for a
+    /// closure environment or an enum node.
+    pub(crate) fn own_json_handle(&mut self, value: Local, span: Span) -> Local {
+        let ty = self.locals[value.0 as usize].ty;
+        let own = self.fresh(ty);
+        let name = if matches!(self.tcx.kind_of(ty), gossamer_types::TyKind::JsonValue) {
+            "gos_rt_json_clone"
+        } else {
+            "gos_rt_json_own_payload"
+        };
+        self.emit_assign(
+            Place::local(own),
+            Rvalue::CallIntrinsic {
+                name,
+                args: vec![Operand::Copy(Place::local(value))],
+            },
+            span,
+        );
+        own
     }
 
     /// The child kind and retain for a value stored in a closure's

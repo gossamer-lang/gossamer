@@ -1363,8 +1363,8 @@ fn paired_err_arm_calls(
         .collect()
 }
 
-/// Gives a `String` or boxed enum parameter the body rebinds an owned local in
-/// its place.
+/// Gives a `String`, `Vec`, `json::Value`, or boxed enum parameter the body rebinds an
+/// owned local in its place.
 ///
 /// A parameter is the caller's value, borrowed for the call, while a value the
 /// body assigns to it (`s = f"{s}!"`, `s += "z"`) is the frame's own. The body
@@ -1386,15 +1386,34 @@ pub(crate) fn shadow_rebound_counted_parameters(body: &mut Body, tcx: &gossamer_
             .any(|stmt| matches!(&stmt.kind, StatementKind::Assign { place, .. } if whole(place)))
             || matches!(&block.terminator, Terminator::Call { destination, .. } if whole(destination))
     };
+    // A `json::Value` has one owner and no count, so a store through a `&mut`
+    // of the parameter would free the caller's value.
+    let passes_by_mut = |block: &crate::ir::BasicBlock, local: Local| {
+        block.stmts.iter().any(|stmt| {
+            matches!(&stmt.kind, StatementKind::Assign {
+                rvalue: Rvalue::Ref { mutable: true, place },
+                ..
+            } if place.local == local && place.projection.is_empty())
+        })
+    };
     for i in 1..=arity.min(n_locals.saturating_sub(1)) {
         let decl = &body.locals[i];
         let counted = matches!(tcx.kind_of(decl.ty), gossamer_types::TyKind::String)
             || (tcx.is_payload_enum(decl.ty) && tcx.is_rc_managed(decl.ty));
-        if decl.region || !counted {
+        let json = matches!(tcx.kind_of(decl.ty), gossamer_types::TyKind::JsonValue);
+        let vec = matches!(
+            tcx.kind_of(decl.ty),
+            gossamer_types::TyKind::Vec(_) | gossamer_types::TyKind::Slice(_)
+        );
+        if decl.region || !(counted || json || vec) {
             continue;
         }
         let param = Local(u32::try_from(i).expect("local index fits in u32"));
-        if !body.blocks.iter().any(|block| rebinds(block, param)) {
+        if !body
+            .blocks
+            .iter()
+            .any(|block| rebinds(block, param) || (json && passes_by_mut(block, param)))
+        {
             continue;
         }
         let shadow = Local(u32::try_from(body.locals.len()).expect("local index fits in u32"));
@@ -1417,6 +1436,128 @@ pub(crate) fn shadow_rebound_counted_parameters(body: &mut Body, tcx: &gossamer_
                 inlined: None,
             },
         );
+        // A vector is owned this way only where the shadow counts every value it
+        // is given; elsewhere the parameter stays the caller's.
+        if vec && !super::rebound_vec_owners(body, tcx)[shadow.0 as usize] {
+            body.blocks[0].stmts.remove(0);
+            for block in &mut body.blocks {
+                crate::lower::builder::rename_local_in_block(block, shadow, param);
+            }
+            body.locals.pop();
+        }
+    }
+}
+
+/// Gives each `Map`, `Set`, deque, or heap parameter the body reassigns a local
+/// variable in its place, and returns the variables.
+///
+/// The variable starts as a clone, so the release passes free it like any other
+/// local. [`count_rebound_tables`] replaces the clone afterwards.
+pub(crate) fn shadow_rebound_tables(body: &mut Body, tcx: &gossamer_types::TyCtxt) -> Vec<Local> {
+    let mut shadows = Vec::new();
+    for i in 1..=(body.arity as usize).min(body.locals.len().saturating_sub(1)) {
+        let param = Local(u32::try_from(i).expect("local index fits in u32"));
+        let Some(clone) = super::param_reads::table_clone_symbol(tcx, body.locals[i].ty) else {
+            continue;
+        };
+        let whole = |place: &Place| place.local == param && place.projection.is_empty();
+        let reassigned = body.blocks.iter().any(|block| {
+            block.stmts.iter().any(
+                |stmt| matches!(&stmt.kind, StatementKind::Assign { place, .. } if whole(place)),
+            ) || matches!(&block.terminator, Terminator::Call { destination, .. } if whole(destination))
+        });
+        if body.locals[i].region || !reassigned {
+            continue;
+        }
+        let shadow = Local(u32::try_from(body.locals.len()).expect("local index fits in u32"));
+        body.locals.push(LocalDecl {
+            mutable: true,
+            ..body.locals[i].clone()
+        });
+        let first = BlockId(u32::try_from(body.blocks.len()).expect("block index fits in u32"));
+        for block in &mut body.blocks {
+            crate::lower::builder::rename_local_in_block(block, param, shadow);
+            super::iterators::retarget(&mut block.terminator, BlockId(0), first);
+        }
+        let entry = crate::ir::BasicBlock {
+            id: BlockId(0),
+            stmts: Vec::new(),
+            terminator: Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(clone.to_string())),
+                args: vec![Operand::Copy(Place::local(param))],
+                destination: Place::local(shadow),
+                target: Some(first),
+            },
+            span: body.blocks[0].span,
+            terminator_span: None,
+            terminator_inlined: body.blocks[0].terminator_inlined.clone(),
+        };
+        let mut moved = std::mem::replace(&mut body.blocks[0], entry);
+        moved.id = first;
+        body.blocks.push(moved);
+        shadows.push(shadow);
+    }
+    shadows
+}
+
+/// Replaces the clone each of `shadows` starts with by the caller's value and an
+/// added reference, so a function that edits its parameter in place copies
+/// nothing.
+pub(crate) fn count_rebound_tables(
+    body: &mut Body,
+    tcx: &gossamer_types::TyCtxt,
+    shadows: &[Local],
+) {
+    let unit_ty = tcx.unit_interned().unwrap_or(body.locals[0].ty);
+    for &shadow in shadows {
+        let Some((retain, _)) =
+            super::tables::table_share_helpers(tcx, body.locals[shadow.0 as usize].ty)
+        else {
+            continue;
+        };
+        let sink = Local(u32::try_from(body.locals.len()).expect("local index fits in u32"));
+        for block in &mut body.blocks {
+            let Terminator::Call {
+                args,
+                destination,
+                target: Some(target),
+                ..
+            } = &block.terminator
+            else {
+                continue;
+            };
+            if destination.local != shadow
+                || !matches!(args.first(), Some(Operand::Copy(arg))
+                    if (1..=body.arity).contains(&arg.local.0))
+            {
+                continue;
+            }
+            let assign = |place: Place, rvalue: Rvalue| Statement {
+                kind: StatementKind::Assign { place, rvalue },
+                span: block.span,
+                inlined: None,
+            };
+            let entry = [
+                assign(Place::local(shadow), Rvalue::Use(args[0].clone())),
+                assign(
+                    Place::local(sink),
+                    Rvalue::CallIntrinsic {
+                        name: retain,
+                        args: args.clone(),
+                    },
+                ),
+            ];
+            let target = *target;
+            block.stmts.extend(entry);
+            block.terminator = Terminator::Goto { target };
+            body.locals.push(LocalDecl {
+                ty: unit_ty,
+                debug_name: None,
+                mutable: false,
+                region: false,
+            });
+            break;
+        }
     }
 }
 

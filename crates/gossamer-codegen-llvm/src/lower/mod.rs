@@ -187,6 +187,9 @@ pub(crate) struct Lowerer<'a> {
     /// Loop headers that poll for preemption on entry, from
     /// [`Lowerer::plan_preemption_polls`].
     pub(crate) preempt_headers: std::collections::HashSet<u32>,
+    /// Latch blocks whose branch back asks LLVM to unroll the loop in full,
+    /// from [`unroll::full_unroll_latches`].
+    pub(crate) unroll_latches: std::collections::HashSet<u32>,
     /// Inter-procedural capture summary. The emitter populates
     /// this once per module (via `build_capture_summary`) and the
     /// cleanup pass uses it to skip escape marks for callee
@@ -624,6 +627,10 @@ pub(crate) const TBAA_HEADER: &str = ", !tbaa !4";
 /// elements. Pairs with [`TBAA_HEADER`]: every access carrying this tag lands
 /// in payload memory, never on a runtime header word.
 pub(crate) const TBAA_DATA: &str = ", !tbaa !5";
+/// `!llvm.loop` suffix for the branch that closes a loop to unroll in full.
+/// Every such loop carries the one node `crate::emit::TBAA_METADATA` defines
+/// (`!6`): LLVM reads the node from each latch and never writes through it.
+pub(crate) const UNROLL_FULL: &str = ", !llvm.loop !6";
 
 mod emit_aggregate;
 mod emit_misc;
@@ -633,8 +640,10 @@ mod node_aliases;
 mod operand;
 mod rvalue;
 mod setup;
+mod simd;
 pub(crate) mod stack_check;
 mod stmt;
+mod unroll;
 mod unwind;
 
 fn local_slot(local: Local) -> String {

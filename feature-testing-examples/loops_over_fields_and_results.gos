@@ -1,0 +1,39 @@
+// Loops and chains over the lists in struct fields, tuples, rows of a grid,
+// array literals, and function results, some changed while they are walked.
+
+struct P { name: String, n: i64 }
+struct S { a: [i64; 3], v: Vec<i64>, ps: Vec<P>, t: (Vec<i64>, i64), grid: Vec<Vec<i64>> }
+impl S {
+    fn mine(&self) -> Vec<i64> { println("mine"); self.v }
+    fn grow(&mut self) -> i64 {
+        let mut t = 0
+        for (i, x) in self.v.iter().enumerate() { if i < 2 { self.v.push(x * 10) }; t += x }
+        t
+    }
+    fn total(&self) -> i64 { self.v.iter().map(|x| x + 1).sum() + self.a.iter().filter(|x| x > 1).count() }
+}
+struct D { v: Vec<i64> }
+impl Drop for D { fn drop(&mut self) { println(f"drop {self.v}") } }
+fn log(n: i64) -> Vec<i64> { println(f"log {n}"); #[n, n + 1, n + 2] }
+fn main() {
+    let mut s = S { a: [1, 2, 3], v: #[4, 5], ps: #[P { name: "a", n: 1 }, P { name: "b", n: 2 }], t: (#[7, 8], 1), grid: #[#[1, 2], #[3]] }
+    println(f"{s.grow()} {s.v} {s.total()}")
+    for (i, p) in s.ps.iter().enumerate() { println(f"{i} {p.name}") }
+    println(s.ps.iter().map(|p| p.n).sum())
+    println(s.t.0.iter().map(|x| x * 2).collect())
+    for i in 0..2 { println(s.grid[i].iter().sum()) }
+    println(s.mine().iter().rev().map(|x| x + 1).collect())
+    for (a, b) in log(1).iter().zip(log(5).iter()) { println(a * b) }
+    println(log(2).iter().skip(1).max().unwrap_or(0))
+    let mut row = 0
+    for (i, x) in s.grid[row].iter().enumerate() { row = 1; s.grid[0] = #[]; println(f"{i} {x}") }
+    let d = D { v: #[1, 2, 3] }
+    let e = d
+    for (i, x) in d.v.iter().enumerate() { println(f"{i} {x} {e.v.len()}") }
+    let f = Frozen::new(s)
+    for (i, x) in f.v.iter().enumerate() { println(f"{i} {x}") }
+    println(f.ps.iter().map(|p| p.name).collect())
+    println([3, 1, 2].iter().map(|x| x * x).max().unwrap_or(0))
+    println(s.v.map(|x| x + 1).filter(|x| x > 5).sum())
+    println(s.v[1..3].iter().sum())
+}

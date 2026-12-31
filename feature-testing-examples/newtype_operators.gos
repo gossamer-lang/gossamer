@@ -1,0 +1,17 @@
+//! Operators written for a newtype.
+
+newtype Rank = i64
+impl Add for Rank { type Output = Rank fn add(self, other: Rank) -> Rank { let a: i64 = self.into(); let b: i64 = other.into(); (a + b + 100).into() } }
+impl Display for Rank { fn fmt(&self) -> String { "rank" } }
+impl Neg for Rank { type Output = Rank fn neg(self) -> Rank { 7.into() } }
+fn main() {
+    let a: Rank = 1.into()
+    let b: Rank = 11.into()
+    let c: i64 = (a + b).into()
+    let d: i64 = (-a).into()
+    println(f"{a} {c} {d} {#[a]}")
+    let mut e = a
+    e += b
+    let g: i64 = e.into()
+    println(g)
+}

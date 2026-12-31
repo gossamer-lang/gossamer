@@ -271,6 +271,7 @@ impl<'a> Builder<'a> {
                     a = cloned;
                 }
                 if rt.starts_with("gos_rt_chan_") {
+                    self.type_sent_table(a, arg.ty);
                     self.ensure_sent_carrier_metas(a);
                 }
                 arg_operands.push(Operand::Copy(Place::local(a)));
@@ -1400,6 +1401,7 @@ impl<'a> Builder<'a> {
                     a = cloned;
                 }
                 if rt.starts_with("gos_rt_chan_") {
+                    self.type_sent_table(a, arg.ty);
                     self.ensure_sent_carrier_metas(a);
                 }
                 arg_operands.push(Operand::Copy(Place::local(a)));
@@ -1685,14 +1687,17 @@ impl<'a> Builder<'a> {
             }
         }
 
-        // An aggregate payload is copied out of the carrier in place, so the
+        // An aggregate or table payload is copied out of the carrier in place, so the
         // answer takes its own shares of the value's children the way a
         // `match` binding does; the word helper would hand back the payload's
         // address with no share behind it. The lowered receiver decides, since
         // a chained call leaves the HIR receiver type a variable.
-        if runtime_symbol == Some("gos_rt_result_unwrap_or")
-            && let Some(payload_ty) = self.enum_payload_ty(lowered_recv_ty, 0)
-            && self.tcx.elem_is_addressed_aggregate(payload_ty)
+        if matches!(
+            runtime_symbol,
+            Some("gos_rt_result_unwrap_or" | "gos_rt_result_unwrap_or_map")
+        ) && let Some(payload_ty) = self.enum_payload_ty(lowered_recv_ty, 0)
+            && (self.tcx.elem_is_addressed_aggregate(payload_ty)
+                || crate::lower::helpers::table_payload_kind(self.tcx, payload_ty).is_some())
             && let [_, Operand::Copy(fallback)] = arg_operands.as_slice()
             && fallback.projection.is_empty()
         {
@@ -2033,6 +2038,7 @@ impl<'a> Builder<'a> {
                 a
             };
             if runtime_symbol.is_some_and(|rt| rt.starts_with("gos_rt_chan_")) {
+                self.type_sent_table(a, arg.ty);
                 self.ensure_sent_carrier_metas(a);
             }
             // An inserted `Option` or `Result` goes by address.

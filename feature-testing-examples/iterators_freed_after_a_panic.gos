@@ -1,0 +1,71 @@
+// An iterator, and the elements it has pulled, are freed when a panic ends the
+// goroutine that was using it.
+
+fn number(n: i64) -> i64 {
+    if n == 3 { panic("three") }
+    n
+}
+fn nums() -> Vec<i64> { #[5, 3, 1] }
+fn take(it: Iterator<i64>, n: i64) -> i64 { let k = number(n); it.sum() + k }
+fn maybe(c: bool, n: i64) -> i64 {
+    let it = nums().iter().map(|a| a + 1)
+    let before = number(n - 1)
+    let t = if c { it.sum() } else { 0 }
+    t + before + number(n)
+}
+fn chained(n: i64) -> i64 {
+    let a = nums().iter().map(|a| f"{a}")
+    let b = a
+    let k = number(n)
+    let c = b.map(|s| s.len())
+    let j = number(n + 1)
+    c.sum() + k + j
+}
+fn stepped(n: i64) -> i64 {
+    let mut it = nums().iter().map(|a| f"{a}")
+    let first = it.next().unwrap_or("").len()
+    let k = number(n)
+    let mut t = first + k
+    for s in it { t += s.len() + number(n + 1) }
+    t + number(n + 2)
+}
+fn pairs(n: i64) -> i64 {
+    let it = nums().iter().map(|a| a + 1).enumerate()
+    let k = number(n)
+    let v = it.collect()
+    v.len() + k + number(n + 1)
+}
+fn main() {
+    for i in 0..3 {
+        let r = spawn(|| take(nums().iter().map(|a| a + 1), i + 2)).join()
+        println(f"take {r:?}")
+        let r = spawn(|| maybe(true, i + 2)).join()
+        println(f"maybe {r:?}")
+        let r = spawn(|| maybe(false, i + 2)).join()
+        println(f"maybe not {r:?}")
+        let r = spawn(|| chained(i + 1)).join()
+        println(f"chained {r:?}")
+        let r = spawn(|| stepped(i + 1)).join()
+        println(f"stepped {r:?}")
+        let r = spawn(|| pairs(i + 1)).join()
+        println(f"pairs {r:?}")
+        let r = spawn(|| nums().iter().map(|a| number(a + i)).zip(nums().iter()).collect().len()).join()
+        println(f"zip {r:?}")
+        let r = spawn(|| nums().iter().zip(nums().iter().skip(number(i + 1))).collect().len()).join()
+        println(f"zip arg {r:?}")
+        let r = spawn(|| nums().iter().zip(nums().iter().map(|a| number(a + i))).collect().len()).join()
+        println(f"zip right {r:?}")
+        let r = spawn(|| nums().iter().zip(nums().iter()).map(|(a, b)| number(a + i) + b).collect().len()).join()
+        println(f"zip then map {r:?}")
+        let r = spawn(|| nums().iter().map(|a| number(a + i)).chain(nums().iter()).collect().len()).join()
+        println(f"chain {r:?}")
+        let r = spawn(|| nums().iter().map(|a| f"{a}").filter(|s| number(s.len() + 2 + i) > 0).count()).join()
+        println(f"filter strings {r:?}")
+        let r = spawn(|| nums().iter().map(|a| f"{a}").find(|s| number(s.len() + 2 + i) > 9).is_some()).join()
+        println(f"find strings {r:?}")
+        let r = spawn(|| nums().iter().map(|a| f"{a}").fold(0, |t, s| t + number(s.len() + 2 + i))).join()
+        println(f"fold strings {r:?}")
+        let r = spawn(|| nums().iter().map(|a| f"{a}").any(|s| number(s.len() + 2 + i) > 9)).join()
+        println(f"any strings {r:?}")
+    }
+}

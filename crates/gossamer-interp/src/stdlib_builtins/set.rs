@@ -112,6 +112,8 @@ pub(crate) type SetEntries = crate::vm_map::VmMap;
 /// Entry point invoked from `builtins::install`.
 use super::*;
 
+use crate::vm_map::KeyOrder;
+
 pub(crate) fn install_set(globals: &mut Vec<(&'static str, Value)>) {
     let entries: &[(&str, BuiltinFnPub)] = &[
         ("Set::new", builtin_set_new),
@@ -278,10 +280,21 @@ pub(crate) fn builtin_btreeset_new(_args: &[Value]) -> RuntimeResult<Value> {
     builtin_set_new_named("BTreeSet")
 }
 
+/// `__btree_set_new(order, [items])`: a `BTreeSet` in the order
+/// [`KeyOrder::of_argument`] reads, filled from the optional items.
+pub(crate) fn builtin_btree_set_new_ordered(args: &[Value]) -> RuntimeResult<Value> {
+    let order = KeyOrder::of_argument(args.first());
+    let handle = register_btree_set(SetEntries::ordered(order));
+    for value in args.get(1).and_then(array_as_values).unwrap_or_default() {
+        builtin_set_insert(&[handle.clone(), value])?;
+    }
+    Ok(handle)
+}
+
 fn builtin_set_new_named(name: &'static str) -> RuntimeResult<Value> {
     let id = next_set_handle();
     let entries = if name == "BTreeSet" {
-        SetEntries::ordered(crate::vm_map::KeyOrder::Natural)
+        SetEntries::ordered(KeyOrder::Natural)
     } else {
         SetEntries::default()
     };
@@ -410,14 +423,15 @@ pub(crate) fn set_display_snapshot(value: &Value) -> Option<Vec<Value>> {
 
 fn set_values(value: &Value, sorted: bool) -> Option<Vec<Value>> {
     let id = set_id_of(value)?;
-    // An element type that writes its own `cmp` seats each element by that
-    // body as it arrives, so the walk is already the set's order.
+    // A set that knows its element type's order seats each element by it as
+    // it arrives, so the walk is already the set's order.
     let (values, by_element_order) = SET_REGISTRY.with(|r| {
         r.borrow()
             .get(&id)
             .map(|s| {
-                let by_element_order =
-                    matches!(s.key_order(), Some(crate::vm_map::KeyOrder::User(_)));
+                let by_element_order = s
+                    .key_order()
+                    .is_some_and(|order| order != KeyOrder::Natural);
                 let mut entries: Vec<(&MapKey, &Value)> = s.iter().collect();
                 if sorted && !by_element_order {
                     entries.sort_by_key(|(key, _)| (*key).clone());

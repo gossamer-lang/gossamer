@@ -27,6 +27,8 @@ use super::*;
 //                    whose type is that enum
 //   DESC_ENUM_REF    a `u16` distance back to an enclosing entry, for a
 //                    field whose type is that enum or struct
+//   DESC_DECLARED    the number of a type with a hand-written `cmp` or `eq`, then
+//                    the type's descriptor
 //   DESC_FLAT_ENUM   region count, each region's slot span, variant count,
 //                    then per variant its field count followed by, per
 //                    field, its region and its descriptor; the value is a
@@ -129,6 +131,11 @@ unsafe fn desc_span_walk(tags: *const u8, cursor: &mut usize) -> usize {
             unsafe { skip_cmp_desc(tags, cursor) };
             1
         }
+        gossamer_abi::DESC_DECLARED => {
+            *cursor += gossamer_abi::DECLARED_ID_BYTES;
+            // SAFETY: `cursor` addresses the type's descriptor.
+            unsafe { desc_span_walk(tags, cursor) }
+        }
         gossamer_abi::DESC_ENUM_REF => {
             let tag_at = *cursor - 1;
             // SAFETY: `cursor` addresses the two distance bytes of the entry.
@@ -172,9 +179,14 @@ unsafe fn skip_packed_leaves(tags: *const u8, cursor: &mut usize, leaves: usize)
         // SAFETY: each leaf entry is three bytes inside the descriptor (contract).
         let kind = unsafe { *tags.add(*cursor + 2) };
         *cursor += 3;
+        if kind == gossamer_abi::packed_leaf::DECLARED {
+            *cursor += 1;
+        }
         if matches!(
             kind,
-            gossamer_abi::packed_leaf::NESTED | gossamer_abi::packed_leaf::NICHE
+            gossamer_abi::packed_leaf::NESTED
+                | gossamer_abi::packed_leaf::NICHE
+                | gossamer_abi::packed_leaf::DECLARED
         ) {
             // SAFETY: a nested or one-word carrier leaf is followed by a whole descriptor.
             unsafe { skip_cmp_desc(tags, cursor) };
@@ -251,6 +263,11 @@ pub(crate) unsafe fn skip_cmp_desc(tags: *const u8, cursor: &mut usize) {
                     unsafe { skip_cmp_desc(tags, cursor) };
                 }
             }
+        }
+        gossamer_abi::DESC_DECLARED => {
+            *cursor += gossamer_abi::DECLARED_ID_BYTES;
+            // SAFETY: `cursor` addresses the type's descriptor.
+            unsafe { skip_cmp_desc(tags, cursor) };
         }
         gossamer_abi::DESC_ENUM_REF => *cursor += 2,
         gossamer_abi::DESC_FLAT_ENUM => {
@@ -350,6 +367,8 @@ const fn desc_tag_is_flat(tag: u8) -> bool {
             | gossamer_abi::DESC_PACKED
             | gossamer_abi::DESC_FLAT_ENUM
             | gossamer_abi::DESC_ENUM_REF
+            | gossamer_abi::DESC_BOXED
+            | gossamer_abi::DESC_DECLARED
     )
 }
 
@@ -535,6 +554,122 @@ pub(crate) unsafe fn compare_desc(
     unsafe { compare_desc_in(CmpMode::Order, a, b, tags, cursor, storage, self_desc) }
 }
 
+/// Compares two values of a type with a hand-written `cmp` or `eq`, through that
+/// function where `mode` has one.
+///
+/// # Safety
+/// As for [`compare_desc`], with `cursor` at an entry of that kind.
+unsafe fn compare_declared(
+    mode: CmpMode,
+    a: *const u8,
+    b: *const u8,
+    tags: *const u8,
+    cursor: &mut usize,
+    storage: CmpStorage,
+    self_desc: Option<usize>,
+) -> i64 {
+    // SAFETY: the entry's number follows its tag.
+    let declared = unsafe { declared_functions(tags, *cursor) };
+    *cursor += 1 + gossamer_abi::DECLARED_ID_BYTES;
+    let function = declared.and_then(|d| match mode {
+        CmpMode::Order => d.cmp,
+        CmpMode::Equal => d.eq,
+    });
+    if let Some(function) = function {
+        let (at_a, at_b) = if function.takes_address() {
+            // SAFETY: `a` and `b` are laid out as the entry describes (caller contract).
+            unsafe { inline_bases(a, b, storage) }
+        } else {
+            (a, b)
+        };
+        if !at_a.is_null() && !at_b.is_null() {
+            // SAFETY: `cursor` addresses the type's descriptor.
+            unsafe { skip_cmp_desc(tags, cursor) };
+            // SAFETY: the function was compiled for the type of the values at `a` and
+            // `b`, which both addresses hold.
+            return ord_code(unsafe { function.order_at(at_a, at_b) });
+        }
+    }
+    // SAFETY: the type's descriptor describes `a` and `b` as the entry does.
+    unsafe { compare_desc_in(mode, a, b, tags, cursor, storage, self_desc) }
+}
+
+/// Compares two tuples field by field.
+///
+/// # Safety
+/// As for [`compare_desc`], with `cursor` at an entry of that kind.
+unsafe fn compare_tuple(
+    mode: CmpMode,
+    a: *const u8,
+    b: *const u8,
+    tags: *const u8,
+    cursor: &mut usize,
+    storage: CmpStorage,
+    self_desc: Option<usize>,
+) -> i64 {
+    *cursor += 1;
+    // SAFETY: `tags` is a compiler-emitted ordering descriptor (this `unsafe fn`'s
+    // caller), and the read stays inside the entry at `cursor`.
+    let arity = unsafe { *tags.add(*cursor) } as usize;
+    *cursor += 1;
+    // A tuple reached by word - a carrier's payload - keeps its slots
+    // in the block that word addresses.
+    // SAFETY: this `unsafe fn`'s caller passes `a` and `b` values laid out as the entry
+    // at `cursor` describes.
+    let (a, b) = unsafe { inline_bases(a, b, storage) };
+    // Where every field is one byte of descriptor over one slot, the
+    // field's descriptor is at a known offset and its span is one, so
+    // the ordering is read straight off the slots. The general walk
+    // below re-derives both per field, per comparison, which is what
+    // an ordered container spends its time on.
+    // SAFETY: `i` is below the tuple's arity, inside the entry.
+    let flat = (0..arity).all(|i| desc_tag_is_flat(unsafe { *tags.add(*cursor + i) }));
+    if flat {
+        let mut result = 0i64;
+        for i in 0..arity {
+            // SAFETY: `i` is below the tuple's arity, inside the entry.
+            let tag = unsafe { *tags.add(*cursor + i) };
+            // SAFETY: each flat field is one word at slot `i` of the tuple.
+            let ord = unsafe { compare_flat_in(mode, tag, a.add(i * 8), b.add(i * 8)) };
+            if result == 0 {
+                result = ord;
+            }
+        }
+        *cursor += arity;
+        return result;
+    }
+    let mut result = 0i64;
+    let mut slot = 0usize;
+    for _ in 0..arity {
+        // SAFETY: `cursor` addresses the next entry of the compiler-emitted descriptor
+        // `tags`.
+        let span = unsafe { desc_slot_span(tags, *cursor) };
+        // Field order decides the ordering, so once a field has
+        // returned the rest are only walked past, not compared.
+        if result == 0 {
+            let mut c = *cursor;
+            // SAFETY: each field lies at slot `slot` of the tuple, laid out as its entry
+            // describes.
+            result = unsafe {
+                compare_desc_in(
+                    mode,
+                    a.add(slot * 8),
+                    b.add(slot * 8),
+                    tags,
+                    &mut c,
+                    CmpStorage::Inline,
+                    self_desc,
+                )
+            };
+        }
+        // SAFETY: `cursor` addresses the next entry of the compiler-emitted descriptor
+        // `tags`.
+        unsafe { skip_cmp_desc(tags, cursor) };
+        slot += span;
+    }
+    result
+}
+
 /// [`compare_desc`] deciding what `mode` asks.
 ///
 /// # Safety
@@ -552,69 +687,14 @@ pub(crate) unsafe fn compare_desc_in(
     // the read stays inside the entry at `cursor`.
     let tag = unsafe { *tags.add(*cursor) };
     match tag {
-        gossamer_abi::TUPLE_TAG_NESTED => {
-            *cursor += 1;
-            // SAFETY: `tags` is a compiler-emitted ordering descriptor (this `unsafe fn`'s
-            // caller), and the read stays inside the entry at `cursor`.
-            let arity = unsafe { *tags.add(*cursor) } as usize;
-            *cursor += 1;
-            // A tuple reached by word - a carrier's payload - keeps its slots
-            // in the block that word addresses.
-            // SAFETY: this `unsafe fn`'s caller passes `a` and `b` values laid out as the entry
-            // at `cursor` describes.
-            let (a, b) = unsafe { inline_bases(a, b, storage) };
-            // Where every field is one byte of descriptor over one slot, the
-            // field's descriptor is at a known offset and its span is one, so
-            // the ordering is read straight off the slots. The general walk
-            // below re-derives both per field, per comparison, which is what
-            // an ordered container spends its time on.
-            // SAFETY: `i` is below the tuple's arity, inside the entry.
-            let flat = (0..arity).all(|i| desc_tag_is_flat(unsafe { *tags.add(*cursor + i) }));
-            if flat {
-                let mut result = 0i64;
-                for i in 0..arity {
-                    // SAFETY: `i` is below the tuple's arity, inside the entry.
-                    let tag = unsafe { *tags.add(*cursor + i) };
-                    // SAFETY: each flat field is one word at slot `i` of the tuple.
-                    let ord = unsafe { compare_flat_in(mode, tag, a.add(i * 8), b.add(i * 8)) };
-                    if result == 0 {
-                        result = ord;
-                    }
-                }
-                *cursor += arity;
-                return result;
-            }
-            let mut result = 0i64;
-            let mut slot = 0usize;
-            for _ in 0..arity {
-                // SAFETY: `cursor` addresses the next entry of the compiler-emitted descriptor
-                // `tags`.
-                let span = unsafe { desc_slot_span(tags, *cursor) };
-                // Field order decides the ordering, so once a field has
-                // answered the rest are only walked past, not compared.
-                if result == 0 {
-                    let mut c = *cursor;
-                    // SAFETY: each field lies at slot `slot` of the tuple, laid out as its entry
-                    // describes.
-                    result = unsafe {
-                        compare_desc_in(
-                            mode,
-                            a.add(slot * 8),
-                            b.add(slot * 8),
-                            tags,
-                            &mut c,
-                            CmpStorage::Inline,
-                            self_desc,
-                        )
-                    };
-                }
-                // SAFETY: `cursor` addresses the next entry of the compiler-emitted descriptor
-                // `tags`.
-                unsafe { skip_cmp_desc(tags, cursor) };
-                slot += span;
-            }
-            result
-        }
+        // SAFETY: this `unsafe fn`'s contract, handed on unchanged.
+        gossamer_abi::DESC_DECLARED => unsafe {
+            compare_declared(mode, a, b, tags, cursor, storage, self_desc)
+        },
+        // SAFETY: this `unsafe fn`'s contract, handed on unchanged.
+        gossamer_abi::TUPLE_TAG_NESTED => unsafe {
+            compare_tuple(mode, a, b, tags, cursor, storage, self_desc)
+        },
         gossamer_abi::DESC_ARRAY => {
             *cursor += 1;
             // SAFETY: `tags` is a compiler-emitted ordering descriptor (this `unsafe fn`'s
@@ -884,6 +964,34 @@ pub(crate) unsafe fn compare_desc_in(
                             self_desc,
                         )
                     }
+                } else if kind == gossamer_abi::packed_leaf::DECLARED {
+                    // SAFETY: the byte after the leaf says how the discriminant is stored.
+                    let width = match unsafe { *tags.add(*cursor) } {
+                        gossamer_abi::packed_leaf::U8 => 1,
+                        gossamer_abi::packed_leaf::U16 => 2,
+                        gossamer_abi::packed_leaf::U32 => 4,
+                        _ => 8,
+                    };
+                    *cursor += 1;
+                    // SAFETY: the leaf lies at its offset inside each packed value.
+                    let (wa, wb) = unsafe {
+                        (
+                            narrow_scalar(base_a.add(offset), width, false),
+                            narrow_scalar(base_b.add(offset), width, false),
+                        )
+                    };
+                    // SAFETY: both words are on the stack, laid out as the descriptor says.
+                    unsafe {
+                        compare_desc_in(
+                            mode,
+                            (&raw const wa).cast(),
+                            (&raw const wb).cast(),
+                            tags,
+                            cursor,
+                            CmpStorage::Inline,
+                            self_desc,
+                        )
+                    }
                 } else if kind == gossamer_abi::packed_leaf::NESTED {
                     // SAFETY: a nested leaf is followed by the descriptor of the words at its
                     // offset inside the packed value.
@@ -975,6 +1083,22 @@ pub(crate) unsafe fn compare_desc_in(
             unsafe { compare_flat_in(mode, tag, a, b) }
         }
     }
+}
+
+/// The functions of the type the `DESC_DECLARED` entry at `tag_at` names.
+///
+/// # Safety
+/// `tags` is a compiler-emitted ordering descriptor with a `DESC_DECLARED`
+/// entry at `tag_at`.
+unsafe fn declared_functions(
+    tags: *const u8,
+    tag_at: usize,
+) -> Option<crate::c_abi::declared_order::Declared> {
+    let id = (0..gossamer_abi::DECLARED_ID_BYTES).fold(0u64, |id, i| {
+        // SAFETY: the number's bytes follow the tag inside the entry.
+        id | (u64::from(unsafe { *tags.add(tag_at + 1 + i) }) << (7 * i))
+    });
+    crate::c_abi::declared_order::declared(id)
 }
 
 /// Compares two boxed 128-bit values whose words `a` and `b` address their
