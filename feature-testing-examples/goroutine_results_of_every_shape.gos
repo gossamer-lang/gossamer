@@ -13,7 +13,26 @@ fn mapped(n: i64) -> Result<Map<String, i64>, String> {
 
 fn name(n: i64) -> String { f"name {n}" }
 
+fn above(n: i64, limit: i64) -> bool { n > limit }
+
 fn main() {
+    // A `bool` or a narrow number from a closure that captures a variable.
+    let low = 1
+    let high = 300
+    println(format("{:?} {:?}", spawn(|| low > 5).join(), spawn(|| low < 5).join()))
+    println(format("{:?} {:?}", spawn(|| above(low, 5)).join(), spawn(|| above(high, 5)).join()))
+    println(format("{:?}", spawn(|| #[5, 3, 1].iter().any(|n| n + low > 9)).join()))
+    println(format("{:?} {:?}", spawn(|| (low - 9) as i8).join(), spawn(|| (low - 9) as i32).join()))
+    println(format("{:?} {:?}", spawn(|| (high - 100) as u8).join(), spawn(|| (high * 200) as u16).join()))
+    println(format("{:?} {:?}", spawn(|| (low as f32) * 1.5).join(), spawn(|| (low as f64) * 2.5).join()))
+    let first = spawn(|| low > 5)
+    let second = spawn(|| high > 5)
+    println(format("{:?} {:?}", first.join(), second.join()))
+    let checked = cohort {
+        let inside = spawn(|| low > 9)
+        println(format("{:?}", inside.join()))
+    }
+    println(checked.is_ok())
     println(spawn(|| P { name: name(1), n: 1 }).join().unwrap())
     println(spawn(|| (name(2), 2, 0.5)).join().unwrap())
     println(spawn(|| 170141183460469231731687303715884105727i128).join().unwrap())

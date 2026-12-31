@@ -36,6 +36,7 @@
 - Fixed: a panic in a closure passed to `max_by`, `min_by`, `find`, `position`, `filter_map`, `flat_map`, `take_while`, `partition`, `scan`, `chunk_by`, and similar methods ended the whole native program, even inside a goroutine.
 - Fixed: a panic in a closure passed to `map` or `filter` leaked the list built so far in native builds.
 - Fixed: a panic in a goroutine leaked the iterator it was using, and the list being collected, in native builds and the JIT.
+- Fixed: `spawn(|| n > 5).join()` could return `Ok(true)` for a false result in native builds when the closure used a variable from outside.
 - Fixed: a goroutine started directly in `main`, outside a `cohort`, left about 30 bytes behind after `join()`. A program that kept starting them slowly grew.
 - Fixed: `if let Ok(Some(x)) = task.join()`, and similar nested patterns inside a loop, could leak `x` in native builds and the JIT.
 - Fixed: native builds and the JIT could crash when a goroutine used an `Option` or `Result` of a struct with a single field.

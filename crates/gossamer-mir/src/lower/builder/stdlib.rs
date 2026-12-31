@@ -1224,8 +1224,13 @@ impl<'a> Builder<'a> {
         // whatever happened to be in it.
         const RET_F64: i64 = 3;
         const RET_WIDE: i64 = 4;
+        // A `bool` result sets only the low byte of its register.
+        const RET_BOOL: i64 = 5;
         if matches!(self.tcx.kind_of(elem), TyKind::Float(_)) {
             return (RET_F64, ERR_KIND_NONE);
+        }
+        if matches!(self.tcx.kind_of(elem), TyKind::Bool) {
+            return (RET_BOOL, ERR_KIND_NONE);
         }
         // A 128-bit integer comes back in two registers.
         if self.tcx.is_wide_int(elem) {

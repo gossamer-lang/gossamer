@@ -34,6 +34,10 @@ const RET_WORDS_F64: i64 = 3;
 /// back in two registers.
 const RET_WORDS_WIDE: i64 = 4;
 
+/// `ret_words` code for a callable returning a `bool`, which sets only the
+/// low byte of its register.
+const RET_WORDS_BOOL: i64 = 5;
+
 /// `disc` 0 = Ok (`payload` is the returned i64); `disc` 1 = Err
 /// (`payload` is a c-string pointer to the panic message).
 #[repr(C)]
@@ -433,6 +437,14 @@ pub unsafe extern "C" fn gos_rt_spawn_ex(
                 // SAFETY: `env` is the callable's environment blob, which `_env_ref`
                 // keeps live until the goroutine leaves.
                 box_two_word_value(unsafe { f(env) })
+            } else if ret_words == RET_WORDS_BOOL {
+                type Fn1Bool = unsafe extern "C-unwind" fn(usize) -> bool;
+                // SAFETY: `code` is the entry address of a closure-ABI `fn(env)` whose
+                // result has the register shape `ret_words` gives, which is this type.
+                let f: Fn1Bool = unsafe { std::mem::transmute(code) };
+                // SAFETY: `env` is the callable's environment blob, which `_env_ref`
+                // keeps live until the goroutine leaves.
+                i64::from(unsafe { f(env) })
             } else if ret_words >= 2 {
                 type Fn1Wide = unsafe extern "C-unwind" fn(usize) -> i128;
                 // SAFETY: `code` is the entry address of a closure-ABI `fn(env)` whose
