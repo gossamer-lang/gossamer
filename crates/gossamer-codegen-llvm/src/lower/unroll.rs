@@ -6,6 +6,10 @@
 //! takes from registers. LLVM unrolls such a loop unasked while its estimate
 //! of the body stays small; the mark keeps the choice from resting on that
 //! estimate.
+//!
+//! A marked loop is unrolled whatever it holds by then, so only a loop whose
+//! size its own statements give is marked: one that calls a function LLVM
+//! can inline is left to LLVM's estimate.
 #![forbid(unsafe_code)]
 use std::collections::{HashMap, HashSet};
 
@@ -75,10 +79,29 @@ pub(crate) fn full_unroll_latches(body: &Body) -> HashSet<u32> {
         .iter()
         .filter(|outer| {
             facts.only_counted_loops(body, outer, &closing)
+                && !calls_past_the_runtime(body, outer)
                 && unrolled_statements(body, outer, &counted) <= MOST_UNROLLED_STATEMENTS
         })
         .map(|outer| outer.latch.as_u32())
         .collect()
+}
+
+/// Whether `outer` calls anything but a runtime helper. LLVM may inline such
+/// a callee into the loop, so the loop's statements no longer say how large a
+/// pass is, and LLVM's own estimate, made after inlining, decides instead.
+fn calls_past_the_runtime(body: &Body, outer: &Counted) -> bool {
+    outer
+        .inside
+        .iter()
+        .filter_map(|id| body.blocks.get(id.as_u32() as usize))
+        .any(|block| match &block.terminator {
+            Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(name)),
+                ..
+            } => !name.starts_with("gos_rt_"),
+            Terminator::Call { .. } => true,
+            _ => false,
+        })
 }
 
 /// How many statements `outer` holds once it and every counted loop inside

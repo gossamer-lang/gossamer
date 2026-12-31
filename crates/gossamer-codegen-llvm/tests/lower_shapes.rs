@@ -1792,7 +1792,13 @@ fn a_short_counted_loop_asks_to_be_unrolled_in_full() {
              for c in 0..17 { sum += c }\n\
              sum\n\
          }\n\
-         fn main() { println(fill(1)[7] + total(3) + long()) }\n",
+         fn step(n: i64) -> i64 { n +% 1 }\n\
+         fn calls() -> i64 {\n\
+             let mut sum = 0\n\
+             for c in 0..4 { sum += step(c) }\n\
+             sum\n\
+         }\n\
+         fn main() { println(fill(1)[7] + total(3) + long() + calls()) }\n",
     );
     let ir = render_ir_to_string(&bodies, &tcx, false).unwrap();
     let fill = body_text(&ir, "define void @\"gosu_fill\"(");
@@ -1803,5 +1809,9 @@ fn a_short_counted_loop_asks_to_be_unrolled_in_full() {
     assert!(!total.contains("!llvm.loop"), "{total}");
     let long = body_text(&ir, "define i64 @\"gosu_long\"(");
     assert!(!long.contains("!llvm.loop"), "{long}");
+    // LLVM may inline a called function into the loop, so the loop's own
+    // statements do not say how large a pass is.
+    let calls = body_text(&ir, "define i64 @\"gosu_calls\"(");
+    assert!(!calls.contains("!llvm.loop"), "{calls}");
     assert!(ir.contains("!7 = !{!\"llvm.loop.unroll.full\"}"));
 }

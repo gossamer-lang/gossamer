@@ -7,6 +7,7 @@
 - Fixed: a loop over a `Vec<json::Value>` copied every element in 0.94.10 native builds when the function also called `len()` on the list.
 - Fixed: some loops ran slower in 0.94.10 native builds in functions that also build lists.
 - Fixed: native builds leaked memory when a loop assigned a new list to `grid[i]` in a function that also had a value with `impl Drop`.
+- Fixed: a Windows release build could take minutes when a short `for` loop over a constant range called many functions.
 - `a[x..y] == b[p..q]` and `!=` compare the two ranges in place. They used to copy both first.
 - Release builds re-read a list's length less often in long stretches of code.
 - Freeing a `json::Value` that nothing else uses is cheaper in native builds.
