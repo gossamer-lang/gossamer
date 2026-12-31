@@ -1,0 +1,50 @@
+struct Small { a: u8, b: u8 }
+struct Mid { name: String, small: Option<Small>, tags: Vec<String> }
+struct Wide {
+    kind: Option<i64>
+    title: Option<String>
+    scale: f64
+    parts: Option<Vec<String>>
+    first: Option<Small>
+    second: Option<Small>
+    notes: Vec<String>
+    last: Option<Mid>
+}
+
+fn mid(n: i64) -> Option<Mid> {
+    if n % 3 == 0 { return None }
+    Some(Mid { name: f"mid {n}", small: if n % 2 == 0 { Some(Small { a: 1, b: 2 }) } else { None }, tags: #[f"t{n}"] })
+}
+
+fn wide(n: i64) -> Option<Wide> {
+    let m = mid(n)?
+    let small = m.small?
+    Some(Wide {
+        kind: None, title: Some(m.name), scale: 0.0, parts: Some(m.tags), first: Some(small)
+        second: None, notes: #[f"note {n}"], last: mid(n + 1)
+    })
+}
+
+fn through_a_closure(n: i64) -> Option<Wide> {
+    let build = |k: i64| -> Option<Wide> {
+        let m = mid(k)?
+        Some(Wide { kind: Some(k), title: None, scale: 1.0, parts: None, first: m.small, second: None, notes: #[], last: None })
+    }
+    build(n)
+}
+
+fn main() {
+    let mut found = 0
+    let mut titles: Vec<String> = #[]
+    for n in 0..12 {
+        match wide(n) {
+            Some(w) => {
+                found += 1
+                titles.push(w.title.unwrap_or("none"))
+            }
+            None => titles.push("-")
+        }
+        if let Some(w) = through_a_closure(n) { found += w.kind.unwrap_or(0) }
+    }
+    println(f"{found} {titles}")
+}

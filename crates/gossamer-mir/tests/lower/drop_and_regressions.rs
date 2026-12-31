@@ -3348,6 +3348,57 @@ fn replace(rows: &mut [Vec<i64>]) { for row in rows { *row = #[7] } }
     );
 }
 
+/// `?` on an `Option` returns `None` of the function's own result type. The
+/// payload of that type may be larger than the one `?` read, and the caller
+/// reads the whole of it.
+#[test]
+fn a_none_returned_by_the_try_operator_has_the_function_result_type() {
+    let source = r#"
+struct Small { a: u8, b: u8 }
+struct Mid { name: String, small: Option<Small>, tags: Vec<String> }
+struct Wide { title: Option<String>, parts: Option<Vec<String>>, first: Option<Small>, last: Option<Mid> }
+fn mid(n: i64) -> Option<Mid> {
+    if n % 3 == 0 { return None }
+    Some(Mid { name: "mid", small: Some(Small { a: 1, b: 2 }), tags: #[] })
+}
+fn wide(n: i64) -> Option<Wide> {
+    let m = mid(n)?
+    let small = m.small?
+    Some(Wide { title: Some(m.name), parts: Some(m.tags), first: Some(small), last: None })
+}
+"#;
+    let (bodies, _) = build(source);
+    let body = bodies
+        .iter()
+        .find(|body| body.name == "wide")
+        .expect("wide");
+    let result = body.locals[0].ty;
+    let returned: Vec<Local> = body
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| match &stmt.kind {
+            StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Copy(from)),
+            } if place.local == Local(0)
+                && place.projection.is_empty()
+                && from.projection.is_empty() =>
+            {
+                Some(from.local)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(returned.len() >= 3, "two early returns and the value: {returned:?}");
+    for local in returned {
+        assert_eq!(
+            body.locals[local.0 as usize].ty, result,
+            "{local:?} is returned, so it has the result's type"
+        );
+    }
+}
+
 /// The arguments `body` copies before a call, by the copy's name.
 fn value_clones(source: &str, name: &str) -> usize {
     let (bodies, _) = build(source);
