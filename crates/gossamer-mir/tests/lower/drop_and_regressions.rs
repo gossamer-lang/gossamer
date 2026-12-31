@@ -3306,30 +3306,45 @@ fn replace(rows: &mut [Vec<i64>]) { for row in rows { *row = #[7] } }
         .iter()
         .find(|body| body.name == "replace")
         .expect("replace");
-    let stores_a_share = body.blocks.iter().any(|block| {
-        let Terminator::Call {
-            callee: Operand::Const(ConstValue::Str(name)),
-            args,
-            ..
-        } = &block.terminator
-        else {
-            return false;
-        };
-        let [Operand::Copy(rows), _, Operand::Copy(stored)] = args.as_slice() else {
-            return false;
-        };
-        name == "gos_rt_vec_set_i64"
-            && rows.local == Local(1)
-            && block.stmts.iter().any(|stmt| {
+    let counts = |name: &str, local: Local| {
+        body.blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .filter(|stmt| {
                 matches!(&stmt.kind, StatementKind::Assign {
-                    rvalue: Rvalue::CallIntrinsic { name: "gos_rt_vec_retain", args },
+                    rvalue: Rvalue::CallIntrinsic { name: called, args },
                     ..
-                } if matches!(args.first(), Some(Operand::Copy(kept)) if kept == stored))
+                } if *called == name
+                    && matches!(args.first(), Some(Operand::Copy(place)) if place.local == local))
             })
-    });
+            .count()
+    };
+    let stored: Vec<Local> = body
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.terminator {
+            Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(name)),
+                args,
+                ..
+            } if name == "gos_rt_vec_set_i64" => match args.as_slice() {
+                [Operand::Copy(rows), _, Operand::Copy(stored)] if rows.local == Local(1) => {
+                    Some(stored.local)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stored.len(), 1, "one store into the element");
+    // The slot releases what it had and keeps the new list. The new list's
+    // reference is the one the frame made it with, or one added for the slot
+    // while the frame still frees its own.
+    let retains = counts("gos_rt_vec_retain", stored[0]);
+    let frees = counts("gos_rt_vec_free", stored[0]);
     assert!(
-        stores_a_share,
-        "the element's store gives back what it displaces, so the new list needs a share first"
+        (retains == 0 && frees == 0) || (retains == 1 && frees >= 1),
+        "the slot needs one reference to the new list: {retains} added, {frees} freed"
     );
 }
 

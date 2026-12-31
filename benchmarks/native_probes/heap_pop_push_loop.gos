@@ -1,0 +1,31 @@
+// A search loop that pops the best entry from a heap and pushes its
+// neighbours back: each pop writes the entry straight into the loop's binding.
+#[derive(PartialOrd, Ord)]
+struct Entry { cost: i64, vertex: i64 }
+
+fn search(vertices: i64, target: i64) -> i64 {
+    let mut best: Vec<i64> = #[i64::MAX; vertices]
+    let mut open: MinHeap<Entry> = MinHeap::new()
+    best[0] = 0
+    open.push(Entry { cost: 0, vertex: 0 })
+    let mut popped = 0
+    while let Some(current) = open.pop() {
+        popped += 1
+        if current.vertex == target { return best[current.vertex] + popped }
+        for step in [1, 7, 31] {
+            let next = (current.vertex * 3 + step) % vertices
+            let cost = current.cost + step
+            if cost < best[next] {
+                best[next] = cost
+                open.push(Entry { cost, vertex: next })
+            }
+        }
+    }
+    popped
+}
+
+fn main() {
+    let mut total = 0
+    for round in 0..40 { total += search(200000, 199999 - round) }
+    println(total)
+}

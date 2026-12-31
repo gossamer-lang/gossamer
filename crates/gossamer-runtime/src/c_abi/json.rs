@@ -512,10 +512,16 @@ pub unsafe extern "C" fn gos_rt_json_free(j: *mut GosJson) {
         return;
     }
     // SAFETY: `j` is non-null (checked above), a live handle the caller has counted.
-    if unsafe { &(*j).owners }.fetch_sub(1, std::sync::atomic::Ordering::Release) != 1 {
-        return;
+    let owners = unsafe { &(*j).owners };
+    // The caller's reference is the only one when the count is 1, and a new
+    // one can only be made from an existing one, so nothing can add to the
+    // count now and the atomic decrement is not needed.
+    if owners.load(std::sync::atomic::Ordering::Acquire) != 1 {
+        if owners.fetch_sub(1, std::sync::atomic::Ordering::Release) != 1 {
+            return;
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
     }
-    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
     // SAFETY: this was the last reference to `j`, a handle a constructor boxed.
     drop(unsafe { Box::from_raw(j) });
 }

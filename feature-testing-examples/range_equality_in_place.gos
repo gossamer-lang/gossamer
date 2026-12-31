@@ -1,0 +1,88 @@
+// Two ranges compared with `==` and `!=`: lists of every scalar element type,
+// fixed arrays, clamped and empty ranges, and operands with effects.
+
+struct Book {
+    words: Vec<u64>
+    marks: [u64; 8]
+
+    fn holds(&self, at: i64, other: Vec<u64>, from: i64, count: i64) -> bool {
+        self.words[at..at + count] == other[from..from + count]
+    }
+
+    fn marked(&self, key: [u64; 8], count: i64) -> bool { self.marks[0..count] == key[0..count] }
+}
+
+fn noted(log: &mut Vec<String>, name: String, value: i64) -> i64 {
+    log.push(name)
+    value
+}
+
+fn same_bytes(a: Vec<u8>, b: Vec<u8>, n: i64) -> bool { a[0..n] == b[0..n] }
+
+fn main() {
+    let a: Vec<u64> = (0..40).map(|i| (i * 7 % 11) as% u64).collect()
+    let mut b = a
+    println(f"equal runs: {a[4..20] == b[4..20]} {a[4..20] != b[4..20]}")
+    b[12] = 99
+    println(f"one differs: {a[4..20] == b[4..20]} {a[4..20] != b[4..20]}")
+    println(f"beside the difference: {a[13..20] == b[13..20]} {a[4..12] == b[4..12]}")
+    println(f"shifted: {a[0..11] == a[11..22]} {a[0..11] == a[12..23]}")
+    println(f"lengths differ: {a[0..5] == a[0..6]} {a[0..5] != a[0..6]}")
+
+    println(f"clamped: {a[30..99] == a[30..40]} {a[30..99] == a[30..]} {a[..3] == a[0..3]}")
+    println(f"empty: {a[5..5] == b[9..9]} {a[7..2] == b[1..1]} {a[50..60] == b[0..0]}")
+    println(f"inclusive: {a[2..=6] == a[2..7]} {a[2..=6] == a[2..6]}")
+
+    let none: Vec<u64> = #[]
+    println(f"empty lists: {none[0..4] == none[..]} {none[0..4] == a[3..3]} {none[..] == a[..1]}")
+
+    let bytes: Vec<u8> = #[1, 2, 3, 4, 5, 250, 251]
+    let more: Vec<u8> = #[9, 2, 3, 4, 5, 250, 0]
+    println(f"bytes: {bytes[1..6] == more[1..6]} {bytes[0..6] == more[0..6]} {same_bytes(bytes, more, 0)}")
+
+    let wide: Vec<i32> = #[-1, 2, -3, 4]
+    let other: Vec<i32> = #[4, -1, 2, -3]
+    println(f"i32: {wide[0..3] == other[1..4]} {wide[0..3] != other[0..3]}")
+
+    let flags: Vec<bool> = #[true, false, true, true]
+    println(f"bools: {flags[0..1] == flags[2..3]} {flags[0..2] == flags[2..4]}")
+
+    let letters: Vec<char> = #['a', 'é', 'z', 'a', 'é']
+    println(f"chars: {letters[0..2] == letters[3..5]} {letters[1..3] == letters[3..5]}")
+
+    let reals: Vec<f64> = #[1.5, 0.0, f64::NAN, 1.5, -0.0, f64::NAN]
+    println(f"floats: {reals[0..2] == reals[3..5]} {reals[2..3] == reals[5..6]} {reals[0..1] == reals[3..4]}")
+
+    let names: Vec<String> = #["ash", "birch", "cedar", "ash", "birch"]
+    let prefix = "bir"
+    let built: Vec<String> = #["ash", prefix + "ch"]
+    println(f"strings: {names[0..2] == names[3..5]} {names[0..2] == built[0..2]} {names[1..3] != names[3..5]}")
+
+    let fixed: [u64; 8] = [3, 1, 4, 1, 5, 9, 2, 6]
+    let listed: Vec<u64> = #[0, 3, 1, 4, 1, 5]
+    println(f"array and list: {fixed[0..5] == listed[1..6]} {listed[1..4] == fixed[0..3]} {fixed[1..2] == fixed[3..4]}")
+    let small: [u8; 4] = [7, 8, 9, 7]
+    let packed: Vec<u8> = #[8, 9, 7]
+    println(f"byte array: {small[1..4] == packed[0..3]} {small[0..1] == small[3..4]} {small[0..2] == packed[0..2]}")
+
+    let book = Book { words: a, marks: fixed }
+    let mut key = fixed
+    println(f"fields: {book.holds(4, b, 4, 8)} {book.holds(4, b, 4, 9)} {book.marked(key, 8)}")
+    key[6] = 0
+    println(f"field array: {book.marked(key, 6)} {book.marked(key, 7)}")
+
+    let mut log: Vec<String> = #[]
+    let hit = a[noted(&mut log, "left lo", 1)..noted(&mut log, "left hi", 4)] ==
+        a[noted(&mut log, "right lo", 12)..noted(&mut log, "right hi", 15)]
+    println(f"order: {hit} {log}")
+
+    let rows: Vec<Vec<u64>> = #[#[1, 2, 3], #[9, 1, 2, 3]]
+    println(f"nested lists: {rows[0][0..3] == rows[1][1..4]} {rows[0][..] == rows[1][..]}")
+    println(f"slice of a slice: {a[4..20][2..6] == a[6..10]} {a[4..20][2..6] == b[4..20][2..6]}")
+
+    let mut found = 0
+    for start in 0..30 {
+        if a[start..start + 3] == a[11..14] { found += 1 }
+    }
+    println(f"windows equal to a[11..14]: {found}")
+}

@@ -837,6 +837,10 @@ fn helper_reads_only(name: &str, index: usize) -> bool {
     {
         return true;
     }
+    // Two ranges compared in place: each list is followed by its bounds.
+    if name == "gos_rt_vec_range_eq" && matches!(index, 0 | 3) {
+        return true;
+    }
     // The JSON writer only copies the text in argument 1, and a joined step
     // the String it writes after its literal in argument 3.
     if index == 1

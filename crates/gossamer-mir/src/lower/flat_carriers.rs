@@ -242,6 +242,7 @@ pub(crate) fn flatten_carriers(body: &mut Body, abi: &CarrierAbi, tcx: &mut TyCt
         }
     }
     keep_read_only_struct_carriers_boxed(body, abi, tcx, &mut flat, arity, boundary_flat);
+    keep_unread_struct_carriers_boxed(body, abi, tcx, &mut flat, arity, boundary_flat);
     for (index, slot) in flat.iter().enumerate() {
         if let Some(f) = slot {
             body.locals[index].ty = f.tuple;
@@ -348,6 +349,109 @@ fn keep_read_only_struct_carriers_boxed(
         }
         if !changed {
             break;
+        }
+    }
+}
+
+/// Leaves boxed each carrier of a struct that the body never reads as a tuple:
+/// one it only stores in a field, puts in a container, or passes to code that
+/// takes the boxed carrier. The `Some(node)` in
+/// `Tree { left: Some(node), .. }` is one. The field holds the boxed form, so
+/// a tuple would be copied into a box anyway, after the struct's counted
+/// fields were counted for the tuple.
+fn keep_unread_struct_carriers_boxed(
+    body: &Body,
+    abi: &CarrierAbi,
+    tcx: &TyCtxt,
+    flat: &mut [Option<Flat>],
+    arity: usize,
+    boundary_flat: bool,
+) {
+    const READS: [&str; 8] = [
+        "gos_rt_result_disc",
+        "gos_rt_result_payload",
+        "gos_rt_result_payload_i128",
+        "gos_rt_result_payload_f64",
+        "gos_rt_option_is_some",
+        "gos_rt_result_is_ok",
+        "gos_rt_option_is_none",
+        "gos_rt_result_is_err",
+    ];
+    const UNWRAPS: [&str; 2] = ["gos_rt_option_unwrap", "gos_rt_result_unwrap"];
+    let holds_struct = |f: &Flat| match tcx.kind_of(f.carrier) {
+        TyKind::Adt { substs, .. } => substs
+            .types()
+            .iter()
+            .any(|p| tcx.is_by_value_struct(tcx.peel_nominal(*p))),
+        _ => false,
+    };
+    let fixed = |index: usize| boundary_flat && index <= arity;
+    let candidate: Vec<bool> = (0..flat.len())
+        .map(|index| !fixed(index) && flat[index].as_ref().is_some_and(holds_struct))
+        .collect();
+    if !candidate.contains(&true) {
+        return;
+    }
+    let whole = |op: &Operand| match op {
+        Operand::Copy(place) if place.projection.is_empty() => Some(place.local.0 as usize),
+        _ => None,
+    };
+    let mut read = vec![false; flat.len()];
+    // A copy into a flat local that is read counts as a read of its source,
+    // so the copies are followed until nothing changes.
+    loop {
+        let mut changed = false;
+        let mut mark = |index: Option<usize>, read: &mut Vec<bool>| {
+            if let Some(index) = index
+                && candidate.get(index).copied().unwrap_or(false)
+                && !read[index]
+            {
+                read[index] = true;
+                changed = true;
+            }
+        };
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                    continue;
+                };
+                match rvalue {
+                    Rvalue::CallIntrinsic { name, args } if READS.contains(name) => {
+                        mark(args.first().and_then(whole), &mut read);
+                    }
+                    Rvalue::Use(op) if place.projection.is_empty() => {
+                        let dest = place.local.0 as usize;
+                        let dest_reads = fixed(dest) && flat.get(dest).copied().flatten().is_some()
+                            || read.get(dest).copied().unwrap_or(false)
+                            || (flat.get(dest).copied().flatten().is_some()
+                                && !candidate.get(dest).copied().unwrap_or(false));
+                        if dest_reads {
+                            mark(whole(op), &mut read);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Terminator::Call { callee, args, .. } = &block.terminator {
+                let reads_first = matches!(callee, Operand::Const(ConstValue::Str(name))
+                    if READS.contains(&name.as_str()) || UNWRAPS.contains(&name.as_str()));
+                if reads_first {
+                    mark(args.first().and_then(whole), &mut read);
+                }
+                if abi.callee_is_flat(callee) {
+                    for arg in args {
+                        mark(whole(arg), &mut read);
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (index, slot) in flat.iter_mut().enumerate() {
+        if candidate[index] && !read[index] {
+            *slot = None;
         }
     }
 }
