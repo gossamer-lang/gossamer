@@ -1,0 +1,37 @@
+//! Methods read the const parameters of the `impl` block they are in.
+
+struct Block<const N: usize> { tag: i64, xs: [i64; N] }
+impl<const N: usize> Block<N> {
+    fn new(tag: i64) -> Block<N> { Block { tag, xs: [tag; N] } }
+    fn total(&self) -> i64 { let mut t = 0; for i in 0..N { t += self.xs[i] }; t }
+    fn twice(&self) -> i64 { self.total() * 2 }
+    fn grow(&mut self) { for i in 0..N { self.xs[i] += 10 } }
+    fn size() -> usize { N }
+}
+impl<const N: usize> Display for Block<N> { fn fmt(&self) -> String { f"Block of {N}" } }
+struct Modulo<const M: i64> { v: i64 }
+impl<const M: i64> Modulo<M> { fn rem(&self) -> i64 { self.v % M } fn twice(&self) -> i64 { self.rem() * 2 } }
+fn main() {
+    let mut a = Block { tag: 1, xs: [1, 2, 3] }
+    println(f"{a.total()}")
+    println(f"{a.twice()}")
+    println(f"{a}")
+    a.grow()
+    println(a.total())
+    println(#[a, a])
+    println(#[1, 2].map(|n| a.total() + n))
+    let b: Block<4> = Block::<4>::new(5)
+    println(f"{b.total()} {b}")
+    let m: Modulo<10> = Modulo { v: 13 }
+    println(m.rem())
+    println(m.twice())
+    let g = Matrix { rows: [[1, 2, 3], [4, 5, 6]] }
+    println(f"{g.cells()} {g.describe()} {g.transposed().rows} {g.transposed().describe()} {(g * g).rows}")
+}
+struct Matrix<const R: usize, const C: usize> { rows: [[i64; C]; R] }
+impl<const R: usize, const C: usize> Matrix<R, C> {
+    fn cells(&self) -> usize { R * C }
+    fn transposed(&self) -> Matrix<C, R> { let mut out: Matrix<C, R> = Matrix { rows: [[0; R]; C] }; for r in 0..R { for c in 0..C { out.rows[c][r] = self.rows[r][c] } }; out }
+    fn describe(&self) -> String { let f = |k: usize| k * C; f"{self.cells()} {f(2)}" }
+}
+impl<const R: usize, const C: usize> Mul for Matrix<R, C> { type Output = Matrix<R, C> fn mul(self, other: Matrix<R, C>) -> Matrix<R, C> { let mut out = self; for r in 0..R { for c in 0..C { out.rows[r][c] = self.rows[r][c] * other.rows[r][c] } }; out } }

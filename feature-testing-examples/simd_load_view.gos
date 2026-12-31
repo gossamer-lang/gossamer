@@ -1,0 +1,87 @@
+// `Simd::load(view, offset)` reads a window of lanes out of foreign memory
+// through an `ffi::View`, after one check of the whole window. The bytes need
+// no alignment, and a view of part of the memory is bounded by its own length.
+
+use {std::ffi, std::ffi::{Ptr, View}}
+
+fn bytes_from(n: i64) -> Ptr<u8> {
+    let p: Ptr<u8> = unsafe { ffi::alloc(n) }
+    for i in 0..n { unsafe { ffi::write_at(p, i, (i * 7 + 200) as% u8) } }
+    p
+}
+
+fn peak<const N: usize>(bytes: View<u8>, at: i64) -> u8 {
+    let lanes: Simd<u8, N> = Simd::load(bytes, at)
+    lanes.reduce_max()
+}
+
+fn semicolons(bytes: View<u8>) -> i64 {
+    let semi: Simd<u8, 16> = Simd::splat(0x3b)
+    let mut found = 0
+    let mut at = 0
+    while at + 16 <= bytes.len() {
+        let lanes: Simd<u8, 16> = Simd::load(bytes, at)
+        found += lanes.lanes_eq(semi).to_bitmask().count_ones() as i64
+        at += 16
+    }
+    found
+}
+
+fn next(calls: &mut i64) -> i64 {
+    *calls += 1
+    *calls
+}
+
+fn main() {
+    let p = bytes_from(64)
+    let view = unsafe { View::new(p, 64) }
+
+    let first: Simd<u8, 16> = Simd::load(view, 0)
+    println(f"{first:?}")
+    let odd: Simd<u8, 8> = Simd::load(view, 3)
+    println(f"{odd:?}")
+    let last: Simd<u8, 16> = Simd::load(view, 48)
+    println(f"{last:?}")
+
+    let part = view.slice(10, 26)
+    let whole: Simd<u8, 16> = Simd::load(part, 0)
+    println(f"{whole:?} {whole == Simd::load(view, 10)}")
+    let made: Simd<u8, 4> = Simd::load(view.slice(4, 12), 4)
+    println(f"{made:?}")
+    println(f"{peak::<4>(view, 1)} {peak::<16>(view, 5)}")
+    println(semicolons(view))
+
+    let mut calls = 0
+    let once: Simd<u8, 2> = Simd::load(view, next(&mut calls))
+    println(f"{once:?} {calls}")
+
+    let signed: Ptr<i16> = unsafe { ffi::alloc(8) }
+    let words: Ptr<u64> = unsafe { ffi::alloc(4) }
+    let reals: Ptr<f32> = unsafe { ffi::alloc(4) }
+    let wide: Ptr<f64> = unsafe { ffi::alloc(4) }
+    for i in 0..8 { unsafe { ffi::write_at(signed, i, (i * 1000 - 4000) as% i16) } }
+    for i in 0..4 {
+        unsafe {
+            ffi::write_at(words, i, u64::MAX - (i as% u64))
+            ffi::write_at(reals, i, i as f32 + 0.5)
+            ffi::write_at(wide, i, i as f64 * -1.25)
+        }
+    }
+    let a: Simd<i16, 8> = Simd::load(unsafe { View::new(signed, 8) }, 0)
+    let b: Simd<u64, 4> = Simd::load(unsafe { View::new(words, 4) }, 0)
+    let c: Simd<f32, 2> = Simd::load(unsafe { View::new(reals, 4) }, 2)
+    let d: Simd<f64, 4> = Simd::load(unsafe { View::new(wide, 4) }, 0)
+    println(f"{a:?} {b:?} {c:?} {d:?}")
+
+    view.set(0, 1)
+    let later: Simd<u8, 2> = Simd::load(view, 0)
+    println(f"{later:?} {first[0]}")
+
+    unsafe {
+        ffi::free(p)
+        ffi::free(signed)
+        ffi::free(words)
+        ffi::free(reals)
+        ffi::free(wide)
+    }
+}

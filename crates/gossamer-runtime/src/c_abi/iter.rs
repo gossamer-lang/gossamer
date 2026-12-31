@@ -866,6 +866,33 @@ fn lazy_pair_source(classes: [u8; 2], inner: PairSource) -> *mut GosLazyIterPair
         .unwrap_or_else(|state| Box::into_raw(Box::new(state)))
 }
 
+/// A pulled element while a callback reads it. The element is released when
+/// this drops, so a panic in the callback releases it too.
+struct Pulled {
+    class: u8,
+    value: i64,
+}
+
+impl Pulled {
+    /// # Safety
+    /// `value` is a pulled element of `class` that nothing else releases.
+    unsafe fn new(class: u8, value: i64) -> Self {
+        Self { class, value }
+    }
+
+    /// Leaves the element to the consumer.
+    fn keep(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Pulled {
+    fn drop(&mut self) {
+        // SAFETY: `Pulled::new`'s caller passed an element nothing else releases.
+        unsafe { release_pulled(self.class, self.value) };
+    }
+}
+
 /// Gives back the share a pulled element carries when its consumer does not
 /// keep it. An element of an uncounted class owns nothing beyond its slot.
 unsafe fn release_pulled(class: u8, x: i64) {
@@ -1193,6 +1220,18 @@ fn mapped_stride(out_bytes: i64) -> u32 {
         n if n > 8 => u32::try_from(n).unwrap_or(8),
         _ => 8,
     }
+}
+
+/// An empty vec for results `out_bytes` wide, which the callback returns as
+/// slot blocks when `by_block`.
+pub(crate) fn mapped_vec(out_bytes: i64, by_block: bool) -> *mut GosVec {
+    let stride = mapped_stride(out_bytes);
+    let kind = if by_block {
+        crate::c_abi::vec::flat_aggregate_kind(stride)
+    } else {
+        vec_elem_kind::PRIMITIVE
+    };
+    crate::c_abi::vec::gos_rt_vec_new_typed(stride, kind)
 }
 
 /// Appends one mapped result to `out`.
@@ -1714,25 +1753,27 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_collect_aggr(
         let out =
             { crate::c_abi::vec::gos_rt_vec_with_capacity_typed(tag.elem_bytes, 0, tag.elem_kind) };
         let mut upstream = upstream;
-        for slot in upstream.by_ref() {
-            let addr: *const u8 = std::ptr::with_exposed_provenance(slot as usize);
-            if addr.is_null() {
-                continue;
+        crate::c_abi::recorded_panic::record_panic(|| {
+            for slot in upstream.by_ref() {
+                let addr: *const u8 = std::ptr::with_exposed_provenance(slot as usize);
+                if addr.is_null() {
+                    continue;
+                }
+                // SAFETY: every yielded address points at one element of a live
+                // source whose width is the one the output vec was built with.
+                unsafe { gos_rt_vec_push(out, addr) };
+                if let Some(bytes) = block_bytes {
+                    // SAFETY: `addr` is the block the callback answered, `bytes` long, whose words
+                    // the vec now holds and nothing else frees.
+                    unsafe { crate::c_abi::gc::gos_rt_aggr_free(addr.cast_mut(), bytes) };
+                } else if tag.class == lazy_elem_class::AGGR_COUNTED {
+                    // The element's words, and the child shares they carry, now
+                    // live in the vec, so the blob goes back without its children.
+                    // SAFETY: `addr` is a counted blob whose words the vec now holds.
+                    unsafe { crate::c_abi::rc::release_blob_moved(addr.cast_mut()) };
+                }
             }
-            // SAFETY: every yielded address points at one element of a live
-            // source whose width is the one the output vec was built with.
-            unsafe { gos_rt_vec_push(out, addr) };
-            if let Some(bytes) = block_bytes {
-                // SAFETY: `addr` is the block the callback answered, `bytes` long, whose words
-                // the vec now holds and nothing else frees.
-                unsafe { crate::c_abi::gc::gos_rt_aggr_free(addr.cast_mut(), bytes) };
-            } else if tag.class == lazy_elem_class::AGGR_COUNTED {
-                // The element's words, and the child shares they carry, now
-                // live in the vec, so the blob goes back without its children.
-                // SAFETY: `addr` is a counted blob whose words the vec now holds.
-                unsafe { crate::c_abi::rc::release_blob_moved(addr.cast_mut()) };
-            }
-        }
+        });
         // The copied slots are raw copies of the source's, so any
         // pointer-bearing field needs the output's own share. Done while the
         // upstream state - and with it the source's retained share - is still
@@ -2124,8 +2165,9 @@ unsafe fn lazy_map_word(
         // SAFETY: `f` is the closure's entry, and the environment share keeps its environment
         // live.
         upstream.map(move |x| unsafe {
+            let pulled = Pulled::new(in_class, x);
             let y = f(share.ptr(), x);
-            release_pulled(in_class, x);
+            drop(pulled);
             y
         }),
     )
@@ -2197,8 +2239,9 @@ unsafe fn lazy_filter_map_word(
         // SAFETY: `f` is the closure's entry, and the environment share keeps its environment
         // live.
         upstream.filter_map(move |x| unsafe {
+            let pulled = Pulled::new(in_class, x);
             let answer = f(share.ptr(), x);
-            release_pulled(in_class, x);
+            drop(pulled);
             (super::result::gos_rt_result_disc(answer) == 0)
                 .then(|| super::result::gos_rt_result_payload(answer))
         }),
@@ -2251,11 +2294,7 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_map_aggr(
         let elem_bytes = mapped_stride(out_bytes);
         // An aggregate one word wide is still addressed, which only its kind
         // tells a rebuilt vec; a wider one is inline by its width.
-        let elem_kind = if elem_bytes <= 8 {
-            crate::c_abi::vec::vec_elem_kind::AGGR_FLAT
-        } else {
-            crate::c_abi::vec::vec_elem_kind::PRIMITIVE
-        };
+        let elem_kind = crate::c_abi::vec::flat_aggregate_kind(elem_bytes);
         let tag = LazyElemTag {
             class: lazy_elem_class::AGGR,
             elem_bytes,
@@ -2276,8 +2315,9 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_map_aggr(
             // SAFETY: `f` is the closure's entry, and the environment share keeps its environment
             // live.
             upstream.map(move |x| unsafe {
+                let pulled = Pulled::new(in_class, x);
                 let y = f(share.ptr(), x);
-                release_pulled(in_class, x);
+                drop(pulled);
                 y
             }),
         )
@@ -2322,8 +2362,9 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_map_carrier(
             // SAFETY: `f` is the closure's entry, and the environment share keeps its environment
             // live.
             upstream.map(move |x| unsafe {
+                let pulled = Pulled::new(in_class, x);
                 let answer = f(share.ptr(), x);
-                release_pulled(in_class, x);
+                drop(pulled);
                 let words = [
                     super::result::gos_rt_result_disc(answer),
                     super::result::gos_rt_result_payload(answer),
@@ -2427,9 +2468,10 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_filter_i64(
             // SAFETY: `p` is the closure's entry, and the environment share keeps its environment
             // live.
             upstream.filter(move |x| unsafe {
+                let pulled = Pulled::new(class, *x);
                 let keep = p(share.ptr(), *x);
-                if !keep {
-                    release_pulled(class, *x);
+                if keep {
+                    pulled.keep();
                 }
                 keep
             }),
@@ -2453,10 +2495,12 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_collect_i64(
         } else {
             gos_rt_vec_new(8)
         };
-        for x in upstream {
-            // SAFETY: `out` is the live vec made above.
-            unsafe { gos_rt_vec_push_i64(out, x) };
-        }
+        crate::c_abi::recorded_panic::record_panic(|| {
+            for x in upstream {
+                // SAFETY: `out` is the live vec made above.
+                unsafe { gos_rt_vec_push_i64(out, x) };
+            }
+        });
         out
     })
 }
@@ -2471,11 +2515,13 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_collect_pair_i64(
         // SAFETY: `iter` is this shim's pair iterator argument, whose share this call consumes
         // (C-ABI contract).
         let (pairs, _classes) = unsafe { take_lazy_pair_i64(iter) };
-        for (a, b) in pairs {
-            let slot: [i64; 2] = [a, b];
-            // SAFETY: `out` is the live 16-byte-element vec made above.
-            unsafe { gos_rt_vec_push(out, slot.as_ptr().cast::<u8>()) };
-        }
+        crate::c_abi::recorded_panic::record_panic(|| {
+            for (a, b) in pairs {
+                let slot: [i64; 2] = [a, b];
+                // SAFETY: `out` is the live 16-byte-element vec made above.
+                unsafe { gos_rt_vec_push(out, slot.as_ptr().cast::<u8>()) };
+            }
+        });
         out
     })
 }
@@ -2664,12 +2710,13 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_fold_i64(
         // (C-ABI contract).
         let (upstream, tag) = unsafe { take_lazy_word(iter) };
         for x in upstream {
+            // SAFETY: `x` is a pulled element of the class `tag.class`, released when the
+            // callback returns or panics.
+            let pulled = unsafe { Pulled::new(tag.class, x) };
             // SAFETY: `env` is the closure's live environment, passed as the closure ABI
             // requires.
             acc = unsafe { f(env, acc, x) };
-            // SAFETY: each pulled element carries a share of the class `tag.class` names, given
-            // back here.
-            unsafe { release_pulled(tag.class, x) };
+            drop(pulled);
         }
         acc
     })
@@ -2699,12 +2746,13 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_any_i64(
         // (C-ABI contract).
         let (upstream, tag) = unsafe { take_lazy_word(iter) };
         for x in upstream {
+            // SAFETY: `x` is a pulled element of the class `tag.class`, released when the
+            // callback returns or panics.
+            let pulled = unsafe { Pulled::new(tag.class, x) };
             // SAFETY: `env` is the closure's live environment, passed as the closure ABI
             // requires.
             let hit = unsafe { p(env, x) };
-            // SAFETY: each pulled element carries a share of the class `tag.class` names, given
-            // back here.
-            unsafe { release_pulled(tag.class, x) };
+            drop(pulled);
             if hit {
                 return 1;
             }
@@ -2737,12 +2785,13 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_all_i64(
         // (C-ABI contract).
         let (upstream, tag) = unsafe { take_lazy_word(iter) };
         for x in upstream {
+            // SAFETY: `x` is a pulled element of the class `tag.class`, released when the
+            // callback returns or panics.
+            let pulled = unsafe { Pulled::new(tag.class, x) };
             // SAFETY: `env` is the closure's live environment, passed as the closure ABI
             // requires.
             let hit = unsafe { p(env, x) };
-            // SAFETY: each pulled element carries a share of the class `tag.class` names, given
-            // back here.
-            unsafe { release_pulled(tag.class, x) };
+            drop(pulled);
             if !hit {
                 return 0;
             }
@@ -2777,14 +2826,15 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_find_i64(
         // (C-ABI contract).
         let (upstream, tag) = unsafe { take_lazy_word(iter) };
         for x in upstream {
+            // SAFETY: `x` is a pulled element of the class `tag.class`, released when the
+            // callback returns false or panics.
+            let pulled = unsafe { Pulled::new(tag.class, x) };
             // SAFETY: `env` is the closure's live environment, passed as the closure ABI
             // requires.
             if unsafe { p(env, x) } {
+                pulled.keep();
                 return gos_rt_result_new(0, x);
             }
-            // SAFETY: each pulled element carries a share of the class `tag.class` names, given
-            // back here.
-            unsafe { release_pulled(tag.class, x) };
         }
         gos_rt_result_new(1, 0)
     })
@@ -2943,8 +2993,9 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_map_word_f64(
         // SAFETY: `f` is the closure's entry, and the environment share keeps its environment
         // live.
         lazy_f64(upstream.map(move |x| unsafe {
+            let pulled = Pulled::new(in_class, x);
             let y = f(share.ptr(), x);
-            release_pulled(in_class, x);
+            drop(pulled);
             y
         }))
     })
@@ -3065,12 +3116,13 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_fold_f64_word(
         };
         let mut acc = init;
         for x in upstream {
+            // SAFETY: `x` is a pulled element of the class `tag.class`, released when the
+            // callback returns or panics.
+            let pulled = unsafe { Pulled::new(tag.class, x) };
             // SAFETY: `env` is the closure's live environment, passed as the closure ABI
             // requires.
             acc = unsafe { f(env, acc, x) };
-            // SAFETY: each pulled element carries a share of the class `tag.class` names, given
-            // back here.
-            unsafe { release_pulled(tag.class, x) };
+            drop(pulled);
         }
         acc
     })
@@ -3319,6 +3371,12 @@ unsafe fn elems_equal(v: *const GosVec, i: i64, j: i64, tags: Option<*const u8>)
     }
     // SAFETY: `v` is the live vec `a` and `b` index into (caller contract).
     let width = unsafe { (*v).elem_bytes };
+    // The tag 2 names a float.
+    // SAFETY: `tags` is a compiler-emitted descriptor with at least one byte.
+    if width == 4 && unsafe { *tags } == 2 {
+        // SAFETY: `a` and `b` address one `f32` each.
+        return unsafe { a.cast::<f32>().read_unaligned() == b.cast::<f32>().read_unaligned() };
+    }
     if width < 8 {
         // A narrow element (a fieldless enum's discriminant) compares as the
         // word it widens to, the value the descriptor describes.
@@ -3334,15 +3392,15 @@ unsafe fn elems_equal(v: *const GosVec, i: i64, j: i64, tags: Option<*const u8>)
         // SAFETY: `wa` and `wb` are words on the stack, laid out as `tags`
         // describes a word-sized element.
         return unsafe {
-            crate::c_abi::desc_cmp::gos_rt_desc_cmp(
+            crate::c_abi::desc_cmp::gos_rt_desc_eq(
                 (&raw const wa).cast(),
                 (&raw const wb).cast(),
                 tags,
-            ) == 0
+            ) != 0
         };
     }
     // SAFETY: `a` and `b` are non-null elements laid out as `tags` describes.
-    unsafe { crate::c_abi::desc_cmp::gos_rt_desc_cmp(a, b, tags) == 0 }
+    unsafe { crate::c_abi::desc_cmp::gos_rt_desc_eq(a, b, tags) != 0 }
 }
 
 /// `iter::flatten(xss)` - concatenate a `Vec<Vec<i64>>` into one
@@ -3596,7 +3654,7 @@ pub unsafe extern "C-unwind" fn gos_rt_iter_map_i64(
     out_is_block: i64,
 ) -> *mut GosVec {
     ffi_entry_passthrough!({
-        let out = gos_rt_vec_new(mapped_stride(out_bytes));
+        let out = mapped_vec(out_bytes, out_is_block != 0);
         if env.is_null() || v.is_null() {
             return out;
         }
@@ -3612,16 +3670,18 @@ pub unsafe extern "C-unwind" fn gos_rt_iter_map_i64(
         // SAFETY: a non-zero entry word is the address of a compiled closure of the signature
         // this shim calls it through (C-ABI contract).
         let f: CallFn = unsafe { std::mem::transmute(crate::c_abi::code_address(fn_addr_raw)) };
-        for i in 0..vec.len {
-            // SAFETY: `i` is below the vec's length, and `v` is live (checked above; C-ABI
-            // contract).
-            let x = unsafe { gos_rt_vec_get_i64(v, i) };
-            // SAFETY: `env` is the closure's live environment, passed as the closure ABI
-            // requires.
-            let y = unsafe { f(env, x) };
-            // SAFETY: `out` is the live vec made above.
-            unsafe { push_mapped(out, y, out_bytes, out_is_block != 0) };
-        }
+        crate::c_abi::recorded_panic::record_panic(|| {
+            for i in 0..vec.len {
+                // SAFETY: `i` is below the vec's length, and `v` is live (checked above; C-ABI
+                // contract).
+                let x = unsafe { gos_rt_vec_get_i64(v, i) };
+                // SAFETY: `env` is the closure's live environment, passed as the closure ABI
+                // requires.
+                let y = unsafe { f(env, x) };
+                // SAFETY: `out` is the live vec made above.
+                unsafe { push_mapped(out, y, out_bytes, out_is_block != 0) };
+            }
+        });
         out
     })
 }
@@ -3636,7 +3696,7 @@ pub unsafe extern "C-unwind" fn gos_rt_iter_map_ptr_i64(
     out_is_block: i64,
 ) -> *mut GosVec {
     ffi_entry_passthrough!({
-        let out = gos_rt_vec_new(mapped_stride(out_bytes));
+        let out = mapped_vec(out_bytes, out_is_block != 0);
         if env.is_null() || v.is_null() {
             return out;
         }
@@ -3653,15 +3713,17 @@ pub unsafe extern "C-unwind" fn gos_rt_iter_map_ptr_i64(
         // SAFETY: `v` is this shim's argument, live for the call (C-ABI contract) or null, which
         // `gos_rt_vec_len` accepts.
         let len = unsafe { gos_rt_vec_len(v) };
-        for i in 0..len {
-            // SAFETY: `i` is below `v`'s length, and `v` is live (checked above; C-ABI contract).
-            let x = unsafe { gos_rt_vec_get_ptr(v, i) };
-            // SAFETY: `env` is the closure's live environment, passed as the closure ABI
-            // requires.
-            let y = unsafe { f(env, x) };
-            // SAFETY: `out` is the live vec made above.
-            unsafe { push_mapped(out, y, out_bytes, out_is_block != 0) };
-        }
+        crate::c_abi::recorded_panic::record_panic(|| {
+            for i in 0..len {
+                // SAFETY: `i` is below `v`'s length, and `v` is live (checked above; C-ABI contract).
+                let x = unsafe { gos_rt_vec_get_ptr(v, i) };
+                // SAFETY: `env` is the closure's live environment, passed as the closure ABI
+                // requires.
+                let y = unsafe { f(env, x) };
+                // SAFETY: `out` is the live vec made above.
+                unsafe { push_mapped(out, y, out_bytes, out_is_block != 0) };
+            }
+        });
         out
     })
 }
@@ -3692,17 +3754,19 @@ pub unsafe extern "C-unwind" fn gos_rt_iter_filter_i64(
         // SAFETY: a non-zero entry word is the address of a compiled closure of the signature
         // this shim calls it through (C-ABI contract).
         let p: PredFn = unsafe { std::mem::transmute(crate::c_abi::code_address(fn_addr_raw)) };
-        for i in 0..vec.len {
-            // SAFETY: `i` is below the vec's length, and `v` is live (checked above; C-ABI
-            // contract).
-            let x = unsafe { gos_rt_vec_get_i64(v, i) };
-            // SAFETY: `env` is the closure's live environment, passed as the closure ABI
-            // requires.
-            if unsafe { p(env, x) } {
-                // SAFETY: `out` is the live vec made above.
-                unsafe { gos_rt_vec_push_i64(out, x) };
+        crate::c_abi::recorded_panic::record_panic(|| {
+            for i in 0..vec.len {
+                // SAFETY: `i` is below the vec's length, and `v` is live (checked above; C-ABI
+                // contract).
+                let x = unsafe { gos_rt_vec_get_i64(v, i) };
+                // SAFETY: `env` is the closure's live environment, passed as the closure ABI
+                // requires.
+                if unsafe { p(env, x) } {
+                    // SAFETY: `out` is the live vec made above.
+                    unsafe { gos_rt_vec_push_i64(out, x) };
+                }
             }
-        }
+        });
         // The kept slots are raw copies of the source's; when the source
         // owns pointer-bearing elements the result must hold its own
         // shares (and carry the same element kind) or the source's free
@@ -3777,16 +3841,18 @@ pub unsafe extern "C-unwind" fn gos_rt_iter_map_f64(
         // SAFETY: a non-zero entry word is the address of a compiled closure of the signature
         // this shim calls it through (C-ABI contract).
         let f: CallFn = unsafe { std::mem::transmute(crate::c_abi::code_address(fn_addr_raw)) };
-        for i in 0..vec.len {
-            // SAFETY: `i` is below the vec's length, and `v` is live (checked above; C-ABI
-            // contract).
-            let x = f64::from_bits(unsafe { gos_rt_vec_get_i64(v, i) } as u64);
-            // SAFETY: `env` is the closure's live environment, passed as the closure ABI
-            // requires.
-            let y = unsafe { f(env, x) };
-            // SAFETY: `out` is the live vec made above.
-            unsafe { gos_rt_vec_push_i64(out, y.to_bits() as i64) };
-        }
+        crate::c_abi::recorded_panic::record_panic(|| {
+            for i in 0..vec.len {
+                // SAFETY: `i` is below the vec's length, and `v` is live (checked above; C-ABI
+                // contract).
+                let x = f64::from_bits(unsafe { gos_rt_vec_get_i64(v, i) } as u64);
+                // SAFETY: `env` is the closure's live environment, passed as the closure ABI
+                // requires.
+                let y = unsafe { f(env, x) };
+                // SAFETY: `out` is the live vec made above.
+                unsafe { gos_rt_vec_push_i64(out, y.to_bits() as i64) };
+            }
+        });
         out
     })
 }
@@ -3802,7 +3868,7 @@ pub unsafe extern "C-unwind" fn gos_rt_iter_map_f64_word(
     out_is_block: i64,
 ) -> *mut GosVec {
     ffi_entry_passthrough!({
-        let out = gos_rt_vec_new(mapped_stride(out_bytes));
+        let out = mapped_vec(out_bytes, out_is_block != 0);
         if env.is_null() || v.is_null() {
             return out;
         }
@@ -3818,16 +3884,18 @@ pub unsafe extern "C-unwind" fn gos_rt_iter_map_f64_word(
         // SAFETY: a non-zero entry word is the address of a compiled closure of the signature
         // this shim calls it through (C-ABI contract).
         let f: CallFn = unsafe { std::mem::transmute(crate::c_abi::code_address(fn_addr_raw)) };
-        for i in 0..vec.len {
-            // SAFETY: `i` is below the vec's length, and `v` is live (checked above; C-ABI
-            // contract).
-            let x = f64::from_bits(unsafe { gos_rt_vec_get_i64(v, i) } as u64);
-            // SAFETY: `env` is the closure's live environment, passed as the closure ABI
-            // requires.
-            let y = unsafe { f(env, x) };
-            // SAFETY: `out` is the live vec made above.
-            unsafe { push_mapped(out, y, out_bytes, out_is_block != 0) };
-        }
+        crate::c_abi::recorded_panic::record_panic(|| {
+            for i in 0..vec.len {
+                // SAFETY: `i` is below the vec's length, and `v` is live (checked above; C-ABI
+                // contract).
+                let x = f64::from_bits(unsafe { gos_rt_vec_get_i64(v, i) } as u64);
+                // SAFETY: `env` is the closure's live environment, passed as the closure ABI
+                // requires.
+                let y = unsafe { f(env, x) };
+                // SAFETY: `out` is the live vec made above.
+                unsafe { push_mapped(out, y, out_bytes, out_is_block != 0) };
+            }
+        });
         out
     })
 }
@@ -3856,16 +3924,18 @@ pub unsafe extern "C-unwind" fn gos_rt_iter_map_word_f64(
         // SAFETY: a non-zero entry word is the address of a compiled closure of the signature
         // this shim calls it through (C-ABI contract).
         let f: CallFn = unsafe { std::mem::transmute(crate::c_abi::code_address(fn_addr_raw)) };
-        for i in 0..vec.len {
-            // SAFETY: `i` is below the vec's length, and `v` is live (checked above; C-ABI
-            // contract).
-            let x = unsafe { gos_rt_vec_get_i64(v, i) };
-            // SAFETY: `env` is the closure's live environment, passed as the closure ABI
-            // requires.
-            let y = unsafe { f(env, x) };
-            // SAFETY: `out` is the live vec made above.
-            unsafe { gos_rt_vec_push_i64(out, y.to_bits() as i64) };
-        }
+        crate::c_abi::recorded_panic::record_panic(|| {
+            for i in 0..vec.len {
+                // SAFETY: `i` is below the vec's length, and `v` is live (checked above; C-ABI
+                // contract).
+                let x = unsafe { gos_rt_vec_get_i64(v, i) };
+                // SAFETY: `env` is the closure's live environment, passed as the closure ABI
+                // requires.
+                let y = unsafe { f(env, x) };
+                // SAFETY: `out` is the live vec made above.
+                unsafe { gos_rt_vec_push_i64(out, y.to_bits() as i64) };
+            }
+        });
         out
     })
 }
@@ -3897,17 +3967,19 @@ pub unsafe extern "C-unwind" fn gos_rt_iter_filter_f64(
         // SAFETY: a non-zero entry word is the address of a compiled closure of the signature
         // this shim calls it through (C-ABI contract).
         let p: PredFn = unsafe { std::mem::transmute(crate::c_abi::code_address(fn_addr_raw)) };
-        for i in 0..vec.len {
-            // SAFETY: `i` is below the vec's length, and `v` is live (checked above; C-ABI
-            // contract).
-            let bits = unsafe { gos_rt_vec_get_i64(v, i) };
-            // SAFETY: `env` is the closure's live environment, passed as the closure ABI
-            // requires.
-            if unsafe { p(env, f64::from_bits(bits as u64)) } {
-                // SAFETY: `out` is the live vec made above.
-                unsafe { gos_rt_vec_push_i64(out, bits) };
+        crate::c_abi::recorded_panic::record_panic(|| {
+            for i in 0..vec.len {
+                // SAFETY: `i` is below the vec's length, and `v` is live (checked above; C-ABI
+                // contract).
+                let bits = unsafe { gos_rt_vec_get_i64(v, i) };
+                // SAFETY: `env` is the closure's live environment, passed as the closure ABI
+                // requires.
+                if unsafe { p(env, f64::from_bits(bits as u64)) } {
+                    // SAFETY: `out` is the live vec made above.
+                    unsafe { gos_rt_vec_push_i64(out, bits) };
+                }
             }
-        }
+        });
         out
     })
 }
@@ -3972,17 +4044,19 @@ pub unsafe extern "C-unwind" fn gos_rt_iter_filter_ptr(
         let Some(p) = (unsafe { lazy_callback::<PredPtr>(env) }) else {
             return out;
         };
-        for i in 0..vec.len {
-            // SAFETY: `i` is below the vec's length, and `v` is live (checked above; C-ABI
-            // contract).
-            let slot = unsafe { gos_rt_vec_get_ptr(v, i) };
-            // SAFETY: `p` is the closure's entry and `env` its live environment.
-            if unsafe { p(env, slot) } {
-                // SAFETY: `out` is the live vec made above, and `slot` one element of `v`'s
-                // width.
-                unsafe { gos_rt_vec_push(out, slot) };
+        crate::c_abi::recorded_panic::record_panic(|| {
+            for i in 0..vec.len {
+                // SAFETY: `i` is below the vec's length, and `v` is live (checked above; C-ABI
+                // contract).
+                let slot = unsafe { gos_rt_vec_get_ptr(v, i) };
+                // SAFETY: `p` is the closure's entry and `env` its live environment.
+                if unsafe { p(env, slot) } {
+                    // SAFETY: `out` is the live vec made above, and `slot` one element of `v`'s
+                    // width.
+                    unsafe { gos_rt_vec_push(out, slot) };
+                }
             }
-        }
+        });
         // Kept slots are raw copies of the source's, so pointer-bearing
         // elements need their own shares before either vec is freed.
         // SAFETY: `v` is live, and `out` holds raw copies of some of its elements.
@@ -4010,15 +4084,17 @@ pub unsafe extern "C-unwind" fn gos_rt_iter_map_ptr_f64(
         // SAFETY: `v` is this shim's argument, live for the call (C-ABI contract); non-null,
         // checked above.
         let len = unsafe { gos_rt_vec_len(v) };
-        for i in 0..len {
-            // SAFETY: `i` is below the vec's length, and `v` is live (checked above; C-ABI
-            // contract).
-            let slot = unsafe { gos_rt_vec_get_ptr(v, i) };
-            // SAFETY: `f` is the closure's entry and `env` its live environment.
-            let y = unsafe { f(env, slot) };
-            // SAFETY: `out` is the live vec made above.
-            unsafe { gos_rt_vec_push_i64(out, y.to_bits() as i64) };
-        }
+        crate::c_abi::recorded_panic::record_panic(|| {
+            for i in 0..len {
+                // SAFETY: `i` is below the vec's length, and `v` is live (checked above; C-ABI
+                // contract).
+                let slot = unsafe { gos_rt_vec_get_ptr(v, i) };
+                // SAFETY: `f` is the closure's entry and `env` its live environment.
+                let y = unsafe { f(env, slot) };
+                // SAFETY: `out` is the live vec made above.
+                unsafe { gos_rt_vec_push_i64(out, y.to_bits() as i64) };
+            }
+        });
         out
     })
 }

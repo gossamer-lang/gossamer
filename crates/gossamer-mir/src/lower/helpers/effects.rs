@@ -631,6 +631,7 @@ pub(crate) fn std_call(segments: &[gossamer_ast::Ident]) -> StdCall {
     match names {
         ["__struct" | "__gos_map_literal" | "Some" | "Ok" | "Err"] => StdCall::Builds,
         [name] if is_formatting_intrinsic(name) => StdCall::Reads,
+        [name] if gossamer_hir::whole_vector_intrinsic(name).is_some() => StdCall::Reads,
         [
             "__range" | "__range_bound" | "__gos_wrapping_add" | "__gos_wrapping_sub"
             | "__gos_wrapping_mul" | "println" | "print" | "eprintln" | "eprint" | "format"

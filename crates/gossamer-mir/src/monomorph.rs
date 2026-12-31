@@ -880,6 +880,14 @@ pub(crate) fn instance_field_tys(tcx: &mut TyCtxt, def: DefId, substs: &Substs) 
         return Some(vec![bytes]);
     }
     let decl = tcx.struct_field_tys(def)?.to_vec();
+    let inst = with_arguments(tcx, &decl, substs);
+    tcx.register_struct_fields_inst(def, substs.clone(), inst.clone());
+    Some(inst)
+}
+
+/// `tys`, written over a generic type's parameters, with the arguments
+/// `substs` applied.
+fn with_arguments(tcx: &mut TyCtxt, tys: &[Ty], substs: &Substs) -> Vec<Ty> {
     let subst_tys: Vec<Option<Ty>> = substs
         .as_slice()
         .iter()
@@ -889,15 +897,12 @@ pub(crate) fn instance_field_tys(tcx: &mut TyCtxt, def: DefId, substs: &Substs) 
         })
         .collect();
     let consts = subst_const_arguments(substs);
-    let inst: Vec<Ty> = decl
-        .iter()
-        .map(|&f| {
-            let f = subst_param_ty(tcx, f, &subst_tys);
-            subst_const_params(tcx, f, &consts)
+    tys.iter()
+        .map(|&ty| {
+            let ty = subst_param_ty(tcx, ty, &subst_tys);
+            subst_const_params(tcx, ty, &consts)
         })
-        .collect();
-    tcx.register_struct_fields_inst(def, substs.clone(), inst.clone());
-    Some(inst)
+        .collect()
 }
 
 /// Walks every body's local types and registers a per-instantiation field
@@ -924,6 +929,18 @@ pub(crate) fn register_type_instantiations(tcx: &mut TyCtxt, roots: impl IntoIte
                     stack.push(t);
                 }
                 if substs_contain_param(tcx, &substs) {
+                    continue;
+                }
+                if let Some(variants) = tcx.enum_variant_tys(def).map(<[_]>::to_vec) {
+                    if tcx.has_enum_variants_inst(def, &substs) {
+                        continue;
+                    }
+                    let variants: Vec<Vec<Ty>> = variants
+                        .iter()
+                        .map(|fields| with_arguments(tcx, fields, &substs))
+                        .collect();
+                    stack.extend(variants.iter().flatten().copied());
+                    tcx.register_enum_variants_inst(def, substs, variants);
                     continue;
                 }
                 // A recorded instantiation's fields were walked when it was
@@ -1457,6 +1474,22 @@ pub fn report_name<'a>(name: &'a str, tcx: &'a TyCtxt) -> &'a str {
         Some(Template::Method(base)) => base,
         Some(Template::Function(def)) => tcx.generic_fn_name(def).unwrap_or(name),
         None => name,
+    }
+}
+
+/// The names the method `base` of a type with the arguments `substs` may be
+/// compiled under, in the order to look them up: its copy, then, when the
+/// type has no type arguments, the one body all its const values use.
+#[must_use]
+pub fn method_instance_names(base: String, substs: &Substs) -> Vec<String> {
+    if substs.is_empty() {
+        return vec![base];
+    }
+    let copy = method_mangled_name(&base, substs);
+    if substs.types().is_empty() {
+        vec![copy, base]
+    } else {
+        vec![copy]
     }
 }
 

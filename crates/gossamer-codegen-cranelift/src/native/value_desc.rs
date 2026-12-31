@@ -24,16 +24,6 @@ pub(crate) fn value_descriptor(tcx: &TyCtxt, ty: Ty, method: &str) -> Option<Val
     Some(ValueDesc { bytes, fns })
 }
 
-/// [`value_descriptor`] for the value `place` of `body` holds.
-pub(crate) fn place_value_descriptor(
-    tcx: &TyCtxt,
-    body: &gossamer_mir::Body,
-    place: &gossamer_mir::Place,
-    method: &str,
-) -> Option<ValueDesc> {
-    value_descriptor(tcx, super::resolve_place_ty(tcx, body, place), method)
-}
-
 fn peel(tcx: &TyCtxt, mut ty: Ty) -> Ty {
     loop {
         match tcx.kind_of(ty) {
@@ -98,11 +88,22 @@ fn descriptor_into(
                 TyKind::Int(IntTy::U64 | IntTy::Usize) => {
                     Some(vec![gossamer_abi::DESC_SET_I64, ordered | 2])
                 }
-                TyKind::Int(_) | TyKind::Bool | TyKind::Char => {
+                TyKind::Int(int) if !int.is_wide() => {
                     Some(vec![gossamer_abi::DESC_SET_I64, ordered])
                 }
                 TyKind::String => Some(vec![gossamer_abi::DESC_SET_STR, ordered]),
-                _ => None,
+                kind => {
+                    let stored = match kind {
+                        TyKind::Bool | TyKind::Char | TyKind::Float(_) => {
+                            gossamer_abi::set_storage::WORD
+                        }
+                        _ if tcx.is_rc_managed(elem) => gossamer_abi::set_storage::NODE,
+                        _ => gossamer_abi::set_storage::SLOTS,
+                    };
+                    let mut out = vec![gossamer_abi::DESC_SET, stored];
+                    out.extend(descriptor_into(tcx, elem, fns, method)?);
+                    Some(out)
+                }
             }
         }
         // A `Result` / `Option` arm is read through its payload word, so the
@@ -236,13 +237,9 @@ fn adt_fmt_names(tcx: &TyCtxt, ty: Ty, method: &str) -> Option<Vec<String>> {
     if bare.starts_with("adt#") {
         return None;
     }
-    let substs = (!substs.types().is_empty()).then(|| substs.clone());
     let mut names: Vec<String> = [format!("{path}::{method}"), format!("{bare}::{method}")]
         .into_iter()
-        .map(|base| match &substs {
-            Some(substs) => gossamer_mir::method_mangled_name(&base, substs),
-            None => base,
-        })
+        .flat_map(|base| gossamer_mir::method_instance_names(base, substs))
         .collect();
     names.dedup();
     Some(names)

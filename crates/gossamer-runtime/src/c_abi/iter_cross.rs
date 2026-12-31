@@ -240,25 +240,25 @@ macro_rules! cross_shims {
         #[doc = ""]
         #[doc = "Word-slot elements."]
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $word($($arg: $aty),*) -> $ret {
+        pub unsafe extern "C-unwind" fn $word($($arg: $aty),*) -> $ret {
             // SAFETY: the shim's arguments meet the helper contract under the C-ABI contract.
-            ffi_entry!({ unsafe { $body($($arg),*, ElemPass::Word) } })
+            ffi_entry_passthrough!({ unsafe { $body($($arg),*, ElemPass::Word) } })
         }
         #[doc = $doc]
         #[doc = ""]
         #[doc = "`f64` elements, whose slot bits reach the callback in an SSE register."]
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $float($($arg: $aty),*) -> $ret {
+        pub unsafe extern "C-unwind" fn $float($($arg: $aty),*) -> $ret {
             // SAFETY: the shim's arguments meet the helper contract under the C-ABI contract.
-            ffi_entry!({ unsafe { $body($($arg),*, ElemPass::Float) } })
+            ffi_entry_passthrough!({ unsafe { $body($($arg),*, ElemPass::Float) } })
         }
         #[doc = $doc]
         #[doc = ""]
         #[doc = "Elements the callback receives by the address of their storage."]
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $ptr($($arg: $aty),*) -> $ret {
+        pub unsafe extern "C-unwind" fn $ptr($($arg: $aty),*) -> $ret {
             // SAFETY: the shim's arguments meet the helper contract under the C-ABI contract.
-            ffi_entry!({ unsafe { $body($($arg),*, ElemPass::Ptr) } })
+            ffi_entry_passthrough!({ unsafe { $body($($arg),*, ElemPass::Ptr) } })
         }
     };
 }
@@ -273,15 +273,17 @@ unsafe fn take_while_impl(env: *const u8, v: *const GosVec, pass: ElemPass) -> *
     let Some(addr) = (unsafe { env_fn_addr(env) }) else {
         return out;
     };
-    // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
-    for i in 0..unsafe { vec_len_of(v) } {
-        // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
-        if !unsafe { pred_at(addr, env, v, i, pass) } {
-            break;
+    crate::c_abi::recorded_panic::record_panic(|| {
+        // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
+        for i in 0..unsafe { vec_len_of(v) } {
+            // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
+            if !unsafe { pred_at(addr, env, v, i, pass) } {
+                break;
+            }
+            // SAFETY: `out` is the fresh vec made above and `v` is live, with `i` below its length.
+            unsafe { vec_push_elem_from(out, v, i) };
         }
-        // SAFETY: `out` is the fresh vec made above and `v` is live, with `i` below its length.
-        unsafe { vec_push_elem_from(out, v, i) };
-    }
+    });
     out
 }
 
@@ -303,16 +305,18 @@ unsafe fn skip_while_impl(env: *const u8, v: *const GosVec, pass: ElemPass) -> *
         return out;
     };
     let mut dropping = true;
-    // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
-    for i in 0..unsafe { vec_len_of(v) } {
-        // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
-        if dropping && unsafe { pred_at(addr, env, v, i, pass) } {
-            continue;
+    crate::c_abi::recorded_panic::record_panic(|| {
+        // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
+        for i in 0..unsafe { vec_len_of(v) } {
+            // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
+            if dropping && unsafe { pred_at(addr, env, v, i, pass) } {
+                continue;
+            }
+            dropping = false;
+            // SAFETY: `out` is the fresh vec made above and `v` is live, with `i` below its length.
+            unsafe { vec_push_elem_from(out, v, i) };
         }
-        dropping = false;
-        // SAFETY: `out` is the fresh vec made above and `v` is live, with `i` below its length.
-        unsafe { vec_push_elem_from(out, v, i) };
-    }
+    });
     out
 }
 
@@ -428,38 +432,39 @@ unsafe fn filter_map_impl(
     // The kept payloads are the callback's results, so the result carries the
     // payload's own declared width rather than the input element's. A payload
     // the callback answers by address is copied whole out of that address.
-    let width = u32::try_from(out_bytes.max(1)).unwrap_or(8);
-    let out = gos_rt_vec_new(width);
+    let out = crate::c_abi::iter::mapped_vec(out_bytes, by_block != 0);
     // SAFETY: this module's helper contract covers `env`, as `env_fn_addr` requires.
     let Some(addr) = (unsafe { env_fn_addr(env) }) else {
         return out;
     };
-    // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
-    for i in 0..unsafe { vec_len_of(v) } {
-        // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
-        let r = unsafe { opt_at(addr, env, v, i, pass) };
-        if crate::c_abi::gos_rt_result_disc(r) != 0 {
-            continue;
-        }
-        let payload = crate::c_abi::gos_rt_result_payload(r);
-        if by_block != 0 {
-            let src: *const u8 = std::ptr::with_exposed_provenance(payload as usize);
-            if src.is_null() {
+    crate::c_abi::recorded_panic::record_panic(|| {
+        // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
+        for i in 0..unsafe { vec_len_of(v) } {
+            // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
+            let r = unsafe { opt_at(addr, env, v, i, pass) };
+            if crate::c_abi::gos_rt_result_disc(r) != 0 {
                 continue;
             }
-            // SAFETY: the callback answered the address of a payload of the
-            // declared width.
-            unsafe { crate::c_abi::gos_rt_vec_push(out, src) };
-            // The element now holds the payload's words, so it takes the
-            // references the callback's box held, and the box goes.
-            let mut slot = [crate::c_abi::gos_rt_result_disc(r), payload];
-            // SAFETY: `slot` is the two-word carrier the callback answered.
-            unsafe { crate::c_abi::rc::gos_rt_option_slot_take(slot.as_mut_ptr()) };
-        } else {
-            // SAFETY: `out` holds word-slot elements.
-            unsafe { crate::c_abi::gos_rt_vec_push_i64(out, payload) };
+            let payload = crate::c_abi::gos_rt_result_payload(r);
+            if by_block != 0 {
+                let src: *const u8 = std::ptr::with_exposed_provenance(payload as usize);
+                if src.is_null() {
+                    continue;
+                }
+                // SAFETY: the callback answered the address of a payload of the
+                // declared width.
+                unsafe { crate::c_abi::gos_rt_vec_push(out, src) };
+                // The element now holds the payload's words, so it takes the
+                // references the callback's box held, and the box goes.
+                let mut slot = [crate::c_abi::gos_rt_result_disc(r), payload];
+                // SAFETY: `slot` is the two-word carrier the callback answered.
+                unsafe { crate::c_abi::rc::gos_rt_option_slot_take(slot.as_mut_ptr()) };
+            } else {
+                // SAFETY: `out` holds word-slot elements.
+                unsafe { crate::c_abi::gos_rt_vec_push_i64(out, payload) };
+            }
         }
-    }
+    });
     out
 }
 
@@ -481,15 +486,17 @@ unsafe fn map_carrier_impl(env: *const u8, v: *const GosVec, pass: ElemPass) -> 
     let Some(addr) = (unsafe { env_fn_addr(env) }) else {
         return out;
     };
-    for i in 0..len {
-        // The callback answers a carrier of its own, whose payload share the
-        // element now holds.
-        // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
-        let carrier = unsafe { opt_at(addr, env, v, i, pass) };
-        // SAFETY: `out` is the fresh vec made above, or null, which `gos_rt_vec_push_i128`
-        // accepts.
-        unsafe { crate::c_abi::vec::gos_rt_vec_push_i128(out, carrier) };
-    }
+    crate::c_abi::recorded_panic::record_panic(|| {
+        for i in 0..len {
+            // The payload's reference moves from the callback's result to the
+            // new element.
+            // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
+            let carrier = unsafe { opt_at(addr, env, v, i, pass) };
+            // SAFETY: `out` is the fresh vec made above, or null, which `gos_rt_vec_push_i128`
+            // accepts.
+            unsafe { crate::c_abi::vec::gos_rt_vec_push_i128(out, carrier) };
+        }
+    });
     out
 }
 
@@ -735,18 +742,20 @@ unsafe fn sort_by_impl(env: *const u8, v: *const GosVec, pass: ElemPass) -> *mut
     // An insertion sort keeps the comparator's calls in a fixed order, which
     // is what makes the answer identical on every tier for a comparator that
     // is not a total order.
-    for i in 1..order.len() {
-        let mut j = i;
-        while j > 0 {
-            // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
-            let ord = unsafe { cmp_at(addr, env, v, order[j], order[j - 1], pass) };
-            if ord >= 0 {
-                break;
+    crate::c_abi::recorded_panic::record_panic(|| {
+        for i in 1..order.len() {
+            let mut j = i;
+            while j > 0 {
+                // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
+                let ord = unsafe { cmp_at(addr, env, v, order[j], order[j - 1], pass) };
+                if ord >= 0 {
+                    break;
+                }
+                order.swap(j, j - 1);
+                j -= 1;
             }
-            order.swap(j, j - 1);
-            j -= 1;
         }
-    }
+    });
     for idx in order {
         // SAFETY: `out` is the fresh vec made above and `v` is live, with `idx` below its length.
         unsafe { vec_push_elem_from(out, v, idx) };
@@ -784,14 +793,16 @@ unsafe fn scan_impl(
         return out;
     };
     let mut acc = init;
-    // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
-    for i in 0..unsafe { vec_len_of(v) } {
-        // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
-        acc = unsafe { fold_step_typed(addr, env, acc, v, i, elem, acc_pass) };
-        // SAFETY: `out` is the fresh vec made above, or null, which `gos_rt_vec_push_i64`
-        // accepts.
-        unsafe { crate::c_abi::gos_rt_vec_push_i64(out, acc) };
-    }
+    crate::c_abi::recorded_panic::record_panic(|| {
+        // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
+        for i in 0..unsafe { vec_len_of(v) } {
+            // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
+            acc = unsafe { fold_step_typed(addr, env, acc, v, i, elem, acc_pass) };
+            // SAFETY: `out` is the fresh vec made above, or null, which `gos_rt_vec_push_i64`
+            // accepts.
+            unsafe { crate::c_abi::gos_rt_vec_push_i64(out, acc) };
+        }
+    });
     out
 }
 
@@ -802,12 +813,12 @@ macro_rules! scan_shims {
         $(
             /// `iter::scan(init, f, xs)` - a running fold, one output per element.
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn $name(
+            pub unsafe extern "C-unwind" fn $name(
                 init: i64,
                 env: *const u8,
                 v: *const GosVec,
             ) -> *mut GosVec {
-                ffi_entry!({
+                ffi_entry_passthrough!({
                     // SAFETY: the shim's arguments meet the helper contract under the C-ABI
                     // contract.
                     unsafe { scan_impl(init, env, v, $elem, $acc) }
@@ -860,18 +871,20 @@ unsafe fn partition_impl(env: *const u8, v: *const GosVec, pass: ElemPass) -> *m
     let no = unsafe { out_like(v) };
     // SAFETY: this module's helper contract covers `env`, as `env_fn_addr` requires.
     if let Some(addr) = unsafe { env_fn_addr(env) } {
-        // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
-        for i in 0..unsafe { vec_len_of(v) } {
-            // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
-            let dst = if unsafe { pred_at(addr, env, v, i, pass) } {
-                yes
-            } else {
-                no
-            };
-            // SAFETY: `dst` is one of the fresh vecs made above and `v` is live, with `i` below
-            // its length.
-            unsafe { vec_push_elem_from(dst, v, i) };
-        }
+        crate::c_abi::recorded_panic::record_panic(|| {
+            // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
+            for i in 0..unsafe { vec_len_of(v) } {
+                // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
+                let dst = if unsafe { pred_at(addr, env, v, i, pass) } {
+                    yes
+                } else {
+                    no
+                };
+                // SAFETY: `dst` is one of the fresh vecs made above and `v` is live, with `i` below
+                // its length.
+                unsafe { vec_push_elem_from(dst, v, i) };
+            }
+        });
     }
     alloc_pair(yes as i64, no as i64)
 }
@@ -913,24 +926,26 @@ unsafe fn chunk_by_impl(env: *const u8, v: *const GosVec, pass: ElemPass) -> *mu
     let mut keys: Vec<i64> = Vec::new();
     let mut groups: Vec<*mut GosVec> = Vec::new();
     let mut group_of: rustc_hash::FxHashMap<i64, usize> = rustc_hash::FxHashMap::default();
-    // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
-    for i in 0..unsafe { vec_len_of(v) } {
-        // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
-        let k = unsafe { key_at(addr, env, v, i, pass) };
-        let slot = if let Some(&at) = group_of.get(&k) {
-            groups[at]
-        } else {
-            group_of.insert(k, groups.len());
-            // SAFETY: this `unsafe fn`'s caller passes `v` live or null, which `out_like`
-            // accepts.
-            let g = unsafe { out_like(v) };
-            keys.push(k);
-            groups.push(g);
-            g
-        };
-        // SAFETY: `slot` is a group vec made above and `v` is live, with `i` below its length.
-        unsafe { vec_push_elem_from(slot, v, i) };
-    }
+    crate::c_abi::recorded_panic::record_panic(|| {
+        // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
+        for i in 0..unsafe { vec_len_of(v) } {
+            // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
+            let k = unsafe { key_at(addr, env, v, i, pass) };
+            let slot = if let Some(&at) = group_of.get(&k) {
+                groups[at]
+            } else {
+                group_of.insert(k, groups.len());
+                // SAFETY: this `unsafe fn`'s caller passes `v` live or null, which `out_like`
+                // accepts.
+                let g = unsafe { out_like(v) };
+                keys.push(k);
+                groups.push(g);
+                g
+            };
+            // SAFETY: `slot` is a group vec made above and `v` is live, with `i` below its length.
+            unsafe { vec_push_elem_from(slot, v, i) };
+        }
+    });
     for (k, g) in keys.into_iter().zip(groups) {
         // SAFETY: `out` is the fresh map made above, or null, which `gos_rt_map_insert_i64_i64`
         // accepts.
@@ -962,18 +977,20 @@ unsafe fn count_by_impl(env: *const u8, v: *const GosVec, pass: ElemPass) -> *mu
     let mut keys: Vec<i64> = Vec::new();
     let mut counts: Vec<i64> = Vec::new();
     let mut count_of: rustc_hash::FxHashMap<i64, usize> = rustc_hash::FxHashMap::default();
-    // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
-    for i in 0..unsafe { vec_len_of(v) } {
-        // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
-        let k = unsafe { key_at(addr, env, v, i, pass) };
-        if let Some(&at) = count_of.get(&k) {
-            counts[at] += 1;
-        } else {
-            count_of.insert(k, counts.len());
-            keys.push(k);
-            counts.push(1);
+    crate::c_abi::recorded_panic::record_panic(|| {
+        // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
+        for i in 0..unsafe { vec_len_of(v) } {
+            // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
+            let k = unsafe { key_at(addr, env, v, i, pass) };
+            if let Some(&at) = count_of.get(&k) {
+                counts[at] += 1;
+            } else {
+                count_of.insert(k, counts.len());
+                keys.push(k);
+                counts.push(1);
+            }
         }
-    }
+    });
     for (k, c) in keys.into_iter().zip(counts) {
         // SAFETY: `out` is the fresh map made above, or null, which `gos_rt_map_insert_i64_i64`
         // accepts.
@@ -1003,28 +1020,30 @@ unsafe fn flat_map_impl(env: *const u8, v: *const GosVec, pass: ElemPass) -> *mu
     // The concatenation carries the callback's element, so the result takes
     // its width and kind from the first sequence the callback answers.
     let mut out: *mut GosVec = std::ptr::null_mut();
-    // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
-    for i in 0..unsafe { vec_len_of(v) } {
-        // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
-        let inner = unsafe { seq_at(addr, env, v, i, pass) };
-        if inner.is_null() {
-            continue;
+    crate::c_abi::recorded_panic::record_panic(|| {
+        // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
+        for i in 0..unsafe { vec_len_of(v) } {
+            // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
+            let inner = unsafe { seq_at(addr, env, v, i, pass) };
+            if inner.is_null() {
+                continue;
+            }
+            if out.is_null() {
+                // SAFETY: `inner` is the non-null sequence the callback answered (checked above).
+                out = unsafe { out_like(inner) };
+            }
+            // SAFETY: `inner` is the live sequence the callback answered (non-null, checked above).
+            for j in 0..unsafe { vec_len_of(inner) } {
+                // SAFETY: `out` is the vec made from `inner`'s shape and `inner` is live, with `j`
+                // below its length.
+                unsafe { vec_push_elem_from(out, inner, j) };
+            }
+            // Each copied element added a reference, so the callback's sequence
+            // is released.
+            // SAFETY: `inner` is the callback's result, and nothing reads it after this call.
+            unsafe { crate::c_abi::map::gos_rt_vec_free(inner) };
         }
-        if out.is_null() {
-            // SAFETY: `inner` is the non-null sequence the callback answered (checked above).
-            out = unsafe { out_like(inner) };
-        }
-        // SAFETY: `inner` is the live sequence the callback answered (non-null, checked above).
-        for j in 0..unsafe { vec_len_of(inner) } {
-            // SAFETY: `out` is the vec made from `inner`'s shape and `inner` is live, with `j`
-            // below its length.
-            unsafe { vec_push_elem_from(out, inner, j) };
-        }
-        // The callback answered a share of its sequence; each copied element
-        // took a share of its own, so the sequence's share is given back.
-        // SAFETY: `inner` holds the share the callback answered, which this call gives back.
-        unsafe { crate::c_abi::map::gos_rt_vec_free(inner) };
-    }
+    });
     if out.is_null() {
         out = gos_rt_vec_new(8);
     }
@@ -1057,23 +1076,25 @@ unsafe fn flat_map_arr_impl(
     let Some(addr) = (unsafe { env_fn_addr(env) }) else {
         return out;
     };
-    // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
-    for i in 0..unsafe { vec_len_of(v) } {
-        let buf: *const i64 =
+    crate::c_abi::recorded_panic::record_panic(|| {
+        // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
+        for i in 0..unsafe { vec_len_of(v) } {
+            let buf: *const i64 =
             // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
             std::ptr::with_exposed_provenance(unsafe { key_at(addr, env, v, i, pass) } as usize);
-        if buf.is_null() {
-            continue;
+            if buf.is_null() {
+                continue;
+            }
+            for j in 0..arr_len.max(0) {
+                // SAFETY: the callback answered a live buffer of `arr_len`
+                // contiguous slots, which is the fixed-array ABI.
+                let word = unsafe { buf.add(j as usize).read() };
+                // SAFETY: `out` is the fresh vec made above, or null, which `gos_rt_vec_push_i64`
+                // accepts.
+                unsafe { crate::c_abi::gos_rt_vec_push_i64(out, word) };
+            }
         }
-        for j in 0..arr_len.max(0) {
-            // SAFETY: the callback answered a live buffer of `arr_len`
-            // contiguous slots, which is the fixed-array ABI.
-            let word = unsafe { buf.add(j as usize).read() };
-            // SAFETY: `out` is the fresh vec made above, or null, which `gos_rt_vec_push_i64`
-            // accepts.
-            unsafe { crate::c_abi::gos_rt_vec_push_i64(out, word) };
-        }
-    }
+    });
     out
 }
 
@@ -1105,12 +1126,14 @@ unsafe fn sort_by_key_impl(
     // SAFETY: this module's helper contract covers `v`, as `vec_len_of` requires.
     let len = unsafe { vec_len_of(v) };
     let mut keyed: Vec<(i64, SortKey)> = Vec::with_capacity(len.max(0) as usize);
-    for i in 0..len {
-        // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
-        keyed.push((i, unsafe {
-            sort_key_at(addr, env, v, i, key_is_f64 != 0, pass)
-        }));
-    }
+    crate::c_abi::recorded_panic::record_panic(|| {
+        for i in 0..len {
+            // SAFETY: `addr`, `env`, and `v` meet this module's helper contract.
+            keyed.push((i, unsafe {
+                sort_key_at(addr, env, v, i, key_is_f64 != 0, pass)
+            }));
+        }
+    });
     keyed.sort_by(|(_, a), (_, b)| a.order(*b));
     for (idx, _) in keyed {
         // SAFETY: `out` is the fresh vec made above and `v` is live, with `idx` below its length.

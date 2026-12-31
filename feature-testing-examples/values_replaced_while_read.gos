@@ -1,0 +1,103 @@
+// A value read out of a list, a struct, or a parameter stays valid when the
+// place it was read from is replaced, and each replaced value is freed once.
+
+use std::encoding::json
+
+struct Slot { name: Option<String>, tags: Vec<String> }
+
+fn text(n: i64) -> String { f"text {n}" }
+
+fn maybe(n: i64) -> Option<Vec<String>> {
+    if n % 2 == 0 { Some(#[text(n)]) } else { None }
+}
+
+fn regrown(mut names: Vec<String>, mut counts: Map<String, i64>, mut seen: Set<String>) -> i64 {
+    names = #[text(1), text(2), names[0]]
+    counts = { names[2]: 3 }
+    seen = #{ names[0] }
+    names.len() + counts.len() + seen.len()
+}
+
+fn replace_first(slots: &mut Vec<Option<String>>) {
+    slots[0] = Some(text(10))
+    slots[0] = slots[1]
+}
+
+fn replace_in(slots: &mut [Result<String, String>]) {
+    slots[0] = Err(text(11))
+    slots[1] = Ok(text(12))
+}
+
+fn one_path(pick: bool) -> Map<String, i64> {
+    let found = { text(13): 13 }
+    if pick { return found }
+    { text(14): 14, text(15): 15 }
+}
+
+fn copied(items: [String]) -> Vec<String> {
+    let mut out: Vec<String> = #[]
+    for item in items { out.push(item) }
+    out
+}
+
+fn from_array() -> Vec<String> {
+    let items = [text(16), text(17)]
+    items.to_vec()
+}
+
+fn main() {
+    let mut names = #[text(20), text(21)]
+    let first = names[0]
+    names[0] = text(22)
+    names = #[text(23)]
+    println(f"{first} {names}")
+
+    println(regrown(#[text(24)], { text(25): 1 }, #{ text(26) }))
+
+    let mut slots = #[Some(text(27)), Some(text(28))]
+    replace_first(&mut slots)
+    println(slots)
+    let mut outcomes = [Ok(text(29)), Err(text(30))]
+    replace_in(&mut outcomes)
+    println(outcomes)
+
+    let mut slot = Slot { name: Some(text(31)), tags: #[text(32)] }
+    let before = slot.name
+    slot.name = Some(text(33))
+    slot.name = slot.name
+    slot.tags[0] = slot.tags[0]
+    println(f"{before:?} {slot}")
+
+    match slot.tags[0] {
+        "none" => println("none")
+        found => {
+            slot.tags = #[]
+            println(f"{found} {slot.tags.len()}")
+        }
+    }
+
+    println(f"{one_path(true)} {one_path(false).len()}")
+    println(copied([text(34), text(35)]))
+    println(from_array())
+
+    let mut lines = 0
+    for i in 0..6 {
+        if let Some(found) = maybe(i) { lines += found.len() }
+    }
+    println(lines)
+
+    let longest = #["a", "bbb", "cc"].iter().fold(None, |best: Option<String>, next| {
+        match best {
+            Some(b) if b.len() >= next.len() => Some(b)
+            _ => Some(next)
+        }
+    })
+    println(f"{longest:?}")
+
+    let parsed = #[json::parse("\"quoted\"").unwrap_or(json::Value::Null)]
+    println(parsed)
+
+    let grown: Result<Vec<String>, String> = #[1, 2].iter().map(|n| Ok(text(n))).collect()
+    let stopped: Result<Vec<String>, String> = #[1, 2].iter().map(|n| Err(text(n))).collect()
+    println(f"{grown:?} {stopped:?}")
+}

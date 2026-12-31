@@ -1,0 +1,59 @@
+// Options and results of a struct: returned, unwrapped, defaulted, and passed on.
+
+struct Page {
+    title: String
+    lines: Vec<String>
+    seen: Map<String, i64>
+}
+
+struct Point { x: i64, y: i64 }
+
+fn page(n: i64) -> Option<Page> {
+    if n < 0 { return None }
+    Some(Page { title: f"page {n}", lines: #[f"line {n}", "end"], seen: { f"key {n}": n } })
+}
+
+fn checked(n: i64) -> Result<Page, String> {
+    page(n).ok_or(f"no page {n}")
+}
+
+fn point(n: i64) -> Option<Point> {
+    if n % 3 == 0 { None } else { Some(Point { x: n, y: -n }) }
+}
+
+fn first_title(from: i64) -> Option<String> {
+    let found = page(from)?
+    Some(found.title)
+}
+
+fn size(p: Option<Page>) -> i64 {
+    if let Some(found) = p { found.lines.len() + found.seen.len() } else { 0 }
+}
+
+fn main() {
+    let one = page(1).unwrap()
+    println(one)
+    println(page(2).expect("a page").lines)
+    println(checked(3).unwrap().title)
+    println(f"{first_title(4):?} {first_title(-4):?}")
+    match checked(-5) {
+        Ok(p) => println(p.title)
+        Err(e) => println(e)
+    }
+    let kept = page(6)
+    println(size(kept) + size(kept) + size(None))
+    println(kept.unwrap().title)
+    let mut total = 0
+    for i in 1..10 {
+        if let Some(p) = point(i) { total += p.x * p.y }
+        total += point(i * 3 + 1).unwrap().y
+    }
+    println(total)
+    let mut last = page(7)
+    last = page(8)
+    println(last.unwrap().seen)
+    let failed = spawn(|| page(-9).unwrap().title).join()
+    println(failed.is_err())
+    let missing = spawn(|| checked(-10).expect("page ten").title).join()
+    println(missing.is_err())
+}

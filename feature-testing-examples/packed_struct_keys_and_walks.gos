@@ -1,0 +1,392 @@
+// Structs and tuples of narrow numbers, which a `Vec` stores packed: as map and
+// set keys, in queues and heaps, and in the results of every sequence method.
+
+use std::{collections::BTreeMap, encoding::json}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct K { hi: u8, lo: u8, s: i16 }
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct W { k: K, n: i32, f: bool, big: i64 }
+
+fn k(n: i64) -> K { K { hi: n as% u8, lo: 1, s: -3 } }
+
+fn show(xs: [K]) { println(f"{xs.len()} {xs[0]} {xs[xs.len() - 1]}") }
+
+fn case_1(ks: Vec<K>) {
+    let mut s: Set<K> = #{}
+    for x in ks { s.insert(x) }
+    show(s.to_vec())
+    let t = s.intersection(#{ ks[0], ks[2] })
+    for x in t { println(x) }
+    for x in s.union(#{ k(9) }) { println(x) }
+}
+
+fn case_2(ks: Vec<K>) {
+    let mut m: Map<K, K> = {}
+    for x in ks { m.insert(x, x) }
+    show(m.keys())
+    show(m.values())
+    for (a, b) in m { println(f"{a} {b}") }
+    for a in m.keys() { println(a) }
+    for b in m.values() { println(b) }
+}
+
+fn case_3(ks: Vec<K>) {
+    let mut m: Map<i64, K> = {}
+    for x in ks { m.insert(x.hi as i64, x) }
+    show(m.values())
+    println(m[2])
+    println(m.get(3).unwrap())
+}
+
+fn case_4(ks: Vec<K>) {
+    show(ks.map(|x| K { hi: x.hi + 1, lo: 0, s: 1 }))
+    show([1, 2].map(|i| k(i)))
+}
+
+fn case_5(ks: Vec<K>) {
+    show(ks.filter(|x| x.hi > 1))
+    show(ks.iter().rev().collect())
+    show(ks.iter().skip(1).collect())
+}
+
+fn case_6(ks: Vec<K>) {
+    let mut z = ks
+    z.sort_by_key(|x| Reverse(x.hi))
+    show(z)
+    z.sort()
+    show(z)
+    z.reverse()
+    show(z)
+}
+
+fn case_7(ks: Vec<K>) {
+    for c in ks.chunks(2) { show(c) }
+    for w in ks.windows(2) { show(w) }
+    show(ks[1..3])
+    println(ks.len())
+}
+
+fn case_8(ks: Vec<K>) {
+    let p = ks.iter().zip(ks.iter()).collect()
+    println(p)
+    println(p[2])
+    println(p[1].1)
+}
+
+fn case_9(ks: Vec<K>) {
+    let mut z = ks
+    let _ = z.insert(1, k(8))
+    println(z.remove(0).unwrap())
+    show(z)
+    z.swap(0, 2)
+    show(z)
+    println(z.pop().unwrap())
+    z.extend(ks)
+    show(z)
+}
+
+fn case_10(ks: Vec<K>) {
+    let q = Queue::from(ks)
+    let mut q2 = q
+    while let Some(x) = q2.pop() { println(x) }
+    let mut h = MinHeap::from(ks)
+    while let Some(x) = h.pop() { println(x) }
+}
+
+fn case_11(ks: Vec<K>) {
+    let a, b = ks.iter().partition(|x| x.hi == 2)
+    show(a)
+    show(b)
+}
+
+fn case_12(ks: Vec<K>) {
+    println(ks.iter().max().unwrap())
+    println(ks.iter().min_by_key(|x| x.hi).unwrap())
+    println(ks.find(|x| x.hi == 2).unwrap())
+    println(ks.last().unwrap())
+    println(ks.iter().position(|x| x == k(3)).unwrap())
+}
+
+fn case_13(ks: Vec<K>) {
+    let g = ks.par_map(|x| K { hi: x.hi, lo: 7, s: 7 })
+    show(g)
+    show(ks.par_filter(|x| x.hi > 1))
+}
+
+fn case_14(ks: Vec<K>) {
+    let t = ks.map(|x| (x.hi, x.lo))
+    println(t)
+    println(t[2])
+    let mut s: Set<(u8, u8)> = #{}
+    for x in t { s.insert(x) }
+    for x in s { println(x) }
+    let w = s.to_vec()
+    println(w[1].0)
+}
+
+fn case_15(ks: Vec<K>) {
+    let mut m: Map<(u8, u8), i64> = {}
+    for x in ks { m.inc((x.hi, x.lo)) }
+    for x in m.keys() { println(x) }
+    println(m.keys()[2].0)
+}
+
+fn case_16(ks: Vec<K>) {
+    let mut o = ks
+    for x in &mut o { x.hi += 1 }
+    show(o)
+    o[1].s = 99
+    println(o[1])
+    let _ = o.dedup()
+    println(o == ks)
+    println(#[k(1)] == #[k(1)])
+}
+
+fn case_17(ks: Vec<K>) {
+    let f = ks.flat_map(|x| #[x, x])
+    show(f)
+    show(ks.iter().filter_map(|x| if x.hi > 1 { Some(x) } else { None }).collect())
+    show(ks.iter().take_while(|x| x.hi < 3).collect())
+}
+
+fn case_18(ks: Vec<K>) {
+    let r: Result<Vec<K>, String> = ks.iter().map(|x| if x.hi < 9 { Ok(x) } else { Err("no") }).collect()
+    show(r.unwrap())
+    let v: Option<Vec<K>> = ks.iter().map(|x| Some(x)).collect()
+    show(v.unwrap())
+}
+
+fn case_19(ks: Vec<K>) {
+    let nn = #[ks, ks]
+    show(nn[0])
+    show(nn[1])
+    let e = Some(ks[1])
+    println(e.unwrap())
+    show(#[k(4); 3])
+}
+
+fn case_20(ks: Vec<K>) {
+    let j = json::encode(ks).unwrap()
+    println(j)
+    show(json::decode::<Vec<K>>(j).unwrap())
+}
+
+fn case_21(ks: Vec<K>) {
+    for (i, x) in ks.iter().enumerate() { println(f"{i} {x}") }
+    let en = ks.iter().enumerate().collect()
+    println(en[2].1)
+    let u = ks.iter().map(|x| x.hi).collect()
+    println(u)
+    println(u[2])
+}
+
+fn case_22(ks: Vec<K>) {
+    let q = Queue::from(ks)
+    let mut q2 = q
+    while let Some(x) = q2.pop() { println(x) }
+    let mut h = MinHeap::from(ks)
+    while let Some(x) = h.pop() { println(x) }
+}
+
+fn case_23(ks: Vec<K>) {
+    let mut h = Stack::from(ks)
+    println(h.peek().unwrap())
+    while let Some(x) = h.pop() { println(x) }
+    let mut d = Deque::from(ks)
+    d.push_front(k(9))
+    println(d)
+    while let Some(x) = d.pop_back() { println(x) }
+}
+
+fn case_24(ks: Vec<K>) {
+    let t = ks.map(|x| (x.hi, x.lo))
+    println(t)
+    println(t[2])
+    let mut s: Set<(u8, u8)> = #{}
+    for x in t { s.insert(x) }
+    for x in s { println(x) }
+    let w = s.to_vec()
+    println(w[1].0)
+    println(w)
+}
+
+fn case_25(ks: Vec<K>) {
+    let t = ks.map(|x| (x.hi, x.s))
+    println(t)
+    let mut u = t
+    println(u.pop().unwrap())
+    println(u.first().unwrap())
+    println(t.last().unwrap().1)
+}
+
+fn case_26(ks: Vec<K>) {
+    let mut m: Map<K, K> = {}
+    for x in ks { m.insert(x, x) }
+    println(m.keys().pop().unwrap())
+    println(m.values().pop().unwrap())
+    println(m.keys().last().unwrap())
+    println(m.values().first().unwrap())
+    println(m.values())
+}
+
+fn case_27(ks: Vec<K>) {
+    let mut m: Map<(u8, u8), (u8, i16)> = {}
+    for x in ks { m.insert((x.hi, x.lo), (x.lo, x.s)) }
+    println(m)
+    println(m.keys())
+    println(m.values())
+    println(m.keys().pop().unwrap())
+    println(m.values().pop().unwrap())
+    for (a, b) in m { println(f"{a} {b}") }
+}
+
+fn case_28(ks: Vec<K>) {
+    let t = ks.filter_map(|x| if x.hi > 1 { Some((x.hi, x.s)) } else { None })
+    println(t)
+    println(t.last().unwrap())
+    let q = Queue::from(t)
+    println(q.len())
+}
+
+fn case_29(ks: Vec<K>) {
+    let mut a = ks.map(|x| K { hi: x.hi, lo: 0, s: 0 })
+    println(a.pop().unwrap())
+    println(a.remove(0).unwrap())
+    println(a.last().unwrap())
+    let mut b = ks.filter(|x| x.hi > 1)
+    println(b.pop().unwrap())
+    let mut c = ks.iter().map(|x| k(x.hi as i64 + 1)).collect()
+    println(c.pop().unwrap())
+}
+
+fn case_30(ks: Vec<K>) {
+    let mut s: Set<K> = #{}
+    for x in ks { s.insert(x) }
+    let mut v = s.to_vec()
+    println(v.pop().unwrap())
+    println(v.last().unwrap())
+    let i = s.intersection(#{ ks[0], ks[2] }).to_vec()
+    println(i.last().unwrap())
+}
+
+fn case_31(ks: Vec<K>) {
+    let mut d: Map<Vec<(u8, u8)>, i64> = {}
+    d.inc(ks.map(|x| (x.hi, x.lo)))
+    for (a, b) in d { println(a)
+        println(a.last().unwrap())
+        println(b) }
+    println(d)
+}
+
+fn case_32(ks: Vec<K>) {
+    let z = ks.iter().zip(ks.iter()).map(|(a, b)| (a.hi, b.lo)).collect()
+    println(z)
+    println(z.last().unwrap())
+    let f = ks.flat_map(|x| #[(x.hi, x.lo), (x.lo, x.hi)])
+    println(f)
+    println(f.last().unwrap())
+}
+
+fn case_33(ks: Vec<K>) {
+    let mut r = #[#[k(1), k(2)], #[k(3)]]
+    r[0][1] = k(200)
+    println(r)
+    let mut one = r[0]
+    one[0] = k(77)
+    println(one)
+    println(r[0][0])
+    let mut e = [k(1), k(2), k(3)]
+    e[1] = k(50)
+    println(e)
+    println(e[2])
+}
+
+fn case_34(ks: Vec<K>) {
+    let ch = ks.chunks(2)
+    println(ch[1].last().unwrap())
+    println(ks.windows(2).len())
+    println(ks[1..].last().unwrap())
+    println(ks.iter().skip(1).step_by(1).collect().last().unwrap())
+    println(ks.par_map(|x| (x.hi, x.s)).last().unwrap())
+}
+
+fn case_35(ks: Vec<K>) {
+    let mut o: Option<K> = None
+    for x in ks { if x.hi == 2 { o = Some(x) } }
+    println(o.unwrap())
+    let g = [(1u8, k(1)), (2u8, k(2))]
+    println(g[1].1)
+    let vv = #[(1u8, k(1)), (2u8, k(2))]
+    println(vv)
+    println(vv.last().unwrap().1)
+    println(vv.map(|p| p.1).last().unwrap())
+}
+
+fn keys_in_field_order() {
+    let mut b: BTreeMap<K, i64> = BTreeMap::new()
+    let ks = #[K { hi: 2, lo: 1, s: 5 }, K { hi: 1, lo: 9, s: -5 }, K { hi: 1, lo: 9, s: -7 }]
+    for k in ks { b.insert(k, k.s as i64) }
+    println(b)
+    println(b.contains_key(ks[2]))
+    let mut m: Map<W, String> = {}
+    for (i, k) in ks.iter().enumerate() { m.insert(W { k, n: -3, f: i == 1, big: -9 }, f"v{i}") }
+    println(m[W { k: ks[1], n: -3, f: true, big: -9 }])
+    let mut s: Set<K> = #{}
+    for k in ks { s.insert(k) }
+    for k in s { b.remove(k) }
+    println(b.len())
+    let mut t: Map<(K, String), i64> = {}
+    for k in ks { t.inc((k, "x".to_uppercase())) }
+    println(t[(ks[0], "X")])
+    let mut c: Map<Option<K>, i64> = {}
+    for k in ks { c.inc(Some(k)) }
+    c.inc(None)
+    println(f"{c[Some(ks[2])]} {c[None]}")
+    for (k, v) in m { if k.f { println(f"{k} {v}") } }
+    let ys = #[#[ks[0], ks[1]], #[ks[0], ks[1]]]
+    let mut d: Map<Vec<K>, i64> = {}
+    for y in ys { d.inc(y) }
+    println(d.len())
+}
+
+fn main() {
+    let ks = #[k(1), k(2), k(3)]
+    case_1(ks)
+    case_2(ks)
+    case_3(ks)
+    case_4(ks)
+    case_5(ks)
+    case_6(ks)
+    case_7(ks)
+    case_8(ks)
+    case_9(ks)
+    case_10(ks)
+    case_11(ks)
+    case_12(ks)
+    case_13(ks)
+    case_14(ks)
+    case_15(ks)
+    case_16(ks)
+    case_17(ks)
+    case_18(ks)
+    case_19(ks)
+    case_20(ks)
+    case_21(ks)
+    case_22(ks)
+    case_23(ks)
+    case_24(ks)
+    case_25(ks)
+    case_26(ks)
+    case_27(ks)
+    case_28(ks)
+    case_29(ks)
+    case_30(ks)
+    case_31(ks)
+    case_32(ks)
+    case_33(ks)
+    case_34(ks)
+    case_35(ks)
+    keys_in_field_order()
+}

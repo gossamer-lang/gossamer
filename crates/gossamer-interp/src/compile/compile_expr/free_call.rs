@@ -207,11 +207,20 @@ impl<'tcx> FnBuilder<'tcx> {
                         segs.as_slice(),
                         ["Map" | "BTreeMap", "from"] | ["collections", "Map" | "BTreeMap", "from"]
                     );
-                if (is_map_new || is_map_from)
-                    && let Some(unsigned) = self.btree_map_unsigned(result_ty)
+                if let ["BTreeSet", "new" | "from"] | ["collections", "BTreeSet", "new" | "from"] =
+                    segs.as_slice()
+                    && let Some(key) = self.btree_key_ty(result_ty)
                 {
-                    let flag = self.load_int_value(i64::from(unsigned));
-                    let mut operands = vec![flag];
+                    let mut operands = vec![self.load_key_order(key)];
+                    for arg in args {
+                        operands.push(self.compile_expr(arg)?);
+                    }
+                    return self.emit_global_call("__btree_set_new", &operands);
+                }
+                if (is_map_new || is_map_from)
+                    && let Some(key) = self.btree_key_ty(result_ty)
+                {
+                    let mut operands = vec![self.load_key_order(key)];
                     if is_map_from && !is_empty_map_from {
                         operands.push(self.compile_expr(&args[0])?);
                     }
@@ -455,7 +464,7 @@ impl<'tcx> FnBuilder<'tcx> {
                     return Ok(reg);
                 }
                 if (unsigned_leaves_call && this.expr_has_uint_display_provenance(arg))
-                    || (precision_call && this.is_unsigned64_ty(arg.ty))
+                    || (precision_call && this.is_unsigned64_ty(this.static_ty(arg)))
                 {
                     let tr = this.compile_expr_ex(arg)?;
                     let src_i = this.as_i64(tr);
@@ -1390,6 +1399,25 @@ impl<'tcx> FnBuilder<'tcx> {
     /// needs, or `None` when the method renders nothing the value alone
     /// cannot say. `join` renders the elements without the brackets, so
     /// its receiver takes the element-only descriptor.
+    /// Loads the order an ordered container keyed by `key` is built with, as
+    /// `KeyOrder::of_argument` reads it.
+    fn load_key_order(&mut self, key: Ty) -> Reg {
+        if self.tcx.word_order(key) == gossamer_types::WordOrder::Signed
+            && let Some(desc) = crate::value::ordering_descriptor(self.tcx, key)
+        {
+            return self.load_string_value(&desc);
+        }
+        let unsigned = matches!(
+            self.tcx.kind(self.tcx.peel_nominal(key)),
+            Some(TyKind::Int(
+                gossamer_types::IntTy::U64
+                    | gossamer_types::IntTy::U128
+                    | gossamer_types::IntTy::Usize
+            ))
+        );
+        self.load_int_value(i64::from(unsigned))
+    }
+
     /// The ordering descriptor for the elements of a sequence or iterator of
     /// type `ty`, where those elements declare a `u64` / `usize`.
     fn ordering_elem_desc(&self, ty: Ty) -> Option<String> {
@@ -1409,8 +1437,10 @@ impl<'tcx> FnBuilder<'tcx> {
     fn ordering_scalar_desc(&self, operands: &[&HirExpr]) -> Option<String> {
         operands
             .iter()
-            .find(|operand| self.is_unsigned64_ty(operand.ty))
-            .and_then(|operand| crate::value::ordering_descriptor(self.tcx, operand.ty))
+            .find(|operand| self.is_unsigned64_ty(self.static_ty(operand)))
+            .and_then(|operand| {
+                crate::value::ordering_descriptor(self.tcx, self.static_ty(operand))
+            })
     }
 
     /// Loads `text` into a fresh register.
@@ -1425,7 +1455,7 @@ impl<'tcx> FnBuilder<'tcx> {
     }
 
     /// Calls the global builtin `name` with the already-compiled `operands`.
-    fn emit_global_call(&mut self, name: &str, operands: &[Reg]) -> RuntimeResult<Reg> {
+    pub(super) fn emit_global_call(&mut self, name: &str, operands: &[Reg]) -> RuntimeResult<Reg> {
         let overflow = || RuntimeError::Arity {
             expected: u16::MAX as usize,
             found: operands.len(),
@@ -1480,12 +1510,13 @@ impl<'tcx> FnBuilder<'tcx> {
         name: &str,
         args: &[HirExpr],
     ) -> RuntimeResult<Option<Reg>> {
-        let scalar_receiver = self.is_unsigned64_ty(receiver.ty);
+        let receiver_ty = self.static_ty(receiver);
+        let scalar_receiver = self.is_unsigned64_ty(receiver_ty);
         let (builtin, desc) = match (name, args.len()) {
-            ("sort", 0) => ("__ord_sort", self.ordering_elem_desc(receiver.ty)),
-            ("binary_search", 1) => ("__ord_binary_search", self.ordering_elem_desc(receiver.ty)),
-            ("min", 0) => ("__ord_min", self.ordering_elem_desc(receiver.ty)),
-            ("max", 0) => ("__ord_max", self.ordering_elem_desc(receiver.ty)),
+            ("sort", 0) => ("__ord_sort", self.ordering_elem_desc(receiver_ty)),
+            ("binary_search", 1) => ("__ord_binary_search", self.ordering_elem_desc(receiver_ty)),
+            ("min", 0) => ("__ord_min", self.ordering_elem_desc(receiver_ty)),
+            ("max", 0) => ("__ord_max", self.ordering_elem_desc(receiver_ty)),
             ("min", 1) if scalar_receiver => ("__ord_min2", self.ordering_scalar_desc(&[receiver])),
             ("max", 1) if scalar_receiver => ("__ord_max2", self.ordering_scalar_desc(&[receiver])),
             ("clamp", 2) if scalar_receiver => {
@@ -1533,16 +1564,29 @@ impl<'tcx> FnBuilder<'tcx> {
         let path = path.strip_prefix("std::").unwrap_or(&path);
         let operands: Vec<&HirExpr> = args.iter().collect();
         let (builtin, desc) = match (path, args.len()) {
-            ("min" | "iter::min", 1) => ("__ord_min", self.ordering_elem_desc(args[0].ty)),
-            ("max" | "iter::max", 1) => ("__ord_max", self.ordering_elem_desc(args[0].ty)),
+            ("min" | "iter::min", 1) => (
+                "__ord_min",
+                self.ordering_elem_desc(self.static_ty(&args[0])),
+            ),
+            ("max" | "iter::max", 1) => (
+                "__ord_max",
+                self.ordering_elem_desc(self.static_ty(&args[0])),
+            ),
             ("min", 2) => ("__ord_min2", self.ordering_scalar_desc(&operands)),
             ("max", 2) => ("__ord_max2", self.ordering_scalar_desc(&operands)),
             ("clamp", 3) => ("__ord_clamp", self.ordering_scalar_desc(&operands)),
-            ("sort::sort_stable", 1) => ("__ord_sort_stable", self.ordering_elem_desc(args[0].ty)),
-            ("sort::binary_search", 2) => ("__ord_search", self.ordering_elem_desc(args[0].ty)),
-            ("sort::partition_point", 2) => {
-                ("__ord_partition_point", self.ordering_elem_desc(args[0].ty))
-            }
+            ("sort::sort_stable", 1) => (
+                "__ord_sort_stable",
+                self.ordering_elem_desc(self.static_ty(&args[0])),
+            ),
+            ("sort::binary_search", 2) => (
+                "__ord_search",
+                self.ordering_elem_desc(self.static_ty(&args[0])),
+            ),
+            ("sort::partition_point", 2) => (
+                "__ord_partition_point",
+                self.ordering_elem_desc(self.static_ty(&args[0])),
+            ),
             _ => return Ok(None),
         };
         let Some(desc) = desc else {
@@ -1568,7 +1612,7 @@ impl<'tcx> FnBuilder<'tcx> {
             HirBinaryOp::Ge => 3,
             _ => return Ok(None),
         };
-        let structural = match self.tcx.kind(self.unwrap_ref(lhs.ty)) {
+        let structural = match self.tcx.kind(self.unwrap_ref(self.static_ty(lhs))) {
             Some(TyKind::Tuple(_) | TyKind::Vec(_) | TyKind::Slice(_) | TyKind::Array { .. }) => {
                 true
             }
@@ -1578,7 +1622,7 @@ impl<'tcx> FnBuilder<'tcx> {
         if !structural {
             return Ok(None);
         }
-        let Some(desc) = crate::value::ordering_descriptor(self.tcx, lhs.ty) else {
+        let Some(desc) = crate::value::ordering_descriptor(self.tcx, self.static_ty(lhs)) else {
             return Ok(None);
         };
         let lhs_reg = self.compile_expr(lhs)?;
@@ -1631,6 +1675,17 @@ impl<'tcx> FnBuilder<'tcx> {
         self.dispatch
             .and_then(|table| table.instance_ty(self.dispatch_key, expr.id))
             .unwrap_or(expr.ty)
+    }
+
+    /// The type a constructor call builds its container for: the instantiated
+    /// one where the container's order follows its elements' type.
+    pub(crate) fn built_ty(&self, call: &HirExpr) -> Ty {
+        let ty = self.static_ty(call);
+        if crate::compile::keeps_order(self.tcx, ty) {
+            ty
+        } else {
+            call.ty
+        }
     }
 
     pub(crate) fn expr_has_uint_display_provenance(&self, expr: &HirExpr) -> bool {

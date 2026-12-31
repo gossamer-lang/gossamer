@@ -47,7 +47,12 @@ pub(crate) const FOR_ELEM: &str = "__for_elem";
 /// Rewrites every recognised `iter::` range pipeline in `program` into a
 /// fused loop.
 pub fn fuse_iter_pipelines(program: &mut HirProgram, tcx: &mut TyCtxt, ids: &mut HirIdGenerator) {
-    let mut fuser = Fuser { tcx, ids, temp: 0 };
+    let mut fuser = Fuser {
+        tcx,
+        ids,
+        temp: 0,
+        named: Vec::new(),
+    };
     for item in &mut program.items {
         fuser.visit_item(item);
     }
@@ -57,6 +62,9 @@ struct Fuser<'a> {
     tcx: &'a mut TyCtxt,
     ids: &'a mut HirIdGenerator,
     temp: u32,
+    /// The variables the plan being made gives sequences that had none, in
+    /// the order the program evaluates them.
+    named: Vec<(String, HirExpr)>,
 }
 
 /// A stage between the source and the terminal.
@@ -362,7 +370,7 @@ impl Fuser<'_> {
             }
             if let Some(plan) = self.plan_find_then_map(expr) {
                 let span = expr.span;
-                *expr = self.build(plan, span);
+                *expr = self.build_named(plan, span);
                 return;
             }
         }
@@ -370,7 +378,7 @@ impl Fuser<'_> {
         unwrap_pipe_step_block(expr);
         if let Some(plan) = self.plan(expr) {
             let span = expr.span;
-            *expr = self.build(plan, span);
+            *expr = self.build_named(plan, span);
         }
     }
 
@@ -516,6 +524,7 @@ impl Fuser<'_> {
         let Some((name, args)) = as_iter_call(expr) else {
             return self.plan_method_chain(expr);
         };
+        self.named.clear();
         let i64_ty = self.tcx.int_ty(IntTy::I64);
         let bool_ty = self.tcx.bool_ty();
         let unit_ty = self.tcx.unit_interned()?;
@@ -605,6 +614,7 @@ impl Fuser<'_> {
             return None;
         }
         let terminal = chain_terminal(name, &[])?;
+        self.named.clear();
         let source = self.indexed_source(seq)?;
         let elem_ty = self.source_elem_ty(&source);
         let result_ty = self.chain_result_ty(&terminal, expr.ty, elem_ty)?;
@@ -619,6 +629,7 @@ impl Fuser<'_> {
     /// The source a method chain walks, its stages innermost first, and
     /// whether the source is a sequence that eager stages walk.
     fn chain_source<'a>(&mut self, receiver: &'a HirExpr) -> Option<(Walk, Vec<Stage>, bool)> {
+        self.named.clear();
         let mut stages_rev = Vec::new();
         let mut reversed = false;
         let mut cur: &'a HirExpr = receiver;
@@ -778,7 +789,7 @@ impl Fuser<'_> {
     }
 
     /// The second source of a `zip`: a range or `other.iter()` over a binding.
-    fn zip_source(&self, arg: &HirExpr) -> Option<Source> {
+    fn zip_source(&mut self, arg: &HirExpr) -> Option<Source> {
         match &arg.kind {
             HirExprKind::Range { .. } => range_source(self.tcx, arg),
             HirExprKind::MethodCall {
@@ -1083,14 +1094,13 @@ impl Fuser<'_> {
         })
     }
 
-    /// A sequence binding, which an index loop walks.
-    fn indexed_source(&self, base: &HirExpr) -> Option<Source> {
-        let HirExprKind::Path { segments, .. } = &base.kind else {
-            return None;
+    /// A sequence an index loop walks: a variable, or one the plan stores in a
+    /// new variable before the loop.
+    fn indexed_source(&mut self, base: &HirExpr) -> Option<Source> {
+        let is_variable = match &base.kind {
+            HirExprKind::Path { segments, .. } => segments.len() == 1,
+            _ => false,
         };
-        if segments.len() != 1 {
-            return None;
-        }
         // A sequence parameter is a reference to its caller's value; indexing
         // and `len` read through it.
         let mut seq_ty = base.ty;
@@ -1104,14 +1114,78 @@ impl Fuser<'_> {
         if !is_walked_elem(self.tcx, elem_ty) {
             return None;
         }
+        let base = if is_variable {
+            base.clone()
+        } else if self.may_be_named(base) {
+            let name = self.temp_name("seq");
+            self.named.push((name.clone(), base.clone()));
+            self.path(&name, base.ty, base.span)
+        } else {
+            return None;
+        };
         Some(Source::Indexed {
-            base: base.clone(),
+            base,
             elem_ty,
             reversed: false,
         })
     }
 
+    /// Whether a variable can hold the sequence `expr` reads or builds: a
+    /// struct field, an element of a list of sequences, an array literal, or
+    /// what a function of the program returned. A window (`xs[a..b]`) and a
+    /// part of a `Frozen` value are read in place instead.
+    fn may_be_named(&self, expr: &HirExpr) -> bool {
+        if !matches!(
+            self.tcx.kind_of(expr.ty),
+            TyKind::Vec(_) | TyKind::Array { .. }
+        ) {
+            return false;
+        }
+        match &expr.kind {
+            HirExprKind::Array(_) => true,
+            HirExprKind::Call { callee, .. } => {
+                matches!(&callee.kind, HirExprKind::Path { def: Some(_), .. })
+            }
+            HirExprKind::MethodCall { owner, .. } => owner.is_some(),
+            _ => self.reads_unfrozen_place(expr),
+        }
+    }
+
+    fn reads_unfrozen_place(&self, expr: &HirExpr) -> bool {
+        let below = match &expr.kind {
+            HirExprKind::Path { .. } => return true,
+            HirExprKind::Field { receiver, .. } | HirExprKind::TupleIndex { receiver, .. } => {
+                receiver
+            }
+            HirExprKind::Index { base, index }
+                if !matches!(index.kind, HirExprKind::Range { .. }) =>
+            {
+                base
+            }
+            _ => return false,
+        };
+        self.tcx.frozen_payload(below.ty).is_none() && self.reads_unfrozen_place(below)
+    }
+
     // ----- construction -----
+
+    /// The fused loop, after the variables its plan named sequences by.
+    fn build_named(&mut self, plan: Plan, span: Span) -> HirExpr {
+        // The chain is read from its end, so the source it starts from was
+        // named last.
+        let named = std::mem::take(&mut self.named);
+        let fused = self.build(plan, span);
+        if named.is_empty() {
+            return fused;
+        }
+        let stmts = named
+            .into_iter()
+            .rev()
+            .map(|(name, value)| self.let_stmt(&name, false, value.ty, value, span))
+            .collect();
+        let ty = fused.ty;
+        self.block(stmts, Some(fused), ty, span)
+    }
 
     fn build(&mut self, plan: Plan, span: Span) -> HirExpr {
         let i64_ty = self.tcx.int_ty(IntTy::I64);

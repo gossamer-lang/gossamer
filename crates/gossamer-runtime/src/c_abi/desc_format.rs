@@ -331,8 +331,9 @@ unsafe fn skip_desc(tags: DescStream, cursor: &mut usize) {
             skip_desc(tags, cursor);
         },
         gossamer_abi::DESC_SET_I64 | gossamer_abi::DESC_SET_STR => *cursor += 1,
-        gossamer_abi::DESC_CONTAINER => {
-            // The byte naming the container, then one element descriptor.
+        gossamer_abi::DESC_CONTAINER | gossamer_abi::DESC_SET => {
+            // The byte naming the container or its storage, then one element
+            // descriptor.
             *cursor += 1;
             // SAFETY: `cursor` addresses the element descriptor that follows the container byte.
             unsafe { skip_desc(tags, cursor) };
@@ -784,6 +785,19 @@ pub(crate) unsafe fn render_desc_storage(
                 }
             };
             out.push_str(&rendered);
+        }
+        gossamer_abi::DESC_SET => {
+            let stored = tags.byte(*cursor + 1);
+            *cursor += 2;
+            let elem_desc = *cursor;
+            // SAFETY: `cursor` addresses the element descriptor that follows.
+            unsafe { skip_desc(tags, cursor) };
+            // SAFETY: `slot` holds one word, the set's handle.
+            let word = unsafe { (slot as *const i64).read_unaligned() };
+            let handle = std::ptr::with_exposed_provenance(word as usize);
+            // SAFETY: `handle` is the set the descriptor names, null or live, and `elem_desc`
+            // addresses its element entry in `tags`.
+            unsafe { crate::c_abi::set::render_set_elements(out, handle, tags, elem_desc, stored) };
         }
         gossamer_abi::DESC_SET_I64 | gossamer_abi::DESC_SET_STR => {
             *cursor += 1;

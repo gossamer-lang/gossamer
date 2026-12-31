@@ -772,20 +772,28 @@ unsafe fn index_wide_content(bytes: &[u8], footer: *mut u32) {
     let words = bytes.chunks_exact(8);
     let rest_at = len - words.remainder().len();
     for word in words {
-        let leads = 8 - utf8_continuation_bytes(word);
-        // A word that reaches no block boundary only adds to the count; the
-        // one that does is walked byte by byte for the boundary's offset.
-        if chars % STR_INDEX_STRIDE + leads < STR_INDEX_STRIDE
-            && !chars.is_multiple_of(STR_INDEX_STRIDE)
-        {
-            chars += leads;
-        } else {
-            for (at, &byte) in word.iter().enumerate() {
-                // SAFETY: `footer` addresses an index sized for the string's capacity, which
-                // covers every char start.
-                chars = unsafe { index_char_start(footer, chars, offset + at, byte) };
+        let starts = utf8_char_starts(word);
+        // Each start is the top bit of its byte, so the multiply sums them into the top byte.
+        let leads = ((starts >> 7).wrapping_mul(0x0101_0101_0101_0101) >> 56) as usize;
+        let in_block = chars % STR_INDEX_STRIDE;
+        // How many characters this word starts before the one that starts a block. A word
+        // holds fewer characters than a block, so it starts at most one.
+        let before = (STR_INDEX_STRIDE - in_block) % STR_INDEX_STRIDE;
+        if before < leads {
+            let mut rest = starts;
+            for _ in 0..before {
+                rest &= rest - 1;
+            }
+            let at = (rest.trailing_zeros() / 8) as usize;
+            // SAFETY: `footer` addresses an index sized for the string's capacity, whose block
+            // for the character `before` past `chars` exists.
+            unsafe {
+                footer
+                    .add(1 + (chars + before) / STR_INDEX_STRIDE)
+                    .write_unaligned((offset + at) as u32);
             }
         }
+        chars += leads;
         offset += 8;
     }
     for (at, &byte) in bytes[rest_at..].iter().enumerate() {
@@ -797,16 +805,17 @@ unsafe fn index_wide_content(bytes: &[u8], footer: *mut u32) {
     unsafe { footer.write_unaligned(chars as u32) };
 }
 
-/// How many of the eight bytes in `word` continue a character: those whose
-/// top two bits are `10`.
+/// The bytes of the eight in `word` that start a character, as the top bit of
+/// each such byte, the first byte lowest: those whose top two bits are not
+/// `10`.
 #[inline]
-fn utf8_continuation_bytes(word: &[u8]) -> usize {
+fn utf8_char_starts(word: &[u8]) -> u64 {
     let mut raw = [0u8; 8];
     raw.copy_from_slice(word);
     let x = u64::from_le_bytes(raw);
-    // Bit 7 set and bit 6 clear, per byte: shifting left by one moves each
-    // byte's bit 6 into its bit 7 position.
-    ((x & !(x << 1)) & 0x8080_8080_8080_8080).count_ones() as usize
+    // Bit 7 set and bit 6 clear, per byte, marks a continuation: shifting left by one moves
+    // each byte's bit 6 into its bit 7 position.
+    !(x & !(x << 1)) & 0x8080_8080_8080_8080
 }
 
 /// Counts `byte`, at `offset`, toward the character index: a character that
@@ -5479,6 +5488,30 @@ mod char_index_tests {
                             super::typed_str_char_boundary(slice, index),
                             Some(at - starts[from]),
                             "len {len} slice {from}..{to} char {index}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mostly_ascii_text_indexes_every_character() {
+        for wide in ['é', '€', '😀'] {
+            for at in 0..80 {
+                let mut text: String = "abcdefghij".chars().cycle().take(150).collect();
+                text.insert(at, wide);
+                text.insert(at + 37, wide);
+                let starts: Vec<usize> = text.char_indices().map(|(offset, _)| offset).collect();
+                // SAFETY: `source` is the string this test allocates and reads while it is live.
+                unsafe {
+                    let source = super::alloc_cstring(text.as_bytes());
+                    assert_eq!(super::typed_str_char_len(source), starts.len());
+                    for (index, &offset) in starts.iter().enumerate() {
+                        assert_eq!(
+                            super::typed_str_char_boundary(source, index),
+                            Some(offset),
+                            "{wide} at {at}, char {index}"
                         );
                     }
                 }

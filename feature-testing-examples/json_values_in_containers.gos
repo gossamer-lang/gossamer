@@ -1,0 +1,94 @@
+// `json::Value`s stored in options, structs, enums, maps, lists, and queues,
+// changed there, and read again after the change.
+use std::encoding::json
+
+struct Page {
+    body: Option<json::Value>
+    rows: Vec<Option<json::Value>>
+}
+
+enum Message {
+    Data(json::Value)
+    Maybe(Option<json::Value>)
+    Empty
+}
+
+fn doc(n: i64) -> json::Value {
+    json::parse(f"{{\"n\":{n},\"l\":[1,2]}}").unwrap_or(json::Value::Null)
+}
+
+fn tag(v: &mut json::Value) -> () {
+    json::set(v, "tag", json::Value::Bool(true))
+}
+
+fn replace(slot: &mut Option<json::Value>, n: i64) -> () {
+    *slot = Some(doc(n))
+}
+
+fn first_of(slot: Option<json::Value>, other: json::Value) -> json::Value {
+    slot.unwrap_or(other)
+}
+
+fn options() {
+    let fallback = doc(0)
+    let mut slot = Some(doc(1))
+    let before = slot
+    if let Some(v) = &mut slot { tag(v) }
+    println(f"changed: {slot:?} before: {before:?}")
+    replace(&mut slot, 2)
+    println(first_of(slot, fallback))
+    println(first_of(None, fallback))
+    slot = None
+    println(f"{slot.unwrap_or(fallback)} {before.unwrap_or(json::Value::Null)} {fallback}")
+}
+
+fn structs_and_enums() {
+    let mut page = Page { body: Some(doc(3)), rows: #[Some(doc(4)), None] }
+    let copy = page
+    page.body = Some(doc(5))
+    page.rows[0] = None
+    page.rows[1] = copy.rows[0]
+    println(f"{page} {copy}")
+    let mut message = Message::Data(doc(6))
+    if let Message::Data(v) = &mut message { tag(v) }
+    let messages = #[message, Message::Maybe(page.body), Message::Empty]
+    message = Message::Empty
+    for m in messages {
+        match m {
+            Message::Data(v) => println(v)
+            Message::Maybe(v) => println(v.unwrap_or(json::Value::Null))
+            Message::Empty => println("empty")
+        }
+    }
+    println(message)
+}
+
+fn collections() {
+    let mut m: BTreeMap<String, json::Value> = BTreeMap::new()
+    m["a"] = doc(7)
+    let a = m["a"]
+    println(m.or_insert("a", doc(8)))
+    println(m.or_insert("b", doc(9)))
+    tag(&mut m["a"])
+    m["b"] = m["a"]
+    println(f"{m} {a}")
+    let mut waiting: Deque<Option<json::Value>> = Deque::new()
+    waiting.push_back(Some(a))
+    waiting.push_back(None)
+    while let Some(next) = waiting.pop_front() { println(f"{next:?}") }
+}
+
+fn closures() {
+    let v = doc(10)
+    let slot = Some(doc(11))
+    let read = || json::len(v).unwrap_or(0) + json::len(slot.unwrap_or(v)).unwrap_or(0)
+    println(read() + read())
+    println(f"{v} {slot:?}")
+}
+
+fn main() {
+    options()
+    structs_and_enums()
+    collections()
+    closures()
+}

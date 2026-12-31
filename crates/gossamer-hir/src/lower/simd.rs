@@ -11,9 +11,10 @@ use gossamer_ast::{
     UnaryOp as AstUnaryOp,
 };
 use gossamer_lex::Span;
-use gossamer_types::{ArrayLen, IntTy, Ty, TyKind};
+use gossamer_types::{ArrayLen, IntTy, LaneLowering, Ty, TyKind};
 
 use super::Lowerer;
+use crate::foreign_boundary::{VIEW_LANE, VIEW_WINDOW};
 use crate::tree::{
     HirArrayExpr, HirBinaryOp, HirBlock, HirExpr, HirExprKind, HirLiteral, HirPat, HirPatKind,
     HirStmt, HirStmtKind, HirUnaryOp,
@@ -35,6 +36,42 @@ struct LaneWork<'a> {
 enum WindowSeq<'a> {
     Place(&'a AstExpr),
     Bound { name: String, ty: Ty },
+}
+
+/// The most lanes a vector has.
+const MOST_LANES: usize = 16;
+
+/// The whole-vector intrinsics: the name lowering calls, and the name the
+/// call carries through MIR. Each takes vectors of one lane count and answers
+/// one. The LLVM back end computes them on vector registers; no other tier
+/// sees them, because lowering spells the same operation as a loop over the
+/// lanes there.
+const WHOLE_VECTOR_OPS: &[(&str, &str)] = &[
+    ("__gos_simd_add", "gos_simd_add"),
+    ("__gos_simd_sub", "gos_simd_sub"),
+    ("__gos_simd_mul", "gos_simd_mul"),
+    ("__gos_simd_and", "gos_simd_and"),
+    ("__gos_simd_or", "gos_simd_or"),
+    ("__gos_simd_xor", "gos_simd_xor"),
+    ("__gos_simd_shl", "gos_simd_shl"),
+    ("__gos_simd_shr", "gos_simd_shr"),
+    ("__gos_simd_eq", "gos_simd_eq"),
+    ("__gos_simd_ne", "gos_simd_ne"),
+    ("__gos_simd_lt", "gos_simd_lt"),
+    ("__gos_simd_le", "gos_simd_le"),
+    ("__gos_simd_gt", "gos_simd_gt"),
+    ("__gos_simd_ge", "gos_simd_ge"),
+    ("__gos_simd_select", "gos_simd_select"),
+];
+
+/// The MIR name of the whole-vector intrinsic a callee path names, if it is
+/// one.
+#[must_use]
+pub fn whole_vector_intrinsic(callee: &str) -> Option<&'static str> {
+    WHOLE_VECTOR_OPS
+        .iter()
+        .find(|(name, _)| *name == callee)
+        .map(|(_, mir)| *mir)
 }
 
 /// The element type and lane count of a `Simd<T, N>` value.
@@ -93,12 +130,22 @@ impl Lowerer<'_> {
             AstBinOp::Shr | AstBinOp::WrappingShr if !float => LaneOp::Shift(HirBinaryOp::Shr),
             _ => return None,
         };
+        let whole = match op {
+            AstBinOp::Add | AstBinOp::WrappingAdd => "__gos_simd_add",
+            AstBinOp::Sub | AstBinOp::WrappingSub => "__gos_simd_sub",
+            AstBinOp::Mul | AstBinOp::WrappingMul => "__gos_simd_mul",
+            AstBinOp::BitAnd => "__gos_simd_and",
+            AstBinOp::BitOr => "__gos_simd_or",
+            AstBinOp::BitXor => "__gos_simd_xor",
+            AstBinOp::Shl | AstBinOp::WrappingShl => "__gos_simd_shl",
+            _ => "__gos_simd_shr",
+        };
         let a = self.lower_expr(lhs);
         let b = self.lower_expr(rhs);
         let elem = shape.elem;
         let width = self.int_bits(elem);
         Some(
-            self.simd_lane_loop(shape, vec![a, b], elem, span, |this, lanes, span| {
+            self.simd_lanes(whole, shape, vec![a, b], elem, span, |this, lanes, span| {
                 let (x, y) = (lanes[0].clone(), lanes[1].clone());
                 match lane_op {
                     LaneOp::Arith(op) => this.hir_binary(op, x, y, elem, span),
@@ -325,19 +372,7 @@ impl Lowerer<'_> {
         let bool_ty = self.tcx.bool_ty();
         Some(match (name, args.len()) {
             ("lanes_eq" | "lanes_lt" | "lanes_le" | "lanes_gt" | "lanes_ge" | "lanes_ne", 1) => {
-                let op = match name {
-                    "lanes_eq" => HirBinaryOp::Eq,
-                    "lanes_lt" => HirBinaryOp::Lt,
-                    "lanes_le" => HirBinaryOp::Le,
-                    "lanes_gt" => HirBinaryOp::Gt,
-                    "lanes_ge" => HirBinaryOp::Ge,
-                    _ => HirBinaryOp::Ne,
-                };
-                let a = self.lower_expr(receiver);
-                let b = self.lower_expr(&args[0]);
-                self.simd_lane_loop(shape, vec![a, b], bool_ty, span, |this, lanes, span| {
-                    this.hir_binary(op, lanes[0].clone(), lanes[1].clone(), bool_ty, span)
-                })
+                self.lower_simd_compare(receiver, name, &args[0], shape, span)
             }
             ("select", 2) => {
                 let mask = self.lower_expr(receiver);
@@ -346,7 +381,8 @@ impl Lowerer<'_> {
                 let lane_ty = self
                     .simd_shape(args[0].id)
                     .map_or(elem, |value_shape| value_shape.elem);
-                self.simd_lane_loop(
+                self.simd_lanes(
+                    "__gos_simd_select",
                     shape,
                     vec![mask, a, b],
                     lane_ty,
@@ -703,28 +739,16 @@ impl Lowerer<'_> {
             stmts.push(bind);
             MaskLanes::Mask(m_name, m_ty)
         };
-        let bits: Vec<HirExpr> = (0..lanes)
+        let tests = (0..MOST_LANES)
             .map(|i| {
-                let test = self.mask_lane_test(&source, i, span);
-                let bit = self.hir_cast(test, u64_ty, span);
-                if i == 0 {
-                    bit
+                if i < lanes {
+                    self.mask_lane_test(&source, i, span)
                 } else {
-                    let shift = self.hir_int(i64::try_from(i).unwrap_or(0), u64_ty, span);
-                    self.hir_binary(HirBinaryOp::Shl, bit, shift, u64_ty, span)
+                    self.hir_expr(bool_ty, span, HirExprKind::Literal(HirLiteral::Bool(false)))
                 }
             })
             .collect();
-        let zero = self.hir_int(0, u64_ty, span);
-        let word = self
-            .balanced_tree(
-                bits,
-                &mut |this: &mut Self, a: HirExpr, b: HirExpr, span: Span| {
-                    this.hir_binary(HirBinaryOp::BitOr, a, b, u64_ty, span)
-                },
-                span,
-            )
-            .unwrap_or(zero);
+        let word = self.hir_call_path(&["__gos_bits_from_lanes"], tests, u64_ty, span);
         (stmts, word)
     }
 
@@ -1078,7 +1102,18 @@ impl Lowerer<'_> {
             ("from_array", 1) => self.lower_expr(&args[0]).kind,
             ("load", 2) => self.lower_simd_load(&args[0], &args[1], shape, span)?,
             ("splat", 1) => {
-                let value = self.lower_expr(&args[0]);
+                let mut value = self.lower_expr(&args[0]);
+                if matches!(
+                    self.tcx.kind(shape.elem),
+                    Some(TyKind::Int(int)) if !matches!(int, IntTy::I64 | IntTy::U64)
+                ) {
+                    // A narrow integer travels in a whole word, so the native
+                    // tier has to see it cut to the lane's width before it
+                    // compares lanes at that width.
+                    let word = self.i64_ty();
+                    let wide = self.hir_cast(value, word, span);
+                    value = self.hir_cast(wide, shape.elem, span);
+                }
                 let count = self.lane_count_expr(shape, None, span)?;
                 HirExprKind::Array(HirArrayExpr::Repeat {
                     value: Box::new(value),
@@ -1331,7 +1366,14 @@ impl Lowerer<'_> {
         stmts.push(self.hir_let(&offset_name, false, i64_ty, offset, span));
         let count_name = self.simd_temp("count");
         stmts.push(self.hir_let(&count_name, false, i64_ty, count, span));
-        stmts.extend(self.simd_window_check(&source, &offset_name, &count_name, elem, span));
+        let foreign = self.simd_view_window(&source, &offset_name, &count_name, span);
+        let foreign = foreign.map(|(name, ty, bind)| {
+            stmts.push(bind);
+            (name, ty)
+        });
+        if foreign.is_none() {
+            stmts.extend(self.simd_window_check(&source, &offset_name, &count_name, elem, span));
+        }
 
         let out_ty = self.tcx.intern(TyKind::Array {
             elem,
@@ -1354,8 +1396,14 @@ impl Lowerer<'_> {
         stmts.push(self.hir_let(&lane_name, true, i64_ty, start, span));
         let lane = self.hir_path(&lane_name, i64_ty, span);
         let dst = self.simd_index(&out_name, out_ty, lane, elem, span);
-        let at = self.simd_window_position(&offset_name, &lane_name, span);
-        let src = self.simd_seq_index(&source, at, elem, span);
+        let src = if let Some((window, window_ty)) = &foreign {
+            let window = self.hir_path(window, *window_ty, span);
+            let lane = self.hir_path(&lane_name, i64_ty, span);
+            self.hir_view_method(window, VIEW_LANE, vec![lane], elem, span)
+        } else {
+            let at = self.simd_window_position(&offset_name, &lane_name, span);
+            self.simd_seq_index(&source, at, elem, span)
+        };
         let copy = self.hir_assign(dst, src, span);
         let bump = self.hir_increment(&lane_name, span);
         let bound = self.hir_path(&count_name, i64_ty, span);
@@ -1425,6 +1473,53 @@ impl Lowerer<'_> {
             ty: unit_ty,
             is_comptime: false,
         }))
+    }
+
+    /// The `count` elements from `offset` of the `ffi::View` `seq` names,
+    /// bound as a view whose range is already checked: its name, its type,
+    /// and the binding. `None` when `seq` is not a view.
+    fn simd_view_window(
+        &mut self,
+        seq: &WindowSeq<'_>,
+        offset: &str,
+        count: &str,
+        span: Span,
+    ) -> Option<(String, Ty, HirStmt)> {
+        let i64_ty = self.i64_ty();
+        let view = self.simd_seq_expr(seq, span);
+        let mut view_ty = view.ty;
+        while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(view_ty) {
+            view_ty = *inner;
+        }
+        crate::foreign::view_elem(self.tcx, view_ty)?;
+        let offset = self.hir_path(offset, i64_ty, span);
+        let count = self.hir_path(count, i64_ty, span);
+        let window = self.hir_view_method(view, VIEW_WINDOW, vec![offset, count], view_ty, span);
+        let name = self.simd_temp("window");
+        let bind = self.hir_let(&name, false, view_ty, window, span);
+        Some((name, view_ty, bind))
+    }
+
+    /// `view.name(args)` returning `ty`.
+    fn hir_view_method(
+        &mut self,
+        view: HirExpr,
+        name: &str,
+        args: Vec<HirExpr>,
+        ty: Ty,
+        span: Span,
+    ) -> HirExpr {
+        self.hir_expr(
+            ty,
+            span,
+            HirExprKind::MethodCall {
+                receiver: Box::new(view),
+                name: Ident::new(name),
+                args,
+                owner: None,
+                bound_trait: None,
+            },
+        )
     }
 
     /// The one bounds check a window makes: reads of its first and last lanes,
@@ -1878,6 +1973,106 @@ impl Lowerer<'_> {
             },
         );
         self.hir_if(negative, negated, a, elem, span)
+    }
+
+    /// `a.lanes_<order>(b)`: a mask of the lanes where the comparison holds.
+    fn lower_simd_compare(
+        &mut self,
+        receiver: &AstExpr,
+        name: &str,
+        other: &AstExpr,
+        shape: SimdShape,
+        span: Span,
+    ) -> HirExprKind {
+        let (op, whole) = match name {
+            "lanes_eq" => (HirBinaryOp::Eq, "__gos_simd_eq"),
+            "lanes_lt" => (HirBinaryOp::Lt, "__gos_simd_lt"),
+            "lanes_le" => (HirBinaryOp::Le, "__gos_simd_le"),
+            "lanes_gt" => (HirBinaryOp::Gt, "__gos_simd_gt"),
+            "lanes_ge" => (HirBinaryOp::Ge, "__gos_simd_ge"),
+            _ => (HirBinaryOp::Ne, "__gos_simd_ne"),
+        };
+        let bool_ty = self.tcx.bool_ty();
+        let a = self.lower_expr(receiver);
+        let b = self.lower_expr(other);
+        self.simd_lanes(
+            whole,
+            shape,
+            vec![a, b],
+            bool_ty,
+            span,
+            |this, lanes, span| {
+                this.hir_binary(op, lanes[0].clone(), lanes[1].clone(), bool_ty, span)
+            },
+        )
+    }
+
+    /// A lane-wise operation over `operands`: one call to the intrinsic
+    /// `whole` where the back end computes whole vectors, and otherwise the
+    /// loop over the lanes that `lane` writes one step of.
+    fn simd_lanes(
+        &mut self,
+        whole: &'static str,
+        shape: SimdShape,
+        operands: Vec<HirExpr>,
+        lane_ty: Ty,
+        span: Span,
+        lane: impl FnMut(&mut Self, &[HirExpr], Span) -> HirExpr,
+    ) -> HirExprKind {
+        if !self.whole_vector_lanes(shape, &operands, lane_ty) {
+            return self.simd_lane_loop(shape, operands, lane_ty, span, lane);
+        }
+        let out_ty = self.tcx.intern(TyKind::Array {
+            elem: lane_ty,
+            len: shape.lanes,
+        });
+        let mut stmts = Vec::new();
+        let mut args = Vec::new();
+        for operand in operands {
+            let name = self.simd_temp("k");
+            let ty = operand.ty;
+            stmts.push(self.hir_let(&name, false, ty, operand, span));
+            args.push(self.hir_path(&name, ty, span));
+        }
+        let call = self.hir_call_path(&[whole], args, out_ty, span);
+        HirExprKind::Block(HirBlock {
+            id: self.fresh(),
+            span,
+            stmts,
+            tail: Some(Box::new(call)),
+            ty: out_ty,
+            is_comptime: false,
+        })
+    }
+
+    /// Whether an operation over `operands` answering `lane_ty` lanes is one
+    /// the whole-vector intrinsics compute: a concrete lane count, and lanes
+    /// that are booleans or integers of at most 64 bits.
+    fn whole_vector_lanes(&self, shape: SimdShape, operands: &[HirExpr], lane_ty: Ty) -> bool {
+        self.tcx.lane_lowering() == LaneLowering::WholeVectors
+            && matches!(shape.lanes, ArrayLen::Concrete(2 | 4 | 8 | 16))
+            && self.is_word_lane(lane_ty)
+            && operands
+                .iter()
+                .all(|operand| match self.tcx.kind(operand.ty) {
+                    Some(
+                        TyKind::Array { elem, len }
+                        | TyKind::Simd {
+                            elem, lanes: len, ..
+                        },
+                    ) => *len == shape.lanes && self.is_word_lane(*elem),
+                    _ => false,
+                })
+    }
+
+    /// Whether `ty` is a lane the native word holds: a boolean, or an integer
+    /// of at most 64 bits.
+    fn is_word_lane(&self, ty: Ty) -> bool {
+        match self.tcx.kind(ty) {
+            Some(TyKind::Bool) => true,
+            Some(TyKind::Int(int)) => !matches!(int, IntTy::I128 | IntTy::U128),
+            _ => false,
+        }
     }
 
     /// `{ let k0 = op0; ..; let mut out = [zero; N]; let mut i = 0;

@@ -1,6 +1,7 @@
 //! `{}` and `{:?}` rendering of VM values.
 
 use super::{DenseMap, MapKey, SmolStr, StructInner, Value, dense_map, native_enum_to_variant};
+use crate::vm_map::{KeyOrder, VmMap};
 
 use std::fmt;
 use std::sync::Arc;
@@ -193,6 +194,17 @@ pub(crate) mod uint_desc {
     /// A `Frozen`; the shared value's descriptor follows. Renders as that
     /// value.
     pub(crate) const FROZEN: u8 = b'z';
+    /// A value its type's `fmt` or `to_string` renders; that function's name
+    /// follows, then [`METHOD_END`], then the value's plain descriptor.
+    pub(crate) const METHOD: u8 = b'M';
+    /// An enum; its variant count follows as one byte, then for each variant
+    /// its field count as one byte and that many descriptors.
+    pub(crate) const ENUM: u8 = b'E';
+    /// A type described earlier; how many bytes back it starts follows in
+    /// decimal, then [`METHOD_END`].
+    pub(crate) const BACK: u8 = b'R';
+    /// Ends the name after [`METHOD`] and the distance after [`BACK`].
+    pub(crate) const METHOD_END: u8 = b';';
 }
 
 /// Name of the one-field wrapper [`uint_leaves`] puts a `Vec` in so the
@@ -207,6 +219,44 @@ pub(crate) const VEC_RENDER_NAME: &str = "__vec";
 /// at double width, so the static type is the only thing that says which
 /// digits read back as it.
 pub(crate) const F32_RENDER_NAME: &str = "__f32";
+
+/// Name of the wrapper [`uint_leaves`] puts a value in when a function renders
+/// it. The first field is the described copy, which orders the entries of a
+/// map or a set, then the function's name, then the value as the program holds
+/// it, which is what the function is called with.
+const METHOD_RENDER_NAME: &str = "__rendered_by";
+
+/// The function that renders `value` and the value to call it with, when
+/// `value` is a [`METHOD_RENDER_NAME`] wrapper.
+pub(crate) fn method_render_call(value: &Value) -> Option<(String, Value)> {
+    let Value::Struct(inner) = value else {
+        return None;
+    };
+    if inner.name.as_str() != METHOD_RENDER_NAME {
+        return None;
+    }
+    let (_, method) = inner.fields.get(1)?;
+    let (_, held) = inner.fields.get(2)?;
+    Some((method.to_string(), held.clone()))
+}
+
+/// The name after a [`uint_desc::METHOD`] tag, moving `cursor` past it.
+fn read_method<'a>(desc: &'a [u8], cursor: &mut usize) -> &'a [u8] {
+    let rest = desc.get(*cursor..).unwrap_or_default();
+    let len = rest
+        .iter()
+        .position(|byte| *byte == uint_desc::METHOD_END)
+        .unwrap_or(rest.len());
+    *cursor += len + 1;
+    &rest[..len]
+}
+
+/// The one-byte count at `cursor`, moving past it.
+fn read_count(desc: &[u8], cursor: &mut usize) -> usize {
+    let count = desc.get(*cursor).copied().unwrap_or(0);
+    *cursor += 1;
+    usize::from(count)
+}
 
 /// Field a rendered container handle carries to describe its elements,
 /// for the containers whose elements the renderer reads out of a
@@ -239,6 +289,20 @@ fn skip_uint_desc(desc: &[u8], cursor: &mut usize) {
         uint_desc::MAP | uint_desc::RESULT => {
             skip_uint_desc(desc, cursor);
             skip_uint_desc(desc, cursor);
+        }
+        uint_desc::METHOD => {
+            read_method(desc, cursor);
+            skip_uint_desc(desc, cursor);
+        }
+        uint_desc::BACK => {
+            read_method(desc, cursor);
+        }
+        uint_desc::ENUM => {
+            for _ in 0..read_count(desc, cursor) {
+                for _ in 0..read_count(desc, cursor) {
+                    skip_uint_desc(desc, cursor);
+                }
+            }
         }
         uint_desc::TUPLE | uint_desc::ADT => {
             let arity = desc.get(*cursor).copied().unwrap_or(0) as usize;
@@ -281,42 +345,21 @@ fn convert_uint(value: &Value, desc: &[u8], cursor: &mut usize) -> Value {
             let converted = convert_uint_sequence(value, desc, cursor);
             Value::struct_(VEC_RENDER_NAME, vec![("items", converted)])
         }
-        uint_desc::TUPLE => {
-            let arity = desc.get(*cursor).copied().unwrap_or(0) as usize;
-            *cursor += 1;
-            let Value::Tuple(parts) = value else {
-                for _ in 0..arity {
-                    skip_uint_desc(desc, cursor);
+        uint_desc::TUPLE => convert_uint_tuple(value, desc, cursor),
+        uint_desc::ADT => convert_uint_fields(value, desc, cursor),
+        uint_desc::ENUM => convert_uint_enum(value, desc, cursor),
+        uint_desc::BACK => {
+            let tag_at = *cursor - 1;
+            let distance = std::str::from_utf8(read_method(desc, cursor))
+                .ok()
+                .and_then(|digits| digits.parse::<usize>().ok());
+            match distance.and_then(|distance| tag_at.checked_sub(distance)) {
+                // A value nests as deep as the program built it.
+                Some(mut start) => {
+                    gossamer_coro::with_room(|| convert_uint(value, desc, &mut start))
                 }
-                return value.clone();
-            };
-            let mut out = Vec::with_capacity(parts.len());
-            for i in 0..arity {
-                match parts.get(i) {
-                    Some(part) => out.push(convert_uint(part, desc, cursor)),
-                    None => skip_uint_desc(desc, cursor),
-                }
+                None => value.clone(),
             }
-            out.extend(parts.iter().skip(arity).cloned());
-            Value::Tuple(Arc::new(out))
-        }
-        uint_desc::ADT => {
-            let count = desc.get(*cursor).copied().unwrap_or(0) as usize;
-            *cursor += 1;
-            let Value::Struct(inner) = value else {
-                for _ in 0..count {
-                    skip_uint_desc(desc, cursor);
-                }
-                return value.clone();
-            };
-            let mut fields = inner.fields.to_vec();
-            for i in 0..count {
-                match fields.get_mut(i) {
-                    Some((_, field)) => *field = convert_uint(&field.clone(), desc, cursor),
-                    None => skip_uint_desc(desc, cursor),
-                }
-            }
-            Value::struct_(inner.name.as_str(), fields)
         }
         uint_desc::FROZEN => {
             if let Some(shared) = crate::stdlib_builtins::drop_box::boxed_value(value) {
@@ -325,6 +368,18 @@ fn convert_uint(value: &Value, desc: &[u8], cursor: &mut usize) -> Value {
                 skip_uint_desc(desc, cursor);
                 value.clone()
             }
+        }
+        uint_desc::METHOD => {
+            let method = String::from_utf8_lossy(read_method(desc, cursor)).into_owned();
+            let described = convert_uint(value, desc, cursor);
+            Value::struct_(
+                METHOD_RENDER_NAME,
+                vec![
+                    ("order", described),
+                    ("method", Value::String(method.as_str().into())),
+                    ("value", value.clone()),
+                ],
+            )
         }
         uint_desc::OPTION | uint_desc::RESULT => convert_uint_variant(value, desc, cursor, tag),
         uint_desc::MAP => convert_uint_map(value, desc, cursor),
@@ -346,6 +401,47 @@ fn convert_uint(value: &Value, desc: &[u8], cursor: &mut usize) -> Value {
         }
         _ => value.clone(),
     }
+}
+
+/// Converts each part of a tuple.
+fn convert_uint_tuple(value: &Value, desc: &[u8], cursor: &mut usize) -> Value {
+    let arity = desc.get(*cursor).copied().unwrap_or(0) as usize;
+    *cursor += 1;
+    let Value::Tuple(parts) = value else {
+        for _ in 0..arity {
+            skip_uint_desc(desc, cursor);
+        }
+        return value.clone();
+    };
+    let mut out = Vec::with_capacity(parts.len());
+    for i in 0..arity {
+        match parts.get(i) {
+            Some(part) => out.push(convert_uint(part, desc, cursor)),
+            None => skip_uint_desc(desc, cursor),
+        }
+    }
+    out.extend(parts.iter().skip(arity).cloned());
+    Value::Tuple(Arc::new(out))
+}
+
+/// Converts each field of a struct.
+fn convert_uint_fields(value: &Value, desc: &[u8], cursor: &mut usize) -> Value {
+    let count = desc.get(*cursor).copied().unwrap_or(0) as usize;
+    *cursor += 1;
+    let Value::Struct(inner) = value else {
+        for _ in 0..count {
+            skip_uint_desc(desc, cursor);
+        }
+        return value.clone();
+    };
+    let mut fields = inner.fields.to_vec();
+    for i in 0..count {
+        match fields.get_mut(i) {
+            Some((_, field)) => *field = convert_uint(&field.clone(), desc, cursor),
+            None => skip_uint_desc(desc, cursor),
+        }
+    }
+    Value::struct_with_tag(inner.name.clone(), fields)
 }
 
 fn convert_uint_sequence(value: &Value, desc: &[u8], cursor: &mut usize) -> Value {
@@ -396,6 +492,49 @@ fn convert_uint_variant(value: &Value, desc: &[u8], cursor: &mut usize, tag: u8)
     Value::variant(variant.name.as_str(), fields)
 }
 
+/// The user enum `value`, its payload converted by the descriptor of the
+/// variant it is.
+fn convert_uint_enum(value: &Value, desc: &[u8], cursor: &mut usize) -> Value {
+    let name = match value {
+        Value::Variant(inner) => Some(&inner.name),
+        Value::Struct(inner) => Some(&inner.name),
+        _ => None,
+    };
+    let rank = name.and_then(super::type_tag::variant_rank);
+    let mut converted = None;
+    for index in 0..read_count(desc, cursor) {
+        let count = read_count(desc, cursor);
+        if rank != i64::try_from(index).ok() {
+            for _ in 0..count {
+                skip_uint_desc(desc, cursor);
+            }
+            continue;
+        }
+        let mut convert = |field: &mut Value| *field = convert_uint(field, desc, cursor);
+        converted = match value {
+            Value::Variant(inner) if inner.fields.len() == count => {
+                let mut fields = inner.fields.to_vec();
+                fields.iter_mut().for_each(&mut convert);
+                Some(Value::variant_with_tag(inner.name.clone(), fields))
+            }
+            Value::Struct(inner) if inner.fields.len() == count => {
+                let mut fields = inner.fields.to_vec();
+                for (_, field) in &mut fields {
+                    convert(field);
+                }
+                Some(Value::struct_with_tag(inner.name.clone(), fields))
+            }
+            _ => {
+                for _ in 0..count {
+                    skip_uint_desc(desc, cursor);
+                }
+                None
+            }
+        };
+    }
+    converted.unwrap_or_else(|| value.clone())
+}
+
 fn convert_uint_map(value: &Value, desc: &[u8], cursor: &mut usize) -> Value {
     let key_at = *cursor;
     skip_uint_desc(desc, cursor);
@@ -420,7 +559,19 @@ fn convert_uint_map(value: &Value, desc: &[u8], cursor: &mut usize) -> Value {
     let mut out: DenseMap<MapKey, Value> = dense_map();
     match value {
         Value::Map(map) => {
-            for (key, entry) in map.lock().iter() {
+            let map = map.lock();
+            // A `BTreeMap` that knows its keys' order is in it already.
+            if map
+                .key_order()
+                .is_some_and(|order| order != KeyOrder::Natural)
+            {
+                let mut listed = VmMap::ordered(KeyOrder::Listed);
+                for (key, entry) in map.iter() {
+                    listed.insert(convert_key(key), convert_value(entry));
+                }
+                return Value::Map(Arc::new(parking_lot::Mutex::new(listed)));
+            }
+            for (key, entry) in map.iter() {
                 out.insert(convert_key(key), convert_value(entry));
             }
         }
@@ -464,6 +615,7 @@ fn map_key_text(key: &Value) -> String {
     match key {
         Value::String(text) => format!("{:?}", text.as_str()),
         Value::Char(ch) => format!("{ch:?}"),
+        Value::Float(f) => gossamer_runtime::builtins::format_float_debug(*f),
         other => other.to_string(),
     }
 }
@@ -665,6 +817,7 @@ fn render_element(value: &Value) -> String {
         Value::Float(number) => repr_float(*number),
         Value::String(text) => format!("{:?}", text.as_str()),
         Value::Char(ch) => format!("{ch:?}"),
+        Value::Json(json) => gossamer_std::json::encode(&json.as_value()),
         other => other.to_string(),
     }
 }

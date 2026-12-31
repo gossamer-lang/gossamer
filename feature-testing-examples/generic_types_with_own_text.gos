@@ -1,0 +1,42 @@
+// Generic types with a hand-written Display, alone and in containers.
+struct Own { v: Vec<i64> }
+impl Display for Own { fn fmt(&self) -> String { f"shown{self.v.len()}" } }
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Tagged<X> { x: X, n: i64 }
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Either<X> { Left(X, i64), No }
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Big { u: u64 }
+struct Pair<A, B> { a: A, b: B }
+impl<A, B> Display for Pair<A, B> { fn fmt(&self) -> String { f"<{self.a}|{self.b}>" } }
+fn text<T>(t: T) -> String { f"[{t}]" }
+fn debug<T>(t: T) -> String { f"[{t:?}]" }
+fn many<T>(xs: Vec<T>) -> String { xs.map(|x| f"{x}").join("+") }
+fn main() {
+    let o = Own { v: #[1, 2] }
+    let big = u64::MAX
+    println(Tagged { x: #[1], n: 1 }.to_string())
+    println(#[Tagged { x: #[1], n: 1 }].to_string())
+    println(#[o, o].to_string())
+    println(#[o, o].join("; "))
+    println(#[Tagged { x: o, n: 1 }].join("; "))
+    println(#[Either::Left(#[big], 1), Either::No].join("; "))
+    println(#[#[o], #[]].join("; "))
+    println(#[Some(o), None].join("; "))
+    println([Pair { a: o, b: big }, Pair { a: o, b: 1 }].join(", "))
+    println(f"{Pair { a: #[o], b: Pair { a: big, b: "s" } }}")
+    println(f"{text(o)} {text(#[o])} {text(Pair { a: 1, b: big })} {debug(Tagged { x: big, n: 2 })} {text(Either::Left(o, 1))}")
+    println(many(#[Pair { a: 1, b: o }]))
+    println(f"{ (#{Tagged { x: big, n: 1 }, Tagged { x: 3, n: 1 }, Tagged { x: 1u64 << 63, n: 1 } }) }")
+    println(f"{ BTreeSet::from([Tagged { x: big, n: 1 }, Tagged { x: 3, n: 1 }]) }")
+    println(f"{ BTreeSet::from([Big { u: big }, Big { u: 3 }]) }")
+    let m = { Tagged { x: big, n: 1 }: Either::Left(o, 1), Tagged { x: 5, n: 1 }: Either::No }
+    println(f"{m}")
+    let n = { Big { u: big }: 1, Big { u: 5 }: 2 }
+    println(f"{n} {n:?}")
+    println(f"{Stack::from([Tagged { x: big, n: 1 }])} {MinHeap::from([Tagged { x: 3, n: 1 }, Tagged { x: 2, n: 1 }])} {Deque::from([o])}")
+    println(format("{} {:?} {:>20}|", Tagged { x: #[1], n: 1 }, Either::Left(big, 1), Pair { a: 1, b: big }))
+    let c = |t: Pair<i64, u64>| f"{t}"
+    println(c(Pair { a: 1, b: big }))
+    println(f"{Frozen::new(Tagged { x: #[o], n: 1 })} {[Tagged { x: [1, 2], n: 1 }]}")
+}

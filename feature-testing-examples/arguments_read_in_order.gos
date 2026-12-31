@@ -1,0 +1,86 @@
+//! Arguments and operands are read left to right: a later one that changes a
+//! variable does not change what an earlier one read.
+
+struct Bag { xs: Vec<i64>, m: Map<String, i64> }
+fn two(a: Map<i64, i64>, b: Option<i64>) -> String { f"{a} {b:?}" }
+fn vtwo(a: Vec<i64>, b: Option<i64>) -> String { f"{a} {b:?}" }
+fn stwo(a: Bag, b: Option<i64>) -> String { f"{a} {b:?}" }
+fn grow(m: &mut Map<i64, i64>) -> i64 { m.insert(9, 9); m.len() }
+fn collections() {
+    let mut b: BTreeMap<i64, i64> = BTreeMap::new()
+    b.insert(1, 2)
+    println(f"bt {b} {b.remove(1):?}")
+    let mut m = { 1: 2 }
+    println(f"map {m} {m.remove(1):?}")
+    m[1] = 2
+    println(two(m, m.remove(1)))
+    m[1] = 2
+    println((m, m.remove(1)))
+    m[1] = 2
+    println(#[m, { m.remove(1); m }])
+    m[1] = 2
+    println(f"mutarg {m} {grow(&mut m)}")
+    println("fmt {} {:?}", m, m.remove(9))
+    let mut v = #[1, 2]
+    println(f"vec {v} {v.pop():?}")
+    println(vtwo(v, v.pop()))
+    let mut s = #{ 1 }
+    println(f"set {s} {s.remove(1)}")
+    let mut d = Deque::from([1, 2])
+    println(f"dq {d} {d.pop_front():?}")
+    let mut h = MinHeap::from([1, 2])
+    println(f"heap {h} {h.pop():?}")
+    let mut st = Bag { xs: #[1], m: { "a": 1 } }
+    println(f"st {st} {st.m.remove("a"):?} {st.xs.pop():?}")
+    st.m["a"] = 1
+    println(stwo(st, st.m.remove("a")))
+}
+
+struct S { xs: Vec<i64>, m: Map<String, i64>, n: i64 }
+impl S {
+    fn next(&mut self) -> i64 { self.n += 1; self.m["k"] = self.n; self.n }
+    fn show(&mut self) -> String { f"{self.n} {self.m} {self.next()} {self.m}" }
+    fn pair(&mut self) -> (i64, i64) { (self.n, self.next()) }
+}
+struct Two { a: i64, b: i64, m: Map<i64, i64> }
+enum E { P(i64, i64), Q(Set<i64>, bool) }
+fn sub(a: i64, b: i64) -> i64 { a - b }
+fn byref(m: &mut Map<i64, i64>) -> String { f"{m} {m.remove(1):?} {m}" }
+fn main() {
+    collections()
+    let mut x = 1
+    println((x, { x += 1; x }, x))
+    println(x + { x += 1; x })
+    println(x - { x *= 2; x } - x)
+    println(sub(x, { x += 5; x }))
+    let mut s = "a" + "b"
+    println((s, { s += "c"; s }, s))
+    println(s + { s += "d"; s })
+    println(s == { s += "e"; s })
+    let xs = #[10, 20, 30]
+    let mut i = 0
+    println((xs[i], { i += 1; xs[i] }, xs[i]))
+    let mut ys = #[1, 2, 3]
+    println((ys[0], { ys[0] = 9; ys[0] }, ys.len(), ys.pop(), ys))
+    let mut o = S { xs: #[1], m: {}, n: 0 }
+    println(o.show())
+    println(o.pair())
+    println(f"{o.xs} {o.n} {o.next()} {o.n}")
+    let mut m = { 1: 2 }
+    println(f"{byref(&mut m)} {m}")
+    let t = Two { a: x, b: { x = 100; x }, m: { 1: x } }
+    println(t)
+    let mut q = #{ 3 }
+    println(E::P(x, { x += 1; x }))
+    println(E::Q(q, q.remove(3)))
+    let mut c = 0
+    let mut bump = || { c += 1; c }
+    println(f"{c} {bump()} {c} {bump()}")
+    println(c + bump())
+    println(#[c, bump(), c])
+    println(((c, 1), bump(), c))
+    println((x..{ x += 1; x }).collect())
+    let mut dq = Deque::from([1, 2])
+    println(#[dq, { dq.pop_front(); dq }])
+    println(f"{ys.get({ ys = #[7]; 0 }):?}")
+}

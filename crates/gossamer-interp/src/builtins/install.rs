@@ -132,6 +132,7 @@ fn install_math_builtins(globals: &mut Vec<(&'static str, Value)>) {
         ("f32::to_bits", builtin_f32_to_bits as BuiltinFn),
         ("f32::from_bits", builtin_f32_from_bits as BuiltinFn),
         ("f64::mul_add", builtin_f64_mul_add as BuiltinFn),
+        ("__gos_bits_from_lanes", builtin_bits_from_lanes as BuiltinFn),
         ("f32::mul_add", builtin_f32_mul_add as BuiltinFn),
         ("__gos_wrapping_add", builtin_i64_wrapping_add as BuiltinFn),
         ("__gos_wrapping_sub", builtin_i64_wrapping_sub as BuiltinFn),
@@ -810,6 +811,20 @@ fn install_module_builtins(globals: &mut Vec<(&'static str, Value)>) {
     // `path::walk` was deprecated in favour of `fs::walk_dir`; the
     // dispatch entry stays for one release so existing user code keeps
     // resolving while we migrate examples.
+    globals.push((
+        "__btree_set_new",
+        builtin(
+            "__btree_set_new",
+            crate::stdlib_builtins::set::builtin_btree_set_new_ordered,
+        ),
+    ));
+    globals.push((
+        "__raise_comparison_panic",
+        builtin(
+            "__raise_comparison_panic",
+            crate::vm::user_order::builtin_raise_comparison_panic,
+        ),
+    ));
     globals.push((
         "__btree_map_new",
         builtin("__btree_map_new", builtin_btree_map_new),

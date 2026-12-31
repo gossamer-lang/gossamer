@@ -44,6 +44,7 @@ impl Vm {
             chunk_state_last: Cell::new(None),
             globals_generation: Cell::new(1),
             user_comparators: RefCell::new(rustc_hash::FxHashMap::default()),
+            user_function_kinds: RefCell::new(rustc_hash::FxHashMap::default()),
             call_stack: RefCell::new(Vec::new()),
             native_fault_frames: RefCell::new(Vec::new()),
             call_depth: Cell::new(0),
@@ -115,6 +116,7 @@ impl Vm {
             chunk_state_last: Cell::new(None),
             globals_generation: Cell::new(1),
             user_comparators: RefCell::new(rustc_hash::FxHashMap::default()),
+            user_function_kinds: RefCell::new(rustc_hash::FxHashMap::default()),
             call_stack: RefCell::new(Vec::new()),
             native_fault_frames: RefCell::new(Vec::new()),
             call_depth: Cell::new(0),
@@ -2723,7 +2725,7 @@ fn prepare_jit(
         // caller because the original body would remain on the VM's
         // separate static cell.
         if !jit_bodies_access_mut_static(&bodies) {
-            gossamer_mir::inline_trivial_wrappers(&mut bodies);
+            gossamer_mir::inline_trivial_wrappers(&mut bodies, &jit_tcx);
             gossamer_mir::inline_small_callees(&mut bodies, &jit_tcx);
             gossamer_mir::inline_general(&mut bodies, &jit_tcx);
         }
@@ -2771,7 +2773,7 @@ fn prepare_jit(
         // keeps plain calls.
         for body in &mut bodies {
             if gossamer_mir::UnwindPads::of(body).is_some() {
-                gossamer_mir::add_unwind_releases(body, &jit_tcx);
+                gossamer_mir::add_unwind_releases(body, &jit_tcx, true);
             }
         }
         // The same gate `gos build` runs before any native backend

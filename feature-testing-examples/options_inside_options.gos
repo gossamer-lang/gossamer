@@ -1,0 +1,65 @@
+// An `Option` or `Result` inside another one: built, returned, matched, passed
+// through `?`, and kept in lists, maps, struct fields, and closures.
+
+use std::errors
+
+struct Person { tags: Vec<i64>, name: String }
+struct Held { found: Result<Option<String>, errors::Error> }
+
+fn number(n: i64) -> Result<Option<i64>, errors::Error> {
+    if n == 0 { return Err(errors::new("zero")) }
+    if n == 1 { return Ok(None) }
+    Ok(Some(n * 2))
+}
+
+fn text(n: i64) -> Result<Option<String>, errors::Error> {
+    let Some(value) = number(n)? else { return Ok(None) }
+    Ok(Some(f"text {value}"))
+}
+
+fn list(n: i64) -> Option<Result<Vec<i64>, String>> {
+    if n == 0 { None } else if n == 1 { Some(Err("one")) } else { Some(Ok(#[n, n])) }
+}
+
+fn show(found: Result<Option<String>, errors::Error>) {
+    match found {
+        Ok(Some(value)) => println(value)
+        Ok(None) => println("nothing")
+        Err(e) => println(f"error: {e}")
+    }
+}
+
+fn person(n: i64) -> Option<Person> { Some(Person { tags: #[n], name: f"person {n}" }) }
+
+fn main() {
+    for n in 0..4 {
+        show(text(n))
+        let held = Held { found: text(n) }
+        show(held.found)
+        let again = || show(held.found)
+        again()
+        if let Some(Ok(values)) = list(n) { println(f"{values}") }
+        if let Ok(inner) = text(n) {
+            let copy = inner
+            println(copy.is_some())
+        }
+    }
+    let kept = (0..4).map(text).collect()
+    for found in kept { show(found) }
+
+    // A map whose values are options: read, replaced, filled, and walked.
+    let mut names = { 1: Some("first") }
+    let mut read = names[1]
+    names[1] = read
+    read = Some("second")
+    println(f"{names[1]:?} {read:?}")
+    let old = names.insert(1, None)
+    println(f"{old:?} {names[1]:?} {names.get(2):?}")
+
+    let mut people = { 1: person(1) }
+    people.clear()
+    let _ = people.or_insert(1, person(2))
+    let _ = people.or_insert(1, person(3))
+    for (key, who) in people { println(f"{key} {who:?}") }
+    println(f"{people.get_or(9, person(4)):?}")
+}

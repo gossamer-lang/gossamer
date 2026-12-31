@@ -16,7 +16,7 @@ use gossamer_mir::{
     Statement, StatementKind, Terminator,
 };
 use gossamer_resolve::DefId;
-use gossamer_types::{ArrayLen, IntTy, TyCtxt, TyKind};
+use gossamer_types::{ArrayLen, IntTy, LaneLowering, TyCtxt, TyKind};
 
 fn dummy_span() -> Span {
     let mut map = SourceMap::new();
@@ -832,6 +832,11 @@ fn a_heap_of_integer_tuples_pushes_and_pops_inline() {
 /// Lowers real source through the compiler's own pipeline, so a convention
 /// test reads the IR a `gos build` produces rather than a hand-rolled body.
 fn build_from_source(source: &str) -> (Vec<gossamer_mir::Body>, TyCtxt) {
+    build_with_lanes(source, LaneLowering::Loops)
+}
+
+/// MIR for `source`, with lane-wise `Simd` operations lowered as `lanes` says.
+fn build_with_lanes(source: &str, lanes: LaneLowering) -> (Vec<gossamer_mir::Body>, TyCtxt) {
     let mut map = SourceMap::new();
     let file = map.add_file("convention.gos", source.to_string());
     let (mut sf, parse_diags) = gossamer_parse::autoderive::parse_with_autoderive(source, file);
@@ -841,6 +846,7 @@ fn build_from_source(source: &str) -> (Vec<gossamer_mir::Body>, TyCtxt) {
     let mut tcx = TyCtxt::new();
     let (table, diagnostics) = gossamer_types::typecheck_source_file(&sf, &resolutions, &mut tcx);
     assert!(diagnostics.is_empty(), "typecheck: {diagnostics:?}");
+    tcx.set_lane_lowering(lanes);
     let hir = gossamer_hir::lower_source_file(&sf, &resolutions, &table, &mut tcx);
     let mut bodies = gossamer_mir::lower_program(&hir, &mut tcx);
     for body in &mut bodies {
@@ -1709,4 +1715,93 @@ fn main() {
         retained_offsets(body, "gos_rt_str_retain_typed").contains(&32),
         "{body}"
     );
+}
+
+#[test]
+fn an_inline_attribute_reaches_the_function_definition() {
+    let (bodies, tcx) = build_from_source(
+        "#[inline]\nfn hint(x: i64) -> i64 { x + 1 }\n\
+         #[inline(always)]\nfn always(x: i64) -> i64 { x + 2 }\n\
+         #[inline(never)]\nfn never(x: i64) -> i64 { x + 3 }\n\
+         fn plain(x: i64) -> i64 { x + 4 }\n\
+         fn main() { println(hint(1) + always(2) + never(3) + plain(4)) }\n",
+    );
+    let ir = render_ir_to_string(&bodies, &tcx, false).unwrap();
+    let signature = |name: &str| {
+        body_text(&ir, &format!("define i64 @\"gosu_{name}\"("))
+            .lines()
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    assert!(signature("hint").ends_with("#0 inlinehint {"));
+    assert!(signature("always").ends_with("#0 alwaysinline {"));
+    assert!(signature("never").ends_with("#0 noinline {"));
+    assert!(signature("plain").ends_with("#0 {"));
+}
+
+const LANE_SOURCE: &str = "fn scale(a: Simd<u32, 8>, b: Simd<u32, 8>) -> Simd<u32, 8> { (a *% b) >> b }\n\
+     fn least(a: Simd<i16, 4>, b: Simd<i16, 4>) -> Simd<i16, 4> { a.lanes_lt(b).select(a, b) }\n\
+     fn main() {\n\
+         let a: Simd<u32, 8> = Simd::splat(3)\n\
+         let b: Simd<i16, 4> = Simd::splat(-2)\n\
+         println(scale(a, a).to_array())\n\
+         println(least(b, b).to_array())\n\
+     }\n";
+
+#[test]
+fn a_lane_wise_operation_is_one_vector_instruction_at_the_lane_width() {
+    let (bodies, tcx) = build_with_lanes(LANE_SOURCE, LaneLowering::WholeVectors);
+    let ir = render_ir_to_string(&bodies, &tcx, false).unwrap();
+    let scale = body_text(&ir, "define void @\"gosu_scale\"(");
+    assert!(scale.contains("mul <8 x i32>"), "{scale}");
+    // A lane shift takes its count modulo the lane width, and an unsigned
+    // lane shifts zeros in.
+    assert!(scale.contains("and <8 x i32>"), "{scale}");
+    assert!(scale.contains("lshr <8 x i32>"), "{scale}");
+    assert!(scale.contains("zext <8 x i32>"), "{scale}");
+    let least = body_text(&ir, "define void @\"gosu_least\"(");
+    assert!(least.contains("icmp slt <4 x i16>"), "{least}");
+    assert!(least.contains("select <4 x i1>"), "{least}");
+    assert!(least.contains("sext <4 x i16>"), "{least}");
+}
+
+#[test]
+fn a_lane_wise_operation_stays_a_loop_over_the_lanes_for_every_other_tier() {
+    let (bodies, tcx) = build_with_lanes(LANE_SOURCE, LaneLowering::Loops);
+    let ir = render_ir_to_string(&bodies, &tcx, false).unwrap();
+    assert!(!ir.contains(" x i32>"), "{ir}");
+    assert!(!ir.contains(" x i16>"), "{ir}");
+}
+
+#[test]
+fn a_short_counted_loop_asks_to_be_unrolled_in_full() {
+    let (bodies, tcx) = build_from_source(
+        "fn fill(seed: i64) -> [i64; 8] {\n\
+             let mut xs = [0; 8]\n\
+             for c in 0..8 { xs[c] = seed +% c }\n\
+             xs\n\
+         }\n\
+         fn total(n: i64) -> i64 {\n\
+             let mut sum = 0\n\
+             for c in 0..n { sum += c }\n\
+             sum\n\
+         }\n\
+         fn long() -> i64 {\n\
+             let mut sum = 0\n\
+             for c in 0..17 { sum += c }\n\
+             sum\n\
+         }\n\
+         fn main() { println(fill(1)[7] + total(3) + long()) }\n",
+    );
+    let ir = render_ir_to_string(&bodies, &tcx, false).unwrap();
+    let fill = body_text(&ir, "define void @\"gosu_fill\"(");
+    assert_eq!(fill.matches("!llvm.loop !6").count(), 1, "{fill}");
+    // A count known only when the program runs, and one past the most lanes a
+    // vector has, are left to LLVM's own estimate.
+    let total = body_text(&ir, "define i64 @\"gosu_total\"(");
+    assert!(!total.contains("!llvm.loop"), "{total}");
+    let long = body_text(&ir, "define i64 @\"gosu_long\"(");
+    assert!(!long.contains("!llvm.loop"), "{long}");
+    assert!(ir.contains("!7 = !{!\"llvm.loop.unroll.full\"}"));
 }

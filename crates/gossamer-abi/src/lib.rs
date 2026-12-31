@@ -219,6 +219,62 @@ pub const DESC_JSON: u8 = 29;
 /// keeping the shared value, whose own descriptor follows this byte.
 pub const DESC_FROZEN: u8 = 31;
 
+/// Descriptor tag for a set of any other element. The slot holds its handle;
+/// one byte follows naming how the set stores its elements ([`set_storage`]),
+/// then the element's descriptor.
+pub const DESC_SET: u8 = 34;
+
+/// How a set a [`DESC_SET`] entry describes stores its elements.
+pub mod set_storage {
+    /// A `bool`, `char`, or float, one word each.
+    pub const WORD: u8 = 0;
+    /// The element's slots.
+    pub const SLOTS: u8 = 1;
+    /// The word addressing the element's counted node.
+    pub const NODE: u8 = 2;
+}
+
+/// Comparison-descriptor tag for a type that has a hand-written `cmp` or `eq`.
+/// [`DECLARED_ID_BYTES`] bytes follow, the type's number seven bits at a time
+/// from the lowest, then the type's descriptor, which gives its size and
+/// decides the comparison the type leaves out.
+pub const DESC_DECLARED: u8 = 33;
+
+/// How an order the program gives a type takes the two values it compares.
+pub mod cmp_form {
+    /// A function given the word that names each value.
+    pub const WORD: i64 = 0;
+    /// A function given the address of each value's slots.
+    pub const ADDRESS: i64 = 1;
+    /// The address of a description the runtime walks, in place of a function.
+    pub const DESCRIBED: i64 = 2;
+    /// No function: the values are `u64` / `usize` words.
+    pub const UNSIGNED: i64 = 3;
+    /// No function: the values are the bits of floats.
+    pub const FLOAT: i64 = 4;
+}
+
+/// How many bytes the type number of a [`DESC_DECLARED`] entry takes.
+pub const DECLARED_ID_BYTES: usize = 9;
+
+/// The number that names the type `symbol` in a [`DESC_DECLARED`] entry: an
+/// FNV-1a hash of the name, in the 63 bits such an entry has room for.
+#[must_use]
+pub fn declared_type_id(symbol: &str) -> u64 {
+    let hash = symbol
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    hash & (u64::MAX >> 1)
+}
+
+/// The bytes of a [`DESC_DECLARED`] entry's type number.
+#[must_use]
+pub fn declared_id_bytes(id: u64) -> [u8; DECLARED_ID_BYTES] {
+    std::array::from_fn(|i| ((id >> (7 * i)) & 0x7f) as u8)
+}
+
 /// Rendering tag for an `f32` leaf: the slot holds the value at double width,
 /// and it renders with the shortest digits that read back as the
 /// single-precision value. Only rendering streams carry it; an `f32` orders,
@@ -277,6 +333,10 @@ pub mod packed_leaf {
     /// payload. The leaf is followed by the `Option`'s own descriptor, which
     /// orders the two-word carrier the word stands for.
     pub const NICHE: u8 = 12;
+    /// A fieldless enum that has a hand-written `cmp` or `eq`. The leaf is
+    /// followed by the [`U8`], [`U16`], [`U32`], or [`U64`] it is stored as,
+    /// then by the descriptor of the discriminant as a whole word.
+    pub const DECLARED: u8 = 13;
 }
 
 /// Runtime shims that invoke a gossamer callback through

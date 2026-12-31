@@ -816,7 +816,8 @@ pub unsafe extern "C" fn gos_rt_result_payload_release(r: i128, ok_kind: i64, er
 }
 
 /// Takes a share of the heap payload of whichever arm a carrier holds, by the
-/// kinds [`gos_rt_result_payload_release`] takes: 1 a `String`, 2 a `Vec`, 4 an
+/// kinds [`gos_rt_result_payload_release`] takes: 1 a `String`, 2 a `Vec`, 3 a
+/// `json::Value`, 4 an
 /// `errors::Error` cell or other counted node, 5 a `Map`, 6 a `Set`, 7 a deque,
 /// 8 a `Weak`, 9 a heap, 0 an arm with nothing to share.
 ///
@@ -844,6 +845,8 @@ pub unsafe extern "C" fn gos_rt_result_payload_retain(r: i128, ok_kind: i64, err
         },
         // SAFETY: as above, for a live `GosVec` header.
         2 => unsafe { crate::c_abi::gos_rt_vec_retain(payload as usize as *mut GosVec) },
+        // SAFETY: as above, for a live `json::Value` handle.
+        3 => unsafe { crate::c_abi::json::json_retain(payload as usize as *const _) },
         // SAFETY: as above, for a live error cell.
         4 => unsafe { crate::c_abi::rc::gos_rt_rc_retain(payload as usize as *mut u8) },
         // SAFETY: as above, for a live `Map`.

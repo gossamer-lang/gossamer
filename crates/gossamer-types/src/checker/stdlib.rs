@@ -70,6 +70,16 @@ impl TypeChecker<'_> {
         }
     }
 
+    /// The element type of an `ffi::View` a lane window reads, through any
+    /// reference to it.
+    fn simd_view_elem(&mut self, ty: Ty) -> Option<Ty> {
+        let mut ty = self.infer.resolve(self.tcx, ty);
+        while let Some(TyKind::Ref { inner, .. }) = self.tcx.kind(ty) {
+            ty = self.infer.resolve(self.tcx, *inner);
+        }
+        self.ffi_view_elem(ty)
+    }
+
     /// The vector constructors: `Simd::from_array(a)`, `Simd::splat(v)`,
     /// `Simd::load(xs, offset)`, `Simd::load_or(xs, offset, fill)`,
     /// `Simd::gather(xs, indices)`, `Simd::from_bits(v)`, and
@@ -202,13 +212,20 @@ impl TypeChecker<'_> {
                 span,
             );
         };
-        if let Some(source_elem) = self.simd_window_elem(source) {
+        let foreign = match fill {
+            None => self.simd_view_elem(source),
+            Some(_) => None,
+        };
+        if let Some(source_elem) = foreign.or_else(|| self.simd_window_elem(source)) {
             self.unify(elem, source_elem, span);
         } else {
-            let error = self.simd_shape_error(
-                &format!("`Simd::{name}` reads lanes from a `Vec<T>`, `[T]`, or `[T; N]`"),
-                span,
-            );
+            let sources = if fill.is_none() {
+                "a `Vec<T>`, `[T]`, `[T; N]`, or `ffi::View<T>`"
+            } else {
+                "a `Vec<T>`, `[T]`, or `[T; N]`"
+            };
+            let error =
+                self.simd_shape_error(&format!("`Simd::{name}` reads lanes from {sources}"), span);
             if fill.is_none() {
                 return error;
             }
@@ -3170,7 +3187,12 @@ impl TypeChecker<'_> {
                 self.emit(TypeError::ValueNotDisplayable { ty, class }, span);
                 return self.tcx.error_ty();
             }
-            if let Some(ty) = self.generic_without_fmt(resolved) {
+            let channel = if display {
+                super::rendered_options::Channel::Display
+            } else {
+                super::rendered_options::Channel::Debug
+            };
+            if let Some(ty) = self.generic_without_fmt(resolved, channel) {
                 self.emit(
                     TypeError::ValueNotDisplayable {
                         ty,
@@ -3890,8 +3912,8 @@ impl TypeChecker<'_> {
         let &ret = self
             .generic_method_ret_types
             .get(&(name, method.to_string(), arity))?;
-        let subst_tys = substs.types();
-        Some(self.subst_params_in_ty(ret, &subst_tys))
+        let (subst_tys, subst_consts) = self.adt_subst_vectors(&substs);
+        Some(self.subst_generics_in_ty(ret, &subst_tys, &subst_consts))
     }
 
     /// The method `lhs <op> rhs` reaches when `lhs`'s type implements the
@@ -4316,6 +4338,13 @@ impl TypeChecker<'_> {
     }
 
     pub(super) fn is_orderable_elem(&mut self, ty: Ty) -> bool {
+        self.is_orderable_within(ty, &mut Vec::new())
+    }
+
+    /// [`Self::is_orderable_elem`] for `ty` or a value inside it. `seen` holds
+    /// the user types already walked, so a type that holds itself ends the
+    /// walk.
+    fn is_orderable_within(&mut self, ty: Ty, seen: &mut Vec<Ty>) -> bool {
         let resolved = self.infer.resolve(self.tcx, ty);
         match self.tcx.kind(resolved) {
             Some(TyKind::Int(IntTy::U64 | IntTy::Usize)) => false,
@@ -4329,7 +4358,7 @@ impl TypeChecker<'_> {
             ) => true,
             Some(TyKind::Ref { inner, .. }) => {
                 let inner = *inner;
-                self.is_orderable_elem(inner)
+                self.is_orderable_within(inner, seen)
             }
             // A type parameter is ordered where its bounds say so, as
             // `impl<T: Ord> Heap<T> for MaxHeap<T>` does.
@@ -4341,11 +4370,11 @@ impl TypeChecker<'_> {
             }
             Some(TyKind::Vec(inner) | TyKind::Slice(inner) | TyKind::Array { elem: inner, .. }) => {
                 let inner = *inner;
-                self.is_orderable_elem(inner)
+                self.is_orderable_within(inner, seen)
             }
             Some(TyKind::Tuple(elems)) => {
                 let elems = elems.clone();
-                elems.into_iter().all(|e| self.is_orderable_elem(e))
+                elems.into_iter().all(|e| self.is_orderable_within(e, seen))
             }
             Some(TyKind::Adt { def, substs }) => {
                 let (def, substs) = (*def, substs.clone());
@@ -4355,17 +4384,35 @@ impl TypeChecker<'_> {
                 // `Option` / `Result` order by arm, then by payload; a user
                 // struct or enum orders by its fields in declaration order.
                 if def.local == u32::MAX || def.local == u32::MAX - 1 {
-                    return substs.types().iter().all(|t| self.is_orderable_elem(*t));
+                    return substs
+                        .types()
+                        .iter()
+                        .all(|t| self.is_orderable_within(*t, seen));
                 }
+                if seen.contains(&resolved) {
+                    return true;
+                }
+                seen.push(resolved);
+                let arguments: Vec<Option<Ty>> = substs.types().into_iter().map(Some).collect();
                 if let Some(fields) = self.tcx.struct_field_tys(def) {
                     let fields = fields.to_vec();
-                    return fields.into_iter().all(|f| self.is_orderable_elem(f));
+                    let fields: Vec<Ty> = fields
+                        .into_iter()
+                        .map(|f| crate::instantiate::subst_param_ty(self.tcx, f, &arguments))
+                        .collect();
+                    return fields
+                        .into_iter()
+                        .all(|f| self.is_orderable_within(f, seen));
                 }
                 if let Some(variants) = self.tcx.enum_variant_tys(def) {
-                    let variants: Vec<Vec<Ty>> = variants.to_vec();
-                    return variants
+                    let payloads: Vec<Ty> = variants.iter().flatten().copied().collect();
+                    let payloads: Vec<Ty> = payloads
                         .into_iter()
-                        .all(|fields| fields.into_iter().all(|f| self.is_orderable_elem(f)));
+                        .map(|f| crate::instantiate::subst_param_ty(self.tcx, f, &arguments))
+                        .collect();
+                    return payloads
+                        .into_iter()
+                        .all(|f| self.is_orderable_within(f, seen));
                 }
                 false
             }

@@ -19,10 +19,39 @@ pub struct TypeTable {
     method_traits: HashMap<NodeId, String>,
     #[serde(serialize_with = "gossamer_ast::ordered::map")]
     operator_methods: HashMap<NodeId, String>,
+    /// The const arguments an operator's method takes, by the node of the
+    /// operand the operator is implemented for.
+    #[serde(default, serialize_with = "gossamer_ast::ordered::map")]
+    operator_const_args: HashMap<NodeId, Vec<ConstGenericArg>>,
     #[serde(serialize_with = "gossamer_ast::ordered::map")]
     const_generic_args: HashMap<NodeId, Vec<ConstGenericArg>>,
+    #[serde(default, serialize_with = "gossamer_ast::ordered::map")]
+    method_const_params: HashMap<NodeId, Vec<MethodConstParam>>,
     #[serde(serialize_with = "gossamer_ast::ordered::set")]
     receiver_writes: HashSet<NodeId>,
+}
+
+/// A const parameter of an `impl` block that one of its methods reads.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MethodConstParam {
+    /// The parameter's name.
+    pub name: String,
+    /// The parameter's declared type.
+    pub ty: Ty,
+    /// The array `self` holds whose length the parameter is. `None` for a
+    /// parameter the method's callers pass instead.
+    pub length_of: Option<LengthOf>,
+}
+
+/// An array a struct holds, by where its length is read.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LengthOf {
+    /// The struct's field.
+    pub field: String,
+    /// The field's type.
+    pub ty: Ty,
+    /// How many arrays the field nests around the one measured.
+    pub depth: u32,
 }
 
 /// The value a call hands one const generic parameter of its callee.
@@ -95,6 +124,19 @@ impl TypeTable {
         self.receiver_writes.contains(&receiver)
     }
 
+    /// Records the const arguments the operator applied to `operand` passes.
+    pub fn insert_operator_const_args(&mut self, operand: NodeId, args: Vec<ConstGenericArg>) {
+        self.operator_const_args.insert(operand, args);
+    }
+
+    /// The const arguments the operator applied to `operand` passes.
+    #[must_use]
+    pub fn operator_const_args(&self, operand: NodeId) -> &[ConstGenericArg] {
+        self.operator_const_args
+            .get(&operand)
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// Records the method an operator reaches when its type implements the
     /// operator for more than one right-hand type, keyed by the left operand
     /// (or the assigned place of a compound assignment).
@@ -119,6 +161,20 @@ impl TypeTable {
     #[must_use]
     pub fn method_trait(&self, node: NodeId) -> Option<&str> {
         self.method_traits.get(&node).map(String::as_str)
+    }
+
+    /// Records the const parameters of its `impl` block the method with the
+    /// body `body` reads.
+    pub fn insert_method_const_params(&mut self, body: NodeId, params: Vec<MethodConstParam>) {
+        self.method_const_params.insert(body, params);
+    }
+
+    /// The parameters [`Self::insert_method_const_params`] recorded for `body`.
+    #[must_use]
+    pub fn method_const_params(&self, body: NodeId) -> &[MethodConstParam] {
+        self.method_const_params
+            .get(&body)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Records the const generic arguments a call hands its callee, in the

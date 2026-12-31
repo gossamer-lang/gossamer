@@ -1,0 +1,32 @@
+//! Generic and recursive enums as map keys and inside keys.
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Item<T> { Pair(T, i64), One(T), Empty }
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Tree { Node(Vec<Tree>), Leaf(String) }
+fn main() {
+    let mut a: Map<Item<String>, i64> = {}
+    a[Item::One("x")] = 1
+    a[Item::One("x".to_lowercase())] += 1
+    println(a)
+    let mut b: Map<(Item<String>, i64), i64> = {}
+    b[(Item::One("x"), 1)] = 1
+    b[(Item::One("x".to_lowercase()), 1)] += 1
+    println(b)
+    let mut c: Map<Tree, i64> = {}
+    c[Tree::Node(#[Tree::Leaf("x")])] = 1
+    c[Tree::Node(#[Tree::Leaf("x".to_lowercase())])] += 1
+    println(c)
+    let mut d: Map<(Tree, i64), i64> = {}
+    d[(Tree::Node(#[Tree::Leaf("x")]), 1)] = 1
+    d[(Tree::Node(#[Tree::Leaf("x".to_lowercase())]), 1)] += 1
+    println(d)
+    let mut e: Map<Vec<Tree>, i64> = {}
+    e[#[Tree::Leaf("x")]] = 1
+    e[#[Tree::Leaf("x".to_lowercase())]] += 1
+    println(e)
+    let s = #{ (Tree::Leaf("a"), 1), (Tree::Leaf("a".to_lowercase()), 1) }
+    println(s.len())
+    let t = #{ #[Item::One(1)], #[Item::One(1)] }
+    println(t.len())
+}

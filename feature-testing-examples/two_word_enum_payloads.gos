@@ -1,0 +1,20 @@
+//! `Option` and 128-bit payloads beside other fields of a generic enum.
+
+enum Item<T> { Pair(T, i64), Rec { v: T, n: i64 }, Empty }
+fn id<T>(x: Item<T>) -> i64 { match x { Item::Pair(_, b) => b, Item::Rec { v: _, n } => n, Item::Empty => 0 } }
+fn make<T>(x: T, n: i64) -> Item<T> { if n > 5 { Item::Pair(x, n) } else { Item::Rec { v: x, n } } }
+fn main() {
+    let i: i128 = -5
+    for n in [7, 3] {
+        let x = make(i, n)
+        match x { Item::Pair(a, b) => println(f"{a} {b}"), Item::Rec { v, n } => println(f"{v} {n}"), Item::Empty => println("e") }
+        println(id(x))
+        if let Item::Pair(a, _) = x { println(a + 1) }
+        let o = make(Some("q"), n)
+        match o { Item::Pair(a, b) => println(f"{a:?} {b}"), Item::Rec { v, n } => println(f"{v:?} {n}"), Item::Empty => println("e") }
+        let e = make(Item::Pair(3, 4), n)
+        match e { Item::Pair(Item::Pair(a, _), b) => println(f"{a} {b}"), Item::Rec { v: Item::Pair(a, _), n } => println(f"{a} {n}"), _ => println("e") }
+    }
+    let y = Item::Rec { v: i, n: 9 }
+    match y { Item::Rec { v, n } => println(f"{v} {n}"), _ => println("no") }
+}

@@ -1,0 +1,39 @@
+// A panic ends its goroutine after freeing what the goroutine's functions had,
+// whether the value was moved, returned, or part of a struct.
+
+struct Row { names: Vec<String>, seen: Map<i64, String> }
+struct Note { title: Option<Row>, count: i64 }
+
+fn row(n: i64) -> Row { Row { names: #[f"name {n}"], seen: { n: f"seen {n}" } } }
+
+fn moved(n: i64) -> Row {
+    let first = row(n)
+    let second = first
+    if n % 2 == 0 { panic(f"moved {n}") }
+    second
+}
+
+fn from_list(rows: Vec<Row>, n: i64) -> Row {
+    let found = rows[0]
+    if n % 2 == 0 { panic("from a list") }
+    found
+}
+
+fn replaced(mut held: Row, n: i64) -> i64 {
+    held = row(n + 1)
+    if n % 2 == 0 { panic("replaced") }
+    held.names.len()
+}
+
+fn main() {
+    let mut failed = 0
+    for n in 0..4 {
+        if spawn(|| moved(n)).join().is_err() { failed += 1 }
+        if spawn(|| from_list(#[row(n)], n)).join().is_err() { failed += 1 }
+        if spawn(|| replaced(row(n), n)).join().is_err() { failed += 1 }
+        let note = Note { title: Some(row(n)), count: n }
+        let sent = spawn(|| note.title.is_some() && note.count == n).join()
+        if let Some(title) = note.title { println(f"{sent:?} {title.names}") }
+    }
+    println(f"{failed} failed")
+}

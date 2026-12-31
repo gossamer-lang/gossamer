@@ -4434,19 +4434,7 @@ impl Vm {
                                 value_i,
                                 count_v,
                             } => {
-                                let count = match &registers[count_v as usize] {
-                                    Value::Int(count) if *count >= 0 => *count as usize,
-                                    Value::Int(_) => {
-                                        return Err(RuntimeError::Type(
-                                            "negative repeat count".to_string(),
-                                        ));
-                                    }
-                                    _ => {
-                                        return Err(RuntimeError::Type(
-                                            "repeat count must be int".to_string(),
-                                        ));
-                                    }
-                                };
+                                let count = repeat_count(&registers[count_v as usize])?;
                                 let value = ints[value_i as usize] as u8;
                                 registers[dst_v as usize] =
                                     Value::ByteArray(Arc::new(crate::value::PackedBytes::from(
@@ -4672,19 +4660,7 @@ impl Vm {
                                 registers[dst as usize] = Value::Array(Arc::new(items));
                             }
                             Op::BuildArrayRepeat { dst, value, count } => {
-                                let n = match &registers[count as usize] {
-                                    Value::Int(c) if *c >= 0 => *c as usize,
-                                    Value::Int(_) => {
-                                        return Err(RuntimeError::Type(
-                                            "negative repeat count".to_string(),
-                                        ));
-                                    }
-                                    _ => {
-                                        return Err(RuntimeError::Type(
-                                            "repeat count must be int".to_string(),
-                                        ));
-                                    }
-                                };
+                                let n = repeat_count(&registers[count as usize])?;
                                 // A scalar repeat lands in flat typed storage - 8 bytes
                                 // per element instead of a 16-byte boxed `Value` - the
                                 // same routing `Op::BuildRange` and integer array
@@ -5732,8 +5708,11 @@ fn store_at(b: &mut Value, raw: i64, new_value: Value) -> RuntimeResult<()> {
     if let (Value::IntArray(data), Value::Float(_)) = (&*b, &new_value) {
         *b = Value::FloatVec(Arc::new(data.iter().map(|n| *n as f64).collect()));
     }
-    // A 128-bit value wider than a word does not fit the packed store.
-    if let (Value::IntArray(data), Value::Wide(_) | Value::WideInline(..)) = (&*b, &new_value) {
+    // The packed store holds `i64`s, so a `u64` above `i64::MAX` and a wider
+    // 128-bit value need the general one.
+    if let (Value::IntArray(data), Value::Uint(_) | Value::Wide(_) | Value::WideInline(..)) =
+        (&*b, &new_value)
+    {
         *b = Value::Array(Arc::new(data.iter().map(|n| Value::Int(*n)).collect()));
     }
     match b {
@@ -6361,4 +6340,14 @@ fn returns_value_of(instrs: &[Op], pc: u32, dst: crate::bytecode::Reg) -> bool {
         }
     }
     false
+}
+
+/// The element count a repeat form (`[v; n]`) is given.
+fn repeat_count(count: &Value) -> Result<usize, RuntimeError> {
+    let count = match count {
+        Value::Int(count) => usize::try_from(*count).ok(),
+        Value::Uint(count) => usize::try_from(*count).ok(),
+        _ => return Err(RuntimeError::Type("repeat count must be int".to_string())),
+    };
+    count.ok_or_else(|| RuntimeError::Type("negative repeat count".to_string()))
 }

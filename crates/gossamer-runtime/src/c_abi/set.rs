@@ -14,6 +14,7 @@
 #![allow(clippy::wildcard_imports)]
 
 use crate::c_abi::GosVec;
+use crate::c_abi::map::KeyOrder;
 use crate::c_abi::set_table::OrdTable;
 use crate::c_abi::slot_key::{CountedWord, UserCmp};
 use std::ops::{Deref, DerefMut};
@@ -62,6 +63,8 @@ pub struct SetBody {
     /// The element type's own `cmp` for a `BTreeSet` whose element writes one,
     /// which its tables then order by.
     user_cmp: Option<UserCmp>,
+    /// How the scalar elements order: by sign, unsigned, or as floats.
+    word_order: KeyOrder,
 }
 
 /// A set: its elements, held alone or shared with the copies made of it until
@@ -145,6 +148,7 @@ impl Clone for SetBody {
             skey_desc: self.skey_desc.clone(),
             ordered: self.ordered,
             user_cmp: self.user_cmp,
+            word_order: self.word_order,
         };
         copy.retain_all_elements();
         copy
@@ -165,7 +169,6 @@ impl SetBody {
     /// tree. The aggregate family takes its order once the first element
     /// names its descriptor.
     fn make_ordered(&mut self) {
-        use crate::c_abi::map::KeyOrder;
         use crate::c_abi::map_table::TableOrder;
         self.ordered = true;
         let user = self.user_cmp.map(TableOrder::User);
@@ -181,7 +184,7 @@ impl SetBody {
         }
         if !self.i64_inner.is_ordered() {
             let mut tree =
-                SetTable::ordered(user.clone().unwrap_or(TableOrder::Word(KeyOrder::Signed)));
+                SetTable::ordered(user.clone().unwrap_or(TableOrder::Word(self.word_order)));
             for k in self.i64_inner.keys() {
                 tree.add(*k);
             }
@@ -262,23 +265,10 @@ impl SetBody {
 
     /// The layout a vec of this set's aggregate elements owns.
     fn element_slot_children(&self) -> Box<[crate::c_abi::vec::VecSlotChild]> {
-        use crate::c_abi::vec::{VecSlotChild, vec_elem_kind};
         let Some(desc) = &self.skey_desc else {
             return Box::new([]);
         };
-        crate::c_abi::slot_key::desc_slots(desc)
-            .iter()
-            .enumerate()
-            .filter_map(|(word, kind)| {
-                let kind = match kind {
-                    b'S' => vec_elem_kind::STRING,
-                    b'V' | b'E' => vec_elem_kind::VEC,
-                    b'B' | b'N' | b'R' => vec_elem_kind::RC_NODE,
-                    _ => return None,
-                };
-                Some(VecSlotChild::new(-1, 0, word, kind))
-            })
-            .collect()
+        crate::c_abi::slot_key::slot_children(desc).into()
     }
 
     /// Orders the aggregate table's keys the way their fields compare, which
@@ -292,7 +282,7 @@ impl SetBody {
         }
         match &self.skey_desc {
             Some(desc) => {
-                keys.sort_by_cached_key(|key| crate::c_abi::map::skey_order_key(key, desc));
+                keys.sort_by_cached_key(|key| crate::c_abi::map::skey_order(key, desc));
             }
             None => keys.sort_unstable(),
         }
@@ -419,18 +409,26 @@ pub extern "C" fn gos_rt_btree_set_new() -> *mut GosSet {
     })
 }
 
-/// Makes `s` a `BTreeSet` ordered by its element type's own `cmp`, at
-/// `cmp_addr`, which takes its elements by address when `by_address` is
-/// non-zero. Emitted by the MIR lowering right after construction. Null-safe.
+/// Makes `s` a `BTreeSet` in the order of its element type: the type's own
+/// `cmp`, at `cmp_addr`, or the description there, or the order of a scalar,
+/// as `form` ([`gossamer_abi::cmp_form`]) says. Emitted by the MIR lowering right after construction. Null-safe.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gos_rt_set_ordered_by(s: *mut GosSet, cmp_addr: i64, by_address: i64) {
+pub unsafe extern "C" fn gos_rt_set_ordered_by(s: *mut GosSet, cmp_addr: i64, form: i64) {
     ffi_entry!({
         if s.is_null() {
             return;
         }
         // SAFETY: `s` is a handle from compiled code, checked non-null above and live for the whole call.
         let set = unsafe { &mut *s };
-        set.user_cmp = UserCmp::new(cmp_addr.max(0) as usize, by_address != 0);
+        match form {
+            gossamer_abi::cmp_form::UNSIGNED => set.word_order = KeyOrder::Unsigned,
+            gossamer_abi::cmp_form::FLOAT => set.word_order = KeyOrder::Float,
+            _ => set.user_cmp = UserCmp::new(cmp_addr.max(0) as usize, form),
+        }
+        // The constructor built an empty tree in the signed order.
+        if set.word_order != KeyOrder::Signed && set.i64_inner.len() == 0 {
+            set.i64_inner = SetTable::default();
+        }
         set.make_ordered();
     });
 }
@@ -760,6 +758,96 @@ pub unsafe extern "C" fn gos_rt_set_format_i64(s: *const GosSet, _ordered: i32) 
     })
 }
 
+/// Renders a set of `bool`, `char`, or float words, in the order of their
+/// values, each read through `tag`.
+///
+/// # Safety
+/// `s` is null or a live set whose elements are words of the kind `tag` names.
+unsafe fn render_set_words(out: &mut String, s: *const GosSet, tag: u8) {
+    out.push_str(set_format_open());
+    // SAFETY: `s` is null or live (this `unsafe fn`'s caller).
+    if let Some(set) = unsafe { s.as_ref() } {
+        let mut keys: Vec<i64> = set.i64_inner.keys().copied().collect();
+        // Tag 2 is `f64` (see `render_tagged_word`).
+        let order = match tag {
+            2 | gossamer_abi::TUPLE_TAG_F32 => KeyOrder::Float,
+            _ => KeyOrder::Signed,
+        };
+        keys.sort_unstable_by_key(|key| order.rank(*key));
+        for (index, key) in keys.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            // SAFETY: `tag` names the scalar element type, so the word renders as a value and
+            // is never read as a handle.
+            unsafe { crate::c_abi::desc_format::render_tagged_word(out, *key, tag) };
+        }
+    }
+    out.push('}');
+}
+
+/// Renders a set whose element descriptor starts at `elem_desc` in `tags`, in
+/// the set's order. `stored` is the [`gossamer_abi::set_storage`] its
+/// elements are held in.
+///
+/// # Safety
+/// `s` is null or a live set of the elements `tags` describes, held as
+/// `stored` says.
+pub(crate) unsafe fn render_set_elements(
+    out: &mut String,
+    s: *const GosSet,
+    tags: crate::c_abi::desc_format::DescStream,
+    elem_desc: usize,
+    stored: u8,
+) {
+    use crate::c_abi::desc_format::{Storage, render_desc_storage};
+    if stored == gossamer_abi::set_storage::WORD {
+        // SAFETY: `s` holds words of the kind the element's one-byte descriptor names.
+        return unsafe { render_set_words(out, s, tags.byte(elem_desc)) };
+    }
+    let storage = if stored == gossamer_abi::set_storage::NODE {
+        Storage::ByWord
+    } else {
+        Storage::Inline
+    };
+    out.push_str(set_format_open());
+    // SAFETY: `s` is null or live (this `unsafe fn`'s caller).
+    if let Some(set) = unsafe { s.as_ref() } {
+        let elements = set
+            .sorted_aggregate_keys()
+            .into_iter()
+            .filter_map(|key| set.struct_inner.get(key));
+        for (index, slots) in elements.enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            let mut cursor = elem_desc;
+            // SAFETY: `slots` is a stored element laid out as `tags` describes.
+            unsafe { render_desc_storage(out, slots.as_ptr(), tags, &mut cursor, storage) };
+        }
+        // An enum with no payload is held as its variant's index, a one-word slot.
+        let mut words: Vec<i64> = set.i64_inner.keys().copied().collect();
+        words.sort_unstable();
+        for (index, word) in words.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            let mut cursor = elem_desc;
+            // SAFETY: the word is one slot of the element `tags` describes.
+            unsafe {
+                render_desc_storage(
+                    out,
+                    std::ptr::from_ref(word).cast(),
+                    tags,
+                    &mut cursor,
+                    Storage::Inline,
+                );
+            }
+        }
+    }
+    out.push('}');
+}
+
 /// Renders an integer-table set whose elements were declared `bool`, `char`,
 /// or `f64`: the same slots as [`gos_rt_set_format_i64`], read through the
 /// element's own tag so each reads as the value it holds.
@@ -773,24 +861,9 @@ pub unsafe extern "C" fn gos_rt_set_format_tagged(
     tag: i32,
 ) -> *mut c_char {
     ffi_entry!({
-        let mut out = String::from(set_format_open());
-        if !s.is_null() {
-            // SAFETY: `s` is non-null (checked above) and live for the call (C-ABI contract).
-            let set = unsafe { &*s };
-            let mut keys: Vec<i64> = set.i64_inner.keys().copied().collect();
-            keys.sort_unstable();
-            for (index, key) in keys.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                // SAFETY: `tag` names the scalar element type (`bool`, `char`, or `f64`), so the
-                // word renders as a value and is never read as a handle.
-                unsafe {
-                    crate::c_abi::desc_format::render_tagged_word(&mut out, *key, tag as u8);
-                }
-            }
-        }
-        out.push('}');
+        let mut out = String::new();
+        // SAFETY: `s` is null or a live set of `tag` words (this shim's contract).
+        unsafe { render_set_words(&mut out, s, tag as u8) };
         crate::c_abi::string::alloc_cstring(out.as_bytes())
     })
 }
@@ -807,36 +880,16 @@ pub unsafe extern "C-unwind" fn gos_rt_set_format_desc(
     tags: *const u8,
 ) -> *mut c_char {
     ffi_entry_passthrough!({
-        let mut out = String::from(set_format_open());
-        if !s.is_null() && !tags.is_null() {
-            // SAFETY: `tags` is non-null (checked above) and addresses the element descriptor
-            // (this shim's contract).
-            let tags = unsafe { crate::c_abi::desc_format::DescStream::new(tags) };
-            // SAFETY: `s` is non-null (checked above) and live for the call (C-ABI contract).
-            let set = unsafe { &*s };
-            let entries: Vec<&Box<[u8]>> = set
-                .sorted_aggregate_keys()
-                .into_iter()
-                .filter_map(|key| set.struct_inner.get(key))
-                .collect();
-            for (index, slots) in entries.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                let mut cursor = 0usize;
-                // SAFETY: `slots` is a stored element laid out as `tags` describes, which
-                // `render_desc_value` walks.
-                unsafe {
-                    crate::c_abi::desc_format::render_desc_value(
-                        &mut out,
-                        slots.as_ptr(),
-                        tags,
-                        &mut cursor,
-                    );
-                }
-            }
+        let mut out = String::new();
+        // SAFETY: `s` is null or live and `tags`, when non-null, addresses the descriptor of its
+        // elements (this shim's contract).
+        unsafe {
+            let tags = (!tags.is_null()).then(|| crate::c_abi::desc_format::DescStream::new(tags));
+            let s = if tags.is_some() { s } else { std::ptr::null() };
+            let tags =
+                tags.unwrap_or(crate::c_abi::desc_format::DescStream::bare(std::ptr::null()));
+            render_set_elements(&mut out, s, tags, 0, gossamer_abi::set_storage::SLOTS);
         }
-        out.push('}');
         crate::c_abi::string::alloc_cstring(out.as_bytes())
     })
 }
@@ -957,6 +1010,10 @@ unsafe fn set_to_vec_ordered(
         let s = unsafe { &*s };
         let mut keys: Vec<i64> = s.i64_inner.keys().copied().collect();
         if s.ordered {
+            let order = match s.word_order {
+                KeyOrder::Signed => order,
+                declared => declared,
+            };
             keys.sort_unstable_by_key(|key| order.rank(*key));
         }
         for k in keys {
@@ -1013,7 +1070,7 @@ pub unsafe extern "C" fn gos_rt_set_intersection_to_vec_i64(
         let (a, b) = unsafe { set_refs(a, b) };
         let mut keys: Vec<i64> = a.i64_inner.common_keys(&b.i64_inner).copied().collect();
         if a.ordered {
-            keys.sort_unstable();
+            keys.sort_unstable_by_key(|key| a.word_order.rank(*key));
         }
         for key in keys {
             // SAFETY: `out` is the fresh vec made above, or null, which `gos_rt_vec_push_i64`
@@ -1085,6 +1142,7 @@ unsafe fn set_combine(
         // The result is read the way the receiver is: `a.union(b)` on a
         // `BTreeSet` answers a `BTreeSet`.
         ordered: a.ordered,
+        word_order: a.word_order,
     };
     // The combined table copied its elements' slots out of the operands.
     combined.retain_all_elements();
@@ -1111,6 +1169,34 @@ unsafe fn set_relation(
     )
 }
 
+/// The key an aggregate at `key` is stored under in `s`: its slots for a
+/// set ordered by a `cmp` the program writes, which reads them, and its
+/// canonical bytes under `desc` otherwise.
+///
+/// # Safety
+/// `s` is null or a live set, and `key` and `desc` are live or null.
+unsafe fn aggregate_element_key(
+    s: *const GosSet,
+    key: *const u8,
+    desc: *const c_char,
+) -> Option<Vec<u8>> {
+    // SAFETY: `s` is null or a live set (this `unsafe fn`'s caller).
+    if let Some(set) = unsafe { s.as_ref() }
+        && set.user_cmp.is_some()
+    {
+        if key.is_null() || desc.is_null() {
+            return None;
+        }
+        // SAFETY: `desc` is a live descriptor string (checked non-null above).
+        let width = unsafe { crate::c_abi::slot_key::desc_width(desc) };
+        // SAFETY: `key` is non-null and holds the `width` bytes `desc` describes (caller
+        // contract).
+        return Some(unsafe { std::slice::from_raw_parts(key, width) }.to_vec());
+    }
+    // SAFETY: `key` and `desc` are live or null (caller contract), which it accepts.
+    unsafe { crate::c_abi::map::build_skey_for_set(key, desc) }
+}
+
 /// Inserts a struct or tuple by value. `desc` is the same slot descriptor as
 /// the aggregate-keyed HashMap ABI, so equal values at different addresses
 /// remain equal in the native runtime.
@@ -1122,8 +1208,8 @@ pub unsafe extern "C" fn gos_rt_set_insert_skey(
 ) -> i64 {
     ffi_entry!({
         // SAFETY: `key`, `desc` are this shim's arguments, live for the call (C-ABI contract) or
-        // null, which `build_skey_for_set` accepts.
-        let Some(canonical) = (unsafe { crate::c_abi::map::build_skey_for_set(key, desc) }) else {
+        // null, which `aggregate_element_key` accepts.
+        let Some(canonical) = (unsafe { aggregate_element_key(s, key, desc) }) else {
             return 0;
         };
         if s.is_null() {
@@ -1131,11 +1217,13 @@ pub unsafe extern "C" fn gos_rt_set_insert_skey(
         }
         // SAFETY: `desc` is this shim's descriptor argument, null or live for the call.
         let width = unsafe { crate::c_abi::slot_key::desc_width(desc) };
-        // SAFETY: `key` is non-null (`build_skey_for_set` answered `Some`) and holds the `width`
+        // SAFETY: `key` is non-null (`aggregate_element_key` returned `Some`) and holds the `width`
         // bytes of slots `desc` describes (C-ABI contract).
-        let slots = unsafe { std::slice::from_raw_parts(key, width) }
-            .to_vec()
-            .into_boxed_slice();
+        let mut slots = unsafe { std::slice::from_raw_parts(key, width) }.to_vec();
+        // A `Vec` element takes at least one word, which a value with no fields
+        // fills with zeros.
+        slots.resize(width.max(8), 0);
+        let slots = slots.into_boxed_slice();
         // SAFETY: `s` is a handle from compiled code, checked non-null above and live for the whole call.
         let s = unsafe { &mut *s };
         if s.skey_desc.is_none() {
@@ -1164,8 +1252,8 @@ pub unsafe extern "C" fn gos_rt_set_contains_skey(
 ) -> i64 {
     ffi_entry!({
         // SAFETY: `key`, `desc` are this shim's arguments, live for the call (C-ABI contract) or
-        // null, which `build_skey_for_set` accepts.
-        let Some(canonical) = (unsafe { crate::c_abi::map::build_skey_for_set(key, desc) }) else {
+        // null, which `aggregate_element_key` accepts.
+        let Some(canonical) = (unsafe { aggregate_element_key(s, key, desc) }) else {
             return 0;
         };
         if s.is_null() {
@@ -1185,8 +1273,8 @@ pub unsafe extern "C" fn gos_rt_set_remove_skey(
 ) -> i64 {
     ffi_entry!({
         // SAFETY: `key`, `desc` are this shim's arguments, live for the call (C-ABI contract) or
-        // null, which `build_skey_for_set` accepts.
-        let Some(canonical) = (unsafe { crate::c_abi::map::build_skey_for_set(key, desc) }) else {
+        // null, which `aggregate_element_key` accepts.
+        let Some(canonical) = (unsafe { aggregate_element_key(s, key, desc) }) else {
             return 0;
         };
         if s.is_null() {
@@ -1215,11 +1303,11 @@ pub unsafe extern "C" fn gos_rt_set_to_vec_skey(
             return std::ptr::null_mut();
         }
         // SAFETY: `desc` is this shim's descriptor argument, null or live for the call.
-        let width = unsafe { crate::c_abi::slot_key::desc_width(desc) };
+        let width = unsafe { crate::c_abi::slot_key::desc_str_elem_stride(desc) };
         let out = {
             crate::c_abi::vec::gos_rt_vec_new_typed(
                 width as u32,
-                crate::c_abi::vec::vec_elem_kind::PRIMITIVE,
+                crate::c_abi::vec::flat_aggregate_kind(width as u32),
             )
         };
         if s.is_null() {
@@ -1261,11 +1349,11 @@ pub unsafe extern "C" fn gos_rt_set_intersection_to_vec_skey(
             return std::ptr::null_mut();
         }
         // SAFETY: `desc` is this shim's descriptor argument, null or live for the call.
-        let width = unsafe { crate::c_abi::slot_key::desc_width(desc) };
+        let width = unsafe { crate::c_abi::slot_key::desc_str_elem_stride(desc) };
         let out = {
             crate::c_abi::vec::gos_rt_vec_new_typed(
                 width as u32,
-                crate::c_abi::vec::vec_elem_kind::PRIMITIVE,
+                crate::c_abi::vec::flat_aggregate_kind(width as u32),
             )
         };
         if a.is_null() || b.is_null() {
@@ -1603,38 +1691,16 @@ pub unsafe extern "C-unwind" fn gos_rt_set_format_ekey(
     tags: *const u8,
 ) -> *mut c_char {
     ffi_entry_passthrough!({
-        let mut out = String::from(set_format_open());
-        if !s.is_null() && !tags.is_null() {
-            // SAFETY: `tags` is non-null (checked above) and addresses the element descriptor
-            // (this shim's contract).
-            let tags = unsafe { crate::c_abi::desc_format::DescStream::new(tags) };
-            // SAFETY: `s` is non-null (checked above) and live for the call (C-ABI contract).
-            let set = unsafe { &*s };
-            let mut entries: Vec<_> = set.struct_inner.iter().collect();
-            // A tree walks in the set's own order, the element type's `cmp`
-            // included, where a node-word key's bytes order nothing.
-            if !set.struct_inner.is_ordered() {
-                entries.sort_unstable_by_key(|(key, _)| *key);
-            }
-            for (index, (_, slots)) in entries.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                let mut cursor = 0usize;
-                // SAFETY: `slots` is a stored element laid out as `tags` describes, which
-                // `render_desc_value` walks.
-                unsafe {
-                    crate::c_abi::desc_format::render_desc_storage(
-                        &mut out,
-                        slots.as_ptr(),
-                        tags,
-                        &mut cursor,
-                        crate::c_abi::desc_format::Storage::ByWord,
-                    );
-                }
-            }
+        let mut out = String::new();
+        // SAFETY: `s` is null or live and `tags`, when non-null, addresses the descriptor of its
+        // elements (this shim's contract).
+        unsafe {
+            let tags = (!tags.is_null()).then(|| crate::c_abi::desc_format::DescStream::new(tags));
+            let s = if tags.is_some() { s } else { std::ptr::null() };
+            let tags =
+                tags.unwrap_or(crate::c_abi::desc_format::DescStream::bare(std::ptr::null()));
+            render_set_elements(&mut out, s, tags, 0, gossamer_abi::set_storage::NODE);
         }
-        out.push('}');
         crate::c_abi::string::alloc_cstring(out.as_bytes())
     })
 }
@@ -1677,6 +1743,7 @@ fn set_window(set: &mut GosSet, lo: usize, hi: usize, take: bool) -> GosSet {
         skey_desc: set.skey_desc.clone(),
         ordered: set.ordered,
         user_cmp: set.user_cmp,
+        word_order: set.word_order,
     };
     if !take {
         out.retain_all_elements();
@@ -1778,11 +1845,11 @@ pub unsafe extern "C" fn gos_rt_set_range_skey(
 ) -> *mut GosSet {
     ffi_entry!({
         // SAFETY: `lo`, `desc` are this shim's arguments, live for the call (C-ABI contract) or
-        // null, which `build_skey_for_set` accepts.
-        let lo = unsafe { crate::c_abi::map::build_skey_for_set(lo, desc) }.unwrap_or_default();
+        // null, which `aggregate_element_key` accepts.
+        let lo = unsafe { aggregate_element_key(s, lo, desc) }.unwrap_or_default();
         // SAFETY: `hi`, `desc` are this shim's arguments, live for the call (C-ABI contract) or
-        // null, which `build_skey_for_set` accepts.
-        let hi = unsafe { crate::c_abi::map::build_skey_for_set(hi, desc) }.unwrap_or_default();
+        // null, which `aggregate_element_key` accepts.
+        let hi = unsafe { aggregate_element_key(s, hi, desc) }.unwrap_or_default();
         // SAFETY: `s` is this shim's argument, null or live for the call and written by nothing
         // else (C-ABI contract), which `set_range` accepts.
         unsafe {

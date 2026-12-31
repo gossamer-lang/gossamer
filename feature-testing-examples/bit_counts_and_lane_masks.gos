@@ -1,0 +1,32 @@
+// Bit counts of integers of every width and sign, and the bits of lane tests.
+
+fn main() {
+    let a = -1
+    let b: i8 = -128
+    let c: u8 = 200
+    let d: i128 = -1
+    let e: u128 = 1 << 100
+    let z: u16 = 0
+    println(f"{a.count_ones()} {a.leading_zeros()} {a.trailing_zeros()} {a.count_zeros()}")
+    println(f"{b.count_ones()} {b.leading_zeros()} {b.trailing_zeros()} {b.count_zeros()}")
+    println(f"{c.count_ones()} {c.leading_zeros()} {c.trailing_zeros()} {c.count_zeros()}")
+    println(f"{d.count_ones()} {d.leading_zeros()} {d.trailing_zeros()} {d.count_zeros()}")
+    println(f"{e.count_ones()} {e.leading_zeros()} {e.trailing_zeros()} {e.count_zeros()}")
+    println(f"{z.count_ones()} {z.leading_zeros()} {z.trailing_zeros()} {z.count_zeros()}")
+    let mut bytes = #[0u8; 32]
+    for i in 0..32 { bytes[i] = (i * 37 % 7) as u8 }
+    let row: Simd<u8, 16> = Simd::load(bytes, 5)
+    let three: Simd<u8, 16> = Simd::splat(3)
+    let same = row.lanes_eq(three)
+    println(f"{same.to_bitmask()} {same.any()} {same.all()} {same.first_set():?}")
+    let wide: Simd<i64, 4> = Simd::from_array([-1, 5, -7, 9])
+    let zero: Simd<i64, 4> = Simd::splat(0)
+    println(wide.lanes_lt(zero).to_bitmask())
+    let small: Simd<i8, 8> = Simd::from_array([-1, 2, -3, 4, 5, -6, 7, -128])
+    let least: Simd<i8, 8> = Simd::splat(-128)
+    println(small.lanes_eq(least).to_bitmask())
+    let halves: Simd<f32, 8> = Simd::splat(0.5)
+    let ones: Simd<f32, 8> = Simd::splat(1.0)
+    println(halves.lanes_lt(ones).to_bitmask())
+    println(halves.lanes_eq(ones).any())
+}

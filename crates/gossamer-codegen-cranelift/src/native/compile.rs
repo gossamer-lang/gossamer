@@ -409,6 +409,14 @@ pub fn compile_to_object_at_path_with_options(
 /// the cranelift signature must declare the slot `I128` rather than a
 /// pointer. (The same condition drives `type_slot_count`'s "= 2".)
 pub(super) fn is_inline_two_word_ty(tcx: &TyCtxt, ty: gossamer_types::Ty) -> bool {
+    // A shared reference to one carries the two words themselves.
+    let ty = match tcx.kind_of(ty) {
+        TyKind::Ref {
+            inner,
+            mutability: gossamer_types::Mutbl::Not,
+        } => *inner,
+        _ => ty,
+    };
     matches!(
         tcx.kind_of(ty),
         TyKind::Adt { def, .. } if def.local == u32::MAX || def.local == u32::MAX - 1

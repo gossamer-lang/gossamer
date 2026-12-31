@@ -1,0 +1,205 @@
+// A variable set from an `if`, a `match`, a block, or `break` gets a copy of
+// the collection, so a change to it leaves the other variable alone.
+
+fn make_set(i: i64) -> BTreeSet<i64> { BTreeSet::from([i, 40]) }
+
+fn make_map(i: i64) -> Map<i64, i64> { { i: 1 } }
+
+fn make_list(i: i64) -> Vec<i64> { #[i, 40] }
+
+fn make_deque(i: i64) -> Deque<i64> { Deque::from([i, 40]) }
+
+fn make_heap(i: i64) -> MinHeap<i64> { MinHeap::from([i, 40]) }
+
+fn sets() {
+    let d = make_set(5)
+    let c = d.len() > 1
+    let mut a = if c { d } else { make_set(1) }
+    a.insert(77)
+    println(f"if {a} {d}")
+    let mut b = match c { true => d, false => make_set(1) }
+    b.insert(77)
+    println(f"match {b} {d}")
+    let mut e = { let z = 1
+        d }
+    e.insert(77)
+    println(f"block {e} {d}")
+    let mut g = make_set(0)
+    g = if c { d } else { make_set(2) }
+    g.insert(78)
+    println(f"assign {g} {d}")
+    let mut h = loop { break d }
+    h.insert(79)
+    println(f"loop {h} {d}")
+    let o = Some(d)
+    let mut p = match o { Some(m) => m, None => d }
+    p.insert(80)
+    println(f"opt {p} {o:?} {d}")
+    let mut q = match Some(3) { Some(3) => d, _ => make_set(1) }
+    q.insert(81)
+    println(f"lit {q} {d}")
+    let t = (d, 1)
+    let mut u = loop { break t.0 }
+    u.insert(82)
+    println(f"field {u} {t.0} {d}")
+    let mut w = make_set(0)
+    w = loop { break d }
+    w.insert(83)
+    println(f"loop assign {w} {d}")
+}
+
+fn maps() {
+    let d = make_map(5)
+    let c = d.len() > 1
+    let mut a = if c { d } else { make_map(1) }
+    a[77] = 1
+    println(f"if {a} {d}")
+    let mut b = match c { true => d, false => make_map(1) }
+    b[77] = 1
+    println(f"match {b} {d}")
+    let mut e = { let z = 1
+        d }
+    e[77] = 1
+    println(f"block {e} {d}")
+    let mut g = make_map(0)
+    g = if c { d } else { make_map(2) }
+    g[78] = 1
+    println(f"assign {g} {d}")
+    let mut h = loop { break d }
+    h[79] = 1
+    println(f"loop {h} {d}")
+    let o = Some(d)
+    let mut p = match o { Some(m) => m, None => d }
+    p[80] = 1
+    println(f"opt {p} {o:?} {d}")
+    let mut q = match Some(3) { Some(3) => d, _ => make_map(1) }
+    q[81] = 1
+    println(f"lit {q} {d}")
+    let t = (d, 1)
+    let mut u = loop { break t.0 }
+    u[82] = 1
+    println(f"field {u} {t.0} {d}")
+    let mut w = make_map(0)
+    w = loop { break d }
+    w[83] = 1
+    println(f"loop assign {w} {d}")
+}
+
+fn lists() {
+    let d = make_list(5)
+    let c = d.len() > 1
+    let mut a = if c { d } else { make_list(1) }
+    a.push(77)
+    println(f"if {a} {d}")
+    let mut b = match c { true => d, false => make_list(1) }
+    b.push(77)
+    println(f"match {b} {d}")
+    let mut e = { let z = 1
+        d }
+    e.push(77)
+    println(f"block {e} {d}")
+    let mut g = make_list(0)
+    g = if c { d } else { make_list(2) }
+    g.push(78)
+    println(f"assign {g} {d}")
+    let mut h = loop { break d }
+    h.push(79)
+    println(f"loop {h} {d}")
+    let o = Some(d)
+    let mut p = match o { Some(m) => m, None => d }
+    p.push(80)
+    println(f"opt {p} {o:?} {d}")
+    let mut q = match Some(3) { Some(3) => d, _ => make_list(1) }
+    q.push(81)
+    println(f"lit {q} {d}")
+    let t = (d, 1)
+    let mut u = loop { break t.0 }
+    u.push(82)
+    println(f"field {u} {t.0} {d}")
+    let mut w = make_list(0)
+    w = loop { break d }
+    w.push(83)
+    println(f"loop assign {w} {d}")
+}
+
+fn deques() {
+    let d = make_deque(5)
+    let c = d.len() > 1
+    let mut a = if c { d } else { make_deque(1) }
+    a.push_back(77)
+    println(f"if {a} {d}")
+    let mut b = match c { true => d, false => make_deque(1) }
+    b.push_back(77)
+    println(f"match {b} {d}")
+    let mut e = { let z = 1
+        d }
+    e.push_back(77)
+    println(f"block {e} {d}")
+    let mut g = make_deque(0)
+    g = if c { d } else { make_deque(2) }
+    g.push_back(78)
+    println(f"assign {g} {d}")
+    let mut h = loop { break d }
+    h.push_back(79)
+    println(f"loop {h} {d}")
+    let o = Some(d)
+    let mut p = match o { Some(m) => m, None => d }
+    p.push_back(80)
+    println(f"opt {p} {o:?} {d}")
+    let mut q = match Some(3) { Some(3) => d, _ => make_deque(1) }
+    q.push_back(81)
+    println(f"lit {q} {d}")
+    let t = (d, 1)
+    let mut u = loop { break t.0 }
+    u.push_back(82)
+    println(f"field {u} {t.0} {d}")
+    let mut w = make_deque(0)
+    w = loop { break d }
+    w.push_back(83)
+    println(f"loop assign {w} {d}")
+}
+
+fn heaps() {
+    let d = make_heap(5)
+    let c = d.len() > 1
+    let mut a = if c { d } else { make_heap(1) }
+    a.push(77)
+    println(f"if {a} {d}")
+    let mut b = match c { true => d, false => make_heap(1) }
+    b.push(77)
+    println(f"match {b} {d}")
+    let mut e = { let z = 1
+        d }
+    e.push(77)
+    println(f"block {e} {d}")
+    let mut g = make_heap(0)
+    g = if c { d } else { make_heap(2) }
+    g.push(78)
+    println(f"assign {g} {d}")
+    let mut h = loop { break d }
+    h.push(79)
+    println(f"loop {h} {d}")
+    let o = Some(d)
+    let mut p = match o { Some(m) => m, None => d }
+    p.push(80)
+    println(f"opt {p} {o:?} {d}")
+    let mut q = match Some(3) { Some(3) => d, _ => make_heap(1) }
+    q.push(81)
+    println(f"lit {q} {d}")
+    let t = (d, 1)
+    let mut u = loop { break t.0 }
+    u.push(82)
+    println(f"field {u} {t.0} {d}")
+    let mut w = make_heap(0)
+    w = loop { break d }
+    w.push(83)
+    println(f"loop assign {w} {d}")
+}
+
+fn main() {
+    sets()
+    maps()
+    lists()
+    deques()
+    heaps()
+}

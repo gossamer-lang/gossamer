@@ -1,0 +1,84 @@
+//! Ordered maps, sets, and heaps follow the `cmp` of the types inside their keys.
+
+use std::collections::BTreeSet
+
+enum Level { Low, Mid, High }
+impl Level { fn rank(&self) -> i64 { match self { Level::Low => 3, Level::Mid => 2, Level::High => 1 } } }
+impl PartialEq for Level { fn eq(&self, other: Level) -> bool { self.rank() == other.rank() } }
+impl Eq for Level {}
+impl Ord for Level { fn cmp(&self, other: Level) -> i64 { self.rank() - other.rank() } }
+struct Name { text: String }
+impl PartialEq for Name { fn eq(&self, other: Name) -> bool { self.text.len() == other.text.len() } }
+impl Eq for Name {}
+impl Ord for Name { fn cmp(&self, other: Name) -> i64 { other.text.len() - self.text.len() } }
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Holder { name: Name, level: Level, n: i64 }
+struct W<T> { v: T }
+impl<T: Ord> PartialEq for W<T> { fn eq(&self, other: W<T>) -> bool { self.v == other.v } }
+impl<T: Ord> Eq for W<T> {}
+impl<T: Ord> Ord for W<T> { fn cmp(&self, other: W<T>) -> i64 { if self.v < other.v { 1 } else if self.v > other.v { -1 } else { 0 } } }
+
+fn name(n: i64) -> Name { Name { text: "x".repeat(n) + f"{n}" } }
+
+fn pairs() -> i64 {
+    let mut m: BTreeMap<(Name, i64), String> = BTreeMap::new()
+    for i in 0..30 { m[(name(i % 7), i % 3)] = f"v{i}" }
+    let mut total = 0
+    for (k, v) in m { total = total * 3 % 1_000_003 + k.0.text.len() * 10 + k.1 + v.len() }
+    for i in 0..5 { m.remove((name(i), 0)) }
+    total * 100 + m.len()
+}
+fn lists() -> String {
+    let mut m: BTreeMap<Vec<Name>, i64> = BTreeMap::new()
+    for i in 0..6 { m[#[name(i), name(i + 1)]] = i }
+    m[#[name(3), name(4)]] = 99
+    let first = m.first_key_value()
+    f"{m.values()} {m.len()} {m.contains_key(#[name(2), name(3)])} {first:?}"
+}
+fn options() -> String {
+    let mut m: BTreeMap<Option<Level>, i64> = BTreeMap::new()
+    m[Some(Level::Low)] = 1
+    m[None] = 0
+    m[Some(Level::High)] = 3
+    f"{m}"
+}
+fn holders() -> String {
+    let mut m: BTreeMap<Holder, i64> = BTreeMap::new()
+    for i in 0..4 {
+        m[Holder { name: name(i / 2), level: if i % 2 == 0 { Level::Low } else { Level::High }, n: i }] = i
+    }
+    f"{m.values()} {m[Holder { name: name(1), level: Level::High, n: 3 }]}"
+}
+fn sets() -> String {
+    let mut s: BTreeSet<(Level, String)> = BTreeSet::new()
+    s.insert((Level::Low, f"a{1}"))
+    s.insert((Level::High, f"b{2}"))
+    s.insert((Level::High, f"a{2}"))
+    s.insert((Level::High, f"a{2}"))
+    let mut t: BTreeSet<Vec<Level>> = BTreeSet::new()
+    t.insert(#[Level::Low])
+    t.insert(#[Level::High, Level::Low])
+    t.insert(#[Level::High])
+    let copy = t
+    t.remove(#[Level::Low])
+    f"{s} {s.contains((Level::Low, "a1"))} {t} {copy}"
+}
+fn wrapped() -> String {
+    let mut m: BTreeMap<(W<i64>, i64), i64> = BTreeMap::new()
+    for i in 0..3 { m[(W { v: i }, 1)] = i }
+    let mut n: BTreeMap<W<String>, i64> = BTreeMap::new()
+    for i in 0..3 { n[W { v: f"s{i}" }] = i }
+    f"{m.values()} {n.values()}"
+}
+fn main() {
+    println(pairs())
+    println(lists())
+    println(options())
+    println(holders())
+    println(sets())
+    println(wrapped())
+    let mut same = true
+    let first = pairs()
+    for _ in 0..200 { same = same && pairs() == first && lists().len() > 0 && sets().len() > 0 && holders().len() > 0 }
+    println(same)
+}

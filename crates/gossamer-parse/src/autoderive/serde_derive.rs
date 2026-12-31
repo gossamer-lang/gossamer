@@ -1951,7 +1951,7 @@ pub fn synthesize_derive_impls_with(
             _ => {}
         }
     }
-    emit_comparators(&mut out, parsed, &user_cmp, &orderable);
+    emit_comparators(&mut out, parsed, &user_cmp, &user_eq, &orderable);
     (
         out,
         AdmittedTypes {
@@ -1968,6 +1968,7 @@ fn emit_comparators(
     out: &mut String,
     parsed: &SourceFile,
     user_cmp: &HashSet<String>,
+    user_eq: &HashSet<String>,
     orderable: &HashSet<String>,
 ) {
     let searches = searches_sorted_sequences(parsed);
@@ -1977,28 +1978,22 @@ fn emit_comparators(
             ItemKind::Enum(decl) => (&decl.name.name, &decl.generics),
             _ => continue,
         };
-        let identity = TyId::new(&module, name);
-        let prefix = if user_cmp.contains(&identity.path) {
+        let ty = TyId::new(&module, name);
+        let (gen_decl, self_ty) = generics_spelling(generics, &ty.path);
+        if user_eq.contains(&ty.path) {
+            out.push_str(&format!(
+                "// Equality for {}, reaching the one the type writes.\n\
+                 fn {USER_EQUALITY_PREFIX}{}{gen_decl}(a: {self_ty}, b: {self_ty}) -> i64 {{ \
+                 if a.eq(b) {{ 0 }} else {{ 1 }} }}\n",
+                ty.path, ty.symbol,
+            ));
+        }
+        let prefix = if user_cmp.contains(&ty.path) {
             USER_COMPARATOR_PREFIX
-        } else if orderable.contains(&identity.path) {
+        } else if orderable.contains(&ty.path) {
             STRUCTURAL_COMPARATOR_PREFIX
         } else {
             continue;
-        };
-        let ty = TyId::new(&module, name);
-        let params: Vec<&str> = generics
-            .params
-            .iter()
-            .filter_map(|p| match p {
-                gossamer_ast::GenericParam::Type { name, .. } => Some(name.name.as_str()),
-                _ => None,
-            })
-            .collect();
-        let (gen_decl, self_ty) = if params.is_empty() {
-            (String::new(), ty.path.clone())
-        } else {
-            let args = format!("<{}>", params.join(", "));
-            (args.clone(), format!("{}{args}", ty.path))
         };
         out.push_str(&format!(
             "// Comparator for {}, reaching the order the type carries.\n\
@@ -2009,7 +2004,7 @@ fn emit_comparators(
         // than ranking a pair, so it needs its own body. Monomorphic, since
         // the ordering call names it directly, and emitted only where the
         // program searches at all.
-        if searches && params.is_empty() {
+        if searches && gen_decl.is_empty() {
             let cmp = format!("{prefix}{}", ty.symbol);
             out.push_str(&format!(
                 "\
@@ -2154,7 +2149,7 @@ fn emit_enum_derive_impl(
     // A generic enum's derived methods live on `impl<T> Name<T>`, the same
     // shape a generic struct's do. Emitted without the parameters, the
     // methods would not be found on any instantiation.
-    let (gen_decl, self_ty) = enum_generics(decl, name);
+    let (gen_decl, self_ty) = generics_spelling(&decl.generics, name);
     out.push_str(&format!(
         "// Auto-derived from #[derive(...)] for {name}.\n#[gos_synthesized]\nimpl{gen_decl} {self_ty} {{\n"
     ));
@@ -2359,45 +2354,33 @@ fn emit_named_struct_fmt_impl(
     ));
 }
 
-/// `("<T, U>", "Name<T, U>")` for a generic struct, or `("", "Name")` for a
-/// non-generic one. Lifetime / const params are skipped (rare in derives).
-/// `(<T, U>, Name<T, U>)` for a generic enum, or `("", Name)` when it has no
-/// parameters - the declaration and self-type spellings a derived `impl`
-/// needs.
-fn enum_generics(decl: &EnumDecl, qualified: &str) -> (String, String) {
-    let names: Vec<&str> = decl
-        .generics
-        .params
-        .iter()
-        .filter_map(|p| match p {
-            gossamer_ast::GenericParam::Type { name, .. } => Some(name.name.as_str()),
-            _ => None,
-        })
-        .collect();
-    if names.is_empty() {
-        (String::new(), qualified.to_string())
-    } else {
-        let args = format!("<{}>", names.join(", "));
-        (args.clone(), format!("{qualified}{args}"))
+/// How a declaration over a type spells the type's parameters and the type:
+/// `("<T, const N: usize>", "Name<T, N>")`, or `("", "Name")` for a type with
+/// no parameters.
+fn generics_spelling(generics: &gossamer_ast::Generics, qualified: &str) -> (String, String) {
+    let (mut declared, mut named) = (Vec::new(), Vec::new());
+    for param in &generics.params {
+        match param {
+            gossamer_ast::GenericParam::Type { name, .. } => {
+                declared.push(name.name.clone());
+                named.push(name.name.as_str());
+            }
+            gossamer_ast::GenericParam::Const { name, ty, .. } => {
+                let mut printer = gossamer_ast::Printer::new();
+                printer.print_type(ty);
+                declared.push(format!("const {}: {}", name.name, printer.finish().trim()));
+                named.push(name.name.as_str());
+            }
+            gossamer_ast::GenericParam::Lifetime { .. } => {}
+        }
     }
-}
-
-fn struct_generics(decl: &StructDecl, qualified: &str) -> (String, String) {
-    let names: Vec<&str> = decl
-        .generics
-        .params
-        .iter()
-        .filter_map(|p| match p {
-            gossamer_ast::GenericParam::Type { name, .. } => Some(name.name.as_str()),
-            _ => None,
-        })
-        .collect();
-    if names.is_empty() {
-        (String::new(), qualified.to_string())
-    } else {
-        let args = format!("<{}>", names.join(", "));
-        (args.clone(), format!("{qualified}{args}"))
+    if named.is_empty() {
+        return (String::new(), qualified.to_string());
     }
+    (
+        format!("<{}>", declared.join(", ")),
+        format!("{qualified}<{}>", named.join(", ")),
+    )
 }
 
 /// Emits `Clone` / `PartialEq` / `Default` / `Debug` impls for a tuple
@@ -2432,7 +2415,7 @@ fn emit_tuple_struct_derive_impl(
     if !(want_clone || want_eq || want_cmp || want_default || want_rendering || want_order) {
         return;
     }
-    let (gen_decl, self_ty) = struct_generics(decl, name);
+    let (gen_decl, self_ty) = generics_spelling(&decl.generics, name);
     let n = fields.len();
     out.push_str(&format!(
         "// Auto-derived from #[derive(...)] for {name}.\n#[gos_synthesized]\nimpl{gen_decl} {self_ty} {{\n"
@@ -2523,7 +2506,7 @@ fn emit_struct_derive_impl(
     }
     // `(gen_decl, self_ty)` = ("<T>", "Pair<T>") for a generic struct, else
     // ("", "Pair"). Named structs reconstruct with braced literals.
-    let (gen_decl, self_ty) = struct_generics(decl, name);
+    let (gen_decl, self_ty) = generics_spelling(&decl.generics, name);
     let field_names: Vec<&str> = fields.iter().map(|f| f.name.name.as_str()).collect();
     out.push_str(&format!(
         "// Auto-derived from #[derive(...)] for {name}.\n#[gos_synthesized]\nimpl{gen_decl} {self_ty} {{\n"

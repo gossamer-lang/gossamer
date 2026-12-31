@@ -1,17 +1,18 @@
 //! Lowering items: functions, structs, enums, impls, and traits.
 
 use gossamer_ast::{
-    EnumDecl, FnDecl as AstFnDecl, FnParam as AstFnParam, Ident, ImplDecl, ImplItem,
-    Item as AstItem, ItemKind as AstItemKind, Mutability, Pattern as AstPat, StructDecl, TraitDecl,
-    TraitItem,
+    EnumDecl, Expr as AstExpr, FnDecl as AstFnDecl, FnParam as AstFnParam, Ident, ImplDecl,
+    ImplItem, Item as AstItem, ItemKind as AstItemKind, Mutability, Pattern as AstPat, StructDecl,
+    TraitDecl, TraitItem,
 };
 use gossamer_lex::Span;
 use gossamer_resolve::Resolution;
+use gossamer_types::InlineRequest;
 
 use crate::tree::{
     FnOrigin, HirAdt, HirAdtKind, HirBlock, HirBody, HirConst, HirExpr, HirExprKind, HirFn,
-    HirImpl, HirItem, HirItemKind, HirParam, HirPat, HirPatKind, HirStatic, HirStmt, HirStmtKind,
-    HirTrait,
+    HirImpl, HirItem, HirItemKind, HirLiteral, HirParam, HirPat, HirPatKind, HirStatic, HirStmt,
+    HirStmtKind, HirTrait,
 };
 
 use super::{Lowerer, qualified_item_name};
@@ -93,6 +94,16 @@ impl Lowerer<'_> {
         self.lower_fn_with_self(decl, span, None, None)
     }
 
+    /// Records `name` when it is a function that calls a hand-written `cmp` or
+    /// `eq`.
+    fn note_written_order(&mut self, name: &str) {
+        if name.starts_with(gossamer_ast::USER_COMPARATOR_PREFIX)
+            || name.starts_with(gossamer_ast::USER_EQUALITY_PREFIX)
+        {
+            self.tcx.register_written_order(name);
+        }
+    }
+
     /// Lowers an impl-method body with the impl's `Self` type
     /// applied to the `self` receiver. Lets MIR field-access
     /// lowering find the struct name on `self.field` reads
@@ -104,6 +115,7 @@ impl Lowerer<'_> {
         self_ty: Option<gossamer_types::Ty>,
         impl_generics: Option<&gossamer_ast::Generics>,
     ) -> HirFn {
+        self.note_written_order(&decl.name.name);
         let mut params = Vec::new();
         let mut has_self = false;
         // Destructuring `let`s injected at body entry for non-trivial param
@@ -172,16 +184,7 @@ impl Lowerer<'_> {
             }
         }
         params.extend(self.const_generic_params(impl_generics, decl, span));
-        let generic_names = impl_generics
-            .into_iter()
-            .flat_map(|generics| generics.params.iter())
-            .chain(decl.generics.params.iter())
-            .map(|param| match param {
-                gossamer_ast::GenericParam::Type { name, .. }
-                | gossamer_ast::GenericParam::Const { name, .. } => name.name.clone(),
-                gossamer_ast::GenericParam::Lifetime { .. } => String::new(),
-            })
-            .collect();
+        let generic_names = generic_param_names(impl_generics, &decl.generics);
         let saved_generic_names = std::mem::replace(&mut self.current_generic_names, generic_names);
         let ret = decl.ret.as_ref().map(|ty| self.ty_of(ty.id));
         let saved_ret = self
@@ -194,11 +197,18 @@ impl Lowerer<'_> {
                 stmts.append(&mut block.stmts);
                 block.stmts = stmts;
             }
+            let reads = self.const_params_read_from_self(self_ty, decl, span);
+            if !reads.is_empty() {
+                block.stmts.splice(0..0, reads);
+            }
             self.discard_undeclared_tail(&decl.name.name, ret, &mut block);
             HirBody { block }
         });
         self.current_fn_ret_ty = saved_ret;
         self.current_generic_names = saved_generic_names;
+        if let Some(request) = inline_request(&decl.attrs) {
+            self.tcx.register_inline_request(decl.span, request);
+        }
         HirFn {
             name: decl.name.clone(),
             params,
@@ -218,47 +228,164 @@ impl Lowerer<'_> {
     /// The trailing parameters a function's const generic parameters arrive
     /// as. A const generic parameter is a value the body reads, so each is a
     /// parameter of its own name, in declaration order (the impl's first),
-    /// which is the order a call hands the values over in. An `impl` block's
-    /// parameter is one only for a method whose body names it, which is the
-    /// rule the checker records call sites' values by.
+    /// which is the order a call hands the values over in. The checker decides
+    /// which of an `impl` block's parameters a method takes this way
+    /// ([`gossamer_types::MethodConstParam`]).
     fn const_generic_params(
         &mut self,
         impl_generics: Option<&gossamer_ast::Generics>,
         decl: &gossamer_ast::FnDecl,
         span: Span,
     ) -> Vec<HirParam> {
-        let mut params = Vec::new();
-        let impl_params = impl_generics
+        let taken = |name: &str| {
+            decl.body.as_deref().is_some_and(|body| {
+                self.table
+                    .method_const_params(body.id)
+                    .iter()
+                    .any(|param| param.name == name && param.length_of.is_none())
+            })
+        };
+        let declared: Vec<(Ident, gossamer_ast::NodeId)> = impl_generics
             .into_iter()
             .flat_map(|generics| generics.params.iter())
-            .filter(|param| match param {
-                gossamer_ast::GenericParam::Const { name, .. } => {
-                    decl.body.as_deref().is_some_and(|body| {
-                        gossamer_ast::visitor::expr_mentions_name(body, &name.name)
-                    })
-                }
-                _ => false,
-            });
-        let const_params = impl_params.chain(decl.generics.params.iter());
-        for param in const_params {
-            if let gossamer_ast::GenericParam::Const { name, ty, .. } = param {
-                let ty = self.ty_of(ty.id);
-                params.push(HirParam {
-                    pattern: HirPat {
-                        id: self.fresh(),
-                        span,
-                        ty,
-                        kind: HirPatKind::Binding {
-                            name: name.clone(),
-                            mutable: false,
-                        },
-                    },
+            .filter(|param| {
+                matches!(param, gossamer_ast::GenericParam::Const { name, .. }
+                    if taken(&name.name))
+            })
+            .chain(
+                decl.generics
+                    .params
+                    .iter()
+                    .filter(|_| !self.compares_two_values_alone(decl)),
+            )
+            .filter_map(|param| match param {
+                gossamer_ast::GenericParam::Const { name, ty, .. } => Some((name.clone(), ty.id)),
+                _ => None,
+            })
+            .collect();
+        declared
+            .into_iter()
+            .map(|(name, ty)| {
+                let ty = self.ty_of(ty);
+                HirParam {
+                    pattern: self.binding_pattern(name, ty, span),
                     ty,
                     is_comptime: false,
-                });
+                }
+            })
+            .collect()
+    }
+
+    /// Whether `decl` is a generated comparison whose method takes no const
+    /// parameter, so the runtime can call it with the two values alone.
+    fn compares_two_values_alone(&self, decl: &gossamer_ast::FnDecl) -> bool {
+        struct Passes<'a>(&'a gossamer_types::TypeTable, bool);
+        impl gossamer_ast::visitor::Visitor for Passes<'_> {
+            fn visit_expr(&mut self, expr: &AstExpr) {
+                self.1 |= self.0.const_generic_args(expr.id).is_some();
+                gossamer_ast::visitor::walk_expr(self, expr);
             }
         }
-        params
+        let name = decl.name.name.as_str();
+        let compares = [
+            gossamer_ast::USER_COMPARATOR_PREFIX,
+            gossamer_ast::STRUCTURAL_COMPARATOR_PREFIX,
+            gossamer_ast::USER_EQUALITY_PREFIX,
+        ];
+        if !compares.iter().any(|prefix| name.starts_with(prefix)) {
+            return false;
+        }
+        let mut passes = Passes(self.table, false);
+        if let Some(body) = decl.body.as_deref() {
+            gossamer_ast::visitor::Visitor::visit_expr(&mut passes, body);
+        }
+        !passes.1
+    }
+
+    fn binding_pattern(&mut self, name: Ident, ty: gossamer_types::Ty, span: Span) -> HirPat {
+        HirPat {
+            id: self.fresh(),
+            span,
+            ty,
+            kind: HirPatKind::Binding {
+                name,
+                mutable: false,
+            },
+        }
+    }
+
+    /// The bindings that read, as a method starts, each const parameter of its
+    /// `impl` block that is the length of an array `self` holds.
+    fn const_params_read_from_self(
+        &mut self,
+        self_ty: Option<gossamer_types::Ty>,
+        decl: &gossamer_ast::FnDecl,
+        span: Span,
+    ) -> Vec<HirStmt> {
+        let (Some(self_ty), Some(body)) = (self_ty, decl.body.as_deref()) else {
+            return Vec::new();
+        };
+        let params = self.table.method_const_params(body.id).to_vec();
+        let mut out = Vec::new();
+        for param in params {
+            let Some(array) = param.length_of else {
+                continue;
+            };
+            let node = |lowerer: &mut Self, ty, kind| HirExpr {
+                id: lowerer.fresh(),
+                span,
+                ty,
+                kind,
+            };
+            let receiver = HirExprKind::Path {
+                segments: vec![Ident::new("self")],
+                def: None,
+            };
+            let receiver = node(self, self_ty, receiver);
+            let field = HirExprKind::Field {
+                receiver: Box::new(receiver),
+                name: Ident::new(&array.field),
+            };
+            let mut value = node(self, array.ty, field);
+            let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+            for _ in 0..array.depth {
+                let gossamer_types::TyKind::Array { elem, .. } = self.tcx.kind_of(value.ty) else {
+                    break;
+                };
+                let elem = *elem;
+                let zero = HirExprKind::Literal(HirLiteral::Int("0".to_string()));
+                let zero = node(self, i64_ty, zero);
+                let row = HirExprKind::Index {
+                    base: Box::new(value),
+                    index: Box::new(zero),
+                };
+                value = node(self, elem, row);
+            }
+            let length = HirExprKind::MethodCall {
+                receiver: Box::new(value),
+                name: Ident::new("len"),
+                args: Vec::new(),
+                owner: None,
+                bound_trait: None,
+            };
+            let length = node(self, i64_ty, length);
+            let length = HirExprKind::Cast {
+                value: Box::new(length),
+                ty: param.ty,
+            };
+            let length = node(self, param.ty, length);
+            let pattern = self.binding_pattern(Ident::new(&param.name), param.ty, span);
+            out.push(HirStmt {
+                id: self.fresh(),
+                span,
+                kind: HirStmtKind::Let {
+                    pattern,
+                    ty: param.ty,
+                    init: Some(length),
+                },
+            });
+        }
+        out
     }
 
     /// Demotes a value-producing tail to a statement when the signature
@@ -586,5 +713,38 @@ impl Lowerer<'_> {
             name: decl.name.clone(),
             methods,
         }
+    }
+}
+
+/// The names a function's and its `impl` block's generic parameters bring
+/// into scope.
+fn generic_param_names<C: FromIterator<String>>(
+    impl_generics: Option<&gossamer_ast::Generics>,
+    own: &gossamer_ast::Generics,
+) -> C {
+    impl_generics
+        .into_iter()
+        .chain([own])
+        .flat_map(|generics| &generics.params)
+        .filter_map(|param| match param {
+            gossamer_ast::GenericParam::Type { name, .. }
+            | gossamer_ast::GenericParam::Const { name, .. } => Some(name.name.clone()),
+            gossamer_ast::GenericParam::Lifetime { .. } => None,
+        })
+        .collect()
+}
+
+/// The request an `#[inline]` attribute among `attrs` makes.
+fn inline_request(attrs: &gossamer_ast::Attrs) -> Option<InlineRequest> {
+    if attrs.lists_argument("inline", "never") {
+        Some(InlineRequest::Never)
+    } else if attrs.lists_argument("inline", "always") {
+        Some(InlineRequest::Always)
+    } else {
+        attrs
+            .outer
+            .iter()
+            .any(|attr| attr.is_named("inline"))
+            .then_some(InlineRequest::Hint)
     }
 }

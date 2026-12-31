@@ -27,19 +27,20 @@ fn builtin_json_parse(args: &[Value]) -> RuntimeResult<Value> {
     }
 }
 
-/// A parsed document as the VM carries it: a scalar as the plain value, the
-/// way a scalar read out of a document travels, and anything else as a JSON
-/// handle.
+/// A parsed document as the VM carries it: a bool or a string as the plain
+/// value, the way one read out of a document travels, and anything else as a
+/// JSON handle. A number stays a handle so that a whole one and a fractional
+/// one keep their kinds when a `Vec<json::Value>` holds both.
 fn json_root_to_lazy_value(value: json_std::Value) -> Value {
     match value {
         json_std::Value::Bool(b) => Value::Bool(b),
-        json_std::Value::Int(n) => Value::Int(n),
-        json_std::Value::Uint(n) => Value::Uint(n),
-        json_std::Value::Number(n) => Value::Float(n),
         json_std::Value::String(text) => Value::String(SmolStr::from(text)),
-        json_std::Value::Null | json_std::Value::Array(_) | json_std::Value::Object(_) => {
-            Value::Json(Arc::new(JsonInner::new(value)))
-        }
+        json_std::Value::Null
+        | json_std::Value::Int(_)
+        | json_std::Value::Uint(_)
+        | json_std::Value::Number(_)
+        | json_std::Value::Array(_)
+        | json_std::Value::Object(_) => Value::Json(Arc::new(JsonInner::new(value))),
     }
 }
 
@@ -298,9 +299,9 @@ fn builtin_json_as_array(args: &[Value]) -> RuntimeResult<Value> {
 }
 
 
-/// A node a read of `parent` answered, as the VM carries it: a scalar as the
-/// plain value, and `null`, an array, or an object as a handle on the same
-/// document.
+/// A node read from `parent`, as the VM carries it: a bool or a string as the
+/// plain value, and a number, `null`, an array, or an object as a handle on the
+/// same document.
 fn json_child_to_lazy_value(parent: &JsonInner, child: json_std::ValueRef<'_>) -> Value {
     if let Some(b) = child.as_bool() {
         return Value::Bool(b);
@@ -308,12 +309,7 @@ fn json_child_to_lazy_value(parent: &JsonInner, child: json_std::ValueRef<'_>) -
     if let Some(text) = child.string() {
         return Value::String(SmolStr::from(&*text));
     }
-    match child.number() {
-        Some(json_std::Value::Int(n)) => Value::Int(n),
-        Some(json_std::Value::Uint(n)) => Value::Uint(n),
-        Some(json_std::Value::Number(n)) => Value::Float(n),
-        _ => Value::Json(Arc::new(parent.child(child))),
-    }
+    Value::Json(Arc::new(parent.child(child)))
 }
 
 #[allow(clippy::too_many_lines, reason = "one match whose length is the value set")]

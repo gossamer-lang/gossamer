@@ -91,7 +91,11 @@ pub(super) fn rc_call_stmt(
 /// `gos_rt_rc_alloc_copy` (map gets, borrows, the Cranelift tier's
 /// construction-allocated aggregates) are never touched: a missed entry
 /// can only leak, never corrupt.
-pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
+pub(crate) fn insert_aggr_copy_drops(
+    body: &mut Body,
+    tcx: &gossamer_types::TyCtxt,
+    callees: &crate::opt::CalleeParams,
+) {
     use gossamer_types::TyKind;
     let n_locals = body.locals.len();
     if n_locals == 0 {
@@ -342,7 +346,7 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
         }
         d
     };
-    for (i, written) in super::views_written_before_read(body, &lent_answer)
+    for (i, written) in super::views_written_before_read(body, tcx, callees, &lent_answer)
         .into_iter()
         .enumerate()
     {
@@ -1002,13 +1006,16 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
             && let Some((_, sym)) = guarded_locals.iter().find(|(l, _)| *l == destination.local)
             && let Some(head) = gaps.get_mut(target.0 as usize).and_then(|g| g.first_mut())
         {
-            head.push(call_stmt(
-                "gos_rt_aggr_retain_children",
-                walk_args(destination.local, sym),
-                span,
-                &mut next_unit,
-                &mut extra_locals,
-            ));
+            head.insert(
+                0,
+                call_stmt(
+                    "gos_rt_aggr_retain_children",
+                    walk_args(destination.local, sym),
+                    span,
+                    &mut next_unit,
+                    &mut extra_locals,
+                ),
+            );
         }
         // `unwrap` copies out the words of a payload its carrier keeps, and the
         // carrier gives those words' children back when it is released, so a
@@ -1036,17 +1043,22 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
             && let Some(sym) = retain_meta_of(destination.local)
             && let Some(head) = gaps.get_mut(target.0 as usize).and_then(|g| g.first_mut())
         {
-            head.push(call_stmt(
-                "gos_rt_aggr_retain_children",
-                walk_args(destination.local, &sym),
-                span,
-                &mut next_unit,
-                &mut extra_locals,
-            ));
+            head.insert(
+                0,
+                call_stmt(
+                    "gos_rt_aggr_retain_children",
+                    walk_args(destination.local, &sym),
+                    span,
+                    &mut next_unit,
+                    &mut extra_locals,
+                ),
+            );
         }
         // A carrier read out of a box, or out of a container's own element,
-        // is a view of words the box or the container keeps, so the
-        // destination takes its own share once the call has answered.
+        // points at words the box or the container still owns, so the destination
+        // adds a reference right after the call. A map read with a fallback does
+        // the same: the value belongs to the map or to the frame. The retain
+        // comes first in the block, since a release there may free those words.
         if let Terminator::Call {
             callee: Operand::Const(ConstValue::Str(name)),
             destination,
@@ -1056,17 +1068,21 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
             && destination.projection.is_empty()
             && option_holder(destination.local)
             && (reads_boxed_carrier(name)
+                || name.starts_with("gos_rt_map_get_or")
                 || (answers_borrowed_element(name)
                     && !answers_counted_blob(name, destination.local, body, tcx)))
             && let Some(head) = gaps.get_mut(target.0 as usize).and_then(|g| g.first_mut())
         {
-            head.push(call_stmt(
-                "gos_rt_option_slot_retain",
-                vec![Operand::Copy(Place::local(destination.local))],
-                span,
-                &mut next_unit,
-                &mut extra_locals,
-            ));
+            head.insert(
+                0,
+                call_stmt(
+                    "gos_rt_option_slot_retain",
+                    vec![Operand::Copy(Place::local(destination.local))],
+                    span,
+                    &mut next_unit,
+                    &mut extra_locals,
+                ),
+            );
         }
         // A combinator that answers its receiver's `Ok` / `Some` payload as it
         // is leaves that one blob named by two holders, each of which gives a
@@ -1098,13 +1114,16 @@ pub(crate) fn insert_aggr_copy_drops(body: &mut Body, tcx: &gossamer_types::TyCt
         {
             if after {
                 if let Some(head) = gaps.get_mut(target.0 as usize).and_then(|g| g.first_mut()) {
-                    head.push(call_stmt(
-                        "gos_rt_option_slot_retain_ok",
-                        vec![Operand::Copy(Place::local(destination.local))],
-                        span,
-                        &mut next_unit,
-                        &mut extra_locals,
-                    ));
+                    head.insert(
+                        0,
+                        call_stmt(
+                            "gos_rt_option_slot_retain_ok",
+                            vec![Operand::Copy(Place::local(destination.local))],
+                            span,
+                            &mut next_unit,
+                            &mut extra_locals,
+                        ),
+                    );
                 }
             } else if let Some(Operand::Copy(carrier)) =
                 receivers.first().and_then(|&at| args.get(at))

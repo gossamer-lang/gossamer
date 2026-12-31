@@ -7090,3 +7090,40 @@ fn a_bare_type_name_is_not_a_value() {
         valid.diagnostics
     );
 }
+
+/// The codes of the diagnostics `source` gets.
+fn codes(source: &str) -> Vec<&'static str> {
+    run(source)
+        .diagnostics
+        .iter()
+        .map(|diag| diag.error.code())
+        .collect()
+}
+
+#[test]
+fn a_comparison_reads_a_const_parameter_only_as_an_array_length() {
+    let ordered = |fields: &str, body: &str| {
+        codes(&format!(
+            "struct Grid<const N: i64> {{ {fields} }}\nimpl<const N: i64> PartialEq for Grid<N> {{\n    fn eq(&self, other: Grid<N>) -> bool {{ {body} }}\n}}\nfn main() {{}}\n"
+        ))
+    };
+    assert_eq!(ordered("v: i64", "self.v % N == other.v % N"), ["GT0162"]);
+    assert_eq!(ordered("v: i64", "self.v == other.v"), [""; 0]);
+    assert_eq!(
+        ordered("v: [i64; N]", "self.v[N - 1] == other.v[N - 1]"),
+        [""; 0]
+    );
+}
+
+#[test]
+fn a_generic_type_with_only_display_renders_through_braces() {
+    let source = "struct Pair<A> { a: A }\nimpl<A> Display for Pair<A> {\n    fn fmt(&self) -> String { f\"<{self.a}>\" }\n}\nfn main() {\n    println(f\"{Pair { a: 1 }} {#[Pair { a: 2 }]}\")\n}\n";
+    assert_eq!(codes(source), [""; 0]);
+}
+
+#[test]
+fn a_heap_takes_a_generic_type_that_derives_its_order() {
+    let source = "#[derive(PartialEq, Eq, PartialOrd, Ord)]\nstruct Tagged<X> { x: X, n: i64 }\nfn main() {\n    let mut heap: MinHeap<Tagged<i64>> = MinHeap::new()\n    heap.push(Tagged { x: 1, n: 2 })\n}\n";
+    let checks = augmented_unit_checks(source);
+    assert!(checks.fatal.is_empty(), "{:?}", checks.fatal);
+}

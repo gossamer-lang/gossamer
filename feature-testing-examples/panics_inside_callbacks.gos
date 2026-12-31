@@ -1,0 +1,130 @@
+// A panic inside a hand-written `cmp` or `eq`, or inside a closure passed to a
+// list method, ends only the goroutine that ran it: `join()` returns it as an
+// `Err`, on every tier.
+
+struct P { n: i64, name: String }
+impl Ord for P { fn cmp(&self, o: P) -> i64 { if self.n == 3 || o.n == 3 { panic("cmp three") }
+    self.n - o.n } }
+struct Q { n: i64, name: String }
+impl PartialEq for Q { fn eq(&self, o: Q) -> bool { if self.n == 3 || o.n == 3 { panic("eq three") }
+    self.n == o.n } }
+fn mk(i: i64) -> P { P { n: i, name: f"name {i}" } }
+fn mq(i: i64) -> Q { Q { n: i, name: f"name {i}" } }
+fn checked(p: P) -> i64 {
+    if p.n == 3 { panic("three") }
+    p.n
+}
+fn number(n: i64) -> i64 {
+    if n == 3 { panic("three") }
+    n
+}
+fn list() -> Vec<P> { #[mk(5), mk(3), mk(1)] }
+fn nums() -> Vec<i64> { #[5, 3, 1] }
+fn main() {
+    let r = spawn(|| { let mut v = #[mk(5), mk(3), mk(1)]; v.sort(); v.len() }).join()
+    println(f"sort {r:?}")
+    let r = spawn(|| { let v = #[mk(5), mk(3), mk(1)]; v.max().unwrap().n }).join()
+    println(f"max {r:?}")
+    let r = spawn(|| { let mut s: BTreeSet<P> = BTreeSet::new(); s.insert(mk(5)); s.insert(mk(3)); s.len() }).join()
+    println(f"btreeset insert {r:?}")
+    let r = spawn(|| { let mut s: BTreeMap<P, String> = {}; s[mk(5)] = f"a{1}"; s[mk(3)] = f"b{2}"; s.len() }).join()
+    println(f"btreemap insert {r:?}")
+    let r = spawn(|| { let mut s: BTreeMap<P, String> = {}; s[mk(5)] = f"a{1}"; s.get(mk(3)).is_some() }).join()
+    println(f"btreemap get {r:?}")
+    let r = spawn(|| { let mut s: BTreeMap<P, String> = {}; s[mk(5)] = f"a{1}"; s.remove(mk(3)).is_some() }).join()
+    println(f"btreemap remove {r:?}")
+    let r = spawn(|| { let v = #[mq(5), mq(3), mq(1)]; v.dedup().len() }).join()
+    println(f"dedup {r:?}")
+    let r = spawn(|| { let v = #[mq(5), mq(3), mq(1)]; v.contains(mq(1)) }).join()
+    println(f"contains {r:?}")
+    let r = spawn(|| { let v = #[mq(5), mq(3), mq(1)]; v.index_of(mq(1)).is_some() }).join()
+    println(f"index_of {r:?}")
+    let r = spawn(|| { let v = #[mq(5), mq(3)]; let w = #[mq(5), mq(3)]; v == w }).join()
+    println(f"vec eq {r:?}")
+    let r = spawn(|| { let v = (1, mq(3)); let w = (1, mq(3)); v == w }).join()
+    println(f"tuple eq {r:?}")
+    let r = spawn(|| { let v = Some(mq(3)); let w = Some(mq(3)); v == w }).join()
+    println(f"option eq {r:?}")
+    let r = spawn(|| { let v = #[mk(3)]; let w = #[mk(3)]; v < w }).join()
+    println(f"vec lt {r:?}")
+    let r = spawn(|| { let v = { 1: mq(3) }; let w = { 1: mq(3) }; v == w }).join()
+    println(f"map eq {r:?}")
+    let r = spawn(|| { let v = mk(5); v.max(mk(3)).n }).join()
+    println(f"max2 {r:?}")
+
+    let r = spawn(|| list().max_by(|a, b| checked(a) - checked(b)).unwrap().n).join()
+    println(f"max_by {r:?}")
+    let r = spawn(|| list().min_by(|a, b| checked(a) - checked(b)).unwrap().n).join()
+    println(f"min_by {r:?}")
+    let r = spawn(|| list().max_by_key(|a| checked(a)).unwrap().n).join()
+    println(f"max_by_key {r:?}")
+    let r = spawn(|| list().map(|a| checked(a)).len()).join()
+    println(f"map {r:?}")
+    let r = spawn(|| list().map(|a| f"{checked(a)}").len()).join()
+    println(f"map str {r:?}")
+    let r = spawn(|| list().filter(|a| checked(a) > 0).len()).join()
+    println(f"filter {r:?}")
+    let r = spawn(|| list().fold(0, |t, a| t + checked(a))).join()
+    println(f"fold {r:?}")
+    let r = spawn(|| list().any(|a| checked(a) == 1)).join()
+    println(f"any {r:?}")
+    let r = spawn(|| list().find(|a| checked(a) == 1).is_some()).join()
+    println(f"find {r:?}")
+    let r = spawn(|| list().position(|a| checked(a) == 1).is_some()).join()
+    println(f"position {r:?}")
+    let r = spawn(|| { let mut v = list(); v.sort_by_key(|a| checked(a)); v.len() }).join()
+    println(f"sort_by_key {r:?}")
+    let r = spawn(|| { let mut v = list(); v.sort_by(|a, b| checked(a) - checked(b)); v.len() }).join()
+    println(f"sort_by {r:?}")
+    let r = spawn(|| { let mut t = 0; list().for_each(|a| t += checked(a)); t }).join()
+    println(f"for_each {r:?}")
+    let r = spawn(|| list().iter().map(|a| checked(a)).sum()).join()
+    println(f"lazy {r:?}")
+    let r = spawn(|| list().flat_map(|a| #[checked(a)]).len()).join()
+    println(f"flat_map {r:?}")
+    let r = spawn(|| list().filter_map(|a| Some(checked(a))).len()).join()
+    println(f"filter_map {r:?}")
+    let r = spawn(|| #[5, 3, 1].max_by(|a, b| checked(mk(a)) - checked(mk(b))).unwrap()).join()
+    println(f"max_by int {r:?}")
+
+    let r = spawn(|| list().iter().map(|a| f"{checked(a)}").collect().len()).join()
+    println(f"collect str {r:?}")
+    let r = spawn(|| list().iter().filter(|a| checked(a) > 0).collect().len()).join()
+    println(f"collect filter {r:?}")
+    let r = spawn(|| nums().map(|a| f"{number(a)}").len()).join()
+    println(f"map int {r:?}")
+    let r = spawn(|| nums().map(|a| mk(number(a))).len()).join()
+    println(f"map to struct {r:?}")
+    let r = spawn(|| nums().map(|a| #[f"{number(a)}"]).len()).join()
+    println(f"map to list {r:?}")
+    let r = spawn(|| nums().map(|a| Some(f"{number(a)}")).len()).join()
+    println(f"map to option {r:?}")
+    let r = spawn(|| nums().filter_map(|a| Some(f"{number(a)}")).len()).join()
+    println(f"filter_map str {r:?}")
+    let r = spawn(|| nums().filter_map(|a| Some(mk(number(a)))).len()).join()
+    println(f"filter_map struct {r:?}")
+    let r = spawn(|| nums().flat_map(|a| #[mk(number(a)), mk(9)]).len()).join()
+    println(f"flat_map struct {r:?}")
+    let r = spawn(|| list().take_while(|a| checked(a) > 0).len()).join()
+    println(f"take_while {r:?}")
+    let r = spawn(|| list().skip_while(|a| checked(a) > 6).len()).join()
+    println(f"skip_while {r:?}")
+    let r = spawn(|| { let a, b = list().partition(|a| checked(a) > 6); a.len() + b.len() }).join()
+    println(f"partition {r:?}")
+    let r = spawn(|| list().chunk_by(|a| checked(a)).len()).join()
+    println(f"group_by {r:?}")
+    let r = spawn(|| list().scan(0, |t, a| t + checked(a)).len()).join()
+    println(f"scan {r:?}")
+    let r = spawn(|| nums().fold("", |t, a| f"{t}{number(a)}").len()).join()
+    println(f"fold str {r:?}")
+    let r = spawn(|| nums().par_map(|a| f"{number(a)}").len()).join()
+    println(f"par_map {r:?}")
+    let r = spawn(|| nums().par_filter(|a| number(a) > 0).len()).join()
+    println(f"par_filter {r:?}")
+    let r = spawn(|| { let mut v = list(); v.retain(|a| checked(a) > 0); v.len() }).join()
+    println(f"retain {r:?}")
+    let r = spawn(|| nums().map(|a| if number(a) > 0 { Ok(f"{a}") } else { Err("no") }).len()).join()
+    println(f"map to result {r:?}")
+    let r = spawn(|| nums().iter().map(|a| if number(a) > 0 { Ok(f"{a}") } else { Err("no") }).collect::<Result<Vec<String>, String>>().is_ok()).join()
+    println(f"collect result {r:?}")
+}

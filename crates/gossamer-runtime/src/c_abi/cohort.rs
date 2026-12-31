@@ -155,6 +155,13 @@ static COHORTS: LazyLock<Mutex<HashMap<i64, Arc<Cohort>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 
+/// The cohort `main` runs inside, or 0 before it opens.
+static ROOT_ID: AtomicI64 = AtomicI64::new(0);
+
+fn is_root(id: i64) -> bool {
+    ROOT_ID.load(Ordering::Acquire) == id
+}
+
 thread_local! {
     /// The current cohort of the goroutine running on this thread, or of the
     /// thread itself when none runs on it. A parked goroutine's is kept with
@@ -440,11 +447,15 @@ pub fn leave_child(id: i64, index: i64, failure: Option<String>) {
             if node.on_error == ON_ERROR_LOG {
                 eprintln!("gossamer: cohort child failed: {message}");
             }
-            state.failures.push(ChildFailure {
-                index,
-                message,
-                observed,
-            });
+            // The root lasts as long as the program and reports only failures
+            // nobody read, so it stores no others.
+            if !(observed && is_root(id)) {
+                state.failures.push(ChildFailure {
+                    index,
+                    message,
+                    observed,
+                });
+            }
             // Fail-fast winds the siblings down as soon as one child
             // fails; race does the same as soon as one succeeds.
             cancel_now = node.policy == POLICY_FAIL_FAST;
@@ -790,15 +801,15 @@ pub fn mark_handle_observed(handle: usize) {
     };
     if let Some(node) = cohort_at(cohort) {
         let mut state = node.state.lock();
-        let mut found = false;
-        for failure in &mut state.failures {
-            if failure.index == index {
-                failure.observed = true;
-                found = true;
-            }
-        }
-        if !found {
+        if state.live.iter().any(|live| live.index == index) {
+            // Only a child still running can report a failure later.
             OBSERVED_AHEAD.lock().insert((cohort, index));
+        } else if is_root(cohort) {
+            state.failures.retain(|failure| failure.index != index);
+        } else {
+            for failure in &mut state.failures {
+                failure.observed |= failure.index == index;
+            }
         }
     }
 }
@@ -822,13 +833,14 @@ pub fn open_root() {
     // The root is collect-all and propagating: it exists to bound lifetimes
     // and surface failures, not to impose a policy the program never asked
     // for. Its drain bound is `ROOT_DRAIN_DEADLINE`, applied at close.
-    push(
+    let id = push(
         POLICY_COLLECT_ALL,
         ISOLATION_SHARED,
         ON_ERROR_PROPAGATE,
         0,
         0,
     );
+    ROOT_ID.store(id, Ordering::Release);
 }
 
 /// Closes the root cohort: waits for every child `main` left running, then

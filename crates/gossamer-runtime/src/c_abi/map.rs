@@ -389,7 +389,7 @@ pub struct GosMap {
     user_cmp: std::sync::atomic::AtomicUsize,
     /// Whether that comparator takes its keys by address (an aggregate) or by
     /// value (a one-word key).
-    user_cmp_by_address: std::sync::atomic::AtomicBool,
+    user_cmp_form: std::sync::atomic::AtomicU8,
     /// Whether the keys hold a value of a type with `impl Drop`. Such a key
     /// cannot be rebuilt from its content, so the map stores the key's own
     /// slots, keeps a reference to each counted word, and orders the slots by
@@ -432,7 +432,7 @@ impl GosMap {
     fn user_cmp(&self) -> Option<UserCmp> {
         UserCmp::new(
             self.user_cmp.load(Ordering::Acquire),
-            self.user_cmp_by_address.load(Ordering::Acquire),
+            i64::from(self.user_cmp_form.load(Ordering::Acquire)),
         )
     }
 
@@ -470,7 +470,7 @@ impl GosMap {
         if let Some(cmp) = self.user_cmp() {
             return Some(TableOrder::User(cmp));
         }
-        if desc_holds_drop_values(desc) {
+        if desc_holds_nodes(desc) {
             return Some(TableOrder::Held(desc.into()));
         }
         (self.ordered.load(Ordering::Acquire) != MAP_HASHED).then(|| TableOrder::Skey(desc.into()))
@@ -489,6 +489,9 @@ const MAP_VALUE_WEAK: u8 = 7;
 /// share, which the map keeps, lends on a read, and releases when the entry
 /// goes.
 const MAP_VALUE_STR: u8 = 8;
+/// `json::Value` values: an insert gives the map a handle, which the map frees
+/// when the entry goes.
+const MAP_VALUE_JSON: u8 = 9;
 
 /// Whether a value stored under `owner` is a store with no reference count
 /// (a `Map`, a `Set`, or a deque), so each holder of it needs a copy of its
@@ -497,10 +500,11 @@ fn owner_copies_on_share(owner: u8) -> bool {
     matches!(owner, MAP_VALUE_MAP | MAP_VALUE_SET | MAP_VALUE_DEQUE)
 }
 
-/// Whether an insert hands the map the share it keeps, so the insert takes
-/// none of its own: a `String` value arrives as a consuming argument.
+/// Whether an insert's argument already carries the map's reference, so the
+/// insert adds none: a `String` or a `json::Value` arrives as a consuming
+/// argument.
 fn owner_takes_moved_values(owner: u8) -> bool {
-    owner == MAP_VALUE_STR
+    matches!(owner, MAP_VALUE_STR | MAP_VALUE_JSON)
 }
 
 /// A map key of raw bytes.
@@ -954,7 +958,7 @@ pub extern "C" fn gos_rt_map_new(_key_bytes: u32, _val_bytes: u32) -> *mut GosMa
             float_keys: std::sync::atomic::AtomicBool::new(false),
             ordered: AtomicU8::new(MAP_HASHED),
             user_cmp: std::sync::atomic::AtomicUsize::new(0),
-            user_cmp_by_address: std::sync::atomic::AtomicBool::new(false),
+            user_cmp_form: std::sync::atomic::AtomicU8::new(0),
             held_keys: std::sync::atomic::AtomicBool::new(false),
             extra_holders: AtomicU32::new(0),
         })
@@ -997,7 +1001,7 @@ pub extern "C-unwind" fn gos_rt_map_new_with_capacity(
             float_keys: std::sync::atomic::AtomicBool::new(false),
             ordered: AtomicU8::new(MAP_HASHED),
             user_cmp: std::sync::atomic::AtomicUsize::new(0),
-            user_cmp_by_address: std::sync::atomic::AtomicBool::new(false),
+            user_cmp_form: std::sync::atomic::AtomicU8::new(0),
             held_keys: std::sync::atomic::AtomicBool::new(false),
             extra_holders: AtomicU32::new(0),
         })
@@ -1036,7 +1040,7 @@ pub extern "C-unwind" fn gos_rt_map_new_with_capacity_typed(
             float_keys: std::sync::atomic::AtomicBool::new(false),
             ordered: AtomicU8::new(MAP_HASHED),
             user_cmp: std::sync::atomic::AtomicUsize::new(0),
-            user_cmp_by_address: std::sync::atomic::AtomicBool::new(false),
+            user_cmp_form: std::sync::atomic::AtomicU8::new(0),
             held_keys: std::sync::atomic::AtomicBool::new(false),
             extra_holders: AtomicU32::new(0),
         })
@@ -1353,7 +1357,7 @@ pub(crate) unsafe fn build_skey_for_set(key: *const u8, desc: *const c_char) -> 
     let mut out = Vec::with_capacity(desc.len() * 8);
     // SAFETY: `key` is non-null (checked above) and holds the slots `desc` describes (this
     // `unsafe fn`'s caller).
-    unsafe { encode_skey(key, desc, &mut out) }?;
+    unsafe { encode_skey(key, desc, &mut Vec::new(), &mut out) }?;
     Some(out)
 }
 
@@ -1364,7 +1368,12 @@ pub(crate) unsafe fn build_skey_for_set(key: *const u8, desc: *const c_char) -> 
 ///
 /// # Safety
 /// `key` addresses live slots laid out as `desc` describes.
-unsafe fn encode_skey(key: *const u8, desc: &[u8], out: &mut Vec<u8>) -> Option<()> {
+unsafe fn encode_skey<'d>(
+    key: *const u8,
+    desc: &'d [u8],
+    enclosing: &mut Vec<&'d [u8]>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
     let mut boxed = crate::c_abi::slot_key::desc_boxed(desc).into_iter();
     let mut off = 0usize;
     for &c in crate::c_abi::slot_key::desc_slots(desc) {
@@ -1385,10 +1394,47 @@ unsafe fn encode_skey(key: *const u8, desc: &[u8], out: &mut Vec<u8>) -> Option<
                 } else {
                     out.extend_from_slice(&1u64.to_le_bytes());
                     // SAFETY: a non-null `B` slot names a live payload laid out as `inner`.
-                    unsafe { encode_skey(payload, inner, out) }?;
+                    unsafe { encode_skey_nested(payload, inner, enclosing, out) }?;
                 }
             }
-            b's' | b'u' | b'w' | b'i' | b'n' => {
+            // A `T` slot is an enum's node, keyed by its discriminant and that
+            // variant's payload. A digit is a node of an enclosing enum, that
+            // many levels out.
+            b'T' | b'0'..=b'9' => {
+                let (variants, depth) = if c == b'T' {
+                    (boxed.next()?, enclosing.len())
+                } else {
+                    let depth = enclosing.len().checked_sub(usize::from(c - b'0') + 1)?;
+                    (*enclosing.get(depth)?, depth)
+                };
+                // SAFETY: `slot` addresses one 8-byte slot of the key.
+                let raw = unsafe { crate::c_abi::vec::slot_read_word(slot) }.expose_provenance();
+                // SAFETY: the slot holds a live enum node or a payload-less variant's tag.
+                let (disc, payload) = unsafe { enum_node_parts(raw) };
+                out.extend_from_slice(&u64::from(disc).to_le_bytes());
+                let layouts = crate::c_abi::slot_key::desc_boxed(variants);
+                let layout = *layouts.get(usize::from(disc))?;
+                let mut around = enclosing[..depth].to_vec();
+                around.push(variants);
+                if !layout.is_empty() {
+                    // SAFETY: a variant with fields has a payload, laid out as `layout`.
+                    unsafe { encode_skey_nested(payload, layout, &mut around, out) }?;
+                }
+            }
+            // An `X` slot is a `Result`'s discriminant, and the `x` slot after
+            // it the payload, laid out as that variant's descriptor says.
+            b'X' => {
+                let variants = boxed.next()?;
+                // SAFETY: `slot` addresses one 8-byte slot of the key.
+                let disc = unsafe { crate::c_abi::vec::slot_read_word(slot) }.expose_provenance();
+                out.extend_from_slice(&(disc as u64).to_le_bytes());
+                let layouts = crate::c_abi::slot_key::desc_boxed(variants);
+                let layout = *layouts.get(disc)?;
+                // SAFETY: the payload slot follows the discriminant's, laid out as `layout`.
+                unsafe { encode_skey_nested(slot.add(8), layout, enclosing, out) }?;
+            }
+            b'x' => {}
+            b's' | b'u' | b'f' | b'w' | b'i' | b'n' => {
                 // SAFETY: `slot` addresses one 8-byte slot of the key.
                 out.extend_from_slice(unsafe { std::slice::from_raw_parts(slot, 8) });
             }
@@ -1433,14 +1479,21 @@ unsafe fn encode_skey(key: *const u8, desc: &[u8], out: &mut Vec<u8>) -> Option<
                     let v = unsafe { &*vec };
                     let len = v.len.max(0) as usize;
                     let stride = v.elem_bytes as usize;
-                    if crate::c_abi::slot_key::desc_slots(inner).len() * 8 != stride {
+                    if crate::c_abi::slot_key::desc_elem_stride(inner) != stride {
                         return None;
                     }
                     out.extend_from_slice(&(len as u64).to_le_bytes());
                     for i in 0..len {
                         // SAFETY: `i` is below the vec's length, so the element lies
                         // inside its buffer, laid out as `inner` describes.
-                        unsafe { encode_skey(v.ptr.as_ptr().add(i * stride), inner, out) }?;
+                        unsafe {
+                            encode_skey_nested(
+                                v.ptr.as_ptr().add(i * stride),
+                                inner,
+                                enclosing,
+                                out,
+                            )
+                        }?;
                     }
                 }
             }
@@ -1448,7 +1501,7 @@ unsafe fn encode_skey(key: *const u8, desc: &[u8], out: &mut Vec<u8>) -> Option<
             // its elements occupy, so two equal sequences at distinct
             // allocations key one slot exactly as the interpreter's
             // by-value keying does.
-            b'V' => {
+            b'V' | b'U' | b'F' => {
                 // SAFETY: `slot` addresses one 8-byte slot of the key.
                 let raw = unsafe { crate::c_abi::vec::slot_read_word(slot) }.expose_provenance();
                 let vec: *const crate::c_abi::GosVec = std::ptr::with_exposed_provenance(raw);
@@ -1501,6 +1554,37 @@ unsafe fn encode_skey(key: *const u8, desc: &[u8], out: &mut Vec<u8>) -> Option<
     Some(())
 }
 
+/// [`encode_skey`] for a value inside the one being encoded, on a stack with
+/// room for it: a key nests as deep as the program built it.
+///
+/// # Safety
+/// As [`encode_skey`].
+unsafe fn encode_skey_nested<'d>(
+    key: *const u8,
+    desc: &'d [u8],
+    enclosing: &mut Vec<&'d [u8]>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    // SAFETY: this `unsafe fn`'s contract, handed on unchanged.
+    gossamer_coro::with_room(|| unsafe { encode_skey(key, desc, enclosing, out) })
+}
+
+/// The discriminant of an enum's word and the address of its payload, which is
+/// null for a variant stored as a tag alone.
+///
+/// # Safety
+/// `raw` is the address of a live enum node with its tag bits, or a tag alone.
+unsafe fn enum_node_parts(raw: usize) -> (u8, *const u8) {
+    let node: *mut u8 = std::ptr::with_exposed_provenance_mut(raw);
+    let base = crate::c_abi::rc::untag_rc(node);
+    let tag = raw & 7;
+    if base.is_null() || tag != 0 {
+        return ((tag >> 1) as u8, base.cast_const());
+    }
+    // SAFETY: an untagged node carries its discriminant in the header byte three below the payload.
+    (unsafe { *base.sub(3) }, base.cast_const())
+}
+
 /// The bytes `m` keys an aggregate by: the slots the key type's own `cmp`
 /// reads for a map ordered by one, and the content encoding that hashes and
 /// compares by value otherwise.
@@ -1509,7 +1593,7 @@ unsafe fn skey_bytes(m: *const GosMap, key: *const u8, desc: *const c_char) -> O
         // SAFETY: `desc` is non-null (checked above) and a live descriptor string (this
         // `unsafe fn`'s caller).
         let desc = unsafe { crate::c_abi::gos_str_arg_bytes(desc) };
-        if desc_holds_drop_values(desc) {
+        if desc_holds_nodes(desc) {
             // SAFETY: `m` is non-null (checked above) and a live `Map` (this `unsafe fn`'s
             // caller).
             unsafe { &*m }.held_keys.store(true, Ordering::Release);
@@ -1544,10 +1628,11 @@ unsafe fn ekey_bytes(m: *const GosMap, node: *mut u8, desc: *const i64) -> Optio
     unsafe { enum_canonical_bytes(node, desc) }
 }
 
-/// Whether keys under `desc` hold a value of a type with `impl Drop` (an `R`
-/// slot), which a map keeps as the key's own slots.
-pub(crate) fn desc_holds_drop_values(desc: &[u8]) -> bool {
-    crate::c_abi::slot_key::desc_slots(desc).contains(&b'R')
+/// Whether keys under `desc` hold, at any depth, the node of a value with
+/// `impl Drop` or of an enum (an `R` or a `T` slot), which a map keeps as the
+/// key's slots.
+pub(crate) fn desc_holds_nodes(desc: &[u8]) -> bool {
+    desc.iter().any(|slot| matches!(slot, b'R' | b'T'))
 }
 
 /// Orders two keys stored as their own slots by their content under `desc`,
@@ -1557,7 +1642,7 @@ pub(crate) fn held_key_cmp(a: &[u8], b: &[u8], desc: &[u8]) -> std::cmp::Orderin
         let mut out = Vec::with_capacity(slots.len());
         // SAFETY: a held key's slots are live words laid out as `desc` describes, each `R`
         // slot a node holding its record.
-        let _ = unsafe { encode_skey(slots.as_ptr(), desc, &mut out) };
+        let _ = unsafe { encode_skey(slots.as_ptr(), desc, &mut Vec::new(), &mut out) };
         out
     };
     skey_order_cmp(&encode(a), &encode(b), desc)
@@ -1600,12 +1685,16 @@ pub(crate) unsafe fn consume_moved_skey(key: *const u8, desc: *const c_char) {
     // SAFETY: `desc` is non-null (checked above) and a live descriptor string (this `unsafe fn`'s
     // caller).
     let desc = unsafe { crate::c_abi::gos_str_arg_bytes(desc) };
-    for (index, &kind) in crate::c_abi::slot_key::desc_slots(desc).iter().enumerate() {
-        let raw =
-            // SAFETY: `index * 8` is inside the key's slots, one per descriptor character.
-            unsafe { crate::c_abi::vec::slot_read_word(key.add(index * 8)) }.expose_provenance();
+    // SAFETY: each index is below the descriptor's slot count, inside the key's slots.
+    let word_of = |index: usize| unsafe { crate::c_abi::vec::slot_read_word(key.add(index * 8)) };
+    for slot in crate::c_abi::slot_key::owned_slots(desc) {
+        if !slot.is_live(|index| word_of(index).expose_provenance() as i64) {
+            continue;
+        }
+        let raw = word_of(slot.word).expose_provenance();
+        let kind = slot.letter;
         match kind {
-            b'R' => {
+            b'R' | b'T' | b'0'..=b'9' => {
                 let node: *mut u8 = std::ptr::with_exposed_provenance_mut(raw);
                 // SAFETY: an `R` slot holds null or a counted node, and the moved
                 // key's share of it is this call's to give back.
@@ -1630,7 +1719,7 @@ pub(crate) unsafe fn consume_moved_skey(key: *const u8, desc: *const c_char) {
                     unsafe { crate::c_abi::string::consume_moved_string_typed(text) };
                 }
             }
-            b'V' | b'E' => {
+            b'V' | b'U' | b'F' | b'E' => {
                 let vec: *mut crate::c_abi::GosVec = std::ptr::with_exposed_provenance_mut(raw);
                 // SAFETY: a `V` slot holds null or a moved `Vec` share this call consumes.
                 unsafe { gos_rt_vec_free(vec) };
@@ -3428,14 +3517,13 @@ unsafe fn map_word_entries(m: *const GosMap, unsigned_keys: bool) -> Vec<WordEnt
         | MapStorage::EkeyVal { .. } => return Vec::new(),
     };
     if !ordered {
-        let word_order = |key: i64| {
-            if unsigned_keys {
-                key as u64
-            } else {
-                (key as u64) ^ (1 << 63)
-            }
+        let order = if unsigned_keys {
+            KeyOrder::Unsigned
+        } else {
+            KeyOrder::Signed
         };
-        out.sort_unstable_by(|a, b| (&a.0, word_order(a.1)).cmp(&(&b.0, word_order(b.1))));
+        let order = order.for_map(map);
+        out.sort_unstable_by(|a, b| (&a.0, order.rank(a.1)).cmp(&(&b.0, order.rank(b.1))));
     }
     out
 }
@@ -3534,20 +3622,25 @@ unsafe fn map_aggregate_entries(m: *const GosMap) -> Vec<DescEntry> {
                     if !decode_skey_into(k.as_slice(), desc, &mut key_slots) {
                         return None;
                     }
-                    let slots_of = |want: u8| -> Vec<usize> {
-                        crate::c_abi::slot_key::desc_slots(desc)
+                    let owned = crate::c_abi::slot_key::owned_slots(desc);
+                    let slots_of = |wanted: &[u8]| -> Vec<usize> {
+                        owned
                             .iter()
-                            .enumerate()
-                            .filter(|&(_, &code)| code == want)
-                            .map(|(index, _)| index)
+                            .filter(|slot| {
+                                wanted.contains(&slot.letter)
+                                    && slot.is_live(|index| key_slots[index])
+                            })
+                            .map(|slot| slot.word)
                             .collect()
                     };
+                    let (owned_strings, owned_vecs, owned_blobs) =
+                        (slots_of(b"S"), slots_of(b"VUFE"), slots_of(b"BN"));
                     Some(DescEntry {
                         key_slots,
                         key_by_word: false,
-                        owned_strings: slots_of(b'S'),
-                        owned_vecs: [slots_of(b'V'), slots_of(b'E')].concat(),
-                        owned_blobs: [slots_of(b'B'), slots_of(b'N')].concat(),
+                        owned_strings,
+                        owned_vecs,
+                        owned_blobs,
                         value: entries[k],
                     })
                 })
@@ -3633,16 +3726,15 @@ pub unsafe extern "C-unwind" fn gos_rt_map_format_tagged(
             unsafe { render_tagged_word(&mut out, k, key_tag as u8) };
             out
         };
-        // A key declared `u64` / `usize` orders unsigned, as the language
-        // orders those words everywhere else; every other integer key orders
-        // as the signed word it is.
-        let key_order = |k: i64| {
-            if key_tag == 1 {
-                k as u64
-            } else {
-                (k as u64) ^ (1 << 63)
-            }
+        // A key declared `u64` / `usize` orders unsigned and a float by its
+        // value; every other scalar key orders as the signed word it is.
+        let declared = if key_tag == 1 {
+            KeyOrder::Unsigned
+        } else {
+            KeyOrder::Signed
         };
+        let declared = declared.for_map(map);
+        let key_order = |k: i64| declared.rank(k);
         let mut first = true;
         match &*storage {
             MapStorage::I64I64(inner) => {
@@ -3819,6 +3911,19 @@ pub unsafe extern "C" fn gos_rt_map_set_weak_values(m: *mut GosMap) {
         .store(MAP_VALUE_WEAK, Ordering::Release);
 }
 
+/// Marks `m` as holding `json::Value` values: each entry has a separate handle,
+/// freed when the entry is overwritten, removed, or dies with the map.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_map_set_json_values(m: *mut GosMap) {
+    if m.is_null() {
+        return;
+    }
+    // SAFETY: `m` is a handle from compiled code, checked non-null above and live for the whole call.
+    unsafe { &*m }
+        .value_owner
+        .store(MAP_VALUE_JSON, Ordering::Release);
+}
+
 /// Marks `m` as holding `Set` values, owned entry by entry as
 /// [`gos_rt_map_set_map_values`] owns `Map` values.
 #[unsafe(no_mangle)]
@@ -3891,6 +3996,10 @@ pub(crate) unsafe fn release_owned_value_tag(owner: u8, word: i64) {
         MAP_VALUE_STR => unsafe {
             crate::c_abi::string::gos_rt_str_free_typed(word as usize as *mut c_char);
         },
+        // SAFETY: a map of `json::Value` values owns the handle in each value word.
+        MAP_VALUE_JSON => unsafe {
+            crate::c_abi::json::gos_rt_json_free(word as usize as *mut crate::c_abi::json::GosJson);
+        },
         _ => {}
     }
 }
@@ -3946,7 +4055,7 @@ unsafe fn owned_previous(m: *const GosMap, previous: i128) -> i128 {
     }
     // SAFETY: `m` is non-null and live (caller contract).
     let owner = map_value_owner(unsafe { &*m });
-    if !(owner_copies_on_share(owner) || owner == MAP_VALUE_HEAP) {
+    if !(owner_copies_on_share(owner) || matches!(owner, MAP_VALUE_HEAP | MAP_VALUE_JSON)) {
         return previous;
     }
     // SAFETY: a `Some` payload of a read of this map is a live value of its class.
@@ -3959,7 +4068,7 @@ unsafe fn owned_previous(m: *const GosMap, previous: i128) -> i128 {
 /// value - a carrier never owns a table, so the caller copies one it keeps.
 unsafe fn lend_owned_value(m: &GosMap, word: i64) -> i64 {
     let owner = map_value_owner(m);
-    if owner_copies_on_share(owner) || owner == MAP_VALUE_HEAP {
+    if owner_copies_on_share(owner) || matches!(owner, MAP_VALUE_HEAP | MAP_VALUE_JSON) {
         return word;
     }
     // SAFETY: `word` is a value of the map's value class; this takes the map's own share of it.
@@ -4014,6 +4123,14 @@ pub(crate) unsafe fn share_owned_value_tag(owner: u8, word: i64) -> i64 {
         MAP_VALUE_STR => unsafe {
             crate::c_abi::string::gos_rt_str_retain_typed(word as usize as *const c_char);
         },
+        MAP_VALUE_JSON => {
+            // SAFETY: a non-zero value word of a `json::Value` map is a live handle.
+            return unsafe {
+                crate::c_abi::json::gos_rt_json_clone(
+                    word as usize as *const crate::c_abi::json::GosJson,
+                )
+            } as i64;
+        }
         _ => {}
     }
     word
@@ -4140,8 +4257,8 @@ pub unsafe extern "C" fn gos_rt_map_clone(src: *const GosMap) -> *mut GosMap {
             ),
             ordered: AtomicU8::new(source.ordered.load(Ordering::Acquire)),
             user_cmp: std::sync::atomic::AtomicUsize::new(source.user_cmp.load(Ordering::Acquire)),
-            user_cmp_by_address: std::sync::atomic::AtomicBool::new(
-                source.user_cmp_by_address.load(Ordering::Acquire),
+            user_cmp_form: std::sync::atomic::AtomicU8::new(
+                source.user_cmp_form.load(Ordering::Acquire),
             ),
             held_keys: std::sync::atomic::AtomicBool::new(source.held_keys.load(Ordering::Acquire)),
             extra_holders: AtomicU32::new(0),
@@ -4942,8 +5059,9 @@ pub unsafe extern "C" fn gos_rt_map_keys_u64(m: *const GosMap) -> *mut GosVec {
 
 /// The order an integer-stored key walks in: the signed word it is, or, for a
 /// key declared `u64` / `usize`, the unsigned value its bits spell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum KeyOrder {
+    #[default]
     Signed,
     Unsigned,
     /// Float bit patterns in IEEE total order: `-NaN < -inf < .. < -0.0 <
@@ -4953,6 +5071,16 @@ pub(crate) enum KeyOrder {
 }
 
 impl KeyOrder {
+    /// The order of the scalars a key descriptor spells with `letter`, or of
+    /// the elements of the sequence it does.
+    const fn of_letter(letter: u8) -> Self {
+        match letter {
+            b'u' | b'U' => Self::Unsigned,
+            b'f' | b'F' => Self::Float,
+            _ => Self::Signed,
+        }
+    }
+
     /// A sort key that orders stored words the way this order does.
     pub(crate) const fn rank(self, key: i64) -> u64 {
         match self {
@@ -5192,8 +5320,8 @@ pub unsafe extern "C" fn gos_rt_map_window(
             float_keys: std::sync::atomic::AtomicBool::new(map.float_keys.load(Ordering::Acquire)),
             ordered: AtomicU8::new(map.ordered.load(Ordering::Acquire)),
             user_cmp: std::sync::atomic::AtomicUsize::new(map.user_cmp.load(Ordering::Acquire)),
-            user_cmp_by_address: std::sync::atomic::AtomicBool::new(
-                map.user_cmp_by_address.load(Ordering::Acquire),
+            user_cmp_form: std::sync::atomic::AtomicU8::new(
+                map.user_cmp_form.load(Ordering::Acquire),
             ),
             held_keys: std::sync::atomic::AtomicBool::new(map.held_keys.load(Ordering::Acquire)),
             extra_holders: AtomicU32::new(0),
@@ -5202,14 +5330,14 @@ pub unsafe extern "C" fn gos_rt_map_window(
 }
 
 /// Makes `m` a `BTreeMap` ordered by its key type's own `cmp`, at `cmp_addr`,
-/// which takes its keys by address when `by_address` is non-zero. Emitted by
+/// or by the description there, as `form` ([`gossamer_abi::cmp_form`]) says. Emitted by
 /// the MIR lowering right after construction, while the map is still empty.
 /// Null-safe.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_map_set_ordered_by(
     m: *mut GosMap,
     cmp_addr: i64,
-    by_address: i64,
+    form: i64,
     unsigned: i64,
 ) {
     if m.is_null() {
@@ -5219,8 +5347,7 @@ pub unsafe extern "C" fn gos_rt_map_set_ordered_by(
     let map = unsafe { &*m };
     map.user_cmp
         .store(cmp_addr.max(0) as usize, Ordering::Release);
-    map.user_cmp_by_address
-        .store(by_address != 0, Ordering::Release);
+    map.user_cmp_form.store(form as u8, Ordering::Release);
     // SAFETY: `m` is this shim's `Map` argument, non-null and live (checked above; C-ABI
     // contract).
     unsafe { gos_rt_map_set_ordered(m, unsigned) };
@@ -5867,7 +5994,7 @@ pub unsafe extern "C" fn gos_rt_map_keys_skey(m: *const GosMap) -> *mut GosVec {
         let slots = crate::c_abi::slot_key::desc_slots(desc).len();
         // A field-less key occupies the one slot every inline aggregate is
         // sized at, and decodes no content into it.
-        let elem_bytes = (slots.max(1) * 8) as u32;
+        let elem_bytes = crate::c_abi::slot_key::desc_elem_stride(desc) as u32;
         let mut keys: Vec<&[u8]> = entries.keys().map(ByteKey::as_slice).collect();
         if !entries.is_ordered() {
             keys.sort_by_cached_key(|key| skey_order(key, desc));
@@ -5876,7 +6003,7 @@ pub unsafe extern "C" fn gos_rt_map_keys_skey(m: *const GosMap) -> *mut GosVec {
             crate::c_abi::vec::gos_rt_vec_with_capacity_typed(
                 elem_bytes,
                 keys.len() as i64,
-                vec_elem_kind::PRIMITIVE,
+                crate::c_abi::vec::flat_aggregate_kind(elem_bytes),
             )
         };
         let mut slot_buf = vec![0i64; slots.max(1)];
@@ -5901,20 +6028,7 @@ pub unsafe extern "C" fn gos_rt_map_keys_skey(m: *const GosMap) -> *mut GosVec {
         // String and sequence slots hold a freshly allocated c-string or vec
         // the snapshot owns, so record where they sit for `gos_rt_vec_free` to
         // release them.
-        let string_slots: Vec<crate::c_abi::vec::VecSlotChild> =
-            crate::c_abi::slot_key::desc_slots(desc)
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| {
-                    let kind = match *c {
-                        b'S' => vec_elem_kind::STRING,
-                        b'V' | b'E' => vec_elem_kind::VEC,
-                        b'B' | b'N' | b'R' => vec_elem_kind::RC_NODE,
-                        _ => return None,
-                    };
-                    Some(crate::c_abi::vec::VecSlotChild::new(-1, 0, i, kind))
-                })
-                .collect();
+        let string_slots = crate::c_abi::slot_key::slot_children(desc);
         if !string_slots.is_empty() {
             let meta = crate::c_abi::vec::intern_slot_layout(&string_slots);
             // SAFETY: `out` is the live vec made above, and `meta` its static slot-child table.
@@ -5925,88 +6039,23 @@ pub unsafe extern "C" fn gos_rt_map_keys_skey(m: *const GosMap) -> *mut GosVec {
 }
 
 /// One decoded field of an aggregate key, ordered the way the VM orders the
-/// matching `MapKey` field: numerically for a scalar word (integers, `char`
-/// code points, `bool`, and float bit patterns alike) and byte-lexicographic
+/// matching `MapKey` field: by value for a scalar word and byte-lexicographic
 /// for a string.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum SkeyField<'a> {
-    Word(i64),
-    /// A `u64` / `usize` word, which orders unsigned.
-    Unsigned(u64),
+pub(crate) enum SkeyField<'a> {
+    /// A scalar as [`KeyOrder::rank`] places it.
+    Word(u64),
     /// A 128-bit integer's bits, with a signed value's sign bit flipped so
     /// the unsigned order of the bits is the value's order.
     Wide(u128),
     Text(&'a [u8]),
     /// A sequence's elements, widened to whole words so they order by value
     /// the way the interpreter orders the same elements.
-    Seq(Vec<i64>),
+    Seq(Vec<u64>),
     /// A boxed payload's own fields, or `None` for a slot that names none.
     Boxed(Option<Vec<SkeyField<'a>>>),
     /// The fields of each element of a sequence of strings or aggregates.
     List(Vec<Vec<SkeyField<'a>>>),
-}
-
-/// Field-wise ordering key for one stored aggregate key.
-///
-/// Sorting by the raw encoding would order scalar fields by their
-/// little-endian bytes; the snapshot orders by field value so a struct-keyed
-/// `keys()`, `values()`, and `iter()` all follow the same sequence the VM
-/// yields.
-pub(crate) fn skey_order_key(key: &[u8], desc: &[u8]) -> Vec<u8> {
-    // The comparable form is the field sequence rendered back into bytes that
-    // compare in the same order: a word as its big-endian two's-complement
-    // encoding with the sign bit flipped, text and sequences by content.
-    let mut out = Vec::with_capacity(key.len());
-    push_order_fields(skey_order(key, desc), &mut out);
-    out
-}
-
-/// Appends the comparable bytes of `fields` to `out`, as [`skey_order_key`]
-/// spells them.
-fn push_order_fields(fields: Vec<SkeyField<'_>>, out: &mut Vec<u8>) {
-    for field in fields {
-        match field {
-            SkeyField::Word(word) => {
-                out.push(0);
-                out.extend_from_slice(&(word as u64 ^ (1u64 << 63)).to_be_bytes());
-            }
-            SkeyField::Unsigned(word) => {
-                out.push(0);
-                out.extend_from_slice(&word.to_be_bytes());
-            }
-            SkeyField::Wide(bits) => {
-                out.push(0);
-                out.extend_from_slice(&bits.to_be_bytes());
-            }
-            SkeyField::Text(text) => {
-                out.push(1);
-                out.extend_from_slice(text);
-                out.push(0);
-            }
-            SkeyField::Seq(words) => {
-                out.push(2);
-                for word in words {
-                    out.extend_from_slice(&(word as u64 ^ (1u64 << 63)).to_be_bytes());
-                }
-                out.push(0);
-            }
-            SkeyField::Boxed(None) => out.push(3),
-            SkeyField::Boxed(Some(inner)) => {
-                out.push(4);
-                push_order_fields(inner, out);
-            }
-            // Each element opens with 1 and the list closes with 0, so a
-            // list orders before every longer list it is a prefix of.
-            SkeyField::List(items) => {
-                out.push(5);
-                for item in items {
-                    out.push(1);
-                    push_order_fields(item, out);
-                }
-                out.push(0);
-            }
-        }
-    }
 }
 
 /// Orders two stored aggregate keys field by field under `desc`.
@@ -6014,32 +6063,34 @@ pub(crate) fn skey_order_cmp(a: &[u8], b: &[u8], desc: &[u8]) -> std::cmp::Order
     skey_order(a, desc).cmp(&skey_order(b, desc))
 }
 
-fn skey_order<'a>(key: &'a [u8], desc: &[u8]) -> Vec<SkeyField<'a>> {
+/// The fields of a stored aggregate key, which compare as the key's value does.
+pub(crate) fn skey_order<'a>(key: &'a [u8], desc: &[u8]) -> Vec<SkeyField<'a>> {
     let mut cursor = 0usize;
-    skey_order_at(key, &mut cursor, desc)
+    skey_order_at(key, &mut cursor, desc, &[])
 }
 
 /// [`skey_order`] read from `cursor`, which ends past the fields `desc`
 /// describes.
-fn skey_order_at<'a>(key: &'a [u8], cursor: &mut usize, desc: &[u8]) -> Vec<SkeyField<'a>> {
+fn skey_order_at<'a>(
+    key: &'a [u8],
+    cursor: &mut usize,
+    desc: &[u8],
+    enclosing: &[&[u8]],
+) -> Vec<SkeyField<'a>> {
     let mut boxed = crate::c_abi::slot_key::desc_boxed(desc).into_iter();
     let slots = crate::c_abi::slot_key::desc_slots(desc);
     let mut fields = Vec::with_capacity(slots.len());
     let mut codes = slots.iter().copied();
     while let Some(code) = codes.next() {
         match code {
-            b's' | b'u' => {
+            b's' | b'u' | b'f' => {
                 let Some(word) = key.get(*cursor..*cursor + 8) else {
                     break;
                 };
                 let mut bytes = [0u8; 8];
                 bytes.copy_from_slice(word);
                 let word = i64::from_ne_bytes(bytes);
-                fields.push(if code == b'u' {
-                    SkeyField::Unsigned(word.cast_unsigned())
-                } else {
-                    SkeyField::Word(word)
-                });
+                fields.push(SkeyField::Word(KeyOrder::of_letter(code).rank(word)));
                 *cursor += 8;
             }
             // A 128-bit integer: its low word, then its high word, which
@@ -6070,7 +6121,7 @@ fn skey_order_at<'a>(key: &'a [u8], cursor: &mut usize, desc: &[u8]) -> Vec<Skey
                 *cursor += len;
                 fields.push(SkeyField::Text(text));
             }
-            b'V' => {
+            b'V' | b'U' | b'F' => {
                 let Some(header) = key.get(*cursor..*cursor + 16) else {
                     break;
                 };
@@ -6084,7 +6135,9 @@ fn skey_order_at<'a>(key: &'a [u8], cursor: &mut usize, desc: &[u8]) -> Vec<Skey
                     break;
                 };
                 *cursor += len * stride;
-                fields.push(SkeyField::Seq(seq_words(bytes, stride)));
+                let order = KeyOrder::of_letter(code);
+                let ranks = seq_words(bytes, stride).map(|word| order.rank(word));
+                fields.push(SkeyField::Seq(ranks.collect()));
             }
             b'P' => {
                 let Some(leaves) = boxed.next().and_then(packed_key_leaves) else {
@@ -6094,14 +6147,49 @@ fn skey_order_at<'a>(key: &'a [u8], cursor: &mut usize, desc: &[u8]) -> Vec<Skey
                     let Some(word) = read_key_word(key, cursor) else {
                         break;
                     };
-                    fields.push(if leaf.signed {
-                        SkeyField::Word(word)
-                    } else {
-                        SkeyField::Unsigned(word.cast_unsigned())
-                    });
+                    fields.push(SkeyField::Word(leaf.order.rank(word)));
                 }
             }
-            b'p' => {}
+            b'p' | b'x' => {}
+            // A `Result` orders `Ok` before `Err`, then by the payload.
+            b'X' => {
+                let (Some(variants), Some(disc)) = (boxed.next(), read_len_word(key, cursor))
+                else {
+                    break;
+                };
+                fields.push(SkeyField::Word(disc as u64));
+                let layouts = crate::c_abi::slot_key::desc_boxed(variants);
+                let Some(layout) = layouts.get(disc) else {
+                    break;
+                };
+                let payload = skey_order_at(key, cursor, layout, enclosing);
+                fields.push(SkeyField::Boxed(Some(payload)));
+            }
+            // An enum orders by variant, then by that variant's payload.
+            b'T' | b'0'..=b'9' => {
+                let outer = if code == b'T' {
+                    boxed.next().map(|variants| (variants, enclosing.len()))
+                } else {
+                    enclosing
+                        .len()
+                        .checked_sub(usize::from(code - b'0') + 1)
+                        .map(|depth| (enclosing[depth], depth))
+                };
+                let (Some((variants, depth)), Some(disc)) = (outer, read_len_word(key, cursor))
+                else {
+                    break;
+                };
+                fields.push(SkeyField::Word(disc as u64));
+                let layouts = crate::c_abi::slot_key::desc_boxed(variants);
+                let Some(layout) = layouts.get(disc) else {
+                    break;
+                };
+                let mut around = enclosing[..depth].to_vec();
+                around.push(variants);
+                let payload =
+                    gossamer_coro::with_room(|| skey_order_at(key, cursor, layout, &around));
+                fields.push(SkeyField::Boxed(Some(payload)));
+            }
             b'E' => {
                 let Some(inner) = boxed.next() else {
                     break;
@@ -6110,7 +6198,7 @@ fn skey_order_at<'a>(key: &'a [u8], cursor: &mut usize, desc: &[u8]) -> Vec<Skey
                     break;
                 };
                 let items = (0..len)
-                    .map(|_| skey_order_at(key, cursor, inner))
+                    .map(|_| skey_order_at(key, cursor, inner, enclosing))
                     .collect();
                 fields.push(SkeyField::List(items));
             }
@@ -6126,9 +6214,9 @@ fn skey_order_at<'a>(key: &'a [u8], cursor: &mut usize, desc: &[u8]) -> Vec<Skey
                 // A one-word `Option` orders as its carrier does: by
                 // discriminant first, `Some` (0) before `None` (1).
                 if code == b'N' {
-                    fields.push(SkeyField::Word(i64::from(!present)));
+                    fields.push(SkeyField::Word(u64::from(!present)));
                 }
-                let payload = present.then(|| skey_order_at(key, cursor, inner));
+                let payload = present.then(|| skey_order_at(key, cursor, inner, enclosing));
                 fields.push(SkeyField::Boxed(payload));
             }
             _ => break,
@@ -6139,15 +6227,12 @@ fn skey_order_at<'a>(key: &'a [u8], cursor: &mut usize, desc: &[u8]) -> Vec<Skey
 
 /// Reads a sequence's raw element bytes back as whole words, so two keys
 /// order element by element rather than by their little-endian encoding.
-fn seq_words(bytes: &[u8], stride: usize) -> Vec<i64> {
-    bytes
-        .chunks_exact(stride.clamp(1, 8))
-        .map(|chunk| {
-            let mut word = [0u8; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            i64::from_le_bytes(word)
-        })
-        .collect()
+fn seq_words(bytes: &[u8], stride: usize) -> impl Iterator<Item = i64> + '_ {
+    bytes.chunks_exact(stride.clamp(1, 8)).map(|chunk| {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        i64::from_le_bytes(word)
+    })
 }
 
 /// Decodes one stored aggregate key back into `slots`, one word per descriptor
@@ -6166,7 +6251,7 @@ fn decode_skey_at(key: &[u8], cursor: &mut usize, desc: &[u8], slots: &mut [i64]
     let slot_codes = crate::c_abi::slot_key::desc_slots(desc);
     for (index, &code) in slot_codes.iter().enumerate() {
         match code {
-            b's' | b'u' | b'w' | b'i' | b'n' => {
+            b's' | b'u' | b'f' | b'w' | b'i' | b'n' => {
                 let Some(word) = key.get(*cursor..*cursor + 8) else {
                     return false;
                 };
@@ -6194,7 +6279,7 @@ fn decode_skey_at(key: &[u8], cursor: &mut usize, desc: &[u8], slots: &mut [i64]
             }
             // A sequence key rebuilds as a fresh vec over the bytes the key
             // folded, which the renderer reads and the entry then releases.
-            b'V' => {
+            b'V' | b'U' | b'F' => {
                 let Some(header) = key.get(*cursor..*cursor + 16) else {
                     return false;
                 };
@@ -6243,7 +6328,23 @@ fn decode_skey_at(key: &[u8], cursor: &mut usize, desc: &[u8], slots: &mut [i64]
                     }
                 }
             }
-            b'p' => {}
+            b'p' | b'x' => {}
+            b'X' => {
+                let (Some(variants), Some(disc)) = (boxed.next(), read_len_word(key, cursor))
+                else {
+                    return false;
+                };
+                let layouts = crate::c_abi::slot_key::desc_boxed(variants);
+                let (Some(layout), Some(payload)) =
+                    (layouts.get(disc), slots.get_mut(index + 1..index + 2))
+                else {
+                    return false;
+                };
+                if !decode_skey_at(key, cursor, layout, payload) {
+                    return false;
+                }
+                slots[index] = disc as i64;
+            }
             b'E' => {
                 let Some(inner) = boxed.next() else {
                     return false;
@@ -6258,7 +6359,8 @@ fn decode_skey_at(key: &[u8], cursor: &mut usize, desc: &[u8], slots: &mut [i64]
             }
             // A value of a type with `impl Drop` cannot be rebuilt from its
             // record: a copy would be a new value with a `drop` of its own.
-            b'R' => return false,
+            // An enum's node is held beside its key, not rebuilt.
+            b'R' | b'T' | b'0'..=b'9' => return false,
             b'B' | b'N' => {
                 let Some(inner) = boxed.next() else {
                     return false;
@@ -6303,7 +6405,7 @@ fn decode_skey_at(key: &[u8], cursor: &mut usize, desc: &[u8], slots: &mut [i64]
 struct PackedKeyLeaf {
     offset: usize,
     width: usize,
-    signed: bool,
+    order: KeyOrder,
 }
 
 impl PackedKeyLeaf {
@@ -6316,7 +6418,7 @@ impl PackedKeyLeaf {
         let at = unsafe { base.add(self.offset) };
         // SAFETY: `at` addresses `width` readable bytes (contract).
         unsafe {
-            match (self.width, self.signed) {
+            match (self.width, self.order != KeyOrder::Unsigned) {
                 (1, true) => i64::from(at.cast::<i8>().read_unaligned()),
                 (1, false) => i64::from(at.read_unaligned()),
                 (2, true) => i64::from(at.cast::<i16>().read_unaligned()),
@@ -6345,6 +6447,16 @@ impl PackedKeyLeaf {
     }
 }
 
+/// The byte the last leaf of a `P` slot's inner descriptor ends at, or `None`
+/// for a malformed one.
+pub(crate) fn packed_key_end(inner: &[u8]) -> Option<u32> {
+    let end = packed_key_leaves(inner)?
+        .iter()
+        .map(|leaf| leaf.offset + leaf.width)
+        .max()?;
+    u32::try_from(end).ok()
+}
+
 /// The leaves a `P` slot's inner descriptor spells, or `None` for a
 /// malformed one.
 fn packed_key_leaves(inner: &[u8]) -> Option<Vec<PackedKeyLeaf>> {
@@ -6359,7 +6471,7 @@ fn packed_key_leaves(inner: &[u8]) -> Option<Vec<PackedKeyLeaf>> {
             Some(PackedKeyLeaf {
                 offset,
                 width,
-                signed: kind != b'u',
+                order: KeyOrder::of_letter(kind),
             })
         })
         .collect()
@@ -6389,7 +6501,10 @@ fn decode_skey_list(
     use crate::c_abi::vec::vec_elem_kind;
     let slots = crate::c_abi::slot_key::desc_slots(inner);
     let width = slots.len().max(1);
-    let vec = crate::c_abi::vec::gos_rt_vec_new_typed((width * 8) as u32, vec_elem_kind::PRIMITIVE);
+    let vec = crate::c_abi::vec::gos_rt_vec_new_typed(
+        crate::c_abi::slot_key::desc_elem_stride(inner) as u32,
+        vec_elem_kind::PRIMITIVE,
+    );
     let mut elem = vec![0i64; width];
     for _ in 0..len {
         if !decode_skey_at(key, cursor, inner, &mut elem) {
@@ -6408,25 +6523,17 @@ fn decode_skey_list(
             // SAFETY: `vec` is the fresh, non-null vec built above.
             unsafe { (*vec).elem_kind = vec_elem_kind::STRING };
         }
-        [b'V' | b'E'] => {
+        [b'V' | b'U' | b'F' | b'E'] => {
             // SAFETY: `vec` is the fresh, non-null vec built above.
             unsafe { (*vec).elem_kind = vec_elem_kind::VEC };
         }
         _ => {
-            let children = slots
-                .iter()
-                .enumerate()
-                .filter_map(|(word, code)| {
-                    let kind = match code {
-                        b'S' => vec_elem_kind::STRING,
-                        b'V' | b'E' => vec_elem_kind::VEC,
-                        b'B' | b'N' | b'R' => vec_elem_kind::RC_NODE,
-                        _ => return None,
-                    };
-                    Some(crate::c_abi::vec::VecSlotChild::new(-1, 0, word, kind))
-                })
-                .collect::<Vec<_>>();
-            if !children.is_empty() {
+            let children = crate::c_abi::slot_key::slot_children(inner);
+            if children.is_empty() {
+                // SAFETY: `vec` is the fresh, non-null vec built above.
+                let header = unsafe { &mut *vec };
+                header.elem_kind = crate::c_abi::vec::flat_aggregate_kind(header.elem_bytes);
+            } else {
                 let meta = crate::c_abi::vec::intern_slot_layout(&children);
                 // SAFETY: `vec` is live and `meta` a static slot-children blob.
                 unsafe { crate::c_abi::vec::gos_rt_vec_set_slot_children(vec, meta) };
@@ -6979,22 +7086,36 @@ unsafe fn enum_canonical_bytes(node: *mut u8, desc: *const i64) -> Option<Vec<u8
     unsafe { append_enum_canonical(node, desc, &mut out) }.then_some(out)
 }
 
-/// Appends a string word's content: its length, then its bytes; a null word
-/// is the empty string.
+/// Appends a string word's content so that encodings compare as the strings
+/// do: its bytes, each NUL followed by `0xff`, then two NULs. A null word is
+/// the empty string.
 ///
 /// # Safety
 /// `word` is null or a live string body.
 unsafe fn append_string_canonical(word: i64, out: &mut Vec<u8>) {
     let sptr: *const c_char = std::ptr::with_exposed_provenance(word as usize);
-    if sptr.is_null() {
-        out.extend_from_slice(&0u64.to_le_bytes());
-    } else {
+    if !sptr.is_null() {
         // SAFETY: `sptr` is non-null and a live string body (this `unsafe fn`'s caller).
-        let bytes = unsafe { crate::c_abi::gos_str_arg_bytes(sptr) };
-        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        out.extend_from_slice(bytes);
+        let mut rest = unsafe { crate::c_abi::gos_str_arg_bytes(sptr) };
+        while let Some(at) = memchr::memchr(0, rest) {
+            out.extend_from_slice(&rest[..=at]);
+            out.push(0xff);
+            rest = &rest[at + 1..];
+        }
+        out.extend_from_slice(rest);
     }
+    out.extend_from_slice(&[0, 0]);
 }
+
+/// Appends a word so that encodings compare as the values do.
+fn append_word_canonical(word: i64, order: KeyOrder, out: &mut Vec<u8>) {
+    out.extend_from_slice(&order.rank(word).to_be_bytes());
+}
+
+/// Precedes each element of a sequence, and ends it: a sequence that runs out
+/// first is the lesser.
+const SEQ_ELEMENT: u8 = 1;
+const SEQ_END: u8 = 0;
 
 unsafe fn append_enum_canonical(node: *mut u8, desc: *const i64, out: &mut Vec<u8>) -> bool {
     // A key nests as deep as the program built it.
@@ -7065,15 +7186,8 @@ unsafe fn append_enum_canonical_in_place(
             // A `String` field folds by content, like the `'S'` slot of an
             // aggregate key.
             2 => {
-                let sptr: *const c_char = std::ptr::with_exposed_provenance(word as usize);
-                if sptr.is_null() {
-                    out.extend_from_slice(&0u64.to_le_bytes());
-                } else {
-                    // SAFETY: `sptr` is non-null (checked above) and a string field's live body.
-                    let bytes = unsafe { crate::c_abi::gos_str_arg_bytes(sptr) };
-                    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                    out.extend_from_slice(bytes);
-                }
+                // SAFETY: a field of kind 2 is null or a live string body.
+                unsafe { append_string_canonical(word, out) };
             }
             3 => {
                 // SAFETY: a field of kind 3 is a nested node of the same descriptor.
@@ -7081,7 +7195,7 @@ unsafe fn append_enum_canonical_in_place(
                     return false;
                 }
             }
-            // A `Vec` field folds its length, then each element by content.
+            // A `Vec` field folds each element by content, marked off from its end.
             4 | 5 => {
                 let vec = word as *const crate::c_abi::GosVec;
                 let len = if vec.is_null() {
@@ -7090,8 +7204,8 @@ unsafe fn append_enum_canonical_in_place(
                     // SAFETY: a field of kind 4 or 5 is null or a live `Vec`.
                     unsafe { (*vec).len }
                 };
-                out.extend_from_slice(&(len as u64).to_le_bytes());
                 for i in 0..len {
+                    out.push(SEQ_ELEMENT);
                     if kind == 4 {
                         // SAFETY: `i` is below the vec's length; the element is a node of `desc`.
                         let node = unsafe { crate::c_abi::vec::vec_elem_load_i64(&*vec, i) };
@@ -7121,22 +7235,30 @@ unsafe fn append_enum_canonical_in_place(
                         return false;
                     }
                 }
+                out.push(SEQ_END);
             }
             6..=8 => {
                 // SAFETY: a field of kind 6, 7, or 8 is null or a live `Vec` of that kind's
                 // scalars.
                 let words = unsafe { crate::c_abi::desc_format::vec_field_words(word) };
-                out.extend_from_slice(&(words.len() as u64).to_le_bytes());
                 for w in words {
+                    out.push(SEQ_ELEMENT);
                     if kind == 7 {
                         // SAFETY: each element is null or a live string body.
                         unsafe { append_string_canonical(w, out) };
                     } else {
-                        out.extend_from_slice(&w.to_le_bytes());
+                        let order = if kind == 8 {
+                            KeyOrder::Float
+                        } else {
+                            KeyOrder::Signed
+                        };
+                        append_word_canonical(w, order, out);
                     }
                 }
+                out.push(SEQ_END);
             }
-            _ => out.extend_from_slice(&word.to_le_bytes()),
+            1 => append_word_canonical(word, KeyOrder::Float, out),
+            _ => append_word_canonical(word, KeyOrder::Signed, out),
         }
     }
     true

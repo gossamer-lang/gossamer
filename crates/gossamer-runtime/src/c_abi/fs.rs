@@ -1259,8 +1259,8 @@ pub unsafe extern "C" fn gos_rt_path_dir(p: *const c_char) -> *mut c_char {
 }
 
 /// `path::split(p) -> (String, String)` - splits into a
-/// `(directory, file)` pair. Returns a heap `*mut StrPair` (two
-/// c-string slots); the MIR types the return as `(String, String)`
+/// `(directory, file)` pair. Returns a fresh block of two string
+/// words, which the caller copies out of and frees; the MIR types the return as `(String, String)`
 /// so a destructure reads slot 0 (dir) and slot 1 (file). The
 /// directory carries no trailing separator unless the path is `/`,
 /// matching `gossamer_std::path::split`.
@@ -1274,16 +1274,15 @@ pub unsafe extern "C" fn gos_rt_path_split(p: *const c_char) -> *mut i64 {
             unsafe { crate::c_abi::gos_str_arg_text(p) }
         };
         let (dir, file) = crate::path_grammar::split(s);
-        #[repr(C)]
-        struct StrPair {
-            a: i64,
-            b: i64,
+        let pair = crate::c_abi::gos_rt_gc_alloc(16).cast::<i64>();
+        if !pair.is_null() {
+            // SAFETY: `pair` is a fresh 16-byte block, room for the two words.
+            unsafe {
+                *pair = alloc_cstring(dir.as_bytes()) as i64;
+                *pair.add(1) = alloc_cstring(file.as_bytes()) as i64;
+            }
         }
-        Box::into_raw(Box::new(StrPair {
-            a: alloc_cstring(dir.as_bytes()) as i64,
-            b: alloc_cstring(file.as_bytes()) as i64,
-        }))
-        .cast()
+        pair
     })
 }
 

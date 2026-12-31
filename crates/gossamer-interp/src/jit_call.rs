@@ -91,9 +91,9 @@ fn build_native_arg(kind: JitKind, value: &Value) -> Option<i64> {
             }
             (JitKind::NativeVecF64, Value::Array(values)) => values.len().saturating_mul(8),
             (JitKind::NativeVecTupleIF, Value::Array(values)) => values.len().saturating_mul(16),
-            (JitKind::NativeVecStruct(sidx), Value::Array(values)) => values
-                .len()
-                .saturating_mul(native_struct_shape(sidx).map_or(8, |shape| shape.words * 8)),
+            (JitKind::NativeVecStruct(sidx), Value::Array(values)) => values.len().saturating_mul(
+                native_struct_shape(sidx).map_or(8, |shape| shape.vec_elem_bytes() as usize),
+            ),
             (JitKind::NativeVecU8, _) => value.byte_slice().map_or(0, |bytes| bytes.len()),
             (JitKind::NativeVecNarrow(JitNarrowElem::F32), Value::FloatVec(values)) => {
                 values.len().saturating_mul(4)
@@ -1112,15 +1112,15 @@ fn scalar_struct_words(value: &Value, sidx: u32) -> Option<Vec<i64>> {
 /// inline as the struct's slots.
 fn build_native_vec_scalar_struct(elems: &[Value], sidx: u32) -> Option<i64> {
     let shape = native_struct_shape(sidx)?;
-    let elem_bytes = u32::try_from(shape.words * 8).ok()?;
+    let elem_bytes = shape.vec_elem_bytes();
     // SAFETY: elements of scalar slots own nothing, so the vector copies each
     // by value and frees its buffer wholesale.
     unsafe {
-        let vec_ptr = rt::gos_rt_vec_new_typed(elem_bytes, rt::vec::vec_elem_kind::PRIMITIVE);
+        let vec_ptr = rt::gos_rt_vec_new_typed(elem_bytes, rt::vec::vec_elem_kind::AGGR_FLAT);
         if vec_ptr.is_null() {
             return None;
         }
-        let mut slots = vec![0i64; shape.words];
+        let mut slots = vec![0i64; shape.words.max(1)];
         for elem in elems {
             slots.fill(0);
             if !write_nested_struct(&mut slots, 0, &shape, elem) {

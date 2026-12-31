@@ -19,8 +19,8 @@ use gossamer_lex::Span;
 
 use super::Builder;
 use crate::ir::{
-    AssertMessage, BlockId, Body, ConstValue, Local, Operand, Place, Projection, Rvalue, Statement,
-    StatementKind, Terminator,
+    AssertMessage, BasicBlock, BlockId, Body, ConstValue, Local, Operand, Place, Projection,
+    Rvalue, Statement, StatementKind, Terminator,
 };
 
 /// Debug name of the local a probe reads to give the landing pads an edge.
@@ -380,8 +380,8 @@ impl UnwindPads {
     }
 }
 
-/// The blocks outside `pad_code` where every write of the unwind-release
-/// local sets it to 0, in a body with no deferred expressions.
+/// The blocks outside `pad_code` where the unwind-release masks are 0
+/// throughout, in a body with no deferred expressions.
 fn quiet_blocks(body: &Body, pad_code: &HashSet<BlockId>) -> HashSet<BlockId> {
     let has_region = body.locals.iter().any(|decl| {
         decl.debug_name
@@ -391,8 +391,6 @@ fn quiet_blocks(body: &Body, pad_code: &HashSet<BlockId>) -> HashSet<BlockId> {
     if has_region {
         return HashSet::new();
     }
-    // The bitmask locals, which every block with a call writes in full before
-    // its first one.
     let prefix = format!("{}_", crate::unwind_releases::UNWIND_RELEASES_NAME);
     let masks: HashSet<Local> = body
         .locals
@@ -411,18 +409,49 @@ fn quiet_blocks(body: &Body, pad_code: &HashSet<BlockId>) -> HashSet<BlockId> {
     if masks.is_empty() {
         return HashSet::new();
     }
+    // `pending` contains the masks that may be nonzero. Returns whether any mask
+    // is nonzero at some point in the block.
+    let step = |pending: &mut HashSet<Local>, block: &BasicBlock| {
+        let mut any = !pending.is_empty();
+        for stmt in &block.stmts {
+            if let StatementKind::Assign { place, rvalue } = &stmt.kind
+                && masks.contains(&place.local)
+            {
+                if matches!(rvalue, Rvalue::Use(Operand::Const(ConstValue::Int(0)))) {
+                    pending.remove(&place.local);
+                } else {
+                    pending.insert(place.local);
+                    any = true;
+                }
+            }
+        }
+        any
+    };
+    // A mask is only written where its value changes, so a block without a write
+    // starts with the masks of the blocks before it.
+    let mut entry: Vec<HashSet<Local>> = vec![HashSet::new(); body.blocks.len()];
+    let mut work: Vec<usize> = (0..body.blocks.len()).collect();
+    while let Some(at) = work.pop() {
+        let block = &body.blocks[at];
+        if pad_code.contains(&block.id) {
+            continue;
+        }
+        let mut pending = entry[at].clone();
+        step(&mut pending, block);
+        for succ in successors(&block.terminator) {
+            let known = &mut entry[succ.as_u32() as usize];
+            let before = known.len();
+            known.extend(&pending);
+            if known.len() > before {
+                work.push(succ.as_u32() as usize);
+            }
+        }
+    }
     body.blocks
         .iter()
-        .filter(|block| !pad_code.contains(&block.id) && block.id.as_u32() != 0)
-        .filter(|block| {
-            block.stmts.iter().all(|stmt| match &stmt.kind {
-                StatementKind::Assign { place, rvalue } if masks.contains(&place.local) => {
-                    matches!(rvalue, Rvalue::Use(Operand::Const(ConstValue::Int(0))))
-                }
-                _ => true,
-            })
-        })
-        .map(|block| block.id)
+        .zip(&mut entry)
+        .filter(|(block, _)| !pad_code.contains(&block.id) && block.id.as_u32() != 0)
+        .filter_map(|(block, pending)| (!step(pending, block)).then_some(block.id))
         .collect()
 }
 

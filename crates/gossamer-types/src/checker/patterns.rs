@@ -237,15 +237,20 @@ impl TypeChecker<'_> {
         true
     }
 
-    /// Name of a user generic type with no `fmt`, when `ty` is one.
+    /// Name of a user generic type with nothing to render it on `channel`, when
+    /// `ty` is one. `{}` takes an `impl Display` as well as a `fmt`.
     ///
     /// A generic declaration only gets a synthesized `fmt` from an explicit
     /// `#[derive(Debug)]`, because whether its fields render depends on the
     /// arguments each instantiation supplies. Formatting one without that
     /// would run on the interpreter and fail the native build, so it is
     /// rejected here, where both tiers see it.
-    pub(super) fn generic_without_fmt(&mut self, ty: Ty) -> Option<String> {
-        self.generic_without_fmt_within(ty, &mut Vec::new())
+    pub(super) fn generic_without_fmt(
+        &mut self,
+        ty: Ty,
+        channel: super::rendered_options::Channel,
+    ) -> Option<String> {
+        self.generic_without_fmt_within(ty, channel, &mut Vec::new())
     }
 
     /// [`Self::generic_without_fmt`] for `ty` or any value it holds: the
@@ -253,17 +258,25 @@ impl TypeChecker<'_> {
     /// field of a user type, each of which renders through its own `fmt`.
     /// `seen` holds the user types already walked, so a type that holds
     /// itself ends the walk.
-    fn generic_without_fmt_within(&mut self, ty: Ty, seen: &mut Vec<Ty>) -> Option<String> {
+    fn generic_without_fmt_within(
+        &mut self,
+        ty: Ty,
+        channel: super::rendered_options::Channel,
+        seen: &mut Vec<Ty>,
+    ) -> Option<String> {
         let ty = self.infer.resolve(self.tcx, ty);
         match self.tcx.kind(ty)?.clone() {
             TyKind::Adt { def, substs } => {
                 let user = self.user_type_defs.values().any(|d| *d == def);
                 if user && !substs.is_empty() {
                     let name = self.tcx.def_name(def)?.to_string();
-                    let has_fmt = self
-                        .method_homes
-                        .contains_key(&(name.clone(), "fmt".to_string()));
-                    if !has_fmt {
+                    let has = |method: &str| {
+                        self.method_homes
+                            .contains_key(&(name.clone(), method.to_string()))
+                    };
+                    let renders = has("fmt")
+                        || channel == super::rendered_options::Channel::Display && has("to_string");
+                    if !renders {
                         return Some(name);
                     }
                 }
@@ -282,18 +295,18 @@ impl TypeChecker<'_> {
                 };
                 args.into_iter()
                     .chain(fields)
-                    .find_map(|inner| self.generic_without_fmt_within(inner, seen))
+                    .find_map(|inner| self.generic_without_fmt_within(inner, channel, seen))
             }
             TyKind::Vec(inner) | TyKind::Slice(inner) | TyKind::Array { elem: inner, .. } => {
-                self.generic_without_fmt_within(inner, seen)
+                self.generic_without_fmt_within(inner, channel, seen)
             }
-            TyKind::Ref { inner, .. } => self.generic_without_fmt_within(inner, seen),
+            TyKind::Ref { inner, .. } => self.generic_without_fmt_within(inner, channel, seen),
             TyKind::Tuple(elems) => elems
                 .into_iter()
-                .find_map(|inner| self.generic_without_fmt_within(inner, seen)),
+                .find_map(|inner| self.generic_without_fmt_within(inner, channel, seen)),
             TyKind::HashMap { key, value, .. } => self
-                .generic_without_fmt_within(key, seen)
-                .or_else(|| self.generic_without_fmt_within(value, seen)),
+                .generic_without_fmt_within(key, channel, seen)
+                .or_else(|| self.generic_without_fmt_within(value, channel, seen)),
             _ => None,
         }
     }

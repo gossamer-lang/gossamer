@@ -409,6 +409,15 @@ impl<'tcx> FnBuilder<'tcx> {
             self.emit(Op::Wide { idx });
             return Ok(dst);
         }
+        // `xs.to_string()` over a value holding types that render themselves is
+        // the text `{}` shows.
+        if args.is_empty()
+            && matches!(name.name.as_str(), "to_string" | "fmt")
+            && !self.has_user_rendering(self.static_ty(receiver), &name.name)
+            && let Some(text) = self.compile_user_rendering(receiver, &name.name)?
+        {
+            return Ok(text);
+        }
         let receiver_reg = self.compile_expr(receiver)?;
         // A rendering method answers the text `{}` answers, and a `Vec`
         // and a fixed array share one runtime representation; the

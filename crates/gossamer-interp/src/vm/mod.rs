@@ -353,10 +353,13 @@ pub struct Vm {
     /// target. Per-`Vm`: spawned goroutines start at 1 and climb
     /// independently, mirroring the per-`Vm` `ChunkState` ownership.
     pub(crate) globals_generation: Cell<u32>,
-    /// The comparator each key type reaches its own `cmp` through, by the
-    /// identity of the type's tag. An ordered container asks once per key
-    /// type; `None` records a type whose order is the language's own.
-    pub(crate) user_comparators: RefCell<rustc_hash::FxHashMap<u64, Option<&'static str>>>,
+    /// The function each type reaches its `cmp` or `eq` through, by the
+    /// function's prefix and the identity of the type's tag; `None` records a
+    /// type compared by what it holds.
+    pub(crate) user_comparators:
+        RefCell<rustc_hash::FxHashMap<(&'static str, u64), Option<&'static str>>>,
+    /// Whether the program declares any function under each such prefix.
+    pub(crate) user_function_kinds: RefCell<rustc_hash::FxHashMap<&'static str, bool>>,
     /// Call-stack snapshot for runtime-error diagnostics. Push on
     /// chunk entry, pop on success - on error the frame stays so
     /// `call_stack_snapshot` reports the failing chain.
@@ -2331,6 +2334,9 @@ fn values_equal_shallow(a: &Value, b: &Value, pending: &mut Vec<(Value, Value)>)
     let b_deref = auto_deref_cell(b);
     let a_ref = a_deref.as_ref().unwrap_or(a);
     let b_ref = b_deref.as_ref().unwrap_or(b);
+    if let Some(equal) = user_order::user_equality(a_ref, b_ref) {
+        return equal;
+    }
     match (a_ref, b_ref) {
         (Value::Unit, Value::Unit) => true,
         (Value::Bool(x), Value::Bool(y)) => x == y,
@@ -2519,6 +2525,9 @@ pub(crate) fn value_ordering(a: &Value, b: &Value) -> RuntimeResult<std::cmp::Or
         && let Some(xb) = crate::stdlib_builtins::drop_box::boxed_value(b_ref)
     {
         return value_ordering(&xa, &xb);
+    }
+    if let Some(order) = user_order::user_ordering(a_ref, b_ref) {
+        return Ok(order);
     }
     // An enum orders by variant rank - the position its variant was declared
     // at, which is the discriminant every compiled tier compares - and then

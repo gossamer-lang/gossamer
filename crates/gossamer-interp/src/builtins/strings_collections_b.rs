@@ -922,14 +922,10 @@ fn builtin_btree_map_range(args: &[Value]) -> RuntimeResult<Value> {
     Ok(Value::Map(Arc::new(parking_lot::Mutex::new(window))))
 }
 
-/// `__btree_map_new(unsigned, [pairs])`: a `BTreeMap` whose integer keys
-/// order unsigned when `unsigned` is set, filled from the optional pairs.
+/// `__btree_map_new(order, [pairs])`: a `BTreeMap` in the order
+/// `KeyOrder::of_argument` reads, filled from the optional pairs.
 fn builtin_btree_map_new(args: &[Value]) -> RuntimeResult<Value> {
-    let order = if matches!(args.first(), Some(Value::Int(n)) if *n != 0) {
-        crate::vm_map::KeyOrder::Unsigned
-    } else {
-        crate::vm_map::KeyOrder::Natural
-    };
+    let order = crate::vm_map::KeyOrder::of_argument(args.first());
     let empty = crate::vm_map::VmMap::ordered(order);
     match args.get(1) {
         Some(_) => map_from(&args[1..], empty),
@@ -1322,75 +1318,44 @@ fn native_sort_by(dispatch: &mut dyn NativeDispatch, args: &[Value]) -> RuntimeR
     Ok(result)
 }
 
-/// Renders `value` the way `{}` does, except that a struct or enum whose own
-/// type supplies `method` answers through it - at any depth, since a value
-/// carries its type name at run time. `method` is the channel's contract:
-/// `to_string` for `Display` (`{}`), `fmt` for `Debug` (`{:?}`).
 /// [`render_display`] for a value nested inside another: a string reads in
 /// the quoted spelling that builds it, and a float in the form that shows it
 /// is one, as every other nested rendering writes them.
 fn render_nested(
     dispatch: &mut dyn NativeDispatch,
     value: &Value,
-    aliases: &std::collections::HashMap<String, String>,
-    method: &str,
 ) -> RuntimeResult<String> {
     match value {
         Value::String(text) => Ok(format!("{:?}", text.as_str())),
         Value::Char(ch) => Ok(format!("{ch:?}")),
         Value::Float(number) => Ok(gossamer_runtime::builtins::format_float_debug(*number)),
-        other => render_display(dispatch, other, aliases, method),
+        other => render_display(dispatch, other),
     }
 }
 
-/// The text a struct's or variant's own `method` (or the alias registered for
-/// its type) renders, when its type has one.
-fn render_own(
-    dispatch: &mut dyn NativeDispatch,
-    value: &Value,
-    aliases: &std::collections::HashMap<String, String>,
-    method: &str,
-) -> RuntimeResult<Option<String>> {
-    let own_name = match value {
-        Value::Struct(inner) => Some(inner.name.to_string()),
-        Value::Variant(inner) => Some(inner.name.to_string()),
-        _ => None,
-    };
-    let own_method = own_name.and_then(|name| {
-        aliases.get(&name).cloned().or_else(|| {
-            let qualified = format!("{name}::{method}");
-            dispatch.has_fn(&qualified).then_some(qualified)
-        })
-    });
-    let Some(method) = own_method else {
-        return Ok(None);
-    };
-    Ok(Some(match dispatch.call_fn(&method, vec![value.clone()])? {
-        Value::String(s) => s.as_str().to_string(),
-        other => format!("{other}"),
-    }))
-}
-
+/// Renders `value` the way `{}` does, except that a value the compiler marked
+/// with a function renders through that function, at any depth.
 fn render_display(
     dispatch: &mut dyn NativeDispatch,
     value: &Value,
-    aliases: &std::collections::HashMap<String, String>,
-    method: &str,
 ) -> RuntimeResult<String> {
+    if let Some((method, held)) = crate::value::method_render_call(value) {
+        return Ok(match dispatch.call_fn(&method, vec![held])? {
+            Value::String(text) => text.as_str().to_string(),
+            other => format!("{other}"),
+        });
+    }
     if let Value::Struct(_) = value
         && let Some(shared) = crate::stdlib_builtins::drop_box::boxed_value(value)
     {
-        return render_display(dispatch, &shared, aliases, method);
-    }
-    if let Some(text) = render_own(dispatch, value, aliases, method)? {
-        return Ok(text);
+        return render_display(dispatch, &shared);
     }
     let joined = |dispatch: &mut dyn NativeDispatch, items: &[Value]| -> RuntimeResult<Vec<String>> {
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             // A float inside a sequence reads in the form that shows it is
             // one, the same text every other sequence rendering writes.
-            out.push(render_nested(dispatch, item, aliases, method)?);
+            out.push(render_nested(dispatch, item)?);
         }
         Ok(out)
     };
@@ -1467,7 +1432,7 @@ fn render_display(
         Value::Struct(inner) => {
             let mut parts = Vec::with_capacity(inner.fields.len());
             for (name, field) in &inner.fields {
-                parts.push(format!("{name}: {}", render_nested(dispatch, field, aliases, method)?));
+                parts.push(format!("{name}: {}", render_nested(dispatch, field)?));
             }
             Ok(format!("{} {{ {} }}", inner.name, parts.join(", ")))
         }
@@ -1487,9 +1452,9 @@ fn render_display(
                 let key = match key.to_value() {
                     Value::String(text) => format!("{:?}", text.as_str()),
                     Value::Char(ch) => format!("{ch:?}"),
-                    other => render_display(dispatch, &other, aliases, method)?,
+                    other => render_display(dispatch, &other)?,
                 };
-                parts.push(format!("{key}: {}", render_nested(dispatch, entry, aliases, method)?));
+                parts.push(format!("{key}: {}", render_nested(dispatch, entry)?));
             }
             Ok(format!("{{{}}}", parts.join(", ")))
         }
@@ -1497,37 +1462,21 @@ fn render_display(
     }
 }
 
-/// `{}` / `{:?}` over a value whose type, or one nested inside it, renders
-/// itself. The third argument names the channel's contract - `to_string` for
-/// `Display`, `fmt` for `Debug` - and defaults to `Display`.
+/// `{}` / `{:?}` over a value the compiler marked with the functions that
+/// render its parts.
 fn native_render_display(
     dispatch: &mut dyn NativeDispatch,
     args: &[Value],
 ) -> RuntimeResult<Value> {
-    let Some(value) = args.first() else {
-        return Ok(Value::String(String::new().into()));
+    let text = match args.first() {
+        Some(value) => render_display(dispatch, value)?,
+        None => String::new(),
     };
-    let method = match args.get(2) {
-        Some(Value::String(name)) => name.as_str().to_string(),
-        _ => "to_string".to_string(),
-    };
-    let aliases: std::collections::HashMap<String, String> = match args.get(1) {
-        Some(Value::String(text)) => text
-            .as_str()
-            .lines()
-            .filter_map(|line| line.split_once('='))
-            .map(|(variant, method)| (variant.to_string(), method.to_string()))
-            .collect(),
-        _ => std::collections::HashMap::new(),
-    };
-    Ok(Value::String(
-        render_display(dispatch, value, &aliases, &method)?.into(),
-    ))
+    Ok(Value::String(text.into()))
 }
 
-/// `xs.join(sep)` where the elements' own type supplies the rendering: the
-/// third argument names the method each element answers, so a user
-/// `impl Display for T` shows through a join the way it shows through `{}`.
+/// `xs.join(sep)` over elements the compiler marked with the functions that
+/// render them.
 fn native_join_rendered(
     dispatch: &mut dyn NativeDispatch,
     args: &[Value],
@@ -1536,23 +1485,16 @@ fn native_join_rendered(
         Some(Value::String(s)) => s.as_str().to_string(),
         _ => String::new(),
     };
-    let Some(Value::String(method)) = args.get(2) else {
-        return crate::stdlib_builtins::strings::builtin_strings_join(args);
-    };
-    let method = method.as_str().to_string();
-    let elements = args
-        .first()
+    let sequence = args.first().map(|value| match value {
+        Value::Struct(inner) => crate::value::vec_render_items(inner).unwrap_or(value),
+        _ => value,
+    });
+    let elements = sequence
         .map(crate::stdlib_builtins::encoding_pem::collect_array)
         .unwrap_or_default();
     let mut parts: Vec<String> = Vec::with_capacity(elements.len());
-    for element in elements {
-        // The method belongs to the value a `Frozen` element shares.
-        let element = crate::stdlib_builtins::drop_box::boxed_value(&element).unwrap_or(element);
-        let rendered = dispatch.call_fn(&method, vec![element])?;
-        parts.push(match rendered {
-            Value::String(s) => s.as_str().to_string(),
-            other => format!("{other}"),
-        });
+    for element in &elements {
+        parts.push(render_display(dispatch, element)?);
     }
     Ok(Value::String(parts.join(&separator).into()))
 }

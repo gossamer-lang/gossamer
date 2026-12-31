@@ -1109,11 +1109,20 @@ pub(super) fn define_var_to_with(
     builder.def_var(var, coerced);
 }
 
+/// A `&mut` that reaches a two-word carrier's words.
+#[derive(Clone, Copy)]
+struct CarrierRef {
+    carrier: Local,
+    /// The `&mut` of the whole carrier, which its words are read back through.
+    whole: Local,
+}
+
 /// `&mut` references to two-word carriers, by reference local, with every
-/// plain copy of one: this backend lowers each to the address of a frame slot
-/// holding a copy of the carrier's words.
-fn carrier_refs(body: &Body, tcx: &TyCtxt) -> HashMap<Local, Local> {
-    let mut refs: HashMap<Local, Local> = HashMap::new();
+/// plain copy of one and every address of a payload word taken from one: this
+/// backend lowers each to an address in a frame slot holding a copy of the
+/// carrier's words.
+fn carrier_refs(body: &Body, tcx: &TyCtxt) -> HashMap<Local, CarrierRef> {
+    let mut refs: HashMap<Local, CarrierRef> = HashMap::new();
     for stmt in body.blocks.iter().flat_map(|b| &b.stmts) {
         if let StatementKind::Assign {
             place,
@@ -1127,22 +1136,36 @@ fn carrier_refs(body: &Body, tcx: &TyCtxt) -> HashMap<Local, Local> {
             && borrowed.projection.is_empty()
             && super::compile::is_inline_two_word_ty(tcx, body.local_ty(borrowed.local))
         {
-            refs.insert(place.local, borrowed.local);
+            refs.insert(
+                place.local,
+                CarrierRef {
+                    carrier: borrowed.local,
+                    whole: place.local,
+                },
+            );
         }
     }
     loop {
         let mut changed = false;
         for stmt in body.blocks.iter().flat_map(|b| &b.stmts) {
-            if let StatementKind::Assign {
-                place,
-                rvalue: Rvalue::Use(Operand::Copy(src)),
-            } = &stmt.kind
+            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                continue;
+            };
+            let from = match rvalue {
+                Rvalue::Use(op) => Some(op),
+                Rvalue::CallIntrinsic {
+                    name: "gos_enum_word_addr",
+                    args,
+                } => args.first(),
+                _ => None,
+            };
+            if let Some(Operand::Copy(src)) = from
                 && place.projection.is_empty()
                 && src.projection.is_empty()
                 && !refs.contains_key(&place.local)
-                && let Some(&carrier) = refs.get(&src.local)
+                && let Some(&reached) = refs.get(&src.local)
             {
-                refs.insert(place.local, carrier);
+                refs.insert(place.local, reached);
                 changed = true;
             }
         }
@@ -1158,7 +1181,7 @@ fn carrier_refs(body: &Body, tcx: &TyCtxt) -> HashMap<Local, Local> {
 /// reference.
 fn written_carrier_refs(
     statement: &gossamer_mir::Statement,
-    refs: &HashMap<Local, Local>,
+    refs: &HashMap<Local, CarrierRef>,
 ) -> Vec<(Local, Local)> {
     if refs.is_empty() {
         return Vec::new();
@@ -1168,17 +1191,17 @@ fn written_carrier_refs(
     };
     let mut out = Vec::new();
     if place.projection.first() == Some(&gossamer_mir::Projection::Deref)
-        && let Some(&carrier) = refs.get(&place.local)
+        && let Some(reached) = refs.get(&place.local)
     {
-        out.push((place.local, carrier));
+        out.push((reached.whole, reached.carrier));
     }
     if let Rvalue::CallIntrinsic { args, .. } = rvalue {
         for arg in args {
             if let Operand::Copy(p) = arg
                 && p.projection.is_empty()
-                && let Some(&carrier) = refs.get(&p.local)
+                && let Some(reached) = refs.get(&p.local)
             {
-                out.push((p.local, carrier));
+                out.push((reached.whole, reached.carrier));
             }
         }
     }
@@ -1190,7 +1213,7 @@ fn written_carrier_refs(
 /// Keyed by block id, as `(carrier, reference)` pairs.
 fn carrier_ref_reloads(
     body: &Body,
-    refs: &HashMap<Local, Local>,
+    refs: &HashMap<Local, CarrierRef>,
 ) -> HashMap<u32, Vec<(Local, Local)>> {
     let mut out: HashMap<u32, Vec<(Local, Local)>> = HashMap::new();
     if refs.is_empty() {
@@ -1217,11 +1240,11 @@ fn carrier_ref_reloads(
         for arg in args {
             if let Operand::Copy(p) = arg
                 && p.projection.is_empty()
-                && let Some(&carrier) = refs.get(&p.local)
+                && let Some(reached) = refs.get(&p.local)
             {
                 out.entry(target.as_u32())
                     .or_default()
-                    .push((carrier, p.local));
+                    .push((reached.carrier, reached.whole));
             }
         }
     }

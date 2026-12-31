@@ -2,7 +2,7 @@
 
 use gossamer_hir::{HirAdtKind, HirItemKind, HirProgram};
 use gossamer_resolve::DefId;
-use gossamer_types::{FlatEnumLayout, Ty, TyCtxt, TyKind};
+use gossamer_types::{FlatEnumLayout, IntTy, Ty, TyCtxt, TyKind};
 
 /// Registers every user enum that is stored by value in `tcx`.
 ///
@@ -54,9 +54,7 @@ pub(crate) fn register_flat_enums(program: &HirProgram, tcx: &mut TyCtxt) {
         {
             continue;
         }
-        let keyed = keys
-            .iter()
-            .any(|key| contains_by_value(tcx, *key, def, &mut Vec::new()));
+        let keyed = is_keyed(tcx, &keys, def);
         if keyed
             && !variants
                 .iter()
@@ -65,17 +63,28 @@ pub(crate) fn register_flat_enums(program: &HirProgram, tcx: &mut TyCtxt) {
         {
             continue;
         }
-        layouts.push((def, variants));
+        layouts.push((def, variants, keyed));
     }
     let word = tcx.int_ty(gossamer_types::IntTy::I64);
     let float = tcx.float_ty(gossamer_types::FloatTy::F64);
     let layouts: Vec<_> = layouts
         .into_iter()
-        .map(|(def, variants)| (def, layout_of(tcx, variants, word, float)))
+        .map(|(def, variants, keyed)| (def, layout_of(tcx, variants, keyed, word, float), keyed))
+        // A key orders region by region, which is the order of its fields when
+        // every variant's regions follow them.
+        .filter(|(_, layout, keyed)| {
+            !keyed || layout.variant_regions.iter().all(|taken| taken.is_sorted())
+        })
         .collect();
-    for (def, layout) in layouts {
+    for (def, layout, _) in layouts {
         tcx.register_flat_enum(def, layout);
     }
+}
+
+/// Whether one of `keys` is or holds the enum `def`.
+pub(crate) fn is_keyed(tcx: &TyCtxt, keys: &[Ty], def: DefId) -> bool {
+    keys.iter()
+        .any(|key| contains_by_value(tcx, *key, def, &mut Vec::new()))
 }
 
 /// The enum an item declares: the definition the resolver gave the item, or
@@ -91,14 +100,26 @@ pub(crate) fn enum_def(tcx: &TyCtxt, def: Option<DefId>, self_ty: Ty) -> Option<
 
 /// Places each variant's fields in regions keyed by storage type: a field
 /// takes the first region of its storage type its own variant has not taken
-/// yet.
-fn layout_of(tcx: &TyCtxt, variants: Vec<Vec<Ty>>, word: Ty, float: Ty) -> FlatEnumLayout {
+/// yet. When the enum is a map or set key (`keyed`), a `u64` field uses a
+/// separate storage type, since it orders unlike the other integers.
+fn layout_of(
+    tcx: &TyCtxt,
+    variants: Vec<Vec<Ty>>,
+    keyed: bool,
+    word: Ty,
+    float: Ty,
+) -> FlatEnumLayout {
     let mut regions: Vec<Ty> = Vec::new();
     let mut variant_regions = Vec::with_capacity(variants.len());
     for fields in &variants {
         let mut taken: Vec<u32> = Vec::with_capacity(fields.len());
         for ty in fields {
-            let storage = storage_ty(tcx, *ty, word, float);
+            let storage =
+                if keyed && matches!(tcx.kind_of(*ty), TyKind::Int(IntTy::U64 | IntTy::Usize)) {
+                    *ty
+                } else {
+                    storage_ty(tcx, *ty, word, float)
+                };
             let free = (0..regions.len() as u32)
                 .find(|&region| regions[region as usize] == storage && !taken.contains(&region));
             let region = free.unwrap_or_else(|| {

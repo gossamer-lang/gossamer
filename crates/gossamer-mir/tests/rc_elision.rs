@@ -8,7 +8,7 @@
 mod common;
 
 use common::lower;
-use gossamer_mir::{Body, ConstValue, Operand, Rvalue, StatementKind, Terminator};
+use gossamer_mir::{Body, ConstValue, Operand, Projection, Rvalue, StatementKind, Terminator};
 
 fn body<'a>(bodies: &'a [Body], name: &str) -> &'a Body {
     bodies
@@ -568,9 +568,55 @@ fn wrap(text: String) -> Result<json::Value, Refused> {\n \
 let doc = json::parse(text).map_err(|e| Refused { status: 400, message: f\"body: {e}\" })?\n \
 Ok(doc)\n}\n";
     let (bodies, _) = lower(source);
-    assert_eq!(
-        count_calls(body(&bodies, "wrap"), "gos_rt_json_free"),
-        0,
-        "the document leaves in the answer, which is the caller's to free"
+    let wrap = body(&bodies, "wrap");
+    let stmts: Vec<_> = wrap.blocks.iter().flat_map(|block| &block.stmts).collect();
+    // `Ok(doc)` is a tuple held in place: the tag, the document, the error.
+    let built: Vec<_> = stmts
+        .iter()
+        .filter_map(|stmt| match &stmt.kind {
+            StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Aggregate { operands, .. },
+            } if matches!(
+                operands.as_slice(),
+                [Operand::Const(ConstValue::Int(0)), Operand::Copy(_), _]
+            ) =>
+            {
+                let mut document = place.clone();
+                document.projection.push(Projection::Field(1));
+                Some(document)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!built.is_empty(), "the function builds an `Ok`");
+    for document in built {
+        let counted = stmts.iter().any(|stmt| {
+            matches!(&stmt.kind, StatementKind::Assign {
+                rvalue: Rvalue::CallIntrinsic { name: "gos_rt_json_field_clone", args },
+                ..
+            } if matches!(args.as_slice(), [Operand::Copy(place)] if *place == document))
+        });
+        assert!(counted, "the `Ok` adds a reference to the document");
+    }
+}
+
+#[test]
+fn a_json_update_of_a_value_freed_right_after_is_given_its_handle() {
+    let (bodies, _) = lower(
+        "use std::encoding::json\nfn f(n: i64) -> i64 {\n let mut doc = json::Value::object(#[(\"a\", json::Value::Int(1))])\n let mut i = 0\n while i < n {\n doc = json::set(doc, \"k\", json::Value::Int(i))\n json::set(&mut doc, \"j\", json::Value::Int(i))\n i += 1\n }\n json::len(doc).unwrap_or(0)\n}\n",
     );
+    let f = body(&bodies, "f");
+    assert_eq!(count_calls(f, "gos_rt_json_set_take"), 2);
+    assert_eq!(count_calls(f, "gos_rt_json_set"), 0);
+}
+
+#[test]
+fn a_json_update_of_a_value_read_again_copies_it() {
+    let (bodies, _) = lower(
+        "use std::encoding::json\nfn f() -> i64 {\n let doc = json::Value::object(#[(\"a\", json::Value::Int(1))])\n let other = json::set(doc, \"b\", json::Value::Int(2))\n let more = json::set(other, \"c\", other)\n json::len(doc).unwrap_or(0) + json::len(other).unwrap_or(0) + json::len(more).unwrap_or(0)\n}\n",
+    );
+    let f = body(&bodies, "f");
+    assert_eq!(count_calls(f, "gos_rt_json_set_take"), 0);
+    assert_eq!(count_calls(f, "gos_rt_json_set"), 2);
 }

@@ -199,6 +199,17 @@ impl InferCtxt {
         }
     }
 
+    /// Whether `ty` is the still open type of a numeric literal, which some
+    /// integer or float type will take.
+    pub fn is_open_numeric(&mut self, tcx: &mut TyCtxt, ty: Ty) -> bool {
+        let resolved = self.resolve(tcx, ty);
+        let Some(TyKind::Var(vid)) = tcx.kind(resolved) else {
+            return false;
+        };
+        let root = self.root_of(*vid) as usize;
+        self.integer_constrained[root] || self.float_literal[root]
+    }
+
     /// Fixes unconstrained numeric literals reachable from an inferred
     /// binding to their language defaults before later statements are checked.
     pub fn default_numeric_vars_in_ty(&mut self, tcx: &mut TyCtxt, ty: Ty) {

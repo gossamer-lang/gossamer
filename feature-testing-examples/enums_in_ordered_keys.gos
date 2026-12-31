@@ -1,0 +1,35 @@
+//! Enums with payloads inside the keys of ordered maps and sets.
+
+use std::collections::BTreeSet
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Shape { Named(String, i64), Sized(i64, String), Empty }
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Amount { Whole(i64), Part(f64), Zero }
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Row { a: Amount, s: Shape }
+fn main() {
+    let mut m: BTreeMap<Vec<Amount>, i64> = BTreeMap::new()
+    m[#[Amount::Whole(300)]] = 1
+    m[#[Amount::Whole(-2)]] = 2
+    m[#[Amount::Part(-1.5)]] = 3
+    m[#[Amount::Part(0.5)]] = 4
+    m[#[Amount::Zero, Amount::Zero]] = 5
+    m[#[Amount::Zero]] = 6
+    println(m)
+    let mut o: BTreeMap<Option<Shape>, i64> = BTreeMap::new()
+    o[Some(Shape::Sized(300, "a"))] = 1
+    o[Some(Shape::Sized(-2, "a"))] = 2
+    o[None] = 3
+    println(o)
+    let mut r: BTreeSet<Row> = BTreeSet::new()
+    for n in [5, -7, 300] { r.insert(Row { a: Amount::Whole(n), s: Shape::Sized(-n, "q") }) }
+    println(r)
+    let mut e: BTreeSet<Amount> = BTreeSet::new()
+    for n in [5, -7, 300] { e.insert(Amount::Whole(n)); e.insert(Amount::Part(n as f64)) }
+    println(e)
+    let mut t: BTreeSet<(Shape, i64)> = BTreeSet::new()
+    for n in [5, -7, 300] { t.insert((Shape::Sized(n, "q"), 1)); t.insert((Shape::Named("z", n), 1)) }
+    println(t)
+    println(t.contains((Shape::Sized(5, "q"), 1)))
+}

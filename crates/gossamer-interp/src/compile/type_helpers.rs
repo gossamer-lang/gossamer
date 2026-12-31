@@ -189,6 +189,8 @@ impl<'tcx> FnBuilder<'tcx> {
                 .tail
                 .as_deref()
                 .is_some_and(|tail| self.expr_may_share_tables(tail)),
+            // `break x` may return a variable's table.
+            HirExprKind::Loop { .. } => true,
             // A library method on a sequence, a table, an iterator, or an
             // `Option` (`iter`, `collect`, `to_vec`, `filter`, `rev`, ...)
             // answers the receiver's elements, not copies of them.
@@ -748,27 +750,24 @@ impl<'tcx> FnBuilder<'tcx> {
         key_is_i64 && value_is_i64
     }
 
+    /// The key type of a `BTreeMap` or `BTreeSet`, `None` for any other type.
+    pub(crate) fn btree_key_ty(&self, ty: gossamer_types::Ty) -> Option<gossamer_types::Ty> {
+        match self.tcx.kind(self.unwrap_ref(ty)) {
+            Some(TyKind::HashMap {
+                key, ordered: true, ..
+            }) => Some(*key),
+            Some(TyKind::Adt { def, substs }) if def.local == BTREE_SET_DEF_LOCAL => {
+                substs.types().first().copied()
+            }
+            _ => None,
+        }
+    }
+
     /// Returns `true` when `ty` resolves to `HashMap<String, i64>`,
     /// the typed shape that rides through `Value::StrIntMap`. Like
     /// [`Self::is_int_map_ty`], a partially-erased generic falls back
     /// to the boxed `Value::Map` rather than risk a typed op on a
     /// non-matching payload.
-    /// For a `BTreeMap` type, whether its integer keys order unsigned
-    /// (`u64` / `usize`); `None` for any other type.
-    pub(crate) fn btree_map_unsigned(&self, ty: gossamer_types::Ty) -> Option<bool> {
-        let ty = self.unwrap_ref(ty);
-        let Some(TyKind::HashMap {
-            key, ordered: true, ..
-        }) = self.tcx.kind(ty)
-        else {
-            return None;
-        };
-        Some(matches!(
-            self.tcx.kind(*key),
-            Some(TyKind::Int(IntTy::U64 | IntTy::U128 | IntTy::Usize))
-        ))
-    }
-
     pub(crate) fn is_str_int_map_ty(&self, ty: gossamer_types::Ty) -> bool {
         let ty = self.unwrap_ref(ty);
         let Some(TyKind::HashMap {

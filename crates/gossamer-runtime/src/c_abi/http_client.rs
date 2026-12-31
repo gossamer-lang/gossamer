@@ -2139,22 +2139,24 @@ pub(crate) fn stream_take_for_serve(
     pending.as_mut()?.remove(&handle)
 }
 
-/// Builds a 3-slot ResponseStream blob `[__handle, status,
-/// content_type]`. Field order matches `stdlib_struct_shapes`.
-/// Box-allocated so the pointer outlives any LLVM
-/// `arena_save`/`arena_restore` window the caller's compiled code
-/// emits - see fix_architecture_ownership.md Stage 4.
-pub(crate) fn alloc_response_stream_blob_public(
-    handle: i64,
-    status: i64,
-    content_type: &str,
-) -> *mut i64 {
-    alloc_response_stream_blob(handle, status, content_type)
-}
+/// Layout of a `ResponseStream`, `[__handle, status, content_type]`: the
+/// content type is the counted word.
+static RESPONSE_STREAM_META: [i64; 5] = [
+    gossamer_abi::rc::RC_KIND_STRUCT,
+    1,
+    0,
+    1,
+    (gossamer_abi::rc::RC_CHILD_RC << gossamer_abi::rc::RC_CHILD_KIND_SHIFT) | 2,
+];
 
-fn alloc_response_stream_blob(handle: i64, status: i64, content_type: &str) -> *mut i64 {
-    let ct_cs = alloc_cstring(content_type.as_bytes()) as i64;
-    Box::into_raw(Box::new([handle, status, ct_cs])).cast::<i64>()
+/// The three words of a `ResponseStream`, in the field order of
+/// `stdlib_struct_shapes`.
+pub(crate) fn response_stream_words(handle: i64, status: i64, content_type: &str) -> [i64; 3] {
+    [
+        handle,
+        status,
+        alloc_cstring(content_type.as_bytes()) as i64,
+    ]
 }
 
 fn err_result_with_msg(msg: &str) -> i128 {
@@ -3051,7 +3053,8 @@ pub unsafe extern "C" fn gos_rt_http_stream(
             Box::new(resp.into_body().into_reader()) as Box<dyn std::io::Read + Send + Sync>
         );
         let handle = stream_registry_register(reader);
-        let blob = alloc_response_stream_blob(handle, status, &content_type);
+        let words = response_stream_words(handle, status, &content_type);
+        let blob = crate::c_abi::rc::counted_words(&words, &RESPONSE_STREAM_META);
         if blob.is_null() {
             stream_registry_drop(handle);
             return err_result_with_msg("http::stream: arena alloc failed");

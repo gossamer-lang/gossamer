@@ -30,6 +30,9 @@ fn spawn_task(task: Box<dyn FnOnce() + Send + 'static>) {
 /// `ret_words` code for a callable answering a float: one slot, delivered in a
 /// floating-point register rather than an integer one.
 const RET_WORDS_F64: i64 = 3;
+/// `ret_words` code for a callable returning a 128-bit integer, which comes
+/// back in two registers.
+const RET_WORDS_WIDE: i64 = 4;
 
 /// `disc` 0 = Ok (`payload` is the returned i64); `disc` 1 = Err
 /// (`payload` is a c-string pointer to the panic message).
@@ -37,6 +40,64 @@ const RET_WORDS_F64: i64 = 3;
 struct SpawnOutcome {
     disc: i64,
     payload: i64,
+}
+
+/// Moves the value a goroutine returned into a counted copy, which the join
+/// frees like any other `Ok` payload. `desc` is `B` and the size in bytes for a
+/// value wider than a word, whose `payload` is the address of the block the
+/// callable returned; any other payload is the value itself.
+///
+/// # Safety
+///
+/// `payload` is a value of the shape `desc` and `meta` describe, used nowhere
+/// else.
+unsafe fn counted_result(payload: i64, desc: &[u8], meta: *const i64) -> i64 {
+    let [b'B', digits @ ..] = desc else {
+        return payload;
+    };
+    let bytes = digits
+        .iter()
+        .fold(0, |bytes, digit| bytes * 10 + u64::from(digit - b'0'));
+    let block = payload as usize as *mut u8;
+    if block.is_null() {
+        return payload;
+    }
+    // SAFETY: `block` holds `bytes` bytes laid out as `meta` describes (this function's contract).
+    unsafe {
+        let copy = super::rc::gos_rt_rc_alloc_move(bytes, meta, block);
+        super::gc::gos_rt_aggr_free(block, bytes);
+        copy as i64
+    }
+}
+
+/// Frees the outcome of a goroutine that nothing joined. `desc` is the kind of
+/// value the goroutine returned, as for a channel element, or empty when it
+/// owns nothing, and `meta` the copy layout of one wider than a word.
+///
+/// # Safety
+///
+/// `word` is the address of a `SpawnOutcome` that [`deliver_outcome`] boxed and
+/// nothing has received.
+pub(crate) unsafe fn free_unjoined_outcome(word: i64, desc: &[u8], meta: *const i64) {
+    // SAFETY: the box is this function's to free (its contract).
+    let outcome = unsafe { Box::from_raw(word as usize as *mut SpawnOutcome) };
+    if outcome.disc == 0 && desc.first() == Some(&b'B') {
+        // SAFETY: nothing received the value (this function's contract), so
+        // its one owner is the copy released here.
+        unsafe {
+            let copy = counted_result(outcome.payload, desc, meta);
+            super::rc::gos_rt_rc_release(copy as usize as *mut u8);
+        }
+        return;
+    }
+    let kind = match (outcome.disc, desc.first()) {
+        (0, Some(kind)) => super::chan::elem_kind_of(*kind),
+        // The message of the panic that ended the goroutine.
+        (1, _) => super::chan::elem_kind_of(b'S'),
+        _ => 0,
+    };
+    // SAFETY: the kind is the type of the value the goroutine returned.
+    unsafe { super::chan::release_elem(kind, outcome.payload) };
 }
 
 /// Sends a boxed `SpawnOutcome` over the one-shot handle channel.
@@ -180,17 +241,15 @@ pub const SPAWN_ERR_KIND_STRING: i64 = 2;
 /// `String`: the failure counts, and its message is the generic one.
 pub const SPAWN_ERR_KIND_OTHER: i64 = 3;
 
-/// Copies a two-word `Result` / `Option` into an RC cell and answers the
-/// cell pointer, which is how a value wider than one slot is carried in
-/// a slot everywhere else in the ABI.
-fn box_two_word_value(disc: i64, payload: i64) -> i64 {
-    let words = [disc, payload];
-    // SAFETY: `words` is a live 16-byte buffer for the length of the
-    // call, and a null meta blob names a leaf with no RC children.
-    let cell = unsafe {
-        super::rc::gos_rt_rc_alloc_copy(16, std::ptr::null(), words.as_ptr().cast::<u8>())
-    };
-    cell as i64
+/// Stores a value that is returned in two registers in a new block, for the
+/// handle to carry in one word. [`counted_result`] turns it into a counted copy.
+fn box_two_word_value(value: i128) -> i64 {
+    let block = super::gos_rt_gc_alloc(16);
+    if !block.is_null() {
+        // SAFETY: `block` is a fresh 16-byte allocation.
+        unsafe { block.cast::<i128>().write_unaligned(value) };
+    }
+    block as i64
 }
 
 /// Renders a failed child's `Err` payload for the cohort's report.
@@ -262,8 +321,8 @@ pub unsafe extern "C" fn gos_rt_spawn(code: usize, env: usize) -> *mut super::ch
 /// `spawn(f) -> handle`, told how wide the callable's return is.
 ///
 /// `ret_words` is 1 for a value that fits one slot and 2 for a `Result`
-/// or `Option`, which comes back in two registers and is copied into an
-/// RC cell here so the handle carries it the way every other slot does.
+/// or `Option`, which comes back in two registers and is stored in a block
+/// so the handle carries it in one word.
 /// `err_kind` names the `Err` payload's shape so a cohort can render a
 /// failed child's message. `reason` is the spawn's own `reason:` label, or
 /// null when it carried none; the cohort's reports name a labelled child by
@@ -299,6 +358,8 @@ pub unsafe extern "C" fn gos_rt_spawn_ex(
         // which releases as it leaves.
         // SAFETY: `ch` is the channel just constructed above.
         unsafe { super::chan::chan_retain(&*ch) };
+        // SAFETY: as above.
+        unsafe { super::chan::gos_rt_chan_set_elem_kind(ch, super::chan::OUTCOME_ELEM) };
         let ch_addr = ch as usize;
         // The cohort is read on the spawning goroutine, before the task
         // is queued, so the child's slot is reserved in call order and a
@@ -364,6 +425,14 @@ pub unsafe extern "C" fn gos_rt_spawn_ex(
                 // SAFETY: `env` is the callable's environment blob, which `_env_ref`
                 // keeps live until the goroutine leaves.
                 unsafe { f(env) }.to_bits() as i64
+            } else if ret_words == RET_WORDS_WIDE {
+                type Fn1Int = unsafe extern "C-unwind" fn(usize) -> i128;
+                // SAFETY: `code` is the entry address of a closure-ABI `fn(env)` whose
+                // result has the register shape `ret_words` gives, which is this type.
+                let f: Fn1Int = unsafe { std::mem::transmute(code) };
+                // SAFETY: `env` is the callable's environment blob, which `_env_ref`
+                // keeps live until the goroutine leaves.
+                box_two_word_value(unsafe { f(env) })
             } else if ret_words >= 2 {
                 type Fn1Wide = unsafe extern "C-unwind" fn(usize) -> i128;
                 // SAFETY: `code` is the entry address of a closure-ABI `fn(env)` whose
@@ -380,7 +449,7 @@ pub unsafe extern "C" fn gos_rt_spawn_ex(
                     let message = unsafe { child_error_message(payload, err_kind) };
                     cohort_guard.failure = Some(message);
                 }
-                box_two_word_value(disc, payload)
+                box_two_word_value(wide)
             } else {
                 type Fn1 = unsafe extern "C-unwind" fn(usize) -> i64;
                 // SAFETY: `code` is the entry address of a closure-ABI `fn(env)` whose
@@ -446,7 +515,17 @@ pub unsafe extern "C" fn gos_rt_join(ch: *mut super::chan::GosChan) -> i128 {
         // SAFETY: the pointer was produced by `Box::into_raw` in the
         // spawn body; reclaim ownership and free it here.
         let outcome = unsafe { Box::from_raw(outcome_ptr) };
-        super::result::pack_result(outcome.disc, outcome.payload)
+        let payload = if outcome.disc == 0 {
+            // SAFETY: `ch` is live for the whole call, and the outcome's value
+            // is this join's alone.
+            unsafe {
+                let (desc, meta) = super::chan::result_shape(ch);
+                counted_result(outcome.payload, desc, meta)
+            }
+        } else {
+            outcome.payload
+        };
+        super::result::pack_result(outcome.disc, payload)
     })
 }
 

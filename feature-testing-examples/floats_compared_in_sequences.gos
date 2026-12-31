@@ -1,0 +1,12 @@
+//! Sequence methods compare floats as `==` does.
+
+fn main() {
+    let nan = 0.0 / 0.0
+    println(#[nan, nan, 1.0].dedup().len())
+    println(#[0.0, -0.0, 1.0].dedup().len())
+    println(#[(nan, 1), (nan, 1)].dedup().len())
+    println(#[(0.0, 1), (-0.0, 1)].dedup().len())
+    println(#[nan].contains(nan))
+    println(#[0.0].contains(-0.0))
+    println(f"{#[nan].index_of(nan):?} {#[(nan, 1)].index_of((nan, 1)):?} {#[0.0].count_of(-0.0)}")
+}

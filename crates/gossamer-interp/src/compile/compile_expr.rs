@@ -169,7 +169,10 @@ impl<'tcx> FnBuilder<'tcx> {
     /// which wraps this method and coerces via `as_value`.
     pub(crate) fn compile_expr_ex(&mut self, expr: &HirExpr) -> RuntimeResult<TypedReg> {
         let start = self.instrs.len();
-        let result = self.compile_expr_ex_inner(expr);
+        let mut result = self.compile_expr_ex_inner(expr);
+        if result.is_ok() && self.may_run_own_order(expr) {
+            result = self.raise_comparison_panic().and(result);
+        }
         if result.is_ok() {
             self.annotate_instructions(start, expr.span);
         }
@@ -208,7 +211,7 @@ impl<'tcx> FnBuilder<'tcx> {
                 if let Some(tr) = self.try_inline_user_call(callee, args)? {
                     return Ok(tr);
                 }
-                let reg = self.compile_call_ex(callee, args, expr.ty)?;
+                let reg = self.compile_call_ex(callee, args, self.built_ty(expr))?;
                 Ok(TypedReg {
                     reg,
                     kind: RegKind::Value,
@@ -570,9 +573,62 @@ impl<'tcx> FnBuilder<'tcx> {
         }
     }
 
+    /// Raises the panic of a comparison the last operation ran. A check that
+    /// ends the code so far covers it already.
+    fn raise_comparison_panic(&mut self) -> RuntimeResult<()> {
+        const RAISE: &str = "__raise_comparison_panic";
+        let raise = self.global_idx(RAISE);
+        if matches!(self.instrs.last(), Some(Op::CallGlobal { global_idx, .. }) if *global_idx == raise)
+        {
+            return Ok(());
+        }
+        self.emit_global_call(RAISE, &[]).map(|_| ())
+    }
+
+    /// Whether evaluating `expr` may run a hand-written `cmp` or `eq` from
+    /// inside a builtin or a structural comparison.
+    fn may_run_own_order(&self, expr: &HirExpr) -> bool {
+        self.tcx.has_written_orders()
+            && match &expr.kind {
+                HirExprKind::Binary { op, lhs, .. } => {
+                    matches!(
+                        op,
+                        HirBinaryOp::Eq
+                            | HirBinaryOp::Ne
+                            | HirBinaryOp::Lt
+                            | HirBinaryOp::Le
+                            | HirBinaryOp::Gt
+                            | HirBinaryOp::Ge
+                    ) && !matches!(
+                        self.tcx.kind(self.static_ty(lhs)),
+                        Some(
+                            TyKind::Int(_)
+                                | TyKind::Float(_)
+                                | TyKind::Bool
+                                | TyKind::Char
+                                | TyKind::String
+                        )
+                    )
+                }
+                // An index may look a key up in an ordered map.
+                HirExprKind::Index { base, .. } => matches!(
+                    self.tcx.kind(self.unwrap_ref(self.static_ty(base))),
+                    Some(TyKind::HashMap { ordered: true, .. })
+                ),
+                HirExprKind::Assign { place, .. } => {
+                    !matches!(place.kind, HirExprKind::Path { .. })
+                }
+                HirExprKind::MethodCall { .. } | HirExprKind::Call { .. } => true,
+                _ => false,
+            }
+    }
+
     pub(crate) fn compile_expr(&mut self, expr: &HirExpr) -> RuntimeResult<Reg> {
         let start = self.instrs.len();
-        let result = self.compile_expr_inner(expr);
+        let mut result = self.compile_expr_inner(expr);
+        if result.is_ok() && self.may_run_own_order(expr) {
+            result = self.raise_comparison_panic().and(result);
+        }
         if result.is_ok() {
             self.annotate_instructions(start, expr.span);
         }
@@ -622,7 +678,7 @@ impl<'tcx> FnBuilder<'tcx> {
                     } else if let Some(tr) = self.try_inline_user_call(callee, args)? {
                         tr
                     } else {
-                        let reg = self.compile_call_ex(callee, args, expr.ty)?;
+                        let reg = self.compile_call_ex(callee, args, self.built_ty(expr))?;
                         TypedReg {
                             reg,
                             kind: RegKind::Value,
@@ -2107,25 +2163,6 @@ impl<'tcx> FnBuilder<'tcx> {
                 args: call_args,
             },
         })
-    }
-}
-
-/// Operator-overload impl-method name for an arithmetic binary operator
-/// (`+` -> `add`, `-` -> `sub`, `*` -> `mul`, `/` -> `div`), or `None` when
-/// the operator does not dispatch to a user method.
-fn arith_overload_method(op: HirBinaryOp) -> Option<&'static str> {
-    match op {
-        HirBinaryOp::Add => Some("add"),
-        HirBinaryOp::Sub => Some("sub"),
-        HirBinaryOp::Mul => Some("mul"),
-        HirBinaryOp::Div => Some("div"),
-        HirBinaryOp::Rem => Some("rem"),
-        HirBinaryOp::BitAnd => Some("bitand"),
-        HirBinaryOp::BitOr => Some("bitor"),
-        HirBinaryOp::BitXor => Some("bitxor"),
-        HirBinaryOp::Shl => Some("shl"),
-        HirBinaryOp::Shr => Some("shr"),
-        _ => None,
     }
 }
 

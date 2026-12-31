@@ -799,7 +799,7 @@ fn find_share_transfers(
     out
 }
 
-fn block_predecessor_counts(body: &Body) -> Vec<usize> {
+pub(crate) fn block_predecessor_counts(body: &Body) -> Vec<usize> {
     let mut counts = vec![0; body.blocks.len()];
     for block in &body.blocks {
         for succ in successor_indices(&block.terminator) {

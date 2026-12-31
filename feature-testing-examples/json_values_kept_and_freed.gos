@@ -1,0 +1,189 @@
+use std::encoding::json
+use std::errors
+
+fn counted(text: String, rounds: i64) -> json::Value {
+    let mut doc = json::parse(text).unwrap_or(json::Value::Null)
+    let mut i = 0
+    while i < rounds {
+        doc = json::set(doc, "count", json::Value::Int(i))
+        json::set(&mut doc, "seen", json::Value::Bool(true))
+        i += 1
+    }
+    doc
+}
+
+fn counted_ok(text: String, rounds: i64) -> Result<json::Value, errors::Error> {
+    let mut doc = json::parse(text)?
+    let mut i = 0
+    while i < rounds {
+        json::set(&mut doc, "count", json::Value::Int(i))
+        i += 1
+    }
+    Ok(doc)
+}
+
+struct Page {
+    title: String
+    body: json::Value
+
+    fn tag(&mut self, n: i64) -> () {
+        put(&mut self.body, "tag", n)
+    }
+}
+
+fn put(doc: &mut json::Value, key: String, n: i64) -> () {
+    json::set(doc, key, json::Value::Int(n))
+}
+
+fn replace(doc: &mut json::Value, n: i64) -> json::Value {
+    let was = *doc
+    *doc = json::Value::Array(#[json::Value::Int(n), was])
+    was
+}
+
+fn swap(a: &mut json::Value, b: &mut json::Value) {
+    let held = *a
+    *a = *b
+    *b = held
+}
+
+fn with_tag(mut doc: json::Value) -> json::Value {
+    put(&mut doc, "tag", 1)
+    doc
+}
+
+fn cleared(mut doc: json::Value, clear: bool) -> json::Value {
+    if clear {
+        doc = json::Value::Null
+    }
+    doc
+}
+
+fn values_change_through_a_reference() {
+    let mut doc = json::parse("{\"a\":1}").unwrap()
+    let before = doc
+    let mut kept: Vec<json::Value> = #[]
+    for n in 0..3 {
+        put(&mut doc, "n", n)
+        kept.push(doc)
+    }
+    println(f"changed: {doc}")
+    println(f"copy made before: {before}")
+    println(f"copies made between: {json::Value::Array(kept)}")
+    let was = replace(&mut doc, 5)
+    println(f"replaced {was} with {doc}")
+    let mut other = json::Value::Int(2)
+    swap(&mut doc, &mut other)
+    println(f"swapped: {doc} {other}")
+    *(&mut doc) = other
+    println(f"set to another: {doc} {other}")
+
+    let given = json::parse("{}").unwrap()
+    println(f"a parameter's copy: {with_tag(given)} {given}")
+    println(f"a rebound parameter: {cleared(given, true)} {cleared(given, false)} {given}")
+
+    let mut page = Page { title: "home", body: given }
+    let body = page.body
+    page.tag(4)
+    println(f"field: {page.body} {body} {given} {page.title}")
+
+    let mut rows = #[given, json::Value::Int(1)]
+    let first = rows[0]
+    put(&mut rows[0], "row", 6)
+    let _ = replace(&mut rows[1], 7)
+    println(f"element: {rows[0]} {rows[1]} {first}")
+    for row in &mut rows {
+        *row = json::Value::Bool(true)
+    }
+    println(f"every element: {rows[0]} {rows[1]} {first}")
+
+    let mut by_name = { "a": given }
+    let entry = by_name["a"]
+    put(&mut by_name["a"], "map", 8)
+    println(f"map entry: {by_name["a"]} {entry}")
+}
+
+fn copies_outlive_the_element_they_were_read_from() {
+    let mut rows = #[json::parse("[1,2]").unwrap(), json::parse("[3]").unwrap(), json::parse("{\"a\":4}").unwrap()]
+    let first = rows[0]
+    let last = rows[2]
+    let head = rows.first()
+    let second = rows.get(1)
+    rows[0] = json::Value::Int(7)
+    let _ = rows.pop()
+    println(f"copy of a replaced element: {first}")
+    println(f"copy of a removed element: {last}")
+    if let Some(v) = head {
+        println(f"first() read before the write: {v}")
+    }
+    if let Some(v) = second {
+        println(f"get(1) read before the write: {v}")
+    }
+    println(f"replaced element: {rows[0]}")
+    let mut found = 0
+    for _ in 0..3 {
+        if rows.first().is_some() { found += 1 }
+        if rows.get(1).is_some() { found += 1 }
+        if rows.get(9).is_some() { found += 1 }
+    }
+    println(f"{rows.len()} {found}")
+}
+
+fn defaults_stand_in_for_a_failed_parse() {
+    let fallback = json::parse("[9]").unwrap()
+    for text in #["{\"a\":1}", "{bad"] {
+        let doc = json::parse(text).unwrap_or(json::Value::Null)
+        println(f"or null: {doc}")
+        let other = json::parse(text).unwrap_or(fallback)
+        println(f"or fallback: {other}")
+    }
+    println(f"fallback unchanged: {fallback}")
+    let once = json::parse("[8,8]").unwrap()
+    let mut total = 0
+    for round in 0..20 {
+        let doc = json::parse(if round % 2 == 0 { "{bad" } else { "[1]" }).unwrap_or(once)
+        total += json::len(doc).unwrap_or(0)
+    }
+    println(f"one default for every pass: {total}")
+    let doc = json::parse("{\"paths\":{\"a\":1,\"b\":2}}").unwrap()
+    for key in #["paths", "absent"] {
+        let found = json::get(doc, key).unwrap_or(doc)
+        let mut names = #[]
+        for name in json::keys(found).unwrap_or(#[]) {
+            names.push(name)
+        }
+        let joined = names.join(",")
+        println(f"{key}: {joined}")
+    }
+    println(f"document unchanged: {doc}")
+}
+
+fn numbers_keep_their_kinds() {
+    let doc = json::parse("[5,-0.5,7,2.0,18446744073709551615]").unwrap()
+    let mut copied: Vec<json::Value> = #[]
+    for item in json::as_array(doc).unwrap() {
+        copied.push(item)
+    }
+    println(f"copied numbers: {json::Value::Array(copied)}")
+    let mut built: Vec<json::Value> = #[]
+    built.push(json::at(doc, 0).unwrap())
+    built.push(json::at(doc, 1).unwrap())
+    built.push(json::Value::Int(3))
+    built.push(json::Value::Float(4.0))
+    println(f"built numbers: {json::Value::Array(built)}")
+    println(f"whole root: {json::parse("5").unwrap()}")
+    println(f"fraction root: {json::parse("2.5").unwrap()}")
+    println(json::as_i64(json::at(doc, 0).unwrap()).unwrap() + 1)
+    println(json::as_f64(json::at(doc, 1).unwrap()).unwrap() * 2.0)
+}
+
+fn main() {
+    values_change_through_a_reference()
+    copies_outlive_the_element_they_were_read_from()
+    defaults_stand_in_for_a_failed_parse()
+    numbers_keep_their_kinds()
+    println(counted("{\"note\":\"n\"}", 5))
+    println(counted("{bad", 2))
+    println(counted_ok("{\"a\":1}", 3).unwrap())
+    println(counted_ok("{bad", 3).is_err())
+}

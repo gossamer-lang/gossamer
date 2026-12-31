@@ -732,8 +732,11 @@ struct BlockLastUse {
 }
 
 impl BlockLastUse {
-    fn new(block: &HirBlock) -> Self {
-        let mut this = Self::default();
+    fn new(block: &HirBlock, inherited: &[String]) -> Self {
+        let mut this = Self {
+            locals: inherited.iter().cloned().collect(),
+            ..Self::default()
+        };
         for (idx, stmt) in block.stmts.iter().enumerate() {
             if let HirStmtKind::Let { pattern, .. } = &stmt.kind {
                 let mut names = HashSet::new();
@@ -1028,8 +1031,11 @@ impl BlockLastUse {
 /// immediately after that statement because their final read in the block has
 /// completed. This is deliberately conservative: shadowing, captures, defers,
 /// and tail-expression uses keep a name live until normal scope exit.
-pub(crate) fn block_last_use_clears(block: &HirBlock) -> Vec<Vec<String>> {
-    let mut a = BlockLastUse::new(block);
+///
+/// `inherited` lists the enclosing block's locals that only `block` still
+/// reads, so they are cleared after their last statement here.
+pub(crate) fn block_last_use_clears(block: &HirBlock, inherited: &[String]) -> Vec<Vec<String>> {
+    let mut a = BlockLastUse::new(block, inherited);
     for (idx, stmt) in block.stmts.iter().enumerate() {
         a.visit_top_stmt(stmt, idx);
     }

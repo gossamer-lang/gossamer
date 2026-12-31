@@ -128,6 +128,8 @@ impl<'a> Builder<'a> {
             defer_stack: Vec::new(),
             next_defer_id: 0,
             unwind: None,
+            declared_orders: std::cell::RefCell::default(),
+            key_enclosing: std::cell::RefCell::default(),
             running_defers: Vec::new(),
             in_unwind_pad: 0,
         }
@@ -725,9 +727,9 @@ impl<'a> Builder<'a> {
                 // A 128-bit integer keys by its two words.
                 TyKind::Int(int) if int.is_wide() => return true,
                 TyKind::Vec(_) | TyKind::Slice(_) => return self.key_descriptor(cur).is_some(),
-                // An `Option<T>` is keyed by its two words, exactly as a
-                // two-element tuple is.
-                TyKind::Adt { def, .. } if def.local == u32::MAX - 1 => {
+                // An `Option<T>` or a `Result<T, E>` is keyed by its two
+                // words.
+                TyKind::Adt { def, .. } if def.local >= u32::MAX - 1 => {
                     return self.key_descriptor(cur).is_some();
                 }
                 TyKind::Adt { .. } if self.tcx.is_flat_enum_ty(cur) => {
@@ -736,26 +738,83 @@ impl<'a> Builder<'a> {
                 TyKind::Adt { def, .. } if self.tcx.is_drop_type(*def) => {
                     return self.key_descriptor(cur).is_some();
                 }
+                // An enum the shorter enum descriptor cannot describe or order
+                // keys by its variants' layouts.
+                TyKind::Adt { def, .. }
+                    if self.tcx.is_rc_managed(cur) && self.tcx.is_payload_enum(cur) =>
+                {
+                    return (self.enum_eq_blob(*def, cur).is_none()
+                        || self.tcx.enum_payload_words_need_types(cur))
+                        && self.key_descriptor(cur).is_some();
+                }
                 TyKind::Adt { .. } => return self.struct_name_of(cur).is_some(),
                 _ => return false,
             }
         }
     }
 
+    /// The structural description of the enum `ty`, declared as `def`, when
+    /// every payload has a kind it covers.
+    fn enum_eq_blob(&self, def: gossamer_resolve::DefId, ty: Ty) -> Option<Vec<i64>> {
+        let gossamer_types::TyKind::Adt { substs, .. } = self.tcx.kind_of(ty) else {
+            return None;
+        };
+        let variants = self.tcx.enum_variant_tys_of(def, substs)?;
+        let mut blob: Vec<i64> = vec![variants.len() as i64];
+        for fields in variants {
+            blob.push(fields.len() as i64);
+            for &field in fields {
+                blob.push(self.enum_eq_field_kind(field, def)?);
+            }
+        }
+        Some(blob)
+    }
+
     /// Per-slot layout descriptor for a struct / tuple used as a map key, or
     /// `None` if the type can't be content-keyed. Each character describes one
     /// 8-byte slot of the aggregate's flat buffer: `'s'` = scalar (read
-    /// inline), `'S'` = `String` pointer (dereferenced and folded by content).
+    /// inline; `'u'` for a `u64` / `usize`, `'f'` for a float), `'S'` =
+    /// `String` pointer (dereferenced and folded by content).
     /// Nested all-scalar / String structs inline their slots, so the
     /// descriptor flattens them. `Vec` / nested-enum fields aren't keyable.
     pub(crate) fn key_descriptor(&self, ty: Ty) -> Option<String> {
         let mut out = String::new();
         let mut boxed = Vec::new();
-        if !self.append_key_descriptor(ty, &mut out, &mut boxed) {
-            return None;
-        }
-        // The layouts the `B` slots point at follow the per-slot part, one
-        // parenthesised descriptor each, in slot order.
+        self.append_key_descriptor(ty, &mut out, &mut boxed)
+            .then(|| Self::with_boxed_layouts(out, boxed))
+    }
+
+    /// The layouts of the variants of the enum `def` with the arguments
+    /// `substs`, one parenthesised descriptor each, as a `T` slot carries them.
+    fn enum_key_variants(
+        &self,
+        def: gossamer_resolve::DefId,
+        substs: &gossamer_types::Substs,
+    ) -> Option<String> {
+        let actual = self.tcx.enum_variant_tys_of(def, substs)?;
+        let declared = self.tcx.enum_variant_tys(def)?;
+        let variants = actual
+            .iter()
+            .zip(declared)
+            .map(|(fields, declared)| {
+                let (mut out, mut boxed) = (String::new(), Vec::new());
+                for (&field, &declared) in fields.iter().zip(declared) {
+                    if self.parameter_payload_is_boxed(declared, field) {
+                        out.push('B');
+                        boxed.push(self.key_descriptor(field)?);
+                    } else if !self.append_key_descriptor(field, &mut out, &mut boxed) {
+                        return None;
+                    }
+                }
+                Some(Self::with_boxed_layouts(out, boxed))
+            })
+            .collect::<Option<Vec<String>>>()?;
+        Some(Self::with_boxed_layouts(String::new(), variants))
+    }
+
+    /// The slots `out` followed by the layouts their boxed values have, one
+    /// parenthesised descriptor each, in slot order.
+    fn with_boxed_layouts(mut out: String, boxed: Vec<String>) -> String {
         if !boxed.is_empty() {
             out.push('|');
             for inner in boxed {
@@ -764,7 +823,87 @@ impl<'a> Builder<'a> {
                 out.push(')');
             }
         }
-        Some(out)
+        out
+    }
+
+    /// Describes a packed value of scalars as a key: one `P` slot, then a `p`
+    /// per further word it spans; its leaves follow the `|` as
+    /// `<kind><width>@<offset>;`. Only the leaves count, in field order, and
+    /// no byte between or after them.
+    fn append_packed_key_descriptor(
+        &self,
+        ty: Ty,
+        out: &mut String,
+        boxed: &mut Vec<String>,
+    ) -> bool {
+        use gossamer_types::TyKind;
+        let (Some(layout), Some(leaves)) = (self.tcx.packed_layout(ty), self.tcx.packed_leaves(ty))
+        else {
+            return false;
+        };
+        out.push('P');
+        for _ in 1..layout.size / 8 {
+            out.push('p');
+        }
+        let mut inner = String::new();
+        for (offset, leaf) in leaves {
+            let width = self.tcx.packed_scalar_bytes(leaf).unwrap_or(8);
+            let kind = match self.tcx.narrow_int_storage(leaf) {
+                Some((_, true)) => 'i',
+                Some((_, false)) => 'u',
+                None if matches!(self.tcx.kind_of(leaf), TyKind::Int(_)) => {
+                    if matches!(
+                        self.tcx.kind_of(leaf),
+                        TyKind::Int(gossamer_types::IntTy::U64 | gossamer_types::IntTy::Usize)
+                    ) {
+                        'u'
+                    } else {
+                        'i'
+                    }
+                }
+                None if matches!(self.tcx.kind_of(leaf), TyKind::Float(_)) => 'f',
+                None => 'u',
+            };
+            inner.push_str(&format!("{kind}{width}@{offset};"));
+        }
+        boxed.push(inner);
+        true
+    }
+
+    /// Describes the payload word of an `Option` or a `Result` holding a
+    /// `payload`: the value when it fits the word, and otherwise a `B` slot
+    /// for the block the word points at.
+    fn append_carrier_payload(
+        &self,
+        payload: Ty,
+        out: &mut String,
+        boxed: &mut Vec<String>,
+    ) -> bool {
+        use gossamer_types::TyKind;
+        let unit = match self.tcx.kind_of(payload) {
+            TyKind::Unit => true,
+            TyKind::Tuple(elems) => elems.is_empty(),
+            _ => false,
+        };
+        if unit {
+            out.push('s');
+            return true;
+        }
+        if self.is_inline_aggregate_ty(payload)
+            || self.tcx.is_wide_int(payload)
+            || self.is_result_or_option_adt(payload)
+            || self.tcx.is_inline_enum_ty(payload)
+            || self.tcx.is_flat_enum_ty(payload)
+        {
+            let Some(inner) = self.key_descriptor(payload) else {
+                return false;
+            };
+            out.push('B');
+            boxed.push(inner);
+            true
+        } else {
+            self.append_key_descriptor(payload, out, boxed)
+        }
     }
 
     fn append_key_descriptor(&self, ty: Ty, out: &mut String, boxed: &mut Vec<String>) -> bool {
@@ -784,7 +923,11 @@ impl<'a> Builder<'a> {
                 out.push('u');
                 true
             }
-            TyKind::Int(_) | TyKind::Bool | TyKind::Char | TyKind::Float(_) => {
+            TyKind::Float(_) => {
+                out.push('f');
+                true
+            }
+            TyKind::Int(_) | TyKind::Bool | TyKind::Char => {
                 out.push('s');
                 true
             }
@@ -792,8 +935,9 @@ impl<'a> Builder<'a> {
                 out.push('S');
                 true
             }
-            // A sequence of one-word scalars folds by content as raw bytes
-            // (`V`). A sequence of strings, sequences, or inline aggregates
+            // A sequence of one-word scalars folds by content as raw bytes:
+            // `V` for signed elements, `U` for unsigned ones, and `F` for
+            // floats, which is how they order. A sequence of strings, sequences, or inline aggregates
             // folds each element under the element's own descriptor (`E`).
             TyKind::Vec(elem) | TyKind::Slice(elem) => {
                 let elem = *elem;
@@ -804,13 +948,19 @@ impl<'a> Builder<'a> {
                     TyKind::Int(_) | TyKind::Bool | TyKind::Char | TyKind::Float(_)
                 ) || self.tcx.fieldless_enum_bytes(elem).is_some();
                 if scalar {
-                    out.push('V');
+                    use gossamer_types::IntTy;
+                    out.push(match self.tcx.kind_of(elem) {
+                        TyKind::Int(IntTy::U64 | IntTy::Usize) => 'U',
+                        TyKind::Float(_) => 'F',
+                        _ => 'V',
+                    });
                     return true;
                 }
                 let described = matches!(
                     self.tcx.kind_of(elem),
                     TyKind::String | TyKind::Vec(_) | TyKind::Slice(_)
-                ) || self.is_inline_slot_block(elem);
+                ) || self.is_inline_slot_block(elem)
+                    || self.tcx.is_rc_managed(elem) && self.tcx.is_payload_enum(elem);
                 let Some(inner) = described.then(|| self.key_descriptor(elem)).flatten() else {
                     return false;
                 };
@@ -818,43 +968,8 @@ impl<'a> Builder<'a> {
                 boxed.push(inner);
                 true
             }
-            // A packed tuple is one `P` slot, then a `p` per further word it
-            // spans; its leaves follow the `|` as `<kind><width>@<offset>;`.
             TyKind::Tuple(_) if self.tcx.packed_layout(ty).is_some() => {
-                let (Some(layout), Some(leaves)) =
-                    (self.tcx.packed_layout(ty), self.tcx.packed_leaves(ty))
-                else {
-                    return false;
-                };
-                out.push('P');
-                for _ in 1..layout.size / 8 {
-                    out.push('p');
-                }
-                let mut inner = String::new();
-                for (offset, leaf) in leaves {
-                    let width = self.tcx.packed_scalar_bytes(leaf).unwrap_or(8);
-                    let kind = match self.tcx.narrow_int_storage(leaf) {
-                        Some((_, true)) => 'i',
-                        Some((_, false)) => 'u',
-                        None if matches!(self.tcx.kind_of(leaf), TyKind::Int(_)) => {
-                            if matches!(
-                                self.tcx.kind_of(leaf),
-                                TyKind::Int(
-                                    gossamer_types::IntTy::U64 | gossamer_types::IntTy::Usize
-                                )
-                            ) {
-                                'u'
-                            } else {
-                                'i'
-                            }
-                        }
-                        None if matches!(self.tcx.kind_of(leaf), TyKind::Float(_)) => 'f',
-                        None => 'u',
-                    };
-                    inner.push_str(&format!("{kind}{width}@{offset};"));
-                }
-                boxed.push(inner);
-                true
+                self.append_packed_key_descriptor(ty, out, boxed)
             }
             TyKind::Tuple(elems) => {
                 let elems = elems.clone();
@@ -884,21 +999,29 @@ impl<'a> Builder<'a> {
                 let Some(payload) = substs.types().first().copied() else {
                     return false;
                 };
-                if self.is_inline_aggregate_ty(payload)
-                    || self.tcx.is_wide_int(payload)
-                    || self.is_result_or_option_adt(payload)
-                    || self.tcx.is_inline_enum_ty(payload)
-                    || self.tcx.is_flat_enum_ty(payload)
-                {
-                    let Some(inner) = self.key_descriptor(payload) else {
+                self.append_carrier_payload(payload, out, boxed)
+            }
+            // A `Result<T, E>` key is its two-word carrier too. The payload
+            // word is a `T` or an `E` by the discriminant, so the two layouts
+            // follow as an enum's variants do.
+            TyKind::Adt { def, substs } if def.local == u32::MAX => {
+                let substs = substs.clone();
+                let mut layouts = Vec::new();
+                for &payload in substs.types().iter().take(2) {
+                    let (mut slot, mut inner) = (String::new(), Vec::new());
+                    if !self.append_carrier_payload(payload, &mut slot, &mut inner)
+                        || slot.len() != 1
+                    {
                         return false;
-                    };
-                    out.push('B');
-                    boxed.push(inner);
-                    true
-                } else {
-                    self.append_key_descriptor(payload, out, boxed)
+                    }
+                    layouts.push(Self::with_boxed_layouts(slot, inner));
                 }
+                if layouts.len() != 2 {
+                    return false;
+                }
+                out.push_str("Xx");
+                boxed.push(Self::with_boxed_layouts(String::new(), layouts));
+                true
             }
             // A fieldless enum is its discriminant word.
             TyKind::Adt { .. } if self.tcx.fieldless_enum_bytes(ty).is_some() => {
@@ -919,19 +1042,66 @@ impl<'a> Builder<'a> {
                     .iter()
                     .all(|region| self.append_key_descriptor(*region, out, boxed))
             }
+            // An enum held as a counted node is one `T` slot. The layouts of
+            // its variants follow as a `B` slot's payload does, one each.
+            TyKind::Adt { def, substs }
+                if self.tcx.is_rc_managed(ty) && self.tcx.is_payload_enum(ty) =>
+            {
+                let (def, substs) = (*def, substs.clone());
+                if let Some(level) = self
+                    .key_enclosing
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .position(|&e| e == ty)
+                {
+                    let Some(level) = u32::try_from(level)
+                        .ok()
+                        .and_then(|n| char::from_digit(n, 10))
+                    else {
+                        return false;
+                    };
+                    out.push(level);
+                    return true;
+                }
+                self.key_enclosing.borrow_mut().push(ty);
+                let variants = self.enum_key_variants(def, &substs);
+                self.key_enclosing.borrow_mut().pop();
+                let Some(variants) = variants else {
+                    return false;
+                };
+                out.push('T');
+                boxed.push(variants);
+                true
+            }
             // A two-word enum whose payloads are scalars is its discriminant
             // and its payload word.
             TyKind::Adt { def, .. } if self.tcx.is_inline_enum_ty(ty) => {
-                let scalar_payloads = self.tcx.enum_variant_tys(*def).is_some_and(|variants| {
-                    variants.iter().flatten().all(|field| {
-                        matches!(
-                            self.tcx.kind_of(self.tcx.peel_nominal(*field)),
-                            TyKind::Int(_) | TyKind::Bool | TyKind::Char | TyKind::Float(_)
-                        )
-                    })
-                });
-                out.push_str("ss");
-                scalar_payloads
+                // The word orders by one letter, so every payload has to
+                // order alike.
+                let mut letter = None;
+                for field in self
+                    .tcx
+                    .enum_variant_tys(*def)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    let order = match self.tcx.kind_of(self.tcx.peel_nominal(*field)) {
+                        TyKind::Int(gossamer_types::IntTy::U64 | gossamer_types::IntTy::Usize) => {
+                            'u'
+                        }
+                        TyKind::Int(_) | TyKind::Bool | TyKind::Char => 's',
+                        TyKind::Float(_) => 'f',
+                        _ => return false,
+                    };
+                    if *letter.get_or_insert(order) != order {
+                        return false;
+                    }
+                }
+                out.push('s');
+                out.push(letter.unwrap_or('s'));
+                true
             }
             // A type with `impl Drop` is the node holding its record. It keys by
             // the record's fields, and a container holding it keeps a reference
@@ -958,6 +1128,9 @@ impl<'a> Builder<'a> {
             TyKind::Adt { def, substs } => {
                 if self.struct_name_of(ty).is_none() {
                     return false;
+                }
+                if self.tcx.packed_layout(ty).is_some() && self.tcx.packed_leaves(ty).is_some() {
+                    return self.append_packed_key_descriptor(ty, out, boxed);
                 }
                 // A packed struct's scalar words are their content:
                 // construction zeroes the padding between its narrow fields, so
@@ -1966,8 +2139,8 @@ impl<'a> Builder<'a> {
     /// parameter positions are not the reading body's: in a non-generic body
     /// they name nothing, and in a generic one they may name a different
     /// parameter. A binding takes the instantiated type so its value
-    /// representation is the one the payload was stored with. Payload offsets
-    /// stay on the declared list, which is what construction lays out by.
+    /// representation is the one the payload was stored with.
+    /// [`Self::placed_variant_tys`] gives the types payloads are laid out by.
     pub(crate) fn instantiated_variant_field_tys(
         &mut self,
         scrut_ty: Ty,
@@ -2073,6 +2246,54 @@ impl<'a> Builder<'a> {
         declared
             .get(i)
             .is_some_and(|&t| !self.tcx.ty_contains_param(t) && self.is_inline_aggregate_payload(t))
+    }
+
+    /// The type that places a payload declared as `declared` whose type in this
+    /// instance is `actual`. A type parameter's payload takes one word, or two
+    /// when an `Option`, a `Result`, or a 128-bit integer fills it.
+    pub(crate) fn placed_payload_ty(&self, declared: Ty, actual: Ty) -> Ty {
+        let two_words = |ty| {
+            crate::lower::carrier_ref::is_two_word_carrier(self.tcx, ty) || self.tcx.is_wide_int(ty)
+        };
+        if self.tcx.ty_contains_param(declared) && (two_words(declared) || two_words(actual)) {
+            actual
+        } else {
+            declared
+        }
+    }
+
+    /// The types that place the payload of `variant` in a node of `enum_ty`:
+    /// the declared ones, with a two-word value a type parameter stands for
+    /// spelled as itself.
+    pub(crate) fn placed_variant_tys(
+        &mut self,
+        enum_ty: Ty,
+        enum_name: &str,
+        variant: &str,
+    ) -> Option<Vec<Ty>> {
+        let declared = self.enums.field_tys_of(enum_name, variant)?;
+        let Some(actual) = self.instantiated_variant_field_tys(enum_ty, enum_name, variant) else {
+            return Some(declared);
+        };
+        Some(
+            declared
+                .iter()
+                .enumerate()
+                .map(|(i, &ty)| {
+                    actual
+                        .get(i)
+                        .map_or(ty, |&actual| self.placed_payload_ty(ty, actual))
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether a payload declared as `declared`, over the enum's type
+    /// parameters, is stored as the address of a box when its type is `actual`.
+    pub(crate) fn parameter_payload_is_boxed(&self, declared: Ty, actual: Ty) -> bool {
+        self.tcx.ty_contains_param(declared)
+            && self.is_boxable_aggregate_payload(actual)
+            && (self.tcx.is_flat_enum_ty(actual) || !self.tcx.is_payload_enum(actual))
     }
 
     /// The child entries of an inline payload of type `ty` that starts at
@@ -2299,7 +2520,11 @@ impl<'a> Builder<'a> {
         if def.local != u32::MAX && def.local != u32::MAX - 1 {
             return None;
         }
-        let is_copy_shape = |t: Ty| self.is_inline_slot_block(t) || self.is_result_or_option_adt(t);
+        let is_copy_shape = |t: Ty| {
+            self.is_inline_slot_block(t)
+                || self.is_result_or_option_adt(t)
+                || self.tcx.is_wide_int(t)
+        };
         let ok_side = substs.types().first().copied().is_some_and(is_copy_shape);
         let err_side = substs.types().get(1).copied().is_some_and(is_copy_shape);
         match (ok_side, err_side) {
@@ -2463,6 +2688,18 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Gives a set, deque, or heap built in a `send` argument its type. The
+    /// constructors type their result as a plain word, and the channel frees an
+    /// unread value by its type.
+    pub(crate) fn type_sent_table(&mut self, value: Local, ty: Ty) {
+        let decl = &self.locals[value.0 as usize];
+        if matches!(self.tcx.kind_of(decl.ty), gossamer_types::TyKind::Int(_))
+            && self.handle_runtime_kind(ty).is_some()
+        {
+            self.locals[value.0 as usize].ty = ty;
+        }
+    }
+
     /// Registers the metas a carrier sent on a channel is boxed under: the
     /// channel carries a counted copy of its two words, which the receiver's
     /// release gives back.
@@ -2511,7 +2748,11 @@ impl<'a> Builder<'a> {
         if def.local != u32::MAX && def.local != u32::MAX - 1 {
             return None;
         }
-        let is_copy_shape = |t: Ty| self.is_inline_slot_block(t) || self.is_result_or_option_adt(t);
+        let is_copy_shape = |t: Ty| {
+            self.is_inline_slot_block(t)
+                || self.is_result_or_option_adt(t)
+                || self.tcx.is_wide_int(t)
+        };
         let ok_side = substs.types().first().copied().is_some_and(is_copy_shape);
         let err_side = substs.types().get(1).copied().is_some_and(is_copy_shape);
         let gate = match (ok_side, err_side) {
@@ -2726,7 +2967,10 @@ impl<'a> Builder<'a> {
     /// is what makes that copy own the value's heap children: the copy takes a
     /// share of each, and the receiver's release of the copy gives them back.
     pub(crate) fn ensure_sent_aggregate_meta(&mut self, ty: Ty) {
-        if !self.is_inline_aggregate_ty(ty) {
+        // An `Option` or a `Result` is boxed too, and its box owns a payload counted in place.
+        let carrier = self.is_result_or_option_adt(ty)
+            && crate::lower::helpers::carrier_arm_child_kinds(self.tcx, ty).is_some();
+        if !carrier && !self.is_inline_aggregate_ty(ty) {
             return;
         }
         let _ = self.ensure_aggr_struct_meta(ty);
@@ -2772,10 +3016,9 @@ impl<'a> Builder<'a> {
         while let TyKind::Ref { inner, .. } = self.tcx.kind_of(ty) {
             ty = *inner;
         }
-        let TyKind::Adt { def, .. } = self.tcx.kind_of(ty) else {
+        let TyKind::Adt { def, .. } = *self.tcx.kind_of(ty) else {
             return None;
         };
-        let def = *def;
         // Only heap (RC-managed, non-inline 2-word) user enums reach the
         // pointer-identity path this replaces.
         if self.tcx.is_inline_enum_ty(ty) || !self.tcx.is_rc_managed(ty) {
@@ -2785,14 +3028,7 @@ impl<'a> Builder<'a> {
         if self.tcx.rc_meta(&symbol).is_some() {
             return Some(symbol);
         }
-        let variants = self.tcx.enum_variant_tys(def)?.to_vec();
-        let mut blob: Vec<i64> = vec![variants.len() as i64];
-        for fields in &variants {
-            blob.push(fields.len() as i64);
-            for &fty in fields {
-                blob.push(self.enum_eq_field_kind(fty, def)?);
-            }
-        }
+        let blob = self.enum_eq_blob(def, ty)?;
         self.tcx.register_rc_meta(symbol.clone(), blob);
         Some(symbol)
     }

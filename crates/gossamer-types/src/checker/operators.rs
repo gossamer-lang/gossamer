@@ -1058,6 +1058,7 @@ impl TypeChecker<'_> {
             // call.
             self.record(operand.id, resolved);
             if let Some(ret) = self.adt_op_method_ret(resolved, "not", 0) {
+                self.record_operator_const_args(operand.id, resolved, "not");
                 ret
             } else {
                 let ty = self.render_public_ty(resolved);
@@ -1105,6 +1106,7 @@ impl TypeChecker<'_> {
         } else if self.adt_name_of(resolved).is_some() {
             self.record(operand.id, resolved);
             if let Some(ret) = self.adt_op_method_ret(resolved, "neg", 0) {
+                self.record_operator_const_args(operand.id, resolved, "neg");
                 ret
             } else {
                 let ty = self.render_public_ty(resolved);
@@ -1471,12 +1473,14 @@ impl TypeChecker<'_> {
                 && let Some((chosen, ret)) =
                     self.rhs_typed_operator_method((lhs_res, rhs_res), method, span)
             {
+                self.record_operator_const_args(lhs.id, lhs_res, &chosen);
                 self.table.insert_operator_method(lhs.id, chosen);
                 return Some(ret);
             }
             if lhs_adt.is_some()
                 && let Some(ret) = self.adt_op_method_ret(lhs_res, method, 1)
             {
+                self.record_operator_const_args(lhs.id, lhs_res, method);
                 // The right operand is the method's argument.
                 if let Some(param) = self
                     .user_method_params_for(lhs_res, method)
@@ -3281,18 +3285,22 @@ impl TypeChecker<'_> {
         // so the place/value unification below is skipped on this path.
         if let Some(method) = assign_op_method(op) {
             let pr = self.infer.resolve(self.tcx, place_ty);
-            if self.adt_name_of(pr).is_some() {
+            if self.operand_nominal_name_of(pr).is_some()
+                && self.tcx.big_integer_signed(pr).is_none()
+            {
                 self.record(place.id, pr);
                 let vr = self.infer.resolve(self.tcx, value_ty);
-                if self.adt_name_of(vr).is_some() {
+                if self.operand_nominal_name_of(vr).is_some() {
                     self.record(value.id, vr);
                 }
                 if let Some((chosen, ret)) =
                     self.rhs_typed_operator_method((pr, vr), method, place.span)
                 {
+                    self.record_operator_const_args(place.id, pr, &chosen);
                     self.table.insert_operator_method(place.id, chosen);
                     self.unify(place_ty, ret, place.span);
                 } else if let Some(ret) = self.adt_op_method_ret(pr, method, 1) {
+                    self.record_operator_const_args(place.id, pr, method);
                     if let Some(param) = self
                         .user_method_params_for(pr, method)
                         .and_then(|params| params.first().copied())

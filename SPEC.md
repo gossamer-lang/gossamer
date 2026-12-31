@@ -1444,8 +1444,19 @@ arguments from the turbofish on the type it is called through
 (`Ring::<3>::blank()`) or from the instantiation the context expects
 (`let r: Ring<3> = Ring::new()`), and a call that names neither reports
 `GT0088`. A method receives a const parameter as a value only when its body
-names it. All of this
-runs identically on the bytecode VM, the Cranelift JIT, and the LLVM AOT
+names it.
+
+Lists, maps, sorting, and printing call a type's `eq`, `cmp`, `partial_cmp`,
+`fmt`, and `hash` with the values alone. Such a method can read a const
+parameter only when an array field of the type has it as its length;
+otherwise it is `GT0162`. Store the number in a field and read the field:
+
+```text
+struct Modulo<const M: i64> { v: i64 }           // GT0162 if `fmt` reads `M`
+struct Modulo { v: i64, modulus: i64 }           // `fmt` reads `self.modulus`
+```
+
+All of this runs identically on the bytecode VM, the Cranelift JIT, and the LLVM AOT
 tiers.
 
 Monomorphisation specialises each `(def, substs)` pair independently
@@ -1472,7 +1483,7 @@ lane type or count, and any operation the lane type does not define, reports
 A vector is built with `Simd::from_array([..])`, which takes `N` from the
 array's length; `Simd::splat(v)`, whose lane count comes from the type the
 context expects; or `Simd::load(xs, offset)`, which reads `N` lanes of a `Vec`,
-slice, or fixed array and also takes `N` from the expected type.
+slice, fixed array, or `ffi::View` and also takes `N` from the expected type.
 `v.store(&mut xs, offset)` writes the lanes back. A load or store checks its
 whole window once and panics with the same message on every tier when the
 window reaches past either end, before any lane moves. `Simd::load_or(xs,
@@ -1843,6 +1854,13 @@ The control-flow constructs `if`, `match`, `loop`, `while`, `for`,
 evaluate to `()`. `loop` can return a value via `break value`; a `loop`
 left only by plain `break`s evaluates to `()`, and one nothing breaks out of
 has type `!`.
+
+**Evaluation order.** The arguments of a call, the elements of a literal, and
+the two sides of an operator are evaluated left to right, and each is read when
+its turn comes: in `f(m, m.remove(k))` the first argument still contains `k`.
+Struct fields and named arguments follow the declaration's order. An
+assignment evaluates its value first, then each index in the place it writes,
+once: `xs[f()] += g()` runs `g`, then `f`.
 
 A comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`), or comparisons joined by
 `&&` / `||`, written as a statement drops its answer and is `GT0136`: `count == 5` on its own line meant `count = 5`, an
@@ -4283,7 +4301,8 @@ Rules:
   len) }` reads and writes `len` values in place instead of copying:
   `v.get(i)` and `v[i]`, `v.set(i, value)`, `v.slice(lo, hi)`,
   `v.fill(value)`, `v.copy_from(values)`, and `v.to_vec()`, each access
-  bounds-checked with the same panic on every tier. `ffi::atomic_load`,
+  bounds-checked with the same panic on every tier; `Simd::load(v, offset)`
+  reads a window of lanes after one such check. `ffi::atomic_load`,
   `atomic_store`, `atomic_swap`, `atomic_compare_exchange`, and
   `atomic_fetch_add` / `sub` / `and` / `or` / `xor` change a 32- or 64-bit
   integer in foreign memory atomically (sequentially consistent); an
@@ -4500,6 +4519,9 @@ shared library and loads it, and `gos build` links it into the binary. Types cro
 --target` and `gos check --target` name it, and the host is the default;
 `feature = "name"` reads the declaring package's features (§6.4).
 `#[export]` makes a free function a C symbol (§12.1).
+`#[inline]` lets the JIT and native builds inline a larger function than they
+otherwise would, `#[inline(always)]` asks for it at every call, and
+`#[inline(never)]` keeps every call a call. None changes what a program does.
 
 Only a curated set is recognized (unknown attributes warn rather than
 error for forward-compatibility).

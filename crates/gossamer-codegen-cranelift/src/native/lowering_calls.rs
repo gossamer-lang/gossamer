@@ -300,7 +300,8 @@ pub(super) fn map_stored_value_arg(name: &str) -> Option<(usize, bool)> {
     }
 }
 
-/// A counted copy of the by-value aggregate or two-word carrier `arg` names,
+/// A counted copy of the by-value aggregate, two-word carrier, or 128-bit
+/// integer `arg` names,
 /// laid out by the meta that walks what a map entry owns, for a map that
 /// stores the value: the struct's structural meta, a carrier's box meta, or
 /// its copy meta. `None` for any other operand, which is stored as it is.
@@ -335,7 +336,8 @@ pub(super) fn map_value_copy(
         }
         _ => false,
     };
-    if !carrier && !aggregate {
+    let wide_int = tcx.is_wide_int(ty);
+    if !carrier && !aggregate && !wide_int {
         return Ok(None);
     }
     let structural = format!("gos_rc_meta_boxaggr_{}", ty.as_u32());
@@ -348,7 +350,9 @@ pub(super) fn map_value_copy(
                 .then(|| tcx.rc_meta(&carrier_box).map(|_| carrier_box))
                 .flatten()
         })
-        .or_else(|| tcx.aggr_copy_meta(ty).map(str::to_owned));
+        .or_else(|| tcx.aggr_copy_meta(ty).map(str::to_owned))
+        // A 128-bit integer owns nothing, so its box needs no meta.
+        .or_else(|| wide_int.then(String::new));
     let Some(symbol) = symbol else {
         return Ok(None);
     };
@@ -363,8 +367,8 @@ pub(super) fn map_value_copy(
         let gv = module.declare_data_in_func(data_id, builder.func);
         builder.ins().symbol_value(ptr_ty, gv)
     };
-    let (src, bytes) = if carrier {
-        // The carrier's two words, spilled so the allocator copies them.
+    let (src, bytes) = if carrier || wide_int {
+        // The value's two words, spilled so the allocator copies them.
         let slot = builder.create_sized_stack_slot(ir::StackSlotData::new(
             ir::StackSlotKind::ExplicitSlot,
             16,
@@ -870,7 +874,8 @@ pub(super) fn lower_key_by_address(
         } else if matches!(
             tcx.kind_of(ty),
             TyKind::Vec(_) | TyKind::Slice(_) | TyKind::String
-        ) {
+        ) || (tcx.is_payload_enum(ty) && tcx.is_rc_managed(ty))
+        {
             Some(8)
         } else {
             None

@@ -15,7 +15,7 @@ use gossamer_mir::{
     inline_trivial_wrappers, lower_program, optimise_debug,
 };
 use gossamer_resolve::Resolutions;
-use gossamer_types::{TyCtxt, TypeTable};
+use gossamer_types::{LaneLowering, TyCtxt, TypeTable};
 
 use crate::link::{Artifact, LinkerOptions, TranslationUnit, link};
 
@@ -127,7 +127,8 @@ pub fn foreign_link_libraries(sf: &SourceFile, program_end: usize) -> ForeignLin
 /// covers every HIR shape, so user-visible compiler gaps no longer
 /// short-circuit through this path.
 pub fn compile_source_native(source: &str, unit_name: &str) -> anyhow::Result<NativeObject> {
-    let (bodies, tcx) = lower_to_mir_with_tcx(source, unit_name, MirProfile::Debug);
+    let (bodies, tcx) =
+        lower_to_mir_with_tcx(source, unit_name, MirProfile::Debug, Backend::Cranelift);
     enforce_mir_backend_invariants(&bodies, &tcx)?;
     enforce_generic_abi(&bodies, &tcx)?;
     compile_to_object(&bodies, &tcx)
@@ -138,7 +139,7 @@ pub fn compile_source_native(source: &str, unit_name: &str) -> anyhow::Result<Na
 pub fn compile_source_native_from_frontend(
     checked: CheckedFrontend,
 ) -> anyhow::Result<NativeObject> {
-    let (bodies, tcx) = lower_to_mir_from_frontend(checked, MirProfile::Debug);
+    let (bodies, tcx) = lower_to_mir_from_frontend(checked, MirProfile::Debug, Backend::Cranelift);
     enforce_mir_backend_invariants(&bodies, &tcx)?;
     enforce_generic_abi(&bodies, &tcx)?;
     compile_to_object(&bodies, &tcx)
@@ -152,7 +153,7 @@ pub fn compile_source_native_from_frontend_at_path(
     checked: CheckedFrontend,
     obj_out: &std::path::Path,
 ) -> anyhow::Result<String> {
-    let (bodies, tcx) = lower_to_mir_from_frontend(checked, MirProfile::Debug);
+    let (bodies, tcx) = lower_to_mir_from_frontend(checked, MirProfile::Debug, Backend::Cranelift);
     enforce_mir_backend_invariants(&bodies, &tcx)?;
     enforce_generic_abi(&bodies, &tcx)?;
     gossamer_codegen_cranelift::compile_to_object_at_path(&bodies, &tcx, obj_out)
@@ -167,7 +168,8 @@ pub fn compile_source_native_release(
     source: &str,
     unit_name: &str,
 ) -> anyhow::Result<NativeObject> {
-    let (bodies, tcx) = lower_to_mir_with_tcx(source, unit_name, MirProfile::Release);
+    let (bodies, tcx) =
+        lower_to_mir_with_tcx(source, unit_name, MirProfile::Release, Backend::Llvm);
     enforce_mir_backend_invariants(&bodies, &tcx)?;
     enforce_generic_abi(&bodies, &tcx)?;
     let llvm_obj = gossamer_codegen_llvm::compile_to_object(&bodies, &tcx)?;
@@ -193,7 +195,7 @@ pub struct ReleaseBuild {
 pub fn compile_source_native_release_with_fallback_from_frontend(
     checked: CheckedFrontend,
 ) -> anyhow::Result<ReleaseBuild> {
-    let (bodies, tcx) = lower_to_mir_from_frontend(checked, MirProfile::Release);
+    let (bodies, tcx) = lower_to_mir_from_frontend(checked, MirProfile::Release, Backend::Llvm);
     enforce_mir_backend_invariants(&bodies, &tcx)?;
     enforce_generic_abi(&bodies, &tcx)?;
     let outcome = gossamer_codegen_llvm::compile_with_fallback(&bodies, &tcx)?;
@@ -269,7 +271,8 @@ pub fn compile_at_paths_from_frontend(
     } else {
         MirProfile::Debug
     };
-    let (bodies, tcx, prune, mut mir_phases) = lower_to_mir_reporting_prune(checked, profile);
+    let (bodies, tcx, prune, mut mir_phases) =
+        lower_to_mir_reporting_prune(checked, profile, Backend::Llvm);
     let body_count = bodies.len();
     let started = Instant::now();
     enforce_mir_backend_invariants(&bodies, &tcx)?;
@@ -296,7 +299,8 @@ pub fn compile_source_native_release_with_fallback(
     source: &str,
     unit_name: &str,
 ) -> anyhow::Result<ReleaseBuild> {
-    let (bodies, tcx) = lower_to_mir_with_tcx(source, unit_name, MirProfile::Release);
+    let (bodies, tcx) =
+        lower_to_mir_with_tcx(source, unit_name, MirProfile::Release, Backend::Llvm);
     enforce_mir_backend_invariants(&bodies, &tcx)?;
     enforce_generic_abi(&bodies, &tcx)?;
     let outcome = gossamer_codegen_llvm::compile_with_fallback(&bodies, &tcx)?;
@@ -312,7 +316,7 @@ pub fn compile_source_native_release_with_fallback(
 }
 
 fn lower_to_mir(source: &str, unit_name: &str) -> Vec<Body> {
-    lower_to_mir_with_tcx(source, unit_name, MirProfile::Debug).0
+    lower_to_mir_with_tcx(source, unit_name, MirProfile::Debug, Backend::Cranelift).0
 }
 
 #[derive(Clone, Copy)]
@@ -331,9 +335,17 @@ const ENTRY_BODY: &str = "main";
 fn lower_to_mir_from_frontend(
     checked: CheckedFrontend,
     profile: MirProfile,
+    backend: Backend,
 ) -> (Vec<Body>, TyCtxt) {
-    let (bodies, tcx, _, _) = lower_to_mir_reporting_prune(checked, profile);
+    let (bodies, tcx, _, _) = lower_to_mir_reporting_prune(checked, profile, backend);
     (bodies, tcx)
+}
+
+/// The back end a program's MIR is lowered for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Cranelift,
+    Llvm,
 }
 
 /// [`lower_to_mir_from_frontend`] plus how much the reachability pass
@@ -341,6 +353,7 @@ fn lower_to_mir_from_frontend(
 fn lower_to_mir_reporting_prune(
     checked: CheckedFrontend,
     profile: MirProfile,
+    backend: Backend,
 ) -> (Vec<Body>, TyCtxt, gossamer_mir::PruneReport, MirPhaseTimes) {
     let CheckedFrontend {
         sf,
@@ -353,6 +366,10 @@ fn lower_to_mir_reporting_prune(
     // each pass.
     let _compile_threads = gossamer_mir::compile_threads::hold();
     let started = Instant::now();
+    tcx.set_lane_lowering(match backend {
+        Backend::Cranelift => LaneLowering::Loops,
+        Backend::Llvm => LaneLowering::WholeVectors,
+    });
     let hir = lower_source_file(&sf, &resolutions, &table, &mut tcx);
     let hir = lift_closures(hir, &mut tcx);
     let hir = gossamer_hir::route_foreign_calls(&hir, &mut tcx).unwrap_or(hir);
@@ -419,7 +436,7 @@ fn lower_to_mir_reporting_prune(
         // language-level ownership and bounds-check shapes before IR emission.
         MirProfile::Release => {
             let effects = collect_program_effects(&hir, &tcx);
-            inline_trivial_wrappers(&mut bodies);
+            inline_trivial_wrappers(&mut bodies, &tcx);
             inline_small_callees(&mut bodies, &tcx);
             inline_general(&mut bodies, &tcx);
             gossamer_mir::optimise_all_with_effects(&mut bodies, &tcx, &effects);
@@ -435,7 +452,7 @@ fn lower_to_mir_reporting_prune(
     // name only locals the nulls kept here can reach.
     for body in &mut bodies {
         gossamer_mir::remove_dead_zero_stores(body);
-        gossamer_mir::add_unwind_releases(body, &tcx);
+        gossamer_mir::add_unwind_releases(body, &tcx, false);
     }
     phases.passes = started.elapsed();
     (bodies, tcx, prune, phases)
@@ -574,18 +591,19 @@ fn lower_to_mir_with_tcx(
     source: &str,
     unit_name: &str,
     profile: MirProfile,
+    backend: Backend,
 ) -> (Vec<Body>, TyCtxt) {
     let augmented = gossamer_parse::autoderive::augment_source(source);
     let mut map = SourceMap::new();
     let file = map.add_file(unit_name, augmented.clone());
     register_source_positions(unit_name, &map, file);
     let outcome = crate::frontend::check_frontend(&augmented, file);
-    lower_to_mir_from_frontend(outcome.checked, profile)
+    lower_to_mir_from_frontend(outcome.checked, profile, backend)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MirProfile, lower_to_mir_with_tcx};
+    use super::{Backend, MirProfile, lower_to_mir_with_tcx};
     use gossamer_types::TyKind;
 
     #[test]
@@ -594,8 +612,14 @@ mod tests {
             fn helper(x: i64) -> i64 { x + 1 }
             fn main() { println("{}", helper(41)) }
         "#;
-        let (debug, _) = lower_to_mir_with_tcx(source, "profile.gos", MirProfile::Debug);
-        let (release, _) = lower_to_mir_with_tcx(source, "profile.gos", MirProfile::Release);
+        let (debug, _) =
+            lower_to_mir_with_tcx(source, "profile.gos", MirProfile::Debug, Backend::Cranelift);
+        let (release, _) = lower_to_mir_with_tcx(
+            source,
+            "profile.gos",
+            MirProfile::Release,
+            Backend::Cranelift,
+        );
         let debug_main = debug
             .iter()
             .find(|body| body.name == "main")
@@ -624,7 +648,8 @@ mod tests {
         }
         source.push_str("p.a + q.a\n}\nfn main() { println(pick(\"k3\")) }\n");
         for profile in [MirProfile::Debug, MirProfile::Release] {
-            let (bodies, _) = lower_to_mir_with_tcx(&source, "exits.gos", profile);
+            let (bodies, _) =
+                lower_to_mir_with_tcx(&source, "exits.gos", profile, Backend::Cranelift);
             let pick = bodies
                 .iter()
                 .find(|body| body.name == "pick")
@@ -658,7 +683,12 @@ mod tests {
                 state.wrapping_mul(6364136223846793005).wrapping_add(1)
             }
         ";
-        let (bodies, tcx) = lower_to_mir_with_tcx(source, "wrapping.gos", MirProfile::Debug);
+        let (bodies, tcx) = lower_to_mir_with_tcx(
+            source,
+            "wrapping.gos",
+            MirProfile::Debug,
+            Backend::Cranelift,
+        );
         let step = bodies
             .iter()
             .find(|body| body.name == "step")

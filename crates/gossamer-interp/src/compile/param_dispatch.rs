@@ -28,7 +28,13 @@ pub(crate) struct ParamDispatch {
     /// The instantiated type of every expression whose checked type names a
     /// type parameter, in the instance chunk keyed by the first field.
     instance_tys: HashMap<(String, HirId), Ty>,
+    /// The instance rendering each concrete type through `fmt` or
+    /// `to_string`, for the types a program renders.
+    renderers: HashMap<(Ty, &'static str), String>,
 }
+
+/// The method behind `{:?}`, and the one behind `{}`.
+const RENDER_METHODS: [&str; 2] = ["fmt", "to_string"];
 
 /// A function compiled per instantiation: a free function by its definition,
 /// or an impl method by the `Type::method` name its impl registers.
@@ -56,7 +62,7 @@ enum SiteTypes {
     /// A method call: the receiver, argument, and result types, which are
     /// matched against the method's own signature to read its parameters.
     Method {
-        receiver: Ty,
+        receiver: Option<Ty>,
         args: Vec<Ty>,
         result: Ty,
     },
@@ -79,7 +85,7 @@ impl SiteTypes {
                 args,
                 result,
             } => {
-                mentions_param(tcx, *receiver)
+                receiver.is_some_and(|ty| mentions_param(tcx, ty))
                     || mentions_param(tcx, *result)
                     || args.iter().any(|t| mentions_param(tcx, *t))
             }
@@ -101,10 +107,8 @@ impl SiteTypes {
                 let mut resolved = Vec::new();
                 let mut pairs: Vec<(Ty, Ty)> = Vec::new();
                 let unit = tcx.unit();
-                if let Some(first) = template.params.first() {
-                    pairs.push((first.ty, subst(tcx, receiver)));
-                }
-                for (param, arg) in template.params.iter().skip(1).zip(args) {
+                let given = receiver.into_iter().chain(args);
+                for (param, arg) in template.params.iter().zip(given) {
                     pairs.push((param.ty, subst(tcx, arg)));
                 }
                 pairs.push((template.ret.unwrap_or(unit), subst(tcx, result)));
@@ -137,6 +141,12 @@ impl ParamDispatch {
             return None;
         }
         self.instance_tys.get(&(key.to_string(), id)).copied()
+    }
+
+    /// The instance that renders the concrete type `ty` through `method`.
+    pub(crate) fn renderer(&self, ty: Ty, method: &str) -> Option<&str> {
+        let method = RENDER_METHODS.into_iter().find(|name| *name == method)?;
+        self.renderers.get(&(ty, method)).map(String::as_str)
     }
 
     /// Resolves every instantiation `program` reaches.
@@ -174,6 +184,7 @@ impl ParamDispatch {
                 !param_function_paths(decl, tcx).is_empty()
                     || renders_param_value(decl, tcx)
                     || computes_on_param(decl, tcx)
+                    || orders_param(decl, tcx)
             })
             .map(|(callable, _)| callable.clone())
             .collect();
@@ -206,6 +217,7 @@ impl ParamDispatch {
         };
         let mut queued: HashSet<String> = HashSet::new();
         let mut work: Vec<(String, Callable, Vec<Ty>)> = Vec::new();
+        let mut shown: Vec<Ty> = Vec::new();
         let mut roots: Vec<Site> = Vec::new();
         for item in &program.items {
             match &item.kind {
@@ -214,6 +226,7 @@ impl ParamDispatch {
                         .def
                         .is_none_or(|def| !dependent.contains(&Callable::Free(def)))
                     {
+                        shown.extend(rendered_types(decl, tcx));
                         roots.extend(sites(decl, tcx));
                     }
                 }
@@ -223,11 +236,15 @@ impl ParamDispatch {
                             Callable::Method(format!("{}::{}", self_name.name, method.name.name))
                         });
                         if key.is_none_or(|key| !dependent.contains(&key)) {
+                            shown.extend(rendered_types(method, tcx));
                             roots.extend(sites(method, tcx));
                         }
                     }
                 }
                 HirItemKind::Trait(decl) => {
+                    for method in &decl.methods {
+                        shown.extend(rendered_types(method, tcx));
+                    }
                     roots.extend(decl.methods.iter().flat_map(|method| sites(method, tcx)));
                 }
                 HirItemKind::Const(_) | HirItemKind::Static(_) | HirItemKind::Adt(_) => {}
@@ -235,6 +252,9 @@ impl ParamDispatch {
         }
         for site in roots {
             dispatch.route(&fns, &dependent, site, "", &[], tcx, &mut queued, &mut work);
+        }
+        for ty in shown {
+            dispatch.route_renderers(&fns, &dependent, ty, tcx, &mut queued, &mut work);
         }
         while let Some((global, callable, types)) = work.pop() {
             let Some((base_name, decl)) = fns.get(&callable) else {
@@ -255,6 +275,10 @@ impl ParamDispatch {
                         .instance_tys
                         .insert((global.clone(), id), instantiated);
                 }
+            }
+            for ty in rendered_types(decl, tcx) {
+                let ty = gossamer_mir::subst_param_ty(tcx, ty, &outer);
+                dispatch.route_renderers(&fns, &dependent, ty, tcx, &mut queued, &mut work);
             }
             for (id, param, function) in param_function_paths(decl, tcx) {
                 let TyKind::Param { idx, .. } = tcx.kind_of(param) else {
@@ -295,6 +319,44 @@ impl ParamDispatch {
         dispatch
     }
 
+    /// Records the instances that render `ty` and every type inside it,
+    /// queueing each the first time it is reached.
+    fn route_renderers(
+        &mut self,
+        fns: &HashMap<Callable, (String, &HirFn)>,
+        dependent: &HashSet<Callable>,
+        ty: Ty,
+        tcx: &mut TyCtxt,
+        queued: &mut HashSet<String>,
+        work: &mut Vec<(String, Callable, Vec<Ty>)>,
+    ) {
+        if let TyKind::Ref { inner, .. } = *tcx.kind_of(ty) {
+            return self.route_renderers(fns, dependent, inner, tcx, queued, work);
+        }
+        for part in type_parts(tcx, ty) {
+            self.route_renderers(fns, dependent, part, tcx, queued, work);
+        }
+        let Some(owner) = gossamer_types::printer::impl_owner_name(tcx, ty) else {
+            return;
+        };
+        for method in RENDER_METHODS {
+            if self.renderers.contains_key(&(ty, method)) {
+                continue;
+            }
+            let callable = Callable::Method(format!("{owner}::{method}"));
+            let types = SiteTypes::Method {
+                receiver: Some(ty),
+                args: Vec::new(),
+                result: tcx.string_ty(),
+            };
+            if let Some(global) =
+                instance_of(fns, dependent, callable, types, &[], tcx, queued, work)
+            {
+                self.renderers.insert((ty, method), global);
+            }
+        }
+    }
+
     /// Points `site`, found in the chunk keyed `key` whose instantiation is
     /// `outer`, at the instance it reaches, queueing that instance the first
     /// time it is reached.
@@ -310,22 +372,94 @@ impl ParamDispatch {
         queued: &mut HashSet<String>,
         work: &mut Vec<(String, Callable, Vec<Ty>)>,
     ) {
-        if !dependent.contains(&site.callable) {
-            return;
+        let Site {
+            id,
+            callable,
+            types,
+        } = site;
+        if let Some(global) = instance_of(fns, dependent, callable, types, outer, tcx, queued, work)
+        {
+            self.targets.insert((key.to_string(), id), global);
         }
-        let Some((base, template)) = fns.get(&site.callable) else {
-            return;
-        };
-        let Some(types) = site.types.resolve(template, outer, tcx) else {
-            return;
-        };
-        let ids: Vec<String> = types.iter().map(|t| format!("t{}", t.as_u32())).collect();
-        let global = format!("{base}$inst${}", ids.join("_"));
-        if queued.insert(global.clone()) {
-            work.push((global.clone(), site.callable, types));
-        }
-        self.targets.insert((key.to_string(), site.id), global);
     }
+}
+
+/// The global of the instance of `callable` that `types` names under the
+/// instantiation `outer`, queueing it the first time it is reached. `None` for
+/// a function compiled once, or an instantiation that is not known.
+#[allow(clippy::too_many_arguments)]
+fn instance_of(
+    fns: &HashMap<Callable, (String, &HirFn)>,
+    dependent: &HashSet<Callable>,
+    callable: Callable,
+    types: SiteTypes,
+    outer: &[Option<Ty>],
+    tcx: &mut TyCtxt,
+    queued: &mut HashSet<String>,
+    work: &mut Vec<(String, Callable, Vec<Ty>)>,
+) -> Option<String> {
+    if !dependent.contains(&callable) {
+        return None;
+    }
+    let (base, template) = fns.get(&callable)?;
+    let types = types.resolve(template, outer, tcx)?;
+    let ids: Vec<String> = types.iter().map(|t| format!("t{}", t.as_u32())).collect();
+    let global = format!("{base}$inst${}", ids.join("_"));
+    if queued.insert(global.clone()) {
+        work.push((global.clone(), callable, types));
+    }
+    Some(global)
+}
+
+/// The types written inside `ty`: its elements, its fields for a tuple, and
+/// its type arguments.
+pub(crate) fn type_parts(tcx: &TyCtxt, ty: Ty) -> Vec<Ty> {
+    match tcx.kind_of(ty) {
+        TyKind::Vec(elem) | TyKind::Slice(elem) | TyKind::Array { elem, .. } => vec![*elem],
+        TyKind::Tuple(elems) => elems.clone(),
+        TyKind::HashMap { key, value, .. } => vec![*key, *value],
+        TyKind::Adt { substs, .. } => substs.types(),
+        _ => Vec::new(),
+    }
+}
+
+/// The types of the values `decl` turns into text.
+fn rendered_types(decl: &HirFn, tcx: &TyCtxt) -> Vec<Ty> {
+    let mut out = Vec::new();
+    visit_body(decl, &mut |expr| match &expr.kind {
+        HirExprKind::Call { callee, args } if is_renderer(callee) => {
+            out.extend(args.iter().map(|arg| arg.ty));
+        }
+        HirExprKind::MethodCall { receiver, name, .. }
+            if matches!(name.name.as_str(), "to_string" | "fmt" | "join") =>
+        {
+            out.push(receiver.ty);
+        }
+        _ => {}
+    });
+    out.retain(|ty| !matches!(tcx.kind_of(*ty), TyKind::String | TyKind::Int(_)));
+    out
+}
+
+/// Whether `callee` is one of the functions that turn their arguments into
+/// text.
+fn is_renderer(callee: &HirExpr) -> bool {
+    let HirExprKind::Path { segments, .. } = &callee.kind else {
+        return false;
+    };
+    segments.last().is_some_and(|segment| {
+        matches!(
+            segment.name.as_str(),
+            "__concat"
+                | "__debug"
+                | "__gos_field_debug"
+                | "__gos_field_display"
+                | "println"
+                | "print"
+                | "eprintln"
+                | "format"
+        )
+    })
 }
 
 /// Visits `expr` and every expression nested inside it.
@@ -349,7 +483,23 @@ fn visit_body<'a>(decl: &'a HirFn, f: &mut impl FnMut(&'a HirExpr)) {
 fn sites(decl: &HirFn, tcx: &TyCtxt) -> Vec<Site> {
     let mut out = Vec::new();
     visit_body(decl, &mut |expr| match &expr.kind {
-        HirExprKind::Call { callee, .. } => {
+        HirExprKind::Call { callee, args } => {
+            // `Type::function(..)` names an impl's function, whose type
+            // parameters are read off what it takes and returns.
+            if let HirExprKind::Path { segments, .. } = &callee.kind
+                && segments.len() > 1
+            {
+                let path: Vec<&str> = segments.iter().map(|s| s.name.as_str()).collect();
+                out.push(Site {
+                    id: callee.id,
+                    callable: Callable::Method(path.join("::")),
+                    types: SiteTypes::Method {
+                        receiver: None,
+                        args: args.iter().map(|arg| arg.ty).collect(),
+                        result: expr.ty,
+                    },
+                });
+            }
             if let HirExprKind::Path { def: Some(def), .. } = &callee.kind
                 && let Some(args) = fn_def_type_args(tcx, callee.ty)
             {
@@ -387,7 +537,7 @@ fn sites(decl: &HirFn, tcx: &TyCtxt) -> Vec<Site> {
                     id: expr.id,
                     callable: Callable::Method(format!("{owner_name}::{}", name.name)),
                     types: SiteTypes::Method {
-                        receiver: receiver.ty,
+                        receiver: Some(receiver.ty),
                         args: args.iter().map(|arg| arg.ty).collect(),
                         result: expr.ty,
                     },
@@ -488,25 +638,10 @@ fn param_function_paths(decl: &HirFn, tcx: &TyCtxt) -> Vec<(HirId, Ty, String)> 
 fn renders_param_value(decl: &HirFn, tcx: &TyCtxt) -> bool {
     let mut renders = false;
     visit_body(decl, &mut |expr| match &expr.kind {
-        HirExprKind::Call { callee, args } => {
-            if let HirExprKind::Path { segments, .. } = &callee.kind
-                && segments.last().is_some_and(|segment| {
-                    matches!(
-                        segment.name.as_str(),
-                        "__concat"
-                            | "__debug"
-                            | "__gos_field_debug"
-                            | "__gos_field_display"
-                            | "println"
-                            | "print"
-                            | "eprintln"
-                            | "format"
-                    )
-                })
-                && args.iter().any(|arg| mentions_param(tcx, arg.ty))
-            {
-                renders = true;
-            }
+        HirExprKind::Call { callee, args }
+            if is_renderer(callee) && args.iter().any(|arg| mentions_param(tcx, arg.ty)) =>
+        {
+            renders = true;
         }
         HirExprKind::MethodCall { receiver, name, .. }
             if matches!(name.name.as_str(), "to_string" | "fmt" | "join")
@@ -556,6 +691,58 @@ fn computes_on_param(decl: &HirFn, tcx: &TyCtxt) -> bool {
         _ => {}
     });
     computes
+}
+
+/// Whether the body orders values of a type parameter: compares two, sorts a
+/// sequence of them, or builds a container that keeps them in order. A `u64`
+/// shares a slot with an `i64`, so which of two is the lesser follows the
+/// instantiation.
+fn orders_param(decl: &HirFn, tcx: &TyCtxt) -> bool {
+    let mut orders = false;
+    visit_body(decl, &mut |expr| match &expr.kind {
+        HirExprKind::Binary {
+            op: HirBinaryOp::Lt | HirBinaryOp::Le | HirBinaryOp::Gt | HirBinaryOp::Ge,
+            lhs,
+            ..
+        } if mentions_param(tcx, lhs.ty) => orders = true,
+        HirExprKind::MethodCall {
+            receiver,
+            name,
+            args,
+            ..
+        } if orders_values(&name.name)
+            && (mentions_param(tcx, receiver.ty)
+                || args.iter().any(|arg| mentions_param(tcx, arg.ty))) =>
+        {
+            orders = true;
+        }
+        HirExprKind::Call { .. } if keeps_order(tcx, expr.ty) && mentions_param(tcx, expr.ty) => {
+            orders = true;
+        }
+        _ => {}
+    });
+    orders
+}
+
+/// Whether the method `name` compares the values it is given.
+fn orders_values(name: &str) -> bool {
+    name.starts_with("sort")
+        || name.starts_with("min")
+        || name.starts_with("max")
+        || name.starts_with("binary_search")
+        || matches!(
+            name,
+            "clamp" | "cmp" | "partial_cmp" | "is_sorted" | "lt" | "le" | "gt" | "ge"
+        )
+}
+
+/// Whether `ty` is a container that keeps its elements in order.
+pub(crate) fn keeps_order(tcx: &TyCtxt, ty: Ty) -> bool {
+    match tcx.kind_of(ty) {
+        TyKind::HashMap { ordered, .. } => *ordered,
+        TyKind::Adt { def, .. } => matches!(u32::MAX - def.local, 18 | 28 | 30),
+        _ => false,
+    }
 }
 
 /// Whether `ty` names a type parameter anywhere in its structure.

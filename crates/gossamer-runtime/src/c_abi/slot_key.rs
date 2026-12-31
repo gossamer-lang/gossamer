@@ -47,6 +47,33 @@ pub(crate) unsafe fn desc_width(desc: *const std::ffi::c_char) -> usize {
     desc_slots(unsafe { crate::c_abi::gos_str_arg_bytes(desc) }).len() * 8
 }
 
+/// The bytes one element described by `desc` takes in a `Vec`: its slots, or
+/// less for a packed value whose fields end inside its one word
+/// ([`gossamer_abi::packed_elem_stride`]).
+pub(crate) fn desc_elem_stride(desc: &[u8]) -> usize {
+    let slots = desc_slots(desc).len().max(1);
+    if slots != 1 {
+        return slots * 8;
+    }
+    let end = desc_boxed(desc)
+        .first()
+        .filter(|_| desc.first() == Some(&b'P'))
+        .and_then(|leaves| crate::c_abi::map::packed_key_end(leaves));
+    end.map_or(8, |end| gossamer_abi::packed_elem_stride(end, 1) as usize)
+}
+
+/// [`desc_elem_stride`] of a descriptor string.
+///
+/// # Safety
+/// `desc` is null or a live descriptor string.
+pub(crate) unsafe fn desc_str_elem_stride(desc: *const std::ffi::c_char) -> usize {
+    if desc.is_null() {
+        return 8;
+    }
+    // SAFETY: `desc` is non-null (checked above) and a live string (this `unsafe fn`'s contract).
+    desc_elem_stride(unsafe { crate::c_abi::gos_str_arg_bytes(desc) })
+}
+
 /// The descriptors of the payloads the `B` slots of `desc` point at, in slot
 /// order.
 pub(crate) fn desc_boxed(desc: &[u8]) -> Vec<&[u8]> {
@@ -77,6 +104,85 @@ pub(crate) fn desc_boxed(desc: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// One slot of a key that can hold a counted word.
+pub(crate) struct OwnedSlot {
+    /// The slot's index in the key.
+    pub(crate) word: usize,
+    /// The descriptor letter of what the slot holds.
+    pub(crate) letter: u8,
+    /// For the payload of a `Result`: the discriminant under which the slot
+    /// holds this, and the discriminant's slot.
+    gate: Option<(i64, usize)>,
+}
+
+impl OwnedSlot {
+    /// The kind a `Vec` of such keys frees this slot's word as, if it is
+    /// counted.
+    pub(crate) fn child(&self) -> Option<crate::c_abi::vec::VecSlotChild> {
+        use crate::c_abi::vec::vec_elem_kind;
+        let kind = match self.letter {
+            b'S' => vec_elem_kind::STRING,
+            b'V' | b'U' | b'F' | b'E' => vec_elem_kind::VEC,
+            b'B' | b'N' | b'R' | b'T' | b'0'..=b'9' => vec_elem_kind::RC_NODE,
+            _ => return None,
+        };
+        let (gate, disc_word) = self.gate.unwrap_or((-1, 0));
+        Some(crate::c_abi::vec::VecSlotChild::new(
+            gate, disc_word, self.word, kind,
+        ))
+    }
+
+    /// Whether the key whose slot `index` reads as `word_of(index)` holds
+    /// this slot's value.
+    pub(crate) fn is_live(&self, word_of: impl Fn(usize) -> i64) -> bool {
+        self.gate.is_none_or(|(gate, disc)| word_of(disc) == gate)
+    }
+}
+
+/// The slots of a key laid out as `desc` that can hold a counted word. The
+/// payload slot of a `Result` (`Xx`) appears once per variant, each under its
+/// discriminant.
+pub(crate) fn owned_slots(desc: &[u8]) -> Vec<OwnedSlot> {
+    let mut boxed = desc_boxed(desc).into_iter();
+    let mut out = Vec::new();
+    for (word, &letter) in desc_slots(desc).iter().enumerate() {
+        match letter {
+            b'X' => {
+                let variants = boxed.next().map(desc_boxed).unwrap_or_default();
+                for (disc, layout) in variants.iter().enumerate() {
+                    if let Some(&letter) = desc_slots(layout).first() {
+                        out.push(OwnedSlot {
+                            word: word + 1,
+                            letter,
+                            gate: Some((disc as i64, word)),
+                        });
+                    }
+                }
+            }
+            b'x' => {}
+            _ => {
+                if matches!(letter, b'B' | b'N' | b'R' | b'T' | b'E' | b'P') {
+                    boxed.next();
+                }
+                out.push(OwnedSlot {
+                    word,
+                    letter,
+                    gate: None,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The slot children of a `Vec` whose elements are keys laid out as `desc`.
+pub(crate) fn slot_children(desc: &[u8]) -> Vec<crate::c_abi::vec::VecSlotChild> {
+    owned_slots(desc)
+        .iter()
+        .filter_map(OwnedSlot::child)
+        .collect()
+}
+
 /// A boxed payload's descriptor and the blob layout built for it.
 type BoxedMeta = (Box<[u8]>, &'static [i64]);
 
@@ -90,19 +196,9 @@ pub(crate) fn boxed_blob_meta(desc: &[u8]) -> *const i64 {
     if let Some((_, meta)) = metas.iter().find(|(key, _)| **key == *desc) {
         return meta.as_ptr();
     }
-    use crate::c_abi::vec::vec_elem_kind;
-    let children: Vec<[i64; 4]> = desc_slots(desc)
+    let children: Vec<[i64; 4]> = slot_children(desc)
         .iter()
-        .enumerate()
-        .filter_map(|(word, kind)| {
-            let child = match kind {
-                b'S' => vec_elem_kind::STRING,
-                b'V' | b'E' => vec_elem_kind::VEC,
-                b'B' | b'N' | b'R' => vec_elem_kind::RC_NODE,
-                _ => return None,
-            };
-            Some([-1, 0, word as i64, i64::from(child)])
-        })
+        .map(crate::c_abi::vec::VecSlotChild::words)
         .collect();
     let mut meta = vec![
         gossamer_abi::rc::RC_KIND_SLOT_CHILDREN,
@@ -144,18 +240,21 @@ pub(crate) fn counted_words(
     let Some(desc) = desc else {
         return Vec::new();
     };
-    desc_slots(desc)
+    let disc = |index: usize| word_at(slots, index).expose_provenance() as i64;
+    owned_slots(desc)
         .iter()
-        .enumerate()
-        .filter_map(|(index, kind)| match kind {
-            b'S' => Some((word_at(slots, index), CountedWord::Rc)),
-            b'V' | b'E' => Some((word_at(slots, index), CountedWord::Vec)),
-            b'B' | b'N' => Some((word_at(slots, index), CountedWord::Blob)),
-            // A value of a type with `impl Drop` is the node holding its record:
-            // the container holds one reference to it, so the value's `drop`
-            // runs when the container lets it go.
-            b'R' => Some((word_at(slots, index), CountedWord::Rc)),
-            _ => None,
+        .filter(|slot| slot.is_live(disc))
+        .filter_map(|slot| {
+            let kind = match slot.letter {
+                b'V' | b'U' | b'F' | b'E' => CountedWord::Vec,
+                b'B' | b'N' => CountedWord::Blob,
+                // A string is counted. So is the node holding the record of a
+                // value with `impl Drop`, and an enum's node: the container
+                // has one reference to it.
+                b'S' | b'R' | b'T' | b'0'..=b'9' => CountedWord::Rc,
+                _ => return None,
+            };
+            Some((word_at(slots, slot.word), kind))
         })
         .filter(|(word, _)| !word.is_null())
         .collect()
@@ -209,23 +308,72 @@ pub(crate) unsafe fn release_slots(slots: &[u8], desc: Option<&[u8]>, node_value
     }
 }
 
-/// A key type's own `cmp`, as the compiled body the program declares it in.
-///
-/// An aggregate crosses the call boundary by the address of its slots and a
-/// node by the word that names it, which is what `by_address` says.
-#[derive(Clone, Copy, Debug)]
+/// How a [`UserCmp`] takes the two values it orders.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CmpForm {
+    /// A function given the word that names each value.
+    Word,
+    /// A function given the address of each value's slots.
+    Address,
+    /// Not a function: a description of the values, walked to order them,
+    /// for a key that holds a value with a hand-written `cmp`.
+    Described,
+}
+
+/// An order the program gives a key type, by a `cmp` it writes for the type
+/// or for a type inside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct UserCmp {
     address: usize,
-    by_address: bool,
+    form: CmpForm,
 }
 
 impl UserCmp {
-    /// The comparator at `address`, or `None` for a null one.
-    pub(crate) fn new(address: usize, by_address: bool) -> Option<Self> {
-        (address != 0).then_some(Self {
-            address,
-            by_address,
-        })
+    /// The comparator at `address`, taking its values in the form numbered
+    /// `form` ([`gossamer_abi::cmp_form`]), or `None` for a null one.
+    pub(crate) fn new(address: usize, form: i64) -> Option<Self> {
+        let form = match form {
+            gossamer_abi::cmp_form::WORD => CmpForm::Word,
+            gossamer_abi::cmp_form::DESCRIBED => CmpForm::Described,
+            _ => CmpForm::Address,
+        };
+        (address != 0).then_some(Self { address, form })
+    }
+
+    /// Whether the comparator takes its values by the address of their slots.
+    pub(crate) fn takes_address(self) -> bool {
+        self.form != CmpForm::Word
+    }
+
+    /// Orders two values by the addresses of their slots.
+    ///
+    /// # Safety
+    /// The comparator takes its values by address, and both addresses hold
+    /// one.
+    pub(crate) unsafe fn order_addresses(self, a: *const u8, b: *const u8) -> Ordering {
+        if self.form == CmpForm::Described {
+            let tags: *const u8 = std::ptr::with_exposed_provenance(self.address);
+            // SAFETY: `tags` is the compiler-emitted description of the values
+            // `a` and `b` hold (contract).
+            let sign = unsafe {
+                crate::c_abi::desc_cmp::compare_desc(
+                    a,
+                    b,
+                    tags,
+                    &mut 0,
+                    crate::c_abi::desc_cmp::CmpStorage::Inline,
+                    None,
+                )
+            };
+            return sign.cmp(&0);
+        }
+        type ByAddress = unsafe extern "C-unwind" fn(*const u8, *const u8) -> i64;
+        // SAFETY: the address is the comparator the program compiled for
+        // this type, which takes its two aggregates by address.
+        let cmp: ByAddress =
+            unsafe { std::mem::transmute(crate::c_abi::code_address(self.address)) };
+        // SAFETY: `a` and `b` hold values of the comparator's type (contract).
+        crate::c_abi::recorded_panic::compare_recording(|| unsafe { cmp(a, b) }).cmp(&0)
     }
 
     /// Orders two keys whose value is one word.
@@ -233,13 +381,19 @@ impl UserCmp {
     /// # Safety
     /// As [`UserCmp::order`], for a key the comparator takes by value.
     pub(crate) unsafe fn order_word(self, a: i64, b: i64) -> Ordering {
+        if self.form == CmpForm::Described {
+            // SAFETY: each address holds the one word that is the key (contract).
+            return unsafe {
+                self.order_addresses((&raw const a).cast::<u8>(), (&raw const b).cast::<u8>())
+            };
+        }
         type ByWord = unsafe extern "C-unwind" fn(i64, i64) -> i64;
         // SAFETY: the address is the comparator the program compiled for this
         // key type, which takes a one-word key by value.
         let cmp: ByWord = unsafe { std::mem::transmute(crate::c_abi::code_address(self.address)) };
         // SAFETY: `cmp` is the program's comparator for this key type, taking its one-word keys
         // by value (this `unsafe fn`'s contract).
-        unsafe { cmp(a, b) }.cmp(&0)
+        crate::c_abi::recorded_panic::compare_recording(|| unsafe { cmp(a, b) }).cmp(&0)
     }
 
     /// Orders two keys by their stored slots.
@@ -247,30 +401,17 @@ impl UserCmp {
     /// # Safety
     /// The slots hold the key type the comparator was compiled for.
     pub(crate) unsafe fn order(self, a: &[u8], b: &[u8]) -> Ordering {
-        type ByAddress = unsafe extern "C-unwind" fn(*const u8, *const u8) -> i64;
-        type ByWord = unsafe extern "C-unwind" fn(i64, i64) -> i64;
-        let verdict = if self.by_address {
-            // SAFETY: the address is the comparator the program compiled for
-            // this key type, which takes its two aggregates by address.
-            let cmp: ByAddress =
-                unsafe { std::mem::transmute(crate::c_abi::code_address(self.address)) };
-            // SAFETY: `cmp` is the program's comparator for this key type, and `a` and `b` are
-            // its keys' live slots.
-            unsafe { cmp(a.as_ptr(), b.as_ptr()) }
-        } else {
-            let word = |slots: &[u8]| -> i64 {
-                slots
-                    .get(0..8)
-                    .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-                    .map_or(0, i64::from_le_bytes)
-            };
-            // SAFETY: as above, for a key whose value is one word.
-            let cmp: ByWord =
-                unsafe { std::mem::transmute(crate::c_abi::code_address(self.address)) };
-            // SAFETY: `cmp` is the program's comparator for this key type, taking its one-word
-            // keys by value.
-            unsafe { cmp(word(a), word(b)) }
+        if self.takes_address() {
+            // SAFETY: `a` and `b` are live slots of the comparator's key type (contract).
+            return unsafe { self.order_addresses(a.as_ptr(), b.as_ptr()) };
+        }
+        let word = |slots: &[u8]| -> i64 {
+            slots
+                .get(0..8)
+                .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+                .map_or(0, i64::from_le_bytes)
         };
-        verdict.cmp(&0)
+        // SAFETY: the comparator takes its one-word keys by value (checked above).
+        unsafe { self.order_word(word(a), word(b)) }
     }
 }

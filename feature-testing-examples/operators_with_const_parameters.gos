@@ -1,0 +1,16 @@
+//! Operators written for a type with a const parameter.
+
+struct Modulo<const M: i64> { v: i64 }
+impl<const M: i64> Add for Modulo<M> { type Output = Modulo<M> fn add(self, other: Modulo<M>) -> Modulo<M> { Modulo { v: (self.v + other.v) % M } } }
+impl<const M: i64> Neg for Modulo<M> { type Output = Modulo<M> fn neg(self) -> Modulo<M> { Modulo { v: (M - self.v) % M } } }
+impl<const M: i64> Modulo<M> { fn doubled(self) -> Modulo<M> { self + self } }
+fn main() {
+    let p: Modulo<10> = Modulo { v: 7 }
+    let q: Modulo<10> = Modulo { v: 8 }
+    let mut s = p + q
+    println(s.v)
+    println((-p).v)
+    s += q
+    println(s.v)
+    println(p.doubled().v)
+}

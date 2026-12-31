@@ -1431,6 +1431,14 @@ impl<'a> Builder<'a> {
                                 value = self.coerce_to_fn_trait_if_needed(value, *ty, stmt.span);
                             }
                         }
+                        // A mutable binding may be given any function of its
+                        // signature later, so it starts in the form that fits
+                        // all of them.
+                        if param_mutable(pattern)
+                            && let Some(callable) = self.callable_type_of(value)
+                        {
+                            value = self.coerce_to_fn_trait_if_needed(value, callable, stmt.span);
+                        }
                         // When the HIR-recorded type is an
                         // unresolved inference variable, pin the
                         // binding's MIR type to whatever the lowered
@@ -1559,7 +1567,11 @@ impl<'a> Builder<'a> {
                         if let Some(elem) = self.local_elem_struct.get(&value).cloned() {
                             self.local_elem_struct.insert(local, elem);
                         }
-                        if let Some(closure_name) = self.local_closure.get(&value).cloned() {
+                        // An assignment gives a mutable binding another
+                        // closure, so its calls go through its value.
+                        if !self.locals[local.0 as usize].mutable
+                            && let Some(closure_name) = self.local_closure.get(&value).cloned()
+                        {
                             self.local_closure.insert(local, closure_name);
                         }
                         if let Some(fn_name) = self.local_fn_name.get(&value).cloned() {

@@ -1648,6 +1648,7 @@ fn cow_call_only_reads(name: &str) -> bool {
         || matches!(
             name,
             "__concat"
+                | "__debug"
                 | "println"
                 | "print"
                 | "eprintln"

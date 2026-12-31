@@ -1,0 +1,84 @@
+// Strings, `json::Value`s, and options of them sent through channels, some
+// never received, and options taken out of a list of options.
+use std::encoding::json
+use std::sync::channel
+
+fn doc(n: i64) -> json::Value { json::parse(f"[{n}]").unwrap_or(json::Value::Null) }
+
+fn name(n: i64) -> String { f"a name long enough to be allocated {n}" }
+
+fn sent_from_a_goroutine() {
+    let v = doc(1)
+    let s = Some(name(1))
+    let tx, rx = channel()
+    let texts, received = channel()
+    let _ = cohort {
+        spawn(|| {
+            tx.send(Some(v))
+            tx.send(None)
+            tx.send(Some(doc(2)))
+            tx.close()
+        })
+        spawn(|| {
+            texts.send(s)
+            texts.send(Some(name(2)))
+            texts.close()
+        })
+        while let Some(x) = rx.recv() { println(f"{x:?}") }
+        while let Some(x) = received.recv() { println(x.unwrap_or("none")) }
+    }
+    println(f"{v} {s:?}")
+}
+
+fn left_unread() {
+    let docs, first_doc = channel(8)
+    docs.send(doc(3))
+    docs.send(doc(4))
+    println(first_doc.recv().unwrap())
+    let options, first_option = channel(8)
+    options.send(Some(doc(5)))
+    options.send(Some(doc(6)))
+    println(first_option.recv().unwrap().unwrap())
+    let texts, first_text = channel(8)
+    texts.send(Some(name(3)))
+    texts.send(Some(name(4)))
+    println(first_text.recv().unwrap().unwrap())
+}
+
+fn receiver_gone() {
+    let tx, rx = channel()
+    let _ = cohort {
+        spawn(|| {
+            tx.send(name(5))
+            tx.send(name(6))
+            println("sent")
+        })
+        println(rx.recv().unwrap())
+    }
+}
+
+fn never_joined() {
+    let r = cohort {
+        spawn(|| name(7))
+        spawn(|| doc(7))
+        spawn(|| #[name(8)])
+    }
+    println(r.is_ok())
+}
+
+fn options_in_a_list() {
+    let mut names = #[Some(name(9)), None]
+    let taken = names.remove(0)
+    println(taken.unwrap().unwrap())
+    let mut docs = #[Some(doc(9)), None]
+    let taken = docs.remove(0)
+    println(taken.unwrap().unwrap())
+}
+
+fn main() {
+    sent_from_a_goroutine()
+    left_unread()
+    receiver_gone()
+    never_joined()
+    options_in_a_list()
+}

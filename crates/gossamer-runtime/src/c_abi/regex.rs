@@ -151,6 +151,15 @@ pub unsafe extern "C" fn gos_rt_regex_find(
     })
 }
 
+/// Layout of a `(i64, i64, String)` match, whose text is the counted word.
+static MATCH_META: [i64; 5] = [
+    gossamer_abi::rc::RC_KIND_STRUCT,
+    1,
+    0,
+    1,
+    (gossamer_abi::rc::RC_CHILD_RC << gossamer_abi::rc::RC_CHILD_KIND_SHIFT) | 2,
+];
+
 /// Returns `Option<(start, end, text)>` as a `*mut GosResult`.
 /// disc=0 → Some, disc=1 → None. The payload is a heap-allocated
 /// `{start: i64, end: i64, text: *mut c_char}` triple.
@@ -166,22 +175,16 @@ pub unsafe extern "C" fn gos_rt_regex_find_opt(re: *const GosRegex, text: *const
         match unsafe { (*re).inner.find(s) } {
             None => gos_rt_result_new(1, 0),
             Some(m) => {
-                #[repr(C)]
-                struct Triple {
-                    start: i64,
-                    end: i64,
-                    text: i64,
-                }
                 // SAFETY: `text` is this shim's non-null string (checked above), and the match is
                 // text copied from within its content.
                 let cstr = unsafe {
                     crate::c_abi::string::alloc_slice_cstring(text, m.as_str().as_bytes())
                 };
-                let triple = Box::into_raw(Box::new(Triple {
-                    start: m.start() as i64,
-                    end: m.end() as i64,
-                    text: cstr as i64,
-                }));
+                let words = [m.start() as i64, m.end() as i64, cstr as i64];
+                let triple = crate::c_abi::rc::counted_words(&words, &MATCH_META);
+                if triple.is_null() {
+                    return gos_rt_result_new(1, 0);
+                }
                 gos_rt_result_new(0, triple as i64)
             }
         }

@@ -223,11 +223,11 @@ pub(super) enum PrintKind {
         /// 1 for a `BTreeSet`, 0 for a `Set`.
         ordered: i64,
     },
-    /// A set of aggregate or enum elements, named by an element the body
-    /// inserts; [`operand_print_kind`] resolves it to [`Self::SetDesc`].
+    /// A set of aggregate or enum elements; [`operand_print_kind`] resolves
+    /// it to [`Self::SetDesc`].
     SetAggregate {
-        /// An inserted element.
-        elem: Place,
+        /// The element's type.
+        elem: Ty,
         /// Whether the elements are enum nodes.
         ekey: bool,
         /// 1 for a `BTreeSet`, 0 for a `Set`.
@@ -572,24 +572,31 @@ fn set_word_elem_kind(body: &Body, tcx: &TyCtxt, elem: &Operand) -> Option<SetWo
     let Operand::Copy(place) = elem else {
         return None;
     };
-    if place.projection.is_empty()
-        && body.blocks.iter().any(|block| {
-            matches!(
-                &block.terminator,
-                Terminator::Call {
-                    callee: Operand::Const(ConstValue::Str(name)),
-                    destination,
-                    ..
-                } if name == "gos_rt_f64_to_bits"
-                    && destination.local == place.local
-                    && destination.projection.is_empty()
-            )
-        })
-    {
-        return Some(SetWordElem::Tagged(2));
+    let converted = body
+        .blocks
+        .iter()
+        .find_map(|block| match &block.terminator {
+            Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(name)),
+                args,
+                destination,
+                ..
+            } if name == "gos_rt_f64_to_bits" && destination == place => Some(args.first()),
+            _ => None,
+        });
+    if let Some(float) = converted {
+        return Some(match float {
+            Some(Operand::Copy(float)) if place.projection.is_empty() => {
+                return set_word_elem_kind(body, tcx, &Operand::Copy(float.clone()));
+            }
+            _ => SetWordElem::Tagged(2),
+        });
     }
     match tcx.kind_of(peel_refs(tcx, resolve_place_ty(tcx, body, place))) {
         TyKind::Int(IntTy::U64 | IntTy::Usize) => Some(SetWordElem::Unsigned),
+        TyKind::Float(gossamer_types::FloatTy::F32) => {
+            Some(SetWordElem::Tagged(i32::from(gossamer_abi::TUPLE_TAG_F32)))
+        }
         TyKind::Float(_) => Some(SetWordElem::Tagged(2)),
         TyKind::Bool => Some(SetWordElem::Tagged(3)),
         TyKind::Char => Some(SetWordElem::Tagged(4)),
@@ -604,6 +611,40 @@ enum SetWordElem {
     Unsigned,
     /// A leaf tag `gos_rt_set_format_tagged` reads the word through.
     Tagged(i32),
+}
+
+/// Print plan for a `Set` or `BTreeSet` whose type names its element, `None`
+/// for any other type.
+fn typed_set_print_kind(tcx: &TyCtxt, ty: Ty) -> Option<PrintKind> {
+    let TyKind::Adt { def, substs } = tcx.kind_of(ty) else {
+        return None;
+    };
+    if def.local != u32::MAX - 7 && def.local != u32::MAX - 18 {
+        return None;
+    }
+    let ordered = i32::from(def.local == u32::MAX - 18);
+    let elem = peel_refs(tcx, *substs.types().first()?);
+    Some(match tcx.kind_of(elem) {
+        TyKind::Int(IntTy::U64 | IntTy::Usize) => {
+            PrintKind::SetFormat("gos_rt_set_format_u64", ordered)
+        }
+        TyKind::Int(int) if !int.is_wide() => {
+            PrintKind::SetFormat("gos_rt_set_format_i64", ordered)
+        }
+        TyKind::String => PrintKind::SetFormat("gos_rt_set_format_string", ordered),
+        TyKind::Float(gossamer_types::FloatTy::F32) => PrintKind::SetTagged {
+            tag: i32::from(gossamer_abi::TUPLE_TAG_F32),
+            ordered,
+        },
+        TyKind::Float(_) => PrintKind::SetTagged { tag: 2, ordered },
+        TyKind::Bool => PrintKind::SetTagged { tag: 3, ordered },
+        TyKind::Char => PrintKind::SetTagged { tag: 4, ordered },
+        _ => PrintKind::SetAggregate {
+            elem,
+            ekey: tcx.is_rc_managed(elem),
+            ordered: i64::from(ordered),
+        },
+    })
 }
 
 /// Whether a set built from `source` (a sequence) holds unsigned words.
@@ -632,10 +673,13 @@ fn container_handle_print_kind_seen(
         return None;
     }
     seen.push(local);
+    if let Some(kind) = typed_set_print_kind(tcx, peel_refs(tcx, body.local_ty(local))) {
+        return Some(kind);
+    }
     let mut set_ordered = None;
     let mut set_symbol = None;
     let mut set_word: Option<SetWordElem> = None;
-    let mut set_aggregate: Option<(Place, bool)> = None;
+    let mut set_aggregate: Option<(Ty, bool)> = None;
     let mut inherited: Option<PrintKind> = None;
     for block in &body.blocks {
         for stmt in &block.stmts {
@@ -724,6 +768,12 @@ fn container_handle_print_kind_seen(
                     if let Some(elem) = args.get(1) {
                         set_word = set_word.or(set_word_elem_kind(body, tcx, elem));
                     }
+                    if let Some(Operand::Copy(elem)) = args.get(1) {
+                        let elem = peel_refs(tcx, resolve_place_ty(tcx, body, elem));
+                        if matches!(tcx.kind_of(elem), TyKind::Adt { .. }) {
+                            set_aggregate = Some((elem, false));
+                        }
+                    }
                 }
                 "gos_rt_set_insert" => set_symbol = Some("gos_rt_set_format_string"),
                 // An aggregate or enum element is rendered through its value
@@ -732,7 +782,8 @@ fn container_handle_print_kind_seen(
                     let Some(Operand::Copy(elem)) = args.get(1) else {
                         return Some(PrintKind::Unsupported("set of aggregates"));
                     };
-                    set_aggregate = Some((elem.clone(), name == "gos_rt_set_insert_ekey"));
+                    let elem = resolve_place_ty(tcx, body, elem);
+                    set_aggregate = Some((elem, name == "gos_rt_set_insert_ekey"));
                 }
                 _ => {}
             }
@@ -893,7 +944,7 @@ pub(super) fn operand_print_kind(
         ordered,
     } = &kind
     {
-        return match place_value_descriptor(tcx, body, elem, method) {
+        return match value_descriptor(tcx, *elem, method) {
             Some(desc) => PrintKind::SetDesc {
                 desc,
                 ekey: *ekey,
@@ -1227,22 +1278,10 @@ fn flat_print_kind(body: &Body, tcx: &TyCtxt, operand: &Operand) -> PrintKind {
                         }
                     }
                 }
-                TyKind::Adt { def, substs }
+                TyKind::Adt { def, .. }
                     if def.local == u32::MAX - 7 || def.local == u32::MAX - 18 =>
                 {
-                    let ordered = i32::from(def.local == u32::MAX - 18);
-                    match substs.types().first().map(|elem| tcx.kind_of(*elem)) {
-                        Some(TyKind::Int(IntTy::U64 | IntTy::Usize)) => {
-                            PrintKind::SetFormat("gos_rt_set_format_u64", ordered)
-                        }
-                        Some(TyKind::Int(_)) => {
-                            PrintKind::SetFormat("gos_rt_set_format_i64", ordered)
-                        }
-                        Some(TyKind::String) => {
-                            PrintKind::SetFormat("gos_rt_set_format_string", ordered)
-                        }
-                        _ => PrintKind::Unsupported("set"),
-                    }
+                    typed_set_print_kind(tcx, ty).unwrap_or(PrintKind::Unsupported("set"))
                 }
                 TyKind::Adt { .. } => PrintKind::Unsupported("struct or enum"),
                 TyKind::Closure { .. } => PrintKind::Unsupported("closure"),

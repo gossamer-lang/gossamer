@@ -755,12 +755,27 @@ fn queue_local_woken(deque: &Deque<SendTask>) {
     });
 }
 
+/// [`LocalWoken::offer`] on the calling thread's list.
+// Not inlined: a goroutine that wakes another in a loop may change threads
+// between two wakes, and each must find the list of the thread it runs on.
+#[inline(never)]
+fn offer_to_this_thread(
+    scheduler: *const Shared,
+    home: usize,
+    task: SendTask,
+) -> Result<(), SendTask> {
+    LOCAL_WOKEN.with_borrow_mut(|local| local.offer(scheduler, home, task))
+}
+
 /// Whether goroutines woken on this thread wait to be queued.
 fn local_woken_pending() -> bool {
     LOCAL_WOKEN.with_borrow(|local| !local.tasks.is_empty())
 }
 
 /// The pool index of the scheduler worker running on this thread, if any.
+// Not inlined: a goroutine may have changed threads since its last call, and each
+// call must read the thread-locals of the thread it runs on.
+#[inline(never)]
 pub(crate) fn current_worker_index() -> Option<usize> {
     CURRENT_SLOT.with(|current| current.borrow().as_ref().map(|slot| slot.index))
 }
@@ -781,6 +796,9 @@ pub fn on_worker() -> bool {
 
 /// Marks the worker on this thread, if any, as inside a blocking system call
 /// until the matching [`syscall_unmark`] on the same thread.
+// Not inlined: a goroutine may have changed threads since its last call, and each
+// call must read the thread-locals of the thread it runs on.
+#[inline(never)]
 pub fn syscall_mark() {
     // The goroutine blocks its thread without suspending.
     crate::c_abi::http_responses::send_held();
@@ -803,6 +821,9 @@ pub fn syscall_mark() {
 
 /// Leaves the system call [`syscall_mark`] marked, giving back a worker the
 /// watchdog started for it.
+// Not inlined: a goroutine may have changed threads since its last call, and each
+// call must read the thread-locals of the thread it runs on.
+#[inline(never)]
 pub fn syscall_unmark() {
     if !ON_WORKER.with(std::cell::Cell::get) {
         return;
@@ -1412,6 +1433,9 @@ impl MultiScheduler {
     /// on the caller's worker, or one in the global queue. A goroutine about
     /// to wait parks at once then, so its worker runs that one, instead of
     /// spinning first.
+    // Not inlined: a goroutine may have changed threads since its last call, and each
+    // call must read the thread-locals of the thread it runs on.
+    #[inline(never)]
     #[must_use]
     pub fn others_runnable(&self) -> bool {
         !self.inner.injector.is_empty()
@@ -1640,7 +1664,7 @@ impl MultiScheduler {
         // joins that worker's queue directly: the worker is running, so it
         // needs no wake, and no other thread touches the list.
         let scheduler = Arc::as_ptr(&self.inner);
-        let task = match LOCAL_WOKEN.with_borrow_mut(|local| local.offer(scheduler, home, task)) {
+        let task = match offer_to_this_thread(scheduler, home, task) {
             Ok(()) => {
                 self.inner.note_queued(home, woken_elsewhere);
                 self.inner
@@ -1830,7 +1854,16 @@ impl MultiScheduler {
             .target_workers
             .load(Ordering::Acquire)
             .min(self.inner.demand.load(Ordering::Acquire));
-        let current = self.inner.live_workers.load(Ordering::Acquire);
+        // Slots are retired from the end of the table and filled in order, so
+        // the ones in use come first. `live_workers` also counts workers that
+        // are still leaving, and its value may be the index of a worker in use.
+        let current = self
+            .inner
+            .workers
+            .lock()
+            .iter()
+            .filter(|slot| !slot.retired.load(Ordering::SeqCst))
+            .count();
         if current >= target {
             // Mark surplus slots retired; they exit on next park.
             let workers = self.inner.workers.lock();
@@ -3721,6 +3754,54 @@ mod tests {
                 std::hint::spin_loop();
             }
         })))
+    }
+
+    /// Workers that leave out of order free only their slots, so every worker
+    /// still running is in the table that shutdown wakes.
+    #[test]
+    #[cfg_attr(miri, ignore)] // starts worker threads that sigaltstack; Miri has no signals
+    fn a_growing_pool_replaces_no_worker_in_use() {
+        const WORKERS: usize = 4;
+        let sched = MultiScheduler::new(WORKERS);
+        sched.start();
+        let running: Arc<[AtomicBool; WORKERS]> = Arc::default();
+        let release: Arc<[AtomicBool; WORKERS]> = Arc::default();
+        for started in 1..=WORKERS {
+            let (entered, leave) = (Arc::clone(&running), Arc::clone(&release));
+            sched.spawn(CoroTask(gossamer_coro::Goroutine::new(Box::new(
+                move || {
+                    let index = current_worker_index().expect("on a worker");
+                    entered[index].store(true, Ordering::Release);
+                    while !leave[index].load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                },
+            ))));
+            while running.iter().filter(|r| r.load(Ordering::Acquire)).count() < started {
+                thread::yield_now();
+            }
+        }
+        sched.set_worker_count(2);
+        release[2].store(true, Ordering::Release);
+        wait_for_live_workers(&sched, 3);
+        sched.set_worker_count(WORKERS);
+        let live = sched.inner.live_workers.load(Ordering::Acquire);
+        release[3].store(true, Ordering::Release);
+        wait_for_live_workers(&sched, live - 1);
+        sched.set_worker_count(WORKERS);
+        for flag in release.iter() {
+            flag.store(true, Ordering::Release);
+        }
+        sched.wait_until_idle();
+        let in_use = sched
+            .inner
+            .workers
+            .lock()
+            .iter()
+            .filter(|slot| !slot.retired.load(Ordering::Acquire))
+            .count();
+        assert_eq!(in_use, sched.inner.live_workers.load(Ordering::Acquire));
+        assert!(sched.shutdown_and_join_idle());
     }
 
     #[test]

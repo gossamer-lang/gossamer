@@ -176,7 +176,7 @@ impl TypeChecker<'_> {
                             );
                         }
                         _ => {
-                            if let Some(ty) = self.generic_without_fmt(resolved)
+                            if let Some(ty) = self.generic_without_fmt(resolved, channel)
                                 && reported.insert((instance.span.start, instance.span.end))
                             {
                                 self.emit(

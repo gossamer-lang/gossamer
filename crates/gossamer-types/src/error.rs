@@ -1211,6 +1211,17 @@ pub enum TypeError {
         /// Name of the reference binding.
         name: String,
     },
+    /// A method called with values alone uses a const parameter that is not
+    /// the length of an array in the value.
+    #[error("`{method}` for `{ty}` cannot read `{name}`: no field of the type records it")]
+    ConstParamNotInValue {
+        /// The const parameter.
+        name: String,
+        /// The method that uses it.
+        method: String,
+        /// The type the method is for.
+        ty: String,
+    },
     /// `for .. in &mut m` over a map, set, or string, whose elements have no
     /// `&mut`.
     #[error("a `for` loop over `{ty}` reads its elements, so `&mut` has no effect here")]
@@ -1339,6 +1350,13 @@ pub enum TypeError {
     FieldReceiverUninferred {
         /// The field as written.
         field: String,
+    },
+    /// A pattern took a payload out of a `&mut` value before anything gave the
+    /// payload's type, which later turned out to be a number.
+    #[error("the type of the value `{variant}` binds is not known here")]
+    PayloadTypeKnownLate {
+        /// The variant in the pattern.
+        variant: String,
     },
     /// A call to a function with a const generic parameter gave no value
     /// for it: no turbofish names it and no array argument's length does.
@@ -1847,6 +1865,7 @@ impl TypeError {
             Self::SimdShape { .. } => "simd-shape",
             Self::OrderedRangeArgument { .. } => "ordered-range-argument",
             Self::FieldReceiverUninferred { .. } => "field-receiver-uninferred",
+            Self::PayloadTypeKnownLate { .. } => "payload-type-known-late",
             Self::QuestionMarkNoConversion { .. } => "question-mark-no-conversion",
             Self::BindingCallbackUntyped { .. } => "binding-callback-untyped",
             Self::ReferenceArgumentNeedsDeref { .. } => "reference-argument-needs-deref",
@@ -1887,6 +1906,7 @@ impl TypeError {
             Self::AssignToReference { .. } => "assign-to-reference",
             Self::MutRefOfMutRef { .. } => "mut-ref-of-mut-ref",
             Self::MutLoopOverKeyed { .. } => "mut-loop-over-keyed",
+            Self::ConstParamNotInValue { .. } => "const-param-not-in-value",
             Self::WriteThroughFrozen { .. } => "write-through-frozen",
             Self::MutableReferenceConflict { .. } => "mutable-reference-conflict",
             Self::ExclusiveAccessConflict { .. } => "exclusive-access-conflict",
@@ -1940,7 +1960,7 @@ impl TypeError {
             Self::ConstGenericNotInferred { .. } => "GT0088",
             Self::SimdShape { .. } => "GT0089",
             Self::OrderedRangeArgument { .. } => "GT0091",
-            Self::FieldReceiverUninferred { .. } => "GT0092",
+            Self::FieldReceiverUninferred { .. } | Self::PayloadTypeKnownLate { .. } => "GT0092",
             Self::QuestionMarkNoConversion { .. } => "GT0093",
             Self::BindingCallbackUntyped { .. } => "GT0094",
             Self::BlanketImpl { .. } => "GT0095",
@@ -2028,6 +2048,7 @@ impl TypeError {
             Self::AssignToReference { .. } => "GT0157",
             Self::MutRefOfMutRef { .. } => "GT0158",
             Self::MutLoopOverKeyed { .. } => "GT0161",
+            Self::ConstParamNotInValue { .. } => "GT0162",
             Self::WriteThroughFrozen { .. } => "GT0159",
             Self::MutableReferenceConflict { .. } => "GT0043",
             Self::ExclusiveAccessConflict { .. } => "GT0153",
@@ -2949,6 +2970,15 @@ impl TypeDiagnostic {
                     collection.clone(),
                 ));
             }
+            TypeError::ConstParamNotInValue { name, .. } => {
+                out = out
+                    .with_help(format!(
+                        "store the value in a field when the type is built, and read the field instead of `{name}`"
+                    ))
+                    .with_note(
+                        "lists, maps, sorting and printing call this method with the values alone, so nothing passes a const argument",
+                    );
+            }
             TypeError::MutRefOfMutRef { name } => {
                 out = out.with_suggestion(gossamer_diagnostics::Suggestion::replacement(
                     location,
@@ -3032,6 +3062,17 @@ impl TypeDiagnostic {
                     "annotate the parameter, such as `|r: http::Request| ...`, or pass the \
                      closure where its parameter type is known",
                 );
+            }
+            TypeError::PayloadTypeKnownLate { .. } => {
+                out = out
+                    .with_note(
+                        "a `match` on a `&mut` value binds a number as a copy and a list or a \
+                         struct as a `&mut`, so the pattern needs the type",
+                    )
+                    .with_help(
+                        "write the type where the value is declared, such as \
+                         `let mut o: Option<i64> = None`",
+                    );
             }
             TypeError::OrderedRangeArgument { .. } => {
                 out = out.with_note(

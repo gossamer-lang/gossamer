@@ -1,0 +1,61 @@
+// What a goroutine returns, joined or not: numbers of every width, text,
+// structs, tuples, options, and lists.
+
+use std::sync::channel
+
+struct P { name: String, n: i64 }
+
+enum Chain { Link(String, Chain), End }
+
+fn mapped(n: i64) -> Result<Map<String, i64>, String> {
+    if n < 0 { Err(f"no map for {n}") } else { Ok({ name(n): n }) }
+}
+
+fn name(n: i64) -> String { f"name {n}" }
+
+fn main() {
+    println(spawn(|| P { name: name(1), n: 1 }).join().unwrap())
+    println(spawn(|| (name(2), 2, 0.5)).join().unwrap())
+    println(spawn(|| 170141183460469231731687303715884105727i128).join().unwrap())
+    println(spawn(|| 7u128).join().unwrap() + 1)
+    println(spawn(|| Some(P { name: name(3), n: 3 })).join().unwrap().unwrap().name)
+    println(spawn(|| #[P { name: name(4), n: 4 }]).join().unwrap()[0])
+    println(spawn(|| 0.25).join().unwrap())
+    let held = spawn(|| P { name: name(5), n: 5 })
+    let first = held.join()
+    println(f"{first:?}")
+    let done = cohort {
+        spawn(|| P { name: name(6), n: 6 })
+        spawn(|| (name(7), 7))
+        spawn(|| 9i128)
+        spawn(|| Some(name(8)))
+    }
+    println(done.is_ok())
+    println(spawn(|| { name(1): 1 }).join().unwrap())
+    println(spawn(|| #{ name(2) }).join().unwrap().len())
+    println(spawn(|| Deque::from([name(3), name(4)])).join().unwrap().len())
+    println(spawn(|| BTreeMap::from([(2, name(2)), (1, name(1))])).join().unwrap())
+    println(spawn(|| [name(5), name(6)]).join().unwrap())
+    if let Chain::Link(first, _) = spawn(|| Chain::Link(name(7), Chain::End)).join().unwrap() {
+        println(first)
+    }
+    let add = 5
+    let adder = spawn(|| { let twice = add * 2; |n: i64| n + twice }).join().unwrap()
+    println(adder(1))
+    for n in [-1, 1] {
+        match spawn(|| mapped(n)).join().unwrap() {
+            Ok(found) => println(found)
+            Err(e) => println(e)
+        }
+    }
+    let unread = cohort {
+        spawn(|| { name(8): 8 })
+        spawn(|| #{ name(9) })
+        spawn(|| mapped(10))
+        spawn(|| Chain::Link(name(11), Chain::End))
+        let sets, _kept = channel(4)
+        sets.send(#{ name(12) })
+        sets.send(#{ name(13) })
+    }
+    println(unread.is_ok())
+}

@@ -118,7 +118,13 @@ pub extern "C" fn gos_rt_http_response_stream_open() -> *mut i64 {
         let boxed: Box<dyn std::io::Read + Send + Sync> = Box::new(reader);
         let handle = super::http_client::stream_registry_register(std::io::BufReader::new(boxed));
         writers().lock().insert(handle, tx);
-        super::http_client::alloc_response_stream_blob_public(handle, 200, "")
+        let words = super::http_client::response_stream_words(handle, 200, "");
+        let block = super::gos_rt_gc_alloc(24).cast::<i64>();
+        if !block.is_null() {
+            // SAFETY: `block` is a fresh 24-byte block, room for the three words.
+            unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), block, words.len()) };
+        }
+        block
     })
 }
 

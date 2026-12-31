@@ -159,7 +159,9 @@ impl<'a> Builder<'a> {
     /// The ordering descriptor to compare two of `elem` through, or an empty
     /// string when comparing the element's bytes is already its equality.
     ///
-    /// A scalar's slot spells its value, so its bytes are its identity. A
+    /// An integer's, `bool`'s, or `char`'s slot spells its value, so its bytes
+    /// are its identity. A float's do not: `0.0` equals `-0.0`, and a NaN
+    /// equals nothing. A
     /// String, a struct or tuple holding one, and an enum reached through its
     /// node are all values two of which can be equal at different addresses,
     /// and those are compared through the descriptor instead.
@@ -167,7 +169,7 @@ impl<'a> Builder<'a> {
         use gossamer_types::TyKind;
         let scalar = matches!(
             self.tcx.kind_of(elem),
-            TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
+            TyKind::Int(_) | TyKind::Bool | TyKind::Char
         );
         if scalar {
             return String::new();
@@ -371,15 +373,7 @@ impl<'a> Builder<'a> {
             });
             self.set_current(answered);
         } else {
-            let payload = self.fresh(payload_ty);
-            self.emit_assign(
-                Place::local(payload),
-                Rvalue::CallIntrinsic {
-                    name: "gos_rt_result_payload",
-                    args: vec![Operand::Copy(Place::local(recv))],
-                },
-                span,
-            );
+            let payload = self.read_carrier_payload(recv, payload_ty, span);
             self.emit_assign(
                 Place::local(dest),
                 Rvalue::Use(Operand::Copy(Place::local(payload))),
@@ -405,15 +399,8 @@ impl<'a> Builder<'a> {
             Vec::new()
         } else {
             let err_ty = self.enum_payload_ty(receiver_ty, 1).unwrap_or(i64_ty);
-            let err = self.fresh(err_ty);
-            self.emit_assign(
-                Place::local(err),
-                Rvalue::CallIntrinsic {
-                    name: "gos_rt_result_payload",
-                    args: vec![Operand::Copy(Place::local(recv))],
-                },
-                span,
-            );
+            let err = self.read_carrier_payload(recv, err_ty, span);
+            let err = self.fold_callback_arg(err, span);
             vec![Operand::Copy(Place::local(err))]
         };
         self.terminate(Terminator::Call {
@@ -422,6 +409,46 @@ impl<'a> Builder<'a> {
             destination: Place::local(dest),
             target: Some(join),
         });
+        self.set_current(join);
+        dest
+    }
+
+    /// Lowers `opt.or(alt)` as `if opt.is_some() { opt } else { alt }`.
+    pub(crate) fn lower_or_inline(
+        &mut self,
+        opt: Local,
+        alt: Local,
+        dest_ty: Ty,
+        span: Span,
+    ) -> Local {
+        let i64_ty = self.tcx.int_ty(gossamer_types::IntTy::I64);
+        let dest = self.fresh(dest_ty);
+        let disc = self.fresh(i64_ty);
+        self.emit_assign(
+            Place::local(disc),
+            Rvalue::CallIntrinsic {
+                name: "gos_rt_result_disc",
+                args: vec![Operand::Copy(Place::local(opt))],
+            },
+            span,
+        );
+        let present = self.new_block(span);
+        let otherwise = self.new_block(span);
+        let join = self.new_block(span);
+        self.terminate(Terminator::SwitchInt {
+            discriminant: Operand::Copy(Place::local(disc)),
+            arms: vec![(0, present)],
+            default: otherwise,
+        });
+        for (block, value) in [(present, opt), (otherwise, alt)] {
+            self.set_current(block);
+            self.emit_assign(
+                Place::local(dest),
+                Rvalue::Use(Operand::Copy(Place::local(value))),
+                span,
+            );
+            self.terminate(Terminator::Goto { target: join });
+        }
         self.set_current(join);
         dest
     }
@@ -469,16 +496,9 @@ impl<'a> Builder<'a> {
             default: otherwise,
         });
         self.set_current(present);
-        let payload = self.fresh(payload_ty);
-        self.emit_assign(
-            Place::local(payload),
-            Rvalue::CallIntrinsic {
-                name: "gos_rt_result_payload",
-                args: vec![Operand::Copy(Place::local(recv))],
-            },
-            span,
-        );
+        let payload = self.read_carrier_payload(recv, payload_ty, span);
         let mapped = self.fresh(mapped_ty);
+        let payload = self.fold_callback_arg(payload, span);
         self.terminate(Terminator::Call {
             callee: Operand::Copy(Place::local(closure)),
             args: vec![Operand::Copy(Place::local(payload))],
@@ -500,15 +520,7 @@ impl<'a> Builder<'a> {
             // receiver's payload, built as `Ok(v)` / `Err(e)` is, so it holds
             // a share of that payload beside the receiver's.
             Some(kept_ty) => {
-                let kept = self.fresh(kept_ty);
-                self.emit_assign(
-                    Place::local(kept),
-                    Rvalue::CallIntrinsic {
-                        name: "gos_rt_result_payload",
-                        args: vec![Operand::Copy(Place::local(recv))],
-                    },
-                    span,
-                );
+                let kept = self.read_carrier_payload(recv, kept_ty, span);
                 let kept_disc = self.fresh(i64_ty);
                 self.emit_assign(
                     Place::local(kept_disc),
@@ -535,16 +547,25 @@ impl<'a> Builder<'a> {
     }
 
     /// The error type of the `Result` `dest_ty` that `option.ok_or(err)` or
-    /// `option.ok_or_else(f)` answers, when it is not one integer word: the
-    /// runtime helpers pack a word, so [`Self::lower_ok_or_inline`] lowers the
-    /// call.
+    /// `option.ok_or_else(f)` returns, when [`Self::lower_ok_or_inline`] lowers
+    /// the call: a value wider than one word, a float, a list, or a table. The
+    /// runtime helpers handle the rest.
     pub(crate) fn ok_or_wide_error(&self, dest_ty: Ty) -> Option<Ty> {
         self.enum_payload_ty(dest_ty, 1).filter(|err| {
             self.tcx.elem_is_addressed_aggregate(*err)
                 || self.tcx.is_wide_int(*err)
                 || self.is_result_or_option_adt(*err)
+                || self.is_list_or_table(*err)
                 || matches!(self.tcx.kind_of(*err), gossamer_types::TyKind::Float(_))
         })
+    }
+
+    /// Whether `ty` is a `Vec`, a slice, or a `Map`, `Set`, queue, or heap.
+    pub(crate) fn is_list_or_table(&self, ty: Ty) -> bool {
+        matches!(
+            self.tcx.kind_of(ty),
+            gossamer_types::TyKind::Vec(_) | gossamer_types::TyKind::Slice(_)
+        ) || crate::lower::helpers::table_payload_kind(self.tcx, ty).is_some()
     }
 
     /// Lowers `option.ok_or(err)` / `option.ok_or_else(f)` as the match it
@@ -580,15 +601,7 @@ impl<'a> Builder<'a> {
             default: absent,
         });
         self.set_current(present);
-        let payload = self.fresh(payload_ty);
-        self.emit_assign(
-            Place::local(payload),
-            Rvalue::CallIntrinsic {
-                name: "gos_rt_result_payload",
-                args: vec![Operand::Copy(Place::local(recv))],
-            },
-            span,
-        );
+        let payload = self.read_carrier_payload(recv, payload_ty, span);
         self.finish_ok_or_arm(dest, 0, payload, join, span);
         self.set_current(absent);
         let err = match err {
@@ -692,15 +705,8 @@ impl<'a> Builder<'a> {
             default: otherwise,
         });
         self.set_current(present);
-        let payload = self.fresh(payload_ty);
-        self.emit_assign(
-            Place::local(payload),
-            Rvalue::CallIntrinsic {
-                name: "gos_rt_result_payload",
-                args: vec![Operand::Copy(Place::local(recv))],
-            },
-            span,
-        );
+        let payload = self.read_carrier_payload(recv, payload_ty, span);
+        let payload = self.fold_callback_arg(payload, span);
         self.terminate(Terminator::Call {
             callee: Operand::Copy(Place::local(closure)),
             args: vec![Operand::Copy(Place::local(payload))],
@@ -713,15 +719,7 @@ impl<'a> Builder<'a> {
             // receiver's payload, built as `Ok(v)` / `Err(e)` is, so it holds
             // a share of that payload beside the receiver's.
             Some(kept_ty) => {
-                let kept = self.fresh(kept_ty);
-                self.emit_assign(
-                    Place::local(kept),
-                    Rvalue::CallIntrinsic {
-                        name: "gos_rt_result_payload",
-                        args: vec![Operand::Copy(Place::local(recv))],
-                    },
-                    span,
-                );
+                let kept = self.read_carrier_payload(recv, kept_ty, span);
                 let kept_disc = self.fresh(i64_ty);
                 self.emit_assign(
                     Place::local(kept_disc),
@@ -780,16 +778,9 @@ impl<'a> Builder<'a> {
             default: empty,
         });
         self.set_current(present);
-        let payload = self.fresh(payload_ty);
-        self.emit_assign(
-            Place::local(payload),
-            Rvalue::CallIntrinsic {
-                name: "gos_rt_result_payload",
-                args: vec![Operand::Copy(Place::local(recv))],
-            },
-            span,
-        );
+        let payload = self.read_carrier_payload(recv, payload_ty, span);
         let accepted = self.fresh(bool_ty);
+        let payload = self.fold_callback_arg(payload, span);
         self.terminate(Terminator::Call {
             callee: Operand::Copy(Place::local(predicate)),
             args: vec![Operand::Copy(Place::local(payload))],
@@ -824,6 +815,15 @@ impl<'a> Builder<'a> {
         self.terminate(Terminator::Goto { target: join });
         self.set_current(join);
         dest
+    }
+
+    /// Whether a payload crosses to a callback as something other than one
+    /// integer word: a float, a 128-bit integer, or another carrier.
+    pub(crate) fn callback_takes_no_word(&self, payload: Ty) -> bool {
+        matches!(self.tcx.kind_of(payload), gossamer_types::TyKind::Float(_))
+            || self.tcx.is_wide_int(payload)
+            || (crate::lower::carrier_ref::is_two_word_carrier(self.tcx, payload)
+                && self.elem_bytes_of(payload) > 8)
     }
 
     pub(crate) fn lower_iter_closure(
@@ -1015,7 +1015,12 @@ impl<'a> Builder<'a> {
     pub(crate) fn set_stream_layout(&mut self, state: Local, elem: Ty, span: Span) {
         // An `Option` holding an element releases it by the element's own layout.
         let _ = self.ensure_aggr_copy_meta(elem);
-        // A bare carrier is laid out as the one-field tuple holding it.
+        // A bare carrier is laid out as the one-field tuple holding it. Its layout
+        // records that the copy counts the payload, so reading the carrier out of the
+        // copy adds a reference.
+        if self.is_result_or_option_adt(elem) {
+            let _ = self.ensure_aggr_struct_meta(elem);
+        }
         let held = if self.is_result_or_option_adt(elem) || self.tcx.is_wide_int(elem) {
             self.tcx.intern(gossamer_types::TyKind::Tuple(vec![elem]))
         } else {
@@ -1732,8 +1737,15 @@ impl<'a> Builder<'a> {
         });
 
         self.set_current(some_block);
+        // A shared reference to a counted enum is the enum itself, so its slot is
+        // named by a `&mut`; for a vector or a map it is the other way round.
+        let mutability = if self.tcx.mut_ref_names_variable(elem_ty) {
+            gossamer_types::Mutbl::Mut
+        } else {
+            gossamer_types::Mutbl::Not
+        };
         let ref_ty = self.tcx.intern(TyKind::Ref {
-            mutability: gossamer_types::Mutbl::Not,
+            mutability,
             inner: elem_ty,
         });
         let slot = self.emit_combinator_call(
@@ -1811,6 +1823,8 @@ impl<'a> Builder<'a> {
             gossamer_types::TyKind::HashMap { .. }
         ) {
             ("gos_rt_vec_mark_map_elems", None)
+        } else if matches!(self.tcx.kind_of(elem), gossamer_types::TyKind::JsonValue) {
+            ("gos_rt_vec_mark_json_elems", None)
         } else {
             match crate::lower::helpers::elem_ownership(self.tcx, elem) {
                 Some(

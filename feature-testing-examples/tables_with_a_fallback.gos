@@ -1,0 +1,42 @@
+// `match found { Some(m) => m, None => other }` and `unwrap_or` with a map:
+// every map is freed, whichever branch runs.
+
+struct Q { f: Option<Map<String, String>>, n: i64 }
+fn mk(i: i64) -> Map<String, String> { { f"key number {i}": f"a long value {i}" } }
+fn mo(i: i64) -> Option<Map<String, String>> { if i < 5 { Some(mk(i)) } else { None } }
+fn pick(o: Option<Map<String, String>>, d: Map<String, String>) -> Map<String, String> { match o { Some(m) => m, None => d } }
+fn pick2(o: Option<Map<String, String>>) -> Map<String, String> { let m = match o { Some(m) => m, None => mk(9) }
+    m }
+fn late(i: i64) -> Map<String, String> { let d = mk(3)
+    let r = match mo(i) { Some(m) => m, None => d }
+    if i == 2 { return d }
+    r }
+fn loops() { let mut best = mk(0)
+    for i in 0..8 { let v = match mo(i) { Some(m) => m, None => mk(i) }
+        if i % 3 == 0 { best = v }
+        println(f"{best.len()} {v.len()}") }
+    println(f"{best}") }
+fn store() { let mut q = Q { f: None, n: 0 }
+    for i in 3..7 { let v = match mo(i) { Some(m) => m, None => mk(i + 1) }
+        q.f = Some(v)
+        println(f"{q.f:?}") }
+    let mut list = #[]
+    for i in 3..7 { list.push(match mo(i) { Some(m) => m, None => mk(i + 1) }) }
+    println(f"{list}") }
+fn edits() { let o = mo(1)
+    let d = mk(5)
+    let mut m = match o { Some(m) => m, None => d }
+    m["z"] = "z"
+    println(f"{m} {o:?} {d}")
+    let mut m = match mo(8) { Some(m) => m, None => d }
+    m["z"] = "z"
+    println(f"{m} {d}")
+    let mut m = o.unwrap_or(d)
+    m["z"] = "z"
+    println(f"{m} {o:?} {d}") }
+fn main() { for _ in 0..3 {
+    println(f"{pick(mo(1), mk(2))} {pick(mo(7), mk(2))} {pick2(mo(1))} {pick2(mo(7))}")
+    println(f"{late(1)} {late(2)} {late(7)}")
+    loops()
+    store()
+    edits() } }

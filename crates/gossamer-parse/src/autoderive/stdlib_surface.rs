@@ -2179,6 +2179,19 @@ pub fn inject_synthetic_uses(sf: &mut SourceFile, file: FileId) {
             UseTarget::Module(ModulePath::from_names(["std", "runtime"])),
         ));
     }
+    let counts_bits = sf.items.iter().any(|item| {
+        matches!(&item.kind, ItemKind::Impl(decl)
+            if decl.items.iter().any(crate::autoderive::primitive_surface::counts_bits))
+    });
+    if counts_bits {
+        sf.uses.push(UseDecl {
+            alias: Some(Ident::new(crate::autoderive::primitive_surface::BITS_ALIAS)),
+            ..UseDecl::synthetic(
+                Span::new(file, 0, 0),
+                UseTarget::Module(ModulePath::from_names(["std", "math", "bits"])),
+            )
+        });
+    }
     // A serde call's own stub sits in the call's module, so every module is
     // searched.
     let has_synth = flatten_items_with_modules(&sf.items).into_iter().any(|(_, item)| {

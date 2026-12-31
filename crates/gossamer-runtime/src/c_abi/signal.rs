@@ -1034,20 +1034,36 @@ struct CallbackEntry {
 #[derive(Default)]
 struct CallbackState {
     closing: bool,
-    active: usize,
+    /// Who is running the callback, once per call in progress.
+    callers: Vec<CallbackCaller>,
+}
+
+/// What a callback was called from. A goroutine may finish the call on another
+/// thread than it started on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallbackCaller {
+    Goroutine(u32),
+    /// A thread outside any goroutine, by the address of one of its
+    /// thread-locals.
+    Thread(usize),
+}
+
+impl CallbackCaller {
+    fn current() -> Self {
+        thread_local! {
+            static MARK: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        }
+        crate::sched_global::current_gid().map_or_else(
+            || Self::Thread(MARK.with(|mark| std::ptr::from_ref(mark).addr())),
+            |gid| Self::Goroutine(gid.as_u32()),
+        )
+    }
 }
 
 static CALLBACK_TABLE: std::sync::OnceLock<
     parking_lot::Mutex<std::collections::HashMap<u64, std::sync::Arc<CallbackEntry>>>,
 > = std::sync::OnceLock::new();
 static NEXT_CALLBACK_HANDLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-thread_local! {
-    // A callback may unregister itself to prevent future calls. It cannot wait
-    // for its own in-flight count without deadlocking, so that case only
-    // closes the handle; the binding must defer freeing `ctx` until return.
-    static ACTIVE_CALLBACKS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
-}
 
 fn callback_table()
 -> &'static parking_lot::Mutex<std::collections::HashMap<u64, std::sync::Arc<CallbackEntry>>> {
@@ -1097,15 +1113,13 @@ pub extern "C" fn gos_rt_callback_unregister(handle: u64) {
         };
         let mut state = entry.state.lock();
         state.closing = true;
-        // A thread tearing down its locals runs no callback, so none it
-        // entered is still active.
-        if ACTIVE_CALLBACKS
-            .try_with(|active| active.borrow().contains(&handle))
-            .unwrap_or(false)
-        {
+        // A callback may unregister itself to prevent future calls. Waiting for
+        // that call to end would never finish, so it only closes the handle, and
+        // the binding frees `ctx` after the callback returns.
+        if state.callers.contains(&CallbackCaller::current()) {
             return;
         }
-        while state.active != 0 {
+        while !state.callers.is_empty() {
             entry.idle.wait(&mut state);
         }
     });
@@ -1149,25 +1163,23 @@ pub unsafe extern "C" fn gos_rt_callback_invoke(
             table.get(&handle).cloned()
         };
         let Some(entry) = entry else { return -1 };
+        let caller = CallbackCaller::current();
         {
             let mut state = entry.state.lock();
             if state.closing {
                 return -1;
             }
-            state.active += 1;
+            state.callers.push(caller);
         }
-        ACTIVE_CALLBACKS.with(|active| active.borrow_mut().push(handle));
         // SAFETY: `invoke` was registered with `ctx`, and `args` / `result_out` are this shim's
         // arguments for it (C-ABI contract).
         let result =
             unsafe { (entry.invoke)(entry.ctx.as_const_ptr(), args, args_len, result_out) };
-        ACTIVE_CALLBACKS.with(|active| {
-            let popped = active.borrow_mut().pop();
-            debug_assert_eq!(popped, Some(handle));
-        });
         let mut state = entry.state.lock();
-        state.active -= 1;
-        if state.active == 0 {
+        if let Some(at) = state.callers.iter().position(|other| *other == caller) {
+            state.callers.swap_remove(at);
+        }
+        if state.callers.is_empty() {
             entry.idle.notify_all();
         }
         result

@@ -1,0 +1,46 @@
+//! Every kind of value a generic enum's type parameter can stand for.
+
+struct P { a: String, b: i64 }
+struct W { n: i64 }
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Item<T> { Pair(T, i64), One(T), Empty }
+fn show<T>(x: Item<T>, n: i64) -> i64 { match x { Item::Pair(_, k) => k + n, Item::One(_) => n, Item::Empty => 0 } }
+fn main() {
+    let a = Item::Pair(("x", 5), 7)
+    let b = Item::Pair(("x".to_lowercase(), 5), 7)
+    println(a == b)
+    println(#[a] == #[b])
+    println((a, 1) == (b, 1))
+    println((a, 1) < (Item::Pair(("x", 6), 7), 1))
+    let c = Item::Pair(Some("q"), 7)
+    println((c, 1) == (Item::Pair(Some("q".to_lowercase()), 7), 1))
+    let d = Item::Pair((3, 4), 7)
+    println(f"{(d, 1) == (Item::Pair((3, 4), 7), 1)} {(d, 1) < (Item::Pair((3, 5), 7), 1)}")
+    let e = Item::Pair(Item::One("z"), 7)
+    println((e, 1) == (Item::Pair(Item::One("z".to_lowercase()), 7), 1))
+    let f = Item::Pair([1.5, 2.5], 7)
+    println((f, 1) < (Item::Pair([1.5, 3.5], 7), 1))
+    println(show(a, 1) + show(d, 2))
+    let i: i128 = 5
+    println((Item::Pair(i, 7), 1) == (Item::Pair(i, 7), 1))
+    let mut xs = #[Item::Pair(("b", 5), 7), Item::Pair(("a", 5), 7)]
+    xs.sort()
+    println(xs)
+    more()
+}
+fn more() {
+    let w = Item::Pair(W { n: 3 }, 7)
+    println((w, 1) == (Item::Pair(W { n: 3 }, 7), 1))
+    let mut m: Map<(Item<(String, i64)>, i64), i64> = {}
+    for i in 0..3 { m[(Item::Pair(("x".to_lowercase(), 5), 7), 1)] = i }
+    m[(Item::One(("y", 5)), 1)] = 9
+    println(m)
+    let mut o: Map<Item<Option<String>>, i64> = {}
+    for i in 0..3 { o[Item::One(Some("k".to_lowercase()))] = i; o[Item::One(None)] = i; o[Item::Empty] = i }
+    println(o.len())
+    println(o)
+    for (k, v) in o { println(f"{k:?} {v}") }
+    let gone = o.remove(Item::Empty)
+    println(f"{gone:?} {o.len()} {o.contains_key(Item::One(None))}")
+    println(m.keys())
+}

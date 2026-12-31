@@ -433,6 +433,7 @@ fn aggregates_minting_their_own_share(
                                 | "gos_rt_vec_share_elements"
                                 | "gos_rt_vec_mark_rc_elems"
                                 | "gos_rt_vec_mark_str_elems"
+                                | "gos_rt_vec_mark_json_elems"
                                 | "gos_rt_vec_mark_map_elems"
                                 | "gos_rt_vec_mark_vec_elems"
                                 | "gos_rt_vec_mark_weak_elems"
@@ -647,9 +648,15 @@ fn lends_views_to_program_fn(
 /// The vector's family is the vector, every element address read out of it,
 /// and every local defined by a copy of a family member or of a part of one
 /// (a field's table handle). A write is a store into a projection of a family
-/// member, a reference taken to one, or a family member handed to a runtime
-/// helper that is not a reader or a count helper.
-pub(super) fn views_written_before_read(body: &Body, borrow: &[bool]) -> Vec<bool> {
+/// member, a reference taken to one, a new value given to the vector, or a
+/// family member handed to a program function as `&mut` or to a runtime helper
+/// that is not a reader or a count helper.
+pub(super) fn views_written_before_read(
+    body: &Body,
+    tcx: &gossamer_types::TyCtxt,
+    callees: &crate::opt::CalleeParams,
+    borrow: &[bool],
+) -> Vec<bool> {
     let n_locals = body.locals.len();
     // Every load of one static names the same storage, so each load stands
     // for the first one: a write through any of them reaches a view read out
@@ -753,6 +760,9 @@ pub(super) fn views_written_before_read(body: &Body, borrow: &[bool]) -> Vec<boo
             {
                 writes.push((c, bi, si));
             }
+            if place.projection.is_empty() && viewed.contains(&(place.local.0 as usize)) {
+                writes.push((place.local.0 as usize, bi, si));
+            }
             match rvalue {
                 Rvalue::Ref { place: r, .. } => {
                     if let Some(c) = family(&Operand::Copy(r.clone())) {
@@ -779,15 +789,28 @@ pub(super) fn views_written_before_read(body: &Body, borrow: &[bool]) -> Vec<boo
                 _ => {}
             }
         }
-        if let Terminator::Call {
-            callee: Operand::Const(ConstValue::Str(name)),
+        let Terminator::Call {
+            callee,
             args,
+            destination,
             ..
         } = &block.terminator
-            && !helper_only_reads(name)
-        {
-            for c in args.iter().filter_map(family) {
-                writes.push((c, bi, block.stmts.len()));
+        else {
+            continue;
+        };
+        let at = block.stmts.len();
+        if destination.projection.is_empty() && viewed.contains(&(destination.local.0 as usize)) {
+            writes.push((destination.local.0 as usize, bi, at));
+        }
+        for (index, arg) in args.iter().enumerate() {
+            let written = match callee {
+                Operand::Const(ConstValue::Str(name)) if !callees.is_program_fn(name) => {
+                    !helper_only_reads(name)
+                }
+                _ => callees.may_write(body, tcx, callee, index),
+            };
+            if written && let Some(c) = family(arg) {
+                writes.push((c, bi, at));
             }
         }
     }
@@ -1076,6 +1099,7 @@ pub(crate) fn carrier_arm_child_kinds(tcx: &TyCtxt, ty: Ty) -> Option<(Option<i6
         TyKind::String => Some(gossamer_abi::rc::RC_CHILD_RC),
         TyKind::Vec(_) | TyKind::Slice(_) => Some(gossamer_abi::rc::RC_CHILD_VEC),
         TyKind::HashMap { .. } => Some(gossamer_abi::rc::RC_CHILD_MAP),
+        TyKind::JsonValue => Some(gossamer_abi::rc::RC_CHILD_JSON),
         _ => slots::handle_container(tcx, t).map(|container| match container {
             HandleContainer::Set => gossamer_abi::rc::RC_CHILD_SET,
             HandleContainer::Deque => gossamer_abi::rc::RC_CHILD_DEQUE,
@@ -1113,6 +1137,12 @@ pub(crate) fn carrier_heap_child_entries(tcx: &TyCtxt, ty: Ty, word: i64) -> Vec
         .collect()
 }
 
+/// The `gos_rt_result_payload_release` kind of a `json::Value` payload. A
+/// carrier in a field or an element holds a counted share of the handle; one in
+/// a variable is the only owner of its handle (`insert_json_frees`), so
+/// [`held_payload_kind`] leaves it out.
+pub(crate) const JSON_PAYLOAD_KIND: u8 = 3;
+
 /// The field kind of an `Option` / `Result` whose `Some` / `Ok` payload is a
 /// heap value the carrier owns, or `None` for any other type.
 pub(crate) fn carrier_field_kind(tcx: &TyCtxt, ty: Ty) -> Option<FieldRcKind> {
@@ -1125,7 +1155,10 @@ pub(crate) fn carrier_field_kind(tcx: &TyCtxt, ty: Ty) -> Option<FieldRcKind> {
     }
     let arm = |payload: Option<&Ty>| {
         payload
-            .and_then(|t| held_payload_kind(tcx, *t))
+            .and_then(|t| match tcx.kind_of(*t) {
+                TyKind::JsonValue => Some(JSON_PAYLOAD_KIND),
+                _ => held_payload_kind(tcx, *t),
+            })
             .unwrap_or(0)
     };
     let types = substs.types();
@@ -1739,6 +1772,9 @@ pub(crate) fn retain_borrowed_fallback_payloads(body: &mut Body, tcx: &gossamer_
 /// whatever it holds before every rebinding and at every return, the way a
 /// `String` binding does; the source keeps its own share.
 ///
+/// So does a local that starts as a copy of a parameter, which is the caller's
+/// value, and is rebound later.
+///
 /// Only a local whose value is never copied on into another local qualifies:
 /// that copy would take no share, and would dangle once the local rebinds.
 pub(crate) fn rebound_vec_owners(body: &Body, tcx: &gossamer_types::TyCtxt) -> Vec<bool> {
@@ -1754,6 +1790,7 @@ pub(crate) fn rebound_vec_owners(body: &Body, tcx: &gossamer_types::TyCtxt) -> V
     };
     let mut call_defs = vec![0u32; n];
     let mut copy_defs = vec![0u32; n];
+    let mut from_parameter = vec![false; n];
     let mut disqualified = vec![false; n];
     for block in &body.blocks {
         for stmt in &block.stmts {
@@ -1769,6 +1806,7 @@ pub(crate) fn rebound_vec_owners(body: &Body, tcx: &gossamer_types::TyCtxt) -> V
                     {
                         if is_vec(src.local.0 as usize) {
                             copy_defs[d] += 1;
+                            from_parameter[d] |= (1..=arity).contains(&(src.local.0 as usize));
                         } else {
                             disqualified[d] = true;
                         }
@@ -1812,8 +1850,8 @@ pub(crate) fn rebound_vec_owners(body: &Body, tcx: &gossamer_types::TyCtxt) -> V
                 && is_vec(i)
                 && !body.locals[i].region
                 && !disqualified[i]
-                && call_defs[i] > 0
                 && copy_defs[i] > 0
+                && (call_defs[i] > 0 || (from_parameter[i] && copy_defs[i] > 1))
         })
         .collect()
 }
@@ -4644,6 +4682,8 @@ pub(crate) fn insert_rc_releases(
                     && is_vec(s)
                     && lent[s]
                     && !lent[d]
+                    // A rebound owner counted the value above.
+                    && !rebound[d]
                     && !(d == Local::RETURN.0 as usize && is_param(s))
                     && !copyback_sites.contains(&(block_idx, stmt_idx))
                 {
@@ -4653,9 +4693,9 @@ pub(crate) fn insert_rc_releases(
         }
         // The same holds when the lent `Vec` becomes the payload of a carrier
         // (`Ok(v)`, `Some(v)`): whoever ends up with the carrier releases the
-        // payload, while the caller still gives back the share it lent. A
-        // payload that is itself a parameter took its share with the other
-        // carrier payloads above.
+        // payload, while the caller still releases its argument. A payload that
+        // is a parameter, or read from a carrier the caller still uses, had a
+        // reference added with the other carrier payloads above.
         for (block_idx, block) in body.blocks.iter().enumerate() {
             for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
                 let StatementKind::Assign {
@@ -4677,6 +4717,9 @@ pub(crate) fn insert_rc_releases(
                     && is_vec(src.local.0 as usize)
                     && lent[src.local.0 as usize]
                     && !is_param(src.local.0 as usize)
+                    && !retain_sites.iter().any(|&(block, stmt, local, _)| {
+                        (block, stmt, local) == (block_idx, stmt_idx, src.local)
+                    })
                 {
                     retain_sites.push((block_idx, stmt_idx, src.local, 1));
                 }
@@ -4715,6 +4758,25 @@ pub(crate) fn insert_rc_releases(
                 retain_sites.push((block_idx, stmt_idx, local, 1));
             }
         }
+    }
+
+    // Every call given an iterator frees it, except one that only advances it. An iterator
+    // read out of a field is released by this frame too, so the call gets a new reference.
+    for (block_idx, block) in body.blocks.iter().enumerate() {
+        let Terminator::Call { callee, args, .. } = &block.terminator else {
+            continue;
+        };
+        if matches!(callee, Operand::Const(ConstValue::Str(name))
+            if name.starts_with("gos_rt_lazy_iter_next_"))
+        {
+            continue;
+        }
+        terminator_retains.extend(
+            args.iter()
+                .filter_map(&iter_operand)
+                .filter(|local| releasable.contains(local))
+                .map(|local| (block_idx, local)),
+        );
     }
 
     // Return-copy move: `Local(0) = Copy(l)` in a `Return` block, where
@@ -5285,7 +5347,7 @@ pub(crate) fn insert_rc_releases(
         // A view reads the element where it lies, so it holds the value the
         // binding was given only while nothing writes the vector's storage:
         // a view read after such a write takes a value of its own.
-        for (i, written) in views_written_before_read(body, &borrow)
+        for (i, written) in views_written_before_read(body, tcx, callees, &borrow)
             .into_iter()
             .enumerate()
         {
@@ -6110,7 +6172,8 @@ pub(crate) fn insert_rc_releases(
                 // pointers. The destination releases each slot's fields at its
                 // death, so every slot takes a share of its own here - a value
                 // container a table of its own, exactly as the whole-aggregate
-                // copy above does. A repeated value that IS the managed thing
+                // copy above does. A vector field is the exception: the backends
+                // give each slot a copy of it. A repeated value that IS the managed thing
                 // rather than an aggregate holding one is minted per slot by
                 // the operand pass instead, which is what the empty field walk
                 // says.
@@ -6127,7 +6190,9 @@ pub(crate) fn insert_rc_releases(
                     && !enum_child_borrow[place.local.0 as usize]
                 {
                     for (f, w) in agg_rc_fields(body.locals[place.local.0 as usize].ty) {
-                        field_gaps[bi][si + 1].push((true, place.local, f, w));
+                        if !matches!(w, FieldRcKind::Vec) {
+                            field_gaps[bi][si + 1].push((true, place.local, f, w));
+                        }
                     }
                 }
                 // Sub-aggregate field extract `dest = Copy(src.field)` where
@@ -6618,7 +6683,8 @@ mod answers;
 mod channels;
 mod copies;
 mod field_releases;
-mod holder_copies;
+pub(crate) mod holder_copies;
+mod iterators;
 mod json;
 pub(super) mod lent_payloads;
 mod param_reads;
@@ -6633,6 +6699,7 @@ pub(crate) use channels::*;
 pub(crate) use copies::*;
 pub(crate) use field_releases::*;
 pub(crate) use holder_copies::*;
+pub(crate) use iterators::*;
 pub(crate) use json::*;
 pub(crate) use lent_payloads::*;
 pub(crate) use param_reads::*;

@@ -271,6 +271,7 @@ pub mod crypto_interop;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod crypto_keys;
 pub mod csv;
+pub mod declared_order;
 pub mod deque;
 pub mod desc_cmp;
 pub mod desc_format;
@@ -362,6 +363,7 @@ pub mod pprof_rt;
 pub mod print;
 pub mod rational;
 pub mod rc;
+pub mod recorded_panic;
 pub mod regex;
 pub mod registry_key;
 pub mod result;

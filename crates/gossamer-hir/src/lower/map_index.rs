@@ -184,8 +184,15 @@ impl Lowerer<'_> {
         value: &AstExpr,
         span: Span,
     ) -> Option<HirExprKind> {
-        let (_, _, _, steps) = self.split_map_place(place)?;
+        let (_, _, key, steps) = self.split_map_place(place)?;
         let initial = (steps.is_empty() && matches!(op, AssignOp::Assign)).then_some(value);
+        if initial.is_some() && runs_code(value) && runs_code(key) {
+            let (bind, written) = self.bind_entry_operand(value, span);
+            let mut entry = self.open_entry(place, None, span)?;
+            entry.frames.last_mut()?.initial = Some(written);
+            let closed = self.close_entry(entry, Vec::new(), None, span);
+            return Some(self.prefixed(bind, closed, span).kind);
+        }
         if initial.is_some() {
             let entry = self.open_entry(place, initial, span)?;
             return Some(self.close_entry(entry, Vec::new(), None, span).kind);
@@ -1723,4 +1730,13 @@ fn counter_bounds(int: gossamer_types::IntTy) -> Option<(i64, i64)> {
         IntTy::U32 => (0, u32::MAX.into()),
         _ => return None,
     })
+}
+
+/// Whether evaluating `expr` can do more than read a variable or a literal.
+fn runs_code(expr: &AstExpr) -> bool {
+    match &expr.kind {
+        AstExprKind::Path(_) | AstExprKind::Literal(_) => false,
+        AstExprKind::FieldAccess { receiver, .. } => runs_code(receiver),
+        _ => true,
+    }
 }

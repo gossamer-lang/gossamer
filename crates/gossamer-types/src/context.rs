@@ -38,6 +38,17 @@ pub struct PackedLayout {
     pub field_bytes: Vec<u32>,
 }
 
+/// How a one-word value orders among others of its type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordOrder {
+    /// As the signed integer its bits spell; text and handles too.
+    Signed,
+    /// As the unsigned integer its bits spell.
+    Unsigned,
+    /// As the float its bits spell.
+    Float,
+}
+
 /// Where the fields of a by-value enum live.
 ///
 /// The value is a struct whose first field is the discriminant (an `i64`)
@@ -82,6 +93,28 @@ impl FlatEnumLayout {
 const BIG_INT_DEF_OFFSET: u32 = 65;
 const BIG_UINT_DEF_OFFSET: u32 = 66;
 
+/// What an `#[inline]` attribute asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum InlineRequest {
+    /// `#[inline]`: inline the function where it is larger than usual too.
+    Hint,
+    /// `#[inline(always)]`.
+    Always,
+    /// `#[inline(never)]`.
+    Never,
+}
+
+/// How lowering spells a lane-wise `Simd` operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LaneLowering {
+    /// A loop over the lanes, which every tier computes.
+    #[default]
+    Loops,
+    /// One whole-vector intrinsic an operation, which only the LLVM back end
+    /// computes.
+    WholeVectors,
+}
+
 /// Interner that maps [`TyKind`]s to stable [`Ty`] handles.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TyCtxt {
@@ -91,6 +124,9 @@ pub struct TyCtxt {
     /// before the closure's own body.
     #[serde(skip)]
     lifted_capture_kinds: HashMap<String, HashMap<i64, &'static str>>,
+    /// How lowering spells a lane-wise `Simd` operation.
+    #[serde(skip)]
+    lane_lowering: LaneLowering,
     kinds: Vec<TyKind>,
     #[serde(serialize_with = "gossamer_ast::ordered::map_by_value")]
     index: HashMap<TyKind, Ty>,
@@ -106,6 +142,10 @@ pub struct TyCtxt {
     /// `drop` runs when the last reference goes.
     #[serde(serialize_with = "gossamer_ast::ordered::set")]
     drop_types: std::collections::HashSet<gossamer_resolve::DefId>,
+    /// The `#[inline]` attribute of each function that has one, by the
+    /// function's position in the source, which every generic instance shares.
+    #[serde(serialize_with = "gossamer_ast::ordered::map")]
+    inline_requests: std::collections::HashMap<(gossamer_lex::FileId, u32), InlineRequest>,
     /// Per-variant field types of a user enum, in declaration (discriminant)
     /// order - variant `i` at index `i`, unit variants an empty vec. Populated
     /// by the typechecker; consumed by MIR to build the structural-equality
@@ -139,6 +179,10 @@ pub struct TyCtxt {
     /// concrete field shape instead of an opaque `Param`.
     #[serde(serialize_with = "gossamer_ast::ordered::map")]
     struct_fields_inst: HashMap<(gossamer_resolve::DefId, crate::Substs), Vec<Ty>>,
+    /// The variants' field types of each generic enum instance, by the enum
+    /// and its arguments. Rebuilt from the types a program uses.
+    #[serde(skip)]
+    enum_variants_inst: HashMap<(gossamer_resolve::DefId, crate::Substs), Vec<Vec<Ty>>>,
     /// Human-readable names for ADT / alias / fn `DefId`s, indexed by
     /// the local component. Populated by the type checker for user
     /// structs and by sentinel registrations for `Result`/`Option`.
@@ -148,6 +192,15 @@ pub struct TyCtxt {
     /// by its `DefId.local`, which a specialisation's symbol is named after.
     #[serde(default, serialize_with = "gossamer_ast::ordered::map")]
     generic_fn_names: HashMap<u32, String>,
+    /// The function that compares two values of each generic type with a
+    /// a hand-written `cmp` or `eq`, by the function's name. Recorded and read
+    /// while bodies are lowered.
+    #[serde(skip)]
+    generic_comparators: HashMap<String, gossamer_resolve::DefId>,
+    /// The generated functions that call a hand-written `cmp` or `eq`, by name.
+    /// Recorded while a program is lowered to HIR.
+    #[serde(skip)]
+    written_orders: std::collections::HashSet<String>,
     /// The `Param` type each generic type parameter's resolver `DefId`
     /// stands for, recorded by the type checker where a path is headed by
     /// the parameter (`T::zero`). Lowering reads it to name the parameter's
@@ -163,6 +216,10 @@ pub struct TyCtxt {
     /// walks (see `gossamer-runtime` `c_abi::rc`).
     #[serde(serialize_with = "gossamer_ast::ordered::map")]
     rc_metas: HashMap<String, Vec<i64>>,
+    /// The description that orders each key type containing a value with a
+    /// hand-written `cmp`. Recorded and read while bodies are lowered.
+    #[serde(skip)]
+    key_orders: HashMap<Ty, String>,
     /// Guarded copy-blob meta symbol per aggregate type, for struct /
     /// tuple values whose escaped heap copies are reference counted
     /// (`RC_KIND_STRUCT_GUARDED`). Populated by MIR lowering; consulted
@@ -770,6 +827,71 @@ impl TyCtxt {
     #[must_use]
     pub fn enum_variant_tys(&self, def: gossamer_resolve::DefId) -> Option<&[Vec<Ty>]> {
         self.enum_variant_tys.get(&def).map(Vec::as_slice)
+    }
+
+    /// Records the variants' field types of the enum `def` for the arguments
+    /// `substs`.
+    pub fn register_enum_variants_inst(
+        &mut self,
+        def: gossamer_resolve::DefId,
+        substs: crate::Substs,
+        variants: Vec<Vec<Ty>>,
+    ) {
+        self.enum_variants_inst.insert((def, substs), variants);
+    }
+
+    /// [`Self::enum_variant_tys`] with the arguments `substs` applied, or as
+    /// declared when no instance with those arguments is recorded.
+    #[must_use]
+    pub fn enum_variant_tys_of(
+        &self,
+        def: gossamer_resolve::DefId,
+        substs: &crate::Substs,
+    ) -> Option<&[Vec<Ty>]> {
+        self.enum_variants_inst
+            .get(&(def, substs.clone()))
+            .map(Vec::as_slice)
+            .or_else(|| self.enum_variant_tys(def))
+    }
+
+    /// How the word a value of `ty` is held in orders.
+    #[must_use]
+    pub fn word_order(&self, ty: Ty) -> WordOrder {
+        match self.kind_of(self.peel_nominal(ty)) {
+            TyKind::Int(IntTy::U64 | IntTy::Usize) => WordOrder::Unsigned,
+            TyKind::Float(_) => WordOrder::Float,
+            _ => WordOrder::Signed,
+        }
+    }
+
+    /// Whether a payload of the enum `ty` holds words that order unlike
+    /// signed integers, directly or as the elements of a list.
+    #[must_use]
+    pub fn enum_payload_words_need_types(&self, ty: Ty) -> bool {
+        let TyKind::Adt { def, substs } = self.kind_of(ty) else {
+            return false;
+        };
+        self.enum_variant_tys_of(*def, substs)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|field| {
+                let word = match self.kind_of(self.peel_nominal(*field)) {
+                    TyKind::Vec(elem) | TyKind::Slice(elem) => *elem,
+                    _ => *field,
+                };
+                self.word_order(word) != WordOrder::Signed
+            })
+    }
+
+    /// Whether the enum `def` has its variants recorded for `substs`.
+    #[must_use]
+    pub fn has_enum_variants_inst(
+        &self,
+        def: gossamer_resolve::DefId,
+        substs: &crate::Substs,
+    ) -> bool {
+        self.enum_variants_inst.contains_key(&(def, substs.clone()))
     }
 
     /// Records the value of each variant of `def`, in declaration order, when
@@ -1997,7 +2119,65 @@ impl TyCtxt {
     /// keeping the first registration if one already exists (the blob is
     /// a pure function of the type, so duplicates are identical).
     pub fn register_rc_meta(&mut self, symbol: impl Into<String>, blob: Vec<i64>) {
-        self.rc_metas.entry(symbol.into()).or_insert(blob);
+        match self.rc_metas.entry(symbol.into()) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(blob);
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                debug_assert_eq!(slot.get(), &blob, "`{}` names two layouts", slot.key());
+            }
+        }
+    }
+
+    /// Records `name`, a function that compares two values of one type with a
+    /// hand-written `cmp` or `eq`.
+    pub fn register_written_order(&mut self, name: &str) {
+        self.written_orders.insert(name.to_string());
+    }
+
+    /// Whether any type of the program has a hand-written `cmp` or `eq`.
+    #[must_use]
+    pub fn has_written_orders(&self) -> bool {
+        !self.written_orders.is_empty()
+    }
+
+    /// Whether the type `def` has a hand-written `cmp` or `eq`.
+    #[must_use]
+    pub fn has_written_order(&self, def: gossamer_resolve::DefId) -> bool {
+        !self.written_orders.is_empty()
+            && self.def_name(def).is_some_and(|name| {
+                let name = name.replace("::", "__");
+                [
+                    gossamer_ast::USER_COMPARATOR_PREFIX,
+                    gossamer_ast::USER_EQUALITY_PREFIX,
+                ]
+                .iter()
+                .any(|prefix| self.written_orders.contains(&format!("{prefix}{name}")))
+            })
+    }
+
+    /// Records the generic function `name`, which compares two values of a
+    /// generic type.
+    pub fn register_generic_comparator(&mut self, name: &str, def: gossamer_resolve::DefId) {
+        self.generic_comparators.insert(name.to_string(), def);
+    }
+
+    /// The function [`Self::register_generic_comparator`] recorded as `name`.
+    #[must_use]
+    pub fn generic_comparator(&self, name: &str) -> Option<gossamer_resolve::DefId> {
+        self.generic_comparators.get(name).copied()
+    }
+
+    /// Records the description an ordered map or set compares its keys of
+    /// type `key` by, for a key that holds a value with a hand-written `cmp`.
+    pub fn register_key_order(&mut self, key: Ty, description: String) {
+        self.key_orders.insert(key, description);
+    }
+
+    /// The description [`Self::register_key_order`] recorded for `key`.
+    #[must_use]
+    pub fn key_order(&self, key: Ty) -> Option<&str> {
+        self.key_orders.get(&key).map(String::as_str)
     }
 
     /// Records that the lifted closure `closure` captures, at environment
@@ -2007,6 +2187,18 @@ impl TyCtxt {
             .entry(closure.to_string())
             .or_default()
             .insert(offset, kind);
+    }
+
+    /// How lowering spells a lane-wise `Simd` operation.
+    #[must_use]
+    pub const fn lane_lowering(&self) -> LaneLowering {
+        self.lane_lowering
+    }
+
+    /// Chooses how lowering spells a lane-wise `Simd` operation, for the
+    /// tier the program is lowered for.
+    pub const fn set_lane_lowering(&mut self, lowering: LaneLowering) {
+        self.lane_lowering = lowering;
     }
 
     /// The runtime kinds [`Self::record_lifted_capture_kind`] recorded for
@@ -2190,8 +2382,9 @@ impl TyCtxt {
     }
 
     /// The tuple a body holds the carrier `carrier` as, when its payload is
-    /// a by-value enum or struct: the discriminant, then the `Ok` / `Some`
-    /// payload, then (for a `Result`) the `Err` payload.
+    /// a by-value enum or struct, or an `Option` / `Result` two words wide:
+    /// the discriminant, then the `Ok` / `Some` payload, then (for a
+    /// `Result`) the `Err` payload.
     pub fn flat_carrier_ty(&mut self, carrier: Ty) -> Option<Ty> {
         let TyKind::Adt { def, substs } = self.kind(carrier)?.clone() else {
             return None;
@@ -2204,7 +2397,7 @@ impl TyCtxt {
         if payloads.len() < arms
             || !payloads[..arms].iter().any(|p| {
                 let p = self.peel_nominal(*p);
-                self.is_flat_enum_ty(p) || self.is_by_value_struct(p)
+                self.is_flat_enum_ty(p) || self.is_by_value_struct(p) || self.is_two_word_payload(p)
             })
         {
             return None;
@@ -2215,6 +2408,36 @@ impl TyCtxt {
         let tuple = self.intern(TyKind::Tuple(fields));
         self.flat_carriers.insert(tuple, carrier);
         Some(tuple)
+    }
+
+    /// Whether `ty` is an `Option` or `Result` a body holds as two words,
+    /// since its payloads fit in one.
+    fn is_two_word_payload(&self, ty: Ty) -> bool {
+        let TyKind::Adt { def, substs } = self.kind_of(ty) else {
+            return false;
+        };
+        let arms = match def.local {
+            u32::MAX => 2,
+            local if local == u32::MAX - 1 => 1,
+            _ => return false,
+        };
+        substs.types().get(..arms).is_some_and(|payloads| {
+            payloads.iter().all(|payload| {
+                let payload = self.peel_nominal(*payload);
+                !matches!(
+                    self.kind_of(payload),
+                    TyKind::Tuple(_)
+                        | TyKind::Array { .. }
+                        | TyKind::Param { .. }
+                        | TyKind::Var(_)
+                        | TyKind::Error
+                        | TyKind::Int(IntTy::I128 | IntTy::U128)
+                ) && !self.is_flat_enum_ty(payload)
+                    && !self.is_by_value_struct(payload)
+                    && !matches!(self.kind_of(payload),
+                        TyKind::Adt { def, .. } if def.local >= u32::MAX - 1)
+            })
+        })
     }
 
     /// The carrier type a flattened carrier tuple stands for.
@@ -2431,6 +2654,19 @@ impl TyCtxt {
             }
             _ => None,
         }
+    }
+
+    /// Records the `#[inline]` attribute of the function declared at `span`.
+    // Keyed by where the function ends: its span may start at the attribute or
+    // at `fn`.
+    pub fn register_inline_request(&mut self, span: gossamer_lex::Span, request: InlineRequest) {
+        self.inline_requests.insert((span.file, span.end), request);
+    }
+
+    /// The `#[inline]` attribute of the function declared at `span`.
+    #[must_use]
+    pub fn inline_request(&self, span: gossamer_lex::Span) -> Option<InlineRequest> {
+        self.inline_requests.get(&(span.file, span.end)).copied()
     }
 
     /// Records that the struct `def` has an `impl Drop`.

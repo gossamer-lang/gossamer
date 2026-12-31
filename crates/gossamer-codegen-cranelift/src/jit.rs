@@ -2719,7 +2719,8 @@ fn jit_map_key_descriptor_ok(tcx: &TyCtxt, ty: Ty, depth: u32) -> bool {
 ///
 /// The descriptor's presence is the authority: the MIR registers it exactly
 /// when it routes the type's map operations to `ekey`, and declines both
-/// together for a variant shape it cannot classify. An enum without one keys
+/// together for a variant shape it cannot classify. An enum whose payloads
+/// need their types to order keys through `skey` instead. An enum without one keys
 /// by node address, which no native entry point reproduces.
 fn jit_map_enum_key_ok(tcx: &TyCtxt, ty: Ty) -> bool {
     let mut ty = ty;
@@ -2727,6 +2728,7 @@ fn jit_map_enum_key_ok(tcx: &TyCtxt, ty: Ty) -> bool {
         ty = *inner;
     }
     matches!(tcx.kind_of(ty), TyKind::Adt { def, .. } if tcx.enum_variant_tys(*def).is_some())
+        && !tcx.enum_payload_words_need_types(ty)
         && tcx
             .rc_meta(&format!("gos_rc_meta_enumeq_{}", ty.as_u32()))
             .is_some()

@@ -1,0 +1,24 @@
+// Generic functions that order values, called with unsigned numbers.
+fn mk<T: Ord>(a: T, b: T) -> BTreeSet<T> { let mut s: BTreeSet<T> = BTreeSet::new(); s.insert(a); s.insert(b); s }
+fn srt<T: Ord>(a: T, b: T) -> Vec<T> { let mut s = #[a, b]; s.sort(); s }
+fn mx<T: Ord>(a: T, b: T) -> T { if a > b { a } else { b } }
+fn mn<T: Ord>(a: T, b: T) -> T { #[a, b].iter().min().unwrap() }
+fn show<T>(a: T) -> String { f"{a} {#[a]} {Some(a):?}" }
+struct H<T> { s: BTreeSet<T>, m: BTreeMap<T, i64> }
+impl<T: Ord> H<T> { fn new() -> H<T> { H { s: BTreeSet::new(), m: BTreeMap::new() } } fn add(&mut self, v: T) { self.s.insert(v); let _ = self.m.insert(v, 1) } }
+fn containers() {
+    let big = u64::MAX
+    println(f"{mk(big, 7u64).first():?} {srt(big, 7u64)} {mx(big, 7u64)} {mn(big, 7u64)} {show(big)}")
+    println(f"{mk((1, big), (1, 7u64)).first():?} {srt((1, big), (1, 7u64))} {mx((1, big), (1, 7u64))}")
+    let mut h: H<u64> = H::new()
+    h.add(big); h.add(3)
+    println(f"{h.s.first():?} {h.m.first_key_value():?} {h.s} {h.m}")
+}
+fn less<T: Ord>(a: T, b: T) -> bool { a < b }
+fn sorted<T: Ord>(xs: Vec<T>) -> Vec<T> { let mut v = xs; v.sort(); v }
+fn text<T>(x: T) -> String { f"{x}" }
+fn main() {
+    containers()
+    let b = u64::MAX
+    println(f"{less(b, 7u64)} {sorted(#[b, 7u64])} {text(b)} {text(#[b])}")
+}

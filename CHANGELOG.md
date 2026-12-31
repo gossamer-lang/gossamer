@@ -1,6 +1,93 @@
 # Changelog
 
-## 0.94.9 - Dynamic JSON that frees its values, and fewer counts on reads
+## 0.94.10 - Crash and leak fixes for native builds and the JIT
+
+- Fixed: native builds and the JIT could crash when a program read a `json::Value` from a list (`let first = rows[0]`, `rows.get(0)`, `rows.first()`), replaced or removed that element, and then used `first`.
+- Fixed: native builds and the JIT could crash when the same `json::Value` was stored in two places, such as two struct fields, two `Option`s, or a list and a variable.
+- Fixed: native builds and the JIT leaked `json::Value`s stored in maps, structs, enums, closures, and `Option`s, and the old value each time a program replaced one.
+- Fixed: native builds and the JIT leaked every old value when a function changed a `json::Value` in a loop and then returned it.
+- Fixed: native builds and the JIT leaked the document or the default in `json::parse(text).unwrap_or(default)`.
+- Fixed: native builds and the JIT leaked the strings in a `Deque`, `Queue`, `Stack`, or heap of `Option<String>`.
+- Fixed: native builds and the JIT could crash when a goroutine sent a `json::Value` it had captured (`spawn(|| tx.send(doc))`), or when an element of a `Vec<Option<String>>` was removed and unwrapped twice (`names.remove(0).unwrap().unwrap()`).
+- Fixed: native builds and the JIT leaked `json::Value`s left unread in a channel, and a small block of memory for every goroutine that was never joined.
+- Fixed: with the JIT off (`GOS_JIT=0`), a goroutine sending to a channel whose receiver was no longer used could stop the program with a deadlock error. The send now completes, as it does in native builds.
+- Fixed: the JIT lost changes made through `if let Some(v) = &mut opt { json::set(v, ..) }`.
+- Fixed: `if let Some(x) = &mut opt { *x += 1 }` crashed native builds when `opt` was `Some(1)` with no declared type. It is now an error, as it already was for `Option<i64>`: a number is copied out, so write `opt = Some(x + 1)`. If the type is only known later (`let mut opt = None`), declare it: `let mut opt: Option<i64> = None`.
+- Fixed: with the JIT off (`GOS_JIT=0`), whole numbers pushed onto a `Vec<json::Value>` next to fractional ones became floats: `[5, -0.5]` printed as `[5.0, -0.5]`.
+- Fixed: programs with many goroutines could crash on a busy machine, or finish their work and then never exit.
+- Fixed: native builds and the JIT leaked a goroutine's result when it was a struct, tuple, map, set, `Option`, or `Result`, and unread maps and sets in a channel. A closure returning an `i128` or `u128` crashed under `spawn`.
+- Fixed: native builds and the JIT could crash when a program read a value from a list and then replaced that element, reassigned the list, or passed it as `&mut` (`let first = names[0]`, `names[0] = other`, then `first`).
+- Fixed: native builds and the JIT could crash or leak when a function replaced an `Option` or `Result` in a list or array it received as `&mut`.
+- Fixed: native builds and the JIT leaked the old value when a function reassigned a list, map, set, queue, or heap parameter, and when only some paths through a function returned a map, set, queue, or heap.
+- Fixed: native builds and the JIT leaked in `fold` and `reduce` with an `Option` or `Result` as the running value, in `match r { Ok(v) => Ok(v), Err(e) => Err(..) }` on a list, and when a loop called a function returning an `Option` or `Result` of a list.
+- Fixed: native builds and the JIT leaked when a program replaced a struct's `Option` field after copying it, or stored an element back into the same place.
+- Fixed: native builds and the JIT leaked the list in `[Row { names }; 4]` once per element.
+- Fixed: native builds and the JIT could free elements too early when a function returned a list made from a fixed array, or copied a fixed array it received as `[T]`.
+- Fixed: native builds and the JIT could free an iterator twice when it was stored in a struct field, and leaked one used on only some paths.
+- Fixed: `collect()` into a `Result<.., String>` could return an error message that was already freed.
+- Fixed: `max()`, `min()`, and `find()` over enums with data crashed the JIT.
+- Fixed: `unwrap()`, `map`, `and_then`, `or_else`, and `unwrap_or_else` gave wrong results or crashed native builds and the JIT on `Option<i128>`, `Option<u128>`, and nested `Option`s.
+- Fixed: maps and sets keyed by a small struct of narrow fields (`struct Cell { x: u8, y: u8 }`) could miss keys, and `BTreeMap` could sort them wrongly, in native builds and the JIT.
+- Fixed: lists of such structs could crash native builds and the JIT when sliced, used with `take` or `skip`, or passed to `Queue::from`, `Stack::from`, or `Deque::from`.
+- Fixed: native builds and the JIT could read freed memory after `Weak::upgrade`, and leaked in `regex::find`, `path::split`, and `http::ResponseStream`.
+- Fixed: with the JIT off (`GOS_JIT=0`), a JSON string in a list printed without its quotes.
+- Fixed: a panic in a goroutine leaked the strings, lists, maps, and structs in use at that point in native builds and the JIT, or could crash the program. This includes a failed `unwrap()` or `expect()`, and its message.
+- Fixed: a panic in a hand-written `cmp` or `eq` ended the whole native program when a map, set, or list called it, even inside a goroutine. With the JIT off (`GOS_JIT=0`) the panic was ignored, and the comparison gave a wrong result.
+- Fixed: a panic in a closure passed to `max_by`, `min_by`, `find`, `position`, `filter_map`, `flat_map`, `take_while`, `partition`, `scan`, `chunk_by`, and similar methods ended the whole native program, even inside a goroutine.
+- Fixed: a panic in a closure passed to `map` or `filter` leaked the list built so far in native builds.
+- Fixed: a panic in a goroutine leaked the iterator it was using, and the list being collected, in native builds and the JIT.
+- Fixed: a goroutine started directly in `main`, outside a `cohort`, left about 30 bytes behind after `join()`. A program that kept starting them slowly grew.
+- Fixed: `if let Ok(Some(x)) = task.join()`, and similar nested patterns inside a loop, could leak `x` in native builds and the JIT.
+- Fixed: native builds and the JIT could crash when a goroutine used an `Option` or `Result` of a struct with a single field.
+- Fixed: a loop over a map with `Option<struct>` values (`for (k, v) in m`), or `or_insert` on one, could crash native builds and the JIT.
+- Fixed: native builds and the JIT leaked in `ok_or`, `or`, and `unwrap_or` with a list or map, and when a goroutine captured an `Option<Vec<..>>`.
+- Fixed: after `let mut f = |x| x + 1` and `f = |x| x * 2`, native builds and the JIT still called the first closure. Assigning a named function to `f` could crash.
+- Fixed: `Frozen::new` of an enum or a fixed array did not build natively.
+- Fixed: lists, tuples, `Option`s, arrays, maps, heaps, and `dedup` ignored a type's `eq` or `cmp` when they compared elements. Sets of lists with a custom order crashed.
+- Fixed: `dedup` on a list of floats treated `0.0` and `-0.0` as different in native builds.
+- Fixed: native builds rejected or mixed up `BTreeMap` and `BTreeSet` keys of a generic type, and could not sort lists of one.
+- Fixed: enums with data, including recursive and generic ones, now work as map and set keys, and inside struct keys, in native builds and the JIT. Some keys were missed or sorted wrongly.
+- Fixed: `for x in set` over a set of enums with data did not build natively or gave wrong values.
+- Fixed: a `Result` in a map or set key, alone or inside a struct, tuple, or enum, crashed native builds and the JIT or made lookups miss.
+- Fixed: `for (k, v) in m` leaked each key's string in native builds and the JIT when the key was an `Option<String>`, and so did reading such a key again after `m.get(k)` or `m.contains_key(k)`.
+- Fixed: `Set::from(list)` and `BTreeSet::from(list)` crashed or stored wrong elements in native builds and the JIT unless the list contained whole numbers or strings. `Map::from(list)` with enum keys could miss keys.
+- Fixed: map and set keys containing `u64` or float values could sort wrongly, and so could a `BTreeSet<f64>` or a `BTreeMap` literal with float keys (`{-1.5: 1, -2.5: 2}`).
+- Fixed: with the JIT off (`GOS_JIT=0`), a generic function that compared or sorted `u64` values (`fn larger<T: Ord>(a: T, b: T) -> T`) treated large ones as negative.
+- Fixed: native builds rejected a program that printed a set of structs, enums, tuples, or floats inside another collection, and printed sets of plain enums as empty or as numbers.
+- Fixed: with the JIT off (`GOS_JIT=0`), generic structs and enums could print differently from native builds, for example a `u64` or a type with a hand-written `fmt` inside one.
+- Fixed: `let mut m = match found { Some(m) => m, None => other }` followed by a write to `m` also changed `other` in native builds when the values were sets, deques, or heaps. `m = if .. { other } else { .. }` did the same.
+- Fixed: `let mut m = loop { break other }` followed by a write to `m` also changed `other` for maps, sets, deques, and heaps.
+- Fixed: native builds leaked a map, set, deque, or heap returned by a `match` on an `Option` with a fallback value, such as `match found { Some(m) => m, None => empty_map() }`.
+- Fixed: `eprintln` lines from several goroutines could mix in native builds. Each line is now one write.
+- Fixed: with the JIT off (`GOS_JIT=0`), storing a `u64` above `i64::MAX` into an array of smaller values failed with "IndexSet on IntArray expects i64 value".
+- Fixed: `{}` was rejected for a generic type that implements only `Display`, and heaps were rejected for a generic type that derives `Ord`.
+- Fixed: a generic enum containing an `Option`, `Result`, `i128`, or `u128` overwrote the next field or crashed native builds and the JIT.
+- Fixed: using one generic enum with two different types could crash native builds and the JIT when the values were freed.
+- Fixed: native builds and the JIT could crash or leak when a method stored `self` in a list, tuple, struct, enum, `Option`, or map, or used it in a closure.
+- Fixed: native builds and the JIT printed wrong numbers for maps with `i128` or `u128` values.
+- Fixed: operators implemented for a `newtype` (`impl Add for Meters`) were rejected.
+- Fixed: types with a const parameter (`struct Grid<const N: usize>`) now work with derives, operators, a hand-written `eq` or `cmp`, closures that read `N`, and methods that call each other. Printing a list of them works in native builds.
+- `eq`, `cmp`, `fmt`, or `hash` on a type with a const parameter is now the error `GT0162` when it reads a parameter that no array field has as its length. Store the number in a field instead.
+- A nested array literal now sets every length: `Matrix { rows: [[1, 2, 3], [4, 5, 6]] }` needs no type annotation.
+- Fixed: `arena { };` with a semicolon did not parse.
+- Fixed: `xs[next()] += 1` called `next()` twice, so it could read one element and write another.
+- Fixed: a later argument could change an earlier one. `println(f"{m} {m.remove(1)}")` could print `m` after the removal, and `x + { x += 1; x }` could add the new `x` twice. Arguments are now read left to right everywhere.
+- `Simd::load(view, offset)` reads lanes from an `ffi::View`, with one bounds check for all of them.
+- Reads, writes, and slices of an `ffi::View` in native builds no longer call the runtime for each bounds check.
+- `#[inline]`, `#[inline(always)]`, and `#[inline(never)]` on a function now take effect in native builds. They were accepted but ignored.
+- Fixed: `count_ones()`, `leading_zeros()`, and `trailing_zeros()` panicked on negative numbers. In native builds each is now a single instruction.
+- Native builds no longer allocate memory for an `Option` or `Result` of a struct that a function returns, or for `unwrap()` and `expect()` on one.
+- `.iter()` loops and chains over a struct field, a row, or a function's result (`for (i, x) in self.items.iter().enumerate()`, `grid[y].iter().sum()`) are much faster. They now run as plain loops, as they already did over a variable.
+- Native builds no longer allocate memory for nested results such as `Result<Option<i64>, E>`, for closures that only capture plain values and stay in their function, or for `panic("..")` with a fixed message.
+- `to_bitmask()`, `any()`, `all()`, and `first_set()` on a SIMD mask are faster in native builds.
+- Native builds now use vector instructions for `Simd` arithmetic, shifts, comparisons, and `select` on integer and mask lanes.
+- Native builds unroll short loops that count to a constant of 16 or less.
+- `json::set(&mut doc, key, value)` in a loop no longer copies the whole object on every call.
+- Sorting with `sort_by_key` is faster when the key is a string or a list.
+- Printing a list no longer copies it first.
+- `json::encode` of a parsed document is faster, and so is building a string from non-ASCII text.
+
+## 0.94.9 - Freed values for dynamic JSON, and fewer counts on reads
 
 - Fixed: in native builds and the JIT, a `json::Value` was never freed when it was passed to a function that answers a `json::Value` (`fn pick(v: json::Value) -> json::Value`), or read with `?` from a result whose error is a struct (`json::parse(text).map_err(|e| Refused { reason: f"{e}" })?`). A program that handled documents either way kept growing.
 - `json::Value::Array(items)` and `json::Value::object(pairs)` keep the values they are given instead of copying each one, so rebuilding a nested document level by level costs its size once and not once per level.

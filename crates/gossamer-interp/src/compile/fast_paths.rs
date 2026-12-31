@@ -1633,7 +1633,8 @@ impl<'tcx> FnBuilder<'tcx> {
         }
         // The fused branch ops are signed-only; an unsigned-64 operand
         // must fall back to the unsigned compare + `BranchIfNot` path.
-        if self.is_unsigned64_ty(lhs.ty) || self.is_unsigned64_ty(rhs.ty) {
+        if self.is_unsigned64_ty(self.static_ty(lhs)) || self.is_unsigned64_ty(self.static_ty(rhs))
+        {
             return Ok(None);
         }
         // Hoist only when neither operand would require an
@@ -1756,7 +1757,8 @@ impl<'tcx> FnBuilder<'tcx> {
         }
         // The fused branch ops are signed-only; an unsigned-64 operand
         // must fall back to the unsigned compare + `BranchIfNot` path.
-        if self.is_unsigned64_ty(lhs.ty) || self.is_unsigned64_ty(rhs.ty) {
+        if self.is_unsigned64_ty(self.static_ty(lhs)) || self.is_unsigned64_ty(self.static_ty(rhs))
+        {
             return Ok(None);
         }
         // Check supported op kinds BEFORE compiling operands -

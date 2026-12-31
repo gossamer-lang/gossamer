@@ -29,8 +29,8 @@ mod symbol_audit;
 use symbol_audit::{audit_llvm_ir_symbols, first_llvm_symbol};
 mod thunks;
 pub(crate) use thunks::{
-    CABI_SPAWN_RET_WORDS_ARG, CABI_SPAWN_SHIM, SPAWN_RET_TWO_WORDS, SPAWN_WIDE_CABI_THUNK,
-    coff_comdat_decl, operand_const_int,
+    CABI_SPAWN_RET_WORDS_ARG, CABI_SPAWN_SHIM, SPAWN_WIDE_CABI_THUNK, coff_comdat_decl,
+    operand_const_int, spawn_returns_two_words,
 };
 use thunks::{
     body_has_wide_spawn, cabi_thunk_param_tys, collect_cabi_env_trampoline_sites,
@@ -280,13 +280,18 @@ impl Tarjan<'_> {
 /// store does not clobber a hoisted `len`/`cap`/`elem_bytes`/`data` load, so
 /// LICM hoists the data pointer and the loop vectorizer fires on element loops.
 ///
-/// The IDs (1-5) never collide with the DWARF metadata (`!40`+, and `!100`+
+/// `!6` is the loop node of every loop to unroll in full: see
+/// `crate::lower::UNROLL_FULL`.
+///
+/// The IDs (1-7) never collide with the DWARF metadata (`!40`+, and `!100`+
 /// per subprogram) that [`emit_dwarf_metadata`] appends on the `-g` path.
 const TBAA_METADATA: &str = r#"!1 = !{!"gos_tbaa_root"}
 !2 = !{!"gos_agg_header", !1, i64 0}
 !3 = !{!"gos_agg_data", !1, i64 0}
 !4 = !{!2, !2, i64 0}
 !5 = !{!3, !3, i64 0}
+!6 = distinct !{!6, !7}
+!7 = !{!"llvm.loop.unroll.full"}
 "#;
 
 /// Outcome of an LLVM object build.

@@ -1,0 +1,73 @@
+name: Rerun lost runners
+
+# GitHub cancels a macOS job that no runner has taken within about fifteen
+# minutes, which happens whenever its macOS pool is busy. Such a job ran none
+# of its steps, so its result says nothing about the commit. This workflow
+# starts those jobs again. A run with any job that did start and then failed is
+# left alone, so a real failure is never retried.
+#
+# GitHub runs a `workflow_run` workflow from the default branch only, so a
+# change here takes effect once it is on main.
+
+on:
+  workflow_run:
+    workflows: [CI, Perf gate, Sanitizers, Release, PR gate]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  rerun:
+    name: Rerun jobs no runner took
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const { owner, repo } = context.repo;
+
+            // The PR gate reports what the push runs of its commit concluded.
+            // Once a rerun push run passes, a gate that read the earlier
+            // result has to read it again.
+            if (run.conclusion === 'success') {
+              if (run.event !== 'push' || run.run_attempt === 1) return;
+              const gates = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                owner, repo, workflow_id: 'pr.yml', head_sha: run.head_sha, per_page: 100,
+              });
+              const gate = gates[0];
+              if (gate?.status === 'completed' && gate.conclusion === 'failure') {
+                core.info(`reading the push runs again: ${gate.html_url}`);
+                await github.rest.actions.reRunWorkflowFailedJobs({ owner, repo, run_id: gate.id });
+              }
+              return;
+            }
+
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              owner, repo, run_id: run.id, filter: 'latest', per_page: 100,
+            });
+            const unfinished = jobs.filter((job) =>
+              ['failure', 'cancelled', 'timed_out'].includes(job.conclusion));
+            let lost = 0;
+            for (const job of unfinished) {
+              if (job.steps?.length) {
+                core.info(`${job.name} ran and concluded ${job.conclusion}`);
+                // A job that only sums up the others fails along with them.
+                if (job.name === 'Required CI') continue;
+                return;
+              }
+              const notes = await github.paginate(github.rest.checks.listAnnotations, {
+                owner, repo, check_run_id: job.id, per_page: 100,
+              });
+              if (!notes.some((note) => note.message?.includes('not acquired by Runner'))) {
+                core.info(`${job.name} was cancelled for another reason`);
+                return;
+              }
+              lost += 1;
+              core.info(`no runner took ${job.name}`);
+            }
+            if (lost > 0) {
+              await github.rest.actions.reRunWorkflowFailedJobs({ owner, repo, run_id: run.id });
+            }

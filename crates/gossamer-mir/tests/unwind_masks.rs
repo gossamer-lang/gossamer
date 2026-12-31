@@ -8,7 +8,9 @@
 mod common;
 
 use common::lower;
-use gossamer_mir::{Rvalue, StatementKind, UNWIND_RELEASES_NAME, add_unwind_releases};
+use gossamer_mir::{
+    ConstValue, Operand, Rvalue, StatementKind, UNWIND_RELEASES_NAME, add_unwind_releases,
+};
 
 const SOURCE: &str = r#"
 fn step(n: i64) -> Result<i64, String> {
@@ -74,7 +76,7 @@ fn a_run_of_calls_holding_the_same_values_writes_the_masks_once() {
         .iter_mut()
         .find(|body| body.name == "journey")
         .expect("no body journey");
-    add_unwind_releases(body, &tcx);
+    add_unwind_releases(body, &tcx, false);
     let masks: Vec<usize> = body
         .locals
         .iter()
@@ -95,7 +97,7 @@ fn a_run_of_calls_holding_the_same_values_writes_the_masks_once() {
         .iter()
         .flat_map(|block| &block.stmts)
         .filter(|stmt| {
-            matches!(&stmt.kind, StatementKind::Assign { place, rvalue: Rvalue::Use(gossamer_mir::Operand::Const(_)) }
+            matches!(&stmt.kind, StatementKind::Assign { place, rvalue: Rvalue::Use(Operand::Const(_)) }
                 if place.projection.is_empty() && masks.contains(&(place.local.0 as usize)))
         })
         .count();
@@ -105,4 +107,58 @@ fn a_run_of_calls_holding_the_same_values_writes_the_masks_once() {
         constant_writes < 60,
         "{constant_writes} mask writes for 40 calls holding the same two strings"
     );
+}
+
+/// The constants a body writes to its cleanup masks.
+fn mask_constants(source: &str, function: &str) -> Vec<i128> {
+    let (mut bodies, tcx) = lower(source);
+    let body = bodies
+        .iter_mut()
+        .find(|body| body.name == function)
+        .expect("the function was not lowered");
+    add_unwind_releases(body, &tcx, false);
+    let masks: Vec<u32> = (0..)
+        .zip(&body.locals)
+        .filter(|(_, decl)| {
+            decl.debug_name.as_ref().is_some_and(|ident| {
+                ident.name.starts_with(UNWIND_RELEASES_NAME) && !ident.name.contains("chosen")
+            })
+        })
+        .map(|(index, _)| index)
+        .collect();
+    body.blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| match &stmt.kind {
+            StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::Int(value))),
+            } if place.projection.is_empty() && masks.contains(&place.local.0) => Some(*value),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_returned_copy_is_not_released_before_it_is_counted() {
+    // `second` is copied to the return slot early, and that copy is counted
+    // only at the return. A panic in between releases `second` alone: its
+    // list and its map, two bits of the mask.
+    let source = r#"
+struct Row { names: Vec<String>, seen: Map<i64, String> }
+fn row(n: i64) -> Row { Row { names: #["a"], seen: {n: "b"} } }
+fn stop(n: i64) { if n == 0 { panic("stop") } }
+fn moved(n: i64) -> Row {
+    let first = row(n)
+    let second = first
+    stop(n)
+    second
+}
+fn main() { println(moved(1).names.len()) }
+"#;
+    let most = mask_constants(source, "moved")
+        .into_iter()
+        .map(i128::count_ones)
+        .max();
+    assert_eq!(most, Some(2));
 }

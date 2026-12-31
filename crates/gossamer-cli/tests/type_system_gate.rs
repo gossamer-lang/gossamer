@@ -830,6 +830,30 @@ fn an_encode_over_a_type_parameter_is_gt0126() {
     assert!(codes(&concrete).is_empty(), "{concrete}");
 }
 
+#[test]
+fn a_number_behind_a_mut_reference_binds_as_a_copy() {
+    gate(
+        "number payloads",
+        &[
+            (
+                "a literal's number is not a reference",
+                "fn main() { let mut o = Some(1)\n if let Some(x) = &mut o { *x += 1 }\n println(o.is_some()) }\n",
+                Expect::Reject("GT0154"),
+            ),
+            (
+                "a type decided after the pattern",
+                "fn main() { let mut o = None\n if let Some(x) = &mut o { println(x) }\n o = Some(1)\n println(o.is_some()) }\n",
+                Expect::Reject("GT0092"),
+            ),
+            (
+                "a list literal binds as a reference",
+                "fn main() { let mut o = Some(#[1])\n if let Some(x) = &mut o { x.push(2) }\n println(o.is_some()) }\n",
+                Expect::Accept,
+            ),
+        ],
+    );
+}
+
 /// A field read decides its layout from the receiver's type, so a receiver
 /// nothing gave a type is rejected where it is read. A closure written where a
 /// handler is taken is given the handler's parameter type, which is the

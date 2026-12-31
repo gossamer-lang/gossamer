@@ -74,14 +74,18 @@ pub struct GosChan {
     counted_ready: std::sync::atomic::AtomicBool,
     /// What the element word owns, so a value the channel still holds at
     /// teardown can be given back: 0 nothing, 1 a `String`, 2 a `Vec`, 3 a
-    /// reference-counted node. Recorded by the send site, which is where the
+    /// reference-counted node, 4 a `json::Value`, 5 the outcome of a goroutine. Recorded by the send site, which is where the
     /// element's type is known.
     elem_kind: AtomicI64,
     /// One character per 8-byte slot of an aggregate element, saying what that
-    /// slot owns: `s` nothing, `S` a `String`, `V` a `Vec`, `R` a counted node.
+    /// slot owns: `s` nothing, `S` a `String`, `V` a `Vec`, `R` a counted node,
+    /// `J` a `json::Value`.
     /// This is the ownership descriptor a value nobody received is given back
     /// through. Empty until a send records it.
     elem_desc: std::sync::OnceLock<Box<[u8]>>,
+    /// The copy layout of the value a goroutine returns, on the channel its
+    /// join handle reads. Null for a value that is one word.
+    result_meta: std::sync::atomic::AtomicPtr<i64>,
     /// OS threads waiting on this channel among other sources, raised on
     /// every change a waiter could be waiting for.
     wakers: crate::wake::WakerSet,
@@ -444,7 +448,7 @@ impl GosChan {
         let desc = self.elem_desc.get().map_or(&[][..], |d| &d[..]);
         // SAFETY: the kind and descriptor the send recorded name the shape of
         // the share `word` holds.
-        unsafe { release_sent_word(kind, desc, word) };
+        unsafe { release_sent_word(kind, desc, self.result_meta.load(Ordering::Acquire), word) };
     }
 
     /// [`Self::give_back`] for the element `val` addresses, which a send was
@@ -508,6 +512,7 @@ pub extern "C" fn gos_rt_chan_new(elem_bytes: u32, cap: i64) -> *mut GosChan {
             counted_ready: std::sync::atomic::AtomicBool::new(false),
             elem_kind: AtomicI64::new(0),
             elem_desc: std::sync::OnceLock::new(),
+            result_meta: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             wakers: crate::wake::WakerSet::new(),
             receivers_gone: std::sync::atomic::AtomicBool::new(false),
         });
@@ -1519,6 +1524,56 @@ pub unsafe extern "C" fn gos_rt_chan_set_elem_desc(c: *mut GosChan, desc: *const
     });
 }
 
+/// Records the copy layout of the value a goroutine returns, on the channel of
+/// its join handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_chan_set_result_meta(c: *mut GosChan, meta: *const i64) {
+    // SAFETY: a channel argument is null or a live channel or `Receiver` end.
+    let c = unsafe { chan_of(c) };
+    ffi_entry!({
+        if c.is_null() {
+            return;
+        }
+        // SAFETY: `c` is a handle from compiled code, checked non-null above and live for the whole call.
+        unsafe { &*c }
+            .result_meta
+            .store(meta.cast_mut(), Ordering::Release);
+    });
+}
+
+/// What the spawn site recorded about the value a goroutine returns: its
+/// descriptor and its copy layout.
+///
+/// # Safety
+///
+/// `c` is a live channel.
+pub(super) unsafe fn result_shape<'a>(c: *mut GosChan) -> (&'a [u8], *const i64) {
+    // SAFETY: a channel argument is a live channel or `Receiver` end (this function's contract).
+    let chan = unsafe { &*chan_of(c) };
+    (
+        chan.elem_desc.get().map_or(&[][..], |desc| &desc[..]),
+        chan.result_meta.load(Ordering::Acquire),
+    )
+}
+
+/// The element kind of the boxed outcome a goroutine leaves for `join`.
+pub(super) const OUTCOME_ELEM: i64 = 5;
+
+/// The element kind a descriptor character stands for, 0 when the slot owns
+/// nothing.
+pub(super) fn elem_kind_of(slot: u8) -> i64 {
+    match slot {
+        b'S' => 1,
+        b'V' => 2,
+        b'R' => 3,
+        b'J' => 4,
+        b'M' => 6,
+        b'E' => 7,
+        b'D' => 8,
+        _ => 0,
+    }
+}
+
 /// Gives back the shares an aggregate element's slots hold, then the copy the
 /// channel carries.
 ///
@@ -1535,12 +1590,10 @@ unsafe fn release_aggregate(base: i64, desc: &[u8]) {
         // SAFETY: the descriptor has one character per slot of the heap copy
         // the send made, so every offset it names is inside that allocation.
         let word = unsafe { std::ptr::read_unaligned(word_at) };
-        let shape = match kind {
-            b'S' => 1,
-            b'V' => 2,
-            b'R' => 3,
-            _ => continue,
-        };
+        let shape = elem_kind_of(*kind);
+        if shape == 0 {
+            continue;
+        }
         // SAFETY: the slot's descriptor character names the shape of the
         // share the send stored in it.
         unsafe { release_elem(shape, word) };
@@ -1555,7 +1608,7 @@ unsafe fn release_aggregate(base: i64, desc: &[u8]) {
 ///
 /// A non-zero `word` is a value of the shape `kind` names, holding the share
 /// this releases.
-unsafe fn release_elem(kind: i64, word: i64) {
+pub(super) unsafe fn release_elem(kind: i64, word: i64) {
     if word == 0 {
         return;
     }
@@ -1574,6 +1627,26 @@ unsafe fn release_elem(kind: i64, word: i64) {
         // `unsafe fn`'s contract).
         3 => unsafe {
             crate::c_abi::rc::gos_rt_rc_release(word as usize as *mut u8);
+        },
+        // SAFETY: a kind-`4` word is a `json::Value` handle the send made for the channel (this
+        // `unsafe fn`'s contract).
+        4 => unsafe {
+            crate::c_abi::json::gos_rt_json_free(word as usize as *mut crate::c_abi::json::GosJson);
+        },
+        // SAFETY: a kind-`6` word is a `Map` with a reference held for the receiver (this
+        // `unsafe fn`'s contract).
+        6 => unsafe {
+            crate::c_abi::map::gos_rt_map_free(word as usize as *mut crate::c_abi::map::GosMap);
+        },
+        // SAFETY: as above, for a `Set`.
+        7 => unsafe {
+            crate::c_abi::map::gos_rt_set_free(word as usize as *mut crate::c_abi::set::GosSet);
+        },
+        // SAFETY: as above, for a `Deque`, `Queue`, or `Stack`.
+        8 => unsafe {
+            crate::c_abi::deque::gos_rt_deque_free(
+                word as usize as *mut crate::c_abi::deque::GosDeque,
+            );
         },
         _ => {}
     }
@@ -1625,25 +1698,31 @@ impl Drop for GosChan {
                 .collect(),
         };
         let desc = self.elem_desc.take().unwrap_or_default();
+        let meta = self.result_meta.load(Ordering::Acquire);
         for word in queued {
             // SAFETY: the kind and descriptor the send recorded name the shape
             // of the share it queued.
-            unsafe { release_sent_word(kind, &desc, word) };
+            unsafe { release_sent_word(kind, &desc, meta, word) };
         }
     }
 }
 
 /// Gives back the share a send minted for the element word `word`, of the
-/// shape the send recorded as `kind` and `desc`.
+/// shape the send recorded as `kind`, `desc` and `meta`.
 ///
 /// # Safety
 ///
 /// A non-zero `word` is a value of that shape holding the share this releases.
-unsafe fn release_sent_word(kind: i64, desc: &[u8], word: i64) {
+unsafe fn release_sent_word(kind: i64, desc: &[u8], meta: *const i64, word: i64) {
     if kind == 3 && !desc.is_empty() {
         // SAFETY: the descriptor describes the copy the send made, which holds
         // the shares released here (this function's contract).
         unsafe { release_aggregate(word, desc) };
+    } else if kind == OUTCOME_ELEM {
+        if word != 0 {
+            // SAFETY: a queued outcome is one no `join` received (this function's contract).
+            unsafe { super::go::free_unjoined_outcome(word, desc, meta) };
+        }
     } else {
         // SAFETY: the kind names the shape of the share (this function's contract).
         unsafe { release_elem(kind, word) };
@@ -1672,7 +1751,7 @@ impl GosChan {
         let desc = self.elem_desc.get().map_or(&[][..], |d| &d[..]);
         // SAFETY: the kind and descriptor the send sites recorded name the
         // element's shape (this function's contract).
-        unsafe { release_sent_word(kind, desc, word) };
+        unsafe { release_sent_word(kind, desc, self.result_meta.load(Ordering::Acquire), word) };
     }
 }
 

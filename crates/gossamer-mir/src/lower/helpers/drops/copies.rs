@@ -16,8 +16,9 @@ pub(super) struct BareCopies {
     /// both aliases would free the one payload twice.
     pub(super) target: Vec<bool>,
     /// A carrier whose payload is read out twice along one path, as a match
-    /// does once per pattern it tests. No one extraction can own the payload,
-    /// so like an aliased carrier it keeps its share and each read is a view.
+    /// does once per pattern it tests, or a loop whose body defines the carrier
+    /// on some paths only. No single read can take the payload, so the carrier
+    /// keeps its reference and each read adds one if it needs to.
     pub(super) extracted_twice: Vec<bool>,
 }
 
@@ -65,17 +66,15 @@ pub(super) fn bare_copies(body: &Body) -> BareCopies {
         }
     }
     for (carrier, sites) in extractions.iter().enumerate() {
-        if sites.len() > 1 {
-            facts.extracted_twice[carrier] = sites
-                .iter()
-                .any(|&from| reaches_another_extraction(body, Local(carrier as u32), from, sites));
-        }
+        facts.extracted_twice[carrier] = sites
+            .iter()
+            .any(|&from| reaches_another_extraction(body, Local(carrier as u32), from, sites));
     }
     facts
 }
 
-/// Whether the extraction at `from` can be followed by another of `sites`
-/// before `carrier` is defined again.
+/// Whether the extraction at `from` can be followed by one of `sites`, itself
+/// included, before `carrier` is defined again.
 fn reaches_another_extraction(
     body: &Body,
     carrier: Local,
@@ -96,7 +95,7 @@ fn reaches_another_extraction(
     let scan = |bi: usize, start: usize| -> Option<bool> {
         let block = &body.blocks[bi];
         for si in start..block.stmts.len() {
-            if sites.contains(&(bi, si)) && (bi, si) != from {
+            if sites.contains(&(bi, si)) {
                 return Some(true);
             }
             if defines(&block.stmts[si]) {
@@ -129,8 +128,6 @@ fn reaches_another_extraction(
     false
 }
 
-/// Readers that answer the carrier a two-word payload was boxed as: the words
-/// stay the box's, so the answer is a view of what the box owns.
 /// The carrier arguments a combinator may answer unchanged, and whether its
 /// answered `Ok` / `Some` payload is always one of theirs (`true`) or may be
 /// one its closure built (`false`).
@@ -157,6 +154,7 @@ pub(super) fn err_passthrough_receivers(name: &str) -> Option<&'static [usize]> 
     }
 }
 
+/// Readers that return a carrier stored in a box. The box still owns its words.
 pub(super) fn reads_boxed_carrier(name: &str) -> bool {
     matches!(
         name,
@@ -1012,6 +1010,124 @@ pub(crate) fn clear_region_on_call_results(body: &mut Body) {
         if !changed {
             break;
         }
+    }
+}
+
+/// Clears the region flag on every `Option` / `Result` local that only ever
+/// holds what a call returned or what a variable outside the arena holds,
+/// directly or through plain copies.
+///
+/// The payload of such a carrier was not allocated in the arena (see
+/// [`clear_region_on_call_results`]), so the frame releases it, at the latest
+/// before the arena ends.
+pub(crate) fn clear_region_on_call_carriers(body: &mut Body, tcx: &gossamer_types::TyCtxt) {
+    let n_locals = body.locals.len();
+    let is_carrier = |local: Local| {
+        body.locals.get(local.0 as usize).is_some_and(|decl| {
+            matches!(tcx.kind_of(decl.ty), gossamer_types::TyKind::Adt { def, .. }
+                if def.local == u32::MAX || def.local == u32::MAX - 1)
+        })
+    };
+    let outside_arena: Vec<bool> = (0..n_locals)
+        .map(|i| {
+            !body.locals[i].region
+                && is_carrier(Local(u32::try_from(i).expect("local index fits in u32")))
+        })
+        .collect();
+    let mut from_call = vec![false; n_locals];
+    let mut other_def = vec![false; n_locals];
+    let mut copies: Vec<(usize, usize)> = Vec::new();
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                continue;
+            };
+            let dest = place.local.0 as usize;
+            match rvalue {
+                Rvalue::Use(Operand::Copy(src))
+                    if place.projection.is_empty() && src.projection.is_empty() =>
+                {
+                    copies.push((dest, src.local.0 as usize));
+                }
+                _ => other_def[dest] = true,
+            }
+        }
+        if let Terminator::Call {
+            callee: Operand::FnRef { .. },
+            destination,
+            ..
+        } = &block.terminator
+            && destination.projection.is_empty()
+        {
+            from_call[destination.local.0 as usize] = true;
+        } else if let Terminator::Call { destination, .. } = &block.terminator {
+            other_def[destination.local.0 as usize] = true;
+        }
+    }
+    loop {
+        let mut changed = false;
+        for &(dest, src) in &copies {
+            let on_heap = outside_arena[src] || (from_call[src] && !other_def[src]);
+            if on_heap && !from_call[dest] {
+                from_call[dest] = true;
+                changed = true;
+            }
+            if !on_heap && from_call[dest] && !other_def[dest] {
+                other_def[dest] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let cleared: Vec<usize> = (0..n_locals)
+        .filter(|&i| {
+            from_call[i]
+                && !other_def[i]
+                && body.locals[i].region
+                && is_carrier(Local(u32::try_from(i).expect("local index fits in u32")))
+        })
+        .collect();
+    if cleared.is_empty() {
+        return;
+    }
+    // Setting the variable to `None` right before the arena ends releases a
+    // payload the arena is about to free while it can still be read.
+    let arena_ends: Vec<usize> = (0..body.blocks.len())
+        .filter(|&bi| {
+            matches!(&body.blocks[bi].terminator, Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(name)),
+                ..
+            } if name == "gos_rt_arena_pop")
+        })
+        .collect();
+    for &bi in &arena_ends {
+        let end = body.blocks[bi].stmts.len();
+        for &local in &cleared {
+            let local = Local(u32::try_from(local).expect("local index fits in u32"));
+            if super::holder_copies::read_after(body, local, bi, end) {
+                continue;
+            }
+            let span = body.blocks[bi].span;
+            body.blocks[bi].stmts.push(Statement {
+                kind: StatementKind::Assign {
+                    place: Place::local(local),
+                    rvalue: Rvalue::CallIntrinsic {
+                        name: "gos_rt_result_new",
+                        args: vec![
+                            Operand::Const(ConstValue::Int(1)),
+                            Operand::Const(ConstValue::Int(0)),
+                        ],
+                    },
+                },
+                span,
+                inlined: None,
+            });
+        }
+    }
+    for local in cleared {
+        body.locals[local].region = false;
     }
 }
 

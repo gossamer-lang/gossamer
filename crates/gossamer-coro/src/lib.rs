@@ -324,7 +324,10 @@ fn stack_guard() -> (usize, usize) {
 /// Overwrites the guard origin/budget and returns the previous pair,
 /// so [`Goroutine::resume`] can re-arm a migrated goroutine on its
 /// new worker and restore the worker's prior state afterward.
+// Not inlined: a goroutine may have changed threads since its last call, and
+// each call must find the thread-locals of the thread it runs on.
 #[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
 fn set_stack_guard(origin: usize, budget: usize) -> (usize, usize) {
     let prev = stack_guard();
     STACK_ORIGIN.with(|o| o.set(origin));

@@ -55,12 +55,17 @@ pub(super) fn collect_thunk_names_in_body(
 }
 
 /// `spawn(f)`'s shim. Its callable crosses as `i128` only when it answers
-/// a two-word `Result` / `Option`; the runtime reads the `ret_words`
+/// a two-word `Result` / `Option` or a 128-bit integer; the runtime reads the `ret_words`
 /// argument (index 2) to decide, and calls a one-word callable as
 /// `-> i64`, which already agrees on the GP register.
 pub(crate) const CABI_SPAWN_SHIM: &str = "gos_rt_spawn_ex";
 pub(crate) const CABI_SPAWN_RET_WORDS_ARG: usize = 2;
-pub(crate) const SPAWN_RET_TWO_WORDS: i128 = 2;
+
+/// Whether `ret_words` stands for a callable that returns an `i128`: 2 for a
+/// `Result` / `Option`, 4 for a 128-bit integer.
+pub(crate) fn spawn_returns_two_words(ret_words: Option<i128>) -> bool {
+    matches!(ret_words, Some(2 | 4))
+}
 
 /// Win64 entry the runtime is handed in place of a two-word spawn
 /// callable's own address: it forwards to the callable (which returns the
@@ -76,10 +81,10 @@ pub(super) fn body_has_wide_spawn(body: &Body) -> bool {
             return false;
         };
         matches!(callee, Operand::Const(ConstValue::Str(sym)) if sym == CABI_SPAWN_SHIM)
-            && args
-                .get(CABI_SPAWN_RET_WORDS_ARG)
-                .and_then(|w| operand_const_int(body, w))
-                == Some(SPAWN_RET_TWO_WORDS)
+            && spawn_returns_two_words(
+                args.get(CABI_SPAWN_RET_WORDS_ARG)
+                    .and_then(|w| operand_const_int(body, w)),
+            )
     })
 }
 

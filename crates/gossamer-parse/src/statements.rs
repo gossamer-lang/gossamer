@@ -182,6 +182,7 @@ impl Parser<'_> {
             self.join(start, end),
             ExprKind::Block(block),
         );
+        self.eat_statement_semicolon();
         StmtKind::Expr {
             expr: Box::new(expr),
             has_semi: true,

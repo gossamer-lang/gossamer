@@ -453,7 +453,7 @@ impl<'a> Builder<'a> {
             | "gos_rt_map_inc_typed_str_i64" => {
                 let value_ty = self.hash_map_kv_tys(receiver_ty).map(|(_, v)| v);
                 match value_ty.map(|v| self.tcx.kind_of(v).clone()) {
-                    Some(TyKind::Vec(_) | TyKind::Slice(_)) => {
+                    Some(TyKind::Vec(_) | TyKind::Slice(_) | TyKind::JsonValue) => {
                         value_ty.expect("kind matched above")
                     }
                     // A two-word carrier is answered as the address of its box,
@@ -1262,17 +1262,36 @@ impl<'a> Builder<'a> {
         {
             return Some(self.unbox_map_values(dest, value_ty, span));
         }
+        // The runtime copies each value word into the vector, and the map still
+        // owns the handle in it, so the vector takes a new one.
+        if sym.starts_with("gos_rt_map_values")
+            && let Some((_, value_ty)) = self.hash_map_kv_tys(receiver_ty)
+            && matches!(self.tcx.kind_of(value_ty), TyKind::JsonValue)
+        {
+            self.tag_owned_elements(dest, value_ty, span);
+            let unit_ty = self.tcx.unit();
+            let sink = self.fresh(unit_ty);
+            self.emit_assign(
+                Place::local(sink),
+                Rvalue::CallIntrinsic {
+                    name: "gos_rt_vec_share_elements",
+                    args: vec![Operand::Copy(Place::local(dest))],
+                },
+                span,
+            );
+        }
         Some(dest)
     }
 
     /// Whether a map keeps a value of type `value` in a box of its own, so the
     /// word it stores is the box's address: a struct, a tuple, a fixed array,
-    /// or an enum stored by value, which every backend copies to the heap when
-    /// it is inserted. An enum kept as a counted node is stored as its word.
+    /// a 128-bit integer, or an enum stored by value, which every backend
+    /// copies to the heap when it is inserted. An enum kept as a counted node is stored as its word.
     pub(crate) fn map_value_is_boxed_aggregate(&self, value: Ty) -> bool {
         use gossamer_types::TyKind;
         self.struct_name_of(value).is_some()
             || self.tcx.is_flat_enum_ty(value)
+            || self.tcx.is_wide_int(value)
             || matches!(
                 self.tcx.kind_of(value),
                 TyKind::Tuple(_) | TyKind::Array { .. }

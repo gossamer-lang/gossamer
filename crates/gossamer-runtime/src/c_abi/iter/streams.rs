@@ -69,11 +69,7 @@ fn stream_tag(class: u8, elem_bytes: i64) -> LazyElemTag {
         elem_bytes,
         // An aggregate one word wide is still addressed, which only its kind
         // tells a rebuilt vec; a wider one is inline by its width.
-        elem_kind: if elem_bytes <= 8 {
-            crate::c_abi::vec::vec_elem_kind::AGGR_FLAT
-        } else {
-            crate::c_abi::vec::vec_elem_kind::PRIMITIVE
-        },
+        elem_kind: crate::c_abi::vec::flat_aggregate_kind(elem_bytes),
         source: 0,
     }
 }
