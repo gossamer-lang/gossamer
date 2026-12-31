@@ -1207,33 +1207,6 @@ unsafe fn take_lazy_f64(iter: *mut GosLazyIterI64) -> impl Iterator<Item = f64> 
     unsafe { take_lazy_as(iter, lazy_elem_class::FLOAT) }.map(|bits| f64::from_bits(bits as u64))
 }
 
-/// Declared width of a mapped element, clamped to the widths the Vec storage
-/// addresses. A zero or negative argument means the call site had no width to
-/// declare, which reads back as the word-slot default.
-///
-/// A width past one word is a flat slot block - a tuple or struct result - and
-/// the output vec strides by the whole block, because every reader addresses
-/// such an element inline rather than through a handle.
-fn mapped_stride(out_bytes: i64) -> u32 {
-    match out_bytes {
-        1 | 2 | 4 => out_bytes as u32,
-        n if n > 8 => u32::try_from(n).unwrap_or(8),
-        _ => 8,
-    }
-}
-
-/// An empty vec for results `out_bytes` wide, which the callback returns as
-/// slot blocks when `by_block`.
-pub(crate) fn mapped_vec(out_bytes: i64, by_block: bool) -> *mut GosVec {
-    let stride = mapped_stride(out_bytes);
-    let kind = if by_block {
-        crate::c_abi::vec::flat_aggregate_kind(stride)
-    } else {
-        vec_elem_kind::PRIMITIVE
-    };
-    crate::c_abi::vec::gos_rt_vec_new_typed(stride, kind)
-}
-
 /// Appends one mapped result to `out`.
 ///
 /// A word-wide element is the value itself. A wider one is a flat slot block
@@ -2291,7 +2264,7 @@ pub unsafe extern "C-unwind" fn gos_rt_lazy_iter_map_aggr(
         // SAFETY: `iter` is this shim's lazy iterator argument, whose share this call consumes
         // (C-ABI contract).
         let (upstream, in_tag) = unsafe { take_lazy_read(iter) };
-        let elem_bytes = mapped_stride(out_bytes);
+        let elem_bytes = crate::c_abi::vec::mapped_stride(out_bytes);
         // An aggregate one word wide is still addressed, which only its kind
         // tells a rebuilt vec; a wider one is inline by its width.
         let elem_kind = crate::c_abi::vec::flat_aggregate_kind(elem_bytes);
@@ -3654,7 +3627,7 @@ pub unsafe extern "C-unwind" fn gos_rt_iter_map_i64(
     out_is_block: i64,
 ) -> *mut GosVec {
     ffi_entry_passthrough!({
-        let out = mapped_vec(out_bytes, out_is_block != 0);
+        let out = crate::c_abi::vec::mapped_vec(out_bytes, out_is_block != 0);
         if env.is_null() || v.is_null() {
             return out;
         }
@@ -3696,7 +3669,7 @@ pub unsafe extern "C-unwind" fn gos_rt_iter_map_ptr_i64(
     out_is_block: i64,
 ) -> *mut GosVec {
     ffi_entry_passthrough!({
-        let out = mapped_vec(out_bytes, out_is_block != 0);
+        let out = crate::c_abi::vec::mapped_vec(out_bytes, out_is_block != 0);
         if env.is_null() || v.is_null() {
             return out;
         }
@@ -3868,7 +3841,7 @@ pub unsafe extern "C-unwind" fn gos_rt_iter_map_f64_word(
     out_is_block: i64,
 ) -> *mut GosVec {
     ffi_entry_passthrough!({
-        let out = mapped_vec(out_bytes, out_is_block != 0);
+        let out = crate::c_abi::vec::mapped_vec(out_bytes, out_is_block != 0);
         if env.is_null() || v.is_null() {
             return out;
         }

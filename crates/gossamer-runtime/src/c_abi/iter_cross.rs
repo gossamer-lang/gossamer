@@ -432,7 +432,7 @@ unsafe fn filter_map_impl(
     // The kept payloads are the callback's results, so the result carries the
     // payload's own declared width rather than the input element's. A payload
     // the callback answers by address is copied whole out of that address.
-    let out = crate::c_abi::iter::mapped_vec(out_bytes, by_block != 0);
+    let out = crate::c_abi::vec::mapped_vec(out_bytes, by_block != 0);
     // SAFETY: this module's helper contract covers `env`, as `env_fn_addr` requires.
     let Some(addr) = (unsafe { env_fn_addr(env) }) else {
         return out;

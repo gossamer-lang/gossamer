@@ -1762,6 +1762,33 @@ pub(crate) unsafe fn vec_elem_meta(v: *const GosVec) -> *const i64 {
     }
 }
 
+/// Declared width of a mapped element, clamped to the widths the Vec storage
+/// addresses. A zero or negative argument means the call site had no width to
+/// declare, which reads back as the word-slot default.
+///
+/// A width past one word is a flat slot block - a tuple or struct result - and
+/// the output vec strides by the whole block, because every reader addresses
+/// such an element inline rather than through a handle.
+pub(crate) fn mapped_stride(out_bytes: i64) -> u32 {
+    match out_bytes {
+        1 | 2 | 4 => out_bytes as u32,
+        n if n > 8 => u32::try_from(n).unwrap_or(8),
+        _ => 8,
+    }
+}
+
+/// An empty vec for results `out_bytes` wide, which the callback returns as
+/// slot blocks when `by_block`.
+pub(crate) fn mapped_vec(out_bytes: i64, by_block: bool) -> *mut GosVec {
+    let stride = mapped_stride(out_bytes);
+    let kind = if by_block {
+        flat_aggregate_kind(stride)
+    } else {
+        vec_elem_kind::PRIMITIVE
+    };
+    gos_rt_vec_new_typed(stride, kind)
+}
+
 /// One owned heap child inside each element slot of a vec whose elements
 /// hold counted children. Laid out as one entry of a slot layout blob
 /// (`[count, (gate, disc_word, word, kind) * count]`, four words), so a blob's
