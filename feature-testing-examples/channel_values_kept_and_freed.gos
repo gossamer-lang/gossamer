@@ -47,14 +47,14 @@ fn left_unread() {
 
 fn receiver_gone() {
     let tx, rx = channel()
-    let _ = cohort {
+    let sender = cohort {
         spawn(|| {
             tx.send(name(5))
             tx.send(name(6))
-            println("sent")
         })
         println(rx.recv().unwrap())
     }
+    println(f"sent {sender.is_ok()}")
 }
 
 fn never_joined() {
