@@ -1909,3 +1909,44 @@ fn a_parameter_only_passed_on_does_not_travel_to_a_larger_stack() {
     assert!(!grow.contains("store i64 %p0"), "{grow}");
     assert!(grow.contains("store i64 %p1"), "{grow}");
 }
+
+/// A node's words are stored one at a time by the call that builds it, and a
+/// wider load of them would stall. The inline copy stores each word before it
+/// loads the next, so LLVM does not merge them.
+#[test]
+fn a_small_node_is_copied_into_a_region_word_by_word() {
+    let (bodies, tcx) = build_from_source(
+        "struct Tree { item: i64, left: Option<Tree>, right: Option<Tree> }\n\
+         fn grow(n: i64) -> Tree {\n\
+             if n == 0 { return Tree { item: n, left: None, right: None } }\n\
+             Tree { item: n, left: Some(grow(n - 1)), right: Some(grow(n - 1)) }\n\
+         }\n\
+         fn main() { arena { println(grow(3).item) } }\n",
+    );
+    let ir = render_ir_to_string(&bodies, &tcx, false).unwrap();
+    let copies: Vec<&str> = ir
+        .split("\nbump_fast")
+        .skip(1)
+        .filter_map(|rest| rest.split("\nbump_slow").next())
+        .collect();
+    assert!(!copies.is_empty(), "no inline region copy: {ir}");
+    for copy in copies {
+        assert!(!copy.contains("llvm.memcpy"), "{copy}");
+        // The last three pairs copy the node, after the bump block's count.
+        let accesses: Vec<&str> = copy
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                if line.contains(" = load i64, ptr ") {
+                    Some("load")
+                } else {
+                    line.starts_with("store i64 ").then_some("store")
+                }
+            })
+            .collect();
+        assert!(
+            accesses.ends_with(&["load", "store", "load", "store", "load", "store"]),
+            "{copy}"
+        );
+    }
+}

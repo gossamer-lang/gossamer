@@ -6,6 +6,7 @@
 - Release builds append to a string in a loop faster: `s.push_char(c)` and `s += "text"` no longer store `s` again after each append.
 - Many functions with `&mut` parameters run faster in release builds. They no longer re-read a field after each write to unrelated data.
 - Loops over a list the function just created run faster in release builds.
+- Building a tree inside `arena { }` is faster in release builds.
 - Recursive functions run faster in release builds when they have a parameter they never read, such as `self` on a struct with no fields.
 
 ## 0.94.11 - Fixes for slowdowns in 0.94.10
