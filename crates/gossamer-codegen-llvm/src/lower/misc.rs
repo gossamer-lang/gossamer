@@ -179,6 +179,23 @@ impl<'a> Lowerer<'a> {
             .unwrap();
             self.runtime_refs
                 .insert("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)".to_string());
+        } else if bytes.is_multiple_of(8) && bytes <= 32 {
+            // `src` is often a call's result, written one word at a time. The
+            // CPU stalls when a wider load reads words that were just stored
+            // separately, so a small value is copied word by word too. Each
+            // word is stored before the next is loaded: LLVM merges a run of
+            // loads followed by a run of stores into one wide copy.
+            for at in (0..bytes).step_by(8) {
+                let (from, to, word) = (self.fresh(), self.fresh(), self.fresh());
+                writeln!(
+                    self.out,
+                    "  {from} = getelementptr inbounds i8, ptr {src}, i64 {at}\n  \
+                     {word} = load i64, ptr {from}, align 8\n  \
+                     {to} = getelementptr inbounds i8, ptr {payload}, i64 {at}\n  \
+                     store i64 {word}, ptr {to}, align 8"
+                )
+                .unwrap();
+            }
         } else {
             writeln!(
                 self.out,

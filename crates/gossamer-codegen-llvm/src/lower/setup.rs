@@ -99,6 +99,7 @@ impl<'a> Lowerer<'a> {
             current_block: None,
             preempt_headers: std::collections::HashSet::new(),
             unroll_latches: std::collections::HashSet::new(),
+            appended_in_place: std::collections::HashSet::new(),
             capture_summary: gossamer_mir::CaptureSummary::default(),
             cabi_handlers: std::collections::BTreeMap::new(),
             cabi_thunk_sites: std::collections::BTreeSet::new(),
@@ -106,6 +107,7 @@ impl<'a> Lowerer<'a> {
             entry_allocas: Vec::new(),
             sret_bodies: std::collections::BTreeSet::new(),
             direct_bodies: std::collections::BTreeSet::new(),
+            exclusive_refs: false,
             stack_check: None,
             stack_signature: super::stack_check::StackSignature::default(),
             address_taken: std::cell::OnceCell::new(),
@@ -348,6 +350,25 @@ impl<'a> Lowerer<'a> {
         };
         let mut params = String::new();
         let mut args = Vec::new();
+        // Limited to types that need no release: a panic releases the other
+        // parameters even when the body never reads them.
+        let mut unread: Vec<bool> = gossamer_mir::params_only_passed_on(self.body)
+            .into_iter()
+            .zip(1..)
+            .map(|(unread, local)| {
+                unread
+                    && matches!(
+                        self.tcx.kind(self.body.local_ty(Local(local))),
+                        Some(
+                            TyKind::Ref { .. }
+                                | TyKind::Int(_)
+                                | TyKind::Float(_)
+                                | TyKind::Bool
+                                | TyKind::Char
+                        )
+                    )
+            })
+            .collect();
         for i in 0..self.body.arity {
             if i > 0 {
                 params.push_str(", ");
@@ -367,7 +388,17 @@ impl<'a> Lowerer<'a> {
             // so those call sites copy it into a slot of their own first.
             // With it, LLVM reads the caller's copy in place and drops the
             // entry memcpy of a parameter the body only reads.
-            let attrs = if !self.param_is_by_pointer(i) {
+            let attrs = if self.exclusive_refs
+                && p_ty == "ptr"
+                && matches!(
+                    self.tcx.kind(self.body.local_ty(Local(i + 1))),
+                    Some(TyKind::Ref {
+                        mutability: gossamer_types::Mutbl::Mut,
+                        ..
+                    })
+                ) {
+                " noalias"
+            } else if !self.param_is_by_pointer(i) {
                 ""
             } else if self.direct_bodies.contains(&self.body.name) {
                 " noalias readonly nocapture"
@@ -392,6 +423,7 @@ impl<'a> Lowerer<'a> {
             // not `writeonly`.
             params.push_str("ptr noalias nocapture %sret");
             args.push(("ptr".to_string(), "%sret".to_string()));
+            unread.push(false);
         }
         let symbol = escape_ident(&mangle_fn_name(&self.body.name));
         let ret_ext = if ret_ty == "i1" { "zeroext " } else { "" };
@@ -399,6 +431,7 @@ impl<'a> Lowerer<'a> {
             ret_ty: ret_ty.clone(),
             symbol: symbol.clone(),
             args,
+            unread,
         };
         // A body with a large frame is reached through a wrapper that takes
         // its name; the body itself must keep its frame out of the wrapper's.

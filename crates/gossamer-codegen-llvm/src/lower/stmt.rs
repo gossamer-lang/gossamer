@@ -210,7 +210,10 @@ impl<'a> Lowerer<'a> {
         for entry in cleanup.at_block_entry(block.id) {
             self.emit_cleanup_call(entry);
         }
-        for stmt in &block.stmts {
+        for (index, stmt) in block.stmts.iter().enumerate() {
+            if self.appended_in_place.remove(&(block.id.as_u32(), index)) {
+                continue;
+            }
             self.emit_debug_location(stmt.span.start);
             self.emit_stack_frame_line(stmt.span.start);
             self.with_frame_line(|lowerer| lowerer.lower_stmt(stmt))?;

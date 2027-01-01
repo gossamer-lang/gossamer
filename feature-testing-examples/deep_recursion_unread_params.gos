@@ -1,0 +1,32 @@
+// Deep recursion with parameters the function never reads: `self` on a struct
+// with no fields, and a `label` passed down unchanged. The other parameters and
+// the result must survive the switch to a larger stack.
+
+struct Walker {}
+
+impl Walker {
+    fn walk(&self, n: i64, label: i64, acc: &mut i64) -> i64 {
+        if n == 0 {
+            return *acc
+        }
+        *acc = (*acc * 31 + n) % 1000000007
+        self.walk(n - 1, label, acc)
+    }
+
+    fn count(&self, n: i64) -> i64 {
+        if n == 0 { 0 } else { self.count(n - 1) + 1 }
+    }
+}
+
+fn main() {
+    let walker = Walker {}
+    let mut acc = 1
+    println(walker.walk(400000, 7, &mut acc))
+    println(acc)
+    println(walker.count(300000))
+    let deep = spawn(|| Walker {}.count(150000))
+    match deep.join() {
+        Ok(n) => println(f"goroutine reached {n}")
+        Err(message) => println(f"goroutine failed: {message}")
+    }
+}

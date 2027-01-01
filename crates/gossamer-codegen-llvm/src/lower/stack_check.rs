@@ -23,6 +23,10 @@ pub(crate) struct StackSignature {
     pub(crate) symbol: String,
     /// Each parameter's type and name, the answer slot included.
     pub(crate) args: Vec<(String, String)>,
+    /// Per entry of `args`, whether the body never reads it. Skipping such a
+    /// value when switching stacks leaves it unused, so LLVM can remove the
+    /// parameter.
+    pub(crate) unread: Vec<bool>,
 }
 
 impl StackSignature {
@@ -199,6 +203,9 @@ fn large_stack_block(signature: &StackSignature, thunk: &str) -> String {
     let pack_ty = signature.pack_ty();
     let mut text = String::from("stk.large:\n");
     for (index, (ty, name)) in signature.args.iter().enumerate() {
+        if signature.unread[index] {
+            continue;
+        }
         let _ = writeln!(
             text,
             "  %stk.a{index} = getelementptr inbounds {pack_ty}, ptr %stk.pack, i32 0, i32 {index}"
@@ -230,13 +237,22 @@ fn large_stack_thunk(signature: &StackSignature, thunk: &str, callee: &str) -> S
     let pack_ty = signature.pack_ty();
     let mut text = format!("define internal void {thunk}(ptr %pack) #0 {{\nentry:\n");
     for (index, (ty, _)) in signature.args.iter().enumerate() {
+        if signature.unread[index] {
+            continue;
+        }
         let _ = writeln!(
             text,
             "  %p{index} = getelementptr inbounds {pack_ty}, ptr %pack, i32 0, i32 {index}"
         );
         let _ = writeln!(text, "  %a{index} = load {ty}, ptr %p{index}");
     }
-    let args = signature.call_args(|index| format!("%a{index}"));
+    let args = signature.call_args(|index| {
+        if signature.unread[index] {
+            "poison".to_string()
+        } else {
+            format!("%a{index}")
+        }
+    });
     if signature.ret_ty == "void" {
         let _ = writeln!(text, "  call void {callee}({args})");
     } else {

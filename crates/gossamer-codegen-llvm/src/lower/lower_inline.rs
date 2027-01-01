@@ -4416,19 +4416,13 @@ impl<'a> Lowerer<'a> {
             "  {called} = call ptr @gos_rt_str_push_char(ptr {acc}, i32 {ch})"
         )
         .unwrap();
-        writeln!(self.out, "  br label %{done}").unwrap();
-        self.mark_cold(cold_start);
-        writeln!(self.out, "{done}:").unwrap();
-        let res = self.fresh();
-        writeln!(
-            self.out,
-            "  {res} = phi ptr [ {acc}, %{fast} ], [ {called}, %{slow} ]"
-        )
-        .unwrap();
-        if !is_unit(self.tcx, self.body.local_ty(destination.local)) {
-            let slot = local_slot(destination.local);
-            writeln!(self.out, "  store ptr {res}, ptr {slot}").unwrap();
-        }
+        let blocks = AppendBlocks {
+            fast: &fast,
+            slow: &slow,
+            done: &done,
+            cold_start,
+        };
+        self.finish_builder_append(&args[0], destination, target, &acc, &called, &blocks);
         emit_terminator_branch(&mut self.out, target);
         Ok(())
     }
@@ -4666,21 +4660,99 @@ impl<'a> Lowerer<'a> {
             )
             .unwrap(),
         }
+        let blocks = AppendBlocks {
+            fast: &fast_end,
+            slow: &slow,
+            done: &done,
+            cold_start,
+        };
+        self.finish_builder_append(&args[0], destination, target, &acc, &called, &blocks);
+        emit_terminator_branch(&mut self.out, target);
+        Ok(())
+    }
+
+    /// Ends the slow block of an inline append and opens its `done` block.
+    /// The result is `acc` on the fast path, which appends in place, and
+    /// `called` on the slow path.
+    ///
+    /// `s.push_str(..)` lowers to `t = append(s, ..)` then `s = t`. The fast
+    /// path does not change the handle, so only the slow path stores to `s`,
+    /// and the `s = t` copy is skipped.
+    fn finish_builder_append(
+        &mut self,
+        builder: &Operand,
+        destination: &Place,
+        target: Option<&gossamer_mir::BlockId>,
+        acc: &str,
+        called: &str,
+        blocks: &AppendBlocks<'_>,
+    ) {
+        let AppendBlocks {
+            fast,
+            slow,
+            done,
+            cold_start,
+        } = *blocks;
+        if let Some((copy, builder_slot)) = self.copy_back_to_builder(builder, destination, target)
+        {
+            writeln!(self.out, "  store ptr {called}, ptr {builder_slot}").unwrap();
+            self.appended_in_place.insert(copy);
+        }
         writeln!(self.out, "  br label %{done}").unwrap();
         self.mark_cold(cold_start);
         writeln!(self.out, "{done}:").unwrap();
         let res = self.fresh();
         writeln!(
             self.out,
-            "  {res} = phi ptr [ {acc}, %{fast_end} ], [ {called}, %{slow} ]"
+            "  {res} = phi ptr [ {acc}, %{fast} ], [ {called}, %{slow} ]"
         )
         .unwrap();
         if !is_unit(self.tcx, self.body.local_ty(destination.local)) {
             let slot = local_slot(destination.local);
             writeln!(self.out, "  store ptr {res}, ptr {slot}").unwrap();
         }
-        emit_terminator_branch(&mut self.out, target);
-        Ok(())
+    }
+
+    /// The `builder = destination` copy right after this block's append, and
+    /// the builder's slot. The copy must be the first statement of `target`,
+    /// which only this block reaches and which is lowered later.
+    fn copy_back_to_builder(
+        &self,
+        builder: &Operand,
+        destination: &Place,
+        target: Option<&gossamer_mir::BlockId>,
+    ) -> Option<((u32, usize), String)> {
+        let Operand::Copy(read) = builder else {
+            return None;
+        };
+        let here = self.current_block?;
+        let target = target?.as_u32();
+        if !read.projection.is_empty() || !destination.projection.is_empty() || target <= here {
+            return None;
+        }
+        let (builder, result) = (read.local, destination.local);
+        if builder == result || self.body.local_ty(builder) != self.body.local_ty(result) {
+            return None;
+        }
+        let next = self.body.blocks.get(target as usize)?;
+        let index = next
+            .stmts
+            .iter()
+            .position(|stmt| !matches!(stmt.kind, StatementKind::Nop))?;
+        let copies_back = matches!(&next.stmts[index].kind, StatementKind::Assign {
+            place,
+            rvalue: Rvalue::Use(Operand::Copy(source)),
+        } if place.local == builder
+            && place.projection.is_empty()
+            && source.local == result
+            && source.projection.is_empty());
+        let only_from_here = self.body.blocks.iter().all(|block| {
+            block.id.as_u32() == here
+                || !super::unwind::block_successors(&block.terminator)
+                    .iter()
+                    .any(|next| next.as_u32() == target)
+        });
+        (copies_back && only_from_here).then(|| ((target, index), local_slot(builder)))
     }
 
     /// Copies `n` bytes from `src` to `dst`, answering the label of the block
@@ -4771,3 +4843,13 @@ const VEC_UNSHARE_SLOW_PATH: &str = "define internal preserve_mostcc void @gos_v
 /// `preserve_most` convention so the loop around it spills nothing; the
 /// runtime call it makes only advances a count, and never unwinds.
 const VEC_NOTE_MUTATION_SLOW_PATH: &str = "define internal preserve_mostcc void @gos_vec_note_mutation_slow_path(ptr %v) cold noinline nounwind {\n  call void @gos_rt_vec_note_mutation(ptr %v)\n  ret void\n}";
+
+/// The blocks of one inline append: where its fast path ends, its slow block,
+/// the block both meet in, and where the slow block's text starts.
+#[derive(Clone, Copy)]
+struct AppendBlocks<'a> {
+    fast: &'a str,
+    slow: &'a str,
+    done: &'a str,
+    cold_start: usize,
+}

@@ -238,6 +238,59 @@ pub(crate) fn term_mentions_local(t: &Terminator, local: Local) -> bool {
     }
 }
 
+/// Per parameter, whether `body` never reads it. A recursive call may pass the
+/// parameter to itself unchanged, as `label` in `count(label, n - 1)`. Any
+/// other mention counts as a read.
+#[must_use]
+pub fn params_only_passed_on(body: &Body) -> Vec<bool> {
+    let calls_itself = |callee: &Operand| match callee {
+        Operand::Const(ConstValue::Str(name)) => *name == body.name,
+        Operand::FnRef { def, .. } => body.def == Some(*def),
+        _ => false,
+    };
+    (0..body.arity)
+        .map(|index| {
+            let local = Local(index + 1);
+            let kept_by_the_frame = [
+                &body.lent_slots,
+                &body.view_roots,
+                &body.lent_copies,
+                &body.address_params,
+            ]
+            .iter()
+            .any(|locals| locals.contains(&local));
+            !kept_by_the_frame
+                && body.blocks.iter().all(|block| {
+                    let passed_on = match &block.terminator {
+                        Terminator::Call {
+                            callee,
+                            args,
+                            destination,
+                            ..
+                        } if calls_itself(callee) => {
+                            !place_mentions_local(destination, local)
+                                && args.iter().enumerate().all(|(at, arg)| {
+                                    if at == index as usize {
+                                        matches!(arg, Operand::Copy(place)
+                                            if place.local == local && place.projection.is_empty())
+                                    } else {
+                                        !operand_mentions_local(arg, local)
+                                    }
+                                })
+                        }
+                        Terminator::Drop { place, .. } => !place_mentions_local(place, local),
+                        other => !term_mentions_local(other, local),
+                    };
+                    passed_on
+                        && !block
+                            .stmts
+                            .iter()
+                            .any(|stmt| stmt_mentions_local(stmt, local))
+                })
+        })
+        .collect()
+}
+
 fn term_writes_bare(t: &Terminator, local: Local) -> bool {
     matches!(t, Terminator::Call { destination, .. }
         if destination.projection.is_empty() && destination.local == local)

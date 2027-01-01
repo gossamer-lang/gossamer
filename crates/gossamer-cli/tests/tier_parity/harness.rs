@@ -1015,6 +1015,11 @@ const SPECS: &[Spec] = &[
     // `?` on an `Option` in a function whose own `Option` holds a larger
     // struct.
     spec("feature-testing-examples/try_none_in_a_wider_option.gos"),
+    // What a `&mut` parameter writes, beside copies, other parameters, and a
+    // closure that captures the same variable.
+    spec("feature-testing-examples/mut_params_keep_their_values.gos"),
+    // Recursion past the first stack with parameters the function never reads.
+    spec("feature-testing-examples/deep_recursion_unread_params.gos"),
     // Two ranges of lists compared with `==`, which reads both in place.
     spec("feature-testing-examples/range_equality_in_place.gos"),
     // A list, map, tuple, struct, or enum whose elements hold a map or a set

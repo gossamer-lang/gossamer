@@ -1423,6 +1423,8 @@ fn render_chunk_module(
         std::collections::BTreeSet::new();
     let sret_bodies = collect_sret_bodies(ctx.all_bodies, ctx.tcx);
     let direct_bodies = collect_direct_bodies(ctx.all_bodies);
+    let exclusive_refs =
+        gossamer_mir::exclusive_refs::bodies_with_exclusive_refs(ctx.all_bodies, ctx.tcx);
     let stack_checks = stack_checks::collect_stack_checks(ctx.all_bodies, ctx.tcx, &direct_bodies);
 
     let mut pending: Vec<(usize, BodyCopy)> = chunk_indices
@@ -1461,6 +1463,8 @@ fn render_chunk_module(
             }
             lowerer.sret_bodies.clone_from(&sret_bodies);
             lowerer.direct_bodies.clone_from(&direct_bodies);
+            lowerer.exclusive_refs =
+                exclusive_refs.contains(&body.name) && direct_bodies.contains(&body.name);
             lowerer.stack_check = stack_checks.get(&body.name).copied();
 
             let text = lowerer.lower()?;
@@ -2399,6 +2403,7 @@ fn render_module_to_path(
 
     let sret_bodies = collect_sret_bodies(bodies, tcx);
     let direct_bodies = collect_direct_bodies(bodies);
+    let exclusive_refs = gossamer_mir::exclusive_refs::bodies_with_exclusive_refs(bodies, tcx);
     let stack_checks = stack_checks::collect_stack_checks(bodies, tcx, &direct_bodies);
     let cabi_handlers = collect_cabi_handlers(bodies);
     let cabi_thunk_sites = collect_cabi_thunk_sites(bodies);
@@ -2421,6 +2426,8 @@ fn render_module_to_path(
         }
         lowerer.sret_bodies.clone_from(&sret_bodies);
         lowerer.direct_bodies.clone_from(&direct_bodies);
+        lowerer.exclusive_refs =
+            exclusive_refs.contains(&body.name) && direct_bodies.contains(&body.name);
         lowerer.stack_check = stack_checks.get(&body.name).copied();
         match lowerer.lower() {
             Ok(text) => {
