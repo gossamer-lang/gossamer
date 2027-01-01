@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.94.12 - Faster release builds
+
+- Release builds run checked arithmetic and index checks faster in functions that build a list or a string. Since 0.94.10 each check prepared its panic's details even when it passed.
+- Release builds append to a string in a loop faster: `s.push_char(c)` and `s += "text"` no longer store `s` again after each append.
+- Many functions with `&mut` parameters run faster in release builds. They no longer re-read a field after each write to unrelated data.
+- Loops over a list the function just created run faster in release builds.
+- Recursive functions run faster in release builds when they have a parameter they never read, such as `self` on a struct with no fields.
+
 ## 0.94.11 - Fixes for slowdowns in 0.94.10
 
 - Fixed: building a struct with an `Option` of a struct in a field, such as `Tree { left: Some(node), .. }`, was about four times slower in 0.94.10 native builds.

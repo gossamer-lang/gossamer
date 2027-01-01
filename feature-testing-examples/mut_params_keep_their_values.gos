@@ -1,0 +1,86 @@
+// Writes through a `&mut` parameter change the caller's value. They do not
+// change a copy made before the call or another parameter, and a closure that
+// captures the same variable sees them.
+
+struct Grid {
+    cells: Vec<i64>
+    width: i64
+}
+
+struct Pair {
+    left: Vec<i64>
+    right: Vec<i64>
+}
+
+fn fill(target: &mut Vec<i64>, source: Vec<i64>) -> i64 {
+    let mut total = 0
+    for i in 0..source.len() {
+        target[i] = 100 + i
+        total += source[i]
+    }
+    total
+}
+
+fn bump(n: &mut i64, grid: Grid) -> i64 {
+    *n = 41
+    let before = grid.width
+    *n = 42
+    before + grid.width
+}
+
+fn shift(grid: &mut Grid, by: i64) {
+    for i in 0..grid.cells.len() {
+        grid.cells[i] += by + grid.width
+    }
+    grid.width += 1
+}
+
+fn sweep(grid: &mut Grid, rounds: i64) {
+    for r in 0..rounds { shift(grid, r) }
+}
+
+fn cross(left: &mut Vec<i64>, right: &mut Vec<i64>) -> i64 {
+    let before = right.len()
+    left.push(7)
+    left[0] = 99
+    right.push(left.len())
+    before * 1000 + right.len() * 10 + right[0]
+}
+
+fn grow_through(xs: &mut Vec<i64>, step: Fn()) -> i64 {
+    let before = xs.len()
+    step()
+    before * 10 + xs.len()
+}
+
+fn depth(grid: &mut Grid, n: i64) -> i64 {
+    if n == 0 { return grid.width }
+    grid.width += 1
+    depth(grid, n - 1)
+}
+
+fn main() {
+    let mut a = #[1, 2, 3]
+    let b = a
+    println(fill(&mut a, b))
+    println(f"{a} {b}")
+
+    let mut grid = Grid { cells: #[1, 2, 3], width: 3 }
+    let copy = grid
+    println(bump(&mut grid.width, copy))
+    sweep(&mut grid, 3)
+    println(f"{grid.cells} {grid.width} {copy.cells} {copy.width}")
+    println(depth(&mut grid, 4))
+
+    let mut pair = Pair { left: #[1, 2], right: #[5] }
+    println(cross(&mut pair.left, &mut pair.right))
+    println(f"{pair.left} {pair.right}")
+
+    let held = pair.left
+    println(fill(&mut pair.left, held))
+    println(f"{pair.left} {held}")
+
+    let mut xs = #[1, 2]
+    println(grow_through(&mut xs, || xs.push(3)))
+    println(xs)
+}

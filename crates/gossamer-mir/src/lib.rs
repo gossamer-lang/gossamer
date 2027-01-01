@@ -12,6 +12,7 @@ pub mod compile_threads;
 mod const_tables;
 mod dce;
 mod escape;
+pub mod exclusive_refs;
 mod ir;
 mod lower;
 mod monomorph;
@@ -66,8 +67,8 @@ pub use opt::{
     copy_propagate, dead_block_sweep, dead_store_elim, enable_uniqueness_report, inline_general,
     inline_small_callees, inline_trivial_wrappers, optimise, optimise_all_with_effects,
     optimise_debug, optimise_for_jit, optimise_for_jit_with_effects, optimise_with_effects,
-    propagate_entry_bounds, remove_dead_zero_stores, report_bounds_sites, share_exit_tails,
-    statement_count,
+    params_only_passed_on, propagate_entry_bounds, remove_dead_zero_stores, report_bounds_sites,
+    share_exit_tails, statement_count,
 };
 pub use unwind_releases::{UNWIND_RELEASES_NAME, add_unwind_releases};
 

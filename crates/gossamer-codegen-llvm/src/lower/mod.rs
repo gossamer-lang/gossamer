@@ -190,6 +190,9 @@ pub(crate) struct Lowerer<'a> {
     /// Latch blocks whose branch back asks LLVM to unroll the loop in full,
     /// from [`unroll::full_unroll_latches`].
     pub(crate) unroll_latches: std::collections::HashSet<u32>,
+    /// `s = t` copies to skip, by block and statement index. See
+    /// `finish_builder_append`.
+    pub(crate) appended_in_place: std::collections::HashSet<(u32, usize)>,
     /// Inter-procedural capture summary. The emitter populates
     /// this once per module (via `build_capture_summary`) and the
     /// cleanup pass uses it to skip escape marks for callee
@@ -231,6 +234,10 @@ pub(crate) struct Lowerer<'a> {
     /// Bodies reached only by direct calls this module emits; see
     /// `collect_direct_bodies`. Their by-pointer parameters are `noalias`.
     pub(crate) direct_bodies: std::collections::BTreeSet<String>,
+    /// Whether nothing else can reach what this body's `&mut` parameters
+    /// point to while it runs, so they can be marked `noalias`. See
+    /// `gossamer_mir::exclusive_refs`.
+    pub(crate) exclusive_refs: bool,
     /// How this body checks the room left on its stack, if it does; see
     /// `emit::stack_checks`.
     pub(crate) stack_check: Option<crate::emit::StackCheck>,

@@ -309,10 +309,14 @@ impl RuntimeEntry {
                 (false, true) => "nounwind".to_string(),
                 (false, false) => format!("nounwind {memory}"),
             };
-            let ret_attr = if NOALIAS_RET.contains(&self.name) {
-                "noalias "
-            } else {
-                ""
+            let ret_attr = match (
+                NOALIAS_RET.contains(&self.name),
+                NONNULL_RET.contains(&self.name),
+            ) {
+                (true, true) => "noalias nonnull ",
+                (true, false) => "noalias ",
+                (false, true) => "nonnull ",
+                (false, false) => "",
             };
             format!(
                 "declare {ret_attr}{} @{}({}) {attrs}",
@@ -374,10 +378,36 @@ const NOALIAS_RET: &[&str] = &[
     "gos_rt_vec_with_capacity_typed",
 ];
 
+/// Runtime constructors that never return null: each allocates a header, and a
+/// failed allocation ends the program. A `Vec` local can be null when empty,
+/// so LLVM keeps a null check on every read unless it knows where the `Vec`
+/// came from.
+const NONNULL_RET: &[&str] = &[
+    "gos_rt_vec_new",
+    "gos_rt_vec_new_typed",
+    "gos_rt_vec_with_capacity",
+    "gos_rt_vec_with_capacity_typed",
+    "gos_rt_vec_repeat_primitive",
+];
+
 #[cfg(test)]
 mod memory_effect_tests {
-    use super::{PURE_ARGMEM_READ, PURE_READ};
+    use super::{NONNULL_RET, PURE_ARGMEM_READ, PURE_READ};
     use crate::lookup;
+
+    /// Constructors are declared `nonnull`. `gos_rt_vec_clone` is not, since
+    /// it returns null for a null `Vec`.
+    #[test]
+    fn a_vector_constructor_returns_a_non_null_header() {
+        for name in NONNULL_RET {
+            let decl = lookup(name).expect(name).llvm_declare_for(false);
+            assert!(decl.contains("nonnull ptr @"), "{name}: {decl}");
+        }
+        let clone = lookup("gos_rt_vec_clone")
+            .expect("gos_rt_vec_clone")
+            .llvm_declare_for(false);
+        assert!(!clone.contains("nonnull"), "{clone}");
+    }
 
     /// A getter claims `argmem` only when every read lands in the allocation
     /// an argument addresses; one that follows the header's data pointer, or

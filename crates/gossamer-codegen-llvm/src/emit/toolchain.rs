@@ -323,6 +323,7 @@ pub(super) fn llvm_pass_options(triple: &str, profile: OptProfile) -> Vec<&'stat
             options.push("-disable-loop-idiom-all");
         }
         options.push(MEMORY_DEPENDENCE_SCAN_LIMIT);
+        options.push(KEEP_PANIC_CALLS_APART);
     }
     options
 }
@@ -334,6 +335,11 @@ pub(super) fn llvm_pass_options(triple: &str, profile: OptProfile) -> Vec<&'stat
 /// lies more than LLVM's default of 100 instructions back. Past the limit
 /// the header is read and the index checked again at every access.
 const MEMORY_DEPENDENCE_SCAN_LIMIT: &str = "-memdep-block-scan-limit=1000";
+
+/// Stops LLVM from merging a function's panic calls into one. A merged call
+/// takes its arguments from every site, so each checked operation sets them up
+/// even when it does not panic.
+const KEEP_PANIC_CALLS_APART: &str = "-simplifycfg-merge-compatible-invokes=false";
 
 fn invoke_clang_pipeline(
     clang: &std::path::Path,

@@ -1774,6 +1774,48 @@ fn a_lane_wise_operation_stays_a_loop_over_the_lanes_for_every_other_tier() {
     assert!(!ir.contains(" x i16>"), "{ir}");
 }
 
+/// An append in place leaves the builder's handle as it was, so only the
+/// call that may answer a new handle writes the builder's local.
+#[test]
+fn an_append_in_place_writes_the_builder_only_when_it_grows() {
+    let (bodies, tcx) = build_from_source(
+        "fn spell(n: i64) -> String {\n\
+             let mut text = String::with_capacity(n)\n\
+             for _ in 0..n { text.push_char('a') }\n\
+             text\n\
+         }\n\
+         fn main() { println(spell(3)) }\n",
+    );
+    let ir = render_ir_to_string(&bodies, &tcx, false).unwrap();
+    let spell = body_text(&ir, "define ptr @\"gosu_spell\"(");
+    let Some((slow, _)) = spell
+        .split_once("\npc_slow_")
+        .and_then(|(_, rest)| rest.split_once("\npc_done_"))
+    else {
+        panic!("no inline append: {spell}");
+    };
+    let Some((_, grown)) = slow
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("store ptr "))
+        .and_then(|rest| rest.split_once(", ptr "))
+    else {
+        panic!("the slow path stores no handle: {slow}");
+    };
+    let grown = grown.trim();
+    let after = spell
+        .split_once("\npc_done_")
+        .map(|(_, after)| after)
+        .expect("the append's join");
+    let rewritten = after.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("store ptr ") && line.ends_with(&format!(", ptr {grown}"))
+    });
+    assert!(
+        !rewritten,
+        "past the append nothing writes the builder again: {spell}"
+    );
+}
+
 #[test]
 fn a_short_counted_loop_asks_to_be_unrolled_in_full() {
     let (bodies, tcx) = build_from_source(
@@ -1814,4 +1856,56 @@ fn a_short_counted_loop_asks_to_be_unrolled_in_full() {
     let calls = body_text(&ir, "define i64 @\"gosu_calls\"(");
     assert!(!calls.contains("!llvm.loop"), "{calls}");
     assert!(ir.contains("!7 = !{!\"llvm.loop.unroll.full\"}"));
+}
+
+fn define_line<'a>(ir: &'a str, name: &str) -> &'a str {
+    ir.lines()
+        .find(|line| line.starts_with("define ") && line.contains(&format!("{name}\"(")))
+        .unwrap_or_else(|| panic!("no definition of {name}: {ir}"))
+}
+
+/// `bump` works on plain data, so its `&mut` parameter is `noalias`. `apply`
+/// calls a closure that may read the same list, so its parameter is not.
+#[test]
+fn a_mutable_reference_is_exclusive_only_where_no_closure_can_run() {
+    let (bodies, tcx) = build_from_source(
+        "fn bump(xs: &mut Vec<i64>, by: i64) {\n\
+             for i in 0..xs.len() { xs[i] += by }\n\
+         }\n\
+         fn apply(xs: &mut Vec<i64>, f: Fn(i64) -> i64) {\n\
+             for i in 0..xs.len() { xs[i] = f(xs[i]) }\n\
+         }\n\
+         fn main() {\n\
+             let mut xs = #[1, 2, 3]\n\
+             bump(&mut xs, 2)\n\
+             apply(&mut xs, |x| x + xs.len())\n\
+             println(xs)\n\
+         }\n",
+    );
+    let ir = render_ir_to_string(&bodies, &tcx, false).unwrap();
+    let bump = define_line(&ir, "gosu_bump");
+    assert!(bump.contains("ptr noalias %p0"), "{bump}");
+    let apply = define_line(&ir, "gosu_apply");
+    assert!(!apply.contains("noalias"), "{apply}");
+}
+
+/// `count` never reads `label`, so the code that switches to a larger stack
+/// does not copy it.
+#[test]
+fn a_parameter_only_passed_on_does_not_travel_to_a_larger_stack() {
+    let (bodies, tcx) = build_from_source(
+        "fn count(label: i64, n: i64) -> i64 {\n\
+             if n == 0 { 0 } else { count(label, n - 1) + 1 }\n\
+         }\n\
+         fn main() { println(count(7, 3)) }\n",
+    );
+    let ir = render_ir_to_string(&bodies, &tcx, false).unwrap();
+    let thunk = body_text(&ir, "define internal void @\"gosu_count$large\"(");
+    assert!(
+        thunk.contains("@\"gosu_count\"(i64 poison, i64 %a1)"),
+        "{thunk}"
+    );
+    let grow = body_text(&ir, "@\"gosu_count$grow\"(");
+    assert!(!grow.contains("store i64 %p0"), "{grow}");
+    assert!(grow.contains("store i64 %p1"), "{grow}");
 }
